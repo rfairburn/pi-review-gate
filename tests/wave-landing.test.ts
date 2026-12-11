@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import type { ChildProcessByStdio } from "node:child_process";
 import { EventEmitter } from "node:events";
 import type { Readable, Writable } from "node:stream";
@@ -837,11 +837,29 @@ const DELTA_SHAPE_CASES: DeltaShapeCase[] = [
     // A filename whose bytes are not valid UTF-8 cannot be a plan path: the raw
     // delta bytes decode fatally, never bound to a substituted name.
     // "bad\xff.txt": a raw 0xFF byte, which is not valid UTF-8 on its own.
+    // The entry is staged through Git's index from those raw bytes rather than
+    // from a file on disk: APFS refuses to create such a name (EILSEQ), while a
+    // commit can still carry one on any host. The committed tree entry is the
+    // same one `git add` of the file records where a filesystem can store it.
     name: "a non-UTF-8 path in the wave delta is refused",
-    edit: (root) => writeFile(Buffer.concat([
-      Buffer.from(`${root}/`, "utf8"),
-      Buffer.from([0x62, 0x61, 0x64, 0xff, 0x2e, 0x74, 0x78, 0x74]),
-    ]), "added\n", "utf8"),
+    edit: async () => undefined,
+    integrate: async (capture, root, title) => {
+      const gitSync = (args: string[], input: string | Buffer): string => execFileSync("git", args, {
+        cwd: root, env: { ...process.env, ...GIT_ENV }, input,
+      }).toString().trim();
+      const oid = gitSync(["hash-object", "-w", "--stdin"], "added\n");
+      gitSync(["update-index", "-z", "--add", "--index-info"], Buffer.concat([
+        Buffer.from(`100644 ${oid}\t`, "utf8"),
+        Buffer.from([0x62, 0x61, 0x64, 0xff, 0x2e, 0x74, 0x78, 0x74]),
+        Buffer.from([0]),
+      ]));
+      // Commit the index exactly as staged: `add -A` would drop the entry,
+      // since no worktree file backs it.
+      await git(["commit", "--quiet", "-m", title], root);
+      const integratedSha = await git(["rev-parse", "HEAD"], root);
+      await gitInRepo(["update-ref", integrationRefName(capture.waveId), integratedSha], capture.repositoryPath);
+      return integratedSha;
+    },
     refuse: /not valid UTF-8/,
     posixOnly: true,
   },

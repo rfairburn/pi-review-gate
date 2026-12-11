@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { appendFileSync, chmodSync, realpathSync, renameSync, rmSync, utimesSync } from "node:fs";
 import {
   appendFile, chmod, chown, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, rename, rm, symlink, writeFile,
@@ -7,6 +8,7 @@ import { release } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import test, { after, before } from "node:test";
+import { promisify } from "node:util";
 import {
   CLAUDE_AGENTS_INVENTORY_ARGS,
   CLAUDE_AGENTS_INVENTORY_CLEANUP_MS,
@@ -1112,6 +1114,24 @@ async function agentsScript(cwd: string, body: string): Promise<void> {
   await writeFile(join(cwd, "agents"), `"use strict";\n${body}\n`);
 }
 
+/**
+ * The environment the trusted image itself reports when spawned directly with
+ * exactly `env`. On macOS the Node image adds `__CF_USER_TEXT_ENCODING` to its
+ * own environment at startup even when the parent passes none (`/usr/bin/env`
+ * launched the same way does not see it), so that variable belongs to the image,
+ * not to what the runner passed. Every given variable must come back unchanged.
+ * An exact comparison against this report still catches any variable the runner
+ * adds, drops, or alters.
+ */
+async function imageReportedEnv(env: Record<string, string>): Promise<Record<string, string>> {
+  const { stdout } = await promisify(execFile)(trustedNode, ["-e", "process.stdout.write(JSON.stringify(process.env))"], {
+    env, cwd: fixtureRoot, timeout: 5_000,
+  });
+  const reported = JSON.parse(stdout) as Record<string, string>;
+  for (const [name, value] of Object.entries(env)) assert.equal(reported[name], value, `a direct spawn keeps ${name}`);
+  return reported;
+}
+
 function runOptions(cwd: string, overrides: Partial<NativeClaudeCommandRunOptions> = {}): NativeClaudeCommandRunOptions {
   return { env: { PATH: "/usr/bin:/bin" }, cwd, identity: trustedIdentity, timeoutMs: 5_000, maxOutputBytes: 4_096, ...overrides };
 }
@@ -1250,7 +1270,7 @@ test("argv and options mutated while the runner awaits change neither what runs 
   assert.ok(Object.isFrozen(assessedIdentity));
   assert.equal(result.kind, "completed", JSON.stringify(result));
   if (result.kind === "completed") {
-    assert.deepEqual(JSON.parse(result.stdout), { argv: ["--json", "--all"], env: { PATH: "/usr/bin:/bin" }, cwd });
+    assert.deepEqual(JSON.parse(result.stdout), { argv: ["--json", "--all"], env: await imageReportedEnv({ PATH: "/usr/bin:/bin" }), cwd });
   }
   await assert.rejects(readFile(marker), "the mutated argv or cwd never ran");
 });
@@ -1413,14 +1433,13 @@ test("the runner enters the exact image shell-free with the exact argv, env copy
     "process.stderr.write('noise on stderr');",
     "process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), env: process.env, cwd: process.cwd(), exe: process.execPath }));",
   ].join("\n"));
-  const result = await runBoundedNativeClaudeCommand(trustedNode, CLAUDE_AGENTS_INVENTORY_ARGS, runOptions(cwd, {
-    env: { PATH: "/usr/bin:/bin", CLAUDE_CONFIG_DIR: join(cwd, "cfg") },
-  }));
+  const env = { PATH: "/usr/bin:/bin", CLAUDE_CONFIG_DIR: join(cwd, "cfg") };
+  const result = await runBoundedNativeClaudeCommand(trustedNode, CLAUDE_AGENTS_INVENTORY_ARGS, runOptions(cwd, { env: { ...env } }));
   assert.equal(result.kind, "completed");
   if (result.kind !== "completed") return;
   assert.deepEqual(JSON.parse(result.stdout), {
     argv: ["--json", "--all"],
-    env: { PATH: "/usr/bin:/bin", CLAUDE_CONFIG_DIR: join(cwd, "cfg") },
+    env: await imageReportedEnv(env),
     cwd,
     exe: trustedNode,
   });

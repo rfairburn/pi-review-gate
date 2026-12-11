@@ -80,6 +80,7 @@ import {
 	createSnapshotLog,
 	delay,
 	reserveLoopbackPort,
+	alternateLoopbackHost,
 	rowView,
 	startCoordinator,
 	type FakeInventory,
@@ -929,8 +930,9 @@ test("a saved address edit reaches the new address through one normal explicit C
 	const clientFixture = createOwnedAgentDir(t);
 	const ownerFixture = createOwnedAgentDir(t);
 	const port = await reserveLoopbackPort(t);
+	const newHost = await alternateLoopbackHost();
 	// Only the new address is reachable; the saved one is not.
-	const owner = await bindHostAt(t, ownerFixture.agentDir, "127.0.0.2", port);
+	const owner = await bindHostAt(t, ownerFixture.agentDir, newHost, port);
 	const client = await startCoordinator(t, { agentDir: clientFixture.agentDir, testHooks: hooks() });
 	const hostId = await addDestination(client, "B laptop", port);
 	assert.equal(client.coordinator.read().hosts?.[0]?.host, "127.0.0.1");
@@ -940,7 +942,7 @@ test("a saved address edit reaches the new address through one normal explicit C
 		hostId,
 		expectedHost: "127.0.0.1",
 		expectedPort: port,
-		host: "127.0.0.2",
+		host: newHost,
 	});
 	// The gesture's reconnect is the ordinary explicit Connect path: it asks for
 	// the local first-use key and the owner's approval like any other Connect.
@@ -961,11 +963,11 @@ test("a saved address edit reaches the new address through one normal explicit C
 	await editing;
 
 	const moved = await waitConnected(client, "the explicit reconnect reaches the new address");
-	assert.equal(moved.hosts?.[0]?.host, "127.0.0.2");
+	assert.equal(moved.hosts?.[0]?.host, newHost);
 	assert.equal(moved.hosts?.[0]?.port, port);
 	assert.ok(moved.hosts?.[0]?.fingerprint, "the new address's key is confirmed once, by the Connect");
 	const persisted = readPreferencesJson(clientFixture).destinations as Record<string, unknown>[];
-	assert.equal(persisted[0]?.host, "127.0.0.2", "the new address is what persists");
+	assert.equal(persisted[0]?.host, newHost, "the new address is what persists");
 });
 
 test("an address edit preserves the port, flags, other destinations, and hosting across a reopen", async (t) => {
@@ -1146,6 +1148,7 @@ test("a changed server identity at the new address is refused with the existing 
 	const clientFixture = createOwnedAgentDir(t);
 	const ownerFixture = createOwnedAgentDir(t);
 	const port = await reserveLoopbackPort(t);
+	const newHost = await alternateLoopbackHost();
 	const owner = await bindHostAt(t, ownerFixture.agentDir, "127.0.0.1", port);
 	const client = await startCoordinator(t, { agentDir: clientFixture.agentDir, testHooks: hooks() });
 	const hostId = await addDestination(client, "B laptop", port);
@@ -1157,18 +1160,18 @@ test("a changed server identity at the new address is refused with the existing 
 	// port at the new address.
 	await owner.coordinator.perform({ type: "peer-listener", enabled: false, host: "", port: "" });
 	const replacementFixture = createOwnedAgentDir(t);
-	const replacement = await bindHostAt(t, replacementFixture.agentDir, "127.0.0.2", port);
+	const replacement = await bindHostAt(t, replacementFixture.agentDir, newHost, port);
 	const arrivalsBefore = replacement.log.arrivals.length;
 	const consentMark = client.log.snapshots.length;
 
 	await client.coordinator.perform({
-		type: "peer-edit-host", hostId, expectedHost: "127.0.0.1", expectedPort: port, host: "127.0.0.2",
+		type: "peer-edit-host", hostId, expectedHost: "127.0.0.1", expectedPort: port, host: newHost,
 	});
 	const failed = await client.log.waitFor(
 		(snapshot) => snapshot.hosts?.[0]?.state === "error",
 		"the changed-key terminal state at the new address",
 	);
-	assert.equal(failed.hosts?.[0]?.host, "127.0.0.2", "the address itself is still saved");
+	assert.equal(failed.hosts?.[0]?.host, newHost, "the address itself is still saved");
 	assert.match(failed.hosts?.[0]?.message ?? "", /key changed/);
 	assert.equal(failed.hosts?.[0]?.fingerprint, pin, "the pin is never replaced by the new identity");
 	expectNoConsentRecorded(client, consentMark);
@@ -1180,6 +1183,7 @@ test("an address edit to the same server identity reconnects with the remembered
 	const clientFixture = createOwnedAgentDir(t);
 	const ownerFixture = createOwnedAgentDir(t);
 	const port = await reserveLoopbackPort(t);
+	const newHost = await alternateLoopbackHost();
 	const ownPort = await reserveLoopbackPort(t);
 	const owner = await bindHostAt(t, ownerFixture.agentDir, "127.0.0.1", port);
 	const client = await startCoordinator(t, { agentDir: clientFixture.agentDir, testHooks: hooks() });
@@ -1223,7 +1227,7 @@ test("an address edit to the same server identity reconnects with the remembered
 		hostId,
 		expectedHost: "10.0.0.9",
 		expectedPort: port,
-		host: "127.0.0.2",
+		host: newHost,
 	});
 	const refused = client.coordinator.read();
 	assert.match(refused.notice ?? "", /changed while its address was being edited/);
@@ -1248,7 +1252,7 @@ test("an address edit to the same server identity reconnects with the remembered
 	// port: its identity, its receiving association, and the remembered pin all
 	// stay exactly as they are.
 	await owner.coordinator.perform({ type: "peer-listener", enabled: false, host: "", port: "" });
-	await owner.coordinator.perform({ type: "peer-listener", enabled: true, host: "127.0.0.2", port: String(port) });
+	await owner.coordinator.perform({ type: "peer-listener", enabled: true, host: newHost, port: String(port) });
 	const relocated = owner.coordinator.read();
 	assert.equal(relocated.listener.state, "listening");
 	assert.equal(relocated.identityFingerprint, ownerIdentity, "moving the listener never regenerates the identity");
@@ -1261,7 +1265,7 @@ test("an address edit to the same server identity reconnects with the remembered
 		hostId,
 		expectedHost: "127.0.0.1",
 		expectedPort: port,
-		host: "127.0.0.2",
+		host: newHost,
 	});
 	const moved = await client.log.waitFor(
 		(snapshot) => snapshot.hosts?.find((host) => host.id === hostId)?.state === "connected"
@@ -1275,7 +1279,7 @@ test("an address edit to the same server identity reconnects with the remembered
 	assert.ok(movedHost);
 	assert.deepEqual(
 		[movedHost.id, movedHost.label, movedHost.host, movedHost.port, movedHost.fingerprint, movedHost.previouslyConnected],
-		[hostId, "B laptop", "127.0.0.2", port, pin, true],
+		[hostId, "B laptop", newHost, port, pin, true],
 		"only the address moved: id, label, port, remembered pin, and connection history are unchanged",
 	);
 	assert.equal(movedHost.reconnectSuppressed, false,
@@ -1305,7 +1309,7 @@ test("an address edit to the same server identity reconnects with the remembered
 		preferencesAfter.find((entry) => entry.id === hostId),
 		{
 			...preferencesBefore.find((entry) => entry.id === hostId) as Record<string, unknown>,
-			host: "127.0.0.2",
+			host: newHost,
 			// The saved re-arm is the ordinary explicit Connect's own persisted fact,
 			// never a fact the address save writes about anything else.
 			reconnectSuppressed: false,

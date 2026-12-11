@@ -3988,7 +3988,7 @@ test("real reporter/protocol/broker/manager rendered row recovers fresh zero and
 
 test("a dropped first automatic activity reply retries within the bounded episode budget", { skip: process.platform === "win32" }, async () => {
   const harness = makeHarness("activity-drop-retry");
-  const socketRoot = realpathSync(mkdtempSync(join(tmpdir(), "prg-ar-retry-")));
+  const socketRoot = realpathSync(mkdtempSync(join(tmpdir(), "prg-rt-")));
   const broker = await createStatusBroker({ socketRoot });
   brokerTest.setActivityTimeoutForTests(60);
   const manager = new InstanceManager({

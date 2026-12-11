@@ -369,19 +369,96 @@ test("fragment boundaries never split a valid surrogate pair and preserve CRLF a
   assert.equal(decodeNativeInitialPromptFile("[\"a\",\"b\"]"), undefined, "a non-canonical layout is refused");
 });
 
-test("no ad-hoc instruction cap: a long but valid temporary parent still stages", { skip: !POSIX }, async () => {
-  let deep = parent;
-  // Grow the parent until the generated instruction exceeds the old 4096-character cap.
-  while (deep.length < 3800) {
-    deep = join(deep, "d".repeat(Math.min(200, 3800 - deep.length + 1)));
-    mkdirSync(deep, { mode: 0o700 });
+/**
+ * Creates `from` and deepens it with fresh private directories toward `targetLength` path
+ * characters. When the host's path limit refuses a segment (ENAMETOOLONG),
+ * narrower segments approach that exact limit; `atHostLimit` reports that the
+ * limit, not the target, stopped the growth.
+ */
+function deepenParent(from: string, targetLength: number): { readonly path: string; readonly atHostLimit: boolean } {
+  mkdirSync(from, { mode: 0o700 });
+  let deep = from;
+  let width = 200;
+  while (width >= 1 && deep.length + 1 < targetLength) {
+    const remaining = targetLength - deep.length;
+    let segment = Math.min(width, remaining - 1);
+    // Each level costs a separator plus at least one character, so never
+    // leave exactly one character short of the target: shorten this step so
+    // a final "/d" still fits.
+    if (segment > 1 && remaining - (segment + 1) === 1) segment -= 1;
+    const next = join(deep, "d".repeat(segment));
+    try {
+      mkdirSync(next, { mode: 0o700 });
+      deep = next;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENAMETOOLONG") throw error;
+      width = Math.floor(width / 2);
+    }
   }
-  useTemporaryParent(deep);
+  return { path: deep, atHostLimit: width < 1 };
+}
+
+test("the parent-growth helper reaches every exact target inside the host path limit", { skip: !POSIX }, () => {
+  // Gaps around one full step: 202 once stranded the last character (a
+  // 201-character step left 1, too short for a separator and a name).
+  for (const gap of [2, 3, 200, 201, 202, 203, 403, 404]) {
+    const from = join(parent, `gap-${gap}`);
+    const grown = deepenParent(from, from.length + gap);
+    assert.equal(grown.atHostLimit, false, `gap ${gap} stays inside the host path limit`);
+    assert.equal(grown.path.length, from.length + gap, `gap ${gap} reaches its exact target`);
+  }
+});
+
+/** Characters a lease adds below its temporary parent: the owned root and the staged file name. */
+async function leaseHeadroom(): Promise<number> {
+  const probe = prepareNativeInitialPrompt("headroom probe");
+  try {
+    return probe.filePath.length - realpathSync(tmpdir()).length;
+  } finally {
+    assert.equal(await probe.cleanup(), true);
+  }
+}
+
+test("no ad-hoc instruction cap: a long but valid temporary parent still stages", { skip: !POSIX }, async () => {
+  const headroom = await leaseHeadroom();
+  const wording = prepareNativeInitialPrompt("wording probe");
+  const fixedWording = wording.instruction.length - JSON.stringify(wording.filePath).length;
+  assert.equal(await wording.cleanup(), true);
+  // The parent that pushes the instruction past the old 4096-character cap is
+  // ~3800 characters. A host whose path limit cannot hold that parent plus the
+  // lease (macOS: 1024 bytes) is grown to the longest parent it can still stage
+  // in. There the OS bound, never a separate cap, decides the length.
+  const OLD_CAP_PARENT = 3800;
+  const limit = deepenParent(join(parent, "limit"), OLD_CAP_PARENT + headroom);
+  const target = limit.atHostLimit ? limit.path.length - headroom : OLD_CAP_PARENT;
+  const deep = deepenParent(join(parent, "stage"), target);
+  assert.equal(deep.atHostLimit, false, "the stageable parent stays inside the host path limit");
+  assert.equal(deep.path.length, target);
+  useTemporaryParent(deep.path);
   const lease = prepare("deep parent");
-  assert.ok(lease.instruction.length > 4096);
   assertSafeInstruction(lease, { shortParent: false });
+  assert.equal(quotedPath(lease.instruction), lease.filePath, "the whole path is embedded, never truncated");
+  assert.equal(lease.instruction.length - JSON.stringify(lease.filePath).length, fixedWording,
+    "the same fixed wording at any parent length");
+  if (limit.atHostLimit) assert.equal(lease.filePath.length, limit.path.length, "the staged path reaches the host limit");
+  else assert.ok(lease.instruction.length > 4096, "the instruction exceeds the old 4096-character cap");
   assert.equal(readStagedPrompt(lease), "deep parent");
   assert.equal(await lease.cleanup(), true);
+});
+
+test("a temporary parent at the host path limit fails closed as unavailable and leaves nothing", { skip: !POSIX }, () => {
+  // No lease fits below a parent already at the OS path limit: creating its
+  // owned root fails (ENAMETOOLONG), which is a bounded refusal, never a raw
+  // error carrying the path.
+  const deep = deepenParent(join(parent, "limit"), Number.POSITIVE_INFINITY);
+  assert.equal(deep.atHostLimit, true, "the host path limit was reached");
+  useTemporaryParent(deep.path);
+  assert.throws(
+    () => prepareNativeInitialPrompt("never staged"),
+    (error: unknown) => error instanceof NativeInitialPromptError && error.reason === "unavailable"
+      && !error.message.includes(deep.path) && !error.message.includes("d".repeat(32)),
+  );
+  assert.deepEqual(readdirSync(deep.path), [], "nothing was created in the parent");
 });
 
 test("an @ in the temporary parent fails closed before the prompt is written", { skip: !POSIX }, () => {

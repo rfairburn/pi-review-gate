@@ -2,8 +2,8 @@
 // truthful Tools only fallback (On) or an explicit unreviewed outcome (Off),
 // through the actual direct settlement paths and a real reviewer child.
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { constants } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { constants, mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { appendFile, chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -31,7 +31,34 @@ interface Fixture {
   scope: ReviewCheckpointScope;
   config: ReturnType<typeof fakeNeedsChangesConfig>;
   git: (...args: string[]) => Promise<void>;
+  /** The same hermetic Git, fed raw bytes on stdin; returns its trimmed stdout. */
+  gitInput: (input: Buffer, ...args: string[]) => string;
 }
+
+/**
+ * Whether the temporary filesystem can hold a name that is not valid UTF-8.
+ * APFS (macOS) refuses such a name with EILSEQ, so no file, directory, or
+ * untracked entry with one can exist there. Probed once on the real filesystem
+ * rather than assumed from the platform.
+ */
+const NON_UTF8_NAMES_STORABLE = ((): boolean => {
+  // The raw-byte cases skip on Windows, which decodes paths to UTF-16 and
+  // rejects the byte with EINVAL; probing there would only stop this file
+  // from registering its other tests.
+  if (process.platform === "win32") return false;
+  const dir = mkdtempSync(join(tmpdir(), "prg-utf8-probe-"));
+  const name = Buffer.concat([Buffer.from(join(dir, "x")), Buffer.from([0xff])]);
+  try {
+    writeFileSync(name, "");
+    unlinkSync(name);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EILSEQ") return false;
+    throw error;
+  } finally {
+    rmdirSync(dir);
+  }
+})();
 
 /** One disposable fixture tree outside any repository, removed on every outcome. */
 async function fixture(run: (f: Fixture) => Promise<void>): Promise<void> {
@@ -60,7 +87,8 @@ async function fixture(run: (f: Fixture) => Promise<void>): Promise<void> {
     // including when the suite runs without the scratch wrapper.
     for (const key of tempKeys) process.env[key] = base;
     await run({ base, root, agentDir, marker, prompt, config, scope: { agentDir, sessionId: "settle-failure-session" },
-      git: async (...args) => { await exec("git", args, { cwd: root, env }); } });
+      git: async (...args) => { await exec("git", args, { cwd: root, env }); },
+      gitInput: (input, ...args) => execFileSync("git", args, { cwd: root, env, input }).toString().trim() });
   } catch (error) {
     bodyError = error;
   } finally {
@@ -896,7 +924,15 @@ for (const fallback of [true, false]) {
     ["raw", "symlink target"], ["git", "symlink target"], ["raw", "filename"],
     ["git", "untracked filename"], ["git", "tracked filename"], ["raw", "FIFO"],
   ] as const) {
-    test(`${kind} after-capture refuses an unrepresentable ${entry} (fallback ${mode})`, { skip: process.platform === "win32" }, async () => {
+    // Only a tracked name can reach a host whose filesystem refuses the bytes:
+    // a repository written elsewhere carries it in its index and history, and
+    // checkout simply cannot create the file. A raw or untracked entry with
+    // such a name exists only on disk, so it cannot arise on that host at all.
+    const unreachable = (entry === "filename" || entry === "untracked filename") && !NON_UTF8_NAMES_STORABLE;
+    test(`${kind} after-capture refuses an unrepresentable ${entry} (fallback ${mode})`, {
+      skip: process.platform === "win32"
+        || (unreachable ? "this filesystem refuses non-UTF-8 names (EILSEQ), so such an on-disk entry cannot exist here" : false),
+    }, async () => {
       await fixture(async (f) => {
         if (kind === "git") await gitFixture(f, { "index.ts": "before\n" });
         else await writeFile(join(f.root, "index.ts"), "before\n");
@@ -912,6 +948,13 @@ for (const fallback of [true, false]) {
             await symlink(Buffer.from([0x74, 0xff]), path);
           } else if (entry === "FIFO") {
             await exec("mkfifo", [path]);
+          } else if (entry === "tracked filename" && !NON_UTF8_NAMES_STORABLE) {
+            // This filesystem cannot hold the name: track it the way a checkout
+            // of a repository written elsewhere does, in the index from raw
+            // bytes with no worktree file behind it.
+            const oid = f.gitInput(Buffer.from("unrepresentable name\n"), "hash-object", "-w", "--stdin");
+            f.gitInput(Buffer.concat([Buffer.from(`100644 ${oid}\todd-entry`), Buffer.from([0xff, 0])]),
+              "update-index", "-z", "--add", "--index-info");
           } else {
             const bytes = Buffer.concat([Buffer.from(path), Buffer.from([0xff])]);
             await writeFile(bytes, "unrepresentable name\n");

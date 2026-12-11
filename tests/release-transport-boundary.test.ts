@@ -31,6 +31,15 @@ const publish = loadReleaseModule<{ awaitTransportPhaseBoundary(): Promise<void>
 
 const TOKEN = "dummy-loopback-token";
 const STALE_SOCKET_FAILURE = "release diagnostics: op=update-draft-identity boundary=request transport=TypeError<UND_ERR_SOCKET";
+// A request written to a pooled socket the peer already closed fails before the
+// server sees it on every platform, but the kernel decides the native code:
+// Linux delivers the peer's FIN and undici reports the closed socket
+// (UND_ERR_SOCKET), while macOS answers the write with a reset (ECONNRESET).
+// Each platform is held to its own exact label. The release publisher runs on
+// Linux.
+const STALE_POOLED_SOCKET_FAILURE = process.platform === "darwin"
+  ? "release diagnostics: op=update-draft-identity boundary=request transport=TypeError<ECONNRESET"
+  : STALE_SOCKET_FAILURE;
 
 // Minimal source-shaped routing: the discovery GET finds no published
 // release, the create POST returns a draft, and the identity PATCH succeeds
@@ -136,7 +145,7 @@ test("uncorrected: a peer close during the synchronous block sends the PATCH to 
   const result = await withLoopbackServer(draftRouter(), (server) => sourceShapedArm(server, "block-and-close", false));
   const ack = assertPeerClosedPooledConnection(result, "uncorrected");
   assert.notEqual(result.status, 200, "uncorrected: inconclusive — the stale-socket hazard was not reproduced, so the boundary regression cannot certify anything");
-  assert.equal(result.diagnostics, STALE_SOCKET_FAILURE, "uncorrected: the native socket rejection is attributed to the identity PATCH request");
+  assert.equal(result.diagnostics, STALE_POOLED_SOCKET_FAILURE, "uncorrected: the native socket rejection is attributed to the identity PATCH request");
   assert.equal(result.after.patches, 0, "uncorrected: the server never received the PATCH");
   assert.equal(result.after.connections, ack.connections, "uncorrected: no fresh connection was opened for the PATCH");
 });

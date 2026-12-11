@@ -729,8 +729,10 @@ jobs:
         timeout-minutes: 8
         run: node --test dist-test/tests/cli-launch-preparation.test.js
       - name: Agentic reviewer adapters (native .cmd fixtures)
+        # #833: the Pi reviewer adapter fixtures launch their real child on this
+        # native line through the host-admitted JS command seam.
         timeout-minutes: 5
-        run: node --test dist-test/tests/agentic-reviewer-adapters.test.js
+        run: node --test dist-test/tests/agentic-reviewer-adapters.test.js dist-test/tests/pi-model-adapter.test.js
       - name: Controller interrupted force-merge ownership handoff (native)
         # The manifest parser strips quotes, so match the title's apostrophe with \x27.
         timeout-minutes: 5

@@ -290,6 +290,7 @@ export class PiExecutorAdapter implements ExecutorAdapter {
       else if (!protocolFailure.includes(failure)) protocolFailure = `${protocolFailure} ${failure}`;
     };
     let cleanupFailure: string | undefined;
+    let interruptionShutdownDeadline: number | undefined;
     let finalText = "";
     // #971: the observation the completion handoff was accepted on. PiRpc
     // keeps consuming lifecycle and ShellStart records while the child shuts
@@ -1058,10 +1059,14 @@ export class PiExecutorAdapter implements ExecutorAdapter {
       // An interruption that is still awaiting its abort acknowledgement keeps
       // the transport alive. The model deadline stays armed during the hold, so
       // this can only delay teardown, never outlive the run's own bound (#971).
-      // The hold itself is bounded independently of that deadline: a child that
-      // never answers `abort` is released by cancellation above or by this bound,
-      // and either path terminates the transport rather than parking teardown.
-      const holdBound = Date.now() + PI_EXECUTOR_INTERRUPTION_HOLD_MS;
+      // The hold itself is bounded independently of the model deadline. Count
+      // it within the existing terminal shutdown budget, not in addition to it:
+      // unsuccessful termination must not take longer because we awaited abort.
+      const holdStartedAt = Date.now();
+      if (streamingInterruptions.size > 0) {
+        interruptionShutdownDeadline = holdStartedAt + PI_EXECUTOR_TERMINAL_SHUTDOWN_MS;
+      }
+      const holdBound = holdStartedAt + PI_EXECUTOR_INTERRUPTION_HOLD_MS;
       while (streamingInterruptions.size > 0 && Date.now() < holdBound) {
         await Promise.race([
           Promise.all(streamingInterruptions),
@@ -1086,7 +1091,10 @@ export class PiExecutorAdapter implements ExecutorAdapter {
     const shutdownWaits: Array<Promise<ShutdownOutcome>> = [
       rpc.closed().then((exit) => ({ kind: "closed", exit } as const)),
       new Promise<ShutdownOutcome>((resolvePromise) => {
-        shutdownTimer = setTimeout(() => resolvePromise({ kind: "deadline" }), PI_EXECUTOR_TERMINAL_SHUTDOWN_MS);
+        const remainingShutdownMs = interruptionShutdownDeadline === undefined
+          ? PI_EXECUTOR_TERMINAL_SHUTDOWN_MS
+          : Math.max(0, interruptionShutdownDeadline - Date.now());
+        shutdownTimer = setTimeout(() => resolvePromise({ kind: "deadline" }), remainingShutdownMs);
         shutdownTimer.unref?.();
       }),
     ];

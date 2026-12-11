@@ -1288,6 +1288,16 @@
       "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. Its real native cases are gated by resolveRuntimePin, which admits Darwin only, so they skip on Windows (and on Linux); any portable controls it declares stay in the existing lanes.",
       "via": "tests/helpers/scratch-fixture-base.ts"
     },
+    "tests/session-host-native-managed-activity-projection.test.ts": {
+      "triage": "a",
+      "reason": "The shared owned-root fixture creates the session-host state directory through the production protected creation on win32, so every case arms the real lane through the real name store against a real protected state directory.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ]
+    },
     "tests/session-host-native-managed-association-store.test.ts": {
       "triage": "b",
       "reason": "Uses C:\\work\\project vs /work/project as opaque workspace keys (L40); no Windows mechanism."

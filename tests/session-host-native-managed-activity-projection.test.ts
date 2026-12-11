@@ -41,7 +41,7 @@ import {
 import { createNativeManagedHostLane, type NativeManagedHostLaneInput } from "../src/session-host/native-managed-host-lane";
 import type { NativeMcpLaunchOutcome } from "../src/session-host/native-mcp-launch-prep";
 import type { NativeMcpToolEndpoint } from "../src/session-host/native-mcp-stdio";
-import { sessionHostStateDir } from "../src/session-host/roster-store";
+import { createSessionHostStateDirectory, sessionHostStateDir } from "../src/session-host/roster-store";
 import type { NativeCliBackend } from "../src/session-host/session-backend";
 
 const CONVERSATION_A = "0f8fad5b-d9cb-469f-a165-70867728950e";
@@ -74,28 +74,45 @@ interface Root {
 /** One owned root per test; the process temp directory points inside it until removal. */
 function ownedRoot(t: { after(fn: () => void | Promise<void>): void }, cleanup: () => Promise<unknown>): Root {
   const root = realpathSync(mkdtempSync(join(realpathSync(tmpdir()), "prg-native-managed-activity-projection-")));
+  // Teardown is registered the moment the owned root exists, so a failed
+  // child-directory creation or Windows protection proof below still removes
+  // it. The process temp variables are redirected only once the rest of the
+  // setup has succeeded, and are restored only when they were changed.
+  const tempVars = ["TMPDIR", "TMP", "TEMP"] as const;
+  let saved: Array<string | undefined> | undefined;
+  t.after(async () => {
+    try {
+      await cleanup();
+    } finally {
+      if (saved !== undefined) {
+        for (const [index, key] of tempVars.entries()) {
+          const value = saved[index];
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   const agentDir = join(root, "agent");
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const artifacts = join(root, "artifacts");
   for (const dir of [agentDir, home, workspace, artifacts]) mkdirSync(dir, { mode: 0o700 });
-  mkdirSync(sessionHostStateDir(agentDir), { mode: 0o700 });
+  // Windows ignores the mkdir mode bits: a hand-made state directory inherits
+  // the scratch parent's DACL, and the real name store the armed lane reads
+  // refuses that storage. Create the as-yet-absent state directory exclusively
+  // through the production protected creation and require its protection
+  // proof, exactly the `prepareProductionStateDir` precedent in
+  // session-host-native-mcp-server-name.test.ts; POSIX keeps the plain mode.
+  if (process.platform === "win32") {
+    assert.equal(createSessionHostStateDirectory(sessionHostStateDir(agentDir)).outcome, "created-protected");
+  } else {
+    mkdirSync(sessionHostStateDir(agentDir), { mode: 0o700 });
+  }
   writeFileSync(join(agentDir, "review-gate.json"), JSON.stringify(savedSettings()));
-  const tempVars = ["TMPDIR", "TMP", "TEMP"] as const;
-  const original = tempVars.map((key) => process.env[key]);
+  saved = tempVars.map((key) => process.env[key]);
   for (const key of tempVars) process.env[key] = artifacts;
-  t.after(async () => {
-    try {
-      await cleanup();
-    } finally {
-      for (const [index, key] of tempVars.entries()) {
-        const value = original[index];
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
   return { root, agentDir, home, workspace };
 }
 

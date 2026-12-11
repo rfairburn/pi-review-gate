@@ -162,6 +162,91 @@ test("Main forwards the three distinct Network setting actions to the one coordi
   }
 });
 
+test("Main forwards the three #788 Network opt-in actions to the coordinator unchanged", async (t) => {
+  const { harness, peer, dispatch } = await peerMainHarness(t);
+  try {
+    dispatch({ type: "peer-bidirectional-sync", enabled: true });
+    dispatch({ type: "peer-relay-hosts", enabled: false });
+    dispatch({ type: "peer-allow-host-relay", enabled: true });
+    await nextTurn();
+    assert.deepEqual(peer.commands, [
+      { type: "peer-bidirectional-sync", enabled: true },
+      { type: "peer-relay-hosts", enabled: false },
+      { type: "peer-allow-host-relay", enabled: true },
+    ], "each opt-in is its own coordinator command, with no implied connection change");
+    assert.equal(peer.closeCalls, 0);
+  } finally {
+    assert.equal(await closeWithSignal(harness), 0);
+  }
+});
+
+/** The highlighted row of the newest submitted frame (written or held), SGR removed. */
+function newestSelectedRow(harness: { writer: { frames: readonly { frame: { lines: readonly string[] } }[] } }): string {
+  return harness.writer.frames.at(-1)?.frame.lines
+    .map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""))
+    .find((line) => line.includes("> Relay hosts")) ?? "";
+}
+
+test("Enter on a Network opt-in acts only on the highlight the writer actually wrote (#788)", async (t) => {
+  const { harness, peer } = await peerMainHarness(t);
+  try {
+    const optIns = { bidirectionalSyncEnabled: false, relayHostsEnabled: false, allowHostRelay: false };
+    peer.publish({ settings: { ...peer.snapshot.settings!, ...optIns } });
+    await nextTurn();
+    harness.sidebar!.openPeerMenu();
+    await nextTurn();
+    for (let step = 0; step < 40 && !newestSelectedRow(harness).includes("Relay hosts"); step += 1) {
+      harness.terminal.emitInput("\x1b[B");
+      await nextTurn();
+    }
+    assert.match(newestSelectedRow(harness), /Relay hosts[^:]*: off/, "the written frame shows the opt-in Off");
+    const relayCommands = (): unknown[] => peer.commands.filter((command) => command.type === "peer-relay-hosts");
+
+    // A resize round trip (80 -> 70 -> 80) while the sink is held revokes both the
+    // written keyboard receipt and the old pointer map, even though the geometry
+    // and row identities match again before any post-resize frame is written.
+    const lines = harness.writer.frames.at(-1)!.frame.lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+    const row = lines.findIndex((line) => line.includes("> Relay hosts"));
+    assert.ok(row >= 0);
+    const column = lines[row]!.indexOf("> Relay hosts") + 2;
+    const { columns, rows } = harness.terminal;
+    harness.writer.holdWrites = true;
+    harness.terminal.setSize(columns - 10, rows);
+    harness.terminal.setSize(columns, rows);
+    await nextTurn();
+    emitMouse(harness.terminal, column, row);
+    emitMouse(harness.terminal, column, row, 0, "m");
+    await nextTurn();
+    assert.deepEqual(relayCommands(), [], "the old pointer map cannot act after a reflow");
+    harness.terminal.emitInput(ENTER);
+    await nextTurn();
+    assert.deepEqual(relayCommands(), [], "the old keyboard receipt cannot act after a reflow");
+    harness.writer.drainHeldWrites();
+    await nextTurn();
+
+    // The saved value flips while the writer holds its sink: the newer candidate
+    // (On) is composed but never written, so the operator still sees Off.
+    harness.writer.holdWrites = true;
+    peer.publish({ settings: { ...peer.snapshot.settings!, ...optIns, relayHostsEnabled: true } });
+    await nextTurn();
+    assert.match(newestSelectedRow(harness), /Relay hosts[^:]*: on/, "the held candidate draws On");
+    harness.terminal.emitInput(ENTER);
+    await nextTurn();
+    assert.deepEqual(relayCommands(), [], "Enter over an unwritten opt-in candidate sends nothing");
+
+    // Once the writer really writes the On frame, Enter acts on what was shown.
+    harness.writer.drainHeldWrites();
+    await nextTurn();
+    harness.terminal.emitInput(ENTER);
+    await nextTurn();
+    assert.deepEqual(relayCommands(), [{ type: "peer-relay-hosts", enabled: false }],
+      "the written On highlight toggles Off exactly once");
+  } finally {
+    harness.writer.holdWrites = false;
+    assert.equal(await closeWithSignal(harness), 0);
+  }
+});
+
 test("turning Remote input/copy back on needs a fresh actually written frame even when the pixels match", async (t) => {
   const { harness, peer, content, source, generation } = await remoteNativeInputHarness(t);
   try {

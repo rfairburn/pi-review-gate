@@ -767,6 +767,18 @@ interface PeerRepairConfirmationFrame extends PeerStorageRepairPresentation {
 }
 
 /**
+ * One drawn Network opt-in highlight (#788) at the terminal geometry it was
+ * composed at. Only a frame the actual writer reported as written (or an
+ * unchanged repaint of this already-settled candidate) lets Enter toggle it.
+ */
+interface PeerOptInFrame {
+  readonly renderToken: number;
+  readonly cols: number;
+  readonly rows: number;
+  settled: boolean;
+}
+
+/**
  * One frozen remote-close confirmation candidate: the minimal owner target and
  * the monotonic generation the dialog was opened with, plus the token the
  * sidebar minted for this exact drawn frame and the terminal geometry it was
@@ -1864,6 +1876,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   const peerBellAttempts = new Set<string>();
   let peerConsentConfirmationFrame: PeerConsentConfirmationFrame | undefined;
   let peerRepairConfirmationFrame: PeerRepairConfirmationFrame | undefined;
+  let peerOptInFrame: PeerOptInFrame | undefined;
   let terminalStartAttempted = false;
   let terminalStarted = false;
   let observerListenerAttached = false;
@@ -3008,6 +3021,14 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     sidebar?.invalidatePeerRepairDisplay();
   }
 
+  function isCurrentPeerOptInFrame(frame: PeerOptInFrame): boolean {
+    return !shutdownRequested && terminal !== undefined && terminalStarted && sidebar !== undefined
+      && sidebar.visible
+      && clampDimension(terminal.columns, 80) === frame.cols
+      && clampDimension(terminal.rows, 24) === frame.rows
+      && sidebar.isPeerOptInRenderCurrent(frame.renderToken);
+  }
+
   function isCurrentPeerRepairFrame(frame: PeerRepairConfirmationFrame): boolean {
     if (shutdownRequested || terminal === undefined || !terminalStarted || sidebar === undefined) return false;
     if (!sidebar.visible || !sidebar.peerRepairConfirmationActive) return false;
@@ -3510,6 +3531,20 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
           }
         }
         peerRepairConfirmationFrame = repairFrame;
+        const optInPresentation = sidebar.capturePeerOptInPresentation();
+        let optInFrame: PeerOptInFrame | undefined;
+        if (optInPresentation !== undefined) {
+          const previous = peerOptInFrame;
+          if (previous?.renderToken === optInPresentation.renderToken && previous.cols === cols && previous.rows === rows) {
+            optInFrame = previous;
+          } else {
+            optInFrame = { ...optInPresentation, cols, rows, settled: false };
+            // A flipped Network opt-in can compose identical bytes elsewhere: only
+            // an ACTUAL write of this highlight may become its keyboard receipt.
+            writer.invalidate?.();
+          }
+        }
+        peerOptInFrame = optInFrame;
         let remoteCloseFrame: RemoteCloseConfirmationFrame | undefined;
         if (remoteClosePresentation !== undefined) {
           const previous = remoteCloseConfirmationFrame;
@@ -3680,6 +3715,11 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
             && isCurrentPeerRepairFrame(repairFrame)
             && (disposition === "written" || (disposition === "unchanged" && repairFrame.settled))) {
             if (activeSidebar.settlePeerRepairRender(repairFrame.renderToken)) repairFrame.settled = true;
+          }
+          if (optInFrame !== undefined && peerOptInFrame === optInFrame
+            && isCurrentPeerOptInFrame(optInFrame)
+            && (disposition === "written" || (disposition === "unchanged" && optInFrame.settled))) {
+            if (activeSidebar.settlePeerOptInRender(optInFrame.renderToken)) optInFrame.settled = true;
           }
           if (remoteCloseFrame !== undefined && remoteCloseConfirmationFrame === remoteCloseFrame
             && isCurrentRemoteCloseConfirmationFrame(remoteCloseFrame)
@@ -6344,6 +6384,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     cancelReviewPointerGesture();
     invalidatePeerConsentDisplay();
     invalidatePeerRepairDisplay();
+    // A reflow revokes the Network opt-in keyboard receipt and pointer map (#788):
+    // only a frame written after it may authorize a toggle again.
+    peerOptInFrame = undefined;
+    sidebar?.invalidatePeerOptInDisplay();
     invalidateSavedDeleteConfirmationDisplay();
     // A resize can reflow the terminal before the next coalesced redraw: no
     // pending remote close may keep a confirmable token at the old geometry,
@@ -10069,6 +10113,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       // The owner-side remote Review-settings opt-in is saved the same way and
       // likewise changes no connection, grant, host permission, or other setting.
       case "peer-remote-review-settings":
+      // The three Network opt-ins (#788) are saved settings forwarded the same way;
+      // the coordinator owns their persistence and any later relay/sync behavior.
+      case "peer-bidirectional-sync":
+      case "peer-relay-hosts":
+      case "peer-allow-host-relay":
       case "peer-add":
       case "peer-edit-host":
       case "peer-connect":

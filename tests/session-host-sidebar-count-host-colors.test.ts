@@ -758,3 +758,55 @@ test("the terminal's effective cells paint only the remote hostname cyan, never 
     }
   }
 });
+
+test("a relayed host reads `host NAME via RELAY` in a 35-column sidebar when it fits (#788)", () => {
+  for (const theme of THEMES) {
+    const cyan = `\x1b[${sidebarPaletteFor(theme).remoteHost}m`;
+    for (const rosterState of ["current", "stale"] as const) {
+      const harness = remoteHarness(theme, {
+        ...makeHost({ id: "h1", label: "studio", rosterState, rows: [makeRemoteRow({ id: "r1", label: "Remote build" })] }),
+        relayLabel: "gw",
+      });
+      const hostRow = rowBelow(drawnRows(harness.controller, 35, 20), "Remote build", 1);
+      const stale = rosterState === "stale" ? "[stale] " : "";
+      assert.equal(plainText(hostRow), `  host ${stale}studio via gw`);
+      const at = hostRow.indexOf(`${cyan}studio\x1b[0m`);
+      assert.ok(at >= 0, `${theme}: only the host name is cyan:\n${hostRow}`);
+      assert.equal(hostRow.slice(at + cyan.length).replace(SGR_PATTERN, "").startsWith("studio via gw"), true);
+      assert.equal(harness.sinceSetup().length, 0);
+    }
+  }
+});
+
+test("a relayed host without room for its relay label reads `host ~NAME` and keeps [stale] (#788)", () => {
+  for (const theme of THEMES) {
+    const cyan = `\x1b[${sidebarPaletteFor(theme).remoteHost}m`;
+    for (const rosterState of ["current", "stale"] as const) {
+      const harness = remoteHarness(theme, {
+        ...makeHost({ id: "h1", label: "studio", rosterState, rows: [makeRemoteRow({ id: "r1", label: "Remote build" })] }),
+        relayLabel: "a-very-long-gateway-machine-name",
+      });
+      const hostRow = rowBelow(drawnRows(harness.controller, 35, 20), "Remote build", 1);
+      const stale = rosterState === "stale" ? "[stale] " : "";
+      assert.equal(plainText(hostRow), `  host ${stale}~studio`, `${theme} ${rosterState}`);
+      assert.ok(hostRow.includes(`~${cyan}studio\x1b[0m`), `${theme}: the ~ marker stays ordinary text:\n${hostRow}`);
+    }
+  }
+});
+
+test("a direct host and a route-only relayed host both keep their cards (#788)", () => {
+  const routeOnly: PeerUiHost = {
+    ...makeHost({ id: "h2", label: "faraway", rows: [makeRemoteRow({ id: "r2", label: "Far build" })] }),
+    host: "",
+    port: 0,
+    relayLabel: "gw",
+  };
+  const harness = remoteHarness("dark", makeHost({ id: "h1", label: "studio", rows: [makeRemoteRow({ id: "r1", label: "Remote build" })] }));
+  harness.controller.setPeerUiSnapshot(makeSnapshot([
+    makeHost({ id: "h1", label: "studio", rows: [makeRemoteRow({ id: "r1", label: "Remote build" })] }),
+    routeOnly,
+  ]));
+  const lines = drawnRows(harness.controller, 35, 30);
+  assert.equal(plainText(rowBelow(lines, "Remote build", 1)), "  host studio", "a direct host draws no relay text");
+  assert.equal(plainText(rowBelow(lines, "Far build", 1)), "  host faraway via gw", "an empty endpoint is still copied");
+});

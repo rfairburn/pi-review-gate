@@ -4587,8 +4587,9 @@ test("Network shows distinct viewer, owner history, and remote review opt-in row
   const history = texts.findIndex((line) => line.includes("Allow remote history deletion: on (enter to toggle)"));
   const remoteReview = texts.findIndex((line) => line.includes("Allow remote configuration of review settings: off (enter to toggle)"));
   const add = texts.findIndex((line) => line.includes("Add destination"));
+  // The three #788 Network opt-in rows sit between the remote review row and Add.
   assert.ok(bell > 0 && viewer === bell + 1 && history === viewer + 1 && remoteReview === history + 1
-    && add === remoteReview + 1, `unexpected Network row order: ${JSON.stringify(texts)}`);
+    && add === remoteReview + 4, `unexpected Network row order: ${JSON.stringify(texts)}`);
 
   highlightNetworkRow(harness, "Remote input/copy");
   harness.send(ENTER);
@@ -4739,4 +4740,272 @@ test("an older Network DTO without the remote review opt-in keeps every independ
     assert.deepEqual(peerActions(harness), [{ type: "peer-viewer-native-input", enabled: false }],
       "the older DTO's other rows still act normally");
   }
+});
+
+// ---------------------------------------------------------------------------
+// #788 Network opt-ins, relayed hosts, and saved destinations
+// ---------------------------------------------------------------------------
+
+const NETWORK_OPT_IN_ROWS = [
+  { label: "Allow bidirectional host synchronization", compact: "Bidirectional sync", key: "bidirectionalSyncEnabled", type: "peer-bidirectional-sync" },
+  { label: "Relay hosts from other machines", compact: "Relay hosts", key: "relayHostsEnabled", type: "peer-relay-hosts" },
+  { label: "Allow host relay", compact: "Host relay", key: "allowHostRelay", type: "peer-allow-host-relay" },
+] as const;
+
+function optInSettings(enabled: boolean): PeerUiSettings {
+  return networkSettings({ bidirectionalSyncEnabled: enabled, relayHostsEnabled: enabled, allowHostRelay: enabled });
+}
+
+/** Stands in for Main: settles the drawn opt-in highlight as actually written. */
+function settleNetworkOptIn(harness: Harness): void {
+  const presentation = harness.controller.capturePeerOptInPresentation();
+  if (presentation !== undefined) harness.controller.settlePeerOptInRender(presentation.renderToken);
+}
+
+/** Highlights an opt-in row with real keys and settles that drawn frame as written. */
+function highlightWrittenOptIn(harness: Harness, label: string): void {
+  highlightNetworkRow(harness, label);
+  settleNetworkOptIn(harness);
+}
+
+test("the three Network opt-in rows draw their exact labels and each toggles only itself", () => {
+  for (const enabled of [false, true]) {
+    const harness = networkPane(optInSettings(enabled));
+    const texts = networkTexts(harness);
+    const state = enabled ? "on" : "off";
+    const review = texts.findIndex((line) => line.includes("Allow remote configuration of review settings"));
+    NETWORK_OPT_IN_ROWS.forEach((row, index) => {
+      assert.equal(texts.findIndex((line) => line.includes(`${row.label}: ${state} (enter to toggle)`)), review + 1 + index,
+        `${row.label} drawn ${state} in order: ${JSON.stringify(texts)}`);
+    });
+    const expected: SidebarAction[] = [];
+    for (const row of NETWORK_OPT_IN_ROWS) {
+      highlightWrittenOptIn(harness, row.label);
+      harness.send(ENTER);
+      expected.push({ type: row.type, enabled: !enabled } as SidebarAction);
+      assert.deepEqual(peerActions(harness), expected, `${row.label} emits exactly its own command`);
+    }
+  }
+});
+
+test("an older settings DTO without the Network opt-ins draws them unavailable and sends nothing", () => {
+  // networkSettings() is the pre-#788 fixture shape: none of the three keys exist.
+  const older = networkSettings();
+  for (const row of NETWORK_OPT_IN_ROWS) assert.equal(Object.hasOwn(older, row.key), false);
+  for (const settings of [
+    older,
+    { ...optInSettings(false), relayHostsEnabled: "true" } as unknown as PeerUiSettings,
+  ]) {
+    const harness = networkPane(settings);
+    const texts = networkTexts(harness);
+    const relay = texts.find((line) => line.includes("Relay hosts from other machines")) ?? "";
+    assert.ok(relay.includes("off (unavailable here)"), relay);
+    if (settings === older) {
+      for (const row of NETWORK_OPT_IN_ROWS) {
+        assert.ok(texts.some((line) => line.includes(`${row.label}: off (unavailable here)`)), row.label);
+        highlightWrittenOptIn(harness, row.label);
+        harness.send(ENTER);
+      }
+      assert.deepEqual(peerActions(harness), [], "an unavailable opt-in is never treated as Off authority");
+    }
+    // Every other saved row stays known and actionable.
+    highlightNetworkRow(harness, "Allow remote configuration of review settings");
+    harness.send(ENTER);
+    const actions = peerActions(harness);
+    assert.deepEqual(actions[actions.length - 1], { type: "peer-remote-review-settings", enabled: true });
+  }
+  const unknown = networkPane(null);
+  for (const row of NETWORK_OPT_IN_ROWS) {
+    assert.ok(networkTexts(unknown).some((line) => line.includes(`${row.label}: unknown`)), row.label);
+    highlightWrittenOptIn(unknown, row.label);
+    unknown.send(ENTER);
+  }
+  assert.deepEqual(peerActions(unknown), []);
+});
+
+test("a narrow Network pane keeps each opt-in state visible with a compact label and stays actionable", () => {
+  for (const [enabled, expected] of [[false, true], [true, false]] as const) {
+    for (const row of NETWORK_OPT_IN_ROWS) {
+      const harness = networkPane(optInSettings(enabled));
+      const texts = networkTextsAt(harness, 35);
+      const state = enabled ? "on" : "off";
+      const line = texts.findIndex((text) => text.includes(`${row.compact}: ${state} (enter)`));
+      assert.ok(line > 0, `${row.compact} compact ${state} at 35 columns: ${JSON.stringify(texts)}`);
+      assert.equal(texts[line]?.includes("..."), false);
+      harness.baseline = harness.actions.length;
+      assert.equal(harness.controller.activatePeerAt(2, line, 35, NETWORK_ROWS), true);
+      assert.deepEqual(peerActions(harness), [{ type: row.type, enabled: expected }]);
+    }
+  }
+});
+
+test("a Network opt-in row clipped below its compact state authorizes nothing", () => {
+  const harness = networkPane(optInSettings(false));
+  const texts = networkTextsAt(harness, 30);
+  const line = texts.findIndex((text) => text.includes("Bidirectional"));
+  assert.ok(line > 0, JSON.stringify(texts));
+  assert.ok(texts[line]?.includes("..."), "the 30-column row is really clipped");
+  harness.baseline = harness.actions.length;
+  assert.equal(harness.controller.activatePeerAt(2, line, 30, NETWORK_ROWS), false);
+  assert.deepEqual(peerActions(harness), [], "a clipped state authorizes no toggle");
+});
+
+test("a Network opt-in whose value changed behind the written frame sends nothing", () => {
+  for (const row of NETWORK_OPT_IN_ROWS) {
+    const harness = networkPane(optInSettings(false));
+    const drawn = networkTexts(harness);
+    const line = drawn.findIndex((text) => text.includes(row.label));
+    assert.ok(line > 0);
+    const presentation = harness.controller.captureMousePresentation();
+    harness.controller.setPeerUiSnapshot(networkSnapshot(networkSettings({ ...optInSettings(false), [row.key]: true }), 2));
+    assert.equal(presentation.activatePeerAt(2, line, NETWORK_COLS, NETWORK_ROWS), false, row.label);
+    assert.deepEqual(peerActions(harness), []);
+    // Keyboard Enter on a written highlight drawn before the change refuses the same way.
+    highlightWrittenOptIn(harness, row.label);
+    harness.controller.setPeerUiSnapshot(networkSnapshot(optInSettings(false), 3));
+    harness.send(ENTER);
+    assert.deepEqual(peerActions(harness), [], `${row.label}: a stale drawn intent never toggles`);
+  }
+});
+
+function relayHost(overrides: Partial<PeerUiHost> & { id: string; label: string }): PeerUiHost {
+  return {
+    host: "10.0.0.7",
+    port: 8443,
+    state: "connected",
+    fingerprint: null,
+    message: null,
+    reconnectSuppressed: false,
+    previouslyConnected: true,
+    roster: { state: "current", rows: [] },
+    ...overrides,
+  };
+}
+
+function relayRosterRow(id: string, label: string): NonNullable<PeerUiHost["roster"]["rows"]>[number] {
+  return {
+    id,
+    label,
+    workspace: `/remote/${id}`,
+    lifecycle: "alive",
+    hasLiveProcess: true,
+    busy: false,
+    pendingInput: false,
+    inputSurface: false,
+    activity: [],
+    nativeSession: null,
+    backgroundTasks: null,
+    backgroundShells: null,
+    activeTasks: null,
+    activeShells: null,
+  } as unknown as NonNullable<PeerUiHost["roster"]["rows"]>[number];
+}
+
+test("destination management uses savedHosts while owner rows keep the logical hosts", () => {
+  const direct = relayHost({ id: "gw", label: "gateway", roster: { state: "current", rows: [relayRosterRow("g1", "Gateway job")] } });
+  const routed = relayHost({
+    id: "far", label: "faraway", host: "", port: 0, relayLabel: "gateway",
+    roster: { state: "stale", rows: [
+      relayRosterRow("f1", "Far job"),
+      relayRosterRow("f2", "Boundary task"),
+      relayRosterRow("f3", "Extremely long remote session title"),
+    ] },
+  });
+  const harness = makeController();
+  harness.controller.setPeerUiSnapshot({ ...networkSnapshot(optInSettings(false)), hosts: [direct, routed], savedHosts: [direct] });
+  harness.controller.openPeerMenu();
+  harness.baseline = harness.actions.length;
+  const texts = networkTexts(harness);
+  assert.ok(texts.some((line) => line.includes("destinations: 1")), "the count is the saved destinations");
+  assert.equal(texts.filter((line) => line.includes("Edit address")).length, 1, "only the saved destination is editable");
+  assert.equal(texts.some((line) => line.includes("faraway ") && line.includes("— connected —")), false,
+    "a route-only logical host gets no destination row");
+  const far = texts.find((line) => line.includes("Far job")) ?? "";
+  assert.ok(far.includes("- faraway via gateway: Far job [stale]"), `relayed owner row keeps its stale marker: ${far}`);
+  // At 35 columns the relay label would push [stale] out: the compact ~NAME keeps it.
+  highlightNetworkRow(harness, "Far job");
+  const narrow = networkTextsAt(harness, 35).find((line) => line.includes("Far job")) ?? "";
+  assert.ok(narrow.includes("- ~faraway: Far job [stale]"), `35-column relayed row keeps [stale]: ${narrow}`);
+  // An exactly fitting compact summary keeps its whole marker (no ellipsis eats
+  // it), and an overflowing one moves [stale] ahead of the clipped title.
+  for (const [title, expected] of [
+    ["Boundary task", "- ~faraway: Boundary task [stale]"],
+    ["Extremely long remote session title", "- [stale] ~faraway: Extremely"],
+  ] as const) {
+    highlightNetworkRow(harness, title);
+    const drawn = networkTextsAt(harness, 35).find((line) => line.includes(title.slice(0, 9))) ?? "";
+    assert.ok(drawn.includes(expected), `${title} at 35 columns: ${drawn}`);
+  }
+  // The wide pane still uses the full relay summary with its details.
+  assert.ok(networkTexts(harness).some((line) => line.includes("- faraway via gateway: Boundary task [stale] | ")));
+  // Connect/Remove act only on drawn saved destination rows.
+  highlightNetworkRow(harness, "Far job");
+  harness.send("c");
+  harness.send("r");
+  assert.deepEqual(peerActions(harness), [], "an owner roster row is never a destination action target");
+});
+
+test("a route-only logical host with an empty endpoint is copied for operational UI", () => {
+  const routed = relayHost({
+    id: "far", label: "faraway", host: "", port: 0, relayLabel: "gateway",
+    roster: { state: "current", rows: [relayRosterRow("f1", "Far job")] },
+  });
+  const harness = makeController();
+  harness.controller.setPeerUiSnapshot({ ...networkSnapshot(optInSettings(false)), hosts: [routed] });
+  harness.controller.openPeerMenu();
+  const texts = networkTexts(harness);
+  // Without savedHosts, hosts are managed; the route-only one has no editable endpoint.
+  const hostRow = texts.find((line) => line.includes("faraway via gateway — connected")) ?? "";
+  assert.notEqual(hostRow, "", JSON.stringify(texts));
+  assert.equal(texts.some((line) => line.includes("Edit address")), false);
+  assert.ok(texts.some((line) => line.includes("- faraway via gateway: Far job")));
+});
+
+test("Enter on a Network opt-in sends nothing until that exact highlight is settled as written", () => {
+  const harness = networkPane(optInSettings(false));
+  highlightNetworkRow(harness, "Allow host relay");
+  harness.send(ENTER);
+  assert.deepEqual(peerActions(harness), [], "a drawn but unwritten highlight authorizes nothing");
+  assert.ok(networkTexts(harness).some((line) => line.includes("not yet displayed")));
+  // The refusal notice moved the row: the previous token no longer names the frame.
+  const stale = harness.controller.capturePeerOptInPresentation();
+  assert.ok(stale !== undefined);
+  harness.controller.setPeerUiSnapshot(networkSnapshot(networkSettings({ ...optInSettings(false), allowHostRelay: true }), 2));
+  assert.equal(harness.controller.settlePeerOptInRender(stale.renderToken), false,
+    "a token whose intent changed behind the frame cannot be settled");
+  harness.send(ENTER);
+  assert.deepEqual(peerActions(harness), []);
+  // A fresh written frame of the current state acts exactly once.
+  networkTexts(harness);
+  settleNetworkOptIn(harness);
+  harness.send(ENTER);
+  assert.deepEqual(peerActions(harness), [{ type: "peer-allow-host-relay", enabled: false }]);
+});
+
+test("returning from a too-small Network pane requires a fresh written opt-in highlight", () => {
+  const harness = networkPane(optInSettings(false));
+  highlightWrittenOptIn(harness, "Allow host relay");
+  // A notification band can shrink the pane without an outer-terminal resize.
+  assert.ok(networkTextsAt(harness, NETWORK_COLS, 5).some((line) => line.includes("too small")));
+  assert.equal(harness.controller.capturePeerOptInPresentation(), undefined);
+  assert.ok(networkTexts(harness).some((line) => line.startsWith("> Allow host relay:")));
+  harness.send(ENTER);
+  assert.deepEqual(peerActions(harness), [], "the restored but unwritten highlight cannot toggle");
+  networkTexts(harness);
+  settleNetworkOptIn(harness);
+  harness.send(ENTER);
+  assert.deepEqual(peerActions(harness), [{ type: "peer-allow-host-relay", enabled: true }]);
+});
+
+test("an identical repaint keeps the opt-in token while a moved highlight mints a new one", () => {
+  const harness = networkPane(optInSettings(false));
+  highlightNetworkRow(harness, "Relay hosts from other machines");
+  const first = harness.controller.capturePeerOptInPresentation();
+  networkTexts(harness);
+  assert.deepEqual(harness.controller.capturePeerOptInPresentation(), first, "an unchanged repaint keeps its token");
+  highlightNetworkRow(harness, "Allow host relay");
+  const second = harness.controller.capturePeerOptInPresentation();
+  assert.ok(first !== undefined && second !== undefined && second.renderToken !== first.renderToken);
+  highlightNetworkRow(harness, "Add destination");
+  assert.equal(harness.controller.capturePeerOptInPresentation(), undefined, "a non-opt-in highlight has no candidate");
 });

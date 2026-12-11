@@ -16,6 +16,15 @@
  *   listener, same path, and same gates that only selects which caller callback
  *   receives the channel. Neither subprotocol is ever offered as a preference
  *   list by this transport: a caller names one exact lane.
+ * - `pi-peer-routes-v1` is the one exception to that rule and is opt-in on both
+ *   ends. A routes-capable client offers `pi-peer-routes-v1, pi-peer-app-v1`
+ *   for the coordinator roster upgrade; a routes-capable host prefers routes
+ *   when offered, and every other combination negotiates the unchanged legacy
+ *   `app` lane. A routes connection is still the `app` lane: it is delivered to
+ *   the same receiver and runs the same gates. Only on a negotiated routes
+ *   connection may a binary message carry a 4-byte route prefix on top of the
+ *   unchanged 65 536-byte payload bound. This module defines negotiation and
+ *   bounds only; it does not frame or multiplex route payloads.
  *
  * Friendly labels are display metadata, never identity. Identity is always the
  * exact SPKI of the certificate the peer proved possession of during the
@@ -29,6 +38,24 @@ export const APP_SUBPROTOCOL = "pi-peer-app-v1";
 export const CONTENT_SUBPROTOCOL = "pi-peer-content-v1";
 export const PEER_LABEL_HEADER = "x-peer-label";
 export const PEER_KEY_HEADER = "x-peer-key";
+
+/**
+ * Opt-in negotiated route transport for the coordinator roster upgrade. It is
+ * offered only together with {@link APP_SUBPROTOCOL} and always runs the `app`
+ * lane; it is never a third lane.
+ */
+export const ROUTES_SUBPROTOCOL = "pi-peer-routes-v1";
+/** Route id prefix (uint32 big endian) carried only on a negotiated routes connection. */
+export const ROUTE_PREFIX_BYTES = 4;
+
+/**
+ * Largest binary WebSocket message permitted on one connection. Only a
+ * negotiated routes connection adds the fixed route prefix; the payload bound
+ * itself is unchanged.
+ */
+export function peerMaxMessageBytes(bounds: Pick<PeerTransportBounds, "maxWebSocketMessageBytes">, routes: boolean): number {
+	return routes ? bounds.maxWebSocketMessageBytes + ROUTE_PREFIX_BYTES : bounds.maxWebSocketMessageBytes;
+}
 
 /** Grants are always inbound to the listener that recorded them. */
 export const GRANT_DIRECTION = "peer->host";

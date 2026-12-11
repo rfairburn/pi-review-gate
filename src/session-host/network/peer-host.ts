@@ -22,6 +22,16 @@
  * receiver. Both lanes run the same TLS, accepted-identity, grant, connection
  * bound, and settlement paths.
  *
+ * The opt-in routes transport (`pi-peer-routes-v1`) is enabled only with
+ * `routes: true`. A routes-capable client offers it together with the legacy
+ * app protocol; this host then prefers routes and delivers the channel to
+ * `onAppChannel` as the `app` lane with `routes: true`. Without the option the
+ * routes protocol is simply never selected, so a routes-offering client gets
+ * the unchanged legacy app lane. Only a negotiated routes connection accepts
+ * the 4-byte route prefix on top of the unchanged payload bound; it runs on
+ * its own WebSocket server instance so the legacy lanes keep their exact
+ * `maxPayload`.
+ *
  * Pairing and approval records are not scoped to a listener or process instance.
  * Closing and recreating a listener with the same identity and the same injected
  * stores preserves remembered access; a different receiving identity cannot use
@@ -48,6 +58,7 @@ import {
 	APP_SUBPROTOCOL,
 	CONTENT_SUBPROTOCOL,
 	GRANT_CAPABILITY,
+	ROUTES_SUBPROTOCOL,
 	GRANT_DIRECTION,
 	PAIRING_PATH,
 	PEER_KEY_HEADER,
@@ -59,6 +70,7 @@ import {
 	matchFixedPeerPath,
 	peerAppLaneForSubprotocol,
 	peerError,
+	peerMaxMessageBytes,
 	resolvePeerTransportBounds,
 	type PeerAppLane,
 	type PeerDiagnostic,
@@ -186,6 +198,13 @@ export interface PeerHostOptions {
 	 * never passed to `onAppChannel`.
 	 */
 	readonly onContentChannel?: PeerAppChannelHandler;
+	/**
+	 * Opt in to the negotiated routes transport (`pi-peer-routes-v1`). When a
+	 * client offers it, the host prefers it and delivers the channel to
+	 * `onAppChannel` with `routes: true`. Default off: routes is never selected
+	 * and every client negotiates the unchanged legacy lanes.
+	 */
+	readonly routes?: boolean;
 	readonly bounds?: Partial<PeerTransportBounds>;
 	readonly onDiagnostic?: PeerDiagnosticSink;
 	/** Test-only fixture injection; see `PeerPairingTestHooks`. */
@@ -367,6 +386,8 @@ export function createPeerHost(options: PeerHostOptions): PeerHost {
 	) {
 		throw peerError("INVALID_ARGUMENT");
 	}
+	if (options.routes !== undefined && typeof options.routes !== "boolean") throw peerError("INVALID_ARGUMENT");
+	const routesEnabled = options.routes === true;
 	const bounds = resolvePeerTransportBounds(options.bounds);
 	// Content is opt-in per host instance: the lane only exists when a receiver
 	// was actually supplied for it.
@@ -433,12 +454,29 @@ export function createPeerHost(options: PeerHostOptions): PeerHost {
 		// ws 8.22.0 supports closeTimeout; the pinned @types/ws 8.18.2 does not declare it.
 		closeTimeout: bounds.closeTimeoutMs,
 	} as WebSocket.ServerOptions & { closeTimeout: number });
-	wss.on("error", () => diagnostic("tls_error"));
-	wss.on("wsClientError", (_error: Error, socket: Duplex) => {
-		// ws can abort a malformed upgrade before our handler sees it; keep the
-		// refusal sanitized and the socket owned.
-		rejectSocket(socket, 400, "bad_request");
-	});
+	// The routes transport has its own server only so it can carry the 4-byte
+	// route prefix; the legacy server above keeps its exact payload bound. It
+	// selects nothing but the routes protocol and exists only when opted in.
+	const routesWss = routesEnabled
+		? new WebSocket.WebSocketServer({
+				noServer: true,
+				clientTracking: false,
+				perMessageDeflate: false,
+				autoPong: false,
+				maxPayload: peerMaxMessageBytes(bounds, true),
+				handleProtocols: (protocols: Set<string>) =>
+					protocols.has(ROUTES_SUBPROTOCOL) ? ROUTES_SUBPROTOCOL : false,
+				closeTimeout: bounds.closeTimeoutMs,
+			} as WebSocket.ServerOptions & { closeTimeout: number })
+		: null;
+	for (const wsServer of routesWss ? [wss, routesWss] : [wss]) {
+		wsServer.on("error", () => diagnostic("tls_error"));
+		wsServer.on("wsClientError", (_error: Error, socket: Duplex) => {
+			// ws can abort a malformed upgrade before our handler sees it; keep the
+			// refusal sanitized and the socket owned.
+			rejectSocket(socket, 400, "bad_request");
+		});
+	}
 
 	const server = https.createServer(
 		{
@@ -878,8 +916,13 @@ export function createPeerHost(options: PeerHostOptions): PeerHost {
 		const offered = protocolHeader?.split(",").map((value) => value.trim()) ?? [];
 		// The requested lane comes only from the exact supported protocols the peer
 		// offered. Unknown or missing protocols have no lane and fail closed; if both
-		// are offered, the legacy lane is the deterministic choice.
-		const requestedLane: PeerAppLane | null = offered.includes(APP_SUBPROTOCOL)
+		// are offered, the legacy lane is the deterministic choice. The opt-in
+		// routes transport is preferred only on a host that enabled it; it is the
+		// `app` lane and passes exactly the same gates.
+		const requestedRoutes = routesEnabled && offered.includes(ROUTES_SUBPROTOCOL);
+		const requestedLane: PeerAppLane | null = requestedRoutes
+			? "app"
+			: offered.includes(APP_SUBPROTOCOL)
 			? "app"
 			: offered.includes(CONTENT_SUBPROTOCOL)
 				? "content"
@@ -938,7 +981,8 @@ export function createPeerHost(options: PeerHostOptions): PeerHost {
 
 		let admitted = false;
 		try {
-			wss.handleUpgrade(request, socket, head, (ws: InstanceType<typeof WebSocket>) => {
+			const upgradeServer = requestedRoutes && routesWss ? routesWss : wss;
+			upgradeServer.handleUpgrade(request, socket, head, (ws: InstanceType<typeof WebSocket>) => {
 				admitted = true;
 				releaseReservation();
 				try {
@@ -952,9 +996,17 @@ export function createPeerHost(options: PeerHostOptions): PeerHost {
 					}
 					// The lane is the protocol ws actually negotiated, never an unvalidated
 					// label, and it must match the lane this request was admitted for.
-					const lane = peerAppLaneForSubprotocol(ws.protocol);
+					// A routes request must have negotiated exactly the routes protocol, and
+					// a legacy request must never have negotiated it.
+					const negotiatedRoutes = ws.protocol === ROUTES_SUBPROTOCOL;
+					const lane = negotiatedRoutes ? "app" : peerAppLaneForSubprotocol(ws.protocol);
 					const handler = lane === "content" ? options.onContentChannel : options.onAppChannel;
-					if (lane === null || lane !== requestedLane || typeof handler !== "function") {
+					if (
+						lane === null ||
+						lane !== requestedLane ||
+						negotiatedRoutes !== requestedRoutes ||
+						typeof handler !== "function"
+					) {
 						try {
 							ws.terminate();
 						} catch {
@@ -966,6 +1018,7 @@ export function createPeerHost(options: PeerHostOptions): PeerHost {
 						ws,
 						peerKey,
 						lane,
+						...(negotiatedRoutes ? { routes: true } : {}),
 						label: acceptedRecord?.label ?? null,
 						bounds,
 						isServer: true,
@@ -1143,10 +1196,12 @@ export function createPeerHost(options: PeerHostOptions): PeerHost {
 				}
 				rawSockets.clear();
 				await closeListener();
-				try {
-					wss.close();
-				} catch {
-					// Already closed.
+				for (const wsServer of routesWss ? [wss, routesWss] : [wss]) {
+					try {
+						wsServer.close();
+					} catch {
+						// Already closed.
+					}
 				}
 				diagnostic("host_closed");
 				port = null;

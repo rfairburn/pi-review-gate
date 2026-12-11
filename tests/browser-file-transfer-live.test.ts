@@ -190,8 +190,24 @@ async function fixture() {
       gatedResponse?.destroy();
       releaseDefaultOffFile?.();
       defaultOffResponse?.destroy();
-      await manager.shutdown();
-      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+      const closeServer = () => new Promise<void>((resolve, reject) =>
+        server.close((error) => error ? reject(error) : resolve()));
+      try {
+        await manager.shutdown();
+      } catch (shutdownError) {
+        // This listener belongs to the fixture, not the browser manager. Close
+        // it even when manager quiescence could not be confirmed, or this test
+        // can fail while its listening socket prevents the file from exiting.
+        try {
+          await closeServer();
+        } catch (serverError) {
+          throw new AggregateError([shutdownError, serverError],
+            "Browser shutdown and fixture HTTP server close both failed.");
+        }
+        // Do not remove the workspace while manager cleanup is unconfirmed.
+        throw shutdownError;
+      }
+      await closeServer();
       await rm(workspaceRoot, { recursive: true, force: true });
     },
   };

@@ -1223,6 +1223,26 @@
       "reason": "Portable owned Codex tool-evidence fixtures over IPv4 loopback; no live provider account.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
+    "tests/session-host-native-codex-rpc.test.ts": {
+      "triage": "a",
+      "reason": "Thirteen transport-neutral native Codex RPC wire cases run the real client against the real fake backend over the product's already-supported authenticated IPv4 loopback WebSocket on native Windows, where the host refuses an AF_UNIX bind; each case is selected by its exact anchored title. The file's two real-Unix-socket custody cases and its two symlink cases stay outside the native step and remain Linux full-suite evidence; nothing is skipped or gated in source.",
+      "nativeCases": [
+        "correlates responses, and drops late or unknown ids without adopting them",
+        "builds only the allowlisted read-only census requests",
+        "never answers a server request: zero reply bytes for approvals and questions",
+        "a server request cannot be laundered into the pending request map",
+        "reassembles a large fragmented response across TCP segments",
+        "caps an oversize message with a closed code and no retained content",
+        "times out a request that never answers and leaks nothing",
+        "an upgraded peer that never answers initialize is bounded and leaves no socket",
+        "an initialize rejection closes the socket instead of abandoning it",
+        "a refused request surfaces only a closed code, never the server's text",
+        "malformed frames are one protocol anomaly, not a stream of failures",
+        "close() rejects pending requests, stops callbacks, and is idempotent",
+        "an unexpected disconnect reports one closed code"
+      ],
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": ["^correlates responses, and drops late or unknown ids without adopting them$", "^builds only the allowlisted read-only census requests$", "^never answers a server request: zero reply bytes for approvals and questions$", "^a server request cannot be laundered into the pending request map$", "^reassembles a large fragmented response across TCP segments$", "^caps an oversize message with a closed code and no retained content$", "^times out a request that never answers and leaks nothing$", "^an upgraded peer that never answers initialize is bounded and leaves no socket$", "^an initialize rejection closes the socket instead of abandoning it$", "^a refused request surfaces only a closed code, never the server\\x27s text$", "^malformed frames are one protocol anomaly, not a stream of failures$", "^close\\(\\) rejects pending requests, stops callbacks, and is idempotent$", "^an unexpected disconnect reports one closed code$"] }]
+    },
     "tests/session-host-native-codex-tui-relay.test.ts": {
       "triage": "b",
       "reason": "Portable synthetic WebSocket client and backend over real IPv4 loopback; not a live provider or Windows-specific mechanism.",

@@ -340,6 +340,37 @@ jobs:
           dist-test/tests/session-host-native-codex-tui-relay.test.js
           dist-test/tests/session-host-native-codex-owned-composite.test.js
           dist-test/tests/session-host-native-codex-root-item-evidence.test.js
+      - name: Codex RPC wire fixtures over authenticated loopback (native Windows)
+        # Issue #833: the thirteen transport-neutral native Codex RPC wire
+        # cases run the real client against the real fake backend over the
+        # product's already-supported authenticated 127.0.0.1 WebSocket
+        # endpoint, where a fresh ephemeral test-only bearer is wired into
+        # both sides, because the host refuses an AF_UNIX bind. Each case is
+        # selected by its exact anchored title, so this file's two
+        # real-Unix-socket custody cases and its two symlink cases stay
+        # outside this step and remain Linux full-suite evidence; nothing is
+        # skipped, gated, or narrowed in source. The one `\x27` carries the
+        # literal apostrophe of "server's": the manifest contract strips
+        # quote characters from command tokens, so the regex escape keeps the
+        # selector exact without a quote character reaching the parser, and
+        # the anchors still select only that single title.
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^correlates responses, and drops late or unknown ids without adopting them$"
+          --test-name-pattern="^builds only the allowlisted read-only census requests$"
+          --test-name-pattern="^never answers a server request: zero reply bytes for approvals and questions$"
+          --test-name-pattern="^a server request cannot be laundered into the pending request map$"
+          --test-name-pattern="^reassembles a large fragmented response across TCP segments$"
+          --test-name-pattern="^caps an oversize message with a closed code and no retained content$"
+          --test-name-pattern="^times out a request that never answers and leaks nothing$"
+          --test-name-pattern="^an upgraded peer that never answers initialize is bounded and leaves no socket$"
+          --test-name-pattern="^an initialize rejection closes the socket instead of abandoning it$"
+          --test-name-pattern="^a refused request surfaces only a closed code, never the server\x27s text$"
+          --test-name-pattern="^malformed frames are one protocol anomaly, not a stream of failures$"
+          --test-name-pattern="^close\(\) rejects pending requests, stops callbacks, and is idempotent$"
+          --test-name-pattern="^an unexpected disconnect reports one closed code$"
+          dist-test/tests/session-host-native-codex-rpc.test.js
       # Issue 776: class (a) suites whose real-Windows cases no Windows job ran
       # before. Each is classified with its reason in
       # .github/windows-test-coverage.json, whose contract test pins these

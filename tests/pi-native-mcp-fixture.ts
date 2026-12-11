@@ -411,6 +411,8 @@ export interface NativeMcpFixtureOptions {
 	autoEnableCodemode?: boolean;
 	/** Give the echo tool a harmless parameter name that Pi 1.9.1 keeps script-only. */
 	scriptOnlyEchoSchema?: boolean;
+	/** Keep the echo name stable and advertise a script-only schema in generation 2. */
+	rotateEchoSchema?: boolean;
 	/**
 	 * Written to `<scratch agent dir>/review-gate.json` for the candidate.
 	 * Defaults to the zero-model enabled config; `null` skips the file.
@@ -982,6 +984,7 @@ export class NativeMcpFixture {
 				PRG_FIXTURE_GENERATION_FILE: paths.generationFile,
 				PRG_FIXTURE_COUNTER_FILE: paths.counterFile,
 				...(this.options.scriptOnlyEchoSchema ? { PRG_FIXTURE_SCRIPT_ONLY_ECHO_SCHEMA: "1" } : {}),
+				...(this.options.rotateEchoSchema ? { PRG_FIXTURE_ROTATE_ECHO_SCHEMA: "1" } : {}),
 			},
 		};
 		return exposure === "codemode" ? common : { ...common, exposure };

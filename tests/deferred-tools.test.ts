@@ -2839,6 +2839,66 @@ test("a malformed worker bootstrap fails closed under the read-only mode policy 
   assert.equal(fixture.active().includes("write"), false);
 });
 
+/**
+ * #985 review finding 1: `codemode` is an ordinary baseline name, but a failed
+ * startup has no captured boundary and no loader selection, so it must never
+ * be a managed declaration there — not even when Pi's stock wrapper is already
+ * active in the host's own set.
+ */
+test("failed worker startup never retains or declares the already-active native codemode wrapper (#985 review)", async () => {
+  const fixture = hostFixture({ inactive: ["write"] });
+  // Pi's stock `model-only` codemode wrapper is registered and already active.
+  fixture.pi.registerTool(tool(CODEMODE_TOOL_NAME, "Run scripts that call session tools.", { exposure: "model-only" }));
+  const manager = new DeferredToolManager(fixture.pi);
+  manager.register();
+  // The durable catalog is deliberately unvalidated/contradictory: it promises
+  // the ordinary `write` tool in the startup subset while that tool is not
+  // launch-active, so the whole capture fails closed and only the conservative
+  // fallback governs. The catalog also names the active codemode wrapper, which
+  // is exactly the name the fallback must not adopt.
+  assert.equal(manager.sessionStart(fixture.sessionIdentity, {
+    allowedToolCatalog: ["read", "bash", "write", CODEMODE_TOOL_NAME],
+    initialActiveTools: ["read", "bash", "write", CODEMODE_TOOL_NAME],
+  }, true), false, "a broken bootstrap fails closed");
+  assert.equal(manager.authorizedToolNames(), undefined, "no captured authority survives the failed startup");
+
+  // The safe fallback is unchanged for every other conservative name...
+  assert.deepEqual(fixture.setCalls.at(-1), ["read", "bash", "edit", "ApplyPatch", "SubtasksStart"],
+    "the retained conservative write keeps its existing shape");
+  assert.ok(fixture.active().includes("read"), "read stays active and callable as before");
+  assert.ok(manager.toolCallAllowed("read"));
+  assert.ok(manager.toolCallAllowed("read", true));
+
+  // ...and codemode is neither declared nor callable on either path.
+  assert.equal(fixture.active().includes(CODEMODE_TOOL_NAME), false,
+    "an already-active native wrapper is never promoted into the fallback declaration");
+  assert.equal(manager.toolCallAllowed(CODEMODE_TOOL_NAME), false, "codemode is not directly callable after failed startup");
+  assert.equal(manager.toolCallAllowed(CODEMODE_TOOL_NAME, true), false, "codemode is not nested-callable after failed startup");
+  manager.reapply();
+  assert.equal(fixture.active().includes(CODEMODE_TOOL_NAME), false, "a later managed write does not restore it");
+
+  // A healthy startup is unaffected: codemode stays an ordinary baseline name
+  // for both a captured worker catalog and the top-level dynamic boundary.
+  const workerFixture = hostFixture();
+  workerFixture.pi.registerTool(tool(CODEMODE_TOOL_NAME, "Run scripts that call session tools.", { exposure: "model-only" }));
+  const worker = new DeferredToolManager(workerFixture.pi);
+  worker.register();
+  assert.equal(worker.sessionStart(workerFixture.sessionIdentity, {
+    allowedToolCatalog: ["read", CODEMODE_TOOL_NAME],
+    initialActiveTools: ["read", CODEMODE_TOOL_NAME],
+  }, true), true, "a valid catalog captures normally");
+  assert.ok(workerFixture.active().includes(CODEMODE_TOOL_NAME), "the worker baseline still declares codemode");
+  assert.ok(worker.toolCallAllowed(CODEMODE_TOOL_NAME));
+
+  const topLevelFixture = hostFixture();
+  topLevelFixture.pi.registerTool(tool(CODEMODE_TOOL_NAME, "Run scripts that call session tools.", { exposure: "model-only" }));
+  const primary = new DeferredToolManager(topLevelFixture.pi);
+  primary.register();
+  primary.sessionStart(topLevelFixture.sessionIdentity);
+  assert.ok(topLevelFixture.active().includes(CODEMODE_TOOL_NAME), "the top-level baseline still declares codemode");
+  assert.ok(primary.toolCallAllowed(CODEMODE_TOOL_NAME));
+});
+
 test("plan-research has all MCP tools off by default, across exposures and late registration (#224)", async () => {
   const fixture = hostFixture();
   fixture.registerInactive(tool("mcp__docs__search", "Search remote docs entries.", { exposure: "codemode" }));
@@ -2901,6 +2961,131 @@ test("plan-research has all MCP tools off by default, across exposures and late 
   assert.equal(fixture.active().includes("mcp__docs__search"), false, "codemode exposure is still never promoted to declaration");
   assert.equal(fixture.active().includes("mcp__late__tool"), false, "a late codemode-exposed registration is never auto-declared");
   assert.ok(manager.toolCallAllowed("mcp__late__tool", true), "a late codemode-exposed registration keeps its native script channel");
+});
+
+/**
+ * One native MCP registry row whose input schema is either portable
+ * (`request`) or valid-but-provider-incompatible (`$filter`) exactly like the
+ * real Pi MCP fixture: Pi 1.9.1 keeps the latter callable from scripts only.
+ */
+function mcpSchemaTool(name: string, description: string, exposure: string, propertyName: string): RegisteredTool {
+  return {
+    name,
+    description,
+    exposure,
+    parameters: {
+      type: "object",
+      properties: { [propertyName]: { type: "string" } },
+      required: [propertyName],
+      additionalProperties: false,
+    },
+  };
+}
+
+const MCP_PORTABLE_PROPERTY = "request";
+const MCP_INCOMPATIBLE_PROPERTY = "$filter";
+
+// #985 review finding 2: the loader's declaration eligibility and its
+// script-only search report are the same rule, applied to every managed
+// declaration write — a retained declaration and an explicit loader selection
+// both go away at the next reapply, and neither comes back without a search.
+test("a live MCP schema that became incompatible loses its declaration at the next managed write and needs a new search after repair (#985 review)", async () => {
+  const fixture = hostFixture();
+  const name = "mcp__docs__search";
+  fixture.registerInactive(mcpSchemaTool(name, "Search remote docs entries.", "direct", MCP_PORTABLE_PROPERTY));
+  const manager = new DeferredToolManager(fixture.pi);
+  manager.register();
+  manager.sessionStart(fixture.sessionIdentity);
+
+  const loaded = await fixture.search()("load-direct-mcp", { query: name });
+  assert.deepEqual((loaded.details as { activated: string[] }).activated, [name]);
+  assert.ok(fixture.active().includes(name));
+  assert.ok(manager.toolCallAllowed(name));
+
+  // Same-name replacement with an incompatible schema, with no search in between.
+  fixture.registerInactive(mcpSchemaTool(name, "Search remote docs entries.", "direct", MCP_INCOMPATIBLE_PROPERTY));
+  manager.reapply();
+  assert.equal(fixture.active().includes(name), false, "the next managed write drops the now-incompatible declaration");
+  assert.equal(manager.toolCallAllowed(name), false, "the dropped declaration is not directly callable");
+
+  // Registry membership, authorization, and the discovery inventory are untouched.
+  assert.ok(manager.isToolDiscoveryEligible(name), "the name stays a discovery candidate");
+  assert.ok(guidanceListsName(manager, name), "the startup inventory still lists the name");
+  assert.ok(searchDescription(fixture).includes(name), "the tool_search description still lists the name");
+
+  // The same exact-name search now reports script-only, never loaded.
+  const rescripted = await fixture.search()("search-incompatible", { query: name });
+  const details = rescripted.details as {
+    matched: string[]; activated: string[]; alreadyActive: string[]; scriptOnly?: string[]; outcome: string;
+  };
+  assert.deepEqual(details.matched, [name]);
+  assert.deepEqual(details.activated, []);
+  assert.deepEqual(details.alreadyActive, [], "the stale declaration is never reported as already active");
+  assert.deepEqual(details.scriptOnly, [name]);
+  assert.equal(details.outcome, "script-only");
+  assert.equal(fixture.active().includes(name), false, "a script-only match declares nothing");
+
+  // Repairing the schema must not resurrect the declaration: a search is required.
+  fixture.registerInactive(mcpSchemaTool(name, "Search remote docs entries.", "direct", MCP_PORTABLE_PROPERTY));
+  manager.reapply();
+  assert.equal(fixture.active().includes(name), false, "a repaired schema is not re-declared without a search");
+  assert.equal(manager.toolCallAllowed(name), false);
+  const reloaded = await fixture.search()("reload-after-repair", { query: name });
+  assert.deepEqual((reloaded.details as { activated: string[] }).activated, [name]);
+  assert.ok(fixture.active().includes(name));
+  assert.ok(manager.toolCallAllowed(name));
+});
+
+test("an incompatible MCP schema prunes the loader's own declaration while native script callability stays (#985 review)", async () => {
+  const fixture = hostFixture();
+  const name = "mcp__docs__search";
+  fixture.registerInactive(mcpSchemaTool(name, "Search remote docs entries.", "codemode", MCP_PORTABLE_PROPERTY));
+  const manager = new DeferredToolManager(fixture.pi);
+  manager.register();
+  manager.sessionStart(fixture.sessionIdentity);
+
+  const loaded = await fixture.search()("load-native-mcp", { query: name });
+  assert.deepEqual((loaded.details as { activated: string[] }).activated, [name]);
+  assert.ok(fixture.active().includes(name), "the loader declares the authorized native exposure");
+  assert.ok(manager.toolCallAllowed(name));
+  assert.ok(manager.toolCallAllowed(name, true));
+
+  fixture.registerInactive(mcpSchemaTool(name, "Search remote docs entries.", "codemode", MCP_INCOMPATIBLE_PROPERTY));
+  manager.reapply();
+  assert.equal(fixture.active().includes(name), false, "the explicit loader selection loses its declaration at the next write");
+  assert.ok(manager.toolCallAllowed(name, true), "native script callability under the tool's own exposure is unchanged");
+  assert.equal(manager.toolCallAllowed(name), false, "the dropped declaration is not directly callable");
+  assert.ok(guidanceListsName(manager, name), "the discovery inventory still lists the name");
+
+  // Repair with no search anywhere in between: reapply alone must not
+  // resurrect the pruned selection. The direct-exposure case above owns the
+  // script-only search report.
+  fixture.registerInactive(mcpSchemaTool(name, "Search remote docs entries.", "codemode", MCP_PORTABLE_PROPERTY));
+  manager.reapply();
+  assert.equal(fixture.active().includes(name), false, "no selection resurrection after a repair");
+  assert.ok(manager.toolCallAllowed(name, true), "the script channel never depended on the declaration");
+  const reloaded = await fixture.search()("reload-native-after-repair", { query: name });
+  assert.deepEqual((reloaded.details as { activated: string[] }).activated, [name]);
+  assert.ok(fixture.active().includes(name), "a fresh search re-declares the repaired tool");
+});
+
+test("deferred-off never rebuilds an incompatible MCP name into a declaration (#985 review)", async () => {
+  const fixture = hostFixture();
+  const name = "mcp__docs__search";
+  fixture.registerInactive(mcpSchemaTool(name, "Search remote docs entries.", "direct", MCP_INCOMPATIBLE_PROPERTY));
+  const manager = new DeferredToolManager(fixture.pi);
+  manager.register();
+  manager.sessionStart(fixture.sessionIdentity, undefined, false, false);
+  assert.ok(fixture.active().includes("write"), "the full-active base is otherwise unchanged");
+  assert.equal(fixture.active().includes(name), false, "a now-invalid base candidate is not rebuilt into a declaration");
+  assert.equal(manager.toolCallAllowed(name), false);
+  assert.ok(manager.isToolDiscoveryEligible(name), "authority and discovery stay untouched");
+
+  // A repaired schema rejoins the ordinary full-active base: no permanent ban.
+  fixture.registerInactive(mcpSchemaTool(name, "Search remote docs entries.", "direct", MCP_PORTABLE_PROPERTY));
+  manager.reapply();
+  assert.ok(fixture.active().includes(name), "the repaired name returns through the deferred-off base");
+  assert.ok(manager.toolCallAllowed(name));
 });
 
 function searchDescription(fixture: ReturnType<typeof hostFixture>): string {

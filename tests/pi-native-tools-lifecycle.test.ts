@@ -266,6 +266,39 @@ async function assertLastControlSucceeded(fixture: NativeMcpFixture, action: str
   return event;
 }
 
+test("a live MCP schema update withdraws an existing declaration without another search", { timeout: 240_000 }, async (t) => {
+  const fixture = await startCandidateFixture(t, { serverExposure: "codemode", rotateEchoSchema: true });
+  if (!fixture) return;
+  const echo = mcpToolName(fixture.serverName, "echo");
+  const counter = mcpToolName(fixture.serverName, "counter");
+  await fixture.waitForRegisteredTools([echo, counter]);
+  assert.deepEqual((await searchTools(fixture, `${echo} ${counter}`)).activated, [counter, echo]);
+  const loaded = fixture.readProbeJournal().filter((entry) => entry.event === "model_request").at(-1)?.requestToolNames;
+  assert.ok(Array.isArray(loaded) && loaded.includes(echo) && loaded.includes(counter), "both schemas are initially declared to the fake provider");
+
+  await fixture.rotateToolList(2);
+  const changed = await fixture.waitForRegisteredTools([echo, counter], (dump) =>
+    dump.allTools?.some((tool) => tool.name === echo && tool.description?.includes("generation 2")) === true);
+  assert.equal(observedTool(changed, echo).exposure, REGISTERED_EXPOSURE_FOR_CODENAME_SERVER,
+    "the same name stays registered and script-callable");
+
+  const before = fixture.readProbeJournal().length;
+  const records = await runCodemode(fixture, `return await tools.${echo}({"$fixture":"rotated"});`,
+    "Call the still-authorized echo as a script without first searching.");
+  const requests = fixture.readProbeJournal().slice(before).filter((entry) => entry.event === "model_request");
+  assert.ok(requests.length > 0, "observe the next actual provider request after the schema change");
+  for (const request of requests) {
+    const names = request.requestToolNames;
+    assert.ok(Array.isArray(names), "observe the actual provider tool list");
+    assert.ok(names.includes(counter), `the unrelated tool stays active: ${JSON.stringify(names)}`);
+    assert.ok(!names.includes(echo), `the incompatible schema must not be declared: ${JSON.stringify(names)}`);
+  }
+  assert.equal(nestedEnd(records, echo).isError, false);
+  assert.match(JSON.stringify(nestedEnd(records, "codemode").result), /echo:rotated/);
+  const echoed = (await fixture.readServerEvents()).filter((entry) => entry.event === "tool_call");
+  assert.deepEqual(echoed.map((entry) => [entry.tool, entry.generation, entry.arguments]), [["echo", 2, { $fixture: "rotated" }]]);
+});
+
 test("compiled candidate reconciles native MCP withdrawal, replacement, calls, and same-session reconnect", { timeout: 300_000 }, async (t) => {
   const fixture = await startCandidateFixture(t, {
     serverExposure: "codemode",

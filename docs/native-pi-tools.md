@@ -106,8 +106,10 @@ remain callable from scripts while inactive exactly as before.
 An MCP tool can have a valid input schema that model providers cannot accept
 as a direct declaration, for example a property named `$filter`. A matching
 search reports why it stays undeclared rather than claiming to have loaded it.
-If the session permits both codemode and the MCP tool's script call, the script
-can still use the original schema. This does not change ranking, enable a
+If a schema update makes a previously loaded tool incompatible, the next
+managed request drops its direct declaration. If the session permits both
+codemode and the MCP tool's script call, the script can still use the live
+schema. This does not change ranking, enable a
 disabled wrapper, or bypass a tool denial.
 
 ## Top-level authority comes from the live registry

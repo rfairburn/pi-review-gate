@@ -910,9 +910,15 @@ export class DeferredToolManager {
     // withdrawn baseline tool out of every rebuilt desired set. Native
     // codemode/deferred exposures stay outside the base in both settings —
     // they join the declared set only through this loader's search activation.
+    // A live MCP entry whose published input schema is known incompatible with
+    // a direct declaration is equally outside the base: an entry that became
+    // incompatible since it was last declared must not be rebuilt into a
+    // declaration by the next base rebuild.
+    const undeclarable = mcpSchemaUndeclarableNames(boundary.registryEntries.values());
     const live = new Set([...boundary.catalog].map((tool) => tool.name));
     return baseNames.filter((name) => live.has(name)
-      && !nativeCallableNames.has(name))
+      && !nativeCallableNames.has(name)
+      && !undeclarable.has(name))
       .concat(DEFERRED_TOOL_SEARCH_NAME);
   }
 
@@ -985,22 +991,26 @@ export class DeferredToolManager {
     // that single authoritative snapshot for every managed write. Failed
     // startup has no boundary, so it takes a fresh live intersection here.
     let available: Set<string>;
+    let undeclarable: Set<string>;
     if (this.boundary) {
       available = new Set([...this.boundary.registryEntries.values()]
         .filter((tool) => tool.exposure !== "hidden")
         .map((tool) => tool.name));
+      undeclarable = mcpSchemaUndeclarableNames(this.boundary.registryEntries.values());
     } else {
       const read = readRegistryMetadata(pi);
       if (!read.ok) return [];
       available = new Set(read.metadata
         .filter((tool) => tool.exposure !== "hidden")
         .map((tool) => tool.name));
+      undeclarable = mcpSchemaUndeclarableNames(read.metadata);
     }
     const authorized = this.boundary
       ? new Set(this.boundary.catalog.map((tool) => tool.name))
       : undefined;
     return modeNames.filter((name) => available.has(name)
       && (!authorized || name === DEFERRED_TOOL_SEARCH_NAME || authorized.has(name))
+      && !undeclarable.has(name)
       && this.settingAllowsTool(name)
       && !this.primaryRoleDeniesTool(name));
   }
@@ -1371,7 +1381,10 @@ export class DeferredToolManager {
         if (tool.nativePowerShell === true) activeNames.delete(tool.name);
       }
     }
-    this.desiredActiveNames = DEFAULT_EXECUTOR_INITIAL_TOOL_ORDER.filter((name) => activeNames.has(name));
+    // An active native codemode wrapper does not establish authority when
+    // catalog capture fails. Keep its preload on the validated startup path.
+    this.desiredActiveNames = DEFAULT_EXECUTOR_INITIAL_TOOL_ORDER
+      .filter((name) => name !== CODEMODE_TOOL_NAME && activeNames.has(name));
     this.failClosedAuthorized = new Set(this.desiredActiveNames);
     this.activeSetEstablished = true;
     this.reapply();
@@ -1438,8 +1451,20 @@ export class DeferredToolManager {
     // no longer provides (absent or removed) or that flipped to hidden
     // exposure lose loaded deferred selections, discovery, and any managed
     // write. The frozen worker ceiling stays immutable.
+    //
+    // A live MCP entry whose published input schema is known incompatible with
+    // a direct model declaration loses declaration the same way: the retained
+    // managed declaration and any explicit loader selection are dropped, so a
+    // same-name replacement with an incompatible schema cannot keep being
+    // re-declared by later writes. A repaired deferred tool needs a new search.
+    // Declaration eligibility is the only thing this
+    // touches — registry membership, authorization, the discovery inventory,
+    // and native script callability under the tool's own exposure are
+    // unchanged.
+    const undeclarable = mcpSchemaUndeclarableNames(registryEntries.values());
     const dropped = new Set([...boundary.authorizedNames, ...desired, ...this.loaderSelectionNames]
-      .filter((name) => name !== DEFERRED_TOOL_SEARCH_NAME && (!authorizedNames.has(name) || !liveAvailable(name))));
+      .filter((name) => name !== DEFERRED_TOOL_SEARCH_NAME
+        && (!authorizedNames.has(name) || !liveAvailable(name) || undeclarable.has(name))));
     if (dropped.size > 0) {
       desired = desired.filter((name) => !dropped.has(name));
       this.loaderSelectionNames = this.loaderSelectionNames.filter((name) => !dropped.has(name));
@@ -1463,7 +1488,8 @@ export class DeferredToolManager {
       : boundary.initialActiveNames;
     const rebuiltBase = (this.sessionDeferred ? baseline : [...authorizedNames])
       .filter((name) => liveAvailable(name)
-        && !nativeCallableNames.has(name))
+        && !nativeCallableNames.has(name)
+        && !undeclarable.has(name))
       .concat(DEFERRED_TOOL_SEARCH_NAME);
     const rebuiltSet = new Set(rebuiltBase);
     const planning = this.getOperatingMode() === "plan-research";
@@ -2055,6 +2081,30 @@ function isNativeCallableExposure(exposure: string | undefined): boolean {
 
 function isCanonicalNativeMcpToolName(name: string): boolean {
   return name.startsWith("mcp__");
+}
+
+/**
+ * The live names known incompatible with a direct model declaration: canonical
+ * native MCP entries whose published input schema Pi cannot send as a provider
+ * tool schema. This is the SAME predicate tool_search applies when it reports a
+ * match as script-only, so what search refuses to activate and what every
+ * managed declaration write may contain never disagree — declaration
+ * eligibility has exactly one rule.
+ *
+ * Only a KNOWN incompatibility is rejected: a non-MCP name, and an MCP entry
+ * whose registry row carries no input schema at all, are never treated as
+ * incompatible here. The rejection governs declaration only — the name stays
+ * registered, authorized, discoverable in the inventory and search catalog,
+ * and callable from scripts under its own native exposure.
+ */
+function mcpSchemaUndeclarableNames(entries: Iterable<ToolMetadata>): Set<string> {
+  const names = new Set<string>();
+  for (const entry of entries) {
+    if (isCanonicalNativeMcpToolName(entry.name) && !isMcpInputSchemaDeclarable(entry.mcpInputSchema)) {
+      names.add(entry.name);
+    }
+  }
+  return names;
 }
 
 function isNativeMcpCeilingSlot(name: string): boolean {

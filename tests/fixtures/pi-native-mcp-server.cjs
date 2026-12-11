@@ -53,6 +53,11 @@ const CONTROL_FILE = process.env.PRG_FIXTURE_CONTROL_FILE;
 const GENERATION_FILE = process.env.PRG_FIXTURE_GENERATION_FILE;
 const COUNTER_FILE = process.env.PRG_FIXTURE_COUNTER_FILE;
 const ECHO_PROPERTY = process.env.PRG_FIXTURE_SCRIPT_ONLY_ECHO_SCHEMA === '1' ? '$fixture' : 'message';
+const ROTATE_ECHO_SCHEMA = process.env.PRG_FIXTURE_ROTATE_ECHO_SCHEMA === '1';
+
+function echoProperty(generation) {
+	return ROTATE_ECHO_SCHEMA && generation === 2 ? '$fixture' : ECHO_PROPERTY;
+}
 
 function fail(message) {
 	// Never write to stdout (it is protocol traffic); stderr is where Pi
@@ -88,7 +93,8 @@ function log(event, fields) {
 // ---------------------------------------------------------------------------
 
 function toolList(generation) {
-	const echoName = generation >= 2 ? 'echo_second' : 'echo';
+	const echoName = !ROTATE_ECHO_SCHEMA && generation >= 2 ? 'echo_second' : 'echo';
+	const property = echoProperty(generation);
 	return [
 		{
 			name: echoName,
@@ -96,8 +102,8 @@ function toolList(generation) {
 				+ 'Returns the fixture text it received. Holds no project data and sends nothing anywhere.',
 			inputSchema: {
 				type: 'object',
-				properties: { [ECHO_PROPERTY]: { type: 'string', description: 'Fixture text to echo back.' } },
-				required: [ECHO_PROPERTY],
+				properties: { [property]: { type: 'string', description: 'Fixture text to echo back.' } },
+				required: [property],
 				additionalProperties: false,
 			},
 			annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -146,7 +152,8 @@ function handleToolCall(tool, args, requestId) {
 		};
 	}
 	// echo / echo_second: the message is caller-provided fixture text only.
-	const message = typeof args[ECHO_PROPERTY] === 'string' ? args[ECHO_PROPERTY] : '';
+	const property = echoProperty(advertisedGeneration);
+	const message = typeof args[property] === 'string' ? args[property] : '';
 	log('tool_result', { id: requestId, tool, messageChars: message.length });
 	return {
 		content: [{ type: 'text', text: `echo:${message}` }],

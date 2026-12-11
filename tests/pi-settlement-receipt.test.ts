@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -192,6 +192,31 @@ test("cmd-root receipt authenticates before nested descendant proof and binds th
     await assert.rejects(awaitPiSettlementReceipt(parent, 1, 100), /does not match/);
     assert.deepEqual(verified, [67890], "later receipt PIDs use exact equality, not another lineage search");
     assert.equal(parent.pid, 67890);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("settlement receipt verification preserves a newer signed publication in the same slot (#971)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-settlement-replaced-"));
+  try {
+    const parent = createPiSettlementBootstrap(root, "cmd-root-session");
+    const child = capturePiSettlementBootstrap(piSettlementEnvironment(parent));
+    assert.ok(child);
+    let proofs = 0;
+    parent.verifySpawnedPid = async (pid) => {
+      proofs++;
+      // The reader already verified generation one's HMAC. Publish the next
+      // generation while its one-time lineage proof still hasn't returned.
+      await publishPiSettlementReceipt(child, 2);
+      return pid === process.pid;
+    };
+    await publishPiSettlementReceipt(child, 1);
+    assert.equal(await awaitPiSettlementReceipt(parent, 0, 1_000), 1);
+    assert.equal(await awaitPiSettlementReceipt(parent, 1, 200), 2,
+      "consuming generation one must not unlink the newer publication");
+    assert.equal(proofs, 1, "the second receipt still uses the pinned child PID");
+    assert.deepEqual(await readdir(dirname(parent.path)), [], "no receipt or claim remains");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

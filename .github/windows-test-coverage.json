@@ -380,8 +380,24 @@
       "reason": "The POSIX path-resolution case skips on win32 (L583)."
     },
     "tests/executor-adapters.test.ts": {
-      "triage": "c",
-      "reason": "Real-process adapter cases skip on win32 (L304-668)."
+      "triage": "a",
+      "reason": "The #971 Pi RPC correction-transition cases launch a real fake-Pi .cjs child through the host Node executable (admittedCommand), so they need a native runner. The older adapter fixtures in this file spawn a shebang .cjs directly, which win32 cannot execute, and no Windows invocation selects them.",
+      "nativeCases": [
+        "Pi executor rechecks #971 correction text after an ownership-only revision without needing another settlement",
+        "Pi executor authenticates a #971 correction replacement that shares one stdout delivery with the busy get_state answer it raced",
+        "Pi executor authenticates a #971 correction replacement delivered before the busy get_state answer it raced",
+        "Pi executor authenticates a #971 correction replacement that shares one stdout delivery with a get_state answer reporting a queued message",
+        "Pi executor authenticates a #971 correction replacement that shares one stdout delivery with the busy get_state answer after a released ShellStart cleanup job",
+        "Pi executor authenticates a #971 correction replacement that shares one stdout delivery with the busy get_state answer after a real steering delivery",
+        "Pi executor follows a #971 correction auto-wake replacement released only after the adapter reports the busy state it sampled",
+        "Pi executor follows a #971 correction steered replacement released only after the adapter reports the busy state it sampled",
+        "Pi executor fails closed when the #971 correction replacement publishes a forged settlement receipt with its canonical agent_settled event",
+        "Pi executor fails closed when the #971 correction replacement publishes a foreign-child settlement receipt with its canonical agent_settled event",
+        "Pi executor fails closed when the #971 correction replacement emits its canonical agent_settled event with no settlement receipt",
+        "Pi executor fails closed on a forged settlement receipt during #971 correction evidence even though the canonical agent_settled event arrived",
+        "Pi executor fails closed on a foreign-child settlement receipt during #971 correction evidence even though the canonical agent_settled event arrived"
+      ],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["#971"] }]
     },
     "tests/executor-protection-scope.test.ts": {
       "triage": "c",

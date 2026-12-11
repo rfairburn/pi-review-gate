@@ -84,6 +84,10 @@ export interface PiExecutorOptions {
 // existing shutdown window, then a separate bounded tree-cleanup/close drain.
 const PI_EXECUTOR_TERMINAL_SHUTDOWN_MS = 15_000;
 const PI_EXECUTOR_TERMINAL_CLEANUP_MS = 2_000 + PROCESS_TREE_CLEANUP_GRACE_MS;
+// #971: how long the run's teardown waits for a streaming interruption that is
+// still awaiting its acknowledgement. It is deliberately independent of the
+// model deadline, which a genuinely live job can keep moving.
+const PI_EXECUTOR_INTERRUPTION_HOLD_MS = 2_000;
 const PI_RPC_ROOT_EXIT_DRAIN_MS = 100;
 
 /** The rejection `PiRpc.terminate()` gives requests and waiters it cancels:
@@ -240,6 +244,11 @@ export class PiExecutorAdapter implements ExecutorAdapter {
     let timedOut = false;
     let aborted = false;
     let interruptedByControl = false;
+    // A streaming interruption sends `abort` and then waits for the abort
+    // response, the settlement it produces, and the child close. While it is
+    // in flight the run must not tear the transport down, or a successful
+    // abort is reported as a failed interruption (#971).
+    const streamingInterruptions = new Set<Promise<void>>();
     let startupReady = false;
     let cancelStartup!: () => void;
     const startupCancelled = new Promise<void>((resolvePromise) => { cancelStartup = resolvePromise; });
@@ -264,6 +273,13 @@ export class PiExecutorAdapter implements ExecutorAdapter {
     // delivery produces (or joined) is pending or active, even before its own
     // start event arrives, so a blocked-settlement notice stays quiet.
     let steerSettlesAfter: number | undefined;
+    // #971: the child's final-settlement ordinal already current when the
+    // latest accepted steering delivery was sent. That delivery is satisfied
+    // only by a LATER final settlement matched by a verified receipt: a bare
+    // low-level `agent_end` (a retry or continuation boundary) can clear the
+    // active-turn flag without any settlement, and must not let completion
+    // fall back to pre-steering authority.
+    let steerAuthorityFloor: number | undefined;
     // Set synchronously with run()'s completion break so a steer starting
     // after it fails truthfully instead of acknowledging into a finishing
     // run (issue #63).
@@ -275,49 +291,280 @@ export class PiExecutorAdapter implements ExecutorAdapter {
     };
     let cleanupFailure: string | undefined;
     let finalText = "";
+    // #971: the observation the completion handoff was accepted on. PiRpc
+    // keeps consuming lifecycle and ShellStart records while the child shuts
+    // down, so this is re-checked once the stdout drain has finished.
+    let acceptedObservation: {
+      lifecycleRevision: number;
+      finalSettled: number;
+      ownershipRevision: number;
+    } | undefined;
     let timeoutDeadline = Date.now() + timeoutMs;
-    let receiptGeneration = 0;
+    // #971: terminal teardown must stop receipt filesystem polling too. Killing
+    // the child rejects pending RPC requests but cannot interrupt a poll that is
+    // parked on the receipt slot, so the claim gets its own teardown signal in
+    // addition to the caller's, and the teardown path drains it before removing
+    // the slot.
+    const settlementStop = new AbortController();
+    const settlementSignal = request.signal === undefined
+      ? AbortSignal.any([settlementStop.signal, rpc.protocolSignal])
+      : AbortSignal.any([request.signal, settlementStop.signal, rpc.protocolSignal]);
+    // #971: the receipt poll and the periodic timer must make the same deadline
+    // decision. The poll can reach the model deadline between timer ticks, and a
+    // plain protocol failure there would lose the settlement phase and land in the
+    // protocol retry bucket instead of the stable model-timeout bucket.
+    const refreshModelDeadlineForBackgroundWork = (): boolean => {
+      if (!startupReady || backgroundReadiness.snapshot().running.length === 0 || rootExitObserved
+        || aborted || request.signal?.aborted
+        || interruptedByControl || rpc.terminationWasRequested) return false;
+      timeoutDeadline = Date.now() + timeoutMs;
+      return true;
+    };
+    const expireModelDeadline = (): void => {
+      timedOut = true;
+      if (!startupReady) cancelStartup();
+      rpc.terminate();
+    };
+    // #971: one receipt consumer per child. The slot claim is one-shot on disk,
+    // so two waits that need the same settlement — the run loop following a
+    // busy replacement and an interruption whose abort publishes it — must not
+    // each claim it: at most one claim is in flight for this child, and every
+    // verified generation it yields is shared with every waiter whose own
+    // final-generation requirement that generation satisfies.
+    const verifiedSettlementGenerations: number[] = [];
+    const settlementObservers = new Set<() => void>();
+    let settlementClaim: Promise<void> | undefined;
+    let settlementClaimFailure: unknown;
+    const highestVerifiedSettlement = (): number => verifiedSettlementGenerations.length === 0
+      ? 0
+      : verifiedSettlementGenerations[verifiedSettlementGenerations.length - 1] as number;
+    const notifySettlementObservers = (): void => {
+      for (const wake of [...settlementObservers]) wake();
+    };
+    const startSettlementClaim = (): void => {
+      if (settlementClaim !== undefined) return;
+      settlementClaimFailure = undefined;
+      settlementClaim = (async () => {
+        // #971: the effective model deadline moves while a genuinely live job
+        // blocks readiness, so the receipt wait is bounded by that deadline as it
+        // moves rather than by the budget frozen when the claim started. An
+        // explicit settlement cap stays an absolute cap for this claim, and an
+        // invalid, malformed, forged, or foreign receipt still rejects
+        // immediately: only the poller's own expired window is re-armed, and only
+        // while the effective deadline has genuinely moved out. The claim stays
+        // single-flight across those re-arms.
+        const explicitCap = this.options.settlementTimeoutMs;
+        const claimStartedAt = Date.now();
+        const effectiveDeadline = (): number => explicitCap === undefined
+          ? timeoutDeadline
+          : Math.min(timeoutDeadline, claimStartedAt + explicitCap);
+        const expiredPollWindow = (error: unknown): boolean => error instanceof Error
+          && error.message === "Pi executor settlement acknowledgement was not received before its bounded deadline.";
+        try {
+          for (;;) {
+            const remaining = Math.max(1, Math.floor(effectiveDeadline() - Date.now()));
+            try {
+              const generation = await awaitPiSettlementReceipt(
+                settlementBootstrap,
+                highestVerifiedSettlement(),
+                remaining,
+                settlementSignal,
+              );
+              verifiedSettlementGenerations.push(generation);
+              return;
+            } catch (error) {
+              if (expiredPollWindow(error)) {
+                // The poll owns the deadline decision here: an explicit
+                // settlement cap that expires first stays a receipt failure,
+                // while the model deadline expiring with no live job behind it
+                // expires the model deadline exactly as the timer would.
+                if (Date.now() >= timeoutDeadline && !refreshModelDeadlineForBackgroundWork()) {
+                  expireModelDeadline();
+                }
+                if (Date.now() < effectiveDeadline()) continue;
+              }
+              settlementClaimFailure = error;
+              return;
+            }
+          }
+        } finally {
+          settlementClaim = undefined;
+          notifySettlementObservers();
+        }
+      })();
+    };
+    const waitForVerifiedSettlement = async (after: number): Promise<number> => {
+      for (;;) {
+        const match = verifiedSettlementGenerations.find((generation) => generation > after);
+        if (match !== undefined) return match;
+        if (settlementClaim === undefined) {
+          if (settlementClaimFailure !== undefined) throw settlementClaimFailure;
+          startSettlementClaim();
+        }
+        await new Promise<void>((resolvePromise) => {
+          const wake = (): void => {
+            settlementObservers.delete(wake);
+            resolvePromise();
+          };
+          settlementObservers.add(wake);
+        });
+      }
+    };
     // Highest settlement generation run() has authenticated as a clean state.
+    // It is a signed-receipt generation, which is the same ordinal sequence as
+    // the child's `agent_settled` events, so completion can ask directly
+    // whether any final settlement is still unauthenticated (#971).
     // New waits anchor after it so an already-settled steered replacement is
     // re-authenticated from its own receipts instead of waiting for a turn
     // that will not come (issue #63).
     let authenticatedSettlementGeneration = 0;
+    // Lifecycle-end hint ordinal consumed by the last authenticated
+    // settlement. Waits anchor on this hint ordinal, never on an authority
+    // ordinal, so a hint that already arrived is never skipped (#971).
+    let authenticatedHintCursor = 0;
     let lastSettlementAcknowledged = false;
-    const settlementAcknowledgements = new Map<number, Promise<void>>();
-    const waitForAuthenticatedSettlement = async (after: number): Promise<void> => {
-      let acknowledgement = settlementAcknowledgements.get(after);
+    // Which settlement step the run is currently in, so a deadline that elapses
+    // mid-wait reports where it elapsed (#971).
+    let settlementPhase = "the prompted turn's settlement";
+    const settlementAcknowledgements = new Map<string, Promise<void>>();
+    const waitForAuthenticatedSettlement = async (after: number, receiptAfter?: number): Promise<void> => {
+      const receiptAnchor = receiptAfter ?? authenticatedSettlementGeneration;
+      let acknowledgement = settlementAcknowledgements.get(`${after}:${receiptAnchor}`);
       if (!acknowledgement) {
         acknowledgement = (async () => {
-          let afterAgentEnd = after;
+          // #971: the hint cursor is advanced synchronously immediately after
+          // each wake. Sampling it after an asynchronous probe instead let a
+          // replacement `agent_end`/`agent_settled` that arrived during that
+          // probe fall inside the new anchor, so the wait then blocked for a
+          // turn that had already settled — the reported unbounded stall.
+          let hintCursor = after;
+          let receiptFloor = receiptAnchor;
           for (;;) {
-            // agent_end is only a wake-up hint. The signed receipt below is
-            // emitted by the child's actual agent_settled hook and supplies
-            // the authoritative child generation, not zero browser resources.
-            // Worker browsers remain live between turns; terminal cleanup is
-            // required before this adapter returns completion to its parent.
-            await rpc.waitForSettled(afterAgentEnd);
-            const remaining = Math.max(1, timeoutDeadline - Date.now());
-            receiptGeneration = await awaitPiSettlementReceipt(
-              settlementBootstrap,
-              receiptGeneration,
-              Math.min(this.options.settlementTimeoutMs ?? remaining, remaining),
-              request.signal,
-            );
+            if (hintCursor > after && rpc.hasLifecycleAfterFinalSettlement) {
+              // A turn started after the settlement this wait is trying to
+              // acknowledge, and that newer turn has not settled yet. Ask where
+              // the executor stands and report that sample: the wait is then
+              // observable instead of silently blocked on a settlement the
+              // active turn has not produced, and the active turn's own receipt
+              // stays the only thing that can acknowledge it (#971).
+              settlementPhase = "the settlement of the turn that followed the last authenticated one";
+              const newerState = rpcState(await rpc.request("get_state", {}));
+              if (newerState.isStreaming || newerState.pendingMessageCount > 0) {
+                request.onUpdate?.("steered turn still active; waiting for its settlement before completion");
+              }
+            }
+            settlementPhase = "the executor's final settlement event";
+            // A lifecycle-end event is only a wake-up hint. The signed receipt
+            // below is emitted by the child's actual agent_settled hook and
+            // supplies the authoritative child generation, not zero browser
+            // resources. Worker browsers remain live between turns; terminal
+            // cleanup is required before this adapter returns completion.
+            // A final settlement ordinal above the receipt floor is already
+            // observed evidence, so the wait does not additionally require a
+            // fresh low-level hint for it (#971).
+            if (rpc.finalSettledGeneration <= receiptFloor) {
+              await rpc.waitForSettled(hintCursor);
+            }
+            settlementPhase = "the signed settlement acknowledgement";
+            const generation = await waitForVerifiedSettlement(receiptFloor);
+            receiptFloor = generation;
+            // #971: the receipt and the child's own final settlement event are
+            // two halves of one ordinal, and both are required. A receipt that
+            // is ahead of the observed event waits for that event instead of
+            // completing on an unobserved settlement.
+            settlementPhase = `the final settlement event matching signed generation ${generation}`;
+            await rpc.waitForFinalSettled(generation - 1);
+            // #971: the cursor advances only to the wake-hint ordinal that the
+            // matched final event itself recorded, and only while the receipt and
+            // event ordinals agree. Sampling the live hint count here let a
+            // low-level `agent_end` that arrived during the claim or this probe
+            // jump the cursor past an event the wait never matched, so a later
+            // split hint could no longer wake it (#971).
+            if (generation === rpc.finalSettledGeneration) {
+              hintCursor = rpc.lastFinalSettlementHint;
+            }
+            // Coherent idle observation (#971): the passive lifecycle revision
+            // is sampled synchronously around the asynchronous `get_state`
+            // probe. An answer that raced a lifecycle transition does not
+            // describe the current executor and cannot authenticate settlement.
+            // Background ownership is deliberately not part of authority: it is
+            // checked at the completion handoff and at the background fallback,
+            // so a live or unverifiable job still runs the existing #596 wait
+            // and its attention notice instead of being bypassed by this wait.
+            settlementPhase = "a coherent idle executor state";
+            const lifecycleBefore = rpc.lifecycleRevision;
             const state = rpcState(await rpc.request("get_state", {}));
-            if (!state.isStreaming && state.pendingMessageCount === 0) {
+            if (state.isStreaming || state.pendingMessageCount > 0) {
+              // The same busy-sample report the completion loop emits, so this
+              // wait is never dark: an observer can see that the adapter
+              // processed the active-turn answer and is waiting for that turn's
+              // own settlement rather than for something that will not arrive
+              // (#971).
+              request.onUpdate?.("steered turn still active; waiting for its settlement before completion");
+            }
+            // A coherent idle answer is not enough when lifecycle activity
+            // followed the latest final event: that newer turn has no matched
+            // settlement yet, so generation N must not authorize completion
+            // over it (#971).
+            const correlated = generation === rpc.finalSettledGeneration
+              && !rpc.hasLifecycleAfterFinalSettlement;
+            if (!state.isStreaming && state.pendingMessageCount === 0
+              && rpc.lifecycleRevision === lifecycleBefore && !rpc.turnInProgress && correlated) {
               lastSettlementAcknowledged = true;
+              authenticatedSettlementGeneration = generation;
+              authenticatedHintCursor = hintCursor;
               return;
             }
-            // A prior autonomous settlement raced the prompted turn. Its
-            // receipt is valid but cannot acknowledge the newer active/queued
-            // turn; wait for that turn's own actual settlement generation.
+            // A prior autonomous settlement raced the prompted turn, the
+            // observation above was not coherent, or a newer final settlement
+            // arrived while it was in flight. This receipt is valid but cannot
+            // acknowledge that newer turn; loop on the freshest observation.
+            // The hint cursor is already current, so a settlement that arrived
+            // meanwhile is re-authenticated from the slot immediately instead of
+            // being waited past.
             lastSettlementAcknowledged = false;
-            afterAgentEnd = rpc.settledGeneration;
           }
         })();
-        settlementAcknowledgements.set(after, acknowledgement);
+        settlementAcknowledgements.set(`${after}:${receiptAnchor}`, acknowledgement);
       }
       await acknowledgement;
+    };
+    // #971: an accepted steering delivery stays outstanding until a settlement
+    // beyond the pre-delivery final ordinal is authenticated by its own signed
+    // receipt. Low-level lifecycle ends are wake-up hints only.
+    const steeringOutstanding = (): boolean => steerAuthorityFloor !== undefined
+      && authenticatedSettlementGeneration <= steerAuthorityFloor;
+    // #971: PiRpc calls this synchronously on the ACK line, when the matching
+    // successful response is parsed. Sampling the ordinal here rather than in
+    // the awaited continuation is what keeps a replacement settlement that
+    // arrives in the same stdout chunk as the ACK from being folded into the
+    // floor it is supposed to satisfy.
+    const noteSteeringAccepted = (finalOrdinal: number): void => {
+      steerAuthorityFloor = Math.max(steerAuthorityFloor ?? 0, finalOrdinal);
+    };
+    // The settlement ordinal a STANDALONE steering prompt produced or replaced.
+    // That turn exists because of the instruction, so it did not cover the
+    // background idle transition by itself. An injected `steer` is different: it
+    // lands inside the executor's own automatic completion turn, and that
+    // settlement does cover the transition, so it must not be treated as
+    // steer-only when the post-background inspection decision is discharged
+    // (#971).
+    let steerPromptSettlement = 0;
+    // #971: whether the fallback inspection prompt is in flight, and whether a
+    // steering delivery superseded it. An interrupt-steer aborts that turn and
+    // starts a standalone replacement, so the authenticated settlement can
+    // belong to the replacement rather than to the inspection the adapter
+    // prompted; a superseded inspection never completed and cannot be
+    // discharged by that replacement.
+    let fallbackInspectionInFlight = false;
+    let fallbackInspectionSuperseded = false;
+    const notePromptSteeringAccepted = (finalOrdinal: number): void => {
+      noteSteeringAccepted(finalOrdinal);
+      steerPromptSettlement = Math.max(steerPromptSettlement, finalOrdinal + 1);
+      // #971: the accepted standalone instruction replaced whatever turn was in
+      // flight, so a fallback inspection prompt that was still running never
+      // produced its own answer.
+      if (fallbackInspectionInFlight) fallbackInspectionSuperseded = true;
     };
     // #596 part 2: a Windows ShellStart job whose shell root exited WITHOUT a
     // readable job-object ownership record stays in `running` forever by
@@ -328,16 +575,8 @@ export class PiExecutorAdapter implements ExecutorAdapter {
     // blocker set instead. The decision itself lives with the turn loop below,
     // where the readiness samples it is made from are taken.
     const timer = setInterval(() => {
-      if (startupReady && backgroundReadiness.snapshot().running.length > 0 && !rootExitObserved
-        && !aborted && !request.signal?.aborted
-        && !interruptedByControl && !rpc.terminationWasRequested) {
-        timeoutDeadline = Date.now() + timeoutMs;
-        return;
-      }
-      if (Date.now() < timeoutDeadline) return;
-      timedOut = true;
-      if (!startupReady) cancelStartup();
-      rpc.terminate();
+      if (refreshModelDeadlineForBackgroundWork() || Date.now() < timeoutDeadline) return;
+      expireModelDeadline();
     }, Math.min(250, Math.max(25, Math.floor(timeoutMs / 4))));
     // Keep the model deadline live even if the owned child exits while an
     // asynchronous start-persistence callback is still pending.
@@ -348,7 +587,15 @@ export class PiExecutorAdapter implements ExecutorAdapter {
         rpc.terminate();
         return;
       }
-      if (interruptedByControl) return;
+      if (interruptedByControl) {
+        // #971: a streaming interruption may still be waiting on the child's
+        // abort response or its settlement. Cancellation releases that hold now
+        // — the abort is already in flight, so no duplicate is sent — instead of
+        // leaving teardown to wait for the model deadline, which a live job can
+        // keep moving.
+        if (streamingInterruptions.size > 0) rpc.terminate();
+        return;
+      }
       const abortDeadline = setTimeout(() => rpc.terminate(), 2_000);
       void rpc.request("abort", {}).catch(() => undefined).finally(() => {
         clearTimeout(abortDeadline);
@@ -431,7 +678,8 @@ export class PiExecutorAdapter implements ExecutorAdapter {
                 // Injected into the active turn; its settlement is already
                 // tracked by run() through the ongoing generation.
                 const beforeSteer = rpc.settledGeneration;
-                await rpc.request("steer", { message: instruction }, instructionId);
+                await rpc.request("steer", { message: instruction }, instructionId,
+                  noteSteeringAccepted);
                 steerSettlesAfter = Math.max(steerSettlesAfter ?? beforeSteer, beforeSteer);
                 return { status: "acknowledged", message: "Pi RPC acknowledged live steering." };
               }
@@ -440,11 +688,18 @@ export class PiExecutorAdapter implements ExecutorAdapter {
                 // Pi RPC abort waits for the session to become idle before
                 // responding, so the prompt below starts a clean turn in the
                 // same session and workspace.
+                // #971: that abort can itself publish a signed settlement, and
+                // the adapter can authenticate it while the session is idle,
+                // before this instruction's own acknowledgement lands. Mark the
+                // in-flight fallback inspection superseded here so the ordering
+                // cannot hand off a turn that inspected nothing.
+                if (fallbackInspectionInFlight) fallbackInspectionSuperseded = true;
                 await rpc.request("abort", {});
                 interruptedActiveTurn = true;
               }
               const beforePrompt = rpc.settledGeneration;
-              await rpc.request("prompt", { message: instruction }, instructionId);
+              await rpc.request("prompt", { message: instruction }, instructionId,
+                notePromptSteeringAccepted);
               steerSettlesAfter = Math.max(steerSettlesAfter ?? beforePrompt, beforePrompt);
               return {
                 status: "acknowledged",
@@ -462,6 +717,8 @@ export class PiExecutorAdapter implements ExecutorAdapter {
           }
         },
         interrupt: async (): Promise<ExecutorInteractionAcknowledgement> => {
+          let streamingInterruption: Promise<void> | undefined;
+          let finishStreamingInterruption: (() => void) | undefined;
           try {
             interruptedByControl = true;
             // The readiness wait reacts to interruptedByControl and may start
@@ -482,9 +739,23 @@ export class PiExecutorAdapter implements ExecutorAdapter {
               return { status: "acknowledged", message: "Pi RPC interruption observed executor shutdown." };
             }
             const beforeInterrupt = rpc.settledGeneration;
+            // Anchored before the abort is sent on the last observed final
+            // ordinal, and shared with the run loop's own wait: the abort's
+            // settlement must be newer than anything either caller has already
+            // seen, and whichever of them claims it first records it for the
+            // other, so neither can be left waiting for a generation that will
+            // never arrive (#971).
+            const finalBeforeAbort = rpc.finalSettledGeneration;
+            // The child may publish the signed settlement before it answers
+            // `abort`, so the run is held out of teardown from the moment the
+            // abort is sent until this interruption is fully acknowledged.
+            streamingInterruption = new Promise<void>((resolvePromise) => {
+              finishStreamingInterruption = resolvePromise;
+            });
+            streamingInterruptions.add(streamingInterruption);
             await rpc.request("abort", {});
             lastSettlementAcknowledged = false;
-            await waitForAuthenticatedSettlement(beforeInterrupt);
+            await waitForAuthenticatedSettlement(beforeInterrupt, finalBeforeAbort);
             // Turn settlement leaves a live browser; interruption is terminal.
             rpc.terminate();
             const close = await rpc.waitForCloseBounded(PI_EXECUTOR_TERMINAL_CLEANUP_MS);
@@ -494,12 +765,18 @@ export class PiExecutorAdapter implements ExecutorAdapter {
             return { status: "acknowledged", message: "Pi RPC acknowledged interruption and observed executor shutdown." };
           } catch (error) {
             return { status: "failed", message: redact(messageOf(error)) };
+          } finally {
+            if (streamingInterruption !== undefined) streamingInterruptions.delete(streamingInterruption);
+            finishStreamingInterruption?.();
           }
         },
       });
       lastSettlementAcknowledged = false;
       await waitForAuthenticatedSettlement(settledGeneration);
-      authenticatedSettlementGeneration = rpc.settledGeneration;
+      // #971: only a successful authenticated settlement may advance the signed
+      // current generation (and its hint cursor). Promoting the low-level
+      // lifecycle-end count here inflated authority after the first turn, so a
+      // later unauthenticated final event could be skipped at handoff.
       // #596 part 2: blocked-settlement attention state. The decision is made
       // synchronously on every readiness sample by the poll loop below: no
       // executor-state probe, no extra RPC request, and nothing awaited, so
@@ -509,6 +786,37 @@ export class PiExecutorAdapter implements ExecutorAdapter {
         ? this.options.backgroundAttentionGraceMs!
         : BACKGROUND_SETTLEMENT_ATTENTION_GRACE_MS;
       let attentionState: BlockedSettlementAttentionState = { graceMs: attentionGraceMs };
+      // #971: once a running group has sent the run down the readiness path, the
+      // post-background inspection decision stays pending across probe and
+      // steering retries. A steer that fails without starting a turn must not
+      // fall back to ordinary completion on pre-background text; only a
+      // qualifying automatic settlement or the adapter's own authenticated
+      // inspection turn clears it.
+      let backgroundInspectionPending = false;
+      // Final settlement ordinal already reached when the run first went down
+      // the readiness path. Only a settlement beyond it — the executor's own
+      // post-background turn — discharges the pending inspection decision; the
+      // pre-background settlement is exactly the evidence that must not be
+      // handed off on its own.
+      let backgroundInspectionFloor = 0;
+      const clearInspectionAfterAutomaticSettlement = (): void => {
+        // The first final settlement after an accepted steer answers that
+        // delivery; it inspected nothing about the background idle transition,
+        // so it cannot discharge the inspection decision. Only a settlement
+        // beyond that steered turn — a genuinely automatic post-background
+        // turn — does, alongside the adapter's own authenticated inspection.
+        // The blocked-ownership ordinal is what the child observed while a job
+        // still held readiness, so a wake turn that settled after the last job
+        // cleared is never mislabeled as pre-idle evidence (#971).
+        const steeredSettlement = steerPromptSettlement;
+        if (authenticatedSettlementGeneration > Math.max(
+          backgroundInspectionFloor,
+          rpc.lastFinalSettledWhileBackgroundBlocked,
+          steeredSettlement,
+        )) {
+          backgroundInspectionPending = false;
+        }
+      };
       // The executor is still working: a steering delivery in flight, a turn
       // in progress per the passive event stream, or an accepted steering
       // delivery whose turn has not settled yet (even before it starts).
@@ -522,13 +830,26 @@ export class PiExecutorAdapter implements ExecutorAdapter {
             `ShellStart reported background work whose process group could not be verified: ${background.unverifiable.join("; ")}`,
           );
         }
-        if (background.running.length === 0) {
+        if (background.running.length === 0 && !backgroundInspectionPending) {
+          // #971: the state answer is asynchronous, so it is only usable when
+          // neither the passive lifecycle nor the tracked background ownership
+          // moved while it was in flight. A busy answer that already raced the
+          // replacement settlement must not push the wait past the final event
+          // that is already in hand, and a new or newly unreadable ShellStart
+          // record must never be handed past on a stale idle answer.
+          const stateRevision = rpc.lifecycleRevision;
+          const stateOwnership = background.revision;
           const idleState = rpcState(await rpc.request("get_state", {}));
+          const afterState = backgroundReadiness.snapshot();
+          if (rpc.lifecycleRevision !== stateRevision || afterState.revision !== stateOwnership) {
+            request.onUpdate?.("executor activity or background ownership changed during the readiness probe; re-checking before completion");
+            continue;
+          }
           if (idleState.isStreaming || idleState.pendingMessageCount > 0) {
             request.onUpdate?.("steered turn still active; waiting for its settlement before completion");
             lastSettlementAcknowledged = false;
-            await waitForAuthenticatedSettlement(authenticatedSettlementGeneration);
-            authenticatedSettlementGeneration = rpc.settledGeneration;
+            settlementPhase = "the steered turn's settlement";
+            await waitForAuthenticatedSettlement(authenticatedHintCursor);
             continue;
           }
           // A steering delivery may sit between decision and transport
@@ -538,93 +859,219 @@ export class PiExecutorAdapter implements ExecutorAdapter {
             await steerHandoff.wait();
             continue;
           }
-          if (rpc.settledGeneration > authenticatedSettlementGeneration) {
-            // Settlements completed after the last authenticated clean state
-            // - for example a steered replacement turn that finished while
-            // run() was waiting elsewhere. Re-authenticate from the
-            // pre-steering generation so their own receipts evidence
-            // completion, instead of trusting stale evidence or waiting for a
-            // turn that will not come (issue #63).
-            request.onUpdate?.("settled turn(s) completed since the last authenticated settlement; re-authenticating before completion");
+          if (request.signal?.aborted || timedOut || aborted || interruptedByControl || rpc.terminationWasRequested) break;
+          // An accepted steering delivery whose replacement turn has not
+          // reported a final settlement matched by a signed receipt yet is
+          // still outstanding: an idle answer taken before it settles is stale
+          // proof, never a handoff (issue #63, reinforced for #971).
+          if (steeringOutstanding() || rpc.hasLifecycleAfterFinalSettlement
+            || !lastSettlementAcknowledged
+            || rpc.finalSettledGeneration > authenticatedSettlementGeneration) {
+            // Final settlements completed after the last authenticated clean
+            // state - for example a steered replacement turn that finished
+            // while run() was waiting elsewhere - or the passive stream still
+            // shows a turn or an accepted steering delivery in progress. Their
+            // own signed receipts must evidence completion, instead of
+            // trusting a low-level event count or waiting for a turn that will
+            // not come (issues #63, #971).
+            request.onUpdate?.("settlement or accepted steering delivery still outstanding since the last authenticated settlement; re-authenticating before completion");
             lastSettlementAcknowledged = false;
-            await waitForAuthenticatedSettlement(authenticatedSettlementGeneration);
-            authenticatedSettlementGeneration = rpc.settledGeneration;
+            settlementPhase = "re-authentication of a settlement that completed meanwhile";
+            await waitForAuthenticatedSettlement(authenticatedHintCursor);
             continue;
           }
+          // Capture the final response under the same barrier (#971): a turn
+          // that started or settled, or a ShellStart job that registered while
+          // the text request was in flight, must not have its text mistaken for
+          // the authenticated generation's answer. Re-check and capture again.
+          completing = true;
+          settlementPhase = "the final assistant response capture";
+          const textRevision = rpc.lifecycleRevision;
+          const textOwnership = background.revision;
+          const response = await rpc.request("get_last_assistant_text", {});
+          const afterText = backgroundReadiness.snapshot();
+          const lifecycleChanged = rpc.lifecycleRevision !== textRevision;
+          const ownershipChanged = afterText.revision !== textOwnership || afterText.running.length > 0;
+          if (lifecycleChanged || ownershipChanged) {
+            completing = false;
+            // Only newer lifecycle activity can invalidate the settlement this
+            // receipt authenticated. A background-ownership move alone means the
+            // captured text is stale and the handoff must be re-checked, not that
+            // the authenticated generation was wrong; clearing the
+            // acknowledgement there would demand a fresh receipt for a turn that
+            // never happened (#971).
+            if (lifecycleChanged) lastSettlementAcknowledged = false;
+            request.onUpdate?.("executor activity or background ownership changed during the final response capture; re-authenticating before completion");
+            continue;
+          }
+          finalText = isRecord(response.data) && typeof response.data.text === "string" ? response.data.text : "";
+          // #971: retain the exact observation this handoff was accepted on so
+          // it can be re-checked after the stdout drain.
+          acceptedObservation = {
+            lifecycleRevision: rpc.lifecycleRevision,
+            finalSettled: rpc.finalSettledGeneration,
+            ownershipRevision: afterText.revision,
+          };
           break;
         }
-        request.onUpdate?.(
-          `executor waiting for ${background.running.length} background process group(s): ${background.running.map((job) => `${job.id} (${job.label})`).join(", ")}`,
-        );
-        await waitForBackgroundProcesses(
-          backgroundReadiness,
-          request.signal,
-          rootExit,
-          () => timedOut || aborted || interruptedByControl || rpc.terminationWasRequested,
-          // Pure and synchronous on the sample that is already in hand: it can
-          // only talk about the blocked wait, never disturb it.
-          (running) => {
-            const decision = blockedSettlementAttentionDecision(
-              running,
-              Date.now(),
-              rpc.settledGeneration,
-              attentionState,
-              executorBusy(),
-            );
-            attentionState = decision.state;
-            if (decision.notice === undefined) return;
-            // An observer's failure is the observer's own business: neither
-            // the actionable notice nor its passive activity mirror may end
-            // the blocked wait, so each is contained independently (rejected
-            // promises included) and the other copy still runs.
-            const notice = decision.notice;
-            for (const deliver of [
-              () => request.onAttention?.(notice),
-              () => request.onUpdate?.(notice, "attention"),
-            ]) {
-              try {
-                void Promise.resolve(deliver()).catch(() => undefined);
-              } catch {
-                // Notification delivery cannot fail or end the readiness wait.
+        if (background.running.length > 0) {
+          backgroundInspectionPending = true;
+          backgroundInspectionFloor = Math.max(backgroundInspectionFloor, rpc.finalSettledGeneration);
+          request.onUpdate?.(
+            `executor waiting for ${background.running.length} background process group(s): ${background.running.map((job) => `${job.id} (${job.label})`).join(", ")}`,
+          );
+          await waitForBackgroundProcesses(
+            backgroundReadiness,
+            request.signal,
+            rootExit,
+            () => timedOut || aborted || interruptedByControl || rpc.terminationWasRequested,
+            // Pure and synchronous on the sample that is already in hand: it can
+            // only talk about the blocked wait, never disturb it.
+            (running) => {
+              const decision = blockedSettlementAttentionDecision(
+                running,
+                Date.now(),
+                rpc.settledGeneration,
+                attentionState,
+                executorBusy(),
+              );
+              attentionState = decision.state;
+              if (decision.notice === undefined) return;
+              // An observer's failure is the observer's own business: neither
+              // the actionable notice nor its passive activity mirror may end
+              // the blocked wait, so each is contained independently (rejected
+              // promises included) and the other copy still runs.
+              const notice = decision.notice;
+              for (const deliver of [
+                () => request.onAttention?.(notice),
+                () => request.onUpdate?.(notice, "attention"),
+              ]) {
+                try {
+                  void Promise.resolve(deliver()).catch(() => undefined);
+                } catch {
+                  // Notification delivery cannot fail or end the readiness wait.
+                }
               }
-            }
-          },
-        );
+            },
+          );
+        }
         if (request.signal?.aborted || timedOut || aborted || interruptedByControl || rpc.terminationWasRequested) break;
         const idleRevision = backgroundReadiness.snapshot().revision;
 
         settledGeneration = rpc.settledGeneration;
+        const resumeRevision = rpc.lifecycleRevision;
+        const resumeFinalSettled = rpc.finalSettledGeneration;
         const state = rpcState(await rpc.request("get_state", {}));
         const confirmed = backgroundReadiness.snapshot();
-        if (confirmed.revision !== idleRevision || confirmed.running.length > 0) {
+        if (confirmed.revision !== idleRevision || confirmed.running.length > 0
+          || confirmed.unverifiable.length > 0) {
           request.onUpdate?.("background readiness changed before executor resumption; waiting for the current process groups");
+          continue;
+        }
+        if (rpc.lifecycleRevision !== resumeRevision || rpc.finalSettledGeneration > resumeFinalSettled) {
+          // A turn started, or the executor's own automatic completion turn
+          // settled, while this probe was in flight. That settlement — not a new
+          // inspection prompt — is what must be authenticated next, so a final
+          // automatic turn is never raced by a redundant prompt (#971).
+          request.onUpdate?.("executor activity changed during the readiness probe; re-checking before executor resumption");
+          continue;
+        }
+        if (steeringOutstanding() || rpc.hasLifecycleAfterFinalSettlement
+          || rpc.finalSettledGeneration > authenticatedSettlementGeneration) {
+          // An automatic completion turn already settled during the readiness
+          // poll, or an accepted steering delivery has not settled yet. That
+          // settlement must be authenticated from its own receipt before the
+          // executor is resumed or handed off, so a fallback inspection prompt
+          // never races it; when no automatic turn occurred and steering is
+          // clear, the single inspection prompt below is preserved (#971).
+          request.onUpdate?.("settlement or accepted steering delivery outstanding at background readiness; authenticating before executor resumption");
+          lastSettlementAcknowledged = false;
+          settlementPhase = "re-authentication at background readiness before executor resumption";
+          await waitForAuthenticatedSettlement(authenticatedHintCursor);
+          // Only a settlement past both the pre-background ordinal and the
+          // settlement that answers the latest accepted steer counts as an
+          // automatic post-background turn; the pre-background settlement and a
+          // steered replacement never discharge the pending inspection.
+          clearInspectionAfterAutomaticSettlement();
           continue;
         }
         if (state.isStreaming || state.pendingMessageCount > 0) {
           request.onUpdate?.("background process completed; waiting for the executor's automatic completion turn");
           lastSettlementAcknowledged = false;
+          settlementPhase = "the automatic completion turn after background work";
           await waitForAuthenticatedSettlement(settledGeneration);
-          authenticatedSettlementGeneration = rpc.settledGeneration;
+          clearInspectionAfterAutomaticSettlement();
         } else {
+          // Truly idle after background work with no automatic completion turn:
+          // the existing inspection prompt is preserved. A steering delivery in
+          // flight is waited out first so the prompt never races it (#971).
+          if (steerHandoff.isPending()) {
+            await steerHandoff.wait();
+            continue;
+          }
           request.onUpdate?.("background process completed; resuming executor for final inspection before review");
-          await rpc.request("prompt", { message: backgroundCompletionPrompt });
-          lastSettlementAcknowledged = false;
-          await waitForAuthenticatedSettlement(settledGeneration);
-          authenticatedSettlementGeneration = rpc.settledGeneration;
+          const inspectionBaseline = rpc.finalSettledGeneration;
+          fallbackInspectionSuperseded = false;
+          fallbackInspectionInFlight = true;
+          try {
+            await rpc.request("prompt", { message: backgroundCompletionPrompt });
+            lastSettlementAcknowledged = false;
+            settlementPhase = "the final inspection turn after background work";
+            await waitForAuthenticatedSettlement(settledGeneration);
+            // #971: the supersession decision must wait for a steering delivery
+            // that is still in flight, so its acknowledgement cannot arrive after
+            // the latch was cleared and the inspection requirement dropped.
+            if (steerHandoff.isPending()) await steerHandoff.wait();
+          } finally {
+            fallbackInspectionInFlight = false;
+          }
+          // The adapter's own inspection turn ran and was authenticated, so it
+          // alone discharges the post-background decision — and only while it was
+          // not superseded. A steering replacement that answered the instruction
+          // inspected nothing about the background idle transition, so the
+          // inspection is prompted again rather than handed off (#971).
+          if (!fallbackInspectionSuperseded && authenticatedSettlementGeneration > inspectionBaseline) {
+            backgroundInspectionPending = false;
+          } else {
+            request.onUpdate?.("post-background inspection was superseded; running it again before completion");
+          }
         }
       }
       if (request.signal?.aborted || timedOut || aborted || interruptedByControl || rpc.terminationWasRequested) {
         throw new Error("Pi RPC terminal teardown was requested.");
       }
-      completing = true;
-      const response = await rpc.request("get_last_assistant_text", {});
-      finalText = isRecord(response.data) && typeof response.data.text === "string" ? response.data.text : "";
       if (!lastSettlementAcknowledged) {
         throw new Error("Pi executor completion lacks an acknowledgement for its final settlement.");
       }
     } catch (error) {
-      if (error !== startupSkipped && !timedOut && !aborted && !interruptedByControl) protocolFailure = messageOf(error);
+      if (error !== startupSkipped && !aborted && !interruptedByControl) {
+        if (timedOut) {
+          // #971: a deadline that elapses mid-settlement reports where it
+          // elapsed. The generic timeout outcome is unchanged; this only adds
+          // the actionable phase detail the retained recovery incident carries.
+          appendProtocolFailure(`Pi executor model deadline elapsed while awaiting ${settlementPhase}: ${messageOf(error)}`);
+        } else {
+          protocolFailure = messageOf(error);
+        }
+      }
     } finally {
+      // An interruption that is still awaiting its abort acknowledgement keeps
+      // the transport alive. The model deadline stays armed during the hold, so
+      // this can only delay teardown, never outlive the run's own bound (#971).
+      // The hold itself is bounded independently of that deadline: a child that
+      // never answers `abort` is released by cancellation above or by this bound,
+      // and either path terminates the transport rather than parking teardown.
+      const holdBound = Date.now() + PI_EXECUTOR_INTERRUPTION_HOLD_MS;
+      while (streamingInterruptions.size > 0 && Date.now() < holdBound) {
+        await Promise.race([
+          Promise.all(streamingInterruptions),
+          new Promise<void>((resolvePromise) => {
+            const tick = setTimeout(resolvePromise, 50);
+            tick.unref?.();
+          }),
+        ]);
+      }
+      settlementStop.abort(new PiRpcTerminationRequestedError("Pi RPC settlement polling stopped for terminal teardown."));
       clearInterval(timer);
       request.signal?.removeEventListener("abort", onAbort);
       request.onLiveControl?.(undefined);
@@ -716,6 +1163,32 @@ export class PiExecutorAdapter implements ExecutorAdapter {
     // Pi logs lifecycle hook failures rather than necessarily exiting nonzero.
     // A live-browser settlement receipt must not mask failed terminal cleanup.
     protocolFailure ??= rpc.shutdownFailure;
+    // #971: the accepted settlement observation must still hold after the
+    // stdout drain. A lifecycle record or ShellStart registration that lands
+    // in a later chunk can invalidate the generation the handoff relied on, or
+    // leave ownership that was never reconciled. That is a truthful protocol
+    // failure through the existing recovery path; shutdown and cleanup policy
+    // are unchanged, and any still-live tracked group is reported by the
+    // existing residual-ownership detail below.
+    if (acceptedObservation !== undefined && !timedOut && !aborted && !interruptedByControl) {
+      const drained = backgroundReadiness.snapshot();
+      if (rpc.finalSettledGeneration > acceptedObservation.finalSettled
+        || rpc.lifecycleRevision !== acceptedObservation.lifecycleRevision
+        || rpc.turnInProgress
+        || drained.revision !== acceptedObservation.ownershipRevision) {
+        appendProtocolFailure(
+          `Pi executor activity changed after its final settlement was authenticated (final settlements ${acceptedObservation.finalSettled} -> ${rpc.finalSettledGeneration}, lifecycle revision ${acceptedObservation.lifecycleRevision} -> ${rpc.lifecycleRevision}, background readiness revision ${acceptedObservation.ownershipRevision} -> ${drained.revision}); the authenticated generation no longer evidences completion.`,
+        );
+      }
+    }
+    // #971: the receipt poll must have stopped before its slot is removed, so a
+    // lingering filesystem claim cannot outlive the child it belonged to.
+    if (settlementClaim !== undefined) {
+      const outcome = await waitForPromiseBounded(settlementClaim, PI_EXECUTOR_TERMINAL_CLEANUP_MS);
+      if (outcome.kind === "timeout") {
+        appendProtocolFailure(`Pi executor settlement receipt polling did not stop within ${PI_EXECUTOR_TERMINAL_CLEANUP_MS}ms of terminal cleanup.`);
+      }
+    }
     await removePiSettlementReceipt(settlementBootstrap).catch(() => undefined);
     if (identity) {
       lifecycleCompletion ??= (async () => {
@@ -818,9 +1291,30 @@ export class PiRpc {
   private buffer = "";
   private pending = new Map<string, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }>();
   private settledWaiters: Array<{ after: number; resolve: () => void; reject: (error: Error) => void }> = [];
+  // #971: waits for the child's authoritative final settlement ordinal, so a
+  // signed receipt can be correlated with the event it acknowledges.
+  private finalSettledWaiters: Array<{ after: number; resolve: () => void; reject: (error: Error) => void }> = [];
   private settledCount = 0;
+  // #971: the child's authoritative final-settlement ordinal, counted from the
+  // `agent_settled` lifecycle event alone. `agent_end` fires once per low-level
+  // run and Pi can still auto-retry or start a queued continuation after it, so
+  // it is only a wake-up hint; `agent_settled` is the boundary that corresponds
+  // to the generation the child's extension signs into a settlement receipt.
+  private finalSettledCount = 0;
+  private finalSettledWhileBackgroundBlocked = 0;
+  // Lifecycle revision at the most recent `agent_settled`, so lifecycle activity
+  // after the latest final event is distinguishable from activity that merely
+  // preceded it (#971).
+  private finalSettlementRevision = 0;
+  // The combined wake-hint ordinal (`settledCount`) recorded by the most recent
+  // `agent_settled` itself (#971).
+  private finalSettlementHint = 0;
+  // #971: bumped by every passive lifecycle transition so an asynchronous probe
+  // can prove which observation it actually describes (revision barrier).
+  private lifecycleRevisionCount = 0;
   // Passive turn lifecycle from the event stream alone (no request): a turn
-  // is in progress from its `agent_start`/`turn_start` until `agent_end`.
+  // is in progress from its `agent_start`/`turn_start` until `agent_end` or
+  // `agent_settled`.
   // Used only to keep a blocked-settlement notice quiet while the executor is
   // still working (#596); it never gates settlement.
   private agentTurnActive = false;
@@ -839,6 +1333,7 @@ export class PiRpc {
   private terminationFailures = new Map<NodeJS.Signals, string>();
   private readonly exitPromise: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
   private readonly rootExitPromise: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+  private readonly protocolStop = new AbortController();
   private readonly stdout = new BoundedTextAccumulator(100 * MEBIBYTE);
   private readonly stderr = new BoundedTextAccumulator(16 * MEBIBYTE);
 
@@ -873,8 +1368,7 @@ export class PiRpc {
     const rejectPending = (error: Error): void => {
       for (const pending of this.pending.values()) pending.reject(error);
       this.pending.clear();
-      for (const waiter of this.settledWaiters) waiter.reject(error);
-      this.settledWaiters = [];
+      this.rejectWaiters(error);
     };
     this.rootExitPromise = new Promise((resolvePromise) => {
       const observeRootExit = (code: number | null, signal: NodeJS.Signals | null): void => {
@@ -910,17 +1404,32 @@ export class PiRpc {
     return this.transportFailure;
   }
 
+  /** Stops settlement work outside the transport's own waiter queues. */
+  get protocolSignal(): AbortSignal {
+    return this.protocolStop.signal;
+  }
+
   private failTransport(error: unknown): void {
     const transportError = error instanceof Error ? error : new Error(String(error));
     if (!this.transportFailure) this.transportFailure = transportError;
     for (const pending of this.pending.values()) pending.reject(transportError);
     this.pending.clear();
-    for (const waiter of this.settledWaiters) waiter.reject(transportError);
-    this.settledWaiters = [];
+    this.rejectWaiters(transportError);
   }
 
-  request(type: string, fields: Record<string, unknown>, explicitId?: string): Promise<Record<string, unknown>> {
+  request(
+    type: string,
+    fields: Record<string, unknown>,
+    explicitId?: string,
+    onAccepted?: (finalOrdinal: number) => void,
+  ): Promise<Record<string, unknown>> {
     const id = explicitId ?? `review-gate-${this.nextId++}`;
+    if (this.terminationRequested) {
+      // A request opened after local teardown can never be answered; reject it
+      // with the same local-teardown error the in-flight requests received
+      // instead of registering a waiter on a transport being shut down (#971).
+      return Promise.reject(new PiRpcTerminationRequestedError("Pi RPC process termination was requested."));
+    }
     if (this.exitStatus && !this.proc.stdin?.writable) {
       // Preserve the existing transport diagnostic when ownership publication
       // completes after a normal close has already made stdin unwritable.
@@ -934,7 +1443,18 @@ export class PiRpc {
       return Promise.reject(new Error(`Pi RPC transport failed: ${messageOf(this.transportFailure)}`));
     }
     return new Promise((resolvePromise, reject) => {
-      this.pending.set(id, { resolve: resolvePromise, reject });
+      this.pending.set(id, {
+        resolve: (response) => {
+          // #971: the ACK-time final-settlement ordinal, captured on the parser
+          // line that resolves this request. A caller that samples the ordinal
+          // after awaiting sees whatever the parser already consumed from the
+          // same stdout chunk, which can include the very settlement that
+          // answers this delivery.
+          onAccepted?.(this.finalSettledCount);
+          resolvePromise(response);
+        },
+        reject,
+      });
       if (!this.proc.stdin?.writable) {
         const error = new Error("Pi RPC stdin is not writable.");
         this.pending.delete(id);
@@ -970,8 +1490,37 @@ export class PiRpc {
     return this.terminationRequested;
   }
 
+  /**
+   * Low-level lifecycle-end hint ordinal (`agent_end` and `agent_settled`).
+   * It wakes settlement waits; it is never settlement authority (#971).
+   */
   get settledGeneration(): number {
     return this.settledCount;
+  }
+
+  /**
+   * The child's final-settlement ordinal from `agent_settled` events only
+   * (#971). A verified receipt generation is authority for this same sequence.
+   */
+  get finalSettledGeneration(): number {
+    return this.finalSettledCount;
+  }
+
+  /**
+   * Highest final-settlement ordinal observed while background ownership still
+   * blocked readiness (#971). A settlement at or below this ordinal cannot
+   * evidence the idle transition that follows the last job clearing.
+   */
+  get lastFinalSettledWhileBackgroundBlocked(): number {
+    return this.finalSettledWhileBackgroundBlocked;
+  }
+
+  /**
+   * Passive lifecycle revision, sampled synchronously around an asynchronous
+   * probe to detect a state answer that raced a lifecycle transition (#971).
+   */
+  get lifecycleRevision(): number {
+    return this.lifecycleRevisionCount;
   }
 
   /** Whether the event stream shows a turn in progress (passive; see field). */
@@ -979,8 +1528,35 @@ export class PiRpc {
     return this.agentTurnActive;
   }
 
+  /**
+   * True when lifecycle activity was observed after the most recent
+   * `agent_settled` (#971). A coherent idle probe can still describe a gap
+   * after newer work: an automatic turn may have started and emitted a bare
+   * low-level `agent_end`, clearing the active-turn flag without any final
+   * settlement. Such activity keeps the newest generation unproven, so it must
+   * be settled and authenticated rather than completed over.
+   */
+  get hasLifecycleAfterFinalSettlement(): boolean {
+    return this.lifecycleRevisionCount !== this.finalSettlementRevision;
+  }
+
+  /**
+   * The exact combined wake-hint ordinal recorded when the most recent
+   * `agent_settled` was parsed (#971). It is the only hint ordinal a matched
+   * final event may advance a wait to; the live hint count can already include
+   * low-level ends that no final event has matched yet.
+   */
+  get lastFinalSettlementHint(): number {
+    return this.finalSettlementHint;
+  }
+
   waitForSettled(after = this.settledCount): Promise<void> {
     if (this.settledCount > after) return Promise.resolve();
+    if (this.terminationRequested) {
+      // Local teardown already happened: nothing will settle, and a waiter
+      // opened after it would hang past the adapter's own shutdown (#971).
+      return Promise.reject(new PiRpcTerminationRequestedError("Pi RPC process termination was requested."));
+    }
     if (this.transportFailure) return Promise.reject(this.transportFailure);
     if (this.exitStatus) {
       // The child is already gone; a settlement that never arrived cannot
@@ -988,6 +1564,23 @@ export class PiRpc {
       return Promise.reject(new Error(`Pi RPC exited before protocol completion (${this.exitStatus.code ?? this.exitStatus.signal ?? "unknown"}).`));
     }
     return new Promise((resolvePromise, reject) => this.settledWaiters.push({ after, resolve: resolvePromise, reject }));
+  }
+
+  /**
+   * Wait until the child's `agent_settled` ordinal exceeds `after` (#971).
+   * Same fail-closed transport semantics as `waitForSettled`; unlike that
+   * lifecycle-end hint, this ordinal is the one a receipt can acknowledge.
+   */
+  waitForFinalSettled(after = this.finalSettledCount): Promise<void> {
+    if (this.finalSettledCount > after) return Promise.resolve();
+    if (this.terminationRequested) {
+      return Promise.reject(new PiRpcTerminationRequestedError("Pi RPC process termination was requested."));
+    }
+    if (this.transportFailure) return Promise.reject(this.transportFailure);
+    if (this.exitStatus) {
+      return Promise.reject(new Error(`Pi RPC exited before protocol completion (${this.exitStatus.code ?? this.exitStatus.signal ?? "unknown"}).`));
+    }
+    return new Promise((resolvePromise, reject) => this.finalSettledWaiters.push({ after, resolve: resolvePromise, reject }));
   }
 
   terminate(): void {
@@ -1000,8 +1593,7 @@ export class PiRpc {
     const termination = new PiRpcTerminationRequestedError("Pi RPC process termination was requested.");
     for (const pending of this.pending.values()) pending.reject(termination);
     this.pending.clear();
-    for (const waiter of this.settledWaiters) waiter.reject(termination);
-    this.settledWaiters = [];
+    this.rejectWaiters(termination);
     // On POSIX, the owned process group remains signalable after its leader
     // exits. Windows deliberately refuses to taskkill a dead/reusable root PID.
     const attemptTermination = (signal: NodeJS.Signals): void => {
@@ -1096,6 +1688,26 @@ export class PiRpc {
     };
   }
 
+  /** Fail every outstanding settlement waiter through one path (#971). */
+  private rejectWaiters(error: Error): void {
+    this.protocolStop.abort(error);
+    for (const waiter of this.settledWaiters) waiter.reject(error);
+    this.settledWaiters = [];
+    for (const waiter of this.finalSettledWaiters) waiter.reject(error);
+    this.finalSettledWaiters = [];
+  }
+
+  /** One passive lifecycle end: clears the active-turn flag, advances the
+   *  wake-up hint ordinal, and releases the waiters it satisfies. */
+  private noteLifecycleEnd(): void {
+    this.agentTurnActive = false;
+    this.lifecycleRevisionCount += 1;
+    this.settledCount += 1;
+    const ready = this.settledWaiters.filter((waiter) => waiter.after < this.settledCount);
+    this.settledWaiters = this.settledWaiters.filter((waiter) => waiter.after >= this.settledCount);
+    for (const waiter of ready) waiter.resolve();
+  }
+
   private recordTerminationFailure(failure: string | undefined): void {
     if (!failure) return;
     const signal = failure.startsWith("SIGKILL ") ? "SIGKILL" : "SIGTERM";
@@ -1141,12 +1753,29 @@ export class PiRpc {
         });
       } else if (event.type === "agent_start" || event.type === "turn_start") {
         this.agentTurnActive = true;
+        this.lifecycleRevisionCount += 1;
       } else if (event.type === "agent_end") {
-        this.agentTurnActive = false;
-        this.settledCount += 1;
-        const ready = this.settledWaiters.filter((waiter) => waiter.after < this.settledCount);
-        this.settledWaiters = this.settledWaiters.filter((waiter) => waiter.after >= this.settledCount);
-        for (const waiter of ready) waiter.resolve();
+        // Low-level run end: a wake-up hint only, never a settlement (#971).
+        this.noteLifecycleEnd();
+      } else if (event.type === "agent_settled") {
+        // The child's own settlement boundary. Its extension signed the
+        // matching receipt before this line reached stdout.
+        this.finalSettledCount += 1;
+        // Ownership is sampled at parse time, not when a poll later notices the
+        // idle transition, so a genuine wake turn that settles after the last
+        // job cleared keeps its own ordinal (#971).
+        if (this.backgroundReadiness.snapshot().running.length > 0) {
+          this.finalSettledWhileBackgroundBlocked = this.finalSettledCount;
+        }
+        this.noteLifecycleEnd();
+        this.finalSettlementRevision = this.lifecycleRevisionCount;
+        // The final event is itself a wake hint: record the combined ordinal it
+        // produced so a matched receipt can advance its cursor to exactly this
+        // point rather than to whatever the count happens to be later (#971).
+        this.finalSettlementHint = this.settledCount;
+        const settled = this.finalSettledWaiters.filter((waiter) => waiter.after < this.finalSettledCount);
+        this.finalSettledWaiters = this.finalSettledWaiters.filter((waiter) => waiter.after >= this.finalSettledCount);
+        for (const waiter of settled) waiter.resolve();
       }
     }
   }
@@ -1542,12 +2171,26 @@ function clipOneLine(value: string, maxChars: number): string {
   return single.length <= maxChars ? single : `${single.slice(0, Math.max(0, maxChars - 1))}…`;
 }
 
+/**
+ * Interpret a `get_state` answer as an executor-state sample.
+ *
+ * #971: a successful RPC envelope is not by itself proof of an idle executor.
+ * A sample whose streaming or queued-message fields are missing or malformed
+ * cannot authenticate settlement, block a steering decision, or acknowledge an
+ * interruption, so it fails through the existing protocol/recovery path
+ * instead of defaulting to the permissive idle reading.
+ */
 function rpcState(response: Record<string, unknown>): { isStreaming: boolean; pendingMessageCount: number } {
-  const data = isRecord(response.data) ? response.data : {};
-  return {
-    isStreaming: data.isStreaming === true,
-    pendingMessageCount: typeof data.pendingMessageCount === "number" ? data.pendingMessageCount : 0,
-  };
+  const data = isRecord(response.data) ? response.data : undefined;
+  const isStreaming = data !== undefined && typeof data.isStreaming === "boolean" ? data.isStreaming : undefined;
+  const pendingValue = data?.pendingMessageCount;
+  const pendingMessageCount = Number.isSafeInteger(pendingValue) && (pendingValue as number) >= 0
+    ? pendingValue as number
+    : undefined;
+  if (isStreaming === undefined || pendingMessageCount === undefined) {
+    throw new Error("Pi executor state probe returned no usable streaming or pending-message state; settlement and completion cannot be authenticated.");
+  }
+  return { isStreaming, pendingMessageCount };
 }
 
 /** Normalize native paths without reading the transcript or requiring a fresh file to exist. */

@@ -711,7 +711,7 @@ function rpcEntryBody(captureFile: string): string[] {
     "let input='';process.stdin.setEncoding('utf8');",
     "const out=(v)=>console.log(JSON.stringify(v));",
     "process.stdin.on('data',chunk=>{input+=chunk; for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
-    "if(c.type==='prompt'){out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'research complete'}]}});out({type:'turn_end'});ack();out({type:'agent_end'});}",
+    "if(c.type==='prompt'){out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'research complete'}]}});out({type:'turn_end'});ack();out({type:'agent_end'});out({type:'agent_settled'});}",
     "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:{sessionId,sessionFile,isStreaming:false,pendingMessageCount:0}});" ,
     "else if(c.type==='compact')out({type:'response',id:c.id,command:c.type,success:true,data:{summary:'compacted'}});",
     "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:'research complete'}});",

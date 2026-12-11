@@ -849,3 +849,88 @@ test("recovery — an explicit Claude interrupt with unverified owned shutdown s
     await scenario.cleanup();
   }
 });
+// #971: richer timeout diagnostics must not multiply the retry bucket. Model
+// deadlines that elapsed in different settlement phases are the same incident
+// for `maxSameIncidentRepeats`, while each retained incident keeps its own
+// actionable phase detail.
+test("recovery — model timeouts share one incident bucket across different settlement phases", async () => {
+  const scenario = await startRecoveryScenario("task-timeout-phase-bucket");
+  const { capture, worktree, operation, artifactDir } = scenario;
+  const phases = [
+    "the executor's final settlement event",
+    "the signed settlement acknowledgement",
+    "a coherent idle executor state",
+  ];
+  const turns: number[] = [];
+  try {
+    const result = await runExecutorWithRecovery({
+      adapter: {
+        kind: "fake",
+        model: "fake-model",
+        run: async (request) => {
+          const phase = phases[turns.length % phases.length] ?? "an unknown phase";
+          turns.push(request.turn);
+          return {
+            text: "",
+            session: { adapter: "fake", id: "timeout-phase-session" },
+            stdoutPath: join(artifactDir, "stdout.log"),
+            stderrPath: join(artifactDir, "stderr.log"),
+            code: null,
+            timedOut: true,
+            aborted: false,
+            failure: {
+              category: "protocol",
+              message: `Pi executor model deadline elapsed while awaiting ${phase}: Error: the executor did not settle`,
+            },
+          };
+        },
+      },
+      request: {
+        cwd: worktree.effectiveCwd,
+        artifactDir,
+        workspaceAccess: "workspace-write",
+      },
+      prompt: "Do bounded work.",
+      startingTurn: 3,
+      capture,
+      worktree,
+      taskId: "task-timeout-phase-bucket",
+      title: "Timeout phase bucket task",
+      retryPolicy: {
+        maxRetries: 5,
+        baseDelayMs: 0,
+        maxDelayMs: 0,
+        jitter: false,
+        maxSameIncidentRepeats: 2,
+      },
+      operation,
+    });
+
+    assert.equal(result.status, "failed", JSON.stringify(result.status));
+    assert.equal(
+      turns.length,
+      3,
+      `the shared timeout bucket must stop after the repeat limit, not restart per phase: ${JSON.stringify(turns)}`,
+    );
+    assert.deepEqual(
+      operation.attempts.map((attempt) => attempt.outcome),
+      ["retry", "retry", "failed"],
+      JSON.stringify(operation.attempts.map((attempt) => attempt.outcome)),
+    );
+    const incidents = operation.incidents;
+    assert.equal(incidents.length, 3, JSON.stringify(incidents.map((incident) => incident.cause)));
+    assert.ok(
+      incidents.every((incident) => incident.cause === "timeout" && incident.stage === "executor"),
+      JSON.stringify(incidents.map((incident) => [incident.cause, incident.stage])),
+    );
+    const messages = incidents.map((incident) => incident.message);
+    assert.ok(messages.every((message) => message.startsWith("Executor timed out. ")), JSON.stringify(messages));
+    assert.ok(
+      messages.every((message) => message.includes("deadline elapsed while awaiting")),
+      JSON.stringify(messages),
+    );
+    assert.equal(new Set(messages).size, 3, "each incident keeps its own phase detail");
+  } finally {
+    await scenario.cleanup();
+  }
+});

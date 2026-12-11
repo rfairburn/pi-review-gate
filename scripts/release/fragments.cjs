@@ -8,8 +8,9 @@
 //     non-empty UTF-8 notes directly under `changes/` (`changes/<name>.md`),
 //     including test-only, docs-only, and maintenance changes. It never edits or
 //     removes an existing fragment and never edits CHANGELOG.md directly. The
-//     check compares the tested merge tree with the event base; it does not
-//     predict a build number and never requires a rebase.
+//     check compares the tested merge tree with its verified base (the merge's
+//     first parent, proven on the fetched base branch); it does not predict a
+//     build number and never requires a rebase.
 //
 // Release fold (foldRelease / verifyReleaseFold)
 //   - From an exact main commit `base`, the fold inserts one new
@@ -833,7 +834,7 @@ function expectedBackportTree({ repoRoot, target, n, main }) {
 
 /**
  * Pure local check for pull request CI: the tested tree must equal the
- * expected backport of the event base. Returns { notesSha256 }.
+ * expected backport of the verified base. Returns { notesSha256 }.
  */
 function validateBackportTree({ repoRoot, target, n, base, tree }) {
   const ctx = context(repoRoot);
@@ -850,7 +851,7 @@ function validateBackportTree({ repoRoot, target, n, base, tree }) {
 // ---------------------------------------------------------------------------
 
 /**
- * Compare the tested tree with the event base. Returns
+ * Compare the tested tree with the verified base. Returns
  * { kind: "ordinary" | "backport-candidate", problems, added }.
  * A change that edits CHANGELOG.md or removes/changes an existing fragment is
  * a backport candidate and is never accepted by ordinary validation.

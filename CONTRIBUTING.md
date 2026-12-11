@@ -92,8 +92,17 @@ description — truthful tests only, never fabricated or placeholder results:
   or edit `CHANGELOG.md` directly.
   The fragment must be nonempty, valid UTF-8, and
   plain Markdown that stays inside a build section, so it must not open or
-  close a top-level changelog section. Pull request CI checks the event base
-  tree, not concurrent PRs or changes merged after that check ran.
+  close a top-level changelog section. Pull request CI first proves the exact
+  GitHub synthetic pull request merge and the exact event head, then validates
+  the change against the verified base of that merge: the actual first parent
+  of the synthetic merge commit, proved — together with the event base — to
+  lie on this repository's fetched `main` first-parent history, with the event
+  base at or before that merge base. A missing or mismatched proof fails
+  closed. A stale event base in the payload is not itself a failure, so a
+  valid candidate needs no branch update or extra commit to refresh it, and the
+  branch tip may advance beyond the tested merge base without changing the
+  tested comparison. The comparison is against that verified base, never a
+  moving `main`, concurrent PRs, or changes merged after that check ran.
 - Fragments describe what the change did: code, test-only, docs-only, or
   maintenance. A test-only entry names the test(s) or coverage it changed and
   what changed there (which test, and what it now proves or no longer races)

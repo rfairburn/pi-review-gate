@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { loadReleaseModule, projectRoot } from "./helpers/release-scripts";
 import type { ChangelogModule } from "./helpers/release-scripts";
+import type { FileSpec } from "./helpers/release-fragments-repo";
 import {
   BASE_CHANGELOG,
   blobAt,
@@ -23,11 +24,14 @@ import {
 
 // Tests for the pull request changelog-fragment check
 // (scripts/release/pr-candidate.cjs). The tested tree is the pull request
-// merge commit and is compared with the exact event base: ordinary pull
-// requests add fragments (no build-number prediction, no rebase needed), and
-// CHANGELOG.md edits or fragment removals are accepted only as the release
-// workflow's own exact bot backport of a published immutable release whose
-// fold provenance verifies through the real shared helper. GitHub metadata is
+// merge commit and is compared with its verified base — the merge's first
+// parent, proven on the exact fetched `refs/remotes/origin/main` first-parent
+// history, which is what GitHub merged into even when the event payload still
+// reports an older base SHA: ordinary pull requests add fragments (no
+// build-number prediction, no rebase needed), and CHANGELOG.md edits or
+// fragment removals are accepted only as the release workflow's own exact bot
+// backport of a published immutable release whose fold provenance verifies
+// through the real shared helper. GitHub metadata is
 // a deterministic read-only fake; no network, no remote mutation.
 
 const SCRIPT = join(projectRoot(), "scripts", "release", "pr-candidate.cjs");
@@ -51,6 +55,7 @@ const fragments = loadReleaseModule<{
   foldRelease(o: { repoRoot: string; base: string; n: number }): { target: string; notesSha256: string } | null;
   expectedBackportTree(o: { repoRoot: string; target: string; n: number; main: string }): { tree: string };
   verifyLandedBackport(o: { repoRoot: string; target: string; n: number; main: string }): boolean;
+  validateBackportTree(o: { repoRoot: string; target: string; n: number; base: string; tree: string }): { notesSha256: string };
   verifyReleaseFold(o: { repoRoot: string; base: string; target: string; n: number }): { notesSha256: string };
 }>("fragments.cjs");
 const changelog = loadReleaseModule<ChangelogModule>("changelog.cjs");
@@ -71,6 +76,26 @@ function writer(): Writer {
   return { text: "", write(chunk: string) { this.text += chunk; return true; } };
 }
 
+// maintainerPr()'s pull request number: the exact merge ref this event's
+// checkout must carry.
+const PR_NUMBER = 7;
+
+interface Runner {
+  sha?: string | null;
+  ref?: string | null;
+}
+
+// The runner identity a real pull_request run carries: its own event commit
+// (the synthetic merge) on this pull request's merge ref.
+function runnerEnv(root: string, runner: Runner = {}): Record<string, string> {
+  const env: Record<string, string> = {};
+  const sha = runner.sha === undefined ? git(root, "rev-parse", "HEAD") : runner.sha;
+  const ref = runner.ref === undefined ? `refs/pull/${PR_NUMBER}/merge` : runner.ref;
+  if (sha !== null) env.GITHUB_SHA = sha;
+  if (ref !== null) env.GITHUB_REF = ref;
+  return env;
+}
+
 function prEvent(baseSha: string, headSha: string, overrides: { baseRef?: string; baseRepo?: string; headRepo?: string; pr?: Record<string, unknown> } = {}) {
   return {
     pull_request: {
@@ -82,15 +107,22 @@ function prEvent(baseSha: string, headSha: string, overrides: { baseRef?: string
 }
 
 // Point HEAD of the synthetic checkout at the merge of `head` into `base`,
-// as the pull_request checkout does. Returns the merge commit.
-function checkoutMerge(root: string, base: string, head: string): string {
+// as the pull_request checkout does, and pin the exact fetched base-branch ref
+// to `originMain` (the base itself unless a fixture needs a main tip that has
+// advanced past it). Returns the merge commit.
+function checkoutMerge(root: string, base: string, head: string, originMain = base): string {
+  pinOriginMain(root, originMain);
   const tree = git(root, "merge-tree", "--write-tree", base, head);
   const merge = commitTree(root, tree, [base, head], `Merge ${head} into ${base}`);
   git(root, "update-ref", "refs/heads/main", merge);
   return merge;
 }
 
-async function runCheck(root: string, event: unknown, options: { token?: string; fetchImpl?: unknown } = {}) {
+function pinOriginMain(root: string, sha: string): void {
+  git(root, "update-ref", "refs/remotes/origin/main", sha);
+}
+
+async function runCheck(root: string, event: unknown, options: { token?: string; fetchImpl?: unknown; runner?: Runner } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "release-pr-candidate-event-"));
   try {
     const eventPath = join(dir, "event.json");
@@ -100,7 +132,7 @@ async function runCheck(root: string, event: unknown, options: { token?: string;
     let status: number;
     try {
       status = await prc.runPullRequestCheck({
-        env: { GITHUB_EVENT_NAME: "pull_request", GITHUB_EVENT_PATH: eventPath, GITHUB_TOKEN: options.token },
+        env: { GITHUB_EVENT_NAME: "pull_request", GITHUB_EVENT_PATH: eventPath, GITHUB_TOKEN: options.token, ...runnerEnv(root, options.runner) },
         repoRoot: root,
         fetchImpl: options.fetchImpl ?? (() => { throw new Error("unexpected API call"); }),
         stdout,
@@ -116,15 +148,22 @@ async function runCheck(root: string, event: unknown, options: { token?: string;
   }
 }
 
-function runCli(cwd: string, opts: { eventName?: string; event?: unknown }) {
+function runCli(cwd: string, opts: { eventName?: string; event?: unknown; runner?: Runner }) {
   const dir = mkdtempSync(join(tmpdir(), "release-pr-candidate-run-"));
   try {
     const eventPath = join(dir, "event.json");
     if (opts.event !== undefined) writeFileSync(eventPath, JSON.stringify(opts.event));
+    // A real GitHub Actions runner environment already carries GITHUB_SHA and
+    // GITHUB_REF. Drop them from the inherited environment first, so a null
+    // override really leaves the key absent instead of inheriting the runner's
+    // own values and reporting a mismatch instead of missing provenance.
+    const inherited = cleanEnv();
+    delete inherited.GITHUB_SHA;
+    delete inherited.GITHUB_REF;
     const res = spawnSync(process.execPath, [SCRIPT], {
       cwd,
       encoding: "utf8",
-      env: { ...cleanEnv(), GITHUB_EVENT_NAME: opts.eventName ?? "pull_request", GITHUB_EVENT_PATH: eventPath, GITHUB_TOKEN: "" },
+      env: { ...inherited, GITHUB_EVENT_NAME: opts.eventName ?? "pull_request", GITHUB_EVENT_PATH: eventPath, GITHUB_TOKEN: "", ...runnerEnv(cwd, opts.runner) },
     });
     return { status: res.status ?? -1, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
   } finally {
@@ -177,7 +216,7 @@ test("malformed SHAs, a missing payload, or a non-merge checkout fail closed", (
     // HEAD is the pull request head itself, not the tested merge.
     const notMerge = runCli(root, { event: prEvent(base, head) });
     assert.equal(notMerge.status, 1);
-    assert.match(notMerge.stderr, /is not the merge of the event head/);
+    assert.match(notMerge.stderr, /is not an exact two-parent merge/);
   });
 });
 
@@ -193,7 +232,7 @@ test("an ordinary pull request behind main validates its new fragment without a 
     checkoutMerge(root, newMain, head);
     const res = runCli(root, { event: prEvent(newMain, head) });
     assert.equal(res.status, 0, res.stderr);
-    assert.match(res.stdout, /1 new changelog fragment\(s\) validated against the event base \(changes\/898-feature-c\.md\)/);
+    assert.match(res.stdout, /1 new changelog fragment\(s\) validated against the verified base \(changes\/898-feature-c\.md\)/);
   });
 });
 
@@ -272,6 +311,270 @@ test("editing an existing fragment or CHANGELOG.md is never accepted as an ordin
     const res2 = await runCheck(root, prEvent(base, direct), { token: "t" });
     assert.equal(res2.status, 1);
     assert.match(res2.stderr, /direct CHANGELOG\.md edits are not allowed/);
+  });
+});
+
+// --- Stale event base metadata (issue #981) ----------------------------------
+
+interface StaleBase {
+  eventBase: string;
+  base: string;
+  tip: string;
+  head: string;
+  merge: string;
+}
+
+// The shape GitHub produced for PR #973: the event reports `main` at A while
+// the synthetic merge it checked out has first parent B — a newer `main`
+// commit — and second parent the exact event head. `main` then advanced past B,
+// so the fetched ref's tip is a third commit and the candidate base is proven
+// without requiring it to be current.
+function staleBaseFixture(root: string, headFiles: Record<string, FileSpec>): StaleBase {
+  const eventBase = commitFiles(root, { "CHANGELOG.md": BASE_CHANGELOG, "README.md": "readme\n", "changes/a.md": A }, "A");
+  const head = commitFiles(root, headFiles, "pull request head based on A");
+  git(root, "update-ref", "refs/heads/main", eventBase);
+  git(root, "reset", "-q", "--hard", eventBase);
+  const base = commitFiles(root, { "changes/970-late.md": B, "src/late.ts": "late\n" }, "B merged after the event was computed");
+  const tip = commitFiles(root, { "changes/c.md": C }, "main tip advanced past B");
+  const merge = checkoutMerge(root, base, head, tip);
+  return { eventBase, base, tip, head, merge };
+}
+
+test("an event base older than the merge's first parent validates the tree CI tested", async () => {
+  await withRepoAsync(async (root) => {
+    const f = staleBaseFixture(root, { "changes/981-stale-base.md": B, "src/feature.ts": "x\n" });
+    const res = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, new RegExp(`validating against the verified base ${f.base}, proven on the first-parent history of refs/remotes/origin/main \\(${f.tip}\\)`));
+    assert.match(res.stdout, /1 new changelog fragment\(s\) validated against the verified base \(changes\/981-stale-base\.md\)/);
+    // Stale metadata is an ordinary required test: no API call is added.
+    const offline = await runCheck(root, prEvent(f.eventBase, f.head), { fetchImpl: UNEXPECTED_API });
+    assert.equal(offline.status, 0, offline.stderr);
+    assert.doesNotMatch(offline.stderr, /unexpected API call/);
+  });
+});
+
+test("the verified base, not the stale event base, is what fragments are compared with", () => {
+  withRepo((root) => {
+    // The head adds the very fragment B itself introduced, byte for byte.
+    // Measured against the event base A that path is a brand-new fragment; measured
+    // against the verified base B it is already there, so the candidate has no
+    // fragment of its own and is refused. Only B being the base can tell these
+    // apart, and the identical head against its own matching base passes.
+    const f = staleBaseFixture(root, { "changes/970-late.md": B, "src/feature.ts": "x\n" });
+    const stale = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    assert.equal(stale.status, 1, stale.stdout);
+    assert.match(stale.stderr, /add a changelog fragment changes\/<name>\.md/);
+    // Matching-base control: the same tested merge against A is an ordinary
+    // addition of that same path.
+    checkoutMerge(root, f.eventBase, f.head);
+    const matching = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    assert.equal(matching.status, 0, matching.stderr);
+    assert.match(matching.stdout, /1 new changelog fragment\(s\) validated/);
+  });
+});
+
+test("an invalid ordinary candidate still fails in the stale event base scenario", () => {
+  withRepo((root) => {
+    const missing = staleBaseFixture(root, { "src/feature.ts": "x\n" });
+    const noFragment = runCli(root, { event: prEvent(missing.eventBase, missing.head) });
+    assert.equal(noFragment.status, 1, noFragment.stdout);
+    assert.match(noFragment.stderr, /add a changelog fragment changes\/<name>\.md/);
+  });
+  withRepo((root) => {
+    const unsafe = staleBaseFixture(root, { "changes/981-unsafe.md": "- note <details>\n" });
+    const bad = runCli(root, { event: prEvent(unsafe.eventBase, unsafe.head) });
+    assert.equal(bad.status, 1, bad.stdout);
+    assert.match(bad.stderr, /raw HTML/);
+  });
+  withRepo((root) => {
+    const direct = staleBaseFixture(root, { "CHANGELOG.md": `${BASE_CHANGELOG}\n- direct edit\n`, "changes/981-note.md": C });
+    const edited = runCli(root, { event: prEvent(direct.eventBase, direct.head) });
+    assert.equal(edited.status, 1, edited.stdout);
+    assert.match(edited.stderr, /direct CHANGELOG\.md edits are not allowed/);
+  });
+});
+
+test("missing or mismatched runner provenance fails closed", () => {
+  withRepo((root) => {
+    const f = staleBaseFixture(root, { "changes/981-runner.md": B });
+    const event = prEvent(f.eventBase, f.head);
+    const expectFail = (runner: Runner, pattern: RegExp) => {
+      const res = runCli(root, { event, runner });
+      assert.equal(res.status, 1, res.stdout);
+      assert.match(res.stderr, pattern);
+    };
+    expectFail({ sha: null }, /runner GITHUB_SHA is missing or malformed/);
+    expectFail({ sha: "" }, /runner GITHUB_SHA is missing or malformed/);
+    expectFail({ sha: "main" }, /runner GITHUB_SHA is missing or malformed/);
+    expectFail({ sha: f.base }, /is not the runner's exact commit/);
+    expectFail({ ref: null }, /not the exact pull request merge ref/);
+    expectFail({ ref: "" }, /not the exact pull request merge ref/);
+    expectFail({ ref: "refs/heads/main" }, /not the exact pull request merge ref/);
+    expectFail({ ref: `refs/pull/${PR_NUMBER}/head` }, /not the exact pull request merge ref/);
+    expectFail({ ref: `refs/pull/${PR_NUMBER + 1}/merge` }, /not the exact pull request merge ref/);
+    // The merge ref is derived from the event's own pull request number, which
+    // must be a real positive integer before any ref is compared.
+    for (const number of [undefined, null, 0, -7, "7", 1.5]) {
+      const res = runCli(root, { event: prEvent(f.eventBase, f.head, { pr: { number } }) });
+      assert.equal(res.status, 1, res.stdout);
+      assert.match(res.stderr, /pull request number is missing or not a positive integer/);
+    }
+  });
+});
+
+test("a wrong head, merge shape, or missing fetched branch fails closed", () => {
+  withRepo((root) => {
+    const f = staleBaseFixture(root, { "changes/981-shape.md": B });
+    const wrongHead = runCli(root, { event: prEvent(f.eventBase, f.base) });
+    assert.equal(wrongHead.status, 1, wrongHead.stdout);
+    assert.match(wrongHead.stderr, /second parent .* is not the exact event head/);
+
+    // The head itself, not a merge: one parent.
+    git(root, "update-ref", "refs/heads/main", f.head);
+    const single = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    assert.equal(single.status, 1, single.stdout);
+    assert.match(single.stderr, /is not an exact two-parent merge \(found 1\)/);
+
+    // Three parents is not a pull request merge either.
+    const triple = commitTree(root, treeOf(root, f.merge), [f.base, f.head, f.tip], "three-parent merge");
+    git(root, "update-ref", "refs/heads/main", triple);
+    const three = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    assert.equal(three.status, 1, three.stdout);
+    assert.match(three.stderr, /is not an exact two-parent merge \(found 3\)/);
+
+    // Back to the exact merge, then drop the fetched base-branch ref while
+    // local main still points at the merge: never a local-branch fallback.
+    git(root, "update-ref", "refs/heads/main", f.merge);
+    git(root, "update-ref", "-d", "refs/remotes/origin/main");
+    assert.notEqual(git(root, "rev-parse", "--verify", "refs/heads/main"), "", "local main is still present");
+    const noRef = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    assert.equal(noRef.status, 1, noRef.stdout);
+    assert.match(noRef.stderr, /refs\/remotes\/origin\/main is absent from the tested checkout/);
+
+    // The exact name must be a direct fetched ref, not an alias for local main,
+    // whose own first-parent chain already carries B and A.
+    git(root, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/main");
+    const symbolic = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    assert.equal(symbolic.status, 1, symbolic.stdout);
+    assert.match(symbolic.stderr, /refs\/remotes\/origin\/main is a symbolic ref/);
+    git(root, "symbolic-ref", "--delete", "refs/remotes/origin/main");
+
+    // A ref in another namespace with the same short name is not the fetched
+    // branch ref, even when it stores the very tip the check wanted.
+    git(root, "update-ref", "refs/heads/origin/main", f.tip);
+    git(root, "update-ref", "refs/tags/remotes/origin/main", f.tip);
+    git(root, "update-ref", "refs/notes/remotes/origin/main", f.tip);
+    const substitute = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    assert.equal(substitute.status, 1, substitute.stdout);
+    assert.match(substitute.stderr, /refs\/remotes\/origin\/main is absent from the tested checkout/);
+
+    // Nor is the exact ref name when it stores a tag object that peels to a
+    // commit: only a commit is base-branch evidence.
+    git(root, "tag", "-a", "-m", "fixture tag", "origin-tip", f.tip);
+    git(root, "update-ref", "refs/remotes/origin/main", git(root, "rev-parse", "refs/tags/origin-tip"));
+    const tagRef = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    assert.equal(tagRef.status, 1, tagRef.stdout);
+    assert.match(tagRef.stderr, /refs\/remotes\/origin\/main does not store a commit \(found "tag"\)/);
+
+    // Control: the same ref storing the commit is accepted again.
+    git(root, "update-ref", "refs/remotes/origin/main", f.tip);
+    const restored = runCli(root, { event: prEvent(f.eventBase, f.head) });
+    assert.equal(restored.status, 0, restored.stderr);
+  });
+});
+
+test("the base relationship is proven on first-parent history, in the right direction", () => {
+  withRepo((root) => {
+    const f = staleBaseFixture(root, { "changes/981-chain.md": B });
+    // Wrong direction: the event base is newer than the merge's first parent.
+    const newer = runCli(root, { event: prEvent(f.tip, f.head) });
+    assert.equal(newer.status, 1, newer.stdout);
+    assert.match(newer.stderr, /event base .* is newer than the tested merge's first parent/);
+    // An event base that is not on the branch at all.
+    const offChain = commitTree(root, treeOf(root, f.eventBase), [f.eventBase], "off-chain commit");
+    const unknownBase = runCli(root, { event: prEvent(offChain, f.head) });
+    assert.equal(unknownBase.status, 1, unknownBase.stdout);
+    assert.match(unknownBase.stderr, /event base .* is not on the first-parent history/);
+  });
+  withRepo((root) => {
+    // A candidate base that is reachable from the fetched tip but never a first
+    // parent: main merged the side branch, so generic ancestry would accept it.
+    const a = commitFiles(root, { "CHANGELOG.md": BASE_CHANGELOG, "README.md": "readme\n", "changes/a.md": A }, "A");
+    const head = commitFiles(root, { "changes/981-side.md": C }, "pull request head based on A");
+    git(root, "update-ref", "refs/heads/main", a);
+    git(root, "reset", "-q", "--hard", a);
+    const side = commitTree(root, git(root, "merge-tree", "--write-tree", a, head), [a], "side branch commit");
+    const tip = commitTree(root, git(root, "merge-tree", "--write-tree", a, side), [a, side], "main merged the side branch");
+    assert.equal(git(root, "merge-base", "--is-ancestor", side, tip), "", "the side commit is reachable from the fetched tip");
+    pinOriginMain(root, tip);
+    const merge = commitTree(root, git(root, "merge-tree", "--write-tree", side, head), [side, head], "merge into a side branch commit");
+    git(root, "update-ref", "refs/heads/main", merge);
+    const res = runCli(root, { event: prEvent(a, head) });
+    assert.equal(res.status, 1, res.stdout);
+    assert.match(res.stderr, /first parent .* is not on the first-parent history of refs\/remotes\/origin\/main/);
+  });
+});
+
+// The release workflow's own b5 backport in that same stale-metadata shape. The
+// fold ran at A; main then advanced to B with a late fragment and a source file
+// before the backport merged, so only the verified base B yields the expected
+// whole tree — A's own expected tree is a different tree.
+function staleBackportFixture(root: string): StaleBase & { release: string } {
+  const eventBase = commitFiles(root, { "CHANGELOG.md": BASE_CHANGELOG, "README.md": "readme\n", "changes/a.md": A }, "A");
+  const folded = fragments.foldRelease({ repoRoot: root, base: eventBase, n: 5 });
+  assert.ok(folded);
+  const base = commitFiles(root, { "changes/970-late.md": B, "src/late.ts": "late\n" }, "B: main advanced after the fold");
+  const head = commitTree(root, fragments.expectedBackportTree({ repoRoot: root, target: folded.target, n: 5, main: base }).tree, [base], "backport b5");
+  const tip = commitFiles(root, { "changes/c.md": C }, "main tip advanced past B");
+  const merge = checkoutMerge(root, base, head, tip);
+  return { release: folded.target, eventBase, base, tip, head, merge };
+}
+
+test("the exact proven backport passes on a stale event base and is validated against B", async () => {
+  await withRepoAsync(async (root) => {
+    const f = staleBackportFixture(root);
+    const { record, manifestBytes } = publishedRelease(root, f.release);
+    const fetchImpl = provenanceFetch(f.release, record, manifestBytes);
+    const ok = await runCheck(root, botEvent(f.eventBase, f.head), { token: "t", fetchImpl });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stdout, new RegExp(`validating against the verified base ${f.base}, proven on the first-parent history of refs/remotes/origin/main \\(${f.tip}\\)`));
+    assert.match(ok.stdout, /whole-tree backport of the verified base/);
+    // The same tested tree is not the expected backport of the stale event
+    // base: B's own late fragment and file are what make the trees agree.
+    const tested = git(root, "rev-parse", "HEAD^{tree}");
+    assert.equal(tested, treeOf(root, f.head));
+    assert.throws(
+      () => fragments.validateBackportTree({ repoRoot: root, target: f.release, n: 5, base: f.eventBase, tree: tested }),
+      /does not equal the expected b5 backport/,
+    );
+  });
+});
+
+test("a bot backport carrying the stale event base's whole tree fails closed", async () => {
+  await withRepoAsync(async (root) => {
+    const f = staleBackportFixture(root);
+    const { record, manifestBytes } = publishedRelease(root, f.release);
+    // A plausible b5 backport computed from the stale event base A: it drops
+    // everything only B introduced, so it is A's exact expected tree.
+    const expected = fragments.expectedBackportTree({ repoRoot: root, target: f.release, n: 5, main: f.base }).tree;
+    git(root, "read-tree", expected);
+    git(root, "update-index", "--force-remove", "src/late.ts");
+    git(root, "update-index", "--force-remove", "changes/970-late.md");
+    const staleTree = git(root, "write-tree");
+    git(root, "read-tree", "HEAD");
+    assert.equal(staleTree, fragments.expectedBackportTree({ repoRoot: root, target: f.release, n: 5, main: f.eventBase }).tree);
+    const wrongHead = commitTree(root, staleTree, [f.base], "b5 backport carrying the stale event base's whole tree");
+    checkoutMerge(root, f.base, wrongHead, f.tip);
+    const res = await runCheck(root, botEvent(f.eventBase, wrongHead), { token: "t", fetchImpl: provenanceFetch(f.release, record, manifestBytes) });
+    assert.equal(res.status, 1, res.stdout);
+    assert.match(res.stderr, /does not equal the expected b5 backport/);
+    // Matching-base control: that very tree is the exact proven backport of A,
+    // so the refusal above can only come from validating against B.
+    checkoutMerge(root, f.eventBase, wrongHead, f.eventBase);
+    const matching = await runCheck(root, botEvent(f.eventBase, wrongHead), { token: "t", fetchImpl: provenanceFetch(f.release, record, manifestBytes) });
+    assert.equal(matching.status, 0, matching.stderr);
+    assert.match(matching.stdout, /whole-tree backport of the verified base/);
   });
 });
 
@@ -366,7 +669,7 @@ test("the release bot's exact backport passes only with verified immutable fold 
     const fetchImpl = provenanceFetch(release, record, manifestBytes);
     const ok = await runCheck(root, botEvent(base, head), { token: "t", fetchImpl });
     assert.equal(ok.status, 0, ok.stderr);
-    assert.match(ok.stdout, /release bot backport of published b5 .* with verified fold provenance validated as the exact whole-tree backport/);
+    assert.match(ok.stdout, /release bot backport of published b5 .* with verified fold provenance validated as the exact whole-tree backport of the verified base/);
     assert.ok(fetchImpl.calls.every((c) => c.method === "GET"), "read-only");
     assert.ok(fetchImpl.calls.some((c) => c.url.endsWith("/releases/assets/66")), "provenance asset was verified");
     assert.ok(!fetchImpl.calls.some((c) => c.url.includes("/collaborators/")), "no maintainer role lookup");
@@ -419,7 +722,7 @@ test("human-authored, lookalike, fork, wrong-branch, wrong-head, or closed backp
     await expectFail(botEvent(base, head, { ref: "refs/heads/backport/b5" }), /head branch is not backport\/b5/);
     await expectFail(botEvent(base, head, { state: "closed" }), /not open/);
     await expectFail(botEvent(base, head, { headRepo: "fork/pi-review-gate" }), /external pull requests never qualify/);
-    await expectFail(botEvent(base, head, { headSha: base }), /is not the merge of the event head/);
+    await expectFail(botEvent(base, head, { headSha: base }), /is not the exact event head/);
   });
 });
 

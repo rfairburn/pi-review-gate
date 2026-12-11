@@ -465,6 +465,15 @@ release and provenance, and compares the entire tested merge tree with the
 expected backport. An extra file change, a different released section, or a
 changed consumed fragment blocks the PR.
 
+The ordinary-PR fragment check compares against the verified base of the
+exact merge it tested — the actual first parent of the synthetic pull request
+merge commit, proved to sit on fetched `main` first-parent history — rather
+than the event payload's base, so a stale event base never blocks an
+otherwise valid candidate (see
+[Documentation and changelog](../CONTRIBUTING.md#documentation-and-changelog)).
+The bot's checks above, including its whole-tree comparison and its immutable
+provenance verification, are unchanged.
+
 GitHub requires a maintainer to select **Approve workflows to run** to start
 CI for a PR opened with `GITHUB_TOKEN`. That is separate from approving the
 PR itself. The maintainer reviews and approves the exact head and may

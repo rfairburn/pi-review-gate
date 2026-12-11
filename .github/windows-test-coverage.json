@@ -898,8 +898,25 @@
       "via": "tests/helpers/session-host-native-row-lifecycle.ts"
     },
     "tests/session-host-launch.test.ts": {
-      "triage": "c",
-      "reason": "POSIX mode, 0700 or symlink cases skip on win32 (often together with getuid() === 0)."
+      "triage": "a",
+      "reason": "Four resolveNativePi cases run real shell-free host-Node version probes natively: bare-name PATH resolution through the host PATH delimiter, an explicit Node CLI entry accepted by the positive Node-entry gate, the fail-closed exit-3/garbage/8 KiB-limit/10-second-timeout diagnostics, and the pinned 1.0.4 minimum refusal. Only these four titles are scheduled: the file's independent POSIX chmod/symlink and getuid cases still skip on win32.",
+      "nativeCases": [
+        "resolveNativePi resolves a PATH pi by bare filename without shell interpretation",
+        "resolveNativePi accepts an explicit actual Node Pi CLI entry path",
+        "resolveNativePi fails closed on exit failure, garbage version, oversize output, and timeout",
+        "resolveNativePi enforces the pinned 1.0.4 minimum with no old-compatibility scaffold"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^resolveNativePi resolves a PATH pi by bare filename without shell interpretation$",
+            "^resolveNativePi accepts an explicit actual Node Pi CLI entry path$",
+            "^resolveNativePi fails closed on exit failure, garbage version, oversize output, and timeout$",
+            "^resolveNativePi enforces the pinned 1[.]0[.]4 minimum with no old-compatibility scaffold$"
+          ]
+        }
+      ]
     },
     "tests/session-host-launcher-posix-native-acceptance.test.ts": {
       "triage": "c",

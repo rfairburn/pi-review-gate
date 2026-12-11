@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, closeSync as fsCloseSync, constants as fsFlags, existsSync, fstatSync, lstatSync, mkdirSync as fsMkdirSync, openSync as fsOpenSync, readdirSync, realpathSync, rmSync as fsRmSync, rmdirSync as fsRmdirSync, symlinkSync as fsSymlinkSync, unlinkSync as fsUnlinkSync, writeFileSync as fsWriteFileSync } from "node:fs";
 import { chmod, lstat, mkdir as fsMkdir, mkdtemp, open as fsOpen, readdir, readFile, realpath, rename as fsRename, rm as fsRm, stat, symlink as fsSymlink, writeFile as fsWriteFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { createRequire } from "node:module";
 import test, { afterEach } from "node:test";
@@ -61,6 +61,18 @@ interface PiFixture {
  */
 const fixtureBase = disposableFixtureBase();
 
+/**
+ * Positive Node-entry marker for the fake pi fixtures. On POSIX this is the
+ * real Node CLI form: the shebang names this test process's own Node entry.
+ * On Windows the shebang line is never executed — the version probe runs the
+ * JS entry through the host Node (`process.execPath <file> --version`) — so
+ * there the line carries the standard '#!/usr/bin/env node' spelling, the
+ * exact positive Node-entry form the production gate accepts on every
+ * platform. A backslash- or space-bearing execPath spelling can never be the
+ * exact bare `node` basename that gate requires.
+ */
+const nodeEntryShebang = process.platform === "win32" ? "#!/usr/bin/env node" : `#!${process.execPath}`;
+
 async function makePiFixture(
   version: string,
   prefix = "pi-native-host",
@@ -69,8 +81,10 @@ async function makePiFixture(
   const root = await makeFixtureRoot(prefix, `native Pi fixture ${prefix}`);
   const bin = join(root, "bin");
   await mkdir(bin, { recursive: true });
-  // All fake pi executables are controlled Node-entry fixtures with an
-  // execPath shebang (the real Node CLI form): no node entry is required on
+  // All fake pi executables are controlled positive Node-entry fixtures:
+  // POSIX carries the execPath shebang (the real Node CLI form), Windows
+  // carries the never-executed standard env Node marker because the probe
+  // runs the JS entry through the host Node. No node entry is required on
   // the fake PATH, and none of these fixtures claims real native Pi runtime
   // compatibility — they only print the exact Pi version/handler behavior
   // each test needs.
@@ -86,7 +100,7 @@ async function makePiFixture(
           // lingers. No cleanup claim is made for arbitrary custom wrappers.
           ? "setTimeout(() => {}, 60000);\n"
           : `process.stdout.write('pi ${version}\\n');\n`;
-  await writeFile(join(bin, "pi"), `#!${process.execPath}\n${output}`, "utf8");
+  await writeFile(join(bin, "pi"), `${nodeEntryShebang}\n${output}`, "utf8");
   await chmod(join(bin, "pi"), 0o755);
   return { root, bin };
 }
@@ -869,7 +883,7 @@ function baseOptions(
 
 test("resolveNativePi resolves a PATH pi by bare filename without shell interpretation", async (t) => {
   const fixture = await makePiFixture("1.0.4");
-  const resolved = resolveNativePi({ executable: "pi", env: { PATH: `${fixture.bin}:/nonexistent` } });
+  const resolved = resolveNativePi({ executable: "pi", env: { PATH: `${fixture.bin}${delimiter}/nonexistent` } });
   assert.equal(resolved.version, "1.0.4");
   assert.ok(resolved.file.startsWith(fixture.bin), "resolved file should come from the searched PATH entry");
   assert.ok(resolved.file !== "pi" && resolve(resolved.file) === resolved.file, "file must be absolute (cwd independent)");
@@ -906,7 +920,7 @@ test("resolveNativePi accepts an explicit actual Node Pi CLI entry path", async 
   const customDir = join(fixture.root, "custom-pi");
   await mkdir(customDir, { recursive: true });
   const explicit = join(customDir, "pi");
-  await writeFile(explicit, `#!${process.execPath}\nprocess.stdout.write('pi 1.0.4\\n');\n`, "utf8");
+  await writeFile(explicit, `${nodeEntryShebang}\nprocess.stdout.write('pi 1.0.4\\n');\n`, "utf8");
   await chmod(explicit, 0o755);
   const resolved = resolveNativePi({ executable: explicit, env: { PATH: "/nonexistent" } });
   assert.equal(resolved.file, explicit);
@@ -967,7 +981,7 @@ test("resolveNativePi fails closed on exit failure, garbage version, oversize ou
   for (const [behavior, pattern] of cases) {
     const fixture = await makePiFixture("1.0.4", "pi-native-host-probe", behavior);
     try {
-      resolveNativePi({ executable: "pi", env: { PATH: `${fixture.bin}:${process.env.PATH}` } });
+      resolveNativePi({ executable: "pi", env: { PATH: `${fixture.bin}${delimiter}${process.env.PATH}` } });
       assert.fail(`expected failure for behavior ${behavior}`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -981,7 +995,7 @@ test("resolveNativePi fails closed on exit failure, garbage version, oversize ou
 test("resolveNativePi enforces the pinned 1.0.4 minimum with no old-compatibility scaffold", async (t) => {
   const fixture = await makePiFixture("1.0.3");
   assert.throws(
-    () => resolveNativePi({ executable: "pi", env: { PATH: `${fixture.bin}:${process.env.PATH}` } }),
+    () => resolveNativePi({ executable: "pi", env: { PATH: `${fixture.bin}${delimiter}${process.env.PATH}` } }),
     (error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       return /requires Pi 1\.0\.4 or newer|found 1\.0\.3/.test(message);

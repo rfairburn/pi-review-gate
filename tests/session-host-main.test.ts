@@ -9227,7 +9227,7 @@ test("the owner-side Create provider reports unconfirmed when no usable row came
 test("a remote create crosses real TLS into Main's real manager and publishes the launched child", async (t) => {
   const root = makeMainTestDirectory("main-remote-create");
   const fixture = makeMainAdapterPackageFixture(root);
-  const socketRoot = realpathSync(mkdtempSync(join(tmpdir(), "prg-remote-create-")));
+  const socketRoot = realpathSync(mkdtempSync(join(tmpdir(), "prg-rc-")));
   const broker = await createStatusBroker({ socketRoot });
   const spawned: AdapterSpawnedPty[] = [];
   const managers: InstanceManager[] = [];

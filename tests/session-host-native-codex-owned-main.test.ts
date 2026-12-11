@@ -65,7 +65,7 @@ const RPC_ALL_SUPPORT: NativeStatusSupportMap = Object.freeze({
 const ownedRoots = new Set<string>();
 
 function makeSocketRoot(): string {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "prg-owned-main-")));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "prg-om-")));
   ownedRoots.add(root);
   return root;
 }

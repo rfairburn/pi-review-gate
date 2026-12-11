@@ -824,19 +824,27 @@ test("a wait is bound to its own Auto attempt and is never adopted by the next s
 		port,
 		autoReconnect: true,
 		autoReconnectDelaysMs: [400, 400, 400],
-		wrapRequesterChannel: (channel) => ({
-			get peerKey() { return channel.peerKey; },
-			get lane() { return channel.lane; },
-			get label() { return channel.label; },
-			get bufferedAmount() { return channel.bufferedAmount; },
-			get closed() { return channel.closed; },
-			close: () => channel.close(),
-			onMessage: (handler) => channel.onMessage((bytes) => {
-				if (withholdPolicy && decodeRosterBridgeFrame(bytes).type === "review_settings_policy") return;
-				handler(bytes);
-			}),
-			send: (bytes) => channel.send(bytes),
-		}),
+		// Withholding is fixed per channel when the attempt opens it: the waited-for
+		// attempt's channel never delivers a policy for its whole life, however late
+		// the owner publishes one, while channels of later attempts deliver normally.
+		// Reading the flag at delivery time would let a policy published while that
+		// channel is being lost reach it after the flag is cleared below.
+		wrapRequesterChannel: (channel) => {
+			const withheld = withholdPolicy;
+			return {
+				get peerKey() { return channel.peerKey; },
+				get lane() { return channel.lane; },
+				get label() { return channel.label; },
+				get bufferedAmount() { return channel.bufferedAmount; },
+				get closed() { return channel.closed; },
+				close: () => channel.close(),
+				onMessage: (handler) => channel.onMessage((bytes) => {
+					if (withheld && decodeRosterBridgeFrame(bytes).type === "review_settings_policy") return;
+					handler(bytes);
+				}),
+				send: (bytes) => channel.send(bytes),
+			};
+		},
 	});
 	await waitReview(pair.requester, true, "the owner's described On");
 	const target = { hostId: pair.hostId, hostRunId: pair.hostRunId };

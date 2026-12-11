@@ -1587,7 +1587,7 @@ test("a created-before-written lifecycle leaf is refused by the strict reader, p
   assertOriginalEnvironmentAdmissible(process.env); // guard before any fixture mutation
   const tmpParent = realpathSync(tmpdir()); // canonical parent (macOS /var is a symlink)
   jobFixtureModule.validateAncestors(tmpParent);
-  const root = mkdtempSync(join(tmpParent, "prg-bg-count-legacy-publish-"));
+  const root = mkdtempSync(join(tmpParent, "prg-bgc-lp-"));
   const dir = join(root, "legacy-publish");
   mkdirSync(dir, { mode: 0o700 });
   const leaf = join(dir, jobFixtureModule.readinessLeafName);
@@ -1613,7 +1613,7 @@ test("the fixture publishes each lifecycle leaf only after its complete bytes la
   assertOriginalEnvironmentAdmissible(process.env); // guard before any fixture mutation
   const tmpParent = realpathSync(tmpdir()); // canonical parent (macOS /var is a symlink)
   jobFixtureModule.validateAncestors(tmpParent);
-  const root = mkdtempSync(join(tmpParent, "prg-bg-count-publish-"));
+  const root = mkdtempSync(join(tmpParent, "prg-bgc-pb-"));
   const serviceDir = join(root, "bg-service");
   const prepDir = join(root, "bg-service-prep");
   mkdirSync(serviceDir, { mode: 0o700 });
@@ -1693,7 +1693,7 @@ test("publication refuses existing targets, keeps evidence intact, and only ever
   assertOriginalEnvironmentAdmissible(process.env); // guard before any fixture mutation
   const tmpParent = realpathSync(tmpdir()); // canonical parent (macOS /var is a symlink)
   jobFixtureModule.validateAncestors(tmpParent);
-  const root = mkdtempSync(join(tmpParent, "prg-bg-count-noclobber-"));
+  const root = mkdtempSync(join(tmpParent, "prg-bgc-nc-"));
   const text = jobFixtureModule.buildReadinessRecord(4242, 31337);
   const pair = (name: string): { serviceDir: string; prepDir: string } => {
     const serviceDir = join(root, `svc-${name}`);
@@ -1792,7 +1792,7 @@ test("the preparation contract refuses every nested name inside the record direc
   jobFixtureModule.validateAncestors(tmpParent);
   // Deliberately short witness names: each path below stays inside the fixture's
   // own 120-byte bound, so every case exercises containment rather than the bound.
-  const root = mkdtempSync(join(tmpParent, "prg-bg-count-confine-"));
+  const root = mkdtempSync(join(tmpParent, "prg-bgc-cf-"));
   const serviceDir = join(root, "svc");
   mkdirSync(serviceDir, { mode: 0o700 });
   const outsidePrep = join(root, "..prep-outside");
@@ -1847,7 +1847,7 @@ test("pre-commit preparation revalidation refuses publication without exposing a
   assertOriginalEnvironmentAdmissible(process.env); // guard before any fixture mutation
   const tmpParent = realpathSync(tmpdir()); // canonical parent (macOS /var is a symlink)
   jobFixtureModule.validateAncestors(tmpParent);
-  const root = mkdtempSync(join(tmpParent, "prg-bg-count-prevalid-"));
+  const root = mkdtempSync(join(tmpParent, "prg-bgc-pv-"));
   const text = jobFixtureModule.buildReadinessRecord(4242, 31337);
   const pair = (name: string): { serviceDir: string; prepDir: string } => {
     const serviceDir = join(root, `svc-${name}`);
@@ -2009,7 +2009,7 @@ test("a throwing preparation seam removes only its own preparation and preserves
   assertOriginalEnvironmentAdmissible(process.env); // guard before any fixture mutation
   const tmpParent = realpathSync(tmpdir()); // canonical parent (macOS /var is a symlink)
   jobFixtureModule.validateAncestors(tmpParent);
-  const root = mkdtempSync(join(tmpParent, "prg-bg-count-hook-throw-"));
+  const root = mkdtempSync(join(tmpParent, "prg-bgc-ht-"));
   const text = jobFixtureModule.buildReadinessRecord(4242, 31337);
   const pair = (name: string): { serviceDir: string; prepDir: string } => {
     const serviceDir = join(root, `svc-${name}`);
@@ -2071,7 +2071,7 @@ test("active provider journal observations admit only byte-stable same-inode app
   assertOriginalEnvironmentAdmissible(process.env); // guard before any fixture mutation
   const tmpParent = realpathSync(tmpdir());
   jobFixtureModule.validateAncestors(tmpParent);
-  const root = mkdtempSync(join(tmpParent, "prg-bg-count-journal-"));
+  const root = mkdtempSync(join(tmpParent, "prg-bgc-jn-"));
   const makeJournal = (name: string, contents: string): string => {
     const file = join(root, name);
     writeFileSync(file, contents, { flag: "wx", mode: 0o600 });
@@ -2132,7 +2132,7 @@ test("readiness leaf inspection fails closed on missing leaves, symlinks, growth
   assertOriginalEnvironmentAdmissible(process.env); // guard before any fixture mutation
   const tmpParent = realpathSync(tmpdir()); // canonical parent (macOS /var is a symlink)
   jobFixtureModule.validateAncestors(tmpParent);
-  const root = mkdtempSync(join(tmpParent, "prg-bg-count-leaf-"));
+  const root = mkdtempSync(join(tmpParent, "prg-bgc-lf-"));
   const dir = join(root, "leaf-case");
   mkdirSync(dir, { mode: 0o700 });
 

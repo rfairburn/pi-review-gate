@@ -320,6 +320,38 @@ export async function reserveLoopbackPort(t: TestContext): Promise<number> {
 	return port;
 }
 
+let alternateLoopback: Promise<string> | undefined;
+
+/**
+ * A loopback address other than 127.0.0.1 that this host can actually listen
+ * on, for fixtures that move a listener to a "new address". Linux routes all of
+ * 127.0.0.0/8 to the loopback interface, so 127.0.0.2 binds there. macOS
+ * configures only 127.0.0.1 (and ::1) on lo0, so binding 127.0.0.2 fails with
+ * EADDRNOTAVAIL. There the IPv6 loopback ::1 is the distinct address. Fails if
+ * neither binds rather than letting a fixture pass on an address it never served.
+ */
+export function alternateLoopbackHost(): Promise<string> {
+	alternateLoopback ??= (async () => {
+		const failures: string[] = [];
+		for (const host of ["127.0.0.2", "::1"]) {
+			const server = net.createServer();
+			const bound = await new Promise<boolean>((resolve) => {
+				server.once("error", (error: NodeJS.ErrnoException) => {
+					failures.push(`${host}: ${error.code ?? "error"}`);
+					resolve(false);
+				});
+				server.listen(0, host, () => resolve(true));
+			});
+			if (bound) {
+				await new Promise<void>((resolve) => server.close(() => resolve()));
+				return host;
+			}
+		}
+		throw new Error(`no alternate loopback address can be bound (${failures.join(", ")})`);
+	})();
+	return alternateLoopback;
+}
+
 /** Delay used only for controlled short-window timing witnesses. */
 export function delay(ms: number): Promise<void> {
 	// The test explicitly observes this finite interval even after the final

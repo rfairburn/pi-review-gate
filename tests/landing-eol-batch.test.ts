@@ -1206,10 +1206,14 @@ test("an attribute change between Git probes cannot authorize conversion", async
 
 test("deeply nested paths are chunked by their expanded argument cost", async (t) => {
   // Parent .gitattributes names can cost more argv bytes than the paths themselves.
+  // The single path is deep rather than long: 100 short levels keep it near 700
+  // bytes, inside every supported host's path limit (macOS PATH_MAX is 1024),
+  // while its 100 governing .gitattributes arguments together cost more than the
+  // 32 KiB argument budget, so its own stage probes must still be split.
   const nested = (levels: number, width: number, leaf: string): string =>
     [...Array.from({ length: levels }, (unused, level) => `${leaf}-${level}-${"x".repeat(width)}`), "file.txt"].join("/");
   const expected = addedOids(t, CRLF_RULE, { "f.txt": raw(CONTENT.lf) }).get("f.txt")!;
-  for (const [count, levels, width] of [[48, 20, 0], [1, 18, 216]] as const) {
+  for (const [count, levels, width] of [[48, 20, 0], [1, 100, 1]] as const) {
     const files: Record<string, Buffer> = {};
     for (let leaf = 0; leaf < count; leaf++) files[nested(levels, width, `${leaf}`)] = raw(CONTENT.lf);
     const paths = Object.keys(files);

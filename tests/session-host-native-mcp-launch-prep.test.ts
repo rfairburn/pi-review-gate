@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join, sep, win32 } from "node:path";
+import { basename, dirname, join, sep, win32 } from "node:path";
 import test from "node:test";
 import { normalizeConfig, type ReviewGateConfig } from "../src/config";
 import { RUNTIME_ROLE_ENV } from "../src/session-host/launch";
@@ -521,20 +521,46 @@ test.after(async () => {
   if (failures.length > 0) throw new AggregateError(failures, "native MCP launch-prep fixture teardown failed");
 });
 
+/** True when a directory owned by this user with no group/other bits (a private ancestor) is on the path. */
+function hasPrivateAncestor(path: string): boolean {
+  const uid = process.getuid!();
+  for (let dir = realpathSync(path); ; dir = dirname(dir)) {
+    const stats = lstatSync(dir);
+    if (stats.uid === uid && (stats.mode & 0o077) === 0) return true;
+    if (dirname(dir) === dir) return false;
+  }
+}
+
+/**
+ * The unprotected-parent cases need a base no private ancestor shields. The
+ * host temporary directory is such a base on Linux (`/tmp`), but macOS gives
+ * each user a private one (`/var/folders/.../T`, mode 0700), which correctly
+ * shields everything beneath it. There the shared system temporary directory
+ * is used instead. If neither is usable the case fails before it runs rather
+ * than passing on a shielded parent.
+ */
+function unshieldedFixtureBase(preferred: string): string {
+  for (const base of [preferred, retainedFixtureBase("/tmp")]) {
+    if (!hasPrivateAncestor(base)) return base;
+  }
+  throw new Error(`no fixture base without a private ancestor is available (tried ${preferred} and /tmp)`);
+}
+
 async function fixture(
   run: (root: string, bin: string) => Promise<void>,
   mode = 0o700,
   syntheticAcl?: SyntheticWindowsPolicy,
 ): Promise<void> {
   // The unprotected-parent checks deliberately need no private ancestor. The
-  // runner's private invocation root would correctly shield those paths.
+  // runner's private invocation root would correctly shield those paths, and so
+  // would macOS's per-user temporary directory (see unshieldedFixtureBase).
   // On Windows every case root is a protected directory inside the owned tree,
   // so it (and any protected directory beneath it) is a provable parent — except
   // for a case that runs entirely on the synthetic policy: it claims no DACL
   // evidence anywhere, so its own root gets no real protection either.
   const base = WINDOWS
     ? windowsTree!.path
-    : mode === 0o755 ? retainedFixtureBase(process.env.PI_TEST_SCRATCH_ROOT ? undefined : hostTemp) : tmpdir();
+    : mode === 0o755 ? unshieldedFixtureBase(retainedFixtureBase(process.env.PI_TEST_SCRATCH_ROOT ? undefined : hostTemp)) : tmpdir();
   const allocatedRoot = await mkdtemp(join(base, "native-mcp-prep-"));
   try {
     const root = await realpath(allocatedRoot);

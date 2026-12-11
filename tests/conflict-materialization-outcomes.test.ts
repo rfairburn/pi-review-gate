@@ -53,6 +53,9 @@ async function fixture(t: TestContext, base: string, current: string, result: st
   await execFileAsync("git", ["init", "-q", source]);
   await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: source });
   await execFileAsync("git", ["config", "user.name", "Test"], { cwd: source });
+  // The inputs specify LF or CRLF explicitly, and the separate clean file
+  // must stay LF. Do not let ambient Git config rewrite either expectation.
+  await execFileAsync("git", ["config", "--local", "core.autocrlf", "false"], { cwd: source });
   await writeFile(join(source, "z-conflict.txt"), base);
   await writeFile(join(source, "a-clean.txt"), "clean base\n");
   await writeFile(join(source, "b-delete.txt"), "keep until prepared\n");

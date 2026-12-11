@@ -41,6 +41,9 @@ const DEFAULT_SETTINGS = {
 	viewerNativeInputEnabled: true,
 	remoteHistoryDeleteEnabled: true,
 	remoteReviewSettingsEnabled: false,
+	bidirectionalSyncEnabled: false,
+	relayHostsEnabled: false,
+	allowHostRelay: false,
 };
 
 function modeOf(target: string): number {

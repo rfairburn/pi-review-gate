@@ -3359,6 +3359,172 @@ test("Pi executor inspects once after the last staggered background job clears",
   }
 });
 
+// issue #971 — the last background job can clear while the adapter's first
+// post-settlement `get_state` is still in flight. The child published its
+// settlement while readiness was still blocked, so that text is pre-clear
+// evidence, but the run loop's very first sample already sees an empty group and
+// never arms the post-background inspection latch. What that held probe was
+// covering decides the outcome: with no wake the recorded obligation must survive
+// into the first snapshot and earn exactly one authenticated inspection turn;
+// when the executor's own signed wake settles in the same window, the initial
+// settlement wait authenticates it and no inspection turn may be prompted.
+type Pi971DelayedProbeEvidence = {
+  text: string;
+  failure?: { category: string; message: string };
+  prompts: string[];
+  updates: string[];
+  inspectionTurns: number;
+};
+
+/** One #971 delayed-probe invocation. The background job belongs to THIS
+ *  invocation — its real pid is what readiness tracks, it is closed independently
+ *  before the RPC teardown is confirmed, and only then is the scratch root removed
+ *  (`pi971Within` / `pi971ConfirmRpcTeardown`, so a resolved run that reports
+ *  unconfirmed process cleanup retains the root instead of deleting it). The fake
+ *  child settles while that job still holds readiness, refuses the fixture if the
+ *  first post-settlement `get_state` did not follow that prompt with a live job,
+ *  and holds that probe until the job is positively gone — refusing with a nonzero
+ *  child exit, never a valid idle answer, if that confirmation never arrives. The
+ *  job's own watchdog exits nonzero, so the in-test close assertion tells a
+ *  release-triggered exit apart from a watchdog expiry. With `wake` the child
+ *  publishes the executor's own signed wake turn in that same window, before the
+ *  held answer. */
+async function observePi971DelayedProbeSettlement(wake: boolean): Promise<Pi971DelayedProbeEvidence> {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-blocked-settlement-probe-"));
+  const trigger = join(root, "release-job");
+  // The owned job releases itself when the fake child writes the trigger; its
+  // watchdog exit is nonzero so a release-triggered close is distinguishable.
+  const job = spawn(process.execPath, [
+    "-e",
+    "const fs=require('node:fs');const k=process.argv[1];const t=()=>{if(fs.existsSync(k))process.exit(0);setTimeout(t,20);};setTimeout(t,20);setTimeout(()=>process.exit(1),10000);",
+    trigger,
+  ], { detached: true, stdio: "ignore", windowsHide: true });
+  job.on("error", () => undefined);
+  const jobClosed = new Promise<void>((resolvePromise) => job.once("close", () => resolvePromise()));
+  const controller = new AbortController();
+  let run: Pi971Run | undefined;
+  try {
+    assert.ok(job.pid, "the fixture-owned background job did not start");
+    const artifactDir = join(root, "artifacts");
+    const capture = join(root, "prompts.jsonl");
+    const command = join(root, "blocked-settlement-rpc.cjs");
+    await mkdir(artifactDir);
+    await writeFile(command, [
+      "#!/usr/bin/env node",
+      NATIVE_SESSION_STATE,
+      "const fs=require('node:fs');let input='';let prompts=0;let text='';let probes=0;let held=null;process.stdin.setEncoding('utf8');",
+      ...fakePiSettlementReceipt,
+      `const capture=${JSON.stringify(capture)};`,
+      `const trigger=${JSON.stringify(trigger)};`,
+      `const refusal=${JSON.stringify(join(root, "fixture-refusal.txt"))};`,
+      `const MODE=${JSON.stringify({ wake })};`,
+      `const JOB_PID=${job.pid};`,
+      "const out=(v)=>console.log(JSON.stringify(v));",
+      "const settle=(t)=>{text=t;out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:t}]}});out({type:'turn_end'});out({type:'agent_end'});ack();out({type:'agent_settled'});};",
+      // The same readiness verdict the adapter takes: the process group on POSIX,
+      // the root pid on Windows. EPERM means alive, so only ESRCH proves clear.
+      "const jobGone=()=>{try{process.kill(process.platform==='win32'?JOB_PID:-JOB_PID,0);return false;}catch(e){return e.code==='ESRCH';}};",
+      // The held answer goes out only once the owned job is positively gone, so
+      // the run's first readiness sample cannot still see it running: the race is
+      // ordered by evidence, not by a delay. An unconfirmed job is a broken
+      // fixture, so it refuses instead of answering with a usable idle state.
+      "const answerHeld=(tries)=>{if(!held)return;",
+      "if(!jobGone()){if(tries>0){setTimeout(()=>answerHeld(tries-1),10);return;}fs.writeFileSync(refusal,'the owned background job never cleared before the held probe deadline','utf8');process.exit(1);}",
+      "const answered=held;held=null;",
+      // The wake variant puts the executor's own automatic turn in the same
+      // window: after the confirmed job exit, before the held reply.
+      "if(MODE.wake){out({type:'turn_start'});settle('wake after last job');}",
+      "out({type:'response',id:answered.id,command:'get_state',success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});};",
+      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
+      // Prompt 1 registers the owned job and settles while it still holds
+      // readiness, and sends no wake turn when the job clears. Prompt 2 is the
+      // adapter's fallback inspection.
+      "if(c.type==='prompt'){prompts++;fs.appendFileSync(capture,JSON.stringify(c.message)+'\\n');out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});if(prompts===1){out({type:'tool_execution_end',toolName:'ShellStart',isError:false,result:{content:[{type:'text',text:'Started \"last job\" as job-a (pid '+JOB_PID+').'}]}});settle('background started');}else{settle('final inspection complete');}}",
+      // Probe 1 is the pre-prompt identity sample and is answered at once. Probe
+      // 2 is the authenticated settlement's own idle state answer: holding it is
+      // the observed race, and releasing it is what lets the job clear first. A
+      // probe that did not follow the first prompt with a still-live job never
+      // created a blocked-settlement obligation, so it refuses the fixture.
+      "else if(c.type==='get_state'){probes++;if(probes===2&&!held){if(prompts!==1||jobGone()){fs.writeFileSync(refusal,'the held probe did not follow the first prompt with a live job','utf8');process.exit(1);}held=c;fs.writeFileSync(trigger,'release','utf8');answerHeld(500);return;}out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});}",
+      "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
+      "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});}",
+      "}});",
+    ].join("\n"), "utf8");
+    await chmod(command, 0o755);
+    const updates: string[] = [];
+    // The admitted launch route is used so this child runs on Windows too;
+    // spawning a `.cjs` path directly is refused there.
+    const adapter = new PiExecutorAdapter({
+      model: "provider/model",
+      admittedCommand: command,
+      timeoutMs: 20_000,
+    });
+    run = adapter.run({
+      cwd: root,
+      prompt: "start one background job",
+      artifactDir,
+      turn: 1,
+      executorToolCatalog: {
+        allowedToolCatalog: ["read", "ShellStart", "ShellList"],
+        initialActiveTools: ["read"],
+      },
+      onUpdate: (message) => updates.push(message),
+      signal: controller.signal,
+    });
+    const result = await pi971Within("delayed-probe turn completion", run, 15_000);
+    // The job closed because the held probe released it, not because its watchdog
+    // expired: a watchdog close would mean the held probe never covered a live job.
+    await pi971Within("release-triggered background job close", jobClosed, 15_000);
+    assert.equal(job.exitCode, 0, "the background job did not exit on the probe's release trigger");
+    const prompts = (await readFile(capture, "utf8")).trim().split("\n").map((line) => String(JSON.parse(line)));
+    return {
+      text: result.text,
+      failure: result.failure,
+      prompts,
+      updates,
+      inspectionTurns: updates.filter((message) => message.includes("final inspection before review")).length,
+    };
+  } finally {
+    // Close the test-owned job before aborting a still-running adapter, then
+    // confirm the RPC child's teardown before this invocation's tree is removed.
+    // An unconfirmed close or run rejects through the shared helpers and retains
+    // the root as evidence instead of deleting a tree a live child may still use.
+    try {
+      if (job.exitCode === null && job.signalCode === null) job.kill();
+      await pi971Within(`owned delayed-probe job close (fixture retained at ${root} on timeout)`, jobClosed, 15_000);
+    } finally {
+      controller.abort();
+      await pi971ConfirmRpcTeardown(root, run);
+    }
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}
+
+test("Pi executor inspects once when a #971 blocked settlement's last job clears during the held probe with no wake", async () => {
+  const evidence = await observePi971DelayedProbeSettlement(false);
+  // The settlement published while the job held readiness cannot be the
+  // completed result; only the adapter's own authenticated inspection is.
+  assert.equal(evidence.failure, undefined, JSON.stringify(evidence.failure));
+  assert.equal(evidence.text, "final inspection complete", JSON.stringify(evidence));
+  assert.equal(evidence.prompts.length, 2, JSON.stringify(evidence.prompts));
+  assert.ok(
+    String(evidence.prompts[1]).startsWith("ShellStart work that previously blocked"),
+    JSON.stringify(evidence.prompts),
+  );
+  assert.equal(evidence.inspectionTurns, 1, JSON.stringify(evidence.updates));
+});
+
+test("Pi executor hands off a #971 wake settlement authenticated during the held probe without a fallback inspection", async () => {
+  const evidence = await observePi971DelayedProbeSettlement(true);
+  // The wake turn settled with no job holding ownership and the initial
+  // settlement wait authenticated it, so its text is the completed result and no
+  // inspection turn is owed for that idle transition.
+  assert.equal(evidence.failure, undefined, JSON.stringify(evidence.failure));
+  assert.equal(evidence.text, "wake after last job", JSON.stringify(evidence));
+  assert.equal(evidence.prompts.length, 1, JSON.stringify(evidence.prompts));
+  assert.equal(evidence.inspectionTurns, 0, JSON.stringify(evidence.updates));
+});
+
 // issue #971 — the run loop and an explicit interruption can need the same
 // settlement. The run is parked on the busy replacement turn's settlement while
 // `interrupt()` aborts that same turn, and the abort's settlement is the only

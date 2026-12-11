@@ -381,7 +381,7 @@
     },
     "tests/executor-adapters.test.ts": {
       "triage": "a",
-      "reason": "The #971 Pi RPC correction-transition cases launch a real fake-Pi .cjs child through the host Node executable (admittedCommand), so they need a native runner. The older adapter fixtures in this file spawn a shebang .cjs directly, which win32 cannot execute, and no Windows invocation selects them.",
+      "reason": "The #971 Pi RPC correction- and background-transition cases launch a real fake-Pi .cjs child through the host Node executable (admittedCommand), so they need a native runner. The older adapter fixtures in this file spawn a shebang .cjs directly, which win32 cannot execute, and no Windows invocation selects them.",
       "nativeCases": [
         "Pi executor rechecks #971 correction text after an ownership-only revision without needing another settlement",
         "Pi executor authenticates a #971 correction replacement that shares one stdout delivery with the busy get_state answer it raced",
@@ -395,7 +395,9 @@
         "Pi executor fails closed when the #971 correction replacement publishes a foreign-child settlement receipt with its canonical agent_settled event",
         "Pi executor fails closed when the #971 correction replacement emits its canonical agent_settled event with no settlement receipt",
         "Pi executor fails closed on a forged settlement receipt during #971 correction evidence even though the canonical agent_settled event arrived",
-        "Pi executor fails closed on a foreign-child settlement receipt during #971 correction evidence even though the canonical agent_settled event arrived"
+        "Pi executor fails closed on a foreign-child settlement receipt during #971 correction evidence even though the canonical agent_settled event arrived",
+        "Pi executor inspects once when a #971 blocked settlement's last job clears during the held probe with no wake",
+        "Pi executor hands off a #971 wake settlement authenticated during the held probe without a fallback inspection"
       ],
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["#971"] }]
     },

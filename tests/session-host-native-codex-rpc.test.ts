@@ -10,6 +10,7 @@
  */
 
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -27,6 +28,7 @@ import {
   decodeNativeCodexThreadRow,
   nativeCodexWorkspaceMatches,
   readNativeCodexRpcEndpoint,
+  type NativeCodexRpcEndpoint,
   type NativeCodexRpcFailureCode,
 } from "../src/session-host/native-codex-rpc";
 import {
@@ -58,6 +60,46 @@ async function withLoopbackTransport(
   const port = await server.listenLoopback();
   try {
     await run(server, port);
+  } finally {
+    await server.stop();
+  }
+}
+
+/**
+ * The transport-neutral wire cases run the real client against the real fake
+ * backend over the shipped private Unix socket on POSIX, and over the
+ * product's already-supported authenticated loopback WebSocket on win32,
+ * where the host refuses an AF_UNIX bind. Same fake options, same real
+ * `ws` handshake, framing, correlation, and close semantics; only the
+ * endpoint form differs. The loopback leg wires a fresh ephemeral test-only
+ * bearer into both the fake and the client, exactly as a backend lease
+ * would: an unauthenticated loopback endpoint is refused by design, so the
+ * credential is mandatory, never optional. The real Unix-socket custody
+ * cases keep `withUnixTransport` unchanged.
+ */
+async function withNeutralWireTransport(
+  serverOptions: FakeCodexServerOptions,
+  run: (server: FakeCodexAppServer, endpoint: NativeCodexRpcEndpoint) => Promise<void>,
+): Promise<void> {
+  const loopback = process.platform === "win32";
+  const token = loopback ? randomBytes(24).toString("base64url") : "";
+  const server = new FakeCodexAppServer(
+    loopback ? { ...serverOptions, requireAuthorization: token } : serverOptions,
+  );
+  try {
+    const built: NativeCodexRpcEndpoint = loopback
+      ? {
+          kind: "loopback-ws",
+          host: "127.0.0.1",
+          port: await server.listenLoopback(),
+          authorization: { scheme: "bearer", token: () => token },
+        }
+      : { kind: "unix", socketPath: await server.listenUnix() };
+    const read = readNativeCodexRpcEndpoint(built);
+    if (read.status !== "valid") {
+      throw new Error(`neutral wire endpoint refused: ${read.code}`);
+    }
+    await run(server, read.endpoint);
   } finally {
     await server.stop();
   }
@@ -247,12 +289,12 @@ test("refuses an endpoint that cannot be private, before dialing", () => {
 /* ------------------------------------------------------------ correlation */
 
 test("correlates responses, and drops late or unknown ids without adopting them", async () => {
-  await withUnixTransport({ threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }] },
-    async (server, socketPath) => {
+  await withNeutralWireTransport({ threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }] },
+    async (server, endpoint) => {
       const notifications: unknown[] = [];
       const failures: NativeCodexRpcFailureCode[] = [];
       const transport = new NativeCodexRpcTransport({
-        endpoint: { kind: "unix", socketPath },
+        endpoint,
         onNotification: (notification) => notifications.push(notification),
         onFailure: (code) => failures.push(code),
       });
@@ -293,14 +335,14 @@ test("correlates responses, and drops late or unknown ids without adopting them"
 });
 
 test("builds only the allowlisted read-only census requests", async () => {
-  await withUnixTransport({
+  await withNeutralWireTransport({
     threads: [
       { id: ROOT, parentThreadId: null, status: { type: "idle" }, sourceKind: "cli" },
       { id: "child-1", parentThreadId: ROOT, status: { type: "active", activeFlags: [] }, sourceKind: "subAgentThreadSpawn" },
     ],
     backgroundTerminals: { [ROOT]: [{ processId: "proc-1", command: "sleep 1000", cwd: "/tmp/owned" }] },
-  }, async (server, socketPath) => {
-    const transport = new NativeCodexRpcTransport({ endpoint: { kind: "unix", socketPath } });
+  }, async (server, endpoint) => {
+    const transport = new NativeCodexRpcTransport({ endpoint });
     await transport.connect();
 
     await transport.readThread(ROOT);
@@ -352,11 +394,11 @@ test("builds only the allowlisted read-only census requests", async () => {
 /* ------------------------------------------------- control-plane isolation */
 
 test("never answers a server request: zero reply bytes for approvals and questions", async () => {
-  await withUnixTransport({ threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }] },
-    async (server, socketPath) => {
+  await withNeutralWireTransport({ threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }] },
+    async (server, endpoint) => {
       const seen: { method: string; threadScoped: boolean; requestId: string }[] = [];
       const transport = new NativeCodexRpcTransport({
-        endpoint: { kind: "unix", socketPath },
+        endpoint,
         onServerRequest: (signal) => seen.push(signal),
       });
       await transport.connect();
@@ -400,9 +442,9 @@ test("never answers a server request: zero reply bytes for approvals and questio
 });
 
 test("a server request cannot be laundered into the pending request map", async () => {
-  await withUnixTransport({ threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }] },
-    async (server, socketPath) => {
-      const transport = new NativeCodexRpcTransport({ endpoint: { kind: "unix", socketPath } });
+  await withNeutralWireTransport({ threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }] },
+    async (server, endpoint) => {
+      const transport = new NativeCodexRpcTransport({ endpoint });
       await transport.connect();
       const serverRequestId = server.sendServerRequest("item/tool/requestUserInput", {});
       await settle();
@@ -430,9 +472,9 @@ test("reassembles a large fragmented response across TCP segments", async () => 
     // over the 64 KB socket write boundary and arrives in many TCP segments.
     preview: `preview-${index}-${"x".repeat(200)}`,
   }));
-  await withUnixTransport({ threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }, ...rows] },
-    async (server, socketPath) => {
-      const transport = new NativeCodexRpcTransport({ endpoint: { kind: "unix", socketPath } });
+  await withNeutralWireTransport({ threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }, ...rows] },
+    async (server, endpoint) => {
+      const transport = new NativeCodexRpcTransport({ endpoint });
       await transport.connect();
       await settle();
 
@@ -462,11 +504,11 @@ test("caps an oversize message with a closed code and no retained content", asyn
     sourceKind: "subAgentThreadSpawn",
     preview: `p-${"y".repeat(400)}`,
   }));
-  await withUnixTransport({ threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }, ...rows] },
-    async (server, socketPath) => {
+  await withNeutralWireTransport({ threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }, ...rows] },
+    async (server, endpoint) => {
       const failures: NativeCodexRpcFailureCode[] = [];
       const transport = new NativeCodexRpcTransport({
-        endpoint: { kind: "unix", socketPath },
+        endpoint,
         maxMessageBytes: 8 * 1024,
         onFailure: (code) => failures.push(code),
       });
@@ -482,13 +524,13 @@ test("caps an oversize message with a closed code and no retained content", asyn
 });
 
 test("times out a request that never answers and leaks nothing", async () => {
-  await withUnixTransport({
+  await withNeutralWireTransport({
     threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }],
     delayMs: { "thread/list": 5_000 },
-  }, async (server, socketPath) => {
+  }, async (server, endpoint) => {
     const failures: NativeCodexRpcFailureCode[] = [];
     const transport = new NativeCodexRpcTransport({
-      endpoint: { kind: "unix", socketPath },
+      endpoint,
       requestTimeoutMs: 30,
       onFailure: (code) => failures.push(code),
     });
@@ -507,14 +549,14 @@ test("times out a request that never answers and leaks nothing", async () => {
 });
 
 test("an upgraded peer that never answers initialize is bounded and leaves no socket", async () => {
-  await withUnixTransport({
+  await withNeutralWireTransport({
     threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }],
     ignoreMethods: ["initialize"],
-  }, async (server, socketPath) => {
+  }, async (server, endpoint) => {
     const failures: NativeCodexRpcFailureCode[] = [];
     let connected = 0;
     const transport = new NativeCodexRpcTransport({
-      endpoint: { kind: "unix", socketPath },
+      endpoint,
       requestTimeoutMs: 40,
       onConnected: () => { connected += 1; },
       onFailure: (code) => failures.push(code),
@@ -536,13 +578,13 @@ test("an upgraded peer that never answers initialize is bounded and leaves no so
 });
 
 test("an initialize rejection closes the socket instead of abandoning it", async () => {
-  await withUnixTransport({
+  await withNeutralWireTransport({
     threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }],
     failCalls: { initialize: 1 },
-  }, async (server, socketPath) => {
+  }, async (server, endpoint) => {
     const failures: NativeCodexRpcFailureCode[] = [];
     const transport = new NativeCodexRpcTransport({
-      endpoint: { kind: "unix", socketPath },
+      endpoint,
       onFailure: (code) => failures.push(code),
     });
     await assert.rejects(transport.connect(), (error: unknown) => {
@@ -579,11 +621,11 @@ test("an invalid page cursor is never read as end-of-pagination", () => {
 });
 
 test("a refused request surfaces only a closed code, never the server's text", async () => {
-  await withUnixTransport({
+  await withNeutralWireTransport({
     threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }],
     failCalls: { "thread/read": 1 },
-  }, async (server, socketPath) => {
-    const transport = new NativeCodexRpcTransport({ endpoint: { kind: "unix", socketPath } });
+  }, async (server, endpoint) => {
+    const transport = new NativeCodexRpcTransport({ endpoint });
     await transport.connect();
     await assert.rejects(transport.readThread(ROOT), (error: unknown) => {
       const rpcError = error as NativeCodexRpcError;
@@ -598,10 +640,10 @@ test("a refused request surfaces only a closed code, never the server's text", a
 });
 
 test("malformed frames are one protocol anomaly, not a stream of failures", async () => {
-  await withUnixTransport({ threads: [] }, async (server, socketPath) => {
+  await withNeutralWireTransport({ threads: [] }, async (server, endpoint) => {
     const failures: NativeCodexRpcFailureCode[] = [];
     const transport = new NativeCodexRpcTransport({
-      endpoint: { kind: "unix", socketPath },
+      endpoint,
       onFailure: (code) => failures.push(code),
     });
     await transport.connect();
@@ -617,14 +659,14 @@ test("malformed frames are one protocol anomaly, not a stream of failures", asyn
 /* --------------------------------------------------------------- teardown */
 
 test("close() rejects pending requests, stops callbacks, and is idempotent", async () => {
-  await withUnixTransport({
+  await withNeutralWireTransport({
     threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }],
     delayMs: { "thread/list": 5_000 },
-  }, async (server, socketPath) => {
+  }, async (server, endpoint) => {
     let closedCalls = 0;
     let notifications = 0;
     const transport = new NativeCodexRpcTransport({
-      endpoint: { kind: "unix", socketPath },
+      endpoint,
       onClosed: () => { closedCalls += 1; },
       onNotification: () => { notifications += 1; },
     });
@@ -647,11 +689,11 @@ test("close() rejects pending requests, stops callbacks, and is idempotent", asy
 });
 
 test("an unexpected disconnect reports one closed code", async () => {
-  await withUnixTransport({ threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }] },
-    async (server, socketPath) => {
+  await withNeutralWireTransport({ threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }] },
+    async (server, endpoint) => {
       const codes: (NativeCodexRpcFailureCode | undefined)[] = [];
       const transport = new NativeCodexRpcTransport({
-        endpoint: { kind: "unix", socketPath },
+        endpoint,
         onClosed: (code) => codes.push(code),
       });
       await transport.connect();

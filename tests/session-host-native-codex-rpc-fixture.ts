@@ -207,9 +207,12 @@ export class FakeCodexAppServer {
     return this.#socketPath;
   }
 
-  /** Start on a loopback TCP port. */
+  /**
+   * Start on a loopback TCP port, explicitly bound to 127.0.0.1 (never the
+   * unspecified address: the bearer protects the upgrade, not the interface).
+   */
   async listenLoopback(): Promise<number> {
-    await this.#listen(0);
+    await this.#listen({ port: 0, host: "127.0.0.1" });
     if (this.#port === null) throw new Error("fake server did not report a port");
     return this.#port;
   }
@@ -385,7 +388,7 @@ export class FakeCodexAppServer {
     };
   }
 
-  async #listen(bind: string | number): Promise<void> {
+  async #listen(bind: string | { readonly port: number; readonly host: string }): Promise<void> {
     const server = http.createServer((_req, res) => {
       res.writeHead(404);
       res.end();
@@ -415,7 +418,14 @@ export class FakeCodexAppServer {
       server.once("error", reject);
       server.listen(bind as never, () => {
         const address = server.address();
-        if (typeof address === "object" && address !== null) this.#port = address.port;
+        if (typeof address === "object" && address !== null) {
+          if (typeof bind !== "string" && address.address !== "127.0.0.1") {
+            const bound = address.address;
+            server.close(() => reject(new Error(`fake server bound to ${bound}, not 127.0.0.1`)));
+            return;
+          }
+          this.#port = address.port;
+        }
         resolve();
       });
     });

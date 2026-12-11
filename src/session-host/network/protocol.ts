@@ -57,7 +57,7 @@ export function peerMaxMessageBytes(bounds: Pick<PeerTransportBounds, "maxWebSoc
 	return routes ? bounds.maxWebSocketMessageBytes + ROUTE_PREFIX_BYTES : bounds.maxWebSocketMessageBytes;
 }
 
-/** Grants are always inbound to the listener that recorded them. */
+/** Grants authorize access to the host that recorded them, regardless of who dialed. */
 export const GRANT_DIRECTION = "peer->host";
 /**
  * The only capability this adapter knows; no per-session permission policy.

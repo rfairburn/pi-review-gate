@@ -808,6 +808,22 @@ jobs:
           --test-name-pattern="a synthetic stream read error is never admitted as a successful build"
           --test-name-pattern="a readable Node CLI entry is probed through the admitted Node and rejected fail-closed otherwise"
           dist-test/tests/session-host-launcher.test.js
+      # #833: the four resolveNativePi version-probe fixtures run their real
+      # shell-free host-Node probes natively: bare-name PATH resolution, an
+      # explicit Node CLI entry, the fail-closed exit/garbage/oversize/timeout
+      # diagnostics, and the pinned 1.0.4 minimum refusal. Exactly these four
+      # titles are declared for this file in .github/windows-test-coverage.json;
+      # the file's independent POSIX chmod/symlink cases stay in the Linux
+      # suite. The scratch wrapper owns any artifact a fixture leaves behind.
+      - name: Native Pi version probe fixtures (Node 24)
+        timeout-minutes: 2
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^resolveNativePi resolves a PATH pi by bare filename without shell interpretation$"
+          --test-name-pattern="^resolveNativePi accepts an explicit actual Node Pi CLI entry path$"
+          --test-name-pattern="^resolveNativePi fails closed on exit failure, garbage version, oversize output, and timeout$"
+          --test-name-pattern="^resolveNativePi enforces the pinned 1[.]0[.]4 minimum with no old-compatibility scaffold$"
+          dist-test/tests/session-host-launch.test.js
       - name: Codex stream settlement and payload transport (native)
         # A Windows-only assertion on real child settlement, and the
         # Windows-only "replaced" result on a real NTFS symlink. The opt-in makes

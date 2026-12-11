@@ -116,7 +116,19 @@ test("the real repository changelog history is preserved byte-for-byte", () => {
     assert.ok(result);
     const folded = blobAt(root, result.target, "CHANGELOG.md");
     const insertion = Buffer.from(section(n, A), "utf8");
-    const offset = legacy.indexOf(Buffer.from(`## [0.1.0-dev.${n - 1}]\n`));
+    // The fixture is the real checkout, which materializes with its own line
+    // endings, so locate the first history heading at start-of-line with its
+    // actual LF or CRLF terminator instead of assuming an LF one.
+    const heading = Buffer.from(`## [0.1.0-dev.${n - 1}]`);
+    let offset = -1;
+    for (let at = legacy.indexOf(heading); at >= 0; at = legacy.indexOf(heading, at + 1)) {
+      if (at > 0 && legacy[at - 1] !== 0x0a) continue;
+      const end = at + heading.length;
+      if (legacy[end] === 0x0a || (legacy[end] === 0x0d && legacy[end + 1] === 0x0a)) {
+        offset = at;
+        break;
+      }
+    }
     assert.ok(offset > 0);
     assert.ok(folded.equals(Buffer.concat([legacy.subarray(0, offset), insertion, legacy.subarray(offset)])));
     const after = changelog.parseChangelog(folded.toString("utf8"));

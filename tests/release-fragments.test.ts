@@ -105,6 +105,18 @@ test("a base without fragments folds to null", () => {
   });
 });
 
+test("fixture symlink and executable entries reach the tree as exact Git objects on any host", () => {
+  withRepo((root) => {
+    const base = baseRepo(root);
+    const entries = lsTree(root, base);
+    assert.ok(entries.some((l) => l.startsWith("120000 blob") && l.endsWith("\tdocs/link.md")), "the symlink fixture records mode 120000");
+    assert.ok(entries.some((l) => l.startsWith("100755 blob") && l.endsWith("\tsrc/tool.sh")), "the executable fixture records mode 100755");
+    assert.equal(blobAt(root, base, "docs/link.md").toString("utf8"), "../README.md", "the link blob is exactly the target bytes");
+    assert.equal(blobAt(root, base, "src/tool.sh").toString("utf8"), "#!/bin/sh\necho hi\n", "the executable blob is exactly the file bytes");
+    assert.equal(git(root, "status", "--porcelain=v1", "-uall"), "", "the seeded worktree representation stays clean");
+  });
+});
+
 test("the real repository changelog history is preserved byte-for-byte", () => {
   withRepo((root) => {
     const legacy = readFileSync(join(projectRoot(), "CHANGELOG.md"));

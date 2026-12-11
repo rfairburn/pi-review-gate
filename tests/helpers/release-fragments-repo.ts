@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -81,7 +81,20 @@ export type FileSpec = string | Buffer | null | { symlink: string } | { exec: st
 
 // Write the given files into the worktree (null deletes), stage everything,
 // and commit on the current branch. Returns the new commit SHA.
+//
+// { symlink } and { exec } fixtures assert exact Git tree modes (120000 and
+// 100755) that the host filesystem may be unable to represent: unprivileged
+// Windows refuses symlink creation outright and NTFS has no executable bit.
+// Those entries are therefore staged through Git's own plumbing instead of
+// the filesystem: hash the exact original bytes with --no-filters, seed the
+// index entry with the intended mode, and let git checkout-index materialize
+// only those freshly seeded paths before the commit. The recorded tree is
+// identical on every host, hosts that support symlinks get a real link, and
+// unprivileged Windows keeps Git's standard plain-file link representation.
+// Ordinary and deleted entries keep their existing git add -A staging, and no
+// Git setting is changed.
 export function commitFiles(root: string, files: Record<string, FileSpec>, message = "change"): string {
+  const seeded: Array<{ mode: string; path: string; bytes: Buffer }> = [];
   for (const [path, spec] of Object.entries(files)) {
     const abs = join(root, path);
     if (spec === null) {
@@ -92,15 +105,25 @@ export function commitFiles(root: string, files: Record<string, FileSpec>, messa
     mkdirSync(dirname(abs), { recursive: true });
     rmSync(abs, { recursive: true, force: true });
     if (typeof spec === "object" && !Buffer.isBuffer(spec) && "symlink" in spec) {
-      symlinkSync(spec.symlink, abs);
+      seeded.push({ mode: "120000", path, bytes: Buffer.from(spec.symlink, "utf8") });
     } else if (typeof spec === "object" && !Buffer.isBuffer(spec) && "exec" in spec) {
-      writeFileSync(abs, spec.exec, { mode: 0o755 });
-      chmodSync(abs, 0o755);
+      seeded.push({ mode: "100755", path, bytes: Buffer.from(spec.exec, "utf8") });
     } else {
       writeFileSync(abs, spec as string | Buffer);
     }
   }
   git(root, "add", "-A");
+  const seededPaths: string[] = [];
+  for (const { mode, path, bytes } of seeded) {
+    const oid = gitBuffer(root, ["hash-object", "-w", "--no-filters", "--stdin"], bytes).toString("utf8").trim();
+    git(root, "update-index", "--add", "--cacheinfo", `${mode},${oid},${path}`);
+    seededPaths.push(path);
+  }
+  // Re-materialize only the freshly seeded paths: a later ordinary add -A
+  // must not re-derive these modes from what the host filesystem can show.
+  if (seededPaths.length > 0) {
+    git(root, "checkout-index", "--force", "--", ...seededPaths);
+  }
   git(root, "commit", "-q", "--no-verify", "--allow-empty", "-m", message);
   return git(root, "rev-parse", "HEAD");
 }

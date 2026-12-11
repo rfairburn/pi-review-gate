@@ -50,7 +50,7 @@ export function parseSessionSpawnInput(value: unknown): SessionSpawnInput {
   const hasHost = keys.includes("host");
   const hasKind = keys.includes("kind");
   if (hasHost && !isValidSessionSpawnHost(value.host)) {
-    throw new Error(`SessionSpawn host must be an exact paired host id: a nonempty string of at most ${MAX_PEER_DESTINATION_ID_CHARS} UTF-16 code units without control or line-separator characters.`);
+    throw new Error(`SessionSpawn host must be an exact paired host id or relayed destination id: a nonempty string of at most ${MAX_PEER_DESTINATION_ID_CHARS} UTF-16 code units without control or line-separator characters.`);
   }
   if (hasKind && !isSessionBackend(value.kind)) {
     throw new Error(`SessionSpawn kind must be one of ${SESSION_BACKENDS.join(", ")}.`);
@@ -106,7 +106,7 @@ export const SESSION_SPAWN_ROUTED_PROMPT_DELIVERY =
 
 /** Static SessionHosts pointer used only when the actual inspection capability exists. */
 export const SESSION_SPAWN_DISCOVERY_GUIDANCE =
-  "Omit host for this session's own host; omit kind for Pi. Use SessionHosts for paired host ids, their saved friendly labels, and current kind observations; pass the listed id, not the label, as host.";
+  "Omit host for this session's own host; omit kind for Pi. Use SessionHosts for paired host ids and authorized relay destinations, their display labels, and current kind observations. Labels may repeat, so pass the listed id, not the label, as host.";
 
 export function sessionSpawnToolSchema(
   titleColumns: number,
@@ -150,7 +150,7 @@ export function sessionSpawnToolSchema(
           type: "string",
           minLength: 1,
           maxLength: MAX_PEER_DESTINATION_ID_CHARS,
-          description: "Optional exact paired host id for the new child, matched exactly as supplied (no trimming or case folding). Omit it to start the child on this session's own host; omission never means the host currently selected or viewed in the sidebar. If the selected host cannot accept the request, the spawn is refused; it never falls back to this host."
+          description: "Optional exact direct or relayed host id for the new child, matched exactly as supplied (no trimming or case folding). Omit it to start the child on this session's own host; omission never means the host currently selected or viewed in the sidebar. If the selected host cannot accept the request, the spawn is refused; it never falls back to this host."
             + (options.discovery === true ? ` ${SESSION_SPAWN_DISCOVERY_GUIDANCE}` : ""),
         },
         kind: {

@@ -414,6 +414,9 @@ test("a fresh sidebar reads honest defaults, creates nothing, and saves settings
 		viewerNativeInputEnabled: true,
 		remoteHistoryDeleteEnabled: true,
 		remoteReviewSettingsEnabled: false,
+		bidirectionalSyncEnabled: false,
+		relayHostsEnabled: false,
+		allowHostRelay: false,
 	});
 	assert.equal(side.coordinator.readRemoteHistoryDeleteEnabled(), true);
 	assert.equal(side.coordinator.readRemoteReviewSettingsEnabled(), false);
@@ -577,6 +580,51 @@ test("one-time pairing, independent directions, and current owner metadata survi
 	assert.equal(reconnected.hosts?.[0]?.roster.rows?.length, 1);
 });
 
+test("reverse grant requires a live approval, survives listener changes and persists independently", async (t) => {
+	const { agentDir } = createOwnedAgentDir(t);
+	const a = await startCoordinator(t, { agentDir, testHooks: hooks() });
+	const b = await bindHost(t, createOwnedAgentDir(t).agentDir, 0);
+	const id = await addDestination(a, "B", b.coordinator.read().listener.port!);
+	await a.coordinator.perform({ type: "peer-bidirectional-sync", enabled: true });
+	await connectWithApprovals(a, b, id);
+	assert.deepEqual(a.coordinator.read().consents, []);
+	assert.deepEqual(b.coordinator.read().hosts, []);
+	const toggle = (enabled: boolean) => b.coordinator.perform({ type: "peer-bidirectional-sync", enabled });
+	const request = async () => {
+		await toggle(true);
+		const snapshot = await a.log.waitFor((s) => s.consents.length > 0, "reverse request");
+		const consent = snapshot.consents[0];
+		assert.equal(consent.kind, "incoming");
+		assert.equal(consent.fingerprint, b.coordinator.read().identityFingerprint);
+		return consent.id;
+	};
+	const stale = await request();
+	await toggle(false);
+	await a.log.waitFor((s) => s.consents.length === 0, "withdrawn reverse request");
+	assert.equal(a.coordinator.decideConsent(stale, "approve"), false);
+	assert.equal(a.coordinator.decideConsent(await request(), "deny"), true);
+	assert.deepEqual(a.coordinator.read().trustedPeers, []);
+	assert.equal(a.coordinator.read().hosts?.[0].roster.state, "current");
+	await toggle(false);
+	assert.equal(a.coordinator.decideConsent(await request(), "approve"), true);
+	await waitConnected(b, "reverse roster on the same connection");
+	await a.coordinator.perform({ type: "peer-listener", enabled: true, host: "127.0.0.1", port: "0" });
+	await a.coordinator.perform({ type: "peer-listener", enabled: false, host: "", port: "" });
+	await a.inventory.setRows([rowView("still-live")]);
+	await b.log.waitFor((s) => s.hosts?.[0]?.roster.rows?.[0]?.id === "still-live", "reverse after listener changes");
+	await a.coordinator.close();
+	await b.log.waitFor((s) => s.hosts?.length === 0, "reverse disconnected");
+	const reopened = await startCoordinator(t, { agentDir, testHooks: hooks() });
+	await reopened.coordinator.perform({ type: "peer-connect", hostId: id });
+	await waitConnected(b, "reverse using saved permission");
+	expectNoConsentRecorded(reopened);
+	await toggle(false);
+	await b.log.waitFor((s) => s.hosts?.length === 0, "reverse disabled");
+	assert.equal(reopened.coordinator.read().hosts?.[0].roster.state, "current");
+	await reopened.coordinator.close();
+	await b.coordinator.close();
+});
+
 test("a denied or expired receiving approval is terminal and creates no trust", async (t) => {
 	const aFixture = createOwnedAgentDir(t);
 	const bFixture = createOwnedAgentDir(t);
@@ -628,6 +676,49 @@ test("an expired remote human window is reported as expiry, not as a grant or a 
 	);
 	assert.match(failed.hosts?.[0]?.message ?? "", /expired/);
 	assert.equal(failed.hosts?.[0]?.fingerprint, null);
+});
+
+test("Auto restores the hub after a mesh migration and keeps the direct spoke suppressed", async (t) => {
+	const { agentDir } = createOwnedAgentDir(t);
+	const a = await startCoordinator(t, { agentDir, testHooks: hooks() });
+	const b = await bindHost(t, createOwnedAgentDir(t).agentDir, 0);
+	const c = await bindHost(t, createOwnedAgentDir(t).agentDir, 0);
+	await c.inventory.setRows([rowView("studio")]);
+	const cPort = c.coordinator.read().listener.port!;
+	const hub = await addDestination(a, "Hub", b.coordinator.read().listener.port!);
+	const direct = await addDestination(a, "Studio", cPort);
+	await connectWithApprovals(a, b, hub);
+	await connectWithApprovals(a, c, direct);
+	await connectWithApprovals(b, c, await addDestination(b, "Shared", cPort));
+	await b.coordinator.perform({ type: "peer-relay-hosts", enabled: true });
+	await c.coordinator.perform({ type: "peer-allow-host-relay", enabled: true });
+	await a.coordinator.perform({ type: "peer-auto-reconnect", enabled: true });
+	await a.coordinator.perform({ type: "peer-disconnect", hostId: direct });
+	const viaHub = (s: ReturnType<typeof a.coordinator.read>) =>
+		s.hosts?.some((h) => h.id === direct && h.relayLabel === "Hub"
+			&& h.label === "Studio" && h.roster.rows?.[0]?.id === "studio") === true;
+	await a.log.waitFor(viaHub, "relay fallback with saved friendly name");
+	await a.coordinator.close();
+
+	const again = await startCoordinator(t, { agentDir, testHooks: hooks({ autoReconnectDelaysMs: [40, 40] }) });
+	await again.log.waitFor(viaHub, "automatically restored hub and relay view");
+	await delay(200);
+	const snapshot = again.coordinator.read();
+	assert.equal(snapshot.settings?.autoReconnect, true);
+	assert.equal(snapshot.savedHosts?.find((h) => h.id === hub)?.state, "connected");
+	const suppressed = snapshot.savedHosts?.find((h) => h.id === direct);
+	assert.equal(suppressed?.state, "disconnected");
+	assert.equal(suppressed?.reconnectSuppressed, true);
+	assert.equal(snapshot.hosts?.length, 2);
+	assert.equal(viaHub(snapshot), true);
+	for (const published of again.log.snapshots) {
+		const link = (published.savedHosts ?? published.hosts)?.find((h) => h.id === direct);
+		if (link) assert.equal(link.state, "disconnected", "the direct socket never even starts");
+	}
+	expectNoConsentRecorded(again);
+	await again.coordinator.close();
+	await b.coordinator.close();
+	await c.coordinator.close();
 });
 
 test("explicit Disconnect suppresses Auto recovery across restart until an explicit Connect", async (t) => {

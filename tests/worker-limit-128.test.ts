@@ -167,9 +167,9 @@ function deferredLifecycleRunner(): DeferredLifecycleRunner {
 }
 
 /** A deferred fake executor: every turn blocks until a release-gate file exists. */
-async function writeDeferredExecutor(root: string): Promise<{ command: string; gate: string }> {
-  const command = join(root, "deferred-executor.cjs");
-  await writeFile(command, [
+async function writeDeferredExecutor(root: string): Promise<{ script: string; gate: string }> {
+  const script = join(root, "deferred-executor.cjs");
+  await writeFile(script, [
     "#!/usr/bin/env node",
     "const fs=require('node:fs');let prompt='';process.stdin.setEncoding('utf8');process.stdin.on('data',c=>prompt+=c);",
     "process.stdin.on('end',()=>{",
@@ -184,8 +184,8 @@ async function writeDeferredExecutor(root: string): Promise<{ command: string; g
     "const poll=setInterval(()=>{if(gate&&fs.existsSync(gate)){clearInterval(poll);finish();}},10);",
     "});",
   ].join("\n"), "utf8");
-  await chmod(command, 0o755);
-  return { command, gate: join(root, "release-gate") };
+  await chmod(script, 0o755);
+  return { script, gate: join(root, "release-gate") };
 }
 
 // ── configurable ceilings ────────────────────────────────────────────────────
@@ -481,16 +481,16 @@ test("deferred executors respect the global budget, queue excess, and release sl
   let controller: BackgroundExecutionController | undefined;
   try {
     await initGitRepo(root);
-    const { command, gate } = await writeDeferredExecutor(root);
+    const { script, gate } = await writeDeferredExecutor(root);
     const config = normalizeConfig({
       enabled: true,
       review: { activeReviewers: [] },
       externalAgents: {
         deferred: {
           adapter: "run-as-binary",
-          command,
+          command: process.execPath,
           env: { PI_REVIEW_EXECUTOR_TEST_GATE: gate },
-          execution: { protocol: "pi-review-executor-jsonl-v1" },
+          execution: { protocol: "pi-review-executor-jsonl-v1", args: [script] },
         },
       },
       execution: {
@@ -544,16 +544,16 @@ test("cancelling a dispatched task releases its slot so a queued task refills it
   let controller: BackgroundExecutionController | undefined;
   try {
     await initGitRepo(root);
-    const { command, gate } = await writeDeferredExecutor(root);
+    const { script, gate } = await writeDeferredExecutor(root);
     const config = normalizeConfig({
       enabled: true,
       review: { activeReviewers: [] },
       externalAgents: {
         deferred: {
           adapter: "run-as-binary",
-          command,
+          command: process.execPath,
           env: { PI_REVIEW_EXECUTOR_TEST_GATE: gate },
-          execution: { protocol: "pi-review-executor-jsonl-v1" },
+          execution: { protocol: "pi-review-executor-jsonl-v1", args: [script] },
         },
       },
       execution: {

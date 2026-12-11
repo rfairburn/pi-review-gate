@@ -169,6 +169,11 @@ test("wave landing supports SHA-256 object-format repositories", async (t) => {
       t.skip("installed Git does not support SHA-256 repositories");
       return;
     }
+    // This case asserts the landed file keeps the blob's exact LF bytes, so the
+    // runner's default `core.autocrlf` must not decide the outcome. The pin sits
+    // after the feature probe so a Git without SHA-256 support still skips while
+    // a pin that cannot be written fails the test instead of hiding the gap.
+    await git(["config", "core.autocrlf", "false"], sourceDir);
     await writeFile(join(sourceDir, "base.txt"), "base\n", "utf8");
     await git(["add", "."], sourceDir);
     await git(["commit", "--quiet", "-m", "base"], sourceDir);
@@ -1762,6 +1767,9 @@ test("wave-landing execute — successful mixed landing", async () => {
   try {
     const sourceDir = await mkTmp("pi-wl-exec-mixed-src-");
     await git(["init", "--quiet"], sourceDir);
+    // The landed bytes asserted below are the blobs' exact LF bytes, so the
+    // runner's default `core.autocrlf` must not turn them into CRLF here.
+    await git(["config", "core.autocrlf", "false"], sourceDir);
     await writeFile(join(sourceDir, "keep.txt"), "keep\n", "utf8");
     await writeFile(join(sourceDir, "to-delete.txt"), "delete me\n", "utf8");
     await writeFile(join(sourceDir, "to-modify.txt"), "original\n", "utf8");

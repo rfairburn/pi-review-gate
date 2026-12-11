@@ -15,6 +15,126 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.388]
+
+- Pin line endings in the Git fixtures that assert exact landed bytes.
+
+  The workspace-target and operation-action tests now set `core.autocrlf=false`
+  in their disposable Git repositories so Git for Windows defaults cannot turn
+  the LF bytes they expect to land into CRLF.
+
+  Exact-byte assertions, the continuation check that waits for those bytes,
+  intentional CRLF coverage, and production behavior are unchanged.
+
+- Let six Codex app-server fixtures launch on native Windows.
+
+  The observation, interruption, and steering tests launch their fixture
+  scripts through the host Node executable instead of executing `.cjs` files
+  directly. The app-server arguments, ownership checks, and assertions stay
+  the same. Production launches and read-only argument guards are unchanged.
+
+- Keep configured-attributes landing tests within Windows Git path limits.
+
+  Use short disposable directory names so the task ID is not repeated in
+  Git's ref-lock path. The seven affected tests reach their existing landing
+  assertions without changing task or wave IDs, Git settings, or line endings.
+
+- Keep five conflict-materialization tests independent of Git EOL defaults.
+
+  Only the disposable fixtures that expect exact LF bytes pin that checkout
+  form. Sidecar ownership, rollback, and invalid-byte assertions still run
+  unchanged, along with the deliberate CRLF controls.
+
+- Keep conflict-outcome fixture bytes independent of Windows Git defaults.
+
+  The disposable repo preserves the explicit LF and CRLF inputs and the
+  separate clean LF file. Git exit-code, marker, and no-mutation checks
+  are unchanged.
+
+- Check the mode bits Windows actually reports for durable execution files.
+
+  The continuation manifest, worker task, and staged and published release
+  record checks still require `0600` on POSIX. On Windows they check the
+  `0666` mode reported by Node, which says nothing about the file's ACL.
+
+  The existing Windows shell job runs the three exact cases in disposable
+  scratch. The writer's mode request and the publication checks are unchanged.
+
+- Restore saved Claude rows immediately when possible, and reuse the existing
+  exact-slot Retry automatically when a startup attempt can be tried again. Judge
+  each startup read against the configuration and executable path observed
+  immediately before that read's own spawn, so harmless config and directory churn
+  no longer refuses a saved row. Accepted residual: an ACL-only change that leaves
+  all compared metadata unchanged may wait for the next attempt, and the controlled
+  reread refreshes the config file alone.
+
+  Repeated writes to the same POSIX profile's config file can use up to five
+  inventory reads in one startup attempt, with at most 3.5 seconds of backoff
+  inside the existing deadline. Only a stable read authorizes a restore.
+
+  A restored Claude row also shows the last title verified for that exact saved
+  conversation once the restored run proves it, until a fresh verified title
+  replaces it. The title is kept privately in the local roster for that slot only;
+  titles never verified before cannot be recovered.
+
+- Keep a Claude Code turn's review evidence when a message is queued into it,
+  and name every root tool call in native Claude review bundles.
+
+  Claude Code re-fires `UserPromptSubmit` with the turn's own `prompt_id` when
+  a message is typed into a busy turn (observed on 2.1.340). The review
+  coordinator treated that as a new boundary and discarded the turn's open
+  observation interval, so that review pass and every Stop continuation
+  after it retained zero tool events. The bundles showed only "Observations
+  crossed an unmatched or closed boundary" and "No matching structured tool
+  observations were retained". A repeat of the exact root prompt identity
+  that still owns the open interval of the live exchange, including a Stop
+  continuation, now joins it, as Codex steering already did. A repeat after
+  the turn ended keeps the existing disclosed cut.
+
+  - Every root call is named in the tool event digest by tool name, call id,
+    and observed outcome. Calls whose payload is not captured (third-party
+    MCP, `ToolSearch`, `Skill`, agent tools, or a payload that could not be
+    retained) are marked "payload not captured", listed in a new evidence
+    section, and the reviewer is told to corroborate them from durable state
+    instead of treating them as missing work. Those names are outcomes only,
+    never a call start, and never displace captured payload within the
+    existing 200-event limit, including names kept from an earlier exchange.
+  - Review Gate's own managed MCP tools (`Subtasks*`, `SessionSpawn`,
+    `SessionHosts`) get exact schema projections: canonical input fields
+    under the existing caps, and from successful results only a redacted
+    status summary: outcome, task states, and group and conflict-gate status
+    (`SessionHosts`: host ids and kinds from its structured result, no saved
+    labels). A failed result, including an MCP result flagged as an error,
+    keeps identity and failure outcome only, never diagnostics; the call's
+    bounded input is still kept. The host keeps
+    that payload only for its own exact MCP server name, and a managed call
+    is always partial evidence, so Tools-only review eligibility is
+    unchanged.
+    Subtask transcripts, worker output, and review bundles are never copied.
+  - No setting, review trigger, scope, approval, callback, status, or peer
+    surface changes. Third-party MCP payloads are not captured.
+
+- Let delegated Pi RPC corrections return to review after their current turn
+  settles and tracked background jobs are verified clear. If current settlement
+  cannot be proved by the applicable deadline, surface a recovery incident
+  instead of leaving the correction silently waiting for another turn.
+
+- Update the managed Pi fallback to 1.9.1 and align the shipped TUI, native
+  UI and browser runtime fixtures, and CI checks. Explicit Pi selection,
+  discovery precedence, and minimum supported versions are unchanged.
+
+  Add native codemode to the normal startup tool list for eligible write-enabled
+  sessions. Existing read-only restrictions and scoped denials still block
+  calls; native Pi prompt behavior is unchanged. Tool search leaves MCP schemas
+  that providers cannot declare available only to authorized script calls.
+
+- Validate pull request changelog changes against the verified base of the
+  tested merge so stale GitHub event metadata does not block valid candidates.
+
+- Keep failed worker startup on its conservative fallback without preloading
+  codemode. Withdraw a managed MCP tool declaration when its live schema is no
+  longer suitable for a model request, while preserving authorized script calls.
+
 ## [0.1.0-dev.387]
 
 - Make the two Git-loss deferral tests runnable on native Windows.

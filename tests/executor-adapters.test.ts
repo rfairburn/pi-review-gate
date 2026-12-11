@@ -20,8 +20,13 @@ const NATIVE_SESSION_STATE =
   "const __p=require('node:path');const __a=process.argv.slice(2);const __id=__a.includes('--session-id')?__a[__a.indexOf('--session-id')+1]:__a.includes('--session')?__p.basename(__a[__a.indexOf('--session')+1],'.jsonl'):undefined;const __file=__a.includes('--session')?__a[__a.indexOf('--session')+1]:__id===undefined?undefined:__p.join(process.cwd(),'native-pi-store',__id+'.jsonl');const nativeState=(d)=>({...d,sessionId:__id,sessionFile:__file});";
 
 // Minimal stand-in for the trusted child extension in fake RPC fixtures. Real
-// Pi children publish this only from agent_settled, with a LIVE browser.
-// These protocol fixtures have no extension host.
+// Pi children publish this only from the agent_settled hook, with a LIVE
+// browser, and Pi forwards the canonical `agent_settled` event only after that
+// hook returns (Pi 1.0.0 and 1.8.0 both do). These protocol fixtures have no
+// extension host, so each one calls ack() where its settlement actually lands
+// and then emits agent_settled; a low-level agent_end with no settlement (a
+// retry) gets no agent_settled, and a case that is specifically about missing
+// or mismatched receipt evidence emits agent_settled WITHOUT a valid receipt.
 const fakePiSettlementReceipt = [
   "const crypto=require('node:crypto');let ackGeneration=0;",
   "const ack=()=>{ackGeneration++;const sessionId=process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION;const childId=process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD;const secret=process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET;const target=process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;const pid=process.pid;const version=2;const oneShot=crypto.createHmac('sha256',secret).update('pi-review-gate-live-browser-settlement-key:v2:'+ackGeneration).digest();const mac=crypto.createHmac('sha256',oneShot).update(JSON.stringify([version,sessionId,childId,ackGeneration,pid])).digest('base64url');const receipt={version,sessionId,childId,settlement:ackGeneration,pid,mac};fs.mkdirSync(require('node:path').dirname(target),{recursive:true,mode:0o700});const temporary=target+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify(receipt)+'\\n',{mode:0o600});fs.renameSync(temporary,target);};",
@@ -140,10 +145,10 @@ test("Pi executor child loads the review-gate extension in executor role without
       "let input=''; process.stdin.setEncoding('utf8');",
       "const out=(v)=>console.log(JSON.stringify(v));",
       "process.stdin.on('data',chunk=>{input+=chunk; for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
-      "if(c.type==='prompt'){out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'research complete'}]}});out({type:'turn_end'});ack();out({type:'agent_end'});}",
+      "if(c.type==='prompt'){out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'research complete'}]}});out({type:'turn_end'});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
       "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:'research complete'}});",
-      "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});ack();out({type:'agent_end'});}",
+      "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
       "}});",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
@@ -227,7 +232,7 @@ test("Pi executor launches research workers with authorized native discovery act
       "let input=''; process.stdin.setEncoding('utf8');",
       "const out=(v)=>console.log(JSON.stringify(v));",
       "process.stdin.on('data',chunk=>{input+=chunk; for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
-      "if(c.type==='prompt'){out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'research complete'}]}});out({type:'turn_end'});ack();out({type:'agent_end'});}",
+      "if(c.type==='prompt'){out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'research complete'}]}});out({type:'turn_end'});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
       "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:'research complete'}});",
       "}});",
@@ -271,7 +276,7 @@ test("Pi executor fails closed when agent_end and process lifetime provide no tr
       NATIVE_SESSION_STATE,
       "let input='';process.stdin.setEncoding('utf8');const out=(v)=>console.log(JSON.stringify(v));",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
-      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'agent_end'});}",
+      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'agent_end'});out({type:'agent_settled'});}",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,success:true,data:{text:'untrusted completion claim'}});",
       "else if(c.type==='get_state')out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
       "}});",
@@ -315,7 +320,7 @@ test("Pi executor does not turn child termination into successful completion", {
       ...fakePiSettlementReceipt,
       "let input='';process.stdin.setEncoding('utf8');const out=(v)=>console.log(JSON.stringify(v));",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
-      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});ack();out({type:'agent_end'});setImmediate(()=>process.kill(process.pid,'SIGTERM'));}",
+      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'agent_end'});ack();out({type:'agent_settled'});setImmediate(()=>process.kill(process.pid,'SIGTERM'));}",
       "else if(c.type==='get_state')out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
       "}});",
     ].join("\n"), "utf8");
@@ -363,7 +368,7 @@ test("Pi executor contains a late RPC write after the child closed its stdin and
       // parent's own stream still reports writable. The child stays alive
       // until the adapter's SIGTERM so the exit is an actual signal,
       // not a benign race the fixture could mask.
-      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});ack();fs.closeSync(0);setImmediate(()=>out({type:'agent_end'}));}",
+      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});ack();fs.closeSync(0);setImmediate(()=>{out({type:'agent_end'});out({type:'agent_settled'});});}",
       "else if(c.type==='get_state')out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
       "}});",
       "setInterval(()=>{},1000);",
@@ -526,7 +531,7 @@ test("Pi executor fails a final-response/shutdown race when the child exits zero
       // the parent's final get_last_assistant_text write: that write lands on
       // a dead transport while every response already arrived. The run must
       // still fail as a protocol error instead of reporting success.
-      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});ack();out({type:'agent_end'});}",
+      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
       // The adapter's first get_state confirms session identity before any
       // prompt; the child only dies on the settlement read after agent_end.
       "else if(c.type==='get_state'){out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});if(++stateReads>1){fs.closeSync(0);process.exit(0);}}",
@@ -1090,7 +1095,7 @@ test("Pi executor does not mask a terminal cleanup hook error behind a valid liv
       ...fakePiSettlementReceipt,
       "let input='';const out=v=>console.log(JSON.stringify(v));process.stdin.setEncoding('utf8');",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const c=JSON.parse(input.slice(0,n));input=input.slice(n+1);",
-      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});ack();out({type:'agent_end'});}",
+      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
       "else out({type:'response',id:c.id,success:true,data:c.type==='get_state'?nativeState({isStreaming:false,pendingMessageCount:0}):{text:'done'}});}});",
       "process.stdin.on('end',()=>out({type:'extension_error',event:'session_shutdown',error:'closure unconfirmed'}));",
     ].join("\n"));
@@ -1123,7 +1128,7 @@ test("Pi executor bounds a never-settling terminal exit callback and does not re
       ...fakePiSettlementReceipt,
       "let input='';const out=v=>console.log(JSON.stringify(v));process.stdin.setEncoding('utf8');",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const c=JSON.parse(input.slice(0,n));input=input.slice(n+1);",
-      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});ack();out({type:'agent_end'});}",
+      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
       "else out({type:'response',id:c.id,success:true,data:c.type==='get_state'?nativeState({isStreaming:false,pendingMessageCount:0}):{text:'done'}});}});",
       "process.stdin.on('end',()=>process.exit(0));",
     ].join("\n"));
@@ -1179,7 +1184,7 @@ for (const cleanup of ["delayed", "stalled"] as const) {
         "process.on('SIGTERM',()=>{fs.writeFileSync(marker,JSON.stringify({state:'terminated',elapsed:Date.now()-cleanupStarted}));process.exit(1);});",
         "let input='';const out=v=>console.log(JSON.stringify(v));process.stdin.setEncoding('utf8');",
         "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const c=JSON.parse(input.slice(0,n));input=input.slice(n+1);",
-        "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});ack();out({type:'agent_end'});}",
+        "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
         "else out({type:'response',id:c.id,success:true,data:c.type==='get_state'?nativeState({isStreaming:false,pendingMessageCount:0}):{text:'done'}});}});",
         "process.stdin.on('end',()=>{cleanupStarted=Date.now();",
         cleanup === "delayed"
@@ -1228,7 +1233,7 @@ test("Pi executor waits from agent_end through delayed child agent_settled ackno
       ...fakePiSettlementReceipt,
       "let input='';let settled=false;process.stdin.setEncoding('utf8');const out=(v)=>console.log(JSON.stringify(v));",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
-      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'agent_end'});setTimeout(()=>{ack();settled=true;},150);}",
+      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'agent_end'});setTimeout(()=>{ack();settled=true;out({type:'agent_settled'});},150);}",
       "else if(c.type==='get_state')out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:!settled,pendingMessageCount:0})});",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,success:true,data:{text:'settled after cleanup'}});",
       "}});",
@@ -1266,7 +1271,7 @@ test("Pi executor does not count retry agent_end events as settlement generation
       ...fakePiSettlementReceipt,
       "let input='';let settled=false;process.stdin.setEncoding('utf8');const out=(v)=>console.log(JSON.stringify(v));",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
-      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'agent_end'});setTimeout(()=>{out({type:'agent_end'});setTimeout(()=>{settled=true;ack();},40);},40);}",
+      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'agent_end'});setTimeout(()=>{out({type:'agent_end'});setTimeout(()=>{settled=true;ack();out({type:'agent_settled'});},40);},40);}",
       "else if(c.type==='get_state')out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:!settled,pendingMessageCount:0})});",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,success:true,data:{text:'retry settled once'}});",
       "}});",
@@ -1302,8 +1307,8 @@ test("Pi executor follows trusted generations across an autonomous settlement", 
       ...fakePiSettlementReceipt,
       "let input='';let pending=true;let autoScheduled=false;process.stdin.setEncoding('utf8');const out=(v)=>console.log(JSON.stringify(v));",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
-      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});ack();out({type:'agent_end'});}",
-      "else if(c.type==='get_state'){out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:false,pendingMessageCount:pending?1:0})});if(pending&&!autoScheduled){autoScheduled=true;setTimeout(()=>{pending=false;ack();out({type:'agent_end'});},25);}}",
+      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
+      "else if(c.type==='get_state'){out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:false,pendingMessageCount:pending?1:0})});if(pending&&!autoScheduled){autoScheduled=true;setTimeout(()=>{pending=false;out({type:'agent_end'});ack();out({type:'agent_settled'});},25);}}",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,success:true,data:{text:'autonomous final settlement'}});",
       "}});",
     ].join("\n"), "utf8");
@@ -1343,9 +1348,9 @@ test("Pi executor uses acknowledged RPC steering and a durable session", async (
       "process.stdin.on('data',chunk=>{input+=chunk; for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
       "if(c.type==='prompt'){streaming=true;console.log(JSON.stringify({type:'response',id:c.id,command:'prompt',success:true}));console.log(JSON.stringify({type:'turn_start'}));}",
       "else if(c.type==='get_state')console.log(JSON.stringify({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:streaming,pendingMessageCount:0})}));",
-      "else if(c.type==='steer'){streaming=false;console.log(JSON.stringify({type:'response',id:c.id,command:'steer',success:true}));console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'pi complete'}]}}));console.log(JSON.stringify({type:'turn_end'}));ack();console.log(JSON.stringify({type:'agent_end'}));}",
+      "else if(c.type==='steer'){streaming=false;console.log(JSON.stringify({type:'response',id:c.id,command:'steer',success:true}));console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'pi complete'}]}}));console.log(JSON.stringify({type:'turn_end'}));console.log(JSON.stringify({type:'agent_end'}));ack();console.log(JSON.stringify({type:'agent_settled'}));}",
       "else if(c.type==='get_last_assistant_text')console.log(JSON.stringify({type:'response',id:c.id,command:c.type,success:true,data:{text:'pi complete'}}));",
-      "else if(c.type==='abort'){streaming=false;console.log(JSON.stringify({type:'response',id:c.id,command:'abort',success:true}));ack();console.log(JSON.stringify({type:'agent_end'}));}",
+      "else if(c.type==='abort'){streaming=false;console.log(JSON.stringify({type:'response',id:c.id,command:'abort',success:true}));console.log(JSON.stringify({type:'agent_end'}));ack();console.log(JSON.stringify({type:'agent_settled'}));}",
       "}});",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
@@ -1421,12 +1426,12 @@ test("Pi stays alive for ShellStart work and accepts steering while its agent is
       ...fakePiSettlementReceipt,
       `const capture=${JSON.stringify(capture)};`,
       "const out=(v)=>console.log(JSON.stringify(v));",
-      "const settle=(text)=>{out({type:'message_end',message:{role:'assistant',content:[{type:'text',text}]}});out({type:'turn_end'});ack();out({type:'agent_end'});};",
+      "const settle=(text)=>{out({type:'message_end',message:{role:'assistant',content:[{type:'text',text}]}});out({type:'turn_end'});out({type:'agent_end'});ack();out({type:'agent_settled'});};",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
       "if(c.type==='prompt'){prompts++;fs.appendFileSync(capture,JSON.stringify(c.message)+'\\n');out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});if(prompts===1){bg=spawn(process.execPath,['-e','setTimeout(()=>{},5000)'],{detached:true,stdio:'ignore'});bg.unref();out({type:'tool_execution_end',toolName:'ShellStart',result:{content:[{type:'text',text:'Started \"long test\" as job1 (pid '+bg.pid+').\\nWaking you on: exit.'}]},isError:false});settle('background started');}else{if(bg){try{process.kill(-bg.pid,'SIGTERM')}catch{}}settle(prompts===2?'steering applied':'final inspection complete');}}",
       "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:'final inspection complete'}});",
-      "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});ack();out({type:'agent_end'});}",
+      "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
       "}});",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
@@ -1485,10 +1490,10 @@ test("Pi executor interrupts the active turn and delivers steering to the same s
       ...fakePiSettlementReceipt,
       `const capture=${JSON.stringify(capture)};const commands=${JSON.stringify(commands)};`,
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);fs.appendFileSync(commands,c.type+'\\n');",
-      "if(c.type==='prompt'){prompts++;streaming=true;fs.appendFileSync(capture,JSON.stringify(c.message)+'\\n');console.log(JSON.stringify({type:'response',id:c.id,command:'prompt',success:true}));console.log(JSON.stringify({type:'turn_start'}));if(prompts>1){streaming=false;lastText='steered complete';console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:lastText}]}}));console.log(JSON.stringify({type:'turn_end'}));ack();console.log(JSON.stringify({type:'agent_end'}));}}",
+      "if(c.type==='prompt'){prompts++;streaming=true;fs.appendFileSync(capture,JSON.stringify(c.message)+'\\n');console.log(JSON.stringify({type:'response',id:c.id,command:'prompt',success:true}));console.log(JSON.stringify({type:'turn_start'}));if(prompts>1){streaming=false;lastText='steered complete';console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:lastText}]}}));console.log(JSON.stringify({type:'turn_end'}));console.log(JSON.stringify({type:'agent_end'}));ack();console.log(JSON.stringify({type:'agent_settled'}));}}",
       "else if(c.type==='get_state')console.log(JSON.stringify({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:streaming,pendingMessageCount:0})}));",
       "else if(c.type==='get_last_assistant_text')console.log(JSON.stringify({type:'response',id:c.id,command:c.type,success:true,data:{text:lastText}}));",
-      "else if(c.type==='abort'){streaming=false;console.log(JSON.stringify({type:'response',id:c.id,command:'abort',success:true}));ack();console.log(JSON.stringify({type:'agent_end'}));}",
+      "else if(c.type==='abort'){streaming=false;console.log(JSON.stringify({type:'response',id:c.id,command:'abort',success:true}));console.log(JSON.stringify({type:'agent_end'}));ack();console.log(JSON.stringify({type:'agent_settled'}));}",
       "}});",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
@@ -1548,11 +1553,11 @@ test("Pi executor acknowledges interrupt steering before the replacement settles
       ...fakePiSettlementReceipt,
       `const capture=${JSON.stringify(capture)};const commands=${JSON.stringify(commands)};`,
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);fs.appendFileSync(commands,c.type+'\\n');",
-      "if(c.type==='prompt'){prompts++;streaming=true;fs.appendFileSync(capture,JSON.stringify(c.message)+'\\n');console.log(JSON.stringify({type:'response',id:c.id,command:'prompt',success:true}));console.log(JSON.stringify({type:'turn_start'}));if(prompts===3){setTimeout(()=>{streaming=false;lastText='second steer complete';console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:lastText}]}}));console.log(JSON.stringify({type:'turn_end'}));ack();console.log(JSON.stringify({type:'agent_end'}));},50);}}",
+      "if(c.type==='prompt'){prompts++;streaming=true;fs.appendFileSync(capture,JSON.stringify(c.message)+'\\n');console.log(JSON.stringify({type:'response',id:c.id,command:'prompt',success:true}));console.log(JSON.stringify({type:'turn_start'}));if(prompts===3){setTimeout(()=>{streaming=false;lastText='second steer complete';console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:lastText}]}}));console.log(JSON.stringify({type:'turn_end'}));console.log(JSON.stringify({type:'agent_end'}));ack();console.log(JSON.stringify({type:'agent_settled'}));},50);}}",
       "else if(c.type==='get_state')console.log(JSON.stringify({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:streaming,pendingMessageCount:0})}));",
       "else if(c.type==='steer')console.log(JSON.stringify({type:'response',id:c.id,command:'steer',success:true}));",
       "else if(c.type==='get_last_assistant_text')console.log(JSON.stringify({type:'response',id:c.id,command:c.type,success:true,data:{text:lastText}}));",
-      "else if(c.type==='abort'){streaming=false;console.log(JSON.stringify({type:'response',id:c.id,command:'abort',success:true}));ack();console.log(JSON.stringify({type:'agent_end'}));}",
+      "else if(c.type==='abort'){streaming=false;console.log(JSON.stringify({type:'response',id:c.id,command:'abort',success:true}));console.log(JSON.stringify({type:'agent_end'}));ack();console.log(JSON.stringify({type:'agent_settled'}));}",
       "}});",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
@@ -1627,12 +1632,12 @@ test("Pi executor interrupt steering without an active turn reports no interrupt
       ...fakePiSettlementReceipt,
       `const capture=${JSON.stringify(capture)};const commands=${JSON.stringify(commands)};`,
       "const out=(v)=>console.log(JSON.stringify(v));",
-      "const settle=(text)=>{out({type:'message_end',message:{role:'assistant',content:[{type:'text',text}]}});out({type:'turn_end'});ack();out({type:'agent_end'});};",
+      "const settle=(text)=>{out({type:'message_end',message:{role:'assistant',content:[{type:'text',text}]}});out({type:'turn_end'});out({type:'agent_end'});ack();out({type:'agent_settled'});};",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);fs.appendFileSync(commands,c.type+'\\n');",
       "if(c.type==='prompt'){prompts++;fs.appendFileSync(capture,JSON.stringify(c.message)+'\\n');out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});if(prompts===1){bg=spawn(process.execPath,['-e','setTimeout(()=>{},1500)'],{detached:true,stdio:'ignore'});bg.unref();out({type:'tool_execution_end',toolName:'ShellStart',result:{content:[{type:'text',text:'Started \"idle test\" as job1 (pid '+bg.pid+').\\nWaking you on: exit.'}]},isError:false});settle('background started');}else if(prompts===2){settle('steered complete');}else{if(bg){try{process.kill(-bg.pid,'SIGTERM')}catch{}}settle('final inspection complete');}}",
       "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
       "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:'final inspection complete'}});",
-      "else if(c.type==='abort'){out({type:'response',id:c.id,command:'abort',success:true});ack();out({type:'agent_end'});}",
+      "else if(c.type==='abort'){out({type:'response',id:c.id,command:'abort',success:true});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
       "}});",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
@@ -2522,4 +2527,1474 @@ test("Codex workspace-write startup carries no research config while research st
   assert.equal(threadStart.params?.sandbox, "workspace-write");
   assert.equal(threadStart.params?.approvalPolicy, "never");
   assert.equal("config" in (threadStart.params ?? {}), false, "the read-only research config is research-only");
+});
+
+// ---------------------------------------------------------------------------
+// issue #971 — a Pi RPC correction turn whose replacement settlement races the
+// adapter's own state probe must still reach its next review exactly once, or
+// fail bounded. It must never wait for a turn that will never come, and it must
+// never complete on evidence that is not the current settlement's.
+//
+// These cases drive the production PiExecutorAdapter across two invocations —
+// an original turn and a verification-evidence correction that resumes the same
+// native session in a new Pi RPC process, as observed in #971 — against a
+// process-backed fake Pi RPC child that speaks the real settlement protocol as
+// forwarded by Pi 1.0.0 (the documented floor) and the installed 1.8.0:
+//
+//   turn body → agent_end (low-level) → [child extension agent_settled hook:
+//   publish the signed receipt] → agent_settled (forwarded after the hook).
+//
+// The adapter counts low-level agent_end events (PiRpc.settledGeneration) and
+// separately authenticates the signed receipts; #971 is what happens when the
+// two disagree across a correction transition. Each invocation records its own
+// child-side scheduling (one trace line per stdout DELIVERY, per published or
+// consumed receipt, per release handshake) and every RPC request that
+// invocation actually sent, so a failure names the ordering that was produced
+// instead of only reporting that the run never finished.
+//
+// Portability: the child is launched through `admittedCommand`, which runs a
+// real `.cjs` file through the host Node executable on Windows and executes it
+// directly (shebang + mode 0755) on POSIX. The background leg uses a genuine
+// test-owned process (its real pid, its own process group on POSIX) plus an
+// ordinary (non-MSIX) Windows job-object ownership record that goes terminal
+// only once the process is actually gone, so readiness is cleared by real
+// evidence on both platforms and never by fixture text. The "same-delivery"
+// schedulings put the raced answer and the replacement's terminal events in one
+// small pipe write, which is what a busy Pi handler forwarding queued events
+// produces; if a platform ever split that write, those cases would report green
+// rather than a false failure, and the "before-answer" case pins the same
+// adapter defect without depending on delivery granularity. The healthy
+// ordering never relies on write order at all: it is released only after the
+// adapter itself reports, through its own progress stream, that it processed a
+// busy sample.
+// ---------------------------------------------------------------------------
+
+/** How the replacement turn's terminal events are released relative to the busy
+ *  `get_state` sample the adapter is waiting on:
+ *  - "same-delivery": one stdout write carries the busy answer AND the only
+ *    `agent_end`/`agent_settled` pair for that replacement turn;
+ *  - "before-answer": the terminal events are delivered first, so the busy
+ *    answer the adapter then processes is already stale (this ordering does not
+ *    depend on how the pipe splits writes);
+ *  - "on-adapter-ack": the busy answer is delivered, and the terminal events
+ *    are withheld until the test observes the adapter's own progress message
+ *    for that busy sample and releases the child, so the healthy ordering is
+ *    established by adapter-side evidence rather than by write order or delay. */
+type Pi971Timing = "same-delivery" | "before-answer" | "on-adapter-ack";
+/** How the replacement turn exists: an automatic post-settlement wake, a turn
+ *  created by a real live-control steering delivery, or the wake turn that
+ *  follows a released ShellStart cleanup job (the observed #971 sequence). */
+type Pi971Replacement = "auto-wake" | "steer" | "background";
+/** The evidence the raced replacement settlement publishes. Only the
+ *  replacement's own receipt varies: the correction turn's first receipt stays
+ *  valid and is consumed, so a refusal is attributable to the current
+ *  settlement alone. */
+type Pi971RaceReceipt = "valid" | "forged" | "foreign-child" | "missing";
+
+interface Pi971Scenario {
+  timing: Pi971Timing;
+  replacement: Pi971Replacement;
+  /** The busy shape the raced sample carries (default: a streaming turn). */
+  busy?: "streaming" | "pending";
+  /** Observe an already-terminal job during the first final-text probe. */
+  lateTerminalJob?: boolean;
+  /** Which post-settlement `get_state` of the correction invocation carries the
+   *  race (1-based). Probe 1 is answered inside the adapter's settlement
+   *  authentication loop; probe 2 is the completion loop's own idle probe. */
+  raceAtProbe: number;
+  /** Evidence mode for the raced replacement receipt (default: "valid"). */
+  raceReceipt?: Pi971RaceReceipt;
+  /** The adapter's model deadline. A correction that waits for a settlement
+   *  generation that already passed can only end here, which is exactly what
+   *  these cases refuse to accept as an outcome. */
+  timeoutMs: number;
+  /** Bound on one settlement acknowledgement, so a bad receipt fails at its own
+   *  deadline instead of at the model deadline. */
+  settlementTimeoutMs?: number;
+}
+
+const PI971_FINAL_TEXT = "final inspection complete";
+/** The adapter's own progress text for "the state sample I just processed says
+ *  a turn is still active". Observing it is the fixture's proof that the busy
+ *  sample was processed, which is what the healthy ordering releases on. */
+const PI971_BUSY_BRANCH_UPDATE = "steered turn still active";
+const PI971_TOOL_CATALOG = {
+  allowedToolCatalog: ["read", "bash", "ShellStart", "ShellList", "ShellLog"],
+  initialActiveTools: ["read", "bash", "ShellStart", "ShellList", "ShellLog"],
+};
+
+interface Pi971JobFacts {
+  pid: number;
+  group: number;
+  marker: string;
+}
+
+/** The fake Pi RPC child for one #971 correction-transition case. Paths are
+ *  suffixed per invocation inside the child, so the original turn and the
+ *  correction never share a log. */
+function pi971FakePiChildSource(scenario: Pi971Scenario, paths: {
+  traceBase: string;
+  requestsBase: string;
+  release: string;
+  workspace: string;
+  job?: Pi971JobFacts;
+}): string {
+  const mode = JSON.stringify({
+    timing: scenario.timing,
+    replacement: scenario.replacement,
+    busy: scenario.busy ?? "streaming",
+    lateTerminalJob: scenario.lateTerminalJob ?? false,
+    raceAtProbe: scenario.raceAtProbe,
+    raceReceipt: scenario.raceReceipt ?? "valid",
+  });
+  return `#!/usr/bin/env node
+${NATIVE_SESSION_STATE}
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+const MODE = ${mode};
+const TAG = process.argv.includes('--session') ? '-2.jsonl' : '-1.jsonl';
+const RESUMED = TAG.startsWith('-2');
+const FINAL_TEXT = ${JSON.stringify(PI971_FINAL_TEXT)};
+const TRACE = ${JSON.stringify(paths.traceBase)} + TAG;
+const REQUESTS = ${JSON.stringify(paths.requestsBase)} + TAG;
+const RELEASE = ${JSON.stringify(paths.release)};
+const WORKSPACE = ${JSON.stringify(paths.workspace)};
+const JOB = ${paths.job === undefined ? "undefined" : JSON.stringify(paths.job)};
+const RECEIPT = () => process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;
+let seq = 0;
+const record = (kind, fields) => fs.appendFileSync(TRACE, JSON.stringify(Object.assign({seq: ++seq, kind: kind, pid: process.pid, resumed: RESUMED}, fields)) + '\\n');
+// One record per stdout DELIVERY, so the trace proves which events shared a
+// single pipe write instead of only which events were produced.
+const emit = (note, events) => { record('stdout-delivery', {note: note, types: events.map((e) => e.type)}); process.stdout.write(events.map((e) => JSON.stringify(e)).join('\\n') + '\\n'); };
+// The child extension's agent_settled hook: exactly one signed generation per
+// actual settlement, published before agent_settled is forwarded. Only the
+// raced settlement can carry defective evidence.
+let generation = 0;
+const publishReceipt = (note, defective) => {
+  const target = RECEIPT();
+  // Consumption is observed only where the child can prove it: synchronously,
+  // just before an older receipt would be overwritten, and again at final-text
+  // retrieval. A timer that only sees "the file is gone" cannot tell
+  // consumption apart from a newer generation overwriting the same path.
+  if (generation > 0 && !fs.existsSync(target)) record('receipt-consumed', {settlement: generation});
+  generation += 1;
+  const unsigned = {
+    version: 2,
+    sessionId: process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION,
+    childId: defective === 'foreign-child' ? 'not-this-child-0000000000' : process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD,
+    settlement: generation,
+    pid: process.pid,
+  };
+  const oneShot = crypto.createHmac('sha256', process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET)
+    .update('pi-review-gate-live-browser-settlement-key:v2:' + unsigned.settlement).digest();
+  const mac = defective === 'forged' ? 'x'.repeat(43) : crypto.createHmac('sha256', oneShot)
+    .update(JSON.stringify([unsigned.version, unsigned.sessionId, unsigned.childId, unsigned.settlement, unsigned.pid]))
+    .digest('base64url');
+  record(defective === 'valid' ? 'receipt-published' : 'receipt-published-defective',
+    {note: note, settlement: unsigned.settlement, defect: defective, path: target});
+  const ours = unsigned.settlement;
+  if (defective !== 'missing') {
+    fs.mkdirSync(require('node:path').dirname(target), {recursive: true, mode: 0o700});
+    const temporary = target + '.tmp.' + crypto.randomUUID();
+    fs.writeFileSync(temporary, JSON.stringify(Object.assign({}, unsigned, {mac: mac})) + '\\n', {mode: 0o600});
+    fs.renameSync(temporary, target);
+  } else {
+    record('receipt-withheld', {note: note, settlement: ours});
+  }
+};
+const settle = (note, text) => {
+  emit(note + ':turn-body', [{type: 'message_end', message: {role: 'assistant', content: [{type: 'text', text: text}]}}, {type: 'turn_end'}]);
+  emit(note + ':agent_end', [{type: 'agent_end'}]);
+  publishReceipt(note, 'valid');
+  emit(note + ':agent_settled', [{type: 'agent_settled'}]);
+};
+const shellStartResult = () => ({
+  type: 'tool_execution_end',
+  toolName: 'ShellStart',
+  isError: false,
+  toolCallId: '971-shellstart-1',
+  args: {command: 'cleanup', label: '971-cleanup'},
+  result: {
+    content: [{type: 'text', text: 'Started "971 cleanup" as job1 (pid ' + JOB.pid + ').\\nWaking you on: exit.'}],
+    details: {kind: 'pi-review-bg-shell', event: 'started', id: 'job1', label: '971-cleanup', pid: JOB.pid, processGroupId: JOB.group, ownershipMarker: JOB.marker},
+  },
+});
+let prompts = 0;
+let probes = 0;
+let settledTurns = 0;
+let authProbes = 0;
+let requestSeq = 0;
+let streaming = false;
+let raced = false;
+let replacementTerminalSent = false;
+let lateTerminalJobSent = false;
+let lastText = '';
+// The replacement turn's body has already been produced when its settlement is
+// raced; only its terminal events are still outstanding.
+const replacementBody = () => {
+  emit('replacement:turn-body', [{type: 'turn_start'}, {type: 'message_end', message: {role: 'assistant', content: [{type: 'text', text: FINAL_TEXT}]}}, {type: 'turn_end'}]);
+  lastText = FINAL_TEXT;
+};
+// The raced probe: the adapter asked for state while the replacement turn was
+// genuinely active, and that turn's only settlement follows in one of the
+// schedulings above. Nothing after this ever settles again.
+const race = (c) => {
+  raced = true;
+  streaming = false;
+  const busy = MODE.busy === 'pending' ? {isStreaming: false, pendingMessageCount: 1} : {isStreaming: true, pendingMessageCount: 0};
+  const answer = {type: 'response', id: c.id, success: true, data: nativeState(busy)};
+  const terminal = [{type: 'agent_end'}, {type: 'agent_settled'}];
+  // Marking the terminal events is what makes "after the replacement settled"
+  // observable from the request log instead of inferred from timing.
+  const markFinished = () => {
+    replacementTerminalSent = true;
+    fs.writeFileSync(WORKSPACE + '/replacement-turn-finished.txt', 'the replacement turn ended and published its settlement evidence');
+  };
+  const finish = (releaseNote) => {
+    if (releaseNote) record('release', {note: releaseNote, settlement: generation + 1});
+    publishReceipt('race', MODE.raceReceipt);
+    emit('race:terminal', terminal);
+    markFinished();
+  };
+  record('race', {timing: MODE.timing, busy: MODE.busy, replacement: MODE.replacement, receipt: MODE.raceReceipt, settlement: generation + 1, note: 'the replacement turn has no further settlement'});
+  if (MODE.timing === 'same-delivery') {
+    publishReceipt('race', MODE.raceReceipt);
+    emit('race:same-delivery', [answer].concat(terminal));
+    markFinished();
+    return;
+  }
+  if (MODE.timing === 'before-answer') {
+    publishReceipt('race', MODE.raceReceipt);
+    emit('race:terminal-before-answer', terminal);
+    emit('race:stale-busy-answer', [answer]);
+    markFinished();
+    return;
+  }
+  // Healthy ordering: the busy answer alone goes out now, and the terminal
+  // events wait for the test-owned release that proves the adapter already
+  // processed that answer.
+  emit('race:busy-answer', [answer]);
+  const started = Date.now();
+  const poll = () => {
+    if (!fs.existsSync(RELEASE)) return setTimeout(poll, 10);
+    finish('released after ' + (Date.now() - started) + 'ms waiting for the adapter-side busy-sample acknowledgement');
+  };
+  poll();
+};
+const handle = (c) => {
+  fs.appendFileSync(REQUESTS, JSON.stringify({seq: ++requestSeq, type: c.type, prompts: prompts, probes: probes, settledTurns: settledTurns, raced: raced, replacementTerminalSent: replacementTerminalSent}) + '\\n');
+  if (c.type === 'get_state') {
+    probes += 1;
+    if (settledTurns > 0) authProbes += 1;
+    if (RESUMED && !raced && authProbes === MODE.raceAtProbe) return race(c);
+    return emit('get_state', [{type: 'response', id: c.id, success: true, data: nativeState({isStreaming: streaming, pendingMessageCount: 0})}]);
+  }
+  if (c.type === 'prompt') {
+    prompts += 1;
+    if (RESUMED && MODE.replacement === 'steer' && prompts === 1) {
+      // Stay streaming so the live-control delivery takes the real in-flight
+      // steering path; the steered turn then becomes the replacement turn.
+      streaming = true;
+      emit('prompt', [{type: 'response', id: c.id, success: true}]);
+      return emit('correction:turn-start', [{type: 'turn_start'}]);
+    }
+    emit('prompt', [{type: 'response', id: c.id, success: true}]);
+    emit('turn-start', [{type: 'turn_start'}]);
+    if (!RESUMED) {
+      fs.writeFileSync(WORKSPACE + '/turn-1-work.txt', 'turn 1 produced the candidate');
+      settle('initial', 'initial turn complete');
+      settledTurns += 1;
+      lastText = 'initial turn complete';
+      return;
+    }
+    if (MODE.replacement === 'background' && prompts === 1) {
+      emit('correction:shell-start', [shellStartResult()]);
+      fs.writeFileSync(WORKSPACE + '/correction-work.txt', 'the correction ran its owned shell job');
+    }
+    settle('correction', 'correction turn complete');
+    settledTurns += 1;
+    lastText = 'correction turn complete';
+    if (MODE.replacement === 'auto-wake' && prompts === 1) replacementBody();
+    if (MODE.replacement === 'background' && prompts === 2) replacementBody();
+    return;
+  }
+  if (c.type === 'steer') {
+    // The correction turn ends and the steered turn it queued becomes the
+    // replacement turn whose settlement is raced below.
+    streaming = false;
+    emit('steer', [{type: 'response', id: c.id, success: true}]);
+    settle('correction', 'correction turn complete');
+    settledTurns += 1;
+    lastText = 'correction turn complete';
+    return replacementBody();
+  }
+  if (c.type === 'get_last_assistant_text') {
+    // The second synchronous consumption observation: the final text may only
+    // be taken once the replacement's own receipt is off the disk.
+    if (replacementTerminalSent && !lateTerminalJobSent && !fs.existsSync(RECEIPT())) record('receipt-consumed', {settlement: generation});
+    if (RESUMED && MODE.lateTerminalJob && !lateTerminalJobSent) {
+      lateTerminalJobSent = true;
+      // The registration changes ownership readiness, not model lifecycle.
+      return emit('text-probe:late-terminal-job', [shellStartResult(), {type: 'response', id: c.id, success: true, data: {text: 'discard this raced response'}}]);
+    }
+    return emit('get_last_assistant_text', [{type: 'response', id: c.id, success: true, data: {text: lastText}}]);
+  }
+  return emit('unsupported', [{type: 'response', id: c.id, success: false, error: 'unsupported fake request ' + c.type}]);
+};
+record('child-start', {argv: process.argv.slice(2).join(' ')});
+// A silent child death would look like a missing settlement; record it instead.
+process.on('uncaughtException', (error) => {
+  record('child-error', {message: String(error && error.message || error)});
+  process.exit(1);
+});
+let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  input += chunk;
+  for (;;) {
+    const newline = input.indexOf('\\n');
+    if (newline < 0) break;
+    const raw = input.slice(0, newline);
+    input = input.slice(newline + 1);
+    if (!raw) continue;
+    let request;
+    try { request = JSON.parse(raw); } catch { continue; }
+    handle(request);
+  }
+});
+`;
+}
+
+interface Pi971Evidence {
+  correction: {text: string; failure?: {category: string; message: string}; timedOut?: boolean};
+  scheduling: string[];
+  /** RPC requests the correction invocation's own child received, in order. */
+  correctionRequests: string[];
+  /** Requests the child received after the replacement's terminal events were
+   *  sent, in order. Only these can prove a fresh post-settlement state sample. */
+  postReplacementRequests: string[];
+  updates: string[];
+  steerAck?: {status: string; message: string};
+  receiptFilesRemaining: string[];
+  replacementFinished: boolean;
+  consumedReceipts: number[];
+}
+
+/** Render one invocation's recorded scheduling so a failing assertion names the
+ *  ordering that actually happened. */
+function pi971Scheduling(traceText: string, requestsText: string): string[] {
+  const parse = (text: string) => text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+  return [
+    ...parse(traceText).map((event) => `child#${event.seq} ${event.kind}${event.note ? ` ${event.note}` : ""}`
+      + `${event.types ? ` [${(event.types as string[]).join(",")}]` : ""}`
+      + `${event.settlement !== undefined ? ` receipt=${event.settlement}` : ""}`
+      + `${event.defect !== undefined ? ` defect=${event.defect}` : ""}`),
+    ...parse(requestsText).map((request) => `adapter request ${request.type} (probes=${request.probes}, settledTurns=${request.settledTurns}, raced=${request.raced})`),
+  ];
+}
+
+function pi971Failure(prefix: string, evidence: Pi971Evidence): string {
+  return `${prefix}\ncorrection scheduling:\n${evidence.scheduling.map((line) => `  ${line}`).join("\n")}\nadapter progress: ${JSON.stringify(evidence.updates)}`;
+}
+
+/** Wait for a fixture milestone without ever blocking the caller forever. */
+async function pi971Wait(label: string, predicate: () => boolean, timeoutMs: number, signal: AbortSignal): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    signal.throwIfAborted();
+    if (predicate()) return;
+    await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 10));
+  }
+  throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}`);
+}
+
+/** Bound a promise with a deadline that REJECTS. A deadline that resolves
+ *  cannot be told apart from a completed teardown, and this fixture must never
+ *  remove its root on an unconfirmed one. */
+function pi971Within<T>(label: string, work: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${timeoutMs}ms waiting for ${label}`)), timeoutMs);
+  });
+  return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
+}
+
+type Pi971Run = ReturnType<PiExecutorAdapter["run"]>;
+
+/** A resolved adapter run is not by itself proof that the child is gone: the
+ *  adapter reports an unconfirmed child close as a process failure while still
+ *  resolving. Keep every run promise and confirm teardown through here, so a
+ *  rejection, a missed deadline, or a process failure all retain the root as
+ *  evidence instead of deleting a tree a live child may still be writing to or
+ *  polling. Expected refusals (protocol, timeout) stay clean-up eligible. */
+async function pi971ConfirmRpcTeardown(root: string, run: Pi971Run | undefined): Promise<void> {
+  if (run === undefined) return;
+  const label = `Pi RPC teardown (fixture retained at ${root} if unconfirmed)`;
+  const result = await pi971Within(label, run, 15_000).catch((cause) => {
+    throw new Error(`Could not confirm ${label}`, { cause });
+  });
+  assert.notEqual(result.failure?.category, "process",
+    `Could not confirm ${label}: ${result.failure?.message}`);
+}
+
+async function observePi971Correction(scenario: Pi971Scenario): Promise<Pi971Evidence> {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-971-correction-"));
+  const controller = new AbortController();
+  let job: ReturnType<typeof spawn> | undefined;
+  let jobClosed: Promise<void> = Promise.resolve();
+  let initialRun: Pi971Run | undefined;
+  let correction: Pi971Run | undefined;
+  try {
+    const artifactDir = join(root, "artifacts");
+    const command = join(root, "pi971-rpc.cjs");
+    const traceBase = join(root, "scheduling");
+    const requestsBase = join(root, "requests");
+    const release = join(root, "race-release");
+    await mkdir(artifactDir);
+    let jobFacts: Pi971JobFacts | undefined;
+    if (scenario.replacement === "background" || scenario.lateTerminalJob) {
+      // A genuine test-owned process: its real pid, its own process group on
+      // POSIX, and an ordinary Windows job-object ownership record that goes
+      // terminal only once the process is actually gone. Its exit/error/close
+      // are tracked from the moment it exists, so no path can delete the
+      // disposable root while it is still alive.
+      const marker = join(root, "971-cleanup.job");
+      job = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        detached: process.platform !== "win32",
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      // "close", not "exit": the process is only gone once its stdio settled too.
+      job.on("error", () => undefined);
+      jobClosed = new Promise<void>((resolvePromise) => job!.once("close", () => resolvePromise()));
+      assert.ok(job.pid, "the owned background job did not start");
+      jobFacts = {pid: job.pid, group: job.pid, marker};
+      await writeFile(marker, `${job.pid} running`, "utf8");
+      if (scenario.lateTerminalJob) {
+        job.kill();
+        await pi971Within(`early owned job close (fixture retained at ${root} on timeout)`, jobClosed, 15_000);
+        await writeFile(marker, `${job.pid} released`, "utf8");
+      }
+    }
+    await writeFile(command, pi971FakePiChildSource(scenario, {
+      traceBase, requestsBase, release, workspace: root, job: jobFacts,
+    }), "utf8");
+    await chmod(command, 0o755);
+    const adapter = new PiExecutorAdapter({
+      model: "provider/model",
+      admittedCommand: command,
+      timeoutMs: scenario.timeoutMs,
+      ...(scenario.settlementTimeoutMs === undefined ? {} : {settlementTimeoutMs: scenario.settlementTimeoutMs}),
+    });
+    initialRun = adapter.run({
+      cwd: root,
+      prompt: "make the change and report the verification you ran",
+      artifactDir,
+      turn: 1,
+      executorToolCatalog: PI971_TOOL_CATALOG,
+      signal: controller.signal,
+    });
+    const initial = await pi971Within("initial turn completion", initialRun, 15_000);
+    // The original turn is the fixture's own control: the same child protocol
+    // completes normally when no replacement settlement races a probe.
+    if (initial.failure !== undefined) {
+      assert.fail(`the original turn failed: ${initial.failure.message}\nchild stderr:\n${await readFile(initial.stderrPath, "utf8").catch(() => "<unreadable>")}`);
+    }
+    assert.equal(initial.text, "initial turn complete");
+    assert.ok(existsSync(join(root, "turn-1-work.txt")), "the original turn's work is observable");
+
+    // The verification-evidence correction resumes the same native session in a
+    // new Pi RPC process, exactly as the observed #971 invocation 2 did.
+    const updates: string[] = [];
+    let resolveControl!: (control: ExecutorLiveControl) => void;
+    const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => {
+      resolveControl = resolvePromise;
+    });
+    correction = adapter.run({
+      cwd: root,
+      prompt: "the review asked for the verification evidence; re-run it and report",
+      artifactDir,
+      turn: 2,
+      session: initial.session,
+      executorToolCatalog: PI971_TOOL_CATALOG,
+      signal: controller.signal,
+      onUpdate: (message) => updates.push(message),
+      onLiveControl: (control) => { if (control) resolveControl(control); },
+    });
+    // No fixture milestone may outrun the run itself: if the correction ends
+    // early, every pending wait fails fast so the cleanup path still runs.
+    const correctionRun = correction;
+    const correctionSettled = new Promise<"ended">((resolvePromise) => {
+      void correctionRun.then(() => resolvePromise("ended"), () => resolvePromise("ended"));
+    });
+    const outrun = <T,>(label: string, milestone: Promise<T>): Promise<T> => pi971Within(label, Promise.race([
+      milestone,
+      correctionSettled.then(() => {
+        throw new Error(`the correction invocation ended before ${label}`);
+      }),
+    ]), 10_000);
+    let steerAck: {status: string; message: string} | undefined;
+    if (scenario.replacement === "steer") {
+      const control = await outrun("live controls were published", controlReady);
+      const acknowledgement = await outrun("steering was acknowledged",
+        control.steer("report the exact command and its output", "971-steer-1"));
+      steerAck = {status: acknowledgement.status, message: acknowledgement.message};
+    }
+    if (job && !scenario.lateTerminalJob) {
+      // The job really is running while the adapter blocks on readiness, and is
+      // cleared by its own exit plus the terminal ownership record.
+      await outrun("the adapter reported the owned background job", pi971Wait("the owned background job",
+        () => updates.some((message) => message.includes("executor waiting for 1 background process group")), 10_000, controller.signal));
+      job.kill();
+      await outrun("the owned background job to close", jobClosed);
+      await writeFile(join(root, "971-cleanup.job"), `${job.pid} released`, "utf8");
+    }
+    if (scenario.timing === "on-adapter-ack") {
+      // The release is driven purely by adapter-side evidence: this progress
+      // message is emitted only after the adapter processed a busy sample.
+      await outrun("the adapter reported the busy sample", pi971Wait(PI971_BUSY_BRANCH_UPDATE,
+        () => updates.some((message) => message.includes(PI971_BUSY_BRANCH_UPDATE)), 10_000, controller.signal));
+      await writeFile(release, "release", "utf8");
+    }
+    const correctionResult = await pi971Within("correction completion", correction, 15_000);
+    const traceText = await readFile(`${traceBase}-2.jsonl`, "utf8");
+    const requestsText = await readFile(`${requestsBase}-2.jsonl`, "utf8");
+    const events = traceText.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+    const requestRecords = requestsText.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+    const receiptPaths = [...new Set(events
+      .filter((event) => String(event.kind).startsWith("receipt-published"))
+      .map((event) => String(event.path)))];
+    return {
+      correction: correctionResult,
+      scheduling: pi971Scheduling(traceText, requestsText),
+      correctionRequests: requestRecords.map((request) => String(request.type)),
+      postReplacementRequests: requestRecords
+        .filter((request) => request.replacementTerminalSent === true).map((request) => String(request.type)),
+      updates,
+      steerAck,
+      receiptFilesRemaining: receiptPaths.filter((path) => existsSync(path)),
+      replacementFinished: existsSync(join(root, "replacement-turn-finished.txt")),
+      consumedReceipts: events
+        .filter((event) => event.kind === "receipt-consumed")
+        .map((event) => Number(event.settlement)),
+    };
+  } finally {
+    // Whatever failed, stop the runs and confirm both of their teardowns. An
+    // unconfirmed teardown keeps the fixture root in place as evidence instead
+    // of deleting a tree that may still be live; the fixture-owned job is
+    // closed independently, so an unconfirmed RPC teardown cannot strand it.
+    controller.abort();
+    try {
+      await Promise.all([
+        pi971ConfirmRpcTeardown(root, initialRun),
+        pi971ConfirmRpcTeardown(root, correction),
+      ]);
+    } finally {
+      if (job !== undefined && job.exitCode === null && job.signalCode === null) job.kill();
+      await pi971Within(`owned job close (fixture retained at ${root} on timeout)`, jobClosed, 15_000);
+    }
+    await rm(root, {recursive: true, force: true});
+  }
+}
+
+/** The contract for a replacement settlement that races the adapter's own state
+ *  probe: authenticate that settlement, complete once, and never need another
+ *  turn to do it. */
+async function expectPi971ReplacementAuthenticated(scenario: Pi971Scenario): Promise<void> {
+  const evidence = await observePi971Correction(scenario);
+  // The replacement turn really finished on the child side; only the adapter's
+  // view of its settlement is in question.
+  assert.equal(evidence.replacementFinished, true, pi971Failure("the fake child never finished the replacement turn", evidence));
+  // #971: the correction is still reported as running until the model deadline
+  // ends it. Nothing here may depend on wall-clock patience.
+  assert.equal(evidence.correction.timedOut, false, pi971Failure("the correction never settled and only the model deadline ended it", evidence));
+  assert.equal(evidence.correction.failure, undefined, pi971Failure("the correction did not complete cleanly", evidence));
+  assert.equal(evidence.correction.text, PI971_FINAL_TEXT, pi971Failure("the correction completed with the wrong final text", evidence));
+  // Completion must not require a turn that will never come: the only turns are
+  // the correction turn and the replacement turn.
+  const expectedTurns = scenario.replacement === "steer"
+    ? ["prompt", "steer"]
+    : scenario.replacement === "background" ? ["prompt", "prompt"] : ["prompt"];
+  assert.deepEqual(evidence.correctionRequests.filter((type) => type === "prompt" || type === "steer"), expectedTurns,
+    pi971Failure("completion changed the number of delivered turns", evidence));
+  assert.deepEqual(evidence.receiptFilesRemaining, [], pi971Failure("a published settlement receipt was left behind", evidence));
+  // Completion is authenticated by the settlement's own receipt, and the final
+  // text is only taken after a state sample that followed the settlement.
+  assertPi971FinalSettlement(evidence, scenario.replacement === "background" ? [1, 2, 3] : [1, 2]);
+}
+
+/** What a completed correction must have proven about its last settlement:
+ *  every published receipt was consumed before it was overwritten or before
+ *  the final text was taken, the final text was taken exactly once, and the
+ *  last two requests the child saw were a fresh state probe and then that
+ *  retrieval — never the raced busy probe standing in for a fresh sample. */
+function assertPi971FinalSettlement(evidence: Pi971Evidence, generations: number[]): void {
+  assert.deepEqual(evidence.consumedReceipts, generations,
+    pi971Failure("completion did not consume every receipt before overwrite or final-text retrieval", evidence));
+  assert.equal(evidence.correctionRequests.filter((type) => type === "get_last_assistant_text").length, 1,
+    pi971Failure("the correction did not fetch final text exactly once", evidence));
+  assert.deepEqual(evidence.postReplacementRequests.slice(-2), ["get_state", "get_last_assistant_text"],
+    pi971Failure("the correction took final text without a fresh post-settlement state probe", evidence));
+}
+
+test("Pi executor rechecks #971 correction text after an ownership-only revision without needing another settlement", async () => {
+  const evidence = await observePi971Correction({
+    timing: "on-adapter-ack", replacement: "auto-wake", raceAtProbe: 2, timeoutMs: 8_000, lateTerminalJob: true,
+  });
+  assert.equal(evidence.correction.timedOut, false, pi971Failure("ownership changed without a new turn", evidence));
+  assert.equal(evidence.correction.failure, undefined, pi971Failure("fresh ownership and text did not settle", evidence));
+  assert.equal(evidence.correction.text, PI971_FINAL_TEXT, pi971Failure("raced text was not discarded", evidence));
+  assert.deepEqual(evidence.consumedReceipts, [1, 2]);
+  const textIndex = evidence.postReplacementRequests.indexOf("get_last_assistant_text");
+  assert.ok(textIndex >= 0);
+  assert.deepEqual(evidence.postReplacementRequests.slice(textIndex),
+    ["get_last_assistant_text", "get_state", "get_last_assistant_text"],
+    pi971Failure("the retry lacked a fresh idle sample or prompted another turn", evidence));
+});
+
+test("Pi executor authenticates a #971 correction replacement that shares one stdout delivery with the busy get_state answer it raced", async () => {
+  await expectPi971ReplacementAuthenticated({timing: "same-delivery", replacement: "auto-wake", raceAtProbe: 1, timeoutMs: 3_000});
+});
+
+test("Pi executor authenticates a #971 correction replacement delivered before the busy get_state answer it raced", async () => {
+  await expectPi971ReplacementAuthenticated({timing: "before-answer", replacement: "auto-wake", raceAtProbe: 1, timeoutMs: 3_000});
+});
+
+test("Pi executor authenticates a #971 correction replacement that shares one stdout delivery with a get_state answer reporting a queued message", async () => {
+  await expectPi971ReplacementAuthenticated({timing: "same-delivery", replacement: "auto-wake", busy: "pending", raceAtProbe: 1, timeoutMs: 3_000});
+});
+
+test("Pi executor authenticates a #971 correction replacement that shares one stdout delivery with the busy get_state answer after a released ShellStart cleanup job", async () => {
+  await expectPi971ReplacementAuthenticated({timing: "same-delivery", replacement: "background", raceAtProbe: 3, timeoutMs: 6_000});
+});
+
+test("Pi executor authenticates a #971 correction replacement that shares one stdout delivery with the busy get_state answer after a real steering delivery", async () => {
+  await expectPi971ReplacementAuthenticated({timing: "same-delivery", replacement: "steer", raceAtProbe: 1, timeoutMs: 3_000});
+});
+
+/** The healthy ordering, released only on adapter-side evidence: the busy
+ *  answer goes out, the adapter reports that it processed it, and only then do
+ *  the replacement's terminal events arrive. */
+async function expectPi971HealthyReplacementOrdering(replacement: "auto-wake" | "steer"): Promise<void> {
+  const evidence = await observePi971Correction({timing: "on-adapter-ack", replacement, raceAtProbe: 2, timeoutMs: 8_000});
+  if (replacement === "steer") {
+    assert.deepEqual(evidence.steerAck, {status: "acknowledged", message: "Pi RPC acknowledged live steering."},
+      "the steering delivery must be accepted into the active turn");
+  }
+  assert.ok(evidence.scheduling.some((line) => line.includes("release released after")),
+    pi971Failure("the replacement settlement was never released on adapter-side evidence", evidence));
+  assert.equal(evidence.correction.timedOut, false, pi971Failure("the healthy ordering must not depend on the model deadline", evidence));
+  assert.equal(evidence.correction.failure, undefined, pi971Failure("the healthy ordering did not complete cleanly", evidence));
+  assert.equal(evidence.correction.text, PI971_FINAL_TEXT, pi971Failure("the healthy ordering completed with the wrong final text", evidence));
+  assertPi971FinalSettlement(evidence, [1, 2]);
+}
+
+test("Pi executor follows a #971 correction auto-wake replacement released only after the adapter reports the busy state it sampled", async () => {
+  await expectPi971HealthyReplacementOrdering("auto-wake");
+});
+
+test("Pi executor follows a #971 correction steered replacement released only after the adapter reports the busy state it sampled", async () => {
+  await expectPi971HealthyReplacementOrdering("steer");
+});
+
+/** The correction turn's own receipt stays valid and is consumed; only the
+ *  replacement settlement's evidence is defective. A canonical agent_settled
+ *  event with no valid current receipt must refuse the turn at the bounded
+ *  acknowledgement deadline — never complete it, and never wait out the model
+ *  deadline. This runs the deterministic before-answer race at the first probe
+ *  (the acknowledged after-answer ordering is the healthy controls' job), so an
+ *  adapter that skipped receipt verification precisely when settlement had
+ *  already overtaken its own state answer cannot pass here either. */
+async function expectPi971ReplacementReceiptRefused(receipt: "forged" | "foreign-child" | "missing", expect: RegExp): Promise<void> {
+  const evidence = await observePi971Correction({
+    timing: "before-answer", replacement: "auto-wake", raceAtProbe: 1,
+    raceReceipt: receipt, timeoutMs: 3_000, settlementTimeoutMs: 400,
+  });
+  assert.deepEqual(evidence.consumedReceipts, [1],
+    pi971Failure("the correction's own settlement receipt was not authenticated first", evidence));
+  assert.equal(evidence.correction.timedOut, false,
+    pi971Failure("defective replacement receipt evidence waited out the model deadline", evidence));
+  assert.equal(evidence.correction.failure?.category, "protocol",
+    pi971Failure("defective replacement receipt evidence did not fail as a protocol refusal", evidence));
+  assert.match(evidence.correction.failure?.message ?? "", expect);
+  // The refusal happens before any final-text retrieval.
+  assert.equal(evidence.correctionRequests.includes("get_last_assistant_text"), false,
+    pi971Failure("the adapter fetched the final text despite refusing the settlement", evidence));
+}
+
+test("Pi executor fails closed when the #971 correction replacement publishes a forged settlement receipt with its canonical agent_settled event", async () => {
+  await expectPi971ReplacementReceiptRefused("forged", /acknowledgement signature is invalid/);
+});
+
+test("Pi executor fails closed when the #971 correction replacement publishes a foreign-child settlement receipt with its canonical agent_settled event", async () => {
+  await expectPi971ReplacementReceiptRefused("foreign-child", /does not match this child\/session\/settlement/);
+});
+
+test("Pi executor fails closed when the #971 correction replacement emits its canonical agent_settled event with no settlement receipt", async () => {
+  await expectPi971ReplacementReceiptRefused("missing", /settlement acknowledgement was not received before its bounded deadline/);
+});
+
+/** The same refusals on a first settlement, where no prior receipt exists. */
+async function expectPi971ReceiptEvidenceRefused(kind: "forged" | "foreign-child", expect: RegExp): Promise<void> {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-971-bad-receipt-"));
+  const controller = new AbortController();
+  let run: Pi971Run | undefined;
+  try {
+    const artifactDir = join(root, "artifacts");
+    const command = join(root, "pi971-bad-receipt-rpc.cjs");
+    await mkdir(artifactDir);
+    await writeFile(command, [
+      "#!/usr/bin/env node",
+      NATIVE_SESSION_STATE,
+      "const fs=require('node:fs');const crypto=require('node:crypto');",
+      `const KIND=${JSON.stringify(kind)};`,
+      "let input='';let last='';process.stdin.setEncoding('utf8');",
+      "const out=(v)=>process.stdout.write(JSON.stringify(v)+'\\n');",
+      "const publish=()=>{const sessionId=process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION;const childId=KIND==='foreign-child'?'not-this-child-0000000000':process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD;const unsigned={version:2,sessionId:sessionId,childId:childId,settlement:1,pid:process.pid};const oneShot=crypto.createHmac('sha256',process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET).update('pi-review-gate-live-browser-settlement-key:v2:1').digest();const mac=KIND==='forged'?'x'.repeat(43):crypto.createHmac('sha256',oneShot).update(JSON.stringify([unsigned.version,unsigned.sessionId,unsigned.childId,unsigned.settlement,unsigned.pid])).digest('base64url');const target=process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;fs.mkdirSync(require('node:path').dirname(target),{recursive:true,mode:0o700});const temporary=target+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify(Object.assign({},unsigned,{mac:mac}))+'\\n',{mode:0o600});fs.renameSync(temporary,target);};",
+      "const settle=(text)=>{last=text;out({type:'message_end',message:{role:'assistant',content:[{type:'text',text}]}});out({type:'turn_end'});out({type:'agent_end'});publish();out({type:'agent_settled'});};",
+      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
+      "if(c.type==='prompt'){out({type:'response',id:c.id,success:true});out({type:'turn_start'});settle('untrusted completion');}",
+      "else if(c.type==='get_state')out({type:'response',id:c.id,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
+      "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,success:true,data:{text:last}});",
+      "}});",
+    ].join("\n"), "utf8");
+    await chmod(command, 0o755);
+    run = new PiExecutorAdapter({
+      model: "provider/model",
+      admittedCommand: command,
+      timeoutMs: 5_000,
+      settlementTimeoutMs: 250,
+    }).run({
+      cwd: root,
+      prompt: "finish with bad settlement evidence",
+      artifactDir,
+      turn: 1,
+      executorToolCatalog: PI971_TOOL_CATALOG,
+      signal: controller.signal,
+    });
+    const result = await pi971Within("first-settlement refusal", run, 15_000);
+    // The canonical agent_settled event is on the wire; only the signed receipt
+    // is wrong, and that alone must refuse completion.
+    assert.equal(result.code, 1);
+    assert.equal(result.failure?.category, "protocol");
+    assert.match(result.failure?.message ?? "", expect);
+    assert.notEqual(result.timedOut, true, "bad receipt evidence must fail at its own bounded deadline, not the model deadline");
+  } finally {
+    controller.abort();
+    await pi971ConfirmRpcTeardown(root, run);
+    await rm(root, {recursive: true, force: true});
+  }
+}
+
+test("Pi executor fails closed on a forged settlement receipt during #971 correction evidence even though the canonical agent_settled event arrived", async () => {
+  await expectPi971ReceiptEvidenceRefused("forged", /acknowledgement signature is invalid/);
+});
+
+test("Pi executor fails closed on a foreign-child settlement receipt during #971 correction evidence even though the canonical agent_settled event arrived", async () => {
+  await expectPi971ReceiptEvidenceRefused("foreign-child", /does not match this child\/session\/settlement/);
+});
+
+// issue #971 — staggered background exits. Only the first job's exit wakes the
+// executor, and that turn settles while a second job is still running. That
+// settlement did not cover the background idle transition, so when the last job
+// clears without a wake the adapter must still run exactly one fallback
+// inspection turn instead of handing off the earlier turn's text.
+test("Pi executor inspects once after the last staggered background job clears", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-staggered-background-"));
+  try {
+    const artifactDir = join(root, "artifacts");
+    const capture = join(root, "prompts.jsonl");
+    const command = join(root, "staggered-rpc.cjs");
+    await mkdir(artifactDir);
+    await writeFile(command, [
+      "#!/usr/bin/env node",
+      NATIVE_SESSION_STATE,
+      "const fs=require('node:fs');const {spawn}=require('node:child_process');let input='';let prompts=0;let text='';process.stdin.setEncoding('utf8');",
+      ...fakePiSettlementReceipt,
+      `const capture=${JSON.stringify(capture)};`,
+      "const out=(v)=>console.log(JSON.stringify(v));",
+      "const settle=(t)=>{text=t;out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:t}]}});out({type:'turn_end'});out({type:'agent_end'});ack();out({type:'agent_settled'});};",
+      "const job=(ms,label,id)=>{const p=spawn(process.execPath,['-e','setTimeout(()=>{},'+ms+')'],{detached:true,stdio:'ignore'});p.unref();out({type:'tool_execution_end',toolName:'ShellStart',isError:false,result:{content:[{type:'text',text:'Started \"'+label+'\" as '+id+' (pid '+p.pid+').'}]}});};",
+      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
+      "if(c.type==='prompt'){prompts++;fs.appendFileSync(capture,JSON.stringify(c.message)+'\\n');out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});if(prompts===1){job(400,'first job','job-a');job(1600,'second job','job-b');settle('background started');setTimeout(()=>{out({type:'turn_start'});settle('wake after first job');},900);}else{settle('final inspection complete');}}",
+      "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
+      "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
+      "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});}",
+      "}});",
+    ].join("\n"), "utf8");
+    await chmod(command, 0o755);
+    const updates: string[] = [];
+    // The admitted launch route is used so this child runs on Windows too;
+    // spawning a `.cjs` path directly is refused there.
+    const adapter = new PiExecutorAdapter({
+      model: "provider/model",
+      admittedCommand: command,
+      timeoutMs: 20_000,
+    });
+    const result = await adapter.run({
+      cwd: root,
+      prompt: "start two background jobs",
+      artifactDir,
+      turn: 1,
+      executorToolCatalog: {
+        allowedToolCatalog: ["read", "ShellStart", "ShellList"],
+        initialActiveTools: ["read"],
+      },
+      onUpdate: (message) => updates.push(message),
+    });
+    assert.equal(result.failure, undefined, JSON.stringify(result.failure));
+    // The first job's wake turn settled before the second job cleared, so its
+    // text cannot be the completed result.
+    assert.equal(result.text, "final inspection complete");
+    const prompts = (await readFile(capture, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(prompts.length, 2, JSON.stringify(prompts));
+    assert.ok(String(prompts[1]).startsWith("ShellStart work that previously blocked"), JSON.stringify(prompts[1]));
+    assert.equal(
+      updates.filter((message) => message.includes("final inspection before review")).length,
+      1,
+      JSON.stringify(updates),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// issue #971 — the run loop and an explicit interruption can need the same
+// settlement. The run is parked on the busy replacement turn's settlement while
+// `interrupt()` aborts that same turn, and the abort's settlement is the only
+// evidence either of them is waiting for. The one-shot receipt slot must be
+// claimed once and its verified generation shared, so neither caller is left
+// waiting for a generation that will never arrive.
+test("Pi executor shares one abort settlement between the run and an explicit interruption", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-shared-abort-"));
+  const cancellation = new AbortController();
+  let run: ReturnType<PiExecutorAdapter["run"]> | undefined;
+  try {
+    const artifactDir = join(root, "artifacts");
+    const command = join(root, "shared-abort-rpc.cjs");
+    await mkdir(artifactDir);
+    await writeFile(command, [
+      "#!/usr/bin/env node",
+      NATIVE_SESSION_STATE,
+      "const fs=require('node:fs');let input='';let streaming=false;let text='';let heldAbort=null;process.stdin.setEncoding('utf8');",
+      "setTimeout(()=>process.exit(1),15_000).unref();",
+      ...fakePiSettlementReceipt,
+      "const out=(v)=>console.log(JSON.stringify(v));",
+      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
+      // The first turn settles, then a replacement turn starts and stays busy.
+      // The run's wait has already consumed the first settlement, so it is
+      // waiting for the replacement's, anchored on the hint count from before
+      // the first settlement; the interruption's wait anchors on the current
+      // count. Both need the single settlement the abort produces.
+      "if(c.type==='prompt'){out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'first text'}]}});out({type:'turn_end'});out({type:'agent_end'});ack();out({type:'agent_settled'});streaming=true;out({type:'turn_start'});}",
+      // Generation 2's settlement is published before the abort is answered, and
+      // the answer is released only once the run's post-abort state probe has
+      // been served. No further lifecycle event follows the settlement, so the
+      // abort's settlement is the only evidence either caller can use.
+      "else if(c.type==='abort'){heldAbort=c;streaming=false;text='interrupted';out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'interrupted'}]}});out({type:'turn_end'});ack();out({type:'agent_settled'});}",
+      "else if(c.type==='get_state'){out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:streaming,pendingMessageCount:0})});if(heldAbort){const answered=heldAbort;heldAbort=null;out({type:'response',id:answered.id,command:'abort',success:true});}}",,
+      "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
+      "}});",
+    ].join("\n"), "utf8");
+    await chmod(command, 0o755);
+    const updates: string[] = [];
+    let resolveControl!: (control: ExecutorLiveControl) => void;
+    const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
+    const started = Date.now();
+    // The bounds are deliberately far apart from the assertions below: a lost
+    // claim surfaces as a deadline wait or a stranded caller, not as a short
+    // timeout.
+    const adapter = new PiExecutorAdapter({
+      model: "provider/model",
+      admittedCommand: command,
+      timeoutMs: 30_000,
+      settlementTimeoutMs: 25_000,
+    });
+    run = adapter.run({
+      cwd: root,
+      prompt: "work whose replacement turn only stops when aborted",
+      artifactDir,
+      signal: cancellation.signal,
+      turn: 1,
+      executorToolCatalog: {
+        allowedToolCatalog: ["read"],
+        initialActiveTools: ["read"],
+      },
+      onUpdate: (message) => updates.push(message),
+      onLiveControl: (control) => { if (control) resolveControl(control); },
+    });
+    // The run is parked on the busy replacement's settlement, so its receipt
+    // wait is the one that races the interruption's.
+    await waitFor(() => updates.some((message) => message.includes("steered turn still active")));
+    const control = await controlReady;
+    const interruptStarted = Date.now();
+    const acknowledgement = await control.interrupt();
+    const interruptMs = Date.now() - interruptStarted;
+    assert.equal(acknowledgement.status, "acknowledged", JSON.stringify(acknowledgement));
+    assert.ok(
+      interruptMs < 5_000,
+      `interruption acknowledgement took ${interruptMs}ms; it must settle from the abort settlement, not a deadline`,
+    );
+    const result = await run;
+    const elapsedMs = Date.now() - started;
+    assert.ok(
+      elapsedMs < 12_000,
+      `interruption waited ${elapsedMs}ms; the run and the interrupt must settle from the same abort settlement`,
+    );
+    const failure = result.failure === undefined ? "" : JSON.stringify(result.failure);
+    assert.equal(
+      /deadline|timed out/i.test(failure),
+      false,
+      `interruption waited on a settlement deadline: ${failure}`,
+    );
+    assert.equal(result.text, "interrupted", JSON.stringify(result));
+  } finally {
+    cancellation.abort();
+    await run?.catch(() => undefined);
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+// issue #971 — the last background job clears and the executor's own wake turn
+// settles before the next readiness poll notices the idle transition. That
+// settlement covers the idle transition, so its text is the completed result
+// and the fallback inspection prompt is not sent.
+test("Pi executor hands off a wake turn that settled before readiness noticed idle", { timeout: 30_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-wake-before-poll-"));
+  try {
+    const artifactDir = join(root, "artifacts");
+    const capture = join(root, "prompts.jsonl");
+    const command = join(root, "wake-before-poll-rpc.cjs");
+    await mkdir(artifactDir);
+    await writeFile(command, [
+      "#!/usr/bin/env node",
+      NATIVE_SESSION_STATE,
+      "const fs=require('node:fs');const {spawn}=require('node:child_process');let input='';let prompts=0;let text='';process.stdin.setEncoding('utf8');",
+      ...fakePiSettlementReceipt,
+      `const capture=${JSON.stringify(capture)};`,
+      "const out=(v)=>console.log(JSON.stringify(v));",
+      "const settle=(t)=>{text=t;out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:t}]}});out({type:'turn_end'});out({type:'agent_end'});ack();out({type:'agent_settled'});};",
+      // The bounded job exits on its own; emit the wake turn on reaping it.
+      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
+      "if(c.type==='prompt'){prompts++;fs.appendFileSync(capture,JSON.stringify(c.message)+'\\n');out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});if(prompts===1){const job=spawn(process.execPath,['-e','setTimeout(()=>{},600)'],{detached:true,stdio:'ignore'});job.unref();out({type:'tool_execution_end',toolName:'ShellStart',isError:false,result:{content:[{type:'text',text:'Started \"last job\" as job-a (pid '+job.pid+').'}]}});settle('background started');job.on('exit',()=>{out({type:'turn_start'});settle('wake after last job');});}else{settle('inspection prompt received');}}",
+      "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
+      "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
+      "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});}",
+      "}});",
+    ].join("\n"), "utf8");
+    await chmod(command, 0o755);
+    const updates: string[] = [];
+    // The admitted launch route is used so this child runs on Windows too;
+    // spawning a `.cjs` path directly is refused there.
+    const adapter = new PiExecutorAdapter({
+      model: "provider/model",
+      admittedCommand: command,
+      timeoutMs: 20_000,
+    });
+    const result = await adapter.run({
+      cwd: root,
+      prompt: "start one background job",
+      artifactDir,
+      turn: 1,
+      executorToolCatalog: {
+        allowedToolCatalog: ["read", "ShellStart", "ShellList"],
+        initialActiveTools: ["read"],
+      },
+      onUpdate: (message) => updates.push(message),
+    });
+    assert.equal(result.failure, undefined, JSON.stringify(result.failure));
+    // The wake turn settled with no job holding ownership, so it is the
+    // completed result rather than evidence that a prompt is still owed.
+    assert.equal(result.text, "wake after last job");
+    const prompts = (await readFile(capture, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(prompts.length, 1, JSON.stringify(prompts));
+    assert.equal(
+      updates.filter((message) => message.includes("final inspection before review")).length,
+      0,
+      JSON.stringify(updates),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+// #971: a low-level wake hint and its signed receipt can arrive split while a
+// ShellStart job is genuinely live and outlives the nominal model deadline. The
+// hint must never be treated as settlement, the live-job deadline semantics stay
+// as they are (the nominal deadline still bounds the run), and the late receipt
+// pair must not resurrect a completion handoff.
+test("Pi executor keeps live-job deadline semantics when a wake hint and its receipt are split", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-split-hint-receipt-"));
+  try {
+    const artifactDir = join(root, "artifacts");
+    const command = join(root, "split-hint-rpc.cjs");
+    await mkdir(artifactDir);
+    await writeFile(command, [
+      "#!/usr/bin/env node",
+      NATIVE_SESSION_STATE,
+      "const fs=require('node:fs');const {spawn}=require('node:child_process');let input='';let text='';process.stdin.setEncoding('utf8');",
+      ...fakePiSettlementReceipt,
+      "const out=(v)=>console.log(JSON.stringify(v));",
+      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
+      // The prompted turn settles normally, then a wake turn emits a bare
+      // low-level end with no receipt. The receipt and its final event arrive
+      // much later, while the live job still blocks readiness and after the
+      // nominal model deadline has elapsed.
+      "if(c.type==='prompt'){const job=spawn(process.execPath,['-e','setTimeout(()=>{},2000)'],{detached:true,stdio:'ignore'});job.unref();out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});out({type:'tool_execution_end',toolName:'ShellStart',isError:false,result:{content:[{type:'text',text:'Started \"split race\" as job-a (pid '+job.pid+').'}]}});text='background started';out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:text}]}});out({type:'turn_end'});out({type:'agent_end'});ack();out({type:'agent_settled'});setTimeout(()=>{out({type:'turn_start'});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'wake without a receipt'}]}});out({type:'turn_end'});out({type:'agent_end'});},400);setTimeout(()=>{text='late wake settled';ack();out({type:'agent_settled'});},2400);}",
+      "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
+      "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
+      "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});}",
+      "}});",
+    ].join("\n"), "utf8");
+    await chmod(command, 0o755);
+    const updates: string[] = [];
+    // The nominal model deadline is far shorter than the live job, which is the
+    // existing suspended-free deadline behaviour this case must not change.
+    const adapter = new PiExecutorAdapter({
+      model: "provider/model",
+      admittedCommand: command,
+      timeoutMs: 1_200,
+      settlementTimeoutMs: 8_000,
+    });
+    const result = await adapter.run({
+      cwd: root,
+      prompt: "start background work whose wake settlement is split",
+      artifactDir,
+      turn: 1,
+      executorToolCatalog: {
+        allowedToolCatalog: ["read", "ShellStart", "ShellList"],
+        initialActiveTools: ["read"],
+      },
+      onUpdate: (message) => updates.push(message),
+    });
+    // A genuinely live job, not an unverifiable record, held the run.
+    assert.ok(
+      updates.some((message) => message.includes("executor waiting for 1 background process group(s)")),
+      JSON.stringify(updates),
+    );
+    // Existing live-job deadline semantics are untouched: the nominal model
+    // deadline does not fail a run that a genuinely live job is holding, and the
+    // split receipt pair is what ends the wait.
+    assert.notEqual(result.timedOut, true, JSON.stringify(result.failure ?? null));
+    assert.equal(result.failure, undefined, JSON.stringify(result.failure));
+    assert.equal(result.text, "late wake settled", JSON.stringify({ text: result.text, updates }));
+    // The bare wake hint alone was never handed off as completion.
+    assert.equal(
+      String(result.text ?? "").includes("wake without a receipt"),
+      false,
+      JSON.stringify({ text: result.text, updates }),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+// #971: a child that reports a streaming turn and then ignores `abort` must not
+// park teardown. Cancelling the outer request releases the held interruption
+// (with no duplicate abort), and teardown is bounded on its own instead of
+// waiting for the model deadline.
+test("Pi executor cancels a held interruption without waiting for the model deadline", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-held-interrupt-"));
+  const cancellation = new AbortController();
+  let run: ReturnType<PiExecutorAdapter["run"]> | undefined;
+  try {
+    const artifactDir = join(root, "artifacts");
+    const command = join(root, "held-interrupt-rpc.cjs");
+    await mkdir(artifactDir);
+    await writeFile(command, [
+      "#!/usr/bin/env node",
+      NATIVE_SESSION_STATE,
+      "const fs=require('node:fs');let input='';process.stdin.setEncoding('utf8');",
+      "setTimeout(()=>process.exit(1),15_000).unref();",
+      ...fakePiSettlementReceipt,
+      "const out=(v)=>console.log(JSON.stringify(v));",
+      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
+      "if(c.type==='prompt'){out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});}",
+      // The child reports a streaming turn and then ignores `abort` entirely:
+      // no response, no settlement, and no lifecycle end ever follows.
+      "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:true,pendingMessageCount:0})});",
+      "}});",
+    ].join("\n"), "utf8");
+    await chmod(command, 0o755);
+    let resolveControl!: (control: ExecutorLiveControl) => void;
+    const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
+    // The model deadline is far beyond what this teardown may take, so a hold
+    // that waited for it would be visible as elapsed time.
+    const adapter = new PiExecutorAdapter({
+      model: "provider/model",
+      admittedCommand: command,
+      timeoutMs: 20_000,
+      settlementTimeoutMs: 20_000,
+    });
+    const started = Date.now();
+    run = adapter.run({
+      cwd: root,
+      prompt: "work that ignores an interruption",
+      artifactDir,
+      turn: 1,
+      signal: cancellation.signal,
+      executorToolCatalog: { allowedToolCatalog: ["read"], initialActiveTools: ["read"] },
+      onLiveControl: (control) => { if (control) resolveControl(control); },
+    });
+    const control = await controlReady;
+    const interruption = control.interrupt();
+    // Let the interruption register its hold before cancelling.
+    await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 300));
+    cancellation.abort();
+    const [acknowledgement, result] = await Promise.all([interruption, run]);
+    const elapsedMs = Date.now() - started;
+    assert.ok(
+      elapsedMs < 8_000,
+      `cancellation took ${elapsedMs}ms; teardown must be bounded, not wait for the 20000ms model deadline`,
+    );
+    assert.equal(typeof acknowledgement.status, "string", JSON.stringify(acknowledgement));
+    assert.equal(result.aborted, true, JSON.stringify(result.failure ?? null));
+  } finally {
+    cancellation.abort();
+    await run?.catch(() => undefined);
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
+// #971: a bare low-level end can start the receipt claim while a genuine
+// ShellStart job is still live. The model deadline keeps moving while that job
+// runs, so the receipt wait must follow it instead of expiring at the budget
+// frozen when the claim started. The matching pair arrives after the original
+// receipt window but inside the extended deadline, and nothing may fail or hand
+// off early.
+test("Pi executor follows the moving model deadline when a receipt claim starts beside a live job", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-claim-deadline-"));
+  try {
+    const artifactDir = join(root, "artifacts");
+    const command = join(root, "claim-deadline-rpc.cjs");
+    await mkdir(artifactDir);
+    await writeFile(command, [
+      "#!/usr/bin/env node",
+      NATIVE_SESSION_STATE,
+      "const fs=require('node:fs');const {spawn}=require('node:child_process');let input='';let text='';process.stdin.setEncoding('utf8');",
+      ...fakePiSettlementReceipt,
+      "const out=(v)=>console.log(JSON.stringify(v));",
+      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
+      // The prompted turn emits a bare wake hint with no receipt, so the claim
+      // starts immediately. A detached job stays live long enough to keep the
+      // model deadline moving, and the matched pair is published after the
+      // original receipt window would have expired.
+      "if(c.type==='prompt'){const job=spawn(process.execPath,['-e','setTimeout(()=>{},1500)'],{detached:true,stdio:'ignore'});job.unref();out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});out({type:'tool_execution_end',toolName:'ShellStart',isError:false,result:{content:[{type:'text',text:'Started \"live claim\" as job-a (pid '+job.pid+').'}]}});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'working'}]}});out({type:'turn_end'});out({type:'agent_end'});setTimeout(()=>{text='settled after extension';ack();out({type:'agent_settled'});},2600);}",
+      "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
+      "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
+      "else if(c.type==='abort'){out({type:'response',id:c.id,command:c.type,success:true});}",
+      "}});",
+    ].join("\n"), "utf8");
+    await chmod(command, 0o755);
+    // No explicit settlement cap: the effective model deadline governs, and it
+    // is extended by the live job.
+    const adapter = new PiExecutorAdapter({
+      model: "provider/model",
+      admittedCommand: command,
+      timeoutMs: 1_500,
+    });
+    const started = Date.now();
+    const result = await adapter.run({
+      cwd: root,
+      prompt: "start background work whose settlement arrives late",
+      artifactDir,
+      turn: 1,
+      executorToolCatalog: {
+        allowedToolCatalog: ["read", "ShellStart", "ShellList"],
+        initialActiveTools: ["read"],
+      },
+    });
+    const elapsedMs = Date.now() - started;
+    assert.equal(result.failure, undefined, JSON.stringify(result.failure));
+    assert.equal(result.text, "settled after extension", JSON.stringify({ text: result.text, elapsedMs }));
+    // The pair landed after the budget the claim froze at startup, so a frozen
+    // window would have failed the turn here instead.
+    assert.ok(elapsedMs > 1_500, `expected the run to outlive the frozen receipt window, took ${elapsedMs}ms`);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
+// #971: an interrupt-steer that lands while the post-background fallback
+// inspection is in flight aborts that turn and starts a standalone replacement.
+// Authenticating the replacement alone must not discharge the inspection
+// decision: the required inspection is prompted again and only its own
+// authenticated settlement permits the handoff.
+test("Pi executor re-runs a fallback inspection that interrupt-steering superseded", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-superseded-inspection-"));
+  const cancellation = new AbortController();
+  let run: ReturnType<PiExecutorAdapter["run"]> | undefined;
+  try {
+    const artifactDir = join(root, "artifacts");
+    const capture = join(root, "prompts.jsonl");
+    const command = join(root, "superseded-inspection-rpc.cjs");
+    await mkdir(artifactDir);
+    await writeFile(command, [
+      "#!/usr/bin/env node",
+      NATIVE_SESSION_STATE,
+      "const fs=require('node:fs');const {spawn}=require('node:child_process');let input='';let prompts=0;let streaming=false;let text='';process.stdin.setEncoding('utf8');",
+      ...fakePiSettlementReceipt,
+      `const capture=${JSON.stringify(capture)};`,
+      "const out=(v)=>console.log(JSON.stringify(v));",
+      "const settle=(t)=>{text=t;streaming=false;out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:t}]}});out({type:'turn_end'});out({type:'agent_end'});ack();out({type:'agent_settled'});};",
+      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
+      // Prompt 1 starts one short background job and settles. Prompt 2 is the
+      // adapter's fallback inspection: it stays streaming so the test can
+      // interrupt-steer it. Prompt 3 is the standalone steering replacement, and
+      // prompt 4 is the inspection the adapter must run again.
+      "if(c.type==='prompt'){prompts++;fs.appendFileSync(capture,JSON.stringify(c.message)+'\\n');",
+      // The replacement prompt's acknowledgement is deliberately late so the
+      // adapter can authenticate the abort's settlement while the session is
+      // idle, before this instruction's own acknowledgement could arrive.
+      "if(prompts===3){setTimeout(()=>{out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});settle('steering answer');},400);continue;}",
+      "out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});",
+      "if(prompts===1){const job=spawn(process.execPath,['-e','setTimeout(()=>{},600)'],{detached:true,stdio:'ignore'});job.unref();out({type:'tool_execution_end',toolName:'ShellStart',isError:false,result:{content:[{type:'text',text:'Started \"last job\" as job-a (pid '+job.pid+').'}]}});settle('background started');}",
+      "else if(prompts===2){streaming=true;setTimeout(()=>{if(streaming)settle('inspection slow answer');},4000);}",
+      "else{settle('inspection completed');}}",
+      "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:streaming,pendingMessageCount:0})});",
+      // The abort itself publishes a signed settlement before it is answered,
+      // which is the ordering that can clear the inspection requirement early.
+      "else if(c.type==='abort'){settle('aborted answer');out({type:'response',id:c.id,command:c.type,success:true});}",
+      "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
+      "}});",
+    ].join("\n"), "utf8");
+    await chmod(command, 0o755);
+    const updates: string[] = [];
+    let resolveControl!: (control: ExecutorLiveControl) => void;
+    const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
+    const adapter = new PiExecutorAdapter({
+      model: "provider/model",
+      admittedCommand: command,
+      timeoutMs: 20_000,
+    });
+    run = adapter.run({
+      cwd: root,
+      prompt: "start one background job",
+      artifactDir,
+      turn: 1,
+      signal: cancellation.signal,
+      executorToolCatalog: {
+        allowedToolCatalog: ["read", "ShellStart", "ShellList"],
+        initialActiveTools: ["read"],
+      },
+      onUpdate: (message) => updates.push(message),
+      onLiveControl: (control) => { if (control) resolveControl(control); },
+    });
+    await waitFor(() => updates.some((message) => message.includes("final inspection before review")));
+    const control = await controlReady;
+    const acknowledgement = await control.steer("change direction now", "steer-supersede-1", { interrupt: true });
+    assert.equal(acknowledgement.status, "acknowledged", JSON.stringify(acknowledgement));
+    const result = await run;
+    assert.equal(result.failure, undefined, JSON.stringify(result.failure));
+    assert.ok(
+      updates.some((message) => message.includes("inspection was superseded")),
+      JSON.stringify(updates),
+    );
+    // The steering answer is a standalone replacement: it inspected nothing, so
+    // it is neither the completed inspection nor the handed-off result.
+    assert.equal(result.text, "inspection completed", JSON.stringify({ text: result.text, updates }));
+    const prompts = (await readFile(capture, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(prompts.length, 4, JSON.stringify(prompts));
+    assert.equal(String(prompts[2]), "change direction now", JSON.stringify(prompts));
+  } finally {
+    cancellation.abort();
+    await run?.catch(() => undefined);
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+// #971: the receipt poll can reach the model deadline between periodic timer
+// ticks. It must make the same deadline decision as the timer: with no live
+// background work behind it, that expiry is the model deadline, so the turn is
+// reported as a timeout carrying the settlement phase it elapsed in, not as a
+// plain protocol failure that would enter a different retry bucket.
+test("Pi executor reports a model timeout when the receipt poll expires between model timer ticks", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-poll-expiry-"));
+  try {
+    const artifactDir = join(root, "artifacts");
+    const command = join(root, "poll-expiry-rpc.cjs");
+    await mkdir(artifactDir);
+    await writeFile(command, [
+      "#!/usr/bin/env node",
+      NATIVE_SESSION_STATE,
+      "let input='';process.stdin.setEncoding('utf8');",
+      "setTimeout(()=>process.exit(1),10_000).unref();",
+      "const out=(v)=>console.log(JSON.stringify(v));",
+      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
+      // The prompted turn ends at the low level only. No receipt and no final
+      // settlement event is ever published, so the receipt poll runs to the
+      // model deadline itself and expires there.
+      "if(c.type==='prompt'){out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'working'}]}});out({type:'turn_end'});out({type:'agent_end'});}",
+      "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
+      "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:''}});",
+      "}});",
+    ].join("\n"), "utf8");
+    await chmod(command, 0o755);
+    // With a 1,120 ms model deadline the timer interval is 250 ms, so the
+    // deadline falls between two ticks and the poll sees it first.
+    const adapter = new PiExecutorAdapter({
+      model: "provider/model",
+      admittedCommand: command,
+      timeoutMs: 1_120,
+    });
+    const started = Date.now();
+    const result = await adapter.run({
+      cwd: root,
+      prompt: "work whose acknowledgement never lands",
+      artifactDir,
+      turn: 1,
+      executorToolCatalog: { allowedToolCatalog: ["read"], initialActiveTools: ["read"] },
+    });
+    const elapsedMs = Date.now() - started;
+    assert.equal(result.timedOut, true, JSON.stringify({ timedOut: result.timedOut, failure: result.failure, elapsedMs }));
+    assert.match(
+      String(result.failure?.message ?? ""),
+      /model deadline elapsed while awaiting the signed settlement acknowledgement/,
+      JSON.stringify(result.failure),
+    );
+    assert.ok(elapsedMs < 5_000, `expected the deadline to end the turn promptly, took ${elapsedMs}ms`);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
+// #971: terminal teardown must stop receipt filesystem polling as well as the
+// transport. Here an interruption during background readiness is acknowledged
+// and emits only a low-level wake hint with no receipt, so the interruption is
+// parked in the filesystem poll when the run tears the child down. The outer
+// request is never cancelled: both the run and the acknowledgement must settle
+// well before the model deadline, and the interruption must not claim success.
+test("Pi executor stops receipt polling when an interruption tears the child down", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-poll-teardown-"));
+  let run: ReturnType<PiExecutorAdapter["run"]> | undefined;
+  try {
+    const artifactDir = join(root, "artifacts");
+    const command = join(root, "poll-teardown-rpc.cjs");
+    await mkdir(artifactDir);
+    await writeFile(command, [
+      "#!/usr/bin/env node",
+      NATIVE_SESSION_STATE,
+      "const fs=require('node:fs');const {spawn}=require('node:child_process');let input='';let streaming=false;let stateReads=0;let text='';process.stdin.setEncoding('utf8');",
+      "setTimeout(()=>process.exit(1),20_000).unref();",
+      ...fakePiSettlementReceipt,
+      "const out=(v)=>console.log(JSON.stringify(v));",
+      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
+      // The prompted turn starts a long-lived job and settles. The session then
+      // reports a streaming turn, so an interruption sends `abort`. That abort is
+      // acknowledged and emits only a wake hint: no receipt is published and no
+      // final settlement event ever follows.
+      "if(c.type==='prompt'){const job=spawn(process.execPath,['-e','setTimeout(()=>{},6000)'],{detached:true,stdio:'ignore'});job.unref();text='background started';out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});out({type:'tool_execution_end',toolName:'ShellStart',isError:false,result:{content:[{type:'text',text:'Started \"long job\" as job-a (pid '+job.pid+').'}]}});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:text}]}});out({type:'turn_end'});out({type:'agent_end'});ack();out({type:'agent_settled'});}",
+      // The second state read is the settlement probe the run makes immediately
+      // before it parks in background readiness. Reporting the streaming turn
+      // only after that answer keeps the probe coherent and makes the state the
+      // interruption observes deterministic instead of timer-dependent.
+      "else if(c.type==='get_state'){stateReads++;out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:streaming,pendingMessageCount:0})});if(stateReads===2){streaming=true;fs.writeFileSync('session-streaming','1');}}",
+      "else if(c.type==='abort'){streaming=false;out({type:'agent_end'});out({type:'response',id:c.id,command:c.type,success:true});}",
+      "else if(c.type==='get_last_assistant_text')out({type:'response',id:c.id,command:c.type,success:true,data:{text:text}});",
+      "}});",
+    ].join("\n"), "utf8");
+    await chmod(command, 0o755);
+    const updates: string[] = [];
+    let resolveControl!: (control: ExecutorLiveControl) => void;
+    const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
+    const adapter = new PiExecutorAdapter({
+      model: "provider/model",
+      admittedCommand: command,
+      timeoutMs: 20_000,
+    });
+    const started = Date.now();
+    run = adapter.run({
+      cwd: root,
+      prompt: "start long background work and get interrupted",
+      artifactDir,
+      turn: 1,
+      executorToolCatalog: {
+        allowedToolCatalog: ["read", "ShellStart", "ShellList"],
+        initialActiveTools: ["read"],
+      },
+      onUpdate: (message) => updates.push(message),
+      onLiveControl: (control) => { if (control) resolveControl(control); },
+    });
+    const control = await controlReady;
+    await waitFor(() => updates.some((message) => message.includes("executor waiting for")));
+    // The session reports its streaming turn once the run has parked in
+    // background readiness; wait for that marker instead of guessing a delay.
+    await waitFor(() => existsSync(join(root, "session-streaming")));
+    const interruption = control.interrupt();
+    const acknowledgement = await interruption;
+    const result = await run;
+    const elapsedMs = Date.now() - started;
+    assert.notEqual(acknowledgement.status, "acknowledged", JSON.stringify(acknowledgement));
+    assert.ok(
+      elapsedMs < 8_000,
+      `teardown took ${elapsedMs}ms; receipt polling must stop with terminal teardown, not wait for the 20000ms model deadline`,
+    );
+    assert.equal(result.timedOut, false, JSON.stringify({ timedOut: result.timedOut, failure: result.failure, elapsedMs }));
+  } finally {
+    await run?.catch(() => undefined);
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+// #971: an idle interruption can terminate the child while the main run is
+// itself parked in the receipt poll for a settlement that never lands. That run
+// cannot reach its own teardown to cancel the poll, so the transport's terminal
+// signal must stop it. The outer request is never cancelled: the interruption
+// must observe the child close, and the run must return promptly as interrupted
+// instead of waiting out its model deadline or fetching the final text.
+test("Pi executor stops a receipt poll when an idle interruption shuts the child down", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-idle-interrupt-poll-"));
+  let run: ReturnType<PiExecutorAdapter["run"]> | undefined;
+  try {
+    const artifactDir = join(root, "artifacts");
+    const textProbe = join(root, "final-text-was-requested");
+    const command = join(root, "idle-interrupt-poll-rpc.cjs");
+    await mkdir(artifactDir);
+    await writeFile(command, [
+      "#!/usr/bin/env node",
+      NATIVE_SESSION_STATE,
+      "const fs=require('node:fs');let input='';process.stdin.setEncoding('utf8');",
+      "setTimeout(()=>process.exit(1),20_000).unref();",
+      `const textProbe=${JSON.stringify(textProbe)};`,
+      "const out=(v)=>console.log(JSON.stringify(v));",
+      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);",
+      // The prompted turn ends at the low level only: no receipt and no final
+      // settlement event is ever published, so the run sits in the filesystem
+      // poll while the transport stays healthy enough to answer an interruption.
+      "if(c.type==='prompt'){out({type:'response',id:c.id,command:'prompt',success:true});out({type:'turn_start'});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'working'}]}});out({type:'turn_end'});out({type:'agent_end'});}",
+      "else if(c.type==='get_state')out({type:'response',id:c.id,command:c.type,success:true,data:nativeState({isStreaming:false,pendingMessageCount:0})});",
+      "else if(c.type==='get_last_assistant_text'){fs.appendFileSync(textProbe,'x');out({type:'response',id:c.id,command:c.type,success:true,data:{text:'stale'}});}",
+      "}});",
+    ].join("\n"), "utf8");
+    await chmod(command, 0o755);
+    let resolveControl!: (control: ExecutorLiveControl) => void;
+    const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
+    const adapter = new PiExecutorAdapter({
+      model: "provider/model",
+      admittedCommand: command,
+      timeoutMs: 20_000,
+    });
+    const started = Date.now();
+    run = adapter.run({
+      cwd: root,
+      prompt: "work whose acknowledgement never lands",
+      artifactDir,
+      turn: 1,
+      executorToolCatalog: { allowedToolCatalog: ["read"], initialActiveTools: ["read"] },
+      onLiveControl: (control) => { if (control) resolveControl(control); },
+    });
+    const control = await controlReady;
+    // Let the run enter the receipt wait for the settlement that never arrives.
+    await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 400));
+    const acknowledgement = await control.interrupt();
+    const result = await run;
+    const elapsedMs = Date.now() - started;
+    assert.equal(acknowledgement.status, "acknowledged", JSON.stringify(acknowledgement));
+    assert.match(String(acknowledgement.message ?? ""), /observed executor shutdown/, JSON.stringify(acknowledgement));
+    assert.ok(
+      elapsedMs < 8_000,
+      `interruption took ${elapsedMs}ms; the run must not stay parked in receipt polling until the 20000ms model deadline`,
+    );
+    assert.equal(result.timedOut, false, JSON.stringify({ timedOut: result.timedOut, failure: result.failure, elapsedMs }));
+    assert.equal(result.aborted, true, JSON.stringify({ aborted: result.aborted, failure: result.failure, elapsedMs }));
+    assert.equal(existsSync(textProbe), false, "an interrupted run must not fetch the final assistant text");
+  } finally {
+    await run?.catch(() => undefined);
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
 });

@@ -466,8 +466,10 @@ authenticated **model-settlement receipt**, not a browser-quiescence receipt. It
 binds the child PID, child/session identity, and monotonic settlement
 generation; signatures and one-shot consumption prevent stale or forged
 completion. Legacy zero-browser-resource receipts and bootstrap names are not
-compatible. RPC `agent_end` and process exit alone are still insufficient
-evidence of successful model settlement. On a Windows `.cmd`-rooted launch, the
+compatible. A low-level RPC `agent_end` may precede retries or queued work;
+process exit alone is also insufficient. The adapter requires a receipt for the
+current final settlement, an idle Pi session, and verified background readiness
+before it can return completion. On a Windows `.cmd`-rooted launch, the
 first receipt's descendant-proof refusal keeps its original wording and appends
 one fixed sanitized stage code naming the bounded lineage stage that refused —
 no query output, path, or PID is included

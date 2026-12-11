@@ -647,6 +647,13 @@ jobs:
         run: node --test --test-name-pattern="landing retries recognize CRLF copies of already-installed attributes" dist-test/tests/conflict-materialization.test.js
       - name: Windows prompt-process termination tests (Node 24)
         run: node --test dist-test/tests/process-telemetry.test.js
+      # #971: a Pi RPC correction turn whose replacement settlement races the
+      # adapter's own get_state probe. These are real-process adapter cases (the
+      # fake Pi child runs through the host Node executable), so they run on the
+      # native runner rather than only on Linux. The filter selects exactly the
+      # #971 cases declared for this file in .github/windows-test-coverage.json.
+      - name: Windows Pi RPC correction settlement regressions (Node 24)
+        run: node --test --test-name-pattern="#971" dist-test/tests/executor-adapters.test.js
       # #405: PowerShell discovery follows Pi's chain (PATH plus the standard
       # install locations) with one retry when `where` times out, and this
       # job's runner image provides PowerShell 7 — so an absence here is a

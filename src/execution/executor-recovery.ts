@@ -209,7 +209,14 @@ export async function runExecutorWithRecovery(input: {
 
     session = turn?.session ?? session;
     input.operation.session = session;
-    const repeatKey = `${failure.cause}:${failure.message}`;
+    // #971: a model deadline keeps one stable retry bucket however much phase
+    // detail its incident carries, so richer diagnostics cannot hand the same
+    // timeout a fresh `maxSameIncidentRepeats` allowance for each phase. Every
+    // other cause keeps its message-derived bucket unchanged, and the incident
+    // itself still retains the full actionable detail.
+    const repeatKey = failure.cause === "timeout"
+      ? `${failure.cause}:executor deadline elapsed`
+      : `${failure.cause}:${failure.message}`;
     const repeatCount = (repeated.get(repeatKey) ?? 0) + 1;
     repeated.set(repeatKey, repeatCount);
     const incident = createIncident({
@@ -443,7 +450,20 @@ function classifyFailure(
     };
   }
   if (!turn) return { cause: "protocol_error", stage: "adapter", message: "Executor returned no turn." };
-  if (turn.timedOut) return { cause: "timeout", stage: "executor", message: "Executor timed out." };
+  if (turn.timedOut) {
+    // #971: the generic timeout cause and stage are unchanged, but a deadline
+    // that elapsed while the adapter was waiting for settlement carries that
+    // actionable phase detail into the retained incident instead of discarding
+    // it. Operation ownership, checkpoint policy, and retry classification are
+    // untouched; a timeout is still a timeout and still never reaches review.
+    const detail = turn.failure?.message?.trim();
+    const bounded = detail === undefined || detail.length <= 1_000 ? detail : `${detail.slice(0, 999)}…`;
+    return {
+      cause: "timeout",
+      stage: "executor",
+      message: bounded ? `Executor timed out. ${bounded}` : "Executor timed out.",
+    };
+  }
   if (turn.failure) {
     return {
       cause: turn.failure.category === "interruption"

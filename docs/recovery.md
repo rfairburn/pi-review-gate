@@ -329,6 +329,15 @@ silently resuming an incompatible session.
 Compaction is a lifecycle transition: an interrupted Pi session is reopened by exact
 UUID, explicitly compacted through Pi RPC, and only then prompted to continue.
 
+A Pi RPC correction can return to review only after its current run has an
+authenticated settlement, Pi is idle with no queued messages, and tracked
+background work has cleared. A shell status display or a missing PID alone
+is not proof of settlement. If model settlement remains unproved when the
+applicable model deadline expires, inspect the task's executor incident and
+retained recovery state; the unfinished correction is not reviewed. Live or
+unverifiable owned background work still blocks completion under the existing
+ownership rules.
+
 Non-landed results include the worktree, session, attempts, incidents, changed
 paths, verified checkpoint, hashed artifact inventory, current bundle, and safe
 next actions (see

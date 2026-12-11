@@ -1,5 +1,5 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { lstat, readFile, unlink } from "node:fs/promises";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { lstat, readFile, rename, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { atomicWrite } from "./durable-write";
 import { isWindowsLineageRefusalReason } from "./windows-process-lineage";
@@ -113,6 +113,15 @@ export async function publishPiSettlementReceipt(
  * Verify one exact child/session/settlement acknowledgement and consume it.
  * Missing receipts are retried only inside the caller-provided finite window;
  * malformed or mismatched records fail immediately and closed.
+ *
+ * #971: the slot is claimed by an atomic same-directory rename BEFORE it is
+ * read. Reading the shared name and unlinking it afterwards could destroy a
+ * newer atomic publication that landed between the read and the unlink (and
+ * the parent-only Windows lineage proof widens that window with its own
+ * awaits), which strands the parent waiting for a receipt that already
+ * existed. Only the uniquely named claimed file is ever read, verified, and
+ * removed, so a later publication survives untouched. Receipt format, routes,
+ * PID/lineage checks, and one-shot anti-replay rules are unchanged.
  */
 export async function awaitPiSettlementReceipt(
   bootstrap: PiSettlementBootstrap,
@@ -127,24 +136,32 @@ export async function awaitPiSettlementReceipt(
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("Pi executor acknowledgement was cancelled.");
+    // This invocation owns the claimed name only once the rename moved the
+    // slot into it; the shared slot itself is never unlinked here.
+    const claimed = `${bootstrap.path}.claim.${randomUUID()}`;
+    let claimedOwned = false;
     try {
-      const stat = await lstat(bootstrap.path);
+      await rename(bootstrap.path, claimed);
+      claimedOwned = true;
+      const stat = await lstat(claimed);
       if (!stat.isFile() || stat.size < 2 || stat.size > MAX_RECEIPT_BYTES) {
         throw new Error("Pi executor settlement acknowledgement is malformed.");
       }
-      const raw = await readFile(bootstrap.path);
+      const raw = await readFile(claimed);
       if (raw.byteLength > MAX_RECEIPT_BYTES) throw new Error("Pi executor settlement acknowledgement is oversized.");
       const receipt = parseReceipt(raw.toString("utf8"));
       await verifyReceipt(receipt, bootstrap, afterSettlement);
-      await unlink(bootstrap.path).catch((error: NodeJS.ErrnoException) => {
+      await unlink(claimed).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT") throw error;
       });
+      claimedOwned = false;
       return receipt.settlement;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        await unlink(bootstrap.path).catch(() => undefined);
-        throw error;
-      }
+      // Remove only this invocation's claimed copy. The slot is already empty
+      // (the claim moved its content out) or carries a newer publication that
+      // must survive, so it is never unlinked on either path.
+      if (claimedOwned) await unlink(claimed).catch(() => undefined);
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
     }
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error("Pi executor settlement acknowledgement was not received before its bounded deadline.");

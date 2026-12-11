@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import test from "node:test";
 import { externalAgentCatalog, normalizeConfig, type ReviewGateConfig } from "../src/config";
 import {
@@ -63,6 +63,17 @@ async function fakeExecutable(path: string): Promise<void> {
   // Resolution inspects filesystem evidence only; no fixture is ever invoked.
   await writeFile(path, "#!/bin/sh\necho never invoked\n");
   await chmod(path, 0o755);
+}
+
+/**
+ * The same host file in the spelling an emulated POSIX launch reads as an
+ * explicit path: every host separator becomes a forward slash, so a Windows
+ * host's backslash spelling is not classified as a bare shell string. On a
+ * POSIX host `join` already spells paths this way, so this is identity and
+ * any legitimate backslash inside a POSIX filename survives untouched.
+ */
+function posixCommand(...segments: string[]): string {
+  return join(...segments).split(sep).join("/");
 }
 
 /** A minimal normalized config carrying the given external-agent catalog. */
@@ -209,13 +220,13 @@ test("explicit shared CLI targets resolve faithfully; identity and backend never
     const config = configWith({
       "host-codex": {
         adapter: "codex-cli",
-        command: join(bin, "node"),
+        command: posixCommand(bin, "node"),
         args: [wrapper, "--profile", "host"],
         env: { CODEX_HOME: "/operator/worker-codex-home" },
         review: { args: ["--print", "--output-format", "json"], model: "gpt-review", reasoningEffort: "low", env: { REVIEW_ONLY: "1" } },
         execution: { args: ["app-server", "--listen", "stdio://"], env: { EXEC_ONLY: "1" } },
       },
-      "second-codex": { adapter: "codex-cli", command: join(bin, "codex"), review: {} },
+      "second-codex": { adapter: "codex-cli", command: posixCommand(bin, "codex"), review: {} },
     });
     const launcher = createNativeCliLauncher(config, { platform: "linux" });
     const workspace = join(root, "workspace");
@@ -245,7 +256,7 @@ test("shared args that replace the TUI, bypass native approvals, or switch sessi
     const workspace = join(root, "workspace");
     await mkdir(workspace);
     const shared = (adapter: string, args: string[], env: Record<string, string> = {}): ReviewGateConfig =>
-      configWith({ worker: { adapter, command: join(bin, adapter === "claude-cli" ? "claude" : "codex"), args, env, review: {} } });
+      configWith({ worker: { adapter, command: posixCommand(bin, adapter === "claude-cli" ? "claude" : "codex"), args, env, review: {} } });
 
     const cases: Array<{ label: string; config: ReviewGateConfig; backend: "claude" | "codex"; pattern: RegExp }> = [
       { label: "claude print", config: shared("claude-cli", ["--print"]), backend: "claude", pattern: /headless or service mode option --print/ },
@@ -362,7 +373,7 @@ test("shared args that replace the TUI, bypass native approvals, or switch sessi
     const spaced = join(root, "bin", "claude native");
     await fakeExecutable(spaced);
     const spacedLauncher = createNativeCliLauncher(configWith({
-      worker: { adapter: "claude-cli", command: spaced, review: {} },
+      worker: { adapter: "claude-cli", command: posixCommand(root, "bin", "claude native"), review: {} },
     }), { platform: "darwin" });
     assert.equal((await spacedLauncher("claude", { workspace, env: { PATH: bin }, targetId: "external:worker" })).file, spaced);
   });
@@ -378,7 +389,7 @@ test("explicitly selected shared settings, MCP, plugin, and agent arguments are 
       createNativeCliLauncher(configWith({
         worker: {
           adapter,
-          command: join(bin, adapter === "claude-cli" ? "claude" : "codex"),
+          command: posixCommand(bin, adapter === "claude-cli" ? "claude" : "codex"),
           args,
           review: {},
         },
@@ -673,11 +684,11 @@ test("the descriptor environment is a sanitized clone: role authorization reject
     await assert.rejects(launcher("claude", { workspace, env: { ...inherited, [RUNTIME_ROLE_ENV]: "executor" } }), new RegExp(RUNTIME_ROLE_ENV));
     await assert.rejects(launcher("claude", { workspace, env: { ...inherited, [EXECUTOR_TOOL_CATALOG_ENV]: "catalog" } }), new RegExp(EXECUTOR_TOOL_CATALOG_ENV));
     const laundering = createNativeCliLauncher(configWith({
-      worker: { adapter: "claude-cli", command: join(bin, "claude"), env: { [RUNTIME_ROLE_ENV]: "executor" }, review: {} },
+      worker: { adapter: "claude-cli", command: posixCommand(bin, "claude"), env: { [RUNTIME_ROLE_ENV]: "executor" }, review: {} },
     }), { platform: "darwin" });
     await assert.rejects(laundering("claude", { workspace, env: { PATH: bin }, targetId: "external:worker" }), new RegExp(RUNTIME_ROLE_ENV));
     const staleOverlay = createNativeCliLauncher(configWith({
-      worker: { adapter: "claude-cli", command: join(bin, "claude"), env: { [SESSION_HOST_BOOTSTRAP_ENV]: "x", PI_WORKER_HINT: "kept" }, review: {} },
+      worker: { adapter: "claude-cli", command: posixCommand(bin, "claude"), env: { [SESSION_HOST_BOOTSTRAP_ENV]: "x", PI_WORKER_HINT: "kept" }, review: {} },
     }), { platform: "darwin" });
     const overlaid = await staleOverlay("claude", { workspace, env: { PATH: bin }, targetId: "external:worker" });
     assert.equal(overlaid.env[SESSION_HOST_BOOTSTRAP_ENV], undefined);
@@ -696,7 +707,7 @@ test("a hosted Codex child gets the HERDR_ENV=1 terminal clipboard compatibility
     const launcher = createNativeCliLauncher(configWith({
       "host-codex": {
         adapter: "codex-cli",
-        command: join(bin, "codex"),
+        command: posixCommand(bin, "codex"),
         args: ["--profile", "host"],
         // A configured value for this one key loses to the host-owned mode on
         // purpose; every other configured entry survives unchanged.
@@ -705,7 +716,7 @@ test("a hosted Codex child gets the HERDR_ENV=1 terminal clipboard compatibility
       },
       "host-claude": {
         adapter: "claude-cli",
-        command: join(bin, "claude"),
+        command: posixCommand(bin, "claude"),
         // Claude gets no injected marker and no scrubbing either: an operator's
         // own value passes through verbatim.
         env: { HERDR_ENV: "operator-own-value" },
@@ -1112,7 +1123,7 @@ test("owned Codex mode refuses every named-profile spelling with one closed type
       ["--profile", "host"], ["--profile=host"], ["-p", "host"], ["-phost"], ["-p=host"],
     ];
     for (const args of spellings) {
-      const config = configWith({ worker: { adapter: "codex-cli", command: join(bin, "codex"), args, review: {} } });
+      const config = configWith({ worker: { adapter: "codex-cli", command: posixCommand(bin, "codex"), args, review: {} } });
       // Outside the mode the operator's profile selection stays exactly as it was.
       const accepted = await createNativeCliLauncher(config, { platform: "darwin" })("codex", { workspace, env: { PATH: bin }, targetId: "external:worker" });
       assert.deepEqual(accepted.args, [...args, "--no-daemon"], `${JSON.stringify(args)} stays accepted outside owned mode`);
@@ -1133,7 +1144,7 @@ test("owned Codex mode refuses every named-profile spelling with one closed type
     // instead proves the refusal happened before the environment clone, the
     // hook preparation, any artifact, and any process.
     const ordering = createNativeCliLauncher(configWith({
-      worker: { adapter: "codex-cli", command: join(bin, "codex"), args: ["--profile", "host"], review: {} },
+      worker: { adapter: "codex-cli", command: posixCommand(bin, "codex"), args: ["--profile", "host"], review: {} },
     }), { platform: "darwin", ownedCodexBackend: true });
     const early = await ordering("codex", {
       workspace,
@@ -1148,7 +1159,7 @@ test("owned Codex mode refuses every named-profile spelling with one closed type
     // profile option, so neither is newly banned, and the configuration override
     // is routed to the backend like any other `-c`.
     const ownedNear = (args: string[]) => createNativeCliLauncher(configWith({
-      worker: { adapter: "codex-cli", command: join(bin, "codex"), args, review: {} },
+      worker: { adapter: "codex-cli", command: posixCommand(bin, "codex"), args, review: {} },
     }), { platform: "darwin", ownedCodexBackend: true })("codex", { workspace, env: { PATH: bin }, targetId: "external:worker" });
     const configValue = await ownedNear(["-c", "profile=x"]);
     assert.deepEqual(configValue.args, ["-c", "profile=x", "--no-daemon"]);
@@ -1178,7 +1189,7 @@ test("the owned TUI render keeps every operator argument, inserts the lease conn
       "--model", "gpt-5.1-codex", "--", "fix the bug",
     ];
     const launcher = createNativeCliLauncher(configWith({
-      worker: { adapter: "codex-cli", command: join(bin, "codex"), args: configured, review: {} },
+      worker: { adapter: "codex-cli", command: posixCommand(bin, "codex"), args: configured, review: {} },
     }), { platform: "darwin", ownedCodexBackend: true });
     const descriptor = await launcher("codex", { workspace, env: { PATH: bin, CODEX_HOME: "/operator/.codex" }, targetId: "external:worker" });
     const plan = ownedPlanOf(descriptor);
@@ -1214,7 +1225,7 @@ test("the owned TUI render keeps every operator argument, inserts the lease conn
     // A value-taking option still missing its operand keeps the connection ahead
     // of it, exactly as the isolation flag always was.
     const danglingLauncher = createNativeCliLauncher(configWith({
-      worker: { adapter: "codex-cli", command: join(bin, "codex"), args: ["--model"], review: {} },
+      worker: { adapter: "codex-cli", command: posixCommand(bin, "codex"), args: ["--model"], review: {} },
     }), { platform: "darwin", ownedCodexBackend: true });
     const dangling = ownedPlanOf(await danglingLauncher("codex", { workspace, env: { PATH: bin }, targetId: "external:worker" }));
     assert.deepEqual(dangling.renderTui(ownedConnection(dangling.backendEnv)).args, [...ownedConnectionArgs(), "--model"]);
@@ -1222,7 +1233,7 @@ test("the owned TUI render keeps every operator argument, inserts the lease conn
     // An operator who configured the isolation flag themselves keeps it: only the
     // host-added one is removed.
     const operatorLauncher = createNativeCliLauncher(configWith({
-      worker: { adapter: "codex-cli", command: join(bin, "codex"), args: ["--no-daemon"], review: {} },
+      worker: { adapter: "codex-cli", command: posixCommand(bin, "codex"), args: ["--no-daemon"], review: {} },
     }), { platform: "darwin", ownedCodexBackend: true });
     const operatorPlan = ownedPlanOf(await operatorLauncher("codex", { workspace, env: { PATH: bin }, targetId: "external:worker" }));
     assert.deepEqual(operatorPlan.renderTui(ownedConnection(operatorPlan.backendEnv)).args, ["--no-daemon", ...ownedConnectionArgs()]);
@@ -1249,7 +1260,7 @@ test("#736: an owned Codex review lane reaches the backend render only, after th
     const marker = "synthetic-codex-review-marker";
     const seen: { ownedCodexBackend?: boolean; codexHookDirectory?: string; scanned?: number }[] = [];
     const launcher = createNativeCliLauncher(configWith({
-      worker: { adapter: "codex-cli", command: join(bin, "codex"), args: ["-c", 'model="x"'], review: {} },
+      worker: { adapter: "codex-cli", command: posixCommand(bin, "codex"), args: ["-c", 'model="x"'], review: {} },
     }), {
       platform: "darwin",
       ownedCodexBackend: true,
@@ -1313,7 +1324,7 @@ test("the owned backend render routes the operator's global config and features,
       "--model", "gpt-5.1-codex", "--", "app-server", "-c", 'approval_policy="never"',
     ];
     const launcher = createNativeCliLauncher(configWith({
-      worker: { adapter: "codex-cli", command: join(bin, "codex"), args: configured, review: {} },
+      worker: { adapter: "codex-cli", command: posixCommand(bin, "codex"), args: configured, review: {} },
     }), { platform: "darwin", ownedCodexBackend: true });
     const descriptor = await launcher("codex", {
       workspace,
@@ -1380,7 +1391,7 @@ test("the owned backend render routes the operator's global config and features,
     // An attached spelling is routed as the single literal token it is, and the
     // TUI keeps it exactly as configured too.
     const attachedLauncher = createNativeCliLauncher(configWith({
-      worker: { adapter: "codex-cli", command: join(bin, "codex"), args: ['-c=model_reasoning_effort="high"', "--enable=feature_z"], review: {} },
+      worker: { adapter: "codex-cli", command: posixCommand(bin, "codex"), args: ['-c=model_reasoning_effort="high"', "--enable=feature_z"], review: {} },
     }), { platform: "darwin", ownedCodexBackend: true });
     const attached = ownedPlanOf(await attachedLauncher("codex", { workspace, env: { PATH: bin }, targetId: "external:worker" }));
     assert.deepEqual(
@@ -1406,7 +1417,7 @@ test("the owned backend render routes the operator's global config and features,
     // adds no second one and no marker.
     const operatorHooks = ["-c", 'hooks.SessionStart=[{type="command",command="operator.sh"}]'];
     const preserved = await createNativeCliLauncher(configWith({
-      worker: { adapter: "codex-cli", command: join(bin, "codex"), args: operatorHooks, review: {} },
+      worker: { adapter: "codex-cli", command: posixCommand(bin, "codex"), args: operatorHooks, review: {} },
     }), { platform: "darwin", ownedCodexBackend: true })("codex", {
       workspace, env: { PATH: bin }, targetId: "external:worker", nativeHook: { bootstrap: bootstrapFor("codex") },
     });
@@ -1424,7 +1435,7 @@ test("the owned backend render routes the operator's global config and features,
     // own SessionStart override still gets the existing explicit refusal outcome, so
     // every non-owned Codex, Claude, and Pi launch is byte-identical to before.
     const nonOwned = createNativeCliLauncher(configWith({
-      worker: { adapter: "codex-cli", command: join(bin, "codex"), args: configured, review: {} },
+      worker: { adapter: "codex-cli", command: posixCommand(bin, "codex"), args: configured, review: {} },
     }), { platform: "darwin" });
     const armed = await nonOwned("codex", {
       workspace, env: { PATH: bin, CODEX_HOME: "/operator/.codex" }, targetId: "external:worker",
@@ -1436,7 +1447,7 @@ test("the owned backend render routes the operator's global config and features,
     assert.ok(armed.args.some((token) => armedHook.args.includes(token)), "the generated flags stay in real option position");
     assert.equal(JSON.parse(armed.env[NATIVE_HOOK_BOOTSTRAP_ENV]!)["token"], HOOK_TOKEN);
     const armedOperator = await createNativeCliLauncher(configWith({
-      worker: { adapter: "codex-cli", command: join(bin, "codex"), args: operatorHooks, review: {} },
+      worker: { adapter: "codex-cli", command: posixCommand(bin, "codex"), args: operatorHooks, review: {} },
     }), { platform: "darwin" })("codex", {
       workspace, env: { PATH: bin }, targetId: "external:worker", nativeHook: { bootstrap: bootstrapFor("codex") },
     });
@@ -1457,7 +1468,7 @@ test("an owned Codex launch keeps a wrapper target's command prefix on both chil
     await mkdir(workspace);
     const configured = [wrapper, "-c", 'model_provider="corp"', "--model", "gpt-5.1-codex", "--", "fix the bug"];
     const launcher = createNativeCliLauncher(configWith({
-      worker: { adapter: "codex-cli", command: join(bin, "node"), args: configured, review: {} },
+      worker: { adapter: "codex-cli", command: posixCommand(bin, "node"), args: configured, review: {} },
     }), { platform: "darwin", ownedCodexBackend: true });
     const descriptor = await launcher("codex", {
       workspace, env: { PATH: bin }, targetId: "external:worker", nativeHook: { bootstrap: bootstrapFor("codex") },
@@ -1498,7 +1509,7 @@ test("an owned Codex launch keeps a wrapper target's command prefix on both chil
     const bareWrapper = join(root, "bare wrapper.js");
     await writeFile(bareWrapper, "// never invoked\n");
     const barePlan = ownedPlanOf(await createNativeCliLauncher(configWith({
-      worker: { adapter: "codex-cli", command: join(bin, "node"), args: [bareWrapper], review: {} },
+      worker: { adapter: "codex-cli", command: posixCommand(bin, "node"), args: [bareWrapper], review: {} },
     }), { platform: "darwin", ownedCodexBackend: true })("codex", {
       workspace, env: { PATH: bin }, targetId: "external:worker",
     }));
@@ -1520,9 +1531,9 @@ test("a direct Codex command owns no program prefix, so its prompt stays TUI-onl
     const workspace = join(root, "workspace");
     await mkdir(workspace);
     const cases: Array<{ readonly command: string; readonly args: readonly string[] }> = [
-      { command: join(bin, "codex"), args: ["fix the bug"] },
-      { command: join(bin, "codex"), args: ["fix the bug", "-c", 'model_provider="corp"'] },
-      { command: join(bin, "codex"), args: ["fix the bug", "--", "and keep this literal"] },
+      { command: posixCommand(bin, "codex"), args: ["fix the bug"] },
+      { command: posixCommand(bin, "codex"), args: ["fix the bug", "-c", 'model_provider="corp"'] },
+      { command: posixCommand(bin, "codex"), args: ["fix the bug", "--", "and keep this literal"] },
       { command: "codex", args: ["fix the bug", "-c", 'model_provider="corp"'] },
     ];
     for (const item of cases) {
@@ -1831,7 +1842,7 @@ test("a startup request is refused for a configured worker profile, a restore, o
     const workspace = join(root, "workspace");
     await mkdir(workspace);
     const launcher = createNativeCliLauncher(configWith({
-      worker: { adapter: "claude-cli", command: join(bin, "claude"), review: {} },
+      worker: { adapter: "claude-cli", command: posixCommand(bin, "claude"), review: {} },
     }), { platform: "darwin" });
     await assert.rejects(
       () => launcher("claude", { workspace, env: { PATH: bin }, targetId: "external:worker", initialPrompt: { instruction: STARTUP_INSTRUCTION } }),
@@ -1976,7 +1987,7 @@ test("a titled Codex startup is refused on every route without a private owned b
     const workspace = join(root, "workspace");
     await mkdir(workspace);
     const config = configWith({
-      worker: { adapter: "codex-cli", command: join(bin, "codex"), args: ["--model", "gpt"], review: {} },
+      worker: { adapter: "codex-cli", command: posixCommand(bin, "codex"), args: ["--model", "gpt"], review: {} },
     });
     const plain = createNativeCliLauncher(config, { platform: "darwin" });
     const owned = createNativeCliLauncher(config, { platform: "darwin", ownedCodexBackend: true });

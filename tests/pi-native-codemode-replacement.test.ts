@@ -162,7 +162,7 @@ async function searchCodemode(fixture: NativeMcpFixture): Promise<FixtureEvent> 
     { toolCalls: [{ toolName: "tool_search", arguments: { query: CODEMODE } }] },
     { text: "zero-MCP codemode search completed" },
   ]);
-  await fixture.promptTurn("Find and load the authorized codemode tool.");
+  await fixture.promptTurn("Check whether the authorized codemode tool is active.");
   return rootToolResult(fixture.sessionEvents.slice(start), "tool_search");
 }
 
@@ -261,7 +261,7 @@ function requireTool(dump: ProbeDump, name: string): NonNullable<ProbeDump["allT
   return tool;
 }
 
-test("wrapper codemode discovery survives real zero-MCP /new factory and SessionManager replacement", { timeout: 240_000 }, async (t) => {
+test("native codemode starts active before discovery with deferred tools on, including after real zero-MCP /new", { timeout: 240_000 }, async (t) => {
   const fixture = await startCandidate(t, { deferredPiTools: true });
   if (!fixture) return;
 
@@ -270,14 +270,20 @@ test("wrapper codemode discovery survives real zero-MCP /new factory and Session
   const initial = await fixture.probeDump();
   assert.equal(initial.allTools?.some((tool) => tool.name.startsWith("mcp__")), false);
   assert.equal(requireTool(initial, CODEMODE).exposure, "model-only");
-  assert.ok(!initial.activeTools?.includes(CODEMODE), "native Pi registered codemode but left it initially inactive");
+  assert.ok(initial.activeTools?.includes(CODEMODE), "deferred ON includes eligible codemode in the first loadout");
   assert.ok(requireTool(initial, "tool_search"), "the review-gate loader is registered");
+
+  const initialEvents = fixture.sessionEvents.length;
+  assert.equal((await executeBoundedCodemodeScript(fixture)).isError, false);
+  assert.equal(collectTypedRecords(fixture.sessionEvents.slice(initialEvents)).some((event) => event.toolName === "tool_search"), false,
+    "the first script executes without a discovery call");
 
   const initialSearch = await searchCodemode(fixture);
   const initialDetails = searchDetails(initialSearch.result);
   assert.ok(initialDetails, `tool_search must return actual structured details: ${JSON.stringify(initialSearch)}`);
   assert.deepEqual(initialDetails.matched, [CODEMODE]);
-  assert.deepEqual(initialDetails.activated, [CODEMODE], "deferred ON loads Pi's model-only codemode root");
+  assert.deepEqual(initialDetails.activated, [], "discovery must not activate an already-active tool");
+  assert.deepEqual(initialDetails.alreadyActive, [CODEMODE]);
   assert.ok((await fixture.probeDump()).activeTools?.includes(CODEMODE));
 
   const replacement = await replaceSession(fixture);
@@ -285,19 +291,24 @@ test("wrapper codemode discovery survives real zero-MCP /new factory and Session
     "the observed SessionManager object changed, not just the active branch");
   const afterNew = await fixture.probeDump();
   assert.equal(requireTool(afterNew, CODEMODE).exposure, "model-only");
-  assert.ok(!afterNew.activeTools?.includes(CODEMODE), "replacement starts with codemode inactive again");
+  assert.ok(afterNew.activeTools?.includes(CODEMODE), "the replacement session derives its own startup loadout");
   assert.ok(requireTool(afterNew, "tool_search"), "the replacement review-gate loader remains registered");
+
+  const replacementEvents = fixture.sessionEvents.length;
+  const scriptResult = await executeBoundedCodemodeScript(fixture);
+  assert.equal(scriptResult.isError, false);
+  const lifecycle = collectTypedRecords(fixture.sessionEvents.slice(replacementEvents));
+  assert.equal(lifecycle.some((event) => event.toolName === "tool_search"), false,
+    "the replacement's first script executes without rediscovery");
 
   const replacementSearch = await searchCodemode(fixture);
   const replacementDetails = searchDetails(replacementSearch.result);
   assert.ok(replacementDetails, `replacement tool_search result must be observable: ${JSON.stringify(replacementSearch)}`);
   assert.deepEqual(replacementDetails.matched, [CODEMODE]);
-  assert.deepEqual(replacementDetails.activated, [CODEMODE]);
+  assert.deepEqual(replacementDetails.activated, []);
+  assert.deepEqual(replacementDetails.alreadyActive, [CODEMODE]);
   const loaded = await fixture.probeDump();
   assert.ok(loaded.activeTools?.includes(CODEMODE));
-  const scriptResult = await executeBoundedCodemodeScript(fixture);
-  assert.equal(scriptResult.isError, false);
-  const lifecycle = collectTypedRecords(fixture.sessionEvents);
   assert.ok(lifecycle.some((event) => event.type === "tool_execution_start" && event.toolName === CODEMODE),
     "Pi reports the real model-issued codemode root start");
   assert.ok(lifecycle.some((event) => event.type === "tool_execution_end" && event.toolName === CODEMODE

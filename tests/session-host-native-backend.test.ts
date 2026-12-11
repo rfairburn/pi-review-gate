@@ -1450,6 +1450,10 @@ test("two real native Pi PTYs retain per-owner status, draft, gate-menu, query-r
   const profileB = registry.prepare({ workspace: createWorkspace(root, "workspace-b") });
   profiles.push(profileB);
   assert.ok(profileA.agentDir !== profileB.agentDir, "the native Pi processes use distinct synthetic private profiles");
+  // The multi-owner input witness starts after Pi's first-run Radius intro.
+  for (const { agentDir } of profiles) {
+    writeFileSync(join(agentDir, "settings.json"), '{"radiusIntroShown":true}\n', { flag: "wx", mode: 0o600 });
+  }
   const profileBDigest = readProfileDigest(profileB);
   const observerA = createSessionObserverFiles(root, "owner-a");
   const observerB = createSessionObserverFiles(root, "owner-b");
@@ -2142,6 +2146,8 @@ test("a disk-only saved default reaches later New and registered SessionSpawn na
   const agentDir = join(home, ".pi", "agent");
   const canonical = join(agentDir, "review-gate.json");
   mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+  // Start at Pi's normal prompt so the first input reaches the actual provider.
+  writeFileSync(join(agentDir, "settings.json"), '{"radiusIntroShown":true}\n', { flag: "wx", mode: 0o600 });
   const document = (operatingMode: string, youShouldKnowEnabled: boolean): string => `${JSON.stringify({
     enabled: true,
     operatingMode,

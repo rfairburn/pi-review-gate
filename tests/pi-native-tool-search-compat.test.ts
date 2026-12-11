@@ -76,6 +76,9 @@ async function startFixture(
     // only reachable..." warning appears, while codemode exposure would be
     // masked by codemode auto-enablement.
     serverExposure: "deferred",
+    // #724 preloads the wrapper when present. Exclude it natively so that
+    // broken recognition would still produce the original false warning.
+    piArgs: ["--exclude-tools", "codemode"],
     // Real user-level Pi settings: the builtin tool-search extension enabled
     // (default) or explicitly disabled, exactly as a user would configure it.
     agentSettings: options.builtinEnabled ? {} : { extensions: ["-builtin:tool-search"] },

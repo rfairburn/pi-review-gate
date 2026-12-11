@@ -856,17 +856,14 @@ with Pi's native MCP and codemode surfaces without taking any of them over. The
 concise rules:
 
 - Sessions started through the review-gate launcher forward your arguments
-  unchanged and pass no `--tools` value of their own; the review-gate default
-  there is availability, not activation: the registered `codemode` tool is
+  unchanged and pass no `--tools` value of their own; the registered `codemode` tool is
   admitted to the session's authorized catalog where Pi's registry carries it
   and no explicit restriction removed it — the same for a manual extension-only
   load. Explicit Pi `--tools`/`--exclude-tools`/`--no-tools` restrictions remain
   authoritative and are never broadened.
-- `codemode` follows the ordinary deferred-tools toggle
-  (`execution.deferredPiTools`): with the default On it is discoverable through
-  `tool_search` but never part of the initial-active subset, so the model loads
-  it before use; with the toggle Off ordinary permitted tools, including
-  `codemode`, load without review-gate deferral. Native MCP exposure and Pi's
+- Eligible write-enabled sessions start with `codemode` active, even when
+  `execution.deferredPiTools` is On. With the toggle Off other ordinary
+  permitted tools also load without review-gate deferral. Native MCP exposure and Pi's
   loading choices still apply: Off does not force codemode/deferred MCP tools
   into direct declarations. Plan/research sessions and research roles exclude it
   entirely — and, alongside it, all MCP tools are off for research by default:

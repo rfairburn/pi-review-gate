@@ -1243,7 +1243,7 @@ test("research groups inherit authorized native discovery as durable initial-act
   await manager.shutdown();
 });
 
-test("authorized codemode enters execute ceilings search-deferred and is always excluded from research (#224)", async () => {
+test("authorized codemode starts active in new execute catalogs and is always excluded from research (#978)", async () => {
   const { tools, manager } = harness({
     researchCapable: true,
     activeTools: [
@@ -1259,9 +1259,7 @@ test("authorized codemode enters execute ceilings search-deferred and is always 
   };
   try {
     // Execute kind, deferred tools ON (the default): the parent-authorized
-    // pass-through keeps codemode in the durable allowed ceiling, while the
-    // conservative initial order never makes it startup-visible — execute
-    // workers discover and activate it only through tool_search.
+    // ceiling keeps codemode authorized, and the new capture preloads it.
     const execute = await start("codemode-execute", { tasks: [shared] }, undefined, undefined, {});
     assert.equal(execute.isError, false);
     const executeCatalog = execute.details.tasks[0].definition.executorToolCatalog;
@@ -1269,9 +1267,8 @@ test("authorized codemode enters execute ceilings search-deferred and is always 
       "read", "grep", "find", "ls", "bash", "codemode", "edit", "write", "WebFetch", ...executionToolNames,
     ]);
     assert.deepEqual(executeCatalog.initialActiveTools, [
-      "read", "grep", "find", "ls", "bash", "edit", "write", "SubtasksStart",
+      "read", "grep", "find", "ls", "bash", "edit", "write", "SubtasksStart", "codemode",
     ]);
-    assert.equal((executeCatalog.initialActiveTools as string[]).includes("codemode"), false);
 
     // Research kind, both deferred settings: the read-only intersection strips
     // the tool entirely, even though the parent ceiling (or an explicit user
@@ -1491,14 +1488,16 @@ test("execute ceilings keep the same parent-authorized native tools and follow t
     const started = await startTransportFixtureTask(tools, `execute-transport-toggle-${deferredPiTools === undefined ? "default-on" : "off"}`, "execute");
     try {
       // Ordinary pass-through: the parent-authorized native names stay in the
-      // durable ceiling (GitRead stays execute-excluded per #73) and codemode
-      // (#224) plus the MCP names keep following the existing toggle.
+      // durable ceiling (GitRead stays execute-excluded per #73); the freshly
+      // captured subset preloads authorized codemode through the shared
+      // baseline order (#724), while the MCP names keep following the
+      // existing toggle.
       const catalog = started.details.tasks[0].definition.executorToolCatalog;
       assert.deepEqual(catalog.allowedToolCatalog, [
         "read", "grep", "find", "ls", ...transportTools, ...executionToolNames,
       ]);
       if (deferredPiTools === undefined) {
-        assert.deepEqual(catalog.initialActiveTools, ["read", "grep", "find", "ls", "SubtasksStart"]);
+        assert.deepEqual(catalog.initialActiveTools, ["read", "grep", "find", "ls", "SubtasksStart", "codemode"]);
       } else {
         assert.deepEqual(catalog.initialActiveTools, catalog.allowedToolCatalog);
       }
@@ -1642,7 +1641,7 @@ test("executor denials filter new execute/in-place admissions from the pre-role-
   // runtime that may still be mid-launch (which otherwise waits out the
   // default executor deadline).
   const executorGate = join(cwd, "executor-gate");
-  const parentTools = ["read", "bash", "edit", "write", "ApplyPatch", "WebSearch", "GitRead"];
+  const parentTools = ["read", "bash", "edit", "write", "ApplyPatch", "WebSearch", "GitRead", "codemode"];
   let manager: ExecutionToolManager | undefined;
   let bodyError: unknown;
   try {
@@ -1655,7 +1654,7 @@ test("executor denials filter new execute/in-place admissions from the pre-role-
       researchCapable: true,
       activeTools: [...parentTools],
       authorizedTools: () => [...parentTools],
-      toolsDeny: { topLevelDeny: ["bash", "WebSearch"], executorDeny: ["WebSearch", "edit"] },
+      toolsDeny: { topLevelDeny: ["bash", "WebSearch"], executorDeny: ["WebSearch", "edit", "codemode"] },
     });
     manager = admittedManager;
     const start = executionTool(tools, "SubtasksStart").execute as ExecuteTool;
@@ -1694,10 +1693,13 @@ test("executor denials filter new execute/in-place admissions from the pre-role-
     const inplace = await admittedManager.startScheduled(task("In-place work"), "inplace", cwd, { scheduledTaskId: "sched-inplace" });
     const inplaceCatalog = inplace.tasks[0]!.definition.executorToolCatalog as {
       allowedToolCatalog: string[];
+      initialActiveTools: string[];
     };
     assert.ok(inplaceCatalog.allowedToolCatalog.includes("bash"));
     assert.equal(inplaceCatalog.allowedToolCatalog.includes("WebSearch"), false);
     assert.equal(inplaceCatalog.allowedToolCatalog.includes("edit"), false);
+    assert.equal(inplaceCatalog.allowedToolCatalog.includes("codemode"), false, "the scoped denial wins over the preload in in-place work");
+    assert.equal(inplaceCatalog.initialActiveTools.includes("codemode"), false);
 
     // A new task added to an already-admitted execute group is itself a new
     // admission and takes the executor deny list; the existing task's captured
@@ -1735,8 +1737,11 @@ test("executor denials filter new execute/in-place admissions from the pre-role-
     }, undefined, undefined, {});
     const reopenedCatalog = (reopened.details.tasks[2] ?? reopened.details.tasks[1]).definition.executorToolCatalog as {
       allowedToolCatalog: string[];
+      initialActiveTools: string[];
     };
     assert.ok(reopenedCatalog.allowedToolCatalog.includes("WebSearch"), "a cleared executor deny list reaches the next NEW admission");
+    assert.ok(reopenedCatalog.allowedToolCatalog.includes("codemode"));
+    assert.ok(reopenedCatalog.initialActiveTools.includes("codemode"), "clearing the scoped denial restores the default only on new admission");
     assert.deepEqual(added.details.tasks[0].definition.executorToolCatalog, executeCatalog, "the earlier admitted task keeps its captured catalog after the change");
   } catch (error) {
     bodyError = error;

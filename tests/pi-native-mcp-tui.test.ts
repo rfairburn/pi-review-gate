@@ -553,6 +553,8 @@ async function prepareTuiSandbox(
     execution: { ...ZERO_MODEL_GATE_CONFIG.execution, deferredPiTools: false },
   };
   await writeFile(join(agentDir, "review-gate.json"), `${JSON.stringify(fixtureGateConfig, null, 2)}\n`);
+  // Start at the normal prompt before exercising native MCP commands.
+  await writeFile(join(agentDir, "settings.json"), '{"radiusIntroShown":true}\n', { flag: "wx" });
   await writeFile(controlFile, '{"command":"none"}\n');
   await writeFile(generationFile, '{"generation":1}\n');
   await writeFile(counterFile, "0\n");

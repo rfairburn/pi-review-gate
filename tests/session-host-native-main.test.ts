@@ -1018,7 +1018,7 @@ test("real public Main owns native Pi focus, settings/editor, resize, normal chi
   });
 
   const workspaceA = makeWorkspace(scratch, "workspace-a"); // ordinary-workspace control
-  const nativeAgentDir = makeNativeAgentRoot(scratch);
+  const nativeAgentDir = makeNativeAgentRoot(scratch, { seedPostIntroSettings: false });
   // #461: B's New-form workspace is the admitted nondefault shared agent root itself (non-Git).
   const workspaceB = nativeAgentDir;
   const editorMarker = `editor-${Math.random().toString(16).slice(2, 8)}`;
@@ -1034,7 +1034,7 @@ test("real public Main owns native Pi focus, settings/editor, resize, normal chi
   // pinned Pi splits it on spaces with no shell and runs the first word verbatim
   // on the owned editor PTY. Quote characters would reach Pi's exec as part of
   // the pathname, so the owned executable is stored as its plain pathname.
-  writeFileSync(join(nativeAgentDir, "settings.json"), JSON.stringify({ externalEditor: editor }) + "\n", {
+  writeFileSync(join(nativeAgentDir, "settings.json"), JSON.stringify({ externalEditor: editor, radiusIntroShown: true }) + "\n", {
     flag: "wx", mode: 0o600,
   });
   const candidate = compileAndStageCandidate(scratch);
@@ -1710,7 +1710,7 @@ test("real public Main owns native Pi focus, settings/editor, resize, normal chi
   assert.equal(hostExit.signal ?? 0, 0, "the public Main returned after every owned native child had exited normally");
 
   // Keep explicit local verification assertions close to the end-to-end proof.
-  assert.equal(runtime.version, "1.8.0");
+  assert.equal(runtime.version, "1.9.1");
   assert.ok(runtime.piExecutable.endsWith(".js"), "the integration uses the pinned Node CLI entry, never a shell shim");
   assert.equal(candidate.entry, join(candidate.root, "dist", "src", "index.js"));
   assertionsCompleted = true;

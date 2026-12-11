@@ -1871,10 +1871,8 @@ export class ExecutionToolManager {
  * #224: `codemode` is deliberately not a policy entry: research workers run
  * without the script transport even when the parent ceiling or an explicit
  * user tool list carries it. The intersection below denies it on every
- * research task in both deferred settings; codemode exists for execute and
- * orchestrator sessions, which discover and activate it through `tool_search`
- * when deferred tools are enabled, and include it in the ordinary full-active
- * contract when that setting is disabled.
+ * research task in both deferred settings. #724 adds stock `codemode` to the
+ * ordinary startup selection only for eligible write-enabled sessions.
  */
 export const RESEARCH_ALLOWED_TOOLS = new Set([
   "read", "grep", "glob", "find", "ls", GIT_READ_TOOL_NAME, "WebFetch", "WebSearch", "BrowserExtract",

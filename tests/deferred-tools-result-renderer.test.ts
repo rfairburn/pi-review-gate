@@ -127,6 +127,23 @@ test("tool_search surfaces the retained omitted-match count without changing mod
   assert.ok(expandedLines.includes("No A operation was executed by this search."));
 });
 
+test("tool_search reports schema-incompatible matches without claiming direct activation", () => {
+  const fixture = fixtureWithSearch();
+  const name = "mcp__fixture__echo";
+  for (const activated of [[], ["mcp__fixture__counter"]]) {
+    const result = {
+      details: { matched: [name, ...activated], scriptOnly: [name], activated },
+      isError: false,
+    };
+    for (const expanded of [false, true]) {
+      const text = render(fixture.tool, result, { expanded }, { query: name }).join("\n");
+      assert.match(text, /script-only/i);
+      assert.match(text, /codemode if authorized/);
+      assert.doesNotMatch(text, /already active|no matches|unavailable in this session/i);
+    }
+  }
+});
+
 test("unavailable and native-partial search results keep actual text without fabricated execution", async () => {
   const unavailable = fixtureWithSearch();
   const unavailableParams = { query: "Unavailable secret-shaped query" };

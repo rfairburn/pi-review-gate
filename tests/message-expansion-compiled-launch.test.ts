@@ -220,6 +220,12 @@ async function runCompiledLaunchScenario(prereq: LaunchPrereq, options: Scenario
     await mkdir(join(home, ".pi", "agent"), { recursive: true });
     await mkdir(join(sandbox, "workspace"), { recursive: true });
     await writeFile(join(home, ".pi", "agent", "review-gate.json"), "{}\n");
+    // These scenarios drive Pi's post-startup UI (compact notification rows,
+    // the expansion hint, expand/collapse), not Pi's first-run Radius intro.
+    // Seeding the disposable profile's own settings.json keeps that intro from
+    // playing and swallowing the fixture's pre-existing keystrokes; the seeded
+    // state exists only in this sandbox's synthetic HOME, never in a real one.
+    await writeFile(join(home, ".pi", "agent", "settings.json"), '{"radiusIntroShown":true}\n', { flag: "wx" });
     if (options.keybindings !== undefined) {
       // The same file the running mode reads at startup (KeybindingsManager.create());
       // a configured remap or empty binding must be reflected by the extension's

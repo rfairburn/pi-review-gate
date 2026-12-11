@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
+import type { SpawnSyncReturns } from "node:child_process";
 import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -423,6 +424,94 @@ function escapeRegExp(value: string): string {
 // of the pinned wheel) exercises that parity natively exactly once per run.
 // ---------------------------------------------------------------------------
 
+// The two real-venv fixtures below create their venv with a shell call to
+// `python -I -m venv`, which assumes the ambient `python` resolves to a real
+// interpreter. On a Windows host where `python` and `python3` are the Microsoft
+// Store execution aliases, which exit 9009 for real arguments, that assumption
+// is what fails, in exactly the way the product launcher's own managed
+// preparation must not: scripts/prepare-application.cjs discovers a working
+// interpreter from a fixed candidate list for the platform, probed in order.
+// The fixtures reuse that same inventory and product order — python3, then
+// python, then `py -3` on Windows — probed with argv and no shell, and each
+// fixture then uses the interpreter it proved for its own venv, so the pinned
+// wheel, pip, and invalid-venv assertions still exercise a genuine environment.
+// Discovery never retries a failed venv creation with a different interpreter:
+// the interpreter that imports cleanly is the interpreter asked to create the
+// venv, and a failed discovery or venv setup fails with the candidate inventory,
+// every probe attempt, and the exact command line.
+interface VenvInterpreter {
+  command: string;
+  prefixArgs: string[];
+  label: string;
+}
+
+function resolveVenvPython(
+  platform: NodeJS.Platform = process.platform,
+): VenvInterpreter {
+  const inventory = (
+    prepareModule as unknown as {
+      __test: {
+        pythonInterpreters(
+          platform?: NodeJS.Platform,
+        ): Array<{ file: string; prefixArgs: string[] }>;
+      };
+    }
+  ).__test.pythonInterpreters(platform);
+  assert.ok(inventory.length > 0, "the Python interpreter inventory must not be empty");
+  if (platform === "win32") {
+    assert.deepEqual(
+      inventory.map((candidate) => [candidate.file, ...candidate.prefixArgs]),
+      [["python3"], ["python"], ["py", "-3"]],
+      "the launcher fixtures must probe the product interpreter order",
+    );
+  }
+  const attempts: string[] = [];
+  for (const candidate of inventory) {
+    const label = [candidate.file, ...candidate.prefixArgs].join(" ");
+    // Spawn argv directly, never through a shell, so the probe resolves the
+    // same executable the product preparation would and no shell quoting can
+    // change which interpreter is picked. Captured output is diagnostics only.
+    const probe = spawnSync(
+      candidate.file,
+      [...candidate.prefixArgs, "-I", "-c", "import sys"],
+      { encoding: "utf8", stdio: "pipe" },
+    );
+    if (probe.error === undefined && (probe.status ?? 1) === 0) {
+      return { command: candidate.file, prefixArgs: candidate.prefixArgs, label };
+    }
+    attempts.push(probe.error !== undefined
+      ? `${label}: ${String(probe.error.message ?? probe.error)}`
+      : `${label}: exit ${String(probe.status)} ${String(probe.stderr ?? "").trim()}`.trim());
+  }
+  assert.fail(
+    `No supported Python interpreter is available for the launcher fixture venv.\n`
+    + `Candidates probed in product order:\n  ${attempts.join("\n  ")}\n`
+    + `Candidate inventory: ${JSON.stringify(inventory)}`,
+  );
+}
+
+// One real venv creation attempt is made with the discovered interpreter, and a
+// failure is reported completely rather than retried with another interpreter:
+// the executable, the whole argv including the venv destination, the spawn
+// error when the process never started (ENOENT, EACCES), otherwise the exit
+// status and signal, and whatever stderr the interpreter produced.
+function describeVenvAttempt(
+  interpreter: VenvInterpreter,
+  args: string[],
+  result: SpawnSyncReturns<Buffer>,
+  context: string,
+): string {
+  const spawnError = result.error as (Error & { code?: string }) | undefined;
+  const failure = spawnError !== undefined
+    ? `spawn error ${String(spawnError.code ?? spawnError.name)} ${String(spawnError.message)}`
+    : `exit ${String(result.status)} signal ${String(result.signal)}`;
+  return `python -m venv must work ${context}: ${failure}\n`
+    + `  executable: ${interpreter.command}\n`
+    + `  argv: ${JSON.stringify(args)}\n`
+    + `  command line: ${[interpreter.command, ...args].join(" ")}\n`
+    + `  stderr: ${String(result.stderr)}`;
+}
+
 let windowsDdgsBase: string | undefined;
 let sharedWindowsVenv: string | undefined;
 
@@ -430,8 +519,13 @@ before(async () => {
   if (!isWindows) return;
   windowsDdgsBase = await mkdtemp(join(tmpdir(), "pi-review-cmd-ddgs-"));
   sharedWindowsVenv = join(windowsDdgsBase, "ddgs");
-  const create = spawnSync(`python -I -m venv "${sharedWindowsVenv}"`, { shell: true, stdio: "pipe" });
-  assert.equal(create.status, 0, `python -m venv must work on native Windows: ${String(create.stderr)}`);
+  // The interpreter this discovery proved is the interpreter asked to create
+  // the venv, and the destination goes to CreateProcess as an argument vector
+  // rather than through a shell.
+  const venvInterpreter = resolveVenvPython();
+  const createArgs = [...venvInterpreter.prefixArgs, "-I", "-m", "venv", sharedWindowsVenv];
+  const create = spawnSync(venvInterpreter.command, createArgs, { stdio: "pipe" });
+  assert.equal(create.status, 0, describeVenvAttempt(venvInterpreter, createArgs, create, "on native Windows"));
   const venvPython = join(sharedWindowsVenv, "Scripts", "python.exe");
   assert.ok(
     spawnSync(`"${venvPython}" -I -c "import sys"`, { shell: true, stdio: "ignore" }).status === 0,
@@ -2834,8 +2928,13 @@ if (isWindows) {
     // helper must install the pinned wheel into it and continue — the native
     // counterpart of the POSIX repair stub.
     const brokenVenv = fixture.ddgsVenv;
-    const create = spawnSync(`python -I -m venv "${brokenVenv}"`, { shell: true, stdio: "pipe" });
-    assert.equal(create.status, 0, `python -m venv must work natively: ${String(create.stderr)}`);
+    // The same discovery, so the repaired venv is built by an interpreter the
+    // fixture proved rather than a retry with a different one: a failed venv
+    // creation stays a fixture failure with the exact command line and output.
+    const repairPython = resolveVenvPython();
+    const createArgs = [...repairPython.prefixArgs, "-I", "-m", "venv", brokenVenv];
+    const create = spawnSync(repairPython.command, createArgs, { stdio: "pipe" });
+    assert.equal(create.status, 0, describeVenvAttempt(repairPython, createArgs, create, "natively"));
     const recorder = await writeSpawnRecorder(fixture);
     const venvPython = join(brokenVenv, "Scripts", "python.exe");
 

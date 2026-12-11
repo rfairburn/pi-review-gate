@@ -9,7 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { CodexExecutorAdapter } from "../src/execution/adapters/codex-cli";
 import { ClaudeExecutorAdapter } from "../src/execution/adapters/claude-cli";
-import { PiExecutorAdapter, PiRpc } from "../src/execution/adapters/pi-model";
+import { PiExecutorAdapter, PiRpc, type PiExecutorOptions } from "../src/execution/adapters/pi-model";
 import { BackgroundProcessReadiness } from "../src/background-process-readiness";
 import type { ExecutorLiveControl, ExecutorRequest } from "../src/execution/types";
 
@@ -31,6 +31,18 @@ const fakePiSettlementReceipt = [
   "const crypto=require('node:crypto');let ackGeneration=0;",
   "const ack=()=>{ackGeneration++;const sessionId=process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION;const childId=process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD;const secret=process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET;const target=process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;const pid=process.pid;const version=2;const oneShot=crypto.createHmac('sha256',secret).update('pi-review-gate-live-browser-settlement-key:v2:'+ackGeneration).digest();const mac=crypto.createHmac('sha256',oneShot).update(JSON.stringify([version,sessionId,childId,ackGeneration,pid])).digest('base64url');const receipt={version,sessionId,childId,settlement:ackGeneration,pid,mac};fs.mkdirSync(require('node:path').dirname(target),{recursive:true,mode:0o700});const temporary=target+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify(receipt)+'\\n',{mode:0o600});fs.renameSync(temporary,target);};",
 ];
+// #833: native Windows cannot spawn the shebang `.cjs` fake RPC children
+// directly (the real spawn fails with EFTYPE), so on win32 those children
+// launch through the host Node executable via the same host-admitted launch
+// path the #971 fake children in this file already use: the script becomes
+// the first child argument ahead of every adapter flag, so the child's
+// argv.slice(2), env, real pipes, and settlement behavior are unchanged.
+// POSIX keeps the unchanged shebang launch.
+function piFakeRpcLaunch(command: string): Pick<PiExecutorOptions, "command" | "admittedCommand"> {
+  return process.platform === "win32"
+    ? { admittedCommand: command }
+    : { command };
+}
 
 test("Pi executor refuses to launch without an authoritative native --tools allowlist", async () => {
   const adapter = new PiExecutorAdapter({ model: "provider/model", command: "must-not-launch" });
@@ -159,7 +171,7 @@ test("Pi executor child loads the review-gate extension in executor role without
     process.env.PI_REVIEW_GATE_DISABLED = "1";
     process.env.PI_EXTRA_EXTENSIONS = "/must/not/propagate.js";
     try {
-      const adapter = new PiExecutorAdapter({ model: "provider/model", command });
+      const adapter = new PiExecutorAdapter({ model: "provider/model", ...piFakeRpcLaunch(command) });
       let earlyReference: Record<string, unknown> | undefined;
       const result = await adapter.run({
         cwd: root,
@@ -238,7 +250,7 @@ test("Pi executor launches research workers with authorized native discovery act
       "}});",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
-    const adapter = new PiExecutorAdapter({ model: "provider/model", command });
+    const adapter = new PiExecutorAdapter({ model: "provider/model", ...piFakeRpcLaunch(command) });
     const result = await adapter.run({
       cwd: root,
       prompt: "research task",
@@ -284,7 +296,7 @@ test("Pi executor fails closed when agent_end and process lifetime provide no tr
     await chmod(command, 0o755);
     const result = await new PiExecutorAdapter({
       model: "provider/model",
-      command,
+      ...piFakeRpcLaunch(command),
       timeoutMs: 1_000,
       settlementTimeoutMs: 50,
     }).run({
@@ -1100,7 +1112,7 @@ test("Pi executor does not mask a terminal cleanup hook error behind a valid liv
       "process.stdin.on('end',()=>out({type:'extension_error',event:'session_shutdown',error:'closure unconfirmed'}));",
     ].join("\n"));
     await chmod(command, 0o755);
-    const result = await new PiExecutorAdapter({ model: "provider/model", command, timeoutMs: 2_000 }).run({
+    const result = await new PiExecutorAdapter({ model: "provider/model", ...piFakeRpcLaunch(command), timeoutMs: 2_000 }).run({
       cwd: root, prompt: "finish", artifactDir: root, turn: 1,
       executorToolCatalog: {
         allowedToolCatalog: ["read"],
@@ -1240,7 +1252,7 @@ test("Pi executor waits from agent_end through delayed child agent_settled ackno
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
     const started = Date.now();
-    const result = await new PiExecutorAdapter({ model: "provider/model", command, timeoutMs: 2_000 }).run({
+    const result = await new PiExecutorAdapter({ model: "provider/model", ...piFakeRpcLaunch(command), timeoutMs: 2_000 }).run({
       cwd: root,
       prompt: "wait for true settlement",
       artifactDir,
@@ -1277,7 +1289,7 @@ test("Pi executor does not count retry agent_end events as settlement generation
       "}});",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
-    const result = await new PiExecutorAdapter({ model: "provider/model", command, timeoutMs: 2_000 }).run({
+    const result = await new PiExecutorAdapter({ model: "provider/model", ...piFakeRpcLaunch(command), timeoutMs: 2_000 }).run({
       cwd: root,
       prompt: "retry before settlement",
       artifactDir,
@@ -1313,7 +1325,7 @@ test("Pi executor follows trusted generations across an autonomous settlement", 
       "}});",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
-    const result = await new PiExecutorAdapter({ model: "provider/model", command, timeoutMs: 2_000 }).run({
+    const result = await new PiExecutorAdapter({ model: "provider/model", ...piFakeRpcLaunch(command), timeoutMs: 2_000 }).run({
       cwd: root,
       prompt: "allow autonomous completion",
       artifactDir,
@@ -1359,8 +1371,7 @@ test("Pi executor uses acknowledged RPC steering and a durable session", async (
     const adapter = new PiExecutorAdapter({
       model: "provider/model",
       thinkingLevel: "high",
-      command,
-      args: [],
+      ...piFakeRpcLaunch(command),
     });
     const run = adapter.run({
       cwd: root,
@@ -1440,7 +1451,7 @@ test("Pi stays alive for ShellStart work and accepts steering while its agent is
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
     const adapter = new PiExecutorAdapter({
       model: "provider/model",
-      command,
+      ...piFakeRpcLaunch(command),
       timeoutMs: 2_000,
     });
     const run = adapter.run({
@@ -1501,7 +1512,7 @@ test("Pi executor interrupts the active turn and delivers steering to the same s
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
     const adapter = new PiExecutorAdapter({
       model: "provider/model",
-      command,
+      ...piFakeRpcLaunch(command),
     });
     const run = adapter.run({
       cwd: root,
@@ -1565,7 +1576,7 @@ test("Pi executor acknowledges interrupt steering before the replacement settles
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
     const adapter = new PiExecutorAdapter({
       model: "provider/model",
-      command,
+      ...piFakeRpcLaunch(command),
     });
     const run = adapter.run({
       cwd: root,
@@ -1646,7 +1657,7 @@ test("Pi executor interrupt steering without an active turn reports no interrupt
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
     const adapter = new PiExecutorAdapter({
       model: "provider/model",
-      command,
+      ...piFakeRpcLaunch(command),
       timeoutMs: 20_000,
     });
     const run = adapter.run({

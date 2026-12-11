@@ -338,7 +338,17 @@ test("research tasks report without review or landing and quarantine accidental 
       },
     ], "research");
     assert.equal(started.kind, "research");
-    await waitFor(() => controller.inspect(started.executionId).activeCount === 0);
+    try {
+      await waitFor(() => controller.inspect(started.executionId).activeCount === 0);
+    } catch (cause) {
+      const { tasks } = controller.inspect(started.executionId);
+      const pendingEvidence = tasks.map((task) => ({
+        title: task.definition.title,
+        state: task.state,
+        activity: task.activity.slice(-4).map(({ phase, message }) => ({ phase, message: message.slice(0, 220) })),
+      }));
+      throw new Error(`research wave did not settle: ${JSON.stringify(pendingEvidence)}`, { cause });
+    }
     const finished = controller.inspect(started.executionId);
     const clean = finished.tasks.find((task) => task.definition.title === "clean research")!;
     const dirty = finished.tasks.find((task) => task.definition.title === "dirty research")!;

@@ -400,8 +400,19 @@ function Publish($entry) {
   Move-Item -Force ($record + '.tmp') $record
 }
 $chars = New-Object System.Collections.Generic.List[char]
-[System.IO.File]::WriteAllBytes($prefillFile, [System.IO.File]::ReadAllBytes($prompt))
-Publish @{ event = 'ready'; pid = $PID; argv = @($args); stdinTty = (-not [Console]::IsInputRedirected); cwd = (Get-Location).Path; children = @() }
+try {
+  $startupPhase = 'read and snapshot prompt'
+  [System.IO.File]::WriteAllBytes($prefillFile, [System.IO.File]::ReadAllBytes($prompt))
+  $startupPhase = 'inspect inherited console and cwd'
+  $ready = @{ event = 'ready'; pid = $PID; argv = @($args); stdinTty = (-not [Console]::IsInputRedirected); cwd = (Get-Location).Path; children = @() }
+  $startupPhase = 'publish ready record'
+  Publish $ready
+} catch {
+  $reason = "PowerShell editor startup ($startupPhase): $($_.Exception.Message)"
+  [Console]::Error.WriteLine($reason)
+  W @{ event = 'error'; reason = $reason }
+  exit 1
+}
 $deadline = (Get-Date).AddSeconds(25)
 $reason = 'timeout'
 while ((Get-Date) -lt $deadline) {
@@ -988,16 +999,18 @@ function parseEditorRecord(editor: EditorFixture): {
  * and no snapshot is read before that, so a correct run can never race the editor's
  * own startup.
  */
-async function untilEditorReady(editor: EditorFixture, ms: number): Promise<EditorWitness> {
+async function untilEditorReady(editor: EditorFixture, ms: number, rowText: () => string): Promise<EditorWitness> {
   const deadline = Date.now() + ms;
   for (;;) {
     const parsed = parseEditorRecord(editor);
     if (parsed.error !== undefined) {
-      assert.fail(`the configured editor reported it could not start (reason: ${parsed.error}): it was given a terminal it could not take over`);
+      assert.fail(`the configured editor reported it could not start: ${parsed.error}`);
     }
     if (parsed.ready !== undefined) return parsed.ready;
-    assert.ok(Date.now() < deadline,
-      `the configured editor published no complete ready record within ${ms}ms; ${editor.record} held ${JSON.stringify(parsed.raw)}`);
+    if (Date.now() >= deadline) {
+      assert.fail(`the configured editor published no complete ready record within ${ms}ms; ${editor.record} held ${JSON.stringify(parsed.raw)}\n`
+        + `Last test PTY frame:\n${rowText().slice(-4000)}`);
+    }
     await delay(25);
   }
 }
@@ -1069,7 +1082,7 @@ async function driveExternalEditor(t: TestContext, kind: "node" | "non-node", pa
   assertNoHandoff(drawnText(manager, id), "the row's surface as Pi launches its external editor");
   // Nothing is typed at the editor, and nothing of its own is read, until it has
   // published its one complete readiness record.
-  const witness = await untilEditorReady(editor, EDITOR_MS);
+  const witness = await untilEditorReady(editor, EDITOR_MS, () => drawnText(manager, id));
   assert.ok(Number.isSafeInteger(witness.pid) && witness.pid > 0, "the configured editor reported its own process id");
   assert.equal(witness.stdinTty, true, "the configured editor's own stdin is a real terminal");
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import test from "node:test";
 import { normalizeConfig, type ReviewGateConfig } from "../src/config";
 import {
@@ -56,6 +56,17 @@ async function fixture(run: (root: string, bin: string, workspace: string) => Pr
 async function fakeExecutable(path: string): Promise<void> {
   await writeFile(path, "#!/bin/sh\necho never invoked\n");
   await chmod(path, 0o755);
+}
+
+/**
+ * The same host file in the spelling an emulated POSIX launch reads as an
+ * explicit path: every host separator becomes a forward slash, so a Windows
+ * host's backslash spelling is not classified as a bare shell string. On a
+ * POSIX host `join` already spells paths this way, so this is identity and
+ * any legitimate backslash inside a POSIX filename survives untouched.
+ */
+function posixCommand(...segments: string[]): string {
+  return join(...segments).split(sep).join("/");
 }
 
 /**
@@ -453,8 +464,8 @@ test("an absent resume id composes exactly the fresh descriptor, plan, and rende
     const claudeArgs = ["wrapper.js", "--model", "opus", "prompt text"];
     const codexArgs = ["-c", 'model="x"', "-m", "gpt", "--", "a fresh prompt"];
     const config = configWith({
-      cw: { adapter: "claude-cli", command: join(bin, "node"), args: claudeArgs, review: {} },
-      xw: { adapter: "codex-cli", command: join(bin, "codex"), args: codexArgs, review: {} },
+      cw: { adapter: "claude-cli", command: posixCommand(bin, "node"), args: claudeArgs, review: {} },
+      xw: { adapter: "codex-cli", command: posixCommand(bin, "codex"), args: codexArgs, review: {} },
     });
     const plain = createNativeCliLauncher(config, { platform: "darwin" });
     const owned = createNativeCliLauncher(config, { platform: "darwin", ownedCodexBackend: true });
@@ -494,7 +505,7 @@ test("Claude restores with --resume <uuid> in real option position, keeping wrap
     await fakeExecutable(join(bin, "node"));
     const wrapped = ["wrapper.js", "--model", "opus", "--append-system-prompt", "be terse", "--settings", "/op/s.json", "--"];
     const config = configWith({
-      cw: { adapter: "claude-cli", command: join(bin, "node"), args: wrapped, review: {} },
+      cw: { adapter: "claude-cli", command: posixCommand(bin, "node"), args: wrapped, review: {} },
     });
     const snapshot = structuredClone(wrapped);
     const launcher = createNativeCliLauncher(config, { platform: "darwin" });
@@ -524,7 +535,7 @@ test("Claude restoration keeps the armed native hook flags and fresh marker, wit
     await fakeExecutable(join(bin, "claude"));
     const configured = ["--model", "opus"];
     const launcher = createNativeCliLauncher(configWith({
-      op: { adapter: "claude-cli", command: join(bin, "claude"), args: configured, review: {} },
+      op: { adapter: "claude-cli", command: posixCommand(bin, "claude"), args: configured, review: {} },
     }), { platform: "darwin" });
     const descriptor = await launcher("claude", {
       workspace,
@@ -555,9 +566,9 @@ test("Claude system-prompt settings and a proven wrapper script are configuratio
     const attached = ["--system-prompt=be terse", "--"];
     const absoluteWrapper = [join(workspace, "wrapper.js"), "--system-prompt", "be terse"];
     const launcher = createNativeCliLauncher(configWith({
-      split: { adapter: "claude-cli", command: join(bin, "claude"), args: split, review: {} },
-      attached: { adapter: "claude-cli", command: join(bin, "claude"), args: attached, review: {} },
-      abs: { adapter: "claude-cli", command: join(bin, "node"), args: absoluteWrapper, review: {} },
+      split: { adapter: "claude-cli", command: posixCommand(bin, "claude"), args: split, review: {} },
+      attached: { adapter: "claude-cli", command: posixCommand(bin, "claude"), args: attached, review: {} },
+      abs: { adapter: "claude-cli", command: posixCommand(bin, "node"), args: absoluteWrapper, review: {} },
     }), { platform: "darwin" });
     const restore = (targetId: string) => launcher("claude", { workspace, env: { PATH: bin }, targetId, resumeConversationId: UUID });
     assert.deepEqual((await restore("external:split")).args, [...split, "--resume", UUID]);
@@ -600,7 +611,7 @@ test("owned Codex renders `[options] resume --remote <relay> --remote-auth-token
     await fakeExecutable(join(bin, "node"));
     const configured = ["wrapper.js", "-c", 'model="x"', "-m", "gpt", "--enable", "feature_x", "--"];
     const launcher = createNativeCliLauncher(configWith({
-      xw: { adapter: "codex-cli", command: join(bin, "node"), args: configured, review: {} },
+      xw: { adapter: "codex-cli", command: posixCommand(bin, "node"), args: configured, review: {} },
     }), { platform: "darwin", ownedCodexBackend: true });
 
     const byDefault = await launcher("codex", { workspace, env: { PATH: bin }, targetId: "codex", resumeConversationId: UUID });
@@ -702,7 +713,7 @@ test("an existing file does not prove a passthrough wrapper's positional is a sc
         const launcher = createNativeCliLauncher(configWith({
           t: {
             adapter: backend === "claude" ? "claude-cli" : "codex-cli",
-            command: join(bin, "passthrough"), args, review: {},
+            command: posixCommand(bin, "passthrough"), args, review: {},
           },
         }), { platform: "darwin", ownedCodexBackend: true });
         await refusal(launcher(backend, {
@@ -808,7 +819,7 @@ test("configured startup input and restore-incompatible options refuse the resto
     for (const entry of cases) {
       const agentArgs = structuredClone(entry.args);
       const config = configWith({
-        t: { adapter: entry.backend === "claude" ? "claude-cli" : "codex-cli", command: join(bin, entry.command), args: agentArgs, review: {} },
+        t: { adapter: entry.backend === "claude" ? "claude-cli" : "codex-cli", command: posixCommand(bin, entry.command), args: agentArgs, review: {} },
       });
       const launcher = createNativeCliLauncher(config, { platform: "darwin", ownedCodexBackend: true });
       await refusal(launcher(entry.backend, {
@@ -843,7 +854,7 @@ test("configured resume, fork, bypass, and workspace flags stay refused even bes
     ];
     for (const entry of cases) {
       const config = configWith({
-        t: { adapter: entry.backend === "claude" ? "claude-cli" : "codex-cli", command: join(bin, entry.backend), args: entry.args, review: {} },
+        t: { adapter: entry.backend === "claude" ? "claude-cli" : "codex-cli", command: posixCommand(bin, entry.backend), args: entry.args, review: {} },
       });
       const launcher = createNativeCliLauncher(config, { platform: "darwin", ownedCodexBackend: true });
       // Configured spellings get no authority from the internal id …
@@ -861,7 +872,7 @@ test("the owned named-profile refusal is unchanged and still wins for a restore"
   await fixture(async (_root, bin, workspace) => {
     await fakeExecutable(join(bin, "codex"));
     const launcher = createNativeCliLauncher(configWith({
-      p: { adapter: "codex-cli", command: join(bin, "codex"), args: ["--profile", "work", "hello"], review: {} },
+      p: { adapter: "codex-cli", command: posixCommand(bin, "codex"), args: ["--profile", "work", "hello"], review: {} },
     }), { platform: "darwin", ownedCodexBackend: true });
     await refusal(launcher("codex", { workspace, env: { PATH: bin }, targetId: "external:p", resumeConversationId: UUID }),
       /choose a named provider profile/u);

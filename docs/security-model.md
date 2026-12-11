@@ -984,8 +984,10 @@ For delegated workers and research subtasks:
   non-hidden tool is a discovery candidate within the operating mode and live
   settings, whatever the restored loadout declared
   ([Native Pi tools](native-pi-tools.md#top-level-authority-comes-from-the-live-registry));
-  inactive tools are not promoted except through an explicit `tool_search`
-  activation by review-gate's own loader. Pi's native MCP and codemode exposure
+  tools outside the role's initial loadout are not promoted except through an
+  explicit `tool_search` activation by review-gate's own loader. In eligible
+  write-enabled sessions, `codemode` is in that initial loadout; it is absent
+  from Plan/research. Pi's native MCP and codemode exposure
   remains reachable through its native channels while undeclared, is reconciled
   into the gate's discovery and activation view (see
   [Native Pi tools](native-pi-tools.md#reconciliation-during-a-running-session)),

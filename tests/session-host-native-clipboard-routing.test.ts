@@ -216,8 +216,35 @@ const CLIPBOARD_COMMANDS = ["pbcopy", "xclip", "xsel", "wl-copy", "termux-clipbo
  * byte-identical to 1.7.0's, so the `TuiAltScreen.copySelection` /
  * `copyTextToClipboard` frames, the `_InteractiveMode.handleCopyCommand` alias, and the
  * package-declared bundled executable stay as audited.
+ * Pi 1.9.1 was audited the same way, from its own published tarball plus the matching
+ * `@earendil-works/pi-tui@1.9.1` tarball. `dist/utils/clipboard.js`, `clipboard-command.js`
+ * and `wsl.js` are byte-identical to 1.8.0's (SHA-256 827e4cd774a522ffa6d2ccb74c0ca912614c49f1470c1a438bd51d4f7b3b6eef,
+ * 0217e7833c895a814f714b50b82482603168f27fe46424d67f6b57aecbf38114 and
+ * f0ed090a430096fea969cc743c4a373106ef10fe18b2d6ad1102169c78a6f701), so the `emitOsc52` →
+ * `copyToClipboard` producer pair, the 100,000-character encoded OSC 52 bound
+ * (`MAX_OSC52_ENCODED_LENGTH`), the `isWSL(p, env)` WSL branch, and the
+ * `pbcopy`/`xclip`/`xsel`/`wl-copy -t text/plain`/`termux-clipboard-set` set all stay as
+ * audited. The matching peer's `dist/tui-alt-screen.js` is byte-identical
+ * (7c3074e2f083e65664d50375c472aa5fa7df611356d937f8076cebdc8db8e303), so the
+ * `TuiAltScreen.copySelection` / `copyTextToClipboard` selection frames stay. The package
+ * still declares `bin.pi` as `dist/bundle/cli.js`, and the interactive-mode bundle chunk
+ * still carries the `_InteractiveMode.handleCopyCommand` stack alias on the `class
+ * _InteractiveMode` method `handleCopyCommand` even though that chunk moved and its contents
+ * changed (1.8.0 `chunk-F5RK6SS3.js` → 1.9.1 `chunk-6RC3ZVZ7.js`): the stack-frame names this
+ * proof's provenance reads are unchanged, and no assertion here depends on a chunk filename.
+ * The verified parity is exactly that — the audited files above, the shipped default
+ * bindings, and the copy stack-frame names. It does not certify the interactive-mode code
+ * itself, which differs in 1.9.1 (a one-time first-run fullscreen animation shows an overlay
+ * that takes focus and input and can consume keystrokes before this proof's copy gesture).
+ * `dist/core/keybindings.js` differs only by its keybindings
+ * file load-error diagnostics (one hunk: `loadRawConfig`/`loadFromFile` now report a load
+ * failure and `KeybindingsManager` gains `getLoadError()`); the shipped default key table is
+ * byte-for-byte the same, so `app.message.copy` still defaults to `ctrl+x` with legacy F7,
+ * `app.message.followUp` still defaults to `alt+enter` off Windows, and this proof's owned
+ * `keybindings.json` remap to `f6` (`ESC [ 17 ~`) still exercises the live native binding.
+ * The disposable profile starts after that intro so the normal copy path is exercised.
  */
-const AUDITED_PI_VERSIONS = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0"] as const;
+const AUDITED_PI_VERSIONS = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1"] as const;
 
 /**
  * The exact public `@earendil-works/pi-tui` release this package declares for its
@@ -827,7 +854,7 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
 
     // Native settings/keybinding are read by each fresh owned child. No setting
     // is mirrored or changed by the bridge, and no real agent root is touched.
-    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ fullscreenCopyOnSelect: false }), { mode: 0o600 });
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ fullscreenCopyOnSelect: false, radiusIntroShown: true }), { mode: 0o600 });
     writeFileSync(join(agentDir, "keybindings.json"), JSON.stringify({ "app.message.copy": "f6" }), { mode: 0o600 });
     for (const remote of [true, false]) {
       const leg = `fresh-native(remote=${remote})`;

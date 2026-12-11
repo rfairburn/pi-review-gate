@@ -118,8 +118,18 @@ const EDITOR_RULE = "\u2500".repeat(20);
  * every entry was checked against that installation's own shipped
  * `dist/modes/interactive/external-editor.js`, which must still state the
  * inherited-stdio spawn this evidence depends on.
+ *
+ * Pi 1.9.1 was audited from its own published tarball before being listed: its
+ * `dist/modes/interactive/external-editor.js` is byte-identical to 1.8.0's
+ * (SHA-256 c434b823460c516b84bd8b26caaad840f82f3afefeceba0be5ce90ba99ae95f8,
+ * verified from the tarball member and the extracted tree), so the external-editor
+ * action still spawns the configured editor with `stdio: "inherit"` exactly as
+ * audited for 1.8.0. The verified parity is that one file and the inherited-stdio spawn it
+ * states; this entry makes no claim about 1.9.1's other interactive-mode changes, which
+ * include a one-time fullscreen intro whose overlay can consume the Ctrl+G gesture.
+ * This fixture starts after the intro without changing editor or trust behavior.
  */
-const AUDITED_PI_VERSIONS: readonly string[] = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0"];
+const AUDITED_PI_VERSIONS: readonly string[] = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1"];
 
 interface AuditedRuntime {
   /** The installed Pi package root. */
@@ -390,8 +400,19 @@ function Publish($entry) {
   Move-Item -Force ($record + '.tmp') $record
 }
 $chars = New-Object System.Collections.Generic.List[char]
-[System.IO.File]::WriteAllBytes($prefillFile, [System.IO.File]::ReadAllBytes($prompt))
-Publish @{ event = 'ready'; pid = $PID; argv = @($args); stdinTty = (-not [Console]::IsInputRedirected); cwd = (Get-Location).Path; children = @() }
+try {
+  $startupPhase = 'read and snapshot prompt'
+  [System.IO.File]::WriteAllBytes($prefillFile, [System.IO.File]::ReadAllBytes($prompt))
+  $startupPhase = 'inspect inherited console and cwd'
+  $ready = @{ event = 'ready'; pid = $PID; argv = @($args); stdinTty = (-not [Console]::IsInputRedirected); cwd = (Get-Location).Path; children = @() }
+  $startupPhase = 'publish ready record'
+  Publish $ready
+} catch {
+  $reason = "PowerShell editor startup ($startupPhase): $($_.Exception.Message)"
+  [Console]::Error.WriteLine($reason)
+  W @{ event = 'error'; reason = $reason }
+  exit 1
+}
 $deadline = (Get-Date).AddSeconds(25)
 $reason = 'timeout'
 while ((Get-Date) -lt $deadline) {
@@ -789,7 +810,7 @@ function createFixture(t: TestContext, runtime: AuditedRuntime, kind: "node" | "
   // every owned workspace behind its interactive project-trust prompt. Denying
   // project trust in this synthetic agent root keeps the child hermetic, and it
   // never trusts or loads a real user's configuration.
-  writeFileSync(join(root, "agent", "settings.json"), JSON.stringify({ defaultProjectTrust: "never" }, null, 2));
+  writeFileSync(join(root, "agent", "settings.json"), JSON.stringify({ defaultProjectTrust: "never", radiusIntroShown: true }, null, 2));
   const editor = stageEditor(root, fixture.workspace, kind);
   fixture.editor = editor;
   const defaultFactory = createDefaultPtyFactory();
@@ -978,16 +999,18 @@ function parseEditorRecord(editor: EditorFixture): {
  * and no snapshot is read before that, so a correct run can never race the editor's
  * own startup.
  */
-async function untilEditorReady(editor: EditorFixture, ms: number): Promise<EditorWitness> {
+async function untilEditorReady(editor: EditorFixture, ms: number, rowText: () => string): Promise<EditorWitness> {
   const deadline = Date.now() + ms;
   for (;;) {
     const parsed = parseEditorRecord(editor);
     if (parsed.error !== undefined) {
-      assert.fail(`the configured editor reported it could not start (reason: ${parsed.error}): it was given a terminal it could not take over`);
+      assert.fail(`the configured editor reported it could not start: ${parsed.error}`);
     }
     if (parsed.ready !== undefined) return parsed.ready;
-    assert.ok(Date.now() < deadline,
-      `the configured editor published no complete ready record within ${ms}ms; ${editor.record} held ${JSON.stringify(parsed.raw)}`);
+    if (Date.now() >= deadline) {
+      assert.fail(`the configured editor published no complete ready record within ${ms}ms; ${editor.record} held ${JSON.stringify(parsed.raw)}\n`
+        + `Last test PTY frame:\n${rowText().slice(-4000)}`);
+    }
     await delay(25);
   }
 }
@@ -1059,7 +1082,7 @@ async function driveExternalEditor(t: TestContext, kind: "node" | "non-node", pa
   assertNoHandoff(drawnText(manager, id), "the row's surface as Pi launches its external editor");
   // Nothing is typed at the editor, and nothing of its own is read, until it has
   // published its one complete readiness record.
-  const witness = await untilEditorReady(editor, EDITOR_MS);
+  const witness = await untilEditorReady(editor, EDITOR_MS, () => drawnText(manager, id));
   assert.ok(Number.isSafeInteger(witness.pid) && witness.pid > 0, "the configured editor reported its own process id");
   assert.equal(witness.stdinTty, true, "the configured editor's own stdin is a real terminal");
 

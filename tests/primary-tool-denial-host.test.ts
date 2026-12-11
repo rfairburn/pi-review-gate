@@ -197,9 +197,9 @@ test("real host: a top-level denied MCP tool is undeclared and cannot execute th
   assert.ok(!inventory.activeTools?.includes(SERVER_ECHO), "the denied MCP tool is not declared to the model");
   assert.ok(!inventory.activeTools?.includes(SERVER_COUNTER), "an unactivated MCP tool is not declared");
 
-  // Activate the script transport through the real loader (the nested call path).
+  // The authorized script transport is already loaded for the nested call path.
   const gateSearch = await runSearchCall(fixture, CODEMODE, false);
-  assert.match(resultText(gateSearch), /Activated/);
+  assert.match(resultText(gateSearch), /already active/i);
   assert.match(resultText(gateSearch), new RegExp(CODEMODE));
 
   // A codemode wrapper tries the denied tool: the nested invocation is blocked.
@@ -350,7 +350,7 @@ test("real host: a direct-exposure denied tool reached from codemode fails at th
 
   await fixture.waitForRegisteredTools([SERVER_ECHO, SERVER_COUNTER]);
   const gateSearch = await runSearchCall(fixture, CODEMODE, false);
-  assert.match(resultText(gateSearch), /Activated/);
+  assert.match(resultText(gateSearch), /already active/i);
 
   await fixture.setTurnScript([
     { codemode: `return await tools.${SERVER_ECHO}({ message: "denied-proxy-attempt" });` },

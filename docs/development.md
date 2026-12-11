@@ -252,7 +252,7 @@ invocation runner does not remove those or ordinary build outputs and caches.
 - **Optional: `PI_BROWSER_AGENT_RUNTIME`** pointing at an installed Pi
   agent-core 1.0.0-or-newer `dist/index.js` enables
   `tests/browser-native-error.test.ts` (CI uses the exact
-  `@earendil-works/pi-agent-core@1.8.0`; the model stream is mocked, with no
+  `@earendil-works/pi-agent-core@1.9.1`; the model stream is mocked, with no
   live model calls). Without it the test skips itself. See
   [Browser guide](browser.md#interactive-browser).
 - **Optional: an installed Pi** (`@earendil-works/pi-coding-agent` plus its
@@ -268,13 +268,13 @@ invocation runner does not remove those or ordinary build outputs and caches.
   no finder is resolvable.
 - **Test-only explicit paths (never shipped, never user-specific in tracked
   files):** Linux's full suite and the native Windows launcher job freshly
-  install a locked `@earendil-works/pi-coding-agent@1.8.0` full runtime
+  install a locked `@earendil-works/pi-coding-agent@1.9.1` full runtime
   (manifests: `scripts/ci/pi-ui-runtime/`) into runner temp. This sits above the
   session host's minimum stable Pi CLI version (1.0.4); the Windows tier still
   covers its existing standalone command/RPC and child-launch behavior, not that
   helper. They export `PI_REVIEW_GATE_INSTALLED_AGENT` (the package root),
   `PI_REVIEW_GATE_INSTALLED_PI_BIN` (the installed executable directory),
-  `PI_REVIEW_GATE_EXPECT_PI_VERSION=1.8.0`, and
+  `PI_REVIEW_GATE_EXPECT_PI_VERSION=1.9.1`, and
   `PI_REVIEW_GATE_REQUIRE_PI_HOST=1` for required host coverage. The
   command-path smoke runs the installed `pi`/`pi.cmd`, checks its exact version,
   and verifies RPC and candidate registration without a provider call. Missing
@@ -288,9 +288,9 @@ invocation runner does not remove those or ordinary build outputs and caches.
   Locally, set `PI_REVIEW_GATE_INSTALLED_AGENT` to any installed pi-coding-agent
   package root and `PI_REVIEW_GATE_CANDIDATE_ENTRY` to a built
   `dist/src/index.js` to enable the TUI smoke. For
-  `tests/pi-installed-launch.test.ts`, use the matching Pi 1.8.0 install, set
+  `tests/pi-installed-launch.test.ts`, use the matching Pi 1.9.1 install, set
   `PI_REVIEW_GATE_INSTALLED_PI_BIN` to its executable directory and
-  `PI_REVIEW_GATE_EXPECT_PI_VERSION=1.8.0`; set the required-host gate to make
+  `PI_REVIEW_GATE_EXPECT_PI_VERSION=1.9.1`; set the required-host gate to make
   missing prerequisites fail locally too.
 - **Live PTY smoke (`tests/pi-tui-live-settings-smoke.test.ts`):** drives the
   built candidate inside a real Pi TUI on a real PTY through the public
@@ -298,7 +298,9 @@ invocation runner does not remove those or ordinary build outputs and caches.
   (synthetic `HOME` with a minimal `review-gate.json`, a synthetic workspace
   with a `docs/` folder and a workspace-root fixture, a stub `$EDITOR`,
   allowlisted environment with no `PI_REVIEW_GATE_*` variables and no provider
-  API keys — no model/API call is possible). It walks `/review-settings` →
+  API keys — no model/API call is possible). The disposable Pi settings mark
+  the first-run Radius intro as already seen so the smoke tests the editor.
+  It walks `/review-settings` →
   Scheduled tasks → a task's workspace field and asserts, as screen-scraped
   observations: the native editor bridge hint line, the real first-Tab `docs/`
   list, a leading-`/` Workspace filesystem list (directory and file, no
@@ -384,7 +386,7 @@ cases on a native hosted macOS runner in one job, `macos-native`, reported as
 assertions and changes no product behavior or live machine configuration.
 
 The job reuses the existing commands, assertions, and prerequisites: the exact
-locked `@earendil-works/pi-coding-agent@1.8.0` runtime from
+locked `@earendil-works/pi-coding-agent@1.9.1` runtime from
 `scripts/ci/pi-ui-runtime/` installed into runner temp (the same canonical
 manifest and convention as the Linux full suite — never a second version
 manifest), the exported `PI_REVIEW_GATE_INSTALLED_AGENT`,
@@ -784,7 +786,7 @@ case. It covers real transport and endpoint semantics, not a real native child
 or a physical Main.
 
 `session-host-network-native-input-copy.test.ts` is the real-child tier. It uses
-the installed pinned public Pi 1.8.0 bundled CLI on an owned POSIX PTY, a saved
+the installed pinned public Pi 1.9.1 bundled CLI on an owned POSIX PTY, a saved
 conversation admitted through the real public catalog, the real native copy
 producer, the same real TLS/pin/grant/service/manager stack, and the full-copy
 path. Its input legs cover Unicode and a whole paste of exactly 1 MiB checked by
@@ -800,7 +802,7 @@ the case, not a physical Main, terminal, or UI certificate.
 
 Before any copy gesture, that real-child file requires a per-child, pid- and
 nonce-scoped attestation. The child's own `session_start` handler imports the
-exact resolved public `@earendil-works/pi-tui` 1.8.0 entry and calls only the
+exact resolved public `@earendil-works/pi-tui` 1.9.1 entry and calls only the
 public load-only `getNativeClipboard()` probe; it never calls `getText`,
 `getImage`, `getFilePaths`, or `setText`. That probe uses the repository's
 pinned public TUI alias; the producer still runs in its separately pinned
@@ -1499,7 +1501,7 @@ launcher check never execute or report it. It runs exactly five predetermined
 fresh invocations of the existing
 `executor compaction recovery launches the default pi child through the same resolver`
 case — selected by a `--test-name-pattern` anchored to that exact title, each in
-its own `node --test` process, against the same pinned installed Pi 1.8.0
+its own `node --test` process, against the same pinned installed Pi 1.9.1
 environment as the required child-launch step — so each sample starts its own
 owned `cmd.exe`-rooted children and the unmodified production lineage query
 verifies each fresh child once. The case, its assertions, and its disposable

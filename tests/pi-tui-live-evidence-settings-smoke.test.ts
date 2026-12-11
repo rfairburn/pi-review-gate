@@ -446,6 +446,12 @@ test("live installed Pi TUI applies, cancels, and saves evidence settings withou
   await mkdir(join(home, ".config"), { recursive: true });
   await mkdir(workspace, { recursive: true });
   await writeFile(configPath, initialBytes, { mode: 0o600 });
+  // This smoke drives Pi's post-startup /review-settings UI, not Pi's
+  // first-run Radius intro. Seeding the runtime's own scratch agent directory
+  // (the one PI_CODING_AGENT_DIR points at) keeps that intro from playing and
+  // swallowing the selector's keystrokes; the seeded state exists only in this
+  // disposable profile, never in a real one.
+  await writeFile(join(agentDir, "settings.json"), '{"radiusIntroShown":true}\n', { flag: "wx" });
   await writeFile(join(workspace, "smoke-fixture.txt"), "synthetic workspace only\n");
 
   // Build an inactive candidate into scratch and give it only this checkout's

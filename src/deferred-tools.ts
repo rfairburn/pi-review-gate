@@ -12,6 +12,7 @@ import { DEFAULT_OPERATING_MODE, type OperatingMode } from "./config";
 import { CODEMODE_TOOL_NAME, renderAuthorizedToolInventory } from "./tool-inventory";
 import { deferredToolSearchRenderResult } from "./deferred-tools-result-renderer";
 import { isNativePowerShellBuiltinEntry, probeNativePowerShellHostSupport } from "./native-powershell-support";
+import { isMcpInputSchemaDeclarable } from "./native-mcp-schema";
 
 const MAX_QUERY_CHARS = 256;
 /**
@@ -26,11 +27,16 @@ const PI_AGENT_PACKAGE_NAME = "@earendil-works/pi-coding-agent";
  * Native Pi tool that runs codemode scripts (Pi 1.0 `builtin:codemode`).
  * #421: at the top level a registered, non-hidden codemode is an ordinary
  * discovery candidate like every other registered tool (no launch or
- * transcript observation); it is never part of the baseline. The ordinary
- * toggle requires tool_search when deferred tools are on and selects
- * permitted tools normally when off. Plan/research disables it, explicit
- * native registry restrictions remove it, and no builtin is ever
- * re-registered by this extension.
+ * transcript observation). #724: it is also an ordinary baseline tool — the
+ * shared initial-active order carries it, so Pi's stock `model-only` codemode
+ * wrapper is active from the first request of a write-mode session with
+ * deferred tools on or off, exactly like `edit` or `read`, with no tool_search
+ * step. A registered name whose live exposure is native `codemode`/`deferred`
+ * stays outside the base under the unchanged exposure rule and is still
+ * declared only by this loader's search activation (#279).
+ * Plan/research disables it, explicit native registry restrictions and the
+ * role deny lists remove it, and no builtin is ever re-registered by this
+ * extension.
  *
  * The canonical binding lives in the dependency-free ./tool-inventory module
  * (issue #653) so configuration-only consumers can reference it without this
@@ -63,6 +69,8 @@ interface ToolMetadata {
   description: string;
   /** Resolved native exposure; "direct" is the registry default. */
   exposure: string;
+  /** Live schema of a native MCP tool, for declaration checks (never call authority). */
+  mcpInputSchema?: unknown;
   /**
    * True only for Pi's own `powershell` builtin, identified from the public
    * `sourceInfo` provenance (`builtin:powershell`); never inferred from the
@@ -1623,11 +1631,16 @@ export class DeferredToolManager {
     const activated: string[] = [];
     const alreadyActive: string[] = [];
     const refused: string[] = [];
+    const scriptOnly: string[] = [];
     const requested: string[] = [];
     for (const match of limited) {
       // The catalog is already authorization-filtered. Keep this explicit
       // guard so a future catalog refactor cannot turn metadata into authority.
       if (!this.boundary.authorizedNames.has(match.name)) continue;
+      if (!isMcpInputSchemaDeclarable(match.mcpInputSchema)) {
+        scriptOnly.push(match.name);
+        continue;
+      }
       if (declaredBefore.has(match.name) && nativeActive.has(match.name)) {
         alreadyActive.push(match.name);
         continue;
@@ -1673,12 +1686,16 @@ export class DeferredToolManager {
         + `${refused.length === 1 ? "it is" : "they are"} unavailable, so do not call ${refused.length === 1 ? "it" : "them"}.`,
       );
     }
-    if (alreadyActive.length > 0 && activated.length === 0 && refused.length === 0) {
+    if (scriptOnly.length > 0) {
+      lines.push(`Script-only: ${scriptOnly.join(", ")}. The MCP input schema cannot be declared directly. Use codemode only if both the wrapper and the script call are authorized.`);
+    }
+    if (alreadyActive.length > 0 && activated.length === 0 && refused.length === 0 && scriptOnly.length === 0) {
       lines.push("All matched authorized tools were already active. tool_search did not perform the operation.");
-    } else if (alreadyActive.length > 0 && refused.length > 0) {
+    } else if (alreadyActive.length > 0 && (refused.length > 0 || scriptOnly.length > 0)) {
       lines.push(`Already active: ${alreadyActive.join(", ")}.`);
     }
-    const outcome = activated.length > 0 ? "activated" : refused.length > 0 ? "refused" : "already-active";
+    const outcome = activated.length > 0 ? "activated" : refused.length > 0 ? "refused"
+      : scriptOnly.length > 0 && alreadyActive.length === 0 ? "script-only" : "already-active";
     // Only refusals and nothing usable: the request failed and must not read
     // as success.
     const failed = refused.length > 0 && activated.length === 0 && alreadyActive.length === 0;
@@ -1686,6 +1703,7 @@ export class DeferredToolManager {
       activated,
       alreadyActive,
       refused,
+      ...(scriptOnly.length > 0 ? { scriptOnly } : {}),
       matched: matchedNames,
       omitted: omittedCount,
       outcome,
@@ -1780,9 +1798,11 @@ function dynamicAuthorizedNames(
 
 /**
  * Top-level conservative baseline from the live authority: the shared
- * initial-active order, never GitRead (its activity is pinned to
- * plan/research by gitReadVisible) and never codemode (absent from the order;
- * tool_search loads it). Shells keep historical parity (#94/#421): `bash` and
+ * initial-active order — stock `model-only` codemode included (#724), so an
+ * authorized registered codemode preloads through the same baseline path as
+ * `edit` and `read` — and never GitRead (its activity is pinned to
+ * plan/research by gitReadVisible).
+ * Shells keep historical parity (#94/#421): `bash` and
  * `powershell` are both baseline wherever the live authority carries them,
  * and that authority already withholds a native `powershell` builtin the
  * host cannot run.
@@ -1971,6 +1991,7 @@ function toolMetadata(value: unknown): ToolMetadata[] {
       name,
       description: typeof item.description === "string" ? item.description : "",
       exposure: resolveExposure(item.exposure),
+      ...(isCanonicalNativeMcpToolName(name) ? { mcpInputSchema: item.parameters } : {}),
       ...(isNativePowerShellBuiltinEntry(item) ? { nativePowerShell: true } : {}),
     });
   }

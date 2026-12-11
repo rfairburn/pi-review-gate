@@ -35,7 +35,7 @@ import { findInstalledAgentDirs } from "./menu-tui-fakes";
 import { skipOrFail } from "./bridge-fakes";
 
 const PI_EXECUTABLE = "/opt/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
-const PI_VERSION = "1.8.0";
+const PI_VERSION = "1.9.1";
 const CWD = "/work/tree";
 
 const HOST_ONLY = [SESSION_SPAWN_TOOL_NAME, SESSION_HOSTS_TOOL_NAME, ...EXECUTION_TOOL_ACTIONS.map((action) => EXECUTION_TOOL_NAMES[action])];
@@ -179,7 +179,7 @@ test("the ceiling feeds the existing canonical catalog seams without tool_search
   const worker = createPiWorkerToolCatalog(durable);
   assert.ok(!worker.allowedToolCatalog.includes(DEFERRED_TOOL_SEARCH_NAME), "the child refuses a durable catalog carrying the loader");
   for (const name of HOST_ONLY) assert.ok(!durable.allowedToolCatalog.includes(name), name);
-  assert.deepEqual(worker.initialActiveTools, ["read", "grep", GIT_READ_TOOL_NAME, "bash", "ApplyPatch"],
+  assert.deepEqual(worker.initialActiveTools, ["read", "grep", GIT_READ_TOOL_NAME, "bash", "ApplyPatch", CODEMODE_TOOL_NAME],
     "the canonical owner still decides the initial-active subset (kind/deny applied later by withParentTools)");
   // Deferral off: the canonical full-active contract promises every ceiling
   // name at startup, so a name the Pi worker never registers must not be there.

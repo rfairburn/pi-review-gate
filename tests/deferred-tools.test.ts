@@ -1779,10 +1779,11 @@ test("deferred-off keeps native callees undeclared across toggles and late regis
   assert.equal(manager.authorizedToolNames()?.includes("disabled_private"), false);
 
   assert.equal(manager.setDeferredEnabled(true), true);
-  assert.equal(fixture.active().includes(CODEMODE_TOOL_NAME), false, "deferred-on still requires search before using root codemode");
+  assert.ok(fixture.active().includes(CODEMODE_TOOL_NAME), "deferred-on keeps authorized codemode in the ordinary baseline (#724)");
   for (const name of [nativeCode, nativeDeferred, "mcp__late__search"]) assert.equal(fixture.active().includes(name), false);
   const codeLoad = await fixture.search()("load-root-codemode", { query: CODEMODE_TOOL_NAME });
-  assert.deepEqual((codeLoad.details as { activated: string[] }).activated, [CODEMODE_TOOL_NAME]);
+  assert.deepEqual((codeLoad.details as { activated: string[] }).activated, [], "the baseline needs no activation step");
+  assert.deepEqual((codeLoad.details as { alreadyActive: string[] }).alreadyActive, [CODEMODE_TOOL_NAME]);
   assert.ok(fixture.active().includes(CODEMODE_TOOL_NAME));
 
   // In deferred-on mode the loader also activates authorized native callees.
@@ -2032,18 +2033,21 @@ test("wrapper codemode default authorizes discoverable codemode without activati
   manager.register();
   manager.sessionStart(fixture.sessionIdentity);
 
-  // Discovery only: never in the conservative initial/base active set.
-  assert.equal(fixture.active().includes(CODEMODE_TOOL_NAME), false, "tool_search is required before use");
+  // #724: an authorized registered codemode is an ordinary baseline tool —
+  // active from the first request, so it is not part of the deferred
+  // discovery inventory and needs no activation step.
+  assert.ok(fixture.active().includes(CODEMODE_TOOL_NAME), "the conservative baseline preloads it");
   assert.ok(fixture.active().includes("write"), "the conservative base is unchanged");
   assert.ok(manager.authorizedToolNames()?.includes(CODEMODE_TOOL_NAME), "the wrapper default authorizes registry-permitted codemode");
-  assert.ok(guidanceListsName(manager, CODEMODE_TOOL_NAME));
-  assert.match(searchDescription(fixture), /Authorized tool names: SubtasksAdd, SubtasksInspect, WebSearch, codemode\./);
-  assert.equal(manager.toolCallAllowed(CODEMODE_TOOL_NAME), false, "undeclared codemode is not callable");
+  assert.equal(guidanceListsName(manager, CODEMODE_TOOL_NAME), false, "baseline tools stay out of the deferred inventory");
+  assert.match(searchDescription(fixture), /Authorized tool names: SubtasksAdd, SubtasksInspect, WebSearch\./);
+  assert.ok(manager.toolCallAllowed(CODEMODE_TOOL_NAME), "the preloaded baseline name is callable");
 
   const load = await fixture.search()("codemode-load", { query: CODEMODE_TOOL_NAME });
-  assert.deepEqual((load.details as { activated: string[] }).activated, [CODEMODE_TOOL_NAME], "search is the required activation step");
+  assert.deepEqual((load.details as { activated: string[] }).activated, [], "no activation step is required");
+  assert.deepEqual((load.details as { alreadyActive: string[] }).alreadyActive, [CODEMODE_TOOL_NAME]);
   assert.ok(fixture.active().includes(CODEMODE_TOOL_NAME));
-  assert.ok(manager.toolCallAllowed(CODEMODE_TOOL_NAME), "declared codemode is callable in write modes");
+  assert.ok(manager.toolCallAllowed(CODEMODE_TOOL_NAME), "preloaded codemode is callable in write modes");
 
   // The search-activated declaration persists across managed writes.
   manager.reapply();
@@ -2059,10 +2063,11 @@ test("#421 a late codemode registration is a deferred candidate and a stale decl
   fixture.pi.registerTool(tool(CODEMODE_TOOL_NAME, "Run JavaScript scripts.", { exposure: "model-only" }));
   manager.reapply();
   assert.ok(manager.authorizedToolNames()?.includes(CODEMODE_TOOL_NAME), "registry presence admits codemode");
-  assert.equal(fixture.active().includes(CODEMODE_TOOL_NAME), false, "host auto-activation is never promoted");
-  assert.equal(manager.toolCallAllowed(CODEMODE_TOOL_NAME), false, "undeclared codemode is not callable");
+  assert.ok(fixture.active().includes(CODEMODE_TOOL_NAME), "the rebuilt live baseline preloads a late registration (#724)");
+  assert.ok(manager.toolCallAllowed(CODEMODE_TOOL_NAME), "the preloaded name is callable");
   const search = await fixture.search()("late-codemode", { query: CODEMODE_TOOL_NAME });
-  assert.deepEqual((search.details as { activated: string[] }).activated, [CODEMODE_TOOL_NAME]);
+  assert.deepEqual((search.details as { activated: string[] }).activated, [], "the baseline needs no activation step");
+  assert.deepEqual((search.details as { alreadyActive: string[] }).alreadyActive, [CODEMODE_TOOL_NAME]);
 
   // A stale declaration (Pi still reports codemode active, e.g. restored from
   // a transcript) cannot keep authority once the registry withdraws it.
@@ -2081,15 +2086,15 @@ test("an already-active codemode stays captured as usual regardless of the wrapp
   manager.sessionStart(fixture.sessionIdentity);
 
   // Authoritative capture: a launch-active codemode is authorized like any
-  // other launch-active tool, and the conservative base strips its declaration
-  // exactly like every other non-baseline tool — deferred-on sessions load it
-  // through tool_search first, wrapper flag or not.
+  // other launch-active tool, and the conservative baseline carries it like
+  // `edit` or `read` (#724) — no tool_search step, wrapper flag or not.
   assert.ok(manager.authorizedToolNames()?.includes(CODEMODE_TOOL_NAME), "launch-active codemode is captured as usual");
-  assert.equal(fixture.active().includes(CODEMODE_TOOL_NAME), false, "the conservative base applies to codemode like every other tool");
-  assert.equal(manager.toolCallAllowed(CODEMODE_TOOL_NAME), false, "tool_search is required before use");
+  assert.ok(fixture.active().includes(CODEMODE_TOOL_NAME), "the conservative base includes codemode like every other baseline tool");
+  assert.ok(manager.toolCallAllowed(CODEMODE_TOOL_NAME), "the preloaded name is callable without a search step");
 
   const loaded = await fixture.search()("load", { query: CODEMODE_TOOL_NAME });
-  assert.deepEqual((loaded.details as { activated: string[] }).activated, [CODEMODE_TOOL_NAME]);
+  assert.deepEqual((loaded.details as { activated: string[] }).activated, [], "no activation step is required");
+  assert.deepEqual((loaded.details as { alreadyActive: string[] }).alreadyActive, [CODEMODE_TOOL_NAME]);
   assert.ok(fixture.active().includes(CODEMODE_TOOL_NAME));
   assert.ok(manager.toolCallAllowed(CODEMODE_TOOL_NAME));
   assert.equal(manager.toolCallAllowed(CODEMODE_TOOL_NAME, true), false, "model-only codemode is never script-callable");
@@ -2106,7 +2111,7 @@ test("manual-session codemode authority recovers after withdrawal with deferred 
   deferredManager.register();
   deferredManager.sessionStart(deferredFixture.sessionIdentity, undefined, false, true);
   assert.ok(deferredManager.authorizedToolNames()?.includes(CODEMODE_TOOL_NAME), "launch-active codemode is captured without wrapper default");
-  assert.equal(deferredFixture.active().includes(CODEMODE_TOOL_NAME), false, "deferred-on startup requires search loading");
+  assert.ok(deferredFixture.active().includes(CODEMODE_TOOL_NAME), "deferred-on startup preloads the baseline name (#724)");
 
   deferredFixture.removeFromRegistry(CODEMODE_TOOL_NAME);
   deferredManager.reapply();
@@ -2114,9 +2119,10 @@ test("manual-session codemode authority recovers after withdrawal with deferred 
   deferredFixture.pi.registerTool(codemode);
   deferredManager.reapply();
   assert.ok(deferredManager.authorizedToolNames()?.includes(CODEMODE_TOOL_NAME), "withdrawn launch authority is re-adopted");
-  assert.equal(deferredFixture.active().includes(CODEMODE_TOOL_NAME), false, "withdrawn deferred selections require loading again");
+  assert.ok(deferredFixture.active().includes(CODEMODE_TOOL_NAME), "the rebuilt baseline re-admits the re-registered name (#724)");
   const loaded = await deferredFixture.search()("manual-codemode", { query: CODEMODE_TOOL_NAME });
-  assert.deepEqual((loaded.details as { activated: string[] }).activated, [CODEMODE_TOOL_NAME]);
+  assert.deepEqual((loaded.details as { activated: string[] }).activated, [], "the baseline needs no activation step");
+  assert.deepEqual((loaded.details as { alreadyActive: string[] }).alreadyActive, [CODEMODE_TOOL_NAME]);
   assert.ok(deferredManager.toolCallAllowed(CODEMODE_TOOL_NAME));
 
   const fullFixture = hostFixture();
@@ -2150,9 +2156,10 @@ test("the captured wrapper default intent survives reload and later codemode reg
   reloaded.register();
   reloaded.sessionStart(fixture.sessionIdentity);
   assert.ok(reloaded.authorizedToolNames()?.includes(CODEMODE_TOOL_NAME), "the retained wrapper intent authorizes the later registration");
-  assert.equal(fixture.active().includes(CODEMODE_TOOL_NAME), false, "discovery only, never default activation");
+  assert.ok(fixture.active().includes(CODEMODE_TOOL_NAME), "the rebuilt baseline preloads the later registration (#724)");
   const load = await fixture.search()("late-load", { query: CODEMODE_TOOL_NAME });
-  assert.deepEqual((load.details as { activated: string[] }).activated, [CODEMODE_TOOL_NAME]);
+  assert.deepEqual((load.details as { activated: string[] }).activated, [], "the baseline needs no activation step");
+  assert.deepEqual((load.details as { alreadyActive: string[] }).alreadyActive, [CODEMODE_TOOL_NAME]);
   assert.ok(reloaded.toolCallAllowed(CODEMODE_TOOL_NAME));
 });
 
@@ -2261,7 +2268,8 @@ test("plan-research disables codemode in catalog and callable gates (#224)", asy
   manager.register();
   manager.sessionStart(fixture.sessionIdentity);
   const load = await fixture.search()("load-codemode", { query: CODEMODE_TOOL_NAME });
-  assert.deepEqual((load.details as { activated: string[] }).activated, [CODEMODE_TOOL_NAME]);
+  assert.deepEqual((load.details as { activated: string[] }).activated, [], "the baseline needs no activation step (#724)");
+  assert.deepEqual((load.details as { alreadyActive: string[] }).alreadyActive, [CODEMODE_TOOL_NAME]);
   assert.ok(manager.toolCallAllowed(CODEMODE_TOOL_NAME));
 
   mode = "plan-research";
@@ -2282,16 +2290,18 @@ test("plan-research disables codemode in catalog and callable gates (#224)", asy
   assert.equal(manager.toolCallAllowed("mcp__docs__search", true), false, "unknown MCP tools are not presumed read-only");
   assert.equal(manager.toolCallAllowed("WebSearch", true), false, "inactive direct tools are not natively script-callable in research either");
 
-  // #421: entering plan/research removed the prior codemode selection; the
-  // return rebuilds from the current registry, so codemode is again an
-  // authorized deferred candidate that tool_search must load.
+  // #421: entering plan/research removed the prior codemode entry outright; the
+  // return rebuilds from the current registry, and #724 the rebuilt baseline
+  // carries codemode again — this activity comes from the rebuilt baseline,
+  // never from a resurrected pre-plan selection.
   mode = "orchestrate";
   manager.reapply();
-  assert.equal(fixture.active().includes(CODEMODE_TOOL_NAME), false, "a pre-plan selection is not resurrected on the switch back");
-  assert.equal(manager.toolCallAllowed(CODEMODE_TOOL_NAME), false);
-  assert.equal(manager.isToolDiscoveryEligible(CODEMODE_TOOL_NAME), true, "codemode is discoverable again in a write-capable mode");
+  assert.ok(fixture.active().includes(CODEMODE_TOOL_NAME), "the rebuilt baseline re-admits codemode on the switch back (#724)");
+  assert.ok(manager.toolCallAllowed(CODEMODE_TOOL_NAME));
+  assert.equal(manager.isToolDiscoveryEligible(CODEMODE_TOOL_NAME), true, "codemode stays authorized in a write-capable mode");
   const reload = await fixture.search()("reload-codemode", { query: CODEMODE_TOOL_NAME });
-  assert.deepEqual((reload.details as { activated: string[] }).activated, [CODEMODE_TOOL_NAME]);
+  assert.deepEqual((reload.details as { activated: string[] }).activated, [], "the baseline needs no activation step");
+  assert.deepEqual((reload.details as { alreadyActive: string[] }).alreadyActive, [CODEMODE_TOOL_NAME]);
   assert.ok(fixture.active().includes(CODEMODE_TOOL_NAME));
   assert.ok(manager.toolCallAllowed(CODEMODE_TOOL_NAME));
 });

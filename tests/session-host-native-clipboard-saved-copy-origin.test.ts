@@ -146,8 +146,32 @@ interface Attestation {
  * explicit-directory `SessionManager.listAll` branch, which still lists and sorts the
  * supplied directory, and its witness seeds session files and then resumes those
  * already-seeded files, never creating a fresh session directory.
+ *
+ * Pi 1.9.1 was audited against 1.8.0 from its own published tarball plus the matching
+ * `@earendil-works/pi-tui@1.9.1` tarball before being listed: `dist/utils/clipboard.js`,
+ * `clipboard-command.js` and `wsl.js` are byte-identical to 1.8.0's (the `emitOsc52` →
+ * `copyToClipboard` pair, the 100,000-character encoded OSC 52 bound and the clipboard-command
+ * set therefore unchanged), `dist/tui-alt-screen.js` is byte-identical in that peer (the
+ * `TuiAltScreen.copySelection` / `copyTextToClipboard` frames unchanged), the bundle chunk
+ * keeps the `_InteractiveMode.handleCopyCommand` alias even though that chunk moved and its
+ * contents changed (`chunk-F5RK6SS3.js` → `chunk-6RC3ZVZ7.js`) — the stack-frame names this
+ * proof reads are unchanged, the chunk bytes are not —
+ * `dist/core/keybindings.js` differs only by its keybindings-file load-error diagnostics
+ * (`getLoadError()`; the shipped default table is unchanged, so `app.message.copy` is
+ * unchanged), and the public SDK entry (`exports["."]` → `dist/index.js`, `main` unchanged,
+ * `dist/index.js` itself byte-identical) still exports the `SessionManager` runtime this
+ * proof reads. `dist/core/session-manager.js` is byte-identical to 1.8.0's
+ * (df73493eb63a0309db2bb1a080c5e8ccd6ab1196db787de058bc9bf2c575cef8), so the
+ * explicit-directory `SessionManager.listAll` branch this proof reads — and the seeded-file
+ * resume path — is exactly as audited for 1.8.0, with no new fresh-session behavior to
+ * avoid.
+ *
+ * The verified parity is that narrow copy/SDK surface only. This entry does not certify
+ * 1.9.1's interactive-mode code, which differs — including a one-time first-run fullscreen
+ * animation whose overlay can consume the copy keystroke. The disposable profile starts
+ * after the intro so the saved-resume copy path is exercised.
  */
-const AUDITED_PI_VERSIONS = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0"] as const;
+const AUDITED_PI_VERSIONS = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1"] as const;
 
 /** The PTY writers are already settled; no more clipboard helpers can start. */
 async function settleClipboardHelpers(path: string, receipt: BigIntStats, minimumClosed: number): Promise<void> {
@@ -495,7 +519,7 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
     };
     // Pi's own default copy-on-select is pinned off so no mouse gesture can copy
     // anything implicitly; the only copy gesture in this file is a keystroke.
-    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ fullscreenCopyOnSelect: false }), { mode: 0o600 });
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ fullscreenCopyOnSelect: false, radiusIntroShown: true }), { mode: 0o600 });
     const args = ["--offline", "--no-context-files", "--no-skills", "--no-themes", "--no-extensions", "--extension", fixture, "--tui-mode", "fullscreen"];
 
     const owned: Array<{

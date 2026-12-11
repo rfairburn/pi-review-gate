@@ -28,12 +28,13 @@ const CODEMODE = "codemode";
  * Offline native RPC coverage only: automatic primary review is disabled, so this proves candidate tool permissions/results,
  * not reviewer execution or full evidence review. Existing review/evidence tests own those paths.
  */
-function gateConfig(operatingMode: "execute" | "plan-research" = "execute", deferredPiTools = true): object {
+function gateConfig(operatingMode: "execute" | "plan-research" = "execute", deferredPiTools = true, topLevelDeny: string[] = []): object {
   return {
     enabled: true,
     operatingMode,
     review: { activeReviewers: [], primaryEnabled: false, subtaskEnabled: false },
     execution: { deferredPiTools },
+    tools: { topLevelDeny },
   };
 }
 
@@ -43,6 +44,7 @@ async function startCandidate(
   options: Omit<NativeMcpFixtureOptions, "candidateEntry" | "timeouts" | "gateConfig"> & {
     operatingMode?: "execute" | "plan-research";
     deferredPiTools?: boolean;
+    topLevelDeny?: string[];
   } = {},
 ): Promise<NativeMcpFixture | undefined> {
   const candidateEntry = process.env.PI_REVIEW_GATE_CANDIDATE_ENTRY;
@@ -56,12 +58,12 @@ async function startCandidate(
     resolve(process.cwd(), "dist/src/index.js"),
     "native policy tests must not silently exercise the checkout's live dist/",
   );
-  const { operatingMode, deferredPiTools, ...nativeOptions } = options;
+  const { operatingMode, deferredPiTools, topLevelDeny, ...nativeOptions } = options;
   const fixtureOptions: NativeMcpFixtureOptions = {
     ...nativeOptions,
     candidateEntry: resolvedCandidate,
     timeouts: TIMEOUTS,
-    gateConfig: gateConfig(operatingMode, deferredPiTools),
+    gateConfig: gateConfig(operatingMode, deferredPiTools, topLevelDeny),
   };
   const prerequisites = describeFixturePrerequisites(fixtureOptions);
   if (!prerequisites.ok) {
@@ -76,8 +78,10 @@ async function startCandidate(
   });
   await fixture.start();
   await initSyntheticGitProject(fixture);
-  const initialized = await fixture.waitForServerLog((event) => event.event === "initialize");
-  assert.ok(initialized, "the real Pi MCP client should connect to the anonymized fixture server");
+  if (!options.noMcpServers) {
+    const initialized = await fixture.waitForServerLog((event) => event.event === "initialize");
+    assert.ok(initialized, "the real Pi MCP client should connect to the anonymized fixture server");
+  }
   return fixture;
 }
 
@@ -167,6 +171,15 @@ function assertResultContains(result: FixtureEvent, ...needles: string[]): void 
   for (const needle of needles) assert.ok(rendered.includes(needle), `result should include ${needle}: ${rendered}`);
 }
 
+/** Observe the real model's request, not just the registry or Pi's live active set. */
+function assertFirstRequestCodemode(fixture: NativeMcpFixture, expected: boolean): void {
+  const first = fixture.readProbeJournal().find((entry) => entry.event === "model_request");
+  const names = first?.requestToolNames;
+  assert.ok(Array.isArray(names), "the scripted provider must observe an actual first tool loadout");
+  assert.ok(names.includes("read"), "the allowed read tool remains in the loadout");
+  assert.equal(names.includes(CODEMODE), expected, `actual first tool declarations: ${JSON.stringify(names)}`);
+}
+
 function assertMcpMetadataRemainsNative(dump: ProbeDump, fixture: NativeMcpFixture): void {
   const echo = requireTool(dump, echoName(fixture));
   const counter = requireTool(dump, counterName(fixture));
@@ -229,16 +242,24 @@ function toolCall(toolName: string, arguments_: Record<string, unknown>) {
   return { toolName, arguments: arguments_ };
 }
 
-async function runSearchCall(fixture: NativeMcpFixture, query: string): Promise<FixtureEvent> {
+async function runSearchCall(fixture: NativeMcpFixture, query: string, isError = false): Promise<FixtureEvent> {
   await fixture.setTurnScript([
     { toolCalls: [toolCall("tool_search", { query })] },
     { text: "fixture-search-settled" },
   ]);
   await fixture.promptTurn(`Search authorized tools for ${query}.`);
-  return rootToolResult(fixture, "tool_search", false);
+  return rootToolResult(fixture, "tool_search", isError);
 }
 
-test("native candidate: wrapper default requires deferred code discovery, then preserves MCP exposure during real calls", { timeout: 240_000 }, async (t) => {
+test("native candidate: codemode is callable on the first turn without any MCP auto-enablement", { timeout: 180_000 }, async (t) => {
+  const fixture = await startCandidate(t, { noMcpServers: true });
+  if (!fixture) return;
+  assert.ok((await fixture.probeDump()).activeTools?.includes(CODEMODE), "the normal startup selection preloads codemode");
+  await runCodemodeOnlyTurn(fixture, "baseline-without-mcp");
+  assertFirstRequestCodemode(fixture, true);
+});
+
+test("native candidate: wrapper preloads codemode with deferral on and preserves native MCP exposure", { timeout: 240_000 }, async (t) => {
   const fixture = await startCandidate(t, { wrapperDefault: true, deferredPiTools: true });
   if (!fixture) return;
 
@@ -246,15 +267,55 @@ test("native candidate: wrapper default requires deferred code discovery, then p
   assertMcpRemainsNativeAndInactive(before, fixture);
   assert.equal(requireTool(before, CODEMODE).exposure, "model-only", "root codemode keeps Pi's model-only exposure");
   assert.ok(before.activeTools?.includes("tool_search"));
-
-  const gateSearch = await runSearchCall(fixture, CODEMODE);
-  assertResultContains(gateSearch, '"activated":["codemode"]');
-  const afterGateSearch = await fixture.probeDump();
-  assert.ok(afterGateSearch.activeTools?.includes(CODEMODE), "tool_search loads model-only root codemode");
-  assertMcpRemainsNativeAndInactive(afterGateSearch, fixture);
+  assert.ok(before.activeTools?.includes(CODEMODE), "the managed initial loadout preloads codemode");
 
   await runSuccessfulCodemodeTurn(fixture, "wrapper-default");
-  assertMcpRemainsNativeAndInactive(await fixture.probeDump(), fixture);
+  assertFirstRequestCodemode(fixture, true);
+  assert.equal(collectTypedRecords(fixture.sessionEvents).some((event) => event.toolName === "tool_search"), false,
+    "native codemode works on the first request without a tool_search call");
+
+  const gateSearch = await runSearchCall(fixture, CODEMODE);
+  assertResultContains(gateSearch, '"alreadyActive":["codemode"]', '"activated":[]');
+  const afterGateSearch = await fixture.probeDump();
+  assert.ok(afterGateSearch.activeTools?.includes(CODEMODE), "search leaves preloaded codemode active");
+  assertMcpRemainsNativeAndInactive(afterGateSearch, fixture);
+});
+
+test("native candidate: tool_search keeps an incompatible MCP schema script-only without blocking authorized scripts", { timeout: 240_000 }, async (t) => {
+  const fixture = await startCandidate(t, {
+    serverExposure: "codemode",
+    scriptOnlyEchoSchema: true,
+    // The guard is independent of the new deferred-on codemode preload.
+    deferredPiTools: false,
+  });
+  if (!fixture) return;
+  const echo = echoName(fixture);
+  const counter = counterName(fixture);
+  assertMcpRemainsNativeAndInactive(await fixture.waitForRegisteredTools([echo, counter]), fixture);
+
+  // Same real search request: one schema is allowed to be declared and one is not.
+  const search = await runSearchCall(fixture, `${echo} ${counter}`);
+  assertResultContains(search, `"activated":["${counter}"]`, `"scriptOnly":["${echo}"]`, "codemode");
+  const requests = fixture.readProbeJournal().filter((entry) => entry.event === "model_request");
+  assert.ok(requests.length >= 2, "observe the actual provider requests before and after tool_search");
+  const firstNames = requests[0]?.requestToolNames;
+  const lastNames = requests.at(-1)?.requestToolNames;
+  assert.ok(Array.isArray(firstNames) && !firstNames.includes(counter));
+  assert.ok(Array.isArray(lastNames) && lastNames.includes(counter));
+  assert.ok(requests.every((entry) => Array.isArray(entry.requestToolNames) && !entry.requestToolNames.includes(echo)),
+    "no model request declares the incompatible schema");
+  assert.deepEqual((await fixture.readServerEvents()).filter((entry) => entry.event === "tool_call"), [],
+    "discovery executes neither operation");
+
+  const message = "script-only MCP fixture";
+  await fixture.setTurnScript([{ codemode: `return await tools.${echo}({"$fixture":${JSON.stringify(message)}});` }]);
+  await fixture.promptTurn("Call the authorized fixture through codemode.");
+  assertResultContains(rootToolResult(fixture, CODEMODE, false), `echo:${message}`);
+  const calls = (await fixture.readServerEvents()).filter((entry) => entry.event === "tool_call");
+  assert.deepEqual(calls.map((entry) => [entry.tool, entry.arguments]), [["echo", { $fixture: message }]]);
+  assert.ok(fixture.readProbeJournal().filter((entry) => entry.event === "model_request")
+    .every((entry) => Array.isArray(entry.requestToolNames) && !entry.requestToolNames.includes(echo)),
+    "the working script route never declares the MCP schema");
 });
 
 test("native candidate: deferred-off exposes ordinary codemode without deciding native MCP declaration policy", { timeout: 180_000 }, async (t) => {
@@ -340,7 +401,29 @@ test("native candidate: plan/research excludes code and every MCP tool with eith
   }
 });
 
-test("native candidate: actual executor-role catalog loads permitted code and reaches permitted MCP", { timeout: 240_000 }, async (t) => {
+test("native candidate: scoped codemode denial blocks search and calls even with native MCP", { timeout: 240_000 }, async (t) => {
+  for (const deferredPiTools of [true, false]) {
+    const fixture = await startCandidate(t, {
+      wrapperDefault: true,
+      deferredPiTools,
+      topLevelDeny: [CODEMODE],
+      serverExposure: "codemode",
+      ...(deferredPiTools ? { agentSettings: { codemode: { mode: "only" } } } : {}),
+    });
+    if (!fixture) return;
+    const inventory = await fixture.waitForRegisteredTools([echoName(fixture), counterName(fixture)]);
+    requireTool(inventory, CODEMODE);
+    assert.doesNotMatch(requireTool(inventory, "tool_search").description ?? "", /\bcodemode\b/i);
+
+    await runDeniedAttempts(fixture, [toolCall(CODEMODE, {
+      code: `return await tools.${counterName(fixture)}({ label: "scoped-deny-must-not-run" })`,
+    })]);
+    const rejectedSearch = await runSearchCall(fixture, CODEMODE, true);
+    assertResultContains(rejectedSearch, '"outcome":"denied"', '"denied":["codemode"]', '"activated":[]');
+  }
+});
+
+test("native candidate: a newly captured executor preloads permitted code and reaches permitted MCP", { timeout: 240_000 }, async (t) => {
   const echo = mcpToolName(DEFAULT_SERVER_NAME, "echo");
   const counter = mcpToolName(DEFAULT_SERVER_NAME, "counter");
   const allowedToolCatalog = ["read", "grep", "find", "ls", CODEMODE, echo, counter];
@@ -357,13 +440,31 @@ test("native candidate: actual executor-role catalog loads permitted code and re
   const initial = await fixture.waitForRegisteredTools([echoName(fixture), counterName(fixture)]);
   assertMcpRemainsNativeAndInactive(initial, fixture);
   assert.equal(requireTool(initial, CODEMODE).exposure, "model-only", "executor root codemode keeps Pi's model-only exposure");
-  const gateSearch = await runSearchCall(fixture, CODEMODE);
-  assertResultContains(gateSearch, '"activated":["codemode"]');
-  const afterGateSearch = await fixture.probeDump();
-  assert.ok(afterGateSearch.activeTools?.includes(CODEMODE), "executor tool_search loads its authorized root codemode");
-  assertMcpRemainsNativeAndInactive(afterGateSearch, fixture);
+  assert.ok(initial.activeTools?.includes(CODEMODE), "the captured initial subset preloads codemode");
   await runSuccessfulCodemodeTurn(fixture, "executor-role");
-  assertMcpRemainsNativeAndInactive(await fixture.probeDump(), fixture);
+  assertFirstRequestCodemode(fixture, true);
+  assert.equal(collectTypedRecords(fixture.sessionEvents).some((event) => event.toolName === "tool_search"), false,
+    "the worker calls codemode before any tool_search call");
+  const gateSearch = await runSearchCall(fixture, CODEMODE);
+  assertResultContains(gateSearch, '"alreadyActive":["codemode"]', '"activated":[]');
+  const afterGateSearch = await fixture.probeDump();
+  assert.ok(afterGateSearch.activeTools?.includes(CODEMODE));
+  assertMcpRemainsNativeAndInactive(afterGateSearch, fixture);
+
+  // A newly denied executor receives the post-denial ceiling. The admission
+  // wiring from tools.executorDeny is exercised in execution-tool-batch.test.ts.
+  const restricted = allowedToolCatalog.filter((name) => name !== CODEMODE);
+  const deniedWorker = await startCandidate(t, {
+    deferredPiTools: true,
+    executorToolCatalog: createExecutorToolCatalog(restricted, defaultExecutorInitialActiveTools(restricted)),
+  });
+  if (!deniedWorker) return;
+  const deniedInventory = await deniedWorker.waitForRegisteredTools([echo, counter]);
+  assert.equal(observedTool(deniedInventory, CODEMODE), undefined, "the captured omission keeps codemode out of the actual worker registry");
+  await runDeniedAttempts(deniedWorker, [toolCall(CODEMODE, {
+    code: `return await tools.${counter}({ label: "executor-deny-must-not-run" })`,
+  })]);
+  assertFirstRequestCodemode(deniedWorker, false);
 });
 
 test("native candidate: research executor catalog stays read-only with deferred tools on or off", { timeout: 360_000 }, async (t) => {
@@ -394,6 +495,7 @@ test("native candidate: research executor catalog stays read-only with deferred 
     assert.ok(!inventory.activeTools?.some((name) => name.startsWith("mcp__")));
     const codeSearch = await runSearchCall(fixture, CODEMODE);
     assertResultContains(codeSearch, '"outcome":"no-match"');
+    assertFirstRequestCodemode(fixture, false);
     const mcpSearch = await runSearchCall(fixture, echoName(fixture));
     assertResultContains(mcpSearch, '"outcome":"no-match"');
     await runDeniedAttempts(fixture, [

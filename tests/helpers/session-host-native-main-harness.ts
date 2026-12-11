@@ -5,7 +5,7 @@
  *
  * This module owns the owned-PTY driver around the real public Main API
  * (`runSessionHost` in a privately staged candidate package), the pinned real
- * Pi 1.8.0 fixture resolution, bounded scratch staging, and the exact-PID
+ * Pi 1.9.1 fixture resolution, bounded scratch staging, and the exact-PID
  * kernel exit watchers. It is test infrastructure only: no production source,
  * CI, package, docs, or SDK surface changes; no `__test` dependency-injection
  * seam is added to production. The driver's optional `args`/`env` overrides
@@ -422,8 +422,8 @@ export function resolveRuntimePin(t: { skip(message?: string): void }): RuntimeP
     requiredOrSkip(t, "explicit installed Pi package, Node CLI, and version pins are required");
     return undefined;
   }
-  if (expectedVersion !== "1.8.0") {
-    requiredOrSkip(t, "this native Main integration phase pins Pi 1.8.0");
+  if (expectedVersion !== "1.9.1") {
+    requiredOrSkip(t, "this native Main integration phase pins Pi 1.9.1");
     return undefined;
   }
 
@@ -437,7 +437,7 @@ export function resolveRuntimePin(t: { skip(message?: string): void }): RuntimeP
     return undefined;
   }
   if (packageInfo.name !== "@earendil-works/pi-coding-agent" || packageInfo.version !== expectedVersion) {
-    requiredOrSkip(t, "the explicit runtime pin is not the expected @earendil-works/pi-coding-agent 1.8.0 package");
+    requiredOrSkip(t, "the explicit runtime pin is not the expected @earendil-works/pi-coding-agent 1.9.1 package");
     return undefined;
   }
 
@@ -1490,7 +1490,7 @@ export function makeRuntimeEnvironment(
 /** Create one ordinary, fixture-owned Pi agent root shared by every child. */
 export function makeNativeAgentRoot(
   scratchRoot: string,
-  options: { readonly deferredPiTools?: boolean } = {},
+  options: { readonly deferredPiTools?: boolean; readonly seedPostIntroSettings?: boolean } = {},
 ): string {
   const scratch = realpathSync(scratchRoot);
   const agentDir = join(scratch, "native-agent");
@@ -1517,6 +1517,11 @@ export function makeNativeAgentRoot(
     externalAgents: {},
     execution,
   }, undefined, 2));
+  // These witnesses drive ordinary input after startup, not the first-run Radius overlay.
+  // A case with its own native settings owns that complete file instead.
+  if (options.seedPostIntroSettings !== false) {
+    createSetupFile(join(agentDir, "settings.json"), '{"radiusIntroShown":true}\n');
+  }
   return canonicalAgentDir;
 }
 

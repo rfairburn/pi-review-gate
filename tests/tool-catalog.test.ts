@@ -82,16 +82,13 @@ test("GitRead enters the conservative initial subset wherever the durable catalo
   );
 });
 
-test("codemode stays out of the conservative initial subset; deferred setting decides its activity (#224)", () => {
-  // Deferred tools ON (default): even a fully parent-authorized catalog keeps
-  // the tool out of the initial-active set — execute/orchestrate sessions
-  // discover and activate codemode only through tool_search.
+test("new write-mode catalogs preload codemode only when their allowed ceiling contains it (#978)", () => {
   assert.deepEqual(
     defaultExecutorInitialActiveTools(["read", "bash", "codemode", "edit", "write", "ApplyPatch", "SubtasksStart"]),
-    ["read", "bash", "edit", "write", "ApplyPatch", "SubtasksStart"],
+    ["read", "bash", "edit", "write", "ApplyPatch", "SubtasksStart", "codemode"],
   );
-  // The subset never widens on an allowed-but-unadmitted transport name.
-  assert.deepEqual(defaultExecutorInitialActiveTools(["codemode"]), []);
+  assert.deepEqual(defaultExecutorInitialActiveTools(["codemode"]), ["codemode"]);
+  assert.deepEqual(defaultExecutorInitialActiveTools(["read"]), ["read"]);
 });
 
 test("Pi worker catalogs remove orchestrator-only delegation controls without mutating the durable catalog", () => {

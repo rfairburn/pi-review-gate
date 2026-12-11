@@ -1113,6 +1113,8 @@ test("native Pi TUI accepts an exact bracketed image-path answer in its first fr
   const candidate = stageCandidate(root, prerequisites);
   const registry = new ProfileRegistry({ stateRoot: join(root, "profile-state") });
   profile = registry.prepare({ workspace: createWorkspace(root, "question-workspace") });
+  // Start at the regular chat input, not Pi's first-run Radius intro.
+  writeFileSync(join(profile.agentDir, "settings.json"), '{"radiusIntroShown":true}\n', { flag: "wx", mode: 0o600 });
 
   // Zero-model gate config with deferred tools DISABLED (the real-host
   // fixture convention): AskUserQuestion is then launch-active exactly like
@@ -1676,8 +1678,8 @@ test("native Pi fullscreen: the compact shared popup scrolls by keyboard over th
     externalAgents: {},
     execution: { deferredPiTools: false, workerResources: {}, routes: { execute: [], research: [] } },
   }, undefined, 2), { mode: 0o600 });
-  // Pin Pi's own fullscreen renderer for this owned profile.
-  writeFileSync(join(profile.agentDir, "settings.json"), JSON.stringify({ tuiMode: "fullscreen" }, undefined, 2), { mode: 0o600 });
+  // Keep Pi's fullscreen renderer and start after its first-run Radius intro.
+  writeFileSync(join(profile.agentDir, "settings.json"), JSON.stringify({ tuiMode: "fullscreen", radiusIntroShown: true }, undefined, 2), { flag: "wx", mode: 0o600 });
 
   const observerDir = join(root, "observer");
   const observerFile = join(observerDir, "popup.jsonl");

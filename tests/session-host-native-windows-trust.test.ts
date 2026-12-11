@@ -15,7 +15,7 @@ test("the synthetic native agent settings deny ambient project resources instead
   // Pi's resolveProjectTrusted returns false for defaultProjectTrust "never"
   // without showing the interactive trust prompt, so the harness neither trusts
   // nor loads the real user's ambient `.agents/skills` project resources.
-  assert.deepEqual(ownedNativeSettings(), { defaultProjectTrust: "never" });
+  assert.deepEqual(ownedNativeSettings(), { defaultProjectTrust: "never", radiusIntroShown: true });
   assert.equal(Object.hasOwn(ownedNativeSettings(), "defaultProjectTrust"), true);
 });
 

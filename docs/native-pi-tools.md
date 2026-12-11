@@ -13,17 +13,24 @@ mechanics; the semantics originate with
 
 | Session | Deferred tools on (default) | Deferred tools off |
 | --- | --- | --- |
-| Top-level Prefer execution / Prefer orchestrate; execute-kind Pi workers with codemode authorized | `codemode` is not initially active: discovered and loaded through review-gate's `tool_search`, then called on a later turn | ordinary permitted tools, including `codemode`, load without review-gate deferral; native MCP exposure still applies |
+| Top-level Prefer execution / Prefer orchestration; newly admitted execute/in-place Pi workers with codemode authorized | `codemode` is active on the first request, without a `tool_search` call | ordinary permitted tools, including `codemode`, load without review-gate deferral; native MCP exposure still applies |
 | Plan/research sessions; research Pi workers | `codemode` and all MCP tool access are off, regardless of the toggle (the read-only role boundary: no reduced-transport exception, no `readOnlyHint` opt-in, no researcher override) | same |
 
-- **Codemode admission is availability only, and the toggle never widens a
-  role.** At the top level the gate admits `codemode` wherever Pi's registry
-  carries it and no explicit restriction removed it — even with no MCP server at
+- **Preloading never widens a role.** At the top level the gate admits
+  `codemode` wherever Pi's registry carries it and no explicit restriction removed it — even with no MCP server at
   all, and alike for wrapper sessions (which forward arguments unchanged and
   pass no `--tools` value) and manual extension-only launches (`pi -e`). Neither
   a launch selection nor a restored declaration decides admission (#421).
-  Admission is not activation, and switching the toggle never produces a tool
-  the role excludes.
+  The startup loadout includes eligible codemode. The same scoped deny rules as
+  for `edit` apply: `tools.topLevelDeny` blocks primary calls, and
+  `tools.executorDeny` withholds it from newly admitted executor catalogs.
+  Stock Pi 1.9.1 MCP can still advertise a registered codemode wrapper it
+  auto-enables for an MCP server. This does not override a Review Gate denial:
+  the call is blocked before the script runs.
+- **Stock codemode is not a read-only wrapper.** Pi 1.9.1 can save images,
+  spill long output to disk, or append script state to the session without
+  invoking another tool. Disabling write-capable nested tools alone does not
+  make codemode read-only; research leaves the wrapper itself off.
 - **Explicit restrictions are authoritative.**
   `--tools`/`--exclude-tools`/`--no-tools` remove `codemode` and MCP tool names
   from Pi's registry and are never re-added, for the session or any worker. Pi's
@@ -96,6 +103,13 @@ delegated Pi worker. Activation declares the matched schemas for the next model
 call; it never executes the matched operation, and codemode/deferred tools
 remain callable from scripts while inactive exactly as before.
 
+An MCP tool can have a valid input schema that model providers cannot accept
+as a direct declaration, for example a property named `$filter`. A matching
+search reports why it stays undeclared rather than claiming to have loaded it.
+If the session permits both codemode and the MCP tool's script call, the script
+can still use the original schema. This does not change ranking, enable a
+disabled wrapper, or bypass a tool denial.
+
 ## Top-level authority comes from the live registry
 
 Pi restores a resumed (`--continue`), switched, or forked conversation's
@@ -107,10 +121,10 @@ below; it never persists, restores, or infers a tool list from the transcript.
 - Every registered, non-hidden tool Pi currently permits is a discovery
   candidate, within the operating mode and live feature settings (for example
   the YouShouldKnow notice setting and the `tools.topLevelDeny` list; see
-  [Scoped tool denial](#scoped-tool-denial-top-level-and-executor)); `codemode`
-  is no exception. Candidates are listed by the startup inventory and the
-  `tool_search` description and are declared only after `tool_search` loads
-  them; tools already active report as already active.
+  [Scoped tool denial](#scoped-tool-denial-top-level-and-executor)). Candidates
+  not in the initial loadout are listed by the startup inventory and the
+  `tool_search` description and are declared after `tool_search` loads them;
+  tools already active report as already active.
 - Registered is not always declarable. Pi offers no public per-tool
   activatability query, so the inventory lists registered candidates, and
   `tool_search` confirms each activation from Pi's actual active set after
@@ -125,8 +139,8 @@ below; it never persists, restores, or infers a tool list from the transcript.
   the allowlist keeps `tool_search` itself. review-gate does not change Pi's
   policy or `/mcp` exposure to work around a refusal.
 - The role baseline (`read`, `bash`, `powershell`, `edit`, `write`, `grep`,
-  `find`, `ls`, `ApplyPatch`, `SubtasksStart`) is active wherever Pi registers
-  and review-gate authorizes it, regardless of the restored loadout; both shells
+  `find`, `ls`, `ApplyPatch`, `SubtasksStart`, `codemode`) is active wherever
+  Pi registers and review-gate authorizes it, regardless of the restored loadout; both shells
   keep parity when both are authorized. Activity never decides admission or
   auto-loading.
 - Pi registers its builtin `powershell` on every platform, but Pi can run it
@@ -159,7 +173,7 @@ below; it never persists, restores, or infers a tool list from the transcript.
 - Operating-mode changes apply from the next turn. Entering Plan/research
   removes forbidden tools, including loaded ones, while loaded read-only tools
   stay loaded; leaving it rebuilds the loadout from the registry at that moment,
-  so forbidden tools loaded before the switch need `tool_search` again.
+  so tools outside that mode's initial loadout need `tool_search` again.
 
 ## Reconciliation during a running session
 
@@ -187,10 +201,10 @@ within it
 ([Delegated execution](delegated-execution.md#research-task-tool-restriction),
 [Security model](security-model.md#read-only-enforcement)).
 
-- Worker codemode is inherited, never separately granted: the captured catalog carries
-  it exactly when the parent's authorization admitted it, loading follows the same
-  toggle as the top level, and names outside the ceiling — MCP tool names arriving
-  mid-task included — are unreachable by direct and script call alike. Captured names
+- Worker codemode is inherited, never separately granted: if its captured catalog
+  admits it, a new execute/in-place Pi worker starts with it active. Existing
+  captured initial subsets stay intact. Names outside the ceiling — including
+  MCP tools that arrive mid-task — are unreachable by direct and script call alike. Captured names
   remain unavailable while withdrawn or hidden; Pi can restore them only within that
   same ceiling. Native MCP registrations may arrive asynchronously after bootstrap:
   pending names stay unavailable until Pi supplies permitted live metadata, without

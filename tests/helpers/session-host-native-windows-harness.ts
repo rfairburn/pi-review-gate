@@ -263,7 +263,7 @@ export interface NativePtyModule {
 export interface WindowsRuntimePin {
   readonly agentDir: string;
   readonly piExecutable: string;
-  readonly version: "1.8.0";
+  readonly version: "1.9.1";
   readonly nodePath: string;
   readonly pty: NativePtyModule;
   readonly ptyModulePath: string;
@@ -422,7 +422,7 @@ function resolvePiRuntime(agentDirValue: string, piBinValue: string, expectedVer
   agentDir: string;
   piExecutable: string;
 } {
-  if (expectedVersion !== "1.8.0") throw new Error("Windows native Main acceptance requires public Pi 1.8.0");
+  if (expectedVersion !== "1.9.1") throw new Error("Windows native Main acceptance requires public Pi 1.9.1");
   const agentDir = realpathSync(agentDirValue);
   const packageInfo = JSON.parse(readFileSync(join(agentDir, "package.json"), "utf8")) as {
     name?: string;
@@ -646,7 +646,7 @@ export function resolveWindowsRuntime(): WindowsRuntimePin {
     ...candidate,
     agentDir,
     piExecutable,
-    version: "1.8.0",
+    version: "1.9.1",
     nodePath: moduleRoots.nodePath,
     pty: moduleRoots.pty,
     ptyModulePath: moduleRoots.ptyModulePath,
@@ -686,8 +686,9 @@ export function createNativeAgentRoot(root: string): string {
  * directory are untouched; only the task-created synthetic agent root is
  * configured.
  */
-export function ownedNativeSettings(): { defaultProjectTrust: "never" } {
-  return { defaultProjectTrust: "never" };
+export function ownedNativeSettings(): { defaultProjectTrust: "never"; radiusIntroShown: true } {
+  // Native input witnesses start at the ordinary prompt, after Pi's intro.
+  return { defaultProjectTrust: "never", radiusIntroShown: true };
 }
 
 /**

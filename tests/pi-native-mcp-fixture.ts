@@ -407,6 +407,10 @@ export interface NativeMcpFixtureOptions {
 	serverName?: string;
 	/** The `.pi/mcp.json` `exposure` for the fixture server. Default `codemode`. */
 	serverExposure?: FixtureServerExposure;
+	/** Override stock MCP auto-activation to isolate Review Gate's managed selection. */
+	autoEnableCodemode?: boolean;
+	/** Give the echo tool a harmless parameter name that Pi 1.9.1 keeps script-only. */
+	scriptOnlyEchoSchema?: boolean;
 	/**
 	 * Written to `<scratch agent dir>/review-gate.json` for the candidate.
 	 * Defaults to the zero-model enabled config; `null` skips the file.
@@ -954,7 +958,8 @@ export class NativeMcpFixture {
 		const mcpServers = this.options.noMcpServers
 			? {}
 			: { [this.serverName]: this.serverEntryConfig(paths, this.options.serverExposure ?? "codemode") };
-		await writeFile(paths.mcpConfig, `${JSON.stringify({ mcpServers }, null, "\t")}\n`, "utf8");
+		const { autoEnableCodemode } = this.options;
+		await writeFile(paths.mcpConfig, `${JSON.stringify({ mcpServers, autoEnableCodemode }, null, "\t")}\n`, "utf8");
 		const gateConfig = this.options.gateConfig === null ? undefined : this.options.gateConfig ?? ZERO_MODEL_GATE_CONFIG;
 		if (gateConfig !== undefined) {
 			await writeFile(join(piAgentDir, "review-gate.json"), `${JSON.stringify(gateConfig, null, "\t")}\n`, "utf8");
@@ -976,6 +981,7 @@ export class NativeMcpFixture {
 				PRG_FIXTURE_CONTROL_FILE: paths.controlFile,
 				PRG_FIXTURE_GENERATION_FILE: paths.generationFile,
 				PRG_FIXTURE_COUNTER_FILE: paths.counterFile,
+				...(this.options.scriptOnlyEchoSchema ? { PRG_FIXTURE_SCRIPT_ONLY_ECHO_SCHEMA: "1" } : {}),
 			},
 		};
 		return exposure === "codemode" ? common : { ...common, exposure };

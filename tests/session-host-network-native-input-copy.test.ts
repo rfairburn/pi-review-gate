@@ -218,7 +218,7 @@ function stageNetworkFixture(t: TestContext, prefix: string) {
  * Additive and closed: an unlisted release is never admitted, whichever pin the operator
  * or CI states.
  */
-const AUDITED_NATIVE_PI_VERSIONS: readonly string[] = Object.freeze(["1.6.1", "1.7.0", "1.8.0"]);
+const AUDITED_NATIVE_PI_VERSIONS: readonly string[] = Object.freeze(["1.6.1", "1.7.0", "1.8.0", "1.9.1"]);
 
 /** One exact stable `X.Y.Z` and nothing looser: no prefix, whitespace, prerelease or build suffix. */
 function exactStablePiVersion(raw: string): string | undefined {
@@ -249,8 +249,8 @@ function canonicalNativePiVersion(): string | undefined {
  *
  * Selection is explicit and closed: `PI_REVIEW_GATE_EXPECT_PI_VERSION` — the operator pin
  * every other native lane already honours — wins; otherwise the release the canonical CI
- * runtime manifest installs is used. CI requires the exact 1.8.0 pin, while an
- * isolated compatibility run can still require 1.6.1 or 1.7.0 with the same checks. A
+ * runtime manifest installs is used. CI requires the exact 1.9.1 pin, while an
+ * isolated compatibility run can still require 1.6.1, 1.7.0 or 1.8.0 with the same checks. A
  * malformed or unaudited pin is never a silent fallback: the case states that exact reason
  * through the existing skip-or-fail gate, so required-host mode fails on it instead of
  * running a runtime this lane was not audited for.
@@ -286,6 +286,32 @@ function canonicalNativePiVersion(): string | undefined {
  * and the package still declares `bin.pi` as `dist/bundle/cli.js`. The matching peer's
  * `dist/keys.js` now also drops C1 control codepoints during input parsing; that does not
  * touch the copy key table or the selection frames this lane exercises.
+ *
+ * Pi 1.9.1 was audited against 1.8.0 from its own published tarball and the matching
+ * `@earendil-works/pi-tui@1.9.1` tarball. The verified parity is deliberately narrow — the
+ * audited copy-path files, the shipped default key bindings, the startup project-trust
+ * question, the saved-listing runtime, and the copy stack-frame names this lane reads:
+ * `dist/utils/clipboard.js`, `clipboard-command.js` and `wsl.js` are
+ * byte-identical (producer pair, the 100,000-character encoded bound, the clipboard-command
+ * set and the `getNativeClipboard()` probe path); the peer's `dist/tui-alt-screen.js` and
+ * `dist/keys.js` are byte-identical (selection frames and key table), and its `dist/colors.js`
+ * is byte-identical too; `dist/core/keybindings.js` differs only by its keybindings-file
+ * load-error diagnostics (`getLoadError()`), leaving the shipped default table byte-for-byte
+ * the same (`app.message.copy` still Ctrl+X with legacy F7); on the STARTUP path
+ * `dist/modes/interactive/components/trust-selector.js` and `dist/core/project-trust.js` are
+ * byte-identical and still spell the startup project-trust question below; on the SAVED path
+ * `dist/core/session-manager.js` and the public SDK entry (`exports["."]` → `dist/index.js`,
+ * itself byte-identical) are byte-identical, so the saved-catalog still receives the same
+ * `expectedPiVersion` runtime; the interactive-mode bundle chunk keeps the
+ * `_InteractiveMode.handleCopyCommand` alias even though that chunk moved and its contents
+ * changed (`chunk-F5RK6SS3.js` → `chunk-6RC3ZVZ7.js`); and the package still declares
+ * `bin.pi` as `dist/bundle/cli.js`.
+ *
+ * What this audit does NOT claim unchanged: 1.9.1's interactive-mode code itself differs
+ * (`dist/modes/interactive/interactive-mode.js` and therefore the bundle chunk contents),
+ * notably a one-time first-run fullscreen animation that shows an overlay taking focus and
+ * input. That is outside the copy-path parity above. Both disposable profiles start after
+ * that intro; the project-trust selector in the startup leg still starts unanswered.
  */
 function selectAuditedNativePiVersion(): { readonly version: string } | { readonly reason: string } {
   const stated = process.env.PI_REVIEW_GATE_EXPECT_PI_VERSION?.trim();
@@ -946,7 +972,7 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
     // Pi's own default copy-on-select is pinned off so no mouse gesture can copy
     // anything implicitly; the only copy gestures are keystrokes and the command.
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
-      fullscreenCopyOnSelect: false, externalEditor: configuredExternalEditor,
+      fullscreenCopyOnSelect: false, externalEditor: configuredExternalEditor, radiusIntroShown: true,
     }), { mode: 0o600 });
     const args = ["--offline", "--no-context-files", "--no-skills", "--no-themes", "--no-extensions",
       "--extension", fixture, "--tui-mode", "fullscreen"];
@@ -2112,7 +2138,7 @@ test("network viewer input answers the real native startup project-trust selecto
     // case (interception attestation, session_start witness, project canary) derives
     // from it, so no record from another launch can satisfy or mask this one.
     const nonce = `net-trust-${randomUUID()}`;
-    const agentDir = makeNativeAgentRoot(root, { deferredPiTools: false });
+    const agentDir = makeNativeAgentRoot(root, { deferredPiTools: false, seedPostIntroSettings: false });
     const signal = new ChangeSignal();
     // The same shared owned interception the copy case uses; no gesture here copies.
     const { helperLog, preload } = installOwnedClipboardInterception(root, binDir);
@@ -2155,10 +2181,10 @@ module.exports=()=>{};
       NODE_OPTIONS: nodeOptionsRequire(preload), PRG_COPY_LOG: helperLog, PRG_OWNED_BIN: binDir,
       PRG_CLIP_ATTEST: join(attestRoot, nonce), PRG_CLIP_ATTEST_NONCE: nonce,
     };
-    // No project-trust default. Mark this pinned version's changelog already seen
-    // so fresh-install bookkeeping cannot contaminate the trust-persistence check.
+    // No project-trust default. Mark the changelog and Radius intro already seen
+    // so unrelated first-run writes cannot contaminate the trust-persistence check.
     const settingsFile = join(agentDir, "settings.json");
-    const settingsText = JSON.stringify({ fullscreenCopyOnSelect: false, lastChangelogVersion: piVersion }, null, 2);
+    const settingsText = JSON.stringify({ fullscreenCopyOnSelect: false, lastChangelogVersion: piVersion, radiusIntroShown: true }, null, 2);
     writeFileSync(settingsFile, settingsText, { mode: 0o600, flag: "wx" });
     assert.equal(settingsText.includes("defaultProjectTrust"), false,
       "the task-owned synthetic agent settings state no project-trust default in this case");

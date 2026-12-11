@@ -140,8 +140,8 @@ https://github.com/rfairburn/pi-review-gate/issues/345.
   archive. Updating this requirement does not update or restart a running host
   or its sessions. Update Node.js, then restart them.
 - **Pi:** stable Pi 1.0.4 or newer; the managed fallback the launcher provisions
-  and the native UI acceptance fixture are pinned to **1.8.0**, with the
-  matching 1.8.0 TUI dependency. An explicit `--pi-executable` (which never
+  and the native UI acceptance fixture are pinned to **1.9.1**, with the
+  matching 1.9.1 TUI dependency. An explicit `--pi-executable` (which never
   falls back), an npm-global, or a `PATH` Pi still runs that installation under
   the same 1.0.4 floor and the existing precedence. That pin covers only the
   session host's own resolution: the ordinary `pi-review-gate` and
@@ -149,6 +149,9 @@ https://github.com/rfairburn/pi-review-gate/issues/345.
   compaction-recovery Pi children keep using `PATH` `pi` or their configured
   command, and gain no new managed selection or version check.
 - An interactive terminal with both stdin and stdout attached.
+
+On a fresh profile, Pi 1.9.1 can show its own Radius introduction in fullscreen
+mode. Press Escape to dismiss it without signing in and return to normal input.
 
 Start the host with the shipped one-command entry points:
 `./scripts/pi-review-sessions.sh` (macOS/Linux source checkout),
@@ -435,7 +438,7 @@ conversation, and effective in-session state, but no row gets its own saved
 settings copy: the saved Pi configuration in that one directory — settings,
 keybindings, and skills — is shared native configuration that every row reads.
 Pi added the command-line form `--agent-dir <dir>` in 1.7.0 and parses it the
-same way in 1.8.0. It is therefore not accepted as a parent
+same way in 1.9.1. It is therefore not accepted as a parent
 startup argument. It is declined by the same startup guard — before application
 setup and Pi runtime discovery, and again defensively before any child is
 prepared — with a fixed diagnostic that names no directory. That boundary is the
@@ -804,7 +807,7 @@ retries automatically.
 inherited launch options remain shared, but the parent's conversation name and
 startup message/file inputs are not inherited. The supplied title is forwarded
 unchanged to Pi's native session-name API; Pi applies its own persistence
-semantics, including trimming surrounding whitespace on the pinned 1.8.0 runtime.
+semantics, including trimming surrounding whitespace on the pinned 1.9.1 runtime.
 The host does not crop or shorten titles to fit the sidebar, and titles longer than
 the recommendation remain stored in full after Pi's native normalization. The
 prompt is handed unchanged to Pi's public user-message API with prompt-template
@@ -982,7 +985,7 @@ successful open makes the restored child the active Main input owner and focuses
 Main without a second Enter, with the pane still visible. A late listing or
 creation result never takes over a later-opened or dismissed pane.
 
-Type in the Saved search bar to filter this global catalog with the native Pi 1.8.0
+Type in the Saved search bar to filter this global catalog with the native Pi 1.9.1
 `/resume` query grammar: whitespace-separated fuzzy tokens, quoted phrases such
 as `"node cve"`, and case-insensitive regular expressions such as
 `re:node.*cve`. Every token and phrase must match, and different tokens may
@@ -3408,7 +3411,7 @@ under
 #### Isolated manual SSH clipboard comparison
 
 Run these source-checkout steps **on the SSH host**, from the checkout root, in
-the same client terminal for both controls. Set `PI_AGENT` to the installed Pi 1.8.0
+the same client terminal for both controls. Set `PI_AGENT` to the installed Pi 1.9.1
 package directory, not its launcher shim. This creates a disposable home, agent
 directory, workspaces, and an inactive candidate build; it does not use the live
 roster, credentials, or installation. Dependencies must already be installed in
@@ -3514,7 +3517,7 @@ passing result. Synthetic PTY tests do not replace these operator-driven paste c
 ### Inline images and compatibility
 
 Ghostty is the concrete image-display target, not a blanket terminal-graphics
-compatibility promise. The native protocol fixture uses Pi and pi-tui **1.8.0**.
+compatibility promise. The native protocol fixture uses Pi and pi-tui **1.9.1**.
 The hosted Kitty path requires `TERM_PROGRAM=ghostty` and `TERM=xterm-ghostty`,
 with no `TMUX`, `TMUX_PANE`, or `STY` marker. A customized terminal environment
 that does not meet this narrow gate uses text fallback, even if standalone Pi's

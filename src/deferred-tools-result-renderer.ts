@@ -54,6 +54,8 @@ interface SearchOutcome {
   alreadyActive: string[];
   /** Matches Pi's own tool policy declined to declare (not activated, unavailable). */
   refused: string[];
+  /** Matches whose MCP input schemas cannot be declared directly. */
+  scriptOnly: string[];
   /** Matches withheld upstream of this result; absent when not recorded. */
   omitted?: number;
   outcome?: string;
@@ -94,6 +96,8 @@ export const renderDeferredToolResult: DeferredToolResultRenderer = (value, opti
     lines.push({ text: collapsedHeader(outcome, `already active ${outcome.alreadyActive.join(", ")}`), color: "toolTitle", bold: true });
   } else if (outcome.refused.length > 0) {
     lines.push({ text: collapsedHeader(outcome, `not activated ${outcome.refused.join(", ")}`), color: "toolTitle", bold: true });
+  } else if (outcome.scriptOnly.length > 0) {
+    lines.push({ text: collapsedHeader(outcome, "script-only match"), color: "toolTitle", bold: true });
   } else {
     lines.push({ text: collapsedHeader(outcome, "no matches"), color: "toolTitle", bold: true });
   }
@@ -102,6 +106,9 @@ export const renderDeferredToolResult: DeferredToolResultRenderer = (value, opti
   }
   if (outcome.refused.length > 0 && (outcome.activated.length > 0 || outcome.alreadyActive.length > 0)) {
     lines.push({ text: `Not activated by Pi (${outcome.refused.length}): ${outcome.refused.join(", ")}.`, color: "warning" });
+  }
+  if (outcome.scriptOnly.length > 0) {
+    lines.push({ text: `Script-only (use codemode if authorized): ${outcome.scriptOnly.join(", ")}.`, color: "muted" });
   }
   return renderComponent(lines, theme, true);
 };
@@ -155,6 +162,10 @@ export const renderExpandedDeferredToolResult: DeferredToolResultRenderer = (val
   if (outcome.refused.length > 0) {
     lines.push({ text: "Not activated (declined by Pi's tool policy):", color: "warning", bold: true });
     appendNames(lines, outcome.refused);
+  }
+  if (outcome.scriptOnly.length > 0) {
+    lines.push({ text: "Script-only (schema cannot be declared directly; use codemode if authorized):", color: "muted", bold: true });
+    appendNames(lines, outcome.scriptOnly);
   }
   if (outcome.omitted !== undefined) {
     lines.push({ text: `Omitted matches: ${outcome.omitted}`, color: "muted" });
@@ -216,11 +227,12 @@ function decodeOutcome(value: unknown, options: DeferredToolRenderOptions, conte
   const activated = stringArrayField(details, "activated");
   const explicitAlreadyActive = stringArrayField(details, "alreadyActive");
   const refused = stringArrayField(details, "refused");
+  const scriptOnly = stringArrayField(details, "scriptOnly");
   // The legacy fallback (details without an alreadyActive array) never
   // relabels a declined match as already active.
   const alreadyActive = explicitAlreadyActive.length > 0 || Array.isArray(details?.alreadyActive)
     ? explicitAlreadyActive
-    : matched.filter((name) => !activated.includes(name) && !refused.includes(name));
+    : matched.filter((name) => !activated.includes(name) && !refused.includes(name) && !scriptOnly.includes(name));
   const omitted = integerField(details, "omitted");
   const summary = resultText(record);
   const error = record?.isError === true;
@@ -231,8 +243,9 @@ function decodeOutcome(value: unknown, options: DeferredToolRenderOptions, conte
       || Array.isArray(details.activated)
       || Array.isArray(details.alreadyActive)
       || Array.isArray(details.refused)
+      || Array.isArray(details.scriptOnly)
       || outcome !== undefined);
-  return { query, matched, activated, alreadyActive, refused, omitted, outcome, error, partial, summary, known };
+  return { query, matched, activated, alreadyActive, refused, scriptOnly, omitted, outcome, error, partial, summary, known };
 }
 
 function queryFromContext(context: unknown): string | undefined {

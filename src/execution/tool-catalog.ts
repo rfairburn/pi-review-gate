@@ -7,6 +7,7 @@
  * restored or retried task from widening authorization.
  */
 import { GIT_READ_TOOL_NAME } from "../git-read/tool";
+import { CODEMODE_TOOL_NAME } from "../tool-inventory";
 export const EXECUTOR_TOOL_CATALOG_ENV = "PI_REVIEW_GATE_EXECUTOR_TOOL_CATALOG";
 /**
  * Re-exported canonical binding (#279). The definition lives in the pure
@@ -52,16 +53,25 @@ const EXECUTOR_SHELL_TOOLS = ["bash", "powershell"] as const;
  * plan/research operating mode by the deferred-tool manager instead — and
  * execute-kind child catalogs never contain it at all.
  *
- * `codemode` (#224) is deliberately absent from this order even when the
- * authorized parent ceiling carries it: with deferred tools enabled the
- * durable allowed catalog keeps it deferred (execute/orchestrate sessions
- * discover and activate it only through `tool_search`), and read-only
- * research workers do not receive it at all (see RESEARCH_ALLOWED_TOOLS).
- * With deferred tools disabled the ordinary full-active contract applies:
- * an authorized execute catalog starts active including codemode.
+ * `codemode` (#724, which supersedes the #224 deferral) joins the subset
+ * wherever the durable catalog admits it: Pi's stock `model-only` codemode
+ * wrapper becomes an ordinary baseline tool, active from the first request of
+ * a freshly captured write-mode catalog with no `tool_search` step, exactly
+ * like `edit` or `read`. A registered name whose live exposure is native
+ * `codemode`/`deferred` stays outside the declared base under the unchanged
+ * exposure rule (the loader still declares it on search), so this entry adds
+ * no new activation path. Nothing widens here — read-only research workers
+ * never receive it (see RESEARCH_ALLOWED_TOOLS); the executor deny list and
+ * native registry restrictions remove the name from a newly admitted child
+ * ceiling before this filter runs (the primary `topLevelDeny` list instead
+ * narrows the primary role's own active and discovery surfaces and never
+ * narrows a captured executor ceiling), and a deferred-off catalog keeps its
+ * ordinary full-active contract. Durable catalogs that already recorded their
+ * own initial subset keep it verbatim: existing subsets are never migrated.
  */
 export const DEFAULT_EXECUTOR_INITIAL_TOOL_ORDER = [
   "read", ...NATIVE_DISCOVERY_TOOLS, GIT_READ_TOOL_NAME, ...EXECUTOR_SHELL_TOOLS, "edit", "write", "ApplyPatch", "SubtasksStart",
+  CODEMODE_TOOL_NAME,
 ] as const;
 
 export interface ExecutorToolCatalog {

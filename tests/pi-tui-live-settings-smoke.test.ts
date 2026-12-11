@@ -169,6 +169,8 @@ test("live Pi TUI smoke: /review-settings workspace field drives the real native
   await mkdir(binDir, { recursive: true });
   await mkdir(join(docs, "assets"), { recursive: true });
   await writeFile(join(home, ".pi", "agent", "review-gate.json"), "{}\n");
+  // This smoke exercises an already-open editor, not Pi's first-run Radius intro.
+  await writeFile(join(home, ".pi", "agent", "settings.json"), '{"radiusIntroShown":true}\n', { flag: "wx" });
   await writeFile(join(docs, "alpha-smoke.md"), "alpha\n");
   await writeFile(join(docs, "beta-smoke.md"), "beta\n");
   // Workspace-root fixture: only the fd-backed recursive `@` picker can ever

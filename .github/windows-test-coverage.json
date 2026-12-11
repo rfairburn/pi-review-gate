@@ -1401,7 +1401,7 @@
             "PI_REVIEW_GATE_INSTALLED_AGENT": "${{ runner.temp }}\\pi-ui-runtime\\node_modules\\@earendil-works\\pi-coding-agent",
             "PI_REVIEW_GATE_INSTALLED_PI_BIN": "${{ runner.temp }}\\pi-ui-runtime\\node_modules\\.bin",
             "PI_REVIEW_GATE_REQUIRE_PI_HOST": "1",
-            "PI_REVIEW_GATE_EXPECT_PI_VERSION": "1.8.0"
+            "PI_REVIEW_GATE_EXPECT_PI_VERSION": "1.9.1"
           }
         }
       ],

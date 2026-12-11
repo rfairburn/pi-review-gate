@@ -294,7 +294,8 @@ test("compiled candidate reconciles native MCP withdrawal, replacement, calls, a
 
   const rootSearch = await searchTools(fixture, "codemode");
   assert.deepEqual(rootSearch.matched, ["codemode"], "the candidate loader discovers the registered script root");
-  assert.deepEqual(rootSearch.activated, ["codemode"], "tool_search loads the model-facing codemode root");
+  assert.deepEqual(rootSearch.alreadyActive, ["codemode"], "the write-mode baseline already loaded the model-facing codemode root");
+  assert.deepEqual(rootSearch.activated, []);
   assert.ok((await fixture.probeDump()).activeTools?.includes("codemode"),
     "the candidate's loader leaves the root available for the subsequent turn");
 
@@ -481,7 +482,8 @@ test("public native MCP registration is discovered dynamically while a worker ce
 
   const hostRootSearch = await searchTools(host, "codemode");
   assert.deepEqual(hostRootSearch.matched, ["codemode"]);
-  assert.deepEqual(hostRootSearch.activated, ["codemode"]);
+  assert.deepEqual(hostRootSearch.alreadyActive, ["codemode"]);
+  assert.deepEqual(hostRootSearch.activated, []);
   await runCodemode(
     host,
     `return await tools.${lateCounter}({ label: "before-public-unregister" });`,

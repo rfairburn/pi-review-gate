@@ -595,6 +595,13 @@ if os.environ.get("PRG_PTY_CHILD"):
     # Test seam: run an owned non-pi child (e.g. a SIGHUP/SIGTERM-ignoring stub).
     argv = [os.environ["PRG_PTY_CHILD"]]
 else:
+    # The render walks drive Pi's post-startup UI (the fixture command and its
+    # native image output), not Pi's first-run Radius intro. Seeding the
+    # disposable profile the child's HOME points at keeps that intro from
+    # playing and swallowing the walk's keystrokes; this seeded state lives
+    # only in this sandbox and never in a real profile.
+    with open(os.path.join(home, ".pi", "agent", "settings.json"), "w") as handle:
+        handle.write('{"radiusIntroShown":true}\n')
     argv = [os.environ["NODE_BIN"], os.environ["PRG_PI_CLI"],
             "--no-extensions", "--extension", os.environ["PRG_FIXTURE"],
             "--no-session", "--offline", "--no-context-files", "--no-skills", "--no-themes"]

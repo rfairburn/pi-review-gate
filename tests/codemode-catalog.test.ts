@@ -14,11 +14,9 @@ import {
 import { researchGateDecision } from "./helpers/claude-research-gate";
 
 /**
- * Dedicated codemode catalog regression (#224): the tool follows the ordinary
- * existing deferred-tools setting — deferred ON keeps it in the allowed
- * execute/orchestrate ceilings for tool_search activation but never in the
- * conservative initial subset; deferred OFF runs the full-active contract;
- * read-only research catalogs always exclude it, with no special exceptions.
+ * Dedicated codemode catalog regression (#224/#978): newly captured write-mode
+ * ceilings preload eligible codemode with either deferred setting. Existing
+ * frozen initial subsets do not change. Read-only research always excludes it.
  * Unsupported external adapter mappings preserve no authorization widening.
  */
 
@@ -88,23 +86,25 @@ function createSettlingFakeQuery(
   };
 }
 
-test("Pi worker launch catalogs keep authorized codemode deferred, never initial-active (#224)", () => {
+test("Pi workers preload authorized codemode on new admission without changing captured subsets (#978)", () => {
   const authorized = ["read", "bash", "codemode", "SubtasksStart", "SubtasksSteer"];
-  // Deferred tools ON: the durable initial subset is derived through the
-  // conservative order, so the tool stays search-deferred even when launched.
+  // Deferred tools ON: capture a startup subset from the existing ceiling.
   const worker = createPiWorkerToolCatalog(
     createExecutorToolCatalog(authorized, defaultExecutorInitialActiveTools(authorized)),
   );
-  // The tool stays launchable in the allowed ceiling: the existing Pi adapter
-  // derives --tools from exactly this set, so tool_search activation works
-  // with no adapter change; delegation controls alone are stripped, and
-  // recursive delegation stays unregistered.
-  assert.deepEqual(worker.initialActiveTools, ["read", "bash"]);
+  // The Pi adapter still derives --tools from that ceiling; recursive
+  // delegation is never registered by the worker.
+  assert.deepEqual(worker.initialActiveTools, ["read", "bash", "codemode"]);
   assert.equal(worker.allowedToolCatalog.includes("codemode"), true);
   const launchTools = [...new Set([...worker.allowedToolCatalog, DEFERRED_TOOL_SEARCH_NAME])];
   assert.equal(launchTools.includes("codemode"), true);
   assert.equal(launchTools.includes("SubtasksStart"), false);
   assert.equal(launchTools.includes("SubtasksSteer"), false);
+
+  const previouslyCaptured = createExecutorToolCatalog(authorized, ["read", "bash"]);
+  const continued = createPiWorkerToolCatalog(previouslyCaptured);
+  assert.equal(continued.allowedToolCatalog.includes("codemode"), true);
+  assert.deepEqual(continued.initialActiveTools, ["read", "bash"], "a continuation keeps the earlier initial subset");
 
   // Deferred tools OFF: the ordinary full-active contract includes the
   // authorized tool with no exception.

@@ -373,7 +373,9 @@ function findSearchDetails(value: unknown): Record<string, unknown> | undefined 
 }
 
 test("#421 top-level discovery follows the live registry across fresh start, Plan/research round trips, and registry changes", { timeout: 600_000 }, async (t) => {
-  const fixture = await startFixture(t, { serverExposure: "codemode", wrapperDefault: true });
+  // Isolate Review Gate's active set in this test. The native policy test
+  // separately leaves MCP auto-enable on and observes execution denial.
+  const fixture = await startFixture(t, { serverExposure: "codemode", wrapperDefault: true, autoEnableCodemode: false });
   if (!fixture) return;
   const echo = mcpToolName(fixture.serverName, "echo");
   const echoSecond = mcpToolName(fixture.serverName, "echo_second");
@@ -385,8 +387,8 @@ test("#421 top-level discovery follows the live registry across fresh start, Pla
   // Fresh session: the baseline is declared; every other permitted family is
   // a deferred discovery candidate on both discovery surfaces.
   const fresh = await observe(fixture);
-  assertDeclared(fresh, EXECUTE_BASELINE, "fresh execute");
-  assertDiscoverable(fresh, [...DEFERRED_FAMILIES, "codemode", echo, counter], "fresh execute");
+  assertDeclared(fresh, [...EXECUTE_BASELINE, "codemode"], "fresh execute");
+  assertDiscoverable(fresh, [...DEFERRED_FAMILIES, echo, counter], "fresh execute");
 
   // Deferred exact searches across families activate; an already-active
   // exact search reports already-active without changing the contract.
@@ -428,8 +430,8 @@ test("#421 top-level discovery follows the live registry across fresh start, Pla
   // resurrected, new permitted names are discoverable, withdrawn ones are not.
   await setMode(fixture, "Prefer execution");
   const back = await observe(fixture);
-  assertDeclared(back, EXECUTE_BASELINE, "back to execute");
-  assertDiscoverable(back, ["AskUserQuestion", "ShellStart", "codemode", echoSecond, counter, lateEcho, MODEL_ONLY_TOOL], "back to execute");
+  assertDeclared(back, [...EXECUTE_BASELINE, "codemode"], "back to execute");
+  assertDiscoverable(back, ["AskUserQuestion", "ShellStart", echoSecond, counter, lateEcho, MODEL_ONLY_TOOL], "back to execute");
   assertAbsent(back, [echo], "withdrawn MCP tool");
   assert.deepEqual((await search(fixture, echo)).matched, [], "the withdrawn name is not discoverable");
   const newLoad = await search(fixture, `${echoSecond} ${lateEcho} ${MODEL_ONLY_TOOL}`);
@@ -440,7 +442,7 @@ test("#421 top-level discovery follows the live registry across fresh start, Pla
 });
 
 test("#421 a --continue restart re-derives discovery from the live registry, including a resumed Plan/research transcript", { timeout: 600_000 }, async (t) => {
-  const fixture = await startFixture(t, { serverExposure: "codemode", wrapperDefault: true });
+  const fixture = await startFixture(t, { serverExposure: "codemode", wrapperDefault: true, autoEnableCodemode: false });
   if (!fixture) return;
   const echo = mcpToolName(fixture.serverName, "echo");
   const counter = mcpToolName(fixture.serverName, "counter");
@@ -455,8 +457,8 @@ test("#421 a --continue restart re-derives discovery from the live registry, inc
   await fixture.respawn(["--continue"]);
   await fixture.waitForRegisteredTools([echo, counter]);
   const resumed = await observe(fixture);
-  assertDeclared(resumed, EXECUTE_BASELINE, "resumed execute");
-  assertDiscoverable(resumed, [...DEFERRED_FAMILIES.filter((name) => name !== "WebFetch"), "codemode", echo, counter], "resumed execute");
+  assertDeclared(resumed, [...EXECUTE_BASELINE, "codemode"], "resumed execute");
+  assertDiscoverable(resumed, [...DEFERRED_FAMILIES.filter((name) => name !== "WebFetch"), echo, counter], "resumed execute");
   const familySearch = await search(fixture, "AskUserQuestion ShellStart WebSearch BrowserClick YouShouldKnow");
   assert.deepEqual([...familySearch.activated].sort(), ["AskUserQuestion", "BrowserClick", "ShellStart", "WebSearch", "YouShouldKnow"]);
 
@@ -472,8 +474,8 @@ test("#421 a --continue restart re-derives discovery from the live registry, inc
   assertAbsent(resumedPlan, [...WRITE_CAPABLE, "AskUserQuestion", "codemode", echo], "resumed plan/research");
   await setMode(fixture, "Prefer orchestration");
   const resumedBack = await observe(fixture);
-  assertDeclared(resumedBack, EXECUTE_BASELINE, "plan transcript resumed then orchestrate");
-  assertDiscoverable(resumedBack, [...DEFERRED_FAMILIES.filter((name) => name !== "WebFetch"), "codemode", echo, counter], "plan transcript resumed then orchestrate");
+  assertDeclared(resumedBack, [...EXECUTE_BASELINE, "codemode"], "plan transcript resumed then orchestrate");
+  assertDiscoverable(resumedBack, [...DEFERRED_FAMILIES.filter((name) => name !== "WebFetch"), echo, counter], "plan transcript resumed then orchestrate");
   assert.deepEqual((await search(fixture, `ShellStart ${echo}`)).activated.sort(), ["ShellStart", echo].sort());
 });
 
@@ -542,7 +544,7 @@ test("#421 manual codemode follows the live registry; Pi's native powershell fol
   // only; on --continue it restores the transcript's declarations instead.
   // Neither Pi's own selection nor a restored declaration authorizes the
   // builtin on a host that cannot run it.
-  const fixture = await startFixture(t, { serverExposure: "codemode", agentSettings: { defaultTools: ["+codemode", "+powershell"] } });
+  const fixture = await startFixture(t, { serverExposure: "codemode", autoEnableCodemode: false, agentSettings: { defaultTools: ["+codemode", "+powershell"] } });
   if (!fixture) return;
   const echo = mcpToolName(fixture.serverName, "echo");
   const registered = await fixture.waitForRegisteredTools([echo, "powershell"]);
@@ -561,7 +563,7 @@ test("#421 manual codemode follows the live registry; Pi's native powershell fol
   };
 
   const fresh = await observe(fixture);
-  assertDiscoverable(fresh, ["codemode"], "fresh manual launch");
+  assertDeclared(fresh, ["codemode"], "fresh manual launch");
   assertShells(fresh, "fresh manual launch");
   if (!nativePowerShell) {
     const shellSearch = await search(fixture, "powershell");
@@ -575,25 +577,25 @@ test("#421 manual codemode follows the live registry; Pi's native powershell fol
   await fixture.respawn(["--continue"]);
   await fixture.waitForRegisteredTools([echo]);
   assertAbsent(await observe(fixture), ["codemode", "bash", "powershell"], "resumed plan/research");
-  // Resumed from a transcript lacking codemode's declaration, the currently
-  // registered codemode is a candidate again in a write-capable mode, and the
-  // shells are rebuilt from the live registry and host support.
+  // The write-mode baseline is rebuilt from the live registry after resuming a
+  // transcript that did not declare codemode.
   await setMode(fixture, "Prefer execution");
   const resumed = await observe(fixture);
-  assertDiscoverable(resumed, ["codemode", echo], "resumed without a codemode declaration");
+  assertDeclared(resumed, ["codemode"], "resumed without a codemode declaration");
+  assertDiscoverable(resumed, [echo], "resumed without a codemode declaration");
   assertShells(resumed, "resumed without a codemode declaration");
 
-  // Stale declarations: load codemode, then resume a transcript that declares
-  // it. Restored activity is not auto-loading: it is a candidate again.
+  // Search reports the already-active write-mode baseline. Resume that
+  // transcript to check that native exclusions remain authoritative below.
   const loaded = await search(fixture, "codemode powershell");
-  assert.deepEqual(loaded.activated, ["codemode"]);
-  if (nativePowerShell) assert.deepEqual(loaded.alreadyActive, ["powershell"]);
-  else assert.ok(!loaded.matched.includes("powershell"), "the unsupported native builtin never activates");
+  assert.deepEqual(loaded.activated, []);
+  assert.deepEqual([...loaded.alreadyActive].sort(), nativePowerShell ? ["codemode", "powershell"] : ["codemode"]);
+  if (!nativePowerShell) assert.ok(!loaded.matched.includes("powershell"), "the unsupported native builtin never activates");
   assertDeclared(await observe(fixture), ["codemode"], "loaded");
   await fixture.respawn(["--continue"]);
   await fixture.waitForRegisteredTools([echo]);
   const resumedStale = await observe(fixture);
-  assertDiscoverable(resumedStale, ["codemode"], "resumed with stale declarations");
+  assertDeclared(resumedStale, ["codemode"], "resumed with stale declarations");
   assertShells(resumedStale, "resumed with stale declarations");
 
   // The inverse: the same declaring transcript resumed under an explicit
@@ -618,11 +620,10 @@ test("#421 native /mcp enablement stays Pi-owned across mode transitions and ses
   const settingsExisted = existsSync(agentSettings);
 
   // Deferred-exposure MCP tools are candidates, never auto-declared; the
-  // codemode script channel reaches them without declaration once codemode
-  // itself is loaded through tool_search.
+  // preloaded codemode script channel reaches them without declaring them.
   const start = await observe(fixture);
-  assertDiscoverable(start, [echo, counter, "codemode"], "enabled server");
-  assert.deepEqual((await search(fixture, "codemode")).activated, ["codemode"]);
+  assertDeclared(start, ["codemode"], "enabled server");
+  assertDiscoverable(start, [echo, counter], "enabled server");
   const counterBefore = await fixture.readCounter();
   const script = await runTurn(fixture, [
     { codemode: `return JSON.stringify(await tools.${counter}({ label: "live-authority" }));` },

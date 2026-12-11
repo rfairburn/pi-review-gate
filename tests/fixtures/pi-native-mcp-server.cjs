@@ -52,6 +52,7 @@ const EVENT_LOG = process.env.PRG_FIXTURE_EVENT_LOG;
 const CONTROL_FILE = process.env.PRG_FIXTURE_CONTROL_FILE;
 const GENERATION_FILE = process.env.PRG_FIXTURE_GENERATION_FILE;
 const COUNTER_FILE = process.env.PRG_FIXTURE_COUNTER_FILE;
+const ECHO_PROPERTY = process.env.PRG_FIXTURE_SCRIPT_ONLY_ECHO_SCHEMA === '1' ? '$fixture' : 'message';
 
 function fail(message) {
 	// Never write to stdout (it is protocol traffic); stderr is where Pi
@@ -95,8 +96,8 @@ function toolList(generation) {
 				+ 'Returns the fixture text it received. Holds no project data and sends nothing anywhere.',
 			inputSchema: {
 				type: 'object',
-				properties: { message: { type: 'string', description: 'Fixture text to echo back.' } },
-				required: ['message'],
+				properties: { [ECHO_PROPERTY]: { type: 'string', description: 'Fixture text to echo back.' } },
+				required: [ECHO_PROPERTY],
 				additionalProperties: false,
 			},
 			annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -145,7 +146,7 @@ function handleToolCall(tool, args, requestId) {
 		};
 	}
 	// echo / echo_second: the message is caller-provided fixture text only.
-	const message = typeof args.message === 'string' ? args.message : '';
+	const message = typeof args[ECHO_PROPERTY] === 'string' ? args[ECHO_PROPERTY] : '';
 	log('tool_result', { id: requestId, tool, messageChars: message.length });
 	return {
 		content: [{ type: 'text', text: `echo:${message}` }],

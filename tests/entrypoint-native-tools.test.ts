@@ -235,7 +235,7 @@ function nativeDefinitions(options: { codemode?: boolean; mcp?: boolean } = {}):
     ...(options.codemode === false ? [] : [{
       name: "codemode",
       description: "Run code that calls tools.",
-      exposure: "codemode",
+      exposure: "model-only", // Pi's root wrapper, not a script-callable MCP callee.
     }]),
     { name: "NativeDeferred", description: "Native deferred callee.", exposure: "deferred" },
     { name: "ModelOnly", description: "A model-only tool.", exposure: "model-only" },
@@ -264,21 +264,20 @@ test("wrapper codemode intent is consumed synchronously and composes primary dir
     await startSession(runtime);
 
     assert.ok(runtime.definitions.has("tool_search"), "the authorized loader was registered");
-    assert.ok(runtime.definitions.get("tool_search")?.description?.includes("codemode"),
-      "wrapper default makes an inactive registered codemode searchable");
-    assert.equal(runtime.activeTools().includes("codemode"), false, "wrapper default does not promote codemode into the direct active set");
+    assert.doesNotMatch(runtime.definitions.get("tool_search")?.description ?? "", /\bcodemode\b/,
+      "a registered codemode wrapper preloads like other baseline tools");
+    assert.equal(runtime.activeTools().includes("codemode"), true, "codemode is active without a search");
     assert.equal(runtime.activeTools().includes("NativeDeferred"), false);
 
     const codemodeSearch = await searchTool(runtime)("search-code", { query: "codemode" });
-    assert.deepEqual((codemodeSearch.details as { activated: string[] }).activated, ["codemode"]);
-    assert.equal(runtime.activeTools().includes("codemode"), true, "the loader declares the authorized codemode exposure");
+    assert.deepEqual((codemodeSearch.details as { alreadyActive: string[] }).alreadyActive, ["codemode"]);
 
     // Model-only tools may be loaded for model use, but are never script
     // callees. Deferred native exposure remains nested-callable while inactive.
     const modelOnlySearch = await searchTool(runtime)("load-model-only", { query: "ModelOnly" });
     assert.deepEqual((modelOnlySearch.details as { activated: string[] }).activated, ["ModelOnly"]);
     const parent = await submitModelCall(runtime, "codemode", "active-code", { code: "await tools.NativeDeferred({}); await tools.ModelOnly({})" });
-    assert.equal(parent?.block, undefined, "the loader-declared codemode call is allowed");
+    assert.equal(parent?.block, undefined, "the baseline codemode call is allowed");
     const deferredChild = await submitNestedCall(runtime, "active-code", "NativeDeferred", "active-code/1", {});
     assert.equal(deferredChild?.block, undefined, "registered deferred callees may run nested while inactive");
     assert.equal(runtime.activeTools().includes("NativeDeferred"), false, "nested native reachability never promotes a direct declaration");
@@ -305,8 +304,8 @@ test("primary wrapper codemode intent survives module reload and a replaced sess
     await activate(initial.pi);
     assert.equal(process.env[CODEMODE_DEFAULT_ENV], undefined);
     await startSession(initial);
-    assert.ok(initial.definitions.get("tool_search")?.description?.includes("codemode"));
-    assert.equal(initial.activeTools().includes("codemode"), false);
+    assert.doesNotMatch(initial.definitions.get("tool_search")?.description ?? "", /\bcodemode\b/);
+    assert.equal(initial.activeTools().includes("codemode"), true);
 
     await initial.fire("session_shutdown", initial.context);
     const replacement = new NativeToolRuntime(nextCwd, nativeDefinitions(), ["read"]);
@@ -315,20 +314,17 @@ test("primary wrapper codemode intent survives module reload and a replaced sess
     await reloadedActivate(replacement.pi);
     await startSession(replacement);
 
-    assert.ok(replacement.definitions.get("tool_search")?.description?.includes("codemode"),
-      "the process-local primary default rebuilds discovery under the replacement manager identity");
-    assert.equal(replacement.activeTools().includes("codemode"), false,
-      "retaining wrapper intent does not change native codemode's initial selection");
-    const result = await searchTool(replacement)("replacement-codemode", { query: "codemode" });
-    assert.deepEqual((result.details as { activated: string[] }).activated, ["codemode"]);
+    assert.doesNotMatch(replacement.definitions.get("tool_search")?.description ?? "", /\bcodemode\b/);
     assert.equal(replacement.activeTools().includes("codemode"), true,
-      "the loader declares the wrapper-authorized codemode under the replacement identity");
+      "the replacement manager preloads the registered codemode wrapper without the marker");
+    const result = await searchTool(replacement)("replacement-codemode", { query: "codemode" });
+    assert.deepEqual((result.details as { alreadyActive: string[] }).alreadyActive, ["codemode"]);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
 });
 
-test("#421 a manual primary activation admits a registered codemode as a deferred candidate from the live registry", async () => {
+test("#421 a manual primary activation preloads registered codemode from the live registry", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-review-native-tools-manual-"));
   try {
     await writeConfig(cwd);
@@ -336,12 +332,11 @@ test("#421 a manual primary activation admits a registered codemode as a deferre
     await activate(runtime.pi);
     await startSession(runtime);
 
-    // No wrapper marker and no active declaration: registry presence alone
-    // makes codemode a candidate; it is never auto-declared.
-    assert.match(runtime.definitions.get("tool_search")?.description ?? "", /codemode/);
-    assert.equal(runtime.activeTools().includes("codemode"), false);
+    // No wrapper marker and no prior active declaration are needed.
+    assert.doesNotMatch(runtime.definitions.get("tool_search")?.description ?? "", /\bcodemode\b/);
+    assert.equal(runtime.activeTools().includes("codemode"), true);
     const result = await searchTool(runtime)("manual-codemode", { query: "codemode" });
-    assert.deepEqual((result.details as { activated: string[] }).activated, ["codemode"]);
+    assert.deepEqual((result.details as { alreadyActive: string[] }).alreadyActive, ["codemode"]);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -647,8 +642,8 @@ test("executor activation consumes the launcher codemode marker and keeps its fi
     await startSession(primary);
     // #421: the primary's codemode admission follows its own live registry,
     // never a marker (consumed or not).
-    assert.match(primary.definitions.get("tool_search")?.description ?? "", /codemode/);
-    assert.equal(primary.activeTools().includes("codemode"), false);
+    assert.doesNotMatch(primary.definitions.get("tool_search")?.description ?? "", /\bcodemode\b/);
+    assert.equal(primary.activeTools().includes("codemode"), true);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

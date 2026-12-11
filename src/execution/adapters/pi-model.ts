@@ -800,6 +800,17 @@ export class PiExecutorAdapter implements ExecutorAdapter {
       // pre-background settlement is exactly the evidence that must not be
       // handed off on its own.
       let backgroundInspectionFloor = 0;
+      // #971: the highest blocked-settlement ordinal the post-background
+      // inspection decision has already been armed for. The latch above is armed
+      // from the loop's own readiness samples, so a run whose last job cleared
+      // while its first post-settlement state probe was in flight never observes
+      // a running group and never arms it — while the child did publish a
+      // settlement that readiness was still blocking, which is exactly the
+      // pre-clear text that must not be handed off. The loop carries that
+      // recorded obligation instead, and compares it with the ordinal it already
+      // carried, so a discharged obligation is never re-armed on the same
+      // evidence while a genuinely newer blocked settlement still is.
+      let blockedSettlementInspectionCarried = 0;
       const clearInspectionAfterAutomaticSettlement = (): void => {
         // The first final settlement after an accepted steer answers that
         // delivery; it inspected nothing about the background idle transition,
@@ -825,6 +836,27 @@ export class PiExecutorAdapter implements ExecutorAdapter {
         || rpc.turnInProgress
         || (steerSettlesAfter !== undefined && rpc.settledGeneration <= steerSettlesAfter);
       for (;;) {
+        // #971: carry a settlement the child published while a job still held
+        // readiness into the inspection latch even when this run never observed
+        // that group running. The existing discharge paths — a qualifying
+        // automatic post-background settlement or the adapter's own
+        // authenticated inspection turn — are the only things that clear it, the
+        // same as for a latch a running group armed directly.
+        const blockedSettlement = rpc.lastFinalSettledWhileBackgroundBlocked;
+        if (blockedSettlement > blockedSettlementInspectionCarried) {
+          blockedSettlementInspectionCarried = blockedSettlement;
+          backgroundInspectionFloor = Math.max(backgroundInspectionFloor, blockedSettlement);
+          backgroundInspectionPending = true;
+          // The executor's own wake turn can settle in the very window the held
+          // probe covered and already be authenticated by the settlement wait
+          // that preceded this snapshot. That settlement is post-clear evidence,
+          // so the ordinary discharge applies here too: carrying the older
+          // blocked ordinal must not demand an inspection turn for an idle
+          // transition that a newer authenticated settlement already answered,
+          // and the same check covers a retry whose blocked ordinal was already
+          // passed by the settlement the preceding wait acknowledged.
+          clearInspectionAfterAutomaticSettlement();
+        }
         const background = backgroundReadiness.snapshot();
         if (background.unverifiable.length > 0) {
           throw new Error(

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 // Focused regressions for the CI-only full-suite diagnostics used by the Linux
 // `Full test suite` step in .github/workflows/ci.yml: the per-test-file
@@ -29,7 +30,12 @@ const reporterModule = require(reporterPath) as ProgressModule;
 const CI_SHAPE_ARGS = [
   "--test-concurrency=4",
   "--test-reporter=spec",
-  `--test-reporter=${reporterPath}`,
+  // The runner resolves the reporter module through the ESM loader, which
+  // reads a native absolute path like C:\... as a drive-letter URL scheme
+  // and aborts the whole child before any test starts (exit 7). A file: URL
+  // is the identical specifier on POSIX and Windows; the direct require of
+  // reporterPath above and production CI's relative path stay as they are.
+  `--test-reporter=${pathToFileURL(reporterPath).href}`,
   "--test-reporter-destination=stdout",
   "--test-reporter-destination=stderr",
 ];

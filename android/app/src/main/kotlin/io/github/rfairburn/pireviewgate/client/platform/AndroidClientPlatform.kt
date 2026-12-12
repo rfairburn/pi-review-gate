@@ -15,6 +15,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import io.github.rfairburn.pireviewgate.core.client.connection.CommittedPromptValidator
 import io.github.rfairburn.pireviewgate.core.client.connection.HostConnectionRegistry
+import io.github.rfairburn.pireviewgate.core.client.connection.HostRouteDirectory
 import io.github.rfairburn.pireviewgate.core.client.connection.NetworkAccessAdmission
 import io.github.rfairburn.pireviewgate.core.client.platform.CachedLocalNetworkAdmission
 import io.github.rfairburn.pireviewgate.core.client.platform.ClientDeviceVisibility
@@ -50,6 +51,13 @@ public class AndroidClientPlatform private constructor(
      */
     public val registry: HostConnectionRegistry,
 ) {
+    /**
+     * The registry's hosts with relayed origins folded in, deduplicated by exact
+     * origin identity. Consumers observe hosts and channels here; host commands
+     * (connect, disconnect, add, remove, settings, consent) stay on [registry].
+     */
+    public val hosts: HostRouteDirectory = HostRouteDirectory(registry)
+
     internal val foreground = ClientForegroundBinding { registry.setForeground(it) }
     private var disposed = false
     private var receiverRegistered = false
@@ -143,6 +151,7 @@ public class AndroidClientPlatform private constructor(
             foreground.close()
         } finally {
             try {
+                hosts.close()
                 registry.close()
             } finally {
                 if (receiverRegistered) {
@@ -183,6 +192,7 @@ public class AndroidClientPlatform private constructor(
                 // Core defaults to foreground: fence it before startup can schedule work.
                 registry.setForeground(false)
                 platform.readApplicationGrant()
+                platform.hosts.start()
                 registry.start()
                 app.registerReceiver(
                     platform.screenReceiver,
@@ -196,6 +206,7 @@ public class AndroidClientPlatform private constructor(
                 platform.receiverRegistered = true
                 return platform
             } catch (error: Throwable) {
+                platform.hosts.close()
                 registry.close()
                 throw error
             }

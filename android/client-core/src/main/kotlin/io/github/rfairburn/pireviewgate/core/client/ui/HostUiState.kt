@@ -1,6 +1,9 @@
 package io.github.rfairburn.pireviewgate.core.client.ui
 
 import io.github.rfairburn.pireviewgate.core.hosts.ConfiguredHost
+import io.github.rfairburn.pireviewgate.core.hosts.Endpoint
+import io.github.rfairburn.pireviewgate.core.hosts.HostId
+import io.github.rfairburn.pireviewgate.core.hosts.HostLabel
 import io.github.rfairburn.pireviewgate.core.client.roster.NativeCatalogScope
 import io.github.rfairburn.pireviewgate.core.permissions.LocalNetworkRequestToken
 import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliTarget
@@ -153,11 +156,49 @@ public enum class SavedPolicyStatus {
 }
 
 /**
+ * The identity facts of one host entry as the UI shows it.
+ *
+ * A saved host carries its [ConfiguredHost] facts unchanged, and [saved] returns
+ * that association. A relay-only origin has no saved association and no address:
+ * [endpoint] is null, [saved] is null, and no address-based action exists for it.
+ */
+public data class HostEntryIdentity(
+    val id: HostId,
+    val label: HostLabel,
+    val endpoint: Endpoint?,
+    val previouslyConnected: Boolean = false,
+    val reconnectSuppressed: Boolean = false,
+) {
+    /** The saved association, or null for a relay-only origin. */
+    public val saved: ConfiguredHost?
+        get() = endpoint?.let { ConfiguredHost(id, label, it, previouslyConnected, reconnectSuppressed) }
+
+    public companion object {
+        public fun of(host: ConfiguredHost): HostEntryIdentity =
+            HostEntryIdentity(host.id, host.label, host.endpoint, host.previouslyConnected, host.reconnectSuppressed)
+    }
+}
+
+/**
+ * How one entry is currently reached through a relay. [viaLabel] names the
+ * directly connected coordinator — a secondary hint, never the host's name.
+ * [originFingerprint] is display-only proof text of the exact origin identity.
+ */
+public data class HostRelayUi(
+    public val viaLabel: String,
+    public val originFingerprint: String,
+)
+
+/**
  * One host's complete view state.
  *
- * [host] is the saved association itself — the same [ConfiguredHost] the durable
- * catalog holds, so label, endpoint, connection history, and reconnect suppression
- * are never copied into a second mutable store.
+ * [host] carries the saved association's facts unchanged — the same values the
+ * durable catalog holds, so label, endpoint, connection history, and reconnect
+ * suppression are never copied into a second mutable store — or, for a
+ * relay-only origin, its stable local id and display name with no endpoint.
+ *
+ * [relay] is non-null while the entry is served through a relay: always for a
+ * relay-only origin, and for a saved host only while its direct route is down.
  *
  * [roster] is `null` while this host has never produced a complete snapshot. That
  * is deliberately distinct from a snapshot whose [RosterSnapshot.rows] is empty,
@@ -177,7 +218,7 @@ public enum class SavedPolicyStatus {
  * composition or resume.
  */
 public data class HostUiState(
-    public val host: ConfiguredHost,
+    public val host: HostEntryIdentity,
     public val connection: HostConnectionState = HostConnectionState.DISCONNECTED,
     public val roster: RosterSnapshot? = null,
     public val capabilities: HostCapabilities = HostCapabilities.UNKNOWN,
@@ -197,7 +238,47 @@ public data class HostUiState(
     public val serverFingerprint: String? = null,
     public val noticeText: String? = null,
     public val pendingConnectToken: LocalNetworkRequestToken? = null,
+    public val relay: HostRelayUi? = null,
+    /**
+     * The saved host's own direct-route state while [connection] reports relayed
+     * reachability; null when [connection] already is the direct state.
+     */
+    public val directConnection: HostConnectionState? = null,
 ) {
+    /** A saved host's view state; every field keeps its usual meaning. */
+    public constructor(
+        host: ConfiguredHost,
+        connection: HostConnectionState = HostConnectionState.DISCONNECTED,
+        roster: RosterSnapshot? = null,
+        capabilities: HostCapabilities = HostCapabilities.UNKNOWN,
+        savedPolicy: SavedPolicyStatus = SavedPolicyStatus.UNKNOWN,
+        nativeCliTargets: List<NativeCliTarget>? = null,
+        nativeCatalogScope: NativeCatalogScope? = null,
+        serverFingerprint: String? = null,
+        noticeText: String? = null,
+        pendingConnectToken: LocalNetworkRequestToken? = null,
+    ) : this(
+        HostEntryIdentity.of(host), connection, roster, capabilities, savedPolicy, nativeCliTargets,
+        nativeCatalogScope, serverFingerprint, noticeText, pendingConnectToken, null,
+    )
+
+    /** True for an advertised origin with no saved association or address. */
+    public val relayOnly: Boolean get() = host.endpoint == null
+
+    /**
+     * True only while this saved host's direct route is connected. Direct Connect and
+     * Disconnect follow this fact, never relayed reachability.
+     */
+    public val directConnected: Boolean
+        get() = !relayOnly && (directConnection ?: connection) == HostConnectionState.CONNECTED
+
+    /**
+     * Secondary locator text: the saved endpoint, or the relay hint for an origin
+     * with no address. It never invents an address.
+     */
+    public val locatorText: String
+        get() = host.endpoint?.displayText() ?: "via " + (relay?.viaLabel?.takeIf { it.isNotEmpty() } ?: "relay")
+
     /** Rows this host currently contributes to the unified list; none when unknown. */
     public val rows: List<SessionUiState> get() = roster?.rows ?: emptyList()
 

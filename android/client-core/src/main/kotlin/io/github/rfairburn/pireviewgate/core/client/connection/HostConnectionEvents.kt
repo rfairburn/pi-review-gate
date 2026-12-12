@@ -3,6 +3,7 @@ package io.github.rfairburn.pireviewgate.core.client.connection
 import io.github.rfairburn.pireviewgate.core.hosts.Endpoint
 import io.github.rfairburn.pireviewgate.core.hosts.HostId
 import io.github.rfairburn.pireviewgate.core.transport.PeerByteChannel
+import io.github.rfairburn.pireviewgate.core.transport.PeerRouteSession
 
 /**
  * One authenticated application channel this side just opened.
@@ -20,17 +21,24 @@ import io.github.rfairburn.pireviewgate.core.transport.PeerByteChannel
  */
 public class HostAppChannel internal constructor(
     public val hostId: HostId,
-    public val endpoint: Endpoint,
+    /** The saved endpoint, or null for a relay-only origin that has none. */
+    public val endpoint: Endpoint?,
     public val generation: Long,
     public val peerFingerprint: String,
     /** The live channel. Bytes only: it carries no permission or capability. */
     public val channel: PeerByteChannel,
+    /**
+     * The route session of a direct connection that negotiated the routes
+     * protocol, or null. Only the route directory consumes it; it never reads
+     * [channel].
+     */
+    public val routes: PeerRouteSession? = null,
 )
 
 /** One deliberate content-lane channel opened on an already connected host. */
 public class HostContentChannel internal constructor(
     public val hostId: HostId,
-    public val endpoint: Endpoint,
+    public val endpoint: Endpoint?,
     public val generation: Long,
     public val peerFingerprint: String,
     public val channel: PeerByteChannel,
@@ -40,7 +48,7 @@ public class HostContentChannel internal constructor(
 @ConsistentCopyVisibility
 public data class HostChannelLost internal constructor(
     public val hostId: HostId,
-    public val endpoint: Endpoint,
+    public val endpoint: Endpoint?,
     /** The epoch the channel belonged to. */
     public val generation: Long,
     public val reason: HostConnectionReason,

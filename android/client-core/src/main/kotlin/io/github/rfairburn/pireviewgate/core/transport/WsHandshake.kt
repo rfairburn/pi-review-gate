@@ -6,8 +6,9 @@ import java.util.Base64
 /**
  * The fixed `GET /app` WebSocket upgrade and its strict response validation.
  *
- * Exactly one subprotocol is offered, for exactly one lane. No extension header
- * is ever offered, because accepting an extension would let the peer change the
+ * Exactly one subprotocol is offered for one lane, except the roster upgrade that
+ * offers the routes protocol ahead of the legacy app protocol; the response must
+ * select exactly one offered value. No extension header is ever offered, because accepting an extension would let the peer change the
  * bytes this transport is responsible for bounding.
  */
 internal object WsHandshake {
@@ -30,7 +31,16 @@ internal object WsHandshake {
         subprotocol: String,
         key: String,
         bounds: PeerTransportBounds,
+    ): ByteArray = buildRequest(endpoint, listOf(subprotocol), key, bounds)
+
+    fun buildRequest(
+        endpoint: PeerEndpoint,
+        subprotocols: List<String>,
+        key: String,
+        bounds: PeerTransportBounds,
     ): ByteArray {
+        require(subprotocols.isNotEmpty() && subprotocols.all(::isHttpToken)) { "invalid subprotocol offer" }
+        val subprotocol = subprotocols.joinToString(", ")
         val headers = listOf(
             "Host" to endpoint.hostHeaderValue(),
             "Upgrade" to "websocket",
@@ -47,7 +57,11 @@ internal object WsHandshake {
      * with the expected accept value, the exact negotiated protocol, and no
      * negotiated extension is refused.
      */
-    fun validateResponse(head: HttpHead, offeredKey: String, offeredSubprotocol: String) {
+    fun validateResponse(head: HttpHead, offeredKey: String, offeredSubprotocol: String) =
+        validateResponse(head, offeredKey, listOf(offeredSubprotocol))
+
+    /** As above, accepting exactly one of [offeredSubprotocols] as the negotiated value. */
+    fun validateResponse(head: HttpHead, offeredKey: String, offeredSubprotocols: List<String>) {
         if (head.statusCode != 101) throw PeerTransportException(PeerTransportErrorCode.APP_REFUSED, head.statusCode)
         val upgrade = try {
             head.singleValue("upgrade")
@@ -63,7 +77,7 @@ internal object WsHandshake {
             throw PeerTransportException(PeerTransportErrorCode.APP_REFUSED)
         }
         val protocol = singleOrNull(head, "sec-websocket-protocol")
-        if (protocol != offeredSubprotocol) throw PeerTransportException(PeerTransportErrorCode.APP_REFUSED)
+        if (protocol == null || protocol !in offeredSubprotocols) throw PeerTransportException(PeerTransportErrorCode.APP_REFUSED)
         // No extension was offered, so none may be negotiated.
         if (head.has("sec-websocket-extensions")) throw PeerTransportException(PeerTransportErrorCode.APP_REFUSED)
     }

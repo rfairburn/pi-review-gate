@@ -110,4 +110,44 @@ class AddressEditRegistryContractTest {
             }
         }
     }
+
+    @Test fun saveAndReconnectUsesRawRegistryGenerationsWhileRelayRoutesAreMerged() {
+        RegistryHarness().use { harness ->
+            val one = RegistryFixtures.host(1, previouslyConnected = true, suppressed = true)
+            harness.seedSettings(RegistryFixtures.settings(one))
+            harness.seedPins(listOf(one))
+            val registry = harness.registry(Dispatchers.Unconfined)
+            val routes = HostRouteDirectory(registry, Dispatchers.Unconfined)
+            routes.start()
+            registry.start()
+            try {
+                val edit = AcceptedAddressEdit()
+                val form = form(one)
+                val request = accept(edit, form, registry)
+                // The merged view republishes direct generations in route space; the
+                // address edit must never be fenced against those.
+                val merged = routes.snapshot.value
+                assertNotEquals(registry.snapshot.value.hosts.single().generation, merged.hosts.single().generation)
+                assertFalse(AcceptedAddressEdit().let { other ->
+                    val r = assertNotNull(other.accept(form,
+                        ClientIntent.SaveHostAddressAndReconnect(form.target, form.addressDraft, form.proof), merged.hosts.single()))
+                    other.canSave(r, registry.snapshot.value)
+                })
+                assertTrue(edit.canSave(request, registry.snapshot.value))
+                val result = registry.updateHostAddress(request.target.hostId, request.target.expectedOldEndpoint, request.address)
+                assertEquals(HostAddressUpdateResult.Saved(request.endpoint), result)
+                val reconnect = assertNotNull(edit.takeReconnect(request, result, registry.snapshot.value))
+                assertEquals(registry.snapshot.value.hosts.single().generation, reconnect.connectionGeneration)
+                assertEquals(request.endpoint, reconnect.endpoint)
+                // Exactly one dial: the handoff is single-use and cannot be taken twice.
+                assertTrue(reconnect.consume())
+                assertFalse(reconnect.consume())
+                assertNull(edit.takeReconnect(request, result, registry.snapshot.value))
+                assertTrue(harness.transports.isEmpty())
+            } finally {
+                routes.close()
+                registry.close()
+            }
+        }
+    }
 }

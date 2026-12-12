@@ -191,7 +191,7 @@ private fun OwnerSelector(
         ) {
             state.hostStates.forEach { host ->
                 DropdownMenuItem(
-                    text = { Text("${host.host.label.value} — ${host.host.endpoint.displayText()}") },
+                    text = { Text("${host.host.label.value} — ${hostLocatorText(host)}") },
                     onClick = {
                         open = false
                         onIntent(ClientIntent.UiCoverageChanged(UiCoverage.NONE))

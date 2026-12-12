@@ -31,13 +31,16 @@ class ClientApplicationController private constructor(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val registry get() = platform.registry
+    // Hosts, channels, and generations are observed through the route directory,
+    // which presents relayed origins alongside direct hosts; commands stay on the registry.
+    private val hosts get() = platform.hosts
     val runtime = ClientRuntime(ContentChannelOpener { host, generation, _ ->
-        val before = registry.snapshot.value.hosts.firstOrNull { it.hostId == host }
+        val before = hosts.snapshot.value.hosts.firstOrNull { it.hostId == host }
         check(before != null && before.generation == generation && before.phase == HostConnectionPhase.CONNECTED)
-        val opened = registry.openContentChannel(host) as? HostContentChannelResult.Opened
+        val opened = hosts.openContentChannel(host) as? HostContentChannelResult.Opened
             ?: error("content channel unavailable")
         val channel = opened.channel
-        val now = registry.snapshot.value.hosts.firstOrNull { it.hostId == host }
+        val now = hosts.snapshot.value.hosts.firstOrNull { it.hostId == host }
         if (channel.hostId != host || channel.generation != generation ||
             now == null || now.generation != generation || now.phase != HostConnectionPhase.CONNECTED) {
             channel.channel.close()
@@ -144,7 +147,7 @@ class ClientApplicationController private constructor(
     }
 
     fun start() {
-        registry.addListener(listener)
+        hosts.addListener(listener)
         // Exactly one registry-event consumer. Each host's handoffs serialize independently.
         scope.launch {
             for (event in events) {
@@ -158,13 +161,13 @@ class ClientApplicationController private constructor(
                         when (event) {
                             is RegistryEvent.Available -> {
                                 val channel = event.value
-                                val fact = registry.snapshot.value.hosts.firstOrNull { it.hostId == host }
+                                val fact = hosts.snapshot.value.hosts.firstOrNull { it.hostId == host }
                                 if (fact == null || fact.generation != channel.generation || fact.phase != HostConnectionPhase.CONNECTED) return@withLock
                                 val previous = channels[host]
                                 if (previous === channel || (previous != null && previous.generation >= channel.generation)) return@withLock
                                 if (previous != null) runtime.detachHost(host)
                                 // Recheck after suspending detach: no late handoff adopts a retired attempt.
-                                val latest = registry.snapshot.value.hosts.firstOrNull { it.hostId == host }
+                                val latest = hosts.snapshot.value.hosts.firstOrNull { it.hostId == host }
                                 if (latest == null || latest.generation != channel.generation || latest.phase != HostConnectionPhase.CONNECTED) return@withLock
                                 channels[host] = channel
                                 val attached = runtime.attachHost(HostChannelBinding(host, channel.channel, channel.generation))
@@ -188,11 +191,14 @@ class ClientApplicationController private constructor(
         // Never await command admission in this consumer: endpoint publication precedes replies.
         scope.launch { for (event in runtime.events) consume(event) }
         scope.launch {
-            registry.snapshot.collect { snapshot ->
+            hosts.snapshot.collect { snapshot ->
                 runtime.setAppForeground(snapshot.foreground)
                 if (!snapshot.foreground) cancelNavigation()
-                addressEdit.observe(snapshot)
-                window?.catalogChanged(snapshot)
+                // Saved-address edits and direct dials are registry facts: they keep
+                // the registry's own generations, never route-directory generations.
+                val direct = registry.snapshot.value
+                addressEdit.observe(direct)
+                window?.catalogChanged(direct)
                 if (policyEnabled != snapshot.viewerRemoteInputEnabled) {
                     policyEnabled = snapshot.viewerRemoteInputEnabled
                     window?.retireTerminal()
@@ -294,10 +300,27 @@ class ClientApplicationController private constructor(
                 dialogs.openKinds.any { kind -> kind != ClientDialogKind.SAVED_DELETE })
             it.isStillCurrent() // Latch observed window/owner loss even if those facts later return.
         }
-        val registryState = registry.snapshot.value
+        val registryState = hosts.snapshot.value
+        // A saved alias that lost ownership of its origin keeps no terminal: its
+        // selection, pending open, and restore are retired, never retargeted to the
+        // new owner, and nothing is replayed. A fresh selection is required.
+        val demoted = registryState.demotedAliases(listOfNotNull(
+            runtime.state.value.selection?.target?.hostId,
+            navigation.wanted()?.target?.hostId,
+            establishedWanted.get()?.target?.hostId,
+        ))
+        for (hostId in demoted) {
+            if (displayedContent?.first == hostId) displayedContent = null
+            cancelTarget(hostId)
+        }
         var runtimeState = runtime.state.value
         runtimeState.selection?.let { displayedContent = it.target.hostId to it.selectionGeneration }
-        var hosts = projection.hosts(registryState, runtimeState)
+        // One origin, one owner: other saved aliases of the same exact key stay
+        // manageable on Hosts but contribute no sessions, Saved, create, or terminal.
+        val owned = projection.ownedHosts(registryState, runtimeState)
+        val projected = owned.all
+        val secondary = owned.secondary
+        var hosts = owned.owners
         hosts = hosts.map { host ->
             val roster = host.roster
             if (roster == null) host else host.copy(roster = roster.copy(rows = roster.rows.map { row ->
@@ -427,7 +450,7 @@ class ClientApplicationController private constructor(
             route, NetworkSettings(
                 autoReconnect = registryState.autoReconnectEnabled,
                 viewerRemoteInputEnabled = registryState.viewerRemoteInputEnabled,
-                hosts = HostCatalog.of(hosts.map { it.host }),
+                hosts = HostCatalog.of(projected.mapNotNull { it.host.saved }),
                 savedFirstReplyTimeoutSeconds = registryState.savedFirstReplyTimeoutSeconds,
                 debugInputMessagingEnabled = registryState.debugInputMessagingEnabled,
                 appearance = registryState.appearance,
@@ -443,7 +466,7 @@ class ClientApplicationController private constructor(
                 })
             },
             if (failure == null) ClientStorageState.Healthy else ClientStorageState.Refused(failure),
-            window?.permissionObservation(), coverage,
+            window?.permissionObservation(), coverage, secondary,
         )
         retireUnusedProofs(nextUi)
         state.value = nextUi
@@ -510,8 +533,12 @@ class ClientApplicationController private constructor(
         )
     }
 
+    /** True when [hostId] currently owns its origin; see [ConnectionRegistrySnapshot.ownsOrigin]. */
+    internal fun isPreferredOwner(hostId: HostId): Boolean = hosts.snapshot.value.ownsOrigin(hostId)
+
     private fun wantedFactsHold(wanted: AcceptedNavigation.Wanted): Boolean {
-        if (!navigation.isCurrent(wanted) || !registry.snapshot.value.foreground) return false
+        val snapshot = hosts.snapshot.value
+        if (!navigation.isCurrent(wanted) || !snapshot.foreground || !snapshot.ownsOrigin(wanted.target.hostId)) return false
         val host = runtime.hostState(wanted.target.hostId) ?: return false
         val roster = host.roster.projection
         return host.connectionGeneration == wanted.connectionGeneration && host.lane == HostLanePhase.ATTACHED &&
@@ -552,12 +579,13 @@ class ClientApplicationController private constructor(
     }
 
     private fun establishedProof(wanted: AcceptedNavigation.Wanted) = RosterUiProof {
-        val connection = registry.snapshot.value.hosts.firstOrNull { it.hostId == wanted.target.hostId }
+        val connection = hosts.snapshot.value.hosts.firstOrNull { it.hostId == wanted.target.hostId }
         val host = runtime.hostState(wanted.target.hostId)
         val roster = host?.roster?.projection
         establishedWanted.get() === wanted && terminalRouteActive.get() && measuredWindow.get() &&
-            registry.snapshot.value.foreground && runtime.state.value.visibility.terminalInputCovered &&
-            connection != null && connection.phase == HostConnectionPhase.CONNECTED && connection.previouslyConnected && !connection.reconnectSuppressed &&
+            hosts.snapshot.value.foreground && runtime.state.value.visibility.terminalInputCovered &&
+            // Current reachability, relayed or direct; see HostConnectionSnapshot.restoreReachable.
+            connection != null && connection.preferredOwner && connection.restoreReachable &&
             host != null && host.connectionGeneration == connection.generation && host.lane == HostLanePhase.ATTACHED &&
             roster != null && roster.state == RosterProjectionState.CURRENT && roster.hostRunId == wanted.target.ownerRunId &&
             roster.rows.any { it.id == wanted.target.rowId }
@@ -585,7 +613,7 @@ class ClientApplicationController private constructor(
         prompt.set(null)
         cancelNavigation()
         runtime.setTerminalInputCoverage(false)
-        if (!registry.snapshot.value.foreground) runtime.setAppForeground(false)
+        if (!hosts.snapshot.value.foreground) runtime.setAppForeground(false)
     }
     fun updateCoverage() {
         val eligible = route is ClientRoute.Terminal && !coverage.suspendsTerminalInput && !dialogs.hasModal &&
@@ -797,16 +825,16 @@ class ClientApplicationController private constructor(
         owner.newSelection()
         report("Terminal opening")
     }
-    private fun generation(host: HostId): Long? = registry.snapshot.value.hosts.firstOrNull { it.hostId == host }?.generation
+    private fun generation(host: HostId): Long? = hosts.snapshot.value.hosts.firstOrNull { it.hostId == host }?.generation
 
     /**
      * Ask for the one-shot availability refresh of [host], fenced to the channel this
      * controller adopted for it and to every in-flight fact only this controller sees.
      */
     private fun requestCreateRefresh(host: HostId) {
-        val fact = registry.snapshot.value.hosts.firstOrNull { it.hostId == host }
+        val fact = hosts.snapshot.value.hosts.firstOrNull { it.hostId == host }
         val gen = fact?.generation?.takeIf {
-            fact.phase == HostConnectionPhase.CONNECTED && registry.snapshot.value.foreground &&
+            fact.phase == HostConnectionPhase.CONNECTED && hosts.snapshot.value.foreground &&
                 channels[host]?.generation == it
         }
         val busy = gen == null || operations.inFlight(host, gen) ||
@@ -857,10 +885,12 @@ class ClientApplicationController private constructor(
             is ClientIntent.UiCoverageChanged -> { coverage = intent.coverage; updateCoverage() }
             is ClientIntent.ConnectHost -> window?.connect(intent.hostId)
             is ClientIntent.DisconnectHost -> {
-                val target = state.value.hostState(intent.hostId)?.host ?: return
+                val target = state.value.associationState(intent.hostId)?.host ?: return
+                // A relay-only origin has no saved association to disconnect.
+                if (target.endpoint == null) return
                 window?.cancelConnect(intent.hostId); cancelTarget(intent.hostId)
                 hostCommand(intent.hostId, RosterUiProof {
-                    registry.snapshot.value.hosts.any { it.hostId == target.id && it.endpoint == target.endpoint }
+                    hosts.snapshot.value.hosts.any { it.hostId == target.id && it.endpoint == target.endpoint }
                 }, { registry.disconnect(intent.hostId) }, { result ->
                     report(when (result) {
                         is HostCommandSequencer.Dispatch.Executed -> commandText("Disconnect", result.value)
@@ -887,7 +917,7 @@ class ClientApplicationController private constructor(
                 }
             }
             is ClientIntent.RequestEditHostAddress -> {
-                val host = state.value.hostState(intent.target.hostId)?.host ?: return
+                val host = state.value.associationState(intent.target.hostId)?.host ?: return
                 if (host.endpoint != intent.target.expectedOldEndpoint || route !is ClientRoute.Hosts) return
                 window?.cancelConnect()
                 dialogs = dialogs.copy(editHostAddress = EditHostAddressDialog(intent.target, host.label.value,
@@ -896,8 +926,9 @@ class ClientApplicationController private constructor(
             }
             is ClientIntent.SaveHostAddressAndReconnect -> saveAddressAndReconnect(intent)
             is ClientIntent.RequestRemoveHost -> {
-                val host = state.value.hostState(intent.target.hostId) ?: return
-                if (host.host.label.value != intent.target.label || host.host.endpoint.displayText() != intent.target.endpointDisplayText) return
+                val host = state.value.associationState(intent.target.hostId) ?: return
+                val endpoint = host.host.endpoint ?: return
+                if (host.host.label.value != intent.target.label || endpoint.displayText() != intent.target.endpointDisplayText) return
                 dialogs = dialogs.copy(removeHost = RemoveHostDialog(intent.target.hostId, intent.target.label,
                     intent.target.endpointDisplayText, proof(listOf("remove", intent.target, ++proofGeneration), UiProofScreen.HOST_REMOVE, intent.target.hostId)))
             }
@@ -910,8 +941,8 @@ class ClientApplicationController private constructor(
                 if (!busyForms.add(intent.proof)) return
                 val target = intent.target
                 hostCommand(target.hostId, RosterUiProof {
-                    frozen.isStillCurrent() && registry.snapshot.value.hosts.any {
-                        it.hostId == target.hostId && it.label == target.label && it.endpoint.displayText() == target.endpointDisplayText
+                    frozen.isStillCurrent() && hosts.snapshot.value.hosts.any {
+                        it.hostId == target.hostId && it.label == target.label && it.endpoint?.displayText() == target.endpointDisplayText
                     }
                 }, { registry.remove(target.hostId) }, { result ->
                     report(when (result) {
@@ -1207,6 +1238,7 @@ class ClientApplicationController private constructor(
         val owner = window ?: return
         val lifetime = owner.freezeIntentLifetime()
         if (form.target != intent.target || form.proof !== intent.proof || form.addressDraft != intent.address) return
+        // The whole address-edit proof and its dial handoff use raw registry generations.
         val host = registry.snapshot.value.hosts.firstOrNull { it.hostId == intent.target.hostId }
             ?: run { report("Address not saved: host no longer saved"); return }
         if (host.endpoint != intent.target.expectedOldEndpoint) {
@@ -1378,7 +1410,7 @@ class ClientApplicationController private constructor(
         saved = SavedUiState(selectedHostId = host, hostRunId = currentRun(host))
     }
     private fun savedFirstReplyTimeoutMs(): Long? = NetworkSettings.savedFirstReplyTimeoutMillis(
-        registry.snapshot.value.savedFirstReplyTimeoutSeconds,
+        hosts.snapshot.value.savedFirstReplyTimeoutSeconds,
     )
     private fun savedList(intent: ClientIntent.RequestSavedList) {
         if (saved.selectedHostId != intent.target.hostId || saved.hostRunId != intent.target.hostRunId ||
@@ -1433,7 +1465,7 @@ class ClientApplicationController private constructor(
         val deletion = if (delete && confirmed) {
             val lifetime = window?.freezeIntentLifetime() ?: return
             AcceptedSavedDeletion.capture(target, result, savedEpoch, saved.query, p, proof, frozen,
-                AcceptedSavedDeletion.ownerLifetime(target, gen, lifetime, registry.snapshot, runtime.state)) ?: return
+                AcceptedSavedDeletion.ownerLifetime(target, gen, lifetime, hosts.snapshot, runtime.state)) ?: return
         } else null
         savedDeletion = deletion
         operation(OperationContext(target.hostId, gen, proof, entry = target, savedResult = result, deletion = deletion)) {

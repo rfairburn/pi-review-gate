@@ -60,7 +60,14 @@ fun HostsScreen(
     listState: androidx.compose.foundation.lazy.LazyListState,
     modifier: Modifier = Modifier,
 ) {
-    val hosts = state.hostStates
+    // Every saved association stays manageable here, including aliases of an
+    // origin another alias owns; relay-only origins follow in projected order.
+    val hosts = remember(state.hostStates, state.secondaryAssociations, state.settings.hosts) {
+        val savedOrder = state.settings.hosts.hosts.withIndex().associate { it.value.id to it.index }
+        (state.hostStates + state.secondaryAssociations).withIndex()
+            .sortedWith(compareBy({ savedOrder[it.value.host.id] ?: Int.MAX_VALUE }, { it.index }))
+            .map { it.value }
+    }
 
     if (hosts.isEmpty()) {
         Column(
@@ -107,7 +114,14 @@ private fun HostCard(
     onIntent: (ClientIntent) -> Unit,
 ) {
     var menuOpen by remember(host.host.id) { mutableStateOf(false) }
-    val connected = host.connection == HostConnectionState.CONNECTED
+    // Connect/Disconnect act on the saved host's direct route only: a host shared
+    // through a relay can still be directly reconnected to restore the preferred path.
+    val connected = host.directConnected
+    val endpoint = host.host.endpoint
+    if (endpoint == null) {
+        RelayOnlyHostCard(host)
+        return
+    }
 
     ClientCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -153,7 +167,7 @@ private fun HostCard(
                         onClick = {
                             menuOpen = false
                             onIntent(ClientIntent.UiCoverageChanged(UiCoverage.NONE))
-                            onIntent(ClientIntent.RequestEditHostAddress(EditHostAddressTarget(host.host.id, host.host.endpoint)))
+                            onIntent(ClientIntent.RequestEditHostAddress(EditHostAddressTarget(host.host.id, endpoint)))
                         },
                     )
                     DropdownMenuItem(
@@ -166,7 +180,7 @@ private fun HostCard(
                                     RemoveHostTarget(
                                         hostId = host.host.id,
                                         label = host.host.label.value,
-                                        endpointDisplayText = host.host.endpoint.displayText(),
+                                        endpointDisplayText = endpoint.displayText(),
                                     ),
                                 ),
                             )
@@ -179,12 +193,16 @@ private fun HostCard(
         // Full endpoint, never ellipsized: the operator has to be able to read what
         // this association dials.
         Text(
-            text = host.host.endpoint.displayText(),
+            text = endpoint.displayText(),
             style = MaterialTheme.typography.bodyMedium,
             softWrap = true,
             overflow = TextOverflow.Clip,
             maxLines = Int.MAX_VALUE,
         )
+        // While the direct route is down, a relay may serve this same host.
+        host.relay?.let { relay ->
+            FactRow(stringResource(R.string.fact_route), stringResource(R.string.value_route_relay, relay.viaLabel))
+        }
 
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             ConnectionChip(host.connection)
@@ -213,7 +231,7 @@ private fun HostCard(
         if (permission != null && permission.needsPermission) {
             LocalNetworkPermissionDeniedPanel(
                 observation = permission,
-                targetDisplayText = host.host.endpoint.displayText(),
+                targetDisplayText = endpoint.displayText(),
                 onRequestAgain = { onIntent(ClientIntent.RequestLocalNetworkPermissionRetry(host.host.id)) },
                 onOpenSettings = { onIntent(ClientIntent.OpenLocalNetworkPermissionSettings(host.host.id)) },
             )
@@ -228,5 +246,38 @@ private fun HostCard(
                 onClick = { onIntent(ClientIntent.DisconnectHost(host.host.id)) },
             ) { Text(stringResource(R.string.action_disconnect)) }
         }
+    }
+}
+
+/**
+ * A host reached only through a relay. It is shown under its own name and origin
+ * identity with the relay as a secondary hint. It has no address, so it offers no
+ * connect, disconnect, address edit, or removal: there is nothing to dial or forget.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RelayOnlyHostCard(host: HostUiState) {
+    ClientCard {
+        Text(
+            text = host.host.label.value,
+            style = MaterialTheme.typography.titleMedium,
+        )
+        Text(
+            text = stringResource(R.string.host_route_via, host.relay?.viaLabel.orEmpty()),
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            ConnectionChip(host.connection)
+            RosterFreshnessChip(host.roster?.freshness)
+        }
+        FactRow(
+            stringResource(R.string.fact_origin_fingerprint),
+            host.relay?.originFingerprint ?: stringResource(R.string.value_unknown),
+        )
+        Text(
+            text = stringResource(R.string.host_relay_only_note),
+            style = MaterialTheme.typography.bodySmall,
+        )
+        host.noticeText?.let { NoticeText(it) }
     }
 }

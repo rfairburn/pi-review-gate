@@ -147,7 +147,9 @@ class ClientWindow(private val activity: ClientActivity, private val app: Client
     fun connect(hostId: HostId) {
         if (closed || app.window !== this || !app.platform.registry.snapshot.value.foreground || !activity.hasWindowFocus()) return
         val host = app.platform.registry.snapshot.value.hosts.firstOrNull { it.hostId == hostId } ?: return
-        beginConnect(hostId, host.endpoint)
+        // A relay-only origin has no address to dial.
+        val endpoint = host.endpoint ?: return
+        beginConnect(hostId, endpoint)
     }
     /**
      * Only the controller's still-drawn accepted combined gesture can call this.
@@ -266,7 +268,8 @@ class ClientWindow(private val activity: ClientActivity, private val app: Client
         rationale.value = null
     }
     fun openPermissionSettings(host: HostId) {
-        if (closed || app.ui.value.hostState(host) == null) return
+        // Owner or secondary saved alias; a relay-only origin has no address to permit.
+        if (closed || !app.ui.value.managesSavedHost(host)) return
         cancelConnect()
         openAppPermissionSettings(activity)
     }
@@ -299,11 +302,9 @@ class ClientWindow(private val activity: ClientActivity, private val app: Client
             is ClientIntent.RequestEditHostAddress -> intent.target.hostId
             else -> null
         }
-        if (hostTarget != null) {
-            val drawn = frame.hostState(hostTarget)?.host ?: return
-            val current = app.ui.value.hostState(hostTarget)?.host ?: return
-            if (drawn.id != current.id || drawn.endpoint != current.endpoint || drawn.label != current.label) return
-        }
+        // Hosts lists secondary saved aliases too: management resolves any saved
+        // association, never a relay-only origin, and the drawn identity must hold.
+        if (hostTarget != null && !app.ui.value.admitsHostManagement(frame, hostTarget)) return
         val expected = (route as? ClientRoute.Terminal)?.terminal?.target
         val current = (app.ui.value.route as? ClientRoute.Terminal)?.terminal?.target
         if (expected != current) return
@@ -446,8 +447,11 @@ class ClientWindow(private val activity: ClientActivity, private val app: Client
     /** Writer checks ONLY native atomic publication + immutable runtime snapshots. */
     private fun currentProof(view: TerminalSurfaceView, receipt: FrameCommitReceipt, epoch: Long): RosterUiProof {
         val owner = owned.get()
+        val hostId = HostId.parse(receipt.hostId)
         return RosterUiProof {
             inputEpoch.get() == epoch && owned.get() === owner && owner?.view === view &&
+                // A demoted alias's terminal never takes input, even while attached.
+                app.isPreferredOwner(hostId) &&
                 app.platform.terminalInputEligible && !app.policyChangePending.get() &&
                 app.platform.registry.snapshot.value.viewerRemoteInputEnabled && viewportApplied() &&
                 view.verifyReceipt(receipt) && selected(receipt) &&

@@ -53,7 +53,7 @@ class SessionsEntryComponentTest {
 
     // -- local fixture adaptation (shared NativeUiFixtures stay untouched) ----------------
 
-    private fun choice(host: HostUiState) = "${host.host.label.value} — ${host.host.endpoint.displayText()}"
+    private fun choice(host: HostUiState) = "${host.host.label.value} — ${host.locatorText}"
     private fun choiceA() = "Owner A — fixture-a.invalid:8443"
 
     private fun connectedHost(id: HostId, label: String, capabilities: HostCapabilities) = HostUiState(
@@ -208,7 +208,7 @@ class SessionsEntryComponentTest {
         val state = fixture.state
         setState(fixture, state.copy(dialogs = ClientDialogs(createSession = CreateSessionDialog(
             owners = state.hostStates.map {
-                OwnerChoice(it.host.id, it.host.label.value, it.host.endpoint.displayText(), it.connection, it.canCreateSession)
+                OwnerChoice(it.host.id, it.host.label.value, it.locatorText, it.connection, it.canCreateSession)
             },
             proof = MutableUiActionProof(UiActionTargetToken(UiProofScreen.SESSION_CREATE, HostId.parse("local-form"), generation = 1)),
         ))))

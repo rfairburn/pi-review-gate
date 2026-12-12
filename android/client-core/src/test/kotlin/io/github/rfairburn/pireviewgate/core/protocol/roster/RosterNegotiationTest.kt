@@ -218,6 +218,7 @@ class RosterNegotiationTest {
                 RosterWire.NATIVE_NAME_CAPABILITY,
                 RosterWire.NATIVE_AVAILABILITY_CAPABILITY,
                 RosterWire.CREATE_WORKSPACE_CAPABILITY,
+                RosterWire.CREATE_WORKSPACE_RESULT_CAPABILITY,
                 RosterWire.CALLBACK_HEALTH_CAPABILITY,
             ),
             RosterWire.KNOWN_OPTIONAL_CAPABILITIES,

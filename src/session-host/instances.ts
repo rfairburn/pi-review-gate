@@ -16,7 +16,7 @@ import {
 import { observeClaudeAttachmentStatus, type ClaudeAttachmentForegroundStatus } from "./native-claude-attachment-status";
 import type { NativeClaudeAttachWindowsDaemonInbox } from "./native-claude-attach-routing-store";
 
-import { NativeAgentRegistry, PreparedProfile, ProfilePreparer, resolveWorkspaceDirectory } from "./profiles";
+import { NativeAgentRegistry, PreparedProfile, ProfilePreparer, isWorkspaceDirectoryMissing, resolveWorkspaceDirectory } from "./profiles";
 import {
   NODE_OPTIONS_RESTORE_ENV,
   SESSION_HOST_BOOTSTRAP_ENV,
@@ -1116,6 +1116,47 @@ export interface CreateInstanceOptions {
 	 * resume, whose workspace is already recorded.
 	 */
 	createWorkspace?: boolean;
+}
+
+/**
+ * Caller-scoped create controls that are deliberately NOT part of
+ * {@linkcode CreateInstanceOptions}, so no option object that is forwarded,
+ * spread, persisted, or routed (SessionSpawn, saved or remembered restore, a
+ * peer request) can ever carry them. Only the owning host's deliberate blank
+ * New seam passes them.
+ */
+export interface CreateInstanceControls {
+	/**
+	 * Issue #919: refuse a noncreating create whose workspace is POSITIVELY
+	 * missing before this manager posts its starting row. After every existing
+	 * option validation, and only when `createWorkspace` is not `true`, the
+	 * workspace is checked with the shared resolver's own expansion and absolute
+	 * meanings (`isWorkspaceDirectoryMissing`); an exact `ENOENT` throws a
+	 * refusal that {@linkcode isMissingWorkspaceRefusal} recognizes, with no row,
+	 * change notification, reservation, directory, registration, or launch.
+	 * Every other answer — an existing directory, a regular file, an
+	 * inaccessible path, any other failure — continues into the unchanged create,
+	 * whose ordinary launch checks still decide (a path that changes after this
+	 * preflight is judged by them). A checked creation ignores this control.
+	 */
+	readonly refuseMissingWorkspace?: boolean;
+}
+
+const MISSING_WORKSPACE_REFUSALS = new WeakSet<Error>();
+
+/**
+ * True only for the exact refusal a create with
+ * {@linkcode CreateInstanceControls.refuseMissingWorkspace} threw before any
+ * row existed. Message text never qualifies an error.
+ */
+export function isMissingWorkspaceRefusal(error: unknown): boolean {
+	return error instanceof Error && MISSING_WORKSPACE_REFUSALS.has(error);
+}
+
+function missingWorkspaceRefusal(): Error {
+	const error = new Error("session-host: the requested workspace does not exist; nothing was started");
+	MISSING_WORKSPACE_REFUSALS.add(error);
+	return error;
 }
 
 /**
@@ -5214,9 +5255,13 @@ export class InstanceManager {
 		return outcome();
 	}
 
-	/** Launch one independently owned instance and resolve with its row id. */
-	create(options: CreateInstanceOptions): Promise<string> {
-		return this.#createInstance(options);
+	/**
+	 * Launch one independently owned instance and resolve with its row id. The
+	 * optional `controls` are the owning host's caller-scoped opt-ins
+	 * ({@linkcode CreateInstanceControls}); absent, the create is unchanged.
+	 */
+	create(options: CreateInstanceOptions, controls?: CreateInstanceControls): Promise<string> {
+		return this.#createInstance(options, controls?.refuseMissingWorkspace === true);
 	}
 
 	/**
@@ -5224,7 +5269,7 @@ export class InstanceManager {
 	 * and the guarded saved Resume handoff. Private so a guarded handoff can never be
 	 * redirected through an overridden or injected method.
 	 */
-	async #createInstance(options: CreateInstanceOptions): Promise<string> {
+	async #createInstance(options: CreateInstanceOptions, refuseMissingWorkspace = false): Promise<string> {
 		if (this.#disposed || this.#stopping) {
 			throw new Error("session-host: the instance manager is shut down; no new instances can be created");
 		}
@@ -5328,6 +5373,14 @@ export class InstanceManager {
 		// cannot both spawn, including pending creations of siblings.
 		if (savedSession !== undefined) {
 			this.#assertSavedSessionAvailable(savedSession);
+		}
+		// #919: the owning host's deliberate blank New opts in to refusing a
+		// positively missing workspace here — after every validation above and in
+		// the same synchronous stretch as the row post below, so nothing yields
+		// between this read and the row. Only an exact ENOENT refuses; anything else
+		// continues into the unchanged create and its ordinary launch checks.
+		if (refuseMissingWorkspace && !createWorkspace && isWorkspaceDirectoryMissing(options.workspace)) {
+			throw missingWorkspaceRefusal();
 		}
 		const id = randomUUID();
 		// Row posted (resource ownership starts here) before any async step.

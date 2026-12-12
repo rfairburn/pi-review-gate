@@ -299,6 +299,12 @@ export const ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY = "roster-native-avail
  * the legacy frame bytes are unchanged.
  */
 export const ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY = "roster-create-workspace-v1";
+/** Path-free missing-workspace result for blank Pi or native New, independent of mkdir support. */
+export const ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY = "roster-create-workspace-result-v1";
+export const ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_LANES: readonly string[] = Object.freeze([
+  ROSTER_BRIDGE_CREATE_CAPABILITY,
+  ROSTER_BRIDGE_NATIVE_CAPABILITY,
+]);
 /**
  * Optional capability for the owner Review-settings load/save exchange (#716
  * transport slice). It states only that this owner really holds BOTH a
@@ -359,6 +365,7 @@ export const ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES: readonly string[] = Obje
   ROSTER_BRIDGE_NATIVE_STATUS_CAPABILITY,
   ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
+  ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
   ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
   ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
 ]);
@@ -1809,7 +1816,8 @@ function validateFrame(frame: RosterBridgeFrame, bounds: RosterBridgeBounds): Ro
     case "spawn_result":
     case "create_result": {
       readIdentifier(frame.requestId, bounds.maxIdentifierBytes);
-      if (!isOwnerCreateFacts(frame.outcome)) fail("invalid_frame");
+      if (!isOwnerCreateFacts(frame.outcome)
+        || (frame.type === "spawn_result" && frame.outcome.kind === "workspace-missing")) fail("invalid_frame");
       // A `started` fact names one owner run and one row, so both must be
       // carryable identifiers on this side too; otherwise the peer could never
       // decode what this side built.
@@ -2104,7 +2112,8 @@ function buildFrame(record: Record<string, unknown>, bounds: RosterBridgeBounds)
       const outcome = ownField(record, "outcome");
       // The fact boundary is closed: one fixed kind, and for `started` exactly the
       // owner run and row it names. Nothing else is carried.
-      if (!isOwnerCreateFacts(outcome)) fail("bad_frame");
+      if (!isOwnerCreateFacts(outcome)
+        || (type === "spawn_result" && outcome.kind === "workspace-missing")) fail("bad_frame");
       return Object.freeze({
         type,
         requestId: readIdentifier(ownField(record, "requestId"), bounds.maxIdentifierBytes),
@@ -2384,6 +2393,10 @@ export function reviewRosterBridgeHelloAck(
   // without at least one acknowledged create, native, or session-spawn lane.
   if (ack.capabilities.includes(ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY)
     && !ack.capabilities.some((capability) => ROSTER_BRIDGE_CREATE_WORKSPACE_LANES.includes(capability))) {
+    return { ok: false, code: "protocol_violation" };
+  }
+  if (ack.capabilities.includes(ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY)
+    && !ack.capabilities.some((capability) => ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_LANES.includes(capability))) {
     return { ok: false, code: "protocol_violation" };
   }
   return Object.freeze({ ok: true, minor: ack.minor, capabilities: Object.freeze([...ack.capabilities]) });

@@ -34,6 +34,7 @@ import {
   ROSTER_BRIDGE_SAVED_CAPABILITY,
   ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES,
   ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
+  ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
   ROSTER_BRIDGE_MAJOR,
   ROSTER_BRIDGE_MINOR,
   ROSTER_BRIDGE_REQUIRED_CAPABILITY,
@@ -77,9 +78,9 @@ function refusedFrame(frame: unknown): boolean {
 }
 
 test("owner-create facts are one closed shape and overstate nothing", () => {
-  assert.deepEqual([...OWNER_CREATE_FACT_KINDS], ["started", "unconfirmed", "refused", "unknown"]);
+  assert.deepEqual([...OWNER_CREATE_FACT_KINDS], ["started", "unconfirmed", "refused", "workspace-missing", "unknown"]);
   assert.equal(isOwnerCreateFacts({ kind: "started", hostRunId: RUN_A, rowId: "native-1" }), true);
-  for (const facts of [{ kind: "unconfirmed" }, { kind: "refused" }, { kind: "unknown" }]) {
+  for (const facts of [{ kind: "unconfirmed" }, { kind: "refused" }, { kind: "workspace-missing" }, { kind: "unknown" }]) {
     assert.equal(isOwnerCreateFacts(facts), true);
   }
   for (const value of [
@@ -182,6 +183,7 @@ test("create frames are an optional capability that is never offered by default"
       ROSTER_BRIDGE_NATIVE_STATUS_CAPABILITY,
       ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY,
       ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
+      ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
       ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
       ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY]);
   const decision = negotiateRosterBridgeHello({

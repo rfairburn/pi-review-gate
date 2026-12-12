@@ -339,6 +339,7 @@ import {
 	isRosterBridgeIdentifier,
 	ROSTER_BRIDGE_CREATE_CAPABILITY,
 	ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
+	ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
 	ROSTER_BRIDGE_SESSION_SPAWN_CAPABILITY,
 	ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY,
 	ROSTER_BRIDGE_NATIVE_CAPABILITY,
@@ -737,6 +738,8 @@ export interface PeerCoordinatorOptions {
 	 * provider, is refused at construction.
 	 */
 	readonly createWorkspaceSupported?: boolean;
+	/** The blank or native New providers can report the fixed workspace-missing fact. */
+	readonly createWorkspaceResultSupported?: boolean;
 	/**
 	 * Main's exact-thread Codex provider. The owner bridge checks the current
 	 * inventory and channel; the provider must also re-resolve and re-prove the
@@ -2317,6 +2320,7 @@ class OwnedPeerCoordinator implements
 				// The owner's workspace-creation declaration is handed over only as an exact
 				// `true`; the bridge acknowledges it only beside a creation lane it serves.
 				...(this.#options.createWorkspaceSupported === true ? { createWorkspaceSupported: true } : {}),
+				...(this.#options.createWorkspaceResultSupported === true ? { createWorkspaceResultSupported: true } : {}),
 				// Only the exact-thread provider can equip the Codex rename lane, and
 				// only alongside the validated native row/backend lane.
 				...(this.#options.renameCodexOwnedSession === undefined
@@ -3903,6 +3907,7 @@ class OwnedPeerCoordinator implements
 					// declaration and beside a creation lane; otherwise this side never sends
 					// a creation request and every create keeps its legacy bytes.
 					ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
+					ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
 					// The Review-settings lane is offered on its own for the same reason Rename
 					// is: this implementation knows that exchange and holds the two coordinator
 					// methods. It is a statement about THIS side only — an owner acknowledges it
@@ -7929,6 +7934,13 @@ function assertOptions(options: unknown): PeerCoordinatorOptions {
 			&& options.spawnOwnedSession === undefined && nativeCreateProvider === undefined) {
 			throw new TypeError("peer coordinator workspace creation requires a creation provider");
 		}
+	}
+	if (options.createWorkspaceResultSupported !== undefined && typeof options.createWorkspaceResultSupported !== "boolean") {
+		throw new TypeError("peer coordinator workspace-result declaration is invalid");
+	}
+	if (options.createWorkspaceResultSupported === true
+		&& options.createOwnedSession === undefined && nativeCreateProvider === undefined) {
+		throw new TypeError("peer coordinator workspace results require a New session provider");
 	}
 	if (options.savedCatalogViewFactory !== undefined && typeof options.savedCatalogViewFactory !== "function") {
 		// No implicit Saved provider: a non-callable value would otherwise look like

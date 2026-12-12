@@ -318,6 +318,17 @@ public data class RosterClientState(
         get() = capabilities.contains(RosterWire.CREATE_WORKSPACE_CAPABILITY) &&
             (capabilities.contains(RosterWire.CREATE_CAPABILITY) || capabilities.contains(RosterWire.NATIVE_CAPABILITY))
 
+    /**
+     * True only when this owner acknowledged the specific missing-destination
+     * create result (#919) beside at least one create lane it can describe. Both
+     * identifiers are read again so this can never describe a lane the channel
+     * does not carry. Independent of [supportsCreateWorkspace]: neither implies
+     * the other. Only here may a `workspace-missing` create result be trusted.
+     */
+    public val supportsCreateWorkspaceResult: Boolean
+        get() = capabilities.contains(RosterWire.CREATE_WORKSPACE_RESULT_CAPABILITY) &&
+            (capabilities.contains(RosterWire.CREATE_CAPABILITY) || capabilities.contains(RosterWire.NATIVE_CAPABILITY))
+
     /** True only when this owner acknowledged the SEPARATE native host-caption lane. */
     public val supportsNativeName: Boolean get() = capabilities.contains(RosterWire.NATIVE_NAME_CAPABILITY)
 

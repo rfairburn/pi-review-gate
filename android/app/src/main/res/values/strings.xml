@@ -161,6 +161,7 @@
     <string name="create_workspace_note">The path is sent to that host exactly as you type it. This device does not browse or complete its filesystem.</string>
     <string name="create_workspace_create_missing">Create missing workspace directory</string>
     <string name="create_workspace_create_missing_unsupported">This host does not support creating a missing workspace directory. Uncheck it or choose another host; nothing will be created until you do.</string>
+    <string name="create_workspace_missing_notice">The destination workspace does not exist on this host. Nothing was created.</string>
     <string name="create_submit">Create session</string>
 
     <!-- Rename session -->

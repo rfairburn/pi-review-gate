@@ -178,6 +178,8 @@ import {
   ROSTER_BRIDGE_CLOSE_CAPABILITY,
   ROSTER_BRIDGE_CREATE_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
+  ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
+  ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_LANES,
   ROSTER_BRIDGE_CREATE_WORKSPACE_LANES,
   ROSTER_BRIDGE_SESSION_SPAWN_CAPABILITY,
   type RosterBridgeSessionSpawnFrame,
@@ -362,6 +364,8 @@ export interface RosterBridgeHostOptions {
    * creation provider, is refused at construction.
    */
   readonly createWorkspaceSupported?: boolean;
+  /** The blank or native New providers can report the fixed workspace-missing fact. */
+  readonly createWorkspaceResultSupported?: boolean;
   /**
    * The exact-thread Codex provider, never the legacy host-caption handler.
    * The channel must negotiate it beside the native row/backend lane; the live
@@ -961,6 +965,11 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       && acknowledged.some((capability) => ROSTER_BRIDGE_CREATE_WORKSPACE_LANES.includes(capability))) {
       acknowledged.push(ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY);
     }
+    if (decision.capabilities.includes(ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY)
+      && this.#options.createWorkspaceResultSupported === true
+      && acknowledged.some((capability) => ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_LANES.includes(capability))) {
+      acknowledged.push(ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY);
+    }
     this.#capabilities = Object.freeze(acknowledged);
     this.#sendControl({
       type: "hello_ack",
@@ -1372,7 +1381,11 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     requestId: string,
     facts: OwnerCreateFacts,
   ): void {
-    this.#writeResult({ type: resultType, requestId, outcome: facts }, "create_reply_dropped");
+    const outcome: OwnerCreateFacts = facts.kind !== "workspace-missing" ? facts
+      : resultType === "spawn_result" ? { kind: "unknown" }
+      : this.#capabilities.includes(ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY) ? facts
+      : { kind: "refused" };
+    this.#writeResult({ type: resultType, requestId, outcome }, "create_reply_dropped");
   }
 
   // ------------------------------------------------------- prompted create
@@ -3983,6 +3996,12 @@ export function createRosterBridgeHost(options: RosterBridgeHostOptions): Roster
   if (createWorkspaceSupported === true && options.createOwnedSession === undefined
     && options.spawnOwnedSession === undefined && native === null) {
     throw new TypeError("roster metadata host workspace creation requires a creation provider");
+  }
+  if (options.createWorkspaceResultSupported !== undefined && typeof options.createWorkspaceResultSupported !== "boolean") {
+    throw new TypeError("roster metadata host requires a boolean workspace-result declaration");
+  }
+  if (options.createWorkspaceResultSupported === true && options.createOwnedSession === undefined && native === null) {
+    throw new TypeError("roster metadata host workspace results require a New session provider");
   }
   const bounds = resolveRosterBridgeBounds(options.bounds);
   const bindings = new Set<OwnerBinding>();

@@ -182,6 +182,7 @@ import {
   ROSTER_BRIDGE_CLOSE_CAPABILITY,
   ROSTER_BRIDGE_CREATE_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
+  ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_LANES,
   ROSTER_BRIDGE_SESSION_SPAWN_CAPABILITY,
   SESSION_SPAWN_FRAGMENT_BYTES,
@@ -1540,6 +1541,11 @@ class ViewerBinding implements RosterBridgeViewer {
   #onCreateResult(
     frame: RosterBridgeCreateResultFrame | RosterBridgeNativeCreateResultFrame | RosterBridgeSessionSpawnResultFrame,
   ): void {
+    if (frame.outcome.kind === "workspace-missing"
+      && !this.#capabilities.includes(ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY)) {
+      this.#protocolFailure();
+      return;
+    }
     const pending = this.#pendingCreate;
     if (pending === null || pending.requestId !== frame.requestId) return;
     if (pending.resultType !== frame.type) {

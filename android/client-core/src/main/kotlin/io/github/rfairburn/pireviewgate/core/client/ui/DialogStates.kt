@@ -98,10 +98,45 @@ public data class CreateSessionDialog(
     public val provider: CreateProviderChoice? = CreateProviderChoice.Pi,
     /** Ask the chosen owner to create the missing workspace directory. Fresh forms: false. */
     public val createWorkspace: Boolean = false,
+    /**
+     * True only while this still-open form is the exact form whose create the owner
+     * answered with the negotiated specific missing-destination fact (#919). The
+     * controller applies it only for the matching submit and clears it on every form
+     * edit and on any other settled answer for that submit, so a late result can
+     * never label a replacement form. Display information only: it grants nothing,
+     * arms nothing, retries nothing, and selects or navigates nothing.
+     */
+    public val missingWorkspaceNotice: Boolean = false,
 ) {
     /** The explicitly chosen owner, or `null` when nothing is chosen yet. */
     public val selectedOwner: OwnerChoice?
         get() = selectedHostId?.let { id -> owners.firstOrNull { it.hostId == id } }
+
+    /**
+     * Whether this form's missing-destination notice survives an owner
+     * reconciliation with no explicit edit (#919).
+     *
+     * The notice describes the destination that actually answered, so it is
+     * retained only while the reconciled owner is still that same live
+     * destination: the selected owner is still connected, its CURRENT owner run
+     * is still the run this form's submitted proof names, its endpoint is
+     * unchanged, and the reconciled provider equals the form's provider and is
+     * still admissible. A replaced owner run, a lost connection, an endpoint
+     * change, or a withdrawn native choice clears the notice without another
+     * submit; a form without a notice never gains one here.
+     */
+    public fun missingWorkspaceNoticeRetainedByRebind(
+        previousOwner: OwnerChoice?,
+        selected: OwnerChoice?,
+        reconciledProvider: CreateProviderChoice?,
+    ): Boolean = missingWorkspaceNotice &&
+        selected != null &&
+        selected.connection == HostConnectionState.CONNECTED &&
+        selected.hostRunId != null &&
+        selected.hostRunId == proof.target.hostRunId &&
+        selected.endpointDisplayText == previousOwner?.endpointDisplayText &&
+        reconciledProvider == provider &&
+        CreateProviderSelection.admits(selected, reconciledProvider)
 
     /** Providers this owner may be addressed with right now, in Host -> Provider order. */
     public val providerOptions: List<CreateProviderChoice>

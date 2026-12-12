@@ -1424,6 +1424,15 @@ public class RosterClientEndpoint(
         // though they share the one in-flight slot.
         if (pending.native != null) return
         val facts = frame.outcome
+        if (facts is OwnerCreateFacts.WorkspaceMissing && !snapshot().supportsCreateWorkspaceResult) {
+            // A specific missing-workspace result on a channel that never negotiated
+            // its capability is an extension this side did not agree to, not a fact
+            // to trust or to silently downgrade: the channel fails closed, and the
+            // pending create settles through the existing retirement path as
+            // unknown, never as the unagreed specific refusal.
+            protocolFailure()
+            return
+        }
         if (facts is OwnerCreateFacts.Started && facts.hostRunId != pending.hostRunId) {
             // The request named one exact run; an answer about another run establishes
             // nothing about this one.
@@ -1507,6 +1516,13 @@ public class RosterClientEndpoint(
         val pending = pendingCreate ?: return
         if (pending.requestId != frame.requestId || pending.native == null) return
         val facts = frame.outcome
+        if (facts is OwnerCreateFacts.WorkspaceMissing && !snapshot().supportsCreateWorkspaceResult) {
+            // The native lane holds the same trust rule as the Pi lane: an
+            // unnegotiated specific missing-workspace result fails the channel
+            // closed instead of being trusted or quietly read as a generic refusal.
+            protocolFailure()
+            return
+        }
         if (facts is OwnerCreateFacts.Started && facts.hostRunId != pending.hostRunId) {
             settleCreate(pending, RosterRequestResult.Unknown)
             return

@@ -135,6 +135,36 @@ class AcceptedCreateActivation private constructor(
         return row
     }
 
+    /**
+     * The default-visible missing-destination notice for the still-open Create
+     * form (#919). Pure display state: it mutates nothing here and arms, retries,
+     * selects, or navigates nothing.
+     *
+     * Returns [form] with [CreateSessionDialog.missingWorkspaceNotice] applied only
+     * when [event] is THIS accepted submit's settled Create answer carrying the
+     * negotiated specific `workspace-missing` fact AND [form] is still the exact
+     * submitted form: same receipt, owner, draft, provider, and create-workspace
+     * choice. Any other settled answer for this submit clears the notice, so a
+     * retry's generic refusal cannot leave a stale specific label. A settled answer
+     * for another request, or any form that is not the exact submitted one, returns
+     * [form] unchanged: a late result can never label or clear a replacement form.
+     */
+    fun settledCreateNotice(event: RosterClientEvent.OperationSettled, form: CreateSessionDialog?): CreateSessionDialog? {
+        if (form == null) return null
+        val pending = accepted ?: return form
+        if (event.kind != RosterOperationKind.CREATE || event.requestId != pending.requestId ||
+            event.hostRunId != hostRunId ||
+            form.proof !== formProof || form.selectedHostId != hostId ||
+            form.workspaceDraft != workspace || form.createWorkspace != createWorkspace ||
+            form.provider != provider
+        ) {
+            return form
+        }
+        val facts = ((event.result as? RosterRequestResult.OwnerResult)?.outcome as? RosterOwnerOutcome.Create)?.facts
+        val notice = facts === OwnerCreateFacts.WorkspaceMissing
+        return if (form.missingWorkspaceNotice == notice) form else form.copy(missingWorkspaceNotice = notice)
+    }
+
     /** True only for the exact returned row, on the exact connection attempt. */
     fun authorizes(target: TerminalTarget, connectionGeneration: Long): Boolean {
         val row = returned ?: return false

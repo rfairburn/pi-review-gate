@@ -376,8 +376,18 @@ class ClientApplicationController private constructor(
                         UiProofScreen.SESSION_CREATE, it.hostId, currentRun(it.hostId))
                 } ?: form.proof
                 if (nextProof !== form.proof) (form.proof as? MutableUiActionProof)?.invalidate(UiProofInvalidationReason.TARGET_CHANGE)
-                if (form.owners != owners || nextProof !== form.proof || form.provider != provider) {
-                    dialogs = dialogs.copy(createSession = form.copy(owners = owners, provider = provider, proof = nextProof))
+                // The missing-destination notice describes the destination that answered
+                // (#919): an unchanged binding keeps it through ordinary roster refresh,
+                // while a replaced owner run, a lost connection, an endpoint change, or
+                // a withdrawn native choice clears it without another submit.
+                val missingWorkspaceNotice = form.missingWorkspaceNoticeRetainedByRebind(previousOwner, selected, provider)
+                if (form.owners != owners || nextProof !== form.proof || form.provider != provider ||
+                    form.missingWorkspaceNotice != missingWorkspaceNotice
+                ) {
+                    dialogs = dialogs.copy(createSession = form.copy(
+                        owners = owners, provider = provider, proof = nextProof,
+                        missingWorkspaceNotice = missingWorkspaceNotice,
+                    ))
                 }
             }
         }
@@ -1005,7 +1015,11 @@ class ClientApplicationController private constructor(
                 } else {
                     CreateProviderSelection.afterOwnerChange(form.provider)
                 }
+                // A form edit describes a different destination than the one the
+                // owner answered, so a stale missing-workspace notice clears with
+                // every edit (#919).
                 dialogs = dialogs.copy(createSession = form.copy(selectedHostId = intent.hostId, provider = provider,
+                    missingWorkspaceNotice = false,
                     proof = proof(listOf("create", intent.hostId, form.workspaceDraft, CreateProviderSelection.key(provider),
                         form.createWorkspace, ++proofGeneration), UiProofScreen.SESSION_CREATE, intent.hostId,
                         currentRun(intent.hostId))))
@@ -1022,6 +1036,7 @@ class ClientApplicationController private constructor(
                 if (!CreateProviderSelection.admits(owner, intent.provider)) return
                 (form.proof as? MutableUiActionProof)?.invalidate(UiProofInvalidationReason.TARGET_CHANGE)
                 dialogs = dialogs.copy(createSession = form.copy(provider = intent.provider,
+                    missingWorkspaceNotice = false,
                     proof = proof(listOf("create-provider", owner.hostId, owner.hostRunId, form.workspaceDraft,
                         CreateProviderSelection.key(intent.provider), form.createWorkspace, ++proofGeneration),
                         UiProofScreen.SESSION_CREATE, owner.hostId, owner.hostRunId)))
@@ -1035,6 +1050,7 @@ class ClientApplicationController private constructor(
                 (form.proof as? MutableUiActionProof)?.invalidate(UiProofInvalidationReason.TARGET_CHANGE)
                 val host = form.selectedHostId
                 dialogs = dialogs.copy(createSession = form.copy(createWorkspace = intent.createWorkspace,
+                    missingWorkspaceNotice = false,
                     proof = proof(listOf("create-workspace", host, form.workspaceDraft,
                         CreateProviderSelection.key(form.provider), intent.createWorkspace, ++proofGeneration),
                         UiProofScreen.SESSION_CREATE, host ?: localFormHost, host?.let { currentRun(it) })))
@@ -1372,6 +1388,7 @@ class ClientApplicationController private constructor(
             is ClientDraft.Workspace -> dialogs.createSession?.let { form ->
                 if (form.proof in busyForms) return
                 dialogs = dialogs.copy(createSession = form.copy(workspaceDraft = draft.value,
+                    missingWorkspaceNotice = false,
                     proof = proof(listOf("create-draft", form.selectedHostId, draft,
                         CreateProviderSelection.key(form.provider), form.createWorkspace, ++proofGeneration),
                         UiProofScreen.SESSION_CREATE,
@@ -1737,7 +1754,16 @@ class ClientApplicationController private constructor(
             // Refusal, uncertainty, a superseded form, or a retired receipt leaves the
             // form and every row untouched. No other outcome starts navigation.
             submittedCreate = null
+            // The negotiated specific missing-workspace answer shows on the exact
+            // still-open submitted form with its own notice styling (#919); any
+            // other settled answer for this submit clears an earlier notice, and
+            // a replacement form is never labeled by a late result. The existing
+            // diagnostic slot keeps its truthful text either way.
+            val noticed = activation.settledCreateNotice(event, dialogs.createSession)
             activation.cancel()
+            if (noticed !== dialogs.createSession) {
+                dialogs = dialogs.copy(createSession = noticed)
+            }
             report(resultText(event))
             return
         }
@@ -1769,6 +1795,10 @@ class ClientApplicationController private constructor(
                     is OwnerCreateFacts.Started -> "owner reports started"
                     OwnerCreateFacts.Unconfirmed -> "unconfirmed"
                     OwnerCreateFacts.Refused -> "refused"
+                    // The negotiated specific result (#919): a fixed, path-free
+                    // destination message, distinct from the generic refusal above.
+                    OwnerCreateFacts.WorkspaceMissing ->
+                        "destination workspace does not exist on the host; nothing was created"
                     OwnerCreateFacts.Unknown -> "outcome unknown"
                 }
                 is RosterOwnerOutcome.SavedResume -> when (outcome.facts) {

@@ -1857,7 +1857,7 @@ test("own ordinary turn/start and turn/steer input projects at the client frame;
     const native = { kind: "ordinary-input", requestIdKind: "native", threadId: THREAD_Q };
     assert.deepEqual(ordinary, [
       native, // ordinary turn/start
-      native, // ordinary turn/steer
+      { ...native, steerTurnId: TURN_Q }, // ordinary turn/steer
       native, // envelope beside an image
       native, // malformed envelope
       native, // local image only
@@ -3270,7 +3270,7 @@ function uncertainReasons(harness: Harness): string[] {
   return eventsOfKind(harness.events, "input-uncertain").map((event) => event.kind === "input-uncertain" ? event.reason : "");
 }
 
-test("#1015: chat leaves async input uncertain until the observed turn ends, including a server-started turn", async () => {
+test("#1015: chat assumes dismissal of a known current question without clearing newer questions or approvals", async () => {
   const { harness, tui, binder, mask, serverInput } = await bound911();
   try {
     const notify = async (method: string, params: Record<string, unknown>, kind: NativeCodexTuiRelayMetadataEvent["kind"]) => {
@@ -3296,7 +3296,7 @@ test("#1015: chat leaves async input uncertain until the observed turn ends, inc
     await question(TURN_911, "call-original");
     assert.equal(input(), "pending");
     await steer(TURN_911);
-    assert.equal(input(), "unknown", "ordinary chat is not confirmation of dismissal");
+    assert.equal(input(), "chat-dismissed", "the running sidebar may assume dismissal, not proof of none");
     await question(TURN_911, "call-race");
     assert.equal(input(), "pending", "a question arriving during submission still counts");
     harness.upstream.send(jsonFrame({ id: `steer-${TURN_911}`, result: { turnId: TURN_911 } }));
@@ -3307,7 +3307,7 @@ test("#1015: chat leaves async input uncertain until the observed turn ends, inc
         }]),
       }] },
     }, "async-question-reply");
-    assert.equal(input(), "unknown", "a reply to the newer question tells us nothing about the original one");
+    assert.equal(input(), "chat-dismissed", "the reply cleared only the newer question");
     await end(TURN_911);
     assert.equal(input(), "none");
 

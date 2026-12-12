@@ -975,10 +975,12 @@ lane or guessing a value.
   ordinary new prompt from that same provider client makes the provider's UI drop its
   unanswered questions. A question can still be on its way to the UI when that
   happens, though, so the row cannot prove which ones were dropped. When the relay
-  sees that client's own ordinary prompt for the root, each question it was holding
-  becomes uncertain: input reads `unknown`, never a stale `pending` and never a
-  guessed `none`. Acknowledging that prompt changes nothing. A question asked after
-  it counts as `pending` again. A helper's prompt, a prompt on another thread or
+  sees that client's own ordinary prompt for the root, earlier questions become
+  uncertain. For an ordinary reply sent into the same running turn with one known
+  question and no other uncertainty, the sidebar shows `input none`, assuming the
+  client dismissed it. That assumption is neither a structured answer nor proof
+  for sending messages or idle-only actions. A newer question or an approval still
+  shows `pending`. A helper's prompt, a prompt on another thread or
   connection, or the backend echoing a user message clears nothing. The provider's
   UI drops its whole remaining queue when that thread's current live turn ends. A
   confirmed current turn end clears the row's queue. If the provider started the

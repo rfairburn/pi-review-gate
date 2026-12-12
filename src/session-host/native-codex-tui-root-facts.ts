@@ -564,9 +564,10 @@ export type NativeCodexTuiRootWithdrawalReason =
 
 /**
  * Closed current state of the candidate/root's async question queue: positively
- * pending, positively none, or unknown after an input-metadata gap.
+ * pending, positively none, or unknown. `chat-dismissed` is the same as
+ * unknown for guards; only the running sidebar treats it as none.
  */
-export type NativeCodexTuiRootAsyncInput = "none" | "pending" | "unknown";
+export type NativeCodexTuiRootAsyncInput = "none" | "pending" | "unknown" | "chat-dismissed";
 
 /** Closed lifecycle of the retained source. */
 export type NativeCodexTuiRootPhase =
@@ -1073,6 +1074,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   #pendingTool: NativeCodexTuiRootToolFact | undefined;
   /** Asking item id → closed question knowledge, for the current queue only. */
   readonly #questions = new Map<string, QuestionItem>();
+  #chatDismissedQuestion: QuestionItem | undefined;
   /** The one not-yet-confirmed turn's questions; never pending proof. */
   #provisional: ProvisionalQuestionTurn | undefined;
   /**
@@ -1419,6 +1421,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#tool = undefined;
     this.#pendingTool = undefined;
     this.#questions.clear();
+    this.#chatDismissedQuestion = undefined;
     this.#provisional = undefined;
     this.#gapTurns.clear();
     this.#gapUnattributedAt = undefined;
@@ -1938,7 +1941,15 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     const root = this.#queueThread();
     if (root === undefined) return;
     if (event.threadId !== undefined && event.threadId !== root) return;
+    const turnId = this.#rootTurnId;
+    const assumed = event.threadId === root && turnId !== undefined && event.steerTurnId === turnId
+      ? [...this.#questions.values()].find((item) => item.turnId === turnId
+        && item.pending.size === 1 && item.uncertain.size === 0 && item.gap === undefined)
+      : undefined;
     this.#invalidatePendingWitnesses();
+    // Sidebar policy only: trust that ordinary chat dismissed the one known
+    // question. Keep its identity and uncertainty for guards and exact replies.
+    if (assumed !== undefined) this.#chatDismissedQuestion = assumed;
     this.#publish();
   }
 
@@ -2139,9 +2150,14 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
 
   #asyncInput(): NativeCodexTuiRootAsyncInput {
     let unknown = this.#successorGapAt !== undefined || this.#gapUnattributedAt !== undefined || this.#gapTurns.size > 0;
+    let chatDismissed = false;
     for (const item of this.#questions.values()) {
       if (item.pending.size > 0) return "pending";
-      if (item.uncertain.size > 0 || item.gap !== undefined) unknown = true;
+      if (item.gap !== undefined) unknown = true;
+      if (item.uncertain.size > 0) {
+        if (item === this.#chatDismissedQuestion && item.turnId === this.#rootTurnId) chatDismissed = true;
+        else unknown = true;
+      }
     }
     // Provisional questions are never pending proof: unresolved ones are unknown.
     const provisional = this.#provisional;
@@ -2150,7 +2166,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
         if (isUnresolved(item)) unknown = true;
       }
     }
-    return unknown ? "unknown" : "none";
+    return unknown ? "unknown" : chatDismissed ? "chat-dismissed" : "none";
   }
 
   #observeInitialize(event: InitializeEvent): void {

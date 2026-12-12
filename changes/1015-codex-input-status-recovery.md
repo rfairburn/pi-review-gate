@@ -1,4 +1,5 @@
-- Recover hosted Codex input status after an observed server-started turn ends.
-  Ordinary chat still cannot prove that every question reached the client before
-  submission. A matching turn end retires that turn's questions without clearing
-  questions from other turns or pending approvals.
+- Show `input none` when ordinary chat is submitted to the running Codex turn
+  with one known async question and no other input uncertainty. This sidebar
+  assumption doesn't answer the question or change delivery guards. A newer
+  question or approval still shows as pending, and an observed server-started
+  turn's end retires that turn's questions only.

@@ -807,6 +807,8 @@ export interface NativeCodexTuiRelayOrdinaryInputEvent extends NativeCodexTuiRel
   readonly kind: "ordinary-input";
   readonly requestIdKind: NativeCodexTuiRelayRequestIdKind;
   readonly threadId?: string;
+  /** Exact expected turn on a readable ordinary steer; never a dismissal receipt. */
+  readonly steerTurnId?: string;
 }
 
 /**
@@ -2846,7 +2848,7 @@ class MetadataTap {
     message: Record<string, unknown>,
     isWellFormedText: () => boolean,
   ): void {
-    if (MODEL_INPUT_TUI_REQUEST_METHODS.has(method)) this.#handleModelInputRequest(message);
+    if (MODEL_INPUT_TUI_REQUEST_METHODS.has(method)) this.#handleModelInputRequest(message, isWellFormedText);
     // Captured after this request's own input projection only: an accepted
     // start may clear the uncertainty its own submission projected, but any
     // later frame's evidence (its own interrupt projection below included)
@@ -2975,7 +2977,7 @@ class MetadataTap {
    * error never changes what the TUI already did to its local queue, and a
    * question arriving after this frame is a post-submission question.
    */
-  #handleModelInputRequest(message: Record<string, unknown>): void {
+  #handleModelInputRequest(message: Record<string, unknown>, isWellFormedText: () => boolean): void {
     const key = idKeyOf(message.id);
     if (key === null) return;
     const params = isRecord(message.params) ? message.params : null;
@@ -2987,6 +2989,13 @@ class MetadataTap {
     };
     const threadId = params === null ? null : readBoundedId(params.threadId);
     if (threadId !== null) event.threadId = threadId;
+    if (input === "ordinary" && message.method === "turn/steer"
+      && typeof params?.threadId === "string" && threadId !== null
+      && typeof params.expectedTurnId === "string" && (message.jsonrpc === undefined || message.jsonrpc === "2.0")
+      && message.result === undefined && message.error === undefined && isWellFormedText()) {
+      const turnId = readBoundedId(params.expectedTurnId);
+      if (turnId !== null) event.steerTurnId = turnId;
+    }
     this.#emit(event);
   }
 

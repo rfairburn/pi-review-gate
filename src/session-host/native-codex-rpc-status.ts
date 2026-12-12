@@ -379,7 +379,7 @@ export function countActiveNativeCodexDescendants(
 /* ----------------------------------------------------------------- options */
 
 /** Closed async question queue state supplied by the caller's own source. */
-export type NativeCodexRpcAsyncInput = "none" | "pending" | "unknown";
+export type NativeCodexRpcAsyncInput = "none" | "pending" | "unknown" | "chat-dismissed";
 
 /**
  * Combine the root's provider-status input projection with the caller's async
@@ -1423,7 +1423,10 @@ export class NativeCodexRpcStatusObserver {
     return {
       // Async questions never change the agent axis: the root may keep working.
       busy: projected.busy,
-      pendingInput: combineNativeCodexInputAxes(projected.pendingInput, this.#asyncInput),
+      pendingInput: combineNativeCodexInputAxes(projected.pendingInput,
+        // A display assumption while working cannot qualify an idle-only
+        // operation. Provider blocking input still takes precedence.
+        this.#asyncInput === "chat-dismissed" && projected.busy === true ? "none" : this.#asyncInput),
       activity: activity.slice(0, MAX_ACTIVITY_LINES),
       activeTasks: this.#tasks,
       activeShells: this.#shells,
@@ -2547,7 +2550,7 @@ function isProviderRejection(error: unknown): boolean {
 }
 
 function isAsyncInput(value: unknown): value is NativeCodexRpcAsyncInput {
-  return value === "none" || value === "pending" || value === "unknown";
+  return value === "none" || value === "pending" || value === "unknown" || value === "chat-dismissed";
 }
 
 function boundedText(value: unknown, maxChars: number): string | null {

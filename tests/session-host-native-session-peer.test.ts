@@ -1245,9 +1245,11 @@ test("#1020 Codex peer target: eligibility, the async-question guard before and 
 		assert.equal(target.harness, "codex");
 		// The async question queue (#1015) is positively pending: refuse.
 		lease.facts.asyncInput = "pending";
+		assert.equal(target.available, false);
 		assert.equal(await target.deliver(envelope(), signal()), "refused");
 		// An unreadable queue is unknown: also refused.
 		lease.facts.asyncInput = "unknown";
+		assert.equal(target.available, false);
 		assert.equal(await target.deliver(envelope(), signal()), "refused");
 		lease.facts.asyncInput = undefined;
 		assert.equal(await target.deliver(envelope(), signal()), "refused", "an absent guard reading is never treated as clear");
@@ -1255,10 +1257,12 @@ test("#1020 Codex peer target: eligibility, the async-question guard before and 
 		// which this synthetic endpoint cannot provide — the closed "unavailable"
 		// verdict proves the guards did not block it.
 		lease.facts.asyncInput = "none";
+		assert.equal(target.available, true);
 		assert.equal(await target.deliver(envelope(), signal()), "unavailable");
 		// A pending server operator input (approval) falls the sender itself.
 		lease.facts.serverInput = "pending";
 		assert.equal(target.current(), false, "the sender's own approval fence falls the target");
+		assert.equal(target.available, false);
 		assert.equal(await target.deliver(envelope(), signal()), "unavailable");
 		lease.facts.serverInput = "none";
 		// A stopped root refuses through the facts.

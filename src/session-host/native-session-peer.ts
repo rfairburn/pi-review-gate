@@ -172,8 +172,7 @@ export function createNativeSessionPeerTarget(
 		return undefined;
 	}
 	if (!safeCurrent(options.current)) return undefined;
-	// Fresh eligibility: minting requires a current sender now. A target is
-	// never minted against a row that could not deliver at mint time.
+	// Identity requires a current sender even while a human wait blocks delivery.
 	const minted = freshSender(options);
 	if (minted === undefined) return undefined;
 	const current = (): boolean => safeCurrent(options.current) && freshSender(options) !== undefined;
@@ -205,7 +204,11 @@ export function createNativeSessionPeerTarget(
 	return Object.freeze({
 		conversationId: options.conversationId,
 		harness: options.harness,
-		available: true,
+		// Keep blocked sessions discoverable, but withhold the message body at
+		// the source. Delivery checks again in case a wait began in transit.
+		get available(): boolean {
+			return current() && safeHumanInput(options.humanInput) === "none";
+		},
 		current,
 		deliver,
 	});

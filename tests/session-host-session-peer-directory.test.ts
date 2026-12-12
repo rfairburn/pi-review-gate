@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createNativeSessionPeerTarget, type NativeSessionPeerHumanInput } from "../src/session-host/native-session-peer";
 import {
   decodePeerMessagingFrame, encodePeerMessagingResponse, validatePeerMessagingResponse,
 } from "../src/session-host/network/peer-messaging";
@@ -176,6 +177,49 @@ test("an exact launch address outside the wire listing still works until the rec
   assert.equal(await client.send(send), "unavailable");
   assert.deepEqual(requests, ["list", "availability", "send", "availability"]);
   assert.equal(dest.delivered.length, 1);
+});
+
+test("a native human wait keeps the peer visible but prevents the message body from leaving the source", async () => {
+  const source = setup();
+  const dest = setup();
+  const remoteId = sessionPeerHostId("remote");
+  let humanInput: NativeSessionPeerHumanInput = "pending";
+  let handoffs = 0;
+  const target = createNativeSessionPeerTarget({
+    conversationId: "native-root", harness: "claude", current: () => true,
+    humanInput: () => humanInput,
+    readSender: () => ({
+      conversationId: "native-root", isCurrent: () => true,
+      deliver: async () => { handoffs++; return "accepted"; },
+    }),
+  });
+  assert.ok(target);
+  dest.targets.set("1", target);
+  dest.switchTo({ ...dest.local, hostId: remoteId, hosts: () => [source.local.hostId] });
+  const receipt = await dest.directory.launch("1");
+  assert.ok(receipt);
+  const requests: string[] = [];
+  source.switchTo({
+    ...source.local, hosts: () => [remoteId],
+    message: async (_hostId, request, signal) => {
+      requests.push(request.type);
+      return dest.directory.receive(source.local.hostId, request, signal);
+    },
+  });
+  const client = source.directory.client("0", () => true);
+  const input = { ...receipt, message: "private text" };
+  const listed = async () => (await client.peers()).peers.find(peer => peer.sessionId === receipt.sessionId);
+  assert.equal((await listed())?.available, false);
+  assert.equal(await client.send(input), "unavailable");
+  humanInput = "unknown";
+  assert.equal(await client.send(input), "unavailable");
+  assert.deepEqual(requests, ["list", "availability", "availability"]);
+  assert.equal(handoffs, 0);
+  humanInput = "none";
+  assert.equal((await listed())?.available, true);
+  assert.equal(await client.send(input), "accepted");
+  assert.deepEqual(requests.slice(3), ["list", "availability", "send"]);
+  assert.equal(handoffs, 1);
 });
 
 test("a stalled host preserves completed discovery unless the caller cancels or authority ends", { timeout: 3000 }, async t => {

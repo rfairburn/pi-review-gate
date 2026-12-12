@@ -36,6 +36,7 @@ import {
 	SESSION_PEER_MAX_PEERS,
 	isSessionPeerAddress,
 	isSessionPeerEnvelope,
+	isSessionPeerId,
 	isSessionPeerListing,
 	isSessionPeerResult,
 	type SessionPeerListing,
@@ -183,6 +184,9 @@ export function validatePeerMessagingRequest(value: unknown): SessionPeerRequest
 	switch (value.type) {
 		case "list":
 			return hasExactKeys(value, ["type"]) ? { type: "list" } : null;
+		case "availability":
+			if (!hasExactKeys(value, ["type", "sessionId"]) || !isSessionPeerId(value.sessionId)) return null;
+			return { type: "availability", sessionId: value.sessionId };
 		case "send":
 			if (!hasExactKeys(value, ["type", "envelope"]) || !isSessionPeerEnvelope(value.envelope)) return null;
 			return { type: "send", envelope: value.envelope };
@@ -234,6 +238,10 @@ export function validatePeerMessagingResponse(
 			}
 			return { type: "list", listing };
 		}
+		case "availability":
+			if (!hasExactKeys(value, ["type", "sessionId", "available"]) || !isSessionPeerId(value.sessionId)
+				|| typeof value.available !== "boolean") return null;
+			return { type: "availability", sessionId: value.sessionId, available: value.available };
 		case "send":
 			if (!hasExactKeys(value, ["type", "result"]) || !isSessionPeerResult(value.result)) return null;
 			return { type: "send", result: value.result };

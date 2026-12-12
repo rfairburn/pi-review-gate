@@ -311,6 +311,14 @@ test("codec: strict frames, requests, and responses", () => {
 
 	const owner = new Node("Owner", {}, { handler: null });
 	const other = new Node("Other", {}, { handler: null });
+	const probe = { type: "availability", sessionId: owner.peer().sessionId };
+	assert.deepEqual(validatePeerMessagingRequest(probe), probe);
+	assert.equal(validatePeerMessagingRequest({ ...probe, sessionId: "invalid" }), null);
+	assert.equal(validatePeerMessagingRequest({ ...probe, message: "private" }), null);
+	const reply = { ...probe, available: true };
+	assert.deepEqual(validatePeerMessagingResponse("availability", reply, owner.hostId), reply);
+	assert.equal(validatePeerMessagingResponse("availability", { ...reply, available: 1 }, owner.hostId), null);
+	assert.equal(validatePeerMessagingResponse("availability", { ...reply, extra: 1 }, owner.hostId), null);
 	const listing = { type: "list", listing: { outcome: "complete", peers: [owner.peer()] } };
 	assert.deepEqual(validatePeerMessagingResponse("list", listing, owner.hostId), listing);
 	assert.equal(validatePeerMessagingResponse("list", listing, other.hostId), null, "foreign list origin");

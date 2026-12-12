@@ -52,10 +52,12 @@ export interface SessionPeerTarget {
 
 export type SessionPeerRequest =
   | { readonly type: "list" }
+  | { readonly type: "availability"; readonly sessionId: string }
   | { readonly type: "send"; readonly envelope: SessionPeerEnvelope }
   | { readonly type: "resolve"; readonly hostRunId: string; readonly rowId: string };
 export type SessionPeerResponse =
   | { readonly type: "list"; readonly listing: SessionPeerListing }
+  | { readonly type: "availability"; readonly sessionId: string; readonly available: boolean }
   | { readonly type: "send"; readonly result: SessionPeerResult }
   | { readonly type: "resolve"; readonly address?: SessionPeerAddress }
   | { readonly type: "error"; readonly result: "unavailable" | "refused" | "unknown" };
@@ -135,12 +137,18 @@ export function isSessionPeerPrompt(prompt: string | undefined): boolean {
   return prompt?.startsWith(`${PEER_NOTICE}\nFrom `) === true;
 }
 
+// UserPromptSubmit admits LF but rejects literal Unicode line and paragraph
+// separators. Keep labels on one line and quote every line of the body.
+function quotedLabel(label: string): string {
+  return JSON.stringify(label).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+}
+
 export function formatSessionPeerMessage({ from, message }: SessionPeerEnvelope): string {
   return [
     PEER_NOTICE,
-    `From ${JSON.stringify(from.sessionName)} (${from.harness}) on ${JSON.stringify(from.hostName)}`,
+    `From ${quotedLabel(from.sessionName)} (${from.harness}) on ${quotedLabel(from.hostName)}`,
     `Reply with SessionSend using hostId=${from.hostId} sessionId=${from.sessionId}`,
     "Peer message",
-    ...message.split("\n").map(line => "> " + line),
+    ...message.split(/[\n\u2028\u2029]/u).map(line => "> " + line),
   ].join("\n");
 }

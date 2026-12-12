@@ -56,6 +56,10 @@ function bounded<T>(work: () => Promise<T>, signal: AbortSignal, fallback: T): P
   });
 }
 
+// Leave time to assemble and return the listing through the broker before
+// its outer deadline. A slow peer loses only its own contribution.
+const COLLECTION_MS = SESSION_PEER_TIMEOUT_MS - 1_000;
+
 const refused: SessionPeerListing = { outcome: "refused", peers: [] };
 const unavailable: SessionPeerListing = { outcome: "unavailable", peers: [] };
 
@@ -106,10 +110,11 @@ export class SessionPeerDirectory {
           const network = this.#options.network();
           if (!network || !current()) return refused;
           const limit = deadline(network, signal);
+          const collection = AbortSignal.any([limit, AbortSignal.timeout(COLLECTION_MS)]);
           const entries = this.#entries(network);
           const source = entries.find(entry => entry.rowId === rowId);
           if (!source || limit.aborted) return refused;
-          const remote = await Promise.all(network.hosts().map(hostId => this.#remotePeers(network, hostId, limit)));
+          const remote = await Promise.all(network.hosts().map(hostId => this.#remotePeers(network, hostId, collection)));
           if (!current() || !source.target.current() || !this.#current(network)) return refused;
           if (limit.aborted) return unavailable;
           const peers = this.#entries(network).filter(entry => entry.rowId !== rowId).map(entry => entry.peer);
@@ -157,11 +162,15 @@ export class SessionPeerDirectory {
     const source = this.#entries(network).find(entry => entry.rowId === rowId);
     if (!source || limit.aborted || source.peer.sessionId === sessionId) return "refused";
     if (hostId !== network.hostId) {
-      // Obtain a live listing before disclosing text to another machine.
+      // A reply or launch receipt can address a live session beyond the
+      // discovery page. Confirm that exact destination before sharing text.
       if (!network.hosts().includes(hostId)) return "unavailable";
-      const remote = await this.#remotePeers(network, hostId, limit);
-      if (remote.outcome === "refused") return "refused";
-      if (!remote.peers.some(peer => peer.sessionId === sessionId && peer.available)) return "unavailable";
+      const reply = await bounded<SessionPeerResponse>(
+        () => network.message(hostId, { type: "availability", sessionId }, limit),
+        limit, { type: "error", result: "unavailable" });
+      if (reply.type === "error" && reply.result === "refused") return "refused";
+      if (reply.type !== "availability" || reply.sessionId !== sessionId || reply.available !== true
+        || !network.hosts().includes(hostId)) return "unavailable";
     }
     if (!current() || !source.target.current() || !this.#current(network) || limit.aborted) return "refused";
     const envelope = { from: source.peer, to: { hostId, sessionId }, message, messageId: randomUUID() };
@@ -174,10 +183,15 @@ export class SessionPeerDirectory {
   async receive(fromHostId: string, request: SessionPeerRequest, signal: AbortSignal): Promise<SessionPeerResponse> {
     const network = this.#options.network();
     const denied = { type: "error", result: "refused" } as const;
-    if (!network || signal.aborted || !network.hosts().includes(fromHostId)) return denied;
+    if (!network || network.signal.aborted || signal.aborted || !network.hosts().includes(fromHostId)) return denied;
     const limit = deadline(network, signal);
     switch (request.type) {
       case "list": return { type: "list", listing: this.#listing(this.#entries(network).map(entry => entry.peer)) };
+      case "availability": {
+        const { sessionId } = request;
+        const available = this.#entries(network).some(entry => entry.peer.sessionId === sessionId && entry.peer.available);
+        return { type: "availability", sessionId, available };
+      }
       case "resolve": {
         if (request.hostRunId !== this.#options.runId()) return denied;
         const pending = this.#launches.get(request.rowId);

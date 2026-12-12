@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {
+  decodePeerMessagingFrame, encodePeerMessagingResponse, validatePeerMessagingResponse,
+} from "../src/session-host/network/peer-messaging";
 import { SessionPeerDirectory, type SessionPeerNetwork } from "../src/session-host/session-peer-directory";
 import {
+  SESSION_PEER_MAX_PEERS, SESSION_PEER_TIMEOUT_MS,
   formatSessionPeerMessage, isSessionPeerPrompt, isSessionPeerAddress, isSessionPeerEnvelope, isSessionPeerSend,
   sessionPeerHostId, type SessionPeer, type SessionPeerEnvelope, type SessionPeerTarget,
 } from "../src/session-host/session-peer";
@@ -133,7 +137,80 @@ test("a launch waits for its first authenticated observation, and turning off ca
   assert.equal(await missing, undefined);
 });
 
-test("a stale sender after remote discovery never dispatches and a lost acknowledgement is never replayed", async () => {
+test("an exact launch address outside the wire listing still works until the recipient leaves", async () => {
+  const source = setup();
+  const dest = setup();
+  const remoteId = sessionPeerHostId("remote");
+  dest.switchTo({ ...dest.local, hostId: remoteId, hosts: () => [source.local.hostId] });
+  const last = dest.rows.pop()!;
+  while (dest.rows.length < SESSION_PEER_MAX_PEERS - 1) {
+    const id = "extra-" + dest.rows.length;
+    dest.rows.push({ ...last, id, workspace: "w".repeat(1000) });
+    dest.targets.set(id, { ...dest.targets.get(last.id)!, conversationId: id });
+  }
+  dest.rows.push(last);
+  const receipt = await dest.directory.launch(last.id);
+  assert.ok(receipt);
+  const requests: string[] = [];
+  source.switchTo({
+    ...source.local, hosts: () => [remoteId],
+    message: async (hostId, request, signal) => {
+      requests.push(request.type);
+      const response = await dest.directory.receive(source.local.hostId, request, signal);
+      const frame = decodePeerMessagingFrame(encodePeerMessagingResponse(1, response));
+      assert.ok(frame && frame.type === "response");
+      const result = validatePeerMessagingResponse(request.type, frame.body, hostId);
+      assert.ok(result);
+      return result;
+    },
+  });
+  const client = source.directory.client("0", () => true);
+  const listing = await client.peers();
+  assert.equal(listing.outcome, "partial");
+  assert.ok(listing.peers.some(peer => peer.hostId === remoteId));
+  assert.ok(!listing.peers.some(peer => peer.sessionId === receipt.sessionId));
+  const send = { ...receipt, message: "reply" };
+  assert.equal(await client.send(send), "accepted");
+  assert.deepEqual(dest.delivered[0].to, receipt);
+  dest.targets.delete(last.id);
+  assert.equal(await client.send(send), "unavailable");
+  assert.deepEqual(requests, ["list", "availability", "send", "availability"]);
+  assert.equal(dest.delivered.length, 1);
+});
+
+test("a stalled host preserves completed discovery unless the caller cancels or authority ends", { timeout: 3000 }, async t => {
+  const { directory, local, switchTo, controller } = setup();
+  const client = directory.client("0", () => true);
+  const localPeers = (await client.peers()).peers;
+  const healthy = sessionPeerHostId("healthy");
+  const slow = sessionPeerHostId("slow");
+  const remote = { ...localPeers[0], hostId: healthy, sessionId: "s_" + "a".repeat(43) };
+  switchTo({
+    ...local, hosts: () => [healthy, slow],
+    message: async hostId => {
+      if (hostId === slow) return new Promise<never>(() => {});
+      return { type: "list", listing: { outcome: "complete", peers: [remote] } };
+    },
+  });
+  const cancel = new AbortController();
+  const cancelled = client.peers(cancel.signal);
+  cancel.abort();
+  assert.deepEqual((await cancelled).peers, []);
+  const cutoff = new AbortController();
+  const outer = new AbortController();
+  t.mock.method(AbortSignal, "timeout", (ms: number) => ms < SESSION_PEER_TIMEOUT_MS ? cutoff.signal : outer.signal);
+  const pending = client.peers();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  cutoff.abort();
+  assert.deepEqual(await pending, { outcome: "partial", peers: [...localPeers, remote] });
+  t.mock.restoreAll();
+  const revoked = client.peers();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  controller.abort();
+  assert.deepEqual(await revoked, { outcome: "refused", peers: [] });
+});
+
+test("a stale sender after checking remote availability never dispatches and a lost acknowledgement is never replayed", async () => {
   const { directory, switchTo, local } = setup();
   const remoteId = sessionPeerHostId("remote");
   const recipient = { ...(await directory.client("0", () => true).peers()).peers[0], hostId: remoteId };
@@ -144,9 +221,9 @@ test("a stale sender after remote discovery never dispatches and a lost acknowle
   switchTo({
     ...local, hosts: () => [remoteId],
     message: async (_id, request) => {
-      if (request.type === "list") {
+      if (request.type === "availability") {
         if (expire) current = false;
-        return { type: "list", listing: { outcome: "complete", peers: [recipient] } };
+        return { type: "availability", sessionId: recipient.sessionId, available: true };
       }
       writes++;
       throw new Error("connection closed");

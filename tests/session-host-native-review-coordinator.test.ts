@@ -57,7 +57,9 @@ import {
   type NativeReviewBootstrap,
   type NativeReviewRequest,
   type NativeReviewVerdict,
+  sanitizeNativeReviewProviderInput,
 } from "../src/session-host/native-review-hook-protocol";
+import { formatSessionPeerMessage, isSessionPeerEnvelope, sessionPeerHostId, type SessionPeerEnvelope } from "../src/session-host/session-peer";
 import { NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS } from "../src/session-host/native-review-hook-launch-prep";
 import { NATIVE_REVIEW_HOOK_RELAY_DEADLINE_MS } from "../src/session-host/native-review-hook-relay";
 import { runNativeReviewHookRelay } from "../src/session-host/native-review-hook-relay";
@@ -3216,6 +3218,38 @@ test("a prompt into a capped window resumes automatic correction with a fresh bu
     assert.doesNotMatch(corrected.userMessage ?? "", /correction cap reached/);
     assert.match(corrected.reason ?? "", /Action: Review found blocking issues/, "sent_for_correction, not another deferral");
     assert.equal(await harness.calls(), 3);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("peer text with Unicode separators arms native review without becoming human guidance", async () => {
+  const envelope: SessionPeerEnvelope = {
+    from: {
+      hostId: sessionPeerHostId("source"), sessionId: "s_" + "a".repeat(43),
+      sessionName: "alice\u2028peer", hostName: "office\u2029host", harness: "pi",
+      model: null, workspace: "/work", activity: "idle", available: true,
+    },
+    to: { hostId: sessionPeerHostId("target"), sessionId: "s_" + "b".repeat(43) },
+    messageId: "11111111-1111-4111-8111-111111111111",
+    message: "private-peer-first\u2028second\u2029third",
+  };
+  assert.ok(isSessionPeerEnvelope(envelope));
+  const prompt = formatSessionPeerMessage(envelope);
+  assert.ok(prompt.endsWith("> private-peer-first\n> second\n> third"));
+  const sessionId = "session-peer-lines";
+  const parsed = sanitizeNativeReviewProviderInput({ hook_event_name: "UserPromptSubmit", session_id: sessionId, prompt });
+  assert.ok(parsed.ok);
+  assert.equal(parsed.selection.prompt, prompt);
+  const harness = await createHarness();
+  try {
+    await harness.coordinator.onReviewRequest(ups(sessionId, parsed.selection.prompt), newAbortSignal().signal);
+    await writeFile(join(harness.workspace, "one.ts"), "one\n", "utf8");
+    harness.coordinator.noteToolActivity(sessionId, { toolName: "Write", readOnly: false });
+    const reviewed = await harness.coordinator.onReviewRequest(stop(sessionId), newAbortSignal().signal);
+    assert.equal(reviewed.action, "block");
+    const request = await readText(join(bundleDirOf(reviewed.reason!), "reviews", "0001", "request.md"));
+    assert.doesNotMatch(request, /private-peer-first/);
   } finally {
     await harness.dispose();
   }

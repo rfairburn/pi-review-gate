@@ -50,6 +50,17 @@ sealed interface OwnerCreateFacts {
     /** Nothing was created, positively established before any create was invoked. */
     data object Refused : OwnerCreateFacts
 
+    /**
+     * Nothing was created because the owner positively established that the
+     * requested destination workspace directory is absent on the destination
+     * (#919). It is a narrower statement than [Refused]: the refusal was the
+     * missing directory, and no path, name, or error text is carried. It is a
+     * trusted fact only on a channel that negotiated
+     * [RosterWire.CREATE_WORKSPACE_RESULT_CAPABILITY]; this side never presents
+     * it on an unnegotiated channel.
+     */
+    data object WorkspaceMissing : OwnerCreateFacts
+
     /** Unobservable: neither a child nor its absence is established. */
     data object Unknown : OwnerCreateFacts
 }

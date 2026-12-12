@@ -86,8 +86,12 @@ class SyntheticManager {
     return this.views.map((view) => ({ ...view, activity: [...view.activity] }));
   }
 
-  async create(options: CreateInstanceOptions): Promise<string> {
+  /** The exact argument count and caller-scoped controls of every create (#919). */
+  readonly createControls: { argc: number; controls: unknown }[] = [];
+
+  async create(options: CreateInstanceOptions, ...rest: unknown[]): Promise<string> {
     this.createOptions.push({ ...options });
+    this.createControls.push({ argc: 1 + rest.length, controls: rest[0] });
     const id = `child-${this.nextId++}`;
     if (this.createGate) await this.createGate;
     if (this.createError !== undefined) throw this.createError;
@@ -516,6 +520,40 @@ test("startSession classifies what actually came up and never claims more", asyn
   assert.deepEqual(await beforeStart.service.startSession({ workspace: "/synthetic/workspace" }),
     { status: "unavailable" });
   assert.deepEqual(beforeStart.manager.createOptions, [], "teardown admits no new child");
+});
+
+test("#919 startNewSession forwards only the missing-workspace control and otherwise classifies exactly like startSession", async () => {
+  const ordinary = fixture();
+  await ordinary.service.startSession({ workspace: "/synthetic/workspace" });
+  assert.deepEqual(ordinary.manager.createControls, [{ argc: 1, controls: undefined }],
+    "the general start keeps its exact one-argument create");
+
+  const fresh = fixture();
+  assert.deepEqual(await fresh.service.startNewSession({ workspace: "/synthetic/workspace", backend: "claude" }), {
+    status: "started", id: "child-1",
+  });
+  assert.deepEqual(fresh.manager.createOptions, [{ workspace: "/synthetic/workspace", backend: "claude" }],
+    "the New options travel unchanged; the control is never an option field");
+  assert.deepEqual(fresh.manager.createControls, [{ argc: 2, controls: { refuseMissingWorkspace: true } }]);
+
+  const lookalike = fixture();
+  lookalike.manager.createError = new Error("session-host: the requested workspace does not exist; nothing was started");
+  assert.deepEqual(await lookalike.service.startNewSession({ workspace: "/synthetic/workspace" }), { status: "failed" },
+    "only the manager's own branded refusal is a missing workspace, never matching text");
+
+  const duplicate = fixture();
+  duplicate.manager.createError = new Error("That saved conversation is already open in this host");
+  assert.deepEqual(await duplicate.service.startNewSession({ workspace: "/synthetic/workspace" }), { status: "duplicate" });
+
+  const errorRow = fixture();
+  errorRow.manager.createPublishesRow = false;
+  errorRow.manager.views.push(rowView({ id: "child-1", lifecycle: "error", hasLiveProcess: false, nativeSession: null }));
+  assert.deepEqual(await errorRow.service.startNewSession({ workspace: "/synthetic/workspace" }), { status: "not-ready" });
+
+  const beforeStart = fixture();
+  beforeStart.beginTeardown();
+  assert.deepEqual(await beforeStart.service.startNewSession({ workspace: "/synthetic/workspace" }), { status: "unavailable" });
+  assert.deepEqual(beforeStart.manager.createOptions, []);
 });
 
 test("the saved-conversation ownership fence keeps its unknown-binding evidence", () => {

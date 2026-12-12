@@ -3001,6 +3001,13 @@ export const CREATE_ON_PEER_OTHER_RUN_NOTICE =
 export const CREATE_ON_PEER_UNCERTAIN_NOTICE =
   "UNCERTAIN: the remote create may have been handed off; outcome unknown";
 /**
+ * The fixed, bounded notice for a deliberate New whose noncreating workspace
+ * was positively missing before any row existed (issue #919): nothing was
+ * started, created, listed, or remembered. It names no path and no exception.
+ */
+export const CREATE_MISSING_WORKSPACE_NOTICE =
+  "That workspace does not exist; nothing was started";
+/**
  * Fixed, bounded notices for a remote name edit this side refuses BEFORE
  * anything is sent: a row that is not the completely drawn current highlight,
  * an owner that does not offer renaming, a stale or run-replaced observation, a

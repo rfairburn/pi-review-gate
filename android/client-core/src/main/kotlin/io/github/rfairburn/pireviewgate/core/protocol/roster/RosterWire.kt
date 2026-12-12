@@ -93,6 +93,22 @@ object RosterWire {
     const val CREATE_WORKSPACE_CAPABILITY: String = "roster-create-workspace-v1"
 
     /**
+     * Optional capability for the owner's specific missing-destination result
+     * (#919). Acknowledged, a `create_result` or `create_native_result` may carry
+     * the fixed, path-free fact `{"kind":"workspace-missing"}` when the owner
+     * positively established that the requested destination workspace directory
+     * is absent and created nothing; unacknowledged, that owner still answers
+     * with the existing generic `{"kind":"refused"}` and this side never presents
+     * the specific fact. It depends on a create lane it can describe (Pi create
+     * or native create): an acknowledgement carrying it without one is a protocol
+     * violation. It is INDEPENDENT of [CREATE_WORKSPACE_CAPABILITY]: the specific
+     * refusal describes a create the viewer did not ask the owner to mkdir, and
+     * neither capability implies the other. Protocol description only, never a
+     * grant: it adds no frame, no request field, and no new authority.
+     */
+    const val CREATE_WORKSPACE_RESULT_CAPABILITY: String = "roster-create-workspace-result-v1"
+
+    /**
      * Optional capability for the owner's per-row callback-health field (#822).
      * Acknowledged, a row may carry the optional `callbackDelivery` object while
      * that row's managed-subtask callback channel is degraded; a row without it is
@@ -117,17 +133,22 @@ object RosterWire {
         NATIVE_NAME_CAPABILITY,
         NATIVE_AVAILABILITY_CAPABILITY,
         CREATE_WORKSPACE_CAPABILITY,
+        CREATE_WORKSPACE_RESULT_CAPABILITY,
         CALLBACK_HEALTH_CAPABILITY,
     )
 
     /**
      * True when [capabilities] respect every optional-capability dependency: the
      * native availability description exists only beside the native lane it
-     * describes, and the create-workspace flag exists only beside at least one
-     * create lane (Pi create or native) it can ride on.
+     * describes, the create-workspace flag exists only beside at least one
+     * create lane (Pi create or native) it can ride on, and the missing-workspace
+     * result exists only beside at least one create lane (Pi create or native)
+     * whose result it can describe.
      */
     fun dependenciesHold(capabilities: Collection<String>): Boolean =
-        nativeAvailabilityDependencyHolds(capabilities) && createWorkspaceDependencyHolds(capabilities)
+        nativeAvailabilityDependencyHolds(capabilities) &&
+            createWorkspaceDependencyHolds(capabilities) &&
+            createWorkspaceResultDependencyHolds(capabilities)
 
     /** The native availability description is present only beside the native lane. */
     fun nativeAvailabilityDependencyHolds(capabilities: Collection<String>): Boolean =
@@ -136,6 +157,12 @@ object RosterWire {
     /** The create-workspace flag is present only beside a Pi create or native create lane. */
     fun createWorkspaceDependencyHolds(capabilities: Collection<String>): Boolean =
         !capabilities.contains(CREATE_WORKSPACE_CAPABILITY) ||
+            capabilities.contains(CREATE_CAPABILITY) ||
+            capabilities.contains(NATIVE_CAPABILITY)
+
+    /** The missing-workspace result is present only beside a Pi create or native create lane. */
+    fun createWorkspaceResultDependencyHolds(capabilities: Collection<String>): Boolean =
+        !capabilities.contains(CREATE_WORKSPACE_RESULT_CAPABILITY) ||
             capabilities.contains(CREATE_CAPABILITY) ||
             capabilities.contains(NATIVE_CAPABILITY)
 

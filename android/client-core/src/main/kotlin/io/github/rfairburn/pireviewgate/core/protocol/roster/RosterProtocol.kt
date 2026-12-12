@@ -86,6 +86,8 @@ object RosterProtocol {
             when (capability) {
                 RosterWire.NATIVE_AVAILABILITY_CAPABILITY -> RosterWire.nativeAvailabilityDependencyHolds(known)
                 RosterWire.CREATE_WORKSPACE_CAPABILITY -> RosterWire.createWorkspaceDependencyHolds(known)
+                RosterWire.CREATE_WORKSPACE_RESULT_CAPABILITY ->
+                    RosterWire.createWorkspaceResultDependencyHolds(known)
                 else -> true
             }
         }
@@ -116,9 +118,10 @@ object RosterProtocol {
                 return RosterAckVerdict.Refused(RosterWireErrorCode.PROTOCOL_VIOLATION)
             }
         }
-        // Native availability only describes the native lane's catalog, and the
-        // create-workspace flag only rides a create lane, so an acknowledgement of
-        // either without its lane describes something that cannot exist here.
+        // Native availability only describes the native lane's catalog, the
+        // create-workspace flag only rides a create lane, and the missing-workspace
+        // result only describes a create lane's result, so an acknowledgement of any
+        // of them without its lane describes something that cannot exist here.
         if (!RosterWire.dependenciesHold(ack.capabilities)) {
             return RosterAckVerdict.Refused(RosterWireErrorCode.PROTOCOL_VIOLATION)
         }
@@ -443,6 +446,7 @@ object RosterProtocol {
         )
         OwnerCreateFacts.Unconfirmed -> obj("kind" to q("unconfirmed"))
         OwnerCreateFacts.Refused -> obj("kind" to q("refused"))
+        OwnerCreateFacts.WorkspaceMissing -> obj("kind" to q("workspace-missing"))
         OwnerCreateFacts.Unknown -> obj("kind" to q("unknown"))
     }
 
@@ -1018,6 +1022,10 @@ object RosterProtocol {
             }
             "unconfirmed" -> singleKindOutcome(record, kind) { OwnerCreateFacts.Unconfirmed }
             "refused" -> singleKindOutcome(record, kind) { OwnerCreateFacts.Refused }
+            // The fixed missing-destination fact (#919): exactly one kind, never a
+            // path. Whether this channel may TRUST it is the endpoint's negotiated
+            // decision; the codec only proves the frame's shape.
+            "workspace-missing" -> singleKindOutcome(record, kind) { OwnerCreateFacts.WorkspaceMissing }
             "unknown" -> singleKindOutcome(record, kind) { OwnerCreateFacts.Unknown }
             else -> fail(RosterFailureCode.BAD_FRAME)
         }

@@ -286,6 +286,34 @@ export function resolveWorkspaceDirectory(
   return realpathSync(absolute);
 }
 
+/**
+ * Read-only preflight for a noncreating workspace (issue #919): true ONLY when
+ * the same tilde/relative spelling {@link resolveWorkspaceDirectory} would
+ * resolve positively does not exist — the very `stat` it performs reports
+ * `ENOENT`. An existing entry of any type, an inaccessible path, a component
+ * that is not a directory, and every other failure answer false, so those keep
+ * the resolver's own ordinary refusal at launch. Nothing is created, changed, or
+ * canonicalized here, and a false answer is no promise the later launch checks
+ * will pass: the path is resolved and checked again, as always, at launch.
+ * A failure to expand or absolutely resolve the spelling (for example an
+ * unresolvable process working directory) is never a positive answer, even when
+ * it carries `ENOENT`: only the workspace `stat` itself can report one.
+ */
+export function isWorkspaceDirectoryMissing(input: string): boolean {
+  let absolute: string;
+  try {
+    absolute = resolve(expandUserPath(input));
+  } catch {
+    return false;
+  }
+  try {
+    statSync(absolute);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+  }
+}
+
 interface BoundedConfigRead {
   text: string;
   /** Number of raw bytes read from the open descriptor. */

@@ -6115,8 +6115,10 @@ test("the host runs every session operation through one local owning-host servic
   assert.equal(calls.filter((name) => name === "openManager").length, 1,
     "the host opens exactly one authoritative manager, through the service");
   assert.equal(opened[0], manager, "the manager the service opened is the manager the host uses");
-  assert.equal(calls.filter((name) => name === "startSession").length, 2,
-    "both deliberate New sessions went through the service start path");
+  assert.equal(calls.filter((name) => name === "startNewSession").length, 2,
+    "both deliberate New sessions went through the service's New start path (#919)");
+  assert.equal(calls.includes("startSession"), false,
+    "a deliberate New never uses the general start seam kept for saved and prompted launches");
   assert.equal(calls.includes("spawnRequestedChild"), false,
     "no background child is admitted before one is requested");
 
@@ -9113,7 +9115,7 @@ test("the production Main status adapter forwards the caller's closures through 
 // Owner-side rowless Create provider.
 //
 // The provider Main hands the one coordinator must be the REAL one: it reuses
-// the same `hostService.startSession` seam the local New action uses, resolves
+// the same `hostService.startNewSession` seam the local New action uses, resolves
 // the request only against the one authoritative inventory, starts nothing when
 // its re-proof no longer holds, and never selects, activates, or focuses
 // anything. Nothing here dispatches a UI action or asks a human anything.
@@ -9224,7 +9226,7 @@ test("the owner-side Create provider reports unconfirmed when no usable row came
   }
 });
 
-test("a remote create crosses real TLS into Main's real manager and publishes the launched child", async (t) => {
+test("remote New checks the workspace in Main's real owner before publishing any row", async (t) => {
   const root = makeMainTestDirectory("main-remote-create");
   const fixture = makeMainAdapterPackageFixture(root);
   const socketRoot = realpathSync(mkdtempSync(join(tmpdir(), "prg-rc-")));
@@ -9232,6 +9234,7 @@ test("a remote create crosses real TLS into Main's real manager and publishes th
   const spawned: AdapterSpawnedPty[] = [];
   const managers: InstanceManager[] = [];
   const controllers: SidebarController[] = [];
+  let rosterWrites = 0;
   let ownerCoordinator: ReturnType<typeof createPeerCoordinator> | undefined;
   let harness: Harness | undefined;
   let closed = false;
@@ -9268,7 +9271,7 @@ test("a remote create crosses real TLS into Main's real manager and publishes th
           ownershipPath: join(ownedDir, "synthetic-owner"),
           roster: undefined,
           problem: undefined,
-          persist: () => true,
+          persist: () => { rosterWrites += 1; return true; },
           release: () => true,
         },
       }),
@@ -9362,6 +9365,19 @@ test("a remote create crosses real TLS into Main's real manager and publishes th
     const selectedBefore = sidebar.selectedId;
     const ownerBefore = sidebar.activeMainOwnerID;
     const spawnedBefore = spawned.length;
+    const writesBefore = rosterWrites;
+    const missing = join(root, "missing-parent", "workspace");
+    const rejected = await requester.coordinator.ownerCreate.createSession(
+      { hostId, hostRunId, workspace: missing },
+      { stillCurrent: () => true },
+    );
+    assert.deepEqual(rejected, { kind: "owner-result", facts: { kind: "workspace-missing" } });
+    assert.equal(existsSync(join(root, "missing-parent")), false, "unchecked New creates no directories");
+    assert.equal(spawned.length, spawnedBefore, "unchecked New starts no child");
+    assert.deepEqual(managers[0]!.list(), [], "unchecked New publishes no owner row");
+    assert.equal(rosterWrites, writesBefore, "unchecked New requests no roster persistence");
+    assert.deepEqual(requester.coordinator.read().hosts?.[0]?.roster.rows, [], "the viewer sees no new row");
+
     const created = await requester.coordinator.ownerCreate.createSession(
       { hostId, hostRunId, workspace: fixture.workspace },
       { stillCurrent: () => true },
@@ -9394,6 +9410,16 @@ test("a remote create crosses real TLS into Main's real manager and publishes th
         && snapshot.hosts[0].roster.rows?.some((projected) => projected.id === row.id) === true,
       "the owner's launched row in the requester projection",
     );
+
+    const optedIn = await requester.coordinator.ownerCreate.createSession(
+      { hostId, hostRunId, workspace: missing, createWorkspace: true },
+      { stillCurrent: () => true },
+    );
+    assert.ok(optedIn.kind === "owner-result" && optedIn.facts.kind === "started",
+      "explicit creation of the same workspace still starts a child");
+    assert.equal(spawned.length, spawnedBefore + 2);
+    assert.equal(spawned.at(-1)!.descriptor.cwd, realpathSync(missing));
+    assert.equal(manager.list().length, 2);
 
     closed = true;
     assert.equal(await closeWithSignal(running), 0, "Main shuts down cleanly after the remote create");
@@ -9672,6 +9698,23 @@ test("a written remote New form asks the owner to create exactly one child in it
     assert.equal(manager.writes.length, 0, "nothing is written to any local child");
     assert.deepEqual(listedRowIds(harness), []);
     assert.equal(manager.shutdownCalls, 0);
+  } finally {
+    assert.equal(await closeWithSignal(harness), 0);
+  }
+});
+
+test("the remote New form reports the owner's missing-workspace refusal without selecting a row", async (t) => {
+  const { harness, peer } = await remoteCreateMainHarness(t, { workspace: "/missing-on-viewer/owner-checks-this" });
+  const manager = harnessManager(harness);
+  try {
+    peer.createResult = { kind: "owner-result", facts: { kind: "workspace-missing" } };
+    harness.terminal.emitInput(ENTER);
+    await nextTurn();
+    assert.equal(peer.createTargets.length, 1, "the viewer forwards the request instead of checking its own filesystem");
+    assert.equal(harness.sidebar!.focus, "form", "the New form owns the refusal notice");
+    assert.match(plain(harness.writer.frames.at(-1)?.frame), /workspace does not exist; nothing was started/);
+    assert.deepEqual(manager.createOptions, []);
+    assert.deepEqual(listedRowIds(harness), []);
   } finally {
     assert.equal(await closeWithSignal(harness), 0);
   }

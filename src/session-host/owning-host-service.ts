@@ -5,7 +5,9 @@ import {
   type SessionSpawnInput,
   type SessionSpawnOutcome,
 } from "./protocol";
+import { isMissingWorkspaceRefusal } from "./instances";
 import type {
+  CreateInstanceControls,
   CreateInstanceOptions,
   GuardedSavedDeletionRefusalReason,
   GuardedSavedDeletionResult,
@@ -337,6 +339,19 @@ export type StartedSessionOutcome =
   | { readonly status: "failed" }
   | { readonly status: "duplicate" }
   | { readonly status: "unavailable" };
+
+/**
+ * The outcome of one deliberate blank New through
+ * {@link OwningHostService.startNewSession} (issue #919): every
+ * {@link StartedSessionOutcome}, plus `missing-workspace` — a noncreating
+ * request whose workspace was positively missing (an exact `ENOENT` from the
+ * shared resolver's own expansion and absolute meanings) before the manager
+ * posted any row. That outcome means nothing was started, created, listed,
+ * persisted, or notified; it is never reported for a checked creation.
+ */
+export type StartedNewSessionOutcome =
+  | StartedSessionOutcome
+  | { readonly status: "missing-workspace" };
 
 /**
  * Owned-child settlement evidence gathered after the manager's own shutdown and
@@ -838,6 +853,17 @@ export interface OwningHostService {
    * the outcome.
    */
   startSession(createOptions: CreateInstanceOptions): Promise<StartedSessionOutcome>;
+  /**
+   * The deliberate blank New seam (issue #919): exactly {@link startSession},
+   * except the one manager create is asked to refuse a positively missing
+   * noncreating workspace before it posts its starting row, which is reported as
+   * `missing-workspace`. Pass only the New form's own options (workspace, and
+   * optionally backend, native target, and `createWorkspace: true`); a checked
+   * creation is unaffected. Saved and remembered restores, SessionSpawn, and
+   * every other start keep {@link startSession}. A manager that does not
+   * recognize the control simply performs the unchanged create.
+   */
+  startNewSession(createOptions: CreateInstanceOptions): Promise<StartedNewSessionOutcome>;
   /**
    * Admit and create one background sibling for an authenticated child request
    * on THIS host. The parent identity comes from the manager's own registration,
@@ -1362,13 +1388,32 @@ class LocalOwningHostService implements OwningHostService {
     }
   }
 
-  async startSession(createOptions: CreateInstanceOptions): Promise<StartedSessionOutcome> {
+  startSession(createOptions: CreateInstanceOptions): Promise<StartedSessionOutcome> {
+    return this.#startSession(createOptions, undefined) as Promise<StartedSessionOutcome>;
+  }
+
+  startNewSession(createOptions: CreateInstanceOptions): Promise<StartedNewSessionOutcome> {
+    return this.#startSession(createOptions, { refuseMissingWorkspace: true });
+  }
+
+  async #startSession(
+    createOptions: CreateInstanceOptions,
+    controls: CreateInstanceControls | undefined,
+  ): Promise<StartedNewSessionOutcome> {
     const manager = this.#manager;
     if (manager === undefined || this.dependencies.teardownRequested()) return { status: "unavailable" };
     let id: string;
     try {
-      id = await manager.create(createOptions);
+      // The ordinary start keeps its exact one-argument create call.
+      id = await (controls === undefined ? manager.create(createOptions) : manager.create(createOptions, controls));
     } catch (error) {
+      // Only the opted-in refusal, thrown before any row existed, is a missing
+      // workspace; a teardown that began meanwhile still claims nothing.
+      if (controls !== undefined && isMissingWorkspaceRefusal(error)) {
+        return this.#manager !== manager || this.dependencies.teardownRequested()
+          ? { status: "unavailable" }
+          : { status: "missing-workspace" };
+      }
       return isDuplicateOwnedLaunchFailure(error) ? { status: "duplicate" } : { status: "failed" };
     }
     // A create interrupted by host teardown may have launched a child that is

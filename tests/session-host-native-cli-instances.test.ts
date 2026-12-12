@@ -7,6 +7,7 @@ import test from "node:test";
 
 import {
   InstanceManager,
+  isMissingWorkspaceRefusal,
   isNativeViewerNativeCliInputSource,
   MAX_NATIVE_CLI_TARGET_CHARS as MANAGER_MAX_NATIVE_CLI_TARGET_CHARS,
   type CreateInstanceOptions,
@@ -31,7 +32,8 @@ import {
   sessionBackendDisplayLabel,
   type NativeCliBackend,
 } from "../src/session-host/session-backend";
-import { savedDeletionOwnedSessions } from "../src/session-host/owning-host-service";
+import { createLocalOwningHostService, savedDeletionOwnedSessions, type OwningHostManager } from "../src/session-host/owning-host-service";
+import { isWorkspaceDirectoryMissing } from "../src/session-host/profiles";
 import { admitSavedSession, listSavedSessions, type SavedSessionAdmission } from "../src/session-host/saved-sessions";
 
 /**
@@ -172,6 +174,7 @@ interface NativeHarness {
 interface NativeHarnessOptions {
   provider?: NativeCliLaunch;
   envExtras?: NodeJS.ProcessEnv;
+  onChange?: (instanceId: string) => void;
 }
 
 /**
@@ -225,6 +228,7 @@ function makeNativeHarness(label: string, options: NativeHarnessOptions = {}): N
     env,
     args: [],
     nativeCliLaunch: provider,
+    ...(options.onChange === undefined ? {} : { onChange: options.onChange }),
     ptyFactory: (descriptor) => {
       const pty = new SpyPty(descriptor);
       spawned.push(pty);
@@ -1141,6 +1145,211 @@ test("createWorkspace must be an exact boolean and is refused beside a native re
     );
     assert.equal(existsSync(target), false);
     assert.deepEqual(harness.manager.list(), [], "no row was posted for a refused option");
+    await harness.manager.dispose();
+  } finally {
+    rmSync(harness.root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Issue #919: the owning host's deliberate blank New opts in (a caller-scoped
+// create control, never a CreateInstanceOptions field) to refusing a POSITIVELY
+// missing noncreating workspace before any row is posted. Everything else keeps
+// the unchanged create and its ordinary launch checks.
+// ---------------------------------------------------------------------------
+
+test("#919 refuseMissingWorkspace refuses a positively missing workspace for Pi, Claude, and Codex before any row, change, directory, or launch", async () => {
+  const changes: string[] = [];
+  const harness = makeNativeHarness("refuse-missing", { onChange: (id) => changes.push(id) });
+  try {
+    const tildeMissing = `~/.prg-919-missing-${randomUUID()}`;
+    for (const backend of [undefined, "claude", "codex"] as const) {
+      const label = backend ?? "pi";
+      const parent = join(harness.root, `absent-${label}`);
+      const relativeMissing = relative(process.cwd(), join(harness.root, `absent-relative-${label}`, "child"));
+      assert.ok(!isAbsolute(relativeMissing));
+      for (const workspace of [join(parent, "nested"), relativeMissing, tildeMissing]) {
+        for (const createWorkspace of [undefined, false] as const) {
+          let refusal: unknown;
+          try {
+            await withTimeout(harness.manager.create({
+              workspace,
+              ...(createWorkspace === undefined ? {} : { createWorkspace }),
+              ...(backend === undefined ? {} : { backend }),
+            }, { refuseMissingWorkspace: true }), 5000, `${label} refusing create`);
+          } catch (error) {
+            refusal = error;
+          }
+          assert.ok(isMissingWorkspaceRefusal(refusal), `${label} ${workspace}: the typed missing-workspace refusal`);
+          assert.equal((refusal as Error).message.includes(harness.root), false, "the refusal names no path");
+        }
+      }
+      assert.equal(existsSync(parent), false, `${label}: no directory or parent was created`);
+      assert.equal(existsSync(join(harness.root, `absent-relative-${label}`)), false, `${label}: no relative directory was created`);
+    }
+    assert.equal(existsSync(join(homedir(), tildeMissing.slice(2))), false, "no home-relative directory was created");
+    assert.deepEqual(harness.manager.list(), [], "no starting, error, or live row was ever posted");
+    assert.deepEqual(changes, [], "no change notification was delivered for a refusal");
+    assert.equal(harness.spawned.length, 0, "no child was spawned");
+    assert.equal(harness.providerCalls.length, 0, "the native provider was never asked");
+    assert.equal(harness.registrar.requests.length, 0, "no status registration exists");
+    assert.equal(isMissingWorkspaceRefusal(new Error("session-host: the requested workspace does not exist; nothing was started")), false,
+      "message text never qualifies an error as the refusal");
+    await harness.manager.dispose();
+  } finally {
+    rmSync(harness.root, { recursive: true, force: true });
+  }
+});
+
+test("#919 refuseMissingWorkspace keeps a valid launch and a checked creation unchanged for Pi, Claude, and Codex", async () => {
+  const harness = makeNativeHarness("refuse-missing-controls");
+  try {
+    for (const backend of [undefined, "claude", "codex"] as const) {
+      const label = backend ?? "pi";
+      const existing = await withTimeout(harness.manager.create({
+        workspace: harness.workspace, ...(backend === undefined ? {} : { backend }),
+      }, { refuseMissingWorkspace: true }), 5000, `${label} existing create`);
+      assert.notEqual(viewOf(harness.manager, existing).lifecycle, "error", `${label}: a clean existing directory launches`);
+      assert.equal(harness.spawned.at(-1)?.spawnDescriptor.cwd, realpathSync(harness.workspace));
+
+      const target = join(harness.root, `checked-${label}`, "nested");
+      const created = await withTimeout(harness.manager.create({
+        workspace: target, createWorkspace: true, ...(backend === undefined ? {} : { backend }),
+      }, { refuseMissingWorkspace: true }), 5000, `${label} checked create`);
+      assert.ok(statSync(target).isDirectory(), `${label}: the checked creation still creates the workspace`);
+      assert.notEqual(viewOf(harness.manager, created).lifecycle, "error", `${label}: and launches there`);
+      assert.equal(harness.spawned.at(-1)?.spawnDescriptor.cwd, realpathSync(target));
+    }
+    assert.equal(harness.spawned.length, 6);
+    await harness.manager.dispose();
+  } finally {
+    rmSync(harness.root, { recursive: true, force: true });
+  }
+});
+
+test("#919 refuseMissingWorkspace leaves a regular file, a path under one, and an inaccessible path on the ordinary launch failure", async () => {
+  const harness = makeNativeHarness("refuse-missing-other");
+  const locked = join(harness.root, "locked");
+  try {
+    const file = join(harness.root, "regular-file");
+    writeFileSync(file, "a file, never a workspace\n", "utf8");
+    const cases: string[] = [file, join(file, "under")];
+    // An unreadable parent makes stat fail with EACCES, never ENOENT. Exercise
+    // Unix mode bits only when getuid is available and the user is unprivileged.
+    const unprivileged = typeof process.getuid === "function" && process.getuid() !== 0;
+    if (unprivileged) {
+      mkdirSync(locked);
+      chmodSync(locked, 0o000);
+      cases.push(join(locked, "inside"));
+    }
+    for (const backend of [undefined, "claude", "codex"] as const) {
+      for (const workspace of cases) {
+        const id = await withTimeout(harness.manager.create({
+          workspace, ...(backend === undefined ? {} : { backend }),
+        }, { refuseMissingWorkspace: true }), 5000, "ordinary failure create");
+        assert.equal(viewOf(harness.manager, id).lifecycle, "error", `${backend ?? "pi"} ${workspace}: the existing error row`);
+        assert.equal(viewOf(harness.manager, id).error, "session-host: instance launch preparation failed");
+      }
+    }
+    assert.equal(harness.manager.list().length, 3 * cases.length, "each ordinary failure still posts its error row");
+    assert.equal(readFileSync(file, "utf8"), "a file, never a workspace\n");
+    assert.equal(harness.spawned.length, 0);
+    assert.equal(harness.providerCalls.length, 0);
+    await harness.manager.dispose();
+  } finally {
+    if (existsSync(locked)) chmodSync(locked, 0o700);
+    rmSync(harness.root, { recursive: true, force: true });
+  }
+});
+
+test("#919 the owning host's startNewSession seam reports missing-workspace with no row; startSession keeps the existing error row", async () => {
+  const harness = makeNativeHarness("start-new-session");
+  try {
+    const service = createLocalOwningHostService({
+      createManager: () => harness.manager as unknown as OwningHostManager,
+      teardownRequested: () => false,
+    });
+    service.openManager({ packageRoot: harness.packageRoot } as Parameters<typeof service.openManager>[0]);
+    const absent = join(harness.root, "absent", "nested");
+    for (const backend of [undefined, "claude", "codex"] as const) {
+      assert.deepEqual(await withTimeout(service.startNewSession({
+        workspace: absent, ...(backend === undefined ? {} : { backend }),
+      }), 5000, "new missing"), { status: "missing-workspace" }, `${backend ?? "pi"}: the typed New outcome`);
+    }
+    assert.deepEqual(harness.manager.list(), [], "a refused New posted no row");
+    assert.equal(existsSync(join(harness.root, "absent")), false, "and created no directory");
+    assert.equal(harness.spawned.length + harness.providerCalls.length, 0, "and launched nothing");
+
+    const started = await withTimeout(service.startNewSession({ workspace: harness.workspace, backend: "claude" }), 5000, "new existing");
+    assert.equal(started.status, "started", "a clean existing directory still starts");
+    const checkedTarget = join(harness.root, "checked", "nested");
+    const checked = await withTimeout(service.startNewSession({ workspace: checkedTarget, backend: "claude", createWorkspace: true }),
+      5000, "new checked");
+    assert.equal(checked.status, "started", "a checked creation still creates and starts");
+    assert.ok(statSync(checkedTarget).isDirectory());
+
+    const ordinary = await withTimeout(service.startSession({ workspace: absent, backend: "claude" }), 5000, "ordinary start");
+    assert.deepEqual(ordinary, { status: "not-ready" }, "the general start seam keeps its error-row outcome");
+    assert.equal(harness.manager.list().filter((row) => row.lifecycle === "error").length, 1);
+    assert.equal(existsSync(join(harness.root, "absent")), false);
+    await harness.manager.dispose();
+  } finally {
+    rmSync(harness.root, { recursive: true, force: true });
+  }
+});
+
+test("#919 a failure to resolve the workspace spelling is never a missing workspace: startNewSession keeps the ordinary error row", async () => {
+  const harness = makeNativeHarness("start-new-session-unresolvable");
+  const realCwd = process.cwd;
+  try {
+    const service = createLocalOwningHostService({
+      createManager: () => harness.manager as unknown as OwningHostManager,
+      teardownRequested: () => false,
+    });
+    service.openManager({ packageRoot: harness.packageRoot } as Parameters<typeof service.openManager>[0]);
+    const relativeMissing = relative(realCwd.call(process), join(harness.root, "absent-relative", "child"));
+    assert.ok(!isAbsolute(relativeMissing));
+    assert.equal(isWorkspaceDirectoryMissing(relativeMissing), true, "with a resolvable cwd the spelling is positively missing");
+    const outcomes: unknown[] = [];
+    for (const backend of [undefined, "claude"] as const) {
+      // Absolute resolution of a relative spelling reads the process working
+      // directory; make that read fail with an ENOENT-coded error, as for a
+      // deleted cwd. That is a resolution failure, never a stat answer.
+      process.cwd = () => {
+        throw Object.assign(new Error("synthetic unresolvable working directory"), { code: "ENOENT" });
+      };
+      try {
+        assert.equal(isWorkspaceDirectoryMissing(relativeMissing), false, "a resolution failure answers false");
+        outcomes.push(await withTimeout(service.startNewSession({
+          workspace: relativeMissing, ...(backend === undefined ? {} : { backend }),
+        }), 5000, `${backend ?? "pi"} unresolvable new`));
+      } finally {
+        process.cwd = realCwd;
+      }
+    }
+    assert.deepEqual(outcomes, [{ status: "not-ready" }, { status: "not-ready" }],
+      "the unresolvable spelling takes the unchanged create, not the missing-workspace refusal");
+    const rows = harness.manager.list();
+    assert.equal(rows.length, 2, "each create still posts its ordinary row");
+    assert.ok(rows.every((row) => row.lifecycle === "error"), "and each row reports the ordinary launch error");
+    assert.equal(existsSync(join(harness.root, "absent-relative")), false, "nothing was created");
+    assert.equal(harness.spawned.length + harness.providerCalls.length, 0, "and nothing was launched");
+    await harness.manager.dispose();
+  } finally {
+    process.cwd = realCwd;
+    rmSync(harness.root, { recursive: true, force: true });
+  }
+});
+
+test("#919 without the control a missing workspace keeps its existing error row", async () => {
+  const harness = makeNativeHarness("refuse-missing-absent-control");
+  try {
+    for (const controls of [undefined, {}, { refuseMissingWorkspace: false }] as const) {
+      const id = await withTimeout(harness.manager.create({ workspace: join(harness.root, "absent") }, controls),
+        5000, "uncontrolled create");
+      assert.equal(viewOf(harness.manager, id).lifecycle, "error");
+    }
+    assert.equal(existsSync(join(harness.root, "absent")), false);
     await harness.manager.dispose();
   } finally {
     rmSync(harness.root, { recursive: true, force: true });

@@ -28,6 +28,7 @@ import { createRosterBridgeHost, type RosterBridgeHostOptions } from "../src/ses
 import {
   ROSTER_BRIDGE_CREATE_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
+  ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
   ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES,
   ROSTER_BRIDGE_MAJOR,
   ROSTER_BRIDGE_NATIVE_CAPABILITY,
@@ -218,21 +219,26 @@ interface Recorded {
   readonly spawn: OwnerSessionSpawnRequest[];
 }
 
-async function bridge(t: TestContext, options: { declare?: boolean; offer?: boolean } = {}) {
+async function bridge(t: TestContext, options: {
+  declare?: boolean; offer?: boolean; missingResult?: boolean; offerMissingResult?: boolean;
+} = {}) {
   const ownerSide = new Channel();
   const viewerSide = new Channel();
   ownerSide.peer = viewerSide; viewerSide.peer = ownerSide;
   const recorded: Recorded = { create: [], native: [], spawn: [] };
-  const started = (hostRunId: string) => ({ kind: "started" as const, hostRunId, rowId: "row" });
+  const result = (hostRunId: string) => options.missingResult === true
+    ? { kind: "workspace-missing" as const }
+    : { kind: "started" as const, hostRunId, rowId: "row" };
   const snapshot = (): OwningHostInventorySnapshot => ({ hostRunId: RUN, revision: 1, rows: [] });
   const hostOptions: RosterBridgeHostOptions = {
     inventory: { watchInventory() { return { snapshot: snapshot(), unsubscribe() {} }; } },
     authorizePeer: () => true,
-    createOwnedSession: async (request) => { recorded.create.push(request); return started(request.hostRunId); },
-    spawnOwnedSession: async (request) => { recorded.spawn.push(request); return started(request.hostRunId); },
-    nativeCreateOwnedSession: async (request) => { recorded.native.push(request); return started(request.hostRunId); },
+    createOwnedSession: async (request) => { recorded.create.push(request); return result(request.hostRunId); },
+    spawnOwnedSession: async (request) => { recorded.spawn.push(request); return result(request.hostRunId); },
+    nativeCreateOwnedSession: async (request) => { recorded.native.push(request); return result(request.hostRunId); },
     nativeCliTargets: () => [{ id: "claude", backend: "claude", label: "Claude" }],
     ...(options.declare === true ? { createWorkspaceSupported: true } : {}),
+    ...(options.missingResult === true ? { createWorkspaceResultSupported: true } : {}),
     bounds: { createResultTimeoutMs: 150, stopAckTimeoutMs: 50 },
   };
   const host = createRosterBridgeHost(hostOptions);
@@ -241,7 +247,8 @@ async function bridge(t: TestContext, options: { declare?: boolean; offer?: bool
     channel: viewerSide,
     bounds: { createResultTimeoutMs: 150, stopAckTimeoutMs: 50 },
     capabilities: [ROSTER_BRIDGE_CREATE_CAPABILITY, ROSTER_BRIDGE_NATIVE_CAPABILITY, ROSTER_BRIDGE_SESSION_SPAWN_CAPABILITY,
-      ...(options.offer === false ? [] : [ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY])],
+      ...(options.offer === false ? [] : [ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY]),
+      ...(options.offerMissingResult === true ? [ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY] : [])],
   });
   const keepAlive = setInterval(() => undefined, 1000);
   t.after(async () => {
@@ -268,6 +275,51 @@ function spawnFrames(request: Record<string, unknown>, sequence: number): Roster
 }
 
 const violated = (side: Channel) => side.done || side.frames.some(frame => frame.type === "error");
+
+test("#919: missing-workspace capability depends on a New lane, and the fact has no payload or spawn form", () => {
+  const resultCapability = ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY;
+  const lanes = [ROSTER_BRIDGE_CREATE_CAPABILITY, ROSTER_BRIDGE_NATIVE_CAPABILITY, ROSTER_BRIDGE_SESSION_SPAWN_CAPABILITY];
+  const offered = { capabilities: [ROSTER_BRIDGE_REQUIRED_CAPABILITY, resultCapability, ...lanes] };
+  const ack = (lane: string) => reviewRosterBridgeHelloAck({
+    type: "hello_ack", service: ROSTER_BRIDGE_SERVICE, major: ROSTER_BRIDGE_MAJOR, minor: 0,
+    capabilities: [ROSTER_BRIDGE_REQUIRED_CAPABILITY, resultCapability, lane],
+  }, offered);
+  assert.equal(ack(lanes[0]!).ok, true);
+  assert.equal(ack(lanes[1]!).ok, true);
+  assert.deepEqual(ack(lanes[2]!), { ok: false, code: "protocol_violation" });
+  const fact = { kind: "workspace-missing" } as const;
+  for (const type of ["create_result", "create_native_result"] as const) {
+    const frame = { type, requestId: "r1", outcome: fact };
+    assert.deepEqual(decodeRosterBridgeFrame(encodeRosterBridgeFrame(frame)), frame);
+    assert.throws(() => decodeRosterBridgeFrame(Buffer.from(JSON.stringify({ ...frame,
+      outcome: { ...fact, workspace: "/private" },
+    }))));
+  }
+  const bad = { type: "spawn_result", requestId: "r1", outcome: fact } as const;
+  assert.throws(() => encodeRosterBridgeFrame(bad));
+  assert.throws(() => decodeRosterBridgeFrame(Buffer.from(JSON.stringify(bad))));
+});
+
+test("#919: the owner answers both New lanes with the negotiated fact or legacy refusal, never prompted spawn", async t => {
+  const request = { hostRunId: RUN, workspace: "/missing" };
+  for (const offerMissingResult of [true, false]) {
+    const h = await bridge(t, { missingResult: true, offerMissingResult });
+    assert.equal(h.viewer.supportsCreateWorkspace, false, "result and creation capabilities are independent");
+    const expected = { kind: "owner-result", facts: { kind: offerMissingResult ? "workspace-missing" : "refused" } };
+    assert.deepEqual(await h.viewer.createSession(request), expected);
+    assert.deepEqual(await h.viewer.createNativeSession({ ...request, backend: "claude", targetId: "claude" }), expected);
+    assert.deepEqual(await h.viewer.spawnSession!({ ...request, kind: "pi", title: "t", prompt: "p" }),
+      { kind: "owner-result", facts: { kind: "unknown" } });
+  }
+});
+
+test("#919: a viewer never trusts an owner missing-workspace fact without negotiation", async t => {
+  const h = await bridge(t, { offerMissingResult: true });
+  await h.ownerSide.send(encodeRosterBridgeFrame({
+    type: "create_result", requestId: "unsolicited", outcome: { kind: "workspace-missing" },
+  }));
+  await until(() => violated(h.viewerSide));
+});
 
 test("an owner acknowledges creation only when it declared support and the peer offered it", async t => {
   const declared = await bridge(t, { declare: true });

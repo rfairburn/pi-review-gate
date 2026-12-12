@@ -128,7 +128,7 @@ export interface OwnerCreateRequest {
  * The fixed facts one owner create established. Exactly one of these is ever
  * reported, and none of them is a retry, reconnect, or resubmit instruction.
  *
- * Every fact is about the launched child only. For a `createWorkspace: true`
+ * Except for `workspace-missing`, each fact is about the launched child only. For a `createWorkspace: true`
  * request, `refused`, `unconfirmed`, or `unknown` is never proof that no
  * directory changed: ordinary recursive creation may already have created the
  * workspace or some of its parents before a later launch step failed, and
@@ -150,6 +150,9 @@ export type OwnerCreateFacts
 	 * duplicate/out-of-order request already answered. An ambiguous result after a
 	 * create was addressed is never reported this way. */
 	| { readonly kind: "refused" }
+	/** Blank Pi or native New only: the owning host found the workspace missing
+	 * before adding a row or starting a child, and creation was not requested. */
+	| { readonly kind: "workspace-missing" }
 	/** The outcome is unobservable, so neither a child nor its absence is
 	 * established: an inventory that cannot be read, a manager that threw, a
 	 * start this host can no longer attribute to its own run, or an unrecognized
@@ -161,6 +164,7 @@ export const OWNER_CREATE_FACT_KINDS: readonly OwnerCreateFacts["kind"][] = Obje
 	"started",
 	"unconfirmed",
 	"refused",
+	"workspace-missing",
 	"unknown",
 ]);
 

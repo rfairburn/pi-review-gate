@@ -603,6 +603,15 @@ private fun CreateSessionDialogView(
                     NoticeText(stringResource(R.string.create_workspace_create_missing_unsupported))
                 }
             }
+
+            // The owner's negotiated specific missing-destination answer for this
+            // exact form submit (#919): a fixed, path-free notice drawn with the
+            // form's own notice styling, visible under default settings, and
+            // distinct from the generic refusal. Cleared by any form edit or any
+            // other settled answer for the same submit; it arms and retries nothing.
+            if (dialog.missingWorkspaceNotice) {
+                NoticeText(stringResource(R.string.create_workspace_missing_notice))
+            }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             DismissButton { onIntent(ClientIntent.DismissDialog(ClientDialogKind.CREATE_SESSION)) }

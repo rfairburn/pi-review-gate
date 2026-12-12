@@ -151,12 +151,29 @@ class RosterFrameDecodeTest {
         for (outcome in listOf(
             OwnerCreateFacts.Unconfirmed,
             OwnerCreateFacts.Refused,
+            OwnerCreateFacts.WorkspaceMissing,
             OwnerCreateFacts.Unknown,
         )
         ) {
             val frame = RosterFrame.CreateResult(RosterFixtures.REQUEST_ID, outcome)
             assertEquals(frame, RosterProtocol.decode(RosterProtocol.encode(frame)))
         }
+        // The specific missing-destination fact encodes as exactly the fixed
+        // path-free object (#919), on both create result frames.
+        assertEquals(
+            """{"type":"create_result","requestId":"${RosterFixtures.REQUEST_ID}",""" +
+                """"outcome":{"kind":"workspace-missing"}}""",
+            RosterProtocol.encode(
+                RosterFrame.CreateResult(RosterFixtures.REQUEST_ID, OwnerCreateFacts.WorkspaceMissing),
+            ).decodeToString(),
+        )
+        assertEquals(
+            RosterFrame.NativeCreateResult(RosterFixtures.REQUEST_ID, OwnerCreateFacts.WorkspaceMissing),
+            RosterProtocol.decode(
+                ("""{"type":"create_native_result","requestId":"${RosterFixtures.REQUEST_ID}",""" +
+                    """"outcome":{"kind":"workspace-missing"}}""").encodeToByteArray(),
+            ),
+        )
     }
 
     @Test

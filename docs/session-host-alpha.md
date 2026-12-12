@@ -696,10 +696,14 @@ before anything is staged or sent, never downgraded to a noncreating request.
 Terminal and Android New offer the equivalent **Create missing workspace
 directory** checkbox when the selected destination (Local or a connected owner)
 supports creation. Every fresh form opens unchecked; this is a request-scoped
-choice, not a saved global setting. With `false`, omitted, or unchecked, the workspace must already be
-a directory, exactly as before. With `true` or checked, the selected destination
-uses filesystem APIs to create the directory recursively, including missing
-parents; an existing directory is reused. The same flag applies to Pi, Claude Code,
+choice, not a saved global setting. With `false`, omitted, or unchecked, the
+workspace must already be a directory. If it is missing when you submit New with
+the box unchecked, the owning host refuses the submission before adding a roster
+row or starting a child. New reports the missing workspace through its usual
+error path; an updated owner sends older paired viewers their existing generic
+refusal. With `true` or checked, the selected destination uses filesystem APIs
+to create the directory recursively, including missing parents; an existing
+directory is reused. The same flag applies to Pi, Claude Code,
 and Codex CLI, locally or on a paired owner. The requested workspace is created and
 resolved only on that destination, never on the requester: a remote request
 carries the workspace text and the flag, and the requester creates or resolves no
@@ -720,11 +724,10 @@ The optional `roster-create-workspace-v1` wire capability describes implementati
 support only, not permission to create or launch. A request with
 `createWorkspace: true` (or a checked New form) to an older or unsupported owner is
 refused without sending anything to that owner rather than silently ignoring the
-flag, even if the directory already exists. Off/omitted requests keep their
-existing behavior. Host/kind defaults, exact id
-and label handling, authorization, native settings, and review configuration are
-unchanged, as are native initial-prompt files and remembered legacy-target
-restoration.
+flag, even if the directory already exists. Unchecked New uses the same request
+format as before. Host/kind defaults, exact id and label handling, authorization,
+native settings, and review configuration are unchanged, as are native
+initial-prompt files and remembered legacy-target restoration.
 
 For example, suppose the synthetic destination path `/srv/example/new-project`
 does not exist. This request opts into creating it before starting a fresh Pi
@@ -2088,8 +2091,13 @@ Fixed owner facts are the whole answer. `started` means this owner's manager cre
 row in the exact requested run that is alive with a live process in the owner's own
 post-create inventory; it claims nothing about agent execution, native readiness, a
 durable roster write, or a requester/client receipt. An addressed create that produced
-nothing usable is `unconfirmed`, and it may have left an error row behind. `refused` is
-reserved for authority this host positively established before any create was invoked.
+nothing usable is `unconfirmed`, and it may have left an error row behind. `refused`
+means the owner declined the request before adding a row or starting a child. For
+unchecked New requests, `workspace-missing` means the owner found no workspace and
+refused before creating a directory, adding a row, or starting a child. The owner
+sends this fixed fact for Pi or native New only when both sides negotiated
+`roster-create-workspace-result-v1`; otherwise it sends `refused`. The capability
+changes reporting only, not authorization or directory creation.
 `unknown` claims nothing either way, and it is also what a lost reply, an elapsed
 patience window, a retired destination, or an unreadable inventory produces. The
 requester's patience is one fixed 15-second window on its own side only: it is not the
@@ -2102,7 +2110,7 @@ waiting for the row. A `started` answer displays that exact returned run and row
 only while the same request still owns the form; a superseded, dismissed, or
 newer form is left untouched. Every refusal or uncertainty is reported as a
 brief, non-modal, fixed notice that carries no payload, path, exception text,
-retry, or automatic re-send. Local New, Close, Quit, saved history, hosting
+retry, or automatic re-send. Close, Quit, saved history, hosting
 settings, Auto, the editable listen default, and protected identity/pin
 persistence are unchanged. Remote New neither uses nor requires the separate
 prompted `roster-session-spawn-v1` exchange that `SessionSpawn` uses for a paired

@@ -151,7 +151,7 @@ import {
   type OwningHostManager,
   type OwningHostService,
   type OwningHostServiceDependencies,
-  type StartedSessionOutcome,
+  type StartedNewSessionOutcome,
 } from "./owning-host-service";
 import {
   assertHostShortcutsDistinct,
@@ -212,6 +212,7 @@ import {
   CREATE_ON_PEER_OTHER_RUN_NOTICE,
   CREATE_ON_PEER_UNCERTAIN_NOTICE,
   CREATE_ON_PEER_UNWRITTEN_NOTICE,
+  CREATE_MISSING_WORKSPACE_NOTICE,
   REMOTE_EDIT_NOT_DRAWN_NOTICE,
   REMOTE_EDIT_TARGET_CHANGED_NOTICE,
   REMOTE_EDIT_UNSUPPORTED_NOTICE,
@@ -2890,7 +2891,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         closeOwnedSession,
         // The owner-side rowless Create provider is handed over at construction
         // only, exactly like Close. It is the same seam the local New action uses
-        // (`hostService.startSession`), so it needs no second manager, no selected
+        // (`hostService.startNewSession`), so it needs no second manager, no selected
         // row, no native conversation tuple, no viewer, and no launch/activate
         // path: the owner's own provider decides, and only a peer that negotiated
         // the optional capability can ever reach it.
@@ -2905,7 +2906,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         // supplied, so this host never acknowledges the native lane and never
         // advertises a target it could not launch — every existing lane, fake, and
         // frame behaves exactly as before. The pair reuses the very seam the local
-        // native New action uses (`hostService.startSession` with the operator's
+        // native New action uses (`hostService.startNewSession` with the operator's
         // chosen backend and target id), so no second manager, config, discovery
         // system, selected row, viewer, or launch path is added.
         //
@@ -2923,6 +2924,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         // workspace only after all existing admission; so this owner declares support
         // and the bridge acknowledges it beside each creation lane it serves.
         createWorkspaceSupported: true,
+        // Blank Pi and native New can also report a path-free pre-row refusal.
+        createWorkspaceResultSupported: true,
         // Rename uses this same host's existing verified native-name operation.
         renameOwnedSession,
         // Separately negotiated; peer Codex uses the same proof and provider
@@ -6727,9 +6730,16 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     let task!: Promise<void>;
     task = (async () => {
       try {
-        const outcome = await hostService.startSession(createOptions);
+        // The deliberate New seam (#919): a positively missing noncreating
+        // workspace is refused before any row exists.
+        const outcome = await hostService.startNewSession(createOptions);
         if (outcome.status === "unavailable" || shutdownRequested || !sidebar) return;
-        if (outcome.status === "failed") {
+        if (outcome.status === "missing-workspace") {
+          // Nothing was started, listed, or remembered: only the form's notice
+          // changes, so no roster sync or layout reconciliation is needed.
+          sidebar.failCreate(action.requestId, CREATE_MISSING_WORKSPACE_NOTICE);
+          scheduleRedraw();
+        } else if (outcome.status === "failed") {
           sidebar.failCreate(action.requestId, GENERIC_CREATE_FAILURE);
           scheduleRedraw();
         } else {
@@ -7656,13 +7666,12 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
   /**
    * The ONE owner-side rowless Create provider. It creates one blank child in THIS
    * host's exact current run by reusing the very seam the local New action uses —
-   * {@link OwningHostService.startSession} with only the canonical workspace — and
+   * {@link OwningHostService.startNewSession} with the submitted workspace — and
    * answers with fixed facts only.
    *
-   * Nothing else about the local New route happens here: no duplicate fence, no
-   * workspace deduplication, no path resolution or cwd substitution, no trimming,
-   * no form bookkeeping, no row selection, and no activation or focus change. The
-   * request is resolved ONLY against this owner's authoritative inventory, which is
+   * No workspace deduplication, cwd substitution, trimming, form bookkeeping,
+   * selection, or focus change. The owner alone checks the submitted workspace.
+   * The request's run is resolved against this owner's authoritative inventory, which is
    * read before the create for the exact run and after it for the row that actually
    * came up, and it needs no native conversation tuple, displayed or selected row,
    * viewer, controller lease, or local popup or setting. It is notice-free toward
@@ -7673,8 +7682,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
    * alive with a live process in THIS run's own post-create inventory. `unconfirmed`
    * is an addressed create that produced nothing usable (a not-ready or failed
    * create may have left an error row, which this fact neither removes nor
-   * describes). `refused` is reserved for authority or identity this host
-   * positively established before any create was invoked, including the minimal
+   * describes). `workspace-missing` is a definite pre-row refusal from New's
+   * missing-workspace check. `refused` is reserved for authority or identity this
+   * host positively established before any create was invoked, including the minimal
    * re-proof checked immediately before that invocation. A throwing manager, an
    * interrupted run, an unexpected duplicate, or an unrecognized status is
    * `unknown` and claims neither a child nor its absence.
@@ -7706,15 +7716,17 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
    * minimal re-proof is checked IMMEDIATELY before the create is invoked — after
    * every callout above — so a Revoke, a replaced grant, or a retired channel that
    * landed after admission never starts a child. The create itself is the very
-   * {@link OwningHostService.startSession} seam the local New action uses, which
-   * never selects, activates, or focuses anything.
+   * {@link OwningHostService.startNewSession} seam the local New action uses for
+   * blank and native New, or the ordinary start for prompted SessionSpawn.
+   * Neither selects, activates, or focuses anything.
    *
    * The facts never overstate what this host saw. `started` requires the row to be
    * alive with a live process in THIS run's own post-create inventory. `unconfirmed`
    * is an addressed create that produced nothing usable (a not-ready or failed
    * create may have left an error row, which this fact neither removes nor
-   * describes). `refused` is reserved for authority or identity this host
-   * positively established before any create was invoked. A throwing manager, an
+   * describes). `workspace-missing` is New's definite pre-row refusal. `refused`
+   * is reserved for authority or identity established before any create was invoked.
+   * A throwing manager, an
    * interrupted run, an unexpected duplicate, or an unrecognized status is
    * `unknown` and claims neither a child nor its absence.
    */
@@ -7750,12 +7762,15 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       authorized = false;
     }
     if (!authorized || shutdownRequested) return { kind: "refused" };
-    let outcome: StartedSessionOutcome;
+    let outcome: StartedNewSessionOutcome;
     try {
-      outcome = await hostService.startSession(createOptions);
+      outcome = await (createOptions.initialRequest === undefined
+        ? hostService.startNewSession(createOptions)
+        : hostService.startSession(createOptions));
     } catch {
       return { kind: "unknown" };
     }
+    if (outcome.status === "missing-workspace") return { kind: "workspace-missing" };
     // Not-ready and failed are addressed operations that produced nothing usable.
     if (outcome.status === "not-ready" || outcome.status === "failed") {
       return { kind: "unconfirmed" };
@@ -7864,13 +7879,14 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
    * The ONE owner-side rowless NATIVE create provider.
    *
    * It is the native sibling of {@link createOwnedSession} and reuses the same
-   * seams and the same fixed facts: the very {@link OwningHostService.startSession}
+   * seams and the same fixed facts: the very {@link OwningHostService.startNewSession}
    * call the local New action uses, now with the operator-chosen backend and
    * target id, plus the same pre-create run fence and the same authoritative
    * post-create live-row observation. Nothing else about the local New route
    * happens here: no duplicate fence, no path resolution or cwd substitution, no
    * trimming, no form bookkeeping, no row selection, and no activation or focus
-   * change — the owner's launch path is focus-free by construction.
+   * change — the owner's launch path validates the workspace here and is
+   * focus-free by construction.
    *
    * The requested backend and target id are resolved ONLY against this owner's own
    * current advertised catalog, immediately and again immediately before the
@@ -7904,8 +7920,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
    * requester asked THIS host to launch one `pi`, `claude`, or `codex` child with
    * an exact workspace, title, and initial prompt in this exact run.
    *
-   * It is the same create as everything else here — {@link startOwnedCreate} over
-   * the local New seam — with the one existing initial-request option. `pi` is the
+   * It uses the same owner admission core, {@link startOwnedCreate}, with the
+   * existing prompted start path and its one initial-request option. `pi` is the
    * ordinary Pi startup request. A native kind maps ONLY to this owner's own
    * default target for that backend, and only while this owner's own catalog
    * advertises it; anything else is refused before a create, never served by
@@ -9125,6 +9141,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
           return CREATE_ON_PEER_OTHER_RUN_NOTICE;
         case "unconfirmed":
           return CREATE_ON_PEER_UNCONFIRMED_MESSAGE;
+        case "workspace-missing":
+          return CREATE_MISSING_WORKSPACE_NOTICE;
         case "refused":
           return CREATE_ON_PEER_REFUSED_MESSAGE;
         case "unknown":

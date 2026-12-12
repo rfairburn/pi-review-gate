@@ -31,7 +31,7 @@ import { FakeViewerSeam } from "./session-host-viewer-fakes";
 import type { SessionHostFrameWriterOptions } from "../src/session-host/frame-writer";
 import { createStatusBroker, type StatusBroker } from "../src/session-host/broker";
 import type { ProfilePreparer } from "../src/session-host/profiles";
-import { SidebarController } from "../src/session-host/sidebar";
+import { CREATE_MISSING_WORKSPACE_NOTICE, SidebarController } from "../src/session-host/sidebar";
 import { TerminalDiagnosticsLog } from "../src/session-host/terminal-diagnostics-log";
 import { listSavedSessions, type SavedSessionCatalog } from "../src/session-host/saved-sessions";
 import { MAX_NATIVE_DISPLAY_NAME_CHARS, sessionBackendDisplayLabel } from "../src/session-host/session-backend";
@@ -2908,6 +2908,140 @@ test("#902 an older Claude replacement end cannot erase the resumed UUID across 
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  }
+});
+
+test("#919 a local New on a missing workspace shows the fixed notice with no row, directory, launch, or remembered slot; an existing workspace still starts", {
+  skip: process.platform === "win32",
+}, async () => {
+  const root = makeRoot("new-missing-workspace");
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "ws");
+  mkdirSync(agentDir);
+  mkdirSync(workspace);
+  const missingPi = join(root, "absent-pi", "nested");
+  const missingClaude = join(root, "absent-claude", "nested");
+  const signals = new EventEmitter();
+  const spawned: InstanceSpawnDescriptor[] = [];
+  const exited = new Set<InstanceSpawnDescriptor>();
+  const launches: string[] = [];
+  const changes: string[] = [];
+  let probed = false;
+  let manager: InstanceManager | undefined;
+  let brokerPath: string | undefined;
+  async function until(condition: () => boolean, what: string): Promise<void> {
+    const deadline = Date.now() + 5000;
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, `timed out waiting for ${what}`);
+      await delay(1);
+    }
+  }
+  const harness = createHarness(agentDir, () => emptyCatalog(agentDir), {
+    stateRoot: tmpdir(), // the real broker creates its own short private socket directory
+    env: { PATH: root, HOME: root, PI_CODING_AGENT_DIR: agentDir },
+  }, {
+    signals,
+    createBroker: async (options) => {
+      const broker = await createStatusBroker(options);
+      brokerPath = broker.socketPath;
+      return broker;
+    },
+    nativeCliHosting: () => ({
+      targets: [{ id: "claude", backend: "claude", label: "Claude Code (default)" }],
+      launch: async (_backend, request) => {
+        // The New form's fresh probe asks for a pure descriptor at the startup cwd.
+        if (request.workspace === process.cwd()) probed = true;
+        else launches.push(request.workspace);
+        return { file: "/synthetic/claude", args: [], env: { ...request.env }, cwd: request.workspace };
+      },
+    }),
+    createManager: (options) => {
+      const onChange = options.onChange;
+      return manager = new InstanceManager({
+        ...options,
+        onChange: (id) => { changes.push(id); onChange?.(id); },
+        ptyFactory: (descriptor) => {
+          spawned.push(descriptor);
+          let onExit: Parameters<InstancePty["onExit"]>[0] | undefined;
+          return {
+            pid: 790_000 + spawned.length,
+            cols: descriptor.cols, rows: descriptor.rows,
+            onData: () => ({ dispose() {} }),
+            onExit: (listener) => { onExit = listener; return { dispose() { onExit = undefined; } }; },
+            kill: () => { exited.add(descriptor); onExit?.({ exitCode: 0 }); },
+            on() {}, removeListener() {}, write() {}, resize() {}, pause() {}, resume() {},
+          };
+        },
+      });
+    },
+  });
+  const formText = (): string => (harness.sidebar?.render(100, 24).lines ?? []).join("\n").replace(SGR_PATTERN, "");
+  const rosterBytes = (): string | undefined => existsSync(rosterStorePath(agentDir))
+    ? readFileSync(rosterStorePath(agentDir), "utf8") : undefined;
+  let settled = false;
+  try {
+    await until(() => harness.observer.waitCalls === 1, "Main startup and keyboard negotiation");
+    assert.ok(manager);
+    harness.observer.settle(0);
+    await nextTurn();
+    await nextTurn();
+    const rosterBefore = rosterBytes();
+    const changesBefore = changes.length;
+
+    // Pi (the form's default provider): a positively missing workspace.
+    submitFirstNew(harness, missingPi);
+    await until(() => formText().includes(CREATE_MISSING_WORKSPACE_NOTICE), "the Pi missing-workspace notice");
+    assert.equal(harness.sidebar?.focus, "form", "the form stays open with its notice");
+    // The drawn field wraps a long path; compare it without the wrap whitespace.
+    const unwrapped = (): string => formText().replace(/\s+/g, "");
+    assert.ok(unwrapped().includes(missingPi), "the entered workspace is preserved for editing");
+
+    // Claude in the same still-open form, after its fresh launch probe.
+    await until(() => probed, "the New form's native launch probe");
+    harness.terminal.emitInput(SHIFT_TAB); // the Provider line
+    harness.terminal.emitInput(DOWN); // Claude
+    harness.terminal.emitInput(TAB); // back to the workspace field
+    harness.terminal.emitInput("\x15");
+    harness.terminal.emitInput(missingClaude);
+    harness.terminal.emitInput(ENTER);
+    await until(() => unwrapped().includes(missingClaude) && formText().includes(CREATE_MISSING_WORKSPACE_NOTICE),
+      "the Claude missing-workspace notice");
+    await nextTurn();
+
+    assert.equal(manager.list().length, 0, "no starting, error, or live row was ever posted");
+    assert.equal(changes.length, changesBefore, "the manager delivered no change notification");
+    assert.equal(harness.sidebar?.items.length, 0, "no roster card exists");
+    assert.equal(existsSync(join(root, "absent-pi")), false, "no Pi directory was created");
+    assert.equal(existsSync(join(root, "absent-claude")), false, "no Claude directory was created");
+    assert.equal(spawned.length, 0, "no child was launched");
+    assert.equal(launches.length, 0, "the native launcher was never asked to launch");
+    assert.equal(rosterBytes(), rosterBefore, "nothing was remembered or persisted");
+    assert.equal(formText().includes("Session could not be started"), false, "the generic launch failure is not shown");
+
+    // Control: the same open form on a clean existing directory starts normally.
+    harness.terminal.emitInput("\x15");
+    harness.terminal.emitInput(workspace);
+    harness.terminal.emitInput(ENTER);
+    await until(() => manager!.list().some((view) => view.lifecycle === "alive"
+      && harness.sidebar?.activeMainOwnerID === view.id), "the Claude New row on an existing workspace");
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0]!.cwd, realpathSync(workspace));
+    assert.deepEqual(launches, [realpathSync(workspace)]);
+    const slots = rememberedSlots(loadedRoster(agentDir));
+    assert.equal(slots.length, 1, "only the started session is remembered");
+    assert.equal(slots[0]?.workspace, realpathSync(workspace));
+
+    assert.equal(await quit(harness), 0, harness.reports.join("\n"));
+    settled = true;
+    assert.ok(spawned.every((descriptor) => exited.has(descriptor)), "the owned PTY settled");
+    assert.equal(existsSync(hostOwnershipPath(agentDir)), false, "Quit released ownership");
+    if (brokerPath !== undefined) assert.equal(existsSync(dirname(brokerPath)), false, "the broker namespace was removed");
+  } finally {
+    if (!settled) {
+      signals.emit("SIGTERM");
+      await harness.result;
+    }
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

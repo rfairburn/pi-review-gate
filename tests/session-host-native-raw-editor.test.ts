@@ -399,10 +399,9 @@ finally:
  * it snapshots Pi's prefill and then publishes one complete `ready` record through a
  * single rename, and it returns the full hex of what it read. It names no cmdlet,
  * only the language and direct .NET calls, so its startup never waits on module
- * auto-loading (#1032). Its two fixed startup
- * markers are diagnostic-only appends to the fixture's own witness sidecar; a
- * failure to write one is swallowed, so the witness can never change what the
- * recorder does.
+ * auto-loading (#1032). Its two fixed startup markers are diagnostic-only appends
+ * to the fixture's own witness sidecar; a failure to write one is swallowed, so the
+ * witness can never change what the recorder does.
  */
 const WINDOWS_RECORDER = String.raw`
 $ErrorActionPreference = 'Stop'

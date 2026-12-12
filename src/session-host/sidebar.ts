@@ -18520,9 +18520,10 @@ export class SidebarController {
       : sanitizeBounded(remote.relayLabel, PEER_LABEL_MAX_CODEPOINTS);
     const via = relayLabel === undefined ? "" : ` via ${relayLabel}`;
     // Leave space for the ellipsis after both markers on narrow overlays.
-    const prefix = relayLabel !== undefined && stale !== "" && visibleWidth(`  host ${stale}~...`) > cols
-      ? `  ${stale}`
-      : `  host ${stale}`;
+    let prefix = `  host ${stale}`;
+    if (relayLabel !== undefined && stale !== "" && visibleWidth(`${prefix}~...`) > cols) {
+      prefix = visibleWidth(`  ${stale}~...`) <= cols ? `  ${stale}` : stale;
+    }
     const relayFits = relayLabel !== undefined && visibleWidth(`${prefix}~${hostLabel}${via}`) <= cols;
     const relayMarker = relayLabel === undefined ? "" : this.relayMarker();
     // The explicit reset closes the name's own run before the row's padding.

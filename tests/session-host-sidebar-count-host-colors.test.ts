@@ -808,6 +808,28 @@ test("an 18-column stale relay card keeps both markers when its owner name clips
   }
 });
 
+test("narrow stale relay cards keep both markers with and without a scrollbar", () => {
+  for (const theme of THEMES) {
+    for (const scroll of [false, true]) {
+      const harness = remoteHarness(theme, {
+        ...makeHost({
+          id: "h1", label: "studio-with-a-long-name", rosterState: "stale",
+          rows: Array.from({ length: scroll ? 8 : 1 }, (_, i) => makeRemoteRow({ id: `r${i}`, label: "Build" })),
+        }),
+        relayLabel: "office",
+      });
+      for (let width = 14; width <= 20; width++) {
+        const line = rowBelow(drawnRows(harness.controller, width, scroll ? 20 : 40), "Build", 1);
+        const where = `${theme} width=${width} scroll=${scroll}`;
+        assert.equal(/[│┃]$/u.test(line.replace(SGR_PATTERN, "")), scroll, where);
+        assert.match(plainText(line), /\[stale\] ?~/u, where);
+        assert.ok(line.includes(`\x1b[${sidebarPaletteFor(theme).secondary}m~\x1b[0m`), where);
+        if (scroll && width === 14) assert.equal(plainText(line), "[stale] ~s...");
+      }
+    }
+  }
+});
+
 test("a Windows owner keeps the relay marker across width and route changes", () => {
   const host = makeHost({ id: "win", label: "windows-laptop", rows: [makeRemoteRow({ id: "r", label: "Build" })] });
   const harness = remoteHarness("dark", host);

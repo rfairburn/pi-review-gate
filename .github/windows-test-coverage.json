@@ -457,6 +457,23 @@
         "nested untracked capture detects persistent parent swap even when leaf identity is unchanged"
       ]
     },
+    "tests/git-read.test.ts": {
+      "triage": "a",
+      "reason": "The two inventory cases that assert a committed pathname containing a literal tab run natively: native Windows cannot create such a worktree file, so on win32 the fixtures graft the tabbed entries onto the captured revisions as pure Git objects (ls-tree -z, hash-object -w --no-filters --stdin, one literal-tab mktree -z record, commit-tree, and a compare-and-set update-ref of only the disposable fixture's HEAD), with nothing materialized and every byte-exact path, blob-size, status, numstat, rename, and paging assertion unchanged. Only these two titles are scheduled; the rest of the file stays in the Linux full suite, and its remaining native failures (colon-path search, huge-file teardown, the ext-diff driver, and the bash no-mutation case) are separate issues.",
+      "nativeCases": [
+        "diff inventories all affected files with statuses and stats",
+        "listFiles inventories the tree at a revision with sizes"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^diff inventories all affected files with statuses and stats$",
+            "^listFiles inventories the tree at a revision with sizes$"
+          ]
+        }
+      ]
+    },
     "tests/git-run-abort.test.ts": {
       "triage": "c",
       "reason": "POSIX signal semantics; those cases skip on win32."

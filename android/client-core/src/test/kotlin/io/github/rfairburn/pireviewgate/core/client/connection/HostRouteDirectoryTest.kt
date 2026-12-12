@@ -128,6 +128,44 @@ class HostRouteDirectoryTest {
     // ---------------------------------------------------------------- tests
 
     @Test
+    fun `saving a host at capacity hides the displaced relay before reconciliation`() {
+        // Drive the same fixture with a paused directory and a live transport.
+        directory.close()
+        val scheduler = TestCoroutineScheduler()
+        val paused = HostRouteDirectory(source, StandardTestDispatcher(scheduler))
+        paused.addListener(events)
+        paused.start()
+        try {
+            val (wire, session) = connectRelay()
+            val hub = source.flow.value.hosts.single()
+            repeat(63) { wire.advertise(TestSupport.peerKey(), "Origin $it") }
+            assertTrue(awaitUntil { session.advertisements.value.size == 63 })
+            assertTrue(awaitUntil(15_000) {
+                scheduler.runCurrent()
+                events.available.size == 64
+            })
+            val original = paused.snapshot.value.hosts.map { it.hostId }.toSet()
+            assertEquals(64, original.size)
+
+            publish(hub, host(c, endpointC, "New direct", HostConnectionPhase.CONNECTED, 1))
+            val immediate = paused.snapshot.value.hosts.map { it.hostId }
+            assertEquals(64, immediate.size)
+            assertTrue(c in immediate)
+            val displaced = (original - immediate.toSet()).single()
+            assertEquals(63, session.openStreamCount)
+            assertTrue(events.lost.isEmpty())
+
+            scheduler.runCurrent()
+            assertEquals(displaced, events.lost.single().hostId)
+            assertTrue(awaitUntil { session.openStreamCount == 62 })
+            assertEquals(immediate, paused.snapshot.value.hosts.map { it.hostId })
+        } finally {
+            paused.close()
+            scheduler.advanceUntilIdle()
+        }
+    }
+
+    @Test
     fun `saved destinations and relay rosters share 64 slots and pending offers fill vacancies`() {
         val (wire, session) = connectRelay()
         val hub = source.flow.value.hosts.single()

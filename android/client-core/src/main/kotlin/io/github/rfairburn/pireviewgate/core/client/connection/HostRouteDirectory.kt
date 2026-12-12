@@ -645,10 +645,17 @@ public class HostRouteDirectory internal constructor(
             }).copy(preferredOwner = host.hostId !in secondaryIds)
         }
         if (registry.foreground) {
-            val bases = relayOnly.values.associate { it.hostId to displayBase(it) }
+            // A saved host can claim a slot before the dispatcher retires the
+            // displaced stream. Project only the entries reconciliation will
+            // keep, using the same registry snapshot and route priorities.
+            val visible = if (registry.hosts.size + relayOnly.size > HostCatalog.MAX_HOSTS) {
+                val admitted = desiredLocked(registry).second
+                relayOnly.values.filter { it.hostId in admitted }
+            } else relayOnly.values
+            val bases = visible.associate { it.hostId to displayBase(it) }
             val taken = registry.hosts.mapTo(HashSet()) { it.label }
             val counts = bases.values.groupingBy { it }.eachCount()
-            val ordered = relayOnly.values.sortedWith(
+            val ordered = visible.sortedWith(
                 compareBy<RelayOnlyEntry>({ bases.getValue(it.hostId).lowercase() }, { it.keyId }),
             )
             for (entry in ordered) {

@@ -6959,15 +6959,17 @@ export class InstanceManager {
 		// provider is allowed to do — and a throwing coordinator can no more disturb the row
 		// than a throwing observer can.
 		this.#noteNativeReviewToolActivity(run, event);
-		// #839: a continuity lane asks for a same-conversation re-confirmation only for
-		// its own provider conversation after an end, resume or explicit reset. Every other owner
-		// keeps the observer's deduplication, so a POSIX sender is never dropped by a
-		// same-conversation announcement whose endpoint is not yet proved.
-		const sameIdClear = event.source === "clear" && rootStart !== undefined
-			&& continuity?.providerId === rootStart.sessionId && continuity.end?.reason !== "clear";
+		// #839: an unchanged provider ID can still name a replacement transcript.
+		// Ask the observer to re-prove that start, keeping ordinary same-file
+		// compaction deduplicated. Only its positive verdict below can rebind.
+		const peerPath = event.transcript_path;
+		const previousTranscript = lane?.scope?.claudePeerTranscript;
+		const pathChanged = rootStart !== undefined && previousTranscript !== undefined
+			&& typeof peerPath === "string" && peerPath.length > 0
+			&& previousTranscript?.key !== this.#claudePeerTranscriptKey(rootStart.sessionId, peerPath);
 		const reconfirmRootStartIdentity = rootStart !== undefined && continuity !== undefined
 			&& rootStart.sessionId === continuity.providerId
-			&& (continuity.end !== undefined || event.source === "resume" || event.source === "clear");
+			&& (continuity.end !== undefined || event.source === "resume" || event.source === "clear" || pathChanged);
 		// #911 Windows: this dispatch's own root observer verdict. Only an identity the
 		// observer positively emitted, and this manager accepted, for this root hook's
 		// session during this exact dispatch (or its positive root tool verdict) may
@@ -7075,15 +7077,12 @@ export class InstanceManager {
 			&& !inbox.revoked && run.claudeInbox === inbox && run.observer === observer && !run.retired) {
 			const scope = lane?.scope;
 			if (scope && !scope.ended && (continuity?.providerId ?? scope.conversationId) === rootStart.sessionId) {
-				// Only this admitted root start can bind the private address component.
-				// An ordinary hook can withdraw it, never choose its replacement. A
-				// verified resume of the same file reproduces the key across restarts.
-				// Without a file, limit the address to this proof's lifetime.
-				const path = event.transcript_path;
-				if (sameIdClear) this.#claudePeerClears.set(rootStart.sessionId, randomUUID());
-				const epoch = this.#claudePeerClears.get(rootStart.sessionId);
-				const key = typeof path === "string" && path.length > 0
-					? createHash("sha256").update(epoch ?? "").update(path).digest("base64url") : randomUUID();
+				// The clear end retired the old ID. The start may name another ID
+				// that was already used, so independently retire its old address.
+				if (event.source === "clear") this.#claudePeerClears.set(rootStart.sessionId, randomUUID());
+				// Without a transcript path the address lasts only for this proof.
+				const key = typeof peerPath === "string" && peerPath.length > 0
+					? this.#claudePeerTranscriptKey(rootStart.sessionId, peerPath) : randomUUID();
 				if (scope.claudePeerTranscript?.key !== key) scope.claudePeerTranscript = { key };
 			}
 			inbox.pendingRootStart = rootStart;
@@ -7091,6 +7090,10 @@ export class InstanceManager {
 				this.#dropClaudeInboxBinding(inbox, "root-start-unpaired");
 			}
 		}
+	}
+
+	#claudePeerTranscriptKey(sessionId: string, path: string): string {
+		return createHash("sha256").update(this.#claudePeerClears.get(sessionId) ?? "").update(path).digest("base64url");
 	}
 
 	/** The same direct dispatch for the relay's closed failure reports. */

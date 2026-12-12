@@ -1392,16 +1392,19 @@ delivery. The address stays the same when the session becomes available.
 messaging. Continue to use the entry's `id` as the `SessionSpawn` selector.
 A confirmed spawn can include an `address` with both IDs once the child proves
 its conversation. A slow startup can return just the launch result. Check
-`SessionPeers` for readiness. Renaming, model changes, compaction, a route
-change or resuming the same verified conversation preserve its address. A new
+`SessionPeers` for readiness. Renaming, model or route changes, and
+resuming the same verified conversation preserve its address. A new
 conversation, fork or context-clearing reset needs a fresh address. If a
 harness cannot prove the new conversation, it remains unavailable.
 
 Claude addresses also depend on the transcript path reported at a verified
 session start. Editing or appending to the same transcript keeps the address.
 If Claude switches transcripts under the same provider ID, rediscover the
-recipient after the host verifies the replacement. A missing transcript path
-limits the address to that live binding. The path itself stays on the host.
+recipient after the host verifies the replacement. This includes compaction
+that switches files. Compaction on the same file preserves the address.
+A clear also retires the previous address of any ID it reuses. A missing
+transcript path limits the address to that live binding. The path itself
+stays on the host.
 
 ### Explicit protected peer-state foundation
 

@@ -336,7 +336,7 @@ interface Harness {
   setMcp(mode: "prepared" | "unavailable" | "unregistered"): void;
   createClaude(): Promise<string>;
   /** Root SessionStart then the same dispatch's announcement, as the broker delivers them. */
-  bindInbox(rowId: string, session: string, inbox: Inbox): Promise<NativeClaudeInboxSender>;
+  bindInbox(rowId: string, session: string, inbox: Inbox, source?: "startup" | "resume"): Promise<NativeClaudeInboxSender>;
   /** The same delivery, for a run that must bind nothing: how many bind attempts started. */
   refusedBind(rowId: string, session: string, inbox: Inbox): Promise<number>;
   revokeConversation(rowId: string, session: string): void;
@@ -551,7 +551,7 @@ function realHarness(scratch: Scratch, onEvent?: (event: ManagedNativeEvent) => 
       slots.set(id, `slot-${slots.size + 1}`);
       return id;
     },
-    bindInbox: (rowId, session, inbox) => bindVia(rowId, session, inbox, "startup"),
+    bindInbox: (rowId, session, inbox, source = "startup") => bindVia(rowId, session, inbox, source),
     refusedBind: async (rowId, session, inbox) => {
       const startedBefore = started();
       deliverStart(rowId, session, inbox);
@@ -642,6 +642,7 @@ test("Claude reply addresses survive compaction and verified resume but reject a
   assert.equal(captured.current(), false);
   assert.deepEqual(await call("SessionSend", { ...old, message: "stale" }), { result: "unavailable" });
   assert.equal(inbox.opened(), 0);
+  start("compact", replacement);
   assert.deepEqual(await call("SessionSend", { ...next, message: "fresh" }), { result: "unknown" });
   await waitFor(() => inbox.connections.length === 1);
   assert.equal(inbox.opened(), 1);
@@ -653,7 +654,29 @@ test("Claude reply addresses survive compaction and verified resume but reject a
   start("resume", replacement);
   assert.deepEqual(await address(), cleared);
   start("resume", join(scratch.workspace, "third.jsonl"));
-  assert.notEqual((await address()).sessionId, cleared.sessionId, "a direct rebind also changes the address");
+  const direct = await address();
+  assert.notEqual(direct.sessionId, cleared.sessionId, "a direct rebind also changes the address");
+
+  start("compact", join(scratch.workspace, "fourth.jsonl"));
+  const compacted = await address();
+  assert.notEqual(compacted.sessionId, direct.sessionId, "compaction changed the transcript");
+  assert.deepEqual(await call("SessionSend", { ...direct, message: "before compact" }), { result: "unavailable" });
+  assert.equal(inbox.opened(), 1, "the pre-compaction address opened no additional connection");
+  assert.deepEqual(await call("SessionSend", { ...compacted, message: "after compact" }), { result: "unknown" });
+  await waitFor(() => inbox.connections.length === 2);
+  assert.match(JSON.stringify(inbox.connections[1]), /> after compact/);
+
+  start("resume", initial);
+  const beforeReuse = await address();
+  const other = randomUUID();
+  await h.bindInbox(b, other, inbox, "resume");
+  await h.clearInbox(b, other, SESSION_B, inbox);
+  const reused = await address();
+  assert.notEqual(reused.sessionId, beforeReuse.sessionId, "a clear into a previous ID retires its earlier address");
+  start("resume", initial);
+  assert.deepEqual(await address(), reused, "a verified resume keeps the replacement address");
+  assert.deepEqual(await call("SessionSend", { ...beforeReuse, message: "before ID reuse" }), { result: "unavailable" });
+  assert.equal(inbox.opened(), 2, "the pre-clear address opened no additional connection");
 });
 
 test("SessionSend needs a one-use Claude root proof and reaches a fresh recipient with no prior tool calls", linuxOnly, async t => {

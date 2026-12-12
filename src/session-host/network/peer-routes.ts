@@ -57,8 +57,10 @@ export const PEER_ROUTE_CONTROL_STREAM_ID = 0xffff_ffff;
 export const PEER_ROUTE_MAX_STREAM_ID = 0xffff_fffe;
 /** Bound on one encoded control object. */
 export const PEER_ROUTE_MAX_CONTROL_BYTES = 4096;
-/** Concurrent virtual channels (including relay legs) per connection. */
+/** Base virtual stream budget and maximum number of app streams per connection. */
 export const PEER_ROUTE_MAX_STREAMS_PER_CONNECTION = 64;
+// A viewer can open a terminal and switch selection while all rosters are live.
+const PEER_ROUTE_CONTENT_HEADROOM = 2;
 /** Advertisements accepted from one connection. */
 export const PEER_ROUTE_MAX_ADS_PER_CONNECTION = 64;
 /** Even with routing off, negotiated rosters occupy both direct connection budgets. */
@@ -800,6 +802,18 @@ export class PeerRoutes {
 		}
 	}
 
+	#hasStreamCapacity(conn: Conn, lane: PeerAppLane): boolean {
+		const total = conn.streams.size;
+		if (total < PEER_ROUTE_MAX_STREAMS_PER_CONNECTION) return true;
+		if (total >= PEER_ROUTE_MAX_STREAMS_PER_CONNECTION + PEER_ROUTE_CONTENT_HEADROOM) return false;
+		if (lane === "content") return true;
+		let apps = 0;
+		for (const stream of conn.streams.values()) {
+			if (stream.lane === "app" && ++apps >= PEER_ROUTE_MAX_STREAMS_PER_CONNECTION) return false;
+		}
+		return true;
+	}
+
 	#onOpen(
 		conn: Conn,
 		open: { readonly id: number; readonly lane: PeerAppLane; readonly target: string; readonly forwarded: boolean },
@@ -812,7 +826,7 @@ export class PeerRoutes {
 		}
 		conn.lastRemoteId = open.id;
 		const refuse = (): void => this.#sendControl(conn, { type: "close", id: open.id });
-		if (conn.streams.size >= PEER_ROUTE_MAX_STREAMS_PER_CONNECTION) {
+		if (!this.#hasStreamCapacity(conn, open.lane)) {
 			refuse();
 			return;
 		}
@@ -833,7 +847,7 @@ export class PeerRoutes {
 		// live grants and origin eligibility are still rechecked below.
 		if (open.forwarded || !this.#settings.relayHostsEnabled || !this.#peerMayView(conn)) return refuse();
 		const origin = conn.sentAds.get(open.target)?.provider;
-		if (!origin || !this.#originUsable(origin) || origin.streams.size >= PEER_ROUTE_MAX_STREAMS_PER_CONNECTION) return refuse();
+		if (!origin || !this.#originUsable(origin) || !this.#hasStreamCapacity(origin, open.lane)) return refuse();
 		const outId = this.#allocateId(origin);
 		if (outId === null) return refuse();
 		const inbound = this.#createStream(conn, open.id, open.lane, "relay-in", open.target);
@@ -900,7 +914,7 @@ export class PeerRoutes {
 			if (!this.#localMayView(provider) || (!reverse && !provider.recvAds.has(target))) {
 				throw peerError("CHANNEL_NOT_OPEN");
 			}
-			if (provider.streams.size >= PEER_ROUTE_MAX_STREAMS_PER_CONNECTION) throw peerError("CLIENT_LIMIT_REACHED");
+			if (!this.#hasStreamCapacity(provider, lane)) throw peerError("CLIENT_LIMIT_REACHED");
 			const id = this.#allocateId(provider);
 			if (id === null) throw peerError("CLIENT_LIMIT_REACHED");
 			const stream = this.#createStream(provider, id, lane, reverse ? "route-reverse" : "route-learned", target);

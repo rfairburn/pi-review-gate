@@ -677,6 +677,32 @@ test("direct outgoing and incoming budgets coexist and relay advertisements stay
 	assert.equal(ads().length, PEER_ROUTE_MAX_ADS_PER_CONNECTION);
 	assert.deepEqual(ads().map((ad) => ad.keyId), outgoing.map((peer) => peer.rawKey.keyId));
 
+	// A full set of advertised rosters leaves room for the old and new terminal.
+	let id = 1;
+	const open = (target: string, lane: "app" | "content"): number => {
+		const next = id;
+		id += 2;
+		viewer.control({ type: "open", id: next, lane, target, forwarded: false });
+		return next;
+	};
+	for (const peer of outgoing) open(peer.rawKey.keyId, "app");
+	await settle();
+	for (const peer of outgoing) {
+		assert.deepEqual(peer.controls().filter((m) => m.type === "open").map((m) => m.lane), ["app"]);
+	}
+	const target = outgoing[0].rawKey.keyId;
+	const extraApp = open(target, "app");
+	const terminal = open(target, "content");
+	open(target, "content");
+	const excess = open(target, "content");
+	await settle();
+	assert.deepEqual(viewer.controls().filter((m) => m.type === "close").map((m) => m.id), [extraApp, excess]);
+	const forwarded = outgoing[0].controls().filter((m) => m.type === "open");
+	assert.deepEqual(forwarded.map((m) => m.lane), ["app", "content", "content"]);
+	await viewer.rawEnd.send(frame(terminal, Buffer.from("terminal")));
+	await settle();
+	assert.deepEqual(outgoing[0].inbound.at(-1), frame(Number(forwarded[1].id), Buffer.from("terminal")));
+
 	// Removing a visible origin makes room for the next eligible one, in wire order.
 	await outgoing[0].rawEnd.close();
 	await settle();
@@ -684,6 +710,33 @@ test("direct outgoing and incoming budgets coexist and relay advertisements stay
 		{ type: "remove", keyId: outgoing[0].rawKey.keyId },
 		{ type: "add", keyId: incoming[1].rawKey.keyId, label: "Origin" },
 	]);
+});
+
+test("local and forwarded opens share the origin link's bounded terminal reserve", async (t) => {
+	const hub = new Node("Hub", { bidirectionalSyncEnabled: true, relayHostsEnabled: true });
+	t.after(() => hub.routes.close());
+	const origin = rawPeer(hub, true);
+	const viewer = rawPeer(hub, true);
+	hub.grants.add(viewer.rawKey.keyId);
+	origin.control({ type: "hello", label: "C", bidirectional: true, reverse: true, allowRelay: true });
+	viewer.control({ type: "hello", label: "A", bidirectional: false, reverse: false, allowRelay: false });
+	await settle();
+	const route = hub.route(origin.rawKey, null)!;
+	const first = route.open("content");
+	for (let i = 0; i < PEER_ROUTE_MAX_STREAMS_PER_CONNECTION; i++) route.open("app");
+	assert.throws(() => route.open("app"), (e: unknown) => isPeerTransportError(e));
+	const request = (id: number, lane: string) =>
+		viewer.control({ type: "open", id, lane, target: origin.rawKey.keyId, forwarded: false });
+	request(1, "app");
+	request(3, "content");
+	request(5, "content");
+	await settle();
+	assert.deepEqual(viewer.controls().filter((m) => m.type === "close").map((m) => m.id), [1, 5]);
+	assert.deepEqual(origin.controls().filter((m) => m.forwarded).map((m) => m.lane), ["content"]);
+	assert.throws(() => route.open("content"), (e: unknown) => isPeerTransportError(e));
+	await first.close();
+	route.open("content");
+	assert.equal(origin.nodeEnd.isClosed(), false);
 });
 
 test("Android can skip a withdrawn first open and use stream 3 on the same hub connection", async (t) => {

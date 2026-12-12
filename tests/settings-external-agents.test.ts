@@ -31,7 +31,7 @@ function scripted(selects: Step[], edits: Step[] = []) {
 }
 
 for (const [adapter, application, model] of [
-  ["claude-cli", "Claude Code", "claude-opus-5-5"], ["codex-cli", "Codex", "gpt-6.1-sol"],
+  ["claude-cli", "Claude Code", "claude-opus-5-5"], ["codex-cli", "Codex", "gpt-6.3-astra"],
 ] as const) {
   test(`${adapter}: creates without activation, role models are application-specific`, async () => {
     const config = normalizeConfig({ externalAgents: {} });

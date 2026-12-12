@@ -4,7 +4,7 @@ import { canonicalStableJson } from "./canonical-json";
 import type { ConfigPathResolution } from "./config-path";
 import { reviewGateConfigCandidates, resolveConfigPathResolution } from "./config-path";
 import { parseCronExpression } from "./scheduling/cron";
-import { isNativeReasoningEffort, nativeReasoningArgs, type NativeReasoningEffort } from "./external-agent-reasoning";
+import { isNativeReasoningEffort, nativeReasoningArgs, supportsPersistentReasoning, type NativeReasoningEffort } from "./external-agent-reasoning";
 import { DEFERRED_TOOL_SEARCH_NAME } from "./tool-inventory";
 import { isRecord } from "./record-guard";
 import {
@@ -1810,6 +1810,12 @@ function normalizeExternalAgent(value: unknown, id: string): ExternalAgentValue 
   }
   const review = normalizeExternalAgentRole(value.review, "review", adapter);
   const execution = normalizeExternalAgentRole(value.execution, "execution", adapter);
+  const reasoning = normalizeAgentReasoning(adapter, value.reasoningEffort);
+  const model = normalizeOptionalNonEmptyString(value.model, "external agent model");
+  if (reasoning.reasoningEffort === "persistent" || review?.reasoningEffort === "persistent"
+    || (execution?.reasoningEffort === "persistent" && !supportsPersistentReasoning(adapter, "execution", execution.model ?? model))) {
+    throw new Error("persistent reasoningEffort requires a Codex GPT-6.3 Astra execution override");
+  }
   if (!review && !execution) {
     throw new Error(`external agent requires review or execution role: ${id}`);
   }
@@ -1827,10 +1833,10 @@ function normalizeExternalAgent(value: unknown, id: string): ExternalAgentValue 
   return {
     adapter,
     command,
-    ...normalizeAgentReasoning(adapter, value.reasoningEffort),
+    ...reasoning,
     args: normalizeStringArray(value.args, "external agent args"),
     env: normalizeStringRecord(value.env, "external agent env"),
-    model: normalizeOptionalNonEmptyString(value.model, "external agent model"),
+    model,
     review,
     execution,
   };

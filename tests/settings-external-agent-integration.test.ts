@@ -4,7 +4,8 @@ import { join } from "node:path";
 import test from "node:test";
 import Module from "node:module";
 import { ClaudeCliAdapter } from "../src/adapters/claude-cli";
-import { effectiveReviewSettings, externalAgentCatalog, normalizeConfig, resolveReviewers, type ExternalAgentConfig, type ReviewGateConfig } from "../src/config";
+import { effectiveReviewSettings, externalAgentCatalog, normalizeConfig, resolvedWorkerRoute, resolveReviewers, type ExternalAgentConfig, type ReviewGateConfig } from "../src/config";
+import { createExecutorAdapter } from "../src/execution/adapters/factory";
 import { validateSelection } from "../src/settings/validation";
 import { validateScheduledTasks } from "../src/settings/scheduled-tasks";
 import * as realExternalAgents from "../src/settings/external-agents";
@@ -270,6 +271,98 @@ test("real creation forms share the resource/reviewer draft and persist advanced
     }
   });
 });
+
+for (const { model, label, effort, effortLabel } of [
+  { model: "gpt-6.2-sol", label: "GPT-6.2-Sol", effort: "high", effortLabel: "High" },
+  { model: "gpt-6.3-astra", label: "GPT-6.3-Astra", effort: "persistent", effortLabel: "Persistent" },
+]) {
+  test(`guided Codex worker Save/reload launches ${model} with ${effort}`, async () => {
+    await workspace(async (path, config) => {
+      const selection = { source: "external", id: "codex" } as const;
+      Object.assign(config, normalizeConfig({
+        ...config,
+        externalAgents: { codex: { adapter: "codex-cli", model: "gpt-6.1-sol", review: {}, execution: {} } },
+        execution: {
+          workerResources: { runner: { selection, maxConcurrent: 2 } },
+          routes: { execute: [{ resourceId: "runner" }], research: [] },
+        },
+      }));
+      const original = JSON.stringify(config);
+      await writeFile(path, original);
+      const opening = structuredClone(config);
+      await menu(path, config, [
+        "External workers", "codex [codex-cli]", "Shared model:", label,
+        "Advanced execution overrides", "Reasoning:", effortLabel, "Back",
+        "Apply edit", "Back", "Save changes",
+      ], async () => {
+        assert.equal(await readFile(path, "utf8"), original);
+        assert.deepEqual(config, opening);
+      });
+      const saved = normalizeConfig(JSON.parse(await readFile(path, "utf8")));
+      assert.deepEqual(config, saved);
+      assert.equal(saved.externalAgents!.codex.model, model);
+      assert.equal(saved.externalAgents!.codex.reasoningEffort, undefined);
+      assert.deepEqual(saved.externalAgents!.codex.review, opening.externalAgents!.codex.review);
+      assert.equal(saved.externalAgents!.codex.execution!.model, undefined);
+      assert.equal(saved.externalAgents!.codex.execution!.reasoningEffort, effort);
+      assert.equal(saved.externalAgents!.codex.command, "codex");
+      assert.deepEqual(effectiveReviewSettings(saved), effectiveReviewSettings(opening));
+      assert.deepEqual(resolvedWorkerRoute(saved, "execute"), [
+        { entryId: "runner", selection, maxConcurrent: 2 },
+      ]);
+      assert.deepEqual(saved.execution!.workerResources, opening.execution!.workerResources);
+      assert.deepEqual(saved.execution!.routes, opening.execution!.routes);
+
+      // Substitute only the executable and its test script, not the model or
+      // effort, after the save. Node provides portable, owned stdio transport
+      // for the real Codex worker adapter without invoking a provider.
+      const dir = join(path, "..");
+      const program = join(dir, "fake-codex-app-server.cjs");
+      const capture = join(dir, "codex-calls.jsonl");
+      await writeFile(program, [
+        "const fs = require('node:fs');",
+        "const readline = require('node:readline');",
+        `const capture = ${JSON.stringify(capture)};`,
+        "const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\\n');",
+        "fs.writeFileSync(capture, JSON.stringify(process.argv.slice(2)) + '\\n');",
+        "readline.createInterface({ input: process.stdin }).on('line', (line) => {",
+        "  const { id, method, params } = JSON.parse(line);",
+        "  fs.appendFileSync(capture, line + '\\n');",
+        "  if (method === 'initialize') send({ id, result: {} });",
+        "  if (method === 'thread/start') send({ id, result: { thread: { id: 'thread' } } });",
+        "  if (method === 'turn/start') {",
+        "    send({ id, result: { turn: { id: 'turn' } } });",
+        "    send({ method: 'turn/completed', params: { threadId: 'thread', turn: { id: 'turn', status: 'completed' } } });",
+        "  }",
+        "});",
+      ].join("\n"));
+      const worker = saved.externalAgents!.codex;
+      worker.command = process.execPath;
+      worker.args = [program];
+      const adapter = createExecutorAdapter(saved, resolvedWorkerRoute(saved, "execute")[0]!.selection);
+      let startedPid: number | undefined;
+      let exitedPid: number | undefined;
+      const turn = await adapter.run({
+        cwd: dir, prompt: "worker prompt", artifactDir: dir, turn: 1,
+        signal: AbortSignal.timeout(15_000),
+        onProcessStart: ({ pid }) => { startedPid = pid; },
+        onProcessExit: ({ pid }) => { exitedPid = pid; },
+      });
+      assert.ok(startedPid);
+      assert.equal(exitedPid, startedPid, "owned app-server child and pipes closed");
+      assert.equal(turn.failure, undefined);
+      assert.equal(turn.code, 0);
+      const [argv, ...rpc] = (await readFile(capture, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+      assert.deepEqual(argv, ["-c", `model_reasoning_effort="${effort}"`, "app-server", "--listen", "stdio://"]);
+      for (const method of ["thread/start", "turn/start"]) {
+        const call = rpc.find((record) => record.method === method);
+        assert.equal(call?.params.model, model, method);
+        assert.equal(call?.params.approvalPolicy, "never", method);
+      }
+      assert.equal(rpc.find((record) => record.method === "thread/start")?.params.sandbox, "workspace-write");
+    });
+  });
+}
 
 const fable52Efforts = [
   { choice: "Extra High (xhigh)", display: "Extra High (xhigh)", effort: "xhigh" },

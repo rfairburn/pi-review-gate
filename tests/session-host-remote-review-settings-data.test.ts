@@ -1233,6 +1233,37 @@ test("recognized shared legacy effort does not hide a conflicting role's unresol
   script.consumed();
 });
 
+test("remote settings carry Astra Persistent only for execution and preserve untouched raw Codex args", () => {
+  const literal = ["-c", 'model_reasoning_effort="persistent"'];
+  const opening = normalizeConfig({ externalAgents: {
+    legacy: { adapter: "codex-cli", model: "gpt-6-sol", args: literal, review: {} },
+  } });
+  const projected = projectRemoteReviewSettingsOpening(opening).config;
+  assert.equal(projected.externalAgents!.legacy.reasoningEffort, undefined);
+  assert.deepEqual(menuReasoningSemantics(projected.externalAgents!.legacy, "codex-cli")[0]?.reasoning, {
+    kind: "unresolved", reason: "malformed-or-unknown",
+  });
+  assert.doesNotMatch(JSON.stringify(projected), /model_reasoning_effort/);
+
+  const definition = normalizeConfig({ externalAgents: {
+    astra: { adapter: "codex-cli", model: "gpt-6.3-astra", review: {}, execution: { reasoningEffort: "persistent" } },
+  } }).externalAgents!.astra;
+  const operations: ExternalAgentOperation[] = [];
+  stageExternalAgentOperation(operations, projected, "astra", "astra", definition, true);
+  const { wire, decoded } = roundTrip(opening, projected, operations);
+  assert.deepEqual(decoded.draftConfig.externalAgents!.legacy.args, literal);
+  assert.equal(wire.externalAgents[0]!.definition!.execution!.reasoningEffort, "persistent");
+  const persisted = normalizeConfig(JSON.parse(JSON.stringify(decoded.draftConfig)));
+  assert.equal(projectRemoteReviewSettingsOpening(persisted).config.externalAgents!.astra.execution!.reasoningEffort, "persistent");
+
+  const wrongModel = structuredClone(wire);
+  wrongModel.externalAgents[0]!.definition!.model = "gpt-6.2-astra";
+  assertDataError(() => decodeRemoteReviewSettingsSaveIntent(wrongModel, opening), /unresolved reasoning in execution/);
+  const wrongRole = structuredClone(wire);
+  wrongRole.externalAgents[0]!.definition!.review = { reasoningEffort: "persistent" };
+  assertDataError(() => decodeRemoteReviewSettingsSaveIntent(wrongRole, opening), /unresolved reasoning in review/);
+});
+
 test("a surviving worker cannot clear opening shared reasoning by omission", () => {
   const opening = fixture();
   const projected = projectRemoteReviewSettingsOpening(opening).config;

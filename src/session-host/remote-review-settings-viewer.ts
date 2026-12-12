@@ -79,7 +79,7 @@ import {
 import { isRecord } from "../record-guard";
 import { setCatalogKey } from "../settings/catalog-key";
 import { runPersistedReviewSettings, type PersistedReviewSettingsInput } from "../settings/command";
-import type { ExternalAgentEffortLevel, GuidedExternalAgentAdapter } from "../settings/external-agent-models";
+import type { GuidedExternalAgentAdapter } from "../settings/external-agent-models";
 import type { ScopedModelChoice } from "../settings/models";
 import type { PersistedSaveBackend, PersistedSaveResult, StagedPersistedSave } from "../settings/persisted-save";
 import { notify, withSettingsSectionHelp, type UiContext } from "../settings/ui";
@@ -1360,10 +1360,10 @@ function decodeReasoningImport(value: unknown, adapter: GuidedExternalAgentAdapt
   if (record.kind === "value") {
     closedRecord(record, field, ["kind", "value"]);
     const level = record.value;
-    if (typeof level !== "string" || level === "default" || !isNativeReasoningEffort(adapter, level)) {
-      fail(`${field}.value must be a native effort level`);
+    if (!isNativeReasoningEffort(adapter, level) || level === "default" || level === "persistent") {
+      fail(`${field}.value must be a supported legacy effort level`);
     }
-    return { kind: "value", value: level as ExternalAgentEffortLevel };
+    return { kind: "value", value: level };
   }
   if (record.kind === "unresolved") {
     closedRecord(record, field, ["kind", "reason"]);

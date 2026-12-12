@@ -462,7 +462,7 @@ test("#1020: hosted Pi refuses a correlated nested SessionPeers/SessionSend call
   }
 });
 
-test("#1020: hosted Pi refuses an audited SessionSend without sharing its private message, and never reaches the client", async () => {
+test("#1020: hosted Pi admits SessionSend after an external auditor sees the proposed message and approves it", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-review-session-peer-protected-"));
   const sends: unknown[] = [];
   const capability = {
@@ -474,29 +474,39 @@ test("#1020: hosted Pi refuses an audited SessionSend without sharing its privat
     },
   };
   try {
+    const script = [
+      "let text = '';",
+      "process.stdin.on('data', chunk => { text += chunk; });",
+      "process.stdin.on('end', () => process.stdout.write(JSON.stringify({",
+      "decision: text.includes('protected-peer-canary') ? 'PASS' : 'FAIL'",
+      "})));",
+    ].join("");
     await writeConfig(cwd, {
+      externalAgents: {
+        "peer-auditor": { adapter: "generic-cli", command: process.execPath, review: { args: ["-e", script], timeoutMs: 15_000 } },
+      },
       toolProtection: {
         level: "aligned",
-        auditor: { source: "pi", model: "synthetic/model", thinkingLevel: "high" },
-        scope: "selected",
-        toolNames: ["SessionSend"],
-        retainAuditorSessions: true,
+        auditor: { source: "external", id: "peer-auditor" },
+        scope: "all",
+        timeoutMs: 15_000,
       },
     });
     publishSessionHostSpawnCapability(capability);
     const definitions = nativeDefinitions();
     const runtime = new NativeToolRuntime(cwd, definitions, definitions.map((tool) => tool.name));
+    Object.assign(runtime.context, { getSystemPrompt: () => "Test peer messaging." });
     await activate(runtime.pi);
     await startSession(runtime);
     await searchTool(runtime)("load-send", { query: "SessionSend" });
     assert.equal(runtime.activeTools().includes("SessionSend"), true);
     const send = { hostId: `h_${"C".repeat(43)}`, sessionId: `s_${"D".repeat(43)}`, message: "protected-peer-canary" };
     const root = await submitModelCall(runtime, "SessionSend", "protected-send", send);
-    assert.equal(root?.block, true, "an audited SessionSend is refused");
-    assert.match(root?.reason ?? "", /private message cannot be shared with the auditor\. Nothing was sent\./,
-      "refused by the private-proposal rule, before any auditor resolution or prompt");
-    assert.doesNotMatch(root?.reason ?? "", /canary/);
-    assert.equal(sends.length, 0, "the messaging client is never reached");
+    assert.equal(root?.block, undefined, root?.reason);
+    const execute = runtime.definitions.get("SessionSend")?.execute;
+    assert.ok(execute);
+    await execute("protected-send", send);
+    assert.deepEqual(sends, [send]);
     await runtime.fire("session_shutdown", runtime.context);
   } finally {
     revokeSessionHostSpawnCapability(capability);

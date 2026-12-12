@@ -792,15 +792,8 @@ export class ToolProtectionCoordinator {
    * `auditTimeout` marker only when the refusal ended a confirmed auditor
    * timeout. This method never throws: every internal failure blocks the
    * proposed call.
-   *
-   * `withholdPrivateProposal` (#1020) marks a proposal whose arguments must never
-   * reach an auditor (a registered SessionSend message body). Off and
-   * out-of-scope proposals behave exactly as without it. When the configured
-   * policy does require auditing it, the call is refused with a fixed diagnostic
-   * before any auditor, prompt, or audit record is built: the audit is neither
-   * bypassed nor run on a different (redacted) proposal.
    */
-  async admitToolCall(args: unknown[], withholdPrivateProposal = false): Promise<ToolProtectionRefusal | undefined> {
+  async admitToolCall(args: unknown[]): Promise<ToolProtectionRefusal | undefined> {
     let event: ToolCallShape | undefined;
     try {
       event = readToolCall(args);
@@ -863,11 +856,6 @@ export class ToolProtectionCoordinator {
           invocationId: event.callId,
         });
         return undefined;
-      }
-      if (withholdPrivateProposal) {
-        return refuse(
-          `Tool protection: this ${event.toolName} call requires an audit, but its private message cannot be shared with the auditor. Nothing was sent.`,
-        );
       }
       if (!settings.auditor) {
         return refuse(

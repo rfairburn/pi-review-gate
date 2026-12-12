@@ -77,7 +77,7 @@ import { registerSafeMarkdownDisplayTransformer } from "./markdown-safety";
 import { getSessionHostSpawnCapability } from "./session-host/spawn-capability";
 import { registerSessionSpawnTool } from "./session-host/spawn-tool";
 import { registerSessionHostsTool } from "./session-host/hosts-tool";
-import { registerSessionPeerTools, sessionPeerNestedCallRefusal, SESSION_SEND_TOOL_NAME } from "./session-host/session-peer-tools";
+import { registerSessionPeerTools, sessionPeerNestedCallRefusal } from "./session-host/session-peer-tools";
 import { consumeSessionHostStartupRequest } from "./session-host/startup-request";
 import {
   beginSessionHostRestore,
@@ -274,12 +274,11 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   // SessionPeers/SessionSend (#1020) are registered only when that same
   // capability carries the host-supplied live messaging client; executors and
   // every other delegated worker are permanently excluded.
-  let sessionPeerToolsRegistered = false;
   if (!executorRole) {
     const sessionHostCapability = getSessionHostSpawnCapability();
     registerSessionSpawnTool(pi, sessionHostCapability);
     registerSessionHostsTool(pi, sessionHostCapability);
-    sessionPeerToolsRegistered = registerSessionPeerTools(pi, sessionHostCapability);
+    registerSessionPeerTools(pi, sessionHostCapability);
   }
 
   if (executorRole) {
@@ -1253,13 +1252,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     // confirmed auditor timeout is recorded as a refusal that started nothing, so
     // it spends no repeated-use allowance while every other refusal stays as it
     // was (#557).
-    // #1020: a registered SessionSend's message body is private: when the
-    // configured protection would audit it, the coordinator refuses it
-    // instead of sending the body to an auditor.
-    const protectionDecision = await toolProtection.admitToolCall(
-      args,
-      sessionPeerToolsRegistered && name === SESSION_SEND_TOOL_NAME,
-    );
+    const protectionDecision = await toolProtection.admitToolCall(args);
     if (protectionDecision) {
       nativeToolPreflight.markPolicyBlocked(
         extractToolCallId(args) ?? "",

@@ -5434,43 +5434,31 @@ test("activate: a nested pre-execution audit timeout runs nothing and the script
   }
 });
 
-test("#1020: an audited private SessionSend is refused before any auditor, prompt, or record; Off and out-of-scope are unchanged", async () => {
-  const canary = "private-peer-body-canary";
-  const input = { hostId: `h_${"A".repeat(43)}`, sessionId: `s_${"B".repeat(43)}`, message: canary };
-  let recordsOpened = 0;
-  const openAuditorRecord = async (): Promise<AuditorRecordHandle> => {
-    recordsOpened += 1;
-    throw new Error("an auditor record must never be opened for a withheld proposal");
-  };
+test("#1020: SessionSend audits the exact proposal under all or selected scope and honors the verdict", async () => {
+  const input = { hostId: "h_" + "A".repeat(43), sessionId: "s_" + "B".repeat(43), message: "peer-body-canary" };
+  const audited = recordingHarness({ config: enabledConfig({ retainAuditorSessions: true }) });
+  assert.equal(await audited.coordinator.admitToolCall(callArgs("send-1", "SessionSend", input)), undefined);
+  assert.equal(audited.calls.length, 1);
+  for (const field of Object.values(input)) assert.ok(audited.calls[0]!.prompt.includes(field));
+  assert.equal(audited.drafts.length, 1);
+  assert.ok(JSON.stringify(audited.drafts[0]).includes(input.message));
 
-  // In scope (all tools), retention on: refused with a fixed diagnostic.
-  const audited = coordinatorHarness({ config: enabledConfig({ retainAuditorSessions: true }), openAuditorRecord });
-  const refusal = await audited.coordinator.admitToolCall(callArgs("send-1", "SessionSend", { ...input }), true);
-  assert.equal(refusal?.block, true);
-  assert.match(refusal!.reason, /requires an audit, but its private message cannot be shared with the auditor\. Nothing was sent\./);
-  assert.doesNotMatch(refusal!.reason, /canary/);
-  assert.equal(audited.calls.length, 0, "the auditor runner is never invoked");
-  assert.equal(recordsOpened, 0, "no auditor record is written");
+  const selected = coordinatorHarness({
+    config: enabledConfig({ scope: "selected", toolNames: ["SessionSend"] }),
+    results: [{ output: '{"decision":"FAIL","reason":"recipient was not authorized"}' }],
+  });
+  const blocked = await selected.coordinator.admitToolCall(callArgs("send-2", "SessionSend", input));
+  assert.equal(blocked?.block, true);
+  assert.match(blocked!.reason, /FAIL — recipient was not authorized/);
+  assert.equal(selected.calls.length, 1);
+  assert.ok(selected.calls[0]!.prompt.includes(input.message));
 
-  // Selected scope naming SessionSend: still refused, still no auditor.
-  const selected = coordinatorHarness({ config: enabledConfig({ scope: "selected", toolNames: ["SessionSend"] }) });
-  assert.equal((await selected.coordinator.admitToolCall(callArgs("send-2", "SessionSend", { ...input }), true))?.block, true);
-  assert.equal(selected.calls.length, 0);
-
-  // Out of scope: exactly as without the flag (not audited, admitted).
   const outOfScope = coordinatorHarness({ config: enabledConfig({ scope: "selected", toolNames: ["bash"] }) });
-  assert.equal(await outOfScope.coordinator.admitToolCall(callArgs("send-3", "SessionSend", { ...input }), true), undefined);
-  assert.equal(outOfScope.calls.length, 0);
-
-  // Off: exactly as without the flag.
   const off = coordinatorHarness({ config: { ...DEFAULT_CONFIG } as ReviewGateConfig });
-  assert.equal(await off.coordinator.admitToolCall(callArgs("send-4", "SessionSend", { ...input }), true), undefined);
-  assert.equal(off.calls.length, 0);
-
-  // Without the flag the ordinary audit path is unchanged (the auditor runs).
-  const ordinary = coordinatorHarness();
-  assert.equal(await ordinary.coordinator.admitToolCall(callArgs("bash-1", "bash", { command: "echo hi" })), undefined);
-  assert.equal(ordinary.calls.length, 1);
+  for (const harness of [outOfScope, off]) {
+    assert.equal(await harness.coordinator.admitToolCall(callArgs("send-3", "SessionSend", input)), undefined);
+    assert.equal(harness.calls.length, 0);
+  }
 });
 
 test("#1020: live and restored SessionSend completions reach a later audit only as a closed outcome or a fixed marker", async () => {

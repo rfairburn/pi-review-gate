@@ -980,10 +980,13 @@ lane or guessing a value.
   guessed `none`. Acknowledging that prompt changes nothing. A question asked after
   it counts as `pending` again. A helper's prompt, a prompt on another thread or
   connection, or the backend echoing a user message clears nothing. The provider's
-  UI drops its whole remaining queue when that thread's current live turn ends, and
-  the row retires everything it held at the same point. That is not reported as an
-  answer. Repeated or late copies of a question never bring it back. If a user message
-  could not be read in full, or a reply naming a question carried no thread, the
+  UI drops its whole remaining queue when that thread's current live turn ends. A
+  confirmed current turn end clears the row's queue. If the provider started the
+  turn on a bound fresh thread without a TUI start response, observing its live
+  start and matching end retires that turn's questions only. Neither case answers
+  a question or clears an approval. Repeated or late copies of a question never
+  bring it back. If a user message could not be read in full, or a reply naming a
+  question carried no thread, the
   questions it might have answered become uncertain in the same way. Input reads
   `unknown`, not `none`, and the other fields keep their values. This uncertainty is
   limited to the named questions and can be recovered: as soon as the backend commits

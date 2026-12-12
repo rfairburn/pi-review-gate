@@ -138,6 +138,9 @@
  *   unused.
  *   A retirement is never an answer, and the terminal is one recovery path,
  *   not the only one.
+ * - For a bound fresh root, an observed live start and terminal of a turn
+ *   without an own start response can retire questions on that exact turn.
+ *   It does not establish a baseline for questions from other turns.
  * - Only the first or the confirmed CURRENT root turn's questions are pending
  *   proof. Another turn's questions (the next own turn before its start
  *   projection, or an old turn's replay) occupy one provisional slot that makes
@@ -1537,15 +1540,17 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       case "ordinary-input":
         this.#observeOrdinaryInput(event);
         return;
-      case "turn-terminal":
+      case "turn-terminal": {
+        const active = this.#activity;
         this.#trackTurnTerminal(event);
         if (event.threadId === this.#queueThread() && this.#reviewTurnFences
           && this.#reviewTurnFences.size < MAX_REVIEW_TURN_FENCES) {
           this.#reviewTurnFences.add(terminalKey(event.threadId, event.turnId));
         }
         this.#syncReviewTurn();
-        this.#observeTurnTerminal(event);
+        this.#observeTurnTerminal(event, active.state === "busy" && active.turnId === event.turnId);
         return;
+      }
       case "turn-started":
         this.#trackTurnStarted(event);
         this.#syncReviewTurn();
@@ -1977,7 +1982,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     }
   }
 
-  #observeTurnTerminal(event: TurnTerminalEvent): void {
+  #observeTurnTerminal(event: TurnTerminalEvent, wasActive: boolean): void {
     const root = this.#queueThread();
     if (root === undefined || event.threadId !== root) return;
     const turnId = event.turnId;
@@ -2003,6 +2008,16 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     if (!isCurrent && !isProvisional && !tracked) return;
     const provisional = this.#provisional;
     if (provisional !== undefined && isProvisional && !isCurrent) {
+      if (wasActive && provisional.terminalAt === undefined
+        && this.#rootThreadId !== undefined && this.#expectedThreadId === undefined && this.#recoveredAt === undefined) {
+        // A server-started turn can run without a native turn/start response.
+        // Its observed end retires only that turn's questions, not another
+        // turn's uncertainty or server input (such as an open approval).
+        for (const item of provisional.items.values()) retireQuestionItem(item);
+        this.#retireQueue(turnId, false, this.#ingested);
+        this.#publish();
+        return;
+      }
       // A terminal for the held, UNCONFIRMED provisional turn is no queue
       // boundary yet: it may be a stale copy of a long ended turn. It is not
       // retirement proof, so the slot is kept and nothing else is cleared. It

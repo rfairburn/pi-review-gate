@@ -105,6 +105,9 @@ public class HostRouteDirectory internal constructor(
     private val routes = HashMap<HostId, ActiveRoute>()
     private val opening = HashSet<HostId>()
     private val relayOnly = LinkedHashMap<HostId, RelayOnlyEntry>()
+    // A returning origin must never reuse a handoff generation, even after its
+    // last visible generation has been discarded.
+    private var nextRelayOnlyGeneration = 0L
     private val relayCounters = HashMap<HostId, Long>()
     private val savedRelayCounters = HashMap<HostId, Pair<Long, Long>>()
     private var started = false
@@ -164,6 +167,7 @@ public class HostRouteDirectory internal constructor(
             val active = routes.values.toList()
             routes.clear()
             relayOnly.clear()
+            relayCounters.clear()
             sessions.values.forEach { it.jobs.forEach(Job::cancel) }
             sessions.clear()
             active.forEach { it.live = false }
@@ -347,6 +351,8 @@ public class HostRouteDirectory internal constructor(
             // together with its version bump, so no other reader of it (the open
             // completion check, say) can consume a change before it is published.
             val (wanted, nextRelayOnly) = desiredLocked(source.snapshot.value)
+            relayCounters.keys.retainAll(nextRelayOnly.keys)
+            for (via in sessions.values) via.failed.keys.retainAll(via.routes.advertisements.value.keys)
             val shownChanged = relayOnly != nextRelayOnly
             relayOnly.clear()
             relayOnly.putAll(nextRelayOnly)
@@ -452,7 +458,7 @@ public class HostRouteDirectory internal constructor(
         val handoff = synchronized(lock) sync@{
             opening -= want.target
             if (stream == null) {
-                want.via.failed[want.ad.keyId] = want.ad.sequence
+                want.via.recordFailure(want.ad.keyId, want.ad.sequence)
                 version.value += 1
                 return@sync null
             }
@@ -505,7 +511,7 @@ public class HostRouteDirectory internal constructor(
             if (closed || routes[active.hostId] !== active) return
             if (sessions[active.via.hostId] === active.via) {
                 // Not retried until the coordinator advertises this origin again.
-                active.via.failed[active.keyId] = active.adSequence
+                active.via.recordFailure(active.keyId, active.adSequence)
             }
             withdrawLocked(active)
         }
@@ -515,7 +521,7 @@ public class HostRouteDirectory internal constructor(
 
     private fun nextGenerationLocked(want: Wanted, registry: ConnectionRegistrySnapshot): Long? = when (want) {
         is WantedRelayOnly -> {
-            val next = (relayCounters[want.target] ?: 0L) + 1L
+            val next = ++nextRelayOnlyGeneration
             relayCounters[want.target] = next
             next
         }
@@ -708,6 +714,13 @@ public class HostRouteDirectory internal constructor(
          * Guarded by the directory lock.
          */
         val failed = HashMap<String, Long>()
+
+        fun recordFailure(keyId: String, sequence: Long) {
+            // An open can finish after the origin was withdrawn or re-advertised.
+            val current = routes.advertisements.value
+            failed.keys.retainAll(current.keys)
+            if (current[keyId]?.sequence == sequence) failed[keyId] = sequence
+        }
     }
 
     private data class RelayOnlyEntry(

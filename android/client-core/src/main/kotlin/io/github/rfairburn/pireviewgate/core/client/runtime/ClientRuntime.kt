@@ -116,7 +116,6 @@ class ClientRuntime(
     val events: ReceiveChannel<ClientRuntimeEvent> = eventChannel
 
     private val hosts = ConcurrentHashMap<HostId, HostEntry>()
-    private val lastGeneration = ConcurrentHashMap<HostId, Long>()
     private val selection = AtomicReference<ActiveSelection?>()
     private val selectionCounter = AtomicLong(0L)
     private val viewport = MutableStateFlow<ContentViewportRequest?>(null)
@@ -157,14 +156,13 @@ class ClientRuntime(
         if (existing != null && existing.lane.phase != HostLanePhase.DETACHED) {
             return refusedAttach(binding, HostAttachRefusal.ALREADY_ATTACHED)
         }
-        val previous = lastGeneration[binding.hostId]
+        val previous = existing?.binding?.connectionGeneration
         if (previous != null && binding.connectionGeneration <= previous) {
             return refusedAttach(binding, HostAttachRefusal.STALE_GENERATION)
         }
         if (hosts.values.count { it.lane.phase == HostLanePhase.ATTACHED } >= config.maxHosts) {
             return refusedAttach(binding, HostAttachRefusal.HOST_LIMIT)
         }
-        lastGeneration[binding.hostId] = binding.connectionGeneration
         hosts[binding.hostId] = HostEntry(binding)
         publishState()
         scope.launch {
@@ -174,7 +172,7 @@ class ClientRuntime(
     }
 
     /**
-     * Retire one host lane within a bound and forget nothing that was observed.
+     * Retire one host lane within a bound. Saved hosts retain their last observation.
      *
      * The lane's subscription retires and its controls drain while the channel it was
      * handed still lives; then its jobs are cancelled and never resurrected. The channel
@@ -193,12 +191,17 @@ class ClientRuntime(
         }
         entry.lane.shutdown()
         entry.scope.cancel()
+        if (entry.binding.relayOnly) {
+            // Detach suspended. Remove only this exact retired lane, never a newer
+            // handoff. The directory assigns fresh generations across withdrawals.
+            synchronized(this) { hosts.remove(hostId, entry) }
+        }
         publishState()
         reportDetached(entry, reason)
         return true
     }
 
-    /** The current state of one host lane, or `null` when this runtime never had it. */
+    /** The current state of one retained host lane, if any. */
     fun hostState(hostId: HostId): HostRuntimeState? = hosts[hostId]?.let {
         HostRuntimeState(it.hostId, it.binding.connectionGeneration, it.lane.phase, it.lane.state())
     }

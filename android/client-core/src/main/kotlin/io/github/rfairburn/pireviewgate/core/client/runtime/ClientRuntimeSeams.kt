@@ -91,6 +91,8 @@ data class HostChannelBinding(
     val channel: PeerByteChannel,
     val connectionGeneration: Long,
     val connectionGuard: PeerSendGuard = PeerSendGuard.NONE,
+    /** No saved association. The route directory fences future handoffs across withdrawals. */
+    val relayOnly: Boolean = false,
 ) {
     init {
         require(connectionGeneration >= 0L) { "connection generation must not be negative" }

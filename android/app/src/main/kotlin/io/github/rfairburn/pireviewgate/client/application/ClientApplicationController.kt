@@ -108,7 +108,8 @@ class ClientApplicationController private constructor(
     private var proofGeneration = 0L
     private val proofs = LinkedHashMap<Any, MutableUiActionProof>()
     private val channels = mutableMapOf<HostId, HostAppChannel>()
-    private val hostLocks = mutableMapOf<HostId, Mutex>()
+    private class HostEventLock(val mutex: Mutex = Mutex(), var pending: Int = 0)
+    private val hostLocks = mutableMapOf<HostId, HostEventLock>()
     private val connectionCommands = HostCommandSequencer()
     private val orderLock = Mutex()
     private val preferenceLock = Mutex()
@@ -146,6 +147,17 @@ class ClientApplicationController private constructor(
         // CONTENT is handed directly to the opener, never consumed by this listener.
     }
 
+    // Main-confined. Keep the lock while a handler is running or queued.
+    private suspend fun withHostLock(host: HostId, action: suspend () -> Unit) {
+        val lock = hostLocks.getOrPut(host) { HostEventLock() }
+        lock.pending++
+        try {
+            lock.mutex.withLock { action() }
+        } finally {
+            if (--lock.pending == 0) hostLocks.remove(host)
+        }
+    }
+
     fun start() {
         hosts.addListener(listener)
         // Exactly one registry-event consumer. Each host's handoffs serialize independently.
@@ -155,22 +167,26 @@ class ClientApplicationController private constructor(
                     is RegistryEvent.Available -> event.value.hostId
                     is RegistryEvent.Lost -> event.value.hostId
                 }
-                val lock = hostLocks.getOrPut(host) { Mutex() }
                 scope.launch {
-                    lock.withLock {
+                    withHostLock(host) {
                         when (event) {
                             is RegistryEvent.Available -> {
                                 val channel = event.value
                                 val fact = hosts.snapshot.value.hosts.firstOrNull { it.hostId == host }
-                                if (fact == null || fact.generation != channel.generation || fact.phase != HostConnectionPhase.CONNECTED) return@withLock
+                                if (fact == null || fact.generation != channel.generation || fact.phase != HostConnectionPhase.CONNECTED) return@withHostLock
                                 val previous = channels[host]
-                                if (previous === channel || (previous != null && previous.generation >= channel.generation)) return@withLock
-                                if (previous != null) runtime.detachHost(host)
+                                if (previous === channel || (previous != null && previous.generation >= channel.generation)) return@withHostLock
+                                if (previous != null) {
+                                    channels.remove(host)
+                                    runtime.detachHost(host)
+                                }
                                 // Recheck after suspending detach: no late handoff adopts a retired attempt.
                                 val latest = hosts.snapshot.value.hosts.firstOrNull { it.hostId == host }
-                                if (latest == null || latest.generation != channel.generation || latest.phase != HostConnectionPhase.CONNECTED) return@withLock
+                                if (latest == null || latest.generation != channel.generation || latest.phase != HostConnectionPhase.CONNECTED) return@withHostLock
                                 channels[host] = channel
-                                val attached = runtime.attachHost(HostChannelBinding(host, channel.channel, channel.generation))
+                                val attached = runtime.attachHost(HostChannelBinding(
+                                    host, channel.channel, channel.generation, relayOnly = channel.endpoint == null,
+                                ))
                                 if (attached is HostAttachResult.Refused) {
                                     channels.remove(host)
                                     withContext(Dispatchers.IO) { channel.channel.close() }

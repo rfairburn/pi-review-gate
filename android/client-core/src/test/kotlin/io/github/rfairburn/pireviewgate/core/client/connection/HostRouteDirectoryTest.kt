@@ -5,7 +5,11 @@ import io.github.rfairburn.pireviewgate.core.client.roster.RosterClientEndpoint
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterClientPhase
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterProjection
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterProjectionState
+import io.github.rfairburn.pireviewgate.core.client.runtime.ClientRuntime
 import io.github.rfairburn.pireviewgate.core.client.runtime.ClientRuntimeState
+import io.github.rfairburn.pireviewgate.core.client.runtime.ContentChannelOpener
+import io.github.rfairburn.pireviewgate.core.client.runtime.HostAttachResult
+import io.github.rfairburn.pireviewgate.core.client.runtime.HostChannelBinding
 import io.github.rfairburn.pireviewgate.core.client.runtime.HostLanePhase
 import io.github.rfairburn.pireviewgate.core.client.runtime.HostRuntimeState
 import io.github.rfairburn.pireviewgate.core.client.ui.ClientUiState
@@ -22,6 +26,8 @@ import io.github.rfairburn.pireviewgate.core.transport.PeerRouteSession
 import io.github.rfairburn.pireviewgate.core.transport.RouteTestWire
 import io.github.rfairburn.pireviewgate.core.transport.TestSupport
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
@@ -120,6 +126,51 @@ class HostRouteDirectoryTest {
         "{\"type\":\"open\",\"id\":$id,\"lane\":\"$lane\",\"target\":\"${key.keyId}\",\"forwarded\":false}"
 
     // ---------------------------------------------------------------- tests
+
+    @Test
+    fun `sequential relay withdrawals release roster lanes and returning keys get fresh generations`() = runBlocking {
+        val (wire, session) = connectRelay()
+        val runtime = ClientRuntime(ContentChannelOpener { _, _, _ -> error("unexpected content open") })
+        val drain = launch(Dispatchers.Default) { for (event in runtime.events) Unit }
+        try {
+            // A saved host retains its detached observation and its generation fence.
+            val saved = RouteTestWire(keyD).also { wires += it }
+            val binding = HostChannelBinding(c, saved.channel, 1L)
+            assertEquals(HostAttachResult.Accepted, runtime.attachHost(binding))
+            saved.end()
+            assertTrue(runtime.detachHost(c))
+            assertEquals(HostLanePhase.DETACHED, runtime.hostState(c)?.lane)
+            assertIs<HostAttachResult.Refused>(runtime.attachHost(binding))
+
+            var previousGeneration = 0L
+            // One continuous hub connection, one live advertisement at a time.
+            val keys = listOf(keyC) + List(65) { TestSupport.peerKey() } + keyC
+            for (key in keys) {
+                val id = HostRouteDirectory.relayHostId(key)
+                wire.advertise(key, "Studio")
+                assertTrue(awaitUntil { events.available.any { it.hostId == id && it.generation > previousGeneration } })
+                val channel = events.available.last { it.hostId == id }
+                assertNull(channel.endpoint)
+                previousGeneration = channel.generation
+                assertEquals(HostAttachResult.Accepted, runtime.attachHost(HostChannelBinding(
+                    id, channel.channel, channel.generation, relayOnly = channel.endpoint == null,
+                )))
+                assertEquals(2, runtime.state.value.hosts.size)
+                wire.withdraw(key)
+                assertTrue(awaitUntil { events.lost.any { it.hostId == id && it.generation == channel.generation } })
+                withTimeout(5_000) { channel.channel.closed.await() }
+                assertTrue(runtime.detachHost(id))
+                assertNull(runtime.hostState(id))
+                assertEquals(listOf(c), runtime.state.value.hosts.map { it.hostId })
+                assertTrue(session.advertisements.value.isEmpty())
+                assertNull(entry(id))
+            }
+            assertTrue(!wire.aborted)
+        } finally {
+            runtime.close()
+            drain.join()
+        }
+    }
 
     @Test
     fun `a relay-only origin appears under its own identity with no address`() = runBlocking {

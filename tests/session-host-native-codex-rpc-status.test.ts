@@ -353,42 +353,65 @@ test("a descendant status edge recomputes the count while the root stays idle", 
   }
 });
 
-test("background shells reach a live zero while the root status never changes", async () => {
-  const h = await startHarness();
+test("the Codex shell census follows two overlapping lifetimes, not turn or result collection boundaries", async () => {
+  const h = await startHarness({
+    threads: POPULATION.filter((thread) => thread.id === ROOT || thread.id === UNRELATED_ROOT),
+    loadedIds: [ROOT, UNRELATED_ROOT],
+    backgroundTerminals: { [UNRELATED_ROOT]: [{ processId: "foreign-terminal" }] },
+  });
   try {
     assert.equal(h.latest().activeShells, 0);
 
-    // A turn starts, the command is backgrounded, and the turn ends. The root
-    // status edges discover the terminal; nothing polls for it while idle.
+    // The active refresh must discover live terminals even after the turn-start
+    // census saw none and no thread status or membership edge followed.
     h.server.setStatus(ROOT, activeStatus());
     h.server.broadcast("thread/status/changed", { threadId: ROOT, status: { type: "active", activeFlags: [] } });
-    h.server.setBackgroundTerminals(ROOT, [{ processId: "proc-1", command: "cargo build", cwd: "/owned/worktree" }]);
     await settle(25);
-    h.observer.refresh();
-    await settle(25);
-    assert.equal(h.latest().activeShells, 1);
+    await h.quiet();
+    assert.equal(h.latest().busy, true);
+    assert.equal(h.latest().activeShells, 0);
+    const first = { processId: "proc-1" };
+    const second = { processId: "proc-2" };
+    h.server.setBackgroundTerminals(ROOT, [first, second]);
+    await h.scheduler.advance(2_000);
+    await h.quiet();
+    assert.equal(h.latest().activeShells, 2);
     assert.equal(h.latest().busy, true);
 
     h.server.setStatus(ROOT, idleStatus);
     h.server.broadcast("thread/status/changed", { threadId: ROOT, status: { type: "idle" } });
     await settle(25);
-    assert.equal(h.latest().activeShells, 1, "the terminal outlives the turn; Ready must not fake it away");
+    assert.equal(h.latest().activeShells, 2, "both reported terminals outlive the foreground turn");
+    assert.equal(h.latest().busy, false);
 
-    // The provider-scoped refresh is armed because work is known to be live.
+    // Polling an existing command can start another foreground turn, but the
+    // provider still lists the same two terminals and no third one.
+    h.server.setStatus(ROOT, activeStatus());
+    h.server.broadcast("thread/status/changed", { threadId: ROOT, status: { type: "active", activeFlags: [] } });
+    await settle(25);
+    await h.scheduler.advance(2_000);
+    await h.quiet();
+    assert.equal(h.latest().busy, true);
+    assert.equal(h.latest().activeShells, 2, "a poll does not introduce another terminal");
+    h.server.setStatus(ROOT, idleStatus);
+    h.server.broadcast("thread/status/changed", { threadId: ROOT, status: { type: "idle" } });
+    await settle(25);
+    assert.equal(h.latest().busy, false);
+    assert.equal(h.latest().activeShells, 2);
+
+    // Exit changes the live list before any result is collected. There is no
+    // tool-result event or thread status change to drive either decrement.
+    h.server.setBackgroundTerminals(ROOT, [second]);
+    await h.scheduler.advance(2_000);
+    await h.quiet();
+    assert.equal(h.latest().activeShells, 1);
     h.server.setBackgroundTerminals(ROOT, []);
     await h.scheduler.advance(2_000);
     await h.quiet();
-    assert.equal(h.latest().activeShells, 0, "the live finish reaches zero without a poller");
+    assert.equal(h.latest().activeShells, 0, "the live finish reaches zero before result collection");
     assert.equal(h.latest().busy, false);
-    assert.equal(h.scheduler.pendingTimerCount, 1,
-      "the chain stays armed only because owned subagents are still live, not because of a poller");
-
-    // And once the provider reports nothing live anywhere on this row, the
-    // chain stops on its own: an idle row generates no refresh traffic.
-    h.server.setStatus(CHILD_ACTIVE, idleStatus);
-    h.server.setStatus(NESTED, idleStatus);
-    await h.scheduler.advance(2_000);
-    await h.quiet();
+    // Once the provider reports nothing live on this row, even if another root
+    // still has work, the idle row generates no refresh traffic.
     assert.equal(h.latest().activeTasks, 0);
     assert.equal(h.scheduler.pendingTimerCount, 0, "an idle row arms no further refresh");
     const quiet = h.server.rawInboundFrames.length;

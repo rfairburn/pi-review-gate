@@ -6964,12 +6964,12 @@ export class InstanceManager {
 		// compaction deduplicated. Only its positive verdict below can rebind.
 		const peerPath = event.transcript_path;
 		const previousTranscript = lane?.scope?.claudePeerTranscript;
-		const pathChanged = rootStart !== undefined && previousTranscript !== undefined
-			&& typeof peerPath === "string" && peerPath.length > 0
-			&& previousTranscript?.key !== this.#claudePeerTranscriptKey(rootStart.sessionId, peerPath);
+		const transcriptUnprovedOrChanged = rootStart !== undefined && previousTranscript !== undefined
+			&& (typeof peerPath !== "string" || peerPath.length === 0
+				|| previousTranscript?.key !== this.#claudePeerTranscriptKey(rootStart.sessionId, peerPath));
 		const reconfirmRootStartIdentity = rootStart !== undefined && continuity !== undefined
 			&& rootStart.sessionId === continuity.providerId
-			&& (continuity.end !== undefined || event.source === "resume" || event.source === "clear" || pathChanged);
+			&& (continuity.end !== undefined || event.source === "resume" || event.source === "clear" || transcriptUnprovedOrChanged);
 		// #911 Windows: this dispatch's own root observer verdict. Only an identity the
 		// observer positively emitted, and this manager accepted, for this root hook's
 		// session during this exact dispatch (or its positive root tool verdict) may

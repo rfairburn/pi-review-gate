@@ -595,9 +595,10 @@ test("Claude reply addresses survive compaction and verified resume but reject a
   await h.bindInbox(b, SESSION_B, inbox);
   const initial = join(scratch.workspace, SESSION_B + ".jsonl");
   const replacement = join(scratch.workspace, "replacement.jsonl");
-  const start = (source: "resume" | "compact" | "clear", transcript_path: string) => h.deliverHook(b, {
+  const start = (source: "resume" | "compact" | "clear", transcript_path?: string) => h.deliverHook(b, {
     backend: "claude", hook_event_name: "SessionStart", session_id: SESSION_B, cwd: scratch.workspace,
-    source, transcript_path, relayStartedAtMs: nativeHookMonotonicMs(),
+    source, relayStartedAtMs: nativeHookMonotonicMs(),
+    ...(transcript_path === undefined ? {} : { transcript_path }),
   });
   const endpoint = h.endpoints.get(a)!;
   let count = 0;
@@ -677,6 +678,15 @@ test("Claude reply addresses survive compaction and verified resume but reject a
   assert.deepEqual(await address(), reused, "a verified resume keeps the replacement address");
   assert.deepEqual(await call("SessionSend", { ...beforeReuse, message: "before ID reuse" }), { result: "unavailable" });
   assert.equal(inbox.opened(), 2, "the pre-clear address opened no additional connection");
+
+  start("compact");
+  const pathless = await address();
+  assert.notEqual(pathless.sessionId, reused.sessionId, "an omitted path cannot establish transcript continuity");
+  assert.deepEqual(await call("SessionSend", { ...reused, message: "before pathless compact" }), { result: "unavailable" });
+  assert.equal(inbox.opened(), 2, "the stale address opened no additional connection");
+  assert.deepEqual(await call("SessionSend", { ...pathless, message: "new binding" }), { result: "unknown" });
+  await waitFor(() => inbox.connections.length === 3);
+  assert.match(JSON.stringify(inbox.connections[2]), /> new binding/);
 });
 
 test("SessionSend needs a one-use Claude root proof and reaches a fresh recipient with no prior tool calls", linuxOnly, async t => {

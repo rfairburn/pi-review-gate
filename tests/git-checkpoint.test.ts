@@ -572,6 +572,16 @@ test("copied-index racy-clean binary edits survive staged and unstaged capture a
   // diff from that copy incorrectly claims this stat-identical edit is clean.
   const staleCopy = join(await mkTmp(), "stale-index");
   await copyFile(indexPath(repo), staleCopy);
+  // On native Windows fs.copyFile preserves the source timestamps, so the
+  // copy keeps the deliberately backdated index mtime and stays older than
+  // the stat-identical cached entry instead of being newer. Stamp the
+  // disposable copy with an explicit mtime strictly newer than the cached
+  // entry — the leaf's known stat-identical mtime plus the same two-second
+  // separation racyRewrite used — so every host reproduces the copied-index
+  // false negative deterministically, with no sleep or clock dependence.
+  const leafStat = await stat(join(repo, "racy.bin"));
+  const copyFresh = new Date(leafStat.mtimeMs + 2000);
+  await utimes(staleCopy, copyFresh, copyFresh);
   const staleDiff = await execFileAsync("git", ["diff", "--binary"], {
     cwd: repo, env: { ...GIT_ENV, GIT_INDEX_FILE: staleCopy }, encoding: "buffer",
   });

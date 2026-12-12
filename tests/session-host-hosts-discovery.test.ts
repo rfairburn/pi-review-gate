@@ -430,7 +430,8 @@ describe("SessionHosts tool registration and SessionSpawn guidance", () => {
     const hostItem = (outputSchema.properties.hosts as { items: { required: string[]; additionalProperties: boolean; properties: Record<string, unknown> } }).items;
     assert.deepEqual(hostItem.required, ["id", "label", "kinds"], "the label is a required field of every host");
     assert.equal(hostItem.additionalProperties, false);
-    assert.deepEqual(Object.keys(hostItem.properties), ["id", "label", "kinds"]);
+    assert.deepEqual(Object.keys(hostItem.properties), ["hostId", "id", "label", "kinds"]);
+    assert.match(JSON.stringify(outputSchema.properties.ownHostId), /SessionSend/);
     assert.match(JSON.stringify(hostItem.properties.label), /never pass it as SessionSpawn host/);
     assert.equal(JSON.stringify(outputSchema).includes("ai-inference-machine"), false, "no label is embedded in the static schema");
     assert.equal(JSON.stringify(outputSchema).includes("desk"), false, "the output schema is static too");

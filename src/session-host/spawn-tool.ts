@@ -331,13 +331,17 @@ export function registerSessionSpawnTool(
 }
 
 export function sessionSpawnResult(outcome: SessionSpawnOutcome): Record<string, unknown> {
-  const text = outcome === "started"
+  const address = typeof outcome === "object" ? outcome.address : undefined;
+  const text = outcome === "started" || address
     ? "A new sidebar child process launched in the background. This confirms launch only; its initial request may not yet have been processed."
     : outcome === "failed"
       ? "The host did not confirm a successful child launch. Check the session-host sidebar before retrying."
       : "The host could not confirm the child launch outcome. A child may exist or may already have exited; check the sidebar before retrying. No automatic retry was made.";
   return {
-    content: [{ type: "text", text }],
-    details: { outcome },
+    content: [{ type: "text", text: address
+      ? text + " SessionSend address " + JSON.stringify(address) + ". Check SessionPeers for readiness."
+      : text }],
+    details: address ? { outcome: "started", address } : { outcome },
+    ...(address ? { structuredContent: { outcome: "started", address } } : {}),
   };
 }

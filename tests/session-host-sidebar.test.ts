@@ -4587,9 +4587,10 @@ test("Network shows distinct viewer, owner history, and remote review opt-in row
   const history = texts.findIndex((line) => line.includes("Allow remote history deletion: on (enter to toggle)"));
   const remoteReview = texts.findIndex((line) => line.includes("Allow remote configuration of review settings: off (enter to toggle)"));
   const add = texts.findIndex((line) => line.includes("Add destination"));
-  // The three #788 Network opt-in rows sit between the remote review row and Add.
+  // The three #788 Network opt-in rows and the #1020 inter-session row (plus its
+  // scope help line) sit between the remote review row and Add.
   assert.ok(bell > 0 && viewer === bell + 1 && history === viewer + 1 && remoteReview === history + 1
-    && add === remoteReview + 4, `unexpected Network row order: ${JSON.stringify(texts)}`);
+    && add === remoteReview + 6, `unexpected Network row order: ${JSON.stringify(texts)}`);
 
   highlightNetworkRow(harness, "Remote input/copy");
   harness.send(ENTER);
@@ -4750,10 +4751,21 @@ const NETWORK_OPT_IN_ROWS = [
   { label: "Allow bidirectional host synchronization", compact: "Bidirectional sync", key: "bidirectionalSyncEnabled", type: "peer-bidirectional-sync" },
   { label: "Relay hosts from other machines", compact: "Relay hosts", key: "relayHostsEnabled", type: "peer-relay-hosts" },
   { label: "Allow host relay", compact: "Host relay", key: "allowHostRelay", type: "peer-allow-host-relay" },
+  {
+    label: "Allow inter-session communication",
+    compact: "Inter-session comms",
+    key: "interSessionCommunicationEnabled",
+    type: "peer-inter-session-communication",
+  },
 ] as const;
 
 function optInSettings(enabled: boolean): PeerUiSettings {
-  return networkSettings({ bidirectionalSyncEnabled: enabled, relayHostsEnabled: enabled, allowHostRelay: enabled });
+  return networkSettings({
+    bidirectionalSyncEnabled: enabled,
+    relayHostsEnabled: enabled,
+    allowHostRelay: enabled,
+    interSessionCommunicationEnabled: enabled,
+  });
 }
 
 /** Stands in for Main: settles the drawn opt-in highlight as actually written. */
@@ -4768,7 +4780,7 @@ function highlightWrittenOptIn(harness: Harness, label: string): void {
   settleNetworkOptIn(harness);
 }
 
-test("the three Network opt-in rows draw their exact labels and each toggles only itself", () => {
+test("the Network opt-in rows draw their exact labels and each toggles only itself", () => {
   for (const enabled of [false, true]) {
     const harness = networkPane(optInSettings(enabled));
     const texts = networkTexts(harness);
@@ -4789,7 +4801,7 @@ test("the three Network opt-in rows draw their exact labels and each toggles onl
 });
 
 test("an older settings DTO without the Network opt-ins draws them unavailable and sends nothing", () => {
-  // networkSettings() is the pre-#788 fixture shape: none of the three keys exist.
+  // networkSettings() is the pre-#788 fixture shape: none of the opt-in keys exist.
   const older = networkSettings();
   for (const row of NETWORK_OPT_IN_ROWS) assert.equal(Object.hasOwn(older, row.key), false);
   for (const settings of [
@@ -4959,6 +4971,163 @@ test("a route-only logical host with an empty endpoint is copied for operational
   assert.notEqual(hostRow, "", JSON.stringify(texts));
   assert.equal(texts.some((line) => line.includes("Edit address")), false);
   assert.ok(texts.some((line) => line.includes("- ~faraway via gateway: Far job")));
+});
+
+const INTER_SESSION_SCOPE = "Only top-level sessions on this host or over connections authorized in both directions";
+
+test("the inter-session communication opt-in is an independent text-only control that states its scope (#1020)", () => {
+  for (const enabled of [false, true]) {
+    const harness = networkPane(networkSettings({
+      bidirectionalSyncEnabled: false,
+      relayHostsEnabled: false,
+      allowHostRelay: false,
+      interSessionCommunicationEnabled: enabled,
+    }));
+    const texts = networkTexts(harness);
+    const state = enabled ? "on" : "off";
+    // The state is conveyed in words on the row itself, never by color alone.
+    const row = texts.findIndex((line) => line.includes(`Allow inter-session communication: ${state} (enter to toggle)`));
+    assert.ok(row > 0, JSON.stringify(texts));
+    assert.ok(texts[row - 1]?.includes("Allow host relay: off"), "drawn directly after Allow host relay");
+    // The scope is drawn beneath the control before any activation, and drawing,
+    // highlighting, or pressing on that help line sends nothing.
+    assert.equal(texts[row + 1]?.trimEnd(), `    ${INTER_SESSION_SCOPE}`, JSON.stringify(texts));
+    assert.ok(texts[row + 2]?.includes("Add destination"), "the help line is not a selectable row");
+    assert.equal(harness.controller.activatePeerAt(6, row + 1, NETWORK_COLS, NETWORK_ROWS), false,
+      "a press on the scope help line acts on nothing");
+    highlightWrittenOptIn(harness, "Allow inter-session communication");
+    const highlighted = networkTexts(harness);
+    assert.ok(highlighted[row]?.startsWith("> Allow inter-session communication:"), "the highlight is textual");
+    assert.equal(highlighted[row + 1]?.trimEnd(), `    ${INTER_SESSION_SCOPE}`, "scope stays visible on the highlight");
+    assert.deepEqual(peerActions(harness), [], "displaying the scope emits no command");
+    settleNetworkOptIn(harness);
+    harness.send(ENTER);
+    assert.deepEqual(peerActions(harness), [{ type: "peer-inter-session-communication", enabled: !enabled }],
+      "only the inter-session opt-in is requested; host relay is never implied");
+    const notice = networkTexts(harness).join(" ").replace(/\s+/g, " ");
+    assert.ok(notice.includes("! Inter-session change requested"), notice);
+    assert.equal(notice.includes("the coordinator reports"), false, "the request notice stays one short line");
+  }
+  // An absent fact (older coordinator) is unavailable and sends nothing; the
+  // scope help is still drawn so the row's meaning is never hidden.
+  const older = networkPane(optInSettings(false));
+  older.controller.setPeerUiSnapshot(networkSnapshot(networkSettings({
+    bidirectionalSyncEnabled: false, relayHostsEnabled: false, allowHostRelay: false,
+  }), 2));
+  const texts = networkTexts(older);
+  assert.ok(texts.some((line) => line.includes("Allow inter-session communication: off (unavailable here)")));
+  assert.ok(texts.some((line) => line.trimEnd() === `    ${INTER_SESSION_SCOPE}`));
+  highlightWrittenOptIn(older, "Allow inter-session communication");
+  older.send(ENTER);
+  assert.deepEqual(peerActions(older), []);
+  assert.ok(networkTexts(older).join(" ").replace(/\s+/g, " ").includes("Allow inter-session communication is unavailable; nothing was sent"));
+  // Malformed values never display as On.
+  const malformed = networkPane({ ...optInSettings(false), interSessionCommunicationEnabled: "true" } as unknown as PeerUiSettings);
+  assert.ok(networkTexts(malformed).some((line) => line.includes("Allow inter-session communication: off (unavailable here)")));
+});
+
+test("a 35x14 Network pane shows the compact scope before toggling and keeps actionable rows afterwards (#1020)", () => {
+  const cols = 35;
+  const rows = 14;
+  const harness = networkPane(optInSettings(false));
+  highlightNetworkRow(harness, "Allow inter-session communication");
+  const before = networkTextsAt(harness, cols, rows);
+  const line = before.findIndex((text) => text.startsWith("> Inter-session comms: off (enter)"));
+  assert.ok(line > 0, `compact control drawn: ${JSON.stringify(before)}`);
+  assert.equal(before[line + 1]?.trimEnd(), "    Same host or two-way authorized", "compact scope is drawn before activation");
+  assert.deepEqual(peerActions(harness), [], "displaying the scope emits no command");
+  const presentation = harness.controller.capturePeerOptInPresentation();
+  assert.ok(presentation !== undefined, "the complete compact row with its scope is an opt-in candidate");
+  assert.equal(harness.controller.settlePeerOptInRender(presentation.renderToken), true);
+  harness.send(ENTER);
+  assert.deepEqual(peerActions(harness), [{ type: "peer-inter-session-communication", enabled: true }]);
+  // The short request notice leaves the Network list drawn and actionable.
+  const after = networkTextsAt(harness, cols, rows);
+  assert.equal(after.some((text) => text.includes("too small")), false, `pane still drawn: ${JSON.stringify(after)}`);
+  assert.ok(after.some((text) => text.includes("change requested")), JSON.stringify(after));
+  const selected = after.findIndex((text) => text.startsWith("> "));
+  assert.ok(selected > 0, `an actionable row is still highlighted: ${JSON.stringify(after)}`);
+  // Once the coordinator reports the saved value, the same control is still
+  // drawn with its scope and a pointer press on it still acts.
+  harness.baseline = harness.actions.length;
+  harness.controller.setPeerUiSnapshot(networkSnapshot(networkSettings({ ...optInSettings(false), interSessionCommunicationEnabled: true }), 2));
+  const refreshed = networkTextsAt(harness, cols, rows);
+  const row = refreshed.findIndex((text) => text.includes("Inter-session comms: on (enter)"));
+  assert.ok(row > 0, JSON.stringify(refreshed));
+  assert.equal(refreshed[row + 1]?.trimEnd(), "    Same host or two-way authorized", JSON.stringify(refreshed));
+  assert.equal(harness.controller.activatePeerAt(2, row, cols, rows), true);
+  assert.deepEqual(peerActions(harness), [{ type: "peer-inter-session-communication", enabled: false }]);
+});
+
+test("a 35x14 hosting pane keeps the inter-session opt-in actionable after a save (#1020)", () => {
+  const cols = 35;
+  const rows = 14;
+  const snapshot = (enabled: boolean, revision: number): PeerUiSnapshot => ({
+    ...networkSnapshot(networkSettings({
+      ...optInSettings(false),
+      hostingEnabled: true,
+      interSessionCommunicationEnabled: enabled,
+    }), revision),
+    listener: { state: "listening", host: "127.0.0.1", port: 8443, message: null },
+  });
+  const harness = networkPane(optInSettings(false));
+  harness.controller.setPeerUiSnapshot(snapshot(false, 2));
+  highlightNetworkRow(harness, "Allow inter-session communication");
+  const before = networkTextsAt(harness, cols, rows);
+  const drawn = before.findIndex((text) => text.startsWith("> Inter-session comms: off (enter)"));
+  assert.ok(drawn > 0, JSON.stringify(before));
+  assert.equal(before[drawn + 1]?.trimEnd(), "    Same host or two-way authorized", "scope drawn before activation");
+  settleNetworkOptIn(harness);
+  harness.send(ENTER);
+  assert.deepEqual(peerActions(harness), [{ type: "peer-inter-session-communication", enabled: true }]);
+  harness.controller.setPeerUiSnapshot(snapshot(true, 3));
+  const texts = networkTextsAt(harness, cols, rows);
+  const row = texts.findIndex((text) => text.startsWith("> Inter-session comms: on (enter)"));
+  assert.ok(row > 0, JSON.stringify(texts));
+  assert.equal(texts[row + 1]?.trimEnd(), "    Same host or two-way authorized", JSON.stringify(texts));
+  // Only the local acknowledgement was omitted to keep the control usable.
+  assert.equal(texts.some((text) => text.includes("Inter-session change requested")), false);
+  harness.baseline = harness.actions.length;
+  assert.equal(harness.controller.activatePeerAt(2, row, cols, rows), true);
+  assert.deepEqual(peerActions(harness), [{ type: "peer-inter-session-communication", enabled: false }]);
+});
+
+test("a coordinator notice is kept even when it leaves no room for the inter-session scope (#1020)", () => {
+  const cols = 35;
+  const rows = 14;
+  const harness = networkPane(optInSettings(false));
+  highlightNetworkRow(harness, "Allow inter-session communication");
+  harness.controller.setPeerUiSnapshot({
+    ...networkSnapshot(networkSettings({ ...optInSettings(false), hostingEnabled: true }), 2),
+    listener: { state: "listening", host: "127.0.0.1", port: 8443, message: null },
+    notice: "Coordinator notice",
+  });
+  const texts = networkTextsAt(harness, cols, rows);
+  assert.ok(texts.some((text) => text.includes("! Coordinator notice")), JSON.stringify(texts));
+  const row = texts.findIndex((text) => text.startsWith("> Inter-session comms: off (enter)"));
+  assert.ok(row > 0, JSON.stringify(texts));
+  assert.equal(texts.some((text) => text.includes("Same host or two-way authorized")), false,
+    "the coordinator notice leaves no room for the scope here");
+  // Without drawn scope the control authorizes nothing, by pointer or keyboard.
+  harness.baseline = harness.actions.length;
+  assert.equal(harness.controller.activatePeerAt(2, row, cols, rows), false);
+  assert.equal(harness.controller.capturePeerOptInPresentation(), undefined);
+  harness.send(ENTER);
+  assert.deepEqual(peerActions(harness), []);
+});
+
+test("an inter-session row whose scope help has no room authorizes nothing (#1020)", () => {
+  // At 30 columns no scope variant fits beside the indent, so the row is incomplete.
+  const harness = networkPane(optInSettings(false));
+  const texts = networkTextsAt(harness, 30);
+  const line = texts.findIndex((text) => text.includes("Inter-session"));
+  assert.ok(line > 0, JSON.stringify(texts));
+  harness.baseline = harness.actions.length;
+  assert.equal(harness.controller.activatePeerAt(2, line, 30, NETWORK_ROWS), false);
+  highlightNetworkRow(harness, "Allow inter-session communication");
+  networkTextsAt(harness, 30);
+  assert.equal(harness.controller.capturePeerOptInPresentation(), undefined, "no keyboard candidate without drawn scope");
+  assert.deepEqual(peerActions(harness), []);
 });
 
 test("Enter on a Network opt-in sends nothing until that exact highlight is settled as written", () => {

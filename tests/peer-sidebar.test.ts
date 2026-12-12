@@ -1335,8 +1335,7 @@ test("per-host connect, disconnect, remove-confirmation and revoke-confirmation 
   }));
   openNetworkPane(harness);
 
-  // The host row follows the 13 fixed control rows.
-  movePeerRow(harness, 13);
+  focusPeerEntry(harness, "studio");
   harness.send("x");
   assert.deepEqual(harness.commands(), [{ type: "peer-disconnect", hostId: "studio" }]);
   harness.baseline = harness.actions.length;
@@ -1364,8 +1363,7 @@ test("per-host connect, disconnect, remove-confirmation and revoke-confirmation 
   // Receiving revocation is independent and separately confirmed.
   harness.baseline = harness.actions.length;
   peerPaneText(harness);
-  // Rows: 13 controls, host, its Edit address row, remote row, then the trusted peer.
-  movePeerRow(harness, 3);
+  focusPeerEntry(harness, "laptop");
   harness.send("v");
   assert.equal(harness.controller.focus, "confirm");
   const revokeView = confirmText(harness);
@@ -1419,7 +1417,7 @@ test("remote host rows stay honest metadata and never emit a local session actio
   // changes nothing else.
   const focusBefore = harness.controller.focus;
   const selectedBefore = harness.controller.selectedId;
-  movePeerRow(harness, 15, 40); // host, its Edit address row, then the first remote row
+  focusPeerEntry(harness, "- studio: build");
   harness.send(ENTER);
   const after = peerPaneText(harness, 140, 40).join("\n");
   assert.ok(after.includes("Remote session metadata only"));
@@ -1990,7 +1988,7 @@ test("streamed paste cannot confirm network consent, remove, or revoke", () => {
   // Remove destination: pasted confirmation is opaque.
   const remove = makeHarness(makeSnapshot({ hosts: [makeHost({ id: "studio", label: "studio" })] }));
   openNetworkPane(remove);
-  movePeerRow(remove, 13);
+  focusPeerEntry(remove, "studio");
   remove.send("r");
   assert.equal(remove.controller.focus, "confirm");
   confirmText(remove);
@@ -2006,7 +2004,7 @@ test("streamed paste cannot confirm network consent, remove, or revoke", () => {
     trustedPeers: [makeTrustedPeer({ id: "p1", label: "laptop" })],
   }));
   openNetworkPane(revoke);
-  movePeerRow(revoke, 13);
+  focusPeerEntry(revoke, "laptop");
   revoke.send("v");
   assert.equal(revoke.controller.focus, "confirm");
   confirmText(revoke);
@@ -2313,7 +2311,8 @@ test("informational and permission rows keep their no-authority semantics under 
   // before the next press replaces it.
   const remoteFlat = peerPaneFlat(harness);
   assert.ok(remoteFlat.includes("Remote session metadata only"), remoteFlat);
-  assert.equal(harness.controller.activatePeerAt(1, peerRowOf(harness, "trusted-t1"), 70, 26), true);
+  // The metadata notice wraps. Draw enough rows to show the permission below it.
+  assert.equal(harness.controller.activatePeerAt(1, peerRowOf(harness, "trusted-t1", 70, 30), 70, 30), true);
   assert.deepEqual(harness.commands(), [],
     "metadata and permission rows never become a local or network action under the pointer");
   assert.deepEqual(harness.actions.filter((action) => LOCAL_SESSION_ACTIONS.includes(action.type)), [],

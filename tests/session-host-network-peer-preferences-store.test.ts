@@ -145,6 +145,8 @@ test("a saved document is protected before the first byte and survives a fresh h
 		bidirectionalSyncEnabled: false,
 		relayHostsEnabled: false,
 		allowHostRelay: false,
+		// The #1020 inter-session communication opt-in is reported the same way.
+		interSessionCommunicationEnabled: false,
 		destinations: [destination("alpha"), destination("beta", { reconnectSuppressed: true })],
 	});
 	assert.equal(Object.isFrozen(read), true);
@@ -525,9 +527,14 @@ test("caller-built values must carry every flag as a real boolean", (t) => {
 	store.close();
 });
 
-const NETWORK_OPT_INS = ["bidirectionalSyncEnabled", "relayHostsEnabled", "allowHostRelay"] as const;
+const NETWORK_OPT_INS = [
+	"bidirectionalSyncEnabled",
+	"relayHostsEnabled",
+	"allowHostRelay",
+	"interSessionCommunicationEnabled",
+] as const;
 
-test("the three Network opt-ins default Off and are absent from defaults-only documents (#788)", (t) => {
+test("the Network opt-ins default Off and are absent from defaults-only documents (#788)", (t) => {
 	for (const key of NETWORK_OPT_INS) assert.equal(DEFAULT_PEER_PREFERENCES[key], false, key);
 	const fixture = createAgentDirFixture(t);
 	const path = writeProtectedDocumentBytes(fixture, legacyDocumentText());
@@ -585,7 +592,47 @@ test("all three Network opt-ins On round trip together (#788)", (t) => {
 	assert.ok(read);
 	assert.deepEqual([read.bidirectionalSyncEnabled, read.relayHostsEnabled, read.allowHostRelay], [true, true, true]);
 	assert.equal(read.remoteReviewSettingsEnabled, false, "no other opt-in is implied");
+	assert.equal(read.interSessionCommunicationEnabled, false, "inter-session communication is never implied");
 	reopened.close();
+});
+
+test("the inter-session communication opt-in mirrors allowHostRelay: Off by default, sparse On, strict read (#1020)", (t) => {
+	assert.equal(DEFAULT_PEER_PREFERENCES.interSessionCommunicationEnabled, false);
+	const fixture = createAgentDirFixture(t);
+	// An explicit false in a document is a valid, Off value (never a refusal).
+	const explicitOff = `${JSON.stringify({ ...JSON.parse(legacyDocumentText()), interSessionCommunicationEnabled: false })}\n`;
+	const path = writeProtectedDocumentBytes(fixture, explicitOff);
+	let store = openStore(fixture);
+	const read = store.read();
+	assert.ok(read);
+	assert.equal(read.interSessionCommunicationEnabled, false);
+	// Writing On persists exactly that one key and implies no other opt-in.
+	store.write({ ...read, interSessionCommunicationEnabled: true });
+	let raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+	assert.equal(raw.interSessionCommunicationEnabled, true);
+	for (const other of ["bidirectionalSyncEnabled", "relayHostsEnabled", "allowHostRelay", "remoteReviewSettingsEnabled"]) {
+		assert.equal(Object.prototype.hasOwnProperty.call(raw, other), false, `${other} stays absent`);
+	}
+	store.close();
+	store = openStore(fixture);
+	const restarted = store.read();
+	assert.ok(restarted);
+	assert.equal(restarted.interSessionCommunicationEnabled, true, "On survives a fresh handle");
+	assert.equal(restarted.allowHostRelay, false);
+	// Off is omitted rather than written as an explicit false.
+	store.write({ ...restarted, interSessionCommunicationEnabled: false });
+	raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+	assert.equal(Object.prototype.hasOwnProperty.call(raw, "interSessionCommunicationEnabled"), false);
+	assert.deepEqual(Object.keys(raw).sort(), ["autoReconnect", "bellEnabled", "destinations", "hosting", "version"]);
+	store.close();
+	// A present non-boolean refuses the whole document untouched.
+	for (const value of ["true", null, 1, {}]) {
+		const bad = createAgentDirFixture(t);
+		const badPath = writeRawDocument(bad, `${JSON.stringify({ ...JSON.parse(legacyDocumentText()), interSessionCommunicationEnabled: value })}\n`);
+		const before = readFileSync(badPath);
+		assert.throws(() => openStore(bad).close(), unavailableRefusal, JSON.stringify(value));
+		assert.deepEqual(readFileSync(badPath), before);
+	}
 });
 
 test("an older caller-built value without the Network opt-ins stays valid and Off (#788)", () => {

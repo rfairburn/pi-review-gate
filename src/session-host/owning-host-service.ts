@@ -120,7 +120,7 @@ export type OwningHostManager = Pick<InstanceManager,
   // The owner-private verified Claude title read is optional the same way: without
   // it a Claude slot simply remembers no title fallback.
   | "readVerifiedClaudeTitle"
-  | "mayHaveCreatedNamedCodexThread">> & {
+  | "mayHaveCreatedNamedCodexThread" | "sessionPeerTarget">> & {
   // Local and peer Codex Edit share the manager's one single-use admission.
   openOwnedCodexNameEdit?(instanceId: string, expectedSelection?: string): NativeCodexNameEdit | undefined;
   submitOwnedCodexNameEdit?(
@@ -680,6 +680,7 @@ function copyNativeSessionTuple(
 }
 
 export interface OwningHostServiceDependencies {
+  readonly launchedAddress?: (rowId: string) => Promise<import("./session-peer").SessionPeerAddress | undefined>;
   /** Constructs the host's single manager (the production `InstanceManager`). */
   readonly createManager: (options: InstanceManagerOptions) => OwningHostManager;
   /**
@@ -1454,7 +1455,16 @@ class LocalOwningHostService implements OwningHostService {
       }
       return "failed";
     }
-    return child.hasLiveProcess === true || child.exitCode !== undefined ? "started" : "failed";
+    if (!child.hasLiveProcess && child.exitCode === undefined) return "failed";
+    if (child.hasLiveProcess && this.dependencies.launchedAddress) {
+      try {
+        const address = await this.dependencies.launchedAddress(childId);
+        if (address && this.#manager === manager && !this.dependencies.teardownRequested() && (!parentStillCurrent || parentStillCurrent())) {
+          return { outcome: "started", address };
+        }
+      } catch { /* A missing optional address cannot undo an observed launch. */ }
+    }
+    return "started";
   }
 
   admitSavedConversation(catalog: SavedSessionCatalog, row: SavedSessionRow): SavedSessionAdmissionResult {

@@ -55,6 +55,11 @@ only. A call outside the list is **NOT AUDITED** — never an implied PASS and n
 presented as checked. Selected scope is an explicit reduced-coverage choice, not a
 recommendation.
 
+If an enabled Pi audit covers the hosted `SessionSend` tool, the gate refuses
+the call before contacting the auditor. Auditing the exact proposal would
+disclose the private message. The normal recipient conversation can retain
+messages that were sent.
+
 **One infrastructure exception.** The canonical native discovery loader
 `tool_search` is never audited at any scope and under any level. It is the
 mechanism that reveals which tools exist, so gating it would deadlock the

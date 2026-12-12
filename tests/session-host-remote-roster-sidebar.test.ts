@@ -746,7 +746,7 @@ test("a same drawn remote highlight beside an open right UI is a pure no-op; ano
 
   // The nested Add-destination menu closes through the pane's own route too.
   harness.controller.openPeerMenu();
-  for (let step = 0; step < 12; step += 1) {
+  for (let step = 0; step < 40; step += 1) {
     const pane = peerPaneText(harness);
     if (pane.some((line) => line.startsWith("> ") && line.includes("Add destination"))) break;
     harness.send(DOWN);

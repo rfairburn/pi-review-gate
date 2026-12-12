@@ -2255,6 +2255,7 @@ type PeerActionRowKind =
   | "toggle-bidirectional-sync"
   | "toggle-relay-hosts"
   | "toggle-allow-host-relay"
+  | "toggle-inter-session-communication"
   | "repair-storage"
   | "add-host"
   | "edit-add-label"
@@ -2319,9 +2320,15 @@ interface DisplayedPeerOptIn {
   readonly identity: string;
 }
 
-function isPeerOptInRowKind(kind: PeerPaneRow["kind"]): kind is
-  "toggle-bidirectional-sync" | "toggle-relay-hosts" | "toggle-allow-host-relay" {
-  return kind === "toggle-bidirectional-sync" || kind === "toggle-relay-hosts" || kind === "toggle-allow-host-relay";
+type PeerOptInRowKind =
+  | "toggle-bidirectional-sync"
+  | "toggle-relay-hosts"
+  | "toggle-allow-host-relay"
+  | "toggle-inter-session-communication";
+
+function isPeerOptInRowKind(kind: PeerPaneRow["kind"]): kind is PeerOptInRowKind {
+  return kind === "toggle-bidirectional-sync" || kind === "toggle-relay-hosts" || kind === "toggle-allow-host-relay"
+    || kind === "toggle-inter-session-communication";
 }
 
 interface DisplayedPeerRows {
@@ -4118,6 +4125,7 @@ function copyPeerSettings(value: unknown): PeerUiSettings | null {
   const bidirectionalSyncEnabled = displayBoolean(source.bidirectionalSyncEnabled);
   const relayHostsEnabled = displayBoolean(source.relayHostsEnabled);
   const allowHostRelay = displayBoolean(source.allowHostRelay);
+  const interSessionCommunicationEnabled = displayBoolean(source.interSessionCommunicationEnabled);
   const bindHost = displayText(source.bindHost);
   const bindPort = source.bindPort === null ? null : displayPort(source.bindPort);
   // Every setting is a real boolean or the whole settings fact is unknown: a
@@ -4139,6 +4147,7 @@ function copyPeerSettings(value: unknown): PeerUiSettings | null {
     ...(bidirectionalSyncEnabled === undefined ? {} : { bidirectionalSyncEnabled }),
     ...(relayHostsEnabled === undefined ? {} : { relayHostsEnabled }),
     ...(allowHostRelay === undefined ? {} : { allowHostRelay }),
+    ...(interSessionCommunicationEnabled === undefined ? {} : { interSessionCommunicationEnabled }),
   };
 }
 
@@ -4239,27 +4248,73 @@ function peerHostRouteOnly(host: PeerUiHost): boolean {
   return host.host.length === 0 && host.port === 0;
 }
 
-/** Fixed text and wiring for the three Network opt-in rows (#788). */
-const PEER_NETWORK_OPT_IN_TEXT = Object.freeze({
+/**
+ * Fixed text and wiring for the Network opt-in rows: the three #788 rows and
+ * the #1020 inter-session communication opt-in. `scope` is optional fixed help
+ * drawn on its own non-selectable line directly under the control, before any
+ * activation: the longest variant that fits the pane width is used, and a row
+ * whose scope cannot be drawn is incomplete and authorizes nothing. It is never
+ * derived from session, host, or message data.
+ */
+const PEER_NETWORK_OPT_IN_TEXT: Readonly<Record<PeerOptInRowKind, {
+  readonly label: string;
+  readonly compact: string;
+  readonly setting: "bidirectionalSyncEnabled" | "relayHostsEnabled" | "allowHostRelay"
+    | "interSessionCommunicationEnabled";
+  readonly command: "peer-bidirectional-sync" | "peer-relay-hosts" | "peer-allow-host-relay"
+    | "peer-inter-session-communication";
+  readonly scope: readonly string[] | null;
+  /**
+   * Optional short request notice replacing the generic one, so a narrow pane
+   * keeps room for the row and its scope help after a toggle.
+   */
+  readonly requested: string | null;
+}>> = Object.freeze({
   "toggle-bidirectional-sync": Object.freeze({
     label: "Allow bidirectional host synchronization",
     compact: "Bidirectional sync",
     setting: "bidirectionalSyncEnabled",
     command: "peer-bidirectional-sync",
+    scope: null,
+    requested: null,
   }),
   "toggle-relay-hosts": Object.freeze({
     label: "Relay hosts from other machines",
     compact: "Relay hosts",
     setting: "relayHostsEnabled",
     command: "peer-relay-hosts",
+    scope: null,
+    requested: null,
   }),
   "toggle-allow-host-relay": Object.freeze({
     label: "Allow host relay",
     compact: "Host relay",
     setting: "allowHostRelay",
     command: "peer-allow-host-relay",
+    scope: null,
+    requested: null,
   }),
-} as const);
+  "toggle-inter-session-communication": Object.freeze({
+    label: "Allow inter-session communication",
+    compact: "Inter-session comms",
+    setting: "interSessionCommunicationEnabled",
+    command: "peer-inter-session-communication",
+    scope: Object.freeze([
+      "Only top-level sessions on this host or over connections authorized in both directions",
+      "Same host or two-way authorized connections only",
+      "Same host or two-way authorized",
+    ]),
+    requested: "Inter-session change requested",
+  }),
+});
+
+/** Indent of an opt-in row's scope help line, beneath the row's own text. */
+const PEER_SCOPE_HELP_INDENT = "    ";
+
+/** Fixed scope-help variants for a Network pane row, or null when it has none. */
+function peerPaneRowScope(row: PeerPaneRow): readonly string[] | null {
+  return isPeerOptInRowKind(row.kind) ? PEER_NETWORK_OPT_IN_TEXT[row.kind].scope : null;
+}
 
 function copyPeerHost(value: unknown): SidebarPeerHost | null {
   const source = displayObject(value);
@@ -16302,6 +16357,8 @@ export class SidebarController {
         return [kind, known, settings?.relayHostsEnabled ?? null];
       case "toggle-allow-host-relay":
         return [kind, known, settings?.allowHostRelay ?? null];
+      case "toggle-inter-session-communication":
+        return [kind, known, settings?.interSessionCommunicationEnabled ?? null];
       case "repair-storage": {
         // The row opens a review of exactly the offered assessment it drew.
         const repair = this.peerUiSnapshot?.storage?.repair;
@@ -16365,6 +16422,7 @@ export class SidebarController {
       "toggle-bidirectional-sync",
       "toggle-relay-hosts",
       "toggle-allow-host-relay",
+      "toggle-inter-session-communication",
       "add-host",
     ] as const).map((kind) => ({ key: kind, kind, intent: this.peerPaneRowIntent(kind) })));
     const snapshot = this.peerUiSnapshot;
@@ -16542,7 +16600,8 @@ export class SidebarController {
       }
       case "toggle-bidirectional-sync":
       case "toggle-relay-hosts":
-      case "toggle-allow-host-relay": {
+      case "toggle-allow-host-relay":
+      case "toggle-inter-session-communication": {
         // Same compact rule as the remote-review row: the exact label is drawn
         // whenever it fits; a narrow pane keeps identity and state visible with a
         // shorter label, and a still-clipped frame carries `complete: false` and
@@ -16675,10 +16734,12 @@ export class SidebarController {
     const editIdentityLines = editMenu
       ? wrapHintLines([this.peerEditIdentityText()], cols)
       : ([] as string[]);
-    const notices = [snapshot.notice, this.peerPaneError, this.peerPaneNotice]
-      .filter((message): message is string => typeof message === "string" && message.trim().length > 0)
-      .map((message) => `! ${sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS)}`);
-    const noticeLines = notices.length === 0 ? [] : wrapHintLines(notices, cols) ?? [];
+    const noticeLinesFor = (localNotice: string | undefined): string[] => {
+      const notices = [snapshot.notice, this.peerPaneError, localNotice]
+        .filter((message): message is string => typeof message === "string" && message.trim().length > 0)
+        .map((message) => `! ${sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS)}`);
+      return notices.length === 0 ? [] : wrapHintLines(notices, cols) ?? [];
+    };
     const footerLines = wrapHintLines(addMenu || editMenu
       ? [
         `${this.toggleLabel} toggle`,
@@ -16699,13 +16760,36 @@ export class SidebarController {
     if (statusLines === undefined || footerLines === undefined || editIdentityLines === undefined) {
       return this.renderTooSmall(cols, rows);
     }
-    const fixedRows = 1 + statusLines.length + identityLines.length + storageLines.length + noticeLines.length
+    const fixedRows = 1 + statusLines.length + identityLines.length + storageLines.length
       + editIdentityLines.length + footerLines.length;
-    const listRows = rows - fixedRows;
+    let noticeLines = noticeLinesFor(this.peerPaneNotice);
+    // A scoped opt-in's own local request acknowledgement (#1020) must never take
+    // the line its selected control needs for the scope help: omit only that
+    // acknowledgement when doing so restores room for the row and its scope.
+    // Coordinator notices and errors are always kept, and the scope is still
+    // required to be drawn before the control can act.
+    const selectedKind = this.peerSelectedKey;
+    const selectedText = !addMenu && !editMenu && selectedKind !== undefined
+      && isPeerOptInRowKind(selectedKind as PeerPaneRow["kind"])
+      ? PEER_NETWORK_OPT_IN_TEXT[selectedKind as PeerOptInRowKind]
+      : undefined;
+    if (selectedText !== undefined && selectedText.scope !== null && selectedText.requested !== null
+      && this.peerPaneNotice === selectedText.requested && rows - fixedRows - noticeLines.length < 2) {
+      const withoutRequest = noticeLinesFor(undefined);
+      if (rows - fixedRows - withoutRequest.length >= 2) noticeLines = withoutRequest;
+    }
+    const listRows = rows - fixedRows - noticeLines.length;
     if (listRows < 1) return this.renderTooSmall(cols, rows);
     const paneRows = this.buildPeerPaneRows();
     const selectedIndex = this.normalizePeerSelection(paneRows);
-    const top = this.peerScrollWindow(Math.max(0, selectedIndex), listRows, paneRows.length);
+    let top = this.peerScrollWindow(Math.max(0, selectedIndex), listRows, paneRows.length);
+    // A row with scope help (#1020) also needs the help line under it: when that
+    // row falls inside the window, re-derive the window one line shorter so the
+    // help never pushes the highlighted row out of the drawn list.
+    const helpIndex = paneRows.findIndex((row) => peerPaneRowScope(row) !== null);
+    if (listRows > 1 && helpIndex >= top && helpIndex < top + listRows) {
+      top = this.peerScrollWindow(Math.max(0, selectedIndex), listRows - 1, paneRows.length);
+    }
     const lines: string[] = [wrapRow(header, cols, this.paint("header"))];
     // The pane's own status segments (hosting, listener, auto, bell, counts)
     // are host-owned text: they read as secondary rows, and their WORDS stay
@@ -16716,12 +16800,19 @@ export class SidebarController {
     for (const line of noticeLines) lines.push(wrapRow(line, cols, this.paint("notice")));
     for (const line of editIdentityLines) lines.push(wrapRow(line, cols, this.paint("secondary")));
     const drawn: DisplayedPeerRow[] = [];
-    for (let index = top; index < paneRows.length && drawn.length < listRows; index += 1) {
+    let used = 0;
+    for (let index = top; index < paneRows.length && used < listRows; index += 1) {
       const row = paneRows[index];
       const selected = index === selectedIndex;
       const prefix = selected ? "> " : "  ";
       const rowText = this.peerPaneRowText(row, cols, selected);
-      const complete = visibleWidth(`${prefix}${rowText}`) <= cols;
+      // Scope help is drawn on the next line, before the control can act: a row
+      // whose help has no room or no fitting variant is not complete.
+      const scope = peerPaneRowScope(row);
+      const help = scope === null || used + 1 >= listRows
+        ? undefined
+        : scope.find((variant) => visibleWidth(`${PEER_SCOPE_HELP_INDENT}${variant}`) <= cols);
+      const complete = visibleWidth(`${prefix}${rowText}`) <= cols && (scope === null || help !== undefined);
       // Record the written row position so a pointer target is the geometry the
       // operator actually saw, never an index a later snapshot could reuse. A
       // truncated row records that it did not carry its whole text.
@@ -16731,6 +16822,12 @@ export class SidebarController {
         cols,
         selected ? this.paint("selected") : undefined,
       ));
+      used += 1;
+      if (help !== undefined) {
+        // Informational only: no entry is recorded, so a press here acts on nothing.
+        lines.push(wrapRow(`${PEER_SCOPE_HELP_INDENT}${help}`, cols, this.paint("secondary")));
+        used += 1;
+      }
     }
     lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
     for (const line of footerLines) lines.push(wrapRow(line, cols));
@@ -16872,8 +16969,7 @@ export class SidebarController {
     // an unavailable/unknown-looking line and must never toggle anything.
     if (drawn.kind === "toggle-remote-review-settings" && !entry.complete) return undefined;
     // The Network opt-ins (#788) are protected the same way.
-    if ((drawn.kind === "toggle-bidirectional-sync" || drawn.kind === "toggle-relay-hosts"
-      || drawn.kind === "toggle-allow-host-relay") && !entry.complete) return undefined;
+    if (isPeerOptInRowKind(drawn.kind) && !entry.complete) return undefined;
     // The row the current state would draw must still carry the same immutable
     // identity and the same semantic intent the operator was shown: a toggle
     // never flips the opposite of the drawn state, and an Apply never sends a
@@ -16979,8 +17075,9 @@ export class SidebarController {
         return;
       case "toggle-bidirectional-sync":
       case "toggle-relay-hosts":
-      case "toggle-allow-host-relay": {
-        // Saved Network opt-ins (#788). An older DTO without the fact is
+      case "toggle-allow-host-relay":
+      case "toggle-inter-session-communication": {
+        // Saved Network opt-ins (#788, #1020). An older DTO without the fact is
         // unavailable, never Off authority to guess, and sends nothing.
         const text = PEER_NETWORK_OPT_IN_TEXT[row.kind];
         const value = settings === null ? undefined : settings[text.setting];
@@ -16990,7 +17087,8 @@ export class SidebarController {
           return;
         }
         this.emit({ type: text.command, enabled: !value });
-        this.peerPaneNotice = `${text.label} change requested; the coordinator reports the saved setting`;
+        this.peerPaneNotice = text.requested
+          ?? `${text.label} change requested; the coordinator reports the saved setting`;
         this.peerPaneError = undefined;
         this.onInvalidate?.();
         return;

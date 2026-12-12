@@ -40,6 +40,10 @@
  *   facts.kind=started + matching hostRunId + matching token, so a refusal
  *   or `unknown` from the bridge itself can never pass. Nothing is
  *   launched, deleted, closed, or resumed.
+ * - Each spoke also uses the real SessionPeerDirectory and three synthetic
+ *   harness endpoints to send all nine ordered pairs over the relay. The hub
+ *   forwards without enabling its own inter-session communication. This tests
+ *   routing and attribution only. No actual CLI or inference is involved.
  * - Bounded lifetime: --timeout-ms (default 600000) is the backstop; the
  *   hub and BOTH spokes stay up after `OK` until the driver stops them.
  *
@@ -256,7 +260,28 @@ async function main() {
 			stateStore.close();
 			await initialization.catch(() => {}); // The race already reports initialization errors.
 		}
+		const { SessionPeerDirectory } = require(path.join(distTest, "..", "session-peer-directory.js"));
+		const harnesses = ["pi", "claude", "codex"];
+		const received = new Set();
+		const directory = new SessionPeerDirectory({
+			network: () => coordinator.readSessionMessaging(),
+			rows: () => harnesses.map(backend => ({
+				backend, id: backend, label: role, workspace: FIXTURE_WORKSPACE,
+				lifecycle: "alive", hasLiveProcess: true, busy: false,
+			})),
+			runId: () => inventory.hostRunId,
+			target: id => ({
+				conversationId: run.nonce + id, harness: id, sessionName: role, current: () => !stopped, available: true,
+				deliver: async ({ from, message }) => {
+					const pair = from.harness + "-" + id;
+					if (stopped || from.sessionName === role || message !== pair || received.has(pair)) return "refused";
+					received.add(pair);
+					return "accepted";
+				},
+			}),
+		});
 		coordinator = createPeerCoordinator({
+			onSessionMessage: (from, request, signal) => directory.receive(from, request, signal),
 			agentDir: run.agentDir, inventory,
 			onChange: bus.emit,
 			onIncomingConsentArrival: () => bus.emit(coordinator.read()),
@@ -272,6 +297,12 @@ async function main() {
 			}
 		});
 		await Promise.race([coordinator.start(), cancelled]);
+		if (o.role === "spoke") {
+			await Promise.race([coordinator.perform({ type: "peer-inter-session-communication", enabled: true }), cancelled]);
+			assert.ok(coordinator.readSessionMessaging(), "spoke messaging unavailable");
+		} else {
+			assert.equal(coordinator.readSessionMessaging(), undefined);
+		}
 		const applyToggles = async () => {
 			for (const [, commandType] of TOGGLES) {
 				await Promise.race([
@@ -314,6 +345,24 @@ async function main() {
 			assert.equal(facts.hostRunId, host.roster.hostRunId, "owner receipt run does not match the observed owner run");
 			assert.equal(facts.rowId, token, "owner receipt does not correlate with this request");
 			log(`PRG788 ${role} correlated owner receipt from ${other} verified (run=${facts.hostRunId})`);
+			// Roster visibility can precede the second reverse consent. Wait for discovery only.
+			let peers;
+			do {
+				const listing = await Promise.race([directory.client("pi", () => !stopped).peers(), cancelled]);
+				peers = listing.peers.filter(peer => peer.sessionName === otherRole);
+				if (peers.length === 3) break;
+				await Promise.race([new Promise(resolve => setTimeout(resolve, 100)), cancelled]);
+			} while (!stopped);
+			assert.deepEqual(peers.map(peer => peer.harness).sort(), [...harnesses].sort());
+			for (const sender of harnesses) {
+				const client = directory.client(sender, () => !stopped);
+				for (const peer of peers) {
+					assert.equal(peer.hostId, coordinator.readSessionMessaging().destination(host.id));
+					const request = { hostId: peer.hostId, sessionId: peer.sessionId, message: sender + "-" + peer.harness };
+					assert.equal(await Promise.race([client.send(request), cancelled]), "accepted");
+				}
+			}
+			log(`PRG1020 ${role} all 9 synthetic harness pairs accepted by ${otherRole}`);
 		};
 		if (o.role === "hub") {
 			await Promise.race([

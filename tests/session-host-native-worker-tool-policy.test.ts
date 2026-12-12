@@ -19,6 +19,7 @@ import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES } from "../src/execution/t
 import { WEB_TOOL_NAMES } from "../src/web/tool-names";
 import { BACKGROUND_SHELL_TOOL_NAMES } from "../src/background-shell/tool-names";
 import { SESSION_SPAWN_TOOL_NAME } from "../src/session-host/spawn-tool";
+import { SESSION_PEER_TOOL_NAMES } from "../src/session-host/session-peer-tools";
 import { SESSION_HOSTS_TOOL_NAME } from "../src/session-host/hosts-tool";
 import { YOU_SHOULD_KNOW_TOOL_NAME } from "../src/user-question/notice-tool";
 import { USER_QUESTION_TOOL_NAME } from "../src/user-question/tool";
@@ -38,7 +39,7 @@ const PI_EXECUTABLE = "/opt/pi/node_modules/@earendil-works/pi-coding-agent/dist
 const PI_VERSION = "1.9.1";
 const CWD = "/work/tree";
 
-const HOST_ONLY = [SESSION_SPAWN_TOOL_NAME, SESSION_HOSTS_TOOL_NAME, ...EXECUTION_TOOL_ACTIONS.map((action) => EXECUTION_TOOL_NAMES[action])];
+const HOST_ONLY = [SESSION_SPAWN_TOOL_NAME, SESSION_HOSTS_TOOL_NAME, ...SESSION_PEER_TOOL_NAMES, ...EXECUTION_TOOL_ACTIONS.map((action) => EXECUTION_TOOL_NAMES[action])];
 const WEB = Object.values(WEB_TOOL_NAMES) as string[];
 
 /** Value-taking tool-policy flags of the fake parser (exact tokens only, like Pi). */

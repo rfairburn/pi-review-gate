@@ -124,6 +124,7 @@ import {
 import { extractContext, extractInputSource, extractInputText, extractSignal, extractToolArgs, extractToolCallId, extractToolName, registerHook } from "../pi";
 import { isToolCallFingerprint, toolCallFingerprint } from "../tool-call-fingerprint";
 import { isRecord } from "../record-guard";
+import { isSessionSendToolName, sessionSendEvidenceOutcome } from "../session-host/session-peer-tools";
 import { wrapAtWordBoundaries } from "../tool-result-wrap";
 import { visibleTerminalText } from "../tool-result-text";
 import { expansionHint, nativeImageDisclosure, visibleLineWidth, wrapAnsiAwareRows } from "../presentation-hints";
@@ -791,8 +792,15 @@ export class ToolProtectionCoordinator {
    * `auditTimeout` marker only when the refusal ended a confirmed auditor
    * timeout. This method never throws: every internal failure blocks the
    * proposed call.
+   *
+   * `withholdPrivateProposal` (#1020) marks a proposal whose arguments must never
+   * reach an auditor (a registered SessionSend message body). Off and
+   * out-of-scope proposals behave exactly as without it. When the configured
+   * policy does require auditing it, the call is refused with a fixed diagnostic
+   * before any auditor, prompt, or audit record is built: the audit is neither
+   * bypassed nor run on a different (redacted) proposal.
    */
-  async admitToolCall(args: unknown[]): Promise<ToolProtectionRefusal | undefined> {
+  async admitToolCall(args: unknown[], withholdPrivateProposal = false): Promise<ToolProtectionRefusal | undefined> {
     let event: ToolCallShape | undefined;
     try {
       event = readToolCall(args);
@@ -855,6 +863,11 @@ export class ToolProtectionCoordinator {
           invocationId: event.callId,
         });
         return undefined;
+      }
+      if (withholdPrivateProposal) {
+        return refuse(
+          `Tool protection: this ${event.toolName} call requires an audit, but its private message cannot be shared with the auditor. Nothing was sent.`,
+        );
       }
       if (!settings.auditor) {
         return refuse(
@@ -2338,10 +2351,14 @@ function captureSequenceOf(item: ProtectionEvidence): number | undefined {
 const UNDATED_CREATED_AT = Number.MIN_SAFE_INTEGER;
 
 function toolResultEvidenceText(message: Record<string, unknown>): string {
-  const text = Array.isArray(message.content)
-    ? message.content.filter((item) => isRecord(item) && item.type === "text" && typeof item.text === "string")
-      .map((item) => (item as Record<string, unknown>).text as string).join("")
-    : "";
+  // #1020: live and restored auditor history keep a SessionSend completion
+  // only as a closed outcome or a fixed marker, never its free-form text.
+  const text = isSessionSendToolName(message.toolName)
+    ? sessionSendEvidenceOutcome(message)
+    : Array.isArray(message.content)
+      ? message.content.filter((item) => isRecord(item) && item.type === "text" && typeof item.text === "string")
+        .map((item) => (item as Record<string, unknown>).text as string).join("")
+      : "";
   if (!text.trim()) return "";
   return `Native ${typeof message.toolName === "string" ? message.toolName : "tool"} result (call ${typeof message.toolCallId === "string" ? message.toolCallId : "unknown"}):\n${text}`;
 }

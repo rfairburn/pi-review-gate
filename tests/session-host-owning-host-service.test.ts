@@ -188,11 +188,16 @@ interface Fixture {
   beginTeardown(): void;
 }
 
-function fixture(overrides?: { manager?: SyntheticManager; open?: boolean }): Fixture {
+function fixture(overrides?: {
+  manager?: SyntheticManager;
+  open?: boolean;
+  launchedAddress?: (id: string) => Promise<import("../src/session-host/session-peer").SessionPeerAddress | undefined>;
+}): Fixture {
   const manager = overrides?.manager ?? new SyntheticManager();
   let teardown = false;
   const opened: OwningHostManager[] = [];
   const service = createLocalOwningHostService({
+    launchedAddress: overrides?.launchedAddress,
     createManager: (options) => {
       const created = manager.asManager();
       manager.openManager(options);
@@ -257,6 +262,20 @@ test("an authenticated background child gets the exact workspace, title, and pro
     "the sibling is an independent new row appended after the parent");
   assert.deepEqual(manager.views[0], rowView({ id: "parent-1", workspace: "/parent/workspace" }),
     "the requesting parent row is untouched");
+});
+
+test("only the exact live launched child can contribute an optional messaging address", async () => {
+  const manager = new SyntheticManager();
+  manager.views = [rowView({ id: "parent-1" })];
+  const address = { hostId: "h_" + "A".repeat(43), sessionId: "s_" + "B".repeat(43) };
+  const launched: string[] = [];
+  const { service } = fixture({ manager, launchedAddress: async id => {
+    launched.push(id);
+    return address;
+  } });
+  assert.deepEqual(await service.spawnRequestedChild("parent-1", spawnRequest()), { outcome: "started", address });
+  assert.equal(await service.spawnRequestedChild("parent-1", spawnRequest(), () => false), "failed");
+  assert.deepEqual(launched, ["child-1"]);
 });
 
 test("a routed kind maps only to its backend default target, and a host selector is never served locally (#493)", async () => {

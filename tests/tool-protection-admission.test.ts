@@ -5433,3 +5433,77 @@ test("activate: a nested pre-execution audit timeout runs nothing and the script
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("#1020: an audited private SessionSend is refused before any auditor, prompt, or record; Off and out-of-scope are unchanged", async () => {
+  const canary = "private-peer-body-canary";
+  const input = { hostId: `h_${"A".repeat(43)}`, sessionId: `s_${"B".repeat(43)}`, message: canary };
+  let recordsOpened = 0;
+  const openAuditorRecord = async (): Promise<AuditorRecordHandle> => {
+    recordsOpened += 1;
+    throw new Error("an auditor record must never be opened for a withheld proposal");
+  };
+
+  // In scope (all tools), retention on: refused with a fixed diagnostic.
+  const audited = coordinatorHarness({ config: enabledConfig({ retainAuditorSessions: true }), openAuditorRecord });
+  const refusal = await audited.coordinator.admitToolCall(callArgs("send-1", "SessionSend", { ...input }), true);
+  assert.equal(refusal?.block, true);
+  assert.match(refusal!.reason, /requires an audit, but its private message cannot be shared with the auditor\. Nothing was sent\./);
+  assert.doesNotMatch(refusal!.reason, /canary/);
+  assert.equal(audited.calls.length, 0, "the auditor runner is never invoked");
+  assert.equal(recordsOpened, 0, "no auditor record is written");
+
+  // Selected scope naming SessionSend: still refused, still no auditor.
+  const selected = coordinatorHarness({ config: enabledConfig({ scope: "selected", toolNames: ["SessionSend"] }) });
+  assert.equal((await selected.coordinator.admitToolCall(callArgs("send-2", "SessionSend", { ...input }), true))?.block, true);
+  assert.equal(selected.calls.length, 0);
+
+  // Out of scope: exactly as without the flag (not audited, admitted).
+  const outOfScope = coordinatorHarness({ config: enabledConfig({ scope: "selected", toolNames: ["bash"] }) });
+  assert.equal(await outOfScope.coordinator.admitToolCall(callArgs("send-3", "SessionSend", { ...input }), true), undefined);
+  assert.equal(outOfScope.calls.length, 0);
+
+  // Off: exactly as without the flag.
+  const off = coordinatorHarness({ config: { ...DEFAULT_CONFIG } as ReviewGateConfig });
+  assert.equal(await off.coordinator.admitToolCall(callArgs("send-4", "SessionSend", { ...input }), true), undefined);
+  assert.equal(off.calls.length, 0);
+
+  // Without the flag the ordinary audit path is unchanged (the auditor runs).
+  const ordinary = coordinatorHarness();
+  assert.equal(await ordinary.coordinator.admitToolCall(callArgs("bash-1", "bash", { command: "echo hi" })), undefined);
+  assert.equal(ordinary.calls.length, 1);
+});
+
+test("#1020: live and restored SessionSend completions reach a later audit only as a closed outcome or a fixed marker", async () => {
+  const canary = "peer-completion-canary";
+  const input = { hostId: `h_${"A".repeat(43)}`, sessionId: `s_${"B".repeat(43)}`, message: canary };
+  const host = fakeHost();
+  const { coordinator, calls } = coordinatorHarness({ results: [{ output: '{"decision":"PASS"}' }] });
+  coordinator.registerHooks(host.pi);
+  // A failed send whose top-level text quotes the message.
+  await host.emit("tool_result", resultEvent("send-error", "SessionSend", {
+    input,
+    isError: true,
+    content: [{ type: "text", text: `SessionSend failed: ${canary}` }],
+  }));
+  // A successful send whose details carry the contract outcome beside free text.
+  await host.emit("tool_result", resultEvent("send-ok", "SessionSend", {
+    input,
+    content: [{ type: "text", text: `delivered ${canary}` }],
+    details: { result: "accepted" },
+  }));
+  const restored = hostContext({
+    sessionManager: { buildContextEntries: () => [{
+      type: "message",
+      message: { role: "toolResult", toolName: "SessionSend", toolCallId: "restored-send", content: [
+        { type: "text", text: `restored diagnostic ${canary}` },
+      ] },
+    }] },
+  });
+  assert.equal(await coordinator.admitToolCall(callArgs("later-bash", "bash", { command: "echo hi" }, restored)), undefined);
+  assert.equal(calls.length, 1, "the unrelated call is audited");
+  const prompt = calls[0]!.prompt;
+  assert.doesNotMatch(prompt, /canary/, "no completion text, diagnostic, or input reaches the auditor");
+  assert.match(prompt, /Native SessionSend result \(call send-error\):\\n\[peer send diagnostic withheld\]/);
+  assert.match(prompt, /Native SessionSend result \(call send-ok\):\\naccepted/);
+  assert.match(prompt, /Native SessionSend result \(call restored-send\):\\n\[peer send diagnostic withheld\]/);
+});

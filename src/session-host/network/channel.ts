@@ -37,6 +37,11 @@ export interface PeerByteChannel {
 	readonly lane: PeerAppLane;
 	/** `true` only when the opt-in routes transport was negotiated; absent otherwise. */
 	readonly routes?: boolean;
+	/**
+	 * `true` only when `pi-peer-routes-messaging-v1` was negotiated (always with
+	 * `routes: true`); absent otherwise. Capability only, never authority.
+	 */
+	readonly messaging?: boolean;
 	/** Bounded display label from the peer certificate, never identity. */
 	readonly label: string | null;
 	readonly bufferedAmount: number;
@@ -65,6 +70,8 @@ export interface ByteChannelOptions {
 	readonly lane?: PeerAppLane;
 	/** `true` only when `pi-peer-routes-v1` was actually negotiated on `ws`. */
 	readonly routes?: boolean;
+	/** `true` only when `pi-peer-routes-messaging-v1` was negotiated; requires `routes`. */
+	readonly messaging?: boolean;
 	/**
 	 * The upgrade collector already refused inbound data on this socket, so the
 	 * channel must dispatch nothing further while the close handshake runs.
@@ -124,6 +131,10 @@ export function createPeerByteChannel(options: ByteChannelOptions): PeerByteChan
 	const routes = options.routes === true;
 	// Routes always run the legacy `app` lane; there is no routed content lane.
 	if (routes && lane !== "app") throw peerError("INVALID_ARGUMENT");
+	if (options.messaging !== undefined && typeof options.messaging !== "boolean") throw peerError("INVALID_ARGUMENT");
+	const messaging = options.messaging === true;
+	// Messaging is an extension of the routes transport only.
+	if (messaging && !routes) throw peerError("INVALID_ARGUMENT");
 	const maxMessageBytes = peerMaxMessageBytes(bounds, routes);
 	const handlers = new Set<(bytes: Buffer) => void>();
 	let resolveClosed: (value: PeerChannelClose) => void = () => undefined;
@@ -297,6 +308,7 @@ export function createPeerByteChannel(options: ByteChannelOptions): PeerByteChan
 		label,
 		lane,
 		...(routes ? { routes: true } : {}),
+		...(messaging ? { messaging: true } : {}),
 		get bufferedAmount() {
 			return ws.bufferedAmount + pendingControlBytes;
 		},

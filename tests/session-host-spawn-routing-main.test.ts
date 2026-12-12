@@ -10,6 +10,8 @@
  */
 
 import assert from "node:assert/strict";
+import { sessionSpawnResult } from "../src/session-host/spawn-tool";
+import { sessionHostsResult } from "../src/session-host/hosts-tool";
 import test from "node:test";
 
 import { hasSessionHostsDiscoveryHandlers, type StatusBroker, type StatusBrokerStatusHandlers } from "../src/session-host/broker";
@@ -54,6 +56,7 @@ const TITLE = "  Spawned title with ünicode and a long tail ".padEnd(300, "x");
 
 /** The paired-create controller a production coordinator exposes, recording every lane it reaches. */
 class SpawnPeer extends FakePeerCoordinatorWithContent {
+  readSessionMessaging?: () => import("../src/session-host/session-peer-directory").SessionPeerNetwork;
   readonly spawns: PeerSpawnTarget[] = [];
   readonly spawnOptions: PeerCreateOptions[] = [];
   readonly blankCreates: unknown[] = [];
@@ -565,10 +568,16 @@ test("Main forwards SessionHosts discovery through its registrar exactly when th
   } as StatusBroker);
   const onSessionHostsRequest = async () => ({ ownKinds: ["pi" as const], hosts: [] });
   const onRoutedSpawnRequest = async () => "failed" as const;
+  const messaging = {
+    peers: async () => ({ outcome: "complete" as const, peers: [] }),
+    send: async () => "accepted" as const,
+  };
   const returned = registrar.register("22222222-2222-4222-8222-222222222222", {
+    messaging,
     onStatus: () => undefined, onDisconnect: () => undefined, onRoutedSpawnRequest, onSessionHostsRequest,
   });
   assert.equal(returned, registration, "the broker's exact registration is returned");
+  assert.equal(forwarded.at(-1)!.messaging, messaging);
   assert.equal(forwarded.at(-1)!.onSessionHostsRequest, onSessionHostsRequest, "the manager's exact closure reaches the broker");
   assert.equal(forwarded.at(-1)!.onRoutedSpawnRequest, onRoutedSpawnRequest);
   assert.equal(hasSessionHostsDiscoveryHandlers(forwarded.at(-1)!), true, "so the actual broker advertises discovery");
@@ -578,6 +587,47 @@ test("Main forwards SessionHosts discovery through its registrar exactly when th
   });
   assert.equal(forwarded.at(-1)!.onSessionHostsRequest, undefined, "discovery is never forwarded without routed spawn");
   assert.equal(hasSessionHostsDiscoveryHandlers(forwarded.at(-1)!), false, "and is then never advertised");
+});
+
+test("Main keeps launch selectors separate from messaging identities and only resolves confirmed launches", async t => {
+  const { harness, peer, manager } = await discoveryHarness(t, HOSTS as unknown as PeerUiSnapshot["hosts"]);
+  const ownHostId = "h_" + "A".repeat(43);
+  const hostId = "h_" + "B".repeat(43);
+  const address = { hostId, sessionId: "s_" + "C".repeat(43) };
+  const controller = new AbortController();
+  const resolutions: unknown[] = [];
+  peer.readSessionMessaging = () => ({
+    signal: controller.signal, hostId: ownHostId, hostName: "one",
+    hosts: () => [hostId], destination: id => id === "lab-b" ? hostId : undefined,
+    message: async (id, request) => {
+      resolutions.push([id, request]);
+      return { type: "resolve", address };
+    },
+  });
+  try {
+    const parent = await localParent(harness, manager);
+    const listing = await inspect(manager, parent);
+    assert.equal(listing.ownHostId, ownHostId);
+    assert.equal(listing.hosts[0].id, "lab-b");
+    assert.equal(listing.hosts[0].hostId, hostId);
+    assert.deepEqual(sessionHostsResult(listing).structuredContent, listing);
+    const spawn = () => routed(manager)(parent, {
+      workspace: "/work", host: "lab-b", title: "child", prompt: "review",
+    }, () => true);
+    const receipt = await spawn();
+    assert.deepEqual(receipt, { outcome: "started", address });
+    const result = sessionSpawnResult(receipt);
+    assert.deepEqual(result.structuredContent, receipt);
+    assert.deepEqual(result.details, receipt);
+    assert.ok(JSON.stringify(result.content).includes(address.sessionId));
+    peer.result = { kind: "unknown" };
+    assert.equal(await spawn(), "unknown");
+    peer.result = { kind: "owner-result", facts: { kind: "refused" } };
+    assert.equal(await spawn(), "failed");
+    assert.deepEqual(resolutions, [[hostId, { type: "resolve", hostRunId: "run-b", rowId: "owner-row-1" }]]);
+  } finally {
+    assert.equal(await closeWithSignal(harness), 0);
+  }
 });
 
 test("SessionHosts reports this host and each probing paired owner with all three kinds, raw ids, and no side effects", async (t) => {

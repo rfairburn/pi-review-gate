@@ -243,7 +243,7 @@ function selectedScreenRow(harness: Harness): string {
  * real host input only, and waits for the frame that actually wrote it.
  */
 async function openAddMenuInNarrowNetwork(harness: Harness): Promise<void> {
-  for (let step = 0; step <= 12; step += 1) {
+  for (let step = 0; step < 40; step += 1) {
     if (selectedScreenRow(harness).includes("Add destination")) {
       harness.terminal.emitInput(ENTER);
       await nextTurn();

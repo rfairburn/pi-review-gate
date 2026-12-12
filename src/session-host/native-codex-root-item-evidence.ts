@@ -128,6 +128,12 @@
  */
 
 import { projectObservedToolEvidence, type EvidenceEvent } from "../evidence";
+import {
+  isSessionSendToolName,
+  redactSessionPeerToolInput,
+  SESSION_SEND_WITHHELD_DIAGNOSTIC,
+  sessionSendOutcomeFromEvidenceText,
+} from "./session-peer-tools";
 import type {
   NativeCodexTuiRelayMetadataEvent,
   NativeCodexTuiRelayRootEdgeNotice,
@@ -409,8 +415,10 @@ function toolInputOf(payload: NativeCodexTuiRelayRootItemPayload): Record<string
     case "mcpToolCall":
     case "dynamicToolCall": {
       const args = payload.arguments;
+      // #1020: a SessionSend body never leaves this lane as evidence; only the
+      // valid opaque address and a fixed withheld marker are kept.
       return args !== undefined && args !== null && typeof args === "object" && !Array.isArray(args)
-        ? { ...(args as { readonly [key: string]: unknown }) }
+        ? redactSessionPeerToolInput(payload.tool, { ...(args as { readonly [key: string]: unknown }) })
         : undefined;
     }
     case "webSearch":
@@ -424,6 +432,17 @@ function toolInputOf(payload: NativeCodexTuiRelayRootItemPayload): Record<string
  * `failed`), and a clipped or unreadable field is already carried by `truncated`.
  */
 function resultOf(payload: NativeCodexTuiRelayRootItemPayload): unknown {
+  // #1020: a SessionSend completion keeps the provider status and only a
+  // recognized contract outcome; any other result text or error string (which
+  // could quote the message or an address) becomes a fixed withheld marker.
+  // The failure classification (isErrorOf) still reads the original payload.
+  if ((payload.itemType === "mcpToolCall" || payload.itemType === "dynamicToolCall") && isSessionSendToolName(payload.tool)) {
+    const content = payload.itemType === "mcpToolCall" ? payload.result : payload.contentItems;
+    const outcome = payload.status === "completed" && !isErrorOf(payload)
+      ? content?.texts.map(sessionSendOutcomeFromEvidenceText).find((value) => value !== undefined)
+      : undefined;
+    return { status: payload.status, result: outcome ?? SESSION_SEND_WITHHELD_DIAGNOSTIC };
+  }
   switch (payload.itemType) {
     case "commandExecution":
       return { status: payload.status, exitCode: payload.exitCode, output: payload.output };

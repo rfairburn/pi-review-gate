@@ -240,6 +240,14 @@ export interface ClaudeInboxSendOptions {
   /** Whole-attempt deadline (connect, write, flush). */
   readonly deadlineMs?: number;
   readonly signal?: AbortSignal;
+  /**
+   * #1020: an optional host guard re-read SYNCHRONOUSLY immediately before the
+   * first payload byte is written — beside the capability's own currency fence,
+   * after every asynchronous endpoint check and connect. A guard that returns
+   * anything but literal `true`, or throws, refuses the send with nothing
+   * written. It grants nothing; it only removes a write.
+   */
+  readonly preWriteGuard?: () => boolean;
 }
 
 interface CapabilityState {
@@ -315,6 +323,12 @@ export interface ClaudeWindowsBorrowedInboxBudget {
   readonly expiresAt: number;
   /** A native dependent signal this module created from the caller's; never the caller's object. */
   readonly signal: AbortSignal;
+  /**
+   * #1020: the caller's guard, carried to the borrowed transport so it is
+   * re-read immediately before the pipe write — where the transport still
+   * knows that no bytes were written — not only before the callback starts.
+   */
+  readonly preWriteGuard?: () => boolean;
 }
 
 /**
@@ -591,6 +605,8 @@ export function sendClaudeInboxMessage(
   if (signal !== undefined && !(signal instanceof AbortSignal)) return refused("invalid_options");
   if (signal?.aborted) return refused("cancelled");
   if (typeof text !== "string" || text.length === 0) return refused("invalid_message");
+  const preWriteGuard = options.preWriteGuard;
+  if (preWriteGuard !== undefined && typeof preWriteGuard !== "function") return refused("invalid_options");
   // Bound work before scanning: UTF-16 length never exceeds the UTF-8 byte
   // length, so a longer string is oversize without inspecting its contents.
   if (text.length > CLAUDE_INBOX_MAX_TEXT_BYTES) return refused("message_too_large");
@@ -608,7 +624,7 @@ export function sendClaudeInboxMessage(
     return refused("invalid_message");
   }
 
-  return transmit(state, payload, expiresAt, signal);
+  return transmit(state, payload, expiresAt, signal, preWriteGuard);
 }
 
 /** The platform's own `AbortSignal.prototype.aborted` getter, captured once. */
@@ -635,17 +651,18 @@ function nativeAbortedState(signal: unknown): boolean | undefined {
 }
 
 /** Read the send options once each; any throwing read or malformed value is `undefined`. */
-function readBorrowedSendOptions(options: unknown): { readonly deadlineMs: number; readonly signal: AbortSignal | undefined } | undefined {
+function readBorrowedSendOptions(options: unknown): { readonly deadlineMs: number; readonly signal: AbortSignal | undefined; readonly preWriteGuard: (() => boolean) | undefined } | undefined {
   try {
     if (typeof options !== "object" || options === null) return undefined;
-    const { deadlineMs: rawDeadline, signal } = options as ClaudeInboxSendOptions;
+    const { deadlineMs: rawDeadline, signal, preWriteGuard } = options as ClaudeInboxSendOptions;
+    if (preWriteGuard !== undefined && typeof preWriteGuard !== "function") return undefined;
     // Only an absent deadline defaults; `null` or any other non-integer refuses.
     const deadlineMs = rawDeadline === undefined ? CLAUDE_INBOX_DEFAULT_DEADLINE_MS : rawDeadline;
     if (!Number.isSafeInteger(deadlineMs) || deadlineMs < CLAUDE_INBOX_MIN_DEADLINE_MS || deadlineMs > CLAUDE_INBOX_MAX_DEADLINE_MS) {
       return undefined;
     }
     if (signal !== undefined && nativeAbortedState(signal) === undefined) return undefined;
-    return { deadlineMs, signal };
+    return { deadlineMs, signal, preWriteGuard };
   } catch {
     return undefined;
   }
@@ -674,7 +691,7 @@ function sendWindowsBorrowed(
   if (currentPlatform() !== "win32") return refused("unsupported_platform");
   const parsed = readBorrowedSendOptions(options);
   if (parsed === undefined) return refused("invalid_options");
-  const { deadlineMs, signal } = parsed;
+  const { deadlineMs, signal, preWriteGuard } = parsed;
   const expiresAt = startedAt + deadlineMs;
   if (signal !== undefined && nativeAbortedState(signal) !== false) return refused("cancelled");
   if (typeof text !== "string" || text.length === 0) return refused("invalid_message");
@@ -693,10 +710,18 @@ function sendWindowsBorrowed(
     dependent.aborted ? "cancelled" : performance.now() >= expiresAt ? "deadline_exceeded" : undefined;
   const beforeSend = interruption();
   if (beforeSend !== undefined) return refused(beforeSend);
+  // #1020: the last synchronous point before the callback starts; the guard
+  // is carried through the budget and re-checked by the transport immediately
+  // before its own write, where a no-write is still provable.
+  if (preWriteGuard !== undefined && !callCurrent(preWriteGuard)) return refused("not_current");
+  const afterGuard = interruption();
+  if (afterGuard !== undefined) return refused(afterGuard);
 
   let pending: Promise<ClaudeWindowsBorrowedInboxOutcome>;
   try {
-    pending = state.send(text, Object.freeze({ expiresAt, signal: dependent }));
+    pending = state.send(text, Object.freeze({
+      expiresAt, signal: dependent, ...(preWriteGuard === undefined ? {} : { preWriteGuard }),
+    }));
   } catch {
     // The callback may have started an attempt before faulting: never `refused`.
     return Promise.resolve(unknown(interruption() ?? "disconnected"));
@@ -747,6 +772,7 @@ function transmit(
   payload: Buffer,
   expiresAt: number,
   signal: AbortSignal | undefined,
+  preWriteGuard: (() => boolean) | undefined,
 ): Promise<ClaudeInboxSendResult> {
   return new Promise((resolve) => {
     let settled = false;
@@ -755,6 +781,19 @@ function transmit(
     // each lookup, before connecting, and at the write and success points, so
     // synchronous host code cannot outrun the timer callback.
     const expired = (): boolean => performance.now() >= expiresAt;
+    // #1020 F1: the caller's guard. A throwing or non-true reading is never
+    // clear. It is consulted at every asynchronous boundary of setup — before
+    // the endpoint lookup, before connecting, after connecting, after the
+    // endpoint re-check, and synchronously adjacent to the first write — so
+    // an observed change during connection setup ends the attempt at once.
+    const guardClear = (): boolean => {
+      if (preWriteGuard === undefined) return true;
+      try {
+        return preWriteGuard() === true;
+      } catch {
+        return false;
+      }
+    };
     let socket: Duplex | undefined;
     let abortSubscription: Disposable | undefined;
     // Ends with the attempt, so an in-flight Darwin proof (and its listing
@@ -782,7 +821,7 @@ function transmit(
         : { disposition: "refused", reason: reason === "disconnected" ? "connect_failed" : reason });
     };
     /** True when the attempt may continue; otherwise it has been settled. */
-    const mayContinue = (): boolean => {
+    const uninterrupted = (): boolean => {
       if (settled) return false;
       if (signal?.aborted) {
         fail("cancelled");
@@ -790,6 +829,20 @@ function transmit(
       }
       if (expired()) {
         fail("deadline_exceeded");
+        return false;
+      }
+      return true;
+    };
+    // #1020 review: the guard is host code — it can abort the signal or run
+    // past the deadline while it runs. Settlement, cancellation, and expiry
+    // are therefore rechecked AFTER the guard returns, before setup or the
+    // first byte may proceed (the Windows write fence does the same).
+    const mayContinue = (): boolean => {
+      if (!uninterrupted()) return false;
+      const clear = guardClear();
+      if (!uninterrupted()) return false;
+      if (!clear) {
+        finish({ disposition: "refused", reason: "not_current" });
         return false;
       }
       return true;
@@ -847,6 +900,13 @@ function transmit(
             return;
           }
           if (!stillCurrent(state)) {
+            finish({ disposition: "refused", reason: "not_current" });
+            return;
+          }
+          // #1020: synchronously adjacent to the first byte, beside the
+          // transport's own currency fence (mayContinue's boundary checks
+          // above already end setup early on an observed change).
+          if (!guardClear()) {
             finish({ disposition: "refused", reason: "not_current" });
             return;
           }

@@ -25,6 +25,7 @@ import {
 	PAIRING_PATH,
 	PEER_KEY_HEADER,
 	PEER_LABEL_HEADER,
+	ROUTES_MESSAGING_SUBPROTOCOL,
 	ROUTES_SUBPROTOCOL,
 	resolvePeerTransportBounds,
 	emitDiagnostic,
@@ -105,6 +106,12 @@ export interface PeerAppOptions {
 	 * otherwise it is the unchanged legacy app channel. Default off.
 	 */
 	readonly routes?: boolean;
+	/**
+	 * Additionally offer `pi-peer-routes-messaging-v1` ahead of routes. Requires
+	 * `routes: true`. The returned channel has `messaging: true` only when the
+	 * host selected it; otherwise the routes or legacy outcome is unchanged.
+	 */
+	readonly messaging?: boolean;
 	/** Extra application headers; only sent after the server key is accepted. */
 	readonly headers?: Readonly<Record<string, string>>;
 	/** Per-connection local server-key approver; overrides the client default. */
@@ -579,10 +586,20 @@ export function createPeerClient(options: PeerClientOptions): PeerClient {
 			const offerRoutes = appOptions.routes === true;
 			// Routes is an upgrade of the coordinator app lane only.
 			if (offerRoutes && lane !== "app") throw peerError("INVALID_ARGUMENT");
+			if (appOptions.messaging !== undefined && typeof appOptions.messaging !== "boolean") {
+				throw peerError("INVALID_ARGUMENT");
+			}
+			const offerMessaging = appOptions.messaging === true;
+			// Messaging is an extension of the routes offer only.
+			if (offerMessaging && !offerRoutes) throw peerError("INVALID_ARGUMENT");
 			const subprotocol = peerSubprotocolForLane(lane);
-			// The only preference list this client ever sends: routes first, then
-			// the unchanged legacy app protocol.
-			const offeredProtocols: string | string[] = offerRoutes ? [ROUTES_SUBPROTOCOL, APP_SUBPROTOCOL] : subprotocol;
+			// The only preference lists this client ever sends: messaging (when
+			// opted in), then routes, then the unchanged legacy app protocol.
+			const offeredProtocols: string | string[] = offerMessaging
+				? [ROUTES_MESSAGING_SUBPROTOCOL, ROUTES_SUBPROTOCOL, APP_SUBPROTOCOL]
+				: offerRoutes
+					? [ROUTES_SUBPROTOCOL, APP_SUBPROTOCOL]
+					: subprotocol;
 			const extraHeaders = validateCallerHeaders(appOptions.headers, bounds);
 			if (!reserveOperation()) throw peerError("CLIENT_LIMIT_REACHED");
 			stats.appAttempts++;
@@ -661,7 +678,7 @@ export function createPeerClient(options: PeerClientOptions): PeerClient {
 			const collectEarly = (data: WebSocket.RawData, isBinary: boolean): void => {
 				if (earlyOverflow || earlyLegacyRefused) return;
 				const length = rawDataLength(data);
-				if (ws.protocol !== ROUTES_SUBPROTOCOL) {
+				if (ws.protocol !== ROUTES_SUBPROTOCOL && ws.protocol !== ROUTES_MESSAGING_SUBPROTOCOL) {
 					// Size before type, matching an exact-bound ws receiver.
 					const refusal =
 						length > peerMaxMessageBytes(bounds, false)
@@ -732,7 +749,9 @@ export function createPeerClient(options: PeerClientOptions): PeerClient {
 				// is exactly the lane this connection asked for. A server that selects
 				// nothing or something else is refused rather than reinterpreted.
 				// Routes is accepted only when this client offered it.
-				const negotiatedRoutes = offerRoutes && ws.protocol === ROUTES_SUBPROTOCOL;
+				// Messaging is accepted only when this client offered it.
+				const negotiatedMessaging = offerMessaging && ws.protocol === ROUTES_MESSAGING_SUBPROTOCOL;
+				const negotiatedRoutes = (offerRoutes && ws.protocol === ROUTES_SUBPROTOCOL) || negotiatedMessaging;
 				const negotiatedLane = negotiatedRoutes ? "app" : peerAppLaneForSubprotocol(ws.protocol);
 				if (negotiatedLane === null || negotiatedLane !== lane) throw peerError("APP_REFUSED");
 				if (earlyOverflow) throw peerError("APP_REFUSED");
@@ -747,6 +766,7 @@ export function createPeerClient(options: PeerClientOptions): PeerClient {
 					lane: negotiatedLane,
 					initialInboundRefused: earlyLegacyRefused,
 					...(negotiatedRoutes ? { routes: true, initialMessages: earlyMessages.splice(0) } : {}),
+					...(negotiatedMessaging ? { messaging: true } : {}),
 					label: handshake.label,
 					bounds,
 					isServer: false,

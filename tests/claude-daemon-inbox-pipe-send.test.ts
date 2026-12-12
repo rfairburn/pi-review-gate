@@ -30,9 +30,12 @@ import {
   CLAUDE_INBOX_SOCKET_ENV,
   CLAUDE_INBOX_TOKEN_ENV,
 } from "../src/session-host/native-claude-inbox-announcement";
-import type {
-  ClaudeWindowsBorrowedInboxBudget,
-  ClaudeWindowsBorrowedInboxOutcome,
+import {
+  CLAUDE_WINDOWS_BORROWED_INBOX_MIN_CLI_VERSION,
+  createClaudeWindowsBorrowedInboxSendCapability,
+  sendClaudeInboxMessage,
+  type ClaudeWindowsBorrowedInboxBudget,
+  type ClaudeWindowsBorrowedInboxOutcome,
 } from "../src/session-host/native-claude-inbox-delivery";
 import {
   WINDOWS_CLAUDE_DAEMON_INBOX_PLATFORM,
@@ -250,6 +253,38 @@ test("a row retired between the connect and the write fence writes zero bytes", 
   await delay(200);
   assert.equal(server.accepts(), 1, "one connection only");
   assert.equal(server.received().length, 0, "zero bytes after the revoked write fence");
+});
+
+test("a borrowed send whose guard flips while the pipe is still connecting writes zero bytes", { skip: SKIP, timeout: 60_000 }, async () => {
+  // The #1020 peer guard rides the budget to the transport's own write fence:
+  // the borrowed capability wraps this modelled transport, and the guard
+  // refusal happens where the transport still knows no byte was written.
+  const model = modelled();
+  const transport = createWindowsClaudeDaemonInboxPipeSend(
+    { candidate: candidateFor("\\\\.\\pipe\\LOCAL\\prg-dip-guard-fence"), sessionId: SESSION, isCurrent: () => true },
+    { connect: model.connect },
+  );
+  assert.equal(transport.ok, true);
+  if (!transport.ok) return;
+  let open = true;
+  const minted = createClaudeWindowsBorrowedInboxSendCapability({
+    launchId: "ab".repeat(16),
+    sessionId: SESSION,
+    claudeVersion: CLAUDE_WINDOWS_BORROWED_INBOX_MIN_CLI_VERSION,
+    isCurrent: () => true,
+    send: (text, borrowedBudget) => transport.send(text, borrowedBudget),
+  });
+  assert.equal(minted.ok, true);
+  if (!minted.ok) return;
+  const attempt = sendClaudeInboxMessage(minted.capability, CONTENT, {
+    deadlineMs: 5_000,
+    preWriteGuard: () => open,
+  });
+  // A human wait is observed while the pipe is still connecting.
+  open = false;
+  assert.deepEqual(await attempt, { disposition: "refused", reason: "not_current" });
+  assert.equal(model.stubs.length, 1, "one attempt, never a retry");
+  assert.equal(model.stubs[0]!.entered.length, 0, "the guard was re-read at the write fence: zero entered writes");
 });
 
 test("a stale row, a cancelled signal, and a spent budget refuse before any connection", { skip: SKIP, timeout: 60_000 }, async () => {

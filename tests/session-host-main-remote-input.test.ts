@@ -162,17 +162,19 @@ test("Main forwards the three distinct Network setting actions to the one coordi
   }
 });
 
-test("Main forwards the three #788 Network opt-in actions to the coordinator unchanged", async (t) => {
+test("Main forwards the four Network opt-in actions to the coordinator unchanged", async (t) => {
   const { harness, peer, dispatch } = await peerMainHarness(t);
   try {
     dispatch({ type: "peer-bidirectional-sync", enabled: true });
     dispatch({ type: "peer-relay-hosts", enabled: false });
     dispatch({ type: "peer-allow-host-relay", enabled: true });
+    dispatch({ type: "peer-inter-session-communication", enabled: true });
     await nextTurn();
     assert.deepEqual(peer.commands, [
       { type: "peer-bidirectional-sync", enabled: true },
       { type: "peer-relay-hosts", enabled: false },
       { type: "peer-allow-host-relay", enabled: true },
+      { type: "peer-inter-session-communication", enabled: true },
     ], "each opt-in is its own coordinator command, with no implied connection change");
     assert.equal(peer.closeCalls, 0);
   } finally {

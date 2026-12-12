@@ -667,9 +667,8 @@ initial prompt (see
 Host choice is not a Network destination action: it adds no destination,
 connection, pin, or grant.
 
-An authenticated top-level session-host child with the review-gate reporter also
-exposes `SessionSpawn`; delegated executor children, standalone sessions, and
-native Claude Code/Codex rows do not. `SessionSpawn` requires a workspace path,
+Hosted top-level Pi sessions and managed Claude Code and Codex sessions
+can use `SessionSpawn`. Standalone sessions and delegated workers are excluded. `SessionSpawn` requires a workspace path,
 a title, and a nonempty prompt; the directory must exist unless `createWorkspace`
 is `true`. When the child's host advertises routed
 spawning, it also accepts two optional selectors:
@@ -721,8 +720,7 @@ support only, not permission to create or launch. A request with
 `createWorkspace: true` (or a checked New form) to an older or unsupported owner is
 refused without sending anything to that owner rather than silently ignoring the
 flag, even if the directory already exists. Off/omitted requests keep their
-existing behavior. This adds no host-discovery fields: `SessionHosts` still
-returns `{ ownKinds, hosts: [{ id, label, kinds }] }`. Host/kind defaults, exact id
+existing behavior. Host/kind defaults, exact id
 and label handling, authorization, native settings, and review configuration are
 unchanged, as are native initial-prompt files and remembered legacy-target
 restoration.
@@ -746,7 +744,7 @@ manual-test result; ordinary permissions and launch requirements still apply.
 
 The same child also exposes the read-only `SessionHosts` tool when its host
 supplies the matching inspection capability. It takes no arguments and returns one
-structured snapshot `{ ownKinds, hosts }`: `ownKinds` lists the session kinds the
+structured snapshot with `ownKinds`, `hosts` and optional [messaging IDs](#live-messages-between-sessions). `ownKinds` lists the session kinds the
 caller's own host currently observes as startable (the host an omitted `host`
 selects), and `hosts` lists each reachable owner eligible for
 selection as `{ id, label, kinds }`, with the id given raw and exact — including
@@ -1325,6 +1323,68 @@ no additional ports, firewall rules or pairings.
 
 Turn off the new settings before downgrading to versions that reject unknown
 Network preference fields.
+
+### Live messages between sessions
+
+Open **Network** and turn on **Allow inter-session communication** on each
+participating host. It starts off. Two independent sessions on one host can
+then talk without a listener, a pairing or a network connection. Enabling the
+setting initializes that host's persistent identity if it has none.
+
+For a direct connection, also turn on **Allow bidirectional host synchronization**
+on both hosts and approve access in both directions. Neither host needs to
+allow relay. For A and C connected through B, each spoke needs a bidirectional
+link to B and must enable **Allow host relay** so the other can reply. B must
+enable **Relay hosts from other machines**. B can leave inter-session communication off to keep its own
+sessions out of discovery. A and C need no separate pairing. Older peers
+continue to support their existing operations without acquiring messaging.
+Read the [relay trust boundary](security-model.md#session-messaging) before enabling this.
+
+1. Call `SessionPeers` with `{}`. Choose a live recipient by harness, workspace,
+   host and session name. The listing includes model information when known,
+   activity, availability, and opaque `hostId` and `sessionId` values. Unnamed
+   Pi sessions appear as **Pi** so their first prompt stays private. Sessions
+   with duplicate names have distinct addresses. A partial listing may omit
+   peers. Standalone sessions, reviewers, subagents and subtask workers cannot
+   participate. Independently launched `SessionSpawn` children can.
+2. Call `SessionSend` with the two exact IDs and one message. For example,
+   replace the placeholders below with the values returned by `SessionPeers`.
+
+   ```json
+   {
+     "hostId": "<hostId>",
+     "sessionId": "<sessionId>",
+     "message": "Please review the parser change and send your findings back here."
+   }
+   ```
+
+3. The recipient sees the attributed message in the conversation, with an
+   authority warning and a reply address. To answer, call `SessionSend` with
+   that address. No reply is required. The sending tool returns without waiting
+   for the recipient to finish a turn. Messages have no sidebar or Android inbox.
+
+An idle recipient can wake immediately. A busy recipient receives the message
+at a safe opportunity. A pending human question, approval, stop or unavailable
+delivery channel can prevent a handoff. Send up to 4,096 UTF-8 bytes of text.
+The host keeps no offline inbox and never automatically replays a send.
+If [Pi tool protection](tool-protection.md#coverage-and-scope) requires auditing
+`SessionSend`, it blocks the call to keep the message private.
+
+| Result | Meaning |
+| --- | --- |
+| `accepted` | The receiving adapter accepted the handoff. The model might not have acted on it yet. |
+| `unavailable` | The live destination or its receiving channel could not be reached. Rediscover before trying again. |
+| `refused` | The request or current permissions do not allow the handoff. |
+| `unknown` | Delivery may have occurred. Check with the recipient before resending. Claude Code's inbox has no acknowledgement. Codex may start a queued message before the host can confirm it. |
+
+`SessionHosts` can also report `ownHostId` and a destination's `hostId` for
+messaging. Continue to use the entry's `id` as the `SessionSpawn` selector.
+A confirmed spawn can include an `address` with both IDs once the child proves
+its conversation. A slow startup can return just the launch result. Check
+`SessionPeers` for readiness. Renaming, model changes, compaction, a route
+change or resuming the same verified conversation preserve its address. A new
+conversation, fork or context-clearing reset needs a fresh address. If a
+harness cannot prove the new conversation, it remains unavailable.
 
 ### Explicit protected peer-state foundation
 

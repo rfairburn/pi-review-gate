@@ -47,11 +47,11 @@
  * | Native `codemode` availability beyond host CLI restrictions (Pi `extensions` settings overrides such as `-builtin:codemode`; worker launches do not inherit a host `-e builtin:codemode`) | owner-confirmed for both host and worker (`nativeCodemodeAvailable`); otherwise withheld here |
  * | `--no-builtin-tools`/`-nbt` | here: acknowledged, no ceiling effect (documented initial-activity-only semantics) |
  * | Reserved `tool_search` loader | here: never in the ceiling; refused when the host withholds it |
- * | Host-only capabilities (`SessionSpawn`, `SessionHosts`, `Subtasks*`) | here: never in the ceiling |
+ * | Host-only capabilities (`SessionSpawn`, `SessionHosts`, `SessionPeers`, `SessionSend`, `Subtasks*`) | here: never in the ceiling |
  * | Shipped registrations the Pi executor role never registers (`AskUserQuestion`, `YouShouldKnow`) | here: never in the ceiling |
  * | `web.enabled` registration gate | here, from the request-time snapshot |
  * | Native `powershell` builtin host support | here, through the canonical probe |
- * | Kind policy (research intersection, `GitRead`, in-place `Subtasks*`), `SessionSpawn`/`SessionHosts` role filter, executor deny, initial-active subset | `ExecutionToolManager.withParentTools` (unchanged; consumes this ceiling) |
+ * | Kind policy (research intersection, `GitRead`, in-place `Subtasks*`), `SessionSpawn`/`SessionHosts`/`SessionPeers`/`SessionSend` role filter, executor deny, initial-active subset | `ExecutionToolManager.withParentTools` (unchanged; consumes this ceiling) |
  * | Pi-worker `Subtasks*` strip, `tool_search` CLI append | `createPiWorkerToolCatalog` / Pi executor launch (unchanged) |
  * | Live registry narrowing (absent/hidden names), missing promised initial tool | Pi worker child (unchanged) |
  *
@@ -77,6 +77,7 @@ import {
 } from "./review-settings-catalog";
 import { SESSION_HOSTS_TOOL_NAME } from "./hosts-tool";
 import { SESSION_SPAWN_TOOL_NAME } from "./spawn-tool";
+import { SESSION_PEER_TOOL_NAMES } from "./session-peer-tools";
 
 /** Owner-trusted, host-resolved facts for one prelaunch ceiling resolution. */
 export interface NativeWorkerToolPolicyInput {
@@ -194,13 +195,15 @@ function refuse(code: NativeWorkerToolCeilingRefusalCode, detail: string): never
  * Capabilities that depend on the parent's own host authority and are never
  * part of a delegated Pi worker ceiling, whatever the restrictions say:
  * `SessionSpawn`/`SessionHosts` need the parent's authenticated session-host
- * capability, and the `Subtasks*` controls are the delegating owner's own
+ * capability, `SessionPeers`/`SessionSend` (#1020) are permanently reserved for
+ * top-level hosted sessions (never a worker or subagent), and the `Subtasks*` controls are the delegating owner's own
  * control plane (Pi executor roles never register recursive delegation).
  * Built from the canonical registrar constants; no second copy of a name.
  */
 const HOST_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
   SESSION_SPAWN_TOOL_NAME,
   SESSION_HOSTS_TOOL_NAME,
+  ...SESSION_PEER_TOOL_NAMES,
   ...EXECUTION_TOOL_ACTIONS.map((action) => EXECUTION_TOOL_NAMES[action]),
 ]);
 

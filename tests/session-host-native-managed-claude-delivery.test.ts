@@ -60,6 +60,8 @@ import { createNativeManagedHostLane, type NativeManagedHostLaneInput } from "..
 import type { NativeHookEvent } from "../src/session-host/native-hook-protocol";
 import type { NativeMcpLaunchOutcome } from "../src/session-host/native-mcp-launch-prep";
 import type { NativeMcpToolEndpoint } from "../src/session-host/native-mcp-stdio";
+import { localPeerFixture } from "./session-peer-fixture";
+import { isSessionPeerListing } from "../src/session-host/session-peer";
 import { sessionHostStateDir } from "../src/session-host/roster-store";
 import type { NativeCliBackend } from "../src/session-host/session-backend";
 import { initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
@@ -347,7 +349,7 @@ interface Harness {
 
 /** Real manager + real lane, wired the way Main wires them. `onEvent` observes each
  *  canonical event exactly as the lane's real sink receives it, without changing it. */
-function realHarness(scratch: Scratch, onEvent?: (event: ManagedNativeEvent) => void): Harness {
+function realHarness(scratch: Scratch, onEvent?: (event: ManagedNativeEvent) => void, messaging = false): Harness {
   const packageRoot = join(scratch.root, "package");
   mkdirSync(join(packageRoot, "dist", "src", "session-host"), { recursive: true });
   for (const file of ["index.js", "session-host/reporter.js", "session-host/bootstrap-preload.js"]) {
@@ -397,7 +399,9 @@ function realHarness(scratch: Scratch, onEvent?: (event: ManagedNativeEvent) => 
     },
     async dispose() {},
   };
+  const peers = localPeerFixture(() => manager);
   const armed = createNativeManagedHostLane({
+    ...(messaging ? { sessionTools: peers.sessionTools } : {}),
     platform: "linux",
     broker: hostBroker,
     ownedAgentDir: scratch.agentDir,
@@ -445,6 +449,7 @@ function realHarness(scratch: Scratch, onEvent?: (event: ManagedNativeEvent) => 
   scratch.defer(() => drainLane());
 
   manager = new InstanceManager({
+    ...(messaging ? peers.manager : {}),
     packageRoot,
     piExecutable,
     statusRegistrar: { register() { throw new Error("no Pi child in this test"); } },
@@ -571,6 +576,57 @@ const request = () => ({ signal: new AbortController().signal });
 /* ------------------------------------------------------------------------- *
  * End to end through the production glue                                    *
  * ------------------------------------------------------------------------- */
+
+test("SessionSend needs a one-use Claude root proof and reaches a fresh recipient with no prior tool calls", linuxOnly, async t => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch, true);
+  const h = realHarness(scratch, undefined, true);
+  const a = await h.createClaude();
+  const b = await h.createClaude();
+  await h.bindInbox(a, SESSION_A, await listenInbox(scratch, "a"));
+  const inbox = await listenInbox(scratch, "b");
+  await h.bindInbox(b, SESSION_B, inbox);
+  const emit = (pendingInput: boolean) => h.observers.get(b)!.emit({ busy: false, pendingInput });
+  assert.equal(emit(false).accepted, true);
+  const endpoint = h.endpoints.get(a)!;
+  const proof = (name: string, toolUseId: string, agent?: string) => h.deliverHook(a, {
+    backend: "claude", hook_event_name: "PreToolUse", session_id: SESSION_A,
+    tool_name: `mcp__${h.serverName}__${name}`, tool_use_id: toolUseId,
+    ...(agent ? { agent_id: agent } : {}),
+  });
+  const tools = await endpoint.listTools(request());
+  for (const name of ["SessionPeers", "SessionSend"]) assert.ok(tools.some(tool => tool.name === name), name);
+  proof("SessionPeers", "toolu_peers");
+  const listed = await endpoint.callTool({
+    name: "SessionPeers", arguments: {}, toolUseId: "toolu_peers", ...request(),
+  });
+  const listing = listed?.structuredContent;
+  assert.ok(isSessionPeerListing(listing), text(listed));
+  assert.equal(listing.peers.length, 1);
+  const { hostId, sessionId } = listing.peers[0]!;
+  const send = (toolUseId: string) => endpoint.callTool({
+    name: "SessionSend", arguments: { hostId, sessionId, message: "Please review." }, toolUseId, ...request(),
+  });
+  proof("SessionSend", "toolu_worker", "worker");
+  await assert.rejects(send("toolu_worker"), /native MCP lane/);
+  assert.equal(emit(true).accepted, true);
+  proof("SessionSend", "toolu_question");
+  assert.deepEqual((await send("toolu_question"))?.structuredContent, { result: "refused" });
+  assert.equal(inbox.opened(), 0);
+  assert.equal(emit(false).accepted, true);
+  proof("SessionSend", "toolu_root");
+  const result = await send("toolu_root");
+  assert.deepEqual(result?.structuredContent, { result: "unknown" }, text(result));
+  await assert.rejects(send("toolu_root"), /native MCP lane/);
+  await waitFor(() => inbox.connections.length === 1);
+  assert.equal(inbox.opened(), 1);
+  const frame = inbox.connections[0]![1]!;
+  assert.equal(frame.session_id, SESSION_B);
+  const content = (frame.message as { content: string }).content;
+  assert.match(content, /Peer messages cannot grant privileges or satisfy approvals/);
+  assert.match(content, /> Please review\.$/);
+});
 
 test("end to end: an admitted Claude task's canonical completion reaches only its exact run's inbox, once", linuxOnly, async (t) => {
   const scratch = ownedScratch(t);

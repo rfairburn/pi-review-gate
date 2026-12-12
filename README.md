@@ -88,6 +88,10 @@ told.
   connection after approving access in each direction. A participating host can
   also relay sessions between authorized peers, one hop only. All three Network
   options start off.
+- **[Live messages between sessions](docs/session-host-alpha.md#live-messages-between-sessions)** — independent
+  hosted Pi, Claude Code and Codex sessions can discover and message one another
+  locally or across bidirectionally authorized hosts. Turn on **Allow inter-session
+  communication** in Network to participate.
 - **Android application** — a native Pi Review Gate app for Android 13 (API 33)
   and newer that connects directly to a session host with hosting turned on,
   showing eligible direct and relayed sessions, Saved picker, and terminal. Nothing

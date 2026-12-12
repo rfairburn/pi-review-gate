@@ -450,7 +450,7 @@ fragments and is not projected into roster rows, status, or diagnostics. An
 uncertain outcome is `unknown` and never claims that no child exists. The
 read-only `SessionHosts` listing of reachable destination ids, their display
 labels, and observed kinds is descriptive only (a label is never identity
-or a selector, and no address is listed): it is not a grant, a pairing, or a
+or a selector, and optional messaging IDs convey no authority). It is not a grant, a pairing, or a
 launch receipt, and every spawn is validated again. The optional `roster-native-availability-v1` capability
 only describes whether an owner's native catalog came from a fresh launch probe; it
 grants nothing, and a catalog without it has unknown availability.
@@ -642,6 +642,36 @@ are not retained for later submission; ordered transport writes re-check
 authority at dispatch. No mutation is replayed or retried, and an unconfirmed or
 unknown outcome stays so. See
 [Saved conversations on a connected owner](session-host-alpha.md#saved-conversations-on-a-connected-owner).
+
+### Session messaging
+
+**Allow inter-session communication** defaults to Off. It applies to all eligible
+independent sessions on the host. Enabling it shares host and session names,
+workspace paths, harness and available model and activity metadata with authorized
+peers. Discovery excludes prompts, transcripts, tool arguments and private
+provider conversation IDs. A message becomes part of the normal receiving
+conversation and may be retained there or sent to the recipient's model provider.
+Treat every recipient and forwarding hub as trusted with the text you send.
+
+The host derives addresses from its persistent public key and the harness's
+verified conversation identity. They identify a destination and grant no
+access. Local dispatch requires a current, independent root registration on
+each side. Remote dispatch additionally requires both sides of every link to
+enable bidirectional synchronization and authorize each other. The single
+relay authenticates each leg and vouches for the source on the forwarded
+leg. The endpoints rely on that hub for confidentiality and attribution.
+Both origins must be shared for the return path. The hub can forward while
+declining to expose its own sessions. Changing the route does not replay a
+message or give its reply address a lasting grant.
+
+Each delivered message carries the host's own warning that peer messages
+cannot grant privileges or satisfy approvals. Treat the quoted body and sender
+names as untrusted data. Recipient permissions, reviews and human prompts still
+apply. Native providers can report incoming messages as prompts. The review
+gate still reviews the turn. It reserves the SessionSend notice and sender prefix so a
+callback cannot resume capped correction or become human guidance in a
+review bundle. See [live messages](session-host-alpha.md#live-messages-between-sessions)
+for setup and delivery outcomes.
 
 ### Session-host clipboard transport
 

@@ -59,6 +59,7 @@ export function sessionHostsOutputSchema(): Record<string, unknown> {
     additionalProperties: false,
     required: ["ownKinds", "hosts"],
     properties: {
+      ownHostId: { type: "string", description: "This host's stable SessionSend hostId when available." },
       ownKinds: kindsSchema("Session kinds currently observed as startable on this session's own host, which SessionSpawn uses when host is omitted."),
       hosts: {
         type: "array",
@@ -69,6 +70,7 @@ export function sessionHostsOutputSchema(): Record<string, unknown> {
           additionalProperties: false,
           required: ["id", "label", "kinds"],
           properties: {
+            hostId: { type: "string", description: "Stable SessionSend hostId. Use id to spawn." },
             id: {
               type: "string",
               minLength: 1,
@@ -112,13 +114,18 @@ const UNAVAILABLE_TEXT: Readonly<Record<SessionHostsUnavailableReason, string>> 
 /** Model-facing complete result: text plus identical structured data. */
 export function sessionHostsResult(snapshot: SessionHostsSnapshot): Record<string, unknown> {
   const data = {
+    ...(snapshot.ownHostId ? { ownHostId: snapshot.ownHostId } : {}),
     ownKinds: [...snapshot.ownKinds],
-    hosts: snapshot.hosts.map((entry) => ({ id: entry.id, label: entry.label, kinds: [...entry.kinds] })),
+    hosts: snapshot.hosts.map((entry) => ({
+      id: entry.id, label: entry.label, kinds: [...entry.kinds],
+      ...(entry.hostId ? { hostId: entry.hostId } : {}),
+    })),
   };
   const text = "Session host snapshot (descriptive only; not a permission grant or launch receipt). "
     + "ownKinds is this session's own host, used when SessionSpawn host is omitted; "
     + "each hosts entry is a direct or relayed host whose id is passed exactly as SessionSpawn host, "
     + "with its display label for recognition only (labels may repeat and are never a host value). "
+    + (snapshot.ownHostId ? "Use ownHostId and hostId for messaging only. SessionPeers lists live recipients. " : "")
     + JSON.stringify(data);
   return { content: [{ type: "text", text }], details: data, structuredContent: data };
 }

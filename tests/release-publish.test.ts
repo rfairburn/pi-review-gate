@@ -155,8 +155,13 @@ function makeRepo(opts: {
   git(root, "update-ref", "refs/heads/main", mergeCommit);
   // Materialize the working tree at main's tip: the publisher requires the
   // checkout HEAD to be the exact event SHA and reads CHANGELOG.md from the
-  // working tree (the exact source checkout).
-  git(root, "reset", "--hard", "main");
+  // working tree (the exact source checkout). The blobs above carry literal
+  // LF, but on hosts whose system Git config sets core.autocrlf=true this
+  // reset would expand them to CRLF and the publisher would then read the
+  // expanded bytes as the exact source. The -c override is command-local:
+  // it pins only this checkout's input fidelity to the fixture bytes and
+  // changes no Git system/global config and no GIT_CONFIG environment.
+  git(root, "-c", "core.autocrlf=false", "reset", "--hard", "main");
   return { root, baseline, mainChild: c1, side, mergeCommit };
 }
 

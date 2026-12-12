@@ -18519,13 +18519,17 @@ export class SidebarController {
       ? undefined
       : sanitizeBounded(remote.relayLabel, PEER_LABEL_MAX_CODEPOINTS);
     const via = relayLabel === undefined ? "" : ` via ${relayLabel}`;
-    const relayFits = relayLabel !== undefined && visibleWidth(`  host ${stale}~${hostLabel}${via}`) <= cols;
+    // Leave space for the ellipsis after both markers on narrow overlays.
+    const prefix = relayLabel !== undefined && stale !== "" && visibleWidth(`  host ${stale}~...`) > cols
+      ? `  ${stale}`
+      : `  host ${stale}`;
+    const relayFits = relayLabel !== undefined && visibleWidth(`${prefix}~${hostLabel}${via}`) <= cols;
     const relayMarker = relayLabel === undefined ? "" : this.relayMarker();
     // The explicit reset closes the name's own run before the row's padding.
     const paintedHostLabel = `${this.paint("remoteHost")}${hostLabel}\x1b[0m`;
     const lines = [
       wrapRow(cardTitle(remote.row), cols, titleSgr),
-      wrapRow(`  host ${stale}${relayMarker}${paintedHostLabel}${relayFits ? via : ""}`, cols),
+      wrapRow(`${prefix}${relayMarker}${paintedHostLabel}${relayFits ? via : ""}`, cols),
       wrapRow(`${insertionMarker ?? marker}${this.cardStatusRuns(facts)}`, cols),
       wrapRow(this.cardBackgroundLine(facts, cols), cols),
     ];

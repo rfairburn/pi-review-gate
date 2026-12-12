@@ -795,6 +795,19 @@ test("a relayed host without room for its relay label reads `host ~NAME` and kee
   }
 });
 
+test("an 18-column stale relay card keeps both markers when its owner name clips", () => {
+  for (const theme of THEMES) {
+    const harness = remoteHarness(theme, {
+      ...makeHost({ id: "h1", label: "studio-with-a-long-name", rosterState: "stale",
+        rows: [makeRemoteRow({ id: "r1", label: "Build" })] }),
+      relayLabel: "office",
+    });
+    const line = rowBelow(drawnRows(harness.controller, 18, 20), "Build", 1);
+    assert.equal(plainText(line), "  [stale] ~stud...");
+    assert.ok(line.includes(`\x1b[${sidebarPaletteFor(theme).secondary}m~\x1b[0m`));
+  }
+});
+
 test("a Windows owner keeps the relay marker across width and route changes", () => {
   const host = makeHost({ id: "win", label: "windows-laptop", rows: [makeRemoteRow({ id: "r", label: "Build" })] });
   const harness = remoteHarness("dark", host);

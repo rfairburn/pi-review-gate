@@ -654,8 +654,10 @@ to authorized peers and relays. Rename the session to replace this preview.
 Discovery excludes transcripts, tool arguments and private provider
 conversation IDs. When Pi tool protection covers `SessionSend`, the audit
 can expose the entire message and address even if delivery never happens.
-The context budget may truncate the proposal. Auditor session retention
-can save the context the auditor received.
+The context budget may truncate the proposal. Pi sends the audit request
+to the selected model provider for built-in audits. External auditors can
+forward it to other services. Auditor session retention can save the
+generated request locally.
 
 A message becomes part of the normal receiving
 conversation and may be retained there or sent to the recipient's model provider.

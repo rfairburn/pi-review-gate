@@ -58,9 +58,12 @@ recommendation.
 When Pi tool protection covers `SessionSend`, the audit can expose the full
 message and destination IDs even if the auditor declines the call or the
 recipient is unavailable. The audit context budget can truncate the arguments,
-so approval does not guarantee the auditor saw the entire message. An external
-auditor can send the supplied text to its provider. Auditor session retention
-can save a copy locally. Choose an auditor and scope appropriate for the
+so approval does not guarantee the auditor saw the entire message.
+
+Pi sends the audit request to the selected model provider when you use the
+built-in auditor. An external auditor program can forward the request to
+services it uses. If you enable auditor session retention, Pi can save the
+generated request locally. Choose an auditor and scope appropriate for the
 messages you plan to send.
 
 **One infrastructure exception.** The canonical native discovery loader

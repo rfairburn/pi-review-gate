@@ -1370,9 +1370,10 @@ at a safe opportunity. A pending human question, approval, stop or unavailable
 delivery channel can prevent a handoff. Send up to 4,096 UTF-8 bytes of text.
 The host keeps no offline inbox and never automatically replays a send.
 If [Pi tool protection](tool-protection.md#coverage-and-scope) covers
-`SessionSend`, the normal audit runs before delivery. The auditor can see the
-full message and destination, subject to the audit context budget. Only an
-approved call proceeds.
+`SessionSend`, the normal audit runs before delivery. The audit request can
+include the full message and destination, subject to the audit context budget.
+Pi sends this request to the selected model provider or external auditor.
+Only an approved call proceeds.
 
 After startup, a verified Codex session can appear with `available: false`
 while the host checks readiness. A freshly opened or restored session can

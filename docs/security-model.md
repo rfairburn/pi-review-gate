@@ -652,9 +652,10 @@ peers. An unnamed Pi session uses a shortened first message as its title.
 Discovery and sender labels can expose up to 35 columns of that message
 to authorized peers and relays. Rename the session to replace this preview.
 Discovery excludes transcripts, tool arguments and private provider
-conversation IDs. When Pi tool protection covers `SessionSend`, its auditor
-receives the entire proposed message and address even if delivery never
-happens. Auditor session retention can save that proposal.
+conversation IDs. When Pi tool protection covers `SessionSend`, the audit
+can expose the entire message and address even if delivery never happens.
+The context budget may truncate the proposal. Auditor session retention
+can save the context the auditor received.
 
 A message becomes part of the normal receiving
 conversation and may be retained there or sent to the recipient's model provider.

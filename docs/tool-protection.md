@@ -55,10 +55,11 @@ only. A call outside the list is **NOT AUDITED** — never an implied PASS and n
 presented as checked. Selected scope is an explicit reduced-coverage choice, not a
 recommendation.
 
-When Pi tool protection covers `SessionSend`, the configured auditor receives
-the destination IDs and full message before delivery. This also applies when
-the auditor declines the call or the recipient is unavailable. An external
-auditor can send that text to its provider. Enabling auditor session retention
+When Pi tool protection covers `SessionSend`, the audit can expose the full
+message and destination IDs even if the auditor declines the call or the
+recipient is unavailable. The audit context budget can truncate the arguments,
+so approval does not guarantee the auditor saw the entire message. An external
+auditor can send the supplied text to its provider. Auditor session retention
 can save a copy locally. Choose an auditor and scope appropriate for the
 messages you plan to send.
 

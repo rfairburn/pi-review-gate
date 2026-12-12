@@ -425,18 +425,24 @@
     },
     "tests/git-checkpoint.test.ts": {
       "triage": "a",
-      "reason": "5 native-Windows cases (skip !== win32): fsync EPERM, unborn repo, NTFS lstat/fstat dev mismatch. The existing --test-name-pattern=\"native Windows Git checkpoint\" matches all 5.",
+      "reason": "5 native-Windows cases (skip !== win32): fsync EPERM, unborn repo, NTFS lstat/fstat dev mismatch. The existing --test-name-pattern=\"native Windows Git checkpoint\" matches all 5. Plus 3 parent-redirection capture cases whose redirected parent is a real directory junction on win32 (a real symlink elsewhere), so the junction setup itself needs native proof; both smoke jobs append these 3 exact anchored titles.",
       "invocations": [
         {
           "job": "ci.yml#windows-launcher",
           "filter": [
-            "native Windows Git checkpoint"
+            "native Windows Git checkpoint",
+            "^nested untracked capture refuses an outside parent before its first stat$",
+            "^nested untracked capture refuses a parent redirected outside after listing$",
+            "^nested untracked capture detects persistent parent swap even when leaf identity is unchanged$"
           ]
         },
         {
           "job": "ci.yml#windows-shell",
           "filter": [
-            "native Windows Git checkpoint"
+            "native Windows Git checkpoint",
+            "^nested untracked capture refuses an outside parent before its first stat$",
+            "^nested untracked capture refuses a parent redirected outside after listing$",
+            "^nested untracked capture detects persistent parent swap even when leaf identity is unchanged$"
           ]
         }
       ],
@@ -445,7 +451,10 @@
         "native Windows Git checkpoint arms, loads, and releases in unborn repositories",
         "native Windows Git checkpoint arms and reloads after a new untracked file",
         "native Windows Git checkpoint ignores worktree permission noise but keeps staged mode changes",
-        "native Windows Git checkpoint compare survives the NTFS lstat/fstat dev mismatch"
+        "native Windows Git checkpoint compare survives the NTFS lstat/fstat dev mismatch",
+        "nested untracked capture refuses an outside parent before its first stat",
+        "nested untracked capture refuses a parent redirected outside after listing",
+        "nested untracked capture detects persistent parent swap even when leaf identity is unchanged"
       ]
     },
     "tests/git-run-abort.test.ts": {

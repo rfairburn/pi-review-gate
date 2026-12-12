@@ -452,6 +452,18 @@ const expectProblem = (input: CoverageInput, file: string, what: string): void =
   assert.ok(problems.some((problem) => problem.includes(file)), `${what} must fail the contract for ${file}; got ${JSON.stringify(problems)}`);
 };
 
+// The exact Git checkpoint smoke command both enforced Windows jobs run, kept
+// here so the mutation fixtures below anchor against the actual step. The
+// three anchored parent-redirection titles stay byte-identical to the
+// workflow flags and the manifest filters.
+const GIT_CHECKPOINT_SMOKE_PATTERNS = [
+  "native Windows Git checkpoint",
+  "^nested untracked capture refuses an outside parent before its first stat$",
+  "^nested untracked capture refuses a parent redirected outside after listing$",
+  "^nested untracked capture detects persistent parent swap even when leaf identity is unchanged$",
+];
+const GIT_CHECKPOINT_SMOKE_RUN = `node --test ${GIT_CHECKPOINT_SMOKE_PATTERNS.map((pattern) => `--test-name-pattern="${pattern}"`).join(" ")} dist-test/tests/git-checkpoint.test.js`;
+
 test("the Windows coverage manifest classifies every selected test file and matches the enforced Windows commands", () => {
   const input = baseInput();
   assert.equal(input.manifest.schema, 1, "manifest schema version");
@@ -480,10 +492,8 @@ test("a filter added to a full-file invocation fails although the file stays in 
 test("the standard scratch wrapper preserves the native test selection contract", () => {
   const input = baseInput();
   const step = "      - name: Windows Git checkpoint native smoke (Node 24)\n        run: ";
-  const wrapped = 'node scripts/test-scratch.cjs -- node --test --test-name-pattern="native Windows Git checkpoint" dist-test/tests/git-checkpoint.test.js';
-  const ci = once(input.ci,
-    step + 'node --test --test-name-pattern="native Windows Git checkpoint" dist-test/tests/git-checkpoint.test.js',
-    step + wrapped);
+  const wrapped = `node scripts/test-scratch.cjs -- ${GIT_CHECKPOINT_SMOKE_RUN}`;
+  const ci = once(input.ci, step + GIT_CHECKPOINT_SMOKE_RUN, step + wrapped);
   assert.deepEqual(coverageProblems({ ...input, ci }), []);
   for (const command of [
     wrapped.replace("scripts/test-scratch.cjs", "scripts/other-wrapper.cjs"),
@@ -504,9 +514,9 @@ test("removing a declared opt-in fails although the file stays in the workflow",
 
 test("a skip pattern beside a matching positive filter fails", () => {
   const input = baseInput();
-  const ci = once(input.ci,
-    "      - name: Windows Git checkpoint native smoke (Node 24)\n        run: node --test --test-name-pattern=\"native Windows Git checkpoint\" dist-test/tests/git-checkpoint.test.js",
-    "      - name: Windows Git checkpoint native smoke (Node 24)\n        run: node --test --test-name-pattern=\"native Windows Git checkpoint\" --test-skip-pattern=\"native Windows Git checkpoint\" dist-test/tests/git-checkpoint.test.js");
+  const step = "      - name: Windows Git checkpoint native smoke (Node 24)\n        run: ";
+  const skipped = GIT_CHECKPOINT_SMOKE_RUN.replace("--test ", '--test --test-skip-pattern="native Windows Git checkpoint" ');
+  const ci = once(input.ci, step + GIT_CHECKPOINT_SMOKE_RUN, step + skipped);
   expectProblem({ ...input, ci }, "tests/git-checkpoint.test.ts", "a skip pattern on the Git checkpoint step");
 });
 

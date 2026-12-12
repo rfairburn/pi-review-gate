@@ -60,6 +60,19 @@ const EXPECTED_HOST_WORKTREE_MODE = process.platform === "win32" ? 0o666 : 0o644
  */
 const EXPECTED_HOST_SNAPSHOT_MODE = process.platform === "win32" ? 0o100666 : 0o100644;
 
+/**
+ * The link type for a redirected parent directory the host can actually
+ * create: a real POSIX directory symlink, or a real Windows directory
+ * JUNCTION (a Windows directory symlink needs privileges this fixture
+ * does not claim). Node's `lstat` reports both as symbolic links and
+ * follows neither, so the product's no-follow parent checks see a real
+ * redirected parent on either host. No substitution is made for file
+ * or `..` link semantics.
+ */
+function directoryLinkType(): "junction" | "dir" {
+  return process.platform === "win32" ? "junction" : "dir";
+}
+
 async function git(repo: string, ...args: string[]): Promise<string> {
   const { stdout } = await execFileAsync("git", args, { cwd: repo, env: GIT_ENV });
   return stdout;
@@ -740,7 +753,7 @@ test("nested untracked capture refuses an outside parent before its first stat",
       afterUntrackedList: async () => {
         listed = true;
         await rename(join(repo, "d"), join(repo, "d-old"));
-        await symlink(outside, join(repo, "d"));
+        await symlink(outside, join(repo, "d"), directoryLinkType());
       },
       beforeUntrackedRead: () => assert.fail("outside path must be refused before leaf stat/read"),
     },
@@ -767,7 +780,7 @@ test("nested untracked capture refuses a parent redirected outside after listing
         assert.equal(absolute, join(repo, "d", "file"));
         hooked = true;
         await rename(join(repo, "d"), join(repo, "d-old"));
-        await symlink(outside, join(repo, "d"));
+        await symlink(outside, join(repo, "d"), directoryLinkType());
       },
     },
   });
@@ -793,7 +806,7 @@ test("nested untracked capture detects persistent parent swap even when leaf ide
     faultHooks: {
       beforeUntrackedRead: async () => {
         await rename(join(repo, "d"), join(repo, "d-old"));
-        await symlink(outside, join(repo, "d"));
+        await symlink(outside, join(repo, "d"), directoryLinkType());
       },
     },
   });

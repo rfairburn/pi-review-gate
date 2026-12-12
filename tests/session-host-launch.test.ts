@@ -830,7 +830,7 @@ async function makePackageFixture(
   // pre-existing directory is refused (EEXIST) rather than adopted, and no later lookup of
   // the pathname can swap in the identity of a replacement directory.
   for (const dir of dirs) mkdirOwnedLevel(dir, owner);
-  await writeFile(join(bin, "pi"), `#!${process.execPath}\nprocess.stdout.write('pi 1.0.4\\n');\n`, "utf8", owner);
+  await writeFile(join(bin, "pi"), `${nodeEntryShebang}\nprocess.stdout.write('pi 1.0.4\\n');\n`, "utf8", owner);
   await chmod(join(bin, "pi"), 0o755);
   await writeFile(join(packageRoot, "dist", "src", "index.js"), "// gate extension\n", "utf8", owner);
   await writeFile(join(packageRoot, "dist", "src", "session-host", "reporter.js"), "// reporter\n", "utf8", owner);

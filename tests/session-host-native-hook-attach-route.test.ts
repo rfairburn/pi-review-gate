@@ -683,30 +683,42 @@ test("a marked attempt whose broker never answers ends inside that ceiling", asy
   // until one of them fires. A finished test stream is not, so the attempt is
   // given the same keepalive here.
   const keepalive = setInterval(() => undefined, 1_000);
+  // Both legs are timed on the monotonic clock Node's own timers run on
+  // (`performance.now()`), never the wall clock, which can step or slew under a
+  // running test. That clock is not quite the timers' own view of it, though: a
+  // stage timer is armed against libuv's loop time, which is truncated to whole
+  // milliseconds, and it fires once that truncated time has advanced by the full
+  // stage. Measured from any instant before the timer was armed, a stage of N ms is
+  // therefore strictly longer than N - 1 ms and may be shorter than N (#1032: CI
+  // measured 1499ms for the legacy 1500ms acknowledgement stage on the wall clock).
+  // The lower bound below is that guarantee exactly; it still separates the legacy
+  // stage from the marked budget by hundreds of milliseconds.
+  const NODE_TIMER_RESOLUTION_MS = 1;
   try {
-    const markedStart = Date.now();
+    const markedStart = performance.now();
     const marked = await runNativeHookRelay({
       env: envWith(OBSOLETE, ROUTE_PATH),
       stdin: relayInput(SESSION_START),
       connect: silentConnect,
       readClaudeAttachRoute: routeReader({ generation: FRESH_GENERATION, hook: FRESH }),
     });
-    const markedElapsed = Date.now() - markedStart;
+    const markedElapsed = performance.now() - markedStart;
     assert.deepEqual(marked, { status: "ack-timeout", delivered: "event" });
 
-    const legacyStart = Date.now();
+    const legacyStart = performance.now();
     const legacy = await runNativeHookRelay({
       env: envWith(OBSOLETE, undefined),
       stdin: relayInput(SESSION_START),
       connect: silentConnect,
       readClaudeAttachRoute: routeReader({ generation: FRESH_GENERATION, hook: FRESH }),
     });
-    const legacyElapsed = Date.now() - legacyStart;
+    const legacyElapsed = performance.now() - legacyStart;
     assert.deepEqual(legacy, { status: "ack-timeout", delivered: "event" });
 
-    assert.ok(legacyElapsed >= NATIVE_HOOK_ACK_TIMEOUT_MS, `legacy kept its own ${NATIVE_HOOK_ACK_TIMEOUT_MS}ms stage (${legacyElapsed}ms)`);
-    assert.ok(markedElapsed < legacyElapsed, `the marked path traded stage time for the route read (${markedElapsed} < ${legacyElapsed})`);
-    assert.ok(markedElapsed < CLAUDE_HOOK_PROVIDER_TIMEOUT_MS, `marked attempt ${markedElapsed}ms stayed inside the ceiling`);
+    assert.ok(legacyElapsed > NATIVE_HOOK_ACK_TIMEOUT_MS - NODE_TIMER_RESOLUTION_MS,
+      `legacy kept its own ${NATIVE_HOOK_ACK_TIMEOUT_MS}ms stage (${legacyElapsed.toFixed(3)}ms)`);
+    assert.ok(markedElapsed < legacyElapsed, `the marked path traded stage time for the route read (${markedElapsed.toFixed(3)} < ${legacyElapsed.toFixed(3)})`);
+    assert.ok(markedElapsed < CLAUDE_HOOK_PROVIDER_TIMEOUT_MS, `marked attempt ${markedElapsed.toFixed(3)}ms stayed inside the ceiling`);
   } finally {
     clearInterval(keepalive);
     for (const socket of sockets) socket.destroy();

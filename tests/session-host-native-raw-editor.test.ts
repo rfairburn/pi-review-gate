@@ -397,7 +397,9 @@ finally:
  * UTF-8 bytes, so the recorded content is exactly what the console delivered rather
  * than whatever codepage a redirection would have chosen. Like the other recorders
  * it snapshots Pi's prefill and then publishes one complete `ready` record through a
- * forced move, and it returns the full hex of what it read. Its two fixed startup
+ * single rename, and it returns the full hex of what it read. It names no cmdlet,
+ * only the language and direct .NET calls, so its startup never waits on module
+ * auto-loading (#1032). Its two fixed startup
  * markers are diagnostic-only appends to the fixture's own witness sidecar; a
  * failure to write one is swallowed, so the witness can never change what the
  * recorder does.
@@ -413,18 +415,57 @@ $sentinel = $env:PRG_RAW_EDITOR_SENTINEL
 $prefix = $env:PRG_RAW_EDITOR_PREFIX
 $prompt = $args[$args.Count - 1]
 $nonce = $args[0]
-$utf8 = New-Object System.Text.UTF8Encoding($false)
-function W($entry) { [System.IO.File]::AppendAllText($record, (ConvertTo-Json $entry -Compress) + [string][char]10, $utf8) }
-function Publish($entry) {
-  [System.IO.File]::WriteAllText($record + '.tmp', (ConvertTo-Json $entry -Compress) + [string][char]10, $utf8)
-  Move-Item -Force ($record + '.tmp') $record
+# Nothing below names a cmdlet: every step is the PowerShell language itself or a
+# direct .NET call. Windows PowerShell finds a cmdlet it has not loaded yet through
+# module auto-loading, and this fixture's private LOCALAPPDATA never holds a
+# module-analysis cache. On a hosted runner, with 157 modules on the module path
+# ahead of the built-in ones, that first lookup alone measured about 20 seconds
+# before readiness, against the driver's 30-second bound; without it the same
+# startup reached readiness in about a third of a second (#1032). The recorder
+# reads, snapshots, publishes, and records exactly what it did before.
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+function Json($value) {
+  if ($null -eq $value) { return 'null' }
+  if ($value -is [bool]) { if ($value) { return 'true' } else { return 'false' } }
+  if ($value -is [int]) { return $value.ToString([System.Globalization.CultureInfo]::InvariantCulture) }
+  if ($value -is [string]) {
+    # Quote, backslash, controls, and every non-ASCII UTF-16 unit are escaped, so the
+    # record is ASCII and a lone surrogate round-trips as its own escape.
+    $text = [System.Text.StringBuilder]::new()
+    [void]$text.Append([char]34)
+    foreach ($unit in $value.ToCharArray()) {
+      $code = [int]$unit
+      if ($code -eq 34 -or $code -eq 92) { [void]$text.Append([char]92).Append($unit) }
+      elseif ($code -lt 32 -or $code -gt 126) { [void]$text.Append('\u').Append($code.ToString('x4')) }
+      else { [void]$text.Append($unit) }
+    }
+    [void]$text.Append([char]34)
+    return $text.ToString()
+  }
+  if ($value -is [System.Collections.IDictionary]) {
+    $members = foreach ($key in $value.Keys) { (Json ([string]$key)) + ':' + (Json $value[$key]) }
+    return '{' + ($members -join ',') + '}'
+  }
+  if ($value -is [System.Collections.IEnumerable]) {
+    $items = foreach ($item in $value) { Json $item }
+    return '[' + ($items -join ',') + ']'
+  }
+  throw "the recorder cannot encode a $($value.GetType().FullName) as JSON"
 }
-$chars = New-Object System.Collections.Generic.List[char]
+function W($entry) { [System.IO.File]::AppendAllText($record, (Json $entry) + [string][char]10, $utf8) }
+# Nothing writes the record before readiness, so one rename of the complete
+# temporary file is the atomic publish; a record already in its place fails startup
+# closed (reported through the catch below) instead of being overwritten.
+function Publish($entry) {
+  [System.IO.File]::WriteAllText($record + '.tmp', (Json $entry) + [string][char]10, $utf8)
+  [System.IO.File]::Move($record + '.tmp', $record)
+}
+$chars = [System.Collections.Generic.List[char]]::new()
 try {
   $startupPhase = 'read and snapshot prompt'
   [System.IO.File]::WriteAllBytes($prefillFile, [System.IO.File]::ReadAllBytes($prompt))
   $startupPhase = 'inspect inherited console and cwd'
-  $ready = @{ event = 'ready'; pid = $PID; argv = @($args); stdinTty = (-not [Console]::IsInputRedirected); cwd = (Get-Location).Path; children = @() }
+  $ready = @{ event = 'ready'; pid = $PID; argv = @($args); stdinTty = (-not [Console]::IsInputRedirected); cwd = $PWD.Path; children = @() }
   $startupPhase = 'publish ready record'
   try { [System.IO.File]::AppendAllText($witness, '${STARTUP_WITNESS_PS_BEFORE_READY}' + [Environment]::NewLine) } catch {}
   Publish $ready
@@ -434,14 +475,14 @@ try {
   W @{ event = 'error'; reason = $reason }
   exit 1
 }
-$deadline = (Get-Date).AddSeconds(25)
+$deadline = [DateTime]::UtcNow.AddSeconds(25)
 $reason = 'timeout'
-while ((Get-Date) -lt $deadline) {
+while ([DateTime]::UtcNow -lt $deadline) {
   if ([Console]::KeyAvailable) {
     $key = [Console]::ReadKey($true)
     $chars.Add($key.KeyChar)
     if ((-join $chars).Contains($sentinel)) { $reason = 'sentinel'; break }
-  } else { Start-Sleep -Milliseconds 10 }
+  } else { [System.Threading.Thread]::Sleep(10) }
 }
 $all = (-join $chars)
 $bytes = $utf8.GetBytes($all)

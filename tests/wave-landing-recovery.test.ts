@@ -34,7 +34,8 @@ function artifactKey(path: string): string {
 /** Build controller-generated temp/backup paths for a manifest entry. */
 function buildArtifactPaths(destPath: string, relPath: string, txId: string) {
   const ak = artifactKey(relPath);
-  const dir = destPath.substring(0, destPath.lastIndexOf("/"));
+  // Host dirname: destination paths are host-native, so a "/" split yields "" on Windows.
+  const dir = dirname(destPath);
   return {
     temp: join(dir, `.pi-landing-tmp-${txId}-${ak}`),
     backup: `${destPath}.pi-backup-${txId}-${ak}`,

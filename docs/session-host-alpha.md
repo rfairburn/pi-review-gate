@@ -1296,13 +1296,32 @@ both reads and saves without disabling other operations.
 See the [security model](security-model.md#session-host-peer-network-optional).
 
 **Recognizing the owner.** A saved friendly name takes precedence over the
-origin's reported machine hostname. The sidebar shows `host studio via office`
-when it fits. Otherwise `host ~studio` marks the relay path without adding
-another line. Android also lists the originating host separately.
+origin's reported machine hostname. A muted `~` marks a relayed host in the
+sidebar. The line reads `host ~studio via office` when it fits and
+`host ~studio` in less space. Android also lists the originating host separately.
+
+**Disconnect** stops your outgoing connection. If Studio also connected to
+you and approved reverse access, you can still reach it directly over that
+connection. In that case the sidebar reads `host studio`. The marker appears
+only when an intermediary carries the session. Each request and its reply
+travel over the same channel.
+
 Two different keys with the same display name remain separate. A usable direct
 route wins over a relay for the same key. If it drops, a remaining route can
 supply a new view. An interrupted action with an unknown result is never
 replayed automatically. Check the owner's state before trying again.
+
+**Current capacity.** Each viewer has 64 remote host slots. Each saved
+destination reserves one slot even while disconnected. A saved host reached
+through a relay uses that same slot. With only one saved hub, up to 63 other
+hosts can appear through it. A hub can advertise up to 64 origins per link.
+The viewer defers excess offers until a slot opens. This limit counts hosts,
+each of which can have multiple sessions.
+
+A full set of 64 virtual roster streams on a link still leaves room for two
+terminal streams, so you can open a terminal and switch while the previous
+one closes. These streams share the existing encrypted connection. They need
+no additional ports, firewall rules or pairings.
 
 Turn off the new settings before downgrading to versions that reject unknown
 Network preference fields.

@@ -759,7 +759,7 @@ test("the terminal's effective cells paint only the remote hostname cyan, never 
   }
 });
 
-test("a relayed host reads `host NAME via RELAY` in a 35-column sidebar when it fits (#788)", () => {
+test("a relayed host reads `host ~NAME via RELAY` in a 35-column sidebar when it fits (#788)", () => {
   for (const theme of THEMES) {
     const cyan = `\x1b[${sidebarPaletteFor(theme).remoteHost}m`;
     for (const rosterState of ["current", "stale"] as const) {
@@ -769,7 +769,8 @@ test("a relayed host reads `host NAME via RELAY` in a 35-column sidebar when it 
       });
       const hostRow = rowBelow(drawnRows(harness.controller, 35, 20), "Remote build", 1);
       const stale = rosterState === "stale" ? "[stale] " : "";
-      assert.equal(plainText(hostRow), `  host ${stale}studio via gw`);
+      assert.equal(plainText(hostRow), `  host ${stale}~studio via gw`);
+      assert.ok(hostRow.includes(`\x1b[${sidebarPaletteFor(theme).secondary}m~\x1b[0m`));
       const at = hostRow.indexOf(`${cyan}studio\x1b[0m`);
       assert.ok(at >= 0, `${theme}: only the host name is cyan:\n${hostRow}`);
       assert.equal(hostRow.slice(at + cyan.length).replace(SGR_PATTERN, "").startsWith("studio via gw"), true);
@@ -789,9 +790,21 @@ test("a relayed host without room for its relay label reads `host ~NAME` and kee
       const hostRow = rowBelow(drawnRows(harness.controller, 35, 20), "Remote build", 1);
       const stale = rosterState === "stale" ? "[stale] " : "";
       assert.equal(plainText(hostRow), `  host ${stale}~studio`, `${theme} ${rosterState}`);
-      assert.ok(hostRow.includes(`~${cyan}studio\x1b[0m`), `${theme}: the ~ marker stays ordinary text:\n${hostRow}`);
+      assert.ok(hostRow.includes(`\x1b[${sidebarPaletteFor(theme).secondary}m~\x1b[0m`) && hostRow.includes(`${cyan}studio\x1b[0m`), `${theme}: only ~ takes Pi muted:\n${hostRow}`);
     }
   }
+});
+
+test("a Windows owner keeps the relay marker across width and route changes", () => {
+  const host = makeHost({ id: "win", label: "windows-laptop", rows: [makeRemoteRow({ id: "r", label: "Build" })] });
+  const harness = remoteHarness("dark", host);
+  const line = (width: number) => plainText(rowBelow(drawnRows(harness.controller, width, 20), "Build", 1));
+  assert.equal(line(35), "  host windows-laptop");
+  harness.controller.setPeerUiSnapshot(makeSnapshot([{ ...host, relayLabel: "gateway1" }]));
+  assert.equal(line(35), "  host ~windows-laptop via gateway1");
+  assert.equal(line(34), "  host ~windows-laptop");
+  harness.controller.setPeerUiSnapshot(makeSnapshot([host]));
+  assert.equal(line(35), "  host windows-laptop");
 });
 
 test("a direct host and a route-only relayed host both keep their cards (#788)", () => {
@@ -808,5 +821,5 @@ test("a direct host and a route-only relayed host both keep their cards (#788)",
   ]));
   const lines = drawnRows(harness.controller, 35, 30);
   assert.equal(plainText(rowBelow(lines, "Remote build", 1)), "  host studio", "a direct host draws no relay text");
-  assert.equal(plainText(rowBelow(lines, "Far build", 1)), "  host faraway via gw", "an empty endpoint is still copied");
+  assert.equal(plainText(rowBelow(lines, "Far build", 1)), "  host ~faraway via gw", "an empty endpoint is still copied");
 });

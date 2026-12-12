@@ -4921,7 +4921,7 @@ test("destination management uses savedHosts while owner rows keep the logical h
   assert.equal(texts.some((line) => line.includes("faraway ") && line.includes("— connected —")), false,
     "a route-only logical host gets no destination row");
   const far = texts.find((line) => line.includes("Far job")) ?? "";
-  assert.ok(far.includes("- faraway via gateway: Far job [stale]"), `relayed owner row keeps its stale marker: ${far}`);
+  assert.ok(far.includes("- ~faraway via gateway: Far job [stale]"), `relayed owner row keeps its stale marker: ${far}`);
   // At 35 columns the relay label would push [stale] out: the compact ~NAME keeps it.
   highlightNetworkRow(harness, "Far job");
   const narrow = networkTextsAt(harness, 35).find((line) => line.includes("Far job")) ?? "";
@@ -4937,7 +4937,7 @@ test("destination management uses savedHosts while owner rows keep the logical h
     assert.ok(drawn.includes(expected), `${title} at 35 columns: ${drawn}`);
   }
   // The wide pane still uses the full relay summary with its details.
-  assert.ok(networkTexts(harness).some((line) => line.includes("- faraway via gateway: Boundary task [stale] | ")));
+  assert.ok(networkTexts(harness).some((line) => line.includes("- ~faraway via gateway: Boundary task [stale] | ")));
   // Connect/Remove act only on drawn saved destination rows.
   highlightNetworkRow(harness, "Far job");
   harness.send("c");
@@ -4958,7 +4958,7 @@ test("a route-only logical host with an empty endpoint is copied for operational
   const hostRow = texts.find((line) => line.includes("faraway via gateway — connected")) ?? "";
   assert.notEqual(hostRow, "", JSON.stringify(texts));
   assert.equal(texts.some((line) => line.includes("Edit address")), false);
-  assert.ok(texts.some((line) => line.includes("- faraway via gateway: Far job")));
+  assert.ok(texts.some((line) => line.includes("- ~faraway via gateway: Far job")));
 });
 
 test("Enter on a Network opt-in sends nothing until that exact highlight is settled as written", () => {

@@ -16498,7 +16498,11 @@ export class SidebarController {
     return `identity key: ${sanitizeBounded(snapshot.identityFingerprint, PEER_FINGERPRINT_MAX_CODEPOINTS)}`;
   }
 
-  private peerPaneRowText(row: PeerPaneRow, cols: number): string {
+  private relayMarker(): string {
+    return `${this.paint("secondary")}~\x1b[0m`;
+  }
+
+  private peerPaneRowText(row: PeerPaneRow, cols: number, selected = false): string {
     const settings = this.peerUiSnapshot?.settings ?? null;
     switch (row.kind) {
       case "toggle-hosting":
@@ -16628,16 +16632,15 @@ export class SidebarController {
         const hostLabel = sanitizeBounded(row.hostLabel, PEER_LABEL_MAX_CODEPOINTS);
         const details = ` | ${cardStatusText(facts)} | ${cardBackgroundText(facts)} | ${workspace}${error}`;
         if (row.relayLabel === undefined) return `- ${hostLabel}: ${title}${stale}${details}`;
-        // A relayed host (#788): the host/title/stale summary gets its own width
-        // budget ahead of the details. `NAME via RELAY` is used only when that
-        // whole summary fits; otherwise the compact `~NAME`.
-        const wide = `- ${hostLabel} via ${sanitizeBounded(row.relayLabel, PEER_LABEL_MAX_CODEPOINTS)}: ${title}${stale}`;
-        const summary = visibleWidth(`  ${wide}`) <= cols ? wide : `- ~${hostLabel}: ${title}${stale}`;
+        // Keep the marker at all widths. A highlighted row keeps its selection color.
+        const owner = (selected ? "~" : this.relayMarker()) + hostLabel;
+        const wide = `- ${owner} via ${sanitizeBounded(row.relayLabel, PEER_LABEL_MAX_CODEPOINTS)}: ${title}${stale}`;
+        const summary = visibleWidth(`  ${wide}`) <= cols ? wide : `- ${owner}: ${title}${stale}`;
         if (stale === "") return `${summary}${details}`;
         // Keep the stale marker even when the compact summary itself overflows,
         // and clip only the details (never the summary) when it just fits.
         const remaining = cols - visibleWidth(`  ${summary}`);
-        if (remaining < 0) return `- [stale] ~${hostLabel}: ${title}${details}`;
+        if (remaining < 0) return `- [stale] ${owner}: ${title}${details}`;
         return remaining < 4 ? summary : `${summary}${truncateToWidth(details, remaining, "...")}`;
       }
     }
@@ -16717,7 +16720,7 @@ export class SidebarController {
       const row = paneRows[index];
       const selected = index === selectedIndex;
       const prefix = selected ? "> " : "  ";
-      const rowText = this.peerPaneRowText(row, cols);
+      const rowText = this.peerPaneRowText(row, cols, selected);
       const complete = visibleWidth(`${prefix}${rowText}`) <= cols;
       // Record the written row position so a pointer target is the geometry the
       // operator actually saw, never an index a later snapshot could reuse. A
@@ -18510,15 +18513,14 @@ export class SidebarController {
     // sanitized hostname takes the palette's remote-host foreground; the
     // indentation, the `host ` word, and `[stale] ` stay ordinary pane text.
     const stale = remote.rosterState === "stale" ? "[stale] " : "";
-    // A relayed host (#788) reads `host NAME via RELAY` when that fits, and
-    // otherwise the compact `host ~NAME`, so the stale mark and the owner name
-    // are never pushed out by the relay label in a narrow (35-column) sidebar.
+    // The marker stays visible at every width. Only the optional hub name
+    // yields space to the owner and its stale indicator.
     const relayLabel = remote.relayLabel === undefined
       ? undefined
       : sanitizeBounded(remote.relayLabel, PEER_LABEL_MAX_CODEPOINTS);
     const via = relayLabel === undefined ? "" : ` via ${relayLabel}`;
-    const relayFits = relayLabel !== undefined && visibleWidth(`  host ${stale}${hostLabel}${via}`) <= cols;
-    const relayMarker = relayLabel !== undefined && !relayFits ? "~" : "";
+    const relayFits = relayLabel !== undefined && visibleWidth(`  host ${stale}~${hostLabel}${via}`) <= cols;
+    const relayMarker = relayLabel === undefined ? "" : this.relayMarker();
     // The explicit reset closes the name's own run before the row's padding.
     const paintedHostLabel = `${this.paint("remoteHost")}${hostLabel}\x1b[0m`;
     const lines = [

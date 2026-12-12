@@ -653,6 +653,23 @@ jobs:
       # unresolved cleanup refusal instead of leaking the fixture's temp.
       - name: Windows packaged DDGS bridge fixture (Node 24)
         run: node scripts/test-scratch.cjs -- node --test --test-name-pattern="^runDdgsSearch ignores helper overrides and invokes the packaged bridge$" dist-test/tests/web-network.test.js
+      # #833: the initial-prompt fixture now redirects the temporary-directory
+      # resolver the host's os.tmpdir() actually reads (TEMP/TMP on Windows,
+      # TMPDIR on POSIX), and the owned-root inventory assertions expect the
+      # documented Windows hard-link ownership pin beside the owned payload,
+      # proven by exact entries plus bigint device/inode equality on no-follow
+      # stats. Exactly these three titles are declared for this file in
+      # .github/windows-test-coverage.json; the rest of the file stays in the
+      # Linux full suite, and the illegal-Windows-quote parent case remains
+      # separate #833 scope. The scratch wrapper owns the fixture's temporary
+      # roots and removes only those.
+      - name: Windows native initial-prompt temp resolver and hard-link pin (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^stages an exact >128KiB multiline Unicode flag-looking prompt and cleans up$"
+          --test-name-pattern="^a moved-away root is unverifiable and preserved$"
+          --test-name-pattern="^a temporary parent replaced by another real directory holding the moved root is preserved$"
+          dist-test/tests/session-host-native-initial-prompt.test.js
       - name: Windows private wave capture mode smoke (Node 24)
         run: >-
           node --test --test-name-pattern="native Windows wave"

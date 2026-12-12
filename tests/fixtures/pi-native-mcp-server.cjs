@@ -32,6 +32,13 @@
  * - PRG_FIXTURE_CONTROL_FILE command control JSON file (required)
  * - PRG_FIXTURE_GENERATION_FILE advertised tool-list generation JSON (required)
  * - PRG_FIXTURE_COUNTER_FILE counter state file (required)
+ * - PRG_FIXTURE_HOLD_METHOD       optional method to hold ("tools-list"): the
+ *   server accepts the connection but withholds this method's response until
+ *   the release file appears (issue #1014 pending-namespace fixture: Pi then
+ *   has the server connected with no tools registered).
+ * - PRG_FIXTURE_HOLD_RELEASE_FILE optional release-file path; when set with a
+ *   hold method, the hold ends when this file exists (bounded: after
+ *   HOLD_MAX_MS the server answers anyway and logs hold_timeout).
  * Exits when stdin closes (per the MCP stdio shutdown convention) — except
  * after stdin already closed, where the fallback below applies.
  */
@@ -54,6 +61,11 @@ const GENERATION_FILE = process.env.PRG_FIXTURE_GENERATION_FILE;
 const COUNTER_FILE = process.env.PRG_FIXTURE_COUNTER_FILE;
 const ECHO_PROPERTY = process.env.PRG_FIXTURE_SCRIPT_ONLY_ECHO_SCHEMA === '1' ? '$fixture' : 'message';
 const ROTATE_ECHO_SCHEMA = process.env.PRG_FIXTURE_ROTATE_ECHO_SCHEMA === '1';
+const HOLD_METHOD = process.env.PRG_FIXTURE_HOLD_METHOD || '';
+const HOLD_RELEASE_FILE = process.env.PRG_FIXTURE_HOLD_RELEASE_FILE || '';
+/** The hold is bounded so a forgotten release can never hang a test run. */
+const HOLD_MAX_MS = 120_000;
+const HOLD_POLL_MS = 50;
 
 function echoProperty(generation) {
 	return ROTATE_ECHO_SCHEMA && generation === 2 ? '$fixture' : ECHO_PROPERTY;
@@ -276,6 +288,31 @@ process.stdin.on('end', () => {
 // (Pi closes stdin per the MCP stdio shutdown convention, so nothing can hang).
 
 function handleMessage(message) {
+	// The stdin loop keeps dispatching without awaiting; the only awaited point
+	// is the bounded tools/list hold below, which answers its own request.
+	Promise.resolve(handleMessageInner(message)).catch((error) => log('handler_error', { error: String(error) }));
+}
+
+/** True while `method` is the configured hold and the release file is absent. */
+function holdActive(method) {
+	return HOLD_METHOD === method && HOLD_RELEASE_FILE !== '' && !fs.existsSync(HOLD_RELEASE_FILE);
+}
+
+/** Wait (bounded) for the owned release file, journaling the hold's edges. */
+async function waitForHoldRelease(method) {
+	const started = Date.now();
+	log('hold_started', { method });
+	while (!fs.existsSync(HOLD_RELEASE_FILE)) {
+		if (Date.now() - started >= HOLD_MAX_MS) {
+			log('hold_timeout', { method, waitedMs: Date.now() - started });
+			return;
+		}
+		await new Promise((resolve) => setTimeout(resolve, HOLD_POLL_MS));
+	}
+	log('hold_released', { method, waitedMs: Date.now() - started });
+}
+
+async function handleMessageInner(message) {
 	// Notifications carry no id and must not be answered.
 	if (message.jsonrpc !== '2.0') {
 		if (message.id !== undefined) replyError(message.id, -32600, `Unsupported JSON-RPC envelope: ${JSON.stringify(message.jsonrpc)}`);
@@ -317,6 +354,7 @@ function handleMessage(message) {
 			replyResult(message.id, {});
 			return;
 		case 'tools/list': {
+			if (holdActive('tools-list')) await waitForHoldRelease('tools-list');
 			const tools = toolList(advertisedGeneration);
 			log('tools_list', { id: message.id, generation: advertisedGeneration, tools: toolNames(advertisedGeneration) });
 			replyResult(message.id, { tools });

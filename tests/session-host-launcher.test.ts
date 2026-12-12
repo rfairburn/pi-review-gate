@@ -2553,14 +2553,12 @@ test("a valid cached runtime is reused without any npm invocation", async (t) =>
 // The managed default moved to a new Pi release. A completed discovery written
 // under an older default must not silently keep that older runtime in use,
 // while an explicit selection of that same older generation keeps reusing its
-// completed discovery and nothing is purged. Three generations a previous build
-// could have recorded as its own implicit managed default are covered: the
-// historical 1.3.0 pin, the historical 1.5.2 pin, and the release that was the
-// managed default immediately before the current one (1.8.0, superseded by this
-// 1.9.1 default).
+// completed discovery and nothing is purged. Keep the historical generations
+// alongside the immediately preceding 1.9.1 default.
 const STALE_MANAGED_PI_VERSION = "1.3.0";
 const EARLIER_MANAGED_PI_VERSION = "1.5.2";
-const PREVIOUS_MANAGED_PI_VERSION = "1.8.0";
+const HISTORICAL_MANAGED_PI_VERSION = "1.8.0";
+const PREVIOUS_MANAGED_PI_VERSION = "1.9.1";
 
 /**
  * Write exactly the record a previous build's writer produced for its own
@@ -2659,6 +2657,10 @@ test("a stale implicit managed-default discovery from the previous managed relea
   await assertStaleImplicitManagedDefaultLoses(t, PREVIOUS_MANAGED_PI_VERSION, ".session-host-pi-discovery-stale-prev-");
 });
 
+test("a stale implicit managed-default discovery from the historical 1.8.0 release never keeps it", async (t) => {
+  await assertStaleImplicitManagedDefaultLoses(t, HISTORICAL_MANAGED_PI_VERSION, ".session-host-pi-discovery-stale-historical-");
+});
+
 test("a stale implicit managed-default discovery from an earlier managed release never keeps it", async (t) => {
   await assertStaleImplicitManagedDefaultLoses(t, EARLIER_MANAGED_PI_VERSION, ".session-host-pi-discovery-stale-earlier-");
 });
@@ -2725,6 +2727,10 @@ test("an explicit selection of an older managed runtime still reuses its complet
 
 test("an explicit selection of the previous managed release still reuses its completed discovery", async (t) => {
   await assertExplicitOlderManagedSelectionIsPreserved(t, PREVIOUS_MANAGED_PI_VERSION, ".session-host-pi-discovery-explicit-prev-");
+});
+
+test("an explicit selection of the historical 1.8.0 release still reuses its completed discovery", async (t) => {
+  await assertExplicitOlderManagedSelectionIsPreserved(t, HISTORICAL_MANAGED_PI_VERSION, ".session-host-pi-discovery-explicit-historical-");
 });
 
 test("an explicit selection of an earlier managed release still reuses its completed discovery", async (t) => {

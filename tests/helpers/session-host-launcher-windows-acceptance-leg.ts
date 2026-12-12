@@ -62,7 +62,7 @@ export function registerWindowsSourceLauncherLeg(leg: LauncherLegName): void {
     // Once opted in, all missing platform/runtime prerequisites are hard failures.
     assert.equal(process.env[LAUNCHER_REQUIRE_ENV], "1");
     const runtime = resolveLauncherRuntime();
-    assert.equal(runtime.version, "1.9.1", "the launcher lane pins exact Pi 1.9.1");
+    assert.equal(runtime.version, "1.10.0", "the launcher lane pins exact Pi 1.10.0");
     assertSourceFixtureUnchanged(runtime);
 
     const layout = createLauncherLegLayout(leg);

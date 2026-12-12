@@ -141,8 +141,10 @@ const STARTUP_WITNESS_MAX_BYTES = 512;
  * states; this entry makes no claim about 1.9.1's other interactive-mode changes, which
  * include a one-time fullscreen intro whose overlay can consume the Ctrl+G gesture.
  * This fixture starts after the intro without changing editor or trust behavior.
+ * The published Pi 1.10.0 external-editor.js has the same SHA-256 as 1.9.1's;
+ * 1.10.0 no longer plays the intro on startup.
  */
-const AUDITED_PI_VERSIONS: readonly string[] = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1"];
+const AUDITED_PI_VERSIONS: readonly string[] = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1", "1.10.0"];
 
 interface AuditedRuntime {
   /** The installed Pi package root. */

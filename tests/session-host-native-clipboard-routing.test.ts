@@ -243,8 +243,12 @@ const CLIPBOARD_COMMANDS = ["pbcopy", "xclip", "xsel", "wl-copy", "termux-clipbo
  * `app.message.followUp` still defaults to `alt+enter` off Windows, and this proof's owned
  * `keybindings.json` remap to `f6` (`ESC [ 17 ~`) still exercises the live native binding.
  * The disposable profile starts after that intro so the normal copy path is exercised.
+ * In the published Pi 1.10.0 packages, the clipboard helpers, keybindings and
+ * TUI selection/key files are byte-identical to 1.9.1's. The CLI still bundles
+ * `_InteractiveMode.handleCopyCommand` (now in `chunk-A6IMDCBN.js`); the
+ * startup intro is off, but setup still covers older audited versions.
  */
-const AUDITED_PI_VERSIONS = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1"] as const;
+const AUDITED_PI_VERSIONS = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1", "1.10.0"] as const;
 
 /**
  * The exact public `@earendil-works/pi-tui` release this package declares for its

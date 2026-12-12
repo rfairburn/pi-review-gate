@@ -170,8 +170,11 @@ interface Attestation {
  * 1.9.1's interactive-mode code, which differs — including a one-time first-run fullscreen
  * animation whose overlay can consume the copy keystroke. The disposable profile starts
  * after the intro so the saved-resume copy path is exercised.
+ * In the published Pi 1.10.0 packages, those clipboard, TUI, keybinding and
+ * SDK/SessionManager files remain byte-identical to 1.9.1's, and the CLI still
+ * bundles `_InteractiveMode.handleCopyCommand` (now in `chunk-A6IMDCBN.js`).
  */
-const AUDITED_PI_VERSIONS = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1"] as const;
+const AUDITED_PI_VERSIONS = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1", "1.10.0"] as const;
 
 /** The PTY writers are already settled; no more clipboard helpers can start. */
 async function settleClipboardHelpers(path: string, receipt: BigIntStats, minimumClosed: number): Promise<void> {

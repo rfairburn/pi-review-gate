@@ -174,9 +174,13 @@ export interface ProbeDump {
 		description?: string;
 		/** What reachesTools({}) returned when Pi reports the field (Pi 1.2+); absent otherwise. */
 		reachesTools?: "all" | string[] | string;
+		/** What reachesTools({code: <nonempty script>}) returned (issue #1014); absent otherwise. */
+		reachesToolsScript?: "all" | string[] | string;
 		/** Public provenance path/source as Pi reports it (`builtin:<name>` for Pi's own builtins). */
 		sourceInfo?: { path?: string; source?: string };
 	}>;
+	/** Pi 1.10+ only: names of namespaces whose tools are still coming (pi.getPendingNamespaces). */
+	pendingNamespaces?: (string | null)[];
 	commands?: string[];
 }
 
@@ -398,6 +402,8 @@ export interface NativeMcpFixturePaths {
 	probeDump: string;
 	probeJournal: string;
 	rpcJournal: string;
+	/** Owned release file for the `holdToolsList` barrier (only meaningful with that option). */
+	toolsListHoldRelease: string;
 	/** Under-scratch executor artifact dir (settlement bootstrap root; only used by executorToolCatalog options). */
 	executorArtifactDir: string;
 }
@@ -462,6 +468,22 @@ export interface NativeMcpFixtureOptions {
 	wrapperDefault?: boolean;
 	/** Start with an empty project mcpServers object instead of the default fixture server. Default false. */
 	noMcpServers?: boolean;
+	/**
+	 * Issue #1014: hold the fixture server's `tools/list` response (the server
+	 * connects and initializes normally but advertises no tools) until
+	 * {@link NativeMcpFixture.releaseToolsListHold} writes the owned release
+	 * file. On Pi 1.10+ this puts the server's tool namespace into the real
+	 * pending-namespace state at script start; older hosts simply see a
+	 * server whose tools register late. Bounded inside the server (120s).
+	 */
+	holdToolsList?: boolean;
+	/**
+	 * Issue #1014: register the probe's `prgPendingWitness` tool, a script-
+	 * callable marker whose probe-journal entry proves that a codemode
+	 * script's first nested statement ran before a held namespace released.
+	 * Off by default so existing consumers' registry inventories stay unchanged.
+	 */
+	witnessTool?: boolean;
 	/**
 	 * Written to `<scratch agent dir>/settings.json` before spawn, so a run can
 	 * exercise real user-level Pi settings (for example toggling the builtin
@@ -838,6 +860,16 @@ export class NativeMcpFixture {
 	}
 
 	/**
+	 * Release the owned `tools/list` barrier of a `holdToolsList` launch: the
+	 * fixture server answers tools/list, Pi registers the tools, and the
+	 * pending namespace stops being pending (Pi 1.10+).
+	 */
+	async releaseToolsListHold(): Promise<void> {
+		if (!this.options.holdToolsList) throw new Error("releaseToolsListHold() requires the holdToolsList option");
+		await writeFile(this.paths.toolsListHoldRelease, `${JSON.stringify({ released: true })}\n`, "utf8");
+	}
+
+	/**
 	 * Flip `enabled` for the fixture server in the trusted project `mcp.json`
 	 * (the native config seam; Pi re-reads it on every session start).
 	 */
@@ -945,6 +977,7 @@ export class NativeMcpFixture {
 			probeDump: join(controlDir, "probe-dump.json"),
 			probeJournal: join(controlDir, "probe-journal.jsonl"),
 			rpcJournal: join(scratch, "rpc-journal.jsonl"),
+			toolsListHoldRelease: join(controlDir, "tools-list-hold-release.json"),
 			executorArtifactDir: join(scratch, "executor-artifacts"),
 		};
 		for (const dir of [project, join(project, ".pi"), piAgentDir, sessionsDir, controlDir]) {
@@ -972,7 +1005,7 @@ export class NativeMcpFixture {
 		this.paths = paths;
 	}
 
-	private serverEntryConfig(paths: Pick<NativeMcpFixturePaths, "serverEntry" | "eventLog" | "controlFile" | "generationFile" | "counterFile">, exposure: FixtureServerExposure): Record<string, unknown> {
+	private serverEntryConfig(paths: Pick<NativeMcpFixturePaths, "serverEntry" | "eventLog" | "controlFile" | "generationFile" | "counterFile" | "toolsListHoldRelease">, exposure: FixtureServerExposure): Record<string, unknown> {
 		const common = {
 			command: process.execPath,
 			args: [paths.serverEntry],
@@ -985,6 +1018,9 @@ export class NativeMcpFixture {
 				PRG_FIXTURE_COUNTER_FILE: paths.counterFile,
 				...(this.options.scriptOnlyEchoSchema ? { PRG_FIXTURE_SCRIPT_ONLY_ECHO_SCHEMA: "1" } : {}),
 				...(this.options.rotateEchoSchema ? { PRG_FIXTURE_ROTATE_ECHO_SCHEMA: "1" } : {}),
+				...(this.options.holdToolsList
+					? { PRG_FIXTURE_HOLD_METHOD: "tools-list", PRG_FIXTURE_HOLD_RELEASE_FILE: paths.toolsListHoldRelease }
+					: {}),
 			},
 		};
 		return exposure === "codemode" ? common : { ...common, exposure };
@@ -1080,6 +1116,7 @@ export class NativeMcpFixture {
 		childEnv.PRG_FIXTURE_STATE_DIR = dirname(this.paths.controlFile);
 		if (this.options.autoModel === false) childEnv.PRG_FIXTURE_NO_AUTO_MODEL = "1";
 		if (this.options.nestedRelay === true) childEnv.PRG_FIXTURE_NESTED_RELAY = "1";
+		if (this.options.witnessTool === true) childEnv.PRG_FIXTURE_PENDING_WITNESS = "1";
 		if (this.options.wrapperDefault === true) childEnv.PI_REVIEW_GATE_CODEMODE_DEFAULT = "1";
 		if (executorLaunch) {
 			// Role + fixed catalog exactly like the production executorEnv (hermetic

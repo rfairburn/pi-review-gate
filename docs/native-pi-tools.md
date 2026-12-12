@@ -24,10 +24,10 @@ mechanics; the semantics originate with
   The startup loadout includes eligible codemode. The same scoped deny rules as
   for `edit` apply: `tools.topLevelDeny` blocks primary calls, and
   `tools.executorDeny` withholds it from newly admitted executor catalogs.
-  Stock Pi 1.9.1 MCP can still advertise a registered codemode wrapper it
+  Stock Pi MCP can still advertise a registered codemode wrapper it
   auto-enables for an MCP server. This does not override a Review Gate denial:
   the call is blocked before the script runs.
-- **Stock codemode is not a read-only wrapper.** Pi 1.9.1 can save images,
+- **Stock codemode is not a read-only wrapper.** Pi can save images,
   spill long output to disk, or append script state to the session without
   invoking another tool. Disabling write-capable nested tools alone does not
   make codemode read-only; research leaves the wrapper itself off.
@@ -345,6 +345,16 @@ authorization, permission, and liveness guard still applies to them. See
 [Tool protection](tool-protection.md).
 
 ## Codemode calls inside the gate
+
+In [Pi 1.10.0](https://github.com/earendil-works/pi/releases/tag/v1.10.0),
+native codemode's `reachesTools` returns no target names. Codemode no longer
+waits for MCP before running the script; only a call or lookup that names a
+pending namespace waits for it. Pi declares those namespaces for connecting
+codemode/deferred MCP servers; extensions that register their own tools later
+can use Pi's `registerPendingNamespace` API. A pending namespace is not a tool
+registration or a grant. Review Gate reconciles tools from the live registry
+and checks each actual call. Its own `tool_search` still declares
+`reachesTools: () => "all"` for Pi's MCP discovery and readiness handshake.
 
 A script's `tools.<name>(...)` call is a native Pi tool call through the same
 `tool_call`/`tool_result` hooks as model-issued calls, correlated to its parent:

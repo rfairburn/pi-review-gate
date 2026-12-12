@@ -57,7 +57,7 @@ export interface GitCheckpointLoadOutcome {
  *    over a newer same-base arm (`pin_generation_mismatch`).
  *
  * On success the full record is returned in memory only; pass the returned
- * `encoded` to `restoreGitCheckpoint` / `compareToGitCheckpoint`.
+ * `encoded` to `compareToGitCheckpoint`.
  */
 export async function loadGitCheckpoint(
   root: string,
@@ -202,9 +202,10 @@ export async function loadGitCheckpoint(
     // A stale record directory can survive a release (the scratch removal is
     // best effort, and a crash between the ref delete and the rm leaves it);
     // after a same-base re-arm the old descriptor would otherwise pass every
-    // earlier gate — its data is intact and digest-valid — and restore an
-    // older snapshot over the newer arm's state. Missing/expired proof
-    // fails closed; bounded manual recovery applies as for release.
+    // earlier gate — its data is intact and digest-valid — and be treated as
+    // the current arm although it describes an older snapshot. Missing or
+    // expired proof fails closed; bounded manual recovery applies as for
+    // release.
     const genCheck = await verifyPinGeneration(gitPath, repo.root, record.ref, valid.armId, spec);
     if (genCheck !== undefined) return genCheck;
     throwIfAborted(spec.signal);

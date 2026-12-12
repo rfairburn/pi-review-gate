@@ -1,7 +1,7 @@
 /**
  * #233: checkpoint contract types (extracted from git-checkpoint.ts).
- * Options and fault hooks plus the report shapes returned by restore and the
- * comparison operations. Leaf module: no internal imports.
+ * Options and fault hooks plus the report shapes returned by the comparison
+ * operations. Leaf module: no internal imports.
  */
 
 // ── Options ──────────────────────────────────────────────────────────────────
@@ -41,31 +41,6 @@ export interface GitCheckpointOptions {
   maxUntrackedBytes?: number;
   signal?: AbortSignal;
   faultHooks?: GitCheckpointFaultHooks;
-}
-
-export interface GitCheckpointRestoreReport {
-  /** Tree object id of the armed index state (base + staged patch). */
-  armedIndexTree: string;
-  /** Tree object id of the armed worktree state (armed index + unstaged patch). */
-  armedWorktreeTree: string;
-  /** Tracked paths that were written or deleted to converge on the armed state. */
-  materializedPaths: string[];
-  /** Baseline untracked paths that had to be recreated or rewritten. */
-  untrackedRestored: string[];
-  /** Baseline untracked paths verified unchanged by stat identity (no read). */
-  untrackedVerified: number;
-  /**
-   * Non-ignored untracked paths present after restore that were not part of
-   * the baseline. Reported, never deleted — exactness of the OLD state does
-   * not license destroying newer data.
-   */
-  leftBehind: string[];
-  /**
-   * Owned scratch directory retained until release; holds `index-backup`,
-   * a byte copy of the live index from before the atomic swap, so a restore
-   * can be reversed manually if ever needed.
-   */
-  scratchDir: string;
 }
 
 export interface GitCheckpointTrackedChange {

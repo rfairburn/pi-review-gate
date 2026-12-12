@@ -7,14 +7,14 @@
 
 import { constants, type Stats } from "node:fs";
 import { lstat, mkdtemp, open, rm } from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 
 import { GitCheckpointError, SettledGitRefusal, fsCodeOf, messageOf } from "./errors";
 import { sameStatIdentity, statIdentityOf } from "./record";
 import { runGit, runGitWithInput, type GitRunSpec } from "./run-git";
 import type { ResolvedRepo } from "./audit";
 
-/** Cap for a single blob materialized during restore/compare. */
+/** Cap for a single blob materialized during comparison. */
 export const MAX_BLOB_BYTES = 512 * 1024 * 1024;
 
 /**
@@ -27,10 +27,10 @@ export async function assertContainedParents(root: string, absolute: string): Pr
   const rel = relative(root, absolute);
   // Only genuine parent traversal is refused: a top-level name that merely
   // begins with dots ("..env", "...") is legal and stays contained.
-  if (rel.length === 0 || isAbsolute(rel) || rel === ".." || rel.startsWith("../")) {
+  if (rel.length === 0 || isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) {
     throw new GitCheckpointError(`path ${absolute} escapes the repository root`, "restore_path_conflict");
   }
-  const parts = rel.split("/");
+  const parts = rel.split(sep);
   let prefix = root;
   for (let i = 0; i < parts.length - 1; i++) {
     prefix = join(prefix, parts[i]!);

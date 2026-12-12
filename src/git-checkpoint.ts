@@ -33,13 +33,12 @@
  * lands and fully reverts inside the capture window is undetectable (a
  * documented residual limit, like any snapshot).
  *
- * Reconstruction (restore/compare) uses Git's own patch/apply against an
+ * Reconstruction (comparison) uses Git's own patch/apply against an
  * ALTERNATE temporary index in owned scratch under the git directory — the
- * live index is never written incrementally. Restore materializes only the
- * paths that actually deviate from the armed state (lazy changed-content
- * materialization: clean tracked files are never read), then places the
- * reconstructed armed index with a single atomic rename after backing up the
- * current one into the owned scratch directory.
+ * live index is never written incrementally. Comparison materializes only
+ * the paths that actually deviate from the armed state (lazy changed-content
+ * materialization: clean tracked files are never read); no operation writes
+ * the live index or replaces worktree content.
  *
  * Fail-closed contract: every Git uncertainty is refused with an explicit
  * reason rather than producing a silent gap — external diff/textconv/filter
@@ -95,15 +94,15 @@
  * on the load side: a record directory that survived an interrupted release
  * (best-effort scratch removal, or a crash between the ref delete and the rm)
  * cannot be loaded after a same-base re-arm — the pin's current owner must be
- * this arm (`pin_generation_mismatch`). `restoreGitCheckpoint` and
- * `compareToGitCheckpoint` apply it before acting on ANY record (including
- * caller-persisted ones), so persisting the `encoded` record instead of the
- * descriptor cannot bypass the gate. A failed arm's cleanup deletes its
+ * this arm (`pin_generation_mismatch`). `compareToGitCheckpoint` applies it
+ * before acting on ANY record (including caller-persisted ones), so
+ * persisting the `encoded` record instead of the descriptor cannot bypass
+ * the gate. A failed arm's cleanup deletes its
  * pin only while THIS generation still owns it: a base-only CAS would also
  * match a newer generation that recreated the same pin at the same commit,
  * stripping GC protection from a live checkpoint. If the reflog proof has
  * been expired or removed, release fails closed with `release_owner_stale`
- * and load/restore/compare with `pin_generation_mismatch`; bounded manual
+ * and load/compare with `pin_generation_mismatch`; bounded manual
  * recovery is an operator verifying ownership out-of-band and deleting only
  * this window's
  * owned ref (`git update-ref -d <ref> <expectedBase>`) and its owned scratch
@@ -138,7 +137,7 @@
  * Directory fsync `EPERM` is best-effort on Windows; other sync errors remain
  * strict. This module is self-contained (node builtins only) and exposes:
  * `armGitCheckpoint`, `loadGitCheckpoint`, `verifyGitCheckpointPin`,
- * `restoreGitCheckpoint`, `compareToGitCheckpoint`, `compareGitCheckpoints`,
+ * `compareToGitCheckpoint`, `compareGitCheckpoints`,
  * `releaseGitCheckpointPin`, `advanceGitCheckpoint`, plus record and
  * descriptor encode/decode.
  */
@@ -149,7 +148,7 @@
  * identity validation, hardened Git execution, repository resolution and
  * safety audit, capture primitives, durable record publication, pin
  * ownership/verification, armed tree reconstruction, worktree content access,
- * and the arm/load/advance/restore/live-compare/frozen-compare/release
+ * and the arm/load/advance/live-compare/frozen-compare/release
  * operations. Those modules are internal: they are not a documented public
  * API and must not be imported by consumers or tests. This file is the stable
  * public facade and re-exports exactly the values listed above — no more, no
@@ -167,7 +166,6 @@ export type {
   GitCheckpointComparisonReport,
   GitCheckpointFaultHooks,
   GitCheckpointOptions,
-  GitCheckpointRestoreReport,
   GitCheckpointTrackedChange,
   GitCheckpointUntrackedChange,
   GitCheckpointUntrackedState,
@@ -200,7 +198,6 @@ export type { GitCheckpointLoadOutcome } from "./checkpoint/load";
 export { loadGitCheckpoint } from "./checkpoint/load";
 export type { GitCheckpointAdvanceOutcome } from "./checkpoint/advance";
 export { advanceGitCheckpoint } from "./checkpoint/advance";
-export { restoreGitCheckpoint } from "./checkpoint/restore";
 export { compareToGitCheckpoint } from "./checkpoint/compare";
 export { compareGitCheckpoints } from "./checkpoint/frozen-compare";
 export type { GitCheckpointReleaseOptions } from "./checkpoint/release";

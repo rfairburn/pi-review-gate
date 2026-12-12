@@ -273,8 +273,8 @@ export async function captureUntrackedEntry(
     }
     // readlink decodes target bytes as UTF-8 (lossy): an invalid sequence
     // becomes U+FFFD and cannot be written back byte-for-byte. Refuse it
-    // instead of storing a mangled target that restore would reproduce
-    // while still reporting ok.
+    // instead of storing a mangled target that strict record reload would
+    // still accept as byte-exact.
     if (target.includes("\uFFFD")) {
       throw new GitCheckpointError(
         `untracked symlink ${path} has a target that is not valid UTF-8; its bytes cannot be preserved`,

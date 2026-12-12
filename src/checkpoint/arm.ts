@@ -170,8 +170,8 @@ export interface GitCheckpointArmOutcome {
   /**
    * Encoded durable record — already published atomically in this arm's
    * owned scratch directory; kept for callers that persist it themselves.
-   * restore/compare verify the pin's generation proof against this record's
-   * armId before acting on it, so a persisted record can never be applied
+   * compare verifies the pin's generation proof against this record's armId
+   * before acting on it, so a persisted record can never be applied
    * over a newer same-base arm; the descriptor remains the compact artifact
    * for fresh-process reloads.
    */

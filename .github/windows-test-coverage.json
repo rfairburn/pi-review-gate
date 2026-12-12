@@ -413,9 +413,19 @@
       "triage": "c",
       "reason": "Symlink cases skip on win32 (\"symlink permissions vary on Windows\"); the rest is portable (USERPROFILE is fixture plumbing)."
     },
+    "tests/git-checkpoint-guard.test.ts": {
+      "triage": "a",
+      "reason": "The containment guard's parent-traversal refusal is exercised against real host-separator relative paths, and the redirected-parent-directory case plants a real junction with an absolute target on native Windows (a directory symlink elsewhere), so the guard's native reparse-point behavior needs a real runner. The whole file is scheduled.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ]
+    },
     "tests/git-checkpoint.test.ts": {
       "triage": "a",
-      "reason": "5 native-Windows cases (skip !== win32 at L223, 232, 247, 3581, 3604): fsync EPERM, unborn repo, NTFS lstat/fstat dev mismatch. The existing --test-name-pattern=\"native Windows Git checkpoint\" matches all 5.",
+      "reason": "5 native-Windows cases (skip !== win32): fsync EPERM, unborn repo, NTFS lstat/fstat dev mismatch. The existing --test-name-pattern=\"native Windows Git checkpoint\" matches all 5.",
       "invocations": [
         {
           "job": "ci.yml#windows-launcher",

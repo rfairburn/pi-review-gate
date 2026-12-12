@@ -632,6 +632,12 @@ jobs:
       # checkpoint …" regression runs natively on this Node version too.
       - name: Windows Git checkpoint native smoke (Node 24)
         run: node --test --test-name-pattern="native Windows Git checkpoint" dist-test/tests/git-checkpoint.test.js
+      # #833: the shared containment guard's host-separator traversal refusal
+      # and its owned redirected-parent-directory case (a real absolute-target
+      # junction on this host, a symlink elsewhere) run natively. The scratch
+      # wrapper owns the fixture's temporary roots and removes only those.
+      - name: Windows Git checkpoint containment guard regressions (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/git-checkpoint-guard.test.js
       - name: Windows raw checkpoint regressions (Node 24)
         run: node --test dist-test/tests/review-checkpoint-windows.test.js dist-test/tests/review-checkpoint-session-storage.test.js
       - name: Windows exact source identity regressions (Node 24)

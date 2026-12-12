@@ -22,7 +22,6 @@ import {
   GitCheckpointError,
   isStrictBase64,
   loadGitCheckpoint,
-  restoreGitCheckpoint,
   releaseGitCheckpointPin,
   verifyGitCheckpointPin,
   type GitCheckpointDescriptor,
@@ -390,73 +389,7 @@ test("native Windows Git checkpoint arms and reloads after a new untracked file"
   }
 });
 
-test("restore exactly reconstructs staged, unstaged, and untracked state", async () => {
-  const repo = await initRepo();
-  await writeFile(join(repo, "f1.txt"), "one\n");
-  await writeFile(join(repo, "f2.bin"), randomBytes(64 * 1024));
-  // log.txt is tracked first, then ignored (tracked-but-ignored).
-  await writeFile(join(repo, "log.txt"), "log v1\n");
-  await git(repo, "add", ".");
-  await git(repo, "commit", "-q", "-m", "base files");
-  await writeFile(join(repo, ".gitignore"), "secret*\nlog.txt\n");
-  await commitAll(repo, "ignore rules");
-
-  // Armed state: staged f1 change, unstaged f1+f2+log changes, untracked notes.
-  const armedF1 = "one\nstaged\nunstaged\n";
-  const armedF2 = randomBytes(64 * 1024);
-  const armedLog = "log v2\n";
-  await writeFile(join(repo, "f1.txt"), "one\nstaged\n");
-  await git(repo, "add", "f1.txt");
-  await writeFile(join(repo, "f1.txt"), armedF1);
-  await writeFile(join(repo, "f2.bin"), armedF2);
-  await writeFile(join(repo, "log.txt"), armedLog);
-  await mkdir(join(repo, "sub/dir"), { recursive: true });
-  await writeFile(join(repo, "sub/dir/deep.txt"), "deep untracked\n");
-  await writeFile(join(repo, "notes.txt"), "note base\n");
-  await writeFile(join(repo, "secret.txt"), "secret base\n");
-
-  const arm = await armGitCheckpoint(repo, "window-restore");
-  assert.equal(arm.status, "ok");
-  if (arm.status !== "ok") return;
-  const encoded = arm.value.encoded;
-
-  // Reference patches captured with plain git at arm time.
-  const stagedRef = await git(repo, "diff", "--cached", "--binary");
-  const unstagedRef = await git(repo, "diff", "--binary");
-
-  // Destroy everything: worktree, index, and the ignored file.
-  await writeFile(join(repo, "f1.txt"), "destroyed\n");
-  await writeFile(join(repo, "f2.bin"), Buffer.alloc(64 * 1024));
-  await writeFile(join(repo, "log.txt"), "log v3\n");
-  await writeFile(join(repo, "notes.txt"), "note destroyed\n");
-  await rm(join(repo, "sub/dir/deep.txt"));
-  await writeFile(join(repo, "secret.txt"), "secret changed\n");
-  await writeFile(join(repo, "newfile.txt"), "newer data\n");
-  await git(repo, "reset", "-q"); // index back to HEAD
-
-  const result = await restoreGitCheckpoint(repo, encoded);
-  assert.equal(result.status, "ok", result.status === "failed" || result.status === "unsupported" ? result.detail : "");
-  if (result.status !== "ok") return;
-  const report = result.value;
-
-  assert.equal(await readFile(join(repo, "f1.txt"), "utf8"), armedF1);
-  assert.deepEqual(await readFile(join(repo, "f2.bin")), armedF2);
-  assert.equal(await readFile(join(repo, "log.txt"), "utf8"), armedLog);
-  assert.equal(await readFile(join(repo, "notes.txt"), "utf8"), "note base\n");
-  assert.equal(await readFile(join(repo, "sub/dir/deep.txt"), "utf8"), "deep untracked\n");
-  // Ignored untracked content is never touched and never reported.
-  assert.equal(await readFile(join(repo, "secret.txt"), "utf8"), "secret changed\n");
-  assert.ok(!report.leftBehind.includes("secret.txt"));
-  // Newer non-ignored untracked data is preserved and reported.
-  assert.equal(await readFile(join(repo, "newfile.txt"), "utf8"), "newer data\n");
-  assert.deepEqual(report.leftBehind, ["newfile.txt"]);
-
-  // Index and worktree converged exactly on the armed state.
-  assert.equal(await git(repo, "diff", "--cached", "--binary"), stagedRef);
-  assert.equal(await git(repo, "diff", "--binary"), unstagedRef);
-});
-
-test("restore works after HEAD moves, gc --prune=now, and a fresh process", async () => {
+test("the pin keeps the armed base alive after HEAD moves, gc --prune=now, and a fresh process", async () => {
   const repo = await initRepo();
   await writeFile(join(repo, "f1.txt"), "one\n");
   await commitAll(repo, "base f1");
@@ -472,22 +405,29 @@ test("restore works after HEAD moves, gc --prune=now, and a fresh process", asyn
   const recordFile = join(await mkTmp(), "record.json");
   await writeFile(recordFile, arm.value.encoded);
   const base = arm.value.record.base;
+  // Independent capture oracle: each recorded patch half must equal the
+  // fixture's own reference Git diff for the armed state.
+  assert.equal(Buffer.from(arm.value.record.stagedPatchB64, "base64").toString("utf8"), await git(repo, "diff", "--cached", "--binary", base));
+  assert.equal(Buffer.from(arm.value.record.unstagedPatchB64, "base64").toString("utf8"), await git(repo, "diff", "--binary"));
 
   // Move HEAD forward and run an aggressive GC. The owned pin ref must keep
-  // the baseline commit alive.
+  // the baseline commit alive. Commit ONLY f1.txt so the untracked
+  // baseline stays untracked and the fresh-process expectations hold.
   await writeFile(join(repo, "f1.txt"), "moved\n");
-  await commitAll(repo, "move head");
+  await git(repo, "commit", "--only", "-q", "-m", "move head", "--", "f1.txt");
   assert.notEqual(await headOid(repo), base);
   await git(repo, "gc", "--prune=now", "-q");
   const baseStillPresent = await gitTolerant(repo, "cat-file", "-e", `${base}^{commit}`);
   assert.equal(baseStillPresent.code, 0, "pin ref failed to keep the base commit alive through gc");
 
-  // Destroy the worktree and index.
-  await writeFile(join(repo, "f1.txt"), "destroyed\n");
-  await rm(join(repo, "notes.txt"));
-  await git(repo, "reset", "-q");
+  // Drift the untracked baseline so the fresh-process comparison has an
+  // untracked delta whose old side can only come from the persisted record.
+  await writeFile(join(repo, "notes.txt"), "newer notes\n");
 
-  // Restore from a FRESH node process using only the durable record file.
+  // Verify from a FRESH node process using only the durable record file:
+  // the persisted record must still pass the pin and generation gates and
+  // reconstruct the exact armed baseline bytes in its comparison — the
+  // checkpoint is usable after the restart, not merely decodable.
   const modulePath = join(__dirname, "..", "src", "git-checkpoint.js");
   const resultFile = join(await mkTmp(), "result.json");
   const childScript = [
@@ -495,9 +435,13 @@ test("restore works after HEAD moves, gc --prune=now, and a fresh process", asyn
     "const fs = require('fs');",
     "(async () => {",
     "  const encoded = fs.readFileSync(process.argv[2], 'utf8');",
-    "  const res = await m.restoreGitCheckpoint(process.argv[3], encoded);",
-    "  fs.writeFileSync(process.argv[4], JSON.stringify(res.status === 'ok' ? { ok: true } : res));",
-    "  process.exit(res.status === 'ok' ? 0 : 1);",
+    "  const cmp = await m.compareToGitCheckpoint(process.argv[3], encoded, {}, true);",
+    "  if (cmp.status !== 'ok') { fs.writeFileSync(process.argv[4], JSON.stringify(cmp)); process.exit(1); }",
+    "  fs.writeFileSync(process.argv[4], JSON.stringify({",
+    "    ok: true,",
+    "    tracked: cmp.value.trackedChanges.map((c) => ({ path: c.path, oldBytes: c.oldBytes ? Buffer.from(c.oldBytes).toString('base64') : null })),",
+    "    untracked: cmp.value.untrackedChanges.map((c) => ({ path: c.path, change: c.change, oldContent: c.old && c.old.content ? Buffer.from(c.old.content).toString('base64') : null })),",
+    "  }));",
     "})().catch((e) => { console.error(e); process.exit(2); });",
   ].join("\n");
   let childCode = 0;
@@ -507,18 +451,31 @@ test("restore works after HEAD moves, gc --prune=now, and a fresh process", asyn
     const err = error as { code?: number | string };
     childCode = typeof err.code === "number" ? err.code : 1;
   }
-  assert.equal(childCode, 0, `fresh-process restore failed: ${await readFile(resultFile, "utf8").catch(() => "?")}`);
+  assert.equal(childCode, 0, `fresh-process record comparison failed: ${await readFile(resultFile, "utf8").catch(() => "?")}`);
 
-  // Exact reconstruction in the parent process.
-  assert.equal(await readFile(join(repo, "f1.txt"), "utf8"), armedF1);
-  assert.equal(await readFile(join(repo, "notes.txt"), "utf8"), "untracked baseline\n");
-  const stagedAfter = await git(repo, "diff", "--cached", "--binary");
-  assert.match(stagedAfter, /f1\.txt/);
-  const unstagedAfter = await git(repo, "diff", "--binary");
-  assert.match(unstagedAfter, /f1\.txt/);
+  // The persisted checkpoint still reconstructs its exact baseline after
+  // the HEAD move and aggressive GC: the comparison's old side —
+  // materialized only from the record's patches and the pinned base —
+  // matches the armed bytes, tracked and untracked alike.
+  const reloaded = JSON.parse(await readFile(resultFile, "utf8")) as {
+    ok: boolean;
+    tracked: Array<{ path: string; oldBytes: string | null }>;
+    untracked: Array<{ path: string; change: string; oldContent: string | null }>;
+  };
+  assert.equal(reloaded.ok, true);
+  assert.deepEqual(
+    reloaded.tracked.map((change) => [change.path, change.oldBytes === null ? null : Buffer.from(change.oldBytes, "base64").toString("utf8")]),
+    [["f1.txt", armedF1]],
+    "the persisted record reconstructs the exact armed tracked bytes",
+  );
+  assert.deepEqual(
+    reloaded.untracked.map((entry) => [entry.path, entry.change, entry.oldContent === null ? null : Buffer.from(entry.oldContent, "base64").toString("utf8")]),
+    [["notes.txt", "modified", "untracked baseline\n"]],
+    "the persisted record retains the exact untracked baseline bytes",
+  );
 });
 
-test("restore reconstructs staged and unstaged deletions", async () => {
+test("staged and unstaged deletions are captured as the armed baseline", async () => {
   const repo = await initRepo();
   await writeFile(join(repo, "keep.txt"), "keep\n");
   await writeFile(join(repo, "del-staged.txt"), "staged delete\n");
@@ -530,70 +487,67 @@ test("restore reconstructs staged and unstaged deletions", async () => {
   // Unstaged deletion: removed from worktree only.
   await rm(join(repo, "del-unstaged.txt"));
 
-  const arm = await armGitCheckpoint(repo, "window-delete");
+  const arm = await armGitCheckpoint(repo, "window-delete-capture");
   assert.equal(arm.status, "ok");
   if (arm.status !== "ok") return;
-  // The staged-deleted file is untracked from Git's view and must be captured.
-  assert.ok(arm.value.record.untracked.some((e) => e.path === "del-staged.txt"));
 
-  // Destroy: different content everywhere, index reset.
-  await writeFile(join(repo, "keep.txt"), "destroyed\n");
-  await writeFile(join(repo, "del-staged.txt"), "wrong\n");
-  await writeFile(join(repo, "del-unstaged.txt"), "wrong\n");
-  await git(repo, "reset", "-q");
-
-  const result = await restoreGitCheckpoint(repo, arm.value.encoded);
-  assert.equal(result.status, "ok");
-  if (result.status !== "ok") return;
-
-  assert.equal(await readFile(join(repo, "keep.txt"), "utf8"), "keep\n");
-  // Staged delete: the worktree file is part of the armed state (captured as
-  // untracked at arm) and comes back with its exact bytes.
-  assert.equal(await readFile(join(repo, "del-staged.txt"), "utf8"), "staged delete\n");
-  // Unstaged delete: the deletion IS the armed worktree state — the file must
-  // stay gone while the index keeps the entry.
-  await assert.rejects(lstat(join(repo, "del-unstaged.txt")));
-  const lsFiles = (await git(repo, "ls-files", "-z")).split("\0").filter(Boolean).sort();
-  assert.ok(!lsFiles.includes("del-staged.txt"));
-  assert.ok(lsFiles.includes("del-unstaged.txt"));
+  // The staged-deleted file is untracked from Git's view and must be
+  // captured with its exact bytes.
+  const stagedEntry = arm.value.record.untracked.find((entry) => entry.path === "del-staged.txt");
+  assert.ok(stagedEntry, "the staged-deleted file must be captured as untracked");
+  assert.equal(Buffer.from(stagedEntry.contentB64 ?? "", "base64").toString("utf8"), "staged delete\n");
+  // The unstaged deletion is a distinct split: NOT an untracked capture —
+  // its index entry is the baseline and the worktree removal lands in the
+  // unstaged patch, while the staged removal lands in the staged patch.
+  assert.ok(!arm.value.record.untracked.some((entry) => entry.path === "del-unstaged.txt"),
+    "the unstaged deletion must not be captured as untracked");
+  const staged = Buffer.from(arm.value.record.stagedPatchB64, "base64").toString("utf8");
+  assert.equal(staged, await git(repo, "diff", "--cached", "--binary", arm.value.record.base),
+    "the staged patch equals the reference staged diff — the staged removal, not an empty file");
+  const unstaged = Buffer.from(arm.value.record.unstagedPatchB64, "base64").toString("utf8");
+  assert.equal(unstaged, await git(repo, "diff", "--binary"),
+    "the unstaged patch equals the reference worktree diff — the worktree removal");
 });
 
-test("restore reconstructs staged and worktree-only renames", async () => {
+test("tracked and untracked symlink targets are captured exactly", async () => {
   const repo = await initRepo();
-  await writeFile(join(repo, "old-name.txt"), "rename me\n");
-  await writeFile(join(repo, "b.txt"), "worktree rename source\n");
-  await commitAll(repo, "pre-rename");
+  await writeFile(join(repo, "t1.txt"), "target one\n");
+  await writeFile(join(repo, "t2.txt"), "target two\n");
+  await git(repo, "add", "t1.txt", "t2.txt");
+  await git(repo, "commit", "-q", "-m", "targets");
+  await symlink("t1.txt", join(repo, "link1"));
+  await git(repo, "add", "link1");
+  await git(repo, "commit", "-q", "-m", "symlink");
 
-  // Staged rename.
-  await git(repo, "mv", "old-name.txt", "new-name.txt");
-  // Worktree rename: staged in the index, then unstaged for b.txt so the
-  // worktree keeps c.txt while b.txt is an unstaged deletion.
-  await git(repo, "mv", "b.txt", "c.txt");
-  await git(repo, "reset", "-q", "--", "b.txt");
+  // Unstaged retarget of the tracked symlink.
+  await rm(join(repo, "link1"));
+  await symlink("t2.txt", join(repo, "link1"));
+  // Untracked symlink.
+  await writeFile(join(repo, "notes.txt"), "untracked baseline\n");
+  await symlink("notes.txt", join(repo, "u-link"));
 
-  const arm = await armGitCheckpoint(repo, "window-rename");
+  const arm = await armGitCheckpoint(repo, "window-symlink-capture");
   assert.equal(arm.status, "ok");
   if (arm.status !== "ok") return;
 
-  // Destroy.
-  await rm(join(repo, "new-name.txt"));
-  await rm(join(repo, "c.txt"));
-  await writeFile(join(repo, "old-name.txt"), "resurrected wrongly\n");
-  await git(repo, "reset", "-q");
-
-  const result = await restoreGitCheckpoint(repo, arm.value.encoded);
-  assert.equal(result.status, "ok");
-  if (result.status !== "ok") return;
-
-  assert.equal(await readFile(join(repo, "new-name.txt"), "utf8"), "rename me\n");
-  await assert.rejects(lstat(join(repo, "old-name.txt")));
-  // c.txt was staged-added while b.txt stayed in the index but left the
-  // worktree: after restore c.txt is back with exact bytes and b.txt is gone.
-  assert.equal(await readFile(join(repo, "c.txt"), "utf8"), "worktree rename source\n");
-  await assert.rejects(lstat(join(repo, "b.txt")));
+  // The untracked symlink is captured with its kind and exact target.
+  const uLinkEntry = arm.value.record.untracked.find((entry) => entry.path === "u-link");
+  assert.equal(uLinkEntry?.kind, "symlink");
+  assert.equal(uLinkEntry?.target, "notes.txt");
+  // The tracked retarget is captured as the unstaged symlink delta: the
+  // staged patch is empty, and the content-enabled comparison reconstructs
+  // the armed target from the record while the live index still holds the
+  // committed target.
+  assert.equal(arm.value.record.stagedPatchB64, "");
+  const compared = await compareToGitCheckpoint(repo, arm.value.encoded, {}, true);
+  assert.equal(compared.status, "ok", JSON.stringify(compared));
+  if (compared.status !== "ok") return;
+  const trackedLink = compared.value.trackedChanges.find((change) => change.path === "link1");
+  assert.equal(trackedLink?.oldKind, "symlink");
+  assert.deepEqual(trackedLink?.oldBytes, Buffer.from("t2.txt"));
 });
 
-test("copied-index racy-clean binary edits survive staged and unstaged capture, restore, and comparison", async () => {
+test("copied-index racy-clean binary edits survive staged and unstaged capture and comparison", async () => {
   const repo = await initRepo();
   const base = Buffer.alloc(4096, 0x11);
   const staged = Buffer.alloc(4096, 0x22);
@@ -641,11 +595,7 @@ test("copied-index racy-clean binary edits survive staged and unstaged capture, 
     assert.equal(racyComparison.value.trackedChanges[0]?.newBytes?.toString("hex"), unstaged.toString("hex"));
   }
   assert.deepEqual(await readFile(indexPath(repo)), beforeIndex);
-  await writeFile(join(repo, "racy.bin"), base);
-  const restored = await restoreGitCheckpoint(repo, armed.value.encoded);
-  assert.equal(restored.status, "ok", JSON.stringify(restored));
-  assert.equal((await readFile(join(repo, "racy.bin"))).toString("hex"), unstaged.toString("hex"));
-  // The restored index is still staged while the worktree is unstaged;
+  // The live index is still staged while the worktree is unstaged;
   // comparison reports that index delta by design, even when worktree bytes
   // match the armed worktree baseline.
   const compared = await compareToGitCheckpoint(repo, armed.value.encoded, {}, true);
@@ -653,6 +603,11 @@ test("copied-index racy-clean binary edits survive staged and unstaged capture, 
   if (compared.status === "ok") {
     assert.deepEqual(compared.value.trackedChanges.map((c) => c.path), ["racy.bin"]);
     assert.equal(compared.value.trackedChanges[0]?.newBytes?.toString("hex"), unstaged.toString("hex"));
+    // The old side is materialized only from the record's patches and the
+    // pinned base: the checkpoint itself holds the exact unstaged bytes,
+    // independent of the live file.
+    assert.deepEqual(compared.value.trackedChanges[0]?.oldBytes, unstaged,
+      "the armed record's worktree baseline holds the exact unstaged binary bytes");
   }
 });
 
@@ -677,129 +632,18 @@ test("stat-identical same-size tracked edits are compared and selectively advanc
   if (loaded.status !== "ok") return;
   assert.deepEqual(await readFile(indexPath(repo)), indexBefore);
   await writeFile(join(repo, "f.txt"), "v3\n");
-  const restored = await restoreGitCheckpoint(repo, loaded.value.encoded);
-  assert.equal(restored.status, "ok", JSON.stringify(restored));
-  assert.equal(await readFile(join(repo, "f.txt"), "utf8"), "v2\n", "selected tracked bytes must be part of the advanced baseline");
-});
-
-test("restore is byte-exact for staged and unstaged binary changes", async () => {
-  const repo = await initRepo();
-  const baseBin = randomBytes(1024 * 1024);
-  await writeFile(join(repo, "big.bin"), baseBin);
-  await commitAll(repo, "binary base");
-
-  // Staged change: flip a chunk in the middle.
-  const stagedBin = Buffer.from(baseBin);
-  stagedBin.fill(0xa5, 512 * 1024, 512 * 1024 + 4096);
-  await writeFile(join(repo, "big.bin"), stagedBin);
-  await git(repo, "add", "big.bin");
-  // Unstaged change: flip a different chunk.
-  const armedBin = Buffer.from(stagedBin);
-  armedBin.fill(0x5a, 64 * 1024, 64 * 1024 + 8192);
-  await writeFile(join(repo, "big.bin"), armedBin);
-  // Large untracked binary.
-  const armedUntrackedBin = randomBytes(512 * 1024);
-  await writeFile(join(repo, "untracked.bin"), armedUntrackedBin);
-
-  const arm = await armGitCheckpoint(repo, "window-binary");
-  assert.equal(arm.status, "ok", arm.status !== "ok" ? arm.detail : "");
-  if (arm.status !== "ok") return;
-
-  // Destroy.
-  await writeFile(join(repo, "big.bin"), Buffer.alloc(1024 * 1024));
-  await rm(join(repo, "untracked.bin"));
-  await git(repo, "reset", "-q");
-
-  const result = await restoreGitCheckpoint(repo, arm.value.encoded);
-  assert.equal(result.status, "ok");
-  if (result.status !== "ok") return;
-
-  assert.deepEqual(await readFile(join(repo, "big.bin")), armedBin);
-  assert.deepEqual(await readFile(join(repo, "untracked.bin")), armedUntrackedBin);
-  // The staged delta is still exactly the staged bytes vs HEAD.
-  const stagedAfter = await git(repo, "diff", "--cached", "--binary");
-  assert.match(stagedAfter, /GIT binary patch/);
-});
-
-test("restore reconstructs worktree and index file modes", async () => {
-  const repo = await initRepo();
-  await writeFile(join(repo, "script.sh"), "#!/bin/sh\necho hi\n");
-  await chmod(join(repo, "script.sh"), 0o755);
-  await git(repo, "add", "script.sh");
-  await writeFile(join(repo, "plain.sh"), "#!/bin/sh\necho plain\n");
-  await git(repo, "add", "plain.sh");
-  await git(repo, "commit", "-q", "-m", "scripts");
-
-  // Staged mode change on plain.sh (644 → 755 in the index only).
-  await git(repo, "update-index", "--chmod=+x", "plain.sh");
-  // Unstaged mode change on script.sh (755 → 644 in the worktree only).
-  await chmod(join(repo, "script.sh"), 0o644);
-
-  const arm = await armGitCheckpoint(repo, "window-mode");
-  assert.equal(arm.status, "ok");
-  if (arm.status !== "ok") return;
-
-  // Destroy content and modes.
-  await writeFile(join(repo, "script.sh"), "wrong\n");
-  await chmod(join(repo, "script.sh"), 0o600);
-  await writeFile(join(repo, "plain.sh"), "wrong\n");
-  await chmod(join(repo, "plain.sh"), 0o644);
-  await git(repo, "reset", "-q");
-
-  const result = await restoreGitCheckpoint(repo, arm.value.encoded);
-  assert.equal(result.status, "ok");
-  if (result.status !== "ok") return;
-
-  // Armed worktree state: both files at 644 (the unstaged mode changes).
-  assert.equal(await readFile(join(repo, "script.sh"), "utf8"), "#!/bin/sh\necho hi\n");
-  assert.equal((await stat(join(repo, "script.sh"))).mode & 0o7777, 0o644);
-  assert.equal(await readFile(join(repo, "plain.sh"), "utf8"), "#!/bin/sh\necho plain\n");
-  assert.equal((await stat(join(repo, "plain.sh"))).mode & 0o7777, 0o644);
-  // Armed index state: both at 755 (script.sh committed +x, plain.sh staged +x).
-  // ls-files -s line format: "<mode> <oid> <stage>\t<path>"
-  const stage = (await git(repo, "ls-files", "-s", "plain.sh", "script.sh")).trim().split("\n");
-  for (const line of stage) {
-    assert.equal(line.split(" ")[0], "100755");
+  // The advanced baseline carries the selected bytes: comparison against
+  // the advanced record reports them as the exact old side, so the
+  // checkpoint — not just the live file — holds v2.
+  const advancedComparison = await compareToGitCheckpoint(repo, loaded.value.encoded, {}, true);
+  assert.equal(advancedComparison.status, "ok", JSON.stringify(advancedComparison));
+  if (advancedComparison.status === "ok") {
+    assert.deepEqual(
+      advancedComparison.value.trackedChanges.map((c) => [c.path, c.oldBytes?.toString(), c.newBytes?.toString()]),
+      [["f.txt", "v2\n", "v3\n"]],
+      "selected tracked bytes must be part of the advanced baseline",
+    );
   }
-});
-
-test("restore reconstructs tracked and untracked symlink targets", async () => {
-  const repo = await initRepo();
-  await writeFile(join(repo, "t1.txt"), "target one\n");
-  await writeFile(join(repo, "t2.txt"), "target two\n");
-  await git(repo, "add", "t1.txt", "t2.txt");
-  await git(repo, "commit", "-q", "-m", "targets");
-  await symlink("t1.txt", join(repo, "link1"));
-  await git(repo, "add", "link1");
-  await git(repo, "commit", "-q", "-m", "symlink");
-
-  // Unstaged retarget of the tracked symlink.
-  await rm(join(repo, "link1"));
-  await symlink("t2.txt", join(repo, "link1"));
-  // Untracked symlink.
-  await writeFile(join(repo, "notes.txt"), "untracked baseline\n");
-  await symlink("notes.txt", join(repo, "u-link"));
-
-  const arm = await armGitCheckpoint(repo, "window-symlink");
-  assert.equal(arm.status, "ok");
-  if (arm.status !== "ok") return;
-  const uLinkEntry = arm.value.record.untracked.find((e) => e.path === "u-link");
-  assert.equal(uLinkEntry?.kind, "symlink");
-  assert.equal(uLinkEntry?.target, "notes.txt");
-
-  // Destroy: retarget both symlinks and break the untracked one.
-  await rm(join(repo, "link1"));
-  await symlink("t1.txt", join(repo, "link1"));
-  await rm(join(repo, "u-link"));
-  await symlink("/nonexistent-target", join(repo, "u-link"));
-
-  const result = await restoreGitCheckpoint(repo, arm.value.encoded);
-  assert.equal(result.status, "ok");
-  if (result.status !== "ok") return;
-
-  // Armed state: link1 retargeted to t2.txt (the unstaged change).
-  assert.equal(await readlink(join(repo, "link1")), "t2.txt");
-  assert.equal(await readlink(join(repo, "u-link")), "notes.txt");
 });
 
 test("malformed, missing, and mismatched pins fail closed without mutation", async () => {
@@ -824,10 +668,10 @@ test("malformed, missing, and mismatched pins fail closed without mutation", asy
     assert.equal(await git(repo, "status", "--porcelain"), before.status);
   };
 
-  // 1. Malformed record (corrupted JSON).
+  // 1. Malformed record (corrupted JSON): refused at the strict decode.
   const before1 = await snapshot();
   const badJson = encoded.slice(0, encoded.length - 2) + "x}";
-  const malformed = await restoreGitCheckpoint(repo, badJson);
+  const malformed = await compareToGitCheckpoint(repo, badJson);
   assert.equal(malformed.status, "failed");
   if (malformed.status === "failed") assert.equal(malformed.reason, "malformed_record");
   await assertUnchanged(before1);
@@ -835,7 +679,7 @@ test("malformed, missing, and mismatched pins fail closed without mutation", asy
   // 2. Valid record whose pin ref was deleted.
   await git(repo, "update-ref", "-d", ref);
   const before2 = await snapshot();
-  const missing = await restoreGitCheckpoint(repo, encoded);
+  const missing = await compareToGitCheckpoint(repo, encoded);
   assert.equal(missing.status, "failed");
   if (missing.status === "failed") assert.equal(missing.reason, "pin_ref_missing");
   await assertUnchanged(before2);
@@ -845,16 +689,11 @@ test("malformed, missing, and mismatched pins fail closed without mutation", asy
   const otherHead = await headOid(repo);
   await git(repo, "update-ref", ref, otherHead);
   const before3 = await snapshot();
-  const mismatch = await restoreGitCheckpoint(repo, encoded);
+  const mismatch = await compareToGitCheckpoint(repo, encoded);
   assert.equal(mismatch.status, "failed");
   if (mismatch.status === "failed") assert.equal(mismatch.reason, "pin_ref_mismatch");
 
-  // compare fails closed on the same conditions.
-  const cmpMissing = await compareToGitCheckpoint(repo, encoded);
-  assert.equal(cmpMissing.status, "failed");
-  if (cmpMissing.status === "failed") assert.equal(cmpMissing.reason, "pin_ref_mismatch");
-
-  // No mutation happened across attempts 3 and the compare.
+  // No mutation happened across any of the refused attempts.
   await assertUnchanged(before3);
 });
 
@@ -1186,7 +1025,7 @@ test("unborn synthetic baselines preserve SHA-256 repositories when supported", 
   assert.equal(released.status, "ok", JSON.stringify(released));
 });
 
-test("unborn staged, unstaged, and untracked state survives reload, first commit, compare, restore, and release", async () => {
+test("unborn staged, unstaged, and untracked state survives reload, first commit, compare, and release", async () => {
   const repo = await mkTmp();
   await git(repo, "init", "-q");
   const trackedPath = join(repo, "tracked.txt");
@@ -1202,10 +1041,15 @@ test("unborn staged, unstaged, and untracked state survives reload, first commit
   const armed = await armGitCheckpoint(repo, "unborn-populated");
   assert.equal(armed.status, "ok", JSON.stringify(armed));
   if (armed.status !== "ok") return;
-  const { record, descriptor, encoded } = armed.value;
+  const { record, descriptor } = armed.value;
   assert.equal(record.base.length, 40);
   assert.ok(Buffer.from(record.stagedPatchB64, "base64").length > 0);
   assert.ok(Buffer.from(record.unstagedPatchB64, "base64").length > 0);
+  // Exact capture: each patch half equals the fixture's own reference Git
+  // diff, so the durable record preserves the complete staged and unstaged
+  // baseline for later reload and comparison.
+  assert.equal(Buffer.from(record.stagedPatchB64, "base64").toString("utf8"), await git(repo, "diff", "--cached", "--binary", record.base));
+  assert.equal(Buffer.from(record.unstagedPatchB64, "base64").toString("utf8"), await git(repo, "diff", "--binary"));
   assert.deepEqual(record.untracked.map((entry) => entry.path), ["untracked.txt"]);
   assert.equal(Buffer.from(record.untracked[0]!.contentB64!, "base64").toString(), "untracked baseline\n");
   assert.deepEqual(await readFile(join(repo, ".git", "HEAD")), headBefore);
@@ -1241,15 +1085,12 @@ test("unborn staged, unstaged, and untracked state survives reload, first commit
     assert.deepEqual(reviewComparison.value.changes.map((change) => change.path), ["tracked.txt"], "review compares net worktree state across the first commit");
   }
 
-  await writeFile(trackedPath, "restore drift\n");
-  const restored = await restoreGitCheckpoint(repo, encoded);
-  assert.equal(restored.status, "ok", JSON.stringify(restored));
-  assert.equal((await git(repo, "rev-parse", "HEAD")).trim(), firstUserCommit, "restore never moves the user's branch");
+  // The user's branch keeps its own HEAD: nothing in the checkpoint
+  // lifecycle moved it, and the durable record still describes the armed
+  // state through its pin.
+  assert.equal((await git(repo, "rev-parse", "HEAD")).trim(), firstUserCommit);
   assert.deepEqual(await readFile(join(repo, ".git", "HEAD")), headBefore);
-  assert.equal(await readFile(trackedPath, "utf8"), "worktree baseline\n");
-  assert.equal((await git(repo, "show", ":tracked.txt")).toString(), "staged baseline\n");
-  assert.equal(await readFile(untrackedPath, "utf8"), "untracked baseline\n");
-  assert.deepEqual((await git(repo, "ls-files")).trim().split("\n"), ["tracked.txt"]);
+  assert.equal((await loadGitCheckpoint(repo, descriptor)).status, "ok");
 
   for (const checkpoint of [descriptor, after.value.descriptor]) {
     const released = await releaseGitCheckpointPin(repo, checkpoint.windowId, {
@@ -1424,7 +1265,46 @@ test("compare reports tracked and untracked deltas lazily", async () => {
   assert.equal(await readFile(join(repo, "f.txt"), "utf8"), "v2\n");
 });
 
-test("compare leaves index bytes untouched and restore backs up the original index", async () => {
+test("compare reports both sides of a rename-shaped deviation", async () => {
+  const repo = await initRepo();
+  await writeFile(join(repo, "p.txt"), "identical bytes\n");
+  await chmod(join(repo, "p.txt"), 0o755);
+  await commitAll(repo, "clean p");
+
+  const arm = await armGitCheckpoint(repo, "window-cmp-renamedge");
+  assert.equal(arm.status, "ok");
+  if (arm.status !== "ok") return;
+
+  // Deviation shaped like a rename: stage a byte-identical copy Q and delete
+  // P from the worktree only. Rename detection would collapse this pair to
+  // the post-image name and drop P from the changed set.
+  await copyFile(join(repo, "p.txt"), join(repo, "q.txt"));
+  await git(repo, "add", "q.txt");
+  await rm(join(repo, "p.txt"));
+
+  const result = await compareToGitCheckpoint(repo, arm.value.encoded, {}, true);
+  assert.equal(result.status, "ok", JSON.stringify(result));
+  if (result.status !== "ok") return;
+
+  // Both sides of the pair stay visible: P is a tracked deletion and Q an
+  // addition, each with its exact bytes — never one rename-collapsed entry.
+  assert.deepEqual(
+    result.value.trackedChanges.map((change) => [change.path, change.status]),
+    [["p.txt", "deleted"], ["q.txt", "added"]],
+  );
+  assert.deepEqual(
+    result.value.trackedChanges.find((change) => change.path === "p.txt")?.oldBytes,
+    Buffer.from("identical bytes\n"),
+    "the deleted side keeps the armed bytes",
+  );
+  assert.deepEqual(
+    result.value.trackedChanges.find((change) => change.path === "q.txt")?.newBytes,
+    Buffer.from("identical bytes\n"),
+    "the added side is reported with its exact bytes",
+  );
+});
+
+test("compare leaves the live index bytes untouched", async () => {
   const repo = await initRepo();
   await writeFile(join(repo, "f.txt"), "base\n");
   await chmod(join(repo, "f.txt"), 0o644);
@@ -1450,13 +1330,6 @@ test("compare leaves index bytes untouched and restore backs up the original ind
     }]);
   }
   assert.deepEqual(await readFile(indexPath(repo)), before, "comparison must not refresh the live index");
-
-  const restored = await restoreGitCheckpoint(repo, armed.value.encoded);
-  assert.equal(restored.status, "ok");
-  if (restored.status !== "ok") return;
-  assert.deepEqual(await readFile(join(restored.value.scratchDir, "index-backup")), before,
-    "restore must back up the original live index bytes before its atomic swap");
-  assert.equal(await readFile(join(repo, "f.txt"), "utf8"), "base\n");
 });
 
 test("parallel comparisons isolate and remove their alternate index copies", async () => {
@@ -2079,126 +1952,6 @@ test("oversized patches fail closed and clean up", async () => {
   assert.ok(scratchGone);
 });
 
-test("restore reports both sides of a rename-shaped deviation", async () => {
-  const repo = await initRepo();
-  await writeFile(join(repo, "p.txt"), "identical bytes\n");
-  await chmod(join(repo, "p.txt"), 0o755);
-  await commitAll(repo, "clean p");
-
-  const arm = await armGitCheckpoint(repo, "window-renamedge");
-  assert.equal(arm.status, "ok");
-  if (arm.status !== "ok") return;
-
-  // Deviation shaped like a rename: stage a byte-identical copy Q and delete
-  // P from the worktree only. Rename detection would collapse this pair to
-  // the post-image name and drop P from the changed set.
-  await copyFile(join(repo, "p.txt"), join(repo, "q.txt"));
-  await git(repo, "add", "q.txt");
-  await rm(join(repo, "p.txt"));
-
-  const result = await restoreGitCheckpoint(repo, arm.value.encoded);
-  assert.equal(result.status, "ok");
-  if (result.status !== "ok") return;
-
-  // P must be re-created with its exact bytes and mode; Q must be removed.
-  assert.equal(await readFile(join(repo, "p.txt"), "utf8"), "identical bytes\n");
-  assert.equal((await stat(join(repo, "p.txt"))).mode & 0o7777, 0o755);
-  await assert.rejects(lstat(join(repo, "q.txt")));
-  // Both sides of the pair were materialized.
-  assert.ok(result.value.materializedPaths.includes("p.txt"), "p.txt missing from materializedPaths");
-  assert.ok(result.value.materializedPaths.includes("q.txt"), "q.txt missing from materializedPaths");
-});
-
-test("leftBehind reports leftovers that the index swap re-tracks", async () => {
-  const repo = await initRepo();
-  await writeFile(join(repo, "p.txt"), "armed\n");
-  await commitAll(repo, "p base");
-
-  // Armed state: P tracked in the index with an unstaged worktree deletion.
-  await rm(join(repo, "p.txt"));
-  const arm = await armGitCheckpoint(repo, "window-leftbehind");
-  assert.equal(arm.status, "ok");
-  if (arm.status !== "ok") return;
-
-  // Later: P is removed from the index and re-created with newer bytes.
-  await git(repo, "rm", "--cached", "-q", "p.txt");
-  await writeFile(join(repo, "p.txt"), "newer\n");
-
-  const result = await restoreGitCheckpoint(repo, arm.value.encoded);
-  assert.equal(result.status, "ok");
-  if (result.status !== "ok") return;
-
-  // The newer file is preserved (never destroyed) and surfaced: after the
-  // swap P is tracked again, so only the pre-swap listing can see it.
-  assert.equal(await readFile(join(repo, "p.txt"), "utf8"), "newer\n");
-  assert.deepEqual(result.value.leftBehind, ["p.txt"]);
-});
-
-test("materialization refuses to write through symlinked parent directories", async () => {
-  const repo = await initRepo();
-  await mkdir(join(repo, "d"));
-  await writeFile(join(repo, "d/f.txt"), "content\n");
-  await commitAll(repo, "d/f");
-
-  const arm = await armGitCheckpoint(repo, "window-contain");
-  assert.equal(arm.status, "ok");
-  if (arm.status !== "ok") return;
-
-  // Replace the tracked parent directory with a symlink pointing outside the
-  // repository. A restore that writes d/f.txt must fail closed instead of
-  // following the link and clobbering files outside repo.root.
-  const outside = await mkTmp();
-  const indexBefore = await readFile(indexPath(repo));
-  await rm(join(repo, "d"), { recursive: true, force: true });
-  await symlink(outside, join(repo, "d"));
-
-  const result = await restoreGitCheckpoint(repo, arm.value.encoded);
-  assert.equal(result.status, "failed");
-  if (result.status === "failed") assert.equal(result.reason, "restore_path_conflict");
-
-  // Nothing was written outside the repository and the live index is intact.
-  await assert.rejects(lstat(join(outside, "f.txt")));
-  assert.deepEqual(await readFile(indexPath(repo)), indexBefore);
-});
-
-test("restore accepts legal top-level names that begin with dots", async () => {
-  const repo = await initRepo();
-  await writeFile(join(repo, "..env"), "dot-dot env\n");
-  await commitAll(repo, "dotdot file");
-
-  const arm = await armGitCheckpoint(repo, "window-dotdot");
-  assert.equal(arm.status, "ok");
-  if (arm.status !== "ok") return;
-
-  await writeFile(join(repo, "..env"), "destroyed\n");
-
-  const result = await restoreGitCheckpoint(repo, arm.value.encoded);
-  assert.equal(result.status, "ok");
-  if (result.status !== "ok") return;
-  // A name that merely begins with dots is contained, not traversal.
-  assert.equal(await readFile(join(repo, "..env"), "utf8"), "dot-dot env\n");
-});
-
-test("restore recreates a tracked symlink whose parent directory was removed", async () => {
-  const repo = await initRepo();
-  await mkdir(join(repo, "d"));
-  await writeFile(join(repo, "target.txt"), "target\n");
-  await symlink("../target.txt", join(repo, "d/link"));
-  await commitAll(repo, "nested symlink");
-
-  const arm = await armGitCheckpoint(repo, "window-nested-link");
-  assert.equal(arm.status, "ok");
-  if (arm.status !== "ok") return;
-
-  // Only the symlink lived in d; removing the directory must be recoverable.
-  await rm(join(repo, "d"), { recursive: true, force: true });
-
-  const result = await restoreGitCheckpoint(repo, arm.value.encoded);
-  assert.equal(result.status, "ok");
-  if (result.status !== "ok") return;
-  assert.equal(await readlink(join(repo, "d/link")), "../target.txt");
-});
-
 test("abort during capture removes the owned pin ref", async () => {
   const repo = await initRepo();
   await writeFile(join(repo, "a.txt"), "a\n");
@@ -2364,8 +2117,6 @@ test("Git-normalized tracked deltas and raw untracked bytes survive restart", as
   await writeFile(join(repo, "data.bin"), armedBinary);
   await writeFile(join(repo, "notes.bin"), untrackedBytes);
 
-  const stagedPatch = await git(repo, "diff", "--cached", "--binary");
-  const unstagedPatch = await git(repo, "diff", "--binary");
   const indexBefore = await readFile(indexPath(repo));
   const worktreeBefore = await snapshotWorktree(repo);
   const arm = await armGitCheckpoint(repo, "window-text-eol-exact");
@@ -2383,42 +2134,78 @@ test("Git-normalized tracked deltas and raw untracked bytes survive restart", as
     assert.deepEqual(unchanged.value.untrackedChanges, []);
   }
 
-  // Destroy the current state, then restore from a separate Node process using
-  // only the durable record to cover by-value restart restoration.
+  // Independent oracle for the staged/unstaged split: replay the record's
+  // patch pair onto a disposable index in owned scratch — never the live
+  // index — and check the landed blob identities after each half. The
+  // staged half alone must land the staged bytes; applying the unstaged
+  // half on top must land the armed worktree bytes.
+  const replayDir = await mkTmp();
+  const replayIndex = join(replayDir, "replay-index");
+  const replayEnv = { ...GIT_ENV, GIT_INDEX_FILE: replayIndex };
+  const stagedPatchFile = join(replayDir, "staged.patch");
+  const unstagedPatchFile = join(replayDir, "unstaged.patch");
+  await writeFile(stagedPatchFile, Buffer.from(arm.value.record.stagedPatchB64, "base64"));
+  await writeFile(unstagedPatchFile, Buffer.from(arm.value.record.unstagedPatchB64, "base64"));
+  const gitReplay = (args: string[]) => execFileAsync("git", args, { cwd: repo, env: replayEnv, encoding: "buffer" });
+  await gitReplay(["read-tree", arm.value.record.base]);
+  await gitReplay(["apply", "--cached", "--binary", stagedPatchFile]);
+  assert.deepEqual((await gitReplay(["cat-file", "blob", ":fixture.txt"])).stdout, stagedText,
+    "the staged patch alone lands the exact staged text bytes");
+  assert.deepEqual((await gitReplay(["cat-file", "blob", ":data.bin"])).stdout, stagedBinary,
+    "the staged patch alone lands the exact staged binary bytes");
+  await gitReplay(["apply", "--cached", "--binary", unstagedPatchFile]);
+  assert.deepEqual((await gitReplay(["cat-file", "blob", ":fixture.txt"])).stdout, armedText,
+    "the composed patch pair lands the exact armed worktree text bytes");
+  assert.deepEqual((await gitReplay(["cat-file", "blob", ":data.bin"])).stdout, armedBinary,
+    "the composed patch pair lands the exact armed worktree binary bytes");
+
+  // Destroy the current state. The comparison's old side is the record's
+  // captured baseline, so exact old-side bytes prove the Git-normalized
+  // tracked deltas and raw untracked bytes survived capture intact — even
+  // though the live worktree and index no longer hold them.
   await writeFile(join(repo, "fixture.txt"), "destroyed\n");
   await writeFile(join(repo, "data.bin"), Buffer.alloc(8, 0xaa));
   await rm(join(repo, "notes.bin"));
   await git(repo, "reset", "-q");
-  const recordFile = join(await mkTmp(), "record.json");
+  const drifted = await compareToGitCheckpoint(repo, arm.value.encoded, {}, true);
+  assert.equal(drifted.status, "ok", JSON.stringify(drifted));
+  if (drifted.status === "ok") {
+    const oldBytes = new Map(drifted.value.trackedChanges.map((change) => [change.path, change.oldBytes]));
+    assert.deepEqual(oldBytes.get("fixture.txt"), armedText, "the record retains the Git-normalized tracked baseline bytes");
+    assert.deepEqual(oldBytes.get("data.bin"), armedBinary, "the record retains the binary tracked baseline bytes");
+    const untrackedOld = drifted.value.untrackedChanges.find((change) => change.path === "notes.bin");
+    assert.deepEqual(untrackedOld?.old?.content, untrackedBytes, "the record retains the raw untracked baseline bytes");
+  }
+
+  // Reload the durable record from a separate Node process through the
+  // compact descriptor to cover restart restoration by value.
+  const descriptorFile = join(await mkTmp(), "descriptor.json");
+  await writeFile(descriptorFile, encodeGitCheckpointDescriptor(arm.value.descriptor));
   const resultFile = join(await mkTmp(), "result.json");
-  await writeFile(recordFile, arm.value.encoded);
   const modulePath = join(__dirname, "..", "src", "git-checkpoint.js");
   const childScript = [
     "const m = require(process.argv[1]);",
     "const fs = require('fs');",
     "(async () => {",
-    "  const encoded = fs.readFileSync(process.argv[2], 'utf8');",
-    "  const res = await m.restoreGitCheckpoint(process.argv[3], encoded);",
-    "  fs.writeFileSync(process.argv[4], JSON.stringify(res.status === 'ok' ? { ok: true } : res));",
-    "  process.exit(res.status === 'ok' ? 0 : 1);",
+    "  const descriptor = m.decodeGitCheckpointDescriptor(fs.readFileSync(process.argv[2], 'utf8'));",
+    "  const loaded = await m.loadGitCheckpoint(process.argv[3], descriptor);",
+    "  if (loaded.status !== 'ok') { fs.writeFileSync(process.argv[4], JSON.stringify(loaded)); process.exit(1); }",
+    "  fs.writeFileSync(process.argv[4], loaded.value.encoded);",
     "})().catch((e) => { console.error(e); process.exit(2); });",
   ].join("\n");
   let childCode = 0;
   try {
-    execFileSync(process.execPath, ["-e", childScript, modulePath, recordFile, repo, resultFile], { stdio: "pipe" });
+    execFileSync(process.execPath, ["-e", childScript, modulePath, descriptorFile, repo, resultFile], { stdio: "pipe" });
   } catch (error) {
     const err = error as { code?: number | string };
     childCode = typeof err.code === "number" ? err.code : 1;
   }
-  assert.equal(childCode, 0, `fresh-process restore failed: ${await readFile(resultFile, "utf8").catch(() => "?")}`);
-  assert.deepEqual(await readFile(join(repo, "fixture.txt")), armedText);
-  assert.deepEqual(await readFile(join(repo, "data.bin")), armedBinary);
-  assert.deepEqual(await readFile(join(repo, "notes.bin")), untrackedBytes);
-  assert.equal(await git(repo, "diff", "--cached", "--binary"), stagedPatch);
-  assert.equal(await git(repo, "diff", "--binary"), unstagedPatch);
+  assert.equal(childCode, 0, `fresh-process reload failed: ${await readFile(resultFile, "utf8").catch(() => "?")}`);
+  assert.equal(await readFile(resultFile, "utf8"), arm.value.encoded,
+    "a fresh process reloads the durable record byte-identically");
 });
 
-test("Git-normalized tracked deletions remain restorable; untracked CRLF stays exact", async () => {
+test("Git-normalized tracked deletions remain captured; untracked CRLF stays exact", async () => {
   const repo = await initRepo();
   await writeFile(join(repo, ".gitattributes"), "missing.txt text eol=lf\n");
   await writeFile(join(repo, "missing.txt"), "tracked then removed\n");
@@ -2432,10 +2219,23 @@ test("Git-normalized tracked deletions remain restorable; untracked CRLF stays e
   assert.deepEqual(Buffer.from(arm.value.record.untracked[0]!.contentB64!, "base64"), raw);
   await writeFile(join(repo, "missing.txt"), "newer bytes\n");
   await writeFile(join(repo, "notes.txt"), "destroyed\n");
-  const restored = await restoreGitCheckpoint(repo, arm.value.encoded);
-  assert.equal(restored.status, "ok", restored.status !== "ok" ? restored.detail : "");
-  assert.equal((await lstat(join(repo, "missing.txt")).catch(() => undefined)), undefined);
-  assert.deepEqual(await readFile(join(repo, "notes.txt")), raw);
+  // The record's baseline still holds the captured state: the tracked path
+  // stays absent — its deletion is the armed state, so a reappearing file
+  // is an addition against the baseline — and the untracked baseline keeps
+  // the exact raw CRLF bytes.
+  const compared = await compareToGitCheckpoint(repo, arm.value.encoded, {}, true);
+  assert.equal(compared.status, "ok", compared.status !== "ok" ? compared.detail : "");
+  if (compared.status !== "ok") return;
+  assert.deepEqual(
+    compared.value.trackedChanges.map((change) => [change.path, change.status, change.newBytes?.toString()]),
+    [["missing.txt", "added", "newer bytes\n"]],
+    "the tracked deletion is the armed baseline: the record never retained the removed bytes",
+  );
+  assert.deepEqual(
+    compared.value.untrackedChanges.find((change) => change.path === "notes.txt")?.old?.content,
+    raw,
+    "the untracked baseline keeps the exact raw CRLF bytes",
+  );
 });
 
 test("fail-closed gates refuse attribute-driven byte conversions", async () => {
@@ -2523,7 +2323,7 @@ test("symlink targets that are not valid UTF-8 are refused at the record boundar
 test("unpaired UTF-16 surrogates in record strings are refused at the record boundary", () => {
   // JSON.parse preserves lone surrogate escapes; fs would silently encode
   // them as EF BF BD bytes, so they are not representable and must be
-  // rejected rather than materialized by restore.
+  // rejected rather than materialized from a published record.
   const base = {
     format: "prg-git-checkpoint/v2" as const,
     armId: "0123456789abcdef",
@@ -2775,7 +2575,7 @@ test("arm publishes a durable record and returns a compact sidecar descriptor", 
   assert.deepEqual(decodeGitCheckpointDescriptor(descriptorJson), descriptor);
 });
 
-test("fresh process loads from the descriptor after HEAD move and gc, restoring exact bytes", async () => {
+test("fresh process loads the exact record from the descriptor after HEAD move and gc", async () => {
   const repo = await initRepo();
   await writeFile(join(repo, "f1.txt"), "one\n");
   await commitAll(repo, "base f1");
@@ -2795,8 +2595,9 @@ test("fresh process loads from the descriptor after HEAD move and gc, restoring 
   const sidecarFile = join(await mkTmp(), "sidecar.json");
   await writeFile(sidecarFile, encodeGitCheckpointDescriptor(arm.value.descriptor), "utf8");
 
-  // Reference state captured at arm time (exact patches).
-  const stagedRef = await git(repo, "diff", "--cached", "--binary");
+  // Independent capture oracle: the fixture's own reference Git diffs for
+  // the armed state, checked against the reloaded record below.
+  const stagedRef = await git(repo, "diff", "--cached", "--binary", base);
   const unstagedRef = await git(repo, "diff", "--binary");
 
   // Move HEAD forward and run an aggressive GC. The owned pin ref must keep
@@ -2806,13 +2607,9 @@ test("fresh process loads from the descriptor after HEAD move and gc, restoring 
   assert.notEqual(await headOid(repo), base);
   await git(repo, "gc", "--prune=now", "-q");
 
-  // Destroy the worktree and index.
-  await writeFile(join(repo, "f1.txt"), "destroyed\n");
-  await rm(join(repo, "notes.bin"));
-  await git(repo, "reset", "-q");
-
-  // FRESH node process: descriptor → loadGitCheckpoint → restore, nothing
-  // else. The full record never crosses the process boundary as a file.
+  // FRESH node process: descriptor → loadGitCheckpoint, nothing else. The
+  // full record never crosses the process boundary as a file; the child
+  // echoes the loaded bytes so the parent can prove exactness.
   const modulePath = join(__dirname, "..", "src", "git-checkpoint.js");
   const resultFile = join(await mkTmp(), "result.json");
   const childScript = [
@@ -2822,9 +2619,7 @@ test("fresh process loads from the descriptor after HEAD move and gc, restoring 
     "  const descriptor = m.decodeGitCheckpointDescriptor(fs.readFileSync(process.argv[2], 'utf8'));",
     "  const loaded = await m.loadGitCheckpoint(process.argv[3], descriptor);",
     "  if (loaded.status !== 'ok') { fs.writeFileSync(process.argv[4], JSON.stringify(loaded)); process.exit(1); }",
-    "  const res = await m.restoreGitCheckpoint(process.argv[3], loaded.value.encoded);",
-    "  fs.writeFileSync(process.argv[4], JSON.stringify(res.status === 'ok' ? { ok: true } : res));",
-    "  process.exit(res.status === 'ok' ? 0 : 1);",
+    "  fs.writeFileSync(process.argv[4], loaded.value.encoded);",
     "})().catch((e) => { console.error(e); process.exit(2); });",
   ].join("\n");
   let childCode = 0;
@@ -2834,14 +2629,22 @@ test("fresh process loads from the descriptor after HEAD move and gc, restoring 
     const err = error as { code?: number | string };
     childCode = typeof err.code === "number" ? err.code : 1;
   }
-  assert.equal(childCode, 0, `fresh-process descriptor load+restore failed: ${await readFile(resultFile, "utf8").catch(() => "?")}`);
+  assert.equal(childCode, 0, `fresh-process descriptor load failed: ${await readFile(resultFile, "utf8").catch(() => "?")}`);
 
-  // Exact reconstruction of the armed state in the parent process. HEAD has
-  // moved, so the staged delta is measured against the armed base commit.
-  assert.equal(await readFile(join(repo, "f1.txt"), "utf8"), armedF1);
-  assert.deepEqual(await readFile(join(repo, "notes.bin")), untrackedBytes);
-  assert.equal(await git(repo, "diff", "--cached", "--binary", base), stagedRef);
-  assert.equal(await git(repo, "diff", "--binary"), unstagedRef);
+  // Exact reload: the record the fresh process reconstructed from the
+  // compact descriptor — after HEAD moved and gc --prune=now pruned
+  // unreachable objects — is byte-identical to the published record.
+  const reloadedEncoded = await readFile(resultFile, "utf8");
+  assert.equal(reloadedEncoded, arm.value.encoded,
+    "the record reloaded from the descriptor is byte-identical to the published record");
+  // Capture correctness, independent of arm's own encoding: the reloaded
+  // patch halves equal the fixture's reference diffs, and the binary
+  // untracked entry survives with its exact bytes.
+  const reloaded = decodeGitCheckpointRecord(reloadedEncoded);
+  assert.equal(Buffer.from(reloaded.stagedPatchB64, "base64").toString("utf8"), stagedRef);
+  assert.equal(Buffer.from(reloaded.unstagedPatchB64, "base64").toString("utf8"), unstagedRef);
+  assert.deepEqual(reloaded.untracked.map((entry) => entry.path), ["notes.bin"]);
+  assert.deepEqual(Buffer.from(reloaded.untracked[0]!.contentB64!, "base64"), untrackedBytes);
 });
 
 test("load fails closed on missing, corrupted, mismatched, and foreign data without mutating anything", async () => {
@@ -3215,20 +3018,17 @@ test("load refuses a stale same-base record that survived an interrupted release
   // Load never mutates: the stale record is still in place after both loads.
   assert.deepEqual(await readFile(join(staleDir, "record.json")), Buffer.from(encodedA, "utf8"));
 
-  // The raw-record entry points are generation-gated too: persisting the
+  // The raw-record entry point is generation-gated too: persisting the
   // encoded record instead of the descriptor must not bypass the proof.
-  // Drift the worktree first so a stale restore would clobber newer data if
-  // it were allowed to run.
+  // Drift the worktree first so a gate failure could not silently rewrite
+  // newer data.
   await writeFile(join(repo, "f1.txt"), "one\nA-staged\nnewer-work\n");
   const indexBefore = await readFile(indexPath(repo));
   const fileBefore = await readFile(join(repo, "f1.txt"), "utf8");
-  const staleRestore = await restoreGitCheckpoint(repo, encodedA);
-  assert.equal(staleRestore.status, "failed");
-  if (staleRestore.status === "failed") assert.equal(staleRestore.reason, "pin_generation_mismatch");
   const staleCompare = await compareToGitCheckpoint(repo, encodedA);
   assert.equal(staleCompare.status, "failed");
   if (staleCompare.status === "failed") assert.equal(staleCompare.reason, "pin_generation_mismatch");
-  // The newer worktree data survived: neither entry point mutated anything.
+  // The newer worktree data survived: the refused entry point mutated nothing.
   assert.deepEqual(await readFile(indexPath(repo)), indexBefore);
   assert.equal(await readFile(join(repo, "f1.txt"), "utf8"), fileBefore);
 
@@ -3411,33 +3211,60 @@ test("selective advancement replaces only selected paths and keeps unrelated cha
   assert.ok(compared.value.trackedChanges.some((change) => change.path === "unrelated.txt"));
   assert.ok(!compared.value.untrackedChanges.some((change) => change.path.startsWith("landed/")));
   assert.ok(!compared.value.untrackedChanges.some((change) => change.path.startsWith("secret-")));
+  // Exact worktree-baseline bytes inside the advanced record: the selected
+  // paths' newest bytes and the unselected dirty baseline are all retained.
+  const baselineOf = (path: string) => compared.value.trackedChanges.find((change) => change.path === path)?.oldBytes;
+  assert.deepEqual(baselineOf("a"), Buffer.from("a selected worktree\n"), "the selected worktree bytes are the advanced baseline");
+  assert.deepEqual(baselineOf("unrelated.txt"), Buffer.from("unrelated armed\n"), "the unselected dirty baseline is retained");
+  assert.deepEqual(baselineOf("log.txt"), Buffer.from("log armed\n"), "the tracked-but-ignored baseline is retained");
+  assert.deepEqual(baselineOf("landed/data.bin"), liveBinary, "the selected binary worktree bytes are the advanced baseline");
 
   // The old generation is still independently valid and owns its original ref.
   const oldStillValid = await loadGitCheckpoint(repo, oldDescriptor);
   assert.equal(oldStillValid.status, "ok");
 
-  // Restoring the new descriptor proves its staged and unstaged trees remain
-  // complete relative to the pinned commit, including the unselected dirty
-  // tracked baseline and tracked-but-ignored log.
-  const restored = await restoreGitCheckpoint(repo, loaded.value.encoded);
-  assert.equal(restored.status, "ok");
-  assert.equal(await git(repo, "show", ":a"), "a selected staged\n");
-  assert.equal(await readFile(join(repo, "a"), "utf8"), "a selected worktree\n");
-  assert.ok((await git(repo, "diff", "--cached", "--", "a")).length > 0);
-  assert.ok((await git(repo, "diff", "--", "a")).length > 0);
-  assert.deepEqual(await readFile(join(repo, "landed/data.bin")), liveBinary);
-  const stagedBinaryDiff = await git(repo, "diff", "--cached", "--binary", "--", "landed/data.bin");
-  const unstagedBinaryDiff = await git(repo, "diff", "--binary", "--", "landed/data.bin");
-  assert.ok(stagedBinaryDiff.includes("GIT binary patch"), stagedBinaryDiff);
-  assert.ok(unstagedBinaryDiff.includes("GIT binary patch"), unstagedBinaryDiff);
-  assert.equal(await readFile(join(repo, "unrelated.txt"), "utf8"), "unrelated armed\n");
-  assert.equal(await git(repo, "show", ":unrelated.txt"), "unrelated staged\n");
-  assert.equal(await readFile(join(repo, "log.txt"), "utf8"), "log armed\n");
-  assert.deepEqual(await readFile(join(repo, "outside.bin")), oldOutside);
+  // The advanced record's staged and unstaged patches remain complete
+  // relative to the pinned commit — the selected paths, the unselected
+  // dirty tracked baseline, tracked-but-ignored log, and the binary delta:
+  // exact added-side content of the composed patch pair.
+  const advancedStaged = Buffer.from(loaded.value.record.stagedPatchB64, "base64").toString("utf8");
+  assert.match(advancedStaged, /^\+a selected staged$/m);
+  assert.match(advancedStaged, /^\+unrelated staged$/m);
+  assert.match(advancedStaged, /GIT binary patch/);
+  const advancedUnstaged = Buffer.from(loaded.value.record.unstagedPatchB64, "base64").toString("utf8");
+  assert.match(advancedUnstaged, /^\+a selected worktree$/m);
+  assert.match(advancedUnstaged, /^\+unrelated armed$/m);
+  assert.match(advancedUnstaged, /^\+log armed$/m);
+  // Blob-identity oracle for the binary path's intermediate staged state:
+  // replay the advanced record's patch pair onto a disposable index in
+  // owned scratch (never the live index) and check the landed blobs. The
+  // staged half alone must land the exact base-to-staged binary bytes and
+  // the selected staged text; the composed pair must land the worktree bytes.
+  const replayDir = await mkTmp();
+  const replayIndex = join(replayDir, "replay-index");
+  const replayEnv = { ...GIT_ENV, GIT_INDEX_FILE: replayIndex };
+  const replayStagedFile = join(replayDir, "staged.patch");
+  const replayUnstagedFile = join(replayDir, "unstaged.patch");
+  await writeFile(replayStagedFile, Buffer.from(loaded.value.record.stagedPatchB64, "base64"));
+  await writeFile(replayUnstagedFile, Buffer.from(loaded.value.record.unstagedPatchB64, "base64"));
+  const gitReplay = (args: string[]) => execFileAsync("git", args, { cwd: repo, env: replayEnv, encoding: "buffer" });
+  await gitReplay(["read-tree", descriptor.base]);
+  await gitReplay(["apply", "--cached", "--binary", replayStagedFile]);
+  assert.deepEqual((await gitReplay(["cat-file", "blob", ":landed/data.bin"])).stdout, stagedBinary,
+    "the advanced staged patch lands the exact base-to-staged binary bytes");
+  assert.equal((await gitReplay(["cat-file", "blob", ":a"])).stdout.toString("utf8"), "a selected staged\n",
+    "the advanced staged patch lands the exact selected staged text");
+  assert.equal((await gitReplay(["cat-file", "blob", ":unrelated.txt"])).stdout.toString("utf8"), "unrelated staged\n",
+    "the advanced staged patch retains the exact unselected staged text");
+  await gitReplay(["apply", "--cached", "--binary", replayUnstagedFile]);
+  assert.deepEqual((await gitReplay(["cat-file", "blob", ":landed/data.bin"])).stdout, liveBinary,
+    "the advanced unstaged patch lands the exact staged-to-worktree binary bytes");
+  // The live checkout is untouched, and the unrelated untracked addition
+  // is still exactly where the advance left it.
   assert.equal(await readFile(join(repo, "outside-late.txt"), "utf8"), "unrelated addition\n");
 });
 
-test("selective descriptor restores exact selected binary and symlink state after HEAD movement and GC", async () => {
+test("selective descriptor loads exact selected binary and symlink state after HEAD movement and GC", async () => {
   const repo = await initRepo();
   await writeFile(join(repo, "tracked.bin"), randomBytes(256));
   await commitAll(repo, "binary base");
@@ -3473,10 +3300,11 @@ test("selective descriptor restores exact selected binary and symlink state afte
   await git(repo, "gc", "--prune=now", "-q");
   assert.equal((await gitTolerant(repo, "cat-file", "-e", `${base}^{commit}`)).code, 0);
 
-  // Remove the selected baseline, then load by compact descriptor and restore
-  // from a fresh Node process as a restart would.
-  await rm(join(repo, "landed"), { recursive: true });
-  await git(repo, "reset", "-q");
+  // Load by compact descriptor from a fresh Node process as a restart
+  // would, then prove the advanced record itself carries the exact
+  // selected raw bytes, file mode, and symlink target — the state a
+  // reload publishes. The record is inspected through the strict decoder,
+  // so these are the durable bytes, not live-worktree observations.
   const modulePath = join(__dirname, "..", "src", "git-checkpoint.js");
   const childScript = [
     "const m = require(process.argv[1]);",
@@ -3485,9 +3313,7 @@ test("selective descriptor restores exact selected binary and symlink state afte
     "  const descriptor = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));",
     "  const loaded = await m.loadGitCheckpoint(process.argv[3], descriptor);",
     "  if (loaded.status !== 'ok') throw new Error(JSON.stringify(loaded));",
-    "  const restored = await m.restoreGitCheckpoint(process.argv[3], loaded.value.encoded);",
-    "  if (restored.status !== 'ok') throw new Error(JSON.stringify(restored));",
-    "  fs.writeFileSync(process.argv[4], JSON.stringify({ ok: true }));",
+    "  fs.writeFileSync(process.argv[4], loaded.value.encoded);",
     "})().catch((error) => { console.error(error); process.exit(2); });",
   ].join("\n");
   let childCode = 0;
@@ -3497,11 +3323,18 @@ test("selective descriptor restores exact selected binary and symlink state afte
     const err = error as { code?: number | string };
     childCode = typeof err.code === "number" ? err.code : 1;
   }
-  assert.equal(childCode, 0, `fresh descriptor restore failed: ${await readFile(resultFile, "utf8").catch(() => "?")}`);
-  assert.deepEqual(await readFile(join(repo, "landed/blob.bin")), raw);
-  assert.equal(await readFile(join(repo, "landed/run.sh"), "utf8"), "#!/bin/sh\necho newest\n");
-  assert.equal((await stat(join(repo, "landed/run.sh"))).mode & 0o777, 0o751);
-  assert.equal(await readlink(join(repo, "landed/link")), "../tracked.bin");
+  assert.equal(childCode, 0, `fresh descriptor load failed: ${await readFile(resultFile, "utf8").catch(() => "?")}`);
+  const reloaded = decodeGitCheckpointRecord(await readFile(resultFile, "utf8"));
+  const blobEntry = reloaded.untracked.find((entry) => entry.path === "landed/blob.bin");
+  assert.deepEqual(Buffer.from(blobEntry?.contentB64 ?? "", "base64"), raw,
+    "the advanced record keeps the exact selected raw bytes");
+  const scriptEntry = reloaded.untracked.find((entry) => entry.path === "landed/run.sh");
+  assert.ok(scriptEntry, "the advanced record contains landed/run.sh");
+  assert.equal(Buffer.from(scriptEntry.contentB64 ?? "", "base64").toString("utf8"), "#!/bin/sh\necho newest\n",
+    "the advanced record keeps the exact selected file bytes");
+  assert.equal(scriptEntry.mode & 0o777, 0o751, "the advanced record keeps the selected file mode");
+  assert.equal(reloaded.untracked.find((entry) => entry.path === "landed/link")?.target, "../tracked.bin",
+    "the advanced record keeps the exact symlink target");
 });
 
 test("selective advancement rejects unsafe paths and file/directory composition conflicts without damaging the old checkpoint", async () => {

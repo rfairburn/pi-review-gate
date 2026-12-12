@@ -303,7 +303,7 @@ export async function advanceGitCheckpoint(
     };
     const encoded = encodeGitCheckpointRecord(newRecord);
     // Validate the composed patch pair using the same reconstruction path
-    // restore will use; do not publish a record that cannot reproduce both
+    // comparison will use; do not publish a record that cannot reproduce both
     // intended trees.
     decodeGitCheckpointRecord(encoded);
     const verifiedTrees = await buildArmedTrees(gitPath, repo, newRecord, checkpointId, spec, scratchDir);

@@ -62,7 +62,7 @@
  * Scope guarantees: purely observational. This module reads one directory entry
  * set through the existing discovery path and a few `lstat`s; it never writes,
  * records, publishes, or removes anything, adds no on-disk state and no schema,
- * and never calls the arm/load/restore/compare/release paths. It does not
+ * and never calls the arm/load/compare/release paths. It does not
  * reconstruct or rebuild a record and never bypasses a loader, a review gate,
  * or recovery. `true` means only "this descriptor's root-local Git before-state
  * is gone at this root": the loss is surfaced with the existing evidence notes

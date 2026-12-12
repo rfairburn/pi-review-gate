@@ -2,8 +2,8 @@
  * #233: checkpoint pin ownership and verification (extracted from
  * git-checkpoint.ts). Zero-OID compare-and-set pin creation, the interprocess
  * per-window lock, generation-proof-gated failed-arm cleanup, and the
- * read-only pin/generation verifications that load/restore/compare/release
- * apply before acting on a record.
+ * read-only pin/generation verifications that load/compare/release apply
+ * before acting on a record.
  */
 
 import { mkdir, rm, rmdir } from "node:fs/promises";
@@ -273,8 +273,8 @@ export async function reconcileCancelledPin(
 /**
  * Verify that the record's owned pin ref still exists, points exactly at the
  * recorded base commit, and that the base object is present. This is the
- * first gate of restore/compare: a missing or moved pin fails closed with a
- * specific reason instead of reconstructing from an unknown state.
+ * first gate of compare: a missing or moved pin fails closed with a specific
+ * reason instead of reconstructing from an unknown state.
  */
 export async function verifyGitCheckpointPin(
   root: string,

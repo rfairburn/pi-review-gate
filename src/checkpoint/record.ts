@@ -42,7 +42,7 @@ export interface GitCheckpointUntrackedEntry {
   kind: "file" | "symlink";
   /** Full st_mode at capture time. */
   mode: number;
-  /** Stat identity fields for cheap re-verification at restore time. */
+  /** Stat identity fields for cheap re-verification at comparison time. */
   dev: number;
   ino: number;
   size: number;

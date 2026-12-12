@@ -880,8 +880,9 @@ or native first-user-message fallback). Until that metadata is observed, the row
 reports that its session name is unavailable. A Claude or Codex row shows the
 proved provider name or the provider label instead; it keeps no host name history,
 except that a saved Claude slot privately remembers its last verified provider name
-for that exact conversation and shows it on the local sidebar when no live name is
-observed (see
+for that exact conversation. After the resumed row proves the same conversation,
+the owner and authorized paired viewers see that label even if no live name is
+observed and without needing to activate the row (see
 [Restart restoration of native rows](native-sidebar-agents.md#restart-restoration-of-native-rows)).
 A Local New's Workspace field uses Pi's
 native path completion, with relative suggestions rooted at the host startup
@@ -2081,8 +2082,11 @@ an observation, not a promise of admission, and the owner revalidates any create
 
 **Naming one of the owner's native rows.** The sidebar uses the backend the
 owner reported, never a guess from the label or a missing status. For Claude,
-`E` shows the owner's current row name and read-only `/rename` guidance. Escape
-closes the guide; it sends no rename request and injects no input into the row.
+an exact restored conversation can show its last verified title in the roster
+before selection; only the display label crosses, not the stored title field or
+proof. `E` shows the owner's current row name and read-only `/rename` guidance.
+Escape closes the guide; it sends no rename request and injects no input into
+the row.
 
 For Codex, `E` requires a current written row with an opaque name-selection
 value supplied by an owner that negotiated `roster-codex-rename-v1`. The request

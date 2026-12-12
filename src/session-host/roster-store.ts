@@ -223,7 +223,8 @@ export interface RosterEntry {
    * this host accepted from the row's own verified current-title path for exactly
    * this entry's `nativeConversationId`. A private presentation fallback shown
    * only while that same conversation is proved and no fresh title is observed;
-   * never a Pi `name`, a launch argument, a peer value, or a diagnostic. It is
+   * never a Pi `name`, a launch argument, or a diagnostic. The stored field stays
+   * private; only the proof-gated display label can appear on a peer roster. It is
    * meaningless without the exact saved identity it describes, so present on any
    * other slot, or one missing its conversation UUID, workspace, or launch target,
    * it refuses the whole document. Titles have a separate bounded byte allowance

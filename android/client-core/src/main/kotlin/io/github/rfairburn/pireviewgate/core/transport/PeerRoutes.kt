@@ -39,7 +39,8 @@ import kotlinx.serialization.json.put
  * coordinator opens toward it (each one is refused with `close`), never relays,
  * and never re-advertises anything. Stream ids it allocates are strictly
  * increasing odd numbers starting at 1; the coordinator's are strictly
- * increasing even numbers starting at 2. There is no acknowledgement: payload
+ * increasing even numbers starting at 2. A cancelled write can leave gaps,
+ * including before the first open the peer receives. There is no acknowledgement: payload
  * follows an `open` immediately, and a refused stream is closed by its peer.
  *
  * The roster stream keeps the existing 65536-byte payload bound; only the
@@ -455,10 +456,13 @@ class PeerRouteSession internal constructor(
             is RouteControl.Hello -> helloFlow.value = control.hello
             is RouteControl.Add -> synchronized(lock) {
                 if (!ended) {
+                    // Bound retained origins independently of active virtual channels.
+                    val previous = adsFlow.value[control.keyId]
+                    if (previous == null && adsFlow.value.size >= MAX_ADVERTISEMENTS) return false
                     sequence += 1
                     // A label update continues the same advertisement lifetime; an add
                     // after a remove (or a first add) begins a new one.
-                    val lifetime = adsFlow.value[control.keyId]?.lifetime ?: sequence
+                    val lifetime = previous?.lifetime ?: sequence
                     adsFlow.value = adsFlow.value +
                         (control.keyId to PeerRouteAdvertisement(control.keyId, control.label, sequence, lifetime))
                 }
@@ -649,6 +653,9 @@ class PeerRouteSession internal constructor(
     }
 
     companion object {
+        /** Matches PEER_ROUTE_MAX_ADS_PER_CONNECTION in the host protocol. */
+        private const val MAX_ADVERTISEMENTS = 64
+
         /** Bound on concurrently open relayed streams on one routes connection. */
         const val DEFAULT_MAX_STREAMS: Int = 256
 

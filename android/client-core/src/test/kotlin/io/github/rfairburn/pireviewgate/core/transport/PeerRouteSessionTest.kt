@@ -103,6 +103,25 @@ class PeerRouteSessionTest {
     }
 
     @Test
+    fun `at the 64 origin bound updates are allowed but overflow retires the session`() = runBlocking {
+        val wire = RouteTestWire()
+        val session = RouteTestWire.session(wire)
+        wire.nextControl()
+        val keys = List(64) { TestSupport.peerKey() }
+        keys.forEachIndexed { index, key -> wire.advertise(key, "Host $index") }
+        assertTrue(awaitUntil { session.advertisements.value.size == 64 })
+        val first = keys.first()
+        val lifetime = session.advertisements.value.getValue(first.keyId).lifetime
+        wire.advertise(first, "Updated")
+        assertTrue(awaitUntil { session.advertisements.value[first.keyId]?.label == "Updated" })
+        assertEquals(lifetime, session.advertisements.value.getValue(first.keyId).lifetime)
+        val stream = session.open(PeerAppLane.APP, first.keyId)
+        wire.advertise(TestSupport.peerKey(), "Overflow")
+        assertTrue(awaitUntil { wire.aborted && session.roster.closed.isCompleted && stream.closed.isCompleted })
+        assertTrue(session.advertisements.value.isEmpty())
+    }
+
+    @Test
     fun `advertisements are published, replaced, withdrawn, and cleared on loss`() = runBlocking {
         val wire = RouteTestWire()
         val session = RouteTestWire.session(wire)

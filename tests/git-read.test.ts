@@ -76,6 +76,28 @@ function withFixture<T>(name: string, fn: (fx: Fixture) => Promise<T> | T): Prom
     .finally(() => rmSync(fx.root, { recursive: true, force: true }));
 }
 
+// Native Windows cannot create a worktree file whose name contains a
+// literal tab, so the two inventory fixtures that assert tabbed pathnames
+// graft those entries as pure Git objects on win32 instead of writing the
+// file: `ls-tree -z <rev>` returns the ordinary revision's top-level tree
+// records verbatim, `hash-object -w --no-filters --stdin` writes the exact
+// blob bytes, one appended literal-tab record feeds `mktree -z`, and
+// `commit-tree` records the augmented tree. Nothing is materialized, and
+// the live index, HEAD, and worktree stay untouched (verified against real
+// Git for Windows before adoption).
+const IS_WINDOWS = process.platform === "win32";
+
+function graftTabbedTreeEntry(fx: Fixture, rev: string, content: string, parent: string): string {
+  const gitRaw = (args: string[], input?: Buffer): Buffer =>
+    execFileSync("git", ["-C", fx.root, ...args], { input, env: FIXTURE_ENV });
+  const ordinary = gitRaw(["ls-tree", "-z", rev]);
+  const oid = gitRaw(["hash-object", "-w", "--no-filters", "--stdin"], Buffer.from(content))
+    .toString("utf8").trim();
+  const record = Buffer.from(`100644 blob ${oid}\ttab\tname.txt\0`, "utf8");
+  const tree = gitRaw(["mktree", "-z"], Buffer.concat([ordinary, record])).toString("utf8").trim();
+  return gitRaw(["commit-tree", tree, "-p", parent, "-m", "tabbed tree fixture"]).toString("utf8").trim();
+}
+
 function engineFor(fx: Fixture, options: Record<string, unknown> = {}): GitReadEngine {
   return new GitReadEngine({ cwd: () => fx.root, timeoutMs: 30_000, ...options });
 }
@@ -377,7 +399,12 @@ test("log filters: author, message (literal), since/until, pickaxe", async () =>
 
 test("diff inventories all affected files with statuses and stats", async () => {
   await withFixture("diff-inventory", async (fx) => {
-    const from = fx.commit("base", {
+    // A committed pathname containing a tab: -z output emits it verbatim,
+    // so numstat parsing must key stats by the full path, not a prefix.
+    // Native Windows cannot create such a worktree file, so there the
+    // fixture grafts the tabbed entries onto the captured revisions as
+    // pure Git objects instead (see graftTabbedTreeEntry).
+    const baseFiles: Record<string, string> = {
       "keep.txt": "k\n",
       "mod.txt": "m1\nm2\n",
       "del.txt": "d\n",
@@ -385,10 +412,9 @@ test("diff inventories all affected files with statuses and stats", async () => 
       // Enough common lines that the rename survives git's 50% similarity
       // threshold after a single-line modification.
       "old-name.txt": "o1\no2\no3\no4\no5\no6\no7\no8\n",
-      // A committed pathname containing a tab: -z output emits it verbatim,
-      // so numstat parsing must key stats by the full path, not a prefix.
-      "tab\tname.txt": "t1\nt2\n",
-    });
+    };
+    if (!IS_WINDOWS) baseFiles["tab\tname.txt"] = "t1\nt2\n";
+    let from = fx.commit("base", baseFiles);
     writeFileSync(join(fx.root, "bin.dat"), Buffer.from([0, 1, 2, 255, 0]));
     fx.git("rm", "-q", "del.txt");
     fx.git("mv", "old-name.txt", "new-name.txt");
@@ -396,7 +422,7 @@ test("diff inventories all affected files with statuses and stats", async () => 
     // record type (R = two paths), not on whether the next token looks like
     // a status code.
     fx.git("mv", "old.txt", "A");
-    fx.commit("changed", {
+    const changedFiles: Record<string, string> = {
       // Modified after the status-shaped rename so a misparse that drops or
       // re-keys later records is caught.
       "keep.txt": "k2\n",
@@ -405,9 +431,18 @@ test("diff inventories all affected files with statuses and stats", async () => 
       // Modify one line of the renamed file so numstat reports non-zero
       // added/removed on the rename record (old → new path pair).
       "new-name.txt": "o1\nO2\no3\no4\no5\no6\no7\no8\n",
-      "tab\tname.txt": "t1\nT2\n",
-    });
-    const to = fx.sha();
+    };
+    if (!IS_WINDOWS) changedFiles["tab\tname.txt"] = "t1\nT2\n";
+    fx.commit("changed", changedFiles);
+    let to = fx.sha();
+    if (IS_WINDOWS) {
+      // Augment both captured revisions with the tabbed entry as pure Git
+      // objects: the augmented `to` descends from the augmented `from`,
+      // while the live branch, index, and worktree never move off the
+      // ordinary commits the add/rm/mv operations above produced.
+      from = graftTabbedTreeEntry(fx, from, "t1\nt2\n", from);
+      to = graftTabbedTreeEntry(fx, to, "t1\nT2\n", from);
+    }
 
     const engine = engineFor(fx);
     const result = await engine.execute({ action: "diff", from, to, maxChars: 20_000 });
@@ -686,7 +721,19 @@ test("mergeBase finds common ancestors and reports unrelated histories", async (
 
 test("listFiles inventories the tree at a revision with sizes", async () => {
   await withFixture("listfiles", async (fx) => {
-    fx.commit("one", { "a.txt": "12345\n", "sub/b.txt": "6789\n", "tab\tname.txt": "1234567890\n" });
+    const oneFiles: Record<string, string> = { "a.txt": "12345\n", "sub/b.txt": "6789\n" };
+    if (!IS_WINDOWS) oneFiles["tab\tname.txt"] = "1234567890\n";
+    fx.commit("one", oneFiles);
+    if (IS_WINDOWS) {
+      // Native Windows cannot create the tabbed worktree file, so graft it
+      // onto the sole commit's tree as a pure Git object and move only
+      // this disposable fixture's HEAD to the augmented commit with a
+      // compare-and-set update-ref (no checkout, no real-index write).
+      // Both HEAD lookups below then resolve the augmented tree.
+      const ordinary = fx.sha();
+      const augmented = graftTabbedTreeEntry(fx, ordinary, "1234567890\n", ordinary);
+      fx.git("update-ref", "HEAD", augmented, ordinary);
+    }
     const engine = engineFor(fx);
     const all = await engine.execute({ action: "listFiles", rev: "HEAD" });
     assert.equal(all.isError, false, all.text);

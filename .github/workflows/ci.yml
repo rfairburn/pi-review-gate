@@ -936,6 +936,27 @@ jobs:
           node scripts/test-scratch.cjs -- node --test --test-name-pattern="^wave-worker runs one executor turn and normalizes to candidate$" dist-test/tests/wave-worker.test.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/test-scratch.cjs -- node --test --test-name-pattern="^the durable exclusive publisher stages the complete record before the final release name exists$" dist-test/tests/session-host-native-resume-worker-release.test.js
+      # #833: the two GitRead inventory cases that assert a committed
+      # pathname containing a literal tab. Native Windows cannot create
+      # such a worktree file, so on win32 the fixtures graft the tabbed
+      # entries onto the captured revisions as pure Git objects (ls-tree
+      # -z, hash-object -w --no-filters --stdin, one literal-tab mktree -z
+      # record, commit-tree; the listFiles case then moves only the
+      # disposable fixture's HEAD with a compare-and-set update-ref).
+      # Nothing is materialized and every byte-exact path, size, status,
+      # and numstat assertion is unchanged. Only these two titles are
+      # scheduled, exactly as declared for this file in
+      # .github/windows-test-coverage.json; the rest of the file stays in
+      # the Linux full suite, and its remaining native failures (colon
+      # paths, huge-file teardown, the ext-diff driver, and the bash
+      # no-mutation case) are separate issues.
+      - name: Windows GitRead tabbed inventory fixtures (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^diff inventories all affected files with statuses and stats$"
+          --test-name-pattern="^listFiles inventories the tree at a revision with sizes$"
+          dist-test/tests/git-read.test.js
 
   windows-session-host:
     # Read-only caller of the native Windows session-host alpha matrix, so the

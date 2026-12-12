@@ -38,14 +38,28 @@ import {
 
 const POSIX = process.platform !== "win32";
 const ORIGINAL_TMPDIR = process.env.TMPDIR;
+const ORIGINAL_TEMP = process.env.TEMP;
+const ORIGINAL_TMP = process.env.TMP;
 const BASE_TMP = realpathSync(tmpdir());
 
 /** Private per-test parent standing in for the OS temporary directory. */
 let parent: string;
 let leases: NativeInitialPromptLease[] = [];
 
+/**
+ * Points the host-native temporary-directory resolver at `path`. Node's
+ * os.tmpdir() — the resolver the product uses — reads TMPDIR on POSIX and
+ * TEMP then TMP on Windows, so the fixture injects only the spelling its
+ * host actually reads; afterEach restores each injected variable exactly,
+ * including an originally unset one.
+ */
 function useTemporaryParent(path: string): void {
-  process.env.TMPDIR = path;
+  if (POSIX) {
+    process.env.TMPDIR = path;
+  } else {
+    process.env.TEMP = path;
+    process.env.TMP = path;
+  }
 }
 
 beforeEach(() => {
@@ -56,9 +70,23 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  for (const lease of leases.splice(0)) await lease.cleanup();
-  if (ORIGINAL_TMPDIR === undefined) delete process.env.TMPDIR;
-  else process.env.TMPDIR = ORIGINAL_TMPDIR;
+  // A refusing lease cleanup must not strand the injected temporary
+  // environment: the restoration settles either way. The fixture parent's
+  // removal keeps its original boundary — a rejection still stops teardown
+  // before deletion.
+  try {
+    for (const lease of leases.splice(0)) await lease.cleanup();
+  } finally {
+    if (POSIX) {
+      if (ORIGINAL_TMPDIR === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = ORIGINAL_TMPDIR;
+    } else {
+      if (ORIGINAL_TEMP === undefined) delete process.env.TEMP;
+      else process.env.TEMP = ORIGINAL_TEMP;
+      if (ORIGINAL_TMP === undefined) delete process.env.TMP;
+      else process.env.TMP = ORIGINAL_TMP;
+    }
+  }
   rmSync(parent, { recursive: true, force: true });
 });
 
@@ -73,6 +101,35 @@ function readStagedPrompt(lease: NativeInitialPromptLease): string | undefined {
   // The staged JSON text is strict UTF-8 even when the prompt held lone surrogates.
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   return decodeNativeInitialPromptFile(text);
+}
+
+/**
+ * The exact entries an owned root must hold while its lease is live or its
+ * cleanup refused. On POSIX the ownership pin is a retained descriptor, so
+ * the staged payload is the only entry. On Windows staging hard-links the
+ * payload to a `pin-<32hex>.pin` file inside the root
+ * (src/session-host/payload.ts), so exactly that one pin joins it: the
+ * unfiltered listing holds exactly two entries, the owned payload appears
+ * under its exact name, and the other entry is validated as the pin by its
+ * documented name format, no-follow regular-file status, and bigint
+ * device/inode equality with the payload. No other entry is accepted on
+ * either platform.
+ */
+function assertOwnedRootEntries(root: string, ownedName: string): void {
+  const entries = readdirSync(root);
+  if (POSIX) {
+    assert.deepEqual(entries, [ownedName], "the owned payload is the only entry");
+    return;
+  }
+  assert.equal(entries.length, 2, "the root holds exactly two entries: the owned payload and its pin");
+  assert.ok(entries.includes(ownedName), "the owned payload is present under its exact name");
+  const pinName = entries[0] === ownedName ? entries[1] : entries[0];
+  assert.match(pinName, /^pin-[0-9a-f]{32}\.pin$/u, "the other entry carries the documented pin name format");
+  const owned = lstatSync(join(root, ownedName), { bigint: true });
+  const pin = lstatSync(join(root, pinName), { bigint: true });
+  assert.ok(owned.isFile() && pin.isFile(), "both entries are real regular files");
+  assert.equal(pin.dev, owned.dev, "the pin shares the payload device");
+  assert.equal(pin.ino, owned.ino, "the pin is the ownership hard link to the payload inode");
 }
 
 /** Decodes the staged file exactly as the generated instruction directs a reader to. */
@@ -136,7 +193,7 @@ test("stages an exact >128KiB multiline Unicode flag-looking prompt and cleans u
   const root = dirname(lease.filePath);
   assert.equal(dirname(root), parent, "one fresh root under the OS temporary directory, never the workspace");
   assert.ok(basename(root).startsWith("prg-native-prompt-"));
-  assert.deepEqual(readdirSync(root), [basename(lease.filePath)]);
+  assertOwnedRootEntries(root, basename(lease.filePath));
   if (POSIX) {
     assert.equal(lstatSync(root).mode & 0o777, 0o700);
     assert.equal(lstatSync(lease.filePath).mode & 0o777, 0o600);
@@ -253,7 +310,7 @@ test("a moved-away root is unverifiable and preserved", async () => {
   const moved = join(parent, "moved-root");
   renameSync(root, moved);
   assert.equal(await lease.cleanup(), false);
-  assert.deepEqual(readdirSync(moved), [basename(lease.filePath)]);
+  assertOwnedRootEntries(moved, basename(lease.filePath));
 });
 
 test("a root replaced by a symlink to the original is preserved", { skip: !POSIX }, async () => {
@@ -299,7 +356,7 @@ test("a temporary parent replaced by another real directory holding the moved ro
   mkdirSync(nested, { mode: 0o700 });
   renameSync(join(renamed, basename(root)), root); // Same root inode under a foreign parent.
   assert.equal(await lease.cleanup(), false);
-  assert.deepEqual(readdirSync(root), [basename(lease.filePath)]);
+  assertOwnedRootEntries(root, basename(lease.filePath));
   assert.equal(readStagedPrompt(lease), "owned");
 });
 

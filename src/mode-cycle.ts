@@ -1,22 +1,23 @@
 /**
- * Direct operating-mode cycling hotkey (issue #20). The registered handler
- * advances the canonical persisted mode by one (wrapping, no selector and no
- * confirmation popup), persists it through the shared settings write path,
- * and then runs the single shared operating-mode transition (status
- * indicator, notice, deferred tool reapply). It changes only the operating
- * mode: reviewer selections, captured work, and running subtasks are
- * untouched. There is deliberately no model-facing tool for changing modes.
+ * Direct operating-mode cycling hotkey (issues #20, #917). The registered
+ * handler advances THIS ACTIVATION's live operating mode by one (wrapping,
+ * no selector and no confirmation popup) and then runs the single shared
+ * operating-mode transition (status indicator, notice, deferred tool
+ * reapply). The shortcut is session-only: it never writes the config file.
+ * The live mode seeds the next /review-settings transaction, where an
+ * explicit Save persists it. It changes only the operating mode: reviewer
+ * selections, captured work, and running subtasks are untouched. There is
+ * deliberately no model-facing tool for changing modes.
  */
 import { type OperatingMode, type ReviewGateConfig } from "./config";
 import { findOccupiedHostBindings } from "./host-keybindings";
 import { nextOperatingMode } from "./operating-mode";
 import { sendNotice } from "./pi";
-import { updateReviewGateConfig } from "./settings/persistence";
 
 export interface ModeCycleShortcutInput {
   pi: unknown;
+  /** This activation's live config; the shortcut mutates only operatingMode. */
   config: ReviewGateConfig;
-  configPath?: string;
   /** The single shared operating-mode transition used by settings saves. */
   applyModeTransition: (previous: OperatingMode, noticeTarget: unknown) => Promise<void>;
 }
@@ -47,54 +48,34 @@ export function registerModeCycleShortcut(input: ModeCycleShortcutInput): boolea
     );
     return false;
   }
+  // The cycle queue is scoped to this registration, not module state: each
+  // activation owns its own live config and its own ordering, so presses in
+  // one activation never serialize behind another activation's pending
+  // transition.
+  let pendingCycle: Promise<void> = Promise.resolve();
   input.pi.registerShortcut(shortcut, {
     description: CYCLE_DESCRIPTION,
     handler: async (ctx: unknown) => {
-      await enqueueCycle(input, ctx);
+      // Serialize the complete cycle operation within THIS registration: one
+      // press's mutate → transition sequence finishes before the next press
+      // starts, so a press's status, notice, and tool reapply never overlap
+      // another's and each press advances from the mode the previous press
+      // left behind. `config` remains the sole mode state; the queue only
+      // orders operations.
+      const run = pendingCycle.then(() => cycleOperatingMode(input, ctx));
+      pendingCycle = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
     },
   });
   return true;
 }
 
-/**
- * Serialize the complete cycle operation, not just the file write: the
- * canonical mode is read only when the operation starts, and the persist →
- * replace → transition sequence finishes before the next press is processed.
- * Without this, two overlapping presses both read the same starting mode and
- * both persist the same next mode, losing an advance. `config` remains the
- * sole mode state; the queue only orders operations.
- */
-function enqueueCycle(input: ModeCycleShortcutInput, noticeTarget: unknown): Promise<void> {
-  const run = pendingCycle.then(() => cycleOperatingMode(input, noticeTarget));
-  pendingCycle = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  return run;
-}
-
-let pendingCycle: Promise<void> = Promise.resolve();
-
 async function cycleOperatingMode(input: ModeCycleShortcutInput, noticeTarget: unknown): Promise<void> {
   const previous = input.config.operatingMode;
-  const next = nextOperatingMode(previous);
-  if (!input.configPath) {
-    await sendNotice(noticeTarget, "review gate: no persistent review-gate config file is loaded; operating mode not changed");
-    return;
-  }
-  let saved: ReviewGateConfig;
-  try {
-    saved = await updateReviewGateConfig(input.configPath, (parsed) => {
-      parsed.operatingMode = next;
-    });
-  } catch (error) {
-    await sendNotice(
-      noticeTarget,
-      `review gate: operating mode cycle could not be persisted; mode unchanged (${error instanceof Error ? error.message : String(error)})`,
-    );
-    return;
-  }
-  input.config.operatingMode = saved.operatingMode;
+  input.config.operatingMode = nextOperatingMode(previous);
   await input.applyModeTransition(previous, noticeTarget);
 }
 

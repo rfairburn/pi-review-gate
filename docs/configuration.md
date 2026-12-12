@@ -79,7 +79,7 @@ described only briefly here is owned by the linked page.
 | --- | --- | --- |
 | `enabled` | `true` | Automatic-review master switch for every automatic-review layer, including the hosted native Claude Code and Codex toggles (see kill switches above). |
 | `operatingMode` | `"orchestrate"` | Primary assistant posture: `execute`, `orchestrate`, or `plan-research` (see operating modes below). |
-| `modeCycleShortcut` | `"alt+m"` | Human hotkey that directly cycles the operating modes in the order `execute` → `orchestrate` → `plan-research` → `execute` (see operating modes below). |
+| `modeCycleShortcut` | `"alt+m"` | Human hotkey that cycles this session's live operating mode (session-only; **Save changes** persists the live choice) in the order `execute` → `orchestrate` → `plan-research` → `execute` (see operating modes below). |
 | `reviewerTimeoutMs` | `600000` | Default reviewer timeout (10 minutes). |
 | `executorTimeoutMs` | `1800000` | Default executor timeout (30 minutes). |
 | `maxCorrectionCycles` | `1` | Correction budget before feedback is classified as deferred. |
@@ -252,14 +252,25 @@ neither active nor discoverable (see
 
 Pressing the configured hotkey (default `alt+m`) advances the operating mode one
 step in the canonical order — `execute` → `orchestrate` → `plan-research` →
-`execute`, wrapping at the end — with no selector and no confirmation popup. It
-uses the same persisted `operatingMode` field, the same shared transition, and
-the same persistence path as the **Operating mode** selector, and the existing
-`operating mode:` status indicator updates in place. The hotkey works in every
-mode, including Plan/research, and applies from the next turn like any mode
-change; already-running subtasks keep their captured instructions. There is no
-model-facing tool for changing modes, and no mode state is stored anywhere
-besides the canonical config field.
+`execute`, wrapping at the end — with no selector and no confirmation popup.
+The switch is session-only: it updates this Pi session's live mode through the
+same shared transition as the **Operating mode** selector — the `operating mode:`
+status indicator, the next-turn mode prompt, and the tool policy update together —
+and it never writes the config file, so an unwritable or missing config file
+can never block cycling. The hotkey works in every mode, including
+Plan/research, and applies from the next turn like any mode change;
+already-running subtasks keep their captured instructions. There is no
+model-facing tool for changing modes.
+
+The live mode seeds the next `/review-settings` transaction, so the switched
+mode is visible there, and an explicit **Save changes** (or Ctrl+S) persists
+that live choice to the `operatingMode` field. Cycling needs no config file,
+but opening `/review-settings` to view or save that live choice still requires
+the usual persistent-config prerequisites; without a loaded config file the
+menu reports that none is loaded and refuses to open. Cancel or an unsaved exit
+leaves the saved file unchanged, and fresh activations start from the saved
+mode while already-running activations keep their live switch. No mode state
+is stored anywhere besides the live activation and the canonical config field.
 
 The hotkey is editable under **Mode cycle hotkey** in `/review-settings`. Values
 must use a single key, optionally prefixed with modifiers (`ctrl`, `shift`,
@@ -272,7 +283,7 @@ warning and the hotkey is simply not registered. Conflicts with other extensions
 are not detectable here — Pi reports those itself at startup — and the extension
 does not claim otherwise. The binding itself is captured when the extension
 loads, so a changed hotkey takes effect after `/reload`, just like
-`keybindings.json`; the persisted mode change itself never needs a reload.
+`keybindings.json`; the session-only mode switch itself never needs a reload.
 
 ## Reviewers
 

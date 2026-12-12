@@ -1479,9 +1479,10 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   const operatingModeStatusText = (mode: OperatingMode): string => `operating mode: ${OPERATING_MODE_LABELS[mode]}`;
 
   /**
-   * The single shared operating-mode transition path (settings save today,
-   * hotkey later). Affects future actions only: the current run and already
-   * running subtasks keep their captured instructions, disclosed counts-only.
+   * The single shared operating-mode transition path (settings save and the
+   * mode-cycle hotkey). Affects future actions only: the current run and
+   * already running subtasks keep their captured instructions, disclosed
+   * counts-only.
    */
   const applyOperatingModeTransition = async (previous: OperatingMode, noticeTarget: unknown): Promise<void> => {
     // #421/#94: a real mode transition is a documented refresh seam for the
@@ -1505,15 +1506,16 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   };
 
   /**
-   * Direct mode-cycling hotkey (issue #20): reuses the same persisted mode
-   * field and the same shared transition as the settings path. Registered
-   * only when Pi exposes the shortcut API; absent hosts simply have no
-   * hotkey while /review-settings keeps working.
+   * Direct mode-cycling hotkey (issues #20, #917): advances this
+   * activation's live operating mode through the same shared transition as
+   * the settings path. Session-only — the config file keeps the saved mode
+   * until an explicit /review-settings Save. Registered only when Pi
+   * exposes the shortcut API; absent hosts simply have no hotkey while
+   * /review-settings keeps working.
    */
   registerModeCycleShortcut({
     pi,
     config,
-    configPath: loaded.path,
     applyModeTransition: applyOperatingModeTransition,
   });
 

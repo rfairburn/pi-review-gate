@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { createServer } from "node:http";
 import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -404,6 +405,53 @@ test("runDdgsSearch ignores helper overrides and invokes the packaged bridge", a
   ].join("\n"), "utf8");
   await chmod(fakePython, 0o755);
 
+  // Native Windows cannot exec the POSIX-shebang fake above: the direct
+  // CreateProcessW spawn fails with ENOENT before any child exists, so this
+  // fixture's real-child coverage ran on POSIX only. On win32 a narrowly
+  // scoped substitution at the CommonJS child_process.spawn boundary (the #992
+  // forwarding precedent) admits this fixture's exact fake executable path by
+  // re-launching it through the real host Node executable with a `.cjs`
+  // recorder. The recorder receives the original argv unchanged as separate
+  // arguments after its own script path — Node consumes only the recorder
+  // script, never the fixture's '-I' — then drains and parses the request on
+  // stdin, records the packaged bridge it was given, and prints the same
+  // deterministic JSON through the same real pipes. Every non-fixture spawn is
+  // forwarded to the real spawn untouched, the substitution is installed only
+  // around this one runDdgsSearch call, and it is restored in `finally`.
+  // Production still spawns the configured executable with exactly
+  // ['-I', packaged bridge] and piped stdio; POSIX keeps the original real
+  // Bash fake with no seam at all.
+  const windowsLaunches: string[][] = [];
+  let restoreWindowsSpawn: (() => void) | undefined;
+  if (process.platform === "win32") {
+    const recorderPath = join(root, "ddgs-fake-python-recorder.cjs");
+    await writeFile(recorderPath, [
+      '"use strict";',
+      "// Windows-only recorder for the DDGS fake-Python fixture in this test.",
+      "// process.argv: [node, this script, <fake python>, '-I', <packaged bridge>].",
+      "// Node consumed only this script; the original spawn argv follows unchanged.",
+      "const fs = require('node:fs');",
+      "const originalArgv = process.argv.slice(2);",
+      "let request = '';",
+      "process.stdin.setEncoding('utf8');",
+      "process.stdin.on('data', (chunk) => { request += chunk; });",
+      "process.stdin.on('end', () => {",
+      "  try {",
+      "    JSON.parse(request);",
+      "  } catch {",
+      "    process.stderr.write('ddgs recorder received an unparsable request\\n');",
+      "    process.exitCode = 1;",
+      "    return;",
+      "  }",
+      "  // Mirror the Bash fake: with -I, the packaged bridge is original argv[2].",
+      "  fs.writeFileSync(process.env.CAPTURED_HELPER, originalArgv[2]);",
+      "  process.stdout.write(JSON.stringify({ ok: true, results: [] }));",
+      "});",
+      "",
+    ].join("\n"), "utf8");
+    restoreWindowsSpawn = installWindowsFakePythonForwarder(fakePython, recorderPath, windowsLaunches);
+  }
+
   const previousPython = process.env.PI_REVIEW_GATE_DDGS_PYTHON;
   const previousHelper = process.env.PI_REVIEW_GATE_DDGS_HELPER;
   const previousCapture = process.env.CAPTURED_HELPER;
@@ -416,6 +464,7 @@ test("runDdgsSearch ignores helper overrides and invokes the packaged bridge", a
       { results: [] },
     );
   } finally {
+    restoreWindowsSpawn?.();
     restoreEnvironment("PI_REVIEW_GATE_DDGS_PYTHON", previousPython);
     restoreEnvironment("PI_REVIEW_GATE_DDGS_HELPER", previousHelper);
     restoreEnvironment("CAPTURED_HELPER", previousCapture);
@@ -427,9 +476,48 @@ test("runDdgsSearch ignores helper overrides and invokes the packaged bridge", a
   // does not depend on the test process working directory.
   assert.equal(helper, resolve(__dirname, "../../scripts/ddgs-search.py"));
   assert.notEqual(helper, injectedHelper);
+  if (process.platform === "win32") {
+    // Non-vacuous seam evidence independent of the child's self-report: the
+    // substitution fired exactly once, for the fixture's fake executable, and
+    // saw the unchanged original argv — the exact '-I' isolated-mode flag and
+    // the real packaged bridge path, never the injected helper.
+    assert.deepEqual(windowsLaunches, [[fakePython, "-I", resolveDdgsHelperPath()]]);
+  }
 });
 
 function restoreEnvironment(name: string, value: string | undefined): void {
   if (value === undefined) delete process.env[name];
   else process.env[name] = value;
+}
+
+type TestSpawn = (file: string, args?: readonly string[], options?: SpawnOptions) => ChildProcess;
+
+/**
+ * Windows-only spawn substitution for the DDGS fake-Python fixture above.
+ *
+ * Production `runDdgsSearch` resolves `spawn` through the CommonJS
+ * `node:child_process` exports object on every call, so a scoped replacement
+ * on that object sees the exact child production spawns — the same call-time
+ * seam the #992 Git observer forwards through. Only the fixture's exact fake
+ * executable path is substituted: the launch is recorded, then re-issued as a
+ * real host Node child running the fixture's `.cjs` recorder with the
+ * original argv passed unchanged as separate arguments after the recorder
+ * script (Node consumes the script only, never its '-I' argument) and the
+ * original stdio options. Every other spawn call is forwarded to the real
+ * spawn untouched. The returned function restores the original export and
+ * must run in `finally` once the measured call has settled.
+ */
+function installWindowsFakePythonForwarder(
+  fakePythonPath: string,
+  recorderPath: string,
+  launches: string[][],
+): () => void {
+  const childProcessExports = require("node:child_process") as { spawn: TestSpawn };
+  const realSpawn = childProcessExports.spawn;
+  childProcessExports.spawn = (file, args, options) => {
+    if (file !== fakePythonPath) return realSpawn(file, args, options);
+    launches.push([file, ...(args ?? [])]);
+    return realSpawn(process.execPath, [recorderPath, file, ...(args ?? [])], options);
+  };
+  return () => { childProcessExports.spawn = realSpawn; };
 }

@@ -2050,6 +2050,12 @@
       "triage": "c",
       "reason": "The production web launcher is a POSIX shell wrapper (L45)."
     },
+    "tests/web-network.test.ts": {
+      "triage": "a",
+      "reason": "The packaged-DDGS-bridge fixture compares process.platform: on native Windows it admits its POSIX fake Python through the host Node executable at the CommonJS spawn seam, so the real child's captured ['-I', packaged bridge] argv, request stdin drain, and deterministic JSON outcome run natively instead of failing ENOENT before any child exists.",
+      "nativeCases": ["runDdgsSearch ignores helper overrides and invokes the packaged bridge"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^runDdgsSearch ignores helper overrides and invokes the packaged bridge$"] }]
+    },
     "tests/windows-powershell-discovery.test.ts": {
       "triage": "b",
       "reason": "Injected where/existence-check seams for findWindowsExecutable and findWindowsPowerShell."

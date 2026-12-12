@@ -636,6 +636,17 @@ jobs:
         run: node --test dist-test/tests/review-checkpoint-windows.test.js dist-test/tests/review-checkpoint-session-storage.test.js
       - name: Windows exact source identity regressions (Node 24)
         run: node --test dist-test/tests/wave-source-identity.test.js
+      # #833: the web-network DDGS fixture compares process.platform, and on
+      # win32 it admits its POSIX fake Python through the host Node executable
+      # at the CommonJS spawn seam, so the real child's packaged-bridge argv,
+      # request stdin drain, and deterministic JSON outcome run natively here.
+      # The filter selects exactly the case declared for this file in
+      # .github/windows-test-coverage.json. The scratch wrapper allocates one
+      # owned temporary root for the fixture's fake child and recorder, removes
+      # only that root after the child's stdio settles, and fails closed on an
+      # unresolved cleanup refusal instead of leaking the fixture's temp.
+      - name: Windows packaged DDGS bridge fixture (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test --test-name-pattern="^runDdgsSearch ignores helper overrides and invokes the packaged bridge$" dist-test/tests/web-network.test.js
       - name: Windows private wave capture mode smoke (Node 24)
         run: >-
           node --test --test-name-pattern="native Windows wave"

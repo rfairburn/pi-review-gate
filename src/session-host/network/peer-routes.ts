@@ -43,6 +43,7 @@
  */
 
 import { createPublicKey } from "node:crypto";
+import { MAX_PEER_DESTINATIONS } from "../peer-destination-id";
 import { DEFAULT_PEER_TRANSPORT_BOUNDS, ROUTE_PREFIX_BYTES, isBoundedPeerKeyId, isValidPeerLabel, peerError, type PeerAppLane } from "./protocol";
 import { isWellFormedPeerKey, peerKeyFromSpki, type PeerKey } from "./identity";
 import type { PeerByteChannel, PeerChannelClose } from "./channel";
@@ -60,8 +61,8 @@ export const PEER_ROUTE_MAX_CONTROL_BYTES = 4096;
 export const PEER_ROUTE_MAX_STREAMS_PER_CONNECTION = 64;
 /** Advertisements accepted from one connection. */
 export const PEER_ROUTE_MAX_ADS_PER_CONNECTION = 64;
-/** Attached route transports per instance. */
-export const PEER_ROUTE_MAX_CONNECTIONS = 64;
+/** Even with routing off, negotiated rosters occupy both direct connection budgets. */
+export const PEER_ROUTE_MAX_CONNECTIONS = MAX_PEER_DESTINATIONS + DEFAULT_PEER_TRANSPORT_BOUNDS.maxConnections;
 /** Bytes buffered for one virtual channel before its first handler exists. */
 export const PEER_ROUTE_MAX_PENDING_BYTES = 262_144;
 /** Frames buffered for one virtual channel before its first handler exists (empty payloads count). */
@@ -539,6 +540,7 @@ export class PeerRoutes {
 		const ads = new Map<string, SentAd>();
 		if (!this.#settings.relayHostsEnabled || !this.#peerMayView(viewer)) return ads;
 		for (const conn of this.#conns) {
+			if (ads.size >= PEER_ROUTE_MAX_ADS_PER_CONNECTION) break;
 			if (conn === viewer || conn.dropped) continue;
 			const keyId = conn.remote.keyId;
 			if (keyId === viewer.remote.keyId || keyId === this.#options.ownKey.keyId || ads.has(keyId)) continue;

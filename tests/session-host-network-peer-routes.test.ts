@@ -11,7 +11,8 @@ import test from "node:test";
 import { generateKeyPairSync } from "node:crypto";
 import type { PeerByteChannel, PeerChannelClose } from "../src/session-host/network/channel";
 import { peerKeyFromSpki, type PeerKey } from "../src/session-host/network/identity";
-import { isPeerTransportError, peerError } from "../src/session-host/network/protocol";
+import { MAX_PEER_DESTINATIONS } from "../src/session-host/peer-destination-id";
+import { DEFAULT_PEER_TRANSPORT_BOUNDS, isPeerTransportError, peerError } from "../src/session-host/network/protocol";
 import {
 	PEER_ROUTE_CONTROL_STREAM_ID,
 	PEER_ROUTE_MAX_ADS_PER_CONNECTION,
@@ -651,6 +652,38 @@ test("no chaining: a fourth hop is never advertised or served", async () => {
 	assert.equal(d.accepted.length, 1);
 	assert.equal(c.accepted.length, 0);
 	for (const node of [a, b, c, d]) node.routes.close();
+});
+
+test("direct outgoing and incoming budgets coexist and relay advertisements stay bounded", async (t) => {
+	const hub = new Node("Hub");
+	t.after(() => hub.routes.close());
+	const outgoing = Array.from({ length: MAX_PEER_DESTINATIONS }, () => rawPeer(hub, false));
+	const incoming = Array.from({ length: DEFAULT_PEER_TRANSPORT_BOUNDS.maxConnections }, () => rawPeer(hub, true));
+	const viewer = incoming[0];
+	for (const peer of incoming) hub.grants.add(peer.rawKey.keyId);
+	for (const peer of [...outgoing, ...incoming]) {
+		peer.control({ type: "hello", label: "Origin", bidirectional: true, reverse: incoming.includes(peer), allowRelay: true });
+	}
+	await settle();
+	for (const peer of [...outgoing, ...incoming]) {
+		assert.equal(peer.nodeEnd.isClosed(), false);
+		assert.deepEqual(peer.controls().map((c) => c.type), ["hello"], "routing stays off by default");
+	}
+	assert.throws(() => rawPeer(hub, true), (error: unknown) => isPeerTransportError(error));
+
+	hub.routes.configure({ ...OFF, bidirectionalSyncEnabled: true, relayHostsEnabled: true });
+	await settle();
+	const ads = () => viewer.controls().filter((c) => c.type === "add" || c.type === "remove");
+	assert.equal(ads().length, PEER_ROUTE_MAX_ADS_PER_CONNECTION);
+	assert.deepEqual(ads().map((ad) => ad.keyId), outgoing.map((peer) => peer.rawKey.keyId));
+
+	// Removing a visible origin makes room for the next eligible one, in wire order.
+	await outgoing[0].rawEnd.close();
+	await settle();
+	assert.deepEqual(ads().slice(PEER_ROUTE_MAX_ADS_PER_CONNECTION), [
+		{ type: "remove", keyId: outgoing[0].rawKey.keyId },
+		{ type: "add", keyId: incoming[1].rawKey.keyId, label: "Origin" },
+	]);
 });
 
 test("Android can skip a withdrawn first open and use stream 3 on the same hub connection", async (t) => {

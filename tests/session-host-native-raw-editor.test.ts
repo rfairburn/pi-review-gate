@@ -113,6 +113,19 @@ const FRAMING_TEXT = "prg-ni-v2";
 const EDITOR_RULE = "\u2500".repeat(20);
 
 /**
+ * Fixed startup-stage markers the Windows non-Node shim and its PowerShell
+ * recorder append, in order, to the fixture's own startup-witness sidecar, so a
+ * readiness timeout can say which stage was reached (#833 diagnostics). A marker
+ * can be absent because the stage never ran or because the witness itself could
+ * not be written; absence is uncertainty, never proof either way.
+ */
+const STARTUP_WITNESS_CMD = "cmd-shim-entered";
+const STARTUP_WITNESS_PS_ENTERED = "powershell-script-entered";
+const STARTUP_WITNESS_PS_BEFORE_READY = "powershell-before-ready-publish";
+/** The bounded head of the witness sidecar appended to a readiness timeout. */
+const STARTUP_WITNESS_MAX_BYTES = 512;
+
+/**
  * The audited runtimes this evidence may run against. The list is closed and
  * additive, and it is the same audited set the external-editor process tier kept:
  * every entry was checked against that installation's own shipped
@@ -382,11 +395,16 @@ finally:
  * UTF-8 bytes, so the recorded content is exactly what the console delivered rather
  * than whatever codepage a redirection would have chosen. Like the other recorders
  * it snapshots Pi's prefill and then publishes one complete `ready` record through a
- * forced move, and it returns the full hex of what it read.
+ * forced move, and it returns the full hex of what it read. Its two fixed startup
+ * markers are diagnostic-only appends to the fixture's own witness sidecar; a
+ * failure to write one is swallowed, so the witness can never change what the
+ * recorder does.
  */
 const WINDOWS_RECORDER = String.raw`
 $ErrorActionPreference = 'Stop'
 $record = $env:PRG_RAW_EDITOR_RECORD
+$witness = $env:PRG_RAW_EDITOR_STARTUP_WITNESS
+try { [System.IO.File]::AppendAllText($witness, '${STARTUP_WITNESS_PS_ENTERED}' + [Environment]::NewLine) } catch {}
 $sink = $env:PRG_RAW_EDITOR_SINK
 $prefillFile = $env:PRG_RAW_EDITOR_PREFILL
 $sentinel = $env:PRG_RAW_EDITOR_SENTINEL
@@ -406,6 +424,7 @@ try {
   $startupPhase = 'inspect inherited console and cwd'
   $ready = @{ event = 'ready'; pid = $PID; argv = @($args); stdinTty = (-not [Console]::IsInputRedirected); cwd = (Get-Location).Path; children = @() }
   $startupPhase = 'publish ready record'
+  try { [System.IO.File]::AppendAllText($witness, '${STARTUP_WITNESS_PS_BEFORE_READY}' + [Environment]::NewLine) } catch {}
   Publish $ready
 } catch {
   $reason = "PowerShell editor startup ($startupPhase): $($_.Exception.Message)"
@@ -446,6 +465,8 @@ interface EditorFixture {
   readonly prefill: string;
   /** What the editor program is, for the report. */
   readonly kind: string;
+  /** Windows non-Node only: the fixture-owned startup-stage witness sidecar. */
+  readonly witness?: string;
 }
 
 /**
@@ -466,6 +487,7 @@ function stageEditor(root: string, workspace: string, kind: "node" | "non-node")
   mkdirSync(bin, { recursive: true });
   let executable: string | undefined;
   let script: string | undefined;
+  let witness: string | undefined;
   let shim: string;
   if (kind === "node") {
     executable = process.execPath;
@@ -484,8 +506,22 @@ function stageEditor(root: string, workspace: string, kind: "node" | "non-node")
     script = join(bin, "powershell-recorder.ps1");
     writeFileSync(script, WINDOWS_RECORDER, "utf8");
     shim = "prg-console-editor.cmd";
+    // Diagnostic-only startup witnesses (#833): fixed markers into the fixture's
+    // own sidecar, so a readiness timeout can report how far the real startup got.
+    // Each marker write is a redirection failure silenced by the block's 2>nul, so
+    // an unwritable witness never prints a cmd error onto the inherited console the
+    // evidence observes. The captured line is the cmd-observed status of the
+    // PowerShell launch (cmd reports a status even if PowerShell never started) and
+    // preserves the shim's original exit-code propagation exactly; nothing here
+    // redirects the editor's console or starts an extra process.
+    witness = join(root, "editor-startup-witness.log");
     writeFileSync(join(workspace, shim),
-      `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"%PRG_RAW_EDITOR_EXE%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%PRG_RAW_EDITOR_SCRIPT%" %*\r\n`,
+      `@echo off\r\nsetlocal DisableDelayedExpansion\r\n`
+      + `(>>"%PRG_RAW_EDITOR_STARTUP_WITNESS%" echo ${STARTUP_WITNESS_CMD}) 2>nul\r\n`
+      + `"%PRG_RAW_EDITOR_EXE%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%PRG_RAW_EDITOR_SCRIPT%" %*\r\n`
+      + `set "PRG_RAW_EDITOR_PS_EXIT=%ERRORLEVEL%"\r\n`
+      + `(>>"%PRG_RAW_EDITOR_STARTUP_WITNESS%" echo cmd-observed-powershell-status=%PRG_RAW_EDITOR_PS_EXIT%) 2>nul\r\n`
+      + `exit /b %PRG_RAW_EDITOR_PS_EXIT%\r\n`,
       "utf8");
   } else {
     shim = "prg-console-editor";
@@ -497,6 +533,7 @@ function stageEditor(root: string, workspace: string, kind: "node" | "non-node")
     command, record, sink, prefill, kind,
     ...(executable === undefined ? {} : { executable }),
     ...(script === undefined ? {} : { script }),
+    ...(witness === undefined ? {} : { witness }),
   };
 }
 
@@ -762,6 +799,8 @@ function childEnvironment(runtime: AuditedRuntime, roots: {
   // shell syntax by the command Pi builds.
   if (editor.executable !== undefined) env.PRG_RAW_EDITOR_EXE = editor.executable;
   if (editor.script !== undefined) env.PRG_RAW_EDITOR_SCRIPT = editor.script;
+  // Present only for the Windows non-Node editor; its shim expands it in quotes.
+  if (editor.witness !== undefined) env.PRG_RAW_EDITOR_STARTUP_WITNESS = editor.witness;
   if (process.platform === "win32") {
     env.SystemRoot = systemRoot;
     env.WINDIR = systemRoot;
@@ -952,18 +991,26 @@ interface EditorWitness {
 }
 
 /**
+ * How one readiness-record read actually ended, so the timeout diagnostic
+ * describes the same read as the poll whose failure it reports: `missing` only
+ * for ENOENT, `empty` for a successful empty read, and `unreadable` for any
+ * other read failure — an inaccessible path is never reported as missing.
+ */
+type RecordReadState = "missing" | "empty" | "present" | "unreadable";
+
+/**
  * Parse the editor's record defensively. A line that does not parse is a line still
  * being written, not a record, and an `error` event is the editor saying it could not
  * take the terminal it inherited at all.
  */
 function parseEditorRecord(editor: EditorFixture): {
-  ready?: EditorWitness; error?: string; raw: string;
+  ready?: EditorWitness; error?: string; raw: string; recordRead: RecordReadState;
 } {
   let raw = "";
   try {
     raw = readFileSync(editor.record, "utf8");
-  } catch {
-    return { raw: "" };
+  } catch (error) {
+    return { raw: "", recordRead: (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable" };
   }
   let ready: EditorWitness | undefined;
   let error: string | undefined;
@@ -990,7 +1037,41 @@ function parseEditorRecord(editor: EditorFixture): {
       ready = { ...ready, finish: { reason: String(entry.reason), received: String(entry.received), hex: String(entry.hex ?? "") } };
     }
   }
-  return { ...(ready === undefined ? {} : { ready }), ...(error === undefined ? {} : { error }), raw };
+  return { ...(ready === undefined ? {} : { ready }), ...(error === undefined ? {} : { error }), raw, recordRead: raw === "" ? "empty" : "present" };
+}
+
+/**
+ * Bounded startup-stage evidence appended to the Windows non-Node readiness timeout
+ * (#833 diagnostics): the readiness record's state exactly as the failed poll read
+ * it (missing, present-but-empty, present, or unreadable — never re-read, so a late
+ * publish cannot make one assertion describe two snapshots), and the fixed markers
+ * the fixture's own startup-witness sidecar holds. Diagnostic only — a missing or
+ * unwritable witness means the reached stage is unconfirmed, never proof that the
+ * shim or PowerShell did not run, and never an identity for a spawn or a permission.
+ * A successful run never calls this and gains no output.
+ */
+function startupStageEvidence(editor: EditorFixture, recordRead: RecordReadState): string {
+  if (process.platform !== "win32" || editor.kind !== "non-node" || editor.witness === undefined) return "";
+  const recordState = recordRead === "empty" ? "present but empty"
+    : recordRead === "unreadable" ? "unreadable or inaccessible, so its presence is unconfirmed"
+    : recordRead;
+  let witness: string;
+  try {
+    const fd = openSync(editor.witness, "r");
+    try {
+      const buffer = Buffer.alloc(STARTUP_WITNESS_MAX_BYTES);
+      const read = readSync(fd, buffer, 0, STARTUP_WITNESS_MAX_BYTES, 0);
+      witness = `held ${JSON.stringify(buffer.subarray(0, read).toString("utf8"))}`
+        + (read === STARTUP_WITNESS_MAX_BYTES ? ` (bounded at ${STARTUP_WITNESS_MAX_BYTES} bytes)` : "");
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    witness = `could not be read (${(error as NodeJS.ErrnoException).code ?? "unknown"}), so which stage was reached is unconfirmed`;
+  }
+  return `Startup witness ${editor.witness}: the readiness record was ${recordState} as of the failed readiness poll; the witness ${witness}. `
+    + `Fixed markers, in order: ${STARTUP_WITNESS_CMD}, ${STARTUP_WITNESS_PS_ENTERED}, ${STARTUP_WITNESS_PS_BEFORE_READY}, then a cmd-observed-powershell-status=<code> line. `
+    + `A marker present proves that stage was reached; a marker absent means that stage is unconfirmed, not that it did not run.\n`;
 }
 
 /**
@@ -1009,6 +1090,7 @@ async function untilEditorReady(editor: EditorFixture, ms: number, rowText: () =
     if (parsed.ready !== undefined) return parsed.ready;
     if (Date.now() >= deadline) {
       assert.fail(`the configured editor published no complete ready record within ${ms}ms; ${editor.record} held ${JSON.stringify(parsed.raw)}\n`
+        + startupStageEvidence(editor, parsed.recordRead)
         + `Last test PTY frame:\n${rowText().slice(-4000)}`);
     }
     await delay(25);

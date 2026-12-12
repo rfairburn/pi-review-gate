@@ -172,17 +172,27 @@ class ClientApplicationController private constructor(
                         when (event) {
                             is RegistryEvent.Available -> {
                                 val channel = event.value
-                                val fact = hosts.snapshot.value.hosts.firstOrNull { it.hostId == host }
-                                if (fact == null || fact.generation != channel.generation || fact.phase != HostConnectionPhase.CONNECTED) return@withHostLock
+                                fun current(directory: ConnectionRegistrySnapshot) = directory.hosts.any {
+                                    it.hostId == host && it.generation == channel.generation && it.phase == HostConnectionPhase.CONNECTED
+                                }
+                                if (!current(hosts.snapshot.value)) return@withHostLock
                                 val previous = channels[host]
                                 if (previous === channel || (previous != null && previous.generation >= channel.generation)) return@withHostLock
                                 if (previous != null) {
                                     channels.remove(host)
                                     runtime.detachHost(host)
                                 }
-                                // Recheck after suspending detach: no late handoff adopts a retired attempt.
-                                val latest = hosts.snapshot.value.hosts.firstOrNull { it.hostId == host }
-                                if (latest == null || latest.generation != channel.generation || latest.phase != HostConnectionPhase.CONNECTED) return@withHostLock
+                                // A different host can still be draining the slot this handoff
+                                // inherits. Wait without blocking its withdrawal or recording
+                                // a capacity transition as a refusal from the relay.
+                                fun full(state: ClientRuntimeState) = !state.closed &&
+                                    state.hosts.count { it.lane == HostLanePhase.ATTACHED } >= ClientRuntimeConfig.MAX_HOSTS
+                                while (current(hosts.snapshot.value) && full(runtime.state.value)) {
+                                    combine(runtime.state, hosts.snapshot) { state, directory ->
+                                        !full(state) || !current(directory)
+                                    }.first { it }
+                                }
+                                if (!current(hosts.snapshot.value)) return@withHostLock
                                 channels[host] = channel
                                 val attached = runtime.attachHost(HostChannelBinding(
                                     host, channel.channel, channel.generation, relayOnly = channel.endpoint == null,

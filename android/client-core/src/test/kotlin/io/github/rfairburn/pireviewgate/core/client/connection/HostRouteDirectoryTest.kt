@@ -128,6 +128,32 @@ class HostRouteDirectoryTest {
     // ---------------------------------------------------------------- tests
 
     @Test
+    fun `saved destinations and relay rosters share 64 slots and pending offers fill vacancies`() {
+        val (wire, session) = connectRelay()
+        val hub = source.flow.value.hosts.single()
+        val keys = List(64) { TestSupport.peerKey() }
+        keys.forEachIndexed { index, key -> wire.advertise(key, "Origin $index") }
+        fun full() = directory.snapshot.value.hosts.count { it.phase == HostConnectionPhase.CONNECTED } == 64
+        assertTrue(awaitUntil(15_000) { session.advertisements.value.size == 64 && session.openStreamCount == 63 && full() })
+        val first = directory.snapshot.value.hosts.map { it.hostId }.toSet()
+        assertEquals(64, first.size)
+        val direct = host(c, endpointC, "New direct", HostConnectionPhase.CONNECTED, 1)
+        publish(hub, direct)
+        assertTrue(awaitUntil { session.openStreamCount == 62 && full() && events.lost.size == 1 })
+        assertEquals(64, directory.snapshot.value.hosts.size)
+        assertTrue(events.lost.single().hostId in first)
+        publish(hub)
+        assertTrue(awaitUntil { session.openStreamCount == 63 && full() })
+        assertEquals(64, session.advertisements.value.size)
+        // An existing saved alias can switch to a relay without consuming a second slot.
+        val alias = keys.first { entry(HostRouteDirectory.relayHostId(it)) != null }
+        source.keys[c] = alias.keyId
+        publish(hub, direct.copy(phase = HostConnectionPhase.DISCONNECTED, generation = 2))
+        assertTrue(awaitUntil { entry(c)?.relay != null && session.openStreamCount == 63 && full() })
+        assertNull(entry(HostRouteDirectory.relayHostId(alias)))
+    }
+
+    @Test
     fun `sequential relay withdrawals release roster lanes and returning keys get fresh generations`() = runBlocking {
         val (wire, session) = connectRelay()
         val runtime = ClientRuntime(ContentChannelOpener { _, _, _ -> error("unexpected content open") })

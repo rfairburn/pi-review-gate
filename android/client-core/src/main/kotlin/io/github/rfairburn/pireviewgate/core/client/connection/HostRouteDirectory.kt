@@ -1,5 +1,6 @@
 package io.github.rfairburn.pireviewgate.core.client.connection
 
+import io.github.rfairburn.pireviewgate.core.hosts.HostCatalog
 import io.github.rfairburn.pireviewgate.core.hosts.HostId
 import io.github.rfairburn.pireviewgate.core.hosts.HostLabel
 import io.github.rfairburn.pireviewgate.core.transport.PeerAppLane
@@ -441,6 +442,22 @@ public class HostRouteDirectory internal constructor(
                 viaLabel = direct[shown.first.hostId]?.label ?: "",
             )
             if (usable != null) wanted[id] = WantedRelayOnly(id, usable.first, usable.second)
+        }
+        // Every saved destination owns one slot even when its roster comes
+        // through a relay. Keep established routes stable as new offers arrive.
+        // Overflow remains advertised and is reconsidered on the next change.
+        val room = (HostCatalog.MAX_HOSTS - registry.hosts.size).coerceAtLeast(0)
+        if (nextRelayOnly.size > room) {
+            val admitted = nextRelayOnly.keys.sortedBy { id ->
+                when (id) {
+                    in routes -> 0
+                    in opening -> 1
+                    in wanted -> 2
+                    else -> 3
+                }
+            }.take(room).toSet()
+            for (id in nextRelayOnly.keys) if (id !in admitted) wanted.remove(id)
+            nextRelayOnly.keys.retainAll(admitted)
         }
         return wanted to nextRelayOnly
     }

@@ -3098,10 +3098,14 @@ class OwnedPeerCoordinator implements
 			const direct = this.#runtime.get(destination.id);
 			if (direct?.state === "connected" && direct.roster.state === "current") candidates.delete(key);
 		}
+		// A saved destination already owns its slot, even when reached via
+		// another peer. Keep existing unsaved routes only while they fit.
+		let free = MAX_PEER_DESTINATIONS - this.#destinations().length;
 		for (const [id, { runtime, route }] of this.#routed) {
 			const key = route.key.keyId;
 			if (candidates.get(key) === route && (saved.get(key) ?? id) === id
-				&& (saved.has(key) || !this.#destination(id))) {
+				&& (saved.has(key) || (free > 0 && !this.#destination(id)))) {
+				if (!saved.has(key)) free--;
 				candidates.delete(key);
 				continue;
 			}
@@ -3113,7 +3117,7 @@ class OwnedPeerCoordinator implements
 		}
 		if (!identity) return;
 		for (const [key, route] of candidates) {
-			if (!saved.has(key) && this.#destinations().length + this.#routed.size >= MAX_PEER_DESTINATIONS) continue;
+			if (!saved.has(key) && free <= 0) continue;
 			const id = saved.get(key) ?? randomUUID();
 			if (this.#routed.has(id) || (!saved.has(key) && this.#destination(id))) continue;
 			let channel: PeerByteChannel;
@@ -3136,6 +3140,7 @@ class OwnedPeerCoordinator implements
 				},
 			};
 			this.#routed.set(id, { route, runtime });
+			if (!saved.has(key)) free--;
 			const lost = (): void => {
 				if (this.#routed.get(id)?.runtime !== runtime) return;
 				this.#failedRoutes.add(route);

@@ -655,6 +655,25 @@ test("disabling only C's remote Review settings refuses the relayed reads and sa
 // Direct preference and fallback
 // ---------------------------------------------------------------------------
 
+test("a new saved destination at capacity displaces a relay until a slot reopens", async (t) => {
+	const fixture = await relayFixture(t);
+	const { a, c } = fixture;
+	await completeReverse(fixture);
+	await openRelay(fixture);
+	for (let i = 1; i <= 63; i++) {
+		await a.coordinator.perform({ type: "peer-add", label: `Saved ${i}`, host: "127.0.0.1", port: String(10000 + i) });
+		assert.equal(routingHosts(a.coordinator.read()).length, Math.min(64, 2 + i));
+	}
+	const full = routingHosts(a.coordinator.read());
+	assert.ok(!full.some((host) => host.roster.hostRunId === c.runId));
+	const last = full.find((host) => host.label === "Saved 63");
+	assert.ok(last);
+	await a.coordinator.perform({ type: "peer-remove", hostId: last.id });
+	await waitForHost(a, "the still-advertised roster returns", (host) => host.roster.hostRunId === c.runId
+		&& host.relayLabel === "Hub B" && host.roster.state === "current");
+	assert.equal(routingHosts(a.coordinator.read()).length, 64);
+});
+
 test("pruning the serving C-to-B link refreshes A's relayed roster over the surviving B-to-C link", async (t) => {
 	const fixture = await relayFixture(t);
 	const { a, b, c, cToBHostId } = fixture;

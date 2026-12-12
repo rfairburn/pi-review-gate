@@ -1472,7 +1472,7 @@ fun QuickSwitcherSheet(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(row.host.host.label.value, style = MaterialTheme.typography.bodyLarge)
                                     Text(
-                                        text = row.host.host.endpoint.displayText(),
+                                        text = hostLocatorText(row.host),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )

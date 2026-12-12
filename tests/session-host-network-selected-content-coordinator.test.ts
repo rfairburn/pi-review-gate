@@ -58,6 +58,7 @@ import {
 	createPeerCoordinator,
 	isPeerCoordinatorCloseError,
 	type PeerCoordinatorTestHooks,
+	type PeerCoordinatorOptions,
 } from "../src/session-host/network/peer-coordinator";
 import type { SessionContentSource } from "../src/session-host/network/session-content-host";
 import type {
@@ -412,7 +413,7 @@ function hooks(autoReconnectDelaysMs?: readonly number[]): PeerCoordinatorTestHo
 }
 
 interface Side {
-	readonly coordinator: PeerCoordinatorWithContent;
+	readonly coordinator: PeerCoordinatorWithContent & Pick<ReturnType<typeof createPeerCoordinator>, "ownerCreate">;
 	readonly log: SnapshotLog;
 	/** Every observation handed to the advisory content callback, in order. */
 	readonly observations: PeerContentObservation[];
@@ -429,6 +430,7 @@ async function startSide(
 		readonly agentDir: string;
 		readonly inventory: FakeOwnerService;
 		readonly contentSource?: FakeOwnerService;
+		readonly spawnOwnedSession?: PeerCoordinatorOptions["spawnOwnedSession"];
 		readonly listen?: boolean | number;
 		readonly throwOnContentChange?: boolean;
 		readonly autoReconnectDelaysMs?: readonly number[];
@@ -439,6 +441,7 @@ async function startSide(
 	const coordinator = createPeerCoordinator({
 		agentDir: options.agentDir,
 		inventory: options.inventory,
+		spawnOwnedSession: options.spawnOwnedSession,
 		onChange: log.onChange,
 		onIncomingConsentArrival: log.onArrival,
 		onContentChange: (observation): void => {
@@ -763,6 +766,102 @@ test("a host with no content source refuses the content upgrade and reports an h
 	await delay(100);
 	assert.equal(viewer.coordinator.content.readContent().state, "unavailable");
 	assert.equal(inventory.calls.includes("watchSessionContent"), false);
+});
+
+test("a paired mesh can shed one outbound link without revoking either direction", async (t) => {
+	const { viewer, owner, ownerHostId, viewerHostId } = await pairBothWays(t, ["one"], ["mine"]);
+	const viewerIndex = viewer.log.snapshots.length;
+	const ownerIndex = owner.log.snapshots.length;
+	for (const side of [viewer, owner]) {
+		await side.coordinator.perform({ type: "peer-bidirectional-sync", enabled: true });
+	}
+	await viewer.coordinator.perform({ type: "peer-disconnect", hostId: ownerHostId });
+	const after = await viewer.log.waitFor((s) => s.savedHosts?.[0]?.state === "disconnected"
+		&& s.hosts?.[0]?.roster.state === "current", "reverse view after disconnecting the redundant link");
+	assert.equal(after.savedHosts![0].reconnectSuppressed, true);
+	assert.equal(after.hosts?.length, 1);
+	assert.equal(after.hosts![0].id, ownerHostId);
+	assert.equal(after.hosts![0].label, "Owner laptop");
+	assert.equal(after.hosts![0].relayLabel, undefined);
+	assert.equal(ownerRunOf(owner, viewerHostId).length > 0, true);
+	const run = ownerRunOf(viewer, ownerHostId);
+	viewer.coordinator.content.selectContent(targetOf(ownerHostId, run, "one", 1));
+	await waitForContent(viewer, (o) => o.state === "current", "reverse content on remaining link");
+	await viewer.coordinator.perform({ type: "peer-connect", hostId: ownerHostId });
+	await viewer.log.waitFor((s) => !s.savedHosts && s.hosts?.[0]?.roster.state === "current",
+		"direct connection restored");
+	assert.equal(viewer.coordinator.read().hosts?.length, 1);
+	expectNoConsentRecorded(viewer, viewerIndex);
+	expectNoConsentRecorded(owner, ownerIndex);
+	await viewer.coordinator.close();
+	await owner.coordinator.close();
+});
+
+test("one-hop selected content and prompted spawn reach a non-listening spoke", async (t) => {
+	const hub = await startViewer(t, { listen: true });
+	const viewer = await startViewer(t);
+	const port = hub.coordinator.read().listener.port!;
+	const source = new FakeOwnerService(["origin"]);
+	const prompts: string[] = [];
+	const owner = await startSide(t, {
+		agentDir: createOwnedAgentDir(t).agentDir, inventory: source, contentSource: source,
+		spawnOwnedSession: async (request, guard) => {
+			assert.equal(guard(), true);
+			prompts.push(request.prompt);
+			return { kind: "started", hostRunId: request.hostRunId, rowId: "spawned" };
+		},
+	});
+	// Establish a former direct path, then keep only the spoke's outbound socket.
+	await owner.coordinator.perform({ type: "peer-listener", enabled: true, host: "127.0.0.1", port: "0" });
+	const directId = await addDestination(viewer, "studio", owner.coordinator.read().listener.port!);
+	await connectWithApprovals(viewer, owner, directId);
+	const directGrant = owner.coordinator.read().trustedPeers![0];
+	await viewer.coordinator.perform({ type: "peer-disconnect", hostId: directId });
+	await owner.coordinator.perform({ type: "peer-listener", enabled: false, host: "", port: "" });
+	await hub.coordinator.perform({ type: "peer-bidirectional-sync", enabled: true });
+	await hub.coordinator.perform({ type: "peer-relay-hosts", enabled: true });
+	await owner.coordinator.perform({ type: "peer-allow-host-relay", enabled: true });
+	await connectWithApprovals(owner, hub, await addDestination(owner, "office", port));
+	assert.deepEqual(owner.coordinator.read().consents, []);
+	await owner.coordinator.perform({ type: "peer-bidirectional-sync", enabled: true });
+	const pending = await owner.log.waitFor((s) => s.consents.length === 1, "separate reverse grant");
+	assert.match(pending.consents[0].label, /^Reverse access/);
+	assert.equal(owner.coordinator.decideConsent(pending.consents[0].id, "approve"), true);
+	assert.equal(owner.coordinator.read().listener.state, "off");
+	await connectWithApprovals(viewer, hub, await addDestination(viewer, "office", port));
+	const view = await viewer.log.waitFor((s) => s.hosts?.some((h) =>
+		h.relayLabel === "office" && h.roster.state === "current") === true, "spoke via office");
+	const hostId = view.hosts!.find((h) => h.relayLabel === "office")!.id;
+	const hostRunId = ownerRunOf(viewer, hostId);
+	viewer.coordinator.content.selectContent(targetOf(hostId, hostRunId, "origin", 1));
+	const current = await waitForContent(viewer, (o) => o.state === "current", "relayed viewport");
+	assert.equal(current.view?.snapshot.meta.sessionId, "origin");
+	assert.equal(source.liveWatchCount, 1);
+	// Remove the endpoint and revoke the direct grant. B still has its own
+	// authorization, so the existing relayed stream must not even reopen.
+	assert.equal(hostId, directId);
+	const prior = viewer.observations.length;
+	await viewer.coordinator.perform({ type: "peer-remove", hostId: directId });
+	await owner.coordinator.perform({ type: "peer-revoke", peerId: directGrant.id });
+	assert.equal(owner.coordinator.read().trustedPeers?.some((p) => p.id === directGrant.id), false);
+	const routes = viewer.coordinator.read();
+	assert.deepEqual(routes.savedHosts?.map((h) => h.label), ["office"]);
+	assert.equal(routes.hosts?.find((h) => h.id === hostId)?.relayLabel, "office");
+	assert.equal(viewer.coordinator.content.readContent().state, "current");
+	const prompt = "Unicode payload 😀\n".repeat(10000);
+	const result = await viewer.coordinator.ownerCreate.spawnSession!({
+		hostId, hostRunId, kind: "pi", title: "Spoke", workspace: "/workspace", prompt,
+	}, { stillCurrent: () => true });
+	assert.deepEqual(result, { kind: "owner-result", facts: { kind: "started", hostRunId, rowId: "spawned" } });
+	assert.deepEqual(prompts, [prompt]);
+	assert.ok(viewer.observations.slice(prior).every((o) => o.state === "current"));
+	assert.deepEqual(source.installedRowIds, ["origin"]);
+	await owner.coordinator.perform({ type: "peer-allow-host-relay", enabled: false });
+	await viewer.log.waitFor((s) => s.hosts?.length === 1, "withdrawal of spoke");
+	await waitForContent(viewer, (o) => o.state === "unavailable" && !o.view, "cleared viewport");
+	await waitForOwnerContent(source, () => !source.liveWatchCount, "owner stream stopped");
+	assert.equal(hub.coordinator.read().hosts?.[0]?.roster.state, "current");
+	for (const side of [viewer, owner, hub]) await side.coordinator.close();
 });
 
 test("one selected row streams its viewport while every other row stays metadata-only", async (t) => {

@@ -21,15 +21,18 @@ import type { ClientRequest, IncomingMessage } from "node:http";
 import WebSocket from "ws";
 import {
 	APP_PATH,
+	APP_SUBPROTOCOL,
 	PAIRING_PATH,
 	PEER_KEY_HEADER,
 	PEER_LABEL_HEADER,
+	ROUTES_SUBPROTOCOL,
 	resolvePeerTransportBounds,
 	emitDiagnostic,
 	isPeerTransportError,
 	isValidPeerLabel,
 	peerAppLaneForSubprotocol,
 	peerError,
+	peerMaxMessageBytes,
 	peerSubprotocolForLane,
 	type PeerAppLane,
 	type PeerDiagnostic,
@@ -48,7 +51,14 @@ import {
 } from "./identity";
 import { GatedHttpsAgent, type PeerServerKeyApprover, type PeerServerKeyDecision, type PeerServerHandshake } from "./gated-agent";
 import type { RememberedPeerKeyStore } from "./trust";
-import { createPeerByteChannel, type PeerByteChannel } from "./channel";
+import {
+	MAX_EARLY_INBOUND_MESSAGES,
+	createPeerByteChannel,
+	maxEarlyInboundBytes,
+	rawDataLength,
+	type PeerByteChannel,
+	type PeerEarlyMessage,
+} from "./channel";
 
 export type PeerPairStatus = "accepted" | "already_accepted" | "denied" | "timeout" | "aborted" | "http_error";
 
@@ -87,6 +97,14 @@ export interface PeerAppOptions {
 	 * never offers both protocols. The negotiated lane must match this value.
 	 */
 	readonly lane?: PeerAppLane;
+	/**
+	 * Opt in to the negotiated routes transport for the coordinator roster
+	 * upgrade. Only valid on the `app` lane: the client then offers
+	 * `pi-peer-routes-v1, pi-peer-app-v1` and accepts either outcome. The
+	 * returned channel has `routes: true` only when the host selected routes;
+	 * otherwise it is the unchanged legacy app channel. Default off.
+	 */
+	readonly routes?: boolean;
 	/** Extra application headers; only sent after the server key is accepted. */
 	readonly headers?: Readonly<Record<string, string>>;
 	/** Per-connection local server-key approver; overrides the client default. */
@@ -555,7 +573,16 @@ export function createPeerClient(options: PeerClientOptions): PeerClient {
 			if (signal?.aborted) throw peerError("ABORTED");
 			const lane = appOptions.lane ?? "app";
 			if (lane !== "app" && lane !== "content") throw peerError("INVALID_ARGUMENT");
+			if (appOptions.routes !== undefined && typeof appOptions.routes !== "boolean") {
+				throw peerError("INVALID_ARGUMENT");
+			}
+			const offerRoutes = appOptions.routes === true;
+			// Routes is an upgrade of the coordinator app lane only.
+			if (offerRoutes && lane !== "app") throw peerError("INVALID_ARGUMENT");
 			const subprotocol = peerSubprotocolForLane(lane);
+			// The only preference list this client ever sends: routes first, then
+			// the unchanged legacy app protocol.
+			const offeredProtocols: string | string[] = offerRoutes ? [ROUTES_SUBPROTOCOL, APP_SUBPROTOCOL] : subprotocol;
 			const extraHeaders = validateCallerHeaders(appOptions.headers, bounds);
 			if (!reserveOperation()) throw peerError("CLIENT_LIMIT_REACHED");
 			stats.appAttempts++;
@@ -574,12 +601,15 @@ export function createPeerClient(options: PeerClientOptions): PeerClient {
 			}
 			let ws: InstanceType<typeof WebSocket>;
 			try {
-				ws = new WebSocket(wssUrl(host, port), subprotocol, {
+				ws = new WebSocket(wssUrl(host, port), offeredProtocols, {
 					agent,
 					headers: extraHeaders,
 					perMessageDeflate: false,
 					autoPong: false,
-					maxPayload: bounds.maxWebSocketMessageBytes,
+					// The outcome is unknown until the upgrade completes, so a routes offer
+					// admits the prefixed size here; the channel re-applies the exact
+					// bound for whichever protocol was actually negotiated.
+					maxPayload: peerMaxMessageBytes(bounds, offerRoutes),
 					handshakeTimeout: bounds.openTimeoutMs,
 					followRedirects: false,
 					// ws 8.22.0 supports closeTimeout; the pinned @types/ws 8.18.2 does not declare it.
@@ -617,6 +647,54 @@ export function createPeerClient(options: PeerClientOptions): PeerClient {
 				agent.dispose();
 			};
 
+			// A routes host may send its hello immediately after the upgrade, before
+			// the channel (and any caller handler) exists. Hold those messages,
+			// bounded, and replay them into the channel in order. `message` only
+			// fires after `open`, so `ws.protocol` is already the negotiated value:
+			// a legacy outcome is validated against the exact legacy bound here
+			// (ws itself admitted the prefixed size) and, as legacy always did,
+			// delivered to no one rather than held.
+			const earlyMessages: PeerEarlyMessage[] = [];
+			let earlyBytes = 0;
+			let earlyOverflow = false;
+			let earlyLegacyRefused = false;
+			const collectEarly = (data: WebSocket.RawData, isBinary: boolean): void => {
+				if (earlyOverflow || earlyLegacyRefused) return;
+				const length = rawDataLength(data);
+				if (ws.protocol !== ROUTES_SUBPROTOCOL) {
+					// Size before type, matching an exact-bound ws receiver.
+					const refusal =
+						length > peerMaxMessageBytes(bounds, false)
+							? ([1009, "message too big"] as const)
+							: !isBinary
+								? ([1003, "unsupported message"] as const)
+								: null;
+					if (refusal) {
+						// Carried into the channel at handoff so nothing after the
+						// refused frame is ever dispatched.
+						earlyLegacyRefused = true;
+						try {
+							ws.close(refusal[0], refusal[1]);
+						} catch {
+							// Already closing.
+						}
+					}
+					return;
+				}
+				if (
+					earlyMessages.length + 1 > MAX_EARLY_INBOUND_MESSAGES ||
+					earlyBytes + length > maxEarlyInboundBytes(bounds)
+				) {
+					earlyOverflow = true;
+					earlyMessages.length = 0;
+					earlyBytes = 0;
+					return;
+				}
+				earlyMessages.push({ data, isBinary });
+				earlyBytes += length;
+			};
+			if (offerRoutes) ws.on("message", collectEarly);
+
 			ws.once("open", () => {
 				opened = true;
 				settle(() => openResolve());
@@ -653,13 +731,22 @@ export function createPeerClient(options: PeerClientOptions): PeerClient {
 				// Trust only the protocol the server actually selected, and only when it
 				// is exactly the lane this connection asked for. A server that selects
 				// nothing or something else is refused rather than reinterpreted.
-				const negotiatedLane = peerAppLaneForSubprotocol(ws.protocol);
+				// Routes is accepted only when this client offered it.
+				const negotiatedRoutes = offerRoutes && ws.protocol === ROUTES_SUBPROTOCOL;
+				const negotiatedLane = negotiatedRoutes ? "app" : peerAppLaneForSubprotocol(ws.protocol);
 				if (negotiatedLane === null || negotiatedLane !== lane) throw peerError("APP_REFUSED");
+				if (earlyOverflow) throw peerError("APP_REFUSED");
 				if (signal) signal.removeEventListener("abort", onAbort);
+				// Hand over from the collector to the channel synchronously so no
+				// message can fall between them. A legacy outcome was validated by the
+				// collector and holds nothing to replay.
+				ws.off("message", collectEarly);
 				const channel = createPeerByteChannel({
 					ws,
 					peerKey: handshake.key,
 					lane: negotiatedLane,
+					initialInboundRefused: earlyLegacyRefused,
+					...(negotiatedRoutes ? { routes: true, initialMessages: earlyMessages.splice(0) } : {}),
 					label: handshake.label,
 					bounds,
 					isServer: false,

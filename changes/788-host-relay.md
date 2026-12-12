@@ -1,0 +1,1 @@
+- Added opt-in bidirectional host synchronization and one-hop relaying through a trusted session host. Desktop and Android viewers identify each session's owner and prefer direct connections. Existing owner permissions apply to relayed actions, including remote Review settings.

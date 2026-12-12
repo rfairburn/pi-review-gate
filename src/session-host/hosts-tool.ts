@@ -9,8 +9,8 @@
  * The tool takes no arguments (static `{}` schema) and returns the canonical
  * structured snapshot `{ ownKinds, hosts: [{ id, label, kinds }] }`: `ownKinds`
  * describes the caller's own host (selected by omitting SessionSpawn `host`),
- * and `hosts` lists the existing paired destination ids eligible for selection,
- * each with that destination's existing saved friendly label and its current
+ * and `hosts` lists the reachable destination ids eligible for selection,
+ * each with that destination's display label and its current
  * kind observations. The label is display metadata so a model can recognize the
  * destination a user named; only the id is ever passed as SessionSpawn `host`,
  * and labels may repeat. The listing is descriptive: it is not a permission grant
@@ -63,7 +63,7 @@ export function sessionHostsOutputSchema(): Record<string, unknown> {
       hosts: {
         type: "array",
         maxItems: MAX_PEER_DESTINATIONS,
-        description: "Existing paired host destinations eligible for SessionSpawn host selection.",
+        description: "Direct and relayed destinations eligible for SessionSpawn host selection.",
         items: {
           type: "object",
           additionalProperties: false,
@@ -73,14 +73,14 @@ export function sessionHostsOutputSchema(): Record<string, unknown> {
               type: "string",
               minLength: 1,
               maxLength: MAX_PEER_DESTINATION_ID_CHARS,
-              description: "Exact paired host id to pass unchanged as SessionSpawn host (no trimming or case changes).",
+              description: "Exact discovered host id to pass unchanged as SessionSpawn host (no trimming or case changes).",
             },
             label: {
               type: "string",
               minLength: 1,
               // Byte bound of the existing saved-label contract, whose alphabet is single-byte ASCII.
               maxLength: DEFAULT_PEER_TRANSPORT_BOUNDS.maxLabelBytes,
-              description: "That host's existing saved friendly name, for recognizing which host the user means. Descriptive only and not necessarily unique; never pass it as SessionSpawn host — pass the id.",
+              description: "That host's local friendly name or reported hostname, for recognizing which host the user means. Descriptive only and not necessarily unique; never pass it as SessionSpawn host — pass the id.",
             },
             kinds: kindsSchema("Session kinds currently observed for that host."),
           },
@@ -117,8 +117,8 @@ export function sessionHostsResult(snapshot: SessionHostsSnapshot): Record<strin
   };
   const text = "Session host snapshot (descriptive only; not a permission grant or launch receipt). "
     + "ownKinds is this session's own host, used when SessionSpawn host is omitted; "
-    + "each hosts entry is a paired host whose id is passed exactly as SessionSpawn host, "
-    + "with its saved friendly label for recognition only (labels may repeat and are never a host value). "
+    + "each hosts entry is a direct or relayed host whose id is passed exactly as SessionSpawn host, "
+    + "with its display label for recognition only (labels may repeat and are never a host value). "
     + JSON.stringify(data);
   return { content: [{ type: "text", text }], details: data, structuredContent: data };
 }
@@ -164,12 +164,12 @@ export function sessionHostsToolMetadata(): SessionHostsToolMetadata {
     annotations: Object.freeze({ readOnlyHint: true, destructiveHint: false } as const),
     description:
       "Read-only snapshot of where SessionSpawn can start a child: ownKinds lists the session kinds currently observed on this session's own host (used when SessionSpawn host is omitted), "
-      + "and hosts lists existing paired host ids with their saved friendly labels and currently observed kinds. "
+      + "and hosts lists direct and relayed host ids with their display labels and currently observed kinds. "
       + "The snapshot is descriptive, not a permission grant or launch receipt. It does not start sessions, connect, pair, or change trust or settings; it may refresh an existing owner's metadata subscription.",
     promptSnippet:
-      "Use SessionHosts to list paired host ids, their saved friendly labels, and current session-kind observations before choosing SessionSpawn host or kind.",
+      "Use SessionHosts to list direct and relayed host ids, their display labels, and current session-kind observations before choosing SessionSpawn host or kind.",
     promptGuidelines: Object.freeze([
-      "Use SessionHosts when you need a paired host id or the current kind observations for SessionSpawn. A listed label helps recognize the host the user named; pass that host's listed id exactly as SessionSpawn host, never the label. Omit host for this session's own host.",
+      "Use SessionHosts when you need a remote host id or the current kind observations for SessionSpawn. A listed label helps recognize the host the user named; pass that host's listed id exactly as SessionSpawn host, never the label. Omit host for this session's own host.",
       "SessionHosts is descriptive only: a listed host or kind can still be refused by SessionSpawn, and an unavailable SessionHosts result means nothing is known, not that no hosts exist.",
     ]),
     parameters: sessionHostsToolSchema(),

@@ -129,6 +129,13 @@ export interface PeerUiHost {
 	/** Current negotiated owner rename support; descriptive only, never authority. */
 	readonly renameSupported?: boolean;
 	/**
+	 * Optional display label of the machine this logical host is reached through
+	 * (#788). Absent means a direct destination. Display-only: it grants nothing,
+	 * names no route the UI may choose, and is never identity. A route-only host
+	 * (one with no saved endpoint of its own) carries `host: ""` and `port: 0`.
+	 */
+	readonly relayLabel?: string;
+	/**
 	 * Current negotiated owner support for the ordinary blank Pi create, read live
 	 * from the destination's one connected metadata viewer. Absent (an older
 	 * coordinator or fake) keeps the legacy behavior; `false` means the New form
@@ -201,6 +208,16 @@ export interface PeerUiSettings {
 	 * rows, which remain independent saved settings.
 	 */
 	readonly remoteReviewSettingsEnabled?: boolean;
+	/**
+	 * Network opt-in (#788): allow bidirectional host synchronization. Absent (an
+	 * older coordinator or fake) means Off and unavailable: the row is drawn but
+	 * sends nothing, and the other rows stay independent saved settings.
+	 */
+	readonly bidirectionalSyncEnabled?: boolean;
+	/** Network opt-in (#788): relay hosts from other machines. Same absent rule. */
+	readonly relayHostsEnabled?: boolean;
+	/** Network opt-in (#788): allow host relay of THIS host. Same absent rule. */
+	readonly allowHostRelay?: boolean;
 }
 
 /**
@@ -326,7 +343,19 @@ export interface PeerUiSnapshot {
 		readonly port: number | null;
 		readonly message: string | null;
 	};
+	/**
+	 * Logical hosts for every OWNER operation (roster cards, remote panes, Saved,
+	 * create, rename, Review settings). May include route-only relayed hosts.
+	 */
 	readonly hosts: readonly PeerUiHost[] | null;
+	/**
+	 * Optional saved direct destinations (#788), present only when they diverge
+	 * from the logical `hosts`. Network destination management (destination rows,
+	 * Connect/Disconnect/Remove, Edit address) uses `savedHosts ?? hosts`; owner
+	 * operations always use `hosts`. Absent (an older coordinator or fake) means
+	 * `hosts` are the saved destinations.
+	 */
+	readonly savedHosts?: readonly PeerUiHost[];
 	readonly trustedPeers: readonly PeerUiTrustedPeer[] | null;
 	readonly consents: readonly PeerUiConsent[];
 	/** Bounded, display-safe local status, including unsaved configuration. */
@@ -344,6 +373,12 @@ export type PeerUiCommand =
 	| { readonly type: "peer-remote-history-delete"; readonly enabled: boolean }
 	/** Owner-side opt-in: allow paired viewers to configure this host's Review settings. */
 	| { readonly type: "peer-remote-review-settings"; readonly enabled: boolean }
+	/** Network opt-in (#788): allow bidirectional host synchronization. */
+	| { readonly type: "peer-bidirectional-sync"; readonly enabled: boolean }
+	/** Network opt-in (#788): relay hosts from other machines. */
+	| { readonly type: "peer-relay-hosts"; readonly enabled: boolean }
+	/** Network opt-in (#788): allow host relay of this host. */
+	| { readonly type: "peer-allow-host-relay"; readonly enabled: boolean }
 	| { readonly type: "peer-add"; readonly label: string; readonly host: string; readonly port: string }
 	/**
 	 * Change one saved destination's address only. `expectedHost` and

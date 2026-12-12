@@ -418,6 +418,12 @@ export interface SidebarRemoteEntry {
   readonly hostRunId: string | null;
   readonly rosterState: "current" | "stale";
   readonly row: SidebarRemoteRosterRow;
+  /**
+   * Display label of the machine this logical host is reached through (#788),
+   * copied from `PeerUiHost.relayLabel`. Absent means a direct host. Display
+   * only: never identity, a route choice, or authority.
+   */
+  readonly relayLabel?: string;
 }
 
 /**
@@ -1447,6 +1453,7 @@ function sameRemoteEntry(a: SidebarRemoteEntry, b: SidebarRemoteEntry): boolean 
     && a.hostRunId === b.hostRunId
     && a.rosterState === b.rosterState
     && a.hostLabel === b.hostLabel
+    && a.relayLabel === b.relayLabel
     && a.row.id === b.row.id
     && a.row.lifecycle === b.row.lifecycle
     && a.row.hasLiveProcess === b.row.hasLiveProcess
@@ -1456,7 +1463,7 @@ function sameRemoteEntry(a: SidebarRemoteEntry, b: SidebarRemoteEntry): boolean 
 
 function remoteEntryActivationIdentity(entryKey: string, remote: SidebarRemoteEntry): readonly unknown[] {
   return [entryKey, "remote", remote.hostId, remote.hostRunId, remote.rosterState,
-    remote.hostLabel, remote.row.id, remote.row.lifecycle, remote.row.hasLiveProcess,
+    remote.hostLabel, remote.relayLabel ?? null, remote.row.id, remote.row.lifecycle, remote.row.hasLiveProcess,
     remoteNativeSessionIdentity(remote.row)];
 }
 
@@ -2245,6 +2252,9 @@ type PeerActionRowKind =
   | "toggle-viewer-input"
   | "toggle-history-delete"
   | "toggle-remote-review-settings"
+  | "toggle-bidirectional-sync"
+  | "toggle-relay-hosts"
+  | "toggle-allow-host-relay"
   | "repair-storage"
   | "add-host"
   | "edit-add-label"
@@ -2273,6 +2283,7 @@ type PeerPaneRow =
       readonly hostLabel: string;
       readonly rosterState: "current" | "stale";
       readonly row: PeerRosterRow;
+      readonly relayLabel?: string;
     };
 
 /**
@@ -2291,6 +2302,26 @@ function peerAddFieldOf(purpose: PeerFieldPurpose): "label" | "host" | "port" | 
 
 function peerAddFieldLabel(field: "label" | "host" | "port"): string {
   return field === "label" ? "Destination name" : field === "host" ? "Host" : "Port";
+}
+
+/**
+ * One drawn Network opt-in highlight (#788): the token the sidebar minted for
+ * the exact selected opt-in row, its complete text, intent, and geometry. Main
+ * settles it only after its actual writer reported this frame written; Enter on
+ * an opt-in row acts only on that settled token. Capturing authorizes nothing.
+ */
+export interface SidebarPeerOptInPresentation {
+  readonly renderToken: number;
+}
+
+interface DisplayedPeerOptIn {
+  readonly token: number;
+  readonly identity: string;
+}
+
+function isPeerOptInRowKind(kind: PeerPaneRow["kind"]): kind is
+  "toggle-bidirectional-sync" | "toggle-relay-hosts" | "toggle-allow-host-relay" {
+  return kind === "toggle-bidirectional-sync" || kind === "toggle-relay-hosts" || kind === "toggle-allow-host-relay";
 }
 
 interface DisplayedPeerRows {
@@ -4082,6 +4113,11 @@ function copyPeerSettings(value: unknown): PeerUiSettings | null {
   const remoteReviewSettingsEnabled = source.remoteReviewSettingsEnabled === undefined
     ? undefined
     : displayBoolean(source.remoteReviewSettingsEnabled);
+  // The Network opt-ins (#788) follow the same optional rule: absent or malformed
+  // stays absent (drawn unavailable, never On), and never unknowns other rows.
+  const bidirectionalSyncEnabled = displayBoolean(source.bidirectionalSyncEnabled);
+  const relayHostsEnabled = displayBoolean(source.relayHostsEnabled);
+  const allowHostRelay = displayBoolean(source.allowHostRelay);
   const bindHost = displayText(source.bindHost);
   const bindPort = source.bindPort === null ? null : displayPort(source.bindPort);
   // Every setting is a real boolean or the whole settings fact is unknown: a
@@ -4100,6 +4136,9 @@ function copyPeerSettings(value: unknown): PeerUiSettings | null {
     viewerNativeInputEnabled,
     remoteHistoryDeleteEnabled,
     ...(remoteReviewSettingsEnabled === undefined ? {} : { remoteReviewSettingsEnabled }),
+    ...(bidirectionalSyncEnabled === undefined ? {} : { bidirectionalSyncEnabled }),
+    ...(relayHostsEnabled === undefined ? {} : { relayHostsEnabled }),
+    ...(allowHostRelay === undefined ? {} : { allowHostRelay }),
   };
 }
 
@@ -4185,6 +4224,43 @@ function peerHostRosterRunId(host: PeerUiHost): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+/**
+ * The hosts Network destination management draws and acts on (#788): the saved
+ * direct destinations when the coordinator reports them separately, otherwise
+ * the logical hosts (an older coordinator's single list). Owner operations never
+ * use this; they always read `hosts`.
+ */
+function peerManagedHosts(snapshot: PeerUiSnapshot): readonly PeerUiHost[] | null {
+  return snapshot.savedHosts ?? snapshot.hosts;
+}
+
+/** A logical host with no endpoint of its own (`host: ""`, `port: 0`). */
+function peerHostRouteOnly(host: PeerUiHost): boolean {
+  return host.host.length === 0 && host.port === 0;
+}
+
+/** Fixed text and wiring for the three Network opt-in rows (#788). */
+const PEER_NETWORK_OPT_IN_TEXT = Object.freeze({
+  "toggle-bidirectional-sync": Object.freeze({
+    label: "Allow bidirectional host synchronization",
+    compact: "Bidirectional sync",
+    setting: "bidirectionalSyncEnabled",
+    command: "peer-bidirectional-sync",
+  }),
+  "toggle-relay-hosts": Object.freeze({
+    label: "Relay hosts from other machines",
+    compact: "Relay hosts",
+    setting: "relayHostsEnabled",
+    command: "peer-relay-hosts",
+  }),
+  "toggle-allow-host-relay": Object.freeze({
+    label: "Allow host relay",
+    compact: "Host relay",
+    setting: "allowHostRelay",
+    command: "peer-allow-host-relay",
+  }),
+} as const);
+
 function copyPeerHost(value: unknown): SidebarPeerHost | null {
   const source = displayObject(value);
   if (source === undefined) return null;
@@ -4237,6 +4313,8 @@ function copyPeerHost(value: unknown): SidebarPeerHost | null {
   const createWorkspaceSupported = displayBoolean(source.createWorkspaceSupported);
   // Separate Codex rename capability. Nothing is ever inferred from the roster.
   const nativeNameSupported = displayBoolean(source.nativeNameSupported);
+  // Optional relay route label (#788): kept only as nonempty text. Display only.
+  const relayLabel = displayText(source.relayLabel);
   if (id === undefined || id.length === 0 || label === undefined || host === undefined
     || port === undefined || state === undefined
     || fingerprint === undefined || message === undefined
@@ -4277,6 +4355,7 @@ function copyPeerHost(value: unknown): SidebarPeerHost | null {
     ...(createWorkspaceSupported === undefined ? {} : { createWorkspaceSupported }),
     ...(nativeCli === undefined ? {} : { nativeCli }),
     ...(nativeNameSupported === undefined ? {} : { nativeNameSupported }),
+    ...(relayLabel === undefined || relayLabel.length === 0 ? {} : { relayLabel }),
   };
 }
 
@@ -4451,6 +4530,11 @@ function copyPeerSnapshot(value: PeerUiSnapshot): PeerUiSnapshot {
       message: listenerMessage,
     },
     hosts: copyPeerList(source.hosts, PEER_MAX_HOSTS, copyPeerHost),
+    // Optional saved direct destinations (#788): kept only when the coordinator
+    // sent a real list; absent, null, or malformed means "hosts are the saved ones".
+    ...(Array.isArray(source.savedHosts)
+      ? { savedHosts: copyPeerList(source.savedHosts, PEER_MAX_HOSTS, copyPeerHost) ?? [] }
+      : {}),
     trustedPeers: copyPeerList(source.trustedPeers, PEER_MAX_TRUSTED_PEERS, copyPeerTrustedPeer),
     consents: copyPeerList(source.consents, PEER_MAX_CONSENTS, copyPeerConsent) ?? [],
     notice,
@@ -4570,6 +4654,17 @@ export class SidebarController {
   private peerPaneTop = 0;
   /** Exact rows/geometry drawn by the last complete network-panel render. */
   private peerDisplay: DisplayedPeerRows | undefined;
+  /** The drawn Network opt-in highlight candidate (#788), if any. */
+  private peerOptInDisplay: DisplayedPeerOptIn | undefined;
+  /** Token of the opt-in candidate Main's writer actually wrote. */
+  private peerOptInWrittenToken: number | undefined;
+  /**
+   * Bumped whenever opt-in authority is revoked (for example a terminal reflow):
+   * a pointer map captured before the bump can never toggle an opt-in, even when
+   * the geometry and row identities later match again.
+   */
+  private peerOptInPointerEpoch = 0;
+  private nextPeerOptInToken = 1;
   private peerPaneError: string | undefined;
   /** Local, fixed notice describing a requested action (never claimed success). */
   private peerPaneNotice: string | undefined;
@@ -6658,6 +6753,7 @@ export class SidebarController {
     this.peerRepairLatch = undefined;
     this.peerRepairLocalNotice = undefined;
     this.invalidatePeerRepairDisplay();
+    this.invalidatePeerOptInDisplay();
     this.remoteCloseTarget = undefined;
     this.remoteCloseNotice = undefined;
     this.invalidateRemoteCloseConfirmationDisplay();
@@ -6764,6 +6860,77 @@ export class SidebarController {
     return true;
   }
 
+  /**
+   * Captures the drawn Network opt-in highlight (#788) for Main's frame writer:
+   * only while the highlighted row is one of the three opt-ins, it was drawn
+   * complete, and it still carries the same intent the current state would
+   * draw. Capturing authorizes nothing by itself.
+   */
+  capturePeerOptInPresentation(): SidebarPeerOptInPresentation | undefined {
+    const display = this.peerOptInDisplay;
+    if (display === undefined || !this.isPeerOptInRenderCurrent(display.token)) return undefined;
+    return { renderToken: display.token };
+  }
+
+  /**
+   * Whether this token still names the CURRENT drawn opt-in highlight: the pane
+   * is open and focused, the drawn highlight is still the selection, and the
+   * selected row's drawn intent and complete text match what the current state
+   * would draw at the same geometry.
+   */
+  isPeerOptInRenderCurrent(token: number): boolean {
+    const display = this.peerOptInDisplay;
+    const peer = this.peerDisplay;
+    if (display === undefined || token !== display.token || peer === undefined) return false;
+    if (this.peerAddMenuOpen || this.peerEditMenuOpen) return false;
+    if (peer.selectedKey === undefined || peer.selectedKey !== this.peerSelectedKey) return false;
+    const entry = peer.entries.find((candidate) => candidate.row.key === peer.selectedKey);
+    if (entry === undefined || !isPeerOptInRowKind(entry.row.kind)) return false;
+    // drawnPeerPaneRow re-proves the pane, focus, visibility, row signature,
+    // completeness, and the current semantic intent.
+    if (this.drawnPeerPaneRow(peer.selectedKey) === undefined) return false;
+    return display.identity === this.peerOptInIdentity(entry, peer.cols, peer.rows);
+  }
+
+  /**
+   * Trusted Main-only settlement: the actual writer reported this exact opt-in
+   * highlight frame as written (or an unchanged repaint of an already-settled
+   * one). Until then Enter on an opt-in row sends nothing.
+   */
+  settlePeerOptInRender(token: number): boolean {
+    if (!this.isPeerOptInRenderCurrent(token)) return false;
+    this.peerOptInWrittenToken = token;
+    return true;
+  }
+
+  /** Revokes the opt-in candidate and any written keyboard or pointer proof. */
+  invalidatePeerOptInDisplay(): void {
+    this.peerOptInDisplay = undefined;
+    this.peerOptInWrittenToken = undefined;
+    this.peerOptInPointerEpoch += 1;
+  }
+
+  private peerOptInIdentity(entry: DisplayedPeerRow, cols: number, rows: number): string {
+    const row = entry.row;
+    return JSON.stringify([
+      row.key,
+      row.kind,
+      "intent" in row ? row.intent : null,
+      entry.paneRow,
+      entry.complete,
+      this.peerPaneRowText(row, cols),
+      cols,
+      rows,
+    ]);
+  }
+
+  /** Keyboard authority for an opt-in row: the exact current highlight was written. */
+  private peerOptInWritten(): boolean {
+    const display = this.peerOptInDisplay;
+    return display !== undefined && this.peerOptInWrittenToken === display.token
+      && this.isPeerOptInRenderCurrent(display.token);
+  }
+
   /** Revokes the repair candidate frame and any written proof. */
   invalidatePeerRepairDisplay(): void {
     this.peerRepairDisplay = undefined;
@@ -6855,6 +7022,7 @@ export class SidebarController {
     const displayedRoster = this.displayedRoster;
     const displayedSavedRows = this.displayedSavedRows;
     const displayedPeerRows = this.peerDisplay;
+    const peerOptInPointerEpoch = this.peerOptInPointerEpoch;
     const displayedPeerConsent = this.peerConsentDisplay;
     const displayedFormHost = this.formHostDisplay;
     const displayedFormProvider = this.formProviderDisplay;
@@ -6902,7 +7070,7 @@ export class SidebarController {
       activateSavedAt: (column: number, row: number, cols: number, rows: number): boolean =>
         this.activateSavedAtFrom(displayedSavedRows, column, row, cols, rows),
       activatePeerAt: (column: number, row: number, cols: number, rows: number): boolean =>
-        this.activatePeerAtFrom(displayedPeerRows, column, row, cols, rows),
+        this.activatePeerAtFrom(displayedPeerRows, column, row, cols, rows, peerOptInPointerEpoch),
       activateFormHostAt: (column: number, row: number, cols: number, rows: number): boolean =>
         this.activateFormHostAtFrom(displayedFormHost, column, row, cols, rows),
       activateFormProviderAt: (column: number, row: number, cols: number, rows: number): boolean =>
@@ -6928,7 +7096,7 @@ export class SidebarController {
           || this.activateFormCreateWorkspaceAtFrom(displayedFormCreateWorkspace, column, row, cols, rows)
           || (displayedSavedRows !== undefined
             ? this.activateSavedAtFrom(displayedSavedRows, column, row, cols, rows)
-            : this.activatePeerAtFrom(displayedPeerRows, column, row, cols, rows))
+            : this.activatePeerAtFrom(displayedPeerRows, column, row, cols, rows, peerOptInPointerEpoch))
           || this.activateSettingsAtFrom(displayedSettingsRows, column, row, cols, rows)
           || this.activateThemeAtFrom(displayedThemeRows, column, row, cols, rows)
           // A press on the drawn editable text places the native caret (#714)
@@ -8715,6 +8883,7 @@ export class SidebarController {
     row: number,
     cols: number,
     rows: number,
+    optInPointerEpoch = this.peerOptInPointerEpoch,
   ): boolean {
     if (!this._visible || this._focus !== "form" || this.formKind !== "peer"
       || !validHitGeometry(column, row, cols, rows)) return false;
@@ -8734,6 +8903,9 @@ export class SidebarController {
     if (drawn === undefined || !samePeerPaneRow(drawn.row, clicked.row)) return false;
     const current = this.drawnPeerPaneRow(drawn.row.key);
     if (current === undefined || !samePeerPaneRow(current, drawn.row)) return false;
+    // A Network opt-in (#788) map captured before its authority was revoked
+    // (a reflow) never toggles; other Network rows keep their existing behavior.
+    if (isPeerOptInRowKind(current.kind) && optInPointerEpoch !== this.peerOptInPointerEpoch) return false;
     this.peerSelectedKey = current.key;
     this.performPeerPaneAction(current);
     return true;
@@ -8901,6 +9073,9 @@ export class SidebarController {
       // revokes any consent candidate/proof: nothing off-screen may act, and no
       // earlier receipt may be restored by a later render at the old geometry.
       this.peerDisplay = undefined;
+      // The Network opt-in candidate and its written receipt (#788) go too, so a
+      // pane restored to its old size needs a fresh written highlight.
+      this.invalidatePeerOptInDisplay();
       this.invalidatePeerConsentDisplay();
       this.invalidatePeerRepairDisplay();
       // An unshowable grouped menu or Theme pane is not on screen either: its
@@ -16121,6 +16296,12 @@ export class SidebarController {
         return [kind, known, settings?.remoteHistoryDeleteEnabled ?? null];
       case "toggle-remote-review-settings":
         return [kind, known, settings?.remoteReviewSettingsEnabled ?? null];
+      case "toggle-bidirectional-sync":
+        return [kind, known, settings?.bidirectionalSyncEnabled ?? null];
+      case "toggle-relay-hosts":
+        return [kind, known, settings?.relayHostsEnabled ?? null];
+      case "toggle-allow-host-relay":
+        return [kind, known, settings?.allowHostRelay ?? null];
       case "repair-storage": {
         // The row opens a review of exactly the offered assessment it drew.
         const repair = this.peerUiSnapshot?.storage?.repair;
@@ -16181,18 +16362,23 @@ export class SidebarController {
       "toggle-viewer-input",
       "toggle-history-delete",
       "toggle-remote-review-settings",
+      "toggle-bidirectional-sync",
+      "toggle-relay-hosts",
+      "toggle-allow-host-relay",
       "add-host",
     ] as const).map((kind) => ({ key: kind, kind, intent: this.peerPaneRowIntent(kind) })));
     const snapshot = this.peerUiSnapshot;
     if (snapshot === undefined) return rows;
-    for (const host of snapshot.hosts ?? []) {
-      rows.push({ key: `host:${host.id}`, kind: "host", host });
-      // Each destination carries its own drawn Edit address row, so the whole
-      // edit is reachable by Enter and by an ordinary press on that written row.
-      rows.push({ key: `edit-host:${host.id}`, kind: "edit-host", host });
+    // Destination management (#788) draws the saved direct destinations, which
+    // the coordinator reports separately only when they diverge from the logical
+    // hosts. Owner facts (the remote roster rows) always come from `hosts`.
+    const logicalHosts = snapshot.hosts ?? [];
+    const logicalById = new Map(logicalHosts.map((host) => [host.id, host] as const));
+    const managedHosts = peerManagedHosts(snapshot) ?? [];
+    const pushRemoteRows = (host: PeerUiHost): void => {
       const rosterRows = host.roster.rows;
       // rows === null is "no complete observation": never fabricate empty rows.
-      if (rosterRows === null) continue;
+      if (rosterRows === null) return;
       const rosterState = host.roster.state === "stale" ? "stale" : "current";
       for (const row of rosterRows) {
         rows.push({
@@ -16202,8 +16388,27 @@ export class SidebarController {
           hostLabel: host.label,
           rosterState,
           row,
+          ...(host.relayLabel === undefined ? {} : { relayLabel: host.relayLabel }),
         });
       }
+    };
+    const shown = new Set<string>();
+    for (const host of managedHosts) {
+      rows.push({ key: `host:${host.id}`, kind: "host", host });
+      // Each destination carries its own drawn Edit address row, so the whole
+      // edit is reachable by Enter and by an ordinary press on that written row.
+      // A route-only entry has no endpoint of its own to edit.
+      if (!peerHostRouteOnly(host)) rows.push({ key: `edit-host:${host.id}`, kind: "edit-host", host });
+      const logical = logicalById.get(host.id);
+      if (logical !== undefined) {
+        shown.add(host.id);
+        pushRemoteRows(logical);
+      }
+    }
+    // Logical hosts with no saved destination (relayed, route-only) contribute
+    // only their informational roster rows: no Connect/Disconnect/Remove/Edit row.
+    for (const host of logicalHosts) {
+      if (!shown.has(host.id)) pushRemoteRows(host);
     }
     for (const peer of snapshot.trustedPeers ?? []) {
       rows.push({ key: `trusted:${peer.id}`, kind: "trusted", peer });
@@ -16276,9 +16481,10 @@ export class SidebarController {
     }
     segments.push(`auto: ${settings === null ? "unknown" : settings.autoReconnect ? "on" : "off"}`);
     segments.push(`bell: ${settings === null ? "unknown" : settings.bellEnabled ? "on" : "off"}`);
-    segments.push(snapshot.hosts === null
+    const managedHosts = peerManagedHosts(snapshot);
+    segments.push(managedHosts === null
       ? "destinations: unavailable"
-      : `destinations: ${snapshot.hosts.length}`);
+      : `destinations: ${managedHosts.length}`);
     segments.push(snapshot.trustedPeers === null
       ? "receiving: unavailable"
       : `receiving: ${snapshot.trustedPeers.length}`);
@@ -16292,7 +16498,11 @@ export class SidebarController {
     return `identity key: ${sanitizeBounded(snapshot.identityFingerprint, PEER_FINGERPRINT_MAX_CODEPOINTS)}`;
   }
 
-  private peerPaneRowText(row: PeerPaneRow, cols: number): string {
+  private relayMarker(): string {
+    return `${this.paint("secondary")}~\x1b[0m`;
+  }
+
+  private peerPaneRowText(row: PeerPaneRow, cols: number, selected = false): string {
     const settings = this.peerUiSnapshot?.settings ?? null;
     switch (row.kind) {
       case "toggle-hosting":
@@ -16330,6 +16540,29 @@ export class SidebarController {
             : `${settings.remoteReviewSettingsEnabled ? "on" : "off"} (enter)`;
         return `Remote review settings: ${compactState}`;
       }
+      case "toggle-bidirectional-sync":
+      case "toggle-relay-hosts":
+      case "toggle-allow-host-relay": {
+        // Same compact rule as the remote-review row: the exact label is drawn
+        // whenever it fits; a narrow pane keeps identity and state visible with a
+        // shorter label, and a still-clipped frame carries `complete: false` and
+        // authorizes nothing.
+        const text = PEER_NETWORK_OPT_IN_TEXT[row.kind];
+        const value = settings === null ? null : settings[text.setting];
+        const state = settings === null
+          ? "unknown"
+          : value === undefined
+            ? "off (unavailable here)"
+            : `${value ? "on" : "off"} (enter to toggle)`;
+        const full = `${text.label}: ${state}`;
+        if (visibleWidth(`  ${full}`) <= cols) return full;
+        const compactState = settings === null
+          ? "unknown"
+          : value === undefined
+            ? "unavailable"
+            : `${value ? "on" : "off"} (enter)`;
+        return `${text.compact}: ${compactState}`;
+      }
       case "repair-storage":
         return "Repair Network storage permissions... (enter to review)";
       case "add-host":
@@ -16350,7 +16583,11 @@ export class SidebarController {
         return "Save address and reconnect (enter to save)";
       case "host": {
         const host = row.host;
-        const endpoint = `${peerBracketHost(host.host)}:${host.port}`;
+        const endpoint = peerHostRouteOnly(host)
+          ? host.relayLabel === undefined
+            ? "(no saved address)"
+            : `via ${sanitizeBounded(host.relayLabel, PEER_LABEL_MAX_CODEPOINTS)}`
+          : `${peerBracketHost(host.host)}:${host.port}`;
         const fingerprint = host.fingerprint === null
           ? "key unknown"
           : `key ${sanitizeBounded(host.fingerprint, PEER_FINGERPRINT_MAX_CODEPOINTS)}`;
@@ -16393,7 +16630,18 @@ export class SidebarController {
         const title = sanitizeBounded(row.row.label, ITEM_LABEL_INPUT_MAX_CODEPOINTS);
         const workspace = sanitizeBounded(row.row.workspace, SAVED_WORKSPACE_MAX_CODEPOINTS);
         const hostLabel = sanitizeBounded(row.hostLabel, PEER_LABEL_MAX_CODEPOINTS);
-        return `- ${hostLabel}: ${title}${stale} | ${cardStatusText(facts)} | ${cardBackgroundText(facts)} | ${workspace}${error}`;
+        const details = ` | ${cardStatusText(facts)} | ${cardBackgroundText(facts)} | ${workspace}${error}`;
+        if (row.relayLabel === undefined) return `- ${hostLabel}: ${title}${stale}${details}`;
+        // Keep the marker at all widths. A highlighted row keeps its selection color.
+        const owner = (selected ? "~" : this.relayMarker()) + hostLabel;
+        const wide = `- ${owner} via ${sanitizeBounded(row.relayLabel, PEER_LABEL_MAX_CODEPOINTS)}: ${title}${stale}`;
+        const summary = visibleWidth(`  ${wide}`) <= cols ? wide : `- ${owner}: ${title}${stale}`;
+        if (stale === "") return `${summary}${details}`;
+        // Keep the stale marker even when the compact summary itself overflows,
+        // and clip only the details (never the summary) when it just fits.
+        const remaining = cols - visibleWidth(`  ${summary}`);
+        if (remaining < 0) return `- [stale] ${owner}: ${title}${details}`;
+        return remaining < 4 ? summary : `${summary}${truncateToWidth(details, remaining, "...")}`;
       }
     }
   }
@@ -16403,6 +16651,10 @@ export class SidebarController {
     rows: number,
   ): { lines: string[]; cursor?: { column: number; row: number } } {
     this.peerDisplay = undefined;
+    // Every render re-derives the opt-in candidate; an early too-small return
+    // leaves none, so no older written highlight can authorize Enter.
+    const previousOptIn = this.peerOptInDisplay;
+    this.peerOptInDisplay = undefined;
     const snapshot = this.peerUiSnapshot;
     if (snapshot === undefined) return this.renderTooSmall(cols, rows);
     const addMenu = this.peerAddMenuOpen;
@@ -16468,7 +16720,7 @@ export class SidebarController {
       const row = paneRows[index];
       const selected = index === selectedIndex;
       const prefix = selected ? "> " : "  ";
-      const rowText = this.peerPaneRowText(row, cols);
+      const rowText = this.peerPaneRowText(row, cols, selected);
       const complete = visibleWidth(`${prefix}${rowText}`) <= cols;
       // Record the written row position so a pointer target is the geometry the
       // operator actually saw, never an index a later snapshot could reuse. A
@@ -16489,7 +16741,33 @@ export class SidebarController {
       selectedKey: paneRows[selectedIndex]?.key,
       entries: drawn,
     };
+    this.recordPeerOptInDisplay(cols, rows, paneRows[selectedIndex]?.key, drawn, previousOptIn);
     return { lines };
+  }
+
+  /**
+   * Keeps the opt-in token for an identical drawn highlight (so an ordinary
+   * repaint keeps its written receipt) and mints a fresh one for any change of
+   * row, intent, text, position, completeness, or geometry.
+   */
+  private recordPeerOptInDisplay(
+    cols: number,
+    rows: number,
+    selectedKey: string | undefined,
+    drawn: readonly DisplayedPeerRow[],
+    previous: DisplayedPeerOptIn | undefined,
+  ): void {
+    const entry = selectedKey === undefined || this.peerAddMenuOpen || this.peerEditMenuOpen
+      ? undefined
+      : drawn.find((candidate) => candidate.row.key === selectedKey);
+    if (entry === undefined || !isPeerOptInRowKind(entry.row.kind) || !entry.complete) {
+      this.peerOptInDisplay = undefined;
+      return;
+    }
+    const identity = this.peerOptInIdentity(entry, cols, rows);
+    this.peerOptInDisplay = previous?.identity === identity
+      ? previous
+      : { token: this.nextPeerOptInToken++, identity };
   }
 
   private handlePeerPaneInput(data: string): void {
@@ -16593,6 +16871,9 @@ export class SidebarController {
     // clipped away while the row stays actionable; a truncated frame draws only
     // an unavailable/unknown-looking line and must never toggle anything.
     if (drawn.kind === "toggle-remote-review-settings" && !entry.complete) return undefined;
+    // The Network opt-ins (#788) are protected the same way.
+    if ((drawn.kind === "toggle-bidirectional-sync" || drawn.kind === "toggle-relay-hosts"
+      || drawn.kind === "toggle-allow-host-relay") && !entry.complete) return undefined;
     // The row the current state would draw must still carry the same immutable
     // identity and the same semantic intent the operator was shown: a toggle
     // never flips the opposite of the drawn state, and an Apply never sends a
@@ -16607,6 +16888,14 @@ export class SidebarController {
     const row = this.selectedPeerPaneRow();
     if (row === undefined) {
       this.peerPaneError = "The network pane changed; review it before acting";
+      this.onInvalidate?.();
+      return;
+    }
+    // A Network opt-in (#788) toggles from the keyboard only when the exact
+    // highlight, complete row, and intent were actually written: a newer
+    // candidate held behind the writer never acts on what the operator saw.
+    if (isPeerOptInRowKind(row.kind) && !this.peerOptInWritten()) {
+      this.peerPaneError = "The network pane changed or is not yet displayed; review it before acting";
       this.onInvalidate?.();
       return;
     }
@@ -16688,6 +16977,24 @@ export class SidebarController {
         this.peerPaneError = undefined;
         this.onInvalidate?.();
         return;
+      case "toggle-bidirectional-sync":
+      case "toggle-relay-hosts":
+      case "toggle-allow-host-relay": {
+        // Saved Network opt-ins (#788). An older DTO without the fact is
+        // unavailable, never Off authority to guess, and sends nothing.
+        const text = PEER_NETWORK_OPT_IN_TEXT[row.kind];
+        const value = settings === null ? undefined : settings[text.setting];
+        if (value === undefined) {
+          this.peerPaneError = `${text.label} is unavailable; nothing was sent`;
+          this.onInvalidate?.();
+          return;
+        }
+        this.emit({ type: text.command, enabled: !value });
+        this.peerPaneNotice = `${text.label} change requested; the coordinator reports the saved setting`;
+        this.peerPaneError = undefined;
+        this.onInvalidate?.();
+        return;
+      }
       case "repair-storage":
         this.openPeerRepairReview();
         return;
@@ -17563,6 +17870,7 @@ export class SidebarController {
             hostRunId,
             rosterState,
             row,
+            ...(host.relayLabel === undefined ? {} : { relayLabel: host.relayLabel }),
           },
         });
       }
@@ -18205,11 +18513,24 @@ export class SidebarController {
     // sanitized hostname takes the palette's remote-host foreground; the
     // indentation, the `host ` word, and `[stale] ` stay ordinary pane text.
     const stale = remote.rosterState === "stale" ? "[stale] " : "";
+    // The marker stays visible at every width. Only the optional hub name
+    // yields space to the owner and its stale indicator.
+    const relayLabel = remote.relayLabel === undefined
+      ? undefined
+      : sanitizeBounded(remote.relayLabel, PEER_LABEL_MAX_CODEPOINTS);
+    const via = relayLabel === undefined ? "" : ` via ${relayLabel}`;
+    // Leave space for the ellipsis after both markers on narrow overlays.
+    let prefix = `  host ${stale}`;
+    if (relayLabel !== undefined && stale !== "" && visibleWidth(`${prefix}~...`) > cols) {
+      prefix = visibleWidth(`  ${stale}~...`) <= cols ? `  ${stale}` : stale;
+    }
+    const relayFits = relayLabel !== undefined && visibleWidth(`${prefix}~${hostLabel}${via}`) <= cols;
+    const relayMarker = relayLabel === undefined ? "" : this.relayMarker();
     // The explicit reset closes the name's own run before the row's padding.
     const paintedHostLabel = `${this.paint("remoteHost")}${hostLabel}\x1b[0m`;
     const lines = [
       wrapRow(cardTitle(remote.row), cols, titleSgr),
-      wrapRow(`  host ${stale}${paintedHostLabel}`, cols),
+      wrapRow(`${prefix}${relayMarker}${paintedHostLabel}${relayFits ? via : ""}`, cols),
       wrapRow(`${insertionMarker ?? marker}${this.cardStatusRuns(facts)}`, cols),
       wrapRow(this.cardBackgroundLine(facts, cols), cols),
     ];

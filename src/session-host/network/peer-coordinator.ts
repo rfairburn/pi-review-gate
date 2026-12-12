@@ -182,6 +182,8 @@ import type {
 } from "../peer-ui-protocol";
 import type { PeerByteChannel } from "./channel";
 import type { PeerServerKeyDecision, PeerServerKeyPrompt } from "./gated-agent";
+import { hostname } from "node:os";
+import { PeerRoutes, type PeerRoute } from "./peer-routes";
 import { peerKeysEqual, peerKeyFromSpki, type OwnedPeerIdentity, type PeerKey } from "./identity";
 import {
 	createPeerClient,
@@ -322,6 +324,8 @@ import {
 	type PeerStorageRepairReport,
 } from "./peer-storage-remediation";
 import {
+	GRANT_CAPABILITY,
+	GRANT_DIRECTION,
 	isPeerTransportError,
 	isValidPeerLabel,
 	peerError,
@@ -358,8 +362,13 @@ import {
 import type { RemoteSessionMetadata } from "./roster-metadata";
 import type { AcceptedPeerRecord, DirectionalGrantRecord } from "./trust";
 
-/** Fixed label for an identity this host generates on explicit Enable/Connect. */
-const HOST_IDENTITY_LABEL = "pi-session-host";
+function machineLabel(): string {
+	try {
+		const name = hostname();
+		if (isValidPeerLabel(name)) return name;
+	} catch { /* No OS host name available. */ }
+	return "pi-session-host";
+}
 
 /** Display label for a receiving fact that has no accepted identity record. */
 const UNKNOWN_PEER_LABEL = "Unknown peer";
@@ -859,7 +868,7 @@ interface ContentEndpoint {
 	/** The metadata channel whose verified key the content channel must match. */
 	readonly metadata: PeerByteChannel;
 	/** The borrowed destination client this endpoint must never dispose. */
-	readonly client: PeerClient;
+	readonly client: ViewerClient;
 	/** Destination epoch at open time; any advance invalidates this endpoint. */
 	readonly destinationEpoch: number;
 }
@@ -904,6 +913,12 @@ interface ContentSelection {
 	retirement: Promise<void> | null;
 }
 
+type ViewerClient = PeerClient | {
+	readonly key: PeerKey;
+	openContent(): PeerByteChannel;
+	dispose(): void;
+};
+
 interface DestinationRuntime {
 	readonly id: string;
 	state: DestinationState;
@@ -913,7 +928,7 @@ interface DestinationRuntime {
 	retryTimer: NodeJS.Timeout | null;
 	mode: "explicit" | "auto" | null;
 	abort: AbortController | null;
-	client: PeerClient | null;
+	client: ViewerClient | null;
 	viewer: RosterBridgeViewer | null;
 	channel: PeerByteChannel | null;
 	epoch: number;
@@ -1708,7 +1723,7 @@ class OwnedPeerCoordinator implements
 	 */
 	#preferencesHandleUnusable = false;
 	/** A read-only assessment found that protected preferences lost authority. */
-	#remoteReviewSettingsStorageRefused = false;
+	#networkPolicyStorageRefused = false;
 	/**
 	 * Sanitized storage refusals observed in this lifecycle (Refs #494): which
 	 * protected store refused, plus the fixed reason/object its original error
@@ -1784,6 +1799,9 @@ class OwnedPeerCoordinator implements
 	readonly #reviewSettingsWaits = new Set<() => void>();
 	readonly #consents = new Map<string, PendingConsent>();
 	readonly #inboundBindings = new Map<string, InboundBinding[]>();
+	// Reverse streams on a connection we dialed outlive unrelated listener
+	// restarts. They remain in the key index for Revoke and shutdown.
+	readonly #outgoingBindings = new WeakSet<InboundBinding>();
 	readonly #suppressionOverride = new Set<string>();
 	/**
 	 * Lifecycle-local receiving denials. A Revoke whose persistence fails must
@@ -1867,10 +1885,10 @@ class OwnedPeerCoordinator implements
 	 * connection. The caller's own written-form proof is REQUIRED for every request.
 	 */
 	readonly #ownerCreateController: PeerCreateController = {
-		supportsSessionSpawn: (hostId) => this.#runtime.get(hostId)?.viewer?.supportsSessionSpawn === true,
+		supportsSessionSpawn: (hostId) => this.#ownerRuntime(hostId)?.viewer?.supportsSessionSpawn === true,
 		// Descriptive negotiated support, read live from the same viewer as the
 		// PeerUiHost field; every request still re-proves it at admission.
-		supportsCreateWorkspace: (hostId) => this.#createWorkspaceHostSupport(this.#runtime.get(hostId)),
+		supportsCreateWorkspace: (hostId) => this.#createWorkspaceHostSupport(this.#ownerRuntime(hostId)),
 		spawnSession: (target, options) => this.#spawnSession(target, options),
 		createSession: (target: PeerCreateTarget, options: PeerCreateOptions): Promise<PeerCreateResult> =>
 			this.#createSession(target, options),
@@ -2044,7 +2062,7 @@ class OwnedPeerCoordinator implements
 	 * it changes nothing.
 	 */
 	readRemoteReviewSettingsEnabled(): boolean {
-		if (!this.#remoteReviewSettingsAuthorityAvailable()) return false;
+		if (!this.#networkPolicyAuthorityAvailable()) return false;
 		const preferences = this.#preferences;
 		return preferences !== null && preferences.remoteReviewSettingsEnabled === true;
 	}
@@ -2057,10 +2075,10 @@ class OwnedPeerCoordinator implements
 	 * pre-publication write failures carry no such storage refusal and preserve the
 	 * previously loaded value.
 	 */
-	#remoteReviewSettingsAuthorityAvailable(): boolean {
+	#networkPolicyAuthorityAvailable(): boolean {
 		if (this.#closed || this.#tearingDown || this.#storageRestart !== null) return false;
 		if (this.#preferencesHandleUnusable) return false;
-		if (this.#remoteReviewSettingsStorageRefused) return false;
+		if (this.#networkPolicyStorageRefused) return false;
 		// The shared session-host parent is authority for preferences no matter which
 		// protected store detected its refusal. `peer-preferences` remains scoped to
 		// the settings store, and a `peers` refusal stays independent of preferences.
@@ -2141,6 +2159,20 @@ class OwnedPeerCoordinator implements
 				case "peer-remote-history-delete":
 					this.#commandRemoteHistoryDelete(command);
 					return;
+				case "peer-bidirectional-sync":
+				case "peer-relay-hosts":
+				case "peer-allow-host-relay": {
+					const field = command.type === "peer-bidirectional-sync" ? "bidirectionalSyncEnabled"
+						: command.type === "peer-relay-hosts" ? "relayHostsEnabled" : "allowHostRelay";
+					if (typeof command.enabled !== "boolean") this.#transientNotice = NOTICE.invalidRequest;
+					else if (!this.#preferences || !this.#networkPolicyAuthorityAvailable()) {
+						this.#transientNotice = NOTICE.preferencesUnavailable;
+					} else {
+						this.#savePreferences({ ...this.#preferences, [field]: command.enabled }, { policyField: field });
+					}
+					this.#emit();
+					return;
+				}
 				case "peer-remote-review-settings":
 					this.#commandRemoteReviewSettings(command);
 					return;
@@ -2363,6 +2395,10 @@ class OwnedPeerCoordinator implements
 		// endpoint is retired before the first await, so no continuation can publish a
 		// view after close has latched admission.
 		this.#clearContentForShutdown();
+		for (const { runtime } of this.#routed.values()) this.#retireDestinationResources(runtime);
+		this.#routed.clear();
+		this.#routes?.close();
+		this.#routes = null;
 		for (const runtime of this.#runtime.values()) {
 			runtime.epoch += 1;
 			if (runtime.retryTimer !== null) {
@@ -2593,6 +2629,7 @@ class OwnedPeerCoordinator implements
 		const contentHost = this.#contentHost;
 		try {
 			hostInstance = createPeerHost({
+				routes: true,
 				identity,
 				// The transport answers a receiving-side write failure with its own
 				// fixed pairing failure, so the ORIGINAL refusal's sanitized diagnostic
@@ -2668,8 +2705,15 @@ class OwnedPeerCoordinator implements
 	 */
 	#takeInboundBindings(): InboundBinding[] {
 		const bindings: InboundBinding[] = [];
-		for (const list of this.#inboundBindings.values()) bindings.push(...list);
-		this.#inboundBindings.clear();
+		for (const [key, list] of this.#inboundBindings) {
+			const retained = [];
+			for (const binding of list) {
+				if (!this.#tearingDown && this.#outgoingBindings.has(binding)) retained.push(binding);
+				else bindings.push(binding);
+			}
+			if (retained.length > 0) this.#inboundBindings.set(key, retained);
+			else this.#inboundBindings.delete(key);
+		}
 		return bindings;
 	}
 
@@ -2823,7 +2867,8 @@ class OwnedPeerCoordinator implements
 			if (this.#listenerRetirementUnconfirmed) return false;
 		} while (
 			this.#host !== null
-			|| this.#inboundBindings.size > 0
+			|| [...this.#inboundBindings.values()].some((list) =>
+				list.some((binding) => this.#tearingDown || !this.#outgoingBindings.has(binding)))
 			|| this.#listenerRetirements.size > 0
 		);
 		// Every owned retirement is positively settled, so this stop is real.
@@ -2895,7 +2940,10 @@ class OwnedPeerCoordinator implements
 					// An explicit fresh approval re-establishes this exact key, so a
 					// lifecycle-local denial from an earlier failed Revoke no longer
 					// applies to it.
-					if (applied) this.#receiverDenials.delete(request.peerKey.keyId);
+					if (applied) {
+						this.#receiverDenials.delete(request.peerKey.keyId);
+						this.#routes?.refresh();
+					}
 					return applied;
 				} catch {
 					return false;
@@ -2919,7 +2967,241 @@ class OwnedPeerCoordinator implements
 		);
 	}
 
+	// Routes never enter either persistent store. The direct runtime remains
+	// independently reconnectable while a different viewer serves that origin.
+	#routes: PeerRoutes | null = null;
+	readonly #routed = new Map<string, { route: PeerRoute; runtime: DestinationRuntime }>();
+	#routesPending = false;
+	// A refused virtual roster is terminal for this offer. Publication of an
+	// unrelated snapshot must not start a loop of open/refuse attempts.
+	readonly #failedRoutes = new WeakSet<PeerRoute>();
+
+	#attachRoutes(channel: PeerByteChannel, dialer: boolean): PeerByteChannel {
+		if (!channel.routes) return channel;
+		const identity = this.#currentIdentity();
+		if (!identity) throw peerError("APP_REFUSED");
+		if (!this.#routes) {
+			this.#routes = new PeerRoutes({
+				ownKey: identity.key,
+				label: machineLabel(),
+				authorize: (key) => this.#authorizeContentPeer(key),
+				requestReverse: (key, label, signal) => this.#requestReverse(key, label, signal),
+				accept: (stream, outbound) => {
+					if (stream.lane === "app") this.#acceptRoster(stream, outbound);
+					else if (this.#contentHost) this.#onContentChannel(this.#contentHost, stream, outbound);
+					else void stream.close().catch(() => undefined);
+				},
+				changed: () => this.#scheduleRoutes(),
+			});
+			this.#configureRoutes();
+		}
+		return this.#routes.attach(channel, dialer);
+	}
+
+	#configureRoutes(): void {
+		const preferences = this.#networkPolicyAuthorityAvailable() ? this.#preferences : null;
+		this.#routes?.configure({
+			bidirectionalSyncEnabled: preferences?.bidirectionalSyncEnabled === true,
+			relayHostsEnabled: preferences?.relayHostsEnabled === true,
+			allowHostRelay: preferences?.allowHostRelay === true,
+		});
+	}
+
+	#requestReverse(key: PeerKey, label: string, signal: AbortSignal): void {
+		const store = this.#trustStore;
+		const identity = this.#currentIdentity();
+		if (!identity || !store || signal.aborted || this.#closed || this.#tearingDown) return;
+		const id = randomUUID();
+		const requestedAt = Date.now();
+		const expiresAt = requestedAt + this.#consentWindowMs;
+		const release = (): void => {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", release);
+			this.#removeConsent(entry);
+		};
+		const entry: PendingConsent = {
+			id, kind: "incoming", label: `Reverse access: ${label}`, fingerprint: key.fingerprint,
+			endpoint: null, requestedAt, expiresAt, destinationId: null, attemptEpoch: null,
+			live: () => !signal.aborted && !this.#closed && !this.#tearingDown && this.#trustStore === store
+				&& this.#preferences?.bidirectionalSyncEnabled === true && this.#networkPolicyAuthorityAvailable()
+				&& Date.now() < expiresAt && this.#consents.has(id),
+			apply: (decision) => {
+				if (!entry.live()) return false;
+				try {
+					if (decision === "approve") {
+						const receiverKeyId = identity.key.keyId;
+						store.acceptedPeers.set({ key, label, receiverKeyId, acceptedAt: Date.now() });
+						store.grants.set({ receiverKeyId, peerKeyId: key.keyId, direction: GRANT_DIRECTION,
+							capability: GRANT_CAPABILITY, grantedAt: Date.now() });
+						this.#receiverDenials.delete(key.keyId);
+						this.#routes?.refresh();
+					}
+					return true;
+				} catch (error) {
+					this.#noteStorageRefusal("trust", error, true);
+					this.#transientNotice = NOTICE.trustUnavailable;
+					return false;
+				} finally {
+					release();
+				}
+			},
+			release,
+		};
+		const timer = ownedTimer(release, this.#consentWindowMs);
+		signal.addEventListener("abort", release, { once: true });
+		this.#consents.set(id, entry);
+		this.#emit();
+		try {
+			if (entry.live()) this.#options.onIncomingConsentArrival(id);
+		} catch { /* Advisory only. */ }
+	}
+
+	#ownerRuntime(id: string): DestinationRuntime | undefined {
+		return this.#routed.get(id)?.runtime ?? this.#runtime.get(id);
+	}
+
+	// A delegated origin is vouched for by the authenticated relay for the
+	// lifetime of this route only. Never install it as a remembered direct pin.
+	#ownerKey(runtime: DestinationRuntime): PeerKey | null {
+		const active = this.#routed.get(runtime.id);
+		if (!active) return this.#readPin(runtime.id);
+		if (active.runtime !== runtime || !this.#routes?.routes().includes(active.route)) return null;
+		return active.route.key;
+	}
+
+	#scheduleRoutes(): void {
+		if (this.#routesPending || this.#closed || this.#tearingDown) return;
+		this.#routesPending = true;
+		queueMicrotask(() => {
+			this.#routesPending = false;
+			if (this.#closed || this.#tearingDown) return;
+			this.#emit();
+		});
+	}
+
+	#syncRoutes(): void {
+		const identity = this.#currentIdentity();
+		const candidates = new Map<string, PeerRoute>();
+		if (identity && this.#preferences && this.#routes) {
+			for (const route of this.#routes.routes()) {
+				const key = route.key.keyId;
+				if (key === identity.key.keyId || this.#failedRoutes.has(route)) continue;
+				const other = candidates.get(key);
+				if (!other || (other.via && !route.via)) candidates.set(key, route);
+			}
+		}
+		const saved = new Map<string, string>();
+		for (const destination of this.#destinations()) {
+			const key = this.#readPin(destination.id)?.keyId;
+			if (!key) continue;
+			if (!saved.has(key)) saved.set(key, destination.id);
+			const direct = this.#runtime.get(destination.id);
+			if (direct?.state === "connected" && direct.roster.state === "current") candidates.delete(key);
+		}
+		// A saved destination already owns its slot, even when reached via
+		// another peer. Keep existing unsaved routes only while they fit.
+		let free = MAX_PEER_DESTINATIONS - this.#destinations().length;
+		for (const [id, { runtime, route }] of this.#routed) {
+			const key = route.key.keyId;
+			if (candidates.get(key) === route && (saved.get(key) ?? id) === id
+				&& (saved.has(key) || (free > 0 && !this.#destination(id)))) {
+				if (!saved.has(key)) free--;
+				candidates.delete(key);
+				continue;
+			}
+			this.#routed.delete(id);
+			runtime.epoch++;
+			runtime.state = "disconnected";
+			this.#contentLostHost(id, "connection-lost");
+			this.#retireDestinationResources(runtime);
+		}
+		if (!identity) return;
+		for (const [key, route] of candidates) {
+			if (!saved.has(key) && free <= 0) continue;
+			const id = saved.get(key) ?? randomUUID();
+			if (this.#routed.has(id) || (!saved.has(key) && this.#destination(id))) continue;
+			let channel: PeerByteChannel;
+			try {
+				channel = route.open("app");
+			} catch {
+				continue;
+			}
+			const runtime = this.#newRuntime(id);
+			runtime.state = "connected";
+			runtime.channel = channel;
+			runtime.client = {
+				key: identity.key,
+				dispose: () => undefined,
+				openContent: () => {
+					if (this.#ownerKey(runtime) !== route.key) {
+						throw peerError("APP_REFUSED");
+					}
+					return route.open("content");
+				},
+			};
+			this.#routed.set(id, { route, runtime });
+			if (!saved.has(key)) free--;
+			const lost = (): void => {
+				if (this.#routed.get(id)?.runtime !== runtime) return;
+				this.#failedRoutes.add(route);
+				this.#routed.delete(id);
+				runtime.epoch++;
+				runtime.state = "disconnected";
+				this.#contentLostHost(id, "connection-lost");
+				this.#retireDestinationResources(runtime);
+				this.#emit();
+			};
+			void channel.closed.then(lost, lost);
+			void this.#track(this.#startViewer(runtime, runtime.epoch, channel));
+		}
+	}
+
+	#ownerHosts(saved: readonly PeerUiHost[]): readonly PeerUiHost[] {
+		if (!this.#routes) return saved;
+		const owners = new Map<string, PeerUiHost>();
+		const byKey = new Map<string, string>();
+		for (const host of saved) {
+			const pin = this.#readPin(host.id);
+			if (!pin) {
+				owners.set(host.id, host);
+				continue;
+			}
+			const id = byKey.get(pin.keyId);
+			if (id === undefined) {
+				byKey.set(pin.keyId, host.id);
+				owners.set(host.id, host);
+			} else if (host.roster.state === "current" && owners.get(id)?.roster.state !== "current") {
+				owners.delete(id);
+				owners.set(host.id, host);
+				byKey.set(pin.keyId, host.id);
+			}
+		}
+		for (const [id, { route, runtime }] of this.#routed) {
+			const via = route.via;
+			const relayLabel = via && (owners.get(byKey.get(via.keyId) ?? "")?.label
+				?? this.#routes.routes().find((r) => !r.via && r.key.keyId === via.keyId)?.label
+				?? "relay");
+			const destination = this.#destination(id) ?? {
+				id, label: route.label, host: "", port: 0, previouslyConnected: false, reconnectSuppressed: false,
+			};
+			owners.set(id, Object.freeze({
+				...this.#hostSnapshot(destination, runtime, this.#ownerKey(runtime)),
+				...(relayLabel ? { relayLabel } : {}),
+			}));
+		}
+		return !this.#routed.size && owners.size === saved.length ? saved : Object.freeze([...owners.values()]);
+	}
+
 	#onAppChannel(channel: PeerByteChannel): void {
+		try {
+			if (!this.#authorizeContentPeer(channel.peerKey)) throw peerError("APP_REFUSED");
+			this.#acceptRoster(this.#attachRoutes(channel, false));
+		} catch {
+			void channel.close().catch(() => undefined);
+		}
+	}
+
+	#acceptRoster(channel: PeerByteChannel, outbound = false): void {
 		const bridge = this.#bridge;
 		// The transport gate already checked its current store facts; re-check the
 		// exact channel key here so a lifecycle-local receiving denial (for example
@@ -2930,6 +3212,7 @@ class OwnedPeerCoordinator implements
 		}
 		try {
 			const binding = bridge.attach(channel);
+			if (outbound) this.#outgoingBindings.add(binding);
 			this.#trackInboundBinding(channel.peerKey.keyId, binding);
 		} catch {
 			void channel.close().catch(() => undefined);
@@ -2944,7 +3227,7 @@ class OwnedPeerCoordinator implements
 	 * or listener here, and the endpoint itself re-checks authority before every
 	 * protected write.
 	 */
-	#onContentChannel(contentHost: SessionContentHost, channel: PeerByteChannel): void {
+	#onContentChannel(contentHost: SessionContentHost, channel: PeerByteChannel, outbound = false): void {
 		if (
 			this.#contentHost !== contentHost
 			|| this.#closed
@@ -2956,6 +3239,7 @@ class OwnedPeerCoordinator implements
 		}
 		try {
 			const binding = contentHost.attach(channel);
+			if (outbound) this.#outgoingBindings.add(binding);
 			this.#trackInboundBinding(channel.peerKey.keyId, binding);
 		} catch {
 			// The endpoint refuses a channel that is not on the content lane, and refuses
@@ -3047,8 +3331,14 @@ class OwnedPeerCoordinator implements
 	#runtimeFor(destination: PeerDestination): DestinationRuntime {
 		const existing = this.#runtime.get(destination.id);
 		if (existing !== undefined) return existing;
-		const runtime: DestinationRuntime = {
-			id: destination.id,
+		const runtime = this.#newRuntime(destination.id);
+		this.#runtime.set(destination.id, runtime);
+		return runtime;
+	}
+
+	#newRuntime(id: string): DestinationRuntime {
+		return {
+			id,
 			state: "disconnected",
 			message: null,
 			roster: { state: "never", rows: null, hostRunId: null, nativeCliTargets: null },
@@ -3062,8 +3352,6 @@ class OwnedPeerCoordinator implements
 			epoch: 0,
 			nativeRefresh: null,
 		};
-		this.#runtime.set(destination.id, runtime);
-		return runtime;
 	}
 
 	#readPin(id: string): PeerKey | null {
@@ -3102,7 +3390,7 @@ class OwnedPeerCoordinator implements
 			return null;
 		}
 		try {
-			return await store.initializeIdentity(HOST_IDENTITY_LABEL);
+			return await store.initializeIdentity(machineLabel());
 		} catch (error) {
 			this.#transientNotice = NOTICE.identityUnavailable;
 			this.#noteStorageRefusal("trust", error, true);
@@ -3242,10 +3530,9 @@ class OwnedPeerCoordinator implements
 		runtime.state = "disconnected";
 		runtime.message = message;
 		this.#markRosterStale(runtime);
-		// A destination that stopped carrying its connection cannot carry content
-		// either: the authorized view is cleared and its endpoint retired immediately,
-		// while the deliberate selection is kept as an honest `unavailable`.
-		this.#contentLostHost(id, "connection-lost");
+		// Dropping a saved socket does not retire a different connection's
+		// selected stream, even if both use the same local destination handle.
+		if (this.#ownerRuntime(id) === runtime) this.#contentLostHost(id, "connection-lost");
 		// Register the retirement BEFORE publishing the disconnected snapshot, so
 		// an immediate close() sees the still-owned connection.
 		this.#retireDestinationResources(runtime);
@@ -3406,10 +3693,12 @@ class OwnedPeerCoordinator implements
 			runtime.message = HOST_MESSAGE.connecting;
 			this.#emit();
 			let channel = await client.connectApp({
+				routes: true,
 				host: destination.host,
 				port: destination.port,
 				signal: abort.signal,
 			});
+			channel = this.#attachRoutes(channel, true);
 			const wrapChannel = this.#options.testHooks?.wrapClientChannel;
 			if (wrapChannel !== undefined) {
 				try {
@@ -3502,7 +3791,7 @@ class OwnedPeerCoordinator implements
 		runtime.state = "disconnected";
 		runtime.message = HOST_MESSAGE.connectionLost;
 		this.#markRosterStale(runtime);
-		this.#contentLostHost(runtime.id, "connection-lost");
+		if (this.#ownerRuntime(runtime.id) === runtime) this.#contentLostHost(runtime.id, "connection-lost");
 		this.#retireDestinationResources(runtime);
 		this.#emit();
 		this.#scheduleRetry(runtime.id);
@@ -3645,7 +3934,7 @@ class OwnedPeerCoordinator implements
 		// again: an existing Auto reconnect that brings the SAME exact owner run and row
 		// back may restore that one selection, and a projection that no longer holds it
 		// stops claiming content. Nothing here connects, retries, pairs, or retargets.
-		this.#reconcileContentWithRoster(runtime.id);
+		if (this.#ownerRuntime(runtime.id) === runtime) this.#reconcileContentWithRoster(runtime.id);
 	}
 
 	/**
@@ -3659,7 +3948,7 @@ class OwnedPeerCoordinator implements
 	#onSavedPolicy(runtime: DestinationRuntime, epoch: number, viewer: RosterBridgeViewer | null): void {
 		if (viewer === null || this.#closed || this.#tearingDown) return;
 		if (runtime.epoch !== epoch || runtime.viewer !== viewer) return;
-		if (this.#runtime.get(runtime.id) !== runtime) return;
+		if (this.#ownerRuntime(runtime.id) !== runtime) return;
 		this.#emit();
 	}
 
@@ -3675,7 +3964,7 @@ class OwnedPeerCoordinator implements
 	#onReviewSettingsPolicy(runtime: DestinationRuntime, epoch: number, viewer: RosterBridgeViewer | null): void {
 		if (viewer === null || this.#closed || this.#tearingDown) return;
 		if (runtime.epoch !== epoch || runtime.viewer !== viewer) return;
-		if (this.#runtime.get(runtime.id) !== runtime) return;
+		if (this.#ownerRuntime(runtime.id) !== runtime) return;
 		this.#emit();
 	}
 
@@ -3702,7 +3991,7 @@ class OwnedPeerCoordinator implements
 		if (this.#closed || this.#tearingDown) return { kind: "not-sent", reason: "not-ready" };
 		const request = normalizeCloseTarget(target);
 		if (request === null) return { kind: "not-sent", reason: "invalid-request" };
-		const runtime = this.#runtime.get(request.hostId);
+		const runtime = this.#ownerRuntime(request.hostId);
 		if (runtime === undefined) return { kind: "not-sent", reason: "target-unavailable" };
 		const viewer = runtime.viewer;
 		const metadata = runtime.channel;
@@ -3728,7 +4017,7 @@ class OwnedPeerCoordinator implements
 		// for this destination is still the key the live metadata channel really
 		// proved, and this side's current identity is still the one the borrowed
 		// client proves. No new pin is written and no identity is created here.
-		const pin = this.#readPin(runtime.id);
+		const pin = this.#ownerKey(runtime);
 		if (pin === null || !peerKeysEqual(pin, metadata.peerKey)) {
 			return { kind: "not-sent", reason: "target-unavailable" };
 		}
@@ -3808,7 +4097,7 @@ class OwnedPeerCoordinator implements
 			return { kind: "not-sent", reason: "invalid-request" };
 		}
 		const callerStillCurrent = proof.stillCurrent;
-		const runtime = this.#runtime.get(request.hostId);
+		const runtime = this.#ownerRuntime(request.hostId);
 		if (runtime === undefined) return { kind: "not-sent", reason: "target-unavailable" };
 		// A native catalog refresh is retiring and replacing this destination's
 		// subscription right now: nothing is submitted beside it or queued behind it.
@@ -3833,7 +4122,7 @@ class OwnedPeerCoordinator implements
 		// for this destination is still the key the live metadata channel really
 		// proved, and this side's current identity is still the one the borrowed
 		// client proves. No new pin is written and no identity is created here.
-		const pin = this.#readPin(runtime.id);
+		const pin = this.#ownerKey(runtime);
 		if (pin === null || !peerKeysEqual(pin, metadata.peerKey)) {
 			return { kind: "not-sent", reason: "target-unavailable" };
 		}
@@ -3924,7 +4213,7 @@ class OwnedPeerCoordinator implements
 			return { kind: "not-sent", reason: "invalid-request" };
 		}
 		const callerStillCurrent = proof.stillCurrent;
-		const runtime = this.#runtime.get(request.hostId);
+		const runtime = this.#ownerRuntime(request.hostId);
 		if (runtime === undefined) return { kind: "not-sent", reason: "target-unavailable" };
 		// A native catalog refresh is retiring and replacing this destination's
 		// subscription right now: nothing is submitted beside it or queued behind it.
@@ -3942,7 +4231,7 @@ class OwnedPeerCoordinator implements
 		if (!isOwnerCreateRunStillCurrent(roster.hostRunId, request.hostRunId)) {
 			return { kind: "not-sent", reason: "target-unavailable" };
 		}
-		const pin = this.#readPin(runtime.id);
+		const pin = this.#ownerKey(runtime);
 		if (pin === null || !peerKeysEqual(pin, metadata.peerKey)) {
 			return { kind: "not-sent", reason: "target-unavailable" };
 		}
@@ -4028,7 +4317,7 @@ class OwnedPeerCoordinator implements
 		runtime: DestinationRuntime,
 		viewer: RosterBridgeViewer,
 		metadata: PeerByteChannel,
-		client: PeerClient,
+		client: ViewerClient,
 		destinationEpoch: number,
 		hostRunId: string,
 		backend: unknown,
@@ -4047,7 +4336,7 @@ class OwnedPeerCoordinator implements
 		runtime: DestinationRuntime,
 		viewer: RosterBridgeViewer,
 		metadata: PeerByteChannel,
-		client: PeerClient,
+		client: ViewerClient,
 		destinationEpoch: number,
 	): boolean {
 		if (this.#closed || this.#tearingDown) return false;
@@ -4056,7 +4345,7 @@ class OwnedPeerCoordinator implements
 		if (runtime.channel !== metadata) return false;
 		if (runtime.client !== client) return false;
 		if (runtime.epoch !== destinationEpoch) return false;
-		const pin = this.#readPin(runtime.id);
+		const pin = this.#ownerKey(runtime);
 		if (pin === null || !peerKeysEqual(pin, metadata.peerKey)) return false;
 		const identity = this.#currentIdentity();
 		if (identity === null || !peerKeysEqual(identity.key, client.key)) return false;
@@ -4077,7 +4366,7 @@ class OwnedPeerCoordinator implements
 		runtime: DestinationRuntime,
 		viewer: RosterBridgeViewer,
 		metadata: PeerByteChannel,
-		client: PeerClient,
+		client: ViewerClient,
 		destinationEpoch: number,
 		hostRunId: string,
 	): boolean {
@@ -4114,7 +4403,7 @@ class OwnedPeerCoordinator implements
 	async #refreshNativeTargets(hostId: unknown): Promise<PeerNativeTargetsRefreshResult> {
 		if (this.#closed || this.#tearingDown) return { kind: "not-sent", reason: "not-ready" };
 		if (typeof hostId !== "string" || hostId.length === 0) return { kind: "not-sent", reason: "invalid-request" };
-		const runtime = this.#runtime.get(hostId);
+		const runtime = this.#ownerRuntime(hostId);
 		if (runtime === undefined) return { kind: "not-sent", reason: "target-unavailable" };
 		const viewer = runtime.viewer;
 		const metadata = runtime.channel;
@@ -4262,7 +4551,7 @@ class OwnedPeerCoordinator implements
 				return false;
 			}
 		};
-		const runtime = this.#runtime.get(request.hostId);
+		const runtime = this.#ownerRuntime(request.hostId);
 		if (runtime === undefined) return { kind: "not-sent", reason: "target-unavailable" };
 		const viewer = runtime.viewer;
 		const metadata = runtime.channel;
@@ -4355,14 +4644,14 @@ class OwnedPeerCoordinator implements
 		runtime: DestinationRuntime,
 		viewer: RosterBridgeViewer,
 		metadata: PeerByteChannel,
-		client: PeerClient,
+		client: ViewerClient,
 		destinationEpoch: number,
 		request: Pick<
 			PeerRenameTarget,
 			"hostRunId" | "rowId" | "expectedSessionId" | "expectedSessionEpoch"
 		>,
 	): boolean {
-		if (this.#runtime.get(runtime.id) !== runtime) return false;
+		if (this.#ownerRuntime(runtime.id) !== runtime) return false;
 		if (!this.#protectedRequestFenceHolds(runtime, viewer, metadata, client, destinationEpoch)) return false;
 		return this.#renameRosterCurrent(runtime, request);
 	}
@@ -4421,7 +4710,7 @@ class OwnedPeerCoordinator implements
 				return false;
 			}
 		};
-		const runtime = this.#runtime.get(request.hostId);
+		const runtime = this.#ownerRuntime(request.hostId);
 		if (runtime === undefined) return { kind: "not-sent", reason: "target-unavailable" };
 		const viewer = runtime.viewer;
 		const metadata = runtime.channel;
@@ -4488,11 +4777,11 @@ class OwnedPeerCoordinator implements
 		runtime: DestinationRuntime,
 		viewer: RosterBridgeViewer,
 		metadata: PeerByteChannel,
-		client: PeerClient,
+		client: ViewerClient,
 		destinationEpoch: number,
 		request: Pick<PeerCodexRenameTarget, "hostRunId" | "rowId" | "backend" | "nativeNameSelection">,
 	): boolean {
-		if (this.#runtime.get(runtime.id) !== runtime) return false;
+		if (this.#ownerRuntime(runtime.id) !== runtime) return false;
 		if (!this.#protectedRequestFenceHolds(runtime, viewer, metadata, client, destinationEpoch)) return false;
 		const roster = runtime.roster;
 		if (roster.state !== "current" || roster.rows === null) return false;
@@ -4583,7 +4872,7 @@ class OwnedPeerCoordinator implements
 		// Without the explicit requester opt-in this side never offered Saved, so no
 		// Saved frame exists to send at all.
 		if (!this.#savedViewer) return { kind: "not-sent", reason: "capability-unsupported" };
-		const runtime = this.#runtime.get(request.hostId);
+		const runtime = this.#ownerRuntime(request.hostId);
 		if (runtime === undefined) return { kind: "not-sent", reason: "target-unavailable" };
 		const viewer = runtime.viewer;
 		const metadata = runtime.channel;
@@ -4612,7 +4901,7 @@ class OwnedPeerCoordinator implements
 		}
 		// Current last-advertised owner exposure only: no policy transition history.
 		const deleteExposed = (): boolean =>
-			this.#savedHostFacts(runtime, this.#readPin(runtime.id))?.deleteExposed === true;
+			this.#savedHostFacts(runtime, this.#ownerKey(runtime))?.deleteExposed === true;
 		if (kind === "remove" && (!deleteExposed()
 			|| !this.#savedFenceHolds(runtime, viewer, metadata, client, destinationEpoch, hostRunId))) {
 			return { kind: "not-sent", reason: "target-unavailable" };
@@ -4684,12 +4973,12 @@ class OwnedPeerCoordinator implements
 		runtime: DestinationRuntime,
 		viewer: RosterBridgeViewer,
 		metadata: PeerByteChannel,
-		client: PeerClient,
+		client: ViewerClient,
 		destinationEpoch: number,
 		hostRunId: string,
 	): boolean {
 		if (!this.#savedViewer) return false;
-		if (this.#runtime.get(runtime.id) !== runtime) return false;
+		if (this.#ownerRuntime(runtime.id) !== runtime) return false;
 		if (!this.#protectedRequestFenceHolds(runtime, viewer, metadata, client, destinationEpoch)) return false;
 		const observed = runtime.roster.hostRunId;
 		return typeof observed === "string" && observed.length > 0 && observed === hostRunId;
@@ -4813,7 +5102,7 @@ class OwnedPeerCoordinator implements
 		}
 		const waitMs = typeof waitValue === "number" ? waitValue : 0;
 		const normalized = request;
-		const runtime = this.#runtime.get(request.hostId);
+		const runtime = this.#ownerRuntime(request.hostId);
 		if (runtime === undefined) return { kind: "not-sent", reason: "target-unavailable" };
 		// Bind the EXACT attempt this request may write on, before anything is
 		// awaited. A pending automatic attempt has not run yet, so it will take the
@@ -4925,7 +5214,7 @@ class OwnedPeerCoordinator implements
 		destinationEpoch?: number,
 	): boolean {
 		if (this.#closed || this.#tearingDown) return false;
-		if (this.#runtime.get(runtime.id) !== runtime) return false;
+		if (this.#ownerRuntime(runtime.id) !== runtime) return false;
 		if (destinationEpoch !== undefined && runtime.epoch !== destinationEpoch) return false;
 		const viewer = runtime.viewer;
 		const metadata = runtime.channel;
@@ -4961,7 +5250,7 @@ class OwnedPeerCoordinator implements
 		destinationEpoch?: number,
 	): PeerReviewSettingsNotSentReason | null {
 		if (this.#closed || this.#tearingDown) return "not-ready";
-		if (this.#runtime.get(runtime.id) !== runtime) return "target-unavailable";
+		if (this.#ownerRuntime(runtime.id) !== runtime) return "target-unavailable";
 		const viewer = runtime.viewer;
 		if (runtime.state !== "connected" || viewer === null) return "target-unavailable";
 		let reviewSettings: RosterBridgeReviewSettingsViewer | undefined;
@@ -4977,7 +5266,7 @@ class OwnedPeerCoordinator implements
 		// The owner's last description for that exact run must be a positive On. It is
 		// a description, never authority: the owner re-reads its own live opt-in for
 		// both operations regardless.
-		const facts = this.#reviewSettingsHostFacts(runtime, this.#readPin(runtime.id));
+		const facts = this.#reviewSettingsHostFacts(runtime, this.#ownerKey(runtime));
 		if (facts.supported !== true || facts.enabled !== true) return "target-unavailable";
 		return null;
 	}
@@ -5066,7 +5355,7 @@ class OwnedPeerCoordinator implements
 		retryTimer: NodeJS.Timeout | null,
 	): Promise<PeerReviewSettingsNotSentReason | null> {
 		// Capture the endpoint, pin, and observed run of the attempt being waited for.
-		const admissionPin = this.#readPin(runtime.id);
+		const admissionPin = this.#ownerKey(runtime);
 		const admissionDestination = this.#destination(runtime.id);
 		if (admissionPin === null || admissionDestination === undefined
 			|| (runtime.roster.hostRunId !== null && runtime.roster.hostRunId !== hostRunId)) {
@@ -5096,9 +5385,9 @@ class OwnedPeerCoordinator implements
 				if (aborted()) return finish("not-ready");
 				if (!callerHolds()) return finish("target-unavailable");
 				const current = this.#destination(runtime.id);
-				const currentPin = this.#readPin(runtime.id);
+				const currentPin = this.#ownerKey(runtime);
 				// The waited-for attempt, and nothing that replaced it.
-				if (this.#runtime.get(runtime.id) !== runtime
+				if (this.#ownerRuntime(runtime.id) !== runtime
 					|| current === undefined
 					|| current.host !== destination.host || current.port !== destination.port
 					|| currentPin === null || !peerKeysEqual(pin, currentPin)
@@ -5417,7 +5706,7 @@ class OwnedPeerCoordinator implements
 		if (roster.hostRunId === null) return "roster-unavailable";
 		if (roster.hostRunId !== target.hostRunId) return "run-changed";
 		if (!roster.rows.some((row) => row.id === target.rowId)) return "row-unavailable";
-		const pin = this.#readPin(runtime.id);
+		const pin = this.#ownerKey(runtime);
 		if (pin === null) return "key-unavailable";
 		if (!peerKeysEqual(pin, runtime.channel.peerKey)) return "key-changed";
 		const identity = this.#currentIdentity();
@@ -5440,7 +5729,7 @@ class OwnedPeerCoordinator implements
 		if (!this.#contentIntentCurrent(epoch)) return;
 		let target = selection.desired;
 		if (target === null) return;
-		const runtime = this.#runtime.get(target.hostId);
+		const runtime = this.#ownerRuntime(target.hostId);
 		if (runtime === undefined) {
 			this.#setContentUnavailable(epoch, "destination-unavailable", true);
 			return;
@@ -5453,7 +5742,7 @@ class OwnedPeerCoordinator implements
 		const destination = this.#destination(target.hostId);
 		const metadata = runtime.channel;
 		const client = runtime.client;
-		if (destination === undefined || metadata === null || client === null) {
+		if (metadata === null || client === null) {
 			this.#setContentUnavailable(epoch, "destination-unavailable", true);
 			return;
 		}
@@ -5470,13 +5759,18 @@ class OwnedPeerCoordinator implements
 			// The borrowed destination client only. This per-connection approver rejects, so
 			// a missing or changed key fails closed instead of prompting, pairing, creating
 			// an identity, replacing a pin, or connecting anything new.
-			channel = await client.connectApp({
-				host: destination.host,
-				port: destination.port,
-				lane: "content",
-				approveServerKey: () => "reject" as const,
-				signal: abort.signal,
-			});
+			if ("openContent" in client) {
+				channel = client.openContent();
+			} else {
+				if (destination === undefined) throw peerError("APP_REFUSED");
+				channel = await client.connectApp({
+					host: destination.host,
+					port: destination.port,
+					lane: "content",
+					approveServerKey: () => "reject" as const,
+					signal: abort.signal,
+				});
+			}
 		} catch (error) {
 			if (this.#contentAbort === abort) this.#contentAbort = null;
 			if (!this.#contentIntentCurrent(epoch)) return;
@@ -5519,7 +5813,7 @@ class OwnedPeerCoordinator implements
 		// exact destination runtime/channel/client references this attempt borrowed, and
 		// the exact TLS identity the content channel actually proved.
 		target = selection.desired;
-		const current = target === null ? undefined : this.#runtime.get(target.hostId);
+		const current = target === null ? undefined : this.#ownerRuntime(target.hostId);
 		if (target === null || current === undefined) {
 			await abandon("destination-unavailable");
 			return;
@@ -6090,7 +6384,7 @@ class OwnedPeerCoordinator implements
 		const selection = this.#content;
 		const desired = selection.desired;
 		if (desired === null || desired.hostId !== hostId) return;
-		const runtime = this.#runtime.get(hostId);
+		const runtime = this.#ownerRuntime(hostId);
 		const refusal = runtime === undefined
 			? "destination-unavailable" as const
 			: this.#contentTargetFence(runtime, desired);
@@ -6292,12 +6586,12 @@ class OwnedPeerCoordinator implements
 			return;
 		}
 		const preferences = this.#preferences;
-		if (preferences === null || !this.#remoteReviewSettingsAuthorityAvailable()) {
+		if (preferences === null || !this.#networkPolicyAuthorityAvailable()) {
 			this.#transientNotice = NOTICE.preferencesUnavailable;
 			this.#emit();
 			return;
 		}
-		this.#savePreferences({ ...preferences, remoteReviewSettingsEnabled: enabled }, { remoteReviewSettingsOnly: true });
+		this.#savePreferences({ ...preferences, remoteReviewSettingsEnabled: enabled }, { policyField: "remoteReviewSettingsEnabled" });
 		this.#emit();
 	}
 
@@ -6520,7 +6814,7 @@ class OwnedPeerCoordinator implements
 		this.#cancelActivity(hostId, null);
 		// The unavailable selection is preserved under its old destination id. Re-adding
 		// this endpoint creates a different id and must never retarget that selection.
-		this.#contentLostHost(hostId, "connection-lost", true);
+		if (!this.#routed.has(hostId)) this.#contentLostHost(hostId, "connection-lost", true);
 		// Forgetting this side's remembered server key is local only. It never
 		// revokes the other host's receiving grant and never stops its sessions.
 		const store = this.#trustStore;
@@ -6618,6 +6912,7 @@ class OwnedPeerCoordinator implements
 			}
 		}
 		if (failed) this.#transientNotice = NOTICE.revokeFailed;
+		this.#routes?.refresh();
 		this.#stopInboundBindings(target);
 		this.#emit();
 	}
@@ -6651,6 +6946,7 @@ class OwnedPeerCoordinator implements
 	 */
 	#applyPreferences(next: PeerPreferences | null): void {
 		this.#preferences = next;
+		this.#configureRoutes();
 		this.#noteViewerInputPolicy();
 		this.#noteRemoteHistoryPolicy();
 		this.#noteRemoteReviewSettingsPolicy();
@@ -6739,7 +7035,7 @@ class OwnedPeerCoordinator implements
 
 	#savePreferences(
 		next: PeerPreferences,
-		options: { applyOnFailure?: boolean; remoteReviewSettingsOnly?: boolean } = {},
+		options: { applyOnFailure?: boolean; policyField?: "remoteReviewSettingsEnabled" | "bidirectionalSyncEnabled" | "relayHostsEnabled" | "allowHostRelay" } = {},
 	): boolean {
 		const store = this.#preferencesStore;
 		if (store === null) {
@@ -6757,8 +7053,8 @@ class OwnedPeerCoordinator implements
 		try {
 			// This independent toggle must not commit unrelated session-only changes.
 			// Keep those changes in memory, but take the other saved fields from disk's model.
-			const persisted = options.remoteReviewSettingsOnly === true
-				? { ...(store.read() ?? DEFAULT_PEER_PREFERENCES), remoteReviewSettingsEnabled: value.remoteReviewSettingsEnabled }
+			const persisted = options.policyField !== undefined
+				? { ...(store.read() ?? DEFAULT_PEER_PREFERENCES), [options.policyField]: value[options.policyField] }
 				: value;
 			store.write(persisted);
 			this.#applyPreferences(value);
@@ -6770,7 +7066,10 @@ class OwnedPeerCoordinator implements
 			// viewer native I/O and owner delete policies fail closed (recorded BEFORE
 			// any apply, so the change-only notifications see the closed value). A pre-commit
 			// failure leaves the handle usable and changes nothing here.
-			if (!this.#preferencesHandleUsable(store)) this.#preferencesHandleUnusable = true;
+			if (!this.#preferencesHandleUsable(store)) {
+				this.#preferencesHandleUnusable = true;
+				this.#configureRoutes();
+			}
 			if (options.applyOnFailure === true) {
 				// A restrictive or history change takes effect for this session even
 				// when it could not be saved; the notice keeps that unsaved.
@@ -6820,6 +7119,7 @@ class OwnedPeerCoordinator implements
 			this.#storageProblems.push(Object.freeze({ store, reason, object }));
 		}
 		if (assessNow) this.#assessStorageIfApplicable();
+		this.#configureRoutes();
 		// A recorded refusal can be what takes the remote Review-settings opt-in's
 		// authority away (its `session-host` parent or its own settings store), even
 		// when no permission repair applies. Record that actual transition for the
@@ -6853,8 +7153,11 @@ class OwnedPeerCoordinator implements
 			if (assessment.targets.some(({ target, status, reason }) => (
 				target === "session-host" || target === "peer-preferences" || target === "preferences-document"
 			) && (status === "repairable" || status === "refused" || reason === "missing-initialized"
-				|| (status === "absent" && this.#preferences?.remoteReviewSettingsEnabled === true)))) {
-				this.#remoteReviewSettingsStorageRefused = true;
+				|| (status === "absent" && (this.#preferences?.remoteReviewSettingsEnabled === true
+					|| this.#preferences?.bidirectionalSyncEnabled === true || this.#preferences?.relayHostsEnabled === true
+					|| this.#preferences?.allowHostRelay === true))))) {
+				this.#networkPolicyStorageRefused = true;
+				this.#configureRoutes();
 			}
 			this.#storageAssessmentFailed = false;
 		} catch {
@@ -7107,9 +7410,7 @@ class OwnedPeerCoordinator implements
 		}));
 	}
 
-	#hostSnapshot(destination: PeerDestination): PeerUiHost {
-		const runtime = this.#runtime.get(destination.id);
-		const pin = this.#readPin(destination.id);
+	#hostSnapshot(destination: PeerDestination, runtime = this.#runtime.get(destination.id), pin = this.#readPin(destination.id)): PeerUiHost {
 		const suppressed = destination.reconnectSuppressed || this.#suppressionOverride.has(destination.id);
 		let message = runtime?.message ?? null;
 		if (message === null && destination.previouslyConnected && pin === null) {
@@ -7392,7 +7693,7 @@ class OwnedPeerCoordinator implements
 		// configuration is not authority until a restart: it is shown as unknown.
 		const latched = this.#storageRestart !== null;
 		const preferences = latched ? null : this.#preferences;
-		const remoteReviewAuthority = this.#remoteReviewSettingsAuthorityAvailable();
+		const policyAuthority = this.#networkPolicyAuthorityAvailable();
 		const settings: PeerUiSettings | null = preferences === null ? null : Object.freeze({
 			hostingEnabled: preferences.hosting.enabled,
 			bindHost: preferences.hosting.bindHost ?? "",
@@ -7401,9 +7702,14 @@ class OwnedPeerCoordinator implements
 			bellEnabled: preferences.bellEnabled,
 			viewerNativeInputEnabled: preferences.viewerNativeInputEnabled,
 			remoteHistoryDeleteEnabled: preferences.remoteHistoryDeleteEnabled,
-			// Authority loss omits only this optional owner fact; every unrelated
+			// Authority loss omits only these optional owner policies. Every unrelated
 			// saved row keeps its real value and stays independently actionable.
-			...(remoteReviewAuthority ? { remoteReviewSettingsEnabled: preferences.remoteReviewSettingsEnabled } : {}),
+			...(policyAuthority ? {
+				remoteReviewSettingsEnabled: preferences.remoteReviewSettingsEnabled,
+				bidirectionalSyncEnabled: preferences.bidirectionalSyncEnabled === true,
+				relayHostsEnabled: preferences.relayHostsEnabled === true,
+				allowHostRelay: preferences.allowHostRelay === true,
+			} : {}),
 		});
 		const consents = [...this.#consents.values()].sort((left, right) => (
 			left.requestedAt === right.requestedAt
@@ -7411,15 +7717,16 @@ class OwnedPeerCoordinator implements
 				: left.requestedAt - right.requestedAt
 		));
 		const storage = this.#storageSnapshot();
+		const savedHosts = preferences && Object.freeze(preferences.destinations.map((d) => this.#hostSnapshot(d)));
+		const hosts = savedHosts && this.#ownerHosts(savedHosts);
 		return Object.freeze({
 			revision,
 			status: this.#status(),
 			settings,
 			identityFingerprint: latched ? null : this.#identityFingerprint(),
 			listener: Object.freeze({ ...this.#listener }),
-			hosts: preferences === null
-				? null
-				: Object.freeze(preferences.destinations.map((destination) => this.#hostSnapshot(destination))),
+			hosts,
+			...(savedHosts && hosts !== savedHosts ? { savedHosts } : {}),
 			trustedPeers: latched ? null : this.#trustedPeers(),
 			consents: Object.freeze(consents.map((entry) => this.#consentSnapshot(entry))),
 			notice: this.#transientNotice ?? this.#persistentNotice(),
@@ -7450,6 +7757,7 @@ class OwnedPeerCoordinator implements
 		try {
 			do {
 				this.#emitAgain = false;
+				if (this.#routes && !this.#closed && !this.#tearingDown) this.#syncRoutes();
 				this.#snapshot = this.#buildSnapshot(++this.#revision);
 				try {
 					this.#options.onChange(this.#snapshot);

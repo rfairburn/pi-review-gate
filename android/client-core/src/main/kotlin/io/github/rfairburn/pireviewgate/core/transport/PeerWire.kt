@@ -10,14 +10,31 @@ package io.github.rfairburn.pireviewgate.core.transport
  * - `POST /pair` carries bounded pairing metadata in headers and no body.
  * - `GET /app` is a fixed WebSocket upgrade using exactly one subprotocol.
  *
- * A caller names one exact lane; this client never offers a preference list and
- * never negotiates an extension.
+ * A caller names one exact lane and never negotiates an extension. The single
+ * exception to the one-protocol offer is the coordinator roster upgrade, which
+ * offers [ROUTES_SUBPROTOCOL] before [APP_SUBPROTOCOL] so a routes-capable host can
+ * multiplex relayed lanes while a legacy host keeps the unchanged app lane.
  */
 
 const val PAIRING_PATH: String = "/pair"
 const val APP_PATH: String = "/app"
 const val APP_SUBPROTOCOL: String = "pi-peer-app-v1"
 const val CONTENT_SUBPROTOCOL: String = "pi-peer-content-v1"
+
+/**
+ * Multiplexed coordinator roster transport. Only ever offered together with
+ * [APP_SUBPROTOCOL] on the roster upgrade, and preferred when both are supported.
+ */
+const val ROUTES_SUBPROTOCOL: String = "pi-peer-routes-v1"
+
+/** Bytes of the big-endian uint32 stream prefix on a negotiated routes transport. */
+const val ROUTE_PREFIX_BYTES: Int = 4
+
+/** Stream id carrying the original roster payload, unmodified after the prefix. */
+const val ROUTE_ROSTER_STREAM_ID: Long = 0L
+
+/** Stream id carrying UTF-8 JSON route control messages. */
+const val ROUTE_CONTROL_STREAM_ID: Long = 0xFFFF_FFFFL
 const val PEER_LABEL_HEADER: String = "x-peer-label"
 const val PEER_KEY_HEADER: String = "x-peer-key"
 

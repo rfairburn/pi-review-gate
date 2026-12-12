@@ -11,6 +11,18 @@ import io.github.rfairburn.pireviewgate.core.presentation.RemotePresentationObse
 class ClientProjection {
     private val retained = mutableMapOf<HostId, RosterProjection>()
 
+    /**
+     * [hosts], split by ownership: saved aliases of an origin another saved alias
+     * owns are [OwnedHosts.secondary], kept for Hosts-screen address management
+     * only and never presented as session, Saved, create, or terminal owners.
+     */
+    fun ownedHosts(registry: ConnectionRegistrySnapshot, runtime: ClientRuntimeState): OwnedHosts {
+        val projected = hosts(registry, runtime)
+        val secondaryIds = registry.hosts.filterNot { it.preferredOwner }.mapTo(HashSet()) { it.hostId }
+        val (secondary, owners) = projected.partition { it.host.id in secondaryIds }
+        return OwnedHosts(owners, secondary, projected)
+    }
+
     fun hosts(registry: ConnectionRegistrySnapshot, runtime: ClientRuntimeState): List<HostUiState> {
         retained.keys.retainAll(registry.hosts.map { it.hostId }.toSet())
         return registry.hosts.map { connection ->
@@ -34,9 +46,19 @@ class ClientProjection {
                     },
                 )
             }
+            fun state(phase: HostConnectionPhase) = when (phase) {
+                HostConnectionPhase.NEVER, HostConnectionPhase.DISCONNECTED -> HostConnectionState.DISCONNECTED
+                HostConnectionPhase.CONNECTING -> HostConnectionState.CONNECTING
+                HostConnectionPhase.PAIRING -> HostConnectionState.PAIRING
+                HostConnectionPhase.RETRYING -> HostConnectionState.RETRYING
+                HostConnectionPhase.CONNECTED -> HostConnectionState.CONNECTED
+                HostConnectionPhase.ERROR -> HostConnectionState.ERROR
+            }
             HostUiState(
-                host = ConfiguredHost(connection.hostId, HostLabel.parse(connection.label), connection.endpoint,
+                host = HostEntryIdentity(connection.hostId, HostLabel.parse(connection.label), connection.endpoint,
                     connection.previouslyConnected, connection.reconnectSuppressed),
+                relay = connection.relay?.let { HostRelayUi(it.viaLabel, it.originFingerprint) },
+                directConnection = connection.directPhase?.let(::state),
                 connection = when (connection.phase) {
                     HostConnectionPhase.NEVER, HostConnectionPhase.DISCONNECTED -> HostConnectionState.DISCONNECTED
                     HostConnectionPhase.CONNECTING -> HostConnectionState.CONNECTING
@@ -130,3 +152,11 @@ class OperationCorrelation<T : Any>(private val capacity: Int = 128) {
         return null
     }
 }
+
+/** Projected hosts split into origin owners and secondary saved aliases. */
+data class OwnedHosts(
+    val owners: List<HostUiState>,
+    val secondary: List<HostUiState>,
+    /** Every projected host in projection order: owners and secondary aliases. */
+    val all: List<HostUiState>,
+)

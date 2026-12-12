@@ -124,10 +124,28 @@ public enum class HostConnectionReason {
         }
 }
 
+/**
+ * How a host entry is currently reached when it is reached through a relay.
+ *
+ * [viaHostId] and [viaLabel] name the directly connected coordinator that
+ * advertised the origin; they are a secondary hint, never the host's identity.
+ * [originFingerprint] is display-only proof text of the exact origin key the
+ * entry is deduplicated by. No address is ever known for a relayed origin.
+ */
+public data class HostRelayRoute(
+    public val viaHostId: HostId,
+    public val viaLabel: String,
+    public val originFingerprint: String,
+)
+
 /** One host's connection, as an immutable value. */
 public data class HostConnectionSnapshot(
     public val hostId: HostId,
-    public val endpoint: Endpoint,
+    /**
+     * The saved endpoint, or null for a relay-only origin. A relay-only host has
+     * no address, so it offers no address edit, connect, or removal.
+     */
+    public val endpoint: Endpoint?,
     public val label: String,
     public val phase: HostConnectionPhase,
     public val reason: HostConnectionReason,
@@ -141,7 +159,39 @@ public data class HostConnectionSnapshot(
     public val autoEligible: Boolean,
     /** Display-only fingerprint of the peer this side verified, when connected. */
     public val peerFingerprint: String?,
-)
+    /**
+     * Non-null while this entry is reached through a relay: either a relay-only
+     * origin, or a saved host whose direct route is not currently connected.
+     */
+    public val relay: HostRelayRoute? = null,
+    /**
+     * The saved host's own direct-route phase while [phase] reports relayed
+     * reachability, or null when [phase] already is the direct phase. Direct
+     * Connect and Disconnect follow this, never the relayed reachability.
+     */
+    public val directPhase: HostConnectionPhase? = null,
+    /**
+     * False for a saved alias whose exact origin key is owned by another saved
+     * alias. It stays manageable on Hosts but never owns sessions, Saved, create,
+     * or terminal targets, so one origin is never presented twice.
+     */
+    public val preferredOwner: Boolean = true,
+) {
+    /** True for an advertised origin with no saved association or address. */
+    public val relayOnly: Boolean get() = endpoint == null
+
+    /**
+     * Whether this entry is currently reachable enough to restore a previously
+     * established terminal view: connected, and either through a live relay route
+     * (relay-only hosts never have direct history, and a directly disconnected host
+     * may still be shared through its relay) or directly with connection history and
+     * no explicit direct Disconnect. It admits restoration only; every foreground,
+     * owner-run, row, and viewport check still applies, and nothing is replayed.
+     */
+    public val restoreReachable: Boolean
+        get() = phase == HostConnectionPhase.CONNECTED &&
+            (relay != null || (previouslyConnected && !reconnectSuppressed))
+}
 
 /** What this device's own peer identity can currently do. */
 public sealed interface DeviceIdentityObservation {
@@ -250,3 +300,19 @@ public data class ConnectionRegistrySnapshot(
      */
     public val appearance: AppAppearance = NetworkSettings.DEFAULT_APPEARANCE,
 )
+
+/**
+ * True when [hostId] is listed and owns its origin: the only association that may
+ * hold a terminal, accept terminal input, or restore one. Relay-only origins and
+ * unaliased saved hosts always own themselves.
+ */
+public fun ConnectionRegistrySnapshot.ownsOrigin(hostId: HostId): Boolean =
+    hosts.any { it.hostId == hostId && it.preferredOwner }
+
+/**
+ * Those of [candidates] explicitly demoted to a secondary alias of an origin another
+ * saved alias now owns, even while their own direct connection stays attached.
+ * Their terminal state must be retired, never retargeted or replayed.
+ */
+public fun ConnectionRegistrySnapshot.demotedAliases(candidates: Iterable<HostId>): List<HostId> =
+    candidates.distinct().filter { id -> hosts.any { it.hostId == id && !it.preferredOwner } }

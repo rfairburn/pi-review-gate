@@ -33,6 +33,13 @@ import org.junit.runner.RunWith
 import java.util.concurrent.atomic.AtomicReference
 
 /**
+ * The registry snapshot below reports connection generation 1; the controller observes
+ * hosts through the route directory, which publishes that direct generation as this
+ * value, so attached lanes carry it.
+ */
+private val DIRECT_GENERATION: Long = HostRouteDirectory.directGeneration(1)
+
+/**
  * The production controller's owner-change rule for the additive native provider
  * choice. Synthetic registry/runtime observations only: no host, transport, or owner
  * operation is installed.
@@ -304,18 +311,18 @@ class NativeCreateControllerComponentTest {
 
         fun runtime() = ClientRuntimeState(
             hosts = listOf(
-                HostRuntimeState(hostA, 1, HostLanePhase.ATTACHED, roster(
+                HostRuntimeState(hostA, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(
                     hostA, runA, scopeA, listOf(target),
                 )),
-                HostRuntimeState(hostB, 1, HostLanePhase.ATTACHED, roster(
+                HostRuntimeState(hostB, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(
                     hostB, runB, scopeB, listOf(target),
                 )),
                 // Pi-only: it holds create but advertises no native catalog.
-                HostRuntimeState(hostC, 1, HostLanePhase.ATTACHED, roster(hostC, runC, null, emptyList())),
-                HostRuntimeState(hostD, 1, HostLanePhase.ATTACHED, roster(
+                HostRuntimeState(hostC, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(hostC, runC, null, emptyList())),
+                HostRuntimeState(hostD, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(
                     hostD, runD, scopeD, listOf(target), capabilities = legacy,
                 )),
-                HostRuntimeState(hostE, 1, HostLanePhase.ATTACHED, roster(
+                HostRuntimeState(hostE, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(
                     hostE, runE, scopeE, listOf(target, codex), capabilities = nativeOnly,
                 )),
             ),

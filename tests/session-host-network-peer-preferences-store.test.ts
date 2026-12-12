@@ -141,6 +141,10 @@ test("a saved document is protected before the first byte and survives a fresh h
 		viewerNativeInputEnabled: true,
 		remoteHistoryDeleteEnabled: true,
 		remoteReviewSettingsEnabled: false,
+		// The #788 Network opt-ins are always reported as their effective value.
+		bidirectionalSyncEnabled: false,
+		relayHostsEnabled: false,
+		allowHostRelay: false,
 		destinations: [destination("alpha"), destination("beta", { reconnectSuppressed: true })],
 	});
 	assert.equal(Object.isFrozen(read), true);
@@ -519,4 +523,96 @@ test("caller-built values must carry every flag as a real boolean", (t) => {
 	assert.throws(() => store.write(withoutViewer as unknown as PeerPreferences), TypeError);
 	assert.equal(existsSync(preferencesPath(fixture)), false, "invalid input is never published");
 	store.close();
+});
+
+const NETWORK_OPT_INS = ["bidirectionalSyncEnabled", "relayHostsEnabled", "allowHostRelay"] as const;
+
+test("the three Network opt-ins default Off and are absent from defaults-only documents (#788)", (t) => {
+	for (const key of NETWORK_OPT_INS) assert.equal(DEFAULT_PEER_PREFERENCES[key], false, key);
+	const fixture = createAgentDirFixture(t);
+	const path = writeProtectedDocumentBytes(fixture, legacyDocumentText());
+	const before = readFileSync(path);
+	const store = openStore(fixture);
+	const read = store.read();
+	assert.ok(read);
+	for (const key of NETWORK_OPT_INS) assert.equal(read[key], false, `absent ${key} reads Off`);
+	assert.deepEqual(readFileSync(path), before, "reading never rewrites the older document");
+	// An unrelated save while every opt-in is Off keeps the older field set exactly.
+	store.write({ ...read, bellEnabled: true });
+	const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+	assert.deepEqual(Object.keys(raw).sort(), ["autoReconnect", "bellEnabled", "destinations", "hosting", "version"]);
+	store.close();
+});
+
+test("each Network opt-in round trips independently as a sparse explicit On (#788)", (t) => {
+	const fixture = createAgentDirFixture(t);
+	let store = openStore(fixture);
+	store.write(samplePreferences());
+	const baseline = readFileSync(preferencesPath(fixture));
+	for (const key of NETWORK_OPT_INS) {
+		const current = store.read();
+		assert.ok(current);
+		store.write({ ...current, [key]: true });
+		let raw = JSON.parse(readFileSync(preferencesPath(fixture), "utf8")) as Record<string, unknown>;
+		assert.equal(raw[key], true, `${key} On is written`);
+		for (const other of NETWORK_OPT_INS) {
+			if (other !== key) assert.equal(Object.prototype.hasOwnProperty.call(raw, other), false, `${key} leaves ${other} absent`);
+		}
+		assert.equal(Object.prototype.hasOwnProperty.call(raw, "remoteReviewSettingsEnabled"), false);
+		store.close();
+		const reopened = openStore(fixture);
+		const restarted = reopened.read();
+		assert.ok(restarted);
+		assert.equal(restarted[key], true, `${key} On survives a fresh handle`);
+		for (const other of NETWORK_OPT_INS) if (other !== key) assert.equal(restarted[other], false);
+		reopened.write({ ...restarted, [key]: false });
+		raw = JSON.parse(readFileSync(preferencesPath(fixture), "utf8")) as Record<string, unknown>;
+		assert.equal(Object.prototype.hasOwnProperty.call(raw, key), false, `${key} Off returns to the sparse shape`);
+		assert.deepEqual(readFileSync(preferencesPath(fixture)), baseline, "all Off is byte-identical to before");
+		reopened.close();
+		store = openStore(fixture);
+	}
+	store.close();
+});
+
+test("all three Network opt-ins On round trip together (#788)", (t) => {
+	const fixture = createAgentDirFixture(t);
+	const store = openStore(fixture);
+	store.write({ ...samplePreferences(), bidirectionalSyncEnabled: true, relayHostsEnabled: true, allowHostRelay: true });
+	store.close();
+	const reopened = openStore(fixture);
+	const read = reopened.read();
+	assert.ok(read);
+	assert.deepEqual([read.bidirectionalSyncEnabled, read.relayHostsEnabled, read.allowHostRelay], [true, true, true]);
+	assert.equal(read.remoteReviewSettingsEnabled, false, "no other opt-in is implied");
+	reopened.close();
+});
+
+test("an older caller-built value without the Network opt-ins stays valid and Off (#788)", () => {
+	// Exactly the pre-#788 in-memory shape: no new keys at all.
+	const older: PeerPreferences = samplePreferences();
+	for (const key of NETWORK_OPT_INS) assert.equal(Object.prototype.hasOwnProperty.call(older, key), false);
+	const validated = validatePeerPreferences(older);
+	for (const key of NETWORK_OPT_INS) assert.equal(validated[key], false);
+	for (const key of NETWORK_OPT_INS) {
+		for (const bad of ["true", null, 1]) {
+			assert.throws(() => validatePeerPreferences({ ...older, [key]: bad }), TypeError, `${key} ${String(bad)}`);
+		}
+	}
+});
+
+test("a document with a malformed Network opt-in is refused untouched (#788)", (t) => {
+	for (const key of NETWORK_OPT_INS) {
+		for (const value of ["true", null, 0]) {
+			const fixture = createAgentDirFixture(t);
+			const text = `${JSON.stringify({ ...JSON.parse(legacyDocumentText()), [key]: value })}\n`;
+			const path = writeRawDocument(fixture, text);
+			const before = readFileSync(path);
+			assert.throws(() => {
+				const store = openStore(fixture);
+				store.close();
+			}, unavailableRefusal, `${key} ${JSON.stringify(value)}`);
+			assert.deepEqual(readFileSync(path), before);
+		}
+	}
 });

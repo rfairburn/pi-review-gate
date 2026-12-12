@@ -243,3 +243,12 @@ fun EmptyMessage(text: String, modifier: Modifier = Modifier) {
         Text(text = text, style = MaterialTheme.typography.bodyLarge)
     }
 }
+
+/**
+ * Secondary locator text of one host entry: its saved endpoint, or the relay hint
+ * for an origin reached only through a relay. No address is ever invented.
+ */
+@Composable
+internal fun hostLocatorText(host: io.github.rfairburn.pireviewgate.core.client.ui.HostUiState): String =
+    host.host.endpoint?.displayText()
+        ?: androidx.compose.ui.res.stringResource(R.string.host_route_via, host.relay?.viaLabel.orEmpty())

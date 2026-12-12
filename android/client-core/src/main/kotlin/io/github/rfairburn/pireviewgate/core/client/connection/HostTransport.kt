@@ -8,6 +8,7 @@ import io.github.rfairburn.pireviewgate.core.transport.PeerEndpoint
 import io.github.rfairburn.pireviewgate.core.transport.PeerKeyApprover
 import io.github.rfairburn.pireviewgate.core.transport.PeerPairOptions
 import io.github.rfairburn.pireviewgate.core.transport.PeerPairResult
+import io.github.rfairburn.pireviewgate.core.transport.PeerRosterChannel
 import io.github.rfairburn.pireviewgate.core.transport.PeerSendGuard
 import io.github.rfairburn.pireviewgate.core.transport.PeerTransport
 import io.github.rfairburn.pireviewgate.core.transport.PeerTransportBounds
@@ -53,6 +54,25 @@ public interface HostTransport {
         sendGuard: PeerSendGuard,
     ): PeerByteChannel
 
+    /**
+     * Open the roster lane on the peer at [endpoint].
+     *
+     * A transport that cannot negotiate routes opens the unchanged app lane, so a
+     * fake or legacy implementation needs nothing beyond [open]. The production
+     * transport offers the routes protocol first and reports the route session
+     * when the peer selected it.
+     */
+    public suspend fun openRoster(
+        endpoint: PeerEndpoint,
+        identity: PeerClientIdentity,
+        trust: PeerTrustSource,
+        admission: PeerAdmissionGate,
+        sendGuard: PeerSendGuard,
+    ): PeerRosterChannel = PeerRosterChannel(
+        open(endpoint, PeerAppLane.APP, identity, trust, admission, sendGuard),
+        null,
+    )
+
     /** End everything this instance still owns. Idempotent. */
     public fun dispose()
 }
@@ -95,6 +115,14 @@ public class DefaultHostTransport(private val transport: PeerTransport) : HostTr
         admission: PeerAdmissionGate,
         sendGuard: PeerSendGuard,
     ): PeerByteChannel = transport.open(endpoint, lane, identity, trust, admission, sendGuard)
+
+    override suspend fun openRoster(
+        endpoint: PeerEndpoint,
+        identity: PeerClientIdentity,
+        trust: PeerTrustSource,
+        admission: PeerAdmissionGate,
+        sendGuard: PeerSendGuard,
+    ): PeerRosterChannel = transport.openRoster(endpoint, identity, trust, admission, sendGuard)
 
     override fun dispose(): Unit = transport.dispose()
 }

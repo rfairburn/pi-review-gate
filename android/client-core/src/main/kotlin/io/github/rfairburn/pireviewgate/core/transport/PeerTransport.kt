@@ -174,7 +174,56 @@ class PeerTransport(private val bounds: PeerTransportBounds = PeerTransportBound
         trust: PeerTrustSource,
         admission: PeerAdmissionGate = PeerAdmissionGate.ALWAYS,
         sendGuard: PeerSendGuard = PeerSendGuard.NONE,
-    ): PeerByteChannel {
+    ): PeerByteChannel =
+        openNegotiated(endpoint, lane, listOf(lane.subprotocol), identity, trust, admission, sendGuard).first
+
+    /**
+     * Open the coordinator roster lane, offering [ROUTES_SUBPROTOCOL] ahead of the
+     * legacy [APP_SUBPROTOCOL].
+     *
+     * A legacy host selects the app protocol and the returned [PeerRosterChannel]
+     * carries the unchanged channel with no route session. A routes-capable host
+     * selects the routes protocol: the connection then admits one 4-byte stream
+     * prefix beyond the unchanged payload bound, the roster payload rides stream
+     * 0 unmodified, and [PeerRosterChannel.routes] owns the multiplexed session.
+     */
+    suspend fun openRoster(
+        endpoint: PeerEndpoint,
+        identity: PeerClientIdentity,
+        trust: PeerTrustSource,
+        admission: PeerAdmissionGate = PeerAdmissionGate.ALWAYS,
+        sendGuard: PeerSendGuard = PeerSendGuard.NONE,
+        hello: PeerRouteHello = PeerRouteHello.VIEWER,
+    ): PeerRosterChannel {
+        val (channel, protocol) = openNegotiated(
+            endpoint,
+            PeerAppLane.APP,
+            listOf(ROUTES_SUBPROTOCOL, APP_SUBPROTOCOL),
+            identity,
+            trust,
+            admission,
+            sendGuard,
+        )
+        if (protocol != ROUTES_SUBPROTOCOL) return PeerRosterChannel(channel, null)
+        val session = try {
+            PeerRouteSession.start(channel, bounds, hello)
+        } catch (failure: Throwable) {
+            channel.closeNow()
+            if (failure is CancellationException) throw failure
+            throw PeerTransportException(PeerTransportErrorCode.APP_REFUSED)
+        }
+        return PeerRosterChannel(session.roster, session)
+    }
+
+    private suspend fun openNegotiated(
+        endpoint: PeerEndpoint,
+        lane: PeerAppLane,
+        offered: List<String>,
+        identity: PeerClientIdentity,
+        trust: PeerTrustSource,
+        admission: PeerAdmissionGate,
+        sendGuard: PeerSendGuard,
+    ): Pair<DefaultPeerByteChannel, String> {
         requireUsableIdentity(identity)
         coroutineContext.ensureActive()
 
@@ -204,9 +253,14 @@ class PeerTransport(private val bounds: PeerTransportBounds = PeerTransportBound
                 )
                 val key = WsHandshake.newKey(random)
                 val negotiated = withContext(Dispatchers.IO) {
-                    exchangeUpgrade(connection, endpoint, lane, key)
+                    exchangeUpgrade(connection, endpoint, offered, key)
                 }
-                if (negotiated != lane) {
+                val negotiatedLane = if (negotiated == ROUTES_SUBPROTOCOL) {
+                    PeerAppLane.APP
+                } else {
+                    PeerAppLane.fromSubprotocol(negotiated)
+                }
+                if (negotiatedLane != lane) {
                     throw PeerTransportException(PeerTransportErrorCode.APP_REFUSED)
                 }
                 val built = DefaultPeerByteChannel(
@@ -214,7 +268,9 @@ class PeerTransport(private val bounds: PeerTransportBounds = PeerTransportBound
                     peerKey = connection.peerKey,
                     lane = lane,
                     label = connection.peerLabel,
-                    bounds = bounds,
+                    // Only a negotiated routes transport admits the stream prefix;
+                    // every payload bound stays the unchanged message bound.
+                    bounds = if (negotiated == ROUTES_SUBPROTOCOL) routeTransportBounds(bounds) else bounds,
                     sendGuard = sendGuard,
                     onFinalized = { finished ->
                         // Finalized channels leave the tracked set, so the
@@ -245,7 +301,7 @@ class PeerTransport(private val bounds: PeerTransportBounds = PeerTransportBound
                 // Reader and writer begin only after registration, so an immediate
                 // end-of-stream cannot finalize a channel that was never recorded.
                 built.start()
-                built
+                built to negotiated
             }
             // Handoff is only complete once the bounded operation returned and this
             // caller is still alive; otherwise the cleanup below owns the channel.
@@ -703,17 +759,19 @@ class PeerTransport(private val bounds: PeerTransportBounds = PeerTransportBound
     private fun exchangeUpgrade(
         connection: PeerByteConnection,
         endpoint: PeerEndpoint,
-        lane: PeerAppLane,
+        offered: List<String>,
         key: String,
-    ): PeerAppLane {
-        val request = WsHandshake.buildRequest(endpoint, lane.subprotocol, key, bounds)
+    ): String {
+        val request = WsHandshake.buildRequest(endpoint, offered, key, bounds)
         connection.applyReadTimeout(bounds.openTimeoutMs)
         try {
             HttpExchange.writeAll(connection.output, request)
             val head = HttpHeadReader(connection.input, bounds.maxHttpHeaderBytes, bounds.maxHttpHeaders).read()
-            WsHandshake.validateResponse(head, key, lane.subprotocol)
-            val negotiated = PeerAppLane.fromSubprotocol(head.singleValue("sec-websocket-protocol"))
-            if (negotiated == null) throw PeerTransportException(PeerTransportErrorCode.APP_REFUSED)
+            WsHandshake.validateResponse(head, key, offered)
+            val negotiated = head.singleValue("sec-websocket-protocol")
+            if (negotiated == null || negotiated !in offered) {
+                throw PeerTransportException(PeerTransportErrorCode.APP_REFUSED)
+            }
             // The channel owns the socket from here and must never expire an idle
             // frame: the reader runs without a read timeout.
             connection.applyReadTimeout(0)

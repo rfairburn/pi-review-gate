@@ -687,8 +687,8 @@ class NativeDeviceAcceptanceTest {
     /** Saved host records carrying this run's own label AND its real endpoint. */
     private fun savedOwnerRecords(): Int = requirePublishedUiState().hostStates.count { view ->
         view.host.label.value == hostLabel &&
-            view.host.endpoint.host == EMULATOR_LOOPBACK &&
-            view.host.endpoint.port == ownerPort
+            view.host.endpoint?.host == EMULATOR_LOOPBACK &&
+            view.host.endpoint?.port == ownerPort
     }
 
     /** Whether the published dialog model still holds the Add host form. */

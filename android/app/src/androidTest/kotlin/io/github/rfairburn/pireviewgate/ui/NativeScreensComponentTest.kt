@@ -152,7 +152,7 @@ class NativeScreensComponentTest {
 
     @Test fun saveAndReconnectUsesActualDialogCommitAndNeverRevivesAnEditedEpoch() {
         val host = NativeUiFixtures.sessions().hostStates.first().host
-        val target = EditHostAddressTarget(host.id, host.endpoint)
+        val target = EditHostAddressTarget(host.id, requireNotNull(host.endpoint))
         val proof = MutableUiActionProof(UiActionTargetToken(UiProofScreen.HOST_EDIT_ADDRESS, host.id, generation = 1))
         val dialog = EditHostAddressDialog(target, host.label.value, "10.0.0.45", proof)
         val fixture = NativeUiFixture(NativeUiFixtures.sessions().copy(route = ClientRoute.Hosts,

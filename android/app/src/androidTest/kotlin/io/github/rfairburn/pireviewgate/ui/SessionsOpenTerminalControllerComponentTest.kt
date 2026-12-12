@@ -37,6 +37,13 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
 
 /**
+ * The registry snapshot below reports connection generation 1; the controller observes
+ * hosts through the route directory, which publishes that direct generation as this
+ * value, so attached lanes carry it.
+ */
+private val DIRECT_GENERATION: Long = HostRouteDirectory.directGeneration(1)
+
+/**
  * The session card's Open terminal control must spend the committed proof of the
  * card that is drawn, not require a second tap because a roster revision advanced.
  *
@@ -327,7 +334,7 @@ class SessionsOpenTerminalControllerComponentTest {
         )
 
         fun runtime(revision: Long, title: String) = ClientRuntimeState(
-            hosts = listOf(HostRuntimeState(hostId, 1, HostLanePhase.ATTACHED, roster(revision, title))),
+            hosts = listOf(HostRuntimeState(hostId, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(revision, title))),
             selection = null,
             pendingSelection = null,
             rememberedTarget = null,

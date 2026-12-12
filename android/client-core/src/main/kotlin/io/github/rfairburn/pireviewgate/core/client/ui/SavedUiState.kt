@@ -68,7 +68,7 @@ public data class OwnerChoice(
             return OwnerChoice(
                 hostId = host.host.id,
                 label = host.host.label.value,
-                endpointDisplayText = host.host.endpoint.displayText(),
+                endpointDisplayText = host.locatorText,
                 connection = host.connection,
                 createEligible = host.canCreateSession,
                 hostRunId = currentRun,

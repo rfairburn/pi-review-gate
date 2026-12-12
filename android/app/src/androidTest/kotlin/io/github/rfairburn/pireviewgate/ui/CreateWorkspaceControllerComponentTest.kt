@@ -34,6 +34,13 @@ import org.junit.runner.RunWith
 import java.util.concurrent.atomic.AtomicReference
 
 /**
+ * The registry snapshot below reports connection generation 1; the controller observes
+ * hosts through the route directory, which publishes that direct generation as this
+ * value, so attached lanes carry it.
+ */
+private val DIRECT_GENERATION: Long = HostRouteDirectory.directGeneration(1)
+
+/**
  * The production controller's request-specific "Create missing workspace directory"
  * choice (#493): fresh forms start unchecked, every toggle retires and rebinds the
  * form receipt, a checked choice survives an owner change and blocks submit on an
@@ -353,9 +360,9 @@ class CreateWorkspaceControllerComponentTest {
 
         fun runtime() = ClientRuntimeState(
             hosts = listOf(
-                HostRuntimeState(hostA, 1, HostLanePhase.ATTACHED, roster(hostA, runA, scopeA, listOf(target), supporting)),
-                HostRuntimeState(hostC, 1, HostLanePhase.ATTACHED, roster(hostC, runC, null, emptyList(), legacyPi)),
-                HostRuntimeState(hostE, 1, HostLanePhase.ATTACHED, roster(
+                HostRuntimeState(hostA, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(hostA, runA, scopeA, listOf(target), supporting)),
+                HostRuntimeState(hostC, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(hostC, runC, null, emptyList(), legacyPi)),
+                HostRuntimeState(hostE, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(
                     hostE, runE, scopeE, listOf(target, codex), nativeOnly,
                 )),
             ),

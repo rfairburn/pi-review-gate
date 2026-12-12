@@ -1073,6 +1073,14 @@ public class HostConnectionRegistry(
         return HostContentChannelResult.Opened(accepted)
     }
 
+    /**
+     * The exact remembered server key id for [hostId], or null when none is
+     * remembered or trust is not usable. Read without IO from the published
+     * eligibility map; used only to recognise the same origin on another route.
+     */
+    internal fun rememberedKeyId(hostId: HostId): String? =
+        if (trustUsable) eligibility[hostId]?.keyId else null
+
     // ------------------------------------------------------------------- close
 
     /** Retire every connection and stop scheduling. Idempotent. */
@@ -1488,14 +1496,14 @@ public class HostConnectionRegistry(
                 }
             }
 
-            val channel = created.open(
+            val roster = created.openRoster(
                 endpoint = PeerEndpoint(plan.endpoint.host, plan.endpoint.port),
-                lane = PeerAppLane.APP,
                 identity = identity,
                 trust = trustSource(plan),
                 admission = admissionGate(plan),
                 sendGuard = sendGuard(plan),
             )
+            val channel = roster.channel
 
             val handoff = synchronized(lock) sync@{
                 val runtime = runtimes[plan.hostId] ?: return@sync null
@@ -1514,6 +1522,7 @@ public class HostConnectionRegistry(
                     generation = plan.epoch,
                     peerFingerprint = channel.peerKey.fingerprint,
                     channel = channel,
+                    routes = roster.routes,
                 )
             }
             if (handoff == null) {

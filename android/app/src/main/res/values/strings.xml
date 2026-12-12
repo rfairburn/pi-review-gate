@@ -108,6 +108,11 @@
     <string name="fact_connection_history">Connected before</string>
     <string name="fact_reconnect_suppressed">Reconnect suppressed</string>
     <string name="fact_server_fingerprint">Remembered server key</string>
+    <string name="fact_origin_fingerprint">Origin key</string>
+    <string name="fact_route">Route</string>
+    <string name="value_route_relay">Relay via %1$s</string>
+    <string name="host_route_via">via %1$s</string>
+    <string name="host_relay_only_note">Reached through a relay. No address is known, so there is nothing to connect, edit, or remove here.</string>
     <string name="persistence_saved">Saved</string>
     <string name="persistence_unsaved">Unsaved</string>
 

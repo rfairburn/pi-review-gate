@@ -358,7 +358,7 @@ private fun SessionsHeader(
                                         stringResource(
                                             R.string.sessions_header_saved_host,
                                             host.host.label.value,
-                                            host.host.endpoint.displayText(),
+                                            hostLocatorText(host),
                                         ),
                                     )
                                     Text(
@@ -1084,7 +1084,7 @@ private fun EmptyHostCard(empty: EmptyHostRow, onIntent: (ClientIntent) -> Unit)
     ClientCard {
         Text(text = host.host.label.value, style = MaterialTheme.typography.titleMedium)
         Text(
-            text = host.host.endpoint.displayText(),
+            text = hostLocatorText(host),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1096,8 +1096,11 @@ private fun EmptyHostCard(empty: EmptyHostRow, onIntent: (ClientIntent) -> Unit)
             },
             style = MaterialTheme.typography.bodyMedium,
         )
-        Button(onClick = { onIntent(ClientIntent.ConnectHost(host.host.id, host.pendingConnectToken)) }) {
-            Text(stringResource(R.string.action_connect))
+        // A relay-only origin has no address to dial; its relay brings it back.
+        if (host.host.endpoint != null) {
+            Button(onClick = { onIntent(ClientIntent.ConnectHost(host.host.id, host.pendingConnectToken)) }) {
+                Text(stringResource(R.string.action_connect))
+            }
         }
     }
 }

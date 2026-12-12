@@ -110,9 +110,32 @@ public data class ClientUiState(
     public val storage: ClientStorageState = ClientStorageState.Unknown,
     public val localNetworkPermission: LocalNetworkPermissionObservation? = null,
     public val coverage: UiCoverage = UiCoverage.NONE,
+    /**
+     * Saved aliases of an origin another saved alias owns. Shown on Hosts for
+     * address management only; never session, Saved, create, or terminal owners.
+     */
+    public val secondaryAssociations: List<HostUiState> = emptyList(),
 ) {
     /** One host's view state by stable id, or `null` when it is not in the view. */
     public fun hostState(id: HostId): HostUiState? = hostStates.firstOrNull { it.host.id == id }
+
+    /** A saved association, owner or secondary alias, for Hosts-screen management. */
+    public fun associationState(id: HostId): HostUiState? =
+        hostState(id) ?: secondaryAssociations.firstOrNull { it.host.id == id }
+
+    /** True when [id] is a saved association, owner or secondary alias, with an address. */
+    public fun managesSavedHost(id: HostId): Boolean = associationState(id)?.host?.endpoint != null
+
+    /**
+     * Whether a host-management tap drawn in [drawn] still names the same saved
+     * association here: owner or secondary alias, same id, address and label.
+     * Relay-only origins have no saved address and never admit management.
+     */
+    public fun admitsHostManagement(drawn: ClientUiState, id: HostId): Boolean {
+        val then = drawn.associationState(id)?.host ?: return false
+        val now = associationState(id)?.host ?: return false
+        return then.endpoint != null && then.id == now.id && then.endpoint == now.endpoint && then.label == now.label
+    }
 
     /** Unified, globally ordered session rows across every host, as rendered. */
     public val sessions: List<SessionUiState> get() = orderedSessionRows(hostStates, rowOrder)

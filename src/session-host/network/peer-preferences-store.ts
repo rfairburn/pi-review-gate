@@ -37,6 +37,14 @@
  *   off, and only an explicit `true` is written. It never creates or changes an
  *   identity, connection, grant, host permission, Review configuration, or
  *   another setting, and by itself it grants nothing to any peer.
+ * - bidirectionalSyncEnabled, relayHostsEnabled, allowHostRelay: THIS host's
+ *   three Network opt-ins for bidirectional host synchronization, relaying
+ *   hosts learned from other machines, and allowing other machines to relay
+ *   this host. Each is optional and off by default with the same sparse rule as
+ *   remoteReviewSettingsEnabled: an absent field is off, and only an explicit
+ *   `true` is written, so a document that never enabled them keeps its exact
+ *   prior field set. None of them creates an identity, connection, grant, or
+ *   destination by itself.
  * - destinations: opaque local ids with a bounded display alias, endpoint, a
  *   successful-connection history flag, and explicit reconnect suppression.
  *
@@ -188,6 +196,17 @@ export interface PeerPreferences {
 	 * explicit `true` is persisted. It grants nothing by itself.
 	 */
 	readonly remoteReviewSettingsEnabled: boolean;
+	/**
+	 * Network opt-in: allow bidirectional host synchronization. Off when the
+	 * document omits it; only an explicit `true` is persisted. Optional in this
+	 * type so older caller-built values stay representable; an absent in-memory
+	 * value is Off. `read()` always reports the effective boolean.
+	 */
+	readonly bidirectionalSyncEnabled?: boolean;
+	/** Network opt-in: relay hosts learned from other machines. Same sparse rule. */
+	readonly relayHostsEnabled?: boolean;
+	/** Network opt-in: allow other machines to relay this host. Same sparse rule. */
+	readonly allowHostRelay?: boolean;
 	readonly destinations: readonly PeerDestination[];
 }
 
@@ -199,6 +218,9 @@ export const DEFAULT_PEER_PREFERENCES: PeerPreferences = Object.freeze({
 	viewerNativeInputEnabled: true,
 	remoteHistoryDeleteEnabled: true,
 	remoteReviewSettingsEnabled: false,
+	bidirectionalSyncEnabled: false,
+	relayHostsEnabled: false,
+	allowHostRelay: false,
 	destinations: Object.freeze([]) as readonly PeerDestination[],
 });
 
@@ -207,6 +229,11 @@ const VIEWER_NATIVE_INPUT_FIELD = "viewerNativeInputEnabled";
 const REMOTE_HISTORY_DELETE_FIELD = "remoteHistoryDeleteEnabled";
 /** Optional top-level opt-in; absence means the default-off value. */
 const REMOTE_REVIEW_SETTINGS_FIELD = "remoteReviewSettingsEnabled";
+/** Optional top-level Network opt-ins (#788); absence means the default-off value. */
+const BIDIRECTIONAL_SYNC_FIELD = "bidirectionalSyncEnabled";
+const RELAY_HOSTS_FIELD = "relayHostsEnabled";
+const ALLOW_HOST_RELAY_FIELD = "allowHostRelay";
+const NETWORK_OPT_IN_FIELDS = [BIDIRECTIONAL_SYNC_FIELD, RELAY_HOSTS_FIELD, ALLOW_HOST_RELAY_FIELD] as const;
 
 export interface OpenPeerPreferencesStoreOptions {
 	/** Canonical Pi agent directory; must already exist as a real directory. */
@@ -291,6 +318,7 @@ function parsePreferences(value: unknown): PeerPreferences | undefined {
 		VIEWER_NATIVE_INPUT_FIELD,
 		REMOTE_HISTORY_DELETE_FIELD,
 		REMOTE_REVIEW_SETTINGS_FIELD,
+		...NETWORK_OPT_IN_FIELDS,
 		"destinations",
 	])) return undefined;
 	if (value.version !== PEER_PREFERENCES_VERSION) return undefined;
@@ -302,6 +330,12 @@ function parsePreferences(value: unknown): PeerPreferences | undefined {
 	if (remoteHistoryDeleteEnabled === undefined) return undefined;
 	const remoteReviewSettingsEnabled = optionalOptInFlag(value, REMOTE_REVIEW_SETTINGS_FIELD);
 	if (remoteReviewSettingsEnabled === undefined) return undefined;
+	const bidirectionalSyncEnabled = optionalOptInFlag(value, BIDIRECTIONAL_SYNC_FIELD);
+	if (bidirectionalSyncEnabled === undefined) return undefined;
+	const relayHostsEnabled = optionalOptInFlag(value, RELAY_HOSTS_FIELD);
+	if (relayHostsEnabled === undefined) return undefined;
+	const allowHostRelay = optionalOptInFlag(value, ALLOW_HOST_RELAY_FIELD);
+	if (allowHostRelay === undefined) return undefined;
 
 	const hosting = value.hosting;
 	if (!isPlainRecord(hosting)) return undefined;
@@ -352,6 +386,9 @@ function parsePreferences(value: unknown): PeerPreferences | undefined {
 		viewerNativeInputEnabled,
 		remoteHistoryDeleteEnabled,
 		remoteReviewSettingsEnabled,
+		bidirectionalSyncEnabled,
+		relayHostsEnabled,
+		allowHostRelay,
 		destinations: Object.freeze(destinations),
 	});
 }
@@ -383,6 +420,10 @@ function toDocument(value: unknown): unknown {
 		[VIEWER_NATIVE_INPUT_FIELD]: value[VIEWER_NATIVE_INPUT_FIELD],
 		[REMOTE_HISTORY_DELETE_FIELD]: value[REMOTE_HISTORY_DELETE_FIELD],
 		[REMOTE_REVIEW_SETTINGS_FIELD]: value[REMOTE_REVIEW_SETTINGS_FIELD],
+		// The Network opt-ins are optional in the in-memory type so older
+		// caller-built values stay valid: a genuinely absent key stays absent (Off),
+		// while a present key must still be a real boolean.
+		...networkOptInDocumentFields(value),
 		destinations: Array.isArray(destinations)
 			? destinations.map((entry) => {
 				if (!isPlainRecord(entry)) return entry;
@@ -400,6 +441,14 @@ function toDocument(value: unknown): unknown {
 	return document;
 }
 
+function networkOptInDocumentFields(value: Record<string, unknown>): Record<string, unknown> {
+	const fields: Record<string, unknown> = {};
+	for (const key of NETWORK_OPT_IN_FIELDS) {
+		if (Object.prototype.hasOwnProperty.call(value, key)) fields[key] = value[key];
+	}
+	return fields;
+}
+
 function copyPreferences(value: PeerPreferences): PeerPreferences {
 	return Object.freeze({
 		hosting: Object.freeze({
@@ -412,6 +461,9 @@ function copyPreferences(value: PeerPreferences): PeerPreferences {
 		viewerNativeInputEnabled: value.viewerNativeInputEnabled,
 		remoteHistoryDeleteEnabled: value.remoteHistoryDeleteEnabled,
 		remoteReviewSettingsEnabled: value.remoteReviewSettingsEnabled,
+		bidirectionalSyncEnabled: value.bidirectionalSyncEnabled === true,
+		relayHostsEnabled: value.relayHostsEnabled === true,
+		allowHostRelay: value.allowHostRelay === true,
 		destinations: Object.freeze(value.destinations.map((destination) => Object.freeze({
 			id: destination.id,
 			label: destination.label,
@@ -439,6 +491,9 @@ function serializePreferences(value: PeerPreferences): string {
 		...(value.viewerNativeInputEnabled ? {} : { [VIEWER_NATIVE_INPUT_FIELD]: false }),
 		...(value.remoteHistoryDeleteEnabled ? {} : { [REMOTE_HISTORY_DELETE_FIELD]: false }),
 		...(value.remoteReviewSettingsEnabled ? { [REMOTE_REVIEW_SETTINGS_FIELD]: true } : {}),
+		...(value.bidirectionalSyncEnabled === true ? { [BIDIRECTIONAL_SYNC_FIELD]: true } : {}),
+		...(value.relayHostsEnabled === true ? { [RELAY_HOSTS_FIELD]: true } : {}),
+		...(value.allowHostRelay === true ? { [ALLOW_HOST_RELAY_FIELD]: true } : {}),
 		destinations: value.destinations.map((destination) => ({
 			id: destination.id,
 			label: destination.label,

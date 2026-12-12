@@ -252,7 +252,7 @@ jobs:
         # Issue 776 adds the native MCP lane's real named-pipe broker and the
         # protected-state fixtures that use the production Windows ACL policy.
         timeout-minutes: 10
-        run: node --test dist-test/tests/session-host-broker.test.js dist-test/tests/session-host-reporter.test.js dist-test/tests/session-host-native-mcp-lane.test.js dist-test/tests/session-host-native-mcp-server-name.test.js dist-test/tests/session-host-native-managed-host-lane.test.js
+        run: node --test dist-test/tests/session-host-broker.test.js dist-test/tests/session-host-reporter.test.js dist-test/tests/session-host-native-mcp-lane.test.js dist-test/tests/session-host-native-mcp-server-name.test.js dist-test/tests/session-host-native-managed-host-lane.test.js dist-test/tests/session-host-native-managed-activity-projection.test.js
       - name: Pure Windows helper-contract tests
         run: node --test dist-test/tests/session-host-native-windows-helper-contract.test.js
       - name: Real pinned-provider Windows workspace completion regression

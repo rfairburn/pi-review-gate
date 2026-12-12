@@ -653,6 +653,64 @@ test("no chaining: a fourth hop is never advertised or served", async () => {
 	for (const node of [a, b, c, d]) node.routes.close();
 });
 
+test("Android can skip a withdrawn first open and use stream 3 on the same hub connection", async (t) => {
+	const hub = new Node("B", { relayHostsEnabled: true });
+	const origin = new Node("C", { allowHostRelay: true });
+	t.after(() => { hub.routes.close(); origin.routes.close(); });
+	const phone = rawPeer(hub, true, "Android");
+	hub.grants.add(phone.rawKey.keyId);
+	origin.grant(hub);
+	phone.control({ type: "hello", label: "Android", bidirectional: false, reverse: false, allowRelay: false });
+	connect(hub, origin);
+	await settle();
+	origin.routes.configure(OFF);
+	await settle();
+	origin.routes.configure({ ...OFF, allowHostRelay: true });
+	await settle();
+	assert.deepEqual(phone.controls().map((c) => c.type), ["hello", "add", "remove", "add"]);
+	// Android's write guard discarded the first queued open without sending it.
+	phone.control({ type: "open", id: 3, lane: "app", target: origin.key.keyId, forwarded: false });
+	await settle();
+	assert.equal(phone.nodeEnd.isClosed(), false);
+	assert.equal(origin.accepted.length, 1);
+	await origin.accepted[0].channel.send(Buffer.from("fresh roster"));
+	await settle();
+	assert.deepEqual(phone.inbound.at(-1), frame(3, Buffer.from("fresh roster")));
+});
+
+test("a surviving connection to the same relay replaces the route and cannot replay payloads", async (t) => {
+	const a = new Node("A");
+	const b = new Node("B", { relayHostsEnabled: true });
+	const c = new Node("C", { allowHostRelay: true });
+	t.after(() => { for (const node of [a, b, c]) node.routes.close(); });
+	b.grant(a);
+	c.grant(b);
+	connect(b, c);
+	const first = connect(a, b);
+	connect(a, b);
+	await settle();
+	const old = a.route(c.key, b.key)!;
+	const stream = old.open("app");
+	await settle();
+	const received = collect(c.accepted[0].channel);
+	await stream.send(Buffer.from("once"));
+	await settle();
+	await first.dialerStream0.close();
+	await settle();
+	assert.ok(await isSettled(stream.closed));
+	assert.deepEqual(received, [Buffer.from("once")]);
+	const replacement = a.route(c.key, b.key);
+	assert.ok(replacement && replacement !== old);
+	assert.throws(() => old.open("app"), (error: unknown) => isPeerTransportError(error));
+	const fresh = replacement.open("app");
+	await settle();
+	assert.equal(c.accepted.length, 2);
+	const next = collect(c.accepted[1].channel);
+	await fresh.send(Buffer.from("new"));
+	await settle();
+	assert.deepEqual(next, [Buffer.from("new")]);
+});
+
 test("stream ids, advertisements, and concurrent channels are bounded and validated", async (t) => {
 	await t.test("wrong parity closes the transport", async () => {
 		const node = new Node("N", { bidirectionalSyncEnabled: true });
@@ -680,13 +738,14 @@ test("stream ids, advertisements, and concurrent channels are bounded and valida
 		["remote dialer starting at 3", true, 3],
 		["remote acceptor starting at 4", false, 4],
 	] as const) {
-		await t.test(`wrong first id closes the transport: ${role}`, async () => {
+		await t.test(`unused ids before the first open are allowed: ${role}`, async () => {
 			const node = new Node("N");
 			const peer = rawPeer(node, rawIsDialer);
 			peer.control({ type: "hello", label: "X", bidirectional: false, reverse: false, allowRelay: false });
 			peer.control({ type: "open", id: firstId, lane: "app", target: "", forwarded: false });
 			await settle();
-			assert.ok(peer.nodeEnd.isClosed());
+			assert.equal(peer.nodeEnd.isClosed(), false);
+			assert.deepEqual(peer.controls().at(-1), { type: "close", id: firstId });
 			node.routes.close();
 		});
 	}

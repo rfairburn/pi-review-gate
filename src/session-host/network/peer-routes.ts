@@ -28,7 +28,9 @@
  * - `{type:"close",id}` — close or refuse one virtual channel.
  *
  * Virtual ids are strictly increasing: odd from the dialer starting at 1, even
- * from the acceptor starting at 2. Forwarding is never chained: a relay only
+ * from the acceptor starting at 2. A write guard may skip allocated ids,
+ * even before the first open reaches the wire.
+ * Forwarding is never chained: a relay only
  * advertises and serves its direct connections, and a forwarded leg is always
  * terminated locally.
  *
@@ -115,13 +117,18 @@ type StreamKind =
 	| "route-reverse"
 	| "route-learned";
 
+interface SentAd {
+	readonly provider: Conn;
+	readonly label: string;
+}
+
 interface Conn {
 	readonly raw: PeerByteChannel;
 	/** True when the local end dialed this connection. */
 	readonly dialer: boolean;
 	readonly remote: PeerKey;
 	readonly streams: Map<number, Stream>;
-	readonly sentAds: Map<string, string>;
+	readonly sentAds: Map<string, SentAd>;
 	readonly recvAds: Map<string, Ad>;
 	remoteHello: Hello | null;
 	sentHello: string | null;
@@ -150,6 +157,7 @@ interface Stream {
 }
 
 interface RouteEntry {
+	readonly provider: Conn;
 	readonly route: PeerRoute;
 	label: string;
 }
@@ -515,17 +523,6 @@ export class PeerRoutes {
 		return conn.remoteHello !== null && conn.remoteHello.allowRelay && this.#localMayView(conn);
 	}
 
-	/** Direct connection serving `target` to the viewer on `viewer`, or null. */
-	#relayProvider(viewer: Conn, target: string): Conn | null {
-		if (!this.#settings.relayHostsEnabled || !this.#peerMayView(viewer)) return null;
-		if (target === viewer.remote.keyId || target === this.#options.ownKey.keyId) return null;
-		for (const conn of this.#conns) {
-			if (conn === viewer || conn.dropped || conn.remote.keyId !== target) continue;
-			if (this.#originUsable(conn)) return conn;
-		}
-		return null;
-	}
-
 	#desiredHello(conn: Conn): string {
 		const settings = this.#settings;
 		const reverse = conn.dialer && settings.bidirectionalSyncEnabled && this.#authorized(conn.remote);
@@ -538,14 +535,14 @@ export class PeerRoutes {
 		});
 	}
 
-	#desiredAds(viewer: Conn): Map<string, string> {
-		const ads = new Map<string, string>();
+	#desiredAds(viewer: Conn): Map<string, SentAd> {
+		const ads = new Map<string, SentAd>();
 		if (!this.#settings.relayHostsEnabled || !this.#peerMayView(viewer)) return ads;
 		for (const conn of this.#conns) {
 			if (conn === viewer || conn.dropped) continue;
 			const keyId = conn.remote.keyId;
 			if (keyId === viewer.remote.keyId || keyId === this.#options.ownKey.keyId || ads.has(keyId)) continue;
-			if (this.#originUsable(conn) && conn.remoteHello) ads.set(keyId, conn.remoteHello.label);
+			if (this.#originUsable(conn) && conn.remoteHello) ads.set(keyId, { provider: conn, label: conn.remoteHello.label });
 		}
 		return ads;
 	}
@@ -564,7 +561,7 @@ export class PeerRoutes {
 				return (
 					this.#settings.relayHostsEnabled &&
 					this.#peerMayView(conn) &&
-					partner.conn.remote.keyId === stream.target &&
+					conn.sentAds.get(stream.target)?.provider === partner.conn &&
 					this.#originUsable(partner.conn)
 				);
 			}
@@ -591,15 +588,17 @@ export class PeerRoutes {
 		for (const conn of live) {
 			if (conn.dropped) continue;
 			const desired = this.#desiredAds(conn);
-			for (const keyId of [...conn.sentAds.keys()]) {
-				if (desired.has(keyId)) continue;
+			// A different serving connection starts a new advertisement lifetime,
+			// even if the key and label match. Viewers can then open fresh rosters.
+			for (const [keyId, previous] of conn.sentAds) {
+				if (desired.get(keyId)?.provider === previous.provider) continue;
 				conn.sentAds.delete(keyId);
 				this.#sendControl(conn, { type: "remove", keyId });
 			}
-			for (const [keyId, label] of desired) {
-				if (conn.sentAds.get(keyId) === label) continue;
-				conn.sentAds.set(keyId, label);
-				this.#sendControl(conn, { type: "add", keyId, label });
+			for (const [keyId, ad] of desired) {
+				if (conn.sentAds.get(keyId)?.label === ad.label) continue;
+				conn.sentAds.set(keyId, ad);
+				this.#sendControl(conn, { type: "add", keyId, label: ad.label });
 			}
 		}
 		// 3. Existing channels.
@@ -609,19 +608,19 @@ export class PeerRoutes {
 			}
 		}
 		// 4. Routes.
-		const desired = new Map<string, { key: PeerKey; via: PeerKey | null; label: string }>();
+		const desired = new Map<string, { key: PeerKey; via: PeerKey | null; label: string; provider: Conn }>();
 		if (!this.#closed) {
 			for (const conn of live) {
 				if (conn.dropped) continue;
 				if (!conn.dialer && this.#localMayView(conn) && conn.remoteHello) {
 					const id = `r:${conn.remote.keyId}`;
-					if (!desired.has(id)) desired.set(id, { key: conn.remote, via: null, label: conn.remoteHello.label });
+					if (!desired.has(id)) desired.set(id, { provider: conn, key: conn.remote, via: null, label: conn.remoteHello.label });
 				}
 				if (!this.#learnedUsable(conn)) continue;
 				for (const [keyId, ad] of conn.recvAds) {
 					if (keyId === this.#options.ownKey.keyId || keyId === conn.remote.keyId) continue;
 					const id = `l:${conn.remote.keyId}:${keyId}`;
-					if (!desired.has(id)) desired.set(id, { key: ad.key, via: conn.remote, label: ad.label });
+					if (!desired.has(id)) desired.set(id, { provider: conn, key: ad.key, via: conn.remote, label: ad.label });
 				}
 			}
 		}
@@ -633,24 +632,23 @@ export class PeerRoutes {
 		}
 		for (const [id, next] of desired) {
 			const existing = this.#routes.get(id);
-			if (existing) {
+			if (existing?.provider === next.provider) {
 				if (existing.label !== next.label) {
 					existing.label = next.label;
 					changed = true;
 				}
 				continue;
 			}
-			const entry: { route: PeerRoute | null; label: string } = { route: null, label: next.label };
 			const route: PeerRoute = Object.freeze({
 				key: next.key,
 				via: next.via,
 				get label() {
 					return entry.label;
 				},
-				open: (lane: PeerAppLane) => this.#openRoute(id, lane),
+				open: (lane: PeerAppLane) => this.#openRoute(id, route, lane),
 			});
-			entry.route = route;
-			this.#routes.set(id, entry as RouteEntry);
+			const entry: RouteEntry = { route, provider: next.provider, label: next.label };
+			this.#routes.set(id, entry);
 			changed = true;
 		}
 		if (changed) {
@@ -806,12 +804,7 @@ export class PeerRoutes {
 	): void {
 		// Remote ids: odd from a remote dialer, even from a remote acceptor, strictly increasing.
 		const remoteParity = conn.dialer ? 0 : 1;
-		const firstRemoteId = conn.dialer ? 2 : 1;
-		if (
-			open.id % 2 !== remoteParity ||
-			open.id <= conn.lastRemoteId ||
-			(conn.lastRemoteId === 0 && open.id !== firstRemoteId)
-		) {
+		if (open.id % 2 !== remoteParity || open.id <= conn.lastRemoteId) {
 			this.#fail(conn);
 			return;
 		}
@@ -836,9 +829,9 @@ export class PeerRoutes {
 		// Relay request. A forwarded leg is never forwarded again.
 		// The target must have been advertised on this connection (wire contract);
 		// live grants and origin eligibility are still rechecked below.
-		if (open.forwarded || !conn.sentAds.has(open.target)) return refuse();
-		const origin = this.#relayProvider(conn, open.target);
-		if (!origin || origin.streams.size >= PEER_ROUTE_MAX_STREAMS_PER_CONNECTION) return refuse();
+		if (open.forwarded || !this.#settings.relayHostsEnabled || !this.#peerMayView(conn)) return refuse();
+		const origin = conn.sentAds.get(open.target)?.provider;
+		if (!origin || !this.#originUsable(origin) || origin.streams.size >= PEER_ROUTE_MAX_STREAMS_PER_CONNECTION) return refuse();
 		const outId = this.#allocateId(origin);
 		if (outId === null) return refuse();
 		const inbound = this.#createStream(conn, open.id, open.lane, "relay-in", open.target);
@@ -893,32 +886,18 @@ export class PeerRoutes {
 		});
 	}
 
-	#openRoute(routeId: string, lane: PeerAppLane): PeerByteChannel {
+	#openRoute(routeId: string, route: PeerRoute, lane: PeerAppLane): PeerByteChannel {
 		if (!isLane(lane)) throw peerError("INVALID_ARGUMENT");
 		return this.#run(() => {
 			if (this.#closed) throw peerError("CHANNEL_CLOSED");
 			const entry = this.#routes.get(routeId);
-			if (!entry) throw peerError("CHANNEL_NOT_OPEN");
+			if (entry?.route !== route) throw peerError("CHANNEL_NOT_OPEN");
 			const reverse = entry.route.via === null;
 			const target = reverse ? "" : entry.route.key.keyId;
-			let provider: Conn | null = null;
-			for (const conn of this.#conns) {
-				if (conn.dropped) continue;
-				if (reverse) {
-					if (!conn.dialer && conn.remote.keyId === entry.route.key.keyId && this.#localMayView(conn)) {
-						provider = conn;
-						break;
-					}
-				} else if (
-					conn.remote.keyId === entry.route.via?.keyId &&
-					this.#learnedUsable(conn) &&
-					conn.recvAds.has(target)
-				) {
-					provider = conn;
-					break;
-				}
+			const provider = entry.provider;
+			if (!this.#localMayView(provider) || (!reverse && !provider.recvAds.has(target))) {
+				throw peerError("CHANNEL_NOT_OPEN");
 			}
-			if (!provider) throw peerError("CHANNEL_NOT_OPEN");
 			if (provider.streams.size >= PEER_ROUTE_MAX_STREAMS_PER_CONNECTION) throw peerError("CLIENT_LIMIT_REACHED");
 			const id = this.#allocateId(provider);
 			if (id === null) throw peerError("CLIENT_LIMIT_REACHED");

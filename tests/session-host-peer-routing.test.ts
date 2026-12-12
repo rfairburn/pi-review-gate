@@ -655,6 +655,41 @@ test("disabling only C's remote Review settings refuses the relayed reads and sa
 // Direct preference and fallback
 // ---------------------------------------------------------------------------
 
+test("pruning the serving C-to-B link refreshes A's relayed roster over the surviving B-to-C link", async (t) => {
+	const fixture = await relayFixture(t);
+	const { a, b, c, cToBHostId } = fixture;
+	await completeReverse(fixture);
+	const first = await openRelay(fixture);
+	const hub = hostByRun(a.log.latest(), b.runId);
+	assert.ok(hub);
+
+	// B already has C's grant via reverse approval. Pin C on a second link.
+	await listen(c);
+	await b.coordinator.perform({
+		type: "peer-add", label: "Direct C", host: "127.0.0.1", port: String(c.coordinator.read().listener.port),
+	});
+	const before = b.coordinator.read();
+	const direct = (before.savedHosts ?? before.hosts)?.find((host) => host.label === "Direct C");
+	assert.ok(direct);
+	const connecting = b.coordinator.perform({ type: "peer-connect", hostId: direct.id });
+	const prompt = await b.log.waitFor((s) => consentsOf(s, "server-key").length > 0, "B verifies C");
+	const consent = consentsOf(prompt, "server-key")[0];
+	assert.equal(consent.fingerprint, identity(c));
+	assert.ok(b.coordinator.decideConsent(consent.id, "approve"));
+	await connecting;
+	await b.log.waitFor((s) => (s.savedHosts ?? s.hosts)?.some((host) => host.id === direct.id && host.roster.state === "current") === true,
+		"B also has a direct connection to C");
+	assert.equal(hostByRun(a.log.latest(), c.runId)?.id, first.id, "adding a standby leaves the route alone");
+
+	await c.coordinator.perform({ type: "peer-disconnect", hostId: cToBHostId });
+	c.inventory.setRows([rowView("after-switch")]);
+	await waitForHost(a, "C is current on the surviving link", (host) => host.fingerprint === identity(c)
+		&& host.relayLabel === "Hub B" && host.roster.state === "current"
+		&& host.roster.rows?.some((row) => row.id === "after-switch") === true);
+	assert.equal(hostsForOrigin(a.log.latest(), identity(c)).length, 1);
+	assert.equal(hostByRun(a.log.latest(), b.runId)?.id, hub.id);
+});
+
 test("a direct A–C connection deduplicates to one origin entry preferred over the relay, and losing it falls back to the relay without duplication", async (t) => {
 	const fixture = await relayFixture(t);
 	const { a, c } = fixture;

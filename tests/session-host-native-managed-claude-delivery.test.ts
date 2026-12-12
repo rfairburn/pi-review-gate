@@ -612,7 +612,7 @@ test("SessionSend needs a one-use Claude root proof and reaches a fresh recipien
   await assert.rejects(send("toolu_worker"), /native MCP lane/);
   assert.equal(emit(true).accepted, true);
   proof("SessionSend", "toolu_question");
-  assert.deepEqual((await send("toolu_question"))?.structuredContent, { result: "refused" });
+  assert.deepEqual((await send("toolu_question"))?.structuredContent, { result: "unavailable" });
   assert.equal(inbox.opened(), 0);
   assert.equal(emit(false).accepted, true);
   proof("SessionSend", "toolu_root");

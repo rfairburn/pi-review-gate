@@ -1441,7 +1441,8 @@ test("SessionSend reaches a fresh Codex root, protects questions, and binds repl
 
   b.lease.snapshot = { phase: "bound", rootThreadId: THREAD_B, asyncInput: "pending" };
   const protectedSend = await call(a.id, THREAD_A, "SessionSend", request);
-  assert.deepEqual(protectedSend?.structuredContent, { result: "refused" });
+  assert.deepEqual(protectedSend?.structuredContent, { result: "unavailable" });
+  assert.deepEqual(h.app.methods(), ["initialize", "thread/queue/add", "thread/queue/start"]);
   b.lease.snapshot = { phase: "bound", rootThreadId: THREAD_B, asyncInput: "none" };
   await assert.rejects(call(a.id, THREAD_B, "SessionSend", request), /bound root thread/);
   assert.equal(h.app.upgrades, 1);

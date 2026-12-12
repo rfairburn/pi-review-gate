@@ -43,6 +43,24 @@ const GIT_ENV: NodeJS.ProcessEnv = {
   GIT_COMMITTER_EMAIL: "test@test.com",
 };
 
+/**
+ * The mode bits `stat` reports on this host for a fixture file the test
+ * created and chmod'ed to `0o644`, as seen on the live worktree side of a
+ * comparison. This is the expected observed result, not a request and not an
+ * access control claim: native Windows derives `stat` mode bits for a regular
+ * file from its read-only attribute rather than from the file's ACL, so a
+ * writable regular file reports `0o666`. POSIX keeps the exact `0o644`
+ * observation.
+ */
+const EXPECTED_HOST_WORKTREE_MODE = process.platform === "win32" ? 0o666 : 0o644;
+
+/**
+ * The same host observation for untracked snapshot modes, which are recorded
+ * from `lstat` at arm time and keep their type bits: native Windows reports
+ * `0o100666` for a writable regular file, POSIX the exact `0o100644`.
+ */
+const EXPECTED_HOST_SNAPSHOT_MODE = process.platform === "win32" ? 0o100666 : 0o100644;
+
 async function git(repo: string, ...args: string[]): Promise<string> {
   const { stdout } = await execFileAsync("git", args, { cwd: repo, env: GIT_ENV });
   return stdout;
@@ -1386,7 +1404,7 @@ test("compare reports tracked and untracked deltas lazily", async () => {
     {
       path: "f.txt", status: "modified",
       oldBytes: Buffer.from("v1\n"), newBytes: Buffer.from("v2\n"),
-      oldKind: "file", oldMode: 0o644, newKind: "file", newMode: 0o644,
+      oldKind: "file", oldMode: 0o644, newKind: "file", newMode: EXPECTED_HOST_WORKTREE_MODE,
     },
   ]);
   assert.deepEqual(full.value.untrackedAdded, ["n.txt"]);
@@ -1398,7 +1416,7 @@ test("compare reports tracked and untracked deltas lazily", async () => {
   assert.equal(namesOnly.status, "ok");
   if (namesOnly.status === "ok") {
     assert.deepEqual(namesOnly.value.trackedChanges, [
-      { path: "f.txt", status: "modified", oldKind: "file", oldMode: 0o644, newKind: "file", newMode: 0o644 },
+      { path: "f.txt", status: "modified", oldKind: "file", oldMode: 0o644, newKind: "file", newMode: EXPECTED_HOST_WORKTREE_MODE },
     ]);
   }
 
@@ -1428,7 +1446,7 @@ test("compare leaves index bytes untouched and restore backs up the original ind
     assert.deepEqual(compared.value.trackedChanges, [{
       path: "f.txt", status: "modified",
       oldBytes: Buffer.from("base\n"), newBytes: Buffer.from("staged change\n"),
-      oldKind: "file", oldMode: 0o644, newKind: "file", newMode: 0o644,
+      oldKind: "file", oldMode: 0o644, newKind: "file", newMode: EXPECTED_HOST_WORKTREE_MODE,
     }]);
   }
   assert.deepEqual(await readFile(indexPath(repo)), before, "comparison must not refresh the live index");
@@ -1665,7 +1683,7 @@ test("compare keeps ignored untracked out and tracked-but-ignored in", async () 
   assert.deepEqual(cmp.value.trackedChanges, [{
     path: "log.txt", status: "modified",
     oldBytes: Buffer.from("log v1\n"), newBytes: Buffer.from("log v2\n"),
-    oldKind: "file", oldMode: 0o644, newKind: "file", newMode: 0o644,
+    oldKind: "file", oldMode: 0o644, newKind: "file", newMode: EXPECTED_HOST_WORKTREE_MODE,
   }]);
   // Ignored untracked is excluded from the ordinary baseline entirely.
   assert.deepEqual(cmp.value.untrackedAdded, []);
@@ -1716,9 +1734,9 @@ test("compareGitCheckpoints compares frozen dirty worktree baselines after live 
   assert.deepEqual(first.value.untrackedRemoved, ["removed.txt"]);
   assert.deepEqual(first.value.untrackedModified, ["u.txt"]);
   assert.deepEqual(first.value.untrackedChanges, [
-    { path: "added.txt", change: "added", new: { kind: "file", mode: 0o100644, content: Buffer.from("after only\n") } },
-    { path: "removed.txt", change: "removed", old: { kind: "file", mode: 0o100644, content: Buffer.from("before only\n") } },
-    { path: "u.txt", change: "modified", old: { kind: "file", mode: 0o100644, content: Buffer.from([0, 1, 2, 255]) }, new: { kind: "file", mode: 0o100644, content: afterUntracked } },
+    { path: "added.txt", change: "added", new: { kind: "file", mode: EXPECTED_HOST_SNAPSHOT_MODE, content: Buffer.from("after only\n") } },
+    { path: "removed.txt", change: "removed", old: { kind: "file", mode: EXPECTED_HOST_SNAPSHOT_MODE, content: Buffer.from("before only\n") } },
+    { path: "u.txt", change: "modified", old: { kind: "file", mode: EXPECTED_HOST_SNAPSHOT_MODE, content: Buffer.from([0, 1, 2, 255]) }, new: { kind: "file", mode: EXPECTED_HOST_SNAPSHOT_MODE, content: afterUntracked } },
   ]);
   assert.equal((await gitTolerant(repo, "rev-parse", "--verify", "--quiet", beforeArm.value.descriptor.ref)).code, 0);
   assert.equal((await gitTolerant(repo, "rev-parse", "--verify", "--quiet", afterArm.value.descriptor.ref)).code, 0);
@@ -1991,7 +2009,7 @@ test("compare bounds the new-side tracked worktree read at the blob cap", async 
   assert.equal(namesOnly.status, "ok");
   if (namesOnly.status === "ok") {
     assert.deepEqual(namesOnly.value.trackedChanges, [
-      { path: "big.txt", status: "modified", oldKind: "file", oldMode: 0o644, newKind: "file", newMode: 0o644 },
+      { path: "big.txt", status: "modified", oldKind: "file", oldMode: 0o644, newKind: "file", newMode: EXPECTED_HOST_WORKTREE_MODE },
     ]);
   }
 });

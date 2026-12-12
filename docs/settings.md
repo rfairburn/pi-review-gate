@@ -30,7 +30,11 @@ ordinary extension entry point always does):
 - **Mode cycle hotkey** edits the `modeCycleShortcut` binding in the same staged
   transaction; a changed hotkey requires **Save changes** (or Ctrl+S), then
   `/reload`. Escape retains the edited value for later saving but does not
-  change the currently registered binding; reloading before saving discards it
+  change the currently registered binding; reloading before saving discards it.
+  The hotkey's mode switch is session-only: the next visit shows the switched
+  live mode, and **Save changes** persists it. Cycling itself needs no config
+  file, but opening this menu to view or save the live choice still requires a
+  loaded persistent config file
   ([Direct mode-cycle hotkey](configuration.md#direct-mode-cycle-hotkey)).
 - **Worker resources** defines Pi-scoped models and execution-capable entries from
   `externalAgents`, each with one physical maximum concurrency shared by every

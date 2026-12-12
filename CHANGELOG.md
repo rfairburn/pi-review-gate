@@ -15,6 +15,342 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.390]
+
+- Added opt-in bidirectional host synchronization and one-hop relaying through a trusted session host. Desktop and Android viewers identify each session's owner and prefer direct connections. Existing owner permissions apply to relayed actions, including remote Review settings.
+
+- Close the live browser file-transfer fixture's HTTP listener even when browser
+  shutdown fails, so the failure is reported without hanging the test file.
+
+  Fixture cleanup still reports a browser shutdown failure and leaves the
+  workspace alone when shutdown is unconfirmed. If closing the fixture listener
+  also fails, the test reports both errors. Browser ownership checks, transfer
+  assertions, and deadlines are unchanged.
+
+- Locate the changelog-history fixture heading by its actual line ending.
+
+  The `the real repository changelog history is preserved byte-for-byte`
+  fixture searched the untouched `CHANGELOG.md` checkout bytes for the first
+  history heading with a hard-coded LF terminator, so a Windows checkout
+  materialized with CRLF failed `ok(offset > 0)` before any fold assertion
+  ran. The locator now accepts the heading's real LF or CRLF ending at
+  start-of-line, so the same real-checkout fixture runs unchanged on LF and
+  CRLF materializations, and the raw exact-byte comparison of the folded
+  blob, the full-history guard, and every other assertion stay independent
+  of the checkout's line endings.
+
+- Report which real editor stage a hosted non-Node ConPTY startup reached when
+  the raw-editor readiness fixture times out.
+
+  The native Windows raw-editor fixture's readiness failure could show only
+  Pi's launch notice and a record that was empty or missing, so the repeated
+  hosted non-Node failures could not be placed between the shell shim,
+  PowerShell's script load, and the recorder's own ready publish. In
+  `tests/session-host-native-raw-editor.test.ts` the Windows non-Node shim and
+  its PowerShell recorder now append fixed markers — shim entered, script
+  entered, before ready publish — plus the cmd-observed PowerShell launch
+  status, each write silenced so an unwritable witness never prints onto the
+  inherited console, to a separate fixture-owned witness under the fixture
+  root, and the readiness timeout appends a bounded head of that witness and
+  reports the readiness record's state exactly as the failed poll read it:
+  missing, present-but-empty, present, or unreadable. A missing or unwritable
+  witness is reported as uncertainty, never as proof about a spawn or a
+  permission.
+
+  This is diagnostic-only: the exact 30-second readiness bound, the real Pi
+  1.9.1 row over the pinned ConPTY, the actual Ctrl+G gesture, the real
+  PowerShell console reader, the case titles, every assertion, and the
+  settlement and cleanup contract are unchanged; the Node and POSIX recorder
+  paths are untouched, and a passing run gains no extra output.
+
+- Assert the host-observed file modes in the five Git checkpoint comparison
+  fixtures that read live worktree state. `compareToGitCheckpoint` reports the
+  current-side mode from `lstat`, and `compareGitCheckpoints` reports untracked
+  modes recorded from `lstat` at arm time, so native Windows now expects the
+  host's `0o666`/`0o100666` observation there while committed or reconstructed
+  Git sides keep the exact `0o644`. Updated tests: lazy tracked/untracked
+  deltas, index-byte preservation with restore backup, ignored-untracked
+  exclusion, frozen dirty-baseline comparison after drift and GC, and the
+  new-side blob-cap comparison. POSIX expectations are unchanged.
+
+- Spell the explicit fixture commands in the emulated POSIX CLI launch tests
+  as slash-separated paths only.
+
+  The `session-host-native-cli-launch` fixtures built configured `command:`
+  values with host `join`, so on a Windows host they were backslash-only. A
+  launcher constructed with an injected `darwin` or `linux` platform correctly
+  classifies such a path as a bare name carrying shell metacharacters, and 13
+  titles died at that refusal before their intended assertions ran. One
+  test-local helper now spells only those configured command values with
+  forward slashes; the host filesystem checks still resolve them to the same
+  real fixture files. Every expected canonical-path equality, the
+  spaces-in-path and shell-command-string controls, the Windows descriptor,
+  shim, and environment cases, and the two unprivileged-symlink titles stay
+  exactly as they were. This remains emulated-platform descriptor coverage:
+  nothing here runs a real provider on any host.
+
+- Spell the configured commands in the emulated POSIX CLI restoration tests
+  as slash-separated paths only.
+
+  The `session-host-native-cli-resume-launch` fixtures built configured
+  `command:` values with host `join`, so on a Windows host they were
+  backslash-only. A launcher constructed with an injected `darwin` platform
+  correctly classifies such a path as a bare name carrying shell
+  metacharacters, and nine titles died at that refusal before their intended
+  assertions ran. One test-local helper now spells only those configured
+  command values with forward slashes; the host filesystem checks still
+  resolve them to the same real fixture files. The Windows batch descriptor
+  and batch TUI cases, the Linux-only attach-route cases, every refusal
+  assertion, and all real filesystem evidence stay exactly as they were.
+  This remains emulated-platform descriptor coverage: nothing here runs a
+  real provider on any host.
+
+- Seed the release-fold fixture's Git symlink and executable tree entries
+  through Git plumbing instead of host filesystem privileges.
+
+  `commitFiles` in the shared release-fragment repository helper created the
+  `{ symlink }` and `{ exec }` fixtures with `symlinkSync` and `chmodSync`,
+  then staged them with `git add -A`. On unprivileged native Windows
+  `symlinkSync` failed with `EPERM` before any assertion ran, and NTFS has no
+  executable bit for `git add` to record, so the asserted `120000` and
+  `100755` tree modes were unreachable and twelve release-fragment tests
+  could not run natively at all.
+
+  - Each such fixture is now hashed from its exact original bytes with
+    `git hash-object -w --no-filters --stdin`, seeded into the index as a
+    `120000` or `100755` entry with `git update-index --add --cacheinfo`,
+    and materialized with `git checkout-index --force` for only those
+    freshly seeded paths before the existing commit. Ordinary and deleted
+    entries keep their existing `git add -A` staging, no Git setting is
+    changed, and no filesystem or ACL substitute is used.
+  - The raw-tree assertions keep comparing real Git objects: the link entry
+    holds exactly the target bytes, hosts that support symlinks still get a
+    genuine link from Git's own checkout, and unprivileged Windows keeps
+    Git's standard plain-file link representation. First and later adds,
+    `reset --hard`, and worktree status stay clean, and the fail-closed
+    refusals for executable or symlink fragments and for duplicate raw tree
+    entries are unchanged.
+
+- Preserve the synthetic release checkout's exact LF notes during its reset.
+
+  `makeRepo` in the release-publish fixture builds its Git graph with
+  plumbing, so every `CHANGELOG.md` blob carries literal LF, but the final
+  `git reset --hard main` that materializes the working tree inherited the
+  host's Git configuration: under a system `core.autocrlf=true` the
+  checkout expanded those blobs to CRLF, and the publisher reads its notes
+  from the exact checkout bytes, so three exact-notes fixtures failed
+  natively on Windows only: "new-format publish embeds the exact collapsed
+  notes derived from the source changelog", "retry of a new-format release
+  whose notes were removed fails closed without mutation", and "notes
+  containing a same-schema provenance example publish and retry
+  successfully".
+
+  The reset now runs as `git -c core.autocrlf=false reset --hard main`, so
+  an inherited `core.autocrlf=true` can no longer expand the fixture's LF
+  bytes during that checkout. The override is command-local to that one
+  invocation: no Git system or global setting and no `GIT_CONFIG`
+  environment variable changes, the graph and blobs are still constructed
+  by real Git plumbing, and the exact-body and provenance expectations,
+  the tamper-retry and duplicate-block refusals, and the no-write controls
+  for the wrong-number and missing-notes cases are unchanged.
+
+- Run the 13 transport-neutral Codex RPC wire tests in native Windows CI
+  over authenticated IPv4 loopback because the Unix-socket bind fails there.
+  POSIX still uses real Unix sockets, and the Unix-specific and symlink cases
+  remain unchanged.
+
+- Run the packaged-DDGS-bridge fixture through a real native Windows Node child.
+
+  The `web-network` fixture configures a POSIX-shebang fake Python as the
+  DDGS executable and relies on that real child to capture the packaged
+  bridge at argv[2] behind production's `-I` flag, drain the request on
+  stdin, and return deterministic JSON. On native Windows `spawn` hands that
+  file to `CreateProcessW`, which refuses it, so the case failed with
+  `spawn ... ENOENT` before any child existed and its real-child coverage
+  ran on POSIX only. On win32 the fixture now installs one narrowly scoped
+  substitution at the CommonJS `child_process.spawn` boundary — the same
+  call-time seam the #992 Git observer forwards through — that matches only
+  the fixture's exact fake executable path and re-launches it through the
+  host Node executable with a `.cjs` recorder. The recorder receives the
+  original argv unchanged as separate arguments after its own script path,
+  so Node consumes the script only and never the fixture's `-I`; it drains
+  and parses the request on stdin, records the bridge it was given, and
+  prints the same deterministic JSON through the same real pipes. The
+  substitution wraps only the single measured `runDdgsSearch` call, restores
+  the original export in `finally`, forwards every non-fixture spawn
+  untouched, and records the observed argv so the test additionally proves
+  the seam saw exactly one launch carrying the original `-I` plus the real
+  packaged path. POSIX keeps the unchanged Bash fake with no seam. The
+  production contract is untouched — configured executable, exact
+  `['-I', packaged bridge]` argv, piped stdio, timeout, and the injected
+  helper never executing — and no case title, existing assertion, or
+  timeout changed.
+
+- Launch the deferred worker fixtures with the host Node executable so Windows
+  can run the settlement and cancellation tests.
+
+  Starting the `.cjs` file directly fails with `spawn EFTYPE` on Windows. The
+  settlement test then waits for workers that never reach landing. Both fixtures
+  now pass the same script to Node as an argument. The release gate, protocol,
+  worker budget and lease assertions, deadlines, and production launch behavior
+  are unchanged.
+
+- Launch the twelve native Pi fake RPC executor fixtures through the host Node
+  executable on native Windows so they run their real settlement, steering,
+  and cleanup behavior instead of failing before any child exists.
+
+  These fixtures write a `.cjs` fake Pi RPC child with a
+  `#!/usr/bin/env node` shebang and pass it to the adapter as `command`, which
+  a native Windows spawn cannot execute: each case failed with a real
+  `spawn ... EFTYPE` before the child ran. On win32 the fixture option helper
+  now admits the script through the same host-admitted launch path the #971
+  fake children in the same file already use, which runs the `.cjs` through
+  the host Node executable with the script as the first child argument ahead
+  of every adapter flag, so the child sees the same `argv.slice(2)`,
+  environment, real pipes, cryptographic settlement receipts and refusals,
+  timeouts, abort, steering, and terminal-cleanup behavior the fixtures
+  already assert. POSIX keeps the unchanged shebang launch through the same
+  narrowly scoped fixture-option helper, and one fixture's redundant empty
+  `args` override is subsumed by it. No adapter, reviewer, launcher, or Codex
+  launch path changed, and no case title, skip guard, refusal assertion, or
+  timeout was altered.
+
+- Create the managed-activity projection fixture's session-host state
+  directory with the production protected creation on native Windows.
+
+  The fixture pre-created the agent directory's `session-host` state
+  directory with `mkdirSync` mode
+  `0o700`, whose mode bits Windows ignores, and all nine tests failed at
+  the shared harness arm assertion with `server-name-refused`. A
+  scratch-only pure observer over the existing `readOrCreateServerName`
+  seam recorded the real name store's unchanged result for every arm:
+  `refused` with reason `unsafe-storage`. On win32 the fixture now creates
+  only the as-yet-absent state directory through
+  `createSessionHostStateDirectory` and requires `created-protected`, the
+  `prepareProductionStateDir` precedent from the native MCP server-name
+  test; the same observer over the corrected fixture recorded `created`
+  for every arm, and the normal candidate calls the real name store with
+  no test seam. POSIX keeps the unchanged plain `mkdir(0o700)` path, and
+  the fixture now registers its teardown before creating the state
+  directory so a failed protection proof still removes the owned root. No
+  assertion, census, isolation, handoff, unknown-versus-zero, or
+  real-owner case changed. The file joins the Windows native acceptance
+  step and the Windows coverage manifest so the new platform branch keeps
+  enforced native coverage.
+
+- Assert the full Windows host-Node launch descriptor vector in the eight
+  `prepareNativeLaunch` composition fixtures that assumed the POSIX vector.
+
+  On a Windows host the production contract composes a shell-free Node-host
+  descriptor: `file` is the host Node executable, the canonical Pi entry is
+  Node's first argument ahead of the two extension pairs, and the
+  `NODE_OPTIONS` preload require clause carries Node's own parser escaping
+  (path backslashes doubled, double quotes backslash-escaped). The eight
+  session-host launch composition expectations still compared against the
+  POSIX direct-CLI vector, so the fixed prefix shifted every ordered-args
+  comparison and the two plain-path require expectations. Each affected
+  assertion now pins the whole independent vector: the Windows host-execPath
+  plus Pi-entry prefix ahead of the unchanged extension pairs, saved
+  `--session` pair, and caller args, or the unchanged POSIX vector. The
+  require-clause escape rule is written out independently in the two tests
+  that pin it. Byte-for-byte argument ordering, environment and
+  authorization stripping, caller and process env non-mutation, saved-session
+  option-position checks, deadlines, and ownership receipts are unchanged;
+  no production behavior changed.
+
+- Run the four native Windows Pi version-probe fixtures in the Windows shell
+  CI job so real shell-free host-Node version probes and their fail-closed
+  diagnostics are proven on Windows.
+
+  On a native Windows host each affected `resolveNativePi` fixture failed
+  before its probe ever ran. The shared fake-pi helper wrote a `#!` line
+  naming the test process's own `process.execPath`, whose backslash- and
+  space-bearing interpreter spelling can never be the exact bare `node`
+  basename the positive Node-entry gate requires, and the PATH-resolving
+  cases joined the fixture bin onto PATH with a hardcoded `:`, so the
+  fixture directory was never a PATH entry under the production `;` split.
+  The bare-name case then refused that `pi` was not found on PATH, the
+  explicit-entry case refused the Node-entry shebang, and the fail-closed
+  and minimum-version cases fell through to an ambient PATH shim and failed
+  on its opaque shim instead of their probe diagnostics. The shared fixture
+  now writes the standard `#!/usr/bin/env node` marker on Windows — the
+  exact positive Node-entry form production accepts, never executed there
+  because the Windows probe runs the JS entry through the host Node — while
+  POSIX keeps the exact `#!` line naming its own `process.execPath`, and the
+  three PATH joins use the host path delimiter, so POSIX PATH strings are
+  byte-identical. The four cases now exercise the real shell-free probe
+  natively: bare-PATH resolution, the explicit Node CLI entry, the
+  exit-3/garbage/8 KiB-limit/10-second-timeout fail-closed diagnostics, and
+  the pinned 1.0.4 minimum refusal. One unconditional exact-selector step in
+  the Windows shell job selects exactly these four titles through the
+  standard scratch wrapper under a two-minute step cap, and the Windows
+  coverage manifest reclassifies the file as class (a) bound to those
+  titles.
+
+  The assertions, process-ownership and cleanup receipts, the real 10-second
+  probe bound and 8 KiB output limit, production security gates, the
+  launcher, policy documents, and every other case are unchanged — including
+  the malformed-shebang, shell-command-string, and missing-PATH refusal
+  controls, and the file's independent POSIX chmod/symlink skips, which
+  remain Linux-only.
+
+- Reuse the shared positive Node-entry marker in the session-host launch
+  package fixture so the real admission gate stops refusing it on Windows.
+
+  `makePackageFixture` in `session-host-launch` wrote its fake `bin/pi` with
+  a literal `#!` line naming the test process's own `process.execPath`. On
+  a Windows host that path carries backslashes and spaces, so the real
+  Node-entry admission gate
+  rejected every launch built on the shared package fixture with the exact
+  "does not start with a positive Node-entry shebang" refusal before the
+  intended assertions ran, while the sibling fake-pi helper already used the
+  accepted marker. The package fixture now writes the same `nodeEntryShebang`
+  constant: the standard `#!/usr/bin/env node` form the gate accepts on
+  Windows (where the shebang line is never executed and the version probe
+  runs the JS entry through the host Node) and the byte-identical `#!` line
+  naming its own `process.execPath` on POSIX. Receipt-tracked exclusive
+  writes, filesystem ownership, exact environment and argument assertions,
+  deadlines, test titles, and the separate explicit lookalike and
+  negative-marker probes stay unchanged.
+
+- Run the six Pi reviewer fixtures through a real native Windows Node child.
+
+  Each `pi-model-adapter` fixture configures a fixture-written `.mjs` script
+  with a POSIX shebang as the reviewer command. On native Windows `spawn`
+  hands that file to `CreateProcessW`, which refuses it, so all six failed
+  with `spawn EFTYPE` before reaching an assertion: the adapter's real-child
+  coverage — one native `--tools` allowlist and fresh session ids, session
+  receipt refusal negatives, missing final text, terminal provider errors,
+  and the retained-output cap — ran on POSIX only. Each fixture now builds
+  its adapter through one test-local helper. On Windows the same script with
+  the same argv is admitted through the adapter's existing host-admitted JS
+  command seam, which the native host launches with the host Node executable
+  and no shell; elsewhere the fixture stays the direct configured script
+  exactly as before. The real child, its prompt stdin, JSONL stdout,
+  artifacts, timeouts, fixture cleanup, every assertion, and every
+  dependency injection including the one-megabyte retained-output override
+  are unchanged, and production launch rules are untouched: an ordinary
+  configured command still never resolves arbitrary JS. The file is
+  classified in the Windows coverage manifest and its full-file selector
+  joins the existing native Windows reviewer-adapter invocation; no new CI
+  step is added.
+
+- Build wave-landing recovery fixture paths with the host path API so Windows
+  tests reach the intended recovery checks.
+
+  The recovery test helper derived the transaction temp directory by splitting
+  the destination path on a forward slash, which never occurs in a host-native
+  Windows path. Its temp entry therefore became relative, and manifest
+  recovery rejected the fixture at the path-confinement gate before the
+  recovery or transaction-artifact check that each case asserts could run —
+  the disclosed `Temp for readme.md is not absolute` baseline failure. The
+  helper now uses the host `dirname`, byte-identical on POSIX, so the cases
+  exercise their intended outcome on both platforms.
+
+  Only that test helper changed. Production path confinement, transaction
+  artifact, authentication, and source-identity gates, every assertion,
+  fixture permission and symlink case, and the scratch wrapper are unchanged.
+
 ## [0.1.0-dev.389]
 
 - Run the three checkpoint Git-instrumentation fixtures against real native

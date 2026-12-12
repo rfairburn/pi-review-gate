@@ -61,9 +61,9 @@ import {
  * owned-child settlement evidence at teardown.
  *
  * It is deliberately NOT a second manager, session store, roster, or status
- * mirror. It holds one manager reference and reads every fact through it, so the
- * same manager owns the same session facts before and after this extraction. All
- * presentation stays in the sidebar host: focus, selection, drawn-frame mouse and
+ * mirror. It holds one manager reference, so the same manager owns the same
+ * session facts before and after this extraction. Presentation stays in the
+ * sidebar host: focus, selection, drawn-frame mouse and
  * clipboard authorization, request generations, composition, roster slots, and
  * notices. Nothing here opens a listener, socket, or process of its own, and no
  * input lease or exclusive-controller policy is expressed: local displayed-owner
@@ -380,7 +380,8 @@ export interface OwningHostInventorySnapshot {
  * host supplied the read-only slot accessor (#477). The slot is presentation
  * metadata captured with the row, not stored slot state, and it never becomes
  * an identity: the row's own `id` inside this run stays the only selection,
- * input, and action target.
+ * input, and action target. The label may be the host's current presentation
+ * label for that same row (#982), not a separate saved-title field.
  */
 export type OwningHostInventoryRow = NativeInstanceView & {
   readonly rosterSlotId?: string;
@@ -585,16 +586,23 @@ function readRosterSlotId(
  * Each copied row additionally carries the host's roster slot for that row id
  * when the host's read-only accessor answers with one (#477). That value is
  * read live, once per row, from the host's existing authority: this module owns
- * no slot state, and a row whose slot cannot be read simply carries none.
+ * no slot state, and a row whose slot cannot be read simply carries none. Main
+ * can also supply the presentation label without giving the service any title
+ * cache or access to the private facts that qualify it.
  */
 function copyInventoryRows(
   rows: readonly NativeInstanceView[],
   rosterSlotIdFor: ((rowId: string) => string | undefined) | undefined,
+  rosterLabelFor: ((row: NativeInstanceView) => string) | undefined,
 ): readonly OwningHostInventoryRow[] {
   return Object.freeze(rows.map((row) => {
     const rosterSlotId = readRosterSlotId(row.id, rosterSlotIdFor);
+    let label = row.label;
+    try { label = rosterLabelFor?.(row) ?? label; }
+    catch { /* Unreadable presentation leaves the manager's own label intact. */ }
     return Object.freeze({
       ...row,
+      label,
       activity: Array.isArray(row.activity) ? Object.freeze([...row.activity]) : row.activity,
       ...(rosterSlotId === undefined ? {} : { rosterSlotId }),
     });
@@ -698,6 +706,8 @@ export interface OwningHostServiceDependencies {
    * pre-#477 behaviour.
    */
   readonly rosterSlotIdFor?: (rowId: string) => string | undefined;
+  /** Main's display label for the exact row just listed; no selection or mutation. */
+  readonly rosterLabelFor?: (row: NativeInstanceView) => string;
 }
 
 export interface OwningHostService {
@@ -1639,7 +1649,7 @@ class LocalOwningHostService implements OwningHostService {
     if (manager === undefined || this.dependencies.teardownRequested()) return undefined;
     let rows: readonly OwningHostInventoryRow[];
     try {
-      rows = copyInventoryRows(manager.list(), this.dependencies.rosterSlotIdFor);
+      rows = copyInventoryRows(manager.list(), this.dependencies.rosterSlotIdFor, this.dependencies.rosterLabelFor);
     } catch {
       // An unreadable listing is an unavailable inventory, never an empty one.
       return undefined;

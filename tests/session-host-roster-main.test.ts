@@ -55,7 +55,7 @@ import {
   type OwningHostInventorySnapshot,
   type OwningHostService,
 } from "../src/session-host/owning-host-service";
-import { toRemoteSessionMetadata, type RemoteSessionMetadata } from "../src/session-host/network/roster-metadata";
+import { parseRemoteSessionMetadata, toRemoteSessionMetadata, type RemoteSessionMetadata } from "../src/session-host/network/roster-metadata";
 import type { PeerCoordinator, PeerUiHost, PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
 import type { PeerCoordinatorOptions } from "../src/session-host/network/peer-coordinator";
 
@@ -3839,6 +3839,100 @@ test("the last verified Claude title of an exact saved slot returns on restart w
     await shutdown?.();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("#982 a paired sidebar shows an exact restored Claude title without selecting the row", async (t) => {
+  const root = makeRoot("remote-claude-title");
+  const close: (() => Promise<number>)[] = [];
+  t.after(async () => {
+    try {
+      const settled = await Promise.allSettled(close.map((finish) => finish()));
+      assert.deepEqual(settled, close.map(() => ({ status: "fulfilled", value: 0 })));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  const ws = join(root, "ws");
+  mkdirSync(ws);
+  const title = "Synthetic restored title";
+  const entry: RosterEntry = { slotId: "shared-slot", workspace: ws, backend: "claude",
+    nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID };
+  const other: RosterEntry = { ...entry, slotId: "different-conversation", nativeConversationId: LATER_UUID };
+  const viewers: { readonly hostId: string; readonly snapshot: OwningHostInventorySnapshot }[] = [];
+  const actions: string[] = [];
+  const sidebar = new SidebarController({ initialVisible: true, onAction: ({ type }) => actions.push(type) });
+  const coordinator = new FakePeerCoordinator();
+  const project = (snapshot: OwningHostInventorySnapshot): RemoteSessionMetadata[] => snapshot.rows.map((row) => {
+    const wire = JSON.stringify(toRemoteSessionMetadata(row, { backend: true, rosterSlotId: true }));
+    assert.doesNotMatch(wire, /claudeTitle|nativeConversationId|claudeAttachLaunchId/);
+    assert.ok(!wire.includes(CLAUDE_UUID) && !wire.includes(LATER_UUID));
+    const received = parseRemoteSessionMetadata(JSON.parse(wire));
+    assert.ok(received, "the existing wire row shape still decodes");
+    return received;
+  });
+  function publish(hostId: string, snapshot: OwningHostInventorySnapshot): void {
+    const index = viewers.findIndex((owner) => owner.hostId === hostId);
+    if (index < 0) viewers.push({ hostId, snapshot });
+    else viewers[index] = { hostId, snapshot };
+    coordinator.publish(viewers.map((owner) => peerHost({
+      id: owner.hostId, hostRunId: owner.snapshot.hostRunId, rows: project(owner.snapshot),
+    })));
+    sidebar.setPeerUiSnapshot(coordinator.read());
+  }
+  async function start(hostId: string, entries: RosterEntry[]) {
+    const agentDir = join(root, hostId);
+    mkdirSync(agentDir);
+    writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries });
+    let service: OwningHostService | undefined;
+    const harness = createHarness(agentDir, () => emptyCatalog(agentDir), {}, {
+      nativeCliHosting: restoreHosting(),
+      createOwningHostService: (dependencies) => (service = createLocalOwningHostService(dependencies)),
+    });
+    let unsubscribe: (() => void) | undefined;
+    close.push(() => {
+      unsubscribe?.();
+      return quit(harness);
+    });
+    const manager = await readyWith(harness, () => undefined);
+    assert.ok(service);
+    const watch = service.watchInventory((snapshot) => { if (snapshot !== undefined) publish(hostId, snapshot); });
+    assert.ok(watch);
+    unsubscribe = () => watch.unsubscribe();
+    publish(hostId, watch.snapshot);
+    return { harness, manager, service, first: watch.snapshot };
+  }
+  const owner = await start("owner-a", [{ ...entry, claudeTitle: title }, other]);
+  const peer = await start("owner-b", [entry]); // Same runtime row, saved slot and UUID, different owner.
+  const displayState = () => ({ focus: sidebar.focus, selected: sidebar.selectedId, active: sidebar.activeMainOwnerKey });
+  const before = displayState();
+  assert.equal(owner.manager.proveNativeConversation("row-1", LATER_UUID), false, "foreign proof cannot admit the restore");
+  assert.equal(peer.manager.proveNativeConversation("row-1", CLAUDE_UUID), true);
+  assert.equal(owner.manager.proveNativeConversation("row-2", LATER_UUID), true);
+  assert.deepEqual(coordinator.read().hosts?.map((host) => host.roster.rows?.map((row) => row.label)),
+    [["Claude", "Claude"], ["Claude"]], "unproved restore and proved conversations without a remembered title use the default");
+  assert.ok(drawnRoster(sidebar).some((line) => line.includes("Claude")));
+  assert.ok(!drawnRoster(sidebar).some((line) => line.includes(title)));
+
+  assert.equal(owner.manager.proveNativeConversation("row-1", CLAUDE_UUID), true);
+  assert.equal(itemLabel(owner.harness, "row-1"), title, "the owner already restored its cached title without a live title sample");
+  assert.equal(owner.manager.list().find((row) => row.id === "row-1")?.label, "Claude", "the manager still has only the live default");
+  assert.ok(viewers[0]!.snapshot.revision > owner.first.revision, "the owner published a newer inventory on proof");
+  assert.deepEqual(coordinator.read().hosts?.map((host) => host.roster.rows?.map((row) => row.label)),
+    [[title, "Claude"], ["Claude"]], "the outgoing proof update carries the label only for the exact owner and conversation");
+  assert.equal(drawnRoster(sidebar).filter((line) => line.includes(title)).length, 1, "the passive viewer draws that title once");
+  assert.deepEqual(displayState(), before);
+  assert.deepEqual(actions, [], "no viewer key, selection, content action or activation produced the title");
+  const late = owner.service.watchInventory(() => undefined);
+  assert.ok(late);
+  try {
+    assert.equal(project(late.snapshot)[0]?.label, title, "a subscription opened after proof gets the title on its initial snapshot");
+  } finally {
+    late.unsubscribe();
+  }
+
+  assert.equal(owner.manager.proveNativeConversation("row-1", LATER_UUID), true, "the same row has now rebound to a different conversation");
+  assert.equal(coordinator.read().hosts?.[0]?.roster.rows?.[0]?.label, "Claude", "the first publication on rebind cannot carry the old title");
+  assert.ok(!drawnRoster(sidebar).some((line) => line.includes(title)));
 });
 
 test("a remembered Claude title survives a refused restore and returns on the Retry that proves the same conversation", async () => {

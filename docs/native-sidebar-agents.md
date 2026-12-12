@@ -99,12 +99,13 @@ boundaries; [Development](development.md) owns verification commands.
   stays the invoking shell's job.
 - **The provider owns the sidebar name.** A native row shows the observed name of
   its exact current conversation, or `Claude` or `Codex` when no usable name has
-  been proved. The one exception is local and Claude-only: a saved Claude slot
-  privately remembers the last name this host verified for its exact conversation
-  and shows it on this host's own sidebar when no live name is observed (see
+  been proved. A saved Claude slot privately remembers the last name its owner
+  verified for that exact conversation. Once the resumed row proves the same
+  conversation, the owner and authorized paired viewers see that label even if
+  no fresh name is observed (see
   [Restart restoration of native rows](#restart-restoration-of-native-rows)).
-  Paired viewers see only the live observation. There is no host caption, other
-  name history, or fallback to a prompt, transcript title, summary, or screen text.
+  There is no host caption, other name history, or fallback to a prompt,
+  transcript title, summary, or screen text.
 
   - **Claude Code:** the only name source for a managed row is
     [`statusLine.session_name`](#native-status-observation) from that run, matched
@@ -322,9 +323,11 @@ host owns, asked to resume exactly one conversation:
   own `statusLine.session_name`, only beside that slot's exact conversation UUID.
   A restored row starts with the provider label. Once the restored run proves that
   same conversation, a Claude row shows that remembered title until a fresh verified
-  title replaces it. The remembered title is local presentation only: it is never a
-  launch argument, a diagnostic, or sent to a paired viewer, and it is forgotten
-  when the slot's conversation, target, or workspace changes. It cannot recover a
+  title replaces it. Authorized paired viewers receive only the bounded row label
+  through the existing roster, without activating the row. The stored title field
+  and conversation proof stay private; the title is never a launch argument or a
+  diagnostic. It is forgotten when the slot's conversation, target, or workspace
+  changes. It cannot recover a
   title that was never verified. Claude gives no distinct deletion signal, so a
   missing or nameless title sample does not erase it. Bounded Claude titles have
   their own byte allowance and do not count against the 64 KiB roster budget.
@@ -657,9 +660,10 @@ local authenticated broker. The launch and root lifecycle proof bind a sample to
 that exact row, process, and conversation visit; the sample cannot prove a
 conversation, alter activity, or grant input authority. A matching callback
 without `session_name` clears the live observed name; malformed, stale, or foreign
-samples do not supply a name. With no live name, the local card shows its saved
-slot's last verified name for this same proved conversation, if one was recorded,
-else `Claude`; paired viewers see `Claude`. If the provider does not deliver a
+samples do not supply a name. With no live name, the owner's card and an
+authorized paired viewer's card show the saved slot's last verified display
+label only once the row proves that same conversation, if one was recorded,
+else `Claude`. If the provider does not deliver a
 usable callback, there is no transcript or screen fallback.
 
 **How an owned Codex row's observations reach the host.** A hosted Codex row gets a
@@ -1589,9 +1593,9 @@ What to expect, and what this does and does not prove:
     Neither visit should inherit the other conversation's name. A restored row
     starts with the provider label. A restored Claude row whose saved slot
     recorded a verified name shows that name once its run proves the same
-    conversation, even with no callback; otherwise a name appears only after new
-    provider evidence, and no callback or usable name means the provider label
-    remains.
+    conversation, even with no callback. Check that an authorized remote viewer
+    sees the name without activating the row. Without a remembered or freshly
+    verified name, the provider label remains.
   - For `SessionSpawn`, check the startup title in the provider itself, not just
     on the sidebar. On Codex, the TUI should resume the new named thread and
     receive one prompt-file instruction on that thread, not create a second

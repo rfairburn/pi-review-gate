@@ -1225,8 +1225,8 @@ interface RosterRecord {
    * accepted from this slot's own verified current-title path for exactly
    * `nativeConversationId`. Kept only while that slot's backend, conversation
    * UUID, launch target, and workspace stay the ones it was recorded with; any
-   * change or withdrawal of those forgets it. Owner-private presentation fallback:
-   * never a Pi `name`, a launch argument, a diagnostic, or a peer value.
+   * change or withdrawal of those forgets it. The field stays owner-private;
+   * only the proof-gated display label can appear in the roster projection.
    */
   claudeTitle?: string;
   /**
@@ -2316,6 +2316,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     // presentation metadata only: row selection, input, and sidebar actions keep
     // using the manager row id.
     rosterSlotIdFor: (rowId) => durableSlotForRow(rowId),
+    rosterLabelFor: (view) => rosterRowLabel(view),
   });
   let finishRun!: (status: number) => void;
   const runFinished = new Promise<number>((resolve) => { finishRun = resolve; });
@@ -3371,7 +3372,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         // remote owner is identified by its own sanitized roster labels.
         const header = contentTarget?.kind === "remote"
           ? remoteContentHeader(contentTarget.hostId, contentTarget.rowId)
-          : view ? localRowLabel(view) : "Session host";
+          : view ? rosterRowLabel(view) : "Session host";
         // The existing host notice surface. The diagnostics warning keeps its
         // ordinary priority; the one brief remote-input notice uses the same
         // header only while no sidebar pane is drawn to carry it, so an ordinary
@@ -4048,21 +4049,26 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   }
 
   /**
-   * The local-only display label of one row: the manager's own label, except that a
-   * Claude row with no fresh verified title and no other caption, whose run proved
-   * exactly the conversation its slot remembers a title for, shows that title.
-   * Never used for a peer, network, or diagnostic projection.
+   * The manager's display label unless a Claude row has proved the exact saved
+   * conversation its bound slot remembers a title for, and has no fresh title.
+   * Inventory watches capture before Main reconciles its slots on manager change.
+   * Recheck the workspace, target and conversation here, rather than assuming
+   * slot reconciliation has already removed a stale title.
    */
-  function localRowLabel(view: NativeInstanceView): string {
+  function rosterRowLabel(view: NativeInstanceView): string {
     if (view.backend !== "claude" || view.label !== sessionBackendDisplayLabel("claude")) return view.label;
     const slotId = rowSlots.get(view.id);
     const record = slotId === undefined ? undefined : roster.getLocal(slotId);
     const remembered = record?.claudeTitle;
     const owner = manager;
-    if (record === undefined || remembered === undefined || owner === undefined
-      || record.rowId !== view.id || owner.hasProvedNativeConversation?.(view.id) !== true
-      || owner.readNativeConversationIdentity?.(view.id)?.conversationId !== record.nativeConversationId
-      || owner.readVerifiedClaudeTitle?.(view.id) !== undefined) {
+    if (record === undefined || remembered === undefined || record.backend !== "claude"
+      || record.rowId !== view.id || record.workspace !== view.workspace
+      || owner?.hasProvedNativeConversation?.(view.id) !== true) {
+      return view.label;
+    }
+    const identity = owner.readNativeConversationIdentity?.(view.id);
+    if (identity?.conversationId === undefined || identity.conversationId !== record.nativeConversationId
+      || identity.targetId !== record.nativeTargetId || owner.readVerifiedClaudeTitle?.(view.id) !== undefined) {
       return view.label;
     }
     return remembered;
@@ -4117,7 +4123,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         items.push(restoredNativeRowUnproved(record, view)
           ? toUnprovedRestoreItem(record, view)
           : { ...toSidebarItem(view),
-              label: localRowLabel(view),
+              label: rosterRowLabel(view),
               // #953: the one row this run's restoration is waiting on, and only
               // while its own launch is still preparing. Read at presentation
               // time from the slot's memory-only fact, never cached anywhere.

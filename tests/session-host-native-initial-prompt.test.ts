@@ -361,7 +361,14 @@ test("a temporary parent replaced by another real directory holding the moved ro
 });
 
 test("spaces and quotes in the temporary parent are quoted unambiguously", async () => {
-  const awkward = join(parent, "a b\"c'd\\e $x;--flag");
+  // The POSIX component holds a literal double quote and a literal backslash.
+  // Neither survives as one legal Win32 component: `"` is forbidden in a
+  // Windows file name and `\` is a separator there. The native parent keeps
+  // the same single component minus exactly those two characters — spaces, a
+  // literal apostrophe, `$`, `;`, and flag-looking text still exercise the
+  // JSON quoting and exact read-back, under a full path whose separators are
+  // real Windows backslashes.
+  const awkward = join(parent, POSIX ? "a b\"c'd\\e $x;--flag" : "a bc'de $x;--flag");
   mkdirSync(awkward, { mode: 0o700 });
   useTemporaryParent(awkward);
   const lease = prepare("quoted parent");

@@ -49,11 +49,10 @@
  * the normal option parser, so a known value-taking flag never shields it
  * (`--model --agent-dir B` still selects B). That scan stops at the first
  * literal `--` and recognizes no `--agent-dir=value` spelling in Pi 1.7.0,
- * 1.8.0, or 1.9.1. The
- * session host pins ONE canonical agent directory for every native Pi row, so
- * an effective hosted `--agent-dir` is declined the same way: by a raw scan of
- * the same effective sequence that stops on the first literal `--`, never by
- * the value-consuming group walk.
+ * 1.8.0, 1.9.1, or 1.10.0. The session host pins ONE canonical agent directory
+ * for every native Pi row, so an effective hosted `--agent-dir` is declined
+ * the same way: by a raw scan of the same effective sequence that stops on
+ * the first literal `--`, never by the value-consuming group walk.
  */
 
 /** Blocked long option names (exact name, or the same name with an attached `=value`). */

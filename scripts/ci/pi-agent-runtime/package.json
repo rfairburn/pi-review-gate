@@ -1,6 +1,6 @@
 {
   "private": true,
   "dependencies": {
-    "@earendil-works/pi-agent-core": "1.9.1"
+    "@earendil-works/pi-agent-core": "1.10.0"
   }
 }

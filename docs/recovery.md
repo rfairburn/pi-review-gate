@@ -105,7 +105,7 @@ The temporary startup session is shut down and cannot leak its review window or
 execution associations into the resumed session.
 
 Pi 1.8.0 introduced deferred creation of a fresh session directory until the
-first message; the managed Pi 1.9.1 runtime retains that behavior.
+first message; the managed Pi 1.10.0 runtime retains that behavior.
 Review Gate prepares the directory confirmed by the live session so commands
 can save state before any message, as on Pi 1.7.0. This does not create a Pi
 transcript or let the sidecar writer create missing directories on its own.

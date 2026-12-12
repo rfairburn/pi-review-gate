@@ -381,8 +381,9 @@ interface PinnedThemeFiles {
  * to 1.8.0's and, transitively through those matching digests, to the published 1.5.0
  * files, so the v1.5.0 authorship and the copied strings stay unchanged for that release
  * too; the whole `dist/modes/interactive/theme/` directory is unchanged in 1.9.1.
+ * The same directory is byte-identical in the published Pi 1.10.0 package.
  */
-const PI_THEME_PARITY_AUDITED_VERSIONS: readonly string[] = Object.freeze(["1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1"]);
+const PI_THEME_PARITY_AUDITED_VERSIONS: readonly string[] = Object.freeze(["1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.1", "1.10.0"]);
 
 /** Read the pinned installed Pi package's built-in theme files (read-only). */
 function pinnedPiThemeFiles(): PinnedThemeFiles | { reason: string } {
@@ -438,7 +439,7 @@ test("the copied tokens and every converted sidebar foreground match real Pi 1.5
   // The copy names Pi v1.5.0 as its authored source (PI_THEME_COLOR_PROVENANCE).
   // A newer pinned runtime is accepted only while its shipped built-in theme
   // files are audited for this copy: Pi 1.5.1's, 1.5.2's, 1.6.0's, 1.6.1's,
-  // 1.7.0's, 1.8.0's and 1.9.1's `dist/modes/interactive/theme/
+  // 1.7.0's, 1.8.0's, 1.9.1's and 1.10.0's `dist/modes/interactive/theme/
   // dark.json` and `light.json` are byte-identical to v1.5.0's, so the authored
   // provenance and the copied strings stay unchanged while the parity below
   // still runs against the runtime actually installed. Any other installed

@@ -68,7 +68,7 @@ const applicationBuild = requireCjs("../scripts/application-build.cjs") as {
 // bounded CI arithmetic the alpha workflow step relies on.
 test("source-launcher acceptance bounds are finite and fit the whole-file budget", () => {
   assertLegArithmetic();
-  assert.equal(LAUNCHER_EXPECT_PI_VERSION, "1.9.1");
+  assert.equal(LAUNCHER_EXPECT_PI_VERSION, "1.10.0");
   assert.equal(LAUNCHER_LEG_DEADLINE_MS, 9 * 60_000);
   assert.ok(LAUNCHER_LEGS.length === 2,
     "both real wrapper legs (cmd and direct PowerShell) stay registered as real Windows host proof");

@@ -416,16 +416,45 @@ module.exports = async function (pi) {
 		handler: async (_args, ctx) => { await ctx.reload(); },
 	});
 
+	// --- Issue #1014 pending-namespace witness tool (opt-in) ---
+	// A registered, script-callable tool whose journal marker proves that a
+	// codemode script's first nested statement completed while an MCP
+	// namespace was still pending. `exposure: "codemode"` keeps it callable
+	// from scripts regardless of the active set. Off by default so every
+	// existing fixture consumer's registry inventory stays unchanged.
+	if (process.env.PRG_FIXTURE_PENDING_WITNESS === '1') {
+		pi.registerTool({
+			name: 'prgPendingWitness',
+			label: 'prgPendingWitness',
+			description: 'Test fixture: journal an ordered witness marker for codemode scripts.',
+			parameters: {
+				type: 'object',
+				properties: { phase: { type: 'string', minLength: 1 } },
+				required: ['phase'],
+				additionalProperties: false,
+			},
+			exposure: 'codemode',
+			execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) => {
+				const phase = typeof params?.phase === 'string' ? params.phase : '';
+				journalProbe('witness_executed', { phase });
+				return { content: [{ type: 'text', text: `witness-ok:${phase}` }] };
+			},
+		});
+	}
+
 	/** JSON-safe summary of a registry entry's reachesTools: absent, its reach, or a thrown error. */
-	function reachSummary(tool) {
+	function reachSummary(tool, input) {
 		if (typeof tool.reachesTools !== 'function') return undefined;
 		try {
-			const reach = tool.reachesTools({});
+			const reach = tool.reachesTools(input ?? {});
 			return reach === 'all' || Array.isArray(reach) ? reach : `unexpected:${typeof reach}`;
 		} catch (error) {
 			return `threw:${String(error)}`;
 		}
 	}
+
+	/** A nonempty codemode script naming one tool: what one call may reach. */
+	const REACH_PROBE_SCRIPT = 'return await tools.mcp__prg_native_mcp__echo({ message: "reach-probe" })';
 
 	// --- Inventory dump command (native extension-command seam) ---
 	pi.registerCommand('native-mcp-probe', {
@@ -442,6 +471,11 @@ module.exports = async function (pi) {
 					description: typeof tool.description === 'string' ? tool.description.slice(0, 200) : tool.description,
 					// Pi 1.2+ reports a reaching tool's reachesTools (#388); record what an empty-input call reaches.
 					reachesTools: reachSummary(tool),
+					// Issue #1014: what a NONEMPTY codemode script reaches. Pi 1.10's
+					// contract for the native codemode tool is [] for every input
+					// (scripts wait for pending namespaces themselves); Pi 1.2-1.9
+					// named the tools a script could reach.
+					reachesToolsScript: reachSummary(tool, { code: REACH_PROBE_SCRIPT }),
 					// Public provenance (#421): Pi's own builtins report `builtin:<name>`.
 					sourceInfo: tool.sourceInfo && typeof tool.sourceInfo === 'object'
 						? { path: tool.sourceInfo.path, source: tool.sourceInfo.source }
@@ -452,6 +486,11 @@ module.exports = async function (pi) {
 					requested: args.trim(),
 					activeTools: [...pi.getActiveTools()],
 					allTools,
+					// Pi 1.10+ only: namespaces whose tools are still coming
+					// (pi.getPendingNamespaces); undefined on older hosts.
+					pendingNamespaces: typeof pi.getPendingNamespaces === 'function'
+						? pi.getPendingNamespaces().map((entry) => (entry && entry.namespace && typeof entry.namespace.name === 'string' ? entry.namespace.name : null))
+						: undefined,
 					commands: ctx.getCommands ? ctx.getCommands().map((command) => command.name) : pi.getCommands().map((command) => command.name),
 				};
 				const temporal = `${target}.tmp`;

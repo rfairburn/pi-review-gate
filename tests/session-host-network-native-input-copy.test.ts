@@ -218,7 +218,7 @@ function stageNetworkFixture(t: TestContext, prefix: string) {
  * Additive and closed: an unlisted release is never admitted, whichever pin the operator
  * or CI states.
  */
-const AUDITED_NATIVE_PI_VERSIONS: readonly string[] = Object.freeze(["1.6.1", "1.7.0", "1.8.0", "1.9.1"]);
+const AUDITED_NATIVE_PI_VERSIONS: readonly string[] = Object.freeze(["1.6.1", "1.7.0", "1.8.0", "1.9.1", "1.10.0"]);
 
 /** One exact stable `X.Y.Z` and nothing looser: no prefix, whitespace, prerelease or build suffix. */
 function exactStablePiVersion(raw: string): string | undefined {
@@ -249,8 +249,8 @@ function canonicalNativePiVersion(): string | undefined {
  *
  * Selection is explicit and closed: `PI_REVIEW_GATE_EXPECT_PI_VERSION` — the operator pin
  * every other native lane already honours — wins; otherwise the release the canonical CI
- * runtime manifest installs is used. CI requires the exact 1.9.1 pin, while an
- * isolated compatibility run can still require 1.6.1, 1.7.0 or 1.8.0 with the same checks. A
+ * runtime manifest installs is used. CI requires the exact 1.10.0 pin, while an
+ * isolated compatibility run can still require an older audited release. A
  * malformed or unaudited pin is never a silent fallback: the case states that exact reason
  * through the existing skip-or-fail gate, so required-host mode fails on it instead of
  * running a runtime this lane was not audited for.
@@ -312,6 +312,10 @@ function canonicalNativePiVersion(): string | undefined {
  * notably a one-time first-run fullscreen animation that shows an overlay taking focus and
  * input. That is outside the copy-path parity above. Both disposable profiles start after
  * that intro; the project-trust selector in the startup leg still starts unanswered.
+ * The published Pi 1.10.0 packages retain byte-identical clipboard, keybinding,
+ * TUI selection/key/color, trust and saved SDK files compared with 1.9.1.
+ * The CLI still declares `dist/bundle/cli.js` and bundles
+ * `_InteractiveMode.handleCopyCommand` (now in `chunk-A6IMDCBN.js`).
  */
 function selectAuditedNativePiVersion(): { readonly version: string } | { readonly reason: string } {
   const stated = process.env.PI_REVIEW_GATE_EXPECT_PI_VERSION?.trim();

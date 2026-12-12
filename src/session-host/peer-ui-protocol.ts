@@ -218,6 +218,12 @@ export interface PeerUiSettings {
 	readonly relayHostsEnabled?: boolean;
 	/** Network opt-in (#788): allow host relay of THIS host. Same absent rule. */
 	readonly allowHostRelay?: boolean;
+	/**
+	 * Opt-in (#1020): allow live inter-session communication between top-level
+	 * hosted sessions on this same host or over a bidirectionally authorized
+	 * connection. Same absent rule: absent means Off and unavailable.
+	 */
+	readonly interSessionCommunicationEnabled?: boolean;
 }
 
 /**
@@ -379,6 +385,12 @@ export type PeerUiCommand =
 	| { readonly type: "peer-relay-hosts"; readonly enabled: boolean }
 	/** Network opt-in (#788): allow host relay of this host. */
 	| { readonly type: "peer-allow-host-relay"; readonly enabled: boolean }
+	/**
+	 * Opt-in (#1020): allow live inter-session communication between top-level
+	 * hosted sessions on this same host or over a bidirectionally authorized
+	 * connection. It creates no connection, grant, or relay by itself.
+	 */
+	| { readonly type: "peer-inter-session-communication"; readonly enabled: boolean }
 	| { readonly type: "peer-add"; readonly label: string; readonly host: string; readonly port: string }
 	/**
 	 * Change one saved destination's address only. `expectedHost` and

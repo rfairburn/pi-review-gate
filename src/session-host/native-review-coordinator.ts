@@ -157,6 +157,7 @@ import {
   recordReviewTransmissionPass,
   renderReviewTransmissionMessage,
 } from "../review-transmission-pass";
+import { isSessionPeerPrompt } from "./session-peer";
 import { reviewCheckpointDescriptorIdentity, reviewerSelectionDigest } from "../session-state";
 import {
   activeExchangeHasBaseline,
@@ -1259,7 +1260,7 @@ export function createNativeReviewCoordinator(
   function abandonUnarmedPrompt(conversation: Conversation, request: NativeReviewRequest): void {
     // #736 R-fix: recorded first, whatever the settings turn out to say. Gated on
     // an existing baseline so this never opens a window that was never opened.
-    if (conversation.state.reviewWindow?.baseline !== undefined) {
+    if (conversation.state.reviewWindow?.baseline !== undefined && !isSessionPeerPrompt(request.prompt)) {
       rememberUserRequest(conversation.state, request.prompt ?? "");
     }
     let config: ReviewGateConfig | undefined;
@@ -2743,6 +2744,9 @@ export function createNativeReviewCoordinator(
           }
           const options = config;
           const recordPrompt = () => {
+            // Provider callbacks still arm review. They are neither human
+            // guidance in the bundle nor authorization to resume correction.
+            if (isSessionPeerPrompt(request.prompt)) return undefined;
             rememberUserRequest(conversation.state, request.prompt ?? "");
             // #736 U16: a prompt into a capped window is `/review-continue`.
             return continueCappedCorrection(conversation, options);

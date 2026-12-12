@@ -55,6 +55,17 @@ only. A call outside the list is **NOT AUDITED** — never an implied PASS and n
 presented as checked. Selected scope is an explicit reduced-coverage choice, not a
 recommendation.
 
+When Pi tool protection covers `SessionSend`, the audit can expose the full
+message and destination IDs even if the auditor declines the call or the
+recipient is unavailable. The audit context budget can truncate the arguments,
+so approval does not guarantee the auditor saw the entire message.
+
+Pi sends the audit request to the selected model provider when you use the
+built-in auditor. An external auditor program can forward the request to
+services it uses. If you enable auditor session retention, Pi can save the
+generated request locally. Choose an auditor and scope appropriate for the
+messages you plan to send.
+
 **One infrastructure exception.** The canonical native discovery loader
 `tool_search` is never audited at any scope and under any level. It is the
 mechanism that reveals which tools exist, so gating it would deadlock the

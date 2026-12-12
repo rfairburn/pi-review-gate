@@ -64,6 +64,22 @@ import {
 } from "./peer-destination-id";
 import { SESSION_BACKENDS, isSessionBackend, type SessionBackend } from "./session-backend";
 import { DEFAULT_PEER_TRANSPORT_BOUNDS, isValidPeerLabel } from "./network/protocol";
+import {
+  SESSION_PEER_MAX_PEERS,
+  isSessionPeer,
+  isSessionPeerAddress,
+  isSessionPeerEnvelope,
+  isSessionPeerHostId,
+  isSessionPeerListing,
+  isSessionPeerResult,
+  isSessionPeerSend,
+  type SessionPeer,
+  type SessionPeerAddress,
+  type SessionPeerEnvelope,
+  type SessionPeerListing,
+  type SessionPeerResult,
+  type SessionPeerSend,
+} from "./session-peer";
 
 export const HOST_BOOTSTRAP_ENV = "PI_REVIEW_GATE_SESSION_HOST_BOOTSTRAP";
 
@@ -164,6 +180,16 @@ export interface SessionHostBootstrap {
    * other value rejects the whole bootstrap.
    */
   spawnCreateWorkspace?: 1;
+  /**
+   * Closed opt-in SessionPeers/SessionSend messaging marker (issue #1020).
+   * Present (only as mode version 1) exactly when the host registration
+   * installed a messaging client for this child, so the reporter may expose
+   * the messaging capability, advertise {@link SESSION_MESSAGING_CAPABILITY}
+   * in its hello, and send `peer_list_request`/`peer_send_request` frames.
+   * Absence means no messaging authority; any other value rejects the whole
+   * bootstrap.
+   */
+  sessionMessaging?: 1;
 }
 
 /** First wire frame after connecting: authenticates the reporter to the host. */
@@ -227,6 +253,15 @@ export interface SessionHostStatus {
   activeTasks?: number | null;
   /** Started/running owned background shell work; a retained cleanup-only job reads zero. */
   activeShells?: number | null;
+  /**
+   * Optional bounded current Pi model id (public `ctx.model.id`), sent only by
+   * a reporter whose registration opted into SessionPeers messaging. Absent
+   * (older/non-messaging reporter) is unknown; null or any value outside the
+   * shared peer label bound is unknown (null), never a rejected frame.
+   */
+  model?: string | null;
+  /** The Pi name was explicitly saved, so it contains no first-message fallback. */
+  explicitSessionName?: true;
 }
 
 /**
@@ -407,6 +442,8 @@ export interface SessionHostSpawnAck {
   generation: string;
   requestId: string;
   outcome: "started" | "failed" | "unknown";
+  /** Optional public address of the started child; admitted only with `started`. */
+  address?: SessionPeerAddress;
 }
 
 /**
@@ -478,7 +515,40 @@ export function isValidSessionSpawnHost(value: unknown): value is string {
   return isValidPeerDestinationId(value);
 }
 
-export type SessionSpawnOutcome = SessionHostSpawnAck["outcome"];
+/**
+ * A SessionSpawn launch outcome. The bare strings keep their existing meaning;
+ * the object form is a confirmed `started` launch that also carries the new
+ * child's public opaque SessionPeers address (descriptive, never authority).
+ */
+export type SessionSpawnOutcome =
+  | SessionHostSpawnAck["outcome"]
+  | { readonly outcome: "started"; readonly address: SessionPeerAddress };
+
+/** The plain launch outcome of either SessionSpawnOutcome form. */
+export function sessionSpawnOutcomeKind(outcome: SessionSpawnOutcome): SessionHostSpawnAck["outcome"] {
+  return typeof outcome === "string" ? outcome : outcome.outcome;
+}
+
+/**
+ * Admits a handler-returned outcome. The plain strings pass through; an object
+ * is admitted only as exactly `{ outcome: "started", address }`. A started
+ * object whose address is malformed still reports the launch as a plain
+ * `started` (the launch happened; only its descriptive address is dropped);
+ * anything else is undefined.
+ */
+export function parseSessionSpawnOutcome(value: unknown): SessionSpawnOutcome | undefined {
+  if (value === "started" || value === "failed" || value === "unknown") return value;
+  try {
+    if (!isRecord(value) || value.outcome !== "started") return undefined;
+    if (!hasExactKeys(value, ["outcome", "address"]) || !isSessionPeerAddress(value.address)) return "started";
+    return Object.freeze({
+      outcome: "started" as const,
+      address: Object.freeze({ hostId: value.address.hostId, sessionId: value.address.sessionId }),
+    });
+  } catch {
+    return undefined;
+  }
+}
 
 /** One paired destination the caller may select with SessionSpawn `host`. */
 export interface SessionHostsEntry {
@@ -493,6 +563,8 @@ export interface SessionHostsEntry {
   readonly label: string;
   /** Current kind observations for that destination, canonical order, no duplicates. */
   readonly kinds: readonly SessionBackend[];
+  /** Optional public opaque SessionPeers host id of that destination; descriptive only. */
+  readonly hostId?: string;
 }
 
 /**
@@ -504,6 +576,8 @@ export interface SessionHostsEntry {
 export interface SessionHostsSnapshot {
   readonly ownKinds: readonly SessionBackend[];
   readonly hosts: readonly SessionHostsEntry[];
+  /** Optional public opaque SessionPeers host id of the caller's own host; descriptive only. */
+  readonly ownHostId?: string;
 }
 
 /** Read-only child-to-host discovery request; carries no user data. */
@@ -534,6 +608,8 @@ export interface SessionHostHostsResult {
   part: number;
   parts: number;
   ownKinds?: SessionBackend[];
+  /** Page 0 only, and only when the snapshot carries it. */
+  ownHostId?: string;
   hosts?: SessionHostsEntry[];
 }
 
@@ -552,9 +628,114 @@ export type SessionHostsInspection =
   | { readonly outcome: "complete"; readonly snapshot: SessionHostsSnapshot }
   | { readonly outcome: "unavailable"; readonly reason: SessionHostsUnavailableReason };
 
+// ---------------------------------------------------------------------------
+// SessionPeers / SessionSend messaging frames (issue #1020)
+// ---------------------------------------------------------------------------
+
+/** The only admitted SessionPeers messaging bootstrap marker version. */
+export const SESSION_MESSAGING_MODE = 1 as const;
+
+/**
+ * Hello capability a messaging reporter advertises. The broker never sends a
+ * `peer_deliver_request` to a connection that did not advertise it, because an
+ * older reporter treats unknown frames as a protocol violation.
+ */
+export const SESSION_MESSAGING_CAPABILITY = "session-messaging";
+
+/** Upper bound on listing pages: every page of a multi-page listing carries at least one peer. */
+export const MAX_SESSION_PEER_LIST_PARTS = SESSION_PEER_MAX_PEERS;
+
+/**
+ * Child-to-host read-only SessionPeers listing request. The sender proves the
+ * exact current conversation (native session id and epoch) the host last
+ * observed for this registration; it carries no user data.
+ */
+export interface SessionHostPeerListRequest {
+  version: 1;
+  type: "peer_list_request";
+  instanceId: string;
+  generation: string;
+  token: string;
+  requestId: string;
+  senderSessionId: string;
+  senderSessionEpoch: number;
+}
+
+/** Child-to-host SessionSend request for one bounded message to one public address. */
+export interface SessionHostPeerSendRequest {
+  version: 1;
+  type: "peer_send_request";
+  instanceId: string;
+  generation: string;
+  token: string;
+  requestId: string;
+  senderSessionId: string;
+  senderSessionEpoch: number;
+  send: SessionPeerSend;
+}
+
+/**
+ * One ordered page of a listing reply. `outcome` and `parts` are constant
+ * across pages; an `unavailable`/`refused` listing is exactly one empty page,
+ * and every page of a multi-page listing carries at least one peer.
+ */
+export interface SessionHostPeerListResult {
+  version: 1;
+  type: "peer_list_result";
+  instanceId: string;
+  generation: string;
+  token: string;
+  requestId: string;
+  outcome: SessionPeerListing["outcome"];
+  part: number;
+  parts: number;
+  peers: SessionPeer[];
+}
+
+/** Host-to-child SessionSend result. */
+export interface SessionHostPeerSendResult {
+  version: 1;
+  type: "peer_send_result";
+  instanceId: string;
+  generation: string;
+  token: string;
+  requestId: string;
+  result: SessionPeerResult;
+}
+
+/**
+ * Host-to-child delivery of one peer envelope, fenced to the exact native
+ * session id and epoch the host proved for this registration.
+ */
+export interface SessionHostPeerDeliverRequest {
+  version: 1;
+  type: "peer_deliver_request";
+  instanceId: string;
+  generation: string;
+  token: string;
+  requestId: string;
+  expectedSessionId: string;
+  expectedSessionEpoch: number;
+  envelope: SessionPeerEnvelope;
+}
+
+/** Reporter acknowledgement of one delivery, bound to the request's expected tuple. */
+export interface SessionHostPeerDeliverResult {
+  version: 1;
+  type: "peer_deliver_result";
+  instanceId: string;
+  generation: string;
+  requestId: string;
+  expectedSessionId: string;
+  expectedSessionEpoch: number;
+  result: SessionPeerResult;
+}
+
 export type SessionHostMessage = SessionHostHello | SessionHostStatus | SessionHostRenameRequest | SessionHostRenameAck
   | SessionHostShutdownRequest | SessionHostShutdownAck | SessionHostSpawnRequest | SessionHostSpawnAck
-  | SessionHostActivityRequest | SessionHostActivityResult | SessionHostHostsRequest | SessionHostHostsResult;
+  | SessionHostActivityRequest | SessionHostActivityResult | SessionHostHostsRequest | SessionHostHostsResult
+  | SessionHostPeerListRequest | SessionHostPeerSendRequest | SessionHostPeerListResult | SessionHostPeerSendResult
+  | SessionHostPeerDeliverRequest | SessionHostPeerDeliverResult;
 
 function isValidId(value: unknown): value is string {
   return typeof value === "string" && value.length >= 1 && value.length <= MAX_ID_LENGTH && ID_PATTERN.test(value);
@@ -726,6 +907,8 @@ export function parseBootstrap(value: unknown): SessionHostBootstrap | undefined
     && (value.spawnCreateWorkspace !== SESSION_SPAWN_CREATE_WORKSPACE_MODE || value.spawnRouting === undefined)) {
     return undefined;
   }
+  // Messaging is an independent closed opt-in marker.
+  if (value.sessionMessaging !== undefined && value.sessionMessaging !== SESSION_MESSAGING_MODE) return undefined;
   return {
     version: 1,
     socketPath: value.socketPath,
@@ -736,6 +919,7 @@ export function parseBootstrap(value: unknown): SessionHostBootstrap | undefined
     ...(value.spawnRouting === undefined ? {} : { spawnRouting: SESSION_SPAWN_ROUTING_MODE }),
     ...(value.sessionHosts === undefined ? {} : { sessionHosts: SESSION_HOSTS_DISCOVERY_MODE }),
     ...(value.spawnCreateWorkspace === undefined ? {} : { spawnCreateWorkspace: SESSION_SPAWN_CREATE_WORKSPACE_MODE }),
+    ...(value.sessionMessaging === undefined ? {} : { sessionMessaging: SESSION_MESSAGING_MODE }),
   };
 }
 
@@ -804,6 +988,11 @@ export function parseStatus(value: unknown): SessionHostStatus | undefined {
   if (Object.prototype.hasOwnProperty.call(value, "activeShells")) {
     activeShells = parseOwnedCount(value.activeShells);
   }
+  let model: string | null | undefined;
+  if (Object.prototype.hasOwnProperty.call(value, "model")) {
+    // Present but invalid is unknown (null), never a rejection of the frame.
+    model = isValidSessionPeerModel(value.model) ? value.model : null;
+  }
   return {
     version: 1,
     type: "status",
@@ -818,8 +1007,16 @@ export function parseStatus(value: unknown): SessionHostStatus | undefined {
     ...(backgroundShells === undefined ? {} : { backgroundShells }),
     ...(activeTasks === undefined ? {} : { activeTasks }),
     ...(activeShells === undefined ? {} : { activeShells }),
+    ...(model === undefined ? {} : { model }),
+    ...(value.explicitSessionName === true ? { explicitSessionName: true as const } : {}),
     ...(nativeSession === undefined ? {} : { nativeSession }),
   };
+}
+
+/** Bounded model display metadata: the shared peer label rule, nonempty. */
+export function isValidSessionPeerModel(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && Buffer.byteLength(value, "utf8") <= 256
+    && !/[\x00-\x1f\x7f-\x9f\p{Cs}]/u.test(value);
 }
 
 /** Validates a broker-to-reporter authoritative activity-census request. */
@@ -1044,6 +1241,9 @@ export function parseSpawnAck(value: unknown): SessionHostSpawnAck | undefined {
   if (!isRecord(value) || value.version !== PROTOCOL_VERSION || value.type !== "spawn_result") return undefined;
   if (!isValidId(value.instanceId) || !isValidId(value.generation) || !isValidId(value.requestId)) return undefined;
   if (value.outcome !== "started" && value.outcome !== "failed" && value.outcome !== "unknown") return undefined;
+  const hasAddress = Object.prototype.hasOwnProperty.call(value, "address");
+  // An address describes only a confirmed launch and must be exactly valid.
+  if (hasAddress && (value.outcome !== "started" || !isSessionPeerAddress(value.address))) return undefined;
   return {
     version: 1,
     type: "spawn_result",
@@ -1051,6 +1251,9 @@ export function parseSpawnAck(value: unknown): SessionHostSpawnAck | undefined {
     generation: value.generation,
     requestId: value.requestId,
     outcome: value.outcome,
+    ...(hasAddress
+      ? { address: { hostId: (value.address as SessionPeerAddress).hostId, sessionId: (value.address as SessionPeerAddress).sessionId } }
+      : {}),
   };
 }
 
@@ -1066,6 +1269,8 @@ const WORST_HOSTS_ENTRY_BYTES = Buffer.byteLength(JSON.stringify({
   // label costs exactly its existing byte bound.
   label: "x".repeat(DEFAULT_PEER_TRANSPORT_BOUNDS.maxLabelBytes),
   kinds: SESSION_BACKENDS,
+  // The optional public host id has one fixed shape and needs no escaping.
+  hostId: `h_${"x".repeat(43)}`,
 }), "utf8") + 1;
 
 /** Worst-case page envelope (largest ids/token/counters, `ownKinds`, empty `hosts`) plus newline. */
@@ -1080,6 +1285,7 @@ const WORST_HOSTS_ENVELOPE_BYTES = Buffer.byteLength(JSON.stringify({
   part: 99,
   parts: 99,
   ownKinds: SESSION_BACKENDS,
+  ownHostId: `h_${"x".repeat(43)}`,
   hosts: [],
 }), "utf8") + 1;
 
@@ -1121,11 +1327,14 @@ function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): 
  * exactly; it is never compared, deduplicated, or used as identity.
  */
 function parseSessionHostsEntry(value: unknown, requireCanonical: boolean): SessionHostsEntry | undefined {
-  if (!isRecord(value) || !hasExactKeys(value, ["id", "label", "kinds"])) return undefined;
+  if (!isRecord(value)) return undefined;
+  const hasHostId = Object.prototype.hasOwnProperty.call(value, "hostId");
+  if (!hasExactKeys(value, hasHostId ? ["id", "label", "kinds", "hostId"] : ["id", "label", "kinds"])) return undefined;
   if (!isValidPeerDestinationId(value.id) || !isValidPeerLabel(value.label)) return undefined;
+  if (hasHostId && !isSessionPeerHostId(value.hostId)) return undefined;
   const kinds = parseSessionHostKinds(value.kinds, requireCanonical);
   if (!kinds) return undefined;
-  return { id: value.id, label: value.label, kinds };
+  return { id: value.id, label: value.label, kinds, ...(hasHostId ? { hostId: value.hostId as string } : {}) };
 }
 
 function parseSessionHostsEntries(
@@ -1154,7 +1363,10 @@ function parseSessionHostsEntries(
  * existing saved destination bound. Returns a fresh frozen canonical copy, or undefined.
  */
 export function parseSessionHostsSnapshot(value: unknown): SessionHostsSnapshot | undefined {
-  if (!isRecord(value) || !hasExactKeys(value, ["ownKinds", "hosts"])) return undefined;
+  if (!isRecord(value)) return undefined;
+  const hasOwnHostId = Object.prototype.hasOwnProperty.call(value, "ownHostId");
+  if (!hasExactKeys(value, hasOwnHostId ? ["ownKinds", "hosts", "ownHostId"] : ["ownKinds", "hosts"])) return undefined;
+  if (hasOwnHostId && !isSessionPeerHostId(value.ownHostId)) return undefined;
   const ownKinds = parseSessionHostKinds(value.ownKinds, false);
   const hosts = parseSessionHostsEntries(value.hosts, false);
   if (!ownKinds || !hosts) return undefined;
@@ -1164,7 +1376,9 @@ export function parseSessionHostsSnapshot(value: unknown): SessionHostsSnapshot 
       id: entry.id,
       label: entry.label,
       kinds: Object.freeze([...entry.kinds]),
+      ...(entry.hostId === undefined ? {} : { hostId: entry.hostId }),
     }))),
+    ...(hasOwnHostId ? { ownHostId: value.ownHostId as string } : {}),
   });
 }
 
@@ -1216,7 +1430,11 @@ export function parseHostsResult(value: unknown): SessionHostHostsResult | undef
   }
   if (value.outcome !== "complete") return undefined;
   const first = value.part === 0;
-  if (!hasExactKeys(value, first ? [...envelope, "ownKinds", "hosts"] : [...envelope, "hosts"])) return undefined;
+  const hasOwnHostId = first && Object.prototype.hasOwnProperty.call(value, "ownHostId");
+  if (!hasExactKeys(value, first
+    ? [...envelope, "ownKinds", "hosts", ...(hasOwnHostId ? ["ownHostId"] : [])]
+    : [...envelope, "hosts"])) return undefined;
+  if (hasOwnHostId && !isSessionPeerHostId(value.ownHostId)) return undefined;
   const hosts = parseSessionHostsEntries(value.hosts, true);
   if (!hosts) return undefined;
   // A page in a multi-page result always carries hosts; empty filler pages are malformed.
@@ -1224,7 +1442,7 @@ export function parseHostsResult(value: unknown): SessionHostHostsResult | undef
   if (!first) return { ...base, outcome: "complete", hosts };
   const ownKinds = parseSessionHostKinds(value.ownKinds, true);
   if (!ownKinds) return undefined;
-  return { ...base, outcome: "complete", ownKinds, hosts };
+  return { ...base, outcome: "complete", ownKinds, ...(hasOwnHostId ? { ownHostId: value.ownHostId as string } : {}), hosts };
 }
 
 /** Correlation identity shared by every page of one discovery result. */
@@ -1264,6 +1482,7 @@ export function encodeSessionHostsResultFrames(
     part,
     parts,
     ...(part === 0 ? { ownKinds: canonical.ownKinds } : {}),
+    ...(part === 0 && canonical.ownHostId !== undefined ? { ownHostId: canonical.ownHostId } : {}),
     hosts,
   })}\n`;
   const fits = (part: number, hosts: readonly SessionHostsEntry[]): boolean =>
@@ -1312,6 +1531,7 @@ export class SessionHostsResultAssembler {
   readonly #requestId: string;
   #parts: number | undefined;
   #ownKinds: SessionBackend[] | undefined;
+  #ownHostId: string | undefined;
   readonly #hosts: SessionHostsEntry[] = [];
   readonly #ids = new Set<string>();
   /** Pages accepted so far; the next page must carry exactly this index. */
@@ -1334,7 +1554,8 @@ export class SessionHostsResultAssembler {
       if (page.ownKinds === undefined) return this.#fail();
       this.#parts = page.parts;
       this.#ownKinds = [...page.ownKinds];
-    } else if (page.parts !== this.#parts || page.ownKinds !== undefined) {
+      this.#ownHostId = page.ownHostId;
+    } else if (page.parts !== this.#parts || page.ownKinds !== undefined || page.ownHostId !== undefined) {
       return this.#fail();
     }
     if (!page.hosts) return this.#fail();
@@ -1348,11 +1569,287 @@ export class SessionHostsResultAssembler {
     if (this.#hosts.length > MAX_PEER_DESTINATIONS) return this.#fail();
     if (this.#accepted < this.#parts) return { status: "pending" };
     this.#finished = true;
-    const snapshot = parseSessionHostsSnapshot({ ownKinds: this.#ownKinds, hosts: this.#hosts });
+    const snapshot = parseSessionHostsSnapshot({
+      ownKinds: this.#ownKinds,
+      hosts: this.#hosts,
+      ...(this.#ownHostId === undefined ? {} : { ownHostId: this.#ownHostId }),
+    });
     return snapshot ? { status: "complete", snapshot } : { status: "invalid" };
   }
 
   #fail(): SessionHostsAssemblyStep {
+    this.#finished = true;
+    return { status: "invalid" };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SessionPeers / SessionSend messaging frame validation (issue #1020)
+// ---------------------------------------------------------------------------
+
+function isPositiveEpoch(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 1;
+}
+
+const PEER_AUTH_KEYS = ["version", "type", "instanceId", "generation", "token", "requestId"] as const;
+
+function hasPeerAuth(value: Record<string, unknown>): boolean {
+  return isValidId(value.instanceId) && isValidId(value.generation) && isValidToken(value.token)
+    && isValidId(value.requestId);
+}
+
+/** Copies a validated peer into a fresh plain object (no foreign prototypes or accessors survive). */
+function copySessionPeer(peer: SessionPeer): SessionPeer {
+  return {
+    hostId: peer.hostId,
+    sessionId: peer.sessionId,
+    hostName: peer.hostName,
+    sessionName: peer.sessionName,
+    harness: peer.harness,
+    model: peer.model,
+    workspace: peer.workspace,
+    activity: peer.activity,
+    available: peer.available,
+  };
+}
+
+/** Validates a child-to-host listing request (closed keys). */
+export function parsePeerListRequest(value: unknown): SessionHostPeerListRequest | undefined {
+  if (!isRecord(value) || value.version !== PROTOCOL_VERSION || value.type !== "peer_list_request") return undefined;
+  if (!hasExactKeys(value, [...PEER_AUTH_KEYS, "senderSessionId", "senderSessionEpoch"]) || !hasPeerAuth(value)) {
+    return undefined;
+  }
+  if (!isValidNativeSessionId(value.senderSessionId) || !isPositiveEpoch(value.senderSessionEpoch)) return undefined;
+  return {
+    version: 1,
+    type: "peer_list_request",
+    instanceId: value.instanceId as string,
+    generation: value.generation as string,
+    token: value.token as string,
+    requestId: value.requestId as string,
+    senderSessionId: value.senderSessionId,
+    senderSessionEpoch: value.senderSessionEpoch,
+  };
+}
+
+/** Validates a child-to-host SessionSend request (closed keys, shared message bound). */
+export function parsePeerSendRequest(value: unknown): SessionHostPeerSendRequest | undefined {
+  if (!isRecord(value) || value.version !== PROTOCOL_VERSION || value.type !== "peer_send_request") return undefined;
+  if (!hasExactKeys(value, [...PEER_AUTH_KEYS, "senderSessionId", "senderSessionEpoch", "send"])
+    || !hasPeerAuth(value)) return undefined;
+  if (!isValidNativeSessionId(value.senderSessionId) || !isPositiveEpoch(value.senderSessionEpoch)) return undefined;
+  if (!isSessionPeerSend(value.send)) return undefined;
+  return {
+    version: 1,
+    type: "peer_send_request",
+    instanceId: value.instanceId as string,
+    generation: value.generation as string,
+    token: value.token as string,
+    requestId: value.requestId as string,
+    senderSessionId: value.senderSessionId,
+    senderSessionEpoch: value.senderSessionEpoch,
+    send: { hostId: value.send.hostId, sessionId: value.send.sessionId, message: value.send.message },
+  };
+}
+
+/**
+ * Validates one listing page in isolation. Cross-page order, constant
+ * outcome/parts, and the total bound are checked by {@link SessionPeerListAssembler}.
+ */
+export function parsePeerListResult(value: unknown): SessionHostPeerListResult | undefined {
+  if (!isRecord(value) || value.version !== PROTOCOL_VERSION || value.type !== "peer_list_result") return undefined;
+  if (!hasExactKeys(value, [...PEER_AUTH_KEYS, "outcome", "part", "parts", "peers"]) || !hasPeerAuth(value)) {
+    return undefined;
+  }
+  const outcome = value.outcome;
+  if (outcome !== "complete" && outcome !== "partial" && outcome !== "unavailable" && outcome !== "refused") {
+    return undefined;
+  }
+  if (!Number.isSafeInteger(value.parts) || (value.parts as number) < 1
+    || (value.parts as number) > MAX_SESSION_PEER_LIST_PARTS) return undefined;
+  if (!Number.isSafeInteger(value.part) || (value.part as number) < 0
+    || (value.part as number) >= (value.parts as number)) return undefined;
+  if (!Array.isArray(value.peers) || value.peers.length > SESSION_PEER_MAX_PEERS) return undefined;
+  if (!value.peers.every(isSessionPeer)) return undefined;
+  const peers = (value.peers as SessionPeer[]).map(copySessionPeer);
+  if (outcome === "unavailable" || outcome === "refused") {
+    if (value.parts !== 1 || peers.length > 0) return undefined;
+  } else if ((value.parts as number) > 1 && peers.length === 0) {
+    return undefined; // Empty filler pages are malformed.
+  }
+  return {
+    version: 1,
+    type: "peer_list_result",
+    instanceId: value.instanceId as string,
+    generation: value.generation as string,
+    token: value.token as string,
+    requestId: value.requestId as string,
+    outcome,
+    part: value.part as number,
+    parts: value.parts as number,
+    peers,
+  };
+}
+
+/** Validates a host-to-child SessionSend result. */
+export function parsePeerSendResult(value: unknown): SessionHostPeerSendResult | undefined {
+  if (!isRecord(value) || value.version !== PROTOCOL_VERSION || value.type !== "peer_send_result") return undefined;
+  if (!hasExactKeys(value, [...PEER_AUTH_KEYS, "result"]) || !hasPeerAuth(value)) return undefined;
+  if (!isSessionPeerResult(value.result)) return undefined;
+  return {
+    version: 1,
+    type: "peer_send_result",
+    instanceId: value.instanceId as string,
+    generation: value.generation as string,
+    token: value.token as string,
+    requestId: value.requestId as string,
+    result: value.result,
+  };
+}
+
+/** Validates a host-to-child delivery request (closed keys, shared envelope contract). */
+export function parsePeerDeliverRequest(value: unknown): SessionHostPeerDeliverRequest | undefined {
+  if (!isRecord(value) || value.version !== PROTOCOL_VERSION || value.type !== "peer_deliver_request") return undefined;
+  if (!hasExactKeys(value, [...PEER_AUTH_KEYS, "expectedSessionId", "expectedSessionEpoch", "envelope"])
+    || !hasPeerAuth(value)) return undefined;
+  if (!isValidNativeSessionId(value.expectedSessionId) || !isPositiveEpoch(value.expectedSessionEpoch)) return undefined;
+  if (!isSessionPeerEnvelope(value.envelope)) return undefined;
+  const envelope = value.envelope;
+  return {
+    version: 1,
+    type: "peer_deliver_request",
+    instanceId: value.instanceId as string,
+    generation: value.generation as string,
+    token: value.token as string,
+    requestId: value.requestId as string,
+    expectedSessionId: value.expectedSessionId,
+    expectedSessionEpoch: value.expectedSessionEpoch,
+    envelope: {
+      from: copySessionPeer(envelope.from),
+      to: { hostId: envelope.to.hostId, sessionId: envelope.to.sessionId },
+      message: envelope.message,
+      messageId: envelope.messageId,
+    },
+  };
+}
+
+/** Validates a reporter delivery acknowledgement (closed keys, no token). */
+export function parsePeerDeliverResult(value: unknown): SessionHostPeerDeliverResult | undefined {
+  if (!isRecord(value) || value.version !== PROTOCOL_VERSION || value.type !== "peer_deliver_result") return undefined;
+  if (!hasExactKeys(value, ["version", "type", "instanceId", "generation", "requestId", "expectedSessionId",
+    "expectedSessionEpoch", "result"])) return undefined;
+  if (!isValidId(value.instanceId) || !isValidId(value.generation) || !isValidId(value.requestId)) return undefined;
+  if (!isValidNativeSessionId(value.expectedSessionId) || !isPositiveEpoch(value.expectedSessionEpoch)) return undefined;
+  if (!isSessionPeerResult(value.result)) return undefined;
+  return {
+    version: 1,
+    type: "peer_deliver_result",
+    instanceId: value.instanceId,
+    generation: value.generation,
+    requestId: value.requestId,
+    expectedSessionId: value.expectedSessionId,
+    expectedSessionEpoch: value.expectedSessionEpoch,
+    result: value.result,
+  };
+}
+
+/**
+ * Encodes one listing reply as ordered newline-terminated frames. The listing
+ * is validated with the shared contract first; an invalid or absent listing
+ * becomes one `unavailable` page, never a partial one. Peers are packed
+ * greedily by measured size, so no peer is truncated or dropped.
+ */
+export function encodeSessionPeerListFrames(identity: SessionHostsResultIdentity, listing: unknown): string[] {
+  const envelope = {
+    version: 1 as const,
+    type: "peer_list_result" as const,
+    instanceId: identity.instanceId,
+    generation: identity.generation,
+    token: identity.token,
+    requestId: identity.requestId,
+  };
+  const single = (outcome: "unavailable" | "refused"): string[] => [
+    encodeFrame({ ...envelope, outcome, part: 0, parts: 1, peers: [] }),
+  ];
+  let canonical: { outcome: SessionPeerListing["outcome"]; peers: SessionPeer[] };
+  try {
+    if (!isSessionPeerListing(listing)) return single("unavailable");
+    canonical = { outcome: listing.outcome, peers: listing.peers.map(copySessionPeer) };
+  } catch {
+    return single("unavailable");
+  }
+  if (canonical.outcome === "unavailable" || canonical.outcome === "refused") return single(canonical.outcome);
+  const pageFrame = (part: number, parts: number, peers: readonly SessionPeer[]): string =>
+    `${JSON.stringify({ ...envelope, outcome: canonical.outcome, part, parts, peers })}\n`;
+  const fits = (peers: readonly SessionPeer[]): boolean =>
+    Buffer.byteLength(pageFrame(MAX_SESSION_PEER_LIST_PARTS - 1, MAX_SESSION_PEER_LIST_PARTS, peers), "utf8")
+      <= MAX_STATUS_FRAME_BYTES;
+  const pages: SessionPeer[][] = [[]];
+  for (const peer of canonical.peers) {
+    const current = pages[pages.length - 1]!;
+    if (current.length > 0 && !fits([...current, peer])) pages.push([peer]);
+    else current.push(peer);
+    if (!fits(pages[pages.length - 1]!)) return single("unavailable");
+  }
+  if (pages.length > MAX_SESSION_PEER_LIST_PARTS) return single("unavailable");
+  try {
+    const frames = pages.map((peers, part) => pageFrame(part, pages.length, peers));
+    for (const frame of frames) {
+      if (Buffer.byteLength(frame, "utf8") > MAX_STATUS_FRAME_BYTES
+        || !parsePeerListResult(JSON.parse(frame.slice(0, -1)))) return single("unavailable");
+    }
+    return frames;
+  } catch {
+    return single("unavailable");
+  }
+}
+
+/** One listing assembler step. */
+export type SessionPeerListAssemblyStep =
+  | { readonly status: "pending" }
+  | { readonly status: "done"; readonly listing: SessionPeerListing }
+  | { readonly status: "invalid" };
+
+/**
+ * Reassembles one listing from its ordered pages. The caller has already
+ * authenticated each page and routed it by request id. Pages must arrive in
+ * order with constant `parts`/`outcome`; the final listing is re-validated
+ * with the shared contract. Nothing is returned until every page arrived.
+ */
+export class SessionPeerListAssembler {
+  readonly #requestId: string;
+  #parts: number | undefined;
+  #outcome: SessionPeerListing["outcome"] | undefined;
+  readonly #peers: SessionPeer[] = [];
+  #accepted = 0;
+  #finished = false;
+
+  constructor(requestId: string) {
+    this.#requestId = requestId;
+  }
+
+  accept(page: SessionHostPeerListResult): SessionPeerListAssemblyStep {
+    if (this.#finished || page.requestId !== this.#requestId || page.part !== this.#accepted) return this.#fail();
+    if (this.#parts === undefined) {
+      this.#parts = page.parts;
+      this.#outcome = page.outcome;
+    } else if (page.parts !== this.#parts || page.outcome !== this.#outcome) {
+      return this.#fail();
+    }
+    this.#peers.push(...page.peers);
+    this.#accepted += 1;
+    if (this.#peers.length > SESSION_PEER_MAX_PEERS) return this.#fail();
+    if (this.#accepted < this.#parts) return { status: "pending" };
+    this.#finished = true;
+    const listing = { outcome: this.#outcome!, peers: this.#peers };
+    if (!isSessionPeerListing(listing)) return { status: "invalid" };
+    return {
+      status: "done",
+      listing: Object.freeze({ outcome: listing.outcome, peers: Object.freeze(listing.peers.map((peer) => Object.freeze(peer))) }),
+    };
+  }
+
+  #fail(): SessionPeerListAssemblyStep {
     this.#finished = true;
     return { status: "invalid" };
   }
@@ -1387,6 +1884,12 @@ export function decodeFrame(line: string): SessionHostMessage | undefined {
     case "activity_result": return parseActivityResult(parsed);
     case "hosts_request": return parseHostsRequest(parsed);
     case "hosts_result": return parseHostsResult(parsed);
+    case "peer_list_request": return parsePeerListRequest(parsed);
+    case "peer_send_request": return parsePeerSendRequest(parsed);
+    case "peer_list_result": return parsePeerListResult(parsed);
+    case "peer_send_result": return parsePeerSendResult(parsed);
+    case "peer_deliver_request": return parsePeerDeliverRequest(parsed);
+    case "peer_deliver_result": return parsePeerDeliverResult(parsed);
     default: return undefined;
   }
 }

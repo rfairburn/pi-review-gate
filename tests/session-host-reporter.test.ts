@@ -4679,6 +4679,8 @@ describe("session-host bootstrap preload", () => {
         { relative: "src/session-host/spawn-capability.js", source: join(__dirname, "..", "src/session-host/spawn-capability.js") },
         { relative: "src/session-host/startup-request.js", source: join(__dirname, "..", "src/session-host/startup-request.js") },
         { relative: "src/session-host/payload.js", source: join(__dirname, "..", "src/session-host/payload.js") },
+        { relative: "src/session-host/session-peer.js", source: join(__dirname, "..", "src/session-host/session-peer.js") },
+        { relative: "src/session-host/session-peer-pi.js", source: join(__dirname, "..", "src/session-host/session-peer-pi.js") },
       ]);
       const spacedPreload = join(root, "src/session-host/bootstrap-preload.js");
       assert.ok(spacedPreload.includes(" "), "fixture preload path contains spaces");

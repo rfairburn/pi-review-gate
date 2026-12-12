@@ -31,6 +31,7 @@ import {
   type NativeReviewToolObservation,
 } from "../src/session-host/native-review-hook-protocol";
 import { SESSION_SPAWN_TOOL_NAME, sessionSpawnToolSchema } from "../src/session-host/spawn-tool";
+import { SESSION_PEER_TOOL_NAMES, sessionPeersToolSchema } from "../src/session-host/session-peer-tools";
 
 const SERVER = `pi_review_gate_${"0123456789abcdef".repeat(2)}`;
 const BOOTSTRAP: NativeReviewBootstrap = {
@@ -61,9 +62,10 @@ function sample(schema: Record<string, unknown>): unknown {
 
 test("#961: the restated managed names and task states stay pinned to their canonical sources", () => {
   assert.deepEqual([...CLAUDE_REVIEW_MANAGED_TASK_STATES], [...BACKGROUND_TASK_STATES]);
-  assert.deepEqual([...CLAUDE_REVIEW_MANAGED_SESSION_TOOLS], [SESSION_SPAWN_TOOL_NAME, SESSION_HOSTS_TOOL_NAME]);
+  assert.deepEqual([...CLAUDE_REVIEW_MANAGED_SESSION_TOOLS], [SESSION_SPAWN_TOOL_NAME, SESSION_HOSTS_TOOL_NAME, ...SESSION_PEER_TOOL_NAMES]);
   assert.deepEqual([...CLAUDE_REVIEW_MANAGED_TOOLS], [
     ...EXECUTION_TOOL_ACTIONS.map((action) => EXECUTION_TOOL_NAMES[action]), SESSION_SPAWN_TOOL_NAME, SESSION_HOSTS_TOOL_NAME,
+    ...SESSION_PEER_TOOL_NAMES,
   ]);
 });
 
@@ -88,7 +90,10 @@ test("#961: each managed tool's input projection keeps exactly its canonical sch
   // The widest advertised SessionSpawn shape (routing and workspace creation enabled).
   schemas[SESSION_SPAWN_TOOL_NAME] = sessionSpawnToolSchema(40, { routing: true, createWorkspace: true });
   schemas[SESSION_HOSTS_TOOL_NAME] = sessionHostsToolSchema();
-  for (const tool of CLAUDE_REVIEW_MANAGED_TOOLS) {
+  schemas.SessionPeers = sessionPeersToolSchema();
+  // SessionSend is the deliberate exception: its message body is never retained
+  // (focused coverage in session-host-session-peer-tools.test.ts).
+  for (const tool of CLAUDE_REVIEW_MANAGED_TOOLS.filter((name) => name !== "SessionSend")) {
     const input = sample(schemas[tool]!) as Record<string, unknown>;
     const flag = tracked();
     const projected = projectClaudeManagedToolInput(tool, input, flag.lost);
@@ -96,7 +101,7 @@ test("#961: each managed tool's input projection keeps exactly its canonical sch
     assert.deepEqual(projected, input, `${tool}: nothing else is added or dropped`);
   }
   // A parameterless tool may be called with no argument object at all.
-  for (const tool of ["SubtasksMarkClean", "SessionHosts"]) {
+  for (const tool of ["SubtasksMarkClean", "SessionHosts", "SessionPeers"]) {
     const flag = tracked();
     assert.deepEqual(projectClaudeManagedToolInput(tool, undefined, flag.lost), {});
     assert.equal(flag.value, false);

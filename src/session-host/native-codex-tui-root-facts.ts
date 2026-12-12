@@ -647,6 +647,8 @@ export interface NativeCodexTuiRootFactsSource {
  * status consumers are unchanged.
  */
 export interface NativeCodexTuiRootCallbackFactsReader {
+  /** SessionSend only. The owner must independently prove workspace and provider idle for an initial wake. */
+  peerStartupFacts?(): CodexPeerStartupFacts | null;
   /** `null` unless bound and not withdrawn. Never blocks and never throws. */
   callbackFacts(): NativeCodexCallbackRootFacts | null;
   /** Owner-private, payload-free proof of this exact live root turn. The same
@@ -715,6 +717,14 @@ export interface NativeCodexBackendVersionProof {
   readonly threadId: string;
 }
 
+/**
+ * Only the initial selected thread, before the TUI's own first turn.
+ * 'initial' means no turn witnessed here. It is never itself proof of idle.
+ */
+export interface CodexPeerStartupFacts extends NativeCodexBackendVersionProof {
+  readonly activity: Exclude<NativeCodexCallbackRootActivity, { state: "unknown" }> | { readonly state: "initial" };
+}
+
 /** The relay's own stable-triple shape, re-checked so an injected event proves nothing. */
 const STABLE_VERSION = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/u;
 
@@ -732,6 +742,7 @@ export interface NativeCodexTuiRootFactsBinder extends NativeCodexTuiRootFactsSo
   discoveryBackendVersion(): NativeCodexBackendDiscoveryProof | null;
   /** #911: always present on the binder itself (see "Callback server input fence"). */
   callbackServerInput(): NativeCodexCallbackServerInputProof | null;
+  peerStartupFacts(): CodexPeerStartupFacts | null;
   /** One-shot witness that the owned backend's pre-attach census was empty. */
   attestEmptyBackend(): void;
   /** Sticky withdrawal; later events can never rebind. Idempotent. */
@@ -1198,6 +1209,32 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   callbackServerInput(): NativeCodexCallbackServerInputProof | null {
     const facts = this.callbackFacts();
     if (facts === null) return null;
+    return this.#serverInputProof(facts);
+  }
+
+  // This never binds a callback root. A fresh start or exact restore is
+  // usable for peer messaging only in its original, uninterrupted generation.
+  peerStartupFacts(): CodexPeerStartupFacts | null {
+    const snapshot = this.#snapshot;
+    const threadId = snapshot.candidateThreadId;
+    const runId = snapshot.connectionId;
+    const version = this.#backendVersion;
+    if (snapshot.phase !== "candidate" || !threadId || !runId || !this.#cleanInitialize
+      || typeof version !== "string" || this.#rootThreadId !== undefined
+      || this.#selection !== 0 || this.#recoveredAt !== undefined || this.#reconnect !== undefined
+      || this.#withdrawn !== undefined || this.#reviewTurnPending !== undefined
+      || this.#asyncInput() !== "none" || this.#serverInputProof({ threadId, runId }).serverInput !== "none") return null;
+    this.#settleProvisionalStop();
+    if (this.#rootStop.stopped !== Number.NEGATIVE_INFINITY || this.#rootStop.unknown !== Number.NEGATIVE_INFINITY) return null;
+    const activity = this.#activity;
+    if (activity.state === "unknown") {
+      if (this.#activityEvidenceAt !== Number.NEGATIVE_INFINITY) return null;
+      return { threadId, runId, version, activity: { state: "initial" } };
+    }
+    return { threadId, runId, version, activity };
+  }
+
+  #serverInputProof(facts: { threadId: string; runId: string }): NativeCodexCallbackServerInputProof {
     // #911: a closed generation's unresolved input fences its own threads (or,
     // unattributable, every root) whatever this generation later observed.
     let serverInput: NativeCodexTuiRootServerInput = this.#serverInputUnproved || this.#serverInputUnprovedForGood

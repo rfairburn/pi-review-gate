@@ -45,6 +45,7 @@ import {
 import type { NativeCodexNameEdit, NativeCodexNameEditResult, SessionGeometry } from "./instances";
 import { resolveNativePi, RUNTIME_ROLE_ENV, EXECUTOR_TOOL_CATALOG_ENV, snapshotNativeEnvironment, supportsSessionHostKittyGraphics } from "./launch";
 import { configResolutionForEnv, NativeAgentRegistry, type ProfilePreparer } from "./profiles";
+import { SessionPeerDirectory, type SessionPeerNetwork } from "./session-peer-directory";
 import { createPeerCoordinator, PEER_REMOTE_REVIEW_SETTINGS_WAIT_MAX_MS, type PeerCoordinatorOptions, type PeerCoordinatorWithRemoteReviewSettingsExchange } from "./network/peer-coordinator";
 import type {
   PeerContentController,
@@ -659,6 +660,7 @@ function boundedOwnerKey(prefix: string, raw: string): string {
  * view without inventing frames, controllers, or capabilities it does not have.
  */
 type MainPeerCoordinator = PeerCoordinator
+  & { readSessionMessaging?(): SessionPeerNetwork | undefined }
   & Partial<Pick<PeerCoordinatorWithContent, "content">>
   & Partial<Pick<PeerCoordinatorWithCreate, "ownerCreate">>
   & Partial<Pick<PeerCoordinatorWithSaved, "ownerSaved">>
@@ -1700,6 +1702,7 @@ function statusRegistrar(broker: StatusBroker): StatusRegistrar {
         onDisconnect: handlers.onDisconnect,
         ...(handlers.onReconnect ? { onReconnect: handlers.onReconnect } : {}),
         ...(handlers.onSpawnRequest ? { onSpawnRequest: handlers.onSpawnRequest } : {}),
+        ...(handlers.messaging ? { messaging: handlers.messaging } : {}),
         // Forwarded only when the manager installed it, so the broker advertises
         // routed SessionSpawn in a bootstrap only when this host really routes.
         ...(handlers.onRoutedSpawnRequest ? { onRoutedSpawnRequest: handlers.onRoutedSpawnRequest } : {}),
@@ -2302,7 +2305,15 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   // manager this host will ever have, and owns the row operations that need no
   // presentation state. It keeps no session facts of its own: the teardown
   // latch is read live from this controller, never copied.
+  const messaging = new SessionPeerDirectory({
+    network: () => shutdownRequested ? undefined : peerCoordinator?.readSessionMessaging?.(),
+    rows: () => manager?.list() ?? [],
+    target: id => manager?.sessionPeerTarget?.(id),
+    runId: () => hostService.readInventorySnapshot()?.hostRunId,
+  });
+
   const hostService = dependencies.createOwningHostService({
+    launchedAddress: rowId => messaging.launch(rowId),
     createManager: dependencies.createManager,
     teardownRequested: () => shutdownRequested,
     // Narrow read-only view of THIS host's existing roster authority for the
@@ -2859,6 +2870,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       const coordinator = dependencies.createPeerCoordinator({
         agentDir,
         inventory: hostService,
+        onSessionMessage: (from, request, signal) => messaging.receive(from, request, signal),
         // The optional authenticated exchange owns neither a settings UI nor
         // a live Pi session. Its provider reads and writes only this host's
         // persisted review-gate configuration under the coordinator's policy.
@@ -6896,6 +6908,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
    */
   function noteManagerChanged(id: string | undefined): void {
     if (id !== undefined) {
+      messaging.changed(id);
       const waiters = rowReadinessWaiters.get(id);
       if (waiters !== undefined) {
         for (const notify of [...waiters]) {
@@ -7768,6 +7781,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     if (row === undefined || row.lifecycle !== "alive" || row.hasLiveProcess !== true) {
       return { kind: "unconfirmed" };
     }
+    if (createOptions.initialRequest) void messaging.launch(outcome.id);
     return { kind: "started", hostRunId: after.hostRunId, rowId: outcome.id };
   }
 
@@ -8036,6 +8050,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     };
     if (!stillCurrent()) return "failed";
     let result: PeerCreateResult;
+    const network = peerCoordinator?.readSessionMessaging?.();
+    const destinationId = network?.destination(hostId);
     try {
       result = await controller.spawnSession({
         hostId,
@@ -8049,7 +8065,13 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     } catch {
       return "unknown";
     }
-    return sessionSpawnOutcomeOfPeerResult(result);
+    const outcome = sessionSpawnOutcomeOfPeerResult(result);
+    if (outcome === "started" && network && destinationId && stillCurrent()
+      && result.kind === "owner-result" && result.facts.kind === "started" && result.facts.hostRunId === hostRunId) {
+      const address = await messaging.remoteLaunch(network, destinationId, hostRunId, result.facts.rowId);
+      if (address && stillCurrent()) return { outcome, address };
+    }
+    return outcome;
   }
 
   // --- Requester-side read-only SessionHosts discovery (issue #493). ---
@@ -8122,7 +8144,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     // reported with its earlier kinds. Each label is read from that same current
     // projection; a label change alone is display metadata, not a refusal.
     const hosts = confirmPairedObservations(observations);
-    return Object.freeze({ ownKinds, hosts });
+    const ownHostId = peerCoordinator?.readSessionMessaging?.()?.hostId;
+    return Object.freeze({ ownKinds, hosts, ...(ownHostId ? { ownHostId } : {}) });
   }
 
   /**
@@ -8164,7 +8187,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         || pairedNativeIdentity(host) !== observation.nativeIdentity) throw sessionHostsUnavailable();
       // The CURRENT saved label for the same id. A malformed label fails the
       // shared snapshot validator downstream (unavailable), never a substitute.
-      confirmed.push(Object.freeze({ id: observation.entry.id, label: host.label, kinds: observation.entry.kinds }));
+      const hostId = coordinator.readSessionMessaging?.()?.destination(observation.entry.id);
+      confirmed.push(Object.freeze({
+        id: observation.entry.id, label: host.label, kinds: observation.entry.kinds, ...(hostId ? { hostId } : {}),
+      }));
     }
     return Object.freeze(confirmed);
   }
@@ -10123,6 +10149,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       // the coordinator owns their persistence and any later relay/sync behavior.
       case "peer-bidirectional-sync":
       case "peer-relay-hosts":
+      case "peer-inter-session-communication":
       case "peer-allow-host-relay":
       case "peer-add":
       case "peer-edit-host":
@@ -11405,6 +11432,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
               titleColumns: sidebarTitleColumnsSnapshot(),
               // The manager receives inspectSessionHosts beside routeSpawnRequest below.
               inspection: true,
+              messaging: true,
               createWorkspace: ROUTED_SPAWN_CREATE_WORKSPACE,
             },
           },
@@ -11552,6 +11580,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       // the routed handler, it is what makes each child's bootstrap advertise the
       // SessionHosts tool; the parent proof is the manager's own registration fact.
       onSessionHostsRequest: inspectSessionHosts,
+      sessionMessaging: (id, current) => messaging.client(id, current),
       getSidebarTitleColumns: sidebarTitleColumnsSnapshot,
       // The host-injected native interactive launcher (issue #277). A row whose
       // backend is Claude or Codex launches through it with the provider's own

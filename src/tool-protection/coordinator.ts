@@ -124,6 +124,7 @@ import {
 import { extractContext, extractInputSource, extractInputText, extractSignal, extractToolArgs, extractToolCallId, extractToolName, registerHook } from "../pi";
 import { isToolCallFingerprint, toolCallFingerprint } from "../tool-call-fingerprint";
 import { isRecord } from "../record-guard";
+import { isSessionSendToolName, sessionSendEvidenceOutcome } from "../session-host/session-peer-tools";
 import { wrapAtWordBoundaries } from "../tool-result-wrap";
 import { visibleTerminalText } from "../tool-result-text";
 import { expansionHint, nativeImageDisclosure, visibleLineWidth, wrapAnsiAwareRows } from "../presentation-hints";
@@ -2338,10 +2339,14 @@ function captureSequenceOf(item: ProtectionEvidence): number | undefined {
 const UNDATED_CREATED_AT = Number.MIN_SAFE_INTEGER;
 
 function toolResultEvidenceText(message: Record<string, unknown>): string {
-  const text = Array.isArray(message.content)
-    ? message.content.filter((item) => isRecord(item) && item.type === "text" && typeof item.text === "string")
-      .map((item) => (item as Record<string, unknown>).text as string).join("")
-    : "";
+  // #1020: live and restored auditor history keep a SessionSend completion
+  // only as a closed outcome or a fixed marker, never its free-form text.
+  const text = isSessionSendToolName(message.toolName)
+    ? sessionSendEvidenceOutcome(message)
+    : Array.isArray(message.content)
+      ? message.content.filter((item) => isRecord(item) && item.type === "text" && typeof item.text === "string")
+        .map((item) => (item as Record<string, unknown>).text as string).join("")
+      : "";
   if (!text.trim()) return "";
   return `Native ${typeof message.toolName === "string" ? message.toolName : "tool"} result (call ${typeof message.toolCallId === "string" ? message.toolCallId : "unknown"}):\n${text}`;
 }

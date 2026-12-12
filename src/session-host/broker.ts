@@ -207,6 +207,16 @@ import os from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
   ACTIVITY_CENSUS_CAPABILITY,
+  SESSION_MESSAGING_CAPABILITY,
+  SESSION_MESSAGING_MODE,
+  encodeSessionPeerListFrames,
+  parseSessionSpawnOutcome,
+  sessionSpawnOutcomeKind,
+  type SessionHostPeerDeliverRequest,
+  type SessionHostPeerDeliverResult,
+  type SessionHostPeerListRequest,
+  type SessionHostPeerSendRequest,
+  type SessionHostPeerSendResult,
   SESSION_SPAWN_ROUTING_MODE,
   SESSION_HOSTS_DISCOVERY_MODE,
   SESSION_SPAWN_CREATE_WORKSPACE_MODE,
@@ -239,6 +249,17 @@ import {
   isValidRenameName,
   parseBootstrap,
 } from "./protocol";
+import {
+  SESSION_PEER_TIMEOUT_MS,
+  isSessionPeerEnvelope,
+  isSessionPeerListing,
+  isSessionPeerResult,
+  type SessionPeerClient,
+  type SessionPeerEnvelope,
+  type SessionPeerListing,
+  type SessionPeerResult,
+  type SessionPeerTarget,
+} from "./session-peer";
 import {
   discardSessionHostPayload,
   decodeSessionHostPayloadJsonString,
@@ -369,6 +390,36 @@ export interface StatusBrokerStatusHandlers {
    * disconnect, release, or disposal.
    */
   onSessionHostsRequest?: (request: SessionHostsRequestContext) => Promise<SessionHostsSnapshot> | SessionHostsSnapshot;
+  /**
+   * Optional opt-in SessionPeers/SessionSend client bound to THIS
+   * registration's child (issue #1020). Supplying it (with callable `peers`
+   * and `send`) is the registration's messaging grant: only then does the
+   * bootstrap advertise `sessionMessaging`, and only then can the child's
+   * authenticated `peer_list_request`/`peer_send_request` reach it. It is read
+   * once at registration. The broker proves the requesting conversation (exact
+   * native session id and epoch last observed for this registration) before
+   * every call; the client receives only the validated listing/send input and
+   * an abort signal (deadline, disconnect, release, disposal). Its answers are
+   * validated with the shared contract; nothing is retried.
+   */
+  messaging?: SessionPeerClient;
+}
+
+/** Host-private delivery target with the optional bounded current Pi model id. */
+export type SessionPeerTargetWithModel = SessionPeerTarget & {
+  /** Bounded current `ctx.model.id` from the last status, or null when unknown. */
+  readonly model?: string | null;
+};
+
+/** True when a handler set carries an actual messaging client the bootstrap may advertise. */
+export function hasSessionMessagingHandlers(handlers: StatusBrokerStatusHandlers): boolean {
+  try {
+    const messaging = handlers.messaging;
+    return typeof messaging === "object" && messaging !== null
+      && typeof messaging.peers === "function" && typeof messaging.send === "function";
+  } catch {
+    return false;
+  }
 }
 
 /** Context passed to {@link StatusBrokerStatusHandlers.onSessionHostsRequest}; carries no user data. */
@@ -418,6 +469,17 @@ export interface StatusRegistration {
    * id is exposed to the caller.
    */
   requestActivity?: () => Promise<StatusActivityRefreshResult>;
+  /**
+   * Opt-in SessionPeers delivery target for this registration's current
+   * conversation (issue #1020). Undefined unless the registration installed
+   * `messaging`, its live authenticated reporter advertised the messaging
+   * capability, a native session was observed, and no shutdown was requested.
+   * `conversationId` is the stable verified Pi session id; the epoch fences
+   * only `current()` and delivery. A returned target never follows a later
+   * conversation, connection, or registration: it reports `current() === false`
+   * and delivery `unavailable` instead.
+   */
+  sessionPeerTarget?: () => SessionPeerTargetWithModel | undefined;
 }
 
 /** Callbacks bound to one native hook source; always guard-wrapped by the broker. */
@@ -736,6 +798,20 @@ const MAX_COMPLETED_RENAME_IDS = 64;
 const MAX_COMPLETED_SHUTDOWN_IDS = 64;
 const MAX_COMPLETED_SPAWN_IDS = 64;
 const MAX_COMPLETED_ACTIVITY_IDS = 64;
+/** Concurrent child-originated SessionPeers list/send calls per registration. */
+const MAX_PENDING_PEER_REQUESTS = 2;
+const MAX_COMPLETED_PEER_REQUEST_IDS = 64;
+/** Concurrent host-to-child deliveries per registration. */
+const MAX_PENDING_PEER_DELIVERIES = 4;
+const MAX_COMPLETED_PEER_DELIVERY_IDS = 64;
+/**
+ * Per-connection bound on bytes the kernel has not yet accepted for this
+ * connection (`socket.writableLength`) before a messaging frame is written.
+ * A reply that would exceed it retires the connection; a delivery that would
+ * exceed it is refused unwritten. A listing larger than the bound on its own
+ * is answered `unavailable` rather than buffered.
+ */
+const MAX_PEER_PENDING_OUTBOUND_BYTES = 512 * 1024;
 
 /**
  * Per-source simultaneous authenticated native hook deliveries. Native hooks
@@ -889,8 +965,38 @@ interface RegistrationRecord {
   activityFollowUp: boolean;
   /** True only when the authenticated peer advertised the additive capability. */
   activityCensusSupported: boolean;
+  /** The registration's messaging grant, read once at registration. */
+  readonly messaging: SessionPeerClient | undefined;
+  /** True only when the current authenticated connection advertised the messaging capability. */
+  messagingSupported: boolean;
+  /** Last accepted status observations used only by delivery targets. */
+  latestModel: string | null;
+  explicitSessionName?: string;
+  /** Human-input surface: clear only on positive evidence (no prompt and an observed-clear question panel). */
+  latestHumanInput: "clear" | "open" | "unknown";
+  /**
+   * The authenticated connection whose own accepted status (or complete
+   * census) supplied `latestNativeSession`. Messaging trusts the tuple only
+   * while this exact connection is the active one: a replacement hello proves
+   * the registration, never its current conversation.
+   */
+  statusConnection: ConnectionState | undefined;
+  /**
+   * Messaging client calls whose promises have not settled, across deadlines
+   * and reconnects. A deadline or disconnect answers the child but keeps the
+   * slot counted until the client's work actually settles.
+   */
+  peerClientWork: number;
+  pendingPeerRequests: Map<string, PendingPeerRequest>;
+  completedPeerRequestIds: Set<string>;
+  pendingPeerDeliveries: Map<string, PendingPeerDelivery>;
+  completedPeerDeliveryIds: Set<string>;
   /** Bounded completed requests retained only to validate a later complete reply. */
-  completedActivityRequests: Map<string, Pick<SessionHostActivityRequest, "afterSequence" | "expectedSessionId" | "expectedSessionEpoch">>;
+  completedActivityRequests: Map<string, Pick<SessionHostActivityRequest, "afterSequence" | "expectedSessionId" | "expectedSessionEpoch">
+    & {
+      /** The connection the request was sent on; a late reply is admitted only from it. */
+      readonly connectionId: symbol;
+    }>;
   shutdownResult: Promise<StatusShutdownResult> | undefined;
   active: ConnectionState | undefined;
   handlers: StatusBrokerStatusHandlers;
@@ -1051,6 +1157,23 @@ interface PendingHostsRequest {
   readonly timer: NodeJS.Timeout;
 }
 
+interface PendingPeerRequest {
+  readonly requestId: string;
+  readonly kind: "list" | "send";
+  readonly connection: ConnectionState;
+  readonly controller: AbortController;
+  readonly timer: NodeJS.Timeout;
+}
+
+interface PendingPeerDelivery {
+  readonly request: SessionHostPeerDeliverRequest;
+  readonly connection: ConnectionState;
+  readonly timer: NodeJS.Timeout;
+  readonly resolve: (result: SessionPeerResult) => void;
+  readonly signal: AbortSignal | undefined;
+  readonly abortListener: (() => void) | undefined;
+}
+
 interface PendingActivity {
   connection: ConnectionState;
   request: SessionHostActivityRequest;
@@ -1066,6 +1189,8 @@ interface CompletedSpawn {
 
 /** Per-socket connection state machine (awaiting hello -> active -> closed). */
 interface ConnectionState {
+  /** Opaque per-socket identity; never wire data. */
+  readonly connectionId: symbol;
   socket: Socket;
   /** Partial UTF-8 bytes of the next frame, strictly bounded below the frame cap. */
   buffered: Buffer;
@@ -1144,9 +1269,6 @@ function abortQuietly(controller: AbortController): void {
   }
 }
 
-function isSpawnOutcome(value: unknown): value is SessionSpawnOutcome {
-  return value === "started" || value === "failed" || value === "unknown";
-}
 
 type RenameAckClassification = "matching" | "stale-session" | "invalid";
 
@@ -1239,6 +1361,8 @@ let windowsPipeCloseTimeoutForTests: number | undefined;
 let spawnTimeoutMsForTests: number | undefined;
 let hostsTimeoutMsForTests: number | undefined;
 let activityTimeoutMsForTests: number | undefined;
+let peerTimeoutMsForTests: number | undefined;
+let peerOutboundLimitForTests: number | undefined;
 let nativeHookDeliveryLimitForTests: number | undefined;
 let nativeMcpInFlightLimitForTests: number | undefined;
 let nativeReviewInFlightLimitForTests: number | undefined;
@@ -1270,6 +1394,14 @@ export const __test = Object.freeze({
   },
   setActivityTimeoutForTests(timeoutMs: number | undefined): void {
     activityTimeoutMsForTests = timeoutMs;
+  },
+  /** SessionPeers list/send/deliver deadline seam; absence keeps the shared contract deadline. */
+  setPeerTimeoutForTests(timeoutMs: number | undefined): void {
+    peerTimeoutMsForTests = timeoutMs;
+  },
+  /** SessionPeers per-connection outbound byte bound seam; absence keeps the production bound. */
+  setPeerOutboundLimitForTests(bytes: number | undefined): void {
+    peerOutboundLimitForTests = bytes;
   },
   /** Auth-deadline test seam; absence keeps the long production deadline (#836). */
   setAuthDeadlineForTests(timeoutMs: number | undefined): void {
@@ -1612,6 +1744,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       );
     }
 
+    // The messaging grant is read exactly once: a later change to the caller's
+    // handlers object can neither grant nor redirect messaging.
+    const messaging = hasSessionMessagingHandlers(handlers) ? handlers.messaging : undefined;
     const token = randomBytes(32).toString("hex");
     const payloadNamespace = createOwnedPayloadNamespace(
       this.#transport.kind === "unix" ? this.#transport.transportDir : os.tmpdir(),
@@ -1633,6 +1768,16 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       pendingActivity: undefined,
       activityFollowUp: false,
       activityCensusSupported: false,
+      messaging,
+      messagingSupported: false,
+      latestModel: null,
+      latestHumanInput: "unknown",
+      statusConnection: undefined,
+      peerClientWork: 0,
+      pendingPeerRequests: new Map(),
+      completedPeerRequestIds: new Set(),
+      pendingPeerDeliveries: new Map(),
+      completedPeerDeliveryIds: new Set(),
       completedActivityRequests: new Map(),
       shutdownResult: undefined,
       active: undefined,
@@ -1661,6 +1806,8 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       ...(hasSessionSpawnCreateWorkspaceHandlers(handlers)
         ? { spawnCreateWorkspace: SESSION_SPAWN_CREATE_WORKSPACE_MODE }
         : {}),
+      // Messaging is advertised only from an actually installed client.
+      ...(messaging === undefined ? {} : { sessionMessaging: SESSION_MESSAGING_MODE }),
     };
     return {
       bootstrap,
@@ -1668,6 +1815,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       shutdown: (options) => this.#shutdown(record, options),
       release: () => this.#releaseRegistration(record),
       requestActivity: () => this.#requestActivity(record),
+      sessionPeerTarget: () => this.#sessionPeerTarget(record),
     };
   }
 
@@ -2187,6 +2335,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     clearTimeout(pending.timer);
     this.#rememberCompletedActivity(record, pending.request.requestId);
     record.completedActivityRequests.set(pending.request.requestId, {
+      connectionId: pending.connection.connectionId,
       afterSequence: pending.request.afterSequence,
       expectedSessionId: pending.request.expectedSessionId,
       expectedSessionEpoch: pending.request.expectedSessionEpoch,
@@ -2283,6 +2432,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     connection.renameWriteQueue.length = 0;
     this.#failPendingActivity(record, connection);
     this.#abandonHostsRequests(record, connection);
+    this.#abandonPeerOperations(record, connection);
     for (const pending of [...record.pendingRenames.values()]) {
       if (pending.connection === connection) {
         this.#settleRename(record, pending, {
@@ -2357,6 +2507,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       }
       for (const pending of [...record.pendingSpawns.values()]) this.#settleSpawn(record, pending, "unknown");
       this.#abandonHostsRequests(record);
+      this.#abandonPeerOperations(record);
       this.#removePayloadNamespace(record);
       record.active = undefined;
     }
@@ -2592,6 +2743,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       return;
     }
     const conn: ConnectionState = {
+      connectionId: Symbol("session-host-connection"),
       socket,
       buffered: Buffer.alloc(0),
       authed: false,
@@ -2853,6 +3005,10 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       this.#onSpawnRequest(conn, message);
     } else if (message.type === "hosts_request") {
       this.#onHostsRequest(conn, message);
+    } else if (message.type === "peer_list_request" || message.type === "peer_send_request") {
+      this.#onPeerRequest(conn, message);
+    } else if (message.type === "peer_deliver_result") {
+      this.#onPeerDeliverResult(conn, message);
     } else {
       this.#destroyConnection(conn); // Reporters may only issue the explicitly admitted SessionSpawn request.
     }
@@ -3790,6 +3946,10 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     // Authenticate and bind this connection to its registration.
     conn.authed = true;
     record.activityCensusSupported = hello.capabilities?.includes(ACTIVITY_CENSUS_CAPABILITY) === true;
+    // Delivery needs both the host grant and the reporter's advertisement: an
+    // older reporter is never sent a frame family it does not decode.
+    record.messagingSupported = record.messaging !== undefined
+      && hello.capabilities?.includes(SESSION_MESSAGING_CAPABILITY) === true;
     if (conn.authTimer) {
       clearTimeout(conn.authTimer);
       conn.authTimer = undefined;
@@ -3844,6 +4004,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     }
     record.lastSequence = status.sequence;
     record.latestNativeSession = status.nativeSession ?? null;
+    this.#observePeerStatus(record, status, conn);
     // The decoded object is the shared-contract snapshot (extra fields were
     // dropped by the shared parser, and the optional owned-work counts were
     // already normalized to a nonnegative safe integer or null). They are
@@ -4004,13 +4165,14 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
           if (record.released || this.#disposed) this.#removePayloadNamespace(record);
           return;
         }
-        let outcome: SessionSpawnOutcome;
+        let outcome: unknown;
         try {
           outcome = await invokeHost(prompt);
         } catch {
           outcome = "unknown";
         }
-        this.#settleSpawn(record, operation, isSpawnOutcome(outcome) ? outcome : "unknown");
+        // Only an exactly admitted outcome is relayed; an address rides only on `started`.
+        this.#settleSpawn(record, operation, parseSessionSpawnOutcome(outcome) ?? "unknown");
       });
     })();
   }
@@ -4126,6 +4288,372 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // SessionPeers / SessionSend messaging (issue #1020)
+  // -------------------------------------------------------------------------
+
+  /** Records only the bounded observations messaging uses, bound to the connection that supplied them. */
+  #observePeerStatus(record: RegistrationRecord, status: SessionHostStatus, conn: ConnectionState): void {
+    record.statusConnection = conn;
+    record.latestModel = typeof status.model === "string" ? status.model : null;
+    record.explicitSessionName = status.explicitSessionName === true ? status.nativeSession?.name : undefined;
+    record.latestHumanInput = status.inputSurface === true || status.pendingInput === true
+      ? "open"
+      : status.inputSurface === false && status.pendingInput === false ? "clear" : "unknown";
+  }
+
+  /**
+   * Writes one messaging batch within {@link MAX_PEER_PENDING_OUTBOUND_BYTES}
+   * of still-unaccepted outbound bytes on this connection.
+   */
+  #writePeerBytes(connection: ConnectionState, text: string): "written" | "over-cap" | "failed" {
+    const bytes = Buffer.from(text, "utf8");
+    let buffered: number;
+    try {
+      buffered = connection.socket.writableLength;
+    } catch {
+      return "failed";
+    }
+    if (buffered + bytes.length > (peerOutboundLimitForTests ?? MAX_PEER_PENDING_OUTBOUND_BYTES)) return "over-cap";
+    try {
+      connection.socket.write(bytes);
+      return "written";
+    } catch {
+      return "failed";
+    }
+  }
+
+  #sessionPeerTarget(record: RegistrationRecord): SessionPeerTargetWithModel | undefined {
+    if (record.released || this.#disposed || record.messaging === undefined || !record.messagingSupported
+      || record.shutdownResult !== undefined) return undefined;
+    const connection = record.active;
+    if (!connection || !connection.authed || connection.destroyed || connection.superseded) return undefined;
+    // Only a tuple this exact connection itself reported proves its conversation.
+    if (record.statusConnection !== connection) return undefined;
+    const session = record.latestNativeSession;
+    if (!session) return undefined;
+    const sessionId = session.sessionId;
+    const sessionEpoch = session.epoch;
+    const current = (): boolean => !record.released && !this.#disposed && record.messagingSupported
+      && record.shutdownResult === undefined && record.active === connection && record.statusConnection === connection
+      && connection.authed
+      && !connection.destroyed && !connection.superseded
+      && record.latestNativeSession?.sessionId === sessionId && record.latestNativeSession.epoch === sessionEpoch;
+    return Object.freeze({
+      conversationId: sessionId,
+      harness: "pi" as const,
+      get available(): boolean {
+        return current() && record.latestHumanInput === "clear";
+      },
+      get sessionName(): string | undefined {
+        return current() ? record.explicitSessionName : undefined;
+      },
+      get model(): string | null {
+        return current() ? record.latestModel : null;
+      },
+      current,
+      deliver: (envelope: SessionPeerEnvelope, signal: AbortSignal): Promise<SessionPeerResult> =>
+        this.#deliverPeer(record, connection, sessionId, sessionEpoch, current, envelope, signal),
+    });
+  }
+
+  /**
+   * Sends one envelope to the exact conversation a target was issued for. Before
+   * the write every failure is a definite `unavailable` (or `refused` for an
+   * invalid envelope); after the write a deadline, cancellation, disconnect,
+   * release, or disposal is `unknown`, because the child may already have
+   * handed the message to Pi. Nothing is ever retried or replayed.
+   */
+  #deliverPeer(
+    record: RegistrationRecord,
+    connection: ConnectionState,
+    expectedSessionId: string,
+    expectedSessionEpoch: number,
+    current: () => boolean,
+    envelope: SessionPeerEnvelope,
+    signal: AbortSignal | undefined,
+  ): Promise<SessionPeerResult> {
+    try {
+      if (signal?.aborted) return Promise.resolve("unavailable");
+    } catch {
+      return Promise.resolve("unavailable");
+    }
+    if (!current()) return Promise.resolve("unavailable");
+    // Snapshot the caller's object once, then validate the snapshot, so a
+    // getter cannot present one value to validation and another to the wire.
+    let copy: unknown;
+    try {
+      copy = JSON.parse(JSON.stringify(envelope));
+    } catch {
+      return Promise.resolve("refused");
+    }
+    if (!isSessionPeerEnvelope(copy)) return Promise.resolve("refused");
+    if (record.pendingPeerDeliveries.size >= MAX_PENDING_PEER_DELIVERIES) return Promise.resolve("unavailable");
+    const request: SessionHostPeerDeliverRequest = {
+      version: PROTOCOL_VERSION,
+      type: "peer_deliver_request",
+      instanceId: record.instanceId,
+      generation: this.generation,
+      token: record.token,
+      requestId: randomUUID(),
+      expectedSessionId,
+      expectedSessionEpoch,
+      envelope: copy,
+    };
+    let frame: string;
+    try {
+      frame = encodeFrame(request);
+    } catch {
+      return Promise.resolve("refused"); // Over the transport bound: never sent.
+    }
+    return new Promise<SessionPeerResult>((resolve) => {
+      let pending!: PendingPeerDelivery;
+      const timer = setTimeout(
+        () => this.#settlePeerDelivery(record, pending, "unknown"),
+        peerTimeoutMsForTests ?? SESSION_PEER_TIMEOUT_MS,
+      );
+      timer.unref?.();
+      const abortListener = signal ? () => this.#settlePeerDelivery(record, pending, "unknown") : undefined;
+      pending = { request, connection, timer, resolve, signal, abortListener };
+      record.pendingPeerDeliveries.set(request.requestId, pending);
+      try {
+        if (signal && abortListener) signal.addEventListener("abort", abortListener, { once: true });
+      } catch {
+        this.#settlePeerDelivery(record, pending, "unavailable");
+        return;
+      }
+      const written = this.#writePeerBytes(connection, frame);
+      if (written === "over-cap") {
+        // The child is not draining: refuse this delivery unwritten, keep the channel.
+        this.#settlePeerDelivery(record, pending, "unavailable");
+      } else if (written === "failed") {
+        this.#settlePeerDelivery(record, pending, "unavailable");
+        this.#destroyConnection(connection);
+      }
+    });
+  }
+
+  #settlePeerDelivery(record: RegistrationRecord, pending: PendingPeerDelivery, result: SessionPeerResult): void {
+    const requestId = pending.request.requestId;
+    if (record.pendingPeerDeliveries.get(requestId) !== pending) return;
+    record.pendingPeerDeliveries.delete(requestId);
+    clearTimeout(pending.timer);
+    try {
+      if (pending.signal && pending.abortListener) pending.signal.removeEventListener("abort", pending.abortListener);
+    } catch {
+      // A foreign signal cannot affect the transport.
+    }
+    record.completedPeerDeliveryIds.add(requestId);
+    while (record.completedPeerDeliveryIds.size > MAX_COMPLETED_PEER_DELIVERY_IDS) {
+      const oldest = record.completedPeerDeliveryIds.values().next().value as string | undefined;
+      if (oldest === undefined) break;
+      record.completedPeerDeliveryIds.delete(oldest);
+    }
+    try {
+      pending.resolve(result);
+    } catch {
+      // A consumer's Promise machinery is outside the transport contract.
+    }
+  }
+
+  #onPeerDeliverResult(conn: ConnectionState, result: SessionHostPeerDeliverResult): void {
+    const record = conn.registration;
+    if (!record || !conn.authed || conn.superseded || record.released || record.active !== conn
+      || !record.messagingSupported) {
+      this.#destroyConnection(conn);
+      return;
+    }
+    if (!timingSafeTextEqual(result.instanceId, record.instanceId)
+      || !timingSafeTextEqual(result.generation, this.generation)) {
+      this.#destroyConnection(conn);
+      return;
+    }
+    const pending = record.pendingPeerDeliveries.get(result.requestId);
+    if (!pending) {
+      // A late reply after a deadline or cancellation is ignored; an unknown id is a violation.
+      if (record.completedPeerDeliveryIds.has(result.requestId)) return;
+      this.#destroyConnection(conn);
+      return;
+    }
+    if (pending.connection !== conn
+      || result.expectedSessionId !== pending.request.expectedSessionId
+      || result.expectedSessionEpoch !== pending.request.expectedSessionEpoch) {
+      this.#settlePeerDelivery(record, pending, "unknown");
+      this.#destroyConnection(conn);
+      return;
+    }
+    this.#settlePeerDelivery(record, pending, result.result);
+  }
+
+  /**
+   * One authenticated child-originated listing or send. The registration's
+   * messaging grant and the sender's exact current conversation are checked
+   * before the client is invoked once; the reply is validated and written
+   * directly (never through the four-frame control queue).
+   */
+  #onPeerRequest(conn: ConnectionState, request: SessionHostPeerListRequest | SessionHostPeerSendRequest): void {
+    const record = conn.registration;
+    if (!record || !conn.authed || conn.superseded || conn.destroyed || record.released || record.active !== conn) {
+      this.#destroyConnection(conn);
+      return;
+    }
+    if (!timingSafeTextEqual(request.instanceId, record.instanceId)
+      || !timingSafeTextEqual(request.generation, this.generation)
+      || !timingSafeTextEqual(request.token, record.token)) {
+      this.#destroyConnection(conn);
+      return;
+    }
+    // A reused request id is never coalesced or replayed: a send must never run twice.
+    if (record.pendingPeerRequests.has(request.requestId) || record.completedPeerRequestIds.has(request.requestId)) {
+      this.#destroyConnection(conn);
+      return;
+    }
+    const kind = request.type === "peer_list_request" ? "list" : "send";
+    const answer = (result: "unavailable" | "refused"): void => {
+      this.#rememberPeerRequest(record, request.requestId);
+      this.#sendPeerReply(record, conn, request.requestId, kind,
+        kind === "list" ? { outcome: result, peers: [] } : result);
+    };
+    const messaging = record.messaging;
+    if (messaging === undefined) {
+      answer("refused"); // No grant: a definite refusal, never a silent drop.
+      return;
+    }
+    if (record.shutdownResult !== undefined) {
+      answer("unavailable"); // A stopping registration originates no more messages.
+      return;
+    }
+    const session = record.latestNativeSession;
+    if (!session || record.statusConnection !== conn) {
+      // No tuple, or one reported by another (replaced) connection: unproven.
+      answer("unavailable");
+      return;
+    }
+    if (session.sessionId !== request.senderSessionId || session.epoch !== request.senderSessionEpoch) {
+      answer("refused"); // Not the conversation this host currently proves for the registration.
+      return;
+    }
+    if (record.pendingPeerRequests.size >= MAX_PENDING_PEER_REQUESTS
+      || record.peerClientWork >= MAX_PENDING_PEER_REQUESTS) {
+      answer("unavailable"); // Unsettled client work still occupies its slot.
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      const current = record.pendingPeerRequests.get(request.requestId);
+      // A send whose client is still running may yet deliver: unknown, never unavailable.
+      if (current) this.#settlePeerRequest(record, current, kind === "list" ? undefined : "unknown");
+    }, peerTimeoutMsForTests ?? SESSION_PEER_TIMEOUT_MS);
+    timer.unref?.();
+    const pending: PendingPeerRequest = { requestId: request.requestId, kind, connection: conn, controller, timer };
+    record.pendingPeerRequests.set(request.requestId, pending);
+    const send = request.type === "peer_send_request"
+      ? { hostId: request.send.hostId, sessionId: request.send.sessionId, message: request.send.message }
+      : undefined;
+    // The admission slot is held until the client's own promise settles, even
+    // after the reply deadline, cancellation, disconnect, or release.
+    record.peerClientWork += 1;
+    void (async () => {
+      let value: unknown;
+      try {
+        value = send === undefined
+          ? await messaging.peers(controller.signal)
+          : await messaging.send(send, controller.signal);
+      } catch {
+        value = kind === "list" ? undefined : "unknown";
+      } finally {
+        record.peerClientWork -= 1;
+      }
+      this.#settlePeerRequest(record, pending, value);
+    })();
+  }
+
+  #rememberPeerRequest(record: RegistrationRecord, requestId: string): void {
+    record.completedPeerRequestIds.add(requestId);
+    while (record.completedPeerRequestIds.size > MAX_COMPLETED_PEER_REQUEST_IDS) {
+      const oldest = record.completedPeerRequestIds.values().next().value as string | undefined;
+      if (oldest === undefined) break;
+      record.completedPeerRequestIds.delete(oldest);
+    }
+  }
+
+  #settlePeerRequest(record: RegistrationRecord, pending: PendingPeerRequest, value: unknown): void {
+    if (record.pendingPeerRequests.get(pending.requestId) !== pending) return;
+    record.pendingPeerRequests.delete(pending.requestId);
+    clearTimeout(pending.timer);
+    abortQuietly(pending.controller);
+    this.#rememberPeerRequest(record, pending.requestId);
+    let reply: SessionPeerListing | SessionPeerResult;
+    if (pending.kind === "list") {
+      let valid = false;
+      try {
+        valid = isSessionPeerListing(value);
+      } catch {
+        valid = false;
+      }
+      reply = valid ? value as SessionPeerListing : { outcome: "unavailable", peers: [] };
+    } else {
+      // A malformed answer from a client that may have delivered is unknown.
+      reply = isSessionPeerResult(value) ? value : "unknown";
+    }
+    this.#sendPeerReply(record, pending.connection, pending.requestId, pending.kind, reply);
+  }
+
+  #sendPeerReply(
+    record: RegistrationRecord,
+    connection: ConnectionState,
+    requestId: string,
+    kind: "list" | "send",
+    reply: SessionPeerListing | SessionPeerResult,
+  ): void {
+    if (connection.destroyed || connection.superseded || !connection.authed
+      || record.released || this.#disposed || record.active !== connection) return;
+    const limit = peerOutboundLimitForTests ?? MAX_PEER_PENDING_OUTBOUND_BYTES;
+    let batch: string;
+    try {
+      const identity = { instanceId: record.instanceId, generation: this.generation, token: record.token, requestId };
+      if (kind === "list") {
+        batch = encodeSessionPeerListFrames(identity, reply).join("");
+        // A listing larger than the outbound bound on its own is never buffered.
+        if (Buffer.byteLength(batch, "utf8") > limit) {
+          batch = encodeSessionPeerListFrames(identity, { outcome: "unavailable", peers: [] }).join("");
+        }
+      } else {
+        const frame: SessionHostPeerSendResult = {
+          version: PROTOCOL_VERSION,
+          type: "peer_send_result",
+          ...identity,
+          result: reply as SessionPeerResult,
+        };
+        batch = encodeFrame(frame);
+      }
+    } catch {
+      this.#destroyConnection(connection);
+      return;
+    }
+    // A child that does not drain its replies is retired rather than buffered without bound.
+    if (this.#writePeerBytes(connection, batch) !== "written") this.#destroyConnection(connection);
+  }
+
+  /**
+   * Stops waiting on every messaging operation of a lost connection (or of the
+   * whole registration): child requests are aborted without a reply, and
+   * written deliveries settle `unknown` because the child may have acted.
+   */
+  #abandonPeerOperations(record: RegistrationRecord, connection?: ConnectionState): void {
+    for (const pending of [...record.pendingPeerRequests.values()]) {
+      if (connection !== undefined && pending.connection !== connection) continue;
+      record.pendingPeerRequests.delete(pending.requestId);
+      clearTimeout(pending.timer);
+      abortQuietly(pending.controller);
+      this.#rememberPeerRequest(record, pending.requestId);
+    }
+    for (const pending of [...record.pendingPeerDeliveries.values()]) {
+      if (connection !== undefined && pending.connection !== connection) continue;
+      this.#settlePeerDelivery(record, pending, "unknown");
+    }
+  }
+
   #rememberSpawnResult(
     record: RegistrationRecord,
     requestId: string,
@@ -4193,7 +4721,8 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       instanceId: record.instanceId,
       generation: this.generation,
       requestId,
-      outcome,
+      outcome: sessionSpawnOutcomeKind(outcome),
+      ...(typeof outcome === "object" ? { address: { hostId: outcome.address.hostId, sessionId: outcome.address.sessionId } } : {}),
     };
     try {
       this.#queueRenameFrame(connection, encodeFrame(ack));
@@ -4215,6 +4744,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     // request; a genuinely newer complete snapshot is still applied.
     if (!pending || pending.request.requestId !== result.requestId) {
       if (completed) {
+        // A late reply counts only on the socket the request was sent to: a
+        // replacement connection can never adopt another socket's census.
+        if (completed.connectionId !== conn.connectionId) return;
         // A timed-out request may still produce one late COMPLETE reply. It is
         // applied only when it is a genuinely newer, exact-session snapshot;
         // stale sessions/incarnations and non-complete outcomes are ignored.
@@ -4233,6 +4765,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
           const status = result.status!;
           record.lastSequence = status.sequence;
           record.latestNativeSession = status.nativeSession ?? null;
+          this.#observePeerStatus(record, status, conn);
           record.completedActivityRequests.delete(result.requestId);
           try {
             record.handlers.onStatus(status);
@@ -4281,6 +4814,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     // current snapshot from the other.
     record.lastSequence = status.sequence;
     record.latestNativeSession = status.nativeSession ?? null;
+    this.#observePeerStatus(record, status, conn);
     try {
       record.handlers.onStatus(status);
     } catch {
@@ -4507,6 +5041,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     }
     for (const pending of [...record.pendingSpawns.values()]) this.#settleSpawn(record, pending, "unknown");
     this.#abandonHostsRequests(record);
+    this.#abandonPeerOperations(record);
     this.#removePayloadNamespace(record);
     record.active = undefined;
     this.#registrations.delete(record.instanceId);

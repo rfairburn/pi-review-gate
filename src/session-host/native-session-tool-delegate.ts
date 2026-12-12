@@ -1,6 +1,7 @@
 /**
  * #682: native MCP lane delegate for the canonical SessionHosts and
- * SessionSpawn tools.
+ * SessionSpawn tools, and (#1020) the canonical SessionPeers and SessionSend
+ * tools when the resolved capability carries the host's live messaging client.
  *
  * It is an ADAPTER, not an engine. A native MCP `tools/list` or `tools/call`
  * reaches it only after `InstanceManager` proved the call's
@@ -24,7 +25,8 @@
  * Lane freshness. Each list and call resolves the capability afresh under the
  * current proof. The capability the canonical definition binds is a fenced
  * view: it re-proves the lane immediately before invoking the real
- * `spawn`/`inspectHosts`, so a stale or revoked lane never reaches the
+ * `spawn`/`inspectHosts`/`messaging.peers`/`messaging.send`, so a stale or
+ * revoked lane never reaches the
  * capability. The call's own `signal` (client cancellation or lane revocation)
  * is passed unchanged to the canonical handler and so to the capability. That
  * is a request to stop, NOT a rollback: a launch the capability already sent
@@ -35,10 +37,14 @@
  * selector, an unavailable SessionHosts inspection) is forwarded as an MCP
  * `isError` result with the canonical text. A capability that throws or
  * rejects, and a stale lane, reject instead, which the MCP transport answers
- * with its fixed "effects unknown" failure and never retries.
+ * with its fixed "effects unknown" failure and never retries. The canonical
+ * SessionPeers/SessionSend handlers themselves settle a messaging client that
+ * throws or rejects as their contract outcome (`unavailable` listing, `unknown`
+ * send), exactly as on Pi; a stale lane still rejects after the handler
+ * returns, so such a result is never forwarded.
  *
- * Ordering. The canonical SessionSpawn definition is `executionMode:
- * "sequential"`, which Pi honors per session; here calls of a sequential tool
+ * Ordering. The canonical SessionSpawn and SessionSend definitions are
+ * `executionMode: "sequential"`, which Pi honors per session; here calls of a sequential tool
  * are serialized per exact lane run. A queued call that is cancelled or whose
  * lane falls never reaches the capability, and a queued call resolves its
  * capability afresh when its turn arrives: if the host no longer supplies one,
@@ -47,6 +53,15 @@
 import { sessionHostsToolDefinition, type SessionHostsToolDefinition, SESSION_HOSTS_TOOL_NAME } from "./hosts-tool";
 import { sessionSpawnToolDefinition, type SessionSpawnToolDefinition, SESSION_SPAWN_TOOL_NAME } from "./spawn-tool";
 import type { SessionHostSpawnCapability } from "./spawn-capability";
+import type { SessionPeerClient, SessionPeerListing, SessionPeerResult, SessionPeerSend } from "./session-peer";
+import {
+  sessionPeersToolDefinition,
+  sessionSendToolDefinition,
+  SESSION_PEERS_TOOL_NAME,
+  SESSION_SEND_TOOL_NAME,
+  type SessionPeersToolDefinition,
+  type SessionSendToolDefinition,
+} from "./session-peer-tools";
 import type { NativeMcpLaneContext, NativeMcpLaneDelegate, NativeMcpLaneRunScope, NativeMcpLaneToolCall } from "./instances";
 import type { NativeMcpCallToolResult, NativeMcpToolDescriptor } from "./native-mcp-stdio";
 import type { NativeCliBackend } from "./session-backend";
@@ -84,7 +99,19 @@ export interface NativeSessionToolDelegateOptions {
   readonly resolveHost?: NativeSessionToolHostResolver;
 }
 
-type SessionToolDefinition = SessionHostsToolDefinition | SessionSpawnToolDefinition;
+type SessionToolDefinition =
+  | SessionHostsToolDefinition
+  | SessionSpawnToolDefinition
+  | SessionPeersToolDefinition
+  | SessionSendToolDefinition;
+
+/** Every tool name this delegate may answer; anything else is never handled here. */
+const SESSION_TOOL_NAMES: ReadonlySet<unknown> = new Set([
+  SESSION_HOSTS_TOOL_NAME,
+  SESSION_SPAWN_TOOL_NAME,
+  SESSION_PEERS_TOOL_NAME,
+  SESSION_SEND_TOOL_NAME,
+]);
 
 /** Per-call fence state shared between the fenced capability view and the delegate. */
 interface CallFence {
@@ -128,6 +155,10 @@ export function createNativeSessionToolDelegate(options: NativeSessionToolDelega
     if (hosts !== undefined) tools.push(hosts);
     const spawn = sessionSpawnToolDefinition(capability);
     if (spawn !== undefined) tools.push(spawn);
+    // Peer messaging only with the host-supplied client for exactly this lane.
+    const peers = sessionPeersToolDefinition(capability);
+    const send = sessionSendToolDefinition(capability);
+    if (peers !== undefined && send !== undefined) tools.push(peers, send);
     return tools;
   };
 
@@ -140,7 +171,7 @@ export function createNativeSessionToolDelegate(options: NativeSessionToolDelega
     async callTool(context: NativeMcpLaneContext, call: NativeMcpLaneToolCall): Promise<NativeMcpCallToolResult | undefined> {
       assertCurrent(context);
       const name: unknown = isRecord(call) ? call.name : undefined;
-      if (name !== SESSION_HOSTS_TOOL_NAME && name !== SESSION_SPAWN_TOOL_NAME) return undefined;
+      if (!SESSION_TOOL_NAMES.has(name)) return undefined;
       // Binds the tool under the proof current at this moment: a fresh resolver
       // answer, a fresh fence, and the canonical definition for that answer.
       const bind = (): { definition: SessionToolDefinition; fence: CallFence } | undefined => {
@@ -193,6 +224,9 @@ function fencedCapability(raw: unknown, context: NativeMcpLaneContext, fence: Ca
   let createWorkspace: unknown;
   let spawn: unknown;
   let inspectHosts: unknown;
+  let messaging: unknown;
+  let peers: unknown;
+  let send: unknown;
   try {
     if (!isRecord(raw)) throw new Error(INVALID_SCOPE);
     const owner: unknown = raw.owner;
@@ -211,13 +245,20 @@ function fencedCapability(raw: unknown, context: NativeMcpLaneContext, fence: Ca
     createWorkspace = real.createWorkspace;
     spawn = real.spawn;
     inspectHosts = real.inspectHosts;
+    messaging = real.messaging;
+    if (isRecord(messaging)) {
+      peers = messaging.peers;
+      send = messaging.send;
+    }
   } catch {
     throw new Error(INVALID_SCOPE);
   }
   const spawnMethod = spawn;
   const inspectMethod = inspectHosts;
+  const peersMethod = peers;
+  const sendMethod = send;
   if (typeof spawnMethod !== "function") throw new Error(INVALID_SCOPE);
-  const invoke = <T>(method: Function, args: unknown[]): Promise<T> => {
+  const invoke = <T>(method: Function, args: unknown[], receiver: unknown = real): Promise<T> => {
     // Immediately before the effect: a stale lane never reaches the capability.
     if (!isCurrent(context)) {
       fence.withhold = true;
@@ -225,7 +266,7 @@ function fencedCapability(raw: unknown, context: NativeMcpLaneContext, fence: Ca
     }
     let pending: Promise<T>;
     try {
-      pending = Promise.resolve(Reflect.apply(method, real, args) as T | Promise<T>);
+      pending = Promise.resolve(Reflect.apply(method, receiver, args) as T | Promise<T>);
     } catch (error) {
       pending = Promise.reject(error);
     }
@@ -241,6 +282,15 @@ function fencedCapability(raw: unknown, context: NativeMcpLaneContext, fence: Ca
     spawn: (input, signal) => invoke(spawnMethod, [input, signal]),
     ...(typeof inspectMethod === "function"
       ? { inspectHosts: (signal?: AbortSignal) => invoke(inspectMethod, [signal]) }
+      : {}),
+    // Peer messaging only as a complete client; each effect re-proves the lane first.
+    ...(typeof peersMethod === "function" && typeof sendMethod === "function"
+      ? {
+        messaging: Object.freeze({
+          peers: (signal?: AbortSignal) => invoke<SessionPeerListing>(peersMethod, [signal], messaging),
+          send: (input: SessionPeerSend, signal?: AbortSignal) => invoke<SessionPeerResult>(sendMethod, [input, signal], messaging),
+        } satisfies SessionPeerClient),
+      }
       : {}),
   } satisfies SessionHostSpawnCapability);
 }

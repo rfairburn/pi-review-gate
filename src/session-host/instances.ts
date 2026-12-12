@@ -67,6 +67,7 @@ import {
 	isValidNativeSessionFile,
 	isValidRenameName,
 	parseSessionHostsSnapshot,
+	parseSessionSpawnOutcome,
 	type SessionHostNativeSession,
 	type SessionHostsInspection,
 	type SessionHostsSnapshot,
@@ -156,6 +157,7 @@ import {
 	createClaudeWindowsBorrowedInboxSendCapability,
 	isClaudeInboxSupportedCliVersion,
 	proveClaudeInboxDarwinEndpoint,
+	sendClaudeInboxMessage,
 	type ClaudeInboxEndpointIdentity,
 	type ClaudeInboxSendCapability,
 } from "./native-claude-inbox-delivery";
@@ -172,6 +174,21 @@ import { createWindowsClaudeDaemonInboxPipeSend } from "./native-windows-claude-
 import type { NativeClaudeInboxCompatibilityOutcome } from "./native-claude-version-probe";
 import { isStableCliVersionAtLeast } from "./native-cli-version-floor";
 import type { NativeSessionToolScope } from "./native-session-tool-delegate";
+import {
+	createNativeSessionPeerTarget,
+	METADATA_ONLY_SESSION_PEER_CLIENT,
+	SESSION_PEER_MCP_TOOL_NAMES,
+	type NativeSessionPeerHumanInput,
+	type NativeSessionPeerSender,
+} from "./native-session-peer";
+import {
+	isSessionPeerEnvelope,
+	isSessionPeerResult,
+	type SessionPeerClient,
+	type SessionPeerEnvelope,
+	type SessionPeerResult,
+	type SessionPeerTarget,
+} from "./session-peer";
 import type { SessionHostSpawnCapability } from "./spawn-capability";
 import { parseSessionSpawnInput } from "./spawn-tool";
 import {
@@ -871,6 +888,16 @@ export interface InstanceStatusHandlers {
 	 * inspection, never an empty listing.
 	 */
 	onSessionHostsRequest?(context: SessionHostsRequestContext): Promise<SessionHostsSnapshot>;
+	/**
+	 * #1020: the host-owned SessionPeers / SessionSend messaging client of this
+	 * exact child registration, present only when the manager was given a
+	 * {@linkcode InstanceManagerOptions.sessionMessaging} factory and the host
+	 * answered for this row. Its methods re-prove this registration's live
+	 * currentness on every use, so a released, replaced, stopped, or exited
+	 * registration's client can do nothing. The broker exposes the Pi-side peer
+	 * tools only beside it; absence is every existing registration.
+	 */
+	messaging?: SessionPeerClient;
 }
 
 export interface InstanceStatusBootstrap {
@@ -898,6 +925,15 @@ export interface InstanceStatusRegistration {
 	shutdown?(options?: { readonly requireIdle?: boolean }): Promise<StatusShutdownResult>;
 	/** Authenticated fresh activity census from this exact live client. */
 	requestActivity?(): Promise<StatusActivityRefreshResult>;
+	/**
+	 * #1020: the current receiving peer target of this exact live registration,
+	 * or `undefined` when the child has none right now. Implemented by the
+	 * broker; {@linkcode InstanceManager.sessionPeerTarget} reads it only for
+	 * the row's current, live, un-stopped registration and returns a
+	 * pass-through that re-proves that fence on every use. Never a view, wire,
+	 * status, or log shape, and never exposed to a tool.
+	 */
+	sessionPeerTarget?(): SessionPeerTarget | undefined;
 	release(): void;
 }
 
@@ -2020,6 +2056,18 @@ export interface InstanceManagerOptions {
 		context: SessionHostsRequestContext,
 		parentStillCurrent: () => boolean,
 	) => Promise<SessionHostsSnapshot>;
+	/**
+	 * #1020: OPTIONAL host-owned factory of the SessionPeers / SessionSend
+	 * messaging client of one row. Supplying it is what lets a Pi registration
+	 * carry {@linkcode InstanceStatusHandlers.messaging} and a native lane
+	 * capability carry `messaging`. The host decides which rows are eligible
+	 * top-level sessions — workers and subagents are permanently excluded — and
+	 * the manager supplies `current`, which re-proves on every use the exact
+	 * live registration (Pi) or the exact in-flight proved lane call (native).
+	 * A factory that throws answers nothing for that row. Absence is every
+	 * existing manager: no Pi messaging and no native peer capability.
+	 */
+	sessionMessaging?: (rowId: string, current: () => boolean) => SessionPeerClient;
 	/** Current hypothetical-visible sidebar title width; captured per row as advisory presentation metadata. */
 	getSidebarTitleColumns?: () => number;
 	/** PTY factory; defaults to the pinned real @lydell/node-pty (lazily loaded). */
@@ -2203,11 +2251,16 @@ export interface NativeCodexCallbackSender {
 	 * One attempt through the landed transport and composer, re-proved at the write
 	 * edge. Never rejects, never retries; `signal` adds the caller's cancellation to
 	 * the lane's own revocation.
+	 * `extraCurrent` is an OPTIONAL caller-private extra fence consulted at every
+	 * pre-write and write-edge proof of one attempt — used by #1020 peer delivery
+	 * to re-prove the row's human-input guard immediately before the write. A
+	 * callback that passes nothing is fenced exactly as before.
 	 */
 	readonly deliver: (request: {
 		readonly clientUserMessageId: string;
 		readonly text: string;
 		readonly signal?: AbortSignal;
+		readonly extraCurrent?: () => boolean;
 	}) => Promise<NativeCodexManagedDeliveryResult>;
 }
 
@@ -2566,6 +2619,20 @@ interface ManagedInstance {
  */
 interface OwnedNativeStatusRun {
 	claudeStatusLinePrepared?: true;
+	/** Raw observer census; never overwritten by the daemon's row projection. */
+	claudeHookPendingInput?: boolean | null;
+	/**
+	 * #1020 review: the daemon's wait observation FOR THE PEER GUARD, kept
+	 * separate from the sidebar projection: a failed or unavailable poll must
+	 * not erase an observed approval wait. Pinned to the exact conversation
+	 * scope and provider root; a positive wait sticks until the daemon itself
+	 * positively clears it (or the scope/root moves).
+	 */
+	claudeDaemonPeerInput?: {
+		readonly scope: OwnedNativeMcpLaneScope;
+		readonly providerId: string;
+		readonly pendingInput: boolean | null;
+	};
 	readonly rowId: string;
 	readonly backend: NativeCliBackend;
 	/** The broker registration issued for THIS launch, or absent if it never armed. */
@@ -2851,6 +2918,14 @@ interface OwnedNativeMcpLaneScope {
 	 */
 	readonly successor?: NativeMcpClearSuccessor;
 	/**
+	 * #1020: a FIRST (pre-clear) scope's one-use correlations for the two peer
+	 * tools only — recorded exactly like a successor's, from this conversation's
+	 * own root `PreToolUse` edges the observer positively accepted, and consumed
+	 * by the matching `tools/call` before the delegate. Absent means none; every
+	 * other tool's first-scope admission is unchanged.
+	 */
+	firstScope?: Map<string, NativeMcpClearCorrelation>;
+	/**
 	 * For a successor scope: the broker's opaque identity of the ONE authenticated
 	 * relay connection that was live across the replacement. The scope is current only
 	 * while that exact connection still is.
@@ -2862,6 +2937,9 @@ interface OwnedNativeMcpLaneScope {
 	 */
 	readonly codexSelection?: number;
 	readonly codexInitialConnection?: string;
+	/** A rebound suspends peer delivery until a root start proves the replacement.
+	 * Object identity fences pending operations even on a later return to the original. */
+	claudePeerTranscript?: { readonly key: string } | null;
 	ended: boolean;
 }
 
@@ -3101,6 +3179,15 @@ interface NativeMcpLaneCallBinding {
 	readonly isCurrent: () => boolean;
 	/** False once the call settled; never true again. */
 	active: boolean;
+	/**
+	 * #1020: whether THIS call carries its backend's root proof — a Codex call
+	 * naming its bound root thread, or a Claude call that consumed the
+	 * correlation of its own accepted root `PreToolUse` (a successor-scope call
+	 * as before, or a first-scope call of one of the two peer tools). Only a
+	 * root-proved call's capability may carry the host's peer messaging client;
+	 * a subagent's or worker's call never has it.
+	 */
+	readonly rootProved: boolean;
 }
 
 /**
@@ -4550,6 +4637,8 @@ export class InstanceManager {
 	readonly #routedSpawnCreateWorkspace: boolean;
 	readonly #routedSpawnOwnHostParentProof: boolean;
 	readonly #onSessionHostsRequest?: InstanceManagerOptions["onSessionHostsRequest"];
+	/** #1020: the host's per-row peer messaging factory, or absent (no peer surface anywhere). */
+	readonly #sessionMessaging?: InstanceManagerOptions["sessionMessaging"];
 	readonly #getSidebarTitleColumns?: () => number;
 	readonly #ptyFactory: PtyFactory;
 	readonly #nativeCliLaunch?: NativeCliLaunch;
@@ -4607,6 +4696,10 @@ export class InstanceManager {
 	readonly #codexCallbackSenders = new WeakMap<OwnedNativeMcpLaneScope, NativeCodexCallbackSender>();
 	readonly #shutdownPlatform: NodeJS.Platform;
 	readonly #records = new Map<string, ManagedInstance>();
+	// A clear ends the address even when Claude reuses both UUID and file.
+	// Remember only the latest salt per cleared provider for this host lifetime,
+	// independently of the scope, row and inbox retired by SessionEnd.
+	readonly #claudePeerClears = new Map<string, string>();
 	/**
 	 * #666: every owned Windows ConPTY reader settlement this manager's default PTY
 	 * factory created. Tracked here rather than only through the rows, so closing a
@@ -4685,6 +4778,10 @@ export class InstanceManager {
 			throw new Error("session-host: onSessionHostsRequest must be a function or absent");
 		}
 		this.#onSessionHostsRequest = options.onSessionHostsRequest;
+		if (options.sessionMessaging !== undefined && typeof options.sessionMessaging !== "function") {
+			throw new Error("session-host: sessionMessaging must be a function or absent");
+		}
+		this.#sessionMessaging = options.sessionMessaging;
 		this.#getSidebarTitleColumns = options.getSidebarTitleColumns;
 		this.#ptyFactory = options.ptyFactory ?? createDefaultPtyFactory();
 		if (options.nativeCliLaunch !== undefined && typeof options.nativeCliLaunch !== "function") {
@@ -6473,6 +6570,11 @@ export class InstanceManager {
 			return nativeStatusRejected("malformed-observation");
 		}
 		const snapshot = read.snapshot;
+		// #1020: keep the RAW hook census on the exact run. The merged row
+		// projection below can overwrite `record.pendingInput` with the daemon's
+		// value; a peer guard must still see a hook question that has not closed.
+		const statusRun = record.nativeStatusRun;
+		if (statusRun?.backend === "claude") statusRun.claudeHookPendingInput = snapshot.pendingInput;
 		record.busy = snapshot.busy ?? record.claudeDaemonForeground?.busy ?? null;
 		record.pendingInput = snapshot.pendingInput ?? record.claudeDaemonForeground?.pendingInput ?? null;
 		record.activeTasks = snapshot.activeTasks;
@@ -6518,6 +6620,9 @@ export class InstanceManager {
 		}
 		record.busy = null;
 		record.pendingInput = null;
+		// The census is no longer being observed: unknown, never a stale clear.
+		const lostRun = record.nativeStatusRun;
+		if (lostRun?.backend === "claude") lostRun.claudeHookPendingInput = null;
 		record.activeTasks = null;
 		record.activeShells = null;
 		record.activity = [];
@@ -6854,13 +6959,17 @@ export class InstanceManager {
 		// provider is allowed to do — and a throwing coordinator can no more disturb the row
 		// than a throwing observer can.
 		this.#noteNativeReviewToolActivity(run, event);
-		// #839: a continuity lane asks for a same-conversation re-confirmation only for
-		// its own provider conversation after an end or on resume. Every other owner
-		// keeps the observer's deduplication, so a POSIX sender is never dropped by a
-		// same-conversation announcement whose endpoint is not yet proved.
+		// #839: an unchanged provider ID can still name a replacement transcript.
+		// Ask the observer to re-prove that start, keeping ordinary same-file
+		// compaction deduplicated. Only its positive verdict below can rebind.
+		const peerPath = event.transcript_path;
+		const previousTranscript = lane?.scope?.claudePeerTranscript;
+		const transcriptUnprovedOrChanged = rootStart !== undefined && previousTranscript !== undefined
+			&& (typeof peerPath !== "string" || peerPath.length === 0
+				|| previousTranscript?.key !== this.#claudePeerTranscriptKey(rootStart.sessionId, peerPath));
 		const reconfirmRootStartIdentity = rootStart !== undefined && continuity !== undefined
 			&& rootStart.sessionId === continuity.providerId
-			&& (continuity.end !== undefined || event.source === "resume");
+			&& (continuity.end !== undefined || event.source === "resume" || event.source === "clear" || transcriptUnprovedOrChanged);
 		// #911 Windows: this dispatch's own root observer verdict. Only an identity the
 		// observer positively emitted, and this manager accepted, for this root hook's
 		// session during this exact dispatch (or its positive root tool verdict) may
@@ -6966,11 +7075,25 @@ export class InstanceManager {
 		// an existing binding stays exactly as it was.
 		if (rootStart !== undefined && inbox !== undefined && dispatch?.acceptedConversationId === rootStart.sessionId
 			&& !inbox.revoked && run.claudeInbox === inbox && run.observer === observer && !run.retired) {
+			const scope = lane?.scope;
+			if (scope && !scope.ended && (continuity?.providerId ?? scope.conversationId) === rootStart.sessionId) {
+				// The clear end retired the old ID. The start may name another ID
+				// that was already used, so independently retire its old address.
+				if (event.source === "clear") this.#claudePeerClears.set(rootStart.sessionId, randomUUID());
+				// Without a transcript path the address lasts only for this proof.
+				const key = typeof peerPath === "string" && peerPath.length > 0
+					? this.#claudePeerTranscriptKey(rootStart.sessionId, peerPath) : randomUUID();
+				if (scope.claudePeerTranscript?.key !== key) scope.claudePeerTranscript = { key };
+			}
 			inbox.pendingRootStart = rootStart;
 			if (continuity === undefined) {
 				this.#dropClaudeInboxBinding(inbox, "root-start-unpaired");
 			}
 		}
+	}
+
+	#claudePeerTranscriptKey(sessionId: string, path: string): string {
+		return createHash("sha256").update(this.#claudePeerClears.get(sessionId) ?? "").update(path).digest("base64url");
 	}
 
 	/** The same direct dispatch for the relay's closed failure reports. */
@@ -7755,7 +7878,7 @@ export class InstanceManager {
 			} catch {
 				return "unknown";
 			}
-			return outcome === "started" || outcome === "failed" || outcome === "unknown" ? outcome : "unknown";
+			return parseSessionSpawnOutcome(outcome) ?? "unknown";
 		};
 
 		const inspect = this.#onSessionHostsRequest;
@@ -7804,10 +7927,21 @@ export class InstanceManager {
 			});
 		};
 
+		// #1020: the host's peer messaging client, offered only for a call that
+		// carries its backend's root proof: a Codex call naming its bound root
+		// thread, or a Claude call that consumed the correlation of its own
+		// accepted root `PreToolUse` (a successor-scope call as before, or a
+		// first-scope call of one of the two peer tools). A subagent's or
+		// worker's call never has it. `callCurrent` is the exact fresh call
+		// fence the host client re-proves on every effect; a factory that
+		// throws answers nothing. Absent messaging leaves the capability
+		// byte-identical to every existing lane.
+		const messaging = this.#peerMessagingFor(binding, callCurrent);
 		const capability: SessionHostSpawnCapability = Object.freeze({
 			titleColumns: this.#sidebarTitleColumnsSnapshot() ?? 0,
 			routing: true,
 			...(this.#routedSpawnCreateWorkspace ? { createWorkspace: true } : {}),
+			...(messaging === undefined ? {} : { messaging }),
 			spawn,
 			...(inspectHosts === undefined ? {} : { inspectHosts }),
 		});
@@ -7821,6 +7955,395 @@ export class InstanceManager {
 			}),
 			capability,
 		});
+	}
+
+	/**
+	 * #1020: the host's peer messaging client for ONE proved lane call, or
+	 * `undefined` — the only path through which {@linkcode
+	 * InstanceManagerOptions.sessionMessaging} reaches a native capability. It
+	 * answers only for a root-proved call (see the capability above), and the
+	 * `current` proof handed to the host re-proves this exact in-flight call on
+	 * every effect, so a settled, revoked, or replaced call's client does
+	 * nothing. A host factory that throws answers nothing; nothing here
+	 * constructs, publishes, or widens a client.
+	 */
+	#peerMessagingFor(
+		binding: NativeMcpLaneCallBinding,
+		callCurrent: () => boolean,
+	): SessionPeerClient | undefined {
+		const host = this.#sessionMessaging;
+		if (host === undefined) {
+			return undefined;
+		}
+		if (binding.rootProved !== true) {
+			// Discovery and unfenced requests still see the two peer tools: the
+			// metadata-only client lists them and refuses everything it is asked
+			// to do. Execution authority exists only beside a root-proved call.
+			return METADATA_ONLY_SESSION_PEER_CLIENT;
+		}
+		try {
+			return host(binding.record.id, callCurrent);
+		} catch {
+			// A host that cannot answer for this row keeps its tools listed and
+			// refuses everything: never a half-built authority.
+			return METADATA_ONLY_SESSION_PEER_CLIENT;
+		}
+	}
+
+	/**
+	 * #1020: the trusted owner-only receiving peer target of one row — or
+	 * `undefined` when the row has no eligible FRESH root right now. Only a
+	 * top-level hosted row answers: a Pi row through its current live
+	 * registration's broker-implemented {@linkcode
+	 * InstanceStatusRegistration.sessionPeerTarget}, and a native CLI row only
+	 * through its lane's CURRENT proved root scope, over a fresh read of the
+	 * row's own host-owned callback sender — never a PTY, never a retry, and
+	 * independently of any previous managed tool call.
+	 *
+	 * Identity. A native target's `conversationId` is the stable native provider
+	 * ROOT id: unchanged across verified resumes, and distinct after a proved
+	 * clear or fork, because the successor scope is a different conversation and
+	 * the old target's fence falls with its scope. Subagents and workers are
+	 * permanently excluded: they are never a row's root scope, a Claude peer
+	 * call additionally needs a consumed root `PreToolUse` correlation, and a
+	 * Codex one must name its bound root thread. A stopped, exited, replaced,
+	 * or disposing row has no target, and a missing or replaced sender makes
+	 * every use of a captured target refuse. The target never travels to a
+	 * tool: only the host's scoped {@linkcode SessionPeerClient} does.
+	 */
+	sessionPeerTarget(instanceId: string): SessionPeerTarget | undefined {
+		const record = this.#records.get(instanceId);
+		if (record === undefined || this.#stopping || this.#disposed) {
+			return undefined;
+		}
+		if (isNativeCliBackend(record.backend)) {
+			return this.#nativeRowSessionPeerTarget(record);
+		}
+		return this.#piRowSessionPeerTarget(record);
+	}
+
+	/**
+	 * #1020: the Pi half of {@linkcode sessionPeerTarget}: a pass-through of
+	 * the CURRENT registration's broker target, fenced on this exact record,
+	 * its exact unreleased registration, and a live un-stopped child. The
+	 * broker's own `current()` is re-proved through the pass-through on every
+	 * use; a malformed or not-current broker answer is no target, and a
+	 * delivery that throws is `unknown`, never retried.
+	 */
+	#piRowSessionPeerTarget(record: ManagedInstance): SessionPeerTarget | undefined {
+		const registration = record.registration;
+		// A Pi row carries no recorded backend or the explicit "pi" backend; only
+		// the native backends are excluded here.
+		if ((record.backend !== undefined && record.backend !== "pi")
+			|| registration === undefined || record.registrationReleased
+			|| record.pty === undefined || record.ptyExited || record.stopAdmissionClosed) {
+			return undefined;
+		}
+		const mint = registration.sessionPeerTarget;
+		if (typeof mint !== "function") {
+			return undefined;
+		}
+		const current = (): boolean => this.#records.get(record.id) === record
+			&& record.registration === registration && !record.registrationReleased
+			&& record.pty !== undefined && !record.ptyExited && !record.stopAdmissionClosed
+			&& !this.#stopping && !this.#disposed;
+		if (!current()) {
+			return undefined;
+		}
+		let raw: unknown;
+		try {
+			raw = mint.call(registration);
+		} catch {
+			return undefined;
+		}
+		if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+			return undefined;
+		}
+		const inner = raw as SessionPeerTarget;
+		if (typeof inner.conversationId !== "string" || inner.conversationId === ""
+			|| inner.harness !== "pi" || typeof inner.current !== "function"
+			|| typeof inner.deliver !== "function") {
+			return undefined;
+		}
+		let innerCurrent = false;
+		try {
+			innerCurrent = inner.current() === true;
+		} catch {
+			innerCurrent = false;
+		}
+		if (!innerCurrent) {
+			return undefined;
+		}
+		return Object.freeze({
+			conversationId: inner.conversationId,
+			get sessionName() { return inner.sessionName; },
+			get model() { return inner.model; },
+			harness: "pi" as const,
+			// The broker's own availability statement is passed through unchanged;
+			// this pass-through never upgrades it.
+			available: inner.available === true,
+			current: (): boolean => {
+				if (!current()) return false;
+				try {
+					return inner.current() === true;
+				} catch {
+					return false;
+				}
+			},
+			deliver: async (envelope: SessionPeerEnvelope, signal: AbortSignal): Promise<SessionPeerResult> => {
+				if (!current()) return "unavailable";
+				if (!isSessionPeerEnvelope(envelope)) return "refused";
+				if (!(signal instanceof AbortSignal) || signal.aborted) return "unavailable";
+				// The broker target's own currentness is re-proved immediately before
+				// the delivery, not only at mint.
+				try {
+					if (inner.current() !== true) return "unavailable";
+				} catch {
+					return "unavailable";
+				}
+				let result: unknown;
+				try {
+					result = await inner.deliver(envelope, signal);
+				} catch {
+					return "unknown";
+				}
+				return isSessionPeerResult(result) ? result : "unknown";
+			},
+		});
+	}
+
+	/**
+	 * #1020: the native half of {@linkcode sessionPeerTarget}. The target is
+	 * minted only from the lane's CURRENT proved root scope, and every use
+	 * re-reads the row's host-owned callback sender fresh: a Claude row
+	 * delivers over its current inbox sender (an unacknowledged inbox write is
+	 * `unknown`, never a claimed acceptance), and a Codex row over its current
+	 * owned callback sender (a provider-accepted steer is `accepted`; nothing
+	 * written is `refused`; an unprovable effect is `unknown`). Before any
+	 * handoff the target re-proves the row fence (stop, exit, replacement) and
+	 * the human-input guard: a positively observed human question — the row's
+	 * pending-input fact for Claude, plus the exact Codex relay's async
+	 * question queue on every write — or an unknown guard refuses with nothing
+	 * written. A busy turn is never a block: busy tools are preserved and the
+	 * transport delivers into the busy turn.
+	 */
+	#nativeRowSessionPeerTarget(record: ManagedInstance): SessionPeerTarget | undefined {
+		const run = record.nativeStatusRun;
+		const lane = run?.mcpLane;
+		if (run === undefined || lane === undefined || run.retired
+			|| record.pty === undefined || record.ptyExited || record.stopAdmissionClosed) {
+			return undefined;
+		}
+		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
+		if (scope === undefined) {
+			return undefined;
+		}
+		const conversationId = scope.conversationId;
+		const current = (): boolean => this.#records.get(record.id) === record
+			&& record.nativeStatusRun === run && !run.retired && lane.revoked !== true
+			&& this.#nativeMcpLaneCurrentScope(record, run, lane) === scope
+			&& record.pty !== undefined && !record.ptyExited && !record.stopAdmissionClosed
+			&& !this.#stopping && !this.#disposed;
+		if (record.backend === "claude") {
+			// #1020 review + live provider evidence: the observer's `pendingInput`
+			// census and the daemon's waiting projection are both firm refusals —
+			// any observed wait on either channel refuses, even where the merged
+			// row projection overwrote one channel with the other's value. But the
+			// live provider (Claude Code 2.1.345, `permissions.ask` + a
+			// PermissionRequest hook, observed under a synthetic model) queues an
+			// inbox frame safely behind an OPEN human decision: the frame neither
+			// answers nor displaces the permission prompt, the file stays absent,
+			// and the model sees the frame only after the human acts. So a row
+			// whose only wait-channel is the hook census is NOT disabled: the
+			// census governs, and an unknown census is still unknown.
+			// The target's identity is the PROVIDER root, not the managed owner's
+			// logical id: a verified continuation fork deliberately keeps the
+			// logical id while the provider id moves, and a peer target must never
+			// follow that move onto the fork's sender.
+			const providerId = lane.claudeContinuity?.providerId ?? conversationId;
+			const transcript = scope.claudePeerTranscript;
+			if (transcript === null) return undefined;
+			// #1020 review: the daemon evidence is the peer-pinned observation,
+			// not the sidebar projection — an unavailable daemon poll must not
+			// erase an observed approval wait; only the daemon's own positive
+			// clear does, and a wait recorded under another scope or provider
+			// root governs nothing here.
+			const humanInput = (): NativeSessionPeerHumanInput => {
+				const daemon = run.claudeDaemonPeerInput;
+				const daemonPending = daemon?.scope === scope && daemon.providerId === providerId
+					? daemon.pendingInput : null;
+				const hookPendingInput = run.claudeHookPendingInput;
+				if (hookPendingInput === true || daemonPending === true) return "pending";
+				if (hookPendingInput === false || daemonPending === false) return "none";
+				return "unknown";
+			};
+			// The raw binding names the exact provider session it was proved for;
+			// the managed accessor adds the continuity live fences (no pending
+			// fork or end, current owner scope). Both must answer for THIS target.
+			if (this.nativeClaudeInboxSender(record.id)?.conversationId !== providerId) {
+				return undefined;
+			}
+			const mintedSender = this.nativeManagedClaudeInboxSender(record.id, conversationId);
+			if (mintedSender === undefined) {
+				return undefined;
+			}
+			const readSender = (): NativeSessionPeerSender | undefined => {
+				// The EXACT sender this target was minted against: a missing, ended,
+				// or replaced binding (a new sender object) answers none, and a
+				// provider root that has moved answers none for the old provider id.
+				const sender = this.nativeManagedClaudeInboxSender(record.id, conversationId);
+				if (sender === undefined || sender !== mintedSender) return undefined;
+				return Object.freeze({
+					conversationId: providerId,
+					isCurrent: (): boolean => sender.isCurrent(),
+					deliver: async ({ text, signal }: {
+						readonly messageId: string;
+						readonly text: string;
+						readonly signal: AbortSignal;
+					}): Promise<SessionPeerResult> => {
+						// The guard is re-read synchronously adjacent to the transport
+						// call, and again — through `preWriteGuard` — immediately before
+						// the socket write, beside the transport's own currency fence:
+						// a wait that opened after either check refuses with nothing
+						// written.
+						if (humanInput() !== "none") return "refused";
+						const result = await sendClaudeInboxMessage(sender.capability, text, {
+							signal,
+							// The peer target's exact fence rides with the human
+							// guard: the underlying inbox capability does not check
+							// the MCP connection or scope a peer target depends on.
+							preWriteGuard: () => claudeCurrent() && humanInput() === "none",
+						});
+						if (result.disposition === "refused") return "refused";
+						// `sent_unconfirmed` and `unknown` are both unacknowledged writes:
+						// the inbox socket never answers, so nothing here claims acceptance.
+						return "unknown";
+					},
+				});
+			};
+			const claudeCurrent = (): boolean => current() && scope.claudePeerTranscript === transcript
+				&& (lane.claudeContinuity?.providerId ?? conversationId) === providerId
+				&& this.nativeClaudeInboxSender(record.id)?.conversationId === providerId
+				&& this.nativeManagedClaudeInboxSender(record.id, conversationId) === mintedSender;
+			return createNativeSessionPeerTarget({
+				conversationId: providerId, harness: "claude", readSender, current: claudeCurrent, humanInput,
+				transcriptKey: transcript?.key,
+			});
+		}
+		// Codex: the owned callback sender's own currentness already fences the
+		// exact ready backend, the bound root facts, and #911's open server
+		// operator-input (approval, elicitation, or tool input) proof; the guard
+		// below adds the relay's async question queue (#1015) at every write.
+		const readSender = (): NativeSessionPeerSender | undefined => {
+			const sender = this.nativeCodexCallbackSender(record.id)
+				?? this.#codexStartupPeerSender(run, lane, scope, current);
+			if (sender === undefined || sender.conversationId !== conversationId) return undefined;
+			return Object.freeze({
+				conversationId: sender.conversationId,
+				isCurrent: (): boolean => sender.isCurrent(),
+				deliver: async ({ messageId, text, signal }: {
+					readonly messageId: string;
+					readonly text: string;
+					readonly signal: AbortSignal;
+				}): Promise<SessionPeerResult> => {
+					// The envelope's own id is the stable submission id: a second attempt
+					// of the same message is refused by the sender's own no-retry guard.
+					// The human-question guard travels as the sender's optional per-
+					// delivery fence, so the relay's async question queue (#1015) is
+					// re-read at the composer's final write edge, not only here.
+					const outcome = await sender.deliver({
+						clientUserMessageId: messageId,
+						text,
+						signal,
+						extraCurrent: () => humanInput() === "none",
+					});
+					if (outcome.route === "precheck-declined") {
+						return outcome.reason === "not-current" ? "unavailable" : "refused";
+					}
+					if (outcome.route === "transport-unavailable") return "unavailable";
+					if (outcome.delivery === "not-delivered") return "refused";
+					return outcome.delivery === "unknown" ? "unknown" : "accepted";
+				},
+			});
+		};
+		const humanInput = (): NativeSessionPeerHumanInput => {
+			if (record.pendingInput === true) return "pending";
+			const facts = lane.ownedBackend?.observationSource?.tuiRootFacts;
+			if (facts === undefined || typeof facts.current !== "function") return "unknown";
+			try {
+				const snapshot = facts.current();
+				if (snapshot.phase === "bound" ? snapshot.rootThreadId !== conversationId
+					: snapshot.phase !== "candidate" || snapshot.candidateThreadId !== conversationId) return "unknown";
+				return snapshot.asyncInput === "none" ? "none"
+					: snapshot.asyncInput === "pending" ? "pending" : "unknown";
+			} catch {
+				return "unknown";
+			}
+		};
+		const target = createNativeSessionPeerTarget({ conversationId, harness: "codex", readSender, current, humanInput });
+		if (target !== undefined) return target;
+
+		// The workspace-validated TUI selection can precede the first turn.
+		// The same selection also survives temporary callback restrictions.
+		// Only publish metadata for this exact live scope and supported backend.
+		// Never promote a captured listing into a sender or a delivery target.
+		const visible = (): boolean => lane.codexContinuity === true && current()
+			&& (this.#nativeMcpDeliveryReceiptHeld(record, run, lane)
+				|| this.#codexCandidateDiscovery(record, run, lane)?.scope === scope);
+		if (!visible()) return undefined;
+		return Object.freeze({
+			conversationId, harness: "codex" as const, discoveryOnly: true as const,
+			current: visible, available: false, deliver: async () => "unavailable" as const,
+		});
+	}
+
+	/**
+	 * A peer can wake a newly opened or explicitly restored Codex row before
+	 * its first human turn. The TUI selection and the live observer must agree
+	 * on that original thread, workspace and generation. The sender is private
+	 * to SessionSend and never arms Watch or binds the general callback lane.
+	 */
+	#codexStartupPeerSender(
+		run: OwnedNativeStatusRun, lane: OwnedNativeMcpLane, scope: OwnedNativeMcpLaneScope, current: () => boolean,
+	): Pick<NativeCodexCallbackSender, "conversationId" | "isCurrent" | "deliver"> | undefined {
+		const resource = lane.ownedBackend;
+		const runId = scope.codexInitialConnection;
+		const threadId = scope.conversationId;
+		if (!this.#nativeCodexCallback || lane.codexContinuity !== true || !resource || !runId
+			|| scope.codexSelection !== 0 || !current()) return undefined;
+		const reader = this.#codexCallbackFacts.get(resource);
+		if (!reader?.peerStartupFacts) return undefined;
+		const readFacts = () => {
+			try {
+				if (!current()) return null;
+				const proof = reader.peerStartupFacts?.();
+				if (!proof || proof.threadId !== threadId || proof.runId !== runId
+					|| !isCodexCallbackSupportedCliVersion(proof.version)) return null;
+				const receipt = this.#codexCallbackVersions.get(run);
+				if (receipt !== undefined ? receipt !== proof.version
+					: !this.#nativeCodexCallbackHandshakeVersion || !this.#codexCallbackHandshakeRuns.has(run)) return null;
+				const activity = proof.activity.state === "initial"
+					? { state: "idle" as const, lastTurnId: null } : proof.activity;
+				if (!this.#codexRecoveredWorkspaceProved(run, resource, threadId, runId, 0, activity.state === "idle")) return null;
+				return { threadId, runId, activity, userStop: "none" as const };
+			} catch {
+				return null;
+			}
+		};
+		const isCurrent = () => readFacts() !== null;
+		if (!isCurrent()) return undefined;
+		return {
+			conversationId: threadId,
+			isCurrent,
+			deliver: ({ clientUserMessageId, text, signal, extraCurrent }) => {
+				const lifetime = signal ? AbortSignal.any([signal, lane.controller.signal]) : lane.controller.signal;
+				return deliverNativeCodexManagedCallback({
+					lease: resource.lease, owned: { threadId, runId }, readFacts,
+					isOwnedRunCurrent: () => !lifetime.aborted && isCurrent() && extraCurrent?.() === true,
+					attestation: { expectedTurnSteer: true }, signal: lifetime, clientUserMessageId, text,
+				});
+			},
+		};
 	}
 
 	/**
@@ -8929,7 +9452,9 @@ export class InstanceManager {
 				if (sessionId !== state.providerId) return false;
 			}
 			if (sessionId === state.providerId) {
-				return state.end === undefined || event.source === "resume" || event.source === "startup";
+				return state.end === undefined || event.source === "resume" || event.source === "startup"
+					|| (state.end.reason === "clear" && event.source === "clear"
+						&& (state.end.relayAt === undefined || event.relayStartedAtMs === undefined || event.relayStartedAtMs >= state.end.relayAt));
 			}
 			if (event.source === "fork") {
 				const transcript = state.transcript;
@@ -8962,6 +9487,7 @@ export class InstanceManager {
 		if (event.hook_event_name === "SessionEnd") {
 			const stamp = event.relayStartedAtMs;
 			if (stamp !== undefined && state.startRelayAt !== undefined && stamp < state.startRelayAt) return false;
+			if (event.reason === "clear" && !lane.scope?.ended) this.#claudePeerClears.set(sessionId, randomUUID());
 			state.end = { reason: event.reason, relayAt: stamp };
 			if (state.windows !== undefined) {
 				// #911 Windows: an end that keeps this owner for a later recovery still ends
@@ -9945,7 +10471,17 @@ export class InstanceManager {
 		// never creates a correlation, and can never later admit a successor call.
 		// That includes a call refused before the first conversation was even proved.
 		const observedKey = call?.toolUseId;
+		// #1020: a first-scope peer-tool call keeps its key until the first-scope
+		// correlation consumes it (which spends it whatever the verdict is);
+		// spending it HERE first would veto the very call its accepted root edge
+		// armed. Every other Claude call's key keeps the existing lane-lifetime
+		// reservation, and a refused peer call's key is spent by that consumption.
+		const firstScopePeerCall = run.backend === "claude" && lane.scope !== undefined
+			&& lane.scope.successor === undefined && lane.clear === undefined
+			&& call !== undefined && typeof call.name === "string"
+			&& SESSION_PEER_MCP_TOOL_NAMES.has(call.name);
 		if (run.backend === "claude" && !lane.revoked && isValidNativeMcpToolUseId(observedKey)
+			&& !firstScopePeerCall
 			&& (lane.scope?.successor === undefined || lane.clear !== undefined)) {
 			this.#spendNativeMcpClearCorrelation(lane, observedKey, lane.clear !== undefined);
 		}
@@ -9970,7 +10506,35 @@ export class InstanceManager {
 			// previous root, a child agent, or a call naming no thread never is.
 			throw new Error("session-host: the native MCP lane refused a Codex call that does not name its bound root thread");
 		}
+		// #1020: the root proof THIS call carries. A Codex call reaching here has
+		// already named its bound root thread (above). A Claude `tools/list` (no
+		// call) carries none — metadata only. In a successor scope reaching here
+		// means the consumption above already admitted the call; in a first
+		// (pre-clear) scope the two peer tools must consume a correlation of this
+		// conversation's own accepted root `PreToolUse` HERE, and a call that
+		// fails it is refused before the delegate. Every other first-scope tool
+		// keeps its unchanged path and simply gets no peer capability.
+		let rootProved = false;
+		if (call !== undefined) {
+			if (run.backend === "codex" || scope.successor !== undefined) {
+				rootProved = true;
+			} else if (typeof call.name === "string" && SESSION_PEER_MCP_TOOL_NAMES.has(call.name)) {
+				rootProved = this.#consumeNativeMcpFirstScopeCorrelation(lane, scope, call);
+				if (!rootProved) {
+					throw new Error("session-host: the native MCP lane refused a peer call without its exact root PreToolUse correlation");
+				}
+			}
+		}
 		const conversationId = scope.conversationId;
+		// #1020: a correlated Claude PEER call is pinned to the provider root it
+		// was authorized under: a verified continuation fork keeps this scope and
+		// the logical owner while the provider id moves, and an in-flight peer
+		// call must not outlive that move. Ordinary managed calls keep their
+		// unchanged logical-owner continuity.
+		const claudePeerProviderId = run.backend === "claude" && typeof call?.name === "string"
+			&& SESSION_PEER_MCP_TOOL_NAMES.has(call.name)
+			? (lane.claudeContinuity?.providerId ?? conversationId) : undefined;
+		const claudePeerTranscript = scope.claudePeerTranscript;
 		const codexResource = lane.codexContinuity === true ? lane.ownedBackend : undefined;
 		const codexConnection = codexResource === undefined ? undefined : nativeCodexRootSelection(codexResource)?.connectionId;
 		// The request, the lane's transport, and this exact conversation scope: any of
@@ -9980,6 +10544,11 @@ export class InstanceManager {
 			: [lane.controller.signal, scope.controller.signal]);
 		const isCurrent = (): boolean =>
 			!combined.aborted && this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope)
+			&& (claudePeerProviderId === undefined || (
+				scope.claudePeerTranscript === claudePeerTranscript
+				&& (lane.claudeContinuity?.providerId ?? conversationId) === claudePeerProviderId
+				&& (lane.claudeContinuity?.forks.size ?? 0) === 0
+				&& this.#nativeMcpLaneCurrentScope(record, run, lane) === scope))
 			&& (codexResource === undefined || (codexConnection !== undefined
 				&& nativeCodexRootSelection(codexResource)?.connectionId === codexConnection));
 		const runScope = this.#nativeMcpLaneRunScope(record, run, lane, scope);
@@ -9993,7 +10562,7 @@ export class InstanceManager {
 			run: runScope,
 		});
 		const binding: NativeMcpLaneCallBinding = {
-			record, run, lane, scope, conversationId, runScope, signal: combined, isCurrent, active: true,
+			record, run, lane, scope, conversationId, runScope, signal: combined, isCurrent, active: true, rootProved,
 		};
 		this.#nativeMcpLaneCalls.set(context, binding);
 		let result: T;
@@ -10117,6 +10686,12 @@ export class InstanceManager {
 		scope.ended = true;
 		lane.conversationEndedAt.set(scope.conversationId, nativeMcpClearNow());
 		this.#clearCallbackDeliveryOfScope(scope);
+		// A buffered predecessor call can still arrive on the same relay.
+		const firstScope = scope.firstScope;
+		scope.firstScope = undefined;
+		for (const toolUseId of firstScope?.keys() ?? []) {
+			this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
+		}
 		const successor = scope.successor;
 		if (successor !== undefined) {
 			const unconsumed = [...successor.pending.keys()];
@@ -10149,8 +10724,12 @@ export class InstanceManager {
 		if (!isStableCliVersionAtLeast(version, NATIVE_MCP_CLAUDE_CLEAR_RECOVERY_MIN_CLI_VERSION)) {
 			return undefined;
 		}
+		let spentAfterEnd = lane.spentToolUseIds.size;
+		for (const toolUseId of scope.firstScope?.keys() ?? []) {
+			if (!lane.spentToolUseIds.has(toolUseId)) spentAfterEnd += 1;
+		}
 		if (lane.retiredConversations.size >= NATIVE_MCP_CLEAR_MAX_CONVERSATIONS
-			|| lane.spentToolUseIds.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS
+			|| spentAfterEnd >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS
 			|| this.#nativeMcpLaneCurrentScope(record, run, lane) !== scope) {
 			// A full history is never forgotten to make room: recovery is refused.
 			return undefined;
@@ -10412,15 +10991,20 @@ export class InstanceManager {
 			this.#invalidateClaudeMcpWindowsWitness(continuity, continuity.windows);
 		}
 		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
-		const successor = scope?.successor;
-		if (scope === undefined || successor === undefined
-			|| (lane.claudeContinuity?.providerId ?? scope.conversationId) !== conversationId) {
+		if (scope === undefined || (lane.claudeContinuity?.providerId ?? scope.conversationId) !== conversationId) {
 			return;
 		}
-		const unconsumed = [...successor.pending.keys()];
-		successor.pending.clear();
+		scope.claudePeerTranscript = null;
+		// #1020: a same-session transcript reset ends the authority of EVERY
+		// unconsumed correlation of this scope — a successor's or a first scope's
+		// alike — because the reset can be discovered by any hook, not only a
+		// `SessionStart`. Each retired key is spent, so a later copy is a replay.
+		const successor = scope.successor;
+		const unconsumed = [...(successor?.pending.keys() ?? []), ...(scope.firstScope?.keys() ?? [])];
+		successor?.pending.clear();
+		scope.firstScope = undefined;
 		for (const toolUseId of unconsumed) {
-			this.#spendNativeMcpClearCorrelation(lane, toolUseId);
+			this.#spendNativeMcpClearCorrelation(lane, toolUseId, successor !== undefined || lane.clear !== undefined);
 		}
 	}
 
@@ -10429,9 +11013,19 @@ export class InstanceManager {
 	 * lane could correlate after a proved clear (#682); `undefined` otherwise.
 	 */
 	#nativeMcpToolDispatchFor(lane: OwnedNativeMcpLane, event: NativeHookEvent): NativeMcpToolDispatch | undefined {
-		if (lane.revoked || lane.scope?.successor === undefined || event.agent_id !== undefined
+		if (lane.revoked || event.agent_id !== undefined
 			|| event.hook_event_name !== "PreToolUse"
 			|| typeof event.session_id !== "string" || typeof event.tool_use_id !== "string" || typeof event.tool_name !== "string") {
+			return undefined;
+		}
+		if (lane.scope?.successor === undefined) {
+			// #1020: a first (pre-clear) scope collects the observer's verdict only
+			// for a root edge naming one of the two peer tools for this server;
+			// every other first-scope hook changes nothing, exactly as before.
+			if (lane.scope !== undefined && lane.clear === undefined
+				&& SESSION_PEER_MCP_TOOL_NAMES.has(this.#nativeMcpClearToolName(event.tool_name) ?? "")) {
+				return { sessionId: event.session_id, toolUseId: event.tool_use_id, toolName: event.tool_name, accepted: false };
+			}
 			return undefined;
 		}
 		return { sessionId: event.session_id, toolUseId: event.tool_use_id, toolName: event.tool_name, accepted: false };
@@ -10470,12 +11064,22 @@ export class InstanceManager {
 		// PreToolUse for this server reserves its key the same way: a veto only.
 		const seenId = event.tool_use_id;
 		const unbound = lane.scope === undefined && lane.clear === undefined;
+		// #1020: a root edge of the LIVE first scope for one of the two peer tools
+		// is that scope's recorder's own input, not a veto: it must stay unspent
+		// until the recorder arms it or spends it. Every other edge (any other
+		// tool, a retired conversation, a pending clear, or a dead scope) keeps
+		// the existing lane-lifetime reservation unchanged.
+		const firstScopePeerEdge = scope !== undefined && !scope.ended && successor === undefined
+			&& lane.clear === undefined && event.agent_id === undefined
+			&& typeof event.session_id === "string" && event.session_id === providerId
+			&& SESSION_PEER_MCP_TOOL_NAMES.has(this.#nativeMcpClearToolName(event.tool_name) ?? "");
 		if (!lane.revoked && event.agent_id === undefined
 			&& (event.hook_event_name === "PreToolUse" || event.hook_event_name === "PostToolUse"
 				|| event.hook_event_name === "PostToolUseFailure")
 			&& typeof event.session_id === "string"
 			&& (lane.retiredConversations.has(event.session_id) || (unbound && event.hook_event_name === "PreToolUse"))
 			&& (successor === undefined || event.session_id !== providerId)
+			&& !firstScopePeerEdge
 			&& isValidNativeMcpToolUseId(seenId) && this.#nativeMcpClearToolName(event.tool_name) !== undefined) {
 			successor?.pending.delete(seenId);
 			this.#spendNativeMcpClearCorrelation(lane, seenId, lane.scope?.successor !== undefined || lane.clear !== undefined);
@@ -10483,6 +11087,12 @@ export class InstanceManager {
 		}
 		if (scope === undefined || successor === undefined
 			|| event.agent_id !== undefined || event.session_id !== providerId) {
+			if (scope !== undefined && successor === undefined && run.backend === "claude") {
+				// #1020: the first (pre-clear) scope keeps one-use correlations ONLY
+				// for the two peer tools, under the same root-only rules a successor
+				// scope applies. Every other tool's pre-clear path is unchanged.
+				this.#noteNativeMcpFirstScopeCorrelationEvent(lane, scope, event, dispatch);
+			}
 			return;
 		}
 		switch (event.hook_event_name) {
@@ -10571,6 +11181,109 @@ export class InstanceManager {
 	}
 
 	/**
+	 * #1020: record or invalidate the FIRST (pre-clear) scope's one-use peer-tool
+	 * correlations from one authenticated Claude hook. Only root events of the
+	 * scope's own conversation count, only the two peer tools are ever recorded,
+	 * and only a `PreToolUse` the observer POSITIVELY accepted during this very
+	 * dispatch arms one — the same rules the successor ledger applies. A repeated
+	 * id invalidates instead; the request's own `Post*` closure, a root
+	 * `UserPromptSubmit` of another prompt, a turn end, and a same-conversation
+	 * restart all retire it. Nothing here admits a call.
+	 */
+	#noteNativeMcpFirstScopeCorrelationEvent(
+		lane: OwnedNativeMcpLane,
+		scope: OwnedNativeMcpLaneScope,
+		event: NativeHookEvent,
+		dispatch: NativeMcpToolDispatch | undefined,
+	): void {
+		if (lane.revoked || event.agent_id !== undefined) {
+			return;
+		}
+		const providerId = lane.claudeContinuity?.providerId ?? scope.conversationId;
+		if (typeof event.session_id !== "string" || event.session_id !== providerId) {
+			return;
+		}
+		switch (event.hook_event_name) {
+			case "PreToolUse": {
+				const toolUseId = event.tool_use_id;
+				const toolName = this.#nativeMcpClearToolName(event.tool_name);
+				if (toolName === undefined || !SESSION_PEER_MCP_TOOL_NAMES.has(toolName)
+					|| !isValidNativeMcpToolUseId(toolUseId)) {
+					return;
+				}
+				// #1020 review: the first scope's spends never revoke the lane —
+				// ordinary MCP tools keep working at the ledger bound. But once a
+				// non-continuity ledger can no longer RECORD a spend, a consumed
+				// key's replay could not be refused either, so nothing is armed.
+				if (lane.claudeContinuity === undefined
+					&& lane.spentToolUseIds.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
+					return;
+				}
+				const pending = scope.firstScope ?? new Map<string, NativeMcpClearCorrelation>();
+				if (this.#nativeMcpKeySpent(lane, toolUseId) || pending.has(toolUseId)) {
+					pending.delete(toolUseId);
+					scope.firstScope = pending;
+					this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
+					return;
+				}
+				if (dispatch === undefined || !dispatch.accepted || dispatch.toolUseId !== toolUseId
+					|| dispatch.sessionId !== providerId || dispatch.toolName !== event.tool_name) {
+					// No positive acceptance: never recorded, and its id is spent, so a
+					// later copy of it is a replay, not a request.
+					this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
+					return;
+				}
+				pending.set(toolUseId, Object.freeze({
+					toolName,
+					promptId: typeof event.prompt_id === "string" ? event.prompt_id : undefined,
+					expiresAt: nativeMcpClearNow() + NATIVE_MCP_CLEAR_CORRELATION_TTL_MS,
+				}));
+				while (pending.size > NATIVE_MCP_CLEAR_MAX_PENDING_CORRELATIONS) {
+					const oldest = pending.keys().next().value as string;
+					pending.delete(oldest);
+					this.#spendNativeMcpClearCorrelation(lane, oldest, false);
+				}
+				scope.firstScope = pending;
+				return;
+			}
+			case "PostToolUse":
+			case "PostToolUseFailure": {
+				const toolUseId = event.tool_use_id;
+				if (isValidNativeMcpToolUseId(toolUseId)
+					&& (scope.firstScope?.delete(toolUseId) === true
+						|| this.#nativeMcpClearToolName(event.tool_name) !== undefined)) {
+					this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
+				}
+				return;
+			}
+			case "UserPromptSubmit": {
+				const promptId = typeof event.prompt_id === "string" ? event.prompt_id : undefined;
+				for (const [toolUseId, entry] of [...(scope.firstScope ?? [])]) {
+					if (promptId === undefined || entry.promptId !== promptId) {
+						scope.firstScope?.delete(toolUseId);
+						this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
+					}
+				}
+				return;
+			}
+			case "SessionStart":
+			case "Stop":
+			case "StopFailure": {
+				// A turn end or a same-conversation restart retires every unconsumed
+				// first-scope correlation, exactly as in a successor scope.
+				const unconsumed = [...(scope.firstScope ?? new Map<string, NativeMcpClearCorrelation>()).keys()];
+				scope.firstScope = undefined;
+				for (const toolUseId of unconsumed) {
+					this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
+				}
+				return;
+			}
+			default:
+				return;
+		}
+	}
+
+	/**
 	 * The bare MCP tool name a Claude `PreToolUse` `tool_name` names for THIS host's
 	 * server (`mcp__<serverName>__<tool>`), or `undefined` for any other tool.
 	 */
@@ -10616,6 +11329,49 @@ export class InstanceManager {
 		}
 		successor.pending.delete(toolUseId);
 		this.#spendNativeMcpClearCorrelation(lane, toolUseId);
+		return !lane.revoked && typeof name === "string" && entry.toolName === name && nativeMcpClearNow() < entry.expiresAt;
+	}
+
+	/**
+	 * #1020: take one FIRST-scope correlation for a peer-tool `tools/call`, under
+	 * exactly the successor rule: the key selects an unconsumed correlation,
+	 * which is spent at once whatever follows, and it admits the call only for
+	 * the exact same tool name before its deadline. A missing, unknown, stale,
+	 * or already-used key is refused and spent, so a refused request can never
+	 * become admissible on replay.
+	 */
+	#consumeNativeMcpFirstScopeCorrelation(
+		lane: OwnedNativeMcpLane,
+		scope: OwnedNativeMcpLaneScope,
+		call: { readonly name: unknown; readonly toolUseId: unknown },
+	): boolean {
+		const { name, toolUseId } = call;
+		if (!isValidNativeMcpToolUseId(toolUseId)) {
+			return false;
+		}
+		const continuity = lane.claudeContinuity;
+		// #1020 review: the spent-key veto applies to BOTH lane types — an
+		// ordinary call spending an armed peer key must retire that key even
+		// without a continuity ledger, and the non-revoking bound stays.
+		if (this.#nativeMcpKeySpent(lane, toolUseId)
+			|| (continuity !== undefined && continuity.spent.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS)) {
+			scope.firstScope?.delete(toolUseId);
+			return false;
+		}
+		// #1020 review: a non-continuity ledger at its bound can no longer record
+		// this key's spend, so replay could not be refused afterwards — refuse the
+		// authorization itself, while ordinary (non-peer) calls keep working.
+		if (continuity === undefined && lane.spentToolUseIds.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
+			scope.firstScope?.delete(toolUseId);
+			return false;
+		}
+		const entry = scope.firstScope?.get(toolUseId);
+		if (entry === undefined) {
+			this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
+			return false;
+		}
+		scope.firstScope?.delete(toolUseId);
+		this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
 		return !lane.revoked && typeof name === "string" && entry.toolName === name && nativeMcpClearNow() < entry.expiresAt;
 	}
 
@@ -11629,7 +12385,12 @@ export class InstanceManager {
 			generation: identity.generation,
 			version,
 			isCurrent,
-			deliver: async (request: { readonly clientUserMessageId: string; readonly text: string; readonly signal?: AbortSignal }) => {
+			deliver: async (request: {
+				readonly clientUserMessageId: string;
+				readonly text: string;
+				readonly signal?: AbortSignal;
+				readonly extraCurrent?: () => boolean;
+			}) => {
 				const signal = request?.signal instanceof AbortSignal
 					? AbortSignal.any([request.signal, lane.controller.signal])
 					: lane.controller.signal;
@@ -11649,6 +12410,18 @@ export class InstanceManager {
 					// incarnation, ready owned backend, receipt, and facts generation.
 					isOwnedRunCurrent: () => {
 						if (signal.aborted || !isCurrent()) return false;
+						// #1020: a caller that supplies the optional per-delivery fence (peer
+						// delivery re-checks the relay's human-question guard here) has it
+						// re-read at this same final write edge; absence changes nothing.
+						if (request?.extraCurrent !== undefined) {
+							let extra = false;
+							try {
+								extra = request.extraCurrent() === true;
+							} catch {
+								extra = false;
+							}
+							if (!extra) return false;
+						}
 						const now = readFacts();
 						return now !== null && now.runId === owned.runId;
 					},
@@ -13259,15 +14032,32 @@ export class InstanceManager {
 			signal: lane.controller.signal,
 			read: async (signal) => {
 				const id = state.providerId;
+				const scope = lane.scope;
 				if (id === undefined || state.end !== undefined || !this.#nativeMcpLaneRunFencesHold(record, run, lane)) {
 					return { state: "unavailable" };
 				}
-				if (route.attached && this.#nativeMcpLiveConnection(lane) === undefined) return { state: "unavailable" };
-				const next = await route.refresh(id, signal);
-				if (route.attached && (signal.aborted || this.#nativeMcpLiveConnection(lane) === undefined)) {
+				let next: Awaited<ReturnType<NativeClaudeHostedRoute["refresh"]>> = undefined;
+				if (!route.attached || this.#nativeMcpLiveConnection(lane) !== undefined) {
+					try { next = await route.refresh(id, signal); } catch { /* unavailable */ }
+				}
+				if (signal.aborted || state.providerId !== id || state.end !== undefined
+					|| lane.scope !== scope || !this.#nativeMcpLaneRunFencesHold(record, run, lane)) {
 					return { state: "unavailable" };
 				}
-				return { state: state.providerId === id && state.end === undefined ? next ?? "unavailable" : "unavailable" };
+				if (route.attached && this.#nativeMcpLiveConnection(lane) === undefined) next = undefined;
+				if (scope !== undefined) {
+					// #1020 review: record the daemon observation for the peer
+					// guard BEFORE the sidebar projection deduplicates it. An
+					// unavailable read never clears a positively observed wait:
+					// only the daemon's own idle/busy answer does.
+					const prior = run.claudeDaemonPeerInput;
+					const observedWait = prior?.scope === scope && prior.providerId === id && prior.pendingInput === true;
+					const pendingInput = next === "waiting" ? true
+						: next === "idle" || next === "busy" ? false
+						: observedWait ? true : null;
+					run.claudeDaemonPeerInput = { scope, providerId: id, pendingInput };
+				}
+				return { state: next ?? "unavailable" };
 			},
 			onStatus: (status) => {
 				if (!this.#nativeMcpLaneRunFencesHold(record, run, lane)) return;
@@ -13401,6 +14191,24 @@ export class InstanceManager {
 						return inspect(record.id, context, parentStillCurrent);
 					},
 				}),
+				// #1020: the host's peer messaging client for this exact registration,
+				// advertised only when this host supplies one. The proof re-evaluates on
+				// every use: this exact record, its exact current registration, a live
+				// unexited child, and no stop or shutdown — so a released or replaced
+				// registration's client can do nothing. A factory that throws answers
+				// nothing for this row; the launch is unchanged.
+				...(this.#sessionMessaging === undefined ? {} : (() => {
+					const host = this.#sessionMessaging;
+					if (host === undefined) return {};
+					const current = this.#parentRegistrationProof(record, registration);
+					let client: SessionPeerClient | undefined;
+					try {
+						client = host(record.id, current);
+					} catch {
+						client = undefined;
+					}
+					return client === undefined ? {} : { messaging: client };
+				})()),
 			});
 			registration.current = handle;
 			record.registration = handle;

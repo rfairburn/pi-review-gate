@@ -991,6 +991,8 @@ export interface NativeCodexTuiRelayLease {
    * no longer follow cannot yield a half-read item either.
    */
   detachMetadataTap(): void;
+  /** Owner-only, payload-free check against this generation's live TUI requests. */
+  peerTurnStartClear?(connectionId: string, threadId: string): boolean;
 }
 
 /** Sanitized relay failure; no provider text, header, or secret is captured. */
@@ -2610,6 +2612,16 @@ class MetadataTap {
       && this.#inFlightClientRequests.size === 0 && this.#inFlightServerRequests.size === 0;
   }
 
+  // This ledger is populated even when automatic review is off. Check every
+  // outstanding start, since a reply to one need not resolve a second one.
+  peerTurnStartClear(threadId: string): boolean {
+    if (!this.#genuineInitializeObserved || this.#inFlightUnbounded) return false;
+    for (const request of this.#pendingTuiRequests.values()) {
+      if (request.origin === "turn-start" && (request.threadId === null || request.threadId === threadId)) return false;
+    }
+    return true;
+  }
+
   #trackInFlight(requests: Set<string>, id: unknown): void {
     if (id === undefined) return;
     const key = idKeyOf(id);
@@ -3581,6 +3593,10 @@ class NativeCodexTuiRelayLeaseImpl implements NativeCodexTuiRelayLease {
     this.#maybeSettle();
   }
 
+  peerTurnStartClear(connectionId: string, threadId: string): boolean {
+    return this.#active?.peerTurnStartClear(connectionId, threadId) === true;
+  }
+
   detachMetadataTap(): void {
     if (!this.#metadataTapEnabled) return;
     this.#metadataTapEnabled = false;
@@ -4257,6 +4273,12 @@ class RelayConnection {
     if (this.#timer === undefined) return;
     clearTimeout(this.#timer);
     this.#timer = undefined;
+  }
+
+  peerTurnStartClear(connectionId: string, threadId: string): boolean {
+    return this.#connectionId === connectionId && this.#phase === "forwarding"
+      && !this.#socketError && !this.#metadataRetired && !this.#metadataLoss
+      && this.#clientScanner?.atFrameBoundary() === true && this.#tap?.peerTurnStartClear(threadId) === true;
   }
 
   /**

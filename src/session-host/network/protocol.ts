@@ -45,6 +45,17 @@ export const PEER_KEY_HEADER = "x-peer-key";
  * lane; it is never a third lane.
  */
 export const ROUTES_SUBPROTOCOL = "pi-peer-routes-v1";
+/**
+ * Opt-in routes transport that additionally carries live peer messaging
+ * (SessionPeers / SessionSend). It is the routes transport with identical
+ * framing and bounds plus the reserved messaging stream. A messaging-capable
+ * client offers `pi-peer-routes-messaging-v1, pi-peer-routes-v1,
+ * pi-peer-app-v1`; a messaging-capable routes host prefers it. Every other
+ * combination (an old peer, a routes-only peer, the Android viewer) negotiates
+ * exactly what it did before. Negotiating it grants nothing: each message still
+ * needs both ends' current opt-in and mutual authorization on the link.
+ */
+export const ROUTES_MESSAGING_SUBPROTOCOL = "pi-peer-routes-messaging-v1";
 /** Route id prefix (uint32 big endian) carried only on a negotiated routes connection. */
 export const ROUTE_PREFIX_BYTES = 4;
 

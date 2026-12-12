@@ -44,6 +44,7 @@ const DEFAULT_SETTINGS = {
 	bidirectionalSyncEnabled: false,
 	relayHostsEnabled: false,
 	allowHostRelay: false,
+	interSessionCommunicationEnabled: false,
 };
 
 function modeOf(target: string): number {

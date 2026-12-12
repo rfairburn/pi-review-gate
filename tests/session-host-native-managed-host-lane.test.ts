@@ -1678,11 +1678,12 @@ test("Main hands the real manager the native lane from host facts and drains its
   assert.deepEqual({ ...sessionTools.startup }, {
     titleColumns: options.getSidebarTitleColumns?.(),
     inspection: typeof options.onSessionHostsRequest === "function" && typeof options.onRoutedSpawnRequest === "function",
+    messaging: typeof options.sessionMessaging === "function",
     createWorkspace: options.routedSpawnCreateWorkspace === true,
   });
   assert.equal(options.routedSpawnOwnHostParentProof, true);
   assert.deepEqual(lane.preProofTools, nativeManagedHostLanePreProofTools(sessionTools.startup));
-  assert.deepEqual(lane.preProofTools?.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SessionHosts", "SessionSpawn"]);
+  assert.deepEqual(lane.preProofTools?.map((tool) => tool.name), ["SubtasksStart", "SubtasksAdd", "SubtasksInspect", "SubtasksContinue", "SubtasksSteer", "SubtasksInterrupt", "SubtasksForceMerge", "SubtasksMarkClean", "SessionHosts", "SessionSpawn", "SessionPeers", "SessionSend"]);
   assert.deepEqual(lane.preProofTools?.slice(0, MANAGED_COUNT), canonicalCatalog());
   assert.equal(input.broker, run.hostBroker);
   assert.equal(input.ownedAgentDir, root.agentDir);

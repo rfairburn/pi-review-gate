@@ -11,6 +11,7 @@ import { extractEnvelopeCandidatePaths } from "./apply-patch/envelope";
 import { expandHomePath } from "./apply-patch/paths";
 import { normalizeApplyPatchPathMarker } from "./apply-patch/tool";
 import { redactBrowserToolInput, redactSensitiveText, redactSensitiveValue } from "./redaction";
+import { isSessionSendToolName, redactSessionPeerToolInput, sessionSendEvidenceOutcome } from "./session-host/session-peer-tools";
 
 export interface EvidenceState {
   nextSequence: number;
@@ -468,6 +469,8 @@ export function recordObservedToolEventEvidence(input: {
   result?: unknown;
   isError?: boolean;
 }): { event: EvidenceEvent; observedPaths: string[] } {
+  // #1020: a SessionSend body is never evidence; only this copy is redacted.
+  input = { ...input, toolInput: redactSessionPeerToolInput(input.toolName, input.toolInput) };
   const boundedInput = boundObservedInput(input.toolInput);
   const inputDetail = detailedToolInput(input.toolName, boundedInput.displayInput, boundedInput.hasGenericData);
   // Generic fields can still overflow the serialized detail cap. Preserve the
@@ -681,6 +684,8 @@ export async function recordToolCallEvidence(input: {
   snapshotOptions: SnapshotOptions;
   exchangeSequence?: number;
 }): Promise<void> {
+  // #1020: a SessionSend body is never evidence; only this copy is redacted.
+  input = { ...input, toolInput: redactSessionPeerToolInput(input.toolName, input.toolInput) };
   const extracted = extractCandidatePaths(input.toolName, input.toolInput);
   const candidatePaths: string[] = [];
 
@@ -716,6 +721,13 @@ export function recordToolResultEvidence(input: {
   isError?: boolean;
   exchangeSequence?: number;
 }): void {
+  input = { ...input, toolInput: redactSessionPeerToolInput(input.toolName, input.toolInput) };
+  // #1020: a SessionSend completion is evidence only as a closed outcome or a
+  // fixed marker: never the raw result event (which carries the call input),
+  // free-form text, or a diagnostic. The error flag is kept as reported.
+  if (isSessionSendToolName(input.toolName)) {
+    input = { ...input, result: sessionSendEvidenceOutcome(input.result, input.isError) };
+  }
   const extracted = extractCandidatePaths(input.toolName, input.toolInput);
   input.state.events.push({
     sequence: input.state.nextSequence++,
@@ -752,6 +764,8 @@ export function projectObservedToolEvidence(input: {
   result?: unknown;
   isError?: boolean;
 }): { event: Omit<EvidenceEvent, "sequence" | "exchangeSequence">; incomplete: boolean } {
+  // #1020: a SessionSend body is never evidence (Pi, Codex, or Claude names).
+  input = { ...input, toolInput: redactSessionPeerToolInput(input.toolName, input.toolInput) };
   const isStart = input.stage === "start";
   const budget: NativeEvidenceBudget = {
     nodes: 1000,

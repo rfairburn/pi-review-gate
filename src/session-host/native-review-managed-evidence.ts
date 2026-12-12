@@ -6,7 +6,8 @@
  * closed set of tools whose payload contract is known. Every other root tool is
  * identity only. This module extends the known set to the tools this project
  * defines and serves on its native MCP lane: the `Subtasks*` family
- * (../execution/tool-names) plus `SessionSpawn` and `SessionHosts`. Because this
+ * (../execution/tool-names) plus `SessionSpawn`, `SessionHosts`, `SessionPeers`,
+ * and `SessionSend`. Because this
  * project owns those schemas, each projection is an explicit field list, never a
  * recursive copy:
  *
@@ -22,6 +23,12 @@
  *   A failed result keeps no text: its diagnostic can carry worker or
  *   executor data, so a failure is its identity and failure outcome only.
  *   `SessionHosts` keeps host ids and kinds from its typed structured content.
+ * - peer messaging (#1020): a `SessionSend` message body is NEVER retained, in
+ *   input or result; its input keeps only the public opaque peer address and a
+ *   fixed withheld marker (the observation is marked incomplete). `SessionPeers`
+ *   keeps the listing outcome and each peer's address, harness, activity, and
+ *   availability, never a peer-reported label or workspace; `SessionSend` keeps
+ *   its contract result only.
  *
  * Text is redacted BEFORE it is clipped, so a clip can never cut a secret into a
  * form the redactor no longer recognizes; the shared projector redacts again.
@@ -37,13 +44,22 @@ import { MAX_OBSERVED_CONTENT_CHARS } from "../evidence";
 import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES } from "../execution/tool-names";
 import { isRecord } from "../record-guard";
 import { redactSensitiveText } from "../redaction";
+import { isSessionPeerHostId, isSessionPeerId } from "./session-peer";
 
 /**
  * Canonical session tool names, restated so this module's dependency closure
  * stays small (the relay is a short-lived hook child). A focused test pins them
- * to `SESSION_SPAWN_TOOL_NAME` and `SESSION_HOSTS_TOOL_NAME`.
+ * to `SESSION_SPAWN_TOOL_NAME`, `SESSION_HOSTS_TOOL_NAME`, and
+ * `SESSION_PEER_TOOL_NAMES`.
  */
-export const CLAUDE_REVIEW_MANAGED_SESSION_TOOLS = Object.freeze(["SessionSpawn", "SessionHosts"] as const);
+export const CLAUDE_REVIEW_MANAGED_SESSION_TOOLS = Object.freeze(["SessionSpawn", "SessionHosts", "SessionPeers", "SessionSend"] as const);
+
+/**
+ * The fixed marker retained in place of a peer message body; the body itself is
+ * never kept. Restated like the names above; a focused test pins it to
+ * `SESSION_SEND_WITHHELD_MESSAGE`, so every evidence path uses one marker.
+ */
+export const CLAUDE_REVIEW_WITHHELD_PEER_MESSAGE = "[peer message body withheld]";
 
 /** Every bare managed tool name this lane projects, in canonical order. */
 export const CLAUDE_REVIEW_MANAGED_TOOLS: readonly string[] = Object.freeze([
@@ -122,6 +138,29 @@ function select(fields: Fields, value: unknown, lost: Lost): Record<string, unkn
 }
 const object = (fields: Fields): Selector => (value, lost) => select(fields, value, lost);
 
+/** A peer message body: never retained, whatever it is; only a fixed marker, and the projection is incomplete. */
+const withheld: Selector = (_value, lost) => {
+  lost();
+  return CLAUDE_REVIEW_WITHHELD_PEER_MESSAGE;
+};
+
+/**
+ * An opaque peer address field: kept only when it is a valid public address
+ * under the shared contract. Anything else (for example a private identifier or
+ * pasted message text in an address field) is dropped and marks the
+ * observation incomplete; it is never copied as free text.
+ */
+const peerHostId: Selector = (value, lost) => {
+  if (isSessionPeerHostId(value)) return value;
+  lost();
+  return undefined;
+};
+const peerSessionId: Selector = (value, lost) => {
+  if (isSessionPeerId(value)) return value;
+  lost();
+  return undefined;
+};
+
 const task = object({ title: text, instructions: text, acceptanceCriteria: list(text), relevantContext: text });
 const ids = { executionId: text, taskId: text };
 const instruction = { instructions: text, instructionId: text };
@@ -149,6 +188,8 @@ const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
   SubtasksMarkClean: {},
   SessionSpawn: { workspace: text, title: text, prompt: text, host: text, kind: text, createWorkspace: boolean },
   SessionHosts: {},
+  SessionPeers: {},
+  SessionSend: { hostId: peerHostId, sessionId: peerSessionId, message: withheld },
 };
 
 /** Bounded canonical input for one managed call; `undefined` only when nothing usable was supplied. */
@@ -226,12 +267,10 @@ function statusSummary(source: string, lost: Lost): { outcome: string; tasks?: {
 }
 
 /**
- * SessionHosts' typed snapshot, from the canonical result's `structuredContent`
- * or from the one JSON document Claude delivers in its place (observed on
- * 2.1.340): kinds and host ids only, never a saved label. The prose text form
- * embeds labels and cannot be projected, so it is uncaptured.
+ * A typed result from the canonical result's `structuredContent`, or from the
+ * one JSON document Claude delivers in its place; `undefined` otherwise.
  */
-function hostsSummary(response: unknown, lost: Lost): Record<string, unknown> | undefined {
+function structuredResult(response: unknown): Record<string, unknown> | undefined {
   let snapshot: unknown;
   if (isRecord(response) && !Array.isArray(response) && Object.hasOwn(response, "structuredContent")) {
     snapshot = response.structuredContent;
@@ -242,7 +281,60 @@ function hostsSummary(response: unknown, lost: Lost): Record<string, unknown> | 
       snapshot = undefined;
     }
   }
-  if (!isRecord(snapshot) || Array.isArray(snapshot)) { lost(); return undefined; }
+  return isRecord(snapshot) && !Array.isArray(snapshot) ? snapshot : undefined;
+}
+
+/** One value of a closed enumeration, or nothing (lost). */
+const oneOf = (values: readonly string[]): Selector => (value, lost) => {
+  if (typeof value === "string" && values.includes(value)) return value;
+  lost();
+  return undefined;
+};
+
+/** The peer fields kept from a SessionPeers listing; labels, model, and workspace are dropped. */
+const PEER_FIELDS: Fields = {
+  hostId: peerHostId,
+  sessionId: peerSessionId,
+  harness: oneOf(["pi", "claude", "codex"]),
+  activity: oneOf(["idle", "busy", "unknown"]),
+  available: boolean,
+};
+
+/** SessionPeers' typed listing: its outcome and each peer's address and state, never a label. */
+function peersSummary(response: unknown, lost: Lost): Record<string, unknown> | undefined {
+  const listing = structuredResult(response);
+  if (listing === undefined) { lost(); return undefined; }
+  return select({
+    outcome: oneOf(["complete", "partial", "unavailable", "refused"]),
+    peers: list((value, onLost) => {
+      if (!isRecord(value) || Array.isArray(value)) { onLost(); return undefined; }
+      const kept: Record<string, unknown> = {};
+      for (const key of Object.keys(value)) {
+        if (Object.hasOwn(PEER_FIELDS, key)) kept[key] = value[key];
+        // A peer-reported label, model, or workspace is never retained.
+        else onLost();
+      }
+      return select(PEER_FIELDS, kept, onLost);
+    }),
+  }, listing, lost);
+}
+
+/** SessionSend's contract result only; its text never carried the message and is not kept. */
+function sendSummary(response: unknown, lost: Lost): Record<string, unknown> | undefined {
+  const outcome = structuredResult(response);
+  if (outcome === undefined) { lost(); return undefined; }
+  return select({ result: oneOf(["accepted", "unavailable", "refused", "unknown"]) }, outcome, lost);
+}
+
+/**
+ * SessionHosts' typed snapshot, from the canonical result's `structuredContent`
+ * or from the one JSON document Claude delivers in its place (observed on
+ * 2.1.340): kinds and host ids only, never a saved label. The prose text form
+ * embeds labels and cannot be projected, so it is uncaptured.
+ */
+function hostsSummary(response: unknown, lost: Lost): Record<string, unknown> | undefined {
+  const snapshot = structuredResult(response);
+  if (snapshot === undefined) { lost(); return undefined; }
   const kinds = list(text);
   return select({
     ownKinds: kinds,
@@ -255,8 +347,9 @@ function hostsSummary(response: unknown, lost: Lost): Record<string, unknown> | 
 }
 
 /**
- * The bounded result of one successful managed call: its status summary, or
- * SessionHosts' typed snapshot. A failure (either form) and any unrecognized
+ * The bounded result of one successful managed call: its status summary,
+ * SessionHosts' typed snapshot, SessionPeers' address listing, or SessionSend's
+ * result. A failure (either form) and any unrecognized
  * shape return `undefined`, which the caller reports as an uncaptured result
  * with the genuine outcome; failure diagnostics are never retained.
  */
@@ -268,6 +361,8 @@ export function projectClaudeManagedToolResult(
 ): Record<string, unknown> | undefined {
   if (isError) { lost(); return undefined; }
   if (tool === "SessionHosts") return hostsSummary(response, lost);
+  if (tool === "SessionPeers") return peersSummary(response, lost);
+  if (tool === "SessionSend") return sendSummary(response, lost);
   const source = responseText(response);
   if (source === undefined || source.length === 0) { lost(); return undefined; }
   return statusSummary(source, lost);

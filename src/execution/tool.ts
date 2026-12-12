@@ -60,6 +60,7 @@ import { GIT_READ_TOOL_NAME } from "../git-read/tool";
 import { isToolCallFingerprint, toolCallFingerprint, type StartLiveness, type SubmittedToolCallFingerprint } from "../tool-call-fingerprint";
 import { SESSION_SPAWN_TOOL_NAME } from "../session-host/spawn-tool";
 import { SESSION_HOSTS_TOOL_NAME } from "../session-host/hosts-tool";
+import { SESSION_PEER_TOOL_NAMES } from "../session-host/session-peer-tools";
 import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES, type ExecutionToolAction } from "./tool-names";
 
 /** Per-call batch bound, independent of worker concurrency and group admission. */
@@ -1821,10 +1822,13 @@ export class ExecutionToolManager {
       : (kind === "inplace"
         ? allowedTools.filter((tool) => tool !== GIT_READ_TOOL_NAME && !tool.startsWith("Subtasks"))
         : allowedTools.filter((tool) => tool !== GIT_READ_TOOL_NAME)))
-      // The hosted parent may have SessionSpawn/SessionHosts, but neither is
-      // ever part of any delegated executor ceiling, including execute/in-place
-      // catalogs: both depend on the parent's own authenticated host capability.
-      .filter((tool) => tool !== SESSION_SPAWN_TOOL_NAME && tool !== SESSION_HOSTS_TOOL_NAME)
+      // The hosted parent may have SessionSpawn/SessionHosts and (#1020)
+      // SessionPeers/SessionSend, but none is ever part of any delegated
+      // executor ceiling, including research, execute, and in-place catalogs:
+      // each depends on the parent's own authenticated host capability, and
+      // peer messaging is permanently reserved for top-level sessions.
+      .filter((tool) => tool !== SESSION_SPAWN_TOOL_NAME && tool !== SESSION_HOSTS_TOOL_NAME
+        && !(SESSION_PEER_TOOL_NAMES as readonly string[]).includes(tool))
       // Issue #434: executor-only denials apply to every NEW execute/in-place
       // ceiling, after the role/ceiling filters and never to research.
       .filter((tool) => kind === "research" || !executorDenied.has(tool));

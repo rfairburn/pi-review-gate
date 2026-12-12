@@ -4,7 +4,8 @@
  * Interrupt, ForceMerge, and MarkClean tools, the canonical one-shot Watch
  * on runs with a current delivery sender, and, when the host
  * supplies its session-tool facts, the canonical SessionHosts and SessionSpawn
- * tools.
+ * tools (and, with the messaging fact and a row scope carrying the host's live
+ * messaging client, the canonical SessionPeers and SessionSend tools, #1020).
  *
  * Composition only; every rule lives in an existing module:
  * - the host's ONE existing broker is the lane registrar
@@ -225,6 +226,7 @@ import { createNativeSessionToolDelegate, type NativeSessionToolHostResolver } f
 import { readPersistedReviewGateSnapshot, type PersistedReviewGateSource } from "./persisted-review-gate-snapshot";
 import { sessionHostStateDir } from "./roster-store";
 import { SESSION_SPAWN_TOOL_NAME, sessionSpawnToolMetadata } from "./spawn-tool";
+import { SESSION_PEER_TOOL_NAMES, sessionPeersToolMetadata, sessionSendToolMetadata } from "./session-peer-tools";
 
 /** The shared actions the native owner serves on its lane (Start, Add, Inspect, Continue, Steer, Interrupt, ForceMerge, and MarkClean only). */
 export const NATIVE_MANAGED_HOST_LANE_ACTIONS: readonly SharedManagedToolAction[] = Object.freeze([
@@ -286,6 +288,13 @@ export interface NativeManagedHostLaneSessionToolFacts {
   readonly inspection: boolean;
   /** The manager receives `routedSpawnCreateWorkspace: true`. */
   readonly createWorkspace: boolean;
+  /**
+   * OPTIONAL (#1020): the manager's scope may carry the host's live peer
+   * messaging client for eligible top-level rows, so SessionPeers and
+   * SessionSend are described early. Absent or false lists neither early; it
+   * never grants, and the proved listing still follows each row's actual scope.
+   */
+  readonly messaging?: boolean;
 }
 
 /**
@@ -453,6 +462,8 @@ export function nativeManagedHostLaneDeliveryTools(): NativeMcpToolDescriptor[] 
  *   The proved listing carries both.
  */
 export function nativeSessionToolPreProofTools(facts: NativeManagedHostLaneSessionToolFacts): NativeMcpToolDescriptor[] {
+  // SessionPeers/SessionSend (#1020) follow, only with the messaging fact; their
+  // early entries likewise carry name, description, and input schema only.
   const tools: NativeMcpToolDescriptor[] = [];
   if (facts.inspection === true) {
     const hosts = sessionHostsToolMetadata();
@@ -470,11 +481,16 @@ export function nativeSessionToolPreProofTools(facts: NativeManagedHostLaneSessi
   if (spawn !== undefined) {
     tools.push({ name: spawn.name, description: spawn.description, inputSchema: structuredClone(spawn.parameters) });
   }
+  if (facts.messaging === true) {
+    for (const metadata of [sessionPeersToolMetadata(), sessionSendToolMetadata()]) {
+      tools.push({ name: metadata.name, description: metadata.description, inputSchema: structuredClone(metadata.parameters) });
+    }
+  }
   return tools;
 }
 
-/** The two session-tool names, routed only to the session-tool delegate. */
-const SESSION_TOOL_NAMES: ReadonlySet<string> = new Set([SESSION_HOSTS_TOOL_NAME, SESSION_SPAWN_TOOL_NAME]);
+/** The session-tool names, routed only to the session-tool delegate. */
+const SESSION_TOOL_NAMES: ReadonlySet<string> = new Set([SESSION_HOSTS_TOOL_NAME, SESSION_SPAWN_TOOL_NAME, ...SESSION_PEER_TOOL_NAMES]);
 
 /** The session-tool wiring bound once, or undefined when absent or invalid (fails closed). */
 function bindSessionTools(value: unknown): NativeManagedHostLaneSessionTools | undefined {
@@ -482,9 +498,13 @@ function bindSessionTools(value: unknown): NativeManagedHostLaneSessionTools | u
     if (typeof value !== "object" || value === null) return undefined;
     const { resolveScope, startup } = value as Partial<NativeManagedHostLaneSessionTools>;
     if (typeof resolveScope !== "function" || typeof startup !== "object" || startup === null) return undefined;
-    const { titleColumns, inspection, createWorkspace } = startup;
+    const { titleColumns, inspection, createWorkspace, messaging } = startup;
     if (typeof titleColumns !== "number" || typeof inspection !== "boolean" || typeof createWorkspace !== "boolean") return undefined;
-    return Object.freeze({ resolveScope, startup: Object.freeze({ titleColumns, inspection, createWorkspace }) });
+    if (messaging !== undefined && typeof messaging !== "boolean") return undefined;
+    return Object.freeze({
+      resolveScope,
+      startup: Object.freeze({ titleColumns, inspection, createWorkspace, ...(messaging === true ? { messaging: true } : {}) }),
+    });
   } catch {
     return undefined;
   }

@@ -58,6 +58,7 @@ import {
 	APP_SUBPROTOCOL,
 	CONTENT_SUBPROTOCOL,
 	GRANT_CAPABILITY,
+	ROUTES_MESSAGING_SUBPROTOCOL,
 	ROUTES_SUBPROTOCOL,
 	GRANT_DIRECTION,
 	PAIRING_PATH,
@@ -205,6 +206,12 @@ export interface PeerHostOptions {
 	 * and every client negotiates the unchanged legacy lanes.
 	 */
 	readonly routes?: boolean;
+	/**
+	 * Additionally negotiate `pi-peer-routes-messaging-v1` when a client offers
+	 * it. Requires `routes: true`. The channel then also has `messaging: true`.
+	 * Default off: such a client negotiates plain routes exactly as before.
+	 */
+	readonly messaging?: boolean;
 	readonly bounds?: Partial<PeerTransportBounds>;
 	readonly onDiagnostic?: PeerDiagnosticSink;
 	/** Test-only fixture injection; see `PeerPairingTestHooks`. */
@@ -388,6 +395,9 @@ export function createPeerHost(options: PeerHostOptions): PeerHost {
 	}
 	if (options.routes !== undefined && typeof options.routes !== "boolean") throw peerError("INVALID_ARGUMENT");
 	const routesEnabled = options.routes === true;
+	if (options.messaging !== undefined && typeof options.messaging !== "boolean") throw peerError("INVALID_ARGUMENT");
+	const messagingEnabled = options.messaging === true;
+	if (messagingEnabled && !routesEnabled) throw peerError("INVALID_ARGUMENT");
 	const bounds = resolvePeerTransportBounds(options.bounds);
 	// Content is opt-in per host instance: the lane only exists when a receiver
 	// was actually supplied for it.
@@ -465,7 +475,11 @@ export function createPeerHost(options: PeerHostOptions): PeerHost {
 				autoPong: false,
 				maxPayload: peerMaxMessageBytes(bounds, true),
 				handleProtocols: (protocols: Set<string>) =>
-					protocols.has(ROUTES_SUBPROTOCOL) ? ROUTES_SUBPROTOCOL : false,
+					messagingEnabled && protocols.has(ROUTES_MESSAGING_SUBPROTOCOL)
+						? ROUTES_MESSAGING_SUBPROTOCOL
+						: protocols.has(ROUTES_SUBPROTOCOL)
+							? ROUTES_SUBPROTOCOL
+							: false,
 				closeTimeout: bounds.closeTimeoutMs,
 			} as WebSocket.ServerOptions & { closeTimeout: number })
 		: null;
@@ -919,7 +933,8 @@ export function createPeerHost(options: PeerHostOptions): PeerHost {
 		// are offered, the legacy lane is the deterministic choice. The opt-in
 		// routes transport is preferred only on a host that enabled it; it is the
 		// `app` lane and passes exactly the same gates.
-		const requestedRoutes = routesEnabled && offered.includes(ROUTES_SUBPROTOCOL);
+		const requestedMessaging = messagingEnabled && offered.includes(ROUTES_MESSAGING_SUBPROTOCOL);
+		const requestedRoutes = routesEnabled && (offered.includes(ROUTES_SUBPROTOCOL) || requestedMessaging);
 		const requestedLane: PeerAppLane | null = requestedRoutes
 			? "app"
 			: offered.includes(APP_SUBPROTOCOL)
@@ -998,13 +1013,15 @@ export function createPeerHost(options: PeerHostOptions): PeerHost {
 					// label, and it must match the lane this request was admitted for.
 					// A routes request must have negotiated exactly the routes protocol, and
 					// a legacy request must never have negotiated it.
-					const negotiatedRoutes = ws.protocol === ROUTES_SUBPROTOCOL;
+					const negotiatedMessaging = ws.protocol === ROUTES_MESSAGING_SUBPROTOCOL;
+					const negotiatedRoutes = ws.protocol === ROUTES_SUBPROTOCOL || negotiatedMessaging;
 					const lane = negotiatedRoutes ? "app" : peerAppLaneForSubprotocol(ws.protocol);
 					const handler = lane === "content" ? options.onContentChannel : options.onAppChannel;
 					if (
 						lane === null ||
 						lane !== requestedLane ||
 						negotiatedRoutes !== requestedRoutes ||
+						negotiatedMessaging !== requestedMessaging ||
 						typeof handler !== "function"
 					) {
 						try {
@@ -1019,6 +1036,7 @@ export function createPeerHost(options: PeerHostOptions): PeerHost {
 						peerKey,
 						lane,
 						...(negotiatedRoutes ? { routes: true } : {}),
+						...(negotiatedMessaging ? { messaging: true } : {}),
 						label: acceptedRecord?.label ?? null,
 						bounds,
 						isServer: true,

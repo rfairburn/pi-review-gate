@@ -88,6 +88,7 @@ import { USER_QUESTION_TOOL_NAME } from "../user-question/tool";
 import { YOU_SHOULD_KNOW_TOOL_NAME } from "../user-question/notice-tool";
 import { SESSION_SPAWN_TOOL_NAME } from "./spawn-tool";
 import { SESSION_HOSTS_TOOL_NAME } from "./hosts-tool";
+import { SESSION_PEER_TOOL_NAMES } from "./session-peer-tools";
 import { resolveNativeSessionSdk } from "./native-session-sdk";
 import { isRecord } from "../record-guard";
 
@@ -166,6 +167,7 @@ export function shippedReviewGateToolNames(): string[] {
     YOU_SHOULD_KNOW_TOOL_NAME,
     SESSION_SPAWN_TOOL_NAME,
     SESSION_HOSTS_TOOL_NAME,
+    ...SESSION_PEER_TOOL_NAMES,
     DEFERRED_TOOL_SEARCH_NAME,
   ];
 }

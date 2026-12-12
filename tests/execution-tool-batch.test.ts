@@ -1321,10 +1321,10 @@ test("codemode absent from the parent ceiling never enters delegated catalogs (#
   }
 });
 
-test("SessionSpawn and SessionHosts are excluded from delegated executor catalogs even when active in the parent", async () => {
+test("SessionSpawn, SessionHosts, SessionPeers, and SessionSend are excluded from delegated executor catalogs even when active in the parent", async () => {
   const { tools, manager } = harness({
     deferredPiTools: false,
-    activeTools: ["read", "bash", "SessionSpawn", "SessionHosts", ...executionToolNames],
+    activeTools: ["read", "bash", "SessionSpawn", "SessionHosts", "SessionPeers", "SessionSend", ...executionToolNames],
   });
   const start = executionTool(tools, "SubtasksStart").execute as ExecuteTool;
   try {
@@ -1344,6 +1344,11 @@ test("SessionSpawn and SessionHosts are excluded from delegated executor catalog
     assert.equal(catalog.initialActiveTools.includes("SessionSpawn"), false);
     assert.equal(catalog.allowedToolCatalog.includes("SessionHosts"), false);
     assert.equal(catalog.initialActiveTools.includes("SessionHosts"), false);
+    // #1020: peer messaging is permanently reserved for top-level sessions.
+    for (const name of ["SessionPeers", "SessionSend"]) {
+      assert.equal(catalog.allowedToolCatalog.includes(name), false, name);
+      assert.equal(catalog.initialActiveTools.includes(name), false, name);
+    }
   } finally {
     await manager.shutdown();
     await manager.detach();

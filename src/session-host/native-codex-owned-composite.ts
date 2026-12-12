@@ -362,6 +362,12 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
     });
     this.#callbackFactsReader = Object.freeze({
       callbackFacts: () => this.#facts.callbackFacts(),
+      peerStartupFacts: () => {
+        // Re-read at admission and immediately before the callback writes.
+        // A TUI turn/start can be pending while the observer still reports idle.
+        const facts = this.#facts.peerStartupFacts();
+        return facts && this.#relay?.peerTurnStartClear?.(facts.runId, facts.threadId) === true ? facts : null;
+      },
       ...(rootToolEvidence === undefined ? {} : {
         reviewTurnSignal: (threadId: string, turnId: string) => this.#facts.reviewTurnSignal(threadId, turnId),
       }),

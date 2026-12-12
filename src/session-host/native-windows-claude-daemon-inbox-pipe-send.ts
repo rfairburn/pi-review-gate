@@ -297,15 +297,18 @@ function attempt(request: Attempt): void {
     }
     let deadline: unknown;
     let callerSignal: unknown;
+    let preWriteGuard: unknown;
     try {
       const budgetInput = budget as ClaudeWindowsBorrowedInboxBudget;
       deadline = budgetInput.expiresAt;
       callerSignal = budgetInput.signal;
+      preWriteGuard = budgetInput.preWriteGuard;
     } catch {
       refused("invalid_options");
       return;
     }
-    if (typeof deadline !== "number" || !Number.isFinite(deadline) || !(callerSignal instanceof AbortSignal)) {
+    if (typeof deadline !== "number" || !Number.isFinite(deadline) || !(callerSignal instanceof AbortSignal)
+      || (preWriteGuard !== undefined && typeof preWriteGuard !== "function")) {
       refused("invalid_options");
       return;
     }
@@ -384,6 +387,20 @@ function attempt(request: Attempt): void {
       if (!current()) {
         refused("not_current");
         return;
+      }
+      // #1020: the caller's guard is re-read at this same write fence — the
+      // pipe connected asynchronously, and an observed human wait that opened
+      // meanwhile refuses here, where the transport still knows no byte was
+      // written. A throwing or non-true guard is never clear.
+      if (preWriteGuard !== undefined) {
+        let clear = false;
+        try {
+          clear = (preWriteGuard as () => boolean)() === true;
+        } catch { /* deny */ }
+        if (!clear) {
+          refused("not_current");
+          return;
+        }
       }
       if (!mayContinue()) return;
       write();

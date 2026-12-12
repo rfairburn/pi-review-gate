@@ -179,6 +179,8 @@ class FakeSocket extends Duplex {
   readonly writes: Buffer[] = [];
   holdWrites = false;
   writeSpinMs = 0;
+  /** Counts entry into `end()` — the write path's only `end(payload)` call. */
+  endCalls = 0;
   /** Runs (on the next turn) after the first write reaches the transport. */
   afterFirstWrite: ((socket: FakeSocket) => void) | undefined;
   destroyedByClient = false;
@@ -186,6 +188,12 @@ class FakeSocket extends Duplex {
     super({ allowHalfOpen: false });
   }
   _read(): void {}
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  override end(...args: any[]): this {
+    this.endCalls += 1;
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-argument
+    return super.end(...args);
+  }
   _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
     this.writes.push(chunk);
     if (this.writes.length === 1 && this.afterFirstWrite !== undefined) {
@@ -578,6 +586,27 @@ test("a deadline that expires during synchronous checks or the write is never re
     });
     assert.deepEqual(await sendClaudeInboxMessage(slowFinalCheck, MESSAGE, { deadlineMs: 50 }), { disposition: "refused", reason: "deadline_exceeded" });
     assert.equal(fake.writes.length, 0, "expiry during the final validation stops the write");
+
+    // #1020 review pass 3: the caller's guard is host code too. It returns
+    // true but runs past the deadline on the second guard read after the
+    // capability's final isCurrent(); the recheck after the guard must end
+    // the attempt before any byte is entered.
+    let finalChecks = 0;
+    let readsAfterFinal = 0;
+    const lateGuard = capabilityFor(inbox.path, { isCurrent: () => { finalChecks += 1; return true; } });
+    assert.deepEqual(await sendClaudeInboxMessage(lateGuard, MESSAGE, {
+      deadlineMs: 50,
+      preWriteGuard: () => {
+        if (finalChecks < 2) return true;
+        readsAfterFinal += 1;
+        if (readsAfterFinal >= 2) spin(120);
+        return true;
+      },
+    }), { disposition: "refused", reason: "deadline_exceeded" },
+      "a guard that outruns the deadline is rechecked after it returns");
+    assert.equal(readsAfterFinal, 2, "the post-guard recheck followed the late guard read");
+    assert.equal(fake.endCalls, 0, "the socket never entered end()");
+    assert.equal(fake.writes.length, 0, "no byte was entered");
 
     writeSpinMs = 120;
     const result = await sendClaudeInboxMessage(capabilityFor(inbox.path), MESSAGE, { deadlineMs: 50 });

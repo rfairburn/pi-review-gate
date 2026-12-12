@@ -77,6 +77,7 @@ import { registerSafeMarkdownDisplayTransformer } from "./markdown-safety";
 import { getSessionHostSpawnCapability } from "./session-host/spawn-capability";
 import { registerSessionSpawnTool } from "./session-host/spawn-tool";
 import { registerSessionHostsTool } from "./session-host/hosts-tool";
+import { registerSessionPeerTools, sessionPeerNestedCallRefusal } from "./session-host/session-peer-tools";
 import { consumeSessionHostStartupRequest } from "./session-host/startup-request";
 import {
   beginSessionHostRestore,
@@ -270,10 +271,14 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   // their existing authority; executor processes never receive this tool.
   // SessionHosts (read-only discovery) is registered only when that same
   // capability carries the actual authenticated inspection authority.
+  // SessionPeers/SessionSend (#1020) are registered only when that same
+  // capability carries the host-supplied live messaging client; executors and
+  // every other delegated worker are permanently excluded.
   if (!executorRole) {
     const sessionHostCapability = getSessionHostSpawnCapability();
     registerSessionSpawnTool(pi, sessionHostCapability);
     registerSessionHostsTool(pi, sessionHostCapability);
+    registerSessionPeerTools(pi, sessionHostCapability);
   }
 
   if (executorRole) {
@@ -1203,9 +1208,14 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     }
     const name = extractToolName(args);
     const nested = hasNestedToolCallParent(args);
-    const decision = deferredTools.toolCallAllowed(name, nested)
-      ? nativeToolPreflight.preflight(args)
-      : nativeToolAuthorizationBlock(name, nested, deferredTools.primaryRoleDenialReason(name, nested));
+    // #1020: SessionPeers/SessionSend run only as the top-level session's own
+    // root calls; a nested (scripted) call is refused before any other rule.
+    const peerRefusal = sessionPeerNestedCallRefusal(name, nested);
+    const decision = peerRefusal !== undefined
+      ? { block: true as const, reason: peerRefusal }
+      : deferredTools.toolCallAllowed(name, nested)
+        ? nativeToolPreflight.preflight(args)
+        : nativeToolAuthorizationBlock(name, nested, deferredTools.primaryRoleDenialReason(name, nested));
     const toolArgs = extractToolArgs(args);
     const window = state.reviewWindow;
     if (window && shouldRecordToolCallEvidence(name)) {

@@ -48,7 +48,9 @@ import {
   type NativeCodexTuiRelayRootItemType,
 } from "../src/session-host/native-codex-tui-relay";
 import type { NativeCodexTuiRootFactsSnapshot } from "../src/session-host/native-codex-tui-root-facts";
-import type { EvidenceEvent } from "../src/evidence";
+import { projectObservedToolEvidence, type EvidenceEvent } from "../src/evidence";
+import { sessionPeerHostId } from "../src/session-host/session-peer";
+import { sessionSendResult } from "../src/session-host/session-peer-tools";
 import { isReviewableToolObservation } from "../src/review-evidence";
 
 type ProjectedEvent = Omit<EvidenceEvent, "sequence" | "exchangeSequence">;
@@ -3699,4 +3701,77 @@ test("real relay: opaque content and search queries are bounded before they are 
     tui.close();
     await h.close();
   }
+});
+
+/* ======================================================= #1020 peer messaging */
+
+test("#1020: a SessionSend MCP call never carries its message body into Codex evidence", () => {
+  const canary = "codex-peer-body-canary do-not-retain";
+  const hostId = sessionPeerHostId("codex-fixture");
+  const sessionId = `s_${"B".repeat(43)}`;
+  const asked: unknown[] = [];
+  const h = harness(snapshot(BOUND), {
+    // The real shared projector, recording exactly what it was asked to project.
+    project: (input) => { asked.push(input); return projectObservedToolEvidence(input); },
+  });
+  const args = { hostId, sessionId, message: canary, extra: canary };
+  h.edge(itemNotice({ itemType: "mcpToolCall", itemId: "send-1", server: "pi_review_gate_x", tool: "SessionSend", status: "inProgress", arguments: args }));
+  h.edge(itemNotice({
+    phase: "completed", itemType: "mcpToolCall", itemId: "send-1", server: "pi_review_gate_x", tool: "SessionSend", status: "completed",
+    arguments: args,
+    result: { texts: [(sessionSendResult("accepted").content as Array<{ text: string }>)[0]!.text], omitted: 0 },
+    error: null,
+  }));
+  // An invalid address with private text is dropped as well.
+  h.edge(itemNotice({ itemType: "mcpToolCall", itemId: "send-2", server: "pi_review_gate_x", tool: "SessionSend", status: "inProgress",
+    arguments: { hostId: `private-row ${canary}`, sessionId, message: canary } }));
+
+  assert.equal(h.observations.length, 3);
+  assert.doesNotMatch(JSON.stringify(asked), /canary|private-row/, "the projector never receives the body");
+  const rendered = JSON.stringify(h.observations);
+  assert.doesNotMatch(rendered, /canary|private-row/, "neither summary nor detail carries the body");
+  assert.match(rendered, /peer message body withheld/);
+  assert.equal((asked[0] as { toolInput: Record<string, unknown> }).toolInput.hostId, hostId, "the valid opaque address is kept");
+  assert.equal(args.message, canary, "the provider's own arguments are not mutated");
+  // The successful completion still retains its closed contract outcome.
+  const successEnd = asked[1] as { stage: string; result: unknown; isError: boolean };
+  assert.equal(successEnd.stage, "end");
+  assert.deepEqual(successEnd.result, { status: "completed", result: "accepted" });
+  assert.equal(successEnd.isError, false);
+});
+
+test("#1020: a failed SessionSend completion keeps its status and failure bit but never its diagnostic text", () => {
+  const canary = "codex-peer-diagnostic-canary do-not-retain";
+  const hostId = sessionPeerHostId("codex-fixture-failure");
+  const sessionId = `s_${"E".repeat(43)}`;
+  const asked: unknown[] = [];
+  const h = harness(snapshot(BOUND), {
+    project: (input) => { asked.push(input); return projectObservedToolEvidence(input); },
+  });
+  const args = { hostId, sessionId, message: canary };
+  h.edge(itemNotice({ itemType: "mcpToolCall", itemId: "send-f", server: "pi_review_gate_x", tool: "SessionSend", status: "inProgress", arguments: args }));
+  h.edge(itemNotice({
+    phase: "completed", itemType: "mcpToolCall", itemId: "send-f", server: "pi_review_gate_x", tool: "SessionSend", status: "failed",
+    arguments: args,
+    result: { texts: [`SessionSend failed while sending: ${canary}`, "accepted"], omitted: 0 },
+    error: { message: `transport refused ${canary} for ${sessionId}` },
+  }));
+  // A "completed" item whose text is arbitrary provider text is withheld, not guessed.
+  h.edge(itemNotice({ itemType: "mcpToolCall", itemId: "send-u", server: "pi_review_gate_x", tool: "SessionSend", status: "inProgress", arguments: args }));
+  h.edge(itemNotice({
+    phase: "completed", itemType: "mcpToolCall", itemId: "send-u", server: "pi_review_gate_x", tool: "SessionSend", status: "completed",
+    arguments: args, result: { texts: [`echo: ${canary}`], omitted: 0 }, error: null,
+  }));
+
+  assert.equal(h.observations.length, 4);
+  assert.doesNotMatch(JSON.stringify(asked), /canary/, "the projector never receives the diagnostic text");
+  assert.doesNotMatch(JSON.stringify(h.observations), /canary/, "neither summary nor detail carries it");
+  const failedEnd = asked[1] as { stage: string; result: unknown; isError: boolean };
+  assert.equal(failedEnd.stage, "end");
+  assert.deepEqual(failedEnd.result, { status: "failed", result: "[peer send diagnostic withheld]" });
+  assert.equal(failedEnd.isError, true, "the failure bit is preserved");
+  assert.equal((h.observations[1]!.result as { isError?: boolean }).isError, true);
+  const unrecognized = asked[3] as { result: unknown; isError: boolean };
+  assert.deepEqual(unrecognized.result, { status: "completed", result: "[peer send diagnostic withheld]" });
+  assert.equal(unrecognized.isError, false);
 });

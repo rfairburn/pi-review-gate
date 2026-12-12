@@ -183,6 +183,8 @@ import type {
 import type { PeerByteChannel } from "./channel";
 import type { PeerServerKeyDecision, PeerServerKeyPrompt } from "./gated-agent";
 import { hostname } from "node:os";
+import type { SessionPeerNetwork } from "../session-peer-directory";
+import { sessionPeerHostId, type SessionPeerRequest, type SessionPeerResponse } from "../session-peer";
 import { PeerRoutes, type PeerRoute } from "./peer-routes";
 import { peerKeysEqual, peerKeyFromSpki, type OwnedPeerIdentity, type PeerKey } from "./identity";
 import {
@@ -632,6 +634,7 @@ export interface PeerCoordinatorTestHooks {
 }
 
 export interface PeerCoordinatorOptions {
+	readonly onSessionMessage?: (fromHostId: string, request: SessionPeerRequest, signal: AbortSignal) => Promise<SessionPeerResponse>;
 	/** Canonical Pi agent directory owned by the caller's host lifecycle. */
 	readonly agentDir: string;
 	/** The host's one authoritative inventory source (never a proxy roster). */
@@ -2161,14 +2164,19 @@ class OwnedPeerCoordinator implements
 					return;
 				case "peer-bidirectional-sync":
 				case "peer-relay-hosts":
+				case "peer-inter-session-communication":
 				case "peer-allow-host-relay": {
 					const field = command.type === "peer-bidirectional-sync" ? "bidirectionalSyncEnabled"
-						: command.type === "peer-relay-hosts" ? "relayHostsEnabled" : "allowHostRelay";
+						: command.type === "peer-relay-hosts" ? "relayHostsEnabled"
+						: command.type === "peer-inter-session-communication" ? "interSessionCommunicationEnabled" : "allowHostRelay";
 					if (typeof command.enabled !== "boolean") this.#transientNotice = NOTICE.invalidRequest;
 					else if (!this.#preferences || !this.#networkPolicyAuthorityAvailable()) {
 						this.#transientNotice = NOTICE.preferencesUnavailable;
 					} else {
-						this.#savePreferences({ ...this.#preferences, [field]: command.enabled }, { policyField: field });
+						if (this.#savePreferences({ ...this.#preferences, [field]: command.enabled }, { policyField: field })
+							&& field === "interSessionCommunicationEnabled" && command.enabled) {
+							await this.#ensureIdentity();
+						}
 					}
 					this.#emit();
 					return;
@@ -2215,6 +2223,7 @@ class OwnedPeerCoordinator implements
 	close(): Promise<void> {
 		if (this.#closePromise !== null) return this.#closePromise;
 		this.#closed = true;
+		this.#messaging.abort();
 		// A closing coordinator forwards nothing: the viewer preference is now
 		// effectively Off, which is an actual change for any in-flight admission.
 		this.#noteViewerInputPolicy();
@@ -2372,6 +2381,8 @@ class OwnedPeerCoordinator implements
 
 		try {
 			const preferences = this.#preferences;
+			if (preferences?.interSessionCommunicationEnabled && this.#networkPolicyAuthorityAvailable()) await this.#ensureIdentity();
+			if (this.#closed) return;
 			if (preferences !== null && preferences.hosting.enabled) await this.#restoreListener();
 			// Close may have latched while starting; owned roles are never applied then.
 			if (this.#closed) return;
@@ -2385,6 +2396,7 @@ class OwnedPeerCoordinator implements
 	async #teardown(): Promise<void> {
 		// `close()` already latched `#closed` synchronously before calling this.
 		this.#tearingDown = true;
+		this.#messaging.abort();
 		let confirmed = true;
 
 		// 1. Cancel owned human decisions (key approvals and pending incoming
@@ -2630,6 +2642,7 @@ class OwnedPeerCoordinator implements
 		try {
 			hostInstance = createPeerHost({
 				routes: true,
+				messaging: true,
 				identity,
 				// The transport answers a receiving-side write failure with its own
 				// fixed pairing failure, so the ORIGINAL refusal's sanitized diagnostic
@@ -2976,6 +2989,31 @@ class OwnedPeerCoordinator implements
 	// unrelated snapshot must not start a loop of open/refuse attempts.
 	readonly #failedRoutes = new WeakSet<PeerRoute>();
 
+	#messaging = new AbortController();
+
+	readSessionMessaging(): SessionPeerNetwork | undefined {
+		if (!this.#networkPolicyAuthorityAvailable() || !this.#preferences?.interSessionCommunicationEnabled) return;
+		const key = this.#currentIdentity()?.key;
+		if (!key) return;
+		const { signal } = this.#messaging;
+		const current = () => !signal.aborted && this.#networkPolicyAuthorityAvailable()
+			&& this.#preferences?.interSessionCommunicationEnabled === true && this.#currentIdentity()?.key.keyId === key.keyId;
+		const hosts = () => current() ? this.#routes?.messagingHosts() ?? [] : [];
+		return {
+			hostId: sessionPeerHostId(key.keyId), hostName: machineLabel(), signal, hosts,
+			destination: selector => {
+				const owner = this.#ownerRuntime(selector);
+				const remote = owner && this.#ownerKey(owner);
+				const id = remote && sessionPeerHostId(remote.keyId);
+				return id && hosts().includes(id) ? id : undefined;
+			},
+			message: async (id, request, stop) => {
+				if (!current() || !this.#routes || stop.aborted) return { type: "error", result: "unavailable" };
+				return this.#routes.message(id, request, AbortSignal.any([signal, stop]));
+			},
+		};
+	}
+
 	#attachRoutes(channel: PeerByteChannel, dialer: boolean): PeerByteChannel {
 		if (!channel.routes) return channel;
 		const identity = this.#currentIdentity();
@@ -2992,6 +3030,11 @@ class OwnedPeerCoordinator implements
 					else void stream.close().catch(() => undefined);
 				},
 				changed: () => this.#scheduleRoutes(),
+				onMessage: async (from, request, signal) => {
+					const endpoint = this.readSessionMessaging();
+					if (!endpoint || !this.#options.onSessionMessage) return { type: "error", result: "refused" };
+					return this.#options.onSessionMessage(from, request, AbortSignal.any([signal, endpoint.signal]));
+				},
 			});
 			this.#configureRoutes();
 		}
@@ -3000,6 +3043,10 @@ class OwnedPeerCoordinator implements
 
 	#configureRoutes(): void {
 		const preferences = this.#networkPolicyAuthorityAvailable() ? this.#preferences : null;
+		if (!preferences?.interSessionCommunicationEnabled && !this.#messaging.signal.aborted) {
+			this.#messaging.abort();
+			this.#messaging = new AbortController();
+		}
 		this.#routes?.configure({
 			bidirectionalSyncEnabled: preferences?.bidirectionalSyncEnabled === true,
 			relayHostsEnabled: preferences?.relayHostsEnabled === true,
@@ -3694,6 +3741,7 @@ class OwnedPeerCoordinator implements
 			this.#emit();
 			let channel = await client.connectApp({
 				routes: true,
+				messaging: true,
 				host: destination.host,
 				port: destination.port,
 				signal: abort.signal,
@@ -7035,7 +7083,7 @@ class OwnedPeerCoordinator implements
 
 	#savePreferences(
 		next: PeerPreferences,
-		options: { applyOnFailure?: boolean; policyField?: "remoteReviewSettingsEnabled" | "bidirectionalSyncEnabled" | "relayHostsEnabled" | "allowHostRelay" } = {},
+		options: { applyOnFailure?: boolean; policyField?: "remoteReviewSettingsEnabled" | "bidirectionalSyncEnabled" | "relayHostsEnabled" | "allowHostRelay" | "interSessionCommunicationEnabled" } = {},
 	): boolean {
 		const store = this.#preferencesStore;
 		if (store === null) {
@@ -7155,7 +7203,7 @@ class OwnedPeerCoordinator implements
 			) && (status === "repairable" || status === "refused" || reason === "missing-initialized"
 				|| (status === "absent" && (this.#preferences?.remoteReviewSettingsEnabled === true
 					|| this.#preferences?.bidirectionalSyncEnabled === true || this.#preferences?.relayHostsEnabled === true
-					|| this.#preferences?.allowHostRelay === true))))) {
+					|| this.#preferences?.allowHostRelay === true || this.#preferences?.interSessionCommunicationEnabled === true))))) {
 				this.#networkPolicyStorageRefused = true;
 				this.#configureRoutes();
 			}
@@ -7709,6 +7757,7 @@ class OwnedPeerCoordinator implements
 				bidirectionalSyncEnabled: preferences.bidirectionalSyncEnabled === true,
 				relayHostsEnabled: preferences.relayHostsEnabled === true,
 				allowHostRelay: preferences.allowHostRelay === true,
+				interSessionCommunicationEnabled: preferences.interSessionCommunicationEnabled === true,
 			} : {}),
 		});
 		const consents = [...this.#consents.values()].sort((left, right) => (
@@ -8001,6 +8050,7 @@ export function createPeerCoordinator(
 	& PeerCoordinatorWithHistoryPolicy
 	& PeerCoordinatorWithRemoteReviewSettings
 	& PeerCoordinatorWithRemoteReviewSettingsExchange
+	& { readSessionMessaging(): SessionPeerNetwork | undefined }
 	& PeerCoordinatorWithStorageRepair {
 	return new OwnedPeerCoordinator(assertOptions(options));
 }

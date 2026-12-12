@@ -3,6 +3,8 @@
  * Only the inventory and owner-side Review and rename handlers are synthetic.
  */
 import assert from "node:assert/strict";
+import { SessionPeerDirectory } from "../src/session-host/session-peer-directory";
+import type { SessionPeerEnvelope } from "../src/session-host/session-peer";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -107,6 +109,8 @@ function renameProvider(): RenameProvider {
 const PROVEN = Object.freeze({ stillCurrent: (): boolean => true });
 
 interface Side {
+	readonly directory: SessionPeerDirectory;
+	readonly deliveries: Array<{ target: string; envelope: SessionPeerEnvelope }>;
 	readonly coordinator: ReturnType<typeof createPeerCoordinator>;
 	readonly log: SnapshotLog;
 	readonly inventory: FakeInventory;
@@ -175,7 +179,27 @@ async function startSide(
 	}
 	const log = createSnapshotLog();
 	const inventory = options.inventory ?? createFakeInventory();
+	const deliveries: Side["deliveries"] = [];
+	const rows = (["pi", "claude", "codex"] as const).map(backend => ({
+		id: backend, backend, label: backend, lifecycle: "alive" as const, hasLiveProcess: true, workspace: "/test", busy: false,
+	}));
+	const directory: SessionPeerDirectory = new SessionPeerDirectory({
+		network: () => coordinator.readSessionMessaging(),
+		rows: () => rows, runId: () => inventoryRunId(inventory),
+		target: id => {
+			const row = rows.find(row => row.id === id);
+			if (!row) return;
+			return {
+				harness: row.backend, available: true, current: () => true, conversationId: row.id,
+				deliver: async envelope => {
+					deliveries.push({ target: id, envelope });
+					return "accepted";
+				},
+			};
+		},
+	});
 	const coordinator = createPeerCoordinator({
+		onSessionMessage: (from, request, signal) => directory.receive(from, request, signal),
 		agentDir,
 		inventory,
 		onChange: log.onChange,
@@ -194,7 +218,7 @@ async function startSide(
 		(snapshot) => snapshot.status === "ready" && snapshot.settings !== null,
 		"a ready snapshot with settings",
 	);
-	return { coordinator, log, inventory, agentDir, storage, runId: inventoryRunId(inventory) };
+	return { coordinator, directory, deliveries, log, inventory, agentDir, storage, runId: inventoryRunId(inventory) };
 }
 
 async function listen(side: Side): Promise<number> {
@@ -745,6 +769,99 @@ test("a direct A–C connection deduplicates to one origin entry preferred over 
 });
 
 // ---------------------------------------------------------------------------
+
+// Real paired TLS links and directories. Only the final harness adapters are synthetic.
+test("SessionSend reaches every harness pair through an opted-out hub and preserves reply addresses across route changes", async t => {
+	const { a, b, c, cToBHostId } = await relayFixture(t);
+	const toggle = (side: Side, enabled: boolean) =>
+		side.coordinator.perform({ type: "peer-inter-session-communication", enabled });
+	assert.equal(a.coordinator.readSessionMessaging(), undefined);
+	await toggle(a, true);
+	await toggle(c, true);
+	assert.equal(b.coordinator.readSessionMessaging(), undefined);
+	await completeReverse({ a, b, c, cToBHostId });
+	const relay = await openRelay({ a, b, c, cToBHostId });
+	const local = a.directory.client("pi", () => true);
+	const remote = c.directory.client("claude", () => true);
+	const localId = a.coordinator.readSessionMessaging()!.hostId;
+	const remoteId = c.coordinator.readSessionMessaging()!.hostId;
+	const visible = async () => (await local.peers()).peers.filter(peer => peer.hostId === remoteId);
+	assert.deepEqual(await visible(), [], "roster visibility alone cannot authorize messaging");
+	await setRouting(a, "bidirectionalSyncEnabled", true);
+	assert.deepEqual(await visible(), [], "missing reverse grant");
+	await approveReverseConsent(a, identity(b));
+	await waitForHost(b, "B sees A", host => host.roster.hostRunId === a.runId);
+	assert.deepEqual(await visible(), [], "sender is not yet shared for replies");
+	await setRouting(a, "allowHostRelay", true);
+	await waitForHost(c, "C sees A through B", host => host.roster.hostRunId === a.runId && !!host.relayLabel);
+	const peers = await visible();
+	assert.equal(peers.length, 3);
+	assert.equal(a.coordinator.readSessionMessaging()?.destination(relay.id), remoteId);
+	const started = await c.directory.launch("claude");
+	assert.deepEqual(await a.directory.remoteLaunch(a.coordinator.readSessionMessaging()!, remoteId, c.runId, "claude"), started);
+	for (const sender of ["pi", "claude", "codex"]) {
+		for (const peer of peers) {
+			const result = await a.directory.client(sender, () => true).send({
+				hostId: remoteId, sessionId: peer.sessionId, message: "hello",
+			});
+			assert.equal(result, "accepted", sender + " to " + peer.harness);
+			const received = c.deliveries.at(-1)!;
+			assert.equal(received.target, peer.harness);
+			assert.equal(received.envelope.from.hostId, localId);
+			assert.equal(received.envelope.from.harness, sender);
+			assert.equal(received.envelope.message, "hello");
+		}
+	}
+	assert.equal(c.deliveries.length, 9);
+	assert.equal(b.deliveries.length, 0);
+	const reply = { hostId: localId, sessionId: c.deliveries[0].envelope.from.sessionId, message: "review" };
+	await listen(c);
+	const direct = await pair(a, c, "C direct");
+	await approveReverseConsent(a, identity(c));
+	await waitForHost(c, "direct A", host => host.roster.hostRunId === a.runId && !host.relayLabel);
+	await setRouting(c, "allowHostRelay", false);
+	assert.deepEqual(await visible(), peers, "direct messaging needs no relay opt-in");
+	assert.equal(await remote.send(reply), "accepted");
+	await setRouting(c, "allowHostRelay", true);
+	await a.coordinator.perform({ type: "peer-disconnect", hostId: direct.hostId });
+	await waitForHost(a, "relayed C after losing direct link", host => host.roster.hostRunId === c.runId && !!host.relayLabel);
+	assert.deepEqual(await visible(), peers);
+	await toggle(a, false);
+	assert.notEqual(await remote.send(reply), "accepted");
+	await toggle(a, true);
+	await c.coordinator.perform({ type: "peer-disconnect", hostId: cToBHostId });
+	await waitForNoHost(a, "withdrawn C", host => host.fingerprint === identity(c) && host.state === "connected");
+	assert.equal(await remote.send(reply), "unavailable");
+	await c.coordinator.perform({ type: "peer-connect", hostId: cToBHostId });
+	await waitForHost(a, "C reappears", host => host.roster.hostRunId === c.runId && !!host.relayLabel);
+	await waitForHost(c, "A reappears", host => host.roster.hostRunId === a.runId && !!host.relayLabel);
+	assert.equal(await remote.send(reply), "accepted");
+	assert.equal(a.deliveries.length, 2, "neither failed attempt was replayed");
+	assert.equal(a.deliveries[1].target, "pi");
+	assert.equal(a.deliveries[1].envelope.from.hostId, remoteId);
+	const grant = trustedEntry(c, identity(b));
+	assert.ok(grant?.hasInboundGrant);
+	await c.coordinator.perform({ type: "peer-revoke", peerId: grant.id });
+	await waitForNoHost(a, "grant revoked", host => host.fingerprint === identity(c) && host.state === "connected");
+	assert.notEqual(await remote.send(reply), "accepted");
+	assert.equal(a.deliveries.length, 2);
+});
+
+test("local messaging needs no listener and retains identity across a preference reload", async t => {
+	const side = await startSide(t, {});
+	await side.coordinator.perform({ type: "peer-inter-session-communication", enabled: true });
+	const first = side.coordinator.readSessionMessaging();
+	assert.ok(first);
+	const client = side.directory.client("pi", () => true);
+	assert.equal((await client.peers()).peers.length, 2);
+	await side.coordinator.close();
+	assert.ok(first.signal.aborted);
+	const next = await startSide(t, { reuse: side.storage });
+	assert.equal(next.coordinator.readSessionMessaging()?.hostId, first.hostId);
+	await next.coordinator.perform({ type: "peer-inter-session-communication", enabled: false });
+	assert.equal((await next.directory.client("pi", () => true).peers()).outcome, "refused");
+});
+
 // Single hop: never re-advertise a relayed origin
 // ---------------------------------------------------------------------------
 

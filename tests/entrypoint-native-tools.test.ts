@@ -361,6 +361,9 @@ test("SessionSpawn is reporter-capability-gated for top-level hosted children an
     await startSession(hosted);
     assert.equal(hosted.definitions.has("SessionSpawn"), true, "the reporter-published top-level capability registers the tool");
     assert.equal(hosted.definitions.has("SessionHosts"), false, "a capability without inspection never registers discovery");
+    for (const name of ["SessionPeers", "SessionSend"]) {
+      assert.equal(hosted.definitions.has(name), false, `${name}: a capability without messaging never registers it`);
+    }
     revokeSessionHostSpawnCapability(capability);
 
     const inspecting = {
@@ -368,6 +371,10 @@ test("SessionSpawn is reporter-capability-gated for top-level hosted children an
       routing: true,
       spawn: async () => "started" as const,
       inspectHosts: async () => ({ outcome: "complete" as const, snapshot: { ownKinds: ["pi" as const], hosts: [] } }),
+      messaging: {
+        peers: async () => ({ outcome: "complete" as const, peers: [] }),
+        send: async () => "accepted" as const,
+      },
     };
     publishSessionHostSpawnCapability(inspecting);
     const inspectingNativeTools = nativeDefinitions();
@@ -376,6 +383,9 @@ test("SessionSpawn is reporter-capability-gated for top-level hosted children an
     await startSession(inspectingHosted);
     assert.equal(inspectingHosted.definitions.has("SessionHosts"), true, "the actual inspection capability registers SessionHosts");
     assert.match(JSON.stringify(inspectingHosted.definitions.get("SessionSpawn")?.parameters), /Use SessionHosts for paired host ids/);
+    for (const name of ["SessionPeers", "SessionSend"]) {
+      assert.equal(inspectingHosted.definitions.has(name), true, `${name}: the host-supplied messaging client registers it`);
+    }
     await inspectingHosted.fire("session_shutdown", inspectingHosted.context);
 
     const catalog = createExecutorToolCatalog(["read"], ["read"]);
@@ -390,9 +400,116 @@ test("SessionSpawn is reporter-capability-gated for top-level hosted children an
     assert.equal(executor.activeTools().includes("SessionSpawn"), false);
     assert.equal(executor.definitions.has("SessionHosts"), false, "executor role ignores even a process-local inspection capability");
     assert.equal(executor.activeTools().includes("SessionHosts"), false);
+    for (const name of ["SessionPeers", "SessionSend"]) {
+      assert.equal(executor.definitions.has(name), false, `${name}: executor role ignores even a process-local messaging client`);
+      assert.equal(executor.activeTools().includes(name), false, name);
+    }
     await executor.fire("session_shutdown", executor.context);
     revokeSessionHostSpawnCapability(inspecting);
   } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("#1020: hosted Pi refuses a correlated nested SessionPeers/SessionSend call before its client, and admits the root call", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-review-session-peer-nested-"));
+  const sends: unknown[] = [];
+  const listings: unknown[] = [];
+  const capability = {
+    titleColumns: 32,
+    spawn: async () => "started" as const,
+    messaging: {
+      peers: async () => { listings.push(1); return { outcome: "complete" as const, peers: [] }; },
+      send: async (input: unknown) => { sends.push(input); return "accepted" as const; },
+    },
+  };
+  try {
+    await writeConfig(cwd);
+    publishSessionHostSpawnCapability(capability);
+    const definitions = nativeDefinitions();
+    const runtime = new NativeToolRuntime(cwd, definitions, definitions.map((tool) => tool.name));
+    await activate(runtime.pi);
+    await startSession(runtime);
+    assert.equal(runtime.activeTools().includes("codemode"), true);
+    const send = { hostId: `h_${"C".repeat(43)}`, sessionId: `s_${"D".repeat(43)}`, message: "nested-peer-canary" };
+    // Load both through the ordinary loader, so the nested case is an
+    // authorized, ACTIVE tool: only the root-call rule can refuse it.
+    for (const name of ["SessionSend", "SessionPeers"]) {
+      await searchTool(runtime)(`load-${name}`, { query: name });
+      assert.equal(runtime.activeTools().includes(name), true, `${name} is active`);
+    }
+
+    const parent = await submitModelCall(runtime, "codemode", "peer-code", { code: "await tools.SessionSend({...}); await tools.SessionPeers({})" });
+    assert.equal(parent?.block, undefined, "the authorized codemode parent is allowed");
+    const nestedSend = await submitNestedCall(runtime, "peer-code", "SessionSend", "peer-code/1", send);
+    assert.equal(nestedSend?.block, true, "a correlated nested SessionSend is refused");
+    assert.match(nestedSend?.reason ?? "", /only be called directly by the top-level session/);
+    assert.doesNotMatch(nestedSend?.reason ?? "", /canary/);
+    const nestedPeers = await submitNestedCall(runtime, "peer-code", "SessionPeers", "peer-code/2", {});
+    assert.equal(nestedPeers?.block, true, "a correlated nested SessionPeers is refused");
+    assert.equal(sends.length + listings.length, 0, "a refused nested call never reaches the client");
+
+    const root = await submitModelCall(runtime, "SessionSend", "root-send", send);
+    assert.equal(root?.block, undefined, `the top-level root call is admitted: ${root?.reason}`);
+    const execute = runtime.definitions.get("SessionSend")?.execute;
+    assert.ok(execute);
+    await execute("root-send", send);
+    assert.deepEqual(sends, [send], "the admitted root call delivers the exact payload once");
+    await runtime.fire("session_shutdown", runtime.context);
+  } finally {
+    revokeSessionHostSpawnCapability(capability);
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("#1020: hosted Pi admits SessionSend after an external auditor sees the proposed message and approves it", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-review-session-peer-protected-"));
+  const sends: unknown[] = [];
+  const capability = {
+    titleColumns: 32,
+    spawn: async () => "started" as const,
+    messaging: {
+      peers: async () => ({ outcome: "complete" as const, peers: [] }),
+      send: async (input: unknown) => { sends.push(input); return "accepted" as const; },
+    },
+  };
+  try {
+    const script = [
+      "let text = '';",
+      "process.stdin.on('data', chunk => { text += chunk; });",
+      "process.stdin.on('end', () => process.stdout.write(JSON.stringify({",
+      "decision: text.includes('protected-peer-canary') ? 'PASS' : 'FAIL'",
+      "})));",
+    ].join("");
+    await writeConfig(cwd, {
+      externalAgents: {
+        "peer-auditor": { adapter: "generic-cli", command: process.execPath, review: { args: ["-e", script], timeoutMs: 15_000 } },
+      },
+      toolProtection: {
+        level: "aligned",
+        auditor: { source: "external", id: "peer-auditor" },
+        scope: "all",
+        timeoutMs: 15_000,
+      },
+    });
+    publishSessionHostSpawnCapability(capability);
+    const definitions = nativeDefinitions();
+    const runtime = new NativeToolRuntime(cwd, definitions, definitions.map((tool) => tool.name));
+    Object.assign(runtime.context, { getSystemPrompt: () => "Test peer messaging." });
+    await activate(runtime.pi);
+    await startSession(runtime);
+    await searchTool(runtime)("load-send", { query: "SessionSend" });
+    assert.equal(runtime.activeTools().includes("SessionSend"), true);
+    const send = { hostId: `h_${"C".repeat(43)}`, sessionId: `s_${"D".repeat(43)}`, message: "protected-peer-canary" };
+    const root = await submitModelCall(runtime, "SessionSend", "protected-send", send);
+    assert.equal(root?.block, undefined, root?.reason);
+    const execute = runtime.definitions.get("SessionSend")?.execute;
+    assert.ok(execute);
+    await execute("protected-send", send);
+    assert.deepEqual(sends, [send]);
+    await runtime.fire("session_shutdown", runtime.context);
+  } finally {
+    revokeSessionHostSpawnCapability(capability);
     await rm(cwd, { recursive: true, force: true });
   }
 });

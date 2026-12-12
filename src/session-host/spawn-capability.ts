@@ -1,9 +1,11 @@
+import type { SessionPeerClient } from "./session-peer";
 import type { SessionHostsInspection, SessionSpawnInput, SessionSpawnOutcome } from "./protocol";
 
 /** Process-local handoff from the authenticated reporter to the top-level gate extension. */
 export const SESSION_HOST_SPAWN_CAPABILITY_KEY = Symbol.for("pi-review-gate.session-host.spawn-capability.v1");
 
 export interface SessionHostSpawnCapability {
+  readonly messaging?: SessionPeerClient;
   /** Host-computed hypothetical-visible sidebar title-space snapshot, in terminal columns. */
   readonly titleColumns: number;
   /**

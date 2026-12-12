@@ -23,6 +23,7 @@ import { registerApplyPatchTool } from "../src/apply-patch/tool";
 import { registerGitReadTool } from "../src/git-read/tool";
 import { registerSessionSpawnTool } from "../src/session-host/spawn-tool";
 import { registerSessionHostsTool } from "../src/session-host/hosts-tool";
+import { registerSessionPeerTools } from "../src/session-host/session-peer-tools";
 import { UserQuestionController } from "../src/user-question/controller";
 import { createUserQuestionTool } from "../src/user-question/tool";
 import { createYouShouldKnowTool } from "../src/user-question/notice-tool";
@@ -649,9 +650,14 @@ function registeredReviewGateNames(): string[] {
     routing: true,
     spawn: async () => { throw new Error("never spawned"); },
     inspectHosts: async () => { throw new Error("never inspected"); },
+    messaging: {
+      peers: async () => { throw new Error("never listed"); },
+      send: async () => { throw new Error("never sent"); },
+    },
   };
   registerSessionSpawnTool(capture, capability as never);
   registerSessionHostsTool(capture, capability as never);
+  assert.equal(registerSessionPeerTools(capture, capability as never), true);
   const controller = new UserQuestionController({ pi: { sendUserMessage: () => Promise.resolve() }, uiAvailable: () => false });
   capture.registerTool(createUserQuestionTool(controller, { shortcutLabel: "x" }) as unknown as Record<string, unknown>);
   capture.registerTool(createYouShouldKnowTool(controller) as unknown as Record<string, unknown>);

@@ -417,6 +417,7 @@ test("a fresh sidebar reads honest defaults, creates nothing, and saves settings
 		bidirectionalSyncEnabled: false,
 		relayHostsEnabled: false,
 		allowHostRelay: false,
+		interSessionCommunicationEnabled: false,
 	});
 	assert.equal(side.coordinator.readRemoteHistoryDeleteEnabled(), true);
 	assert.equal(side.coordinator.readRemoteReviewSettingsEnabled(), false);

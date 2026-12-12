@@ -45,6 +45,13 @@
  *   `true` is written, so a document that never enabled them keeps its exact
  *   prior field set. None of them creates an identity, connection, grant, or
  *   destination by itself.
+ * - interSessionCommunicationEnabled: THIS host's opt-in for live
+ *   inter-session communication (#1020) between top-level hosted sessions.
+ *   Optional and off by default with the same sparse rule: an absent field is
+ *   off, and only an explicit `true` is written. It applies only to sessions on
+ *   this same host or reached over a connection that is already authorized in
+ *   both directions; by itself it creates no identity, connection, grant,
+ *   destination, or relay, and it never widens any other opt-in.
  * - destinations: opaque local ids with a bounded display alias, endpoint, a
  *   successful-connection history flag, and explicit reconnect suppression.
  *
@@ -207,6 +214,12 @@ export interface PeerPreferences {
 	readonly relayHostsEnabled?: boolean;
 	/** Network opt-in: allow other machines to relay this host. Same sparse rule. */
 	readonly allowHostRelay?: boolean;
+	/**
+	 * Opt-in (#1020): allow live inter-session communication between top-level
+	 * hosted sessions on this same host or over a bidirectionally authorized
+	 * connection. Same sparse rule: absent is Off, only `true` is persisted.
+	 */
+	readonly interSessionCommunicationEnabled?: boolean;
 	readonly destinations: readonly PeerDestination[];
 }
 
@@ -221,6 +234,7 @@ export const DEFAULT_PEER_PREFERENCES: PeerPreferences = Object.freeze({
 	bidirectionalSyncEnabled: false,
 	relayHostsEnabled: false,
 	allowHostRelay: false,
+	interSessionCommunicationEnabled: false,
 	destinations: Object.freeze([]) as readonly PeerDestination[],
 });
 
@@ -233,7 +247,14 @@ const REMOTE_REVIEW_SETTINGS_FIELD = "remoteReviewSettingsEnabled";
 const BIDIRECTIONAL_SYNC_FIELD = "bidirectionalSyncEnabled";
 const RELAY_HOSTS_FIELD = "relayHostsEnabled";
 const ALLOW_HOST_RELAY_FIELD = "allowHostRelay";
-const NETWORK_OPT_IN_FIELDS = [BIDIRECTIONAL_SYNC_FIELD, RELAY_HOSTS_FIELD, ALLOW_HOST_RELAY_FIELD] as const;
+/** Optional top-level inter-session communication opt-in (#1020); absence is Off. */
+const INTER_SESSION_COMMUNICATION_FIELD = "interSessionCommunicationEnabled";
+const NETWORK_OPT_IN_FIELDS = [
+	BIDIRECTIONAL_SYNC_FIELD,
+	RELAY_HOSTS_FIELD,
+	ALLOW_HOST_RELAY_FIELD,
+	INTER_SESSION_COMMUNICATION_FIELD,
+] as const;
 
 export interface OpenPeerPreferencesStoreOptions {
 	/** Canonical Pi agent directory; must already exist as a real directory. */
@@ -336,6 +357,8 @@ function parsePreferences(value: unknown): PeerPreferences | undefined {
 	if (relayHostsEnabled === undefined) return undefined;
 	const allowHostRelay = optionalOptInFlag(value, ALLOW_HOST_RELAY_FIELD);
 	if (allowHostRelay === undefined) return undefined;
+	const interSessionCommunicationEnabled = optionalOptInFlag(value, INTER_SESSION_COMMUNICATION_FIELD);
+	if (interSessionCommunicationEnabled === undefined) return undefined;
 
 	const hosting = value.hosting;
 	if (!isPlainRecord(hosting)) return undefined;
@@ -389,6 +412,7 @@ function parsePreferences(value: unknown): PeerPreferences | undefined {
 		bidirectionalSyncEnabled,
 		relayHostsEnabled,
 		allowHostRelay,
+		interSessionCommunicationEnabled,
 		destinations: Object.freeze(destinations),
 	});
 }
@@ -464,6 +488,7 @@ function copyPreferences(value: PeerPreferences): PeerPreferences {
 		bidirectionalSyncEnabled: value.bidirectionalSyncEnabled === true,
 		relayHostsEnabled: value.relayHostsEnabled === true,
 		allowHostRelay: value.allowHostRelay === true,
+		interSessionCommunicationEnabled: value.interSessionCommunicationEnabled === true,
 		destinations: Object.freeze(value.destinations.map((destination) => Object.freeze({
 			id: destination.id,
 			label: destination.label,
@@ -494,6 +519,7 @@ function serializePreferences(value: PeerPreferences): string {
 		...(value.bidirectionalSyncEnabled === true ? { [BIDIRECTIONAL_SYNC_FIELD]: true } : {}),
 		...(value.relayHostsEnabled === true ? { [RELAY_HOSTS_FIELD]: true } : {}),
 		...(value.allowHostRelay === true ? { [ALLOW_HOST_RELAY_FIELD]: true } : {}),
+		...(value.interSessionCommunicationEnabled === true ? { [INTER_SESSION_COMMUNICATION_FIELD]: true } : {}),
 		destinations: value.destinations.map((destination) => ({
 			id: destination.id,
 			label: destination.label,

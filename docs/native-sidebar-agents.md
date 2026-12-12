@@ -1473,6 +1473,16 @@ reason code in the private
 `SessionSpawn` return direct results only; a successful spawn confirms launch,
 not completion of the child's prompt.
 
+Managed top-level Claude Code and Codex sessions can use `SessionPeers` and
+`SessionSend` for [live messages between sessions](session-host-alpha.md#live-messages-between-sessions).
+Inbound delivery uses the current root conversation's native callback channel.
+The conversation shows the message, sender and reply address. Claude's inbox
+does not acknowledge receipt, so check the conversation before repeating a send.
+The host refuses delivery during an observed human wait. Claude's question
+hooks do not report every permission dialog. In those cases the host relies
+on Claude to queue inbox input behind the permission decision. A peer message
+cannot answer that dialog. No message is typed into the terminal.
+
 ## Trying one in an owned inactive stage
 
 The recipe below runs the host from a **private stage you own**, so nothing about

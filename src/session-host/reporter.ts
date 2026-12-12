@@ -80,6 +80,16 @@ import {
   parseBootstrap,
   parseHostsRequest,
   parseSpawnRequest,
+  parsePeerListRequest,
+  parsePeerSendRequest,
+  sessionSpawnOutcomeKind,
+  SESSION_MESSAGING_CAPABILITY,
+  SESSION_MESSAGING_MODE,
+  SessionPeerListAssembler,
+  type SessionHostPeerDeliverRequest,
+  type SessionHostPeerDeliverResult,
+  type SessionHostPeerListResult,
+  type SessionHostPeerSendResult,
   SESSION_HOSTS_DISCOVERY_MODE,
   SESSION_SPAWN_ROUTING_MODE,
   SESSION_SPAWN_CREATE_WORKSPACE_MODE,
@@ -103,6 +113,15 @@ import {
   type SessionSpawnOutcome,
 } from "./protocol";
 import { isRecord } from "../record-guard";
+import {
+  SESSION_PEER_TIMEOUT_MS,
+  isSessionPeerSend,
+  type SessionPeerClient,
+  type SessionPeerListing,
+  type SessionPeerResult,
+  type SessionPeerSend,
+} from "./session-peer";
+import { deliverSessionPeerMessageToPi, isPiWorkerRuntime, readPiModelId } from "./session-peer-pi";
 
 declare const module: {
   exports: unknown;
@@ -257,6 +276,11 @@ const MAX_RECENT_HOSTS_REQUEST_IDS = 64;
 /** Caller deadline for one read-only discovery answer; above the broker's own deadline. */
 const DEFAULT_SESSION_HOSTS_TIMEOUT_MS = 10_000;
 const MAX_RECENT_ACTIVITY_REQUEST_IDS = 64;
+const MAX_CONCURRENT_PEER_REQUESTS = 2;
+const MAX_RECENT_PEER_REQUEST_IDS = 64;
+const MAX_RECENT_PEER_DELIVERIES = 64;
+/** Caller deadline for one SessionPeers list/send answer; above the broker's own deadline. */
+const DEFAULT_SESSION_PEER_TIMEOUT_MS = SESSION_PEER_TIMEOUT_MS + 2_000;
 
 export interface SessionHostReporterOptions {
   /** Test seam: reconnect delay. Production default is 1000ms. */
@@ -271,6 +295,8 @@ export interface SessionHostReporterOptions {
   spawnTimeoutMs?: number;
   /** Test seam: bounded caller wait for SessionHosts inspection. Production default is 10 seconds. */
   hostsTimeoutMs?: number;
+  /** Test seam: bounded caller wait for SessionPeers list/send. Production default is 10 seconds. */
+  peerTimeoutMs?: number;
 }
 
 interface StickyState {
@@ -626,6 +652,19 @@ interface PendingHostsCall {
   readonly abortListener?: () => void;
 }
 
+interface PendingPeerCall {
+  readonly kind: "list" | "send";
+  readonly socket: net.Socket;
+  readonly generation: number;
+  readonly resolve: (value: SessionPeerListing | SessionPeerResult) => void;
+  readonly timer: NodeJS.Timeout;
+  readonly assembler: SessionPeerListAssembler | undefined;
+  readonly signal?: AbortSignal;
+  readonly abortListener?: () => void;
+}
+
+const UNAVAILABLE_PEER_LISTING: SessionPeerListing = Object.freeze({ outcome: "unavailable", peers: Object.freeze([]) });
+
 interface PendingSpawnCall {
   readonly socket: net.Socket;
   readonly generation: number;
@@ -675,6 +714,7 @@ function createReporter(
   let nativeSessionId = sticky.nativeSessionId;
   const nativePersistenceTracker = new NativePersistenceTracker(sticky.nativePersistence);
   let nativeSession: SessionHostNativeSession | null = null;
+  let explicitSessionName = false;
   // A committed graceful-shutdown request is terminal for this process,
   // including /reload. The in-flight fence is temporary and is never persisted.
   let shutdownRequested = sticky.shutdownRequested === true;
@@ -717,6 +757,11 @@ function createReporter(
   const recentSpawnRequestIds = new Set<string>();
   const pendingHostsCalls = new Map<string, PendingHostsCall>();
   const recentHostsRequestIds = new Set<string>();
+  const pendingPeerCalls = new Map<string, PendingPeerCall>();
+  const recentPeerRequestIds = new Set<string>();
+  const recentPeerDeliveries = new Map<string, SessionHostPeerDeliverResult>();
+  /** Opt-in SessionPeers messaging, fixed by the immutable host-issued bootstrap marker. */
+  const messagingEnabled = bootstrap.sessionMessaging === SESSION_MESSAGING_MODE;
   const recentShutdownRequests = new Map<string, {
     expectedSessionId: string;
     expectedSessionEpoch: number;
@@ -733,6 +778,8 @@ function createReporter(
   };
 
   let wrappedUi: Record<string, unknown> | undefined;
+  /** The session-start context whose UI is the gate's question-panel sink. */
+  let questionPanelContext: unknown;
   /** Original setWidget captured by the currently installed wrapper. */
   let originalSetWidget: ((...args: unknown[]) => unknown) | undefined;
   /** The wrapper currently installed on wrappedUi (if any). */
@@ -887,6 +934,25 @@ function createReporter(
     return true;
   };
 
+  /**
+   * True unless a cached observed-clear question panel is still backed by a
+   * live observer on the session's question-panel sink. When that proof fails
+   * (the wrapper was replaced, or the sink resolves to another surface) the
+   * cached clear is invalidated and unknown is published.
+   */
+  const peerQuestionStateUnknown = (): boolean => {
+    if (pendingInput !== false) return true;
+    try {
+      if (wrappedUi && currentWrapper && isRecord(questionPanelContext)
+        && questionPanelContext.ui === wrappedUi && wrappedUi.setWidget === currentWrapper) return false;
+    } catch {
+      // The live sink can no longer be verified.
+    }
+    pendingInput = null;
+    emit();
+    return true;
+  };
+
   // ------------------------------------------------------------------
   // Socket transport (bounded status snapshots plus bounded control replies)
   // ------------------------------------------------------------------
@@ -956,7 +1022,7 @@ function createReporter(
     // removes the ownership handle (a started host already consumed the file).
     // Unknown sends retain inode-checked ownership through reconnect/reload
     // until terminal shutdown or process exit.
-    if (outcome !== "unknown") {
+    if (sessionSpawnOutcomeKind(outcome) !== "unknown") {
       pending.discard();
       outstandingSpawnPayloads().delete(requestId);
     }
@@ -1237,6 +1303,294 @@ function createReporter(
     return false;
   };
 
+  // ------------------------------------------------------------------
+  // SessionPeers / SessionSend messaging (issue #1020; opt-in grant only)
+  // ------------------------------------------------------------------
+
+  const rememberPeerRequestId = (requestId: string): void => {
+    recentPeerRequestIds.delete(requestId);
+    recentPeerRequestIds.add(requestId);
+    while (recentPeerRequestIds.size > MAX_RECENT_PEER_REQUEST_IDS) {
+      const oldest = recentPeerRequestIds.values().next().value as string | undefined;
+      if (oldest === undefined) break;
+      recentPeerRequestIds.delete(oldest);
+    }
+  };
+
+  const settlePeerCall = (
+    requestId: string,
+    pending: PendingPeerCall,
+    value: SessionPeerListing | SessionPeerResult,
+  ): boolean => {
+    if (pendingPeerCalls.get(requestId) !== pending) return false;
+    pendingPeerCalls.delete(requestId);
+    clearTimeout(pending.timer);
+    if (pending.signal && pending.abortListener) pending.signal.removeEventListener("abort", pending.abortListener);
+    rememberPeerRequestId(requestId);
+    try {
+      pending.resolve(value);
+    } catch {
+      // A cancelled/stale model callback cannot affect the transport.
+    }
+    return true;
+  };
+
+  /** After the write a lost send may have been delivered (unknown); a lost listing is unavailable. */
+  const peerLost = (pending: PendingPeerCall): SessionPeerListing | SessionPeerResult =>
+    pending.kind === "list" ? UNAVAILABLE_PEER_LISTING : "unknown";
+
+  const settlePeerCallsForConnection = (candidate: net.Socket, generation: number | undefined): void => {
+    for (const [requestId, pending] of [...pendingPeerCalls]) {
+      if (pending.socket === candidate && (generation === undefined || pending.generation === generation)) {
+        settlePeerCall(requestId, pending, peerLost(pending));
+      }
+    }
+  };
+
+  /**
+   * The sender's exact current conversation, only when the host has (or will,
+   * in stream order) observe that same tuple in an already-written status.
+   */
+  const provenSenderTuple = (): { sessionId: string; sessionEpoch: number } | undefined => {
+    if (startupStatusPending || drainPending || !contextModeIsTui(currentContext)) return undefined;
+    refreshNativeSession(currentContext);
+    if (!nativeSession || !lastSnapshot || !snapshotQueued) return undefined;
+    const observed = lastSnapshot.nativeSession;
+    if (!observed || observed.sessionId !== nativeSession.sessionId || observed.epoch !== nativeSession.epoch) {
+      return undefined;
+    }
+    return { sessionId: nativeSession.sessionId, sessionEpoch: nativeSession.epoch };
+  };
+
+  /**
+   * One SessionPeers call on the current authenticated connection. Never
+   * connects, reconnects, or retries. Before the write every failure is
+   * definite (`unavailable`/`refused`); afterwards a deadline, cancellation,
+   * or disconnect is `unknown` for a send and `unavailable` for a listing.
+   */
+  const requestPeerCall = (
+    kind: "list" | "send",
+    send: SessionPeerSend | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<SessionPeerListing | SessionPeerResult> => {
+    const notSent: SessionPeerListing | SessionPeerResult = kind === "list" ? UNAVAILABLE_PEER_LISTING : "unavailable";
+    try {
+      if (signal?.aborted) return Promise.resolve(notSent);
+    } catch {
+      return Promise.resolve(notSent);
+    }
+    if (!messagingEnabled || isPiWorkerRuntime()) {
+      return Promise.resolve(kind === "list" ? { outcome: "refused", peers: [] } : "refused");
+    }
+    if (shutdownRequested || shutdownInProgress || !active || connecting || !socket || socket.destroyed) {
+      return Promise.resolve(notSent);
+    }
+    if (pendingPeerCalls.size >= MAX_CONCURRENT_PEER_REQUESTS) return Promise.resolve(notSent);
+    const sender = provenSenderTuple();
+    if (!sender) return Promise.resolve(notSent);
+    const requestId = randomUUID();
+    const base = {
+      version: 1,
+      instanceId: bootstrap.instanceId,
+      generation: bootstrap.generation,
+      token: bootstrap.token,
+      requestId,
+      senderSessionId: sender.sessionId,
+      senderSessionEpoch: sender.sessionEpoch,
+    };
+    const request = kind === "list"
+      ? parsePeerListRequest({ ...base, type: "peer_list_request" })
+      : parsePeerSendRequest({ ...base, type: "peer_send_request", send });
+    if (!request) return Promise.resolve(kind === "list" ? UNAVAILABLE_PEER_LISTING : "refused");
+    let frame: string;
+    try {
+      frame = encodeFrame(request);
+    } catch {
+      return Promise.resolve(kind === "list" ? UNAVAILABLE_PEER_LISTING : "refused");
+    }
+    const candidate = socket;
+    const generation = sessionGeneration;
+    return new Promise<SessionPeerListing | SessionPeerResult>((resolve) => {
+      let pending!: PendingPeerCall;
+      const timer = setTimeout(
+        () => settlePeerCall(requestId, pending, peerLost(pending)),
+        Math.max(0, options.peerTimeoutMs ?? DEFAULT_SESSION_PEER_TIMEOUT_MS),
+      );
+      timer.unref?.();
+      const abortListener = signal ? () => settlePeerCall(requestId, pending, peerLost(pending)) : undefined;
+      pending = {
+        kind,
+        socket: candidate,
+        generation,
+        resolve,
+        timer,
+        assembler: kind === "list" ? new SessionPeerListAssembler(requestId) : undefined,
+        ...(signal ? { signal } : {}),
+        ...(abortListener ? { abortListener } : {}),
+      };
+      pendingPeerCalls.set(requestId, pending);
+      if (signal && abortListener) signal.addEventListener("abort", abortListener, { once: true });
+      if (signal?.aborted || !active || shutdownRequested || generation !== sessionGeneration
+        || candidate !== socket || candidate.destroyed) {
+        settlePeerCall(requestId, pending, notSent); // Still before the write.
+        return;
+      }
+      // A synchronous write refusal accepted nothing.
+      if (!tryWriteFrame(frame)) settlePeerCall(requestId, pending, notSent);
+    });
+  };
+
+  const messagingClient: SessionPeerClient = Object.freeze({
+    peers: (signal?: AbortSignal): Promise<SessionPeerListing> =>
+      requestPeerCall("list", undefined, signal) as Promise<SessionPeerListing>,
+    send: (input: SessionPeerSend, signal?: AbortSignal): Promise<SessionPeerResult> => {
+      let candidate: unknown;
+      try {
+        // Copy exactly the three contract fields once; extra caller keys never reach the wire.
+        candidate = { hostId: input.hostId, sessionId: input.sessionId, message: input.message };
+      } catch {
+        return Promise.resolve("refused");
+      }
+      if (!isSessionPeerSend(candidate)) return Promise.resolve("refused");
+      return requestPeerCall("send", candidate, signal) as Promise<SessionPeerResult>;
+    },
+  });
+
+  /** Routes one authenticated list page or send result; false means the connection was closed. */
+  const processPeerResult = (
+    candidate: net.Socket,
+    generation: number,
+    message: SessionHostPeerListResult | SessionHostPeerSendResult,
+  ): boolean => {
+    if (message.instanceId !== bootstrap.instanceId || message.generation !== bootstrap.generation
+      || !tokenMatches(message.token, bootstrap.token)) {
+      candidate.destroy();
+      return false;
+    }
+    const pending = pendingPeerCalls.get(message.requestId);
+    if (!pending) {
+      if (recentPeerRequestIds.has(message.requestId)) return true; // Late reply after timeout/cancellation.
+      candidate.destroy();
+      return false;
+    }
+    const expectedKind = message.type === "peer_list_result" ? "list" : "send";
+    if (pending.socket !== candidate || pending.generation !== generation || pending.kind !== expectedKind) {
+      settlePeerCall(message.requestId, pending, peerLost(pending));
+      candidate.destroy();
+      return false;
+    }
+    if (message.type === "peer_send_result") {
+      settlePeerCall(message.requestId, pending, message.result);
+      return true;
+    }
+    const step = pending.assembler!.accept(message);
+    if (step.status === "pending") return true;
+    if (step.status === "done") {
+      settlePeerCall(message.requestId, pending, step.listing);
+      return true;
+    }
+    // Out-of-order, inconsistent, or over-bound pages: never a partial listing.
+    settlePeerCall(message.requestId, pending, UNAVAILABLE_PEER_LISTING);
+    candidate.destroy();
+    return false;
+  };
+
+  /** Writes one bounded control reply, queueing behind backpressure within the shared bound. */
+  const sendControlReply = (candidate: net.Socket, generation: number, frame: string): void => {
+    if (!active || candidate.destroyed || generation !== sessionGeneration || candidate !== socket) return;
+    if (drainPending) {
+      if (renameAckQueue.length >= MAX_QUEUED_RENAME_ACKS) {
+        candidate.destroy(); // Never grow an unbounded reply queue.
+        return;
+      }
+      renameAckQueue.push(frame);
+      return;
+    }
+    if (!tryWriteFrame(frame)) candidate.destroy();
+  };
+
+  const rememberPeerDelivery = (ack: SessionHostPeerDeliverResult): void => {
+    recentPeerDeliveries.delete(ack.requestId);
+    recentPeerDeliveries.set(ack.requestId, ack);
+    while (recentPeerDeliveries.size > MAX_RECENT_PEER_DELIVERIES) {
+      const oldest = recentPeerDeliveries.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      recentPeerDeliveries.delete(oldest);
+    }
+  };
+
+  /**
+   * One authenticated host-originated delivery. The exact current conversation
+   * is proved at write (see ./session-peer-pi); a replayed request id is
+   * answered from its recorded result and never handed to Pi twice.
+   */
+  const processPeerDeliver = (
+    candidate: net.Socket,
+    generation: number,
+    request: SessionHostPeerDeliverRequest,
+  ): void => {
+    if (!active || candidate.destroyed || generation !== sessionGeneration || candidate !== socket) return;
+    if (request.instanceId !== bootstrap.instanceId
+      || request.generation !== bootstrap.generation
+      || !tokenMatches(request.token, bootstrap.token)) {
+      candidate.destroy(); // Wrong capability or identity is a protocol failure.
+      return;
+    }
+    const replay = recentPeerDeliveries.get(request.requestId);
+    if (replay) {
+      if (replay.expectedSessionId !== request.expectedSessionId
+        || replay.expectedSessionEpoch !== request.expectedSessionEpoch) {
+        candidate.destroy();
+        return;
+      }
+      try {
+        sendControlReply(candidate, generation, encodeFrame(replay));
+      } catch {
+        candidate.destroy();
+      }
+      return;
+    }
+    if (renameAckQueue.length >= MAX_QUEUED_RENAME_ACKS) {
+      candidate.destroy(); // Never deliver without bounded reply capacity.
+      return;
+    }
+    const ctx = currentContext;
+    const owns = (): boolean => active && !candidate.destroyed && generation === sessionGeneration
+      && candidate === socket && currentContext === ctx;
+    const result = deliverSessionPeerMessageToPi(pi, request.envelope, {
+      owns,
+      shuttingDown: () => shutdownRequested || shutdownInProgress,
+      humanInputPending: () => inputSurface || pendingInput === true,
+      // Unknown, or no longer verifiably observed, question-panel state is never clear.
+      humanInputUnknown: peerQuestionStateUnknown,
+      provesConversation: () => {
+        if (!owns() || !contextModeIsTui(ctx)) return false;
+        const live = readNativeSession(ctx);
+        return owns() && live !== undefined && live.sessionId === request.expectedSessionId
+          && nativeSessionMatches(nativeSession, request.expectedSessionId, request.expectedSessionEpoch);
+      },
+    });
+    const ack: SessionHostPeerDeliverResult = {
+      version: 1,
+      type: "peer_deliver_result",
+      instanceId: bootstrap.instanceId,
+      generation: bootstrap.generation,
+      requestId: request.requestId,
+      expectedSessionId: request.expectedSessionId,
+      expectedSessionEpoch: request.expectedSessionEpoch,
+      result,
+    };
+    rememberPeerDelivery(ack);
+    let frame: string;
+    try {
+      frame = encodeFrame(ack);
+    } catch {
+      candidate.destroy();
+      return;
+    }
+    sendControlReply(candidate, generation, frame);
+  };
+
   const flushQueuedRenameAcks = (candidate: net.Socket, generation: number): boolean => {
     if (!active || generation !== sessionGeneration || candidate !== socket) return false;
     while (renameAckQueue.length > 0) {
@@ -1265,6 +1619,7 @@ function createReporter(
       const stale = socket;
       settleSpawnCallsForConnection(stale, undefined, "unknown");
       settleHostsCallsForConnection(stale, undefined);
+      settlePeerCallsForConnection(stale, undefined);
       socket = undefined;
       stale.removeAllListeners();
       try {
@@ -1326,7 +1681,11 @@ function createReporter(
         instanceId: bootstrap.instanceId,
         generation: bootstrap.generation,
         token: bootstrap.token,
-        capabilities: [ACTIVITY_CENSUS_CAPABILITY],
+        // Messaging is advertised only under the host's opt-in grant, so the
+        // broker never sends a delivery a non-messaging incarnation refuses.
+        capabilities: messagingEnabled
+          ? [ACTIVITY_CENSUS_CAPABILITY, SESSION_MESSAGING_CAPABILITY]
+          : [ACTIVITY_CENSUS_CAPABILITY],
       };
       if (!tryWriteMessage(hello)) return;
       if (firstConnection && lastSnapshot && !drainPending) {
@@ -1380,6 +1739,7 @@ function createReporter(
       if (candidate !== socket) return;
       settleSpawnCallsForConnection(candidate, generation, "unknown");
       settleHostsCallsForConnection(candidate, generation);
+      settlePeerCallsForConnection(candidate, generation);
       socket = undefined;
       connecting = false;
       drainPending = false;
@@ -1493,6 +1853,9 @@ function createReporter(
     activeTasks,
     activeShells,
     activity: [...activity],
+    // Model display metadata is published only under the messaging opt-in.
+    ...(messagingEnabled ? { model: readPiModelId(currentContext) } : {}),
+    ...(messagingEnabled && nativeSession && explicitSessionName ? { explicitSessionName: true as const } : {}),
     nativeSession: nativeSession ? { ...nativeSession } : null,
   });
 
@@ -1555,6 +1918,8 @@ function createReporter(
       && (lastSnapshot.activeTasks ?? null) === activeTasks
       && (lastSnapshot.activeShells ?? null) === activeShells
       && lastSnapshot.activity.join("\u0000") === activity.join("\u0000")
+      && (!messagingEnabled || (lastSnapshot.model ?? null) === readPiModelId(currentContext))
+      && (!messagingEnabled || (lastSnapshot.explicitSessionName === true) === (nativeSession !== null && explicitSessionName))
       && JSON.stringify(lastSnapshot.nativeSession ?? null) === JSON.stringify(nativeSession)) {
       return; // Unchanged: no new frame.
     }
@@ -1603,6 +1968,7 @@ function createReporter(
       if (!epochAlreadyAdvanced) sessionEpoch += 1;
       nativeSessionId = read.sessionId;
     }
+    explicitSessionName = read.storedName !== undefined;
     nativeSession = {
       sessionId: read.sessionId,
       epoch: Math.max(1, sessionEpoch),
@@ -2315,11 +2681,21 @@ function createReporter(
         candidate.destroy();
         return false;
       }
-      settleSpawnCall(message.requestId, pending, message.outcome);
+      // A confirmed launch may carry the started child's public address.
+      settleSpawnCall(message.requestId, pending, message.address === undefined
+        ? message.outcome
+        : Object.freeze({ outcome: "started" as const, address: Object.freeze({ ...message.address }) }));
       return !candidate.destroyed;
     }
     if (message.type === "hosts_result") {
       return processHostsResult(candidate, generation, message) && !candidate.destroyed;
+    }
+    if (messagingEnabled && (message.type === "peer_list_result" || message.type === "peer_send_result")) {
+      return processPeerResult(candidate, generation, message) && !candidate.destroyed;
+    }
+    if (messagingEnabled && message.type === "peer_deliver_request") {
+      processPeerDeliver(candidate, generation, message);
+      return !candidate.destroyed;
     }
     if (message.type !== "rename_request" && message.type !== "shutdown_request"
       && message.type !== "activity_request") {
@@ -2432,6 +2808,7 @@ function createReporter(
     // Process-owned work survives a native session change: read the current
     // registry snapshot rather than resetting counts to zero.
     syncOwnedActivity();
+    questionPanelContext = ctx;
     installObserver(ctx);
     refreshNativeSession(ctx, true, false);
     // Defer the FIRST loaded status until the awaited authoritative refresh and
@@ -2457,6 +2834,7 @@ function createReporter(
     cancelPendingStoredUserRefresh();
     active = false;
     currentContext = undefined;
+    questionPanelContext = undefined;
     nativeSession = null;
     restoreObserver();
     teardownSocket();
@@ -2496,6 +2874,8 @@ function createReporter(
       ...(bootstrap.sessionHosts === SESSION_HOSTS_DISCOVERY_MODE && bootstrap.spawnRouting === SESSION_SPAWN_ROUTING_MODE
         ? { inspectHosts: requestSessionHosts }
         : {}),
+      // SessionPeers/SessionSend exists only under the host's opt-in grant.
+      ...(messagingEnabled ? { messaging: messagingClient } : {}),
     });
 
   const teardown = (): void => {
@@ -2655,7 +3035,10 @@ function createReporter(
       emit();
       return;
     }
-    if (installObserver(ctx)) {
+    // Under messaging the observer stays on the session's question-panel sink
+    // (the gate keeps writing there); the new event context is used only for
+    // native session and readiness observations.
+    if (installObserver(messagingEnabled ? questionPanelContext : ctx)) {
       refreshNativeSession(ctx);
       emit();
     } else {
@@ -2664,6 +3047,12 @@ function createReporter(
       emit();
     }
   });
+  // Public Pi model change: republish the bounded model id under the messaging opt-in.
+  registerHook(pi, "model_select", safe(() => {
+    if (!active || !messagingEnabled) return;
+    // The model is read from the live current context at emit time.
+    emit();
+  }));
   registerHook(pi, "session_compact", reprobesReadiness);
   registerHook(pi, "session_compact_failed", reprobesReadiness);
 

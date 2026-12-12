@@ -40,11 +40,55 @@
  * grant, hello, and connection change, including for already-open channels.
  * No address is ever carried: routes name keys only. Accepted channels carry
  * the IMMEDIATE peer key; the caller authorizes them again.
+ *
+ * Live peer messaging (SessionPeers / SessionSend) runs only on a transport
+ * that negotiated `pi-peer-routes-messaging-v1` (`raw.messaging === true`), on
+ * the reserved stream {@link PEER_MESSAGING_STREAM_ID}; see `peer-messaging.ts`
+ * for the frames. A link carries messages only while BOTH of its ends have
+ * bidirectional sync on and authorize each other (each end announces its own
+ * decision with `allow`), regardless of who dialed. Direct links are preferred:
+ * a host that has any direct connection to a target never relays to it. One
+ * hub hop needs relay hosts on the hub, `allowHostRelay` on both spokes, both
+ * spoke links messaging-usable, and the hub's current messaging `reach`
+ * announcements in both directions (never the roster advertisements, which
+ * keep their unchanged view semantics); the hub forwards each
+ * request id at most once and never chains. Origins and targets are bound to
+ * proven keys (`sessionPeerHostId`), revalidated on every change, and a send
+ * that may have left this host is reported `unknown`, never replayed.
  */
 
 import { createPublicKey } from "node:crypto";
 import { MAX_PEER_DESTINATIONS } from "../peer-destination-id";
-import { DEFAULT_PEER_TRANSPORT_BOUNDS, ROUTE_PREFIX_BYTES, isBoundedPeerKeyId, isValidPeerLabel, peerError, type PeerAppLane } from "./protocol";
+import {
+	SESSION_PEER_TIMEOUT_MS,
+	isSessionPeerHostId,
+	sessionPeerHostId,
+	type SessionPeerRequest,
+	type SessionPeerResponse,
+} from "../session-peer";
+import {
+	DEFAULT_PEER_TRANSPORT_BOUNDS,
+	ROUTE_PREFIX_BYTES,
+	isBoundedPeerKeyId,
+	isPeerTransportError,
+	isValidPeerLabel,
+	peerError,
+	type PeerAppLane,
+} from "./protocol";
+import {
+	PEER_MESSAGING_MAX_PENDING,
+	PEER_MESSAGING_MAX_REACH_PER_CONNECTION,
+	PEER_MESSAGING_STREAM_ID,
+	decodePeerMessagingFrame,
+	encodePeerMessagingAllow,
+	encodePeerMessagingReach,
+	encodePeerMessagingRequest,
+	encodePeerMessagingResponse,
+	peerMessagingFailure,
+	peerMessagingRequestBound,
+	validatePeerMessagingRequest,
+	validatePeerMessagingResponse,
+} from "./peer-messaging";
 import { isWellFormedPeerKey, peerKeyFromSpki, type PeerKey } from "./identity";
 import type { PeerByteChannel, PeerChannelClose } from "./channel";
 
@@ -97,7 +141,22 @@ export interface PeerRoutesOptions {
 	 * `dialer` is true when the local end dialed the carrying route transport.
 	 */
 	readonly accept: (channel: PeerByteChannel, dialer: boolean) => void;
+	/** Routes or messaging hosts changed. */
 	readonly changed: () => void;
+	/**
+	 * Local answer to one validated peer message request. `fromHostId` is derived
+	 * from the proven origin key (the immediate peer, or the origin a hub proved
+	 * and currently advertises). Without this callback every request is answered
+	 * `unavailable`; a hub still forwards. The signal aborts on timeout, link
+	 * loss, or revocation; the answer is then discarded.
+	 */
+	readonly onMessage?: (
+		fromHostId: string,
+		request: SessionPeerRequest,
+		signal: AbortSignal,
+	) => Promise<SessionPeerResponse>;
+	/** Bound for one message exchange; defaults to and may not exceed `SESSION_PEER_TIMEOUT_MS`. */
+	readonly messageTimeoutMs?: number;
 }
 
 interface Hello {
@@ -139,6 +198,52 @@ interface Conn {
 	lastRemoteId: number;
 	dropped: boolean;
 	readonly stream0Handlers: Set<(bytes: Buffer) => void>;
+	/** True only when `pi-peer-routes-messaging-v1` was negotiated. */
+	readonly messaging: boolean;
+	sentAllow: boolean | null;
+	remoteAllow: boolean;
+	nextRequestId: number;
+	lastRemoteRequestId: number;
+	/** Requests this end sent on this connection, awaiting a response. */
+	readonly outbound: Map<number, Outbound>;
+	/** Requests received on this connection that are being served or forwarded. */
+	readonly inbound: Map<number, Inbound>;
+	/** Hub side: messaging-relay announcements sent here, key id → serving connection. */
+	readonly sentReach: Map<string, Conn>;
+	/** Spoke side: origins this hub currently announces as messaging-reachable. */
+	readonly recvReach: Set<string>;
+}
+
+interface Outbound {
+	readonly conn: Conn;
+	readonly id: number;
+	readonly requestType: SessionPeerRequest["type"];
+	/** Final destination key id. */
+	readonly target: string;
+	/** True when `conn` is a hub that forwards to `target`. */
+	readonly relayed: boolean;
+	readonly responderHostId: string;
+	/** Hub leg: the inbound request this outbound forwards; `null` for a local request. */
+	readonly forward: Inbound | null;
+	readonly finish: (response: SessionPeerResponse) => void;
+	possiblySent: boolean;
+	settled: boolean;
+	timer: ReturnType<typeof setTimeout> | null;
+	detach: (() => void) | null;
+}
+
+interface Inbound {
+	readonly conn: Conn;
+	readonly id: number;
+	readonly requestType: SessionPeerRequest["type"];
+	/** Proven origin key id a hub delivered for; `""` when the origin is `conn.remote`. */
+	readonly origin: string;
+	/** Hub leg target key id; `""` when served locally. */
+	readonly forwardTarget: string;
+	forward: Outbound | null;
+	readonly controller: AbortController | null;
+	timer: ReturnType<typeof setTimeout> | null;
+	done: boolean;
 }
 
 interface Stream {
@@ -209,6 +314,17 @@ function canonicalPeerKey(keyId: unknown): PeerKey | null {
 	} catch {
 		return null;
 	}
+}
+
+/** Local refusals raised before any byte was queued. */
+function definitelyNotSent(error: unknown): boolean {
+	return (
+		isPeerTransportError(error) &&
+		(error.code === "CHANNEL_NOT_OPEN" ||
+			error.code === "INVALID_ARGUMENT" ||
+			error.code === "MESSAGE_TOO_LARGE" ||
+			error.code === "OUTBOUND_QUEUE_FULL")
+	);
 }
 
 function isLane(value: unknown): value is PeerAppLane {
@@ -320,6 +436,10 @@ export class PeerRoutes {
 	#routesDirty = false;
 	readonly #callbacks: Array<() => void> = [];
 	#authCache: Map<string, boolean> | null = null;
+	readonly #ownHostId: string;
+	readonly #messageTimeoutMs: number;
+	readonly #hostIds = new Map<string, string>();
+	#messagingHostList: readonly string[] = Object.freeze([]);
 
 	constructor(options: PeerRoutesOptions) {
 		if (
@@ -330,11 +450,18 @@ export class PeerRoutes {
 			typeof options.authorize !== "function" ||
 			typeof options.requestReverse !== "function" ||
 			typeof options.accept !== "function" ||
-			typeof options.changed !== "function"
+			typeof options.changed !== "function" ||
+			(options.onMessage !== undefined && typeof options.onMessage !== "function") ||
+			(options.messageTimeoutMs !== undefined &&
+				(!Number.isSafeInteger(options.messageTimeoutMs) ||
+					options.messageTimeoutMs <= 0 ||
+					options.messageTimeoutMs > SESSION_PEER_TIMEOUT_MS))
 		) {
 			throw peerError("INVALID_ARGUMENT");
 		}
 		this.#options = options;
+		this.#ownHostId = sessionPeerHostId(options.ownKey.keyId);
+		this.#messageTimeoutMs = options.messageTimeoutMs ?? SESSION_PEER_TIMEOUT_MS;
 	}
 
 	configure(settings: PeerRoutesSettings): void {
@@ -390,6 +517,15 @@ export class PeerRoutes {
 			lastRemoteId: 0,
 			dropped: false,
 			stream0Handlers: new Set(),
+			messaging: raw.messaging === true && raw.routes === true,
+			sentAllow: null,
+			remoteAllow: false,
+			nextRequestId: 1,
+			lastRemoteRequestId: 0,
+			outbound: new Map(),
+			inbound: new Map(),
+			sentReach: new Map(),
+			recvReach: new Set(),
 		};
 		this.#run(() => {
 			this.#conns.add(conn);
@@ -406,6 +542,35 @@ export class PeerRoutes {
 	/** Available reverse (`via:null`) and learned destinations; identity is stable until lost. */
 	routes(): readonly PeerRoute[] {
 		return this.#routeList;
+	}
+
+	/**
+	 * Host ids currently reachable for messaging: usable direct links, then hub
+	 * advertisements for hosts with no direct connection. Changes call `changed`.
+	 */
+	messagingHosts(): readonly string[] {
+		return this.#messagingHostList;
+	}
+
+	/**
+	 * Send one request to `hostId` exactly once over the preferred current path.
+	 * Resolves with the validated response or a transport failure answer:
+	 * `unavailable` when nothing was sent (or for a read-only request), and
+	 * `unknown` once a `send` may have left this host. Never retries.
+	 */
+	message(hostId: string, request: SessionPeerRequest, signal: AbortSignal): Promise<SessionPeerResponse> {
+		if (!isSessionPeerHostId(hostId) || !(signal instanceof AbortSignal)) {
+			return Promise.reject(peerError("INVALID_ARGUMENT"));
+		}
+		const valid = validatePeerMessagingRequest(request);
+		// A local caller can never claim another origin or address a different host.
+		if (!valid || !peerMessagingRequestBound(valid, this.#ownHostId, hostId)) {
+			return Promise.reject(peerError("INVALID_ARGUMENT"));
+		}
+		if (signal.aborted || this.#closed) return Promise.resolve(peerMessagingFailure(valid.type, false));
+		return new Promise<SessionPeerResponse>((resolve) => {
+			this.#run(() => this.#startRequest(hostId, valid, signal, resolve));
+		});
 	}
 
 	close(): void {
@@ -659,7 +824,9 @@ export class PeerRoutes {
 			this.#routeList = Object.freeze([...this.#routes.values()].map((entry) => entry.route));
 			this.#routesDirty = true;
 		}
-		// 5. Reverse-view requests at the dialer: once per situation.
+		// 5. Messaging: own `allow`, in-flight revalidation, reachable hosts.
+		this.#reconcileMessaging(live);
+		// 6. Reverse-view requests at the dialer: once per situation.
 		const wanted = new Map<string, { key: PeerKey; label: string }>();
 		if (!this.#closed && this.#settings.bidirectionalSyncEnabled) {
 			for (const conn of live) {
@@ -690,6 +857,511 @@ export class PeerRoutes {
 				}
 			});
 		}
+	}
+
+	// ------------------------------------------------------------ messaging
+
+	#hostIdOf(keyId: string): string {
+		let hostId = this.#hostIds.get(keyId);
+		if (hostId === undefined) {
+			// Bounded memo; ids are cheap to recompute.
+			if (this.#hostIds.size >= 4096) this.#hostIds.clear();
+			hostId = sessionPeerHostId(keyId);
+			this.#hostIds.set(keyId, hostId);
+		}
+		return hostId;
+	}
+
+	/** This end's own decision for one link: bidirectional on and the remote authorized. */
+	#localAllow(conn: Conn): boolean {
+		return (
+			conn.messaging &&
+			!conn.dropped &&
+			!this.#closed &&
+			this.#settings.bidirectionalSyncEnabled &&
+			this.#authorized(conn.remote)
+		);
+	}
+
+	/** Both ends currently permit message exchange on this link, independent of the dialer. */
+	#messagingLink(conn: Conn): boolean {
+		return this.#localAllow(conn) && conn.remoteAllow && conn.remoteHello?.bidirectional === true;
+	}
+
+	#hasDirect(keyId: string): boolean {
+		for (const conn of this.#conns) if (!conn.dropped && conn.remote.keyId === keyId) return true;
+		return false;
+	}
+
+	/** Hub side: this spoke link may take part in messaging relay right now. */
+	#relaySpoke(conn: Conn): boolean {
+		return (
+			this.#settings.relayHostsEnabled &&
+			conn.remoteHello?.allowRelay === true &&
+			this.#messagingLink(conn)
+		);
+	}
+
+	/**
+	 * Desired messaging `reach` announcements for every link. Exactly one
+	 * eligible link is selected per spoke key, and only reciprocal pairs of
+	 * those exact links are announced, each only when both sides have capacity.
+	 * Discovery therefore always agrees with {@link #forwardValid}: a spoke is
+	 * told about a target only on the one link the hub will forward from.
+	 */
+	#desiredReach(live: readonly Conn[]): Map<Conn, Map<string, Conn>> {
+		const desired = new Map<Conn, Map<string, Conn>>();
+		const seen = new Set<string>();
+		for (const conn of live) {
+			const keyId = conn.remote.keyId;
+			if (conn.dropped || seen.has(keyId) || keyId === this.#options.ownKey.keyId || !this.#relaySpoke(conn)) continue;
+			seen.add(keyId);
+			desired.set(conn, new Map());
+		}
+		const spokes = [...desired];
+		for (const [index, [conn, reach]] of spokes.entries()) {
+			for (const [other, reverse] of spokes.slice(index + 1)) {
+				if (reach.size >= PEER_MESSAGING_MAX_REACH_PER_CONNECTION) break;
+				if (reverse.size >= PEER_MESSAGING_MAX_REACH_PER_CONNECTION) continue;
+				reach.set(other.remote.keyId, other);
+				reverse.set(conn.remote.keyId, conn);
+			}
+		}
+		return desired;
+	}
+
+	/** Hub leg: both spokes eligible now and both current announcements name each other's link. */
+	#forwardValid(inConn: Conn, outConn: Conn, target: string): boolean {
+		return (
+			inConn !== outConn &&
+			outConn.remote.keyId === target &&
+			this.#relaySpoke(inConn) &&
+			this.#relaySpoke(outConn) &&
+			inConn.sentReach.get(target) === outConn &&
+			outConn.sentReach.get(inConn.remote.keyId) === inConn
+		);
+	}
+
+	/** A spoke may use or accept one hop only with its own relay opt-in and a current hub `reach`. */
+	#spokeValid(conn: Conn, keyId: string): boolean {
+		return (
+			this.#settings.allowHostRelay &&
+			this.#messagingLink(conn) &&
+			keyId !== this.#options.ownKey.keyId &&
+			keyId !== conn.remote.keyId &&
+			conn.recvReach.has(keyId)
+		);
+	}
+
+	#outboundValid(outbound: Outbound): boolean {
+		if (outbound.forward) {
+			const inbound = outbound.forward;
+			return !inbound.done && this.#forwardValid(inbound.conn, outbound.conn, outbound.target);
+		}
+		if (!outbound.relayed) return this.#messagingLink(outbound.conn) && outbound.conn.remote.keyId === outbound.target;
+		return this.#spokeValid(outbound.conn, outbound.target);
+	}
+
+	#inboundValid(inbound: Inbound): boolean {
+		if (inbound.forwardTarget !== "") {
+			const outbound = inbound.forward;
+			return outbound !== null && this.#forwardValid(inbound.conn, outbound.conn, inbound.forwardTarget);
+		}
+		if (inbound.origin === "") return this.#messagingLink(inbound.conn);
+		return this.#spokeValid(inbound.conn, inbound.origin);
+	}
+
+	/** The one current path to `hostId`: a direct link when any exists, otherwise one hub hop. */
+	#selectPath(hostId: string): { conn: Conn; target: string; relayed: boolean } | null {
+		if (hostId === this.#ownHostId) return null;
+		let direct = false;
+		for (const conn of this.#conns) {
+			if (conn.dropped || this.#hostIdOf(conn.remote.keyId) !== hostId) continue;
+			direct = true;
+			if (this.#messagingLink(conn)) return { conn, target: conn.remote.keyId, relayed: false };
+		}
+		if (direct || !this.#settings.allowHostRelay) return null;
+		for (const conn of this.#conns) {
+			if (conn.dropped || !this.#messagingLink(conn)) continue;
+			for (const keyId of conn.recvReach) {
+				if (this.#hostIdOf(keyId) !== hostId) continue;
+				if (this.#hasDirect(keyId) || !this.#spokeValid(conn, keyId)) continue;
+				return { conn, target: keyId, relayed: true };
+			}
+		}
+		return null;
+	}
+
+	#reconcileMessaging(live: readonly Conn[]): void {
+		for (const conn of live) {
+			if (conn.dropped || !conn.messaging) continue;
+			const allow = this.#localAllow(conn);
+			if (conn.sentAllow !== allow) {
+				conn.sentAllow = allow;
+				this.#sendMessagingControl(conn, encodePeerMessagingAllow(allow));
+			}
+		}
+		// Relay eligibility: withdrawals before announcements, on every change.
+		const desiredReach = this.#desiredReach(live);
+		for (const conn of live) {
+			if (conn.dropped || !conn.messaging) continue;
+			const desired = desiredReach.get(conn) ?? new Map<string, Conn>();
+			for (const [keyId, provider] of [...conn.sentReach]) {
+				if (desired.get(keyId) === provider) continue;
+				conn.sentReach.delete(keyId);
+				this.#sendMessagingControl(conn, encodePeerMessagingReach(keyId, false));
+			}
+			for (const [keyId, provider] of desired) {
+				if (conn.sentReach.has(keyId)) continue;
+				conn.sentReach.set(keyId, provider);
+				this.#sendMessagingControl(conn, encodePeerMessagingReach(keyId, true));
+			}
+		}
+		for (const conn of live) {
+			for (const outbound of [...conn.outbound.values()]) {
+				if (!outbound.settled && !this.#outboundValid(outbound)) {
+					this.#settleOutbound(outbound, peerMessagingFailure(outbound.requestType, outbound.possiblySent));
+				}
+			}
+			for (const inbound of [...conn.inbound.values()]) {
+				if (!inbound.done && !this.#inboundValid(inbound)) this.#abandonInbound(inbound);
+			}
+		}
+		const hosts: string[] = [];
+		const seen = new Set<string>();
+		const add = (keyId: string): void => {
+			const hostId = this.#hostIdOf(keyId);
+			if (hostId === this.#ownHostId || seen.has(hostId)) return;
+			seen.add(hostId);
+			hosts.push(hostId);
+		};
+		if (!this.#closed) {
+			for (const conn of this.#conns) if (!conn.dropped && this.#messagingLink(conn)) add(conn.remote.keyId);
+			if (this.#settings.allowHostRelay) {
+				for (const conn of this.#conns) {
+					if (conn.dropped || !this.#messagingLink(conn)) continue;
+					for (const keyId of conn.recvReach) {
+						if (!this.#hasDirect(keyId) && this.#spokeValid(conn, keyId)) add(keyId);
+					}
+				}
+			}
+		}
+		const previous = this.#messagingHostList;
+		if (previous.length !== hosts.length || previous.some((hostId, index) => hosts[index] !== hostId)) {
+			this.#messagingHostList = Object.freeze(hosts);
+			this.#routesDirty = true;
+		}
+	}
+
+	#startRequest(
+		hostId: string,
+		request: SessionPeerRequest,
+		signal: AbortSignal,
+		resolve: (response: SessionPeerResponse) => void,
+	): void {
+		const notSent = (): void => resolve(peerMessagingFailure(request.type, false));
+		if (this.#closed || signal.aborted) return notSent();
+		const path = this.#selectPath(hostId);
+		if (!path || path.conn.outbound.size >= PEER_MESSAGING_MAX_PENDING) return notSent();
+		const conn = path.conn;
+		const id = conn.nextRequestId;
+		const bytes = encodePeerMessagingRequest(id, path.relayed ? path.target : "", "", request);
+		if (!bytes) return notSent();
+		conn.nextRequestId = id + 1;
+		const outbound: Outbound = {
+			conn,
+			id,
+			requestType: request.type,
+			target: path.target,
+			relayed: path.relayed,
+			responderHostId: hostId,
+			forward: null,
+			finish: resolve,
+			possiblySent: false,
+			settled: false,
+			timer: null,
+			detach: null,
+		};
+		const expire = (): void =>
+			this.#run(() => this.#settleOutbound(outbound, peerMessagingFailure(request.type, outbound.possiblySent)));
+		signal.addEventListener("abort", expire, { once: true });
+		outbound.detach = () => signal.removeEventListener("abort", expire);
+		this.#sendRequest(outbound, bytes, expire);
+	}
+
+	/** Send one request frame exactly once; a definite local refusal is the only "not sent". */
+	#sendRequest(outbound: Outbound, bytes: Buffer, expire: () => void): void {
+		const conn = outbound.conn;
+		conn.outbound.set(outbound.id, outbound);
+		outbound.timer = setTimeout(expire, this.#messageTimeoutMs);
+		outbound.timer.unref?.();
+		const failed = (error: unknown): void => {
+			if (outbound.settled) return;
+			if (definitelyNotSent(error)) outbound.possiblySent = false;
+			this.#settleOutbound(outbound, peerMessagingFailure(outbound.requestType, outbound.possiblySent));
+		};
+		outbound.possiblySent = true;
+		let sent: Promise<void>;
+		try {
+			sent = conn.raw.send(frame(PEER_MESSAGING_STREAM_ID, bytes));
+		} catch (error) {
+			failed(error);
+			return;
+		}
+		void Promise.resolve(sent).catch((error: unknown) => this.#run(() => failed(error)));
+	}
+
+	#discardOutbound(outbound: Outbound): void {
+		if (outbound.settled) return;
+		outbound.settled = true;
+		if (outbound.timer) clearTimeout(outbound.timer);
+		outbound.timer = null;
+		outbound.detach?.();
+		outbound.detach = null;
+		if (outbound.conn.outbound.get(outbound.id) === outbound) outbound.conn.outbound.delete(outbound.id);
+	}
+
+	#settleOutbound(outbound: Outbound, response: SessionPeerResponse): void {
+		if (outbound.settled) return;
+		this.#discardOutbound(outbound);
+		if (outbound.forward) {
+			this.#answerInbound(outbound.forward, response, false);
+			return;
+		}
+		const finish = outbound.finish;
+		this.#callbacks.push(() => finish(response));
+	}
+
+	/** Finish one inbound request; the answer is written only while its link is usable. */
+	#answerInbound(inbound: Inbound, response: SessionPeerResponse, abort: boolean): void {
+		if (inbound.done) return;
+		inbound.done = true;
+		if (inbound.timer) clearTimeout(inbound.timer);
+		inbound.timer = null;
+		if (inbound.conn.inbound.get(inbound.id) === inbound) inbound.conn.inbound.delete(inbound.id);
+		if (inbound.forward) this.#discardOutbound(inbound.forward);
+		const controller = inbound.controller;
+		if (abort && controller && !controller.signal.aborted) {
+			// Abort listeners may re-enter; notify after this pass applies.
+			this.#callbacks.push(() => controller.abort());
+		}
+		if (!inbound.conn.dropped && this.#messagingLink(inbound.conn)) {
+			this.#sendResponse(inbound.conn, inbound.id, response);
+		}
+	}
+
+	/** Revoked, lost, or expired: abort local work and answer only if the link is still usable. */
+	#abandonInbound(inbound: Inbound): void {
+		const possiblySent = inbound.forward ? inbound.forward.possiblySent : true;
+		this.#answerInbound(inbound, peerMessagingFailure(inbound.requestType, possiblySent), true);
+	}
+
+	#sendResponse(conn: Conn, id: number, response: SessionPeerResponse): void {
+		if (conn.dropped) return;
+		try {
+			// A lost answer is the requester's timeout; it is never retried.
+			void Promise.resolve(conn.raw.send(frame(PEER_MESSAGING_STREAM_ID, encodePeerMessagingResponse(id, response)))).catch(
+				() => undefined,
+			);
+		} catch {
+			// Same as a rejected send.
+		}
+	}
+
+	/** Link-state frames must never diverge: a lost one ends the transport, like a control frame. */
+	#sendMessagingControl(conn: Conn, bytes: Buffer): void {
+		if (conn.dropped) return;
+		let sent: Promise<void>;
+		try {
+			sent = conn.raw.send(frame(PEER_MESSAGING_STREAM_ID, bytes));
+		} catch {
+			this.#fail(conn);
+			return;
+		}
+		void Promise.resolve(sent).catch(() => this.#run(() => this.#fail(conn)));
+	}
+
+	#onMessaging(conn: Conn, payload: Buffer): void {
+		const message = decodePeerMessagingFrame(payload);
+		if (!message || conn.remoteHello === null) {
+			this.#fail(conn);
+			return;
+		}
+		switch (message.type) {
+			case "allow":
+				if (conn.remoteAllow !== message.allow) {
+					conn.remoteAllow = message.allow;
+					this.#needReconcile = true;
+				}
+				return;
+			case "reach": {
+				if (!canonicalPeerKey(message.keyId)) {
+					this.#fail(conn);
+					return;
+				}
+				if (!message.reachable) {
+					if (conn.recvReach.delete(message.keyId)) this.#needReconcile = true;
+					return;
+				}
+				if (conn.recvReach.has(message.keyId)) return;
+				if (conn.recvReach.size >= PEER_MESSAGING_MAX_REACH_PER_CONNECTION) {
+					this.#fail(conn);
+					return;
+				}
+				conn.recvReach.add(message.keyId);
+				this.#needReconcile = true;
+				return;
+			}
+			case "response": {
+				const outbound = conn.outbound.get(message.id);
+				if (!outbound) {
+					// A late answer after a local timeout is dropped; an answer to an id
+					// this end never sent is a protocol violation.
+					if (message.id >= conn.nextRequestId) this.#fail(conn);
+					return;
+				}
+				if (!this.#outboundValid(outbound)) {
+					this.#settleOutbound(outbound, peerMessagingFailure(outbound.requestType, true));
+					return;
+				}
+				const response =
+					validatePeerMessagingResponse(outbound.requestType, message.body, outbound.responderHostId) ??
+					peerMessagingFailure(outbound.requestType, true);
+				this.#settleOutbound(outbound, response);
+				return;
+			}
+			case "request":
+				this.#onRequest(conn, message.id, message.target, message.origin, message.body);
+				return;
+		}
+	}
+
+	#onRequest(conn: Conn, id: number, target: string, origin: string, body: unknown): void {
+		// Each request id is processed at most once: ids strictly increase.
+		if (id <= conn.lastRemoteRequestId) {
+			this.#fail(conn);
+			return;
+		}
+		if ((target !== "" && !canonicalPeerKey(target)) || (origin !== "" && !canonicalPeerKey(origin))) {
+			this.#fail(conn);
+			return;
+		}
+		conn.lastRemoteRequestId = id;
+		const request = validatePeerMessagingRequest(body);
+		const answer = (response: SessionPeerResponse): void => this.#sendResponse(conn, id, response);
+		if (!request) return answer({ type: "error", result: "refused" });
+		const refused = peerMessagingFailure(request.type, false, "refused");
+		const unavailable = peerMessagingFailure(request.type, false);
+		if (target !== "") {
+			this.#forwardRequest(conn, id, target, request, answer);
+			return;
+		}
+		// Served here. The origin is the immediate proven peer, or an origin the
+		// hub on this link currently advertises; never a claim in the body.
+		const originKeyId = origin === "" ? conn.remote.keyId : origin;
+		if (origin === "" ? !this.#messagingLink(conn) : this.#hasDirect(origin) || !this.#spokeValid(conn, origin)) {
+			return answer(refused);
+		}
+		const fromHostId = this.#hostIdOf(originKeyId);
+		if (!peerMessagingRequestBound(request, fromHostId, this.#ownHostId)) return answer(refused);
+		const onMessage = this.#options.onMessage;
+		if (!onMessage || conn.inbound.size >= PEER_MESSAGING_MAX_PENDING) return answer(unavailable);
+		const controller = new AbortController();
+		const inbound: Inbound = {
+			conn,
+			id,
+			requestType: request.type,
+			origin,
+			forwardTarget: "",
+			forward: null,
+			controller,
+			timer: null,
+			done: false,
+		};
+		conn.inbound.set(id, inbound);
+		inbound.timer = setTimeout(() => this.#run(() => this.#abandonInbound(inbound)), this.#messageTimeoutMs);
+		inbound.timer.unref?.();
+		this.#callbacks.push(() => {
+			if (inbound.done) return;
+			let result: Promise<SessionPeerResponse>;
+			try {
+				result = Promise.resolve(onMessage(fromHostId, request, controller.signal));
+			} catch (error) {
+				result = Promise.reject(error);
+			}
+			result.then(
+				(value) =>
+					this.#run(() => {
+						if (inbound.done) return;
+						if (!this.#inboundValid(inbound)) return this.#abandonInbound(inbound);
+						const response =
+							validatePeerMessagingResponse(request.type, value, this.#ownHostId) ??
+							peerMessagingFailure(request.type, true);
+						this.#answerInbound(inbound, response, false);
+					}),
+				() => this.#run(() => this.#abandonInbound(inbound)),
+			);
+		});
+	}
+
+	/** One hub hop: forward once to the advertised direct origin, then relay its one answer. */
+	#forwardRequest(
+		conn: Conn,
+		id: number,
+		target: string,
+		request: SessionPeerRequest,
+		answer: (response: SessionPeerResponse) => void,
+	): void {
+		if (target === this.#options.ownKey.keyId || target === conn.remote.keyId) {
+			return answer(peerMessagingFailure(request.type, false, "refused"));
+		}
+		const toHostId = this.#hostIdOf(target);
+		if (!peerMessagingRequestBound(request, this.#hostIdOf(conn.remote.keyId), toHostId)) {
+			return answer(peerMessagingFailure(request.type, false, "refused"));
+		}
+		const outConn = conn.sentReach.get(target);
+		if (
+			!outConn ||
+			!this.#forwardValid(conn, outConn, target) ||
+			conn.inbound.size >= PEER_MESSAGING_MAX_PENDING ||
+			outConn.outbound.size >= PEER_MESSAGING_MAX_PENDING
+		) {
+			return answer(peerMessagingFailure(request.type, false));
+		}
+		const outId = outConn.nextRequestId;
+		const bytes = encodePeerMessagingRequest(outId, "", conn.remote.keyId, request);
+		if (!bytes) return answer(peerMessagingFailure(request.type, false));
+		outConn.nextRequestId = outId + 1;
+		const inbound: Inbound = {
+			conn,
+			id,
+			requestType: request.type,
+			origin: "",
+			forwardTarget: target,
+			forward: null,
+			controller: null,
+			timer: null,
+			done: false,
+		};
+		const outbound: Outbound = {
+			conn: outConn,
+			id: outId,
+			requestType: request.type,
+			target,
+			relayed: false,
+			responderHostId: toHostId,
+			forward: inbound,
+			finish: () => undefined,
+			possiblySent: false,
+			settled: false,
+			timer: null,
+			detach: null,
+		};
+		inbound.forward = outbound;
+		conn.inbound.set(id, inbound);
+		this.#sendRequest(outbound, bytes, () =>
+			this.#run(() => this.#settleOutbound(outbound, peerMessagingFailure(request.type, outbound.possiblySent))),
+		);
 	}
 
 	// ------------------------------------------------------------ transport
@@ -723,8 +1395,14 @@ export class PeerRoutes {
 		conn.dropped = true;
 		this.#conns.delete(conn);
 		for (const stream of [...conn.streams.values()]) this.#closeStream(stream, false, TRANSPORT_LOST);
+		for (const outbound of [...conn.outbound.values()]) {
+			this.#settleOutbound(outbound, peerMessagingFailure(outbound.requestType, outbound.possiblySent));
+		}
+		for (const inbound of [...conn.inbound.values()]) this.#abandonInbound(inbound);
 		conn.recvAds.clear();
 		conn.sentAds.clear();
+		conn.recvReach.clear();
+		conn.sentReach.clear();
 		this.#needReconcile = true;
 	}
 
@@ -745,6 +1423,10 @@ export class PeerRoutes {
 		this.#run(() => {
 			if (id === PEER_ROUTE_CONTROL_STREAM_ID) {
 				this.#onControl(conn, payload);
+				return;
+			}
+			if (conn.messaging && id === PEER_MESSAGING_STREAM_ID) {
+				this.#onMessaging(conn, payload);
 				return;
 			}
 			const stream = conn.streams.get(id);
@@ -820,7 +1502,11 @@ export class PeerRoutes {
 	): void {
 		// Remote ids: odd from a remote dialer, even from a remote acceptor, strictly increasing.
 		const remoteParity = conn.dialer ? 0 : 1;
-		if (open.id % 2 !== remoteParity || open.id <= conn.lastRemoteId) {
+		if (
+			open.id % 2 !== remoteParity ||
+			open.id <= conn.lastRemoteId ||
+			(conn.messaging && open.id >= PEER_MESSAGING_STREAM_ID)
+		) {
 			this.#fail(conn);
 			return;
 		}
@@ -859,7 +1545,7 @@ export class PeerRoutes {
 
 	#allocateId(conn: Conn): number | null {
 		const id = conn.nextLocalId;
-		if (id > PEER_ROUTE_MAX_STREAM_ID) return null;
+		if (id > PEER_ROUTE_MAX_STREAM_ID || (conn.messaging && id >= PEER_MESSAGING_STREAM_ID)) return null;
 		conn.nextLocalId = id + 2;
 		return id;
 	}

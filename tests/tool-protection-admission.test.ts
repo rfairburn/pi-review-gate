@@ -5433,3 +5433,65 @@ test("activate: a nested pre-execution audit timeout runs nothing and the script
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("#1020: SessionSend audits the exact proposal under all or selected scope and honors the verdict", async () => {
+  const input = { hostId: "h_" + "A".repeat(43), sessionId: "s_" + "B".repeat(43), message: "peer-body-canary" };
+  const audited = recordingHarness({ config: enabledConfig({ retainAuditorSessions: true }) });
+  assert.equal(await audited.coordinator.admitToolCall(callArgs("send-1", "SessionSend", input)), undefined);
+  assert.equal(audited.calls.length, 1);
+  for (const field of Object.values(input)) assert.ok(audited.calls[0]!.prompt.includes(field));
+  assert.equal(audited.drafts.length, 1);
+  assert.ok(JSON.stringify(audited.drafts[0]).includes(input.message));
+
+  const selected = coordinatorHarness({
+    config: enabledConfig({ scope: "selected", toolNames: ["SessionSend"] }),
+    results: [{ output: '{"decision":"FAIL","reason":"recipient was not authorized"}' }],
+  });
+  const blocked = await selected.coordinator.admitToolCall(callArgs("send-2", "SessionSend", input));
+  assert.equal(blocked?.block, true);
+  assert.match(blocked!.reason, /FAIL — recipient was not authorized/);
+  assert.equal(selected.calls.length, 1);
+  assert.ok(selected.calls[0]!.prompt.includes(input.message));
+
+  const outOfScope = coordinatorHarness({ config: enabledConfig({ scope: "selected", toolNames: ["bash"] }) });
+  const off = coordinatorHarness({ config: { ...DEFAULT_CONFIG } as ReviewGateConfig });
+  for (const harness of [outOfScope, off]) {
+    assert.equal(await harness.coordinator.admitToolCall(callArgs("send-3", "SessionSend", input)), undefined);
+    assert.equal(harness.calls.length, 0);
+  }
+});
+
+test("#1020: live and restored SessionSend completions reach a later audit only as a closed outcome or a fixed marker", async () => {
+  const canary = "peer-completion-canary";
+  const input = { hostId: `h_${"A".repeat(43)}`, sessionId: `s_${"B".repeat(43)}`, message: canary };
+  const host = fakeHost();
+  const { coordinator, calls } = coordinatorHarness({ results: [{ output: '{"decision":"PASS"}' }] });
+  coordinator.registerHooks(host.pi);
+  // A failed send whose top-level text quotes the message.
+  await host.emit("tool_result", resultEvent("send-error", "SessionSend", {
+    input,
+    isError: true,
+    content: [{ type: "text", text: `SessionSend failed: ${canary}` }],
+  }));
+  // A successful send whose details carry the contract outcome beside free text.
+  await host.emit("tool_result", resultEvent("send-ok", "SessionSend", {
+    input,
+    content: [{ type: "text", text: `delivered ${canary}` }],
+    details: { result: "accepted" },
+  }));
+  const restored = hostContext({
+    sessionManager: { buildContextEntries: () => [{
+      type: "message",
+      message: { role: "toolResult", toolName: "SessionSend", toolCallId: "restored-send", content: [
+        { type: "text", text: `restored diagnostic ${canary}` },
+      ] },
+    }] },
+  });
+  assert.equal(await coordinator.admitToolCall(callArgs("later-bash", "bash", { command: "echo hi" }, restored)), undefined);
+  assert.equal(calls.length, 1, "the unrelated call is audited");
+  const prompt = calls[0]!.prompt;
+  assert.doesNotMatch(prompt, /canary/, "no completion text, diagnostic, or input reaches the auditor");
+  assert.match(prompt, /Native SessionSend result \(call send-error\):\\n\[peer send diagnostic withheld\]/);
+  assert.match(prompt, /Native SessionSend result \(call send-ok\):\\naccepted/);
+  assert.match(prompt, /Native SessionSend result \(call restored-send\):\\n\[peer send diagnostic withheld\]/);
+});

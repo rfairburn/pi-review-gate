@@ -10,8 +10,12 @@ function metadata(models: readonly ExternalAgentModelCapability[]) {
   return models.map(({ value, label, effortLevels, defaultEffort }) => [value, label, effortLevels, defaultEffort]);
 }
 
-test("all eight pinned Codex models preserve exact labels, native capabilities and bundled defaults", () => {
+test("all twelve pinned Codex models preserve exact labels, native capabilities and bundled defaults", () => {
   assert.deepEqual(metadata(EXTERNAL_AGENT_MODEL_CATALOG["codex-cli"].models), [
+    ["gpt-6.3-astra", "GPT-6.3-Astra (gpt-6.3-astra)", toUltra, "low"],
+    ["gpt-6.2-sol", "GPT-6.2-Sol (gpt-6.2-sol)", toUltra, "low"],
+    ["gpt-6.2-astra", "GPT-6.2-Astra (gpt-6.2-astra)", toUltra, "low"],
+    ["gpt-6.1-terra", "GPT-6.1 Terra (gpt-6.1-terra)", toUltra, "low"],
     ["gpt-6.1-sol", "GPT-6.1-Sol (gpt-6.1-sol)", toUltra, "low"],
     ["gpt-6-astra", "GPT-6-Astra (gpt-6-astra)", toUltra, "low"],
     ["gpt-6-sol", "GPT-6-Sol (gpt-6-sol)", toUltra, "medium"],
@@ -58,6 +62,16 @@ test("native Max remains distinct from xhigh and Ultra is retained as data", () 
   assert.ok(externalAgentModelCapability("codex-cli", "gpt-6.1-sol")!.effortLevels.includes("ultra"));
 });
 
+test("the four 0.177.3 Codex additions offer exactly the ordinary levels with native low default", () => {
+  for (const id of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"]) {
+    const model = externalAgentModelCapability("codex-cli", id)!;
+    assert.deepEqual(model.effortLevels, ["low", "medium", "high", "xhigh", "max", "ultra"]);
+    assert.equal(model.defaultEffort, "low");
+    assert.ok(model.effortLevels.includes("max") && model.effortLevels.includes("ultra"));
+    assert.ok(!model.effortLevels.some((level: string) => level === "off" || level === "minimal" || level === "default"));
+  }
+});
+
 test("lookup accepts exact IDs and dated Haiku equivalence, never guesses aliases or defaults", () => {
   for (const adapter of ["claude-cli", "codex-cli"] as const) {
     for (const model of EXTERNAL_AGENT_MODEL_CATALOG[adapter].models) {
@@ -89,8 +103,21 @@ test("every entry carries catalog source/date provenance and Codex is release pi
   assert.equal(codex.sourceBlob, "https://github.com/openai/codex/blob/rust-v0.160.0/codex-rs/models-manager/models.json");
   assert.equal(codex.effortSource, codex.sourceBlob);
   assert.equal(codex.verifiedOn, "2026-10-05");
+  const refreshed = new Set(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"]);
   for (const model of codex.models) {
     assert.equal(model.provenance.source, codex.source);
+    if (refreshed.has(model.value)) {
+      // These four IDs were verified against the 0.177.3 release catalog.
+      assert.deepEqual(model.provenance, {
+        source: codex.source,
+        effortSource: "https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json",
+        verifiedOn: "2026-12-11",
+        version: "0.177.3",
+        release: "https://github.com/openai/codex/releases/tag/rust-v0.177.3",
+        sourceBlob: "https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json",
+      });
+      continue;
+    }
     assert.equal(model.provenance.effortSource, codex.effortSource);
     assert.equal(model.provenance.verifiedOn, codex.verifiedOn);
     assert.deepEqual(model.provenance, {

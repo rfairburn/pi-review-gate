@@ -1,6 +1,6 @@
 import { externalAgentModelCapability, type ExternalAgentEffortLevel, type GuidedExternalAgentAdapter } from "./settings/external-agent-models";
 
-export type NativeReasoningEffort = "default" | ExternalAgentEffortLevel;
+export type NativeReasoningEffort = "default" | "persistent" | ExternalAgentEffortLevel;
 export type ReasoningImport =
   | { kind: "absent" }
   | { kind: "value"; value: ExternalAgentEffortLevel }
@@ -16,7 +16,11 @@ export interface LiteralReasoningImport {
 }
 
 export function isNativeReasoningEffort(adapter: GuidedExternalAgentAdapter, value: unknown): value is NativeReasoningEffort {
-  return typeof value === "string" && ["default", "low", "medium", "high", "xhigh", "max", ...(adapter === "codex-cli" ? ["ultra"] : [])].includes(value);
+  return typeof value === "string" && ["default", "low", "medium", "high", "xhigh", "max", ...(adapter === "codex-cli" ? ["ultra", "persistent"] : [])].includes(value);
+}
+
+export function supportsPersistentReasoning(adapter: string, location: ReasoningLocation, model: string | undefined): boolean {
+  return adapter === "codex-cli" && location === "execution" && model === "gpt-6.3-astra";
 }
 
 /** Diagnostics contain codes/counts only, never unknown values or literal argv. */
@@ -64,7 +68,9 @@ export function parseLiteralReasoning(adapter: GuidedExternalAgentAdapter, args:
     recognizedSettingCount++;
     removedTokenCount += tokens;
     i += tokens - 1;
-    if (isNativeReasoningEffort(adapter, value) && value !== "default") levels.push(value);
+    // Legacy raw Persistent never had a typed interpretation. Don't promote it
+    // into a scope-restricted setting when opening an existing definition.
+    if (isNativeReasoningEffort(adapter, value) && value !== "default" && value !== "persistent") levels.push(value);
     else malformed = true;
   }
   const distinct = new Set(levels);
@@ -137,6 +143,10 @@ export function validateNativeReasoning(adapter: GuidedExternalAgentAdapter, def
   const issues: ReasoningValidationIssue[] = [];
   const validate = (location: ReasoningLocation, model: string | undefined, effort: NativeReasoningEffort | undefined) => {
     if (effort === undefined || effort === "default") return;
+    if (effort === "persistent") {
+      if (!supportsPersistentReasoning(adapter, location, model)) issues.push({ location, reason: "unsupported-effort" });
+      return;
+    }
     const capability = model === undefined ? undefined : externalAgentModelCapability(adapter, model);
     if (!capability) issues.push({ location, reason: "unverified-model" });
     else if (!capability.effortLevels.includes(effort)) issues.push({ location, reason: "unsupported-effort" });

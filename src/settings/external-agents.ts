@@ -3,7 +3,7 @@ import { retainedSelect } from "./menu";
 import { editSettingText } from "./text-input";
 import { notify, type UiContext } from "./ui";
 import { EXTERNAL_AGENT_MODEL_CATALOG, externalAgentModelCapability, type GuidedExternalAgentAdapter } from "./external-agent-models";
-import { importNativeReasoning, validateNativeReasoning, type NativeReasoningEffort, type ReasoningLocation } from "../external-agent-reasoning";
+import { importNativeReasoning, supportsPersistentReasoning, validateNativeReasoning, type NativeReasoningEffort, type ReasoningLocation } from "../external-agent-reasoning";
 
 /** The automatic native command the edited-definition boundary applies for a guided adapter. */
 export function nativeExternalAgentCommand(adapter: GuidedExternalAgentAdapter): string {
@@ -71,6 +71,7 @@ async function selectModel(ui: UiContext, adapter: GuidedExternalAgentAdapter, r
 const effortLabels: Record<NativeReasoningEffort, string> = {
   default: "CLI default", low: "Low", medium: "Medium", high: "High",
   xhigh: "Extra High (xhigh)", max: "Max", ultra: "Ultra — automatic task delegation",
+  persistent: "Persistent — long-running mode",
 };
 
 function reasoningLabel(draft: ExternalAgentConfig, adapter: GuidedExternalAgentAdapter, location: ReasoningLocation, unresolved: Set<ReasoningLocation>): string {
@@ -83,7 +84,8 @@ function reasoningLabel(draft: ExternalAgentConfig, adapter: GuidedExternalAgent
 async function selectReasoning(ui: UiContext, draft: ExternalAgentConfig, adapter: GuidedExternalAgentAdapter, location: ReasoningLocation, unresolved: Set<ReasoningLocation>): Promise<void> {
   const scope = presentation(location === "shared" ? draft : draft[location]!);
   const model = scope.model ?? (location === "shared" ? undefined : draft.model);
-  const levels = model ? externalAgentModelCapability(adapter, model)?.effortLevels ?? [] : [];
+  const levels: NativeReasoningEffort[] = [...(model ? externalAgentModelCapability(adapter, model)?.effortLevels ?? [] : [])];
+  if (supportsPersistentReasoning(adapter, location, model)) levels.push("persistent");
   const inheritedEffort = draft.reasoningEffort;
   const canInherit = location !== "shared" && !unresolved.has("shared")
     && (inheritedEffort === undefined || inheritedEffort === "default" || levels.some((level) => level === inheritedEffort));

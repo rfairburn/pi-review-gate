@@ -657,6 +657,10 @@ not Pi-scoped model names or live provider discovery:
 | Claude Code | Fable 5.2 | `claude-fable-5-2` |
 | Claude Code | Sonnet 5.5 | `claude-sonnet-5-5` |
 | Claude Code | Haiku 4.5 | `claude-haiku-4-5` |
+| Codex CLI | GPT-6.3-Astra | `gpt-6.3-astra` |
+| Codex CLI | GPT-6.2-Sol | `gpt-6.2-sol` |
+| Codex CLI | GPT-6.2-Astra | `gpt-6.2-astra` |
+| Codex CLI | GPT-6.1 Terra | `gpt-6.1-terra` |
 | Codex CLI | GPT-6.1-Sol | `gpt-6.1-sol` |
 | Codex CLI | GPT-6-Astra | `gpt-6-astra` |
 | Codex CLI | GPT-6-Sol | `gpt-6-sol` |
@@ -674,9 +678,14 @@ The lists are verified against the official
 [Claude Code model configuration](https://code.claude.com/docs/en/model-config)
 and [Codex models](https://developers.openai.com/codex/models) documentation and
 maintained with review-gate releases. Catalog data and verification provenance
-live in `src/settings/external-agent-models.ts`; the Codex catalog was verified
-against Codex CLI 0.160.0 on 2026-10-05. The other Claude entries retain their
-2026-10-05 verification. Fable 5.2 was verified on 2026-11-15,
+live in `src/settings/external-agent-models.ts`. GPT-6.1 Terra, GPT-6.2 Sol,
+GPT-6.2 Astra, and GPT-6.3 Astra were checked against the bundled
+[Codex CLI 0.177.3 catalog](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json).
+All four list `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`, with a
+bundled default of `low`. This metadata does not change **CLI default**, which
+still sends no app-owned effort flag. The other Codex entries retain their
+Codex CLI 0.160.0 verification from 2026-10-05. The other Claude entries retain
+their 2026-10-05 verification. Fable 5.2 was verified on 2026-11-15,
 including its `low`, `medium`, `high`, `xhigh`, and `max` effort levels; its
 Claude Code default is Medium (`medium`), not the raw Anthropic API default of
 High (`high`). Claude Code 2.1.321 is version evidence for when the model was
@@ -688,6 +697,19 @@ account access: availability and alias resolution depend on CLI version,
 authentication, provider, plan, and organization policy. Settings do not probe a
 provider, start one, or authenticate on your behalf, and a release catalog does
 not guarantee support by the installed CLI or account entitlement.
+
+For a Codex worker whose effective execution model is **GPT-6.3 Astra**,
+**Advanced execution overrides → Reasoning → Persistent** selects Codex's
+long-running mode. The model can be set in the execution override or inherited
+from the shared model. Apply or Create, then **Save changes** to persist the
+choice; no JSON edit is needed. This option is not available in shared or
+review reasoning. Review Gate passes `model_reasoning_effort="persistent"`
+unchanged to the worker CLI, without adding a separate flag, changing timeouts
+or permissions, or choosing a substitute effort. This launch was verified on
+Linux with released Codex CLI 0.177.3; use a CLI and account/provider that
+support the model and mode. The bundled catalog lists a minimum client version
+of 0.177.0 for the model, not a tested launch floor or a guarantee of access.
+Codex, not Review Gate, controls how that mode is sent to the provider.
 
 #### Native reasoning effort
 

@@ -52,6 +52,25 @@ for (const adapter of ["claude-cli", "codex-cli"] as const) {
   }
 }
 
+test("Persistent is offered only for an execution override with GPT-6.3 Astra as its effective model", async () => {
+  const { result, menus } = await edit({ adapter: "codex-cli", model: "gpt-6-sol", execution: { model: "gpt-6.3-astra" }, review: { model: "gpt-6.3-astra" } }, [
+    "Shared reasoning:", undefined, "Advanced review overrides", "Reasoning:", undefined, "Back",
+    "Advanced execution overrides", "Reasoning:", "Persistent", "Back", "Apply edit",
+  ]);
+  assert.ok(result?.kind === "apply");
+  assert.equal(result.agent.execution?.reasoningEffort, "persistent");
+  assert.equal(result.agent.reasoningEffort, undefined);
+  assert.equal(result.agent.review?.reasoningEffort, undefined);
+  const selectors = menus.filter(rows => rows.includes("CLI default (no app-owned effort flag)"));
+  assert.deepEqual(selectors.map(rows => rows.includes("Persistent — long-running mode")), [false, false, true]);
+
+  const incompatible = await edit({ adapter: "codex-cli", model: "gpt-6.3-astra", execution: { model: "gpt-6-sol" } },
+    ["Advanced execution overrides", "Reasoning:", "CLI default", "Back", "Apply edit"]);
+  assert.ok(incompatible.result?.kind === "apply");
+  assert.equal(incompatible.result.agent.execution?.reasoningEffort, "default");
+  assert.ok(!incompatible.menus.some(rows => rows.includes("Persistent — long-running mode")));
+});
+
 test("legacy shared and role override import is simultaneous, canonicalized with private cleanup warnings", async () => {
   const { result, notices, menus } = await edit({ adapter: "claude-cli", model: "claude-opus-5-5", command: "/secret-path/claude",
     args: ["--effort", "high", "--effort=high", "secret-arg"], env: { TOKEN: "secret-env" },

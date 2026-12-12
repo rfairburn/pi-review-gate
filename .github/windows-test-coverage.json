@@ -1942,7 +1942,7 @@
     },
     "tests/settings-external-agent-integration.test.ts": {
       "triage": "c",
-      "reason": "POSIX executable fixture; argv forwarding is not claimed on Windows (L348)."
+      "reason": "Claude's executable fixture is POSIX-only. The Codex menu-to-adapter cases use a Node stdio stand-in; they do not require the Codex binary or native Windows semantics."
     },
     "tests/settings-menu.test.ts": {
       "triage": "b",

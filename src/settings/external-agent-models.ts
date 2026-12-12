@@ -43,6 +43,16 @@ const CODEX_PROVENANCE = {
   sourceBlob: "https://github.com/openai/codex/blob/rust-v0.160.0/codex-rs/models-manager/models.json",
 } as const satisfies ExternalAgentModelProvenance;
 
+/** Newest four entries verified against this later release; older entries retain 0.160.0. */
+const CODEX_0177_PROVENANCE = {
+  source: "https://developers.openai.com/codex/models",
+  effortSource: "https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json",
+  verifiedOn: "2026-12-11",
+  version: "0.177.3",
+  release: "https://github.com/openai/codex/releases/tag/rust-v0.177.3",
+  sourceBlob: "https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json",
+} as const satisfies ExternalAgentModelProvenance;
+
 const LOW_TO_XHIGH = ["low", "medium", "high", "xhigh"] as const;
 const LOW_TO_MAX = [...LOW_TO_XHIGH, "max"] as const;
 const LOW_TO_ULTRA = [...LOW_TO_MAX, "ultra"] as const;
@@ -67,6 +77,13 @@ export const EXTERNAL_AGENT_MODEL_CATALOG = {
     ...CODEX_PROVENANCE,
     resolvedSource: "https://learn.chatgpt.com/docs/models",
     models: [
+      // Native release priority order; this slice exposes each model's ordinary
+      // verified levels only. Other released levels for these models are
+      // deliberately outside this catalog entry set.
+      { value: "gpt-6.3-astra", label: "GPT-6.3-Astra (gpt-6.3-astra)", effortLevels: LOW_TO_ULTRA, defaultEffort: "low", provenance: CODEX_0177_PROVENANCE },
+      { value: "gpt-6.2-sol", label: "GPT-6.2-Sol (gpt-6.2-sol)", effortLevels: LOW_TO_ULTRA, defaultEffort: "low", provenance: CODEX_0177_PROVENANCE },
+      { value: "gpt-6.2-astra", label: "GPT-6.2-Astra (gpt-6.2-astra)", effortLevels: LOW_TO_ULTRA, defaultEffort: "low", provenance: CODEX_0177_PROVENANCE },
+      { value: "gpt-6.1-terra", label: "GPT-6.1 Terra (gpt-6.1-terra)", effortLevels: LOW_TO_ULTRA, defaultEffort: "low", provenance: CODEX_0177_PROVENANCE },
       { value: "gpt-6.1-sol", label: "GPT-6.1-Sol (gpt-6.1-sol)", effortLevels: LOW_TO_ULTRA, defaultEffort: "low", provenance: CODEX_PROVENANCE },
       { value: "gpt-6-astra", label: "GPT-6-Astra (gpt-6-astra)", effortLevels: LOW_TO_ULTRA, defaultEffort: "low", provenance: CODEX_PROVENANCE },
       { value: "gpt-6-sol", label: "GPT-6-Sol (gpt-6-sol)", effortLevels: LOW_TO_ULTRA, defaultEffort: "medium", provenance: CODEX_PROVENANCE },

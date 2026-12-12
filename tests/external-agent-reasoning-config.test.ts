@@ -2,6 +2,21 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { activeExternalExecutor, normalizeConfig, resolveReviewers, resolvedWorkerRoute, type ExternalAgentValue } from "../src/config";
 
+test("typed Persistent requires a Codex GPT-6.3 Astra execution override", () => {
+  for (const definition of [
+    { adapter: "codex-cli", model: "gpt-6-sol", execution: { reasoningEffort: "persistent" } },
+    { adapter: "codex-cli", model: "gpt-6.3-astra", execution: { model: "gpt-6-sol", reasoningEffort: "persistent" } },
+    { adapter: "codex-cli", model: "gpt-6.3-astra", reasoningEffort: "persistent", execution: {} },
+    { adapter: "codex-cli", model: "gpt-6.3-astra", review: { reasoningEffort: "persistent" } },
+    { adapter: "claude-cli", model: "gpt-6.3-astra", execution: { reasoningEffort: "persistent" } },
+  ]) {
+    assert.throws(() => normalizeConfig({ externalAgents: { native: definition } }), /reasoningEffort/);
+  }
+  const args = ["--config", "model_reasoning_effort=persistent"];
+  const legacy = configFor({ adapter: "codex-cli", model: "gpt-6-sol", args, execution: {} });
+  assert.deepEqual(activeExternalExecutor(legacy, { source: "external", id: "native" })?.args, args);
+});
+
 function configFor(agent: ExternalAgentValue) {
   return normalizeConfig({ externalAgents: { native: agent }, review: { activeReviewers: [{ source: "external", id: "native" }] }, execution: { workerResources: { native: { selection: { source: "external", id: "native" }, maxConcurrent: 1 } }, routes: { research: [{ resourceId: "native" }], execute: [{ resourceId: "native" }] } } });
 }

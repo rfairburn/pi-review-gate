@@ -1006,19 +1006,30 @@ test("resolveNativePi enforces the pinned 1.0.4 minimum with no old-compatibilit
 test("prepareNativeLaunch composes the exact standalone-policy native descriptor", async (t) => {
   const pkg = await makePackageFixture();
   const pi = await makePiFixture("1.0.4");
+  const piEntry = join(pi.root, "bin", "pi");
   const forwarded = ["-p", "plan", "--tool", "read,edit", "commit;-ish;$(x)"];
+  // Snapshot the expected suffix BEFORE the call: an in-place rewrite of the
+  // caller array by preparation can then never move the expectation with it.
+  const expectedForwarded = [...forwarded];
   const descriptor = prepareNativeLaunch(baseOptions(pkg, {
-    piExecutable: join(pi.root, "bin", "pi"),
+    piExecutable: piEntry,
     args: forwarded,
   }));
-  assert.equal(descriptor.file, join(pi.root, "bin", "pi"));
+  // Fixed per-platform expected vector, asserted whole: a Windows descriptor
+  // runs the same Pi CLI shell-free through the host Node, so `file` is the
+  // host Node executable and the canonical Pi entry is Node's first argument;
+  // POSIX keeps the direct executable/shebang descriptor with the unchanged
+  // ordered args. No normalization and no partial matching.
+  const hostNode = process.platform === "win32";
+  assert.equal(descriptor.file, hostNode ? process.execPath : piEntry);
   const preloadPath = join(pkg.packageRoot, "dist", "src", "session-host", "bootstrap-preload.js");
   assert.deepEqual(descriptor.args, [
+    ...(hostNode ? [piEntry] : []),
     "--extension",
     join(pkg.packageRoot, "dist", "src", "session-host", "reporter.js"),
     "--extension",
     join(pkg.packageRoot, "dist", "src", "index.js"),
-    ...forwarded,
+    ...expectedForwarded,
   ], "the reporter extension loads first, then the gate extension, then native args");
   assert.equal(descriptor.cwd, pkg.workspace);
   assert.equal(descriptor.env.PI_IMAGE_PROTOCOL, "none");
@@ -1027,24 +1038,43 @@ test("prepareNativeLaunch composes the exact standalone-policy native descriptor
   assert.equal(descriptor.env.PI_REVIEW_GATE_CONFIG, pkg.configPath);
   assert.equal(descriptor.env.PI_REVIEW_GATE_DISABLED, undefined, "no kill switch is invented by preparation");
   // With no inherited NODE_OPTIONS: exactly the preload require clause, and a
-  // null original in the one-shot restoration sidecar.
-  assert.equal(descriptor.env.NODE_OPTIONS, `--require="${preloadPath}"`);
+  // null original in the one-shot restoration sidecar. The require path is
+  // escaped for Node's NODE_OPTIONS parser (backslashes doubled, double
+  // quotes backslash-escaped); this escape rule is written out independently
+  // here and reduces to the raw path only when it has no backslashes.
+  assert.equal(descriptor.env.NODE_OPTIONS, `--require="${preloadPath.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`);
   assert.equal(descriptor.env[NODE_OPTIONS_RESTORE_ENV], JSON.stringify({ original: null }));
 });
 
 test("prepareNativeLaunch consumes explicit --scheduler opt-in and clears inherited scheduler state", async (t) => {
   const pkg = await makePackageFixture();
+  // Whole-vector expectation with the fixed Windows host-Node prefix (host
+  // execPath plus the canonical Pi entry as Node's first argument); the POSIX
+  // vector keeps the unchanged ordered args.
+  const hostNode = process.platform === "win32";
+  const piEntry = join(pkg.root, "bin", "pi");
+  const expectedArgs = [
+    ...(hostNode ? [piEntry] : []),
+    "--extension",
+    join(pkg.packageRoot, "dist", "src", "session-host", "reporter.js"),
+    "--extension",
+    join(pkg.packageRoot, "dist", "src", "index.js"),
+    "-p",
+    "plan",
+  ];
   // Without the flag: an inherited PI_REVIEW_GATE_SCHEDULER must not survive.
   const off = prepareNativeLaunch(baseOptions(pkg, {
     args: ["-p", "plan"],
     env: { PATH: process.env.PATH, PI_REVIEW_GATE_SCHEDULER: "1" },
   }));
   assert.equal(off.env.PI_REVIEW_GATE_SCHEDULER, undefined);
-  assert.deepEqual(off.args.slice(4), ["-p", "plan"]);
+  assert.deepEqual(off.args, expectedArgs);
+  assert.equal(off.file, hostNode ? process.execPath : piEntry, "the default scheduler-off descriptor also runs the Pi CLI through the host Node executable");
   // With the flag: consumed exactly like the ordinary wrapper.
   const on = prepareNativeLaunch(baseOptions(pkg, { args: ["--scheduler", "-p", "plan"] }));
   assert.equal(on.env.PI_REVIEW_GATE_SCHEDULER, "1");
-  assert.deepEqual(on.args.slice(4), ["-p", "plan"]);
+  assert.deepEqual(on.args, expectedArgs);
+  assert.equal(on.file, hostNode ? process.execPath : piEntry, "Windows descriptors run the Pi CLI through the host Node executable");
   assert.ok(!on.args.includes("--scheduler"), "the consumed flag is never forwarded to pi");
 });
 
@@ -1067,6 +1097,21 @@ test("prepareNativeLaunch strips status authorization from the descriptor withou
   process.env[sentinelBefore] = sentinelBefore;
   try {
     const descriptor = prepareNativeLaunch(baseOptions(pkg, { env: callerEnv }));
+    // The descriptor vector is pinned too: Windows runs the Pi CLI through
+    // the host Node executable with the canonical Pi entry first; POSIX
+    // keeps the direct executable/shebang descriptor. No caller args exist
+    // here, so the whole argv is exactly the fixed prefix plus the two
+    // exact extension pairs with nothing else injected.
+    const hostNode = process.platform === "win32";
+    const piEntry = join(pkg.root, "bin", "pi");
+    assert.equal(descriptor.file, hostNode ? process.execPath : piEntry);
+    assert.deepEqual(descriptor.args, [
+      ...(hostNode ? [piEntry] : []),
+      "--extension",
+      join(pkg.packageRoot, "dist", "src", "session-host", "reporter.js"),
+      "--extension",
+      join(pkg.packageRoot, "dist", "src", "index.js"),
+    ]);
     assert.equal(descriptor.env[SESSION_HOST_BOOTSTRAP_ENV], undefined, "bootstrap token is absent from the setup descriptor");
     assert.equal(descriptor.env.PI_REVIEW_GATE_SETTLEMENT_SECRET, undefined);
     assert.equal(descriptor.env.PI_REVIEW_GATE_SETTLEMENT_PATH, undefined);
@@ -1078,7 +1123,10 @@ test("prepareNativeLaunch strips status authorization from the descriptor withou
     // preload require clause is PREPENDED before the original value.
     const preloadPath = join(pkg.packageRoot, "dist", "src", "session-host", "bootstrap-preload.js");
     assert.equal(descriptor.env[NODE_OPTIONS_RESTORE_ENV], JSON.stringify({ original: "--no-warnings" }));
-    assert.equal(descriptor.env.NODE_OPTIONS, `--require="${preloadPath}" --no-warnings`);
+    // The require clause carries Node's NODE_OPTIONS-parser escaping (path
+    // backslashes doubled, double quotes backslash-escaped), written out
+    // independently here; the appended original stays byte-exact.
+    assert.equal(descriptor.env.NODE_OPTIONS, `--require="${preloadPath.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}" --no-warnings`);
     assert.equal(callerEnv[SESSION_HOST_BOOTSTRAP_ENV], "session-host-token", "the caller env object is never mutated");
     assert.equal(callerEnv.NODE_OPTIONS, "--no-warnings", "the caller NODE_OPTIONS is never mutated");
     assert.equal(callerEnv.PI_REVIEW_GATE_SETTLEMENT_SECRET, "stale-secret", "the caller env object is never mutated");
@@ -1390,8 +1438,23 @@ test("prepareNativeLaunch follows the native symlink policy: leaf links replaced
 test("prepareNativeLaunch never rewrites native arguments or tool policy", async (t) => {
   const pkg = await makePackageFixture();
   const hostile = ["--tools", "read,bash;touch /tmp/pwned-launch", "payload|$(pwd);`ls`", "quote'quote"];
+  // Snapshot the expected suffix BEFORE the call: an in-place rewrite of the
+  // caller array by preparation can then never move the expectation with it.
+  const expectedHostile = [...hostile];
   const descriptor = prepareNativeLaunch(baseOptions(pkg, { args: hostile }));
-  assert.deepEqual(descriptor.args.slice(4), hostile, "native arguments must be forwarded byte-for-byte in order");
+  // Whole vector: the fixed Windows host-Node prefix (host execPath plus the
+  // canonical Pi entry) leads the unchanged ordered extension pairs, and the
+  // hostile caller args follow byte-for-byte with no rewriting or reordering.
+  const hostNode = process.platform === "win32";
+  assert.equal(descriptor.file, hostNode ? process.execPath : join(pkg.root, "bin", "pi"));
+  assert.deepEqual(descriptor.args, [
+    ...(hostNode ? [join(pkg.root, "bin", "pi")] : []),
+    "--extension",
+    join(pkg.packageRoot, "dist", "src", "session-host", "reporter.js"),
+    "--extension",
+    join(pkg.packageRoot, "dist", "src", "index.js"),
+    ...expectedHostile,
+  ], "native arguments must be forwarded byte-for-byte in order");
   assert.ok((await readFile(pkg.configPath, "utf8")).startsWith("{"), "the profile config content is never rewritten by preparation");
 });
 
@@ -2618,13 +2681,29 @@ test("prepareNativeLaunch declines a hosted --agent-dir profile override before 
 
 test("prepareNativeLaunch admits value lookalikes and native -- data byte-for-byte", async (t) => {
   const pkg = await makePackageFixture();
+  // Whole vector: the fixed Windows host-Node prefix plus the unchanged
+  // ordered extension pairs, with the lookalike and native -- data
+  // byte-for-byte after them.
+  const hostNode = process.platform === "win32";
+  const piEntry = join(pkg.root, "bin", "pi");
+  const vectorPrefix = [
+    ...(hostNode ? [piEntry] : []),
+    "--extension",
+    join(pkg.packageRoot, "dist", "src", "session-host", "reporter.js"),
+    "--extension",
+    join(pkg.packageRoot, "dist", "src", "index.js"),
+  ];
   for (const args of [
     ["--model", "--session"],
     ["--system-prompt", "--session"],
     ["--", "--session", "/tmp/old.jsonl"],
   ]) {
+    // Snapshot the expected suffix BEFORE the call: an in-place rewrite of
+    // the caller array by preparation can then never move the expectation.
+    const expectedArgs = [...args];
     const descriptor = prepareNativeLaunch(baseOptions(pkg, { args }));
-    assert.deepEqual(descriptor.args.slice(4), args, "native arguments are forwarded byte-for-byte");
+    assert.equal(descriptor.file, hostNode ? process.execPath : piEntry);
+    assert.deepEqual(descriptor.args, [...vectorPrefix, ...expectedArgs], "native arguments are forwarded byte-for-byte");
   }
 });
 
@@ -2697,7 +2776,14 @@ test("prepareNativeLaunch composes the exact --session option for an admitted sa
     env: nativeLaunchEnv(pkg),
     savedSession: admission,
   }));
+  // Whole vector: on Windows the fixed host-Node prefix (host execPath plus
+  // the canonical Pi entry) leads the unchanged ordered pairs; POSIX keeps
+  // the direct executable/shebang descriptor.
+  const hostNode = process.platform === "win32";
+  const piEntry = join(pkg.root, "bin", "pi");
+  assert.equal(descriptor.file, hostNode ? process.execPath : piEntry);
   assert.deepEqual(descriptor.args, [
+    ...(hostNode ? [piEntry] : []),
     "--extension",
     join(pkg.packageRoot, "dist", "src", "session-host", "reporter.js"),
     "--extension",
@@ -2717,10 +2803,16 @@ test("saved selection argument order snapshot: --session composes before any cal
     args: ["-p", "plan", "--", "message data"],
     savedSession: admission,
   }));
-  // Snapshot: extensions first, then the authorized --session option in a
-  // position that is ALWAYS an option position for the native parser, then
-  // the caller args byte-for-byte (a genuine `--` still terminates options).
+  // Snapshot: the fixed Windows host-Node prefix (host execPath plus the
+  // canonical Pi entry) leads; then extensions first, then the authorized
+  // --session option in a position that is ALWAYS an option position for the
+  // native parser, then the caller args byte-for-byte (a genuine `--` still
+  // terminates options).
+  const hostNode = process.platform === "win32";
+  const piEntry = join(pkg.root, "bin", "pi");
+  assert.equal(descriptor.file, hostNode ? process.execPath : piEntry);
   assert.deepEqual(descriptor.args, [
+    ...(hostNode ? [piEntry] : []),
     "--extension",
     join(pkg.packageRoot, "dist", "src", "session-host", "reporter.js"),
     "--extension",
@@ -2743,6 +2835,11 @@ test("saved selection composes in option position regardless of caller args that
     "--extension",
     join(pkg.packageRoot, "dist", "src", "index.js"),
   ];
+  // Whole vector on every shape: the fixed Windows host-Node prefix (host
+  // execPath plus the canonical Pi entry) leads the unchanged ordered pairs.
+  const hostNode = process.platform === "win32";
+  const piEntry = join(pkg.root, "bin", "pi");
+  const vectorPrefix = [...(hostNode ? [piEntry] : []), ...extensions];
 
   // A `--` that is the VALUE of a value-taking flag is not the separator:
   // composing before the caller args keeps --session in option position.
@@ -2752,7 +2849,8 @@ test("saved selection composes in option position regardless of caller args that
     args: ["--model", "--", "message"],
     savedSession: admission,
   }));
-  assert.deepEqual(descriptor.args, [...extensions, "--session", savedFile, "--model", "--", "message"]);
+  assert.equal(descriptor.file, hostNode ? process.execPath : piEntry);
+  assert.deepEqual(descriptor.args, [...vectorPrefix, "--session", savedFile, "--model", "--", "message"]);
 
   // A trailing value-taking flag: our pair is never consumed as its value.
   descriptor = prepareNativeLaunch(baseOptions(pkg, {
@@ -2761,7 +2859,8 @@ test("saved selection composes in option position regardless of caller args that
     args: ["--model"],
     savedSession: admission,
   }));
-  assert.deepEqual(descriptor.args, [...extensions, "--session", savedFile, "--model"]);
+  assert.equal(descriptor.file, hostNode ? process.execPath : piEntry);
+  assert.deepEqual(descriptor.args, [...vectorPrefix, "--session", savedFile, "--model"]);
 
   // A genuine separator: everything after it stays message/file data.
   descriptor = prepareNativeLaunch(baseOptions(pkg, {
@@ -2770,7 +2869,8 @@ test("saved selection composes in option position regardless of caller args that
     args: ["--", "data"],
     savedSession: admission,
   }));
-  assert.deepEqual(descriptor.args, [...extensions, "--session", savedFile, "--", "data"]);
+  assert.equal(descriptor.file, hostNode ? process.execPath : piEntry);
+  assert.deepEqual(descriptor.args, [...vectorPrefix, "--session", savedFile, "--", "data"]);
 });
 
 test("legacy profile mode rejects the native saved selection (no cross-setup copies)", async (t) => {

@@ -1,4 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
+import { stripVTControlCharacters } from "node:util";
+import { truncateToWidth } from "pi-session-host-tui";
+import { SIDEBAR_WIDTH } from "./compositor";
 import type { NativeInstanceView } from "./instances";
 import {
   SESSION_PEER_MAX_PEERS, SESSION_PEER_TIMEOUT_MS, isSessionPeerAddress,
@@ -87,7 +90,11 @@ export class SessionPeerDirectory {
         .update(JSON.stringify([network.hostId, target.harness, target.conversationId])).digest("base64url");
       const peer: SessionPeer = {
         hostId: network.hostId, sessionId, hostName: display(network.hostName),
-        sessionName: display(target.harness === "pi" ? target.sessionName || "Pi" : row.label),
+        // Pi's unsaved title can be the opening prompt. Share only a single
+        // standard sidebar line, including in the sender attribution.
+        sessionName: target.harness === "pi"
+          ? display(target.sessionName || stripVTControlCharacters(truncateToWidth(display(row.label), SIDEBAR_WIDTH, "...")))
+          : display(row.label),
         harness: target.harness, workspace: display(row.workspace, 1024),
         model: target.model ? display(target.model) : null,
         activity: row.busy === null ? "unknown" : row.busy ? "busy" : "idle",
@@ -113,7 +120,7 @@ export class SessionPeerDirectory {
           const collection = AbortSignal.any([limit, AbortSignal.timeout(COLLECTION_MS)]);
           const entries = this.#entries(network);
           const source = entries.find(entry => entry.rowId === rowId);
-          if (!source || limit.aborted) return refused;
+          if (!source || source.target.discoveryOnly || limit.aborted) return refused;
           const remote = await Promise.all(network.hosts().map(hostId => this.#remotePeers(network, hostId, collection)));
           if (!current() || !source.target.current() || !this.#current(network)) return refused;
           if (limit.aborted) return unavailable;
@@ -160,7 +167,7 @@ export class SessionPeerDirectory {
     const limit = deadline(network, signal);
     const { hostId, sessionId, message } = input;
     const source = this.#entries(network).find(entry => entry.rowId === rowId);
-    if (!source || limit.aborted || source.peer.sessionId === sessionId) return "refused";
+    if (!source || source.target.discoveryOnly || limit.aborted || source.peer.sessionId === sessionId) return "refused";
     if (hostId !== network.hostId) {
       // A reply or launch receipt can address a live session beyond the
       // discovery page. Confirm that exact destination before sharing text.

@@ -362,6 +362,7 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
     });
     this.#callbackFactsReader = Object.freeze({
       callbackFacts: () => this.#facts.callbackFacts(),
+      peerStartupFacts: () => this.#facts.peerStartupFacts(),
       ...(rootToolEvidence === undefined ? {} : {
         reviewTurnSignal: (threadId: string, turnId: string) => this.#facts.reviewTurnSignal(threadId, turnId),
       }),

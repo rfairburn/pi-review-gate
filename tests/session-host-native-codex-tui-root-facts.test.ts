@@ -4773,6 +4773,38 @@ function serverInputOf(binder: NativeCodexTuiRootFactsBinder): string | undefine
   return binder.callbackServerInput()?.serverInput;
 }
 
+test("peer startup requires a clean selection and clears neither questions nor stop uncertainty", () => {
+  const start = () => {
+    const binder = attested();
+    binder.observe(initialize());
+    binder.observe({ kind: "backend-initialize", connectionId: C, sequence: 2, backendVersion: "0.177.1", correlated: true });
+    binder.observe(startCandidate(A));
+    return binder;
+  };
+  const initial = start();
+  assert.equal(initial.peerStartupFacts()?.activity.state, "initial");
+  assert.equal(initial.callbackFacts(), null);
+  initial.observe(serverRequest("7", SERVER_INPUT_METHODS[0]!));
+  assert.equal(initial.peerStartupFacts(), null);
+  initial.observe(serverReply("7", SERVER_INPUT_METHODS[0]!));
+  assert.ok(initial.peerStartupFacts());
+  initial.observe(questionsEvent(A, "question", 1));
+  assert.equal(initial.peerStartupFacts(), null);
+  initial.observe(replyEvent(A, [{ itemId: "question", index: 0 }]));
+  assert.ok(initial.peerStartupFacts());
+  for (const event of [stopRequest(A, undefined), lifecycleGap("turn/started", A),
+    turnEnded(A, "turn", "failed"), startCandidate(B), work(A, "first")]) {
+    const binder = start();
+    binder.observe(event);
+    assert.equal(binder.peerStartupFacts(), null, event.kind);
+  }
+  const unverified = attested();
+  unverified.observe(initialize());
+  unverified.observe(backendInitialize("0.177.1"));
+  unverified.observe(startCandidate(A));
+  assert.equal(unverified.peerStartupFacts(), null);
+});
+
 test("#911: an exact-root elicitation or approval is pending until the TUI's own matched reply; activity, stop, and the snapshot are untouched", () => {
   for (const method of SERVER_INPUT_METHODS) {
     const binder = cbBound();

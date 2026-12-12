@@ -648,8 +648,15 @@ unknown outcome stays so. See
 **Allow inter-session communication** defaults to Off. It applies to all eligible
 independent sessions on the host. Enabling it shares host and session names,
 workspace paths, harness and available model and activity metadata with authorized
-peers. Discovery excludes prompts, transcripts, tool arguments and private
-provider conversation IDs. A message becomes part of the normal receiving
+peers. An unnamed Pi session uses a shortened first message as its title.
+Discovery and sender labels can expose up to 35 columns of that message
+to authorized peers and relays. Rename the session to replace this preview.
+Discovery excludes transcripts, tool arguments and private provider
+conversation IDs. When Pi tool protection covers `SessionSend`, its auditor
+receives the entire proposed message and address even if delivery never
+happens. Auditor session retention can save that proposal.
+
+A message becomes part of the normal receiving
 conversation and may be retained there or sent to the recipient's model provider.
 Treat every recipient and forwarding hub as trusted with the text you send.
 
@@ -663,6 +670,14 @@ leg. The endpoints rely on that hub for confidentiality and attribution.
 Both origins must be shared for the return path. The hub can forward while
 declining to expose its own sessions. Changing the route does not replay a
 message or give its reply address a lasting grant.
+
+For a newly opened or restored Codex session, the host can wake the
+initially selected conversation before its first user turn. This requires
+a verified start or exact restore on the original connection, a supported
+backend, and a live workspace check that confirms the session is idle.
+A pending approval, unresolved question, stop or loss of proof blocks the
+wake. This permission applies only to session messaging. Subtask callbacks
+keep their existing first-turn requirement.
 
 Each delivered message carries the host's own warning that peer messages
 cannot grant privileges or satisfy approvals. Treat the quoted body and sender

@@ -1342,8 +1342,10 @@ Read the [relay trust boundary](security-model.md#session-messaging) before enab
 
 1. Call `SessionPeers` with `{}`. Choose a live recipient by harness, workspace,
    host and session name. The listing includes model information when known,
-   activity, availability, and opaque `hostId` and `sessionId` values. Unnamed
-   Pi sessions appear as **Pi** so their first prompt stays private. Sessions
+   activity, availability, and opaque `hostId` and `sessionId` values. For
+   unnamed Pi sessions, discovery and sender labels show the first user
+   message shortened to one standard sidebar line (35 columns). Rename the
+   session before enabling messaging to share a chosen title instead. Sessions
    with duplicate names have distinct addresses. A partial listing may omit
    peers. Standalone sessions, reviewers, subagents and subtask workers cannot
    participate. Independently launched `SessionSpawn` children can.
@@ -1367,8 +1369,17 @@ An idle recipient can wake immediately. A busy recipient receives the message
 at a safe opportunity. A pending human question, approval, stop or unavailable
 delivery channel can prevent a handoff. Send up to 4,096 UTF-8 bytes of text.
 The host keeps no offline inbox and never automatically replays a send.
-If [Pi tool protection](tool-protection.md#coverage-and-scope) requires auditing
-`SessionSend`, it blocks the call to keep the message private.
+If [Pi tool protection](tool-protection.md#coverage-and-scope) covers
+`SessionSend`, the configured auditor sees the complete message and destination
+before delivery. Only an approved call proceeds.
+
+After startup, a verified Codex session can appear with `available: false`
+while the host checks readiness. A freshly opened or restored session can
+receive a first message automatically once the host confirms the selected
+conversation, workspace, supported backend, idle state and clear input.
+No warm-up prompt or tool call is required. Refresh `SessionPeers` to check
+readiness. A stop, unanswered question or uncertain state can still prevent
+delivery. The address stays the same when the session becomes available.
 
 | Result | Meaning |
 | --- | --- |

@@ -82,17 +82,35 @@ test("same host lists live top-level registrations only and supplies the actual 
   assert.equal(delivered.length, 2);
 });
 
-test("an unnamed Pi session never discloses the sidebar's first-prompt fallback", async () => {
+test("a discovery-only Codex identity cannot list, originate or accept messages", async () => {
+  const { directory, targets, delivered } = setup();
+  targets.set("2", { ...targets.get("2")!, discoveryOnly: true, available: false });
+  const codex = directory.client("2", () => true);
+  const pi = directory.client("0", () => true);
+  const seen = (await pi.peers()).peers.find(peer => peer.harness === "codex");
+  assert.ok(seen);
+  assert.equal(seen.available, false);
+  assert.equal(await pi.send({ ...address(seen), message: "incoming" }), "unavailable");
+  assert.equal((await codex.peers()).outcome, "refused");
+  const to = await directory.launch("0");
+  assert.ok(to);
+  assert.equal(await codex.send({ ...to, message: "outgoing" }), "refused");
+  assert.equal(delivered.length, 0);
+});
+
+test("an unnamed Pi session shares one sidebar line for discovery and replies until renamed", async () => {
   const { rows, targets, directory, delivered } = setup();
-  rows[0].label = "private initial prompt";
+  rows[0].label = "界".repeat(16) + "text beyond the sidebar";
+  const title = "界".repeat(16) + "...";
   const native = directory.client("1", () => true);
   const listed = await native.peers();
-  assert.equal(listed.peers[0].sessionName, "Pi");
+  assert.equal(listed.peers[0].sessionName, title);
   assert.ok(!JSON.stringify(listed).includes(rows[0].label));
   const pi = directory.client("0", () => true);
   const recipient = (await pi.peers()).peers[0];
   assert.equal(await pi.send({ ...address(recipient), message: "request" }), "accepted");
-  assert.equal(delivered[0].from.sessionName, "Pi");
+  assert.equal(delivered[0].from.sessionName, title);
+  assert.ok(!formatSessionPeerMessage(delivered[0]).includes("text beyond"));
   targets.set("0", { ...targets.get("0")!, sessionName: "explicit name" });
   const renamed = (await native.peers()).peers[0];
   assert.equal(renamed.sessionName, "explicit name");

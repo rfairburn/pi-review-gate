@@ -75,7 +75,7 @@ import {
   type NativeMcpToolEndpoint,
 } from "../src/session-host/native-mcp-stdio";
 import { localPeerFixture } from "./session-peer-fixture";
-import { isSessionPeerListing } from "../src/session-host/session-peer";
+import { isSessionPeerListing, sessionPeerHostId } from "../src/session-host/session-peer";
 import { sessionHostStateDir } from "../src/session-host/roster-store";
 import type { NativeCliBackend } from "../src/session-host/session-backend";
 import { initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
@@ -550,7 +550,7 @@ interface Harness {
   };
   setReceipt(receipt: Receipt): void;
   /** Launch one owned Codex row, make its lease ready, and prove `thread` (unless `undefined`: left unbound). */
-  createCodex(thread: string | undefined): Promise<{ id: string; lease: FakeOwnedLease }>;
+  createCodex(thread: string | undefined, restore?: string): Promise<{ id: string; lease: FakeOwnedLease }>;
   /** Prove `thread` for an existing row through its own status observer. */
   prove(id: string, thread: string): boolean;
   /** Mark one exact binding workspace-proved on a synthetic observer. */
@@ -680,7 +680,10 @@ async function realHarness(
   // census is stubbed (an empty backend), so no observer connection is opened.
   const relayedBackend = createRelayedOwnedCodexBackendFactory({
     backend: rawBackend,
-    preAttachCensus: () => ({ threadIds: Promise.resolve([]), closed: Promise.resolve() }),
+    preAttachCensus: (_backend, _signal, restore) => ({
+      threadIds: Promise.resolve([]), closed: Promise.resolve(),
+      restoredThread: Promise.resolve(restore?.conversationId === THREAD_A && restore.workspace === scratch.workspace),
+    }),
   });
   manager = new InstanceManager({
     ...(options.messaging ? peers.manager : {}),
@@ -799,9 +802,11 @@ async function realHarness(
     delegateLists,
     delegateHooks,
     setReceipt: (next) => { receipt = next; },
-    createCodex: async (thread) => {
+    createCodex: async (thread, restore) => {
       const before = leases.length;
-      const pending = owned.create({ workspace: scratch.workspace, backend: "codex" } as CreateInstanceOptions);
+      const pending = owned.create({
+        workspace: scratch.workspace, backend: "codex", ...(restore ? { nativeResumeConversationId: restore } : {}),
+      } as CreateInstanceOptions);
       await waitFor(() => leases.length === before + 1, 4000);
       const lease = leases.at(-1)!;
       lease.fulfillReady();
@@ -1402,6 +1407,122 @@ test("a contrary root status between the idle resume and the matching anchor rep
   assert.match(String(h.sinkCalls[0]?.outcome), /no current verified callback sender/u);
   assert.equal(h.manager.nativeCodexCallbackSender(row.id), undefined);
   assert.deepEqual(h.app.methods(), [...TUI_RECONNECT_TRAFFIC]);
+});
+
+test("peer startup requires positive provider idle even when no approval reached the TUI", linuxOnly, async t => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const h = await realHarness(scratch, {
+    messaging: true, codexContinuity: true, realRelay: true, realObserver: true,
+  });
+  h.app.threadStatus = { type: "active", activeFlags: ["waitingOnApproval"] };
+  const row = await h.createCodex(undefined);
+  const ready = await row.lease.relayed!.readiness;
+  const { rpc } = await genuineTui(scratch, ready, row.lease.token);
+  await rpc(1, "initialize", GENUINE_TUI_INITIALIZE);
+  await rpc(2, "thread/start", {});
+  await waitFor(() => h.manager.hasProvedNativeConversation(row.id), 8000);
+  assert.equal(ready.tuiRootCallbackFacts!.peerStartupFacts?.()?.activity.state, "initial");
+  assert.equal(h.manager.sessionPeerTarget(row.id)?.available, false);
+  assert.deepEqual(h.app.methods(), ["initialize", "thread/start"]);
+});
+
+for (const mode of ["fresh", "restored"] as const) {
+  test("SessionSend wakes a " + mode + " idle Codex session before any prompt or MCP tool", linuxOnly, async t => {
+    const scratch = ownedScratch(t);
+    await initGitRepo(scratch.workspace);
+    writeLandingSettings(scratch);
+    const h = await realHarness(scratch, {
+      messaging: true, codexContinuity: true, realRelay: true, realObserver: true, handshakeVersion: true,
+    });
+    if (mode === "restored") h.setReceipt("platform-declined");
+    const row = await h.createCodex(undefined, mode === "restored" ? THREAD_A : undefined);
+    const ready = await row.lease.relayed!.readiness;
+    const { rpc } = await genuineTui(scratch, ready, row.lease.token);
+    await rpc(1, "initialize", GENUINE_TUI_INITIALIZE);
+    assert.equal(h.manager.sessionPeerTarget(row.id), undefined);
+    if (mode === "restored") await rpc(2, "thread/resume", { threadId: THREAD_A, excludeTurns: true, initialTurnsPage: null });
+    else await rpc(2, "thread/start", {});
+    await waitFor(() => h.manager.sessionPeerTarget(row.id)?.available === true, 8000);
+    assert.equal(h.manager.nativeCodexCallbackSender(row.id), undefined, "Watch still needs the normal root proof");
+    assert.equal(ready.tuiRootCallbackFacts!.callbackFacts(), null);
+    assert.equal(h.delegateLists.count, 0);
+    const target = h.manager.sessionPeerTarget(row.id)!;
+    assert.equal(target.conversationId, THREAD_A);
+    const result = await target.deliver({
+      messageId: randomUUID(), message: "The controller is back",
+      from: { hostId: sessionPeerHostId("controller"), sessionId: "s_" + "A".repeat(43), sessionName: "Controller",
+        hostName: "hub", model: null, activity: "busy", workspace: "/work", harness: "pi", available: true },
+      to: { hostId: sessionPeerHostId("test"), sessionId: "s_" + "B".repeat(43) },
+    }, request().signal);
+    assert.equal(result, "accepted");
+    assert.deepEqual(h.app.methods(), ["initialize", mode === "fresh" ? "thread/start" : "thread/resume", ...IDLE_QUEUE_CALLBACK]);
+    assert.ok(h.ptys.every(pty => pty.writes === 0));
+    h.app.notifyTui("turn/started", { threadId: THREAD_A, turn: { id: TURN_BUSY, status: "inProgress", items: [] } });
+    await waitFor(() => ready.tuiRootCallbackFacts!.peerStartupFacts?.()?.activity.state === "busy", 4000);
+    const listed = await h.endpoints.get(row.id)!.callTool({
+      name: "SessionPeers", arguments: {}, threadId: THREAD_A, signal: request().signal,
+    });
+    assert.deepEqual(listed?.structuredContent, { outcome: "complete", peers: [] }, "the woken root can use peer tools");
+    h.app.notifyTui("turn/completed", { threadId: THREAD_A, turn: { id: TURN_BUSY, status: "completed", items: [] } });
+    await waitFor(() => ready.tuiRootCallbackFacts!.peerStartupFacts?.()?.activity.state === "idle", 4000);
+    assert.equal(target.available, true, "peer-initiated work can return to idle without a human turn");
+    const nextTurn = "turn-busy-2";
+    h.app.notifyTui("turn/started", { threadId: THREAD_A, turn: { id: nextTurn, status: "inProgress", items: [] } });
+    await waitFor(() => ready.tuiRootCallbackFacts!.peerStartupFacts?.()?.activity.state === "busy", 4000);
+    await rpc(3, "turn/interrupt", { threadId: THREAD_A, turnId: nextTurn });
+    assert.equal(target.available, false, "a user stop revokes a captured startup sender");
+    assert.equal(h.manager.sessionPeerTarget(row.id)?.available, false);
+  });
+}
+
+test("SessionPeers shows a proved Codex selection before its first turn and preserves its address through input waits", linuxOnly, async t => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const h = await realHarness(scratch, { messaging: true, codexContinuity: true, handshakeVersion: true });
+  const caller = await candidateRow(h, THREAD_A, "verified");
+  caller.lease.snapshot = { phase: "bound", connectionId: RELAY_GENERATION, rootThreadId: THREAD_A, asyncInput: "none" };
+  caller.lease.facts = busy();
+  const list = async () => {
+    const answer = await h.endpoints.get(caller.id)!.callTool({
+      name: "SessionPeers", arguments: {}, threadId: THREAD_A, signal: request().signal,
+    });
+    const listing = answer?.structuredContent;
+    assert.ok(isSessionPeerListing(listing), text(answer));
+    assert.equal(listing.outcome, "complete");
+    return listing.peers;
+  };
+  const recipient = await candidateRow(h, THREAD_B);
+  const peers = await list();
+  assert.equal(peers.length, 1);
+  const { hostId, sessionId, available } = peers[0]!;
+  assert.equal(available, false);
+  const send = await h.endpoints.get(caller.id)!.callTool({
+    name: "SessionSend", arguments: { hostId, sessionId, message: "not ready" }, threadId: THREAD_A, signal: request().signal,
+  });
+  assert.deepEqual(send?.structuredContent, { result: "unavailable" });
+  assert.equal(h.app.upgrades, 0);
+
+  // The recipient has made no MCP calls. Its own turn binds the same thread.
+  recipient.lease.snapshot = { phase: "bound", connectionId: RELAY_GENERATION, rootThreadId: THREAD_B, asyncInput: "none" };
+  recipient.lease.facts = idle(THREAD_B);
+  recipient.lease.backendVersion = handshakeProof({ threadId: THREAD_B });
+  const assertListed = async (expected: boolean) => {
+    assert.deepEqual((await list()).map(peer => [peer.hostId, peer.sessionId, peer.available]), [[hostId, sessionId, expected]]);
+  };
+  await assertListed(true);
+  recipient.lease.serverInput = "pending";
+  await assertListed(false);
+  recipient.lease.serverInput = "none";
+  recipient.lease.facts = { ...idle(THREAD_B), userStop: "stopped" };
+  await assertListed(false);
+  recipient.lease.facts = busy(THREAD_B);
+  await assertListed(true);
+  recipient.lease.snapshot = { phase: "withdrawn", withdrawal: "reconnect-thread-mismatch" };
+  assert.deepEqual(await list(), []);
+  assert.equal(h.app.upgrades, 0);
 });
 
 test("SessionSend reaches a fresh Codex root, protects questions, and binds replies to the caller", linuxOnly, async t => {

@@ -41,7 +41,9 @@ export interface SessionPeerClient {
 /** Host-private, scoped to one proved registration and conversation. */
 export interface SessionPeerTarget {
   readonly conversationId: string;
-  /** Explicit Pi session name only. The sidebar can fall back to prompt text. */
+  /** A verified identity without a live sender grants no calling or delivery authority. */
+  readonly discoveryOnly?: true;
+  /** Saved Pi title. Otherwise the directory shortens the sidebar's first-message title. */
   readonly sessionName?: string;
   readonly model?: string | null;
   readonly harness: SessionPeer["harness"];

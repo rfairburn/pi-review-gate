@@ -8207,7 +8207,8 @@ export class InstanceManager {
 		// operator-input (approval, elicitation, or tool input) proof; the guard
 		// below adds the relay's async question queue (#1015) at every write.
 		const readSender = (): NativeSessionPeerSender | undefined => {
-			const sender = this.nativeCodexCallbackSender(record.id);
+			const sender = this.nativeCodexCallbackSender(record.id)
+				?? this.#codexStartupPeerSender(run, lane, scope, current);
 			if (sender === undefined || sender.conversationId !== conversationId) return undefined;
 			return Object.freeze({
 				conversationId: sender.conversationId,
@@ -8243,14 +8244,78 @@ export class InstanceManager {
 			if (facts === undefined || typeof facts.current !== "function") return "unknown";
 			try {
 				const snapshot = facts.current();
-				if (snapshot.phase !== "bound" || snapshot.rootThreadId !== conversationId) return "unknown";
+				if (snapshot.phase === "bound" ? snapshot.rootThreadId !== conversationId
+					: snapshot.phase !== "candidate" || snapshot.candidateThreadId !== conversationId) return "unknown";
 				return snapshot.asyncInput === "none" ? "none"
 					: snapshot.asyncInput === "pending" ? "pending" : "unknown";
 			} catch {
 				return "unknown";
 			}
 		};
-		return createNativeSessionPeerTarget({ conversationId, harness: "codex", readSender, current, humanInput });
+		const target = createNativeSessionPeerTarget({ conversationId, harness: "codex", readSender, current, humanInput });
+		if (target !== undefined) return target;
+
+		// The workspace-validated TUI selection can precede the first turn.
+		// The same selection also survives temporary callback restrictions.
+		// Only publish metadata for this exact live scope and supported backend.
+		// Never promote a captured listing into a sender or a delivery target.
+		const visible = (): boolean => lane.codexContinuity === true && current()
+			&& (this.#nativeMcpDeliveryReceiptHeld(record, run, lane)
+				|| this.#codexCandidateDiscovery(record, run, lane)?.scope === scope);
+		if (!visible()) return undefined;
+		return Object.freeze({
+			conversationId, harness: "codex" as const, discoveryOnly: true as const,
+			current: visible, available: false, deliver: async () => "unavailable" as const,
+		});
+	}
+
+	/**
+	 * A peer can wake a newly opened or explicitly restored Codex row before
+	 * its first human turn. The TUI selection and the live observer must agree
+	 * on that original thread, workspace and generation. The sender is private
+	 * to SessionSend and never arms Watch or binds the general callback lane.
+	 */
+	#codexStartupPeerSender(
+		run: OwnedNativeStatusRun, lane: OwnedNativeMcpLane, scope: OwnedNativeMcpLaneScope, current: () => boolean,
+	): Pick<NativeCodexCallbackSender, "conversationId" | "isCurrent" | "deliver"> | undefined {
+		const resource = lane.ownedBackend;
+		const runId = scope.codexInitialConnection;
+		const threadId = scope.conversationId;
+		if (!this.#nativeCodexCallback || lane.codexContinuity !== true || !resource || !runId
+			|| scope.codexSelection !== 0 || !current()) return undefined;
+		const reader = this.#codexCallbackFacts.get(resource);
+		if (!reader?.peerStartupFacts) return undefined;
+		const readFacts = () => {
+			try {
+				if (!current()) return null;
+				const proof = reader.peerStartupFacts?.();
+				if (!proof || proof.threadId !== threadId || proof.runId !== runId
+					|| !isCodexCallbackSupportedCliVersion(proof.version)) return null;
+				const receipt = this.#codexCallbackVersions.get(run);
+				if (receipt !== undefined ? receipt !== proof.version
+					: !this.#nativeCodexCallbackHandshakeVersion || !this.#codexCallbackHandshakeRuns.has(run)) return null;
+				const activity = proof.activity.state === "initial"
+					? { state: "idle" as const, lastTurnId: null } : proof.activity;
+				if (!this.#codexRecoveredWorkspaceProved(run, resource, threadId, runId, 0, activity.state === "idle")) return null;
+				return { threadId, runId, activity, userStop: "none" as const };
+			} catch {
+				return null;
+			}
+		};
+		const isCurrent = () => readFacts() !== null;
+		if (!isCurrent()) return undefined;
+		return {
+			conversationId: threadId,
+			isCurrent,
+			deliver: ({ clientUserMessageId, text, signal, extraCurrent }) => {
+				const lifetime = signal ? AbortSignal.any([signal, lane.controller.signal]) : lane.controller.signal;
+				return deliverNativeCodexManagedCallback({
+					lease: resource.lease, owned: { threadId, runId }, readFacts,
+					isOwnedRunCurrent: () => !lifetime.aborted && isCurrent() && extraCurrent?.() === true,
+					attestation: { expectedTurnSteer: true }, signal: lifetime, clientUserMessageId, text,
+				});
+			},
+		};
 	}
 
 	/**

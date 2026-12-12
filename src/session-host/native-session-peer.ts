@@ -106,6 +106,7 @@ export interface NativeSessionPeerTargetOptions {
 	/** The lane's current proved root conversation (the target's identity). */
 	readonly conversationId: string;
 	readonly harness: "claude" | "codex";
+	readonly transcriptKey?: string;
 	/** Fresh read of the row's current sender; `undefined` means none right now. */
 	readonly readSender: () => NativeSessionPeerSender | undefined;
 	/**
@@ -204,6 +205,7 @@ export function createNativeSessionPeerTarget(
 	return Object.freeze({
 		conversationId: options.conversationId,
 		harness: options.harness,
+		...(options.transcriptKey === undefined ? {} : { transcriptKey: options.transcriptKey }),
 		// Keep blocked sessions discoverable, but withhold the message body at
 		// the source. Delivery checks again in case a wait began in transit.
 		get available(): boolean {

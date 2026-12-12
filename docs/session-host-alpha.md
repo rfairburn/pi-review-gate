@@ -1397,6 +1397,12 @@ change or resuming the same verified conversation preserve its address. A new
 conversation, fork or context-clearing reset needs a fresh address. If a
 harness cannot prove the new conversation, it remains unavailable.
 
+Claude addresses also depend on the transcript path reported at a verified
+session start. Editing or appending to the same transcript keeps the address.
+If Claude switches transcripts under the same provider ID, rediscover the
+recipient after the host verifies the replacement. A missing transcript path
+limits the address to that live binding. The path itself stays on the host.
+
 ### Explicit protected peer-state foundation
 
 The source includes an explicit `openPeerStateStore({ agentDir })` entry point

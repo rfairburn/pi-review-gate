@@ -57,7 +57,8 @@ import {
   type NativeManagedConversationOwnerOptions,
 } from "../src/session-host/native-managed-conversation-owner";
 import { createNativeManagedHostLane, type NativeManagedHostLaneInput } from "../src/session-host/native-managed-host-lane";
-import type { NativeHookEvent } from "../src/session-host/native-hook-protocol";
+import { nativeHookMonotonicMs, type NativeHookEvent } from "../src/session-host/native-hook-protocol";
+import { createNativeStatusObserver } from "../src/session-host/native-observer-factory";
 import type { NativeMcpLaunchOutcome } from "../src/session-host/native-mcp-launch-prep";
 import type { NativeMcpToolEndpoint } from "../src/session-host/native-mcp-stdio";
 import { localPeerFixture } from "./session-peer-fixture";
@@ -349,7 +350,7 @@ interface Harness {
 
 /** Real manager + real lane, wired the way Main wires them. `onEvent` observes each
  *  canonical event exactly as the lane's real sink receives it, without changing it. */
-function realHarness(scratch: Scratch, onEvent?: (event: ManagedNativeEvent) => void, messaging = false): Harness {
+function realHarness(scratch: Scratch, onEvent?: (event: ManagedNativeEvent) => void, messaging: boolean | "liveObserver" = false): Harness {
   const packageRoot = join(scratch.root, "package");
   mkdirSync(join(packageRoot, "dist", "src", "session-host"), { recursive: true });
   for (const file of ["index.js", "session-host/reporter.js", "session-host/bootstrap-preload.js"]) {
@@ -496,9 +497,9 @@ function realHarness(scratch: Scratch, onEvent?: (event: ManagedNativeEvent) => 
     },
     nativeStatusObserverFactory: (context) => {
       observers.set(context.rowId, context);
-      return new SyntheticClaudeObserver(context);
+      return messaging === "liveObserver" ? createNativeStatusObserver(context) : new SyntheticClaudeObserver(context);
     },
-    nativeMcpLane: armed.host.lane,
+    nativeMcpLane: messaging === "liveObserver" ? { ...armed.host.lane, claudeContinuity: true } : armed.host.lane,
     // Exactly Main's opt-in: scoped to runs whose own managed MCP lane is kept.
     nativeClaudeInbox: true,
     nativeClaudeInboxRequiresMcpLane: true,
@@ -510,7 +511,12 @@ function realHarness(scratch: Scratch, onEvent?: (event: ManagedNativeEvent) => 
   const deliverStart = (rowId: string, session: string, inbox: Inbox, source = "startup"): void => {
     const handlers = hookHandlers.get(rowId);
     assert.ok(handlers?.onClaudeInboxAnnouncement, "the opted-in Claude row registered the announcement callback");
-    handlers.onEvent({ backend: "claude", hook_event_name: "SessionStart", session_id: session, cwd: scratch.workspace, source });
+    handlers.onEvent({
+      backend: "claude", hook_event_name: "SessionStart", session_id: session, cwd: scratch.workspace, source,
+      ...(messaging === "liveObserver" ? {
+        transcript_path: join(scratch.workspace, session + ".jsonl"), relayStartedAtMs: nativeHookMonotonicMs(),
+      } : {}),
+    });
     const candidate = selectClaudeInboxAnnouncement("claude", { hook_event_name: "SessionStart", session_id: session }, {
       [CLAUDE_INBOX_SOCKET_ENV]: inbox.path,
       [CLAUDE_INBOX_TOKEN_ENV]: inbox.token,
@@ -576,6 +582,74 @@ const request = () => ({ signal: new AbortController().signal });
 /* ------------------------------------------------------------------------- *
  * End to end through the production glue                                    *
  * ------------------------------------------------------------------------- */
+
+test("Claude reply addresses survive compaction and verified resume but reject a replacement transcript with the same UUID", linuxOnly, async t => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch, true);
+  const h = realHarness(scratch, undefined, "liveObserver");
+  const a = await h.createClaude();
+  const b = await h.createClaude();
+  await h.bindInbox(a, SESSION_A, await listenInbox(scratch, "a"));
+  const inbox = await listenInbox(scratch, "b");
+  await h.bindInbox(b, SESSION_B, inbox);
+  const initial = join(scratch.workspace, SESSION_B + ".jsonl");
+  const replacement = join(scratch.workspace, "replacement.jsonl");
+  const start = (source: "resume" | "compact" | "clear", transcript_path: string) => h.deliverHook(b, {
+    backend: "claude", hook_event_name: "SessionStart", session_id: SESSION_B, cwd: scratch.workspace,
+    source, transcript_path, relayStartedAtMs: nativeHookMonotonicMs(),
+  });
+  const endpoint = h.endpoints.get(a)!;
+  let count = 0;
+  const call = async (name: "SessionPeers" | "SessionSend", args: Record<string, string>) => {
+    const toolUseId = "toolu_peer_" + ++count;
+    h.deliverHook(a, {
+      backend: "claude", hook_event_name: "PreToolUse", session_id: SESSION_A, cwd: scratch.workspace,
+      tool_name: `mcp__${h.serverName}__${name}`, tool_use_id: toolUseId, relayStartedAtMs: nativeHookMonotonicMs(),
+    });
+    return (await endpoint.callTool({ name, arguments: args, toolUseId, ...request() }))?.structuredContent;
+  };
+  const address = async () => {
+    const listing = await call("SessionPeers", {});
+    assert.ok(isSessionPeerListing(listing));
+    assert.equal(listing.peers.length, 1);
+    const { hostId, sessionId, available } = listing.peers[0]!;
+    assert.equal(available, true);
+    assert.ok(!JSON.stringify(listing).includes(".jsonl"));
+    return { hostId, sessionId };
+  };
+  const old = await address();
+  start("compact", initial);
+  assert.deepEqual(await address(), old);
+  start("resume", initial);
+  assert.deepEqual(await address(), old);
+  const captured = h.manager.sessionPeerTarget(b)!;
+  h.deliverHook(b, {
+    backend: "claude", hook_event_name: "PreToolUse", session_id: SESSION_B, cwd: scratch.workspace,
+    tool_use_id: "toolu_rebound", tool_name: "Read", transcript_path: replacement, relayStartedAtMs: nativeHookMonotonicMs(),
+  });
+  assert.equal(captured.current(), false);
+  assert.equal(h.manager.sessionPeerTarget(b), undefined, "an ordinary hook cannot prove a replacement");
+  start("resume", replacement);
+  const next = await address();
+  assert.equal(next.hostId, old.hostId);
+  assert.notEqual(next.sessionId, old.sessionId);
+  assert.equal(captured.current(), false);
+  assert.deepEqual(await call("SessionSend", { ...old, message: "stale" }), { result: "unavailable" });
+  assert.equal(inbox.opened(), 0);
+  assert.deepEqual(await call("SessionSend", { ...next, message: "fresh" }), { result: "unknown" });
+  await waitFor(() => inbox.connections.length === 1);
+  assert.equal(inbox.opened(), 1);
+  assert.match(JSON.stringify(inbox.connections[0]), /> fresh/);
+
+  start("clear", replacement);
+  const cleared = await address();
+  assert.notEqual(cleared.sessionId, next.sessionId, "a same-file clear still ends the previous address");
+  start("resume", replacement);
+  assert.deepEqual(await address(), cleared);
+  start("resume", join(scratch.workspace, "third.jsonl"));
+  assert.notEqual((await address()).sessionId, cleared.sessionId, "a direct rebind also changes the address");
+});
 
 test("SessionSend needs a one-use Claude root proof and reaches a fresh recipient with no prior tool calls", linuxOnly, async t => {
   const scratch = ownedScratch(t);

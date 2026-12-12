@@ -41,6 +41,8 @@ export interface SessionPeerClient {
 /** Host-private, scoped to one proved registration and conversation. */
 export interface SessionPeerTarget {
   readonly conversationId: string;
+  /** Private discriminator for a Claude UUID reused across transcript bindings. */
+  readonly transcriptKey?: string;
   /** A verified identity without a live sender grants no calling or delivery authority. */
   readonly discoveryOnly?: true;
   /** Saved Pi title. Otherwise the directory shortens the sidebar's first-message title. */

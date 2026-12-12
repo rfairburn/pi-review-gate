@@ -86,8 +86,9 @@ export class SessionPeerDirectory {
       if (!target?.current() || !target.conversationId || target.harness !== (row.backend ?? "pi")) continue;
       // The same verified conversation survives process, route and model changes.
       // Keep private provider ids out of all public addresses and diagnostics.
-      const sessionId = "s_" + createHash("sha256")
-        .update(JSON.stringify([network.hostId, target.harness, target.conversationId])).digest("base64url");
+      const identity = [network.hostId, target.harness, target.conversationId];
+      if (target.harness === "claude" && target.transcriptKey) identity.push(target.transcriptKey);
+      const sessionId = "s_" + createHash("sha256").update(JSON.stringify(identity)).digest("base64url");
       const peer: SessionPeer = {
         hostId: network.hostId, sessionId, hostName: display(network.hostName),
         // Pi's unsaved title can be the opening prompt. Share only a single

@@ -2937,6 +2937,9 @@ interface OwnedNativeMcpLaneScope {
 	 */
 	readonly codexSelection?: number;
 	readonly codexInitialConnection?: string;
+	/** A rebound suspends peer delivery until a root start proves the replacement.
+	 * Object identity fences pending operations even on a later return to the original. */
+	claudePeerTranscript?: { readonly pathDigest?: string; readonly key: string } | null;
 	ended: boolean;
 }
 
@@ -6953,12 +6956,12 @@ export class InstanceManager {
 		// than a throwing observer can.
 		this.#noteNativeReviewToolActivity(run, event);
 		// #839: a continuity lane asks for a same-conversation re-confirmation only for
-		// its own provider conversation after an end or on resume. Every other owner
+		// its own provider conversation after an end, resume or explicit reset. Every other owner
 		// keeps the observer's deduplication, so a POSIX sender is never dropped by a
 		// same-conversation announcement whose endpoint is not yet proved.
 		const reconfirmRootStartIdentity = rootStart !== undefined && continuity !== undefined
 			&& rootStart.sessionId === continuity.providerId
-			&& (continuity.end !== undefined || event.source === "resume");
+			&& (continuity.end !== undefined || event.source === "resume" || event.source === "clear");
 		// #911 Windows: this dispatch's own root observer verdict. Only an identity the
 		// observer positively emitted, and this manager accepted, for this root hook's
 		// session during this exact dispatch (or its positive root tool verdict) may
@@ -7064,6 +7067,23 @@ export class InstanceManager {
 		// an existing binding stays exactly as it was.
 		if (rootStart !== undefined && inbox !== undefined && dispatch?.acceptedConversationId === rootStart.sessionId
 			&& !inbox.revoked && run.claudeInbox === inbox && run.observer === observer && !run.retired) {
+			const scope = lane?.scope;
+			if (scope && !scope.ended && (continuity?.providerId ?? scope.conversationId) === rootStart.sessionId) {
+				// Only this admitted root start can bind the private address component.
+				// An ordinary hook can withdraw it, never choose its replacement. A
+				// verified resume of the same file reproduces the key across restarts.
+				// Without a file, limit the address to this proof's lifetime.
+				const path = event.transcript_path;
+				const pathDigest = typeof path === "string" && path.length > 0
+					? createHash("sha256").update(path).digest("base64url") : undefined;
+				const previous = scope.claudePeerTranscript;
+				if (!previous || !pathDigest || previous.pathDigest !== pathDigest) {
+					scope.claudePeerTranscript = { pathDigest, key: pathDigest ?? randomUUID() };
+				} else if (event.source === "clear") {
+					// Even a clear that reuses both identifiers ends this live address.
+					scope.claudePeerTranscript = { pathDigest, key: randomUUID() };
+				}
+			}
 			inbox.pendingRootStart = rootStart;
 			if (continuity === undefined) {
 				this.#dropClaudeInboxBinding(inbox, "root-start-unpaired");
@@ -8136,6 +8156,8 @@ export class InstanceManager {
 			// logical id while the provider id moves, and a peer target must never
 			// follow that move onto the fork's sender.
 			const providerId = lane.claudeContinuity?.providerId ?? conversationId;
+			const transcript = scope.claudePeerTranscript;
+			if (transcript === null) return undefined;
 			// #1020 review: the daemon evidence is the peer-pinned observation,
 			// not the sidebar projection — an unavailable daemon poll must not
 			// erase an observed approval wait; only the daemon's own positive
@@ -8194,12 +8216,13 @@ export class InstanceManager {
 					},
 				});
 			};
-			const claudeCurrent = (): boolean => current()
+			const claudeCurrent = (): boolean => current() && scope.claudePeerTranscript === transcript
 				&& (lane.claudeContinuity?.providerId ?? conversationId) === providerId
 				&& this.nativeClaudeInboxSender(record.id)?.conversationId === providerId
 				&& this.nativeManagedClaudeInboxSender(record.id, conversationId) === mintedSender;
 			return createNativeSessionPeerTarget({
 				conversationId: providerId, harness: "claude", readSender, current: claudeCurrent, humanInput,
+				transcriptKey: transcript?.key,
 			});
 		}
 		// Codex: the owned callback sender's own currentness already fences the
@@ -10503,6 +10526,7 @@ export class InstanceManager {
 		const claudePeerProviderId = run.backend === "claude" && typeof call?.name === "string"
 			&& SESSION_PEER_MCP_TOOL_NAMES.has(call.name)
 			? (lane.claudeContinuity?.providerId ?? conversationId) : undefined;
+		const claudePeerTranscript = scope.claudePeerTranscript;
 		const codexResource = lane.codexContinuity === true ? lane.ownedBackend : undefined;
 		const codexConnection = codexResource === undefined ? undefined : nativeCodexRootSelection(codexResource)?.connectionId;
 		// The request, the lane's transport, and this exact conversation scope: any of
@@ -10513,7 +10537,8 @@ export class InstanceManager {
 		const isCurrent = (): boolean =>
 			!combined.aborted && this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope)
 			&& (claudePeerProviderId === undefined || (
-				(lane.claudeContinuity?.providerId ?? conversationId) === claudePeerProviderId
+				scope.claudePeerTranscript === claudePeerTranscript
+				&& (lane.claudeContinuity?.providerId ?? conversationId) === claudePeerProviderId
 				&& (lane.claudeContinuity?.forks.size ?? 0) === 0
 				&& this.#nativeMcpLaneCurrentScope(record, run, lane) === scope))
 			&& (codexResource === undefined || (codexConnection !== undefined
@@ -10961,6 +10986,7 @@ export class InstanceManager {
 		if (scope === undefined || (lane.claudeContinuity?.providerId ?? scope.conversationId) !== conversationId) {
 			return;
 		}
+		scope.claudePeerTranscript = null;
 		// #1020: a same-session transcript reset ends the authority of EVERY
 		// unconsumed correlation of this scope — a successor's or a first scope's
 		// alike — because the reset can be discovered by any hook, not only a

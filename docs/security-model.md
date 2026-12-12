@@ -661,8 +661,14 @@ conversation and may be retained there or sent to the recipient's model provider
 Treat every recipient and forwarding hub as trusted with the text you send.
 
 The host derives addresses from its persistent public key and the harness's
-verified conversation identity. They identify a destination and grant no
-access. Local dispatch requires a current, independent root registration on
+verified conversation identity. Claude addresses include a digest of the
+transcript path from the authenticated root start, so reusing a provider ID
+on another transcript cannot receive replies addressed to the original.
+An explicit clear also invalidates the live address. If the provider reuses
+both the ID and path, the host can only distinguish that clear during the
+live binding. It does not inspect transcript contents or store a reset log.
+Addresses identify a destination and grant no access. Local dispatch
+requires a current, independent root registration on
 each side. Remote dispatch additionally requires both sides of every link to
 enable bidirectional synchronization and authorize each other. The single
 relay authenticates each leg and vouches for the source on the forwarded

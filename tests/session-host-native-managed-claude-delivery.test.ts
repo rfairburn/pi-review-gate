@@ -618,11 +618,16 @@ test("Claude reply addresses survive compaction and verified resume but reject a
     assert.ok(!JSON.stringify(listing).includes(".jsonl"));
     return { hostId, sessionId };
   };
+  const beforeClear = await address();
+  await h.clearInbox(b, SESSION_B, SESSION_B, inbox);
   const old = await address();
+  assert.notEqual(old.sessionId, beforeClear.sessionId, "a paired clear replaces the address across scopes");
   start("compact", initial);
   assert.deepEqual(await address(), old);
   start("resume", initial);
   assert.deepEqual(await address(), old);
+  assert.deepEqual(await call("SessionSend", { ...beforeClear, message: "before clear" }), { result: "unavailable" });
+  assert.equal(inbox.opened(), 0, "resume cannot revive a pre-clear address");
   const captured = h.manager.sessionPeerTarget(b)!;
   h.deliverHook(b, {
     backend: "claude", hook_event_name: "PreToolUse", session_id: SESSION_B, cwd: scratch.workspace,

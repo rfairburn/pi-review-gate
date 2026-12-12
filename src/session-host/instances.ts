@@ -2939,7 +2939,7 @@ interface OwnedNativeMcpLaneScope {
 	readonly codexInitialConnection?: string;
 	/** A rebound suspends peer delivery until a root start proves the replacement.
 	 * Object identity fences pending operations even on a later return to the original. */
-	claudePeerTranscript?: { readonly pathDigest?: string; readonly key: string } | null;
+	claudePeerTranscript?: { readonly key: string } | null;
 	ended: boolean;
 }
 
@@ -4696,6 +4696,10 @@ export class InstanceManager {
 	readonly #codexCallbackSenders = new WeakMap<OwnedNativeMcpLaneScope, NativeCodexCallbackSender>();
 	readonly #shutdownPlatform: NodeJS.Platform;
 	readonly #records = new Map<string, ManagedInstance>();
+	// A clear ends the address even when Claude reuses both UUID and file.
+	// Remember only the latest salt per cleared provider for this host lifetime,
+	// independently of the scope, row and inbox retired by SessionEnd.
+	readonly #claudePeerClears = new Map<string, string>();
 	/**
 	 * #666: every owned Windows ConPTY reader settlement this manager's default PTY
 	 * factory created. Tracked here rather than only through the rows, so closing a
@@ -6959,6 +6963,8 @@ export class InstanceManager {
 		// its own provider conversation after an end, resume or explicit reset. Every other owner
 		// keeps the observer's deduplication, so a POSIX sender is never dropped by a
 		// same-conversation announcement whose endpoint is not yet proved.
+		const sameIdClear = event.source === "clear" && rootStart !== undefined
+			&& continuity?.providerId === rootStart.sessionId && continuity.end?.reason !== "clear";
 		const reconfirmRootStartIdentity = rootStart !== undefined && continuity !== undefined
 			&& rootStart.sessionId === continuity.providerId
 			&& (continuity.end !== undefined || event.source === "resume" || event.source === "clear");
@@ -7074,15 +7080,11 @@ export class InstanceManager {
 				// verified resume of the same file reproduces the key across restarts.
 				// Without a file, limit the address to this proof's lifetime.
 				const path = event.transcript_path;
-				const pathDigest = typeof path === "string" && path.length > 0
-					? createHash("sha256").update(path).digest("base64url") : undefined;
-				const previous = scope.claudePeerTranscript;
-				if (!previous || !pathDigest || previous.pathDigest !== pathDigest) {
-					scope.claudePeerTranscript = { pathDigest, key: pathDigest ?? randomUUID() };
-				} else if (event.source === "clear") {
-					// Even a clear that reuses both identifiers ends this live address.
-					scope.claudePeerTranscript = { pathDigest, key: randomUUID() };
-				}
+				if (sameIdClear) this.#claudePeerClears.set(rootStart.sessionId, randomUUID());
+				const epoch = this.#claudePeerClears.get(rootStart.sessionId);
+				const key = typeof path === "string" && path.length > 0
+					? createHash("sha256").update(epoch ?? "").update(path).digest("base64url") : randomUUID();
+				if (scope.claudePeerTranscript?.key !== key) scope.claudePeerTranscript = { key };
 			}
 			inbox.pendingRootStart = rootStart;
 			if (continuity === undefined) {
@@ -9447,7 +9449,9 @@ export class InstanceManager {
 				if (sessionId !== state.providerId) return false;
 			}
 			if (sessionId === state.providerId) {
-				return state.end === undefined || event.source === "resume" || event.source === "startup";
+				return state.end === undefined || event.source === "resume" || event.source === "startup"
+					|| (state.end.reason === "clear" && event.source === "clear"
+						&& (state.end.relayAt === undefined || event.relayStartedAtMs === undefined || event.relayStartedAtMs >= state.end.relayAt));
 			}
 			if (event.source === "fork") {
 				const transcript = state.transcript;
@@ -9480,6 +9484,7 @@ export class InstanceManager {
 		if (event.hook_event_name === "SessionEnd") {
 			const stamp = event.relayStartedAtMs;
 			if (stamp !== undefined && state.startRelayAt !== undefined && stamp < state.startRelayAt) return false;
+			if (event.reason === "clear" && !lane.scope?.ended) this.#claudePeerClears.set(sessionId, randomUUID());
 			state.end = { reason: event.reason, relayAt: stamp };
 			if (state.windows !== undefined) {
 				// #911 Windows: an end that keeps this owner for a later recovery still ends

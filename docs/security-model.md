@@ -664,12 +664,12 @@ The host derives addresses from its persistent public key and the harness's
 verified conversation identity. Claude addresses include a digest of the
 transcript path from the authenticated root start, so reusing a provider ID
 on another transcript cannot receive replies addressed to the original.
-An explicit clear also invalidates the live address. If the provider reuses
-both the ID and path, the host can only distinguish that clear during the
-live binding. It does not inspect transcript contents or store a reset log.
+An explicit clear invalidates the old address even after a later resume.
+The running host keeps one random value per cleared Claude ID in memory.
+If Claude reuses both the ID and path, a host restart loses that distinction.
+Messaging never reads transcript contents or saves a reset log to disk.
 Addresses identify a destination and grant no access. Local dispatch
-requires a current, independent root registration on
-each side. Remote dispatch additionally requires both sides of every link to
+requires a current, independent root registration on each side. Remote dispatch additionally requires both sides of every link to
 enable bidirectional synchronization and authorize each other. The single
 relay authenticates each leg and vouches for the source on the forwarded
 leg. The endpoints rely on that hub for confidentiality and attribution.
@@ -681,8 +681,8 @@ For a newly opened or restored Codex session, the host can wake the
 initially selected conversation before its first user turn. This requires
 a verified start or exact restore on the original connection, a supported
 backend, and a live workspace check that confirms the session is idle.
-A pending approval, unresolved question, stop or loss of proof blocks the
-wake. This permission applies only to session messaging. Subtask callbacks
+A pending first turn, approval, unresolved question, stop or loss of proof
+blocks the wake even when automatic review is off. This permission applies only to session messaging. Subtask callbacks
 keep their existing first-turn requirement.
 
 Each delivered message carries the host's own warning that peer messages

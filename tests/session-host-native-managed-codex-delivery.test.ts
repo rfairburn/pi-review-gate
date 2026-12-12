@@ -1428,6 +1428,45 @@ test("peer startup requires positive provider idle even when no approval reached
   assert.deepEqual(h.app.methods(), ["initialize", "thread/start"]);
 });
 
+test("a pending first human turn blocks a startup peer at the queue write with automatic review off", linuxOnly, async t => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const h = await realHarness(scratch, {
+    messaging: true, codexContinuity: true, realRelay: true, realObserver: true,
+  });
+  const row = await h.createCodex(undefined);
+  const ready = await row.lease.relayed!.readiness;
+  assert.equal(ready.tuiRootCallbackFacts!.reviewTurnSignal, undefined);
+  const { tui, rpc } = await genuineTui(scratch, ready, row.lease.token);
+  await rpc(1, "initialize", GENUINE_TUI_INITIALIZE);
+  await rpc(2, "thread/start", {});
+  await waitFor(() => h.manager.sessionPeerTarget(row.id)?.available === true, 8000);
+  const target = h.manager.sessionPeerTarget(row.id)!;
+  const handshake = gate();
+  h.app.initializeGate = handshake.promise;
+  const delivery = target.deliver({
+    messageId: randomUUID(), message: "peer message",
+    from: { hostId: sessionPeerHostId("controller"), sessionId: "s_" + "A".repeat(43), sessionName: "Controller",
+      hostName: "hub", model: null, activity: "busy", workspace: "/work", harness: "pi", available: true },
+    to: { hostId: sessionPeerHostId("test"), sessionId: "s_" + "B".repeat(43) },
+  }, request().signal);
+  try {
+    await waitFor(() => h.app.methods().filter(m => m === "initialize").length === 2, 4000);
+    h.app.unanswered.add("turn/start");
+    tui.send(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "turn/start", params: {
+      threadId: THREAD_A, input: [{ type: "text", text: "first human prompt", text_elements: [] }],
+    } }));
+    await waitFor(() => h.app.methods().includes("turn/start"), 4000);
+    assert.equal(target.available, false);
+    assert.equal(h.manager.sessionPeerTarget(row.id)?.available, false);
+  } finally {
+    handshake.resolve();
+  }
+  assert.ok(["unavailable", "refused"].includes(await delivery));
+  assert.deepEqual(h.app.methods(), ["initialize", "thread/start", "initialize", "turn/start"]);
+});
+
 for (const mode of ["fresh", "restored"] as const) {
   test("SessionSend wakes a " + mode + " idle Codex session before any prompt or MCP tool", linuxOnly, async t => {
     const scratch = ownedScratch(t);

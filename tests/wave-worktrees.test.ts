@@ -43,6 +43,58 @@ async function gitInRepo(args: string[], repoPath: string): Promise<string> {
   return stdout.trim();
 }
 
+/**
+ * The exact set of worktree path fields Git records in the repository's
+ * shared administration, read from Git's own NUL-framed
+ * `worktree list --porcelain -z` records. The listing is captured as raw
+ * bytes and each path field is kept as a byte-for-byte latin1 key (every
+ * byte maps to the code point of the same value), so no decoding is lossy:
+ * an invalid UTF-8 path byte and the UTF-8 encoding of U+FFFD stay distinct
+ * keys. No normalization, no case folding, no realpath, and no fallback when
+ * a record is absent — a missing record is simply not a member.
+ */
+async function registeredWorktreePaths(repoPath: string): Promise<Set<string>> {
+  const { stdout } = await execFileAsync(
+    "git",
+    ["worktree", "list", "--porcelain", "-z"],
+    {
+      cwd: repoPath,
+      env: { ...process.env, ...GIT_ENV, GIT_DIR: repoPath },
+      encoding: "buffer",
+    },
+  );
+  const paths = new Set<string>();
+  for (const record of stdout.toString("latin1").split("\0")) {
+    if (record.startsWith("worktree ")) {
+      paths.add(record.slice("worktree ".length));
+    }
+  }
+  return paths;
+}
+
+/**
+ * The spelling Git records for the fixture's expected native path. Observed
+ * records are compared to this expectation byte for byte. Only the separator
+ * representation is built from the native path, and only on win32: Git for
+ * Windows spells every separator as a forward slash while keeping the rest of
+ * the path bytes — drive letter and case included — exactly as the native
+ * join spelled them. On POSIX the recorded spelling is the native path
+ * itself, so a literal backslash in a POSIX path stays literal.
+ */
+function gitRecordedPath(nativePath: string): string {
+  return process.platform === "win32" ? nativePath.split("\\").join("/") : nativePath;
+}
+
+/**
+ * The set key for the expected Git spelling: the UTF-8 bytes of
+ * `gitRecordedPath`'s expected spelling rendered in the same lossless latin1
+ * byte space as the observed records. The win32 separator conversion is
+ * applied only to the expected native path, never to an observation.
+ */
+function gitRecordedPathKey(nativePath: string): string {
+  return Buffer.from(gitRecordedPath(nativePath), "utf8").toString("latin1");
+}
+
 async function mkTmp(prefix: string): Promise<string> {
   const { mkdtemp, realpath } = await import("node:fs/promises");
   return realpath(await mkdtemp(join(tmpdir(), prefix)));
@@ -129,14 +181,17 @@ test("worktrees — concurrent worker registrations all land in shared administr
       ),
     );
 
-    const registrations = await gitInRepo(["worktree", "list", "--porcelain"], capture.repositoryPath);
+    // Exact membership of Git's NUL-framed `worktree ` path records, not a raw
+    // substring of the whole listing: the registration is present exactly when
+    // Git's own recorded path field equals the expected spelling.
+    const registrations = await registeredWorktreePaths(capture.repositoryPath);
     const canonicalRepository = await realpath(capture.repositoryPath);
     for (const worker of workers) {
       // Each worktree is a working checkout at the captured base commit.
       const head = await git(["rev-parse", "HEAD"], worker.worktreeRoot);
       assert.equal(head, capture.baseCommit, `${worker.worktreeRoot} should be at the base commit`);
       assert.ok(
-        registrations.includes(worker.worktreeRoot),
+        registrations.has(gitRecordedPathKey(worker.worktreeRoot)),
         `${worker.worktreeRoot} should be registered in the shared administration`,
       );
       // The registration metadata another preparation reads while enumerating
@@ -161,10 +216,10 @@ test("worktrees — concurrent worker registrations all land in shared administr
     for (const worker of workers) {
       await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
     }
-    const remaining = await gitInRepo(["worktree", "list", "--porcelain"], capture.repositoryPath);
+    const remaining = await registeredWorktreePaths(capture.repositoryPath);
     for (const worker of workers) {
       assert.ok(
-        !remaining.includes(worker.worktreeRoot),
+        !remaining.has(gitRecordedPathKey(worker.worktreeRoot)),
         `${worker.worktreeRoot} should be deregistered after removal`,
       );
     }
@@ -225,9 +280,9 @@ test("worktrees — administration boundary excludes same-repository preparation
       const commondir = await readFile(join(gitDir, "commondir"), "utf8");
       assert.notEqual(commondir.trim(), "", `${root} should publish a non-empty commondir`);
     }
-    const registrations = await gitInRepo(["worktree", "list", "--porcelain"], capture.repositoryPath);
-    assert.ok(registrations.includes(worker.worktreeRoot));
-    assert.ok(registrations.includes(integration.worktreeRoot));
+    const registrations = await registeredWorktreePaths(capture.repositoryPath);
+    assert.ok(registrations.has(gitRecordedPathKey(worker.worktreeRoot)));
+    assert.ok(registrations.has(gitRecordedPathKey(integration.worktreeRoot)));
 
     await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
     await removeWorktree(integration.worktreeRoot, capture.repositoryPath);
@@ -281,9 +336,9 @@ test("worktrees — administration boundary never admits a cancelled queued prep
     const held = await holder;
     const after = await createWorkerWorktree(capture, "task-after");
     assert.equal(entries.length, 2, "a later preparation is admitted after the holder releases");
-    const registrations = await gitInRepo(["worktree", "list", "--porcelain"], capture.repositoryPath);
-    assert.ok(registrations.includes(held.worktreeRoot));
-    assert.ok(registrations.includes(after.worktreeRoot));
+    const registrations = await registeredWorktreePaths(capture.repositoryPath);
+    assert.ok(registrations.has(gitRecordedPathKey(held.worktreeRoot)));
+    assert.ok(registrations.has(gitRecordedPathKey(after.worktreeRoot)));
 
     await removeWorktree(held.worktreeRoot, capture.repositoryPath);
     await removeWorktree(after.worktreeRoot, capture.repositoryPath);
@@ -321,8 +376,12 @@ test("worktrees — failed creation cleans up before the waiting preparation ent
       // The follower only reaches the boundary after the failed creation's
       // cleanup has finished, so its registration and directory must be gone.
       const directoryLeft = await stat(failedRoot).then(() => true, () => false);
-      const registrations = await gitInRepo(["worktree", "list", "--porcelain"], capture.repositoryPath);
-      followerSawLeftovers = directoryLeft || registrations.includes(failedRoot);
+      // Exact record membership: the leftover registration is detected by the
+      // path field Git actually records, so this negative check has the same
+      // teeth on every platform instead of resting on a substring that can
+      // never match.
+      const registrations = await registeredWorktreePaths(capture.repositoryPath);
+      followerSawLeftovers = directoryLeft || registrations.has(gitRecordedPathKey(failedRoot));
     };
 
     // A capture whose base commit is not a Git object makes `git worktree add`
@@ -414,8 +473,8 @@ test("worktrees — removal revalidates cleanliness after waiting and preserves 
       "ignored recovery data must be preserved",
     );
     assert.ok(
-      (await gitInRepo(["worktree", "list", "--porcelain"], capture.repositoryPath))
-        .includes(worker.worktreeRoot),
+      (await registeredWorktreePaths(capture.repositoryPath))
+        .has(gitRecordedPathKey(worker.worktreeRoot)),
       "the preserved worktree stays registered",
     );
 
@@ -457,8 +516,8 @@ test("worktrees — removal revalidates cleanliness inside the lease, not before
     );
     assert.equal(await readFile(recoveryPath, "utf8"), "retained\n", "ignored data must survive");
     assert.ok(
-      (await gitInRepo(["worktree", "list", "--porcelain"], capture.repositoryPath))
-        .includes(worker.worktreeRoot),
+      (await registeredWorktreePaths(capture.repositoryPath))
+        .has(gitRecordedPathKey(worker.worktreeRoot)),
       "the refused removal must keep the worktree registered",
     );
 

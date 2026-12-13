@@ -229,6 +229,8 @@ interface TargetSpec {
 	readonly executable?: boolean;
 	/** Ordinary host children can inherit a verified private Windows parent. */
 	readonly allowPrivateInheritance?: boolean;
+	/** Startup only: let the reader validate an interrupted publication. Never repair through either name. */
+	readonly allowPrivatePublicationLink?: boolean;
 	/** Inclusive size bound for Network documents; 0 for metadata-only checks. */
 	readonly maxBytes: number;
 	/** Index of the containing fixed directory target, or -1. */
@@ -337,7 +339,7 @@ function closeQuietly(fd: number): void {
  * comes from the held descriptor; the caller has already proven it is the same
  * object as the no-follow `lstat` of the fixed path.
  */
-function posixMetadataRefusal(spec: TargetSpec, stats: BigIntStats, uid: number): PeerStorageReason | null {
+function posixMetadataRefusal(spec: TargetSpec, stats: BigIntStats, uid: number, readOnly = false): PeerStorageReason | null {
 	if (spec.kind === "dir" ? !stats.isDirectory() : !stats.isFile()) return "unsafe-object";
 	const owner = Number(stats.uid);
 	if (owner !== uid) {
@@ -346,7 +348,7 @@ function posixMetadataRefusal(spec: TargetSpec, stats: BigIntStats, uid: number)
 		if (!(spec.requirement === "owner-controlled" && owner === TRUSTED_OS_PRIVILEGED_UID)) return "foreign-owner";
 	}
 	if (spec.kind === "file") {
-		if (stats.nlink !== 1n) return "unsafe-object";
+		if (stats.nlink !== 1n && !(readOnly && spec.allowPrivatePublicationLink && stats.nlink === 2n)) return "unsafe-object";
 		if (spec.maxBytes > 0 && (stats.size <= 0n || stats.size > BigInt(spec.maxBytes))) return "malformed";
 	}
 	return null;
@@ -470,7 +472,7 @@ function assessPosixTarget(spec: TargetSpec, platform: NodeJS.Platform, probe: P
 		if (held.dev !== named.dev || held.ino !== named.ino) return { status: "refused", reason: "changed" };
 		// From here every observation names the exact held object.
 		const identity = { dev: held.dev, ino: held.ino };
-		const metadata = posixMetadataRefusal(spec, held, uid);
+		const metadata = posixMetadataRefusal(spec, held, uid, true);
 		if (metadata !== null) return { status: "refused", reason: metadata, ...identity };
 		const acl = fencedAclVerdict(spec, identity, platform, probe);
 		if (acl === "changed") return { status: "refused", reason: "changed", ...identity };
@@ -479,6 +481,7 @@ function assessPosixTarget(spec: TargetSpec, platform: NodeJS.Platform, probe: P
 		const mode = Number(held.mode) & ALL_MODE_BITS;
 		const modeMeets = modeMeetsRequirement(spec, mode);
 		if (modeMeets && acl !== "untrusted") return { status: "protected", reason: null, ...identity };
+		if (spec.kind === "file" && held.nlink !== 1n) return { status: "refused", reason: "unsafe-object", ...identity };
 		// A repair would have to modify an object this account does not own.
 		if (Number(held.uid) !== uid) return { status: "refused", reason: "foreign-owner", ...identity };
 		// The reason follows the stores' own check order: mode first, then ACL.
@@ -952,12 +955,15 @@ function assessWindowsObservation(spec: TargetSpec, observation: WindowsObservat
 	if (spec.kind === "file") {
 		// Every NTFS name of a file shares one descriptor: an extra link would make
 		// a repair change objects outside the fixed target set.
-		if (observation.links !== 1) return { status: "refused", reason: "unsafe-object", id };
+		if (observation.links !== 1 && !(spec.allowPrivatePublicationLink && observation.links === 2)) {
+			return { status: "refused", reason: "unsafe-object", id };
+		}
 		if (spec.maxBytes > 0 && (evidence.fileLength <= 0 || evidence.fileLength > spec.maxBytes)) return { status: "refused", reason: "malformed", id };
 	}
 	if (!isModelledWindowsAcl(evidence)) return { status: "refused", reason: "protection-unsupported", id };
 	const reason = windowsProtectionReason(spec, evidence, currentSid);
 	if (reason === null) return { status: "protected", reason: null, id };
+	if (spec.kind === "file" && observation.links !== 1) return { status: "refused", reason: "unsafe-object", id };
 	if (evidence.ownerSid !== currentSid) return { status: "refused", reason: "foreign-owner", id };
 	if (reason !== "unsafe-permissions") return { status: "refused", reason, id };
 	return { status: "repairable", reason, id };
@@ -1146,7 +1152,10 @@ function startupPlan(agentDir: string, probe: PeerStorageRemediationProbe): Plan
 	for (const name of ["roster.json", "host-ownership.json", "host-coordination.lock", "appearance.json",
 		"keybindings.json", "native-mcp-server-name.json", "terminal-diagnostics.jsonl",
 		"terminal-diagnostics.jsonl.1", "terminal-diagnostics.jsonl.2"]) {
-		entries.push(child(0, name, "file", name === "native-mcp-server-name.json"));
+		entries.push({
+			...child(0, name, "file", name === "native-mcp-server-name.json"),
+			allowPrivatePublicationLink: name === "host-coordination.lock" || name === "native-mcp-server-name.json",
+		});
 	}
 	for (const [parent, pattern] of [
 		[routes, /^[0-9a-f]{32}(?:\.seed)?\.json$/u], [associations, /^[0-9a-f]{64}\.json$/u],

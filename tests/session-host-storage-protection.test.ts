@@ -1348,6 +1348,28 @@ test("startup: one consent repairs private host state but not agent ancestors or
 	assert.equal(await preflightHostStorage(agentDir, unexpected), "ready");
 });
 
+test("startup admits private interrupted publications but never repairs either name", { skip: POSIX_SKIP }, async t => {
+	const { agentDir, stateDir } = agentFixture(t);
+	mkdirSync(stateDir, { mode: 0o700 });
+	for (const [name, alias] of [
+		["host-coordination.lock", "host-coordination.lock.123.12345678"],
+		["native-mcp-server-name.json", `.native-mcp-server-name.json.tmp.pi_review_gate_${"a1".repeat(16)}`],
+	] as const) {
+		const target = path.join(stateDir, name);
+		writeFileSync(target, "opaque", { mode: 0o600 });
+		linkSync(target, path.join(stateDir, alias));
+		assert.equal(await preflightHostStorage(agentDir, async () => assert.fail("already private")), "ready");
+		chmodSync(target, 0o644);
+		assert.equal(await preflightHostStorage(agentDir, async () => true), "failed");
+		assert.equal(modeOf(path.join(stateDir, alias)), 0o644);
+		chmodSync(target, 0o600);
+	}
+	const roster = path.join(stateDir, "roster.json");
+	writeFileSync(roster, "opaque", { mode: 0o600 });
+	linkSync(roster, path.join(stateDir, "another-name"));
+	assert.equal(await preflightHostStorage(agentDir, async () => true), "failed");
+});
+
 test("startup: failed chmod, unverifiable repair and linked state never admit the host", { skip: POSIX_SKIP }, async t => {
 	const { agentDir, stateDir } = agentFixture(t);
 	mkdirSync(stateDir);
@@ -1371,7 +1393,8 @@ test("startup (Windows fixtures): repair broad DACLs, accept private inheritance
 	const host = fakeWindowsHost({
 		[stateDir]: fakeObject("dir", 1, true),
 		[roster]: fakeObject("file", 2, true),
-		[lock]: { ...fakeObject("file", 3, false), protectedDacl: false },
+		[lock]: { ...fakeObject("file", 3, false), protectedDacl: false, links: 2 },
+		[path.join(stateDir, "native-mcp-server-name.json")]: { ...fakeObject("file", 5, false), links: 2 },
 	});
 	const probe = winProbe(host);
 	assert.equal(await preflightHostStorage(agentDir, async () => false, probe), "declined");
@@ -1382,6 +1405,10 @@ test("startup (Windows fixtures): repair broad DACLs, accept private inheritance
 	for (const req of host.requests.filter(req => req.op === "inspect")) {
 		for (const target of req.targets as string[]) assert.ok(target === stateDir || target.startsWith(stateDir + path.sep));
 	}
+	host.objects.set(lock, { ...fakeObject("file", 3, true), links: 2 });
+	assert.equal(await preflightHostStorage(agentDir, async () => true, probe), "failed");
+	assert.ok(!host.requests.some(req => req.op === "repair" && req.path === lock));
+	host.objects.set(lock, fakeObject("file", 3, false));
 	host.objects.set(roster, fakeObject("file", 4, true));
 	host.onRepair = () => "crash";
 	assert.equal(await preflightHostStorage(agentDir, async () => true, probe), "failed");

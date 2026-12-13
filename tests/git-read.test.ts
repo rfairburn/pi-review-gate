@@ -12,9 +12,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep, toNamespacedPath } from "node:path";
 import test from "node:test";
 
 import { GIT_READ_LIMITS, GitReadEngine } from "../src/git-read/engine";
@@ -1306,12 +1306,45 @@ test("GitRead never mutates the repository (.git tree and worktree unchanged)", 
     fx.commit("one", { "a.txt": "1\n2\n", "sub/b.txt": "b\n" });
     const before = fx.commit("two", { "a.txt": "1\nM2\n3\n" });
 
+    // Portable .git inventory without a POSIX shell: lstat proves before
+    // every walk that the .git root is a real directory, then only real
+    // directories are recursed; symlinks are recorded by name and never
+    // followed. Names are enumerated, framed, and sorted as raw bytes
+    // (encoding "buffer"), so POSIX filenames that are not valid UTF-8
+    // cannot alias siblings, and file bytes are digested exactly. Sorted,
+    // NUL-framed records make additions, removals, renames, and content
+    // changes observable. Lookup errors and the root check propagate:
+    // observation fails closed.
     const gitTreeHash = (): string => {
-      const out = execFileSync("bash", [
-        "-c",
-        `cd ${JSON.stringify(fx.root)} && find .git -type f -print0 | sort -z | xargs -0 shasum 2>/dev/null`,
-      ], { encoding: "utf8" });
-      return createHash("sha256").update(out).digest("hex");
+      // Namespace the Windows path before converting it to a Buffer so
+      // Win32 cannot normalize the exact names enumerated below.
+      const gitRoot = toNamespacedPath(join(fx.root, ".git"));
+      const rootStat = lstatSync(gitRoot);
+      assert.ok(rootStat.isDirectory(), ".git root must be a real directory to inventory");
+      const sepBuf = Buffer.from(sep);
+      const records: Buffer[] = [];
+      const walk = (dir: Buffer, rel: Buffer): void => {
+        for (const dirent of readdirSync(dir, { withFileTypes: true, encoding: "buffer" })) {
+          // Runtime yields Buffer names with encoding "buffer"; the guard
+          // keeps the bytes raw regardless of the Dirent name typing.
+          const name = Buffer.isBuffer(dirent.name) ? dirent.name : Buffer.from(dirent.name);
+          const abs = Buffer.concat([dir, sepBuf, name]);
+          const childRel = rel.length ? Buffer.concat([rel, sepBuf, name]) : name;
+          if (dirent.isSymbolicLink()) {
+            records.push(Buffer.concat([Buffer.from("S\0"), childRel, Buffer.from("\n")]));
+          } else if (dirent.isDirectory()) {
+            walk(abs, childRel);
+          } else if (dirent.isFile()) {
+            const digest = createHash("sha256").update(readFileSync(abs)).digest();
+            records.push(Buffer.concat([
+              Buffer.from("F\0"), childRel, Buffer.from("\0"), digest, Buffer.from("\n"),
+            ]));
+          }
+        }
+      };
+      walk(Buffer.from(gitRoot), Buffer.alloc(0));
+      records.sort(Buffer.compare);
+      return createHash("sha256").update(Buffer.concat(records)).digest("hex");
     };
 
     const hashBefore = gitTreeHash();

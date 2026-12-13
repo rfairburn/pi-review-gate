@@ -1355,7 +1355,12 @@ travel over the same channel.
 
 Two different keys with the same display name remain separate. A usable direct
 route wins over a relay for the same key. If it drops, a remaining route can
-supply a new view. An interrupted action with an unknown result is never
+supply a new view. If a working reverse or relayed roster stream closes while
+its route remains available, the viewer requests a fresh roster once. Previous
+rows stay stale until a complete snapshot arrives. If the new stream closes
+before then, the viewer stops trying on that route.
+
+An interrupted action with an unknown result is never
 replayed automatically. Check the owner's state before trying again.
 
 **Current capacity.** Each viewer has 64 remote host slots. Each saved

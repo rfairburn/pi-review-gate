@@ -3168,15 +3168,57 @@ class OwnedPeerCoordinator implements
 			const direct = this.#runtime.get(destination.id);
 			if (direct?.state === "connected" && direct.roster.state === "current") candidates.delete(key);
 		}
+		const openViewer = (route: PeerRoute, runtime: DestinationRuntime, localKey: PeerKey): boolean => {
+			const id = runtime.id;
+			let channel: PeerByteChannel;
+			try {
+				channel = route.open("app");
+			} catch {
+				return false;
+			}
+			runtime.state = "connected";
+			runtime.channel = channel;
+			runtime.client = {
+				key: localKey,
+				dispose: () => undefined,
+				openContent: () => {
+					if (this.#ownerKey(runtime) !== route.key) {
+						throw peerError("APP_REFUSED");
+					}
+					return route.open("content");
+				},
+			};
+			this.#routed.set(id, { route, runtime });
+			const lost = (): void => {
+				if (runtime.channel !== channel || this.#routed.get(id)?.runtime !== runtime) return;
+				// A relay can lose just the roster stream under backpressure.
+				// Only a complete, current view earns a fresh subscription. A
+				// refusal before the next snapshot cannot trigger an open loop.
+				if (runtime.roster.state !== "current") this.#failedRoutes.add(route);
+				this.#markRosterStale(runtime);
+				runtime.epoch++;
+				runtime.state = "disconnected";
+				this.#contentLostHost(id, "connection-lost");
+				this.#retireDestinationResources(runtime);
+				this.#emit();
+			};
+			void channel.closed.then(lost, lost);
+			void this.#track(this.#startViewer(runtime, runtime.epoch, channel));
+			return true;
+		};
 		// A saved destination already owns its slot, even when reached via
 		// another peer. Keep existing unsaved routes only while they fit.
 		let free = MAX_PEER_DESTINATIONS - this.#destinations().length;
 		for (const [id, { runtime, route }] of this.#routed) {
 			const key = route.key.keyId;
-			if (candidates.get(key) === route && (saved.get(key) ?? id) === id
+			if (identity && candidates.get(key) === route && (saved.get(key) ?? id) === id
 				&& (saved.has(key) || (free > 0 && !this.#destination(id)))) {
-				if (!saved.has(key)) free--;
 				candidates.delete(key);
+				if (!runtime.channel && !openViewer(route, runtime, identity.key)) {
+					this.#routed.delete(id);
+					continue;
+				}
+				if (!saved.has(key)) free--;
 				continue;
 			}
 			this.#routed.delete(id);
@@ -3190,39 +3232,9 @@ class OwnedPeerCoordinator implements
 			if (!saved.has(key) && free <= 0) continue;
 			const id = saved.get(key) ?? randomUUID();
 			if (this.#routed.has(id) || (!saved.has(key) && this.#destination(id))) continue;
-			let channel: PeerByteChannel;
-			try {
-				channel = route.open("app");
-			} catch {
-				continue;
-			}
 			const runtime = this.#newRuntime(id);
-			runtime.state = "connected";
-			runtime.channel = channel;
-			runtime.client = {
-				key: identity.key,
-				dispose: () => undefined,
-				openContent: () => {
-					if (this.#ownerKey(runtime) !== route.key) {
-						throw peerError("APP_REFUSED");
-					}
-					return route.open("content");
-				},
-			};
-			this.#routed.set(id, { route, runtime });
+			if (!openViewer(route, runtime, identity.key)) continue;
 			if (!saved.has(key)) free--;
-			const lost = (): void => {
-				if (this.#routed.get(id)?.runtime !== runtime) return;
-				this.#failedRoutes.add(route);
-				this.#routed.delete(id);
-				runtime.epoch++;
-				runtime.state = "disconnected";
-				this.#contentLostHost(id, "connection-lost");
-				this.#retireDestinationResources(runtime);
-				this.#emit();
-			};
-			void channel.closed.then(lost, lost);
-			void this.#track(this.#startViewer(runtime, runtime.epoch, channel));
 		}
 	}
 
@@ -3990,6 +4002,9 @@ class OwnedPeerCoordinator implements
 		// complete snapshot.
 		const observed = projection.revision !== null && projection.hostRunId !== null;
 		if (!observed) {
+			// The replacement viewer starts empty. Keep the last observation
+			// stale until this same route supplies a complete new snapshot.
+			if (runtime.roster.state === "stale" && this.#routed.get(runtime.id)?.runtime === runtime) return;
 			runtime.roster = { state: "never", rows: null, hostRunId: null, nativeCliTargets: null };
 		} else {
 			runtime.roster = {

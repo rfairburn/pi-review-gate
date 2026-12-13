@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, resolve } from "node:path";
-import { runPromptProcess } from "../adapters/process";
+import { delimiter, dirname, isAbsolute, resolve, win32 } from "node:path";
+import { awaitProviderPreparation, PREPARATION_CANCELLED, runPromptProcess } from "../adapters/process";
 import { isWindowsRootRelative, resolveApplicationCommand } from "../application-command";
 import { expandUserPath } from "./profiles";
 import type { CloneFailureReason, WorkspaceClone } from "./workspace-creation";
@@ -38,18 +38,27 @@ export async function prepareWorkspaceClone(
       : "PATH";
     env[pathKey] = (env[pathKey] ?? "").split(delimiter)
       .map(entry => windows ? entry.replace(/^"([^"]*)"$/u, "$1") : entry)
-      .filter(entry => isAbsolute(entry) && (!windows || !isWindowsRootRelative(entry)))
+      .filter(entry => isAbsolute(entry) && (!windows || !isWindowsRootRelative(win32.normalize(entry))))
       .join(delimiter);
-    const command = await resolveApplicationCommand(windows ? "git.exe" : "git", { PATH: env[pathKey] });
+    const cwd = process.cwd();
+    const timeoutMs = 300_000;
+    const deadline = performance.now() + timeoutMs;
+    // Pass cwd so discovery preserves '..' following a symlink in PATH.
+    const command = await awaitProviderPreparation(
+      resolveApplicationCommand(windows ? "git.exe" : "git", { PATH: env[pathKey] }, process.platform, cwd),
+      AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+    );
     if (signal.aborted) return { ok: false, reason: "cancelled" };
+    const remaining = Math.ceil(deadline - performance.now());
+    if (command === PREPARATION_CANCELLED || remaining <= 0) return { ok: false, reason: "timeout" };
     if (!command) return { ok: false, reason: "git" };
     const result = await runPromptProcess({
       command,
       args: ["clone", ...(branch ? ["--branch", branch] : []), "--", url, destination],
-      cwd: windows ? dirname(command) : process.cwd(),
+      cwd: windows ? dirname(command) : cwd,
       env,
       signal,
-      timeoutMs: 300_000,
+      timeoutMs: remaining,
       prompt: "",
       maxRetainedOutputBytes: 0,
     });

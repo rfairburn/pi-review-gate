@@ -32,7 +32,7 @@ test("only absolute PATH entries supply Git and its exit code decides success at
     assert.equal(input.cwd, windows ? root : process.cwd());
     assert.equal(input.env?.[pathKey], root);
     assert.equal(input.signal, controller.signal);
-    assert.equal(input.timeoutMs, 300_000);
+    assert.ok(input.timeoutMs > 0 && input.timeoutMs <= 300_000);
     assert.equal(input.env?.GIT_TERMINAL_PROMPT, "0");
     assert.deepEqual(readdirSync(root), [windows ? "git.exe" : "git"]);
     return { code: 0 };
@@ -40,7 +40,30 @@ test("only absolute PATH entries supply Git and its exit code decides success at
   const result = await prepareWorkspaceClone(workspace, { clone: { url, branch: "feature/topic" } }, controller.signal);
   assert.deepEqual(result, { ok: true, workspace });
   assert.deepEqual(lookup.mock.calls[0].arguments[1], { PATH: root });
+  assert.equal(lookup.mock.calls[0].arguments[3], process.cwd());
   assert.equal(calls, 1);
+});
+
+test("a stalled Git lookup settles on cancellation or deadline and never spawns late", { timeout: 5_000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), "stalled-clone-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const clock = new AbortController();
+  const timeout = t.mock.method(AbortSignal, "timeout", () => clock.signal);
+  let finishLookup!: (command: string) => void;
+  t.mock.method(discovery, "resolveApplicationCommand", () => new Promise<string>(resolve => {
+    finishLookup = resolve;
+  }));
+  const spawn = t.mock.method(runner, "runPromptProcess", async () => ({ code: 0 }));
+  for (const reason of ["cancelled", "timeout"]) {
+    const caller = new AbortController();
+    const pending = prepareWorkspaceClone(join(root, "workspace"), { clone: { url } }, caller.signal);
+    (reason === "cancelled" ? caller : clock).abort();
+    assert.deepEqual(await pending, { ok: false, reason });
+    finishLookup(join(root, "git"));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(spawn.mock.callCount(), 0);
+  }
+  assert.equal(timeout.mock.calls[0].arguments[0], 300_000);
 });
 
 test("failed, timed out and cancelled clones leave Git's partial files alone", async t => {

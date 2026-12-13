@@ -744,8 +744,8 @@ class AppServerClient {
 
 const CODEX_ALLOWED_LAYERS = new Set(["packagedDefaults", "user", "sessionFlags"]);
 
-/** Defaults Codex 0.171.0 materializes on every readback of a `{command,args[,env]}` server (observed). */
-const CODEX_INERT_SERVER_DEFAULTS: Readonly<Record<string, unknown>> = { environment_id: "local", enabled: true, tool_timeout_sec: null };
+/** Defaults Codex 0.171.0 materializes on every readback of a `{command,args,tool_timeout_sec[,env]}` server (observed). */
+const CODEX_INERT_SERVER_DEFAULTS: Readonly<Record<string, unknown>> = { environment_id: "local", enabled: true };
 
 interface CodexExpectations { serverName: string; userConfig: string; sinkBase: string; bootstrapFile: string }
 
@@ -823,7 +823,8 @@ function codexIsolationRefusal(requirements: Json, config: Json, expected: Codex
   // Only the generated fields plus the inert defaults pinned 0.171.0 materializes in
   // readback, each with its exact default value; anything else (for example
   // `env_vars` or `cwd`) is a launch setting production never emits.
-  const extra = Object.keys(server).filter((key) => key !== "command" && key !== "args" && key !== "env"
+  if (server.tool_timeout_sec !== 420) return "codex did not preserve the relay's clone reply window";
+  const extra = Object.keys(server).filter((key) => key !== "tool_timeout_sec" && key !== "command" && key !== "args" && key !== "env"
     && !(Object.hasOwn(CODEX_INERT_SERVER_DEFAULTS, key) && server[key] === CODEX_INERT_SERVER_DEFAULTS[key]));
   if (extra.length > 0) return `codex's effective relay contains settings outside the generated definition: ${extra.sort().join(", ")}`;
   const definition = relayDefinitionProblem(server.command, server.args, server.env, expected.bootstrapFile);

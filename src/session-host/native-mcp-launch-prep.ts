@@ -131,8 +131,8 @@
  *   because that backend is the core that starts MCP servers; the interactive
  *   TUI attached to it over `--remote` never does, and a legacy non-owned
  *   Codex launch is declined. The instruction is exactly one
- *   `-c mcp_servers.<name>={command=…,args=[…]}` override (on Windows with
- *   a trusted value, `{command=…,args=[…],env={PSModulePath=…}}`), rendered into
+ *   `-c mcp_servers.<name>={command=…,args=[…],tool_timeout_sec=420}` override
+ *   (with a trusted PSModulePath env table on Windows), rendered into
  *   the owned backend's global options after the operator's own `-c`/`--config`
  *   tokens. Unrelated servers are untouched. When the operator already writes
  *   `mcp_servers` as a whole, the selected server's own path (compared by tool
@@ -1699,14 +1699,13 @@ export async function prepareNativeMcpLaunch(
       route = "claude-mcp-config";
       placement = "claude-tui";
     } else {
-      // Only `command` and `args` (plus, on Windows, the inline `env` table with
-      // the one trusted `PSModulePath`): no enabled/required/approval/timeout
-      // keys, so nothing about the operator's other servers or approval posture
-      // moves. The bare key is a fixed identifier; the value is one TOML string.
+      // Codex sets one ceiling for the whole server. Give this relay 30s
+      // beyond its 390s clone deadline to deliver a result. The relay keeps
+      // ordinary calls at 60s. No other server or approval policy changes.
       const env = relayEnvironment === undefined
         ? ""
         : `,env={${WINDOWS_RELAY_MODULE_PATH_NAME}=${tomlBasicString(relayEnvironment.PSModulePath)}}`;
-      const value = `{command=${tomlBasicString(entrypoints.nodeExecutable)},args=[${serverArgs.map(tomlBasicString).join(",")}]${env}}`;
+      const value = `{command=${tomlBasicString(entrypoints.nodeExecutable)},args=[${serverArgs.map(tomlBasicString).join(",")}],tool_timeout_sec=420${env}}`;
       args = ["-c", `${CODEX_MCP_SERVERS_KEY}.${serverName}=${value}`];
       route = "codex-owned-backend-config";
       placement = "codex-owned-backend";

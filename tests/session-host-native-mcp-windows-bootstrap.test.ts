@@ -1636,6 +1636,7 @@ test("a Windows relay definition carries exactly the trusted host PSModulePath i
         const { base, env } = codexEnv(outcome);
         assert.deepEqual(env, { PSModulePath: MODULE_PATH }, "exactly one inline entry, byte-exact");
         assert.ok(base.startsWith(`mcp_servers.${HOST_SERVER_NAME}={command=`), base);
+        assert.ok(base.endsWith("],tool_timeout_sec=420}"), base);
         // The exact TOML basic-string spelling: backslashes and quotes escaped, nothing else changed.
         const encoded = `"${MODULE_PATH.replace(/\\/gu, "\\\\").replace(/"/gu, "\\\"")}"`;
         assert.ok(outcome.args[1]!.endsWith(`,env={PSModulePath=${encoded}}}`), outcome.args[1]);
@@ -1687,8 +1688,8 @@ test("absent or untransportable host PSModulePath leaves both Windows definition
         } else {
           assert.deepEqual(outcome.args, [
             "-c",
-            `mcp_servers.${HOST_SERVER_NAME}={command=${JSON.stringify(process.execPath)},args=[${JSON.stringify(relayEntry)},${JSON.stringify(NATIVE_MCP_RELAY_BOOTSTRAP_FLAG)},${JSON.stringify(file)}]}`,
-          ], `${label}: the pre-change Codex override`);
+            `mcp_servers.${HOST_SERVER_NAME}={command=${JSON.stringify(process.execPath)},args=[${JSON.stringify(relayEntry)},${JSON.stringify(NATIVE_MCP_RELAY_BOOTSTRAP_FLAG)},${JSON.stringify(file)}],tool_timeout_sec=420}`,
+          ], `${label}: the Codex override without env`);
         }
         assertNothingElseCarried(outcome, outcome.lease.root);
       } finally {

@@ -600,7 +600,8 @@ export function sessionSpawnOutcomeKind(outcome: SessionSpawnOutcome): SessionHo
  * object whose address is malformed still reports the launch as a plain
  * `started` (the launch happened; only its descriptive address is dropped); a
  * failed object with a malformed, extra, or unrequested reason is likewise the
- * plain definite `failed`. Anything else is undefined.
+ * plain definite `failed`. A failed launch carrying a child's address is
+ * contradictory and always yields undefined.
  */
 export function parseSessionSpawnOutcome(
   value: unknown,
@@ -610,6 +611,7 @@ export function parseSessionSpawnOutcome(
   try {
     if (!isRecord(value)) return undefined;
     if (value.outcome === "failed") {
+      if ("address" in value || (options.clone !== true && !hasExactKeys(value, ["outcome", "cloneFailure"]))) return undefined;
       const reason: unknown = Object.getOwnPropertyDescriptor(value, "cloneFailure")?.value;
       if (options.clone !== true || !hasExactKeys(value, ["outcome", "cloneFailure"]) || !isCloneFailureReason(reason)) {
         return "failed";

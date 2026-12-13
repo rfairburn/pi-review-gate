@@ -785,8 +785,12 @@ support. An unsupported owner cannot receive a clone as an ordinary create.
 Git preparation has five minutes. On Linux and macOS, two verification
 passes add about four seconds so a directory change can be detected even
 on filesystems with coarse timestamps. Only clone requests get longer
-reply windows. A
-confirmed clone failure, timeout or unusable checkout starts no session.
+reply windows. For managed Codex, the host sets a seven-minute ceiling on
+its own temporary MCP server definition. The relay allows 390 seconds for
+a clone and keeps the ordinary 60-second limit for other tool calls. This
+leaves time to deliver the result without changing saved settings.
+
+A confirmed clone failure, timeout or unusable checkout starts no session.
 The owner prepares the checkout in a private sibling folder named
 `.pi-clone-*`. It checks that the destination is still new or empty before
 placing files there, refuses to replace existing entries and verifies the

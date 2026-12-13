@@ -947,7 +947,7 @@ test("owned Codex preparation emits one -c mcp_servers override for the backend 
     const file = bootstrapFileOf(outcome.lease);
     assert.deepEqual(outcome.args, [
       "-c",
-      `mcp_servers.${HOST_SERVER_NAME}={command=${JSON.stringify(process.execPath)},args=[${JSON.stringify(relayEntry)},"--bootstrap-file",${JSON.stringify(file)}]${CODEX_ENV_SUFFIX}}`,
+      `mcp_servers.${HOST_SERVER_NAME}={command=${JSON.stringify(process.execPath)},args=[${JSON.stringify(relayEntry)},"--bootstrap-file",${JSON.stringify(file)}],tool_timeout_sec=420${CODEX_ENV_SUFFIX}}`,
     ]);
     assert.deepEqual(readdirSync(outcome.lease.root), ["native-mcp-bootstrap.json"], "Codex stages the bootstrap only");
     assertNoToken(outcome.args, "the Codex override");

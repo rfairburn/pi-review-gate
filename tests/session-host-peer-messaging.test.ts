@@ -218,6 +218,8 @@ describe("SessionPeers wire protocol", () => {
     assert.deepEqual(parseSessionSpawnOutcome({ outcome: "started", address }), { outcome: "started", address });
     assert.equal(parseSessionSpawnOutcome({ outcome: "started", address: {} }), "started", "the launch is kept, the bad address dropped");
     assert.equal(parseSessionSpawnOutcome({ outcome: "failed", address }), undefined);
+    assert.equal(parseSessionSpawnOutcome({ outcome: "failed", address, cloneFailure: "git" }, { clone: true }), undefined);
+    assert.equal(parseSessionSpawnOutcome({ outcome: "failed" }), undefined);
     assert.equal(parseSessionSpawnOutcome("unknown"), "unknown");
     assert.equal(sessionSpawnOutcomeKind({ outcome: "started", address }), "started");
   });

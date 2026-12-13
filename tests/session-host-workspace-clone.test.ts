@@ -354,7 +354,9 @@ test("default clone creates missing parents and returns the canonical verified r
   assert.equal(result.workspace, realpathSync(destination));
   assert.equal(symbolicHead(f, destination), "refs/heads/main");
   assert.equal(readGit(f, destination, ["rev-parse", "HEAD"]), f.commits.main);
-  assert.equal(realpathSync(readGit(f, destination, ["rev-parse", "--show-toplevel"])), result.workspace);
+  // Git expands Windows short names such as RUNNER~1 in the temporary path.
+  const top = readGit(f, destination, ["rev-parse", "--show-toplevel"]);
+  assert.equal(realpathSync.native(top), realpathSync.native(result.workspace));
   assert.equal(readFileSync(join(destination, "README"), "utf8"), "two\n");
   // Inspect without letting status refresh and replace the verified index.
   assert.equal(readGit(f, destination, ["--no-optional-locks", "status", "--porcelain"]), "");
@@ -1126,8 +1128,14 @@ test("Windows staging is private and published files inherit the destination's A
     const ps = (script: string, target: string): string => execFileSync(powershell,
       ["-NoProfile", "-NonInteractive", "-Command", script],
       { env: { ...process.env, PI_ACL_TARGET: target }, encoding: "utf8", windowsHide: true });
-    const sids = (target: string): string[] => ps("(Get-Acl -LiteralPath $env:PI_ACL_TARGET).Access | ForEach-Object { "
-      + "$_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }", target)
+    // Query Windows directly, independent of the shell's module search path.
+    const sids = (target: string): string[] => ps(`
+      $ErrorActionPreference = 'Stop'
+      $p = $env:PI_ACL_TARGET
+      $acl = if ([IO.Directory]::Exists($p)) { [IO.Directory]::GetAccessControl($p) } else { [IO.File]::GetAccessControl($p) }
+      foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+        [Console]::Out.WriteLine($rule.IdentityReference.Value)
+      }`, target)
       .split(/\r?\n/u).map((value) => value.trim()).filter(Boolean);
     const everyone = "S-1-1-0";
     const users = "S-1-5-32-545";
@@ -1140,7 +1148,11 @@ test("Windows staging is private and published files inherit the destination's A
       { ok: false, reason: "checkout" });
     const kept = retainedRepository(parent);
     assert.equal(sids(kept).includes(everyone), false, "retained staging does not inherit the shared parent");
-    assert.equal(sids(join(kept, "ok")).includes(everyone), false, "nor do the files Git wrote into it");
+    // A failed checkout may have stopped before writing any worktree files.
+    assert.equal(sids(join(kept, ".git", "HEAD")).includes(everyone), false, "Git metadata stays private");
+    if (existsSync(join(kept, "ok"))) {
+      assert.equal(sids(join(kept, "ok")).includes(everyone), false, "partial worktree files stay private");
+    }
 
     // A more restrictive existing destination: no Everyone, plus a distinctive
     // inheritable read for Users that only inheritance can carry to new files.
@@ -1455,14 +1467,15 @@ test("Windows: an ordinary UNC share path clones as before, and a replaced UNC p
     const parent = join(share, "parent");
     const moved = join(share, "parent-moved");
     mkdirSync(parent);
-    const unrelated = unrelatedDirectory(local);
+    // Use the same UNC volume for both sides of the rename.
+    const unrelated = unrelatedDirectory(share);
     let swapped = false;
     const refused = await clone(f, join(parent, "checkout"), request(URL_SCP), {
       onPublishStep: (step) => {
         if (step !== "before-staging" || swapped) return;
-        swapped = true;
         renameSync(parent, moved);
         renameSync(unrelated, parent);
+        swapped = true;
       },
     });
     assert.ok(swapped);
@@ -1594,47 +1607,18 @@ test("Windows: a running Git's staging path and its parent cannot be renamed",
   { skip: process.platform !== "win32" && "Windows wrapper pinning" }, async () => {
     const f = fixture();
     const parent = scratch(f, "pinned");
-    const marker = join(f.root, `pin-attempts-${basename(parent)}`);
-    const preload = join(f.root, `pin-preload-${basename(parent)}.cjs`);
-    // Preloaded into Node acting as "Git": once the clone runs, try to rename
-    // the staging directory and its parent, record what happened, then let
-    // real Git clone.
-    writeFileSync(preload, String.raw`"use strict";
-if (process.env.FAKE_GIT_ACTIVE === "1") {
-  const { spawnSync } = require("node:child_process");
-  const { appendFileSync, renameSync } = require("node:fs");
-  const { basename, dirname } = require("node:path");
-  const env = { ...process.env };
-  delete env.NODE_OPTIONS;
-  delete env.FAKE_GIT_ACTIVE;
-  const args = [basename(process.argv[1] || ""), ...process.argv.slice(2)];
-  if (args[0] === "clone") {
-    const staging = args[args.length - 1];
-    for (const path of [staging, dirname(staging)]) {
-      try {
-        renameSync(path, path + "-moved");
-        appendFileSync(process.env.FAKE_MARKER, "renamed\n");
-        renameSync(path + "-moved", path);
-      } catch {
-        appendFileSync(process.env.FAKE_MARKER, "refused\n");
-      }
-    }
-  }
-  const result = spawnSync(process.env.REAL_GIT, args, { stdio: "inherit", env });
-  process.exit(result.status === null ? 255 : result.status);
-}
-`);
     const destination = join(parent, "checkout");
-    const result = await clone(f, destination, request(URL_SCP), {
-      env: cloneEnv(f, {
-        NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
-        FAKE_GIT_ACTIVE: "1",
-        FAKE_MARKER: marker,
-        REAL_GIT: resolveTrustedGitExecutable(f.baseEnv),
-      }),
-      gitExecutable: process.execPath,
-    });
-    assert.equal(readFileSync(marker, "utf8"), "refused\nrefused\n");
+    // Hold the transport open while the real Git process is inside the job.
+    const { pending, open } = await gatedClone(f, "pinned", destination);
+    let result;
+    try {
+      for (const path of [onlyStaging(parent), parent]) {
+        assert.throws(() => renameSync(path, path + "-moved"), { code: /^(?:EPERM|EACCES|EBUSY)$/u });
+      }
+    } finally {
+      open();
+      result = await pending;
+    }
     assert.ok(result.ok);
     assert.equal(readFileSync(join(destination, "README"), "utf8"), "two\n");
   });
@@ -1718,7 +1702,14 @@ test("an ordinary accessible path under a shared parent clones as before",
     const nested = await clone(f, join(team, "nested", "checkout"), request(URL_SCP));
     assert.ok(nested.ok);
     assert.equal(readFileSync(join(team, "nested", "checkout", "README"), "utf8"), "two\n");
-    assert.equal(statSync(join(team, "nested", "checkout")).mode & 0o2000, 0o2000, "an inherited set-group-ID bit is kept");
+    // Filesystems differ on propagation of the set-group-ID bit. Compare
+    // with an ordinary sibling made with the same initial mode as the owner.
+    const sibling = join(team, "nested", "sibling");
+    mkdirSync(sibling, { mode: 0o700 });
+    const inherited = statSync(sibling);
+    const checkout = statSync(join(team, "nested", "checkout"));
+    assert.equal(checkout.gid, inherited.gid);
+    assert.equal(checkout.mode & 0o2000, inherited.mode & 0o2000, "preserve the inherited set-group-ID bit");
     const existing = join(open, "existing");
     mkdirSync(existing);
     chmodSync(existing, 0o777);

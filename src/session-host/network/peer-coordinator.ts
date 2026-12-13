@@ -3191,10 +3191,10 @@ class OwnedPeerCoordinator implements
 			this.#routed.set(id, { route, runtime });
 			const lost = (): void => {
 				if (runtime.channel !== channel || this.#routed.get(id)?.runtime !== runtime) return;
-				// A relay can lose just the roster stream under backpressure.
-				// Only a complete, current view earns a fresh subscription. A
-				// refusal before the next snapshot cannot trigger an open loop.
-				if (runtime.roster.state !== "current") this.#failedRoutes.add(route);
+				// A stalled refresh can mark the roster stale before closing.
+				// Only this viewer's own completed snapshot qualifies for recovery.
+				const projection = runtime.viewer?.projection;
+				if (!projection || projection.revision === null) this.#failedRoutes.add(route);
 				this.#markRosterStale(runtime);
 				runtime.epoch++;
 				runtime.state = "disconnected";

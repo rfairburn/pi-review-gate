@@ -4,6 +4,7 @@
  */
 import assert from "node:assert/strict";
 import * as rosterBridge from "../src/session-host/network/roster-bridge-client";
+import { decodeRosterBridgeFrame } from "../src/session-host/network/roster-bridge-protocol";
 import { SessionPeerDirectory } from "../src/session-host/session-peer-directory";
 import type { SessionPeerEnvelope } from "../src/session-host/session-peer";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -1027,8 +1028,10 @@ test("a lost relayed roster during SessionSpawn recovers on the same offer witho
 		spawnOwnedSession: async request => {
 			calls++;
 			if (calls === 1) {
-				await viewsOfA[0].close();
 				a.inventory.setRows([rowView("after")]);
+				await waitForHost(c, "A goes stale before the stream closes", host =>
+					host.roster.hostRunId === a.runId && host.roster.state === "stale");
+				assert.equal(viewsOfA.length, 1);
 			} else if (calls === 2) {
 				await viewsOfC[0].close();
 			}
@@ -1045,9 +1048,28 @@ test("a lost relayed roster during SessionSpawn recovers on the same offer witho
 	// Both of B's subscriptions are established. Capture only the two relayed views.
 	const attach = rosterBridge.attachRosterBridgeViewer;
 	t.mock.method(rosterBridge, "attachRosterBridgeViewer", (options: rosterBridge.RosterBridgeViewerOptions) => {
-		if (options.channel.peerKey.fingerprint === identity(a)) viewsOfA.push(options.channel);
-		if (options.channel.peerKey.fingerprint === identity(c)) viewsOfC.push(options.channel);
-		return attach(options);
+		const { channel } = options;
+		if (channel.peerKey.fingerprint === identity(c)) viewsOfC.push(channel);
+		if (channel.peerKey.fingerprint !== identity(a)) return attach(options);
+		viewsOfA.push(channel);
+		if (viewsOfA.length !== 1) return attach(options);
+
+		// Let the first snapshot through. Stall the refresh during spawn, then
+		// withhold the unsubscribe acknowledgement so the viewer closes itself.
+		return attach({
+			...options,
+			bounds: { ...options.bounds, transferIdleTimeoutMs: 1000, stopAckTimeoutMs: 500 },
+			channel: {
+				...channel,
+				onMessage: handler => channel.onMessage(bytes => {
+					if (calls > 0) {
+						const { type } = decodeRosterBridgeFrame(bytes);
+						if (type === "snapshot_end" || type === "unsubscribed") return;
+					}
+					handler(bytes);
+				}),
+			},
+		});
 	});
 	const target = await openRelay(fixture);
 	await setRouting(a, "allowHostRelay", true);

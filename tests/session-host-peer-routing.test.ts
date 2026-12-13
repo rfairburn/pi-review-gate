@@ -1017,55 +1017,70 @@ test("A asks C through hub B to clone on every creation lane, and C receives the
 });
 
 test("a lost relayed roster during SessionSpawn recovers on the same offer without replaying the launch", async t => {
+	type Channel = rosterBridge.RosterBridgeViewerOptions["channel"];
+	const viewsOfA: Channel[] = [];
+	const viewsOfC: Channel[] = [];
 	let calls = 0;
 	const fixture = await relayFixture(t, { ownerCreate: {
 		createWorkspaceSupported: true,
 		cloneWorkspaceSupported: true,
 		spawnOwnedSession: async request => {
 			calls++;
-			await views[0].close();
-			a.inventory.setRows([rowView("after")]);
+			if (calls === 1) {
+				await viewsOfA[0].close();
+				a.inventory.setRows([rowView("after")]);
+			} else if (calls === 2) {
+				await viewsOfC[0].close();
+			}
 			return { kind: "started", hostRunId: request.hostRunId, rowId: "started" };
 		},
 	} });
 	const { a, b, c } = fixture;
 	await completeReverse(fixture);
-	const target = await openRelay(fixture);
 	await setRouting(a, "bidirectionalSyncEnabled", true);
 	await approveReverseConsent(a, identity(b));
 	await waitForHost(b, "B sees A", host => host.roster.hostRunId === a.runId);
 	a.inventory.setRows([rowView("before")]);
 
-	// Capture only C's view of A, after B's own subscription is established.
-	const views: rosterBridge.RosterBridgeViewerOptions["channel"][] = [];
+	// Both of B's subscriptions are established. Capture only the two relayed views.
 	const attach = rosterBridge.attachRosterBridgeViewer;
 	t.mock.method(rosterBridge, "attachRosterBridgeViewer", (options: rosterBridge.RosterBridgeViewerOptions) => {
-		if (options.channel.peerKey.fingerprint === identity(a)) views.push(options.channel);
+		if (options.channel.peerKey.fingerprint === identity(a)) viewsOfA.push(options.channel);
+		if (options.channel.peerKey.fingerprint === identity(c)) viewsOfC.push(options.channel);
 		return attach(options);
 	});
+	const target = await openRelay(fixture);
 	await setRouting(a, "allowHostRelay", true);
 	const origin = await waitForHost(c, "C sees A via B", host => host.roster.hostRunId === a.runId
 		&& host.roster.rows?.[0]?.id === "before");
 	const start = c.log.snapshots.length;
-	const answer = await a.coordinator.ownerCreate.spawnSession!({
+	const spawn = () => a.coordinator.ownerCreate.spawnSession!({
 		hostId: target.id, hostRunId: c.runId, workspace: "/c/clone", kind: "claude", title: "T", prompt: "P",
 		createWorkspace: { clone: { url: "https://example.test/org/repo.git" } },
 	}, PROVEN);
-	assert.deepEqual(answer, { kind: "owner-result", facts: { kind: "started", hostRunId: c.runId, rowId: "started" } });
+	// Losing C's view of A leaves the independent launch reply intact.
+	assert.deepEqual(await spawn(), { kind: "owner-result", facts: { kind: "started", hostRunId: c.runId, rowId: "started" } });
 	await waitForHost(c, "fresh A on the original route", host => host.id === origin.id
 		&& host.roster.state === "current" && host.roster.rows?.[0]?.id === "after");
 	const observations = c.log.snapshots.slice(start).map(snapshot => hostByRun(snapshot, a.runId));
 	assert.ok(observations.every(host => host?.id === origin.id));
 	assert.ok(observations.some(host => host?.roster.state === "stale" && host.roster.rows?.[0]?.id === "before"));
 	assert.equal(calls, 1);
-	assert.equal(views.length, 2);
+	assert.equal(viewsOfA.length, 2);
+
+	// Losing A's view of C interrupts the request itself. A fresh roster
+	// cannot establish its outcome and must not submit the launch again.
+	assert.deepEqual(await spawn(), { kind: "unknown" });
+	await waitForHost(a, "C restored", host => host.id === target.id && host.roster.state === "current");
+	assert.equal(viewsOfC.length, 2);
+	assert.equal(calls, 2);
 
 	// Lose the replacement before it receives any snapshot. No open/refuse loop.
-	await views[1].close();
-	assert.equal(views.length, 3);
-	await views[2].close();
+	await viewsOfA[1].close();
+	assert.equal(viewsOfA.length, 3);
+	await viewsOfA[2].close();
 	await waitForNoHost(c, "failed subscription retired", host => host.fingerprint === identity(a));
 	b.inventory.setRows([rowView("unrelated")]);
 	await waitForHost(c, "unrelated update", host => host.roster.rows?.[0]?.id === "unrelated");
-	assert.equal(views.length, 3);
+	assert.equal(viewsOfA.length, 3);
 });

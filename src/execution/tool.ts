@@ -2295,9 +2295,10 @@ function formatInspectionForModel(summary: string, inspection: BackgroundInspect
         lines.push(`  steering: ${context.steering.map((item) => `${item.action} ${item.instructionId} · ${item.status}`).join(", ")}`);
       }
       if (context.changedFiles) {
-        const paths = context.changedFiles.untrackedPaths && context.changedFiles.untrackedPaths.length > 0
-          ? `[tracked: ${context.changedFiles.trackedPaths.join(", ")} | untracked task files: ${context.changedFiles.untrackedPaths.join(", ")}]`
-          : `paths: ${context.changedFiles.trackedPaths.join(", ") || "(none recorded)"}`;
+        const { trackedPaths, modifiedTrackedPaths = [], untrackedPaths = [] } = context.changedFiles;
+        const paths = modifiedTrackedPaths.length > 0 || untrackedPaths.length > 0
+          ? `[tracked: ${trackedPaths.join(", ")}${modifiedTrackedPaths.length > 0 ? ` | modified tracked: ${modifiedTrackedPaths.join(", ")}` : ""}${untrackedPaths.length > 0 ? ` | untracked task files: ${untrackedPaths.join(", ")}` : ""}]`
+          : `paths: ${trackedPaths.join(", ") || "(none recorded)"}`;
         lines.push(`  changed files (${context.changedFiles.landingStatus}): ${paths} — ${clipPlain(context.changedFiles.note, 300)}`);
       }
       if (context.review) {

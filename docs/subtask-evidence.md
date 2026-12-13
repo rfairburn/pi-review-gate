@@ -232,7 +232,9 @@ complete `SubtasksInspect` argument value — the registered schema has no
 `claim`, or `review` entries (filtered reads do not issue cursors). Evidence reads also
 return the authoritative context: current task state, assignment history and current
 selection, steering acknowledgements, changed files with honest landing status, and the
-latest review verdicts. The artifact root is validated against the authorized wave root
+latest review verdicts. Changed files list the latest checkpoint's tracked paths, plus
+the worktree's live state as of the read: modified tracked files not yet in a
+checkpoint, and untracked task files. The artifact root is validated against the authorized wave root
 before anything under it is read (a symlinked or moved artifacts directory is refused,
 never followed), and the operation record informs that context only when it is a
 regular file inside that verified directory, fits the bounded context size, belongs to

@@ -122,8 +122,7 @@ import {
   type OwnerCreateHandler,
   type OwnerSessionSpawnHandler,
   type OwnerSessionSpawnRequest,
-  isOwnerSessionSpawnRequest,
-  readOwnerWorkspaceCreation,
+  captureOwnerSessionSpawn,
   type OwnerCreateRequest,
   copyRemoteNativeCliTargets,
   findRemoteNativeCliTarget,
@@ -160,7 +159,7 @@ import {
 } from "./peer-saved";
 import { isRemoteSessionMetadataError, toRemoteSessionMetadata, type RemoteSessionMetadata } from "./roster-metadata";
 import type { NativeCliBackend } from "../session-backend";
-import { isWorkspaceClone, type WorkspaceClone } from "../workspace-creation";
+import type { WorkspaceClone } from "../workspace-creation";
 import {
   ReviewSettingsPayloadAssembler,
   encodeReviewSettingsEnvelope,
@@ -557,11 +556,6 @@ interface InFlightTransfer {
   readonly totalRows: number;
   readonly pageCount: number;
   index: number;
-}
-
-/** A decoded creation choice that names a clone (already strictly validated). */
-function isCloneCreation(creation: true | WorkspaceClone | undefined): creation is WorkspaceClone {
-  return creation !== undefined && creation !== true && isWorkspaceClone(creation);
 }
 
 /**
@@ -1291,7 +1285,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       hostRunId: frame.hostRunId,
       resultType: "create_result",
       descriptor: null,
-      ...(isCloneCreation(frame.createWorkspace) ? { clone: true as const } : {}),
+      ...(typeof frame.createWorkspace === "object" ? { clone: true as const } : {}),
     };
     this.#inflightCreate = inflight;
     this.#diagnostic("create_accepted");
@@ -1376,9 +1370,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
    * legacy create, `true` needs workspace creation, and a clone needs both.
    */
   #creationNegotiated(creation: true | WorkspaceClone | undefined): boolean {
-    if (creation === undefined) return true;
-    if (!this.#createWorkspaceNegotiated()) return false;
-    return creation === true || this.#cloneWorkspaceNegotiated();
+    return creation === undefined || (creation === true ? this.#createWorkspaceNegotiated() : this.#cloneWorkspaceNegotiated());
   }
 
   #createBindingIsLive(): boolean {
@@ -1435,11 +1427,12 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       this.#writeCreateResult(inflight.resultType, inflight.requestId, { kind: "unknown" });
       return;
     }
-    if ((facts.kind === "clone-failed" && inflight.clone !== true)
+    if ((facts.kind === "clone-failed" && (inflight.clone !== true || !this.#cloneWorkspaceNegotiated()))
       || (facts.kind === "workspace-missing" && inflight.clone === true)) {
       // A result that contradicts the request's creation choice establishes nothing
-      // and is never forwarded: a clone failure answers only a negotiated clone, and
-      // the existing-workspace refusal never describes an attempted clone.
+      // and is never forwarded: a clone failure answers only an admitted clone while
+      // clones are still negotiated, and the existing-workspace refusal never
+      // describes an attempted clone.
       this.#writeCreateResult(inflight.resultType, inflight.requestId, { kind: "unknown" });
       return;
     }
@@ -1463,9 +1456,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     requestId: string,
     facts: OwnerCreateFacts,
   ): void {
-    const outcome: OwnerCreateFacts = facts.kind === "clone-failed"
-      ? (this.#cloneWorkspaceNegotiated() ? facts : { kind: "unknown" })
-      : facts.kind !== "workspace-missing" ? facts
+    const outcome: OwnerCreateFacts = facts.kind !== "workspace-missing" ? facts
       : resultType === "spawn_result" ? { kind: "unknown" }
       : this.#capabilities.includes(ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY) ? facts
       : { kind: "refused" };
@@ -1560,26 +1551,27 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       // Fatal UTF-8 decoding avoids replacing corrupt bytes with a different prompt.
       value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(assembly.parts)));
     } catch { this.#violation(); return; }
-    if (!isOwnerSessionSpawnRequest(value) || value.hostRunId !== inflight.hostRunId) {
+    const captured = captureOwnerSessionSpawn(value);
+    if (captured === null || captured.payload.hostRunId !== inflight.hostRunId) {
       this.#violation(); return;
     }
     // A creation request outside the negotiated protocol is a violation, never
     // ignored; an explicit `false` is the exact noncreating request and is dropped.
-    const creation = readOwnerWorkspaceCreation(value.createWorkspace);
-    if (creation === null || !this.#creationNegotiated(creation)) {
+    const { payload, creation } = captured;
+    if (!this.#creationNegotiated(creation)) {
       this.#violation(); return;
     }
     const request: OwnerSessionSpawnRequest = Object.freeze({
-      hostRunId: value.hostRunId,
-      kind: value.kind,
-      workspace: value.workspace,
-      title: value.title,
-      prompt: value.prompt,
+      hostRunId: payload.hostRunId,
+      kind: payload.kind,
+      workspace: payload.workspace,
+      title: payload.title,
+      prompt: payload.prompt,
       ...(creation === undefined ? {} : { createWorkspace: creation }),
     });
     // The in-flight slot was reserved at `spawn_begin`, before the payload said
     // whether it is a clone; only a negotiated clone may be answered as one.
-    if (isCloneCreation(creation)) inflight.clone = true;
+    if (typeof creation === "object") inflight.clone = true;
     const stillAuthorized = (): boolean => this.#nativeCreateStillAuthorized(request.hostRunId);
     this.#diagnostic("create_accepted");
     void Promise.resolve().then(() => {
@@ -1819,7 +1811,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       hostRunId: frame.hostRunId,
       resultType: "create_native_result",
       descriptor,
-      ...(isCloneCreation(frame.createWorkspace) ? { clone: true as const } : {}),
+      ...(typeof frame.createWorkspace === "object" ? { clone: true as const } : {}),
     };
     this.#inflightCreate = inflight;
     // The provider's own re-proof carries the same lifetime fence, so Main's

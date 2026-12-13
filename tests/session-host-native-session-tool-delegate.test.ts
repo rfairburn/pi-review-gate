@@ -41,13 +41,13 @@ interface Lane {
   fall(): void;
 }
 
-function lane(run?: NativeMcpLaneRunScope): Lane {
+function lane(run?: NativeMcpLaneRunScope, backend: "claude" | "codex" = "claude"): Lane {
   const controller = new AbortController();
   let current = true;
   const scope = run ?? Object.freeze({ signal: controller.signal, isCurrent: () => current });
   const context: NativeMcpLaneContext = Object.freeze({
     rowId: "row-1",
-    backend: "claude",
+    backend,
     workspace: "/workspace",
     conversationId: "conversation-1",
     signal: controller.signal,
@@ -167,6 +167,39 @@ describe("native MCP SessionHosts/SessionSpawn lane delegate", () => {
     const invalid = { ...legacy, titleColumns: 0 };
     assert.deepEqual(await createNativeSessionToolDelegate({ resolveHost: exactResolver(target, invalid) }).listTools(target.context), []);
   });
+
+  for (const backend of ["claude", "codex"] as const) {
+    it(`${backend} advertises and forwards clone requests only with both capabilities`, async () => {
+      const target = lane(undefined, backend);
+      const clone = { clone: { url: "https://example.test/repo.git", branch: "v2" } };
+      const failure = { outcome: "failed", cloneFailure: "destination" } as const;
+      for (const [createWorkspace, cloneWorkspace] of [[true, false], [false, true], [true, true]]) {
+        const cap = { ...capability({ routing: true, spawn: async () => failure }), createWorkspace, cloneWorkspace };
+        const delegate = createNativeSessionToolDelegate({ resolveHost: exactResolver(target, cap) });
+        const [tool] = await delegate.listTools(target.context);
+        const schema = tool.inputSchema as { properties: { createWorkspace?: { anyOf?: unknown } } };
+        assert.equal(Array.isArray(schema.properties.createWorkspace?.anyOf), createWorkspace && cloneWorkspace);
+        const call = (args: Record<string, unknown>) =>
+          delegate.callTool(target.context, { name: SESSION_SPAWN_TOOL_NAME, arguments: args });
+        const input = { ...SPAWN_ARGS, createWorkspace: clone };
+        const result = await call(input);
+        if (!createWorkspace || !cloneWorkspace) {
+          assert.equal(result?.isError, true);
+          assert.match(String(result!.content[0].text), /clone is not available.*nothing was started/);
+          assert.deepEqual(cap.spawns, []);
+          continue;
+        }
+        assert.equal(result?.isError, false);
+        assert.deepEqual(result.structuredContent, failure);
+        for (const url of [" https://example.test/r", "https://example.test/r\n", "file:///tmp/r", "/tmp/r"]) {
+          assert.equal((await call({ ...SPAWN_ARGS, createWorkspace: { clone: { url } } }))?.isError, true);
+        }
+        const directory = { ...SPAWN_ARGS, createWorkspace: true };
+        for (const args of [directory, SPAWN_ARGS]) assert.equal((await call(args))?.isError, false);
+        assert.deepEqual(cap.spawns.map(s => s.input), [input, directory, SPAWN_ARGS]);
+      }
+    });
+  }
 
   it("returns canonical results and passes the call's own signal to the capability", async () => {
     const target = lane();

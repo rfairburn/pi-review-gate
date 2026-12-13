@@ -2166,29 +2166,14 @@ interface DisplayedFormProviderRow {
 }
 
 /**
- * The New form's "Create missing workspace directory" checkbox row drawn
- * completely (#493), with the same written-geometry binding as the Host and
- * Provider lines. `checked` and `supported` are the exact state the row showed,
- * so a press can only toggle the state the operator actually saw, for the
- * destination support the frame actually drew.
+ * One New-form checkbox row drawn completely — "Create missing workspace
+ * directory" (#493) or "Clone Git repository" (#857) — with the same
+ * written-geometry binding as the Host and Provider lines. `checked` and
+ * `supported` are the exact state the row showed, so a press can only toggle
+ * the state the operator actually saw, for the destination support the frame
+ * actually drew.
  */
 interface DisplayedFormCreateWorkspaceRow {
-  readonly cols: number;
-  readonly rows: number;
-  readonly row: number;
-  readonly valueStart: number;
-  readonly valueEnd: number;
-  readonly checked: boolean;
-  readonly supported: boolean;
-  readonly hostKey: string;
-  readonly formGeneration: number;
-}
-
-/**
- * The New form's "Clone Git repository" checkbox row drawn completely (#857),
- * with the same written-geometry binding as the workspace-creation checkbox.
- */
-interface DisplayedFormCloneWorkspaceRow {
   readonly cols: number;
   readonly rows: number;
   readonly row: number;
@@ -2213,6 +2198,12 @@ interface DrawnCloneWorkspaceState {
   readonly branch: string;
   readonly urlDrawn: boolean;
   readonly branchDrawn: boolean;
+}
+
+/** A drawn checkbox row's written identity for the pointer authorization key. */
+function checkboxRowIdentity(box: DisplayedFormCreateWorkspaceRow | undefined): unknown[] | null {
+  return box === undefined ? null : [box.cols, box.rows, box.row, box.valueStart, box.valueEnd,
+    box.checked, box.supported, box.hostKey, box.formGeneration];
 }
 
 /** Exact equality of two validated creation intents. */
@@ -2841,7 +2832,7 @@ function mouseAuthorizationKey(
   theme: DisplayedSettingsRows | undefined,
   formCreateWorkspace?: DisplayedFormCreateWorkspaceRow,
   formTextFields: readonly DisplayedFormTextField[] = [],
-  formCloneWorkspace?: DisplayedFormCloneWorkspaceRow,
+  formCloneWorkspace?: DisplayedFormCreateWorkspaceRow,
   savedQuery?: DisplayedSavedQuery,
   reviewSettingsScreen?: DisplayedReviewSettingsScreen,
 ): string {
@@ -2891,24 +2882,11 @@ function mouseAuthorizationKey(
       formProvider.valueStart, formProvider.valueEnd,
       formProvider.optionKey, formProvider.formGeneration,
     ],
-    // The checkbox row is the same kind of written pointer target: its drawn row,
-    // span, checked state, support, and Host belong to this identity, so a toggle
-    // or a capability change needs its own written boundary.
-    formCreateWorkspace: formCreateWorkspace === undefined ? null : [
-      formCreateWorkspace.cols, formCreateWorkspace.rows, formCreateWorkspace.row,
-      formCreateWorkspace.valueStart, formCreateWorkspace.valueEnd,
-      formCreateWorkspace.checked, formCreateWorkspace.supported,
-      formCreateWorkspace.hostKey, formCreateWorkspace.formGeneration,
-    ],
-    // The Git clone checkbox row is the same kind of written pointer target:
+    // Each checkbox row (#493, #857) is the same kind of written pointer target:
     // its drawn row, span, checked state, support, and Host belong to this
-    // identity, so a toggle or a capability change needs its own boundary.
-    formCloneWorkspace: formCloneWorkspace === undefined ? null : [
-      formCloneWorkspace.cols, formCloneWorkspace.rows, formCloneWorkspace.row,
-      formCloneWorkspace.valueStart, formCloneWorkspace.valueEnd,
-      formCloneWorkspace.checked, formCloneWorkspace.supported,
-      formCloneWorkspace.hostKey, formCloneWorkspace.formGeneration,
-    ],
+    // identity, so a toggle or a capability change needs its own written boundary.
+    formCreateWorkspace: checkboxRowIdentity(formCreateWorkspace),
+    formCloneWorkspace: checkboxRowIdentity(formCloneWorkspace),
     // The grouped Settings submenu and the Theme pane are ordinary written
     // menus: their drawn rows and exact wording belong to this same identity,
     // so a re-rendered menu never authorizes an older coordinate.
@@ -3211,15 +3189,20 @@ const NEW_FORM_PI_PROVIDER_LABEL = "Pi";
 const NEW_FORM_UNOFFERED_PROVIDER_LABEL = "choose";
 /** The New form's one default-off workspace-creation checkbox (#493). */
 const NEW_FORM_CREATE_WORKSPACE_LABEL = "Create missing workspace directory";
-/** Drawn after a CHECKED box whose selected Host does not support creation. */
+/** Drawn after a CHECKED box (either kind) whose selected Host cannot honor it. */
 const NEW_FORM_CREATE_WORKSPACE_UNSUPPORTED_SUFFIX = " (unsupported here)";
 /** The New form's default-off Git clone choice (#857), a creation method. */
 const NEW_FORM_CLONE_WORKSPACE_LABEL = "Clone Git repository";
-/** Drawn after a CHECKED clone box whose selected Host cannot clone. */
-const NEW_FORM_CLONE_WORKSPACE_UNSUPPORTED_SUFFIX = " (unsupported here)";
-/** Field-row labels of the drawn Git clone choice; plain text, never paths. */
-const NEW_FORM_CLONE_URL_PREFIX = " Git URL: ";
-const NEW_FORM_CLONE_BRANCH_PREFIX = " Branch or tag (optional): ";
+/** The Git clone choice's two plain-text field rows, in drawn order (#857). */
+type CloneSlot = "cloneUrl" | "cloneBranch";
+const CLONE_SLOTS: readonly CloneSlot[] = ["cloneUrl", "cloneBranch"];
+/** Each clone field row's label (plain text, never a path) and byte bound. */
+const CLONE_FIELD_SPECS: Readonly<Record<CloneSlot, { readonly prefix: string; readonly maxBytes: number }>> = {
+  cloneUrl: { prefix: " Git URL: ", maxBytes: CLONE_URL_MAX_BYTES },
+  cloneBranch: { prefix: " Branch or tag (optional): ", maxBytes: CLONE_BRANCH_MAX_BYTES },
+};
+/** Which New-form control or text slot owns the form's one keyboard focus. */
+type NewFormFocus = "workspace" | "host" | "provider" | "createWorkspace" | "cloneWorkspace" | CloneSlot;
 // The minimum visible value area a clone field row must leave beside its
 // label (#857): a row whose label consumes the pane width down to less than
 // this is not a drawn field row — its text is invisible — so it counts as
@@ -5024,28 +5007,27 @@ export class SidebarController {
   private formCreateWorkspaceDisplay: DisplayedFormCreateWorkspaceRow | undefined;
   // Clearing Clone still needs a written frame showing the new choice.
   private cloneWasSelected = false;
-  /** Drafts of the Git URL and optional branch or tag, kept across refusals. */
-  private cloneUrlDraft = "";
-  private cloneBranchDraft = "";
   /**
-   * Which field the open New form's keyboard currently owns. The workspace
-   * editor by default; a Git clone field while the operator has Tabbed or
+   * Which text slot the open New form's keyboard currently owns: the workspace
+   * editor by default, a Git clone field while the operator has Tabbed or
    * clicked into one. Only one field is live at a time.
    */
-  private newFormActiveSlot: "workspace" | "cloneUrl" | "cloneBranch" = "workspace";
+  private newFormActiveSlot: "workspace" | CloneSlot = "workspace";
   /** True only while the clone checkbox row owns the form's keyboard focus. */
   private formCloneWorkspaceFocused = false;
   /** True while this render could not fit the clone checkbox row. */
   private formCloneWorkspaceRowSuppressed = false;
-  /** True while this render could not fit the Git URL field row. */
-  private formCloneUrlRowSuppressed = false;
-  /** True while this render could not fit the branch-or-tag field row. */
-  private formCloneBranchRowSuppressed = false;
   /** The clone checkbox row the last complete New-form render drew. */
-  private formCloneWorkspaceDisplay: DisplayedFormCloneWorkspaceRow | undefined;
-  /** The live Git clone fields, created only while the choice is checked. */
-  private cloneUrlField: SessionHostTextField | undefined;
-  private cloneBranchField: SessionHostTextField | undefined;
+  private formCloneWorkspaceDisplay: DisplayedFormCreateWorkspaceRow | undefined;
+  /**
+   * Per Git clone slot: the live field (created only while the choice is
+   * checked), its draft (kept across refusals and re-checks), and whether this
+   * render could not draw its row.
+   */
+  private readonly cloneInputs: Record<CloneSlot, { field?: SessionHostTextField; draft: string; suppressed: boolean }> = {
+    cloneUrl: { draft: "", suppressed: false },
+    cloneBranch: { draft: "", suppressed: false },
+  };
   /** Generation guard for the clone fields' own callbacks. */
   private cloneFieldGeneration = 0;
   /**
@@ -6408,7 +6390,6 @@ export class SidebarController {
     }
     this.pendingCreate = undefined;
     if (this.formKind === "new" && this.formField) this.workspaceDraft = this.formField.getValue();
-    this.disposeCloneFields();
     this.resetNewFormWorkspaceMode();
     this.disposeFormField();
     this.formKind = undefined;
@@ -7341,9 +7322,9 @@ export class SidebarController {
       activateFormProviderAt: (column: number, row: number, cols: number, rows: number): boolean =>
         this.activateFormProviderAtFrom(displayedFormProvider, column, row, cols, rows),
       activateFormCreateWorkspaceAt: (column: number, row: number, cols: number, rows: number): boolean =>
-        this.activateFormCreateWorkspaceAtFrom(displayedFormCreateWorkspace, column, row, cols, rows),
+        this.activateFormCheckboxAtFrom("createWorkspace", displayedFormCreateWorkspace, column, row, cols, rows),
       activateFormCloneWorkspaceAt: (column: number, row: number, cols: number, rows: number): boolean =>
-        this.activateFormCloneWorkspaceAtFrom(displayedFormCloneWorkspace, column, row, cols, rows),
+        this.activateFormCheckboxAtFrom("cloneWorkspace", displayedFormCloneWorkspace, column, row, cols, rows),
       // Session-card pointer reorder. Each callback stays bound to the roster
       // maps THIS render drew, so Main drives them with the presentation whose
       // frame it actually wrote and no packet can resolve against a newer order.
@@ -7360,8 +7341,8 @@ export class SidebarController {
       activateFormRowAt: (column: number, row: number, cols: number, rows: number): boolean =>
         this.activateFormHostAtFrom(displayedFormHost, column, row, cols, rows)
           || this.activateFormProviderAtFrom(displayedFormProvider, column, row, cols, rows)
-          || this.activateFormCreateWorkspaceAtFrom(displayedFormCreateWorkspace, column, row, cols, rows)
-          || this.activateFormCloneWorkspaceAtFrom(displayedFormCloneWorkspace, column, row, cols, rows)
+          || this.activateFormCheckboxAtFrom("createWorkspace", displayedFormCreateWorkspace, column, row, cols, rows)
+          || this.activateFormCheckboxAtFrom("cloneWorkspace", displayedFormCloneWorkspace, column, row, cols, rows)
           || (displayedSavedRows !== undefined
             ? this.activateSavedAtFrom(displayedSavedRows, column, row, cols, rows)
             : this.activatePeerAtFrom(displayedPeerRows, column, row, cols, rows, peerOptInPointerEpoch))
@@ -7485,9 +7466,8 @@ export class SidebarController {
     // A New form draws one field live at a time (#857): the press names the
     // slot it was drawn for, and the slot's CURRENT field must be that very
     // instance. Every other form keeps its single-slot comparison unchanged.
-    const field = shown.formKind === "new"
-      ? this.newFormSlotFieldFor(shown.slot)
-      : this.formField;
+    const cloneSlot = CLONE_SLOTS.find((slot) => shown.slot === `new:${slot}`);
+    const field = cloneSlot === undefined ? this.formField : this.cloneInputs[cloneSlot].field;
     if (field === undefined || field !== shown.field || this.formKind !== shown.formKind
       || this.formGeneration !== shown.formGeneration
       || (shown.formKind !== "new" && this.formTextFieldSlot() !== shown.slot)) return false;
@@ -7502,23 +7482,13 @@ export class SidebarController {
     if (typeof field.mouseFrameKey !== "function" || field.mouseFrameKey() !== shown.frameKey) return false;
     // A Git clone slot the CURRENT render reports hidden refuses even if its
     // stale region was captured while drawn (#857 review).
-    if (shown.slot === "new:cloneUrl" && !this.newFormCloneUrlDrawn()) return false;
-    if (shown.slot === "new:cloneBranch" && !this.newFormCloneBranchDrawn()) return false;
+    if (cloneSlot !== undefined && !this.cloneSlotDrawn(cloneSlot)) return false;
     const result = routeNativeTextFieldMouse(field, hostCaretEvent("editor", column, row, cols, rows), shown.region);
     if (!nativeMouseHandled(result)) return false;
     // Focus only: the same mutual exclusion the keyboard ring keeps, with every
-    // selection and intent left exactly as it was.
-    this.formHostFocused = false;
-    this.formProviderFocused = false;
-    this.formCreateWorkspaceFocused = false;
-    this.formCloneWorkspaceFocused = false;
-    // The pressed row's slot takes the keyboard, exactly as Tab would: a press
-    // on the workspace row returns it, a press on a Git clone row enters it.
-    if (shown.formKind === "new") {
-      if (shown.slot === "new") this.releaseCloneSlotFocus();
-      else if (shown.slot === "new:cloneUrl") this.newFormActiveSlot = "cloneUrl";
-      else if (shown.slot === "new:cloneBranch") this.newFormActiveSlot = "cloneBranch";
-    }
+    // selection and intent left exactly as it was. The pressed row's slot takes
+    // the keyboard, exactly as Tab would (#857).
+    this.focusNewForm(cloneSlot ?? "workspace");
     this.onInvalidate?.();
     return true;
   }
@@ -9041,11 +9011,7 @@ export class SidebarController {
     // line's focus is cleared in the same act, so the two controls are never
     // both focused and the drawn marker always matches the control the keys act
     // on (the same mutual exclusion the keyboard focus ring keeps).
-    this.formHostFocused = true;
-    this.formProviderFocused = false;
-    this.formCreateWorkspaceFocused = false;
-    this.formCloneWorkspaceFocused = false;
-    this.releaseCloneSlotFocus();
+    this.focusNewForm("host");
     this.onInvalidate?.();
     return true;
   }
@@ -9078,24 +9044,22 @@ export class SidebarController {
     // Symmetric with the Host line: one drawn label click focuses exactly one
     // control and clears the other, so the visible focus and the key routing
     // cannot disagree.
-    this.formProviderFocused = true;
-    this.formHostFocused = false;
-    this.formCreateWorkspaceFocused = false;
-    this.formCloneWorkspaceFocused = false;
-    this.releaseCloneSlotFocus();
+    this.focusNewForm("provider");
     this.onInvalidate?.();
     return true;
   }
 
   /**
-   * Activates only the New form's checkbox row that the captured render drew
-   * (#493). The drawn box-and-label span toggles exactly the state that frame
-   * showed; any other column on that drawn row only focuses the control; and a
-   * different row, pane geometry, form generation, Host, drawn checked state, or
-   * drawn support refuses, so a press can never act on a box the operator did not
+   * Activates only the New-form checkbox row — the workspace-creation box
+   * (#493) or the Git clone box (#857) — that the captured render drew. The
+   * drawn box-and-label span toggles exactly the state that frame showed; any
+   * other column on that drawn row only focuses the control; and a different
+   * row, pane geometry, form generation, Host, drawn checked state, or drawn
+   * support refuses, so a press can never act on a box the operator did not
    * see or flip the opposite of what was drawn.
    */
-  private activateFormCreateWorkspaceAtFrom(
+  private activateFormCheckboxAtFrom(
+    box: "createWorkspace" | "cloneWorkspace",
     shown: DisplayedFormCreateWorkspaceRow | undefined,
     column: number,
     row: number,
@@ -9103,73 +9067,30 @@ export class SidebarController {
     rows: number,
   ): boolean {
     if (shown === undefined) return false;
-    if (!this._visible || this._focus !== "form" || this.formKind !== "new"
-      || this.pendingCreate !== undefined || !this.newFormCreateWorkspaceShown()) return false;
+    const clone = box === "cloneWorkspace";
+    if (clone) {
+      // A captured clone press must also match the row THIS render still
+      // draws (#857 review), and never switches an ordinary editor's open paste
+      // to a clone editor: the stream belongs to whatever owned the keyboard.
+      const live = this.formCloneWorkspaceDisplay;
+      if (live === undefined || live.cols !== cols || live.rows !== rows || live.row !== row) return false;
+      if (this.clonePaste === undefined && (this.formPasteActive || this.formPasteCarry.length > 0)) return false;
+    }
+    if (!this._visible || this._focus !== "form" || this.formKind !== "new" || this.pendingCreate !== undefined
+      || !(clone ? this.newFormCloneWorkspaceShown() : this.newFormCreateWorkspaceShown())) return false;
     if (!validHitGeometry(column, row, cols, rows)) return false;
     if (shown.cols !== cols || shown.rows !== rows || shown.row !== row) return false;
     if (this.formGeneration !== shown.formGeneration) return false;
     if (shown.hostKey !== this.newFormHostKey()) return false;
-    if (shown.checked !== this.newFormCreateWorkspace) return false;
-    if (shown.supported !== this.newFormCreateWorkspaceSupported()) return false;
+    if (shown.checked !== (clone ? this.newFormCloneWorkspace : this.newFormCreateWorkspace)) return false;
+    if (shown.supported !== (clone ? this.newFormCloneWorkspaceSupported() : this.newFormCreateWorkspaceSupported())) {
+      return false;
+    }
     if (column >= shown.valueStart && column < shown.valueEnd) {
-      this.toggleNewFormCreateWorkspace();
+      this.toggleNewFormWorkspaceMode(clone ? "clone" : "directory");
       return true;
     }
-    this.formCreateWorkspaceFocused = true;
-    this.formHostFocused = false;
-    this.formProviderFocused = false;
-    // Focusing the directory row takes the form's one keyboard away from any
-    // Git clone field or checkbox exactly like the Host and Provider row
-    // handlers do (#857): a row that shows the focus marker must be the row
-    // that owns the keys, or Space lands in an invisible field.
-    this.formCloneWorkspaceFocused = false;
-    this.releaseCloneSlotFocus();
-    this.onInvalidate?.();
-    return true;
-  }
-
-  /**
-   * Activates only the New form's Git clone checkbox row that the captured
-   * render drew (#857). The drawn box-and-label span toggles exactly the state
-   * that frame showed; any other column on that drawn row only focuses the
-   * control; and a different row, pane geometry, form generation, Host, drawn
-   * checked state, or drawn support refuses, so a press can never act on a box
-   * the operator did not see or flip the opposite of what was drawn.
-   */
-  private activateFormCloneWorkspaceAtFrom(
-    shown: DisplayedFormCloneWorkspaceRow | undefined,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-  ): boolean {
-    // A captured press must also match the row THIS render still draws: after
-    // a resize or invalidation the checkbox may be gone or moved, and a stale
-    // presentation can never act on whatever sits at the old coordinates
-    // (#857 review).
-    const live = this.formCloneWorkspaceDisplay;
-    if (shown === undefined || live === undefined
-      || live.cols !== cols || live.rows !== rows || live.row !== row) return false;
-    // Do not switch an ordinary editor's open paste to a clone editor: the
-    // stream belongs to whatever owned the keyboard when it opened (#857).
-    if (this.clonePaste === undefined && (this.formPasteActive || this.formPasteCarry.length > 0)) return false;
-    if (!this._visible || this._focus !== "form" || this.formKind !== "new"
-      || this.pendingCreate !== undefined || !this.newFormCloneWorkspaceShown()) return false;
-    if (!validHitGeometry(column, row, cols, rows)) return false;
-    if (shown.cols !== cols || shown.rows !== rows || shown.row !== row) return false;
-    if (this.formGeneration !== shown.formGeneration) return false;
-    if (shown.hostKey !== this.newFormHostKey()) return false;
-    if (shown.checked !== this.newFormCloneWorkspace) return false;
-    if (shown.supported !== this.newFormCloneWorkspaceSupported()) return false;
-    if (column >= shown.valueStart && column < shown.valueEnd) {
-      this.toggleNewFormCloneWorkspace();
-      return true;
-    }
-    this.formCloneWorkspaceFocused = true;
-    this.formHostFocused = false;
-    this.formProviderFocused = false;
-    this.formCreateWorkspaceFocused = false;
-    this.releaseCloneSlotFocus();
+    this.focusNewForm(box);
     this.onInvalidate?.();
     return true;
   }
@@ -9446,9 +9367,7 @@ export class SidebarController {
       // An unshowable New form is not on screen at all, and neither is its
       // checkbox: it never keeps the keyboard behind the fallback (#493).
       this.invalidateFormPanePresentations();
-      this.formCreateWorkspaceFocused = false;
-    this.formCloneWorkspaceFocused = false;
-    this.releaseCloneSlotFocus();
+      this.releaseHiddenNewFormFocus();
       return this.offerNoticeReaderReturnFallback(this.renderTooSmall(cols, rows), cols, rows);
     }
     if (this.peerConsentConfirmationActive) {
@@ -10713,27 +10632,22 @@ export class SidebarController {
     if (!this.formPasteActive && this.formPasteCarry.length === 0
       && this.formKind === "new" && matchesShiftTab(data)
       && this.handleNewFormSelectionKey(data)) return;
-    const ownedPaste = this.routeBracketedPaste(data);
-    if (ownedPaste && (this.newFormCloneSlotActive() || this.formCloneWorkspaceFocused
-      || typeof this.pendingCreate?.createWorkspace === "object")) {
-      // A Git clone paste is buffered WHOLE here before any of it reaches a
-      // field, and while a clone request is pending it is consumed and
-      // dropped: a paste must never move the proof of a dispatched request
-      // after a pending redraw has moved focus (#857 review).
-      this.routeClonePaste(data);
-      return;
-    }
-    if (ownedPaste) {
+    if (this.routeBracketedPaste(data)) {
+      // A Git clone paste is buffered WHOLE before any of it reaches a field,
+      // and while a clone request is pending it is consumed and dropped: a
+      // paste must never move the proof of a dispatched request after a pending
+      // redraw has moved focus (#857 review).
+      if (this.newFormCloneSlotActive() || this.formCloneWorkspaceFocused
+        || typeof this.pendingCreate?.createWorkspace === "object") {
+        this.routeClonePaste(data);
+        return;
+      }
       // A pasted body is opaque to host actions, and it can never edit a field
       // the operator is not typing in: while one of the New form's host-owned
       // selection controls owns the focus the chunk is consumed instead of
       // reaching the hidden editor.
       if (this.formKind !== "new" || (!this.formHostFocused && !this.formProviderFocused
-        && !(this.formCreateWorkspaceFocused && this.newFormCreateWorkspaceDrawn())
-        )) {
-        // A paste belongs to the field the operator is actually typing in:
-        // the workspace editor, the only field left on this path once clone
-        // pastes take the buffer above (#857).
+        && !(this.formCreateWorkspaceFocused && this.newFormCreateWorkspaceDrawn()))) {
         this.formField?.handleInput(data);
       }
       return;
@@ -11999,7 +11913,6 @@ export class SidebarController {
     this.formCreateWorkspaceDisplay = undefined;
     // The Git clone choice is likewise OFF at every opening (#857): its
     // checkbox, its two field rows, and their drafts are never remembered.
-    this.disposeCloneFields();
     this.resetNewFormWorkspaceMode();
     if (wasRemote) this.workspaceDraft = "";
     this._focus = "form";
@@ -12235,23 +12148,14 @@ export class SidebarController {
         // A forward Tab therefore steps to the Provider line when this form draws
         // one, and straight back to the workspace editor when it draws none; a
         // backward Shift+Tab wraps around to the workspace editor. A line this
-        // layout suppressed is never a stop on the ring.
-        this.formHostFocused = false;
-        this.formProviderFocused = matchesKey(data, "tab") && this.newFormProviderDrawn();
-        // The ring's backward wrap goes to the BOTTOM of the drawn order: the
-        // workspace-creation checkbox drawn below the workspace editor when this
-        // form draws one (#493), otherwise the workspace editor as before.
-        this.releaseCloneSlotFocus();
-        this.formCloneWorkspaceFocused = false;
-        this.formCreateWorkspaceFocused = false;
-        if (matchesShiftTab(data)) {
-          // With the Git clone choice drawn (#857) the bottom of the drawn order
-          // is its branch-or-tag field, else its checkbox, else the directory
-          // checkbox (#493), else the workspace editor as before.
-          if (this.newFormCloneBranchDrawn()) this.newFormActiveSlot = "cloneBranch";
-          else if (this.newFormCloneWorkspaceDrawn()) this.formCloneWorkspaceFocused = true;
-          else this.formCreateWorkspaceFocused = this.newFormCreateWorkspaceDrawn();
-        }
+        // layout suppressed is never a stop on the ring. The backward wrap goes
+        // to the BOTTOM of the drawn order: the branch-or-tag row, else the clone
+        // box (#857; a lone URL row maps to its box), else the directory box
+        // (#493), else the workspace editor itself.
+        const bottom = this.newFormLowerRing().at(-1) ?? "workspace";
+        this.focusNewForm(matchesKey(data, "tab")
+          ? this.newFormProviderDrawn() ? "provider" : "workspace"
+          : bottom === "cloneUrl" ? "cloneWorkspace" : bottom);
         this.onInvalidate?.();
       }
       return true;
@@ -12509,9 +12413,9 @@ export class SidebarController {
    */
   private handleNewFormSelectionKey(data: string): boolean {
     if (this.newFormCloneSlotActive() && this.handleNewFormCloneSlotKey(data)) return true;
-    if (this.formCloneWorkspaceFocused && this.handleNewFormCloneWorkspaceKey(data)) return true;
+    if (this.formCloneWorkspaceFocused && this.handleNewFormCheckboxKey(data, "cloneWorkspace")) return true;
     if (this.formCreateWorkspaceFocused) {
-      if (this.handleNewFormCreateWorkspaceKey(data)) return true;
+      if (this.handleNewFormCheckboxKey(data, "createWorkspace")) return true;
       // A released (undrawn or no longer shown) checkbox hands the key on to the
       // workspace editor, exactly like a suppressed Provider line.
       if (this.formKind !== "new" || !matchesShiftTab(data)) return false;
@@ -12558,67 +12462,117 @@ export class SidebarController {
   }
 
   /**
-   * One deliberate toggle of the checkbox. Only the operator's own gesture on the
+   * One deliberate toggle of a creation checkbox: the workspace-creation box
+   * (#493) or the Git clone box (#857). Only the operator's own gesture on the
    * drawn control reaches it; the workspace draft, its caret, the Host, and the
-   * provider are untouched, and no action is emitted by a toggle alone. Clearing a
-   * box the Host could not honor also clears the notice that explained it.
+   * provider are untouched, and no action is emitted by a toggle alone. One
+   * request carries one creation intent, so checking one box clears the other.
+   * Checking Clone opens its two field rows and moves the keyboard into the URL
+   * field; leaving Clone disposes them. Leaving a choice clears the notice that
+   * explained it.
    */
-  private toggleNewFormCreateWorkspace(): void {
+  private toggleNewFormWorkspaceMode(mode: "directory" | "clone"): void {
     if (this.formKind !== "new" || this.pendingCreate !== undefined) return;
-    if (!this.newFormCreateWorkspaceShown()) return;
-    const unsupportedNotice = createWorkspaceUnsupportedNotice(this.currentNewFormHostLabel());
-    const wasClone = this.newFormCloneWorkspace;
-    this.workspaceMode = this.newFormCreateWorkspace ? "existing" : "directory";
-    if (wasClone) {
+    if (!(mode === "clone" ? this.newFormCloneWorkspaceShown() : this.newFormCreateWorkspaceShown())) return;
+    const was = this.workspaceMode;
+    const now = was === mode ? "existing" : mode;
+    this.workspaceMode = now;
+    const label = this.currentNewFormHostLabel();
+    const staleNotices = [
+      CREATE_WORKSPACE_NOT_DRAWN_NOTICE, CLONE_WORKSPACE_NOT_DRAWN_NOTICE, CLONE_WORKSPACE_INVALID_NOTICE,
+      ...(now === "directory" ? [] : [createWorkspaceUnsupportedNotice(label)]),
+      ...(now === "clone" ? [] : [cloneWorkspaceUnsupportedNotice(label)]),
+    ];
+    if (this.formError !== undefined && staleNotices.includes(this.formError)) this.formError = undefined;
+    if (now === "clone") {
+      this.cloneWasSelected = true;
+      this.createCloneFields();
+      // No sibling control may keep the form's one focus while a field owns the
+      // keyboard (#857 review).
+      this.focusNewForm("cloneUrl");
+    } else if (was === "clone") {
       this.disposeCloneFields();
       this.newFormActiveSlot = "workspace";
-      this.formCloneWorkspaceFocused = false;
-      if (this.formError === cloneWorkspaceUnsupportedNotice(this.currentNewFormHostLabel())
-        || this.formError === CLONE_WORKSPACE_NOT_DRAWN_NOTICE
-        || this.formError === CLONE_WORKSPACE_INVALID_NOTICE) this.formError = undefined;
+      if (now === "directory") this.formCloneWorkspaceFocused = false;
     }
-    if (!this.newFormCreateWorkspace && this.formError === unsupportedNotice) this.formError = undefined;
-    if (this.formError === CREATE_WORKSPACE_NOT_DRAWN_NOTICE) this.formError = undefined;
-    // An unchecked box on a Host that cannot create is no longer shown at all; a
-    // control that left the screen never keeps the keyboard.
+    // A control that left the screen never keeps the keyboard.
     if (!this.newFormCreateWorkspaceShown()) this.formCreateWorkspaceFocused = false;
+    if (!this.newFormCloneWorkspaceShown()) this.formCloneWorkspaceFocused = false;
     this.onInvalidate?.();
   }
 
   /**
-   * One key while the checkbox row owns the form's focus. Space toggles it; Tab
-   * wraps forward to the Host line at the top of the drawn order; Shift+Tab or
-   * one fresh Escape steps back up into the workspace editor drawn directly
-   * above; every other press is consumed so it can never edit the workspace
-   * underneath the control the operator is using. A checkbox that is no longer
-   * shown, or that this layout could not draw, never owns the keyboard: the
-   * stale focus is released and the key is routed on to the workspace editor.
+   * One key while a checkbox row owns the form's focus. Space toggles it; Tab
+   * and Shift+Tab follow the drawn order ({@link stepNewFormFocus}); one fresh
+   * Escape steps back up into the workspace editor; every other press is
+   * consumed so it can never edit anything underneath the control the operator
+   * is using. A workspace-creation box that is no longer drawn never owns the
+   * keyboard: the stale focus is released and the key is routed on to the
+   * workspace editor. A revoked clone box consumes the key until the next
+   * render resolves the focus (#857).
    */
-  private handleNewFormCreateWorkspaceKey(data: string): boolean {
-    if (!this.formCreateWorkspaceFocused) return false;
-    if (!this.newFormCreateWorkspaceDrawn()) {
-      this.formCreateWorkspaceFocused = false;
-      return false;
+  private handleNewFormCheckboxKey(data: string, box: "createWorkspace" | "cloneWorkspace"): boolean {
+    const clone = box === "cloneWorkspace";
+    if (!(clone ? this.newFormCloneWorkspaceDrawn() : this.newFormCreateWorkspaceDrawn())) {
+      if (!clone) this.formCreateWorkspaceFocused = false;
+      return clone;
     }
     if (matchesKey(data, "tab") || matchesShiftTab(data)) {
       if (!isKeyRelease(data) && !isKeyRepeat(data)) {
-        this.formCreateWorkspaceFocused = false;
-        // Forward Tab enters the Git clone checkbox drawn below this one when
-        // this form draws it, and wraps to the Host line only when it does not.
-        this.formCloneWorkspaceFocused = matchesKey(data, "tab") && this.newFormCloneWorkspaceDrawn();
-        this.formHostFocused = matchesKey(data, "tab") && !this.formCloneWorkspaceFocused;
+        this.stepNewFormFocus(box, matchesKey(data, "tab"));
         this.onInvalidate?.();
       }
       return true;
     }
     if (isKeyRelease(data) || isKeyRepeat(data)) return true;
     if (matchesKey(data, "escape")) {
-      this.formCreateWorkspaceFocused = false;
+      this.focusNewForm("workspace");
       this.onInvalidate?.();
       return true;
     }
-    if (matchesKey(data, "space")) this.toggleNewFormCreateWorkspace();
+    if (matchesKey(data, "space")) this.toggleNewFormWorkspaceMode(clone ? "clone" : "directory");
     return true;
+  }
+
+  /**
+   * Hand the New form's one keyboard focus to exactly one control or text slot,
+   * clearing every other: the drawn focus marker always names the control the
+   * keys act on. Leaving a Git clone field commits its exact text to its draft.
+   */
+  private focusNewForm(target: NewFormFocus): void {
+    this.formHostFocused = target === "host";
+    this.formProviderFocused = target === "provider";
+    this.formCreateWorkspaceFocused = target === "createWorkspace";
+    this.formCloneWorkspaceFocused = target === "cloneWorkspace";
+    if (this.newFormActiveSlot !== "workspace") this.commitCloneDrafts();
+    this.newFormActiveSlot = target === "cloneUrl" || target === "cloneBranch" ? target : "workspace";
+  }
+
+  /**
+   * The drawn stops from the workspace editor down, in drawn order: Workspace,
+   * the directory box (#493), the clone box, and the Git URL and branch-or-tag
+   * rows (#857). A row this layout suppressed is never a stop.
+   */
+  private newFormLowerRing(): NewFormFocus[] {
+    const stops: NewFormFocus[] = ["workspace"];
+    if (this.newFormCreateWorkspaceDrawn()) stops.push("createWorkspace");
+    if (this.newFormCloneWorkspaceDrawn()) stops.push("cloneWorkspace");
+    for (const slot of CLONE_SLOTS) if (this.cloneSlotDrawn(slot)) stops.push(slot);
+    return stops;
+  }
+
+  /** One fresh Tab (forward, wrapping to the Host line) or Shift+Tab from a lower stop. */
+  private stepNewFormFocus(from: NewFormFocus, forward: boolean): void {
+    const ring = this.newFormLowerRing();
+    const index = ring.indexOf(from);
+    this.focusNewForm((forward ? ring[index + 1] ?? "host" : ring[index - 1]) ?? "workspace");
+  }
+
+  /** A New form that is not drawn releases every control below the workspace editor. */
+  private releaseHiddenNewFormFocus(): void {
+    this.formCreateWorkspaceFocused = false;
+    this.formCloneWorkspaceFocused = false;
+    this.releaseCloneSlotFocus();
   }
 
   // --- New form Git clone choice: off by default (#857). One request carries
@@ -12634,14 +12588,12 @@ export class SidebarController {
    * re-proves everything per request.
    */
   private newFormCloneWorkspaceSupported(): boolean {
+    // Cloning builds on the destination's existing workspace-creation lane
+    // (#857 review): clone support alone never offers the box or keeps a proof.
+    if (!this.newFormCreateWorkspaceSupported()) return false;
     const chosen = this.newFormHost;
-    if (chosen.kind === "local") return this.cloneWorkspaceSupported;
-    const found = this.peerUiSnapshot?.hosts?.find((candidate) => candidate.id === chosen.hostId);
-    // A peer must advertise BOTH owner capabilities for the Git clone choice
-    // (#857 review): cloning builds on the owner's existing workspace-creation
-    // lane, so clone support alone never offers the box or keeps a proof.
-    return found !== undefined && found.state === "connected"
-      && found.createWorkspaceSupported === true && found.cloneWorkspaceSupported === true;
+    return chosen.kind === "local" ? this.cloneWorkspaceSupported
+      : this.peerUiSnapshot?.hosts?.find((host) => host.id === chosen.hostId)?.cloneWorkspaceSupported === true;
   }
 
   /** True while the New form shows the clone checkbox (checked intents stay shown). */
@@ -12654,16 +12606,10 @@ export class SidebarController {
     return this.newFormCloneWorkspaceShown() && !this.formCloneWorkspaceRowSuppressed;
   }
 
-  /** True while a checked clone choice's URL row is actually drawn. */
-  private newFormCloneUrlDrawn(): boolean {
-    return this.formKind === "new" && this.newFormCloneWorkspace
-      && !this.formCloneWorkspaceRowSuppressed && !this.formCloneUrlRowSuppressed;
-  }
-
-  /** True while a checked clone choice's branch-or-tag row is actually drawn. */
-  private newFormCloneBranchDrawn(): boolean {
-    return this.formKind === "new" && this.newFormCloneWorkspace
-      && !this.formCloneWorkspaceRowSuppressed && !this.formCloneBranchRowSuppressed;
+  /** True while a checked clone choice's field row for `slot` is actually drawn. */
+  private cloneSlotDrawn(slot: "workspace" | CloneSlot = this.newFormActiveSlot): boolean {
+    return slot !== "workspace" && this.formKind === "new" && this.newFormCloneWorkspace
+      && !this.formCloneWorkspaceRowSuppressed && !this.cloneInputs[slot].suppressed;
   }
 
   /** True while one Git clone field, not the workspace editor, owns the form's keyboard. */
@@ -12672,37 +12618,23 @@ export class SidebarController {
   }
 
   /** The live field for the active clone slot, or undefined for the workspace slot. */
-  private cloneSlotField(): SessionHostTextField | undefined {
-    return this.newFormActiveSlot === "cloneUrl" ? this.cloneUrlField
-      : this.newFormActiveSlot === "cloneBranch" ? this.cloneBranchField : undefined;
+  private activeCloneField(): SessionHostTextField | undefined {
+    const slot = this.newFormActiveSlot;
+    return slot === "workspace" ? undefined : this.cloneInputs[slot].field;
   }
 
-  /** True while the active clone slot's field row is drawn this render. */
-  private cloneSlotDrawn(): boolean {
-    return this.newFormActiveSlot === "cloneUrl" ? this.newFormCloneUrlDrawn()
-      : this.newFormActiveSlot === "cloneBranch" ? this.newFormCloneBranchDrawn() : false;
-  }
-
-  /** The field that currently owns one New-form text slot, or undefined if it has none. */
-  private newFormSlotFieldFor(slot: string): SessionHostTextField | undefined {
-    if (this.formKind !== "new") return undefined;
-    if (slot === "new") return this.formField;
-    if (slot === "new:cloneUrl") return this.cloneUrlField;
-    if (slot === "new:cloneBranch") return this.cloneBranchField;
-    return undefined;
-  }
-
-  /** Forget every drawn or remembered Git clone choice fact when the form closes. */
+  /** Dispose the Git clone fields and forget every drawn or remembered clone fact. */
   private resetNewFormWorkspaceMode(): void {
+    this.disposeCloneFields();
     this.workspaceMode = "existing";
     this.cloneWasSelected = false;
-    this.cloneUrlDraft = "";
-    this.cloneBranchDraft = "";
+    for (const slot of CLONE_SLOTS) {
+      this.cloneInputs[slot].draft = "";
+      this.cloneInputs[slot].suppressed = false;
+    }
     this.newFormActiveSlot = "workspace";
     this.formCloneWorkspaceFocused = false;
     this.formCloneWorkspaceRowSuppressed = false;
-    this.formCloneUrlRowSuppressed = false;
-    this.formCloneBranchRowSuppressed = false;
     this.formCloneWorkspaceDisplay = undefined;
   }
 
@@ -12715,8 +12647,10 @@ export class SidebarController {
 
   /** Copy the live clone fields' exact text into the drafts; never trims or repairs. */
   private commitCloneDrafts(): void {
-    if (this.cloneUrlField !== undefined) this.cloneUrlDraft = this.cloneUrlField.getValue();
-    if (this.cloneBranchField !== undefined) this.cloneBranchDraft = this.cloneBranchField.getValue();
+    for (const slot of CLONE_SLOTS) {
+      const input = this.cloneInputs[slot];
+      if (input.field !== undefined) input.draft = input.field.getValue();
+    }
   }
 
   /**
@@ -12728,7 +12662,7 @@ export class SidebarController {
   private currentCloneRequest(): WorkspaceClone | undefined {
     if (!this.newFormCloneWorkspace) return undefined;
     this.commitCloneDrafts();
-    return this.parseCloneDraft(this.cloneUrlDraft, this.cloneBranchDraft);
+    return this.parseCloneDraft(this.cloneInputs.cloneUrl.draft, this.cloneInputs.cloneBranch.draft);
   }
 
   /** One shared parse of a URL/branch pair: live drafts and drawn frames agree. */
@@ -12754,106 +12688,53 @@ export class SidebarController {
       && (drawn.branch ?? "") === (intent.clone.branch ?? "");
   }
 
-  /**
-   * One deliberate toggle of the clone checkbox. Only the operator's own
-   * gesture on the drawn control reaches it; the workspace draft, its caret,
-   * the Host, and the provider are untouched, and no action is emitted by a
-   * toggle alone. Checking it clears the directory box (one request, one
-   * creation intent) and opens the two field rows; clearing it disposes them.
-   */
-  private toggleNewFormCloneWorkspace(): void {
-    if (this.formKind !== "new" || this.pendingCreate !== undefined) return;
-    if (!this.newFormCloneWorkspaceShown()) return;
-    if (!this.newFormCloneWorkspace) {
-      this.workspaceMode = "clone";
-      this.cloneWasSelected = true;
-      if (this.formError === createWorkspaceUnsupportedNotice(this.currentNewFormHostLabel())
-        || this.formError === CREATE_WORKSPACE_NOT_DRAWN_NOTICE) this.formError = undefined;
-      this.createCloneFields();
-      this.newFormActiveSlot = "cloneUrl";
-      // The keyboard moves into the URL field with the intent: no sibling
-      // control — checkbox, directory box, or Host/Provider line — may keep
-      // the form's one focus while a field owns the keyboard (#857 review).
-      this.formCloneWorkspaceFocused = false;
-      this.formHostFocused = false;
-      this.formProviderFocused = false;
-      this.formCreateWorkspaceFocused = false;
-    } else {
-      this.workspaceMode = "existing";
-      this.disposeCloneFields();
-      this.newFormActiveSlot = "workspace";
-      if (this.formError === cloneWorkspaceUnsupportedNotice(this.currentNewFormHostLabel())) this.formError = undefined;
-    }
-    if (this.formError === CLONE_WORKSPACE_NOT_DRAWN_NOTICE
-      || this.formError === CLONE_WORKSPACE_INVALID_NOTICE) this.formError = undefined;
-    // A control that left the screen never keeps the keyboard.
-    if (!this.newFormCloneWorkspaceShown()) this.formCloneWorkspaceFocused = false;
-    this.onInvalidate?.();
-  }
-
   /** Create the two Git clone fields once per checked intent, through the host's own factory. */
   private createCloneFields(): void {
     this.disposeCloneFields();
-    this.cloneUrlField = this.buildCloneField("cloneUrl", this.cloneUrlDraft);
-    this.cloneBranchField = this.buildCloneField("cloneBranch", this.cloneBranchDraft);
-  }
-
-  private buildCloneField(
-    purpose: "cloneUrl" | "cloneBranch",
-    initialText: string,
-  ): SessionHostTextField | undefined {
     const generation = this.cloneFieldGeneration;
-    const options: SidebarFieldFactoryOptions = {
-      kind: "text",
-      multiline: false,
-      purpose,
-      initialText,
-      onInvalidate: () => {
-        if (generation === this.cloneFieldGeneration) this.onInvalidate?.();
-      },
-      onSubmit: () => {
+    const current = (): boolean => generation === this.cloneFieldGeneration;
+    for (const purpose of CLONE_SLOTS) {
+      const options = {
+        kind: "text" as const,
+        multiline: false,
+        purpose,
+        initialText: this.cloneInputs[purpose].draft,
+        onInvalidate: () => {
+          if (current()) this.onInvalidate?.();
+        },
         // Enter anywhere in the New form submits the WHOLE form: the clone
         // fields never submit their own value as a workspace.
-        if (generation !== this.cloneFieldGeneration || this.formKind !== "new"
-          || this.pendingCreate !== undefined) return;
-        const workspace = this.formField?.getValue() ?? this.workspaceDraft;
-        this.submitCreate({ text: workspace, value: workspace, source: "typed" });
-      },
-      onCancel: () => {
-        if (generation !== this.cloneFieldGeneration) return;
-        this.escapeFromForm();
-      },
-      onReject: (reason) => {
-        if (generation !== this.cloneFieldGeneration) return;
-        this.formError = fieldRejectionNotice(reason);
-        this.onInvalidate?.();
-      },
-    };
-    try {
-      if (this.createTextField !== undefined) return this.createTextField(options).field;
-      return createSessionHostTextField({
-        kind: "text",
-        multiline: false,
-        maxTextBytes: purpose === "cloneUrl" ? CLONE_URL_MAX_BYTES : CLONE_BRANCH_MAX_BYTES,
-        initialText,
-        onInvalidate: options.onInvalidate,
-        onSubmit: options.onSubmit,
-        onCancel: options.onCancel,
-        onReject: options.onReject,
-      });
-    } catch {
-      this.formError = "Session host field could not be opened";
-      return undefined;
+        onSubmit: () => {
+          if (!current() || this.formKind !== "new" || this.pendingCreate !== undefined) return;
+          const workspace = this.formField?.getValue() ?? this.workspaceDraft;
+          this.submitCreate({ text: workspace, value: workspace, source: "typed" });
+        },
+        onCancel: () => {
+          if (current()) this.escapeFromForm();
+        },
+        onReject: (reason: SessionHostFieldRejection) => {
+          if (!current()) return;
+          this.formError = fieldRejectionNotice(reason);
+          this.onInvalidate?.();
+        },
+      };
+      try {
+        this.cloneInputs[purpose].field = this.createTextField !== undefined
+          ? this.createTextField(options).field
+          : createSessionHostTextField({ ...options, maxTextBytes: CLONE_FIELD_SPECS[purpose].maxBytes });
+      } catch {
+        this.formError = "Session host field could not be opened";
+      }
     }
   }
 
   /** Dispose both clone fields and retire every callback their old instances may still deliver. */
   private disposeCloneFields(): void {
     this.cloneFieldGeneration += 1;
-    try { this.cloneUrlField?.dispose(); } catch { /* independent field cleanup */ }
-    try { this.cloneBranchField?.dispose(); } catch { /* independent field cleanup */ }
-    this.cloneUrlField = undefined;
-    this.cloneBranchField = undefined;
+    for (const slot of CLONE_SLOTS) {
+      try { this.cloneInputs[slot].field?.dispose(); } catch { /* independent field cleanup */ }
+      this.cloneInputs[slot].field = undefined;
+    }
   }
 
   /**
@@ -12865,25 +12746,9 @@ export class SidebarController {
    * does nothing even after a fresh frame is written.
    */
   private rearmCloneFields(): void {
-    if (this.cloneUrlField === undefined && this.cloneBranchField === undefined) return;
+    if (CLONE_SLOTS.every((slot) => this.cloneInputs[slot].field === undefined)) return;
     this.commitCloneDrafts();
-    this.disposeCloneFields();
     this.createCloneFields();
-  }
-
-  /**
-   * An early provider refusal that emits nothing must leave every editor
-   * exactly re-armable (#857 review): the shared single-line editor latches
-   * itself settled after one submit, so the refusal rebuilds the Workspace
-   * editor from its current value as well as re-arming the clone fields — an
-   * Enter from the Workspace row with a checked clone that was refused can
-   * retry from the SAME field once the obstacle is gone and a fresh frame is
-   * written. The drafts travel untouched.
-   */
-  private rearmNewFormFieldsAfterRefusal(submission: SessionHostFieldSubmission): void {
-    this.workspaceDraft = submission.value;
-    this.createFormField(submission.value);
-    this.rearmCloneFields();
   }
 
   /**
@@ -12899,7 +12764,7 @@ export class SidebarController {
    */
   private routeClonePaste(data: string): void {
     const paste = this.clonePaste ??= {
-      field: this.pendingCreate === undefined && this.cloneSlotDrawn() ? this.cloneSlotField() : undefined,
+      field: this.pendingCreate === undefined && this.cloneSlotDrawn() ? this.activeCloneField() : undefined,
       limit: this.newFormActiveSlot === "cloneBranch" ? CLONE_BRANCH_MAX_BYTES : CLONE_URL_MAX_BYTES,
       packet: "",
       overflow: false,
@@ -12912,7 +12777,7 @@ export class SidebarController {
     this.clonePaste = undefined;
     if (!this._visible || this._focus !== "form"
       || paste.field === undefined || this.pendingCreate !== undefined
-      || paste.field !== this.cloneSlotField() || !this.cloneSlotDrawn()) return;
+      || paste.field !== this.activeCloneField() || !this.cloneSlotDrawn()) return;
     const packet = paste.packet;
     const end = packet.indexOf(BRACKETED_PASTE_END, BRACKETED_PASTE_START.length);
     const body = packet.slice(BRACKETED_PASTE_START.length, end);
@@ -12927,62 +12792,26 @@ export class SidebarController {
     // Deliver the body LITERALLY at the caret (#857 review): the pinned
     // editor replaces a paste over 1,000 characters with a visible
     // `[paste #…]` marker whose expansion `getValue()` still carries — a
-    // receipt could certify bytes the operator never saw. Ordinary fields
-    // keep their existing paste behavior untouched.
+    // receipt could certify bytes the operator never saw.
     if (typeof paste.field.insertLiteralText === "function") paste.field.insertLiteralText(body);
     else paste.field.handleInput(packet);
   }
 
   /**
-   * Virtual rows to hand a clone field's render so its frame can carry the
-   * value's complete wrapped body (#857 review): the pinned Editor shows at
-   * most `max(5, floor(virtualRows * 0.3))` body rows, so a request sized
-   * only by the byte bound silently SCROLLS long values — and a scrolled
-   * frame must never look "complete". The request is solved for the value's
-   * real wrapped height instead.
-   */
-  private cloneFieldViewportRows(availableRows: number): number {
-    return Math.min(PANE_MAX_ROWS, Math.max(8, Math.ceil((availableRows + 1) / 0.3)));
-  }
-
-  /**
-   * One key while one Git clone field owns the form's keyboard. Tab steps
-   * URL to branch, then wraps forward to the Host line; Shift+Tab steps back
-   * into the URL field, then the drawn checkbox, then the workspace editor;
-   * every other press belongs to the field itself. A slot whose row this pane
-   * no longer draws releases the keyboard to the workspace editor in the same
-   * render, exactly like a suppressed checkbox row.
+   * One key while one Git clone field owns the form's keyboard. Tab and
+   * Shift+Tab follow the drawn order ({@link stepNewFormFocus}); every other
+   * press belongs to the field itself. A slot whose row this pane no longer
+   * draws consumes the key: invalidation revokes the field before redraw, it
+   * never retargets input to Workspace, and the next render resolves the focus.
    */
   private handleNewFormCloneSlotKey(data: string): boolean {
-    if (this.formKind !== "new" || this.newFormActiveSlot === "workspace") return false;
-    const field = this.cloneSlotField();
-    if (field === undefined || !this.cloneSlotDrawn()) {
-      // Invalidation revokes the field before redraw; it does not retarget
-      // its input to Workspace. The next render resolves the focus.
-      return true;
-    }
+    const slot = this.newFormActiveSlot;
+    if (this.formKind !== "new" || slot === "workspace") return false;
+    const field = this.cloneInputs[slot].field;
+    if (field === undefined || !this.cloneSlotDrawn(slot)) return true;
     if (matchesKey(data, "tab") || matchesShiftTab(data)) {
       if (!isKeyRelease(data) && !isKeyRepeat(data)) {
-        if (matchesKey(data, "tab")) {
-          if (this.newFormActiveSlot === "cloneUrl" && this.newFormCloneBranchDrawn()) {
-            this.commitCloneDrafts();
-            this.newFormActiveSlot = "cloneBranch";
-          } else {
-            this.releaseCloneSlotFocus();
-            this.formCloneWorkspaceFocused = false;
-            this.formCreateWorkspaceFocused = false;
-            this.formHostFocused = true;
-          }
-        } else if (this.newFormActiveSlot === "cloneBranch" && this.newFormCloneUrlDrawn()) {
-          this.commitCloneDrafts();
-          this.newFormActiveSlot = "cloneUrl";
-        } else {
-          this.releaseCloneSlotFocus();
-          // Backward from the URL field steps up into the clone checkbox when
-          // drawn, else the directory checkbox, else the workspace editor.
-          this.formCloneWorkspaceFocused = this.newFormCloneWorkspaceDrawn();
-          if (!this.formCloneWorkspaceFocused) this.formCreateWorkspaceFocused = this.newFormCreateWorkspaceDrawn();
-        }
+        this.stepNewFormFocus(slot, matchesKey(data, "tab"));
         this.onInvalidate?.();
       }
       return true;
@@ -12995,41 +12824,6 @@ export class SidebarController {
     } finally {
       this.formInputSubmitKey = undefined;
     }
-    return true;
-  }
-
-  /**
-   * One key while the clone checkbox row owns the form's focus. Space toggles
-   * it; Tab steps down into the drawn URL field, else wraps forward to the
-   * Host line; Shift+Tab steps back into the directory checkbox drawn above it
-   * when drawn, else the workspace editor; every other press is consumed so
-   * it can never edit anything underneath the control the operator is using.
-   */
-  private handleNewFormCloneWorkspaceKey(data: string): boolean {
-    if (!this.formCloneWorkspaceFocused) return false;
-    if (!this.newFormCloneWorkspaceDrawn()) return true;
-    if (matchesKey(data, "tab") || matchesShiftTab(data)) {
-      if (!isKeyRelease(data) && !isKeyRepeat(data)) {
-        this.formCloneWorkspaceFocused = false;
-        // Forward Tab follows the drawn order (#857 review): the checked
-        // clone box steps down into its URL field when drawn, and only then
-        // wraps to the Host line.
-        if (matchesKey(data, "tab")) {
-          if (this.newFormCloneUrlDrawn()) this.newFormActiveSlot = "cloneUrl";
-          else this.formHostFocused = true;
-        }
-        else if (this.newFormCreateWorkspaceDrawn()) this.formCreateWorkspaceFocused = true;
-        this.onInvalidate?.();
-      }
-      return true;
-    }
-    if (isKeyRelease(data) || isKeyRepeat(data)) return true;
-    if (matchesKey(data, "escape")) {
-      this.formCloneWorkspaceFocused = false;
-      this.onInvalidate?.();
-      return true;
-    }
-    if (matchesKey(data, "space")) this.toggleNewFormCloneWorkspace();
     return true;
   }
 
@@ -13090,8 +12884,7 @@ export class SidebarController {
     // until the next full render recomputes the flags — the keyboard ring and
     // the suppression checks must agree with the missing hit maps (#857 review).
     this.formCloneWorkspaceRowSuppressed = true;
-    this.formCloneUrlRowSuppressed = true;
-    this.formCloneBranchRowSuppressed = true;
+    for (const slot of CLONE_SLOTS) this.cloneInputs[slot].suppressed = true;
   }
 
   /**
@@ -13241,8 +13034,8 @@ export class SidebarController {
    // of leaving the form stuck in "Starting" forever.
     if (!this.newFormCloneWorkspace || !this.newFormCloneWorkspaceSupported()) return false;
     this.commitCloneDrafts();
-    return this.cloneUrlDraft === intent.clone.url
-      && this.cloneBranchDraft === (intent.clone.branch ?? "");
+    return this.cloneInputs.cloneUrl.draft === intent.clone.url
+      && this.cloneInputs.cloneBranch.draft === (intent.clone.branch ?? "");
   }
 
   /**
@@ -15889,7 +15682,10 @@ export class SidebarController {
       // states the conflict and emits nothing, rather than quietly relaunching it
       // somewhere else or quietly turning it into Pi.
       this.formError = NATIVE_PROVIDER_SCOPE_CHANGED_NOTICE;
-      this.rearmNewFormFieldsAfterRefusal(submission);
+      // Every refusal re-arms the settled editors, clone fields included
+      // (#857 review), so an Enter from any row can retry.
+      this.workspaceDraft = submission.value;
+      this.createFormField(submission.value);
       this.onInvalidate?.();
       return;
     }
@@ -15899,7 +15695,8 @@ export class SidebarController {
       // The owner did not negotiate the blank Pi create: nothing is sent, and the
       // request is never turned into a native or local create.
       this.formError = `${this.currentNewFormHostLabel()} cannot start a Pi session; choose Local or another provider`;
-      this.rearmNewFormFieldsAfterRefusal(submission);
+      this.workspaceDraft = submission.value;
+      this.createFormField(submission.value);
       this.onInvalidate?.();
       return;
     }
@@ -15910,7 +15707,8 @@ export class SidebarController {
       // into a Pi request for a remote destination (nor a remote request into a
       // local one): the form states the conflict and emits nothing.
       this.formError = `${sessionBackendDisplayLabel(providerBackend)} is local only; choose Local or Pi`;
-      this.rearmNewFormFieldsAfterRefusal(submission);
+      this.workspaceDraft = submission.value;
+      this.createFormField(submission.value);
       this.onInvalidate?.();
       return;
     }
@@ -16049,7 +15847,6 @@ export class SidebarController {
     this.formHostFocused = false;
     this.formProviderFocused = false;
     this.formCreateWorkspaceFocused = false;
-    this.disposeCloneFields();
     this.resetNewFormWorkspaceMode();
     this.invalidateFormPanePresentations();
     if (this._focus !== "form") return; // the request no longer owns the pane
@@ -16256,7 +16053,6 @@ export class SidebarController {
     this.formHostFocused = false;
     this.formProviderFocused = false;
     this.formCreateWorkspaceFocused = false;
-    this.disposeCloneFields();
     this.resetNewFormWorkspaceMode();
     this.invalidateFormPanePresentations();
     this.disposeFormField();
@@ -19334,9 +19130,7 @@ export class SidebarController {
    */
   private renderFormPaneTooSmall(cols: number, rows: number): { lines: string[] } {
     this.invalidateFormPanePresentations();
-    this.formCreateWorkspaceFocused = false;
-    this.formCloneWorkspaceFocused = false;
-    this.releaseCloneSlotFocus();
+    this.releaseHiddenNewFormFocus();
     return this.renderTooSmall(cols, rows);
   }
 
@@ -19510,37 +19304,14 @@ export class SidebarController {
     const createWorkspaceSupported = newForm && this.newFormCreateWorkspaceSupported();
     // The Git clone choice (#857) is budgeted the same way and never joins the
     // field's budget either: its checkbox row needs one free row after the
-    // checkbox above it, and its URL and branch-or-tag field rows need one or
-    // more more each (#857 review): a field gets as many rows as its current
-    // value wraps into, capped by the remaining free rows, so a realistic
-    // multi-row URL shows COMPLETELY — a partly hidden value can never ride a
-    // written frame as a full draft. A pane with nothing left draws none of
-    // them; the field, a status, and the footer are never displaced.
+    // checkbox above it, and its field rows share what is left (below). A pane
+    // with nothing left draws none of them; the field, a status, and the footer
+    // are never displaced.
     const cloneShown = newForm && this.newFormCloneWorkspaceShown();
-    const cloneChecked = newForm && this.newFormCloneWorkspace;
     const cloneSupported = newForm && this.newFormCloneWorkspaceSupported();
     const cloneWorkspaceRows = cloneShown && optionalFreeRows - providerRows - createWorkspaceRows >= 1 ? 1 : 0;
-    const cloneFieldBudget = optionalFreeRows - providerRows - createWorkspaceRows - cloneWorkspaceRows;
-    // A row allocation is not a drawn field (#857): the row must also leave
-    // a real value area beside its label. A label that eats the whole row at
-    // a narrow width hides the operator's text, so the row counts as
-    // suppressed, releases its keyboard, and can never authorize its draft.
-    // One column is reserved for the focus marker so the rendered row count,
-    // and therefore the full-display certification, never depends on which row
-    // currently owns the keyboard (#857 review).
-    const cloneUrlValueWidth = cols - visibleWidth(NEW_FORM_CLONE_URL_PREFIX) - 1;
-    const cloneBranchValueWidth = cols - visibleWidth(NEW_FORM_CLONE_BRANCH_PREFIX) - 1;
-    // Rows are budgeted from what the editor ACTUALLY renders, not from an
-    // estimate: the URL draws against the whole clone budget, the branch then
-    // gets what the URL really consumed left behind, so a value that fits is
-    // never hidden by a miscount of the other one (#857 review). A value that
-    // cannot fit keeps only the one caret-viewport row, and a zero-row budget
-    // draws no field row at all — the footer is never displaced.
     this.formCloneWorkspaceRowSuppressed = cloneShown && cloneWorkspaceRows === 0;
     if (!cloneShown || this.formCloneWorkspaceRowSuppressed) this.formCloneWorkspaceFocused = false;
-    let createWorkspaceRow: number | undefined;
-    let createWorkspaceValueStart = 0;
-    let createWorkspaceValueEnd = 0;
     const fieldTopRow = lines.length;
     lines.push(...labeledRows);
     // The workspace row keeps its written pointer target while a clone field
@@ -19552,50 +19323,40 @@ export class SidebarController {
       this.formField, fieldFrame, prefix, prefixWidth, fieldTopRow, labeledRows.length, cols, rows,
       0, newForm ? "new" : this.formTextFieldSlot(),
     );
-    if (createWorkspaceRows === 1) {
-      // One fixed checkbox row directly below the workspace field it qualifies, in
-      // the same ordinary marker style, so the drawn order is Header, Host,
-      // Provider, Workspace, checkbox and the keyboard ring follows it. A checked
-      // box the selected Host cannot honor says so on the row itself.
-      const checkboxPrefix = this.formCreateWorkspaceFocused ? "> " : "  ";
-      const checkboxPrefixWidth = Math.min(visibleWidth(checkboxPrefix), cols - 1);
-      const checkboxAvailable = Math.max(1, cols - checkboxPrefixWidth);
-      const checkboxValue = truncateToWidth(
-        `${this.newFormCreateWorkspace ? "[x]" : "[ ]"} ${NEW_FORM_CREATE_WORKSPACE_LABEL}`
-          + (this.newFormCreateWorkspace && !createWorkspaceSupported ? NEW_FORM_CREATE_WORKSPACE_UNSUPPORTED_SUFFIX : ""),
-        checkboxAvailable,
+    // Each checkbox row sits directly below the workspace field it qualifies, in
+    // the same ordinary marker style, so the drawn order is Header, Host,
+    // Provider, Workspace, directory box (#493), clone box (#857), Git URL, and
+    // branch-or-tag, and the keyboard ring follows it. A checked box the
+    // selected Host cannot honor says so on the row itself.
+    const drawCheckbox = (
+      focused: boolean,
+      checked: boolean,
+      label: string,
+      supported: boolean,
+    ): DisplayedFormCreateWorkspaceRow => {
+      const checkboxPrefix = focused ? "> " : "  ";
+      const valueStart = Math.min(visibleWidth(checkboxPrefix), cols - 1);
+      const value = truncateToWidth(
+        `${checked ? "[x]" : "[ ]"} ${label}${checked && !supported ? NEW_FORM_CREATE_WORKSPACE_UNSUPPORTED_SUFFIX : ""}`,
+        Math.max(1, cols - valueStart),
         "...",
         true,
       );
-      createWorkspaceRow = lines.length;
-      createWorkspaceValueStart = checkboxPrefixWidth;
-      createWorkspaceValueEnd = checkboxPrefixWidth + Math.max(1, visibleWidth(checkboxValue));
-      lines.push(wrapRow(`${checkboxPrefix}${checkboxValue}`, cols));
-    }
-    let cloneRow: number | undefined;
-    let cloneValueStart = 0;
-    let cloneValueEnd = 0;
-    if (cloneWorkspaceRows === 1) {
-      // The clone checkbox row follows the directory checkbox it excludes, in
-      // the same ordinary marker style, so the drawn order is Header, Host,
-      // Provider, Workspace, directory checkbox, clone checkbox, Git URL, and
-      // branch-or-tag, and the keyboard ring follows it. A checked box the
-      // selected Host cannot honor says so on the row itself.
-      const checkboxPrefix = this.formCloneWorkspaceFocused ? "> " : "  ";
-      const checkboxPrefixWidth = Math.min(visibleWidth(checkboxPrefix), cols - 1);
-      const checkboxAvailable = Math.max(1, cols - checkboxPrefixWidth);
-      const checkboxValue = truncateToWidth(
-        `${this.newFormCloneWorkspace ? "[x]" : "[ ]"} ${NEW_FORM_CLONE_WORKSPACE_LABEL}`
-          + (this.newFormCloneWorkspace && !cloneSupported ? NEW_FORM_CLONE_WORKSPACE_UNSUPPORTED_SUFFIX : ""),
-        checkboxAvailable,
-        "...",
-        true,
-      );
-      cloneRow = lines.length;
-      cloneValueStart = checkboxPrefixWidth;
-      cloneValueEnd = checkboxPrefixWidth + Math.max(1, visibleWidth(checkboxValue));
-      lines.push(wrapRow(`${checkboxPrefix}${checkboxValue}`, cols));
-    }
+      const row = lines.length;
+      lines.push(wrapRow(`${checkboxPrefix}${value}`, cols));
+      return Object.freeze({
+        cols, rows, row, valueStart, valueEnd: valueStart + Math.max(1, visibleWidth(value)),
+        checked, supported, hostKey: this.newFormHostKey(), formGeneration: this.formGeneration,
+      });
+    };
+    const createBox = createWorkspaceRows === 1
+      ? drawCheckbox(this.formCreateWorkspaceFocused, this.newFormCreateWorkspace,
+        NEW_FORM_CREATE_WORKSPACE_LABEL, createWorkspaceSupported)
+      : undefined;
+    const cloneBox = cloneWorkspaceRows === 1
+      ? drawCheckbox(this.formCloneWorkspaceFocused, this.newFormCloneWorkspace,
+        NEW_FORM_CLONE_WORKSPACE_LABEL, cloneSupported)
+      : undefined;
     // Each drawn Git clone field — active or not — gets its own written
     // pointer target and caret row, and a row the pane cannot actually draw is
     // reported as suppressed and releases the keyboard in this same render:
@@ -19604,18 +19365,18 @@ export class SidebarController {
     // allocated row budget that fits the whole value draws EVERY body row and
     // certifies the draft; a budget too small keeps the caret-following
     // one-row viewport for editing but never certifies it (#857 review).
-    const drawCloneField = (
-      slot: "cloneUrl" | "cloneBranch",
-      field: SessionHostTextField,
-      label: string,
-      allocatedRows: number,
-    ) => {
+    const drawCloneField = (slot: CloneSlot, field: SessionHostTextField, allocatedRows: number) => {
+      const label = CLONE_FIELD_SPECS[slot].prefix;
       const active = this.newFormActiveSlot === slot;
       const rowPrefix = active ? `> ${label.slice(1)}` : label;
       const left = visibleWidth(rowPrefix);
       const width = Math.max(1, cols - left);
       const valueText = field.getValue();
-      const frame = field.render(width, this.cloneFieldViewportRows(allocatedRows));
+      // The pinned Editor shows at most `max(5, floor(virtualRows * 0.3))`
+      // body rows, so the virtual rows are solved for the allocated height: a
+      // request sized only by the byte bound would silently scroll long values,
+      // and a scrolled frame must never look "complete" (#857 review).
+      const frame = field.render(width, Math.min(PANE_MAX_ROWS, Math.max(8, Math.ceil((allocatedRows + 1) / 0.3))));
       const bodyStart = frame.contentRow;
       const bodyEnd = frame.lines.length - 1; // the editor's bottom border row
       if (bodyStart < 0 || bodyEnd <= bodyStart || (active && !frame.cursor.visible)) return undefined;
@@ -19648,23 +19409,30 @@ export class SidebarController {
           : undefined,
       };
     };
-    const url = cloneChecked && cloneWorkspaceRows === 1 && cloneFieldBudget >= 1
-      && cloneUrlValueWidth >= CLONE_FIELD_MIN_VALUE_WIDTH && this.cloneUrlField !== undefined
-      ? drawCloneField("cloneUrl", this.cloneUrlField, NEW_FORM_CLONE_URL_PREFIX, cloneFieldBudget)
-      : undefined;
-    const cloneBranchBudget = cloneFieldBudget - (url?.rows ?? 0);
-    const branch = url !== undefined && cloneBranchBudget >= 1
-      && cloneBranchValueWidth >= CLONE_FIELD_MIN_VALUE_WIDTH && this.cloneBranchField !== undefined
-      ? drawCloneField("cloneBranch", this.cloneBranchField, NEW_FORM_CLONE_BRANCH_PREFIX, cloneBranchBudget)
-      : undefined;
-    if (cloneChecked) {
-      this.formCloneUrlRowSuppressed = url === undefined;
-      this.formCloneBranchRowSuppressed = branch === undefined;
-      if (this.newFormCloneSlotActive() && !this.cloneSlotDrawn()) this.releaseCloneSlotFocus();
-    } else {
-      this.formCloneUrlRowSuppressed = false;
-      this.formCloneBranchRowSuppressed = false;
+    // A row must also leave a real value area beside its label, with one column
+    // reserved for the focus marker so certification never depends on which
+    // row owns the keyboard (#857 review). Rows are budgeted from what the
+    // editor ACTUALLY renders: the URL draws against the whole remaining budget
+    // and the branch row, drawn only below a drawn URL row, gets what the URL
+    // really left behind. A zero-row budget draws no field row at all.
+    const cloneChecked = newForm && this.newFormCloneWorkspace;
+    let cloneBudget = optionalFreeRows - providerRows - createWorkspaceRows - cloneWorkspaceRows;
+    let cloneRowsOpen = cloneChecked && cloneBox !== undefined;
+    let cloneCursor: { column: number; row: number } | undefined;
+    const cloneComplete: Record<CloneSlot, boolean> = { cloneUrl: false, cloneBranch: false };
+    for (const slot of CLONE_SLOTS) {
+      const input = this.cloneInputs[slot];
+      const drawn = cloneRowsOpen && cloneBudget >= 1 && input.field !== undefined
+        && cols - visibleWidth(CLONE_FIELD_SPECS[slot].prefix) - 1 >= CLONE_FIELD_MIN_VALUE_WIDTH
+        ? drawCloneField(slot, input.field, cloneBudget)
+        : undefined;
+      cloneRowsOpen = drawn !== undefined;
+      input.suppressed = cloneChecked && drawn === undefined;
+      cloneComplete[slot] = drawn?.complete === true;
+      cloneBudget -= drawn?.rows ?? 0;
+      cloneCursor ??= drawn?.cursor;
     }
+    if (this.newFormCloneSlotActive() && !this.cloneSlotDrawn()) this.releaseCloneSlotFocus();
     if (statusRows.length > 0) for (const status of statusRows) lines.push(wrapRow(status, cols));
     else if (providerRows === 0 && createWorkspaceRows === 0 && cloneWorkspaceRows === 0) lines.push("");
     for (const noticeLine of noticeLines) lines.push(wrapRow(noticeLine, cols));
@@ -19698,57 +19466,30 @@ export class SidebarController {
         formGeneration: this.formGeneration,
       })
       : undefined;
-    // The checkbox row's written geometry, by the same rule.
-    this.formCreateWorkspaceDisplay = newForm && createWorkspaceRow !== undefined
-      ? Object.freeze({
-        cols,
-        rows,
-        row: createWorkspaceRow,
-        valueStart: createWorkspaceValueStart,
-        valueEnd: createWorkspaceValueEnd,
-        checked: this.newFormCreateWorkspace,
-        supported: createWorkspaceSupported,
-        hostKey: this.newFormHostKey(),
-        formGeneration: this.formGeneration,
-      })
-      : undefined;
-    // The clone checkbox row's written geometry, by the same rule.
-    this.formCloneWorkspaceDisplay = newForm && cloneRow !== undefined
-      ? Object.freeze({
-        cols,
-        rows,
-        row: cloneRow,
-        valueStart: cloneValueStart,
-        valueEnd: cloneValueEnd,
-        checked: this.newFormCloneWorkspace,
-        supported: cloneSupported,
-        hostKey: this.newFormHostKey(),
-        formGeneration: this.formGeneration,
-      })
-      : undefined;
+    // Each checkbox row's written geometry, by the same rule.
+    this.formCreateWorkspaceDisplay = createBox;
+    this.formCloneWorkspaceDisplay = cloneBox;
     // The written-submit candidate exists for a REMOTE destination, and for a
     // Local form only while its workspace-creation box is CHECKED (#493): that
     // intent must ride the exact written frame that drew it. An ordinary
     // unchecked Local submission keeps its exact previous path, needs no
     // receipt, and therefore adds no extra writer boundary either.
     if (newForm && (this.newFormHostIsRemote() || this.newFormCreateWorkspace || this.cloneWasSelected)) {
+      if (cloneBox !== undefined) this.commitCloneDrafts();
       this.captureCreateFormCandidate(
         this.formField.getValue(),
         cols,
         rows,
         providerRows === 1,
-        createWorkspaceRow === undefined ? undefined : this.newFormCreateWorkspace,
+        createBox?.checked,
         createWorkspaceSupported,
-        cloneRow === undefined ? undefined : (() => {
-          this.commitCloneDrafts();
-          return {
-            checked: this.newFormCloneWorkspace,
-            url: this.cloneUrlDraft,
-            branch: this.cloneBranchDraft,
-            urlDrawn: url !== undefined && url.complete,
-            branchDrawn: branch !== undefined && branch.complete,
-          };
-        })(),
+        cloneBox === undefined ? undefined : {
+          checked: cloneBox.checked,
+          url: this.cloneInputs.cloneUrl.draft,
+          branch: this.cloneInputs.cloneBranch.draft,
+          urlDrawn: cloneComplete.cloneUrl,
+          branchDrawn: cloneComplete.cloneBranch,
+        },
         cloneSupported,
       );
     } else {
@@ -19774,11 +19515,11 @@ export class SidebarController {
         ? { column: Math.min(hostValueEnd, cols - 1), row: hostRow }
         : newForm && this.formProviderFocused && providerRow !== undefined
           ? { column: Math.min(providerValueEnd, cols - 1), row: providerRow }
-          : newForm && this.formCreateWorkspaceFocused && createWorkspaceRow !== undefined
-            ? { column: Math.min(createWorkspaceValueStart + 1, cols - 1), row: createWorkspaceRow }
-            : newForm && this.formCloneWorkspaceFocused && cloneRow !== undefined
-              ? { column: Math.min(cloneValueStart + 1, cols - 1), row: cloneRow }
-              : url?.cursor ?? branch?.cursor ?? fieldCursor,
+          : newForm && this.formCreateWorkspaceFocused && createBox !== undefined
+            ? { column: Math.min(createBox.valueStart + 1, cols - 1), row: createBox.row }
+            : newForm && this.formCloneWorkspaceFocused && cloneBox !== undefined
+              ? { column: Math.min(cloneBox.valueStart + 1, cols - 1), row: cloneBox.row }
+              : cloneCursor ?? fieldCursor,
     };
   }
 

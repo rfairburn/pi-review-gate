@@ -905,7 +905,7 @@ test("a probing declaration without the native pair, or a non-boolean one, is re
  * own continuation resumes. Control frames (acks) always pass, so no retirement
  * waits on a held frame.
  */
-function batchingWrap(): {
+function batchingWrap(onSend?: (bytes: Uint8Array) => void): {
 	readonly wrap: (channel: PeerByteChannel) => PeerByteChannel;
 	arm(onFirstEnd: () => void, ready: (types: readonly string[]) => boolean): void;
 } {
@@ -923,7 +923,7 @@ function batchingWrap(): {
 				get label() { return inner.label; },
 				get bufferedAmount() { return inner.bufferedAmount; },
 				get closed() { return inner.closed; },
-				send: (bytes) => inner.send(bytes),
+				send: (bytes) => { onSend?.(bytes); return inner.send(bytes); },
 				close: () => inner.close(),
 				onMessage(handler) {
 					return inner.onMessage((bytes) => {
@@ -1075,38 +1075,15 @@ test("a non-declaring owner never receives creation intent: true is not sent, an
 
 // --- Explicit Git clone destinations over the real paired coordinator (#857). ---
 
-/** Records every roster frame the requester sends on its outgoing channels. */
-function sendRecorder(): { readonly wrap: (channel: PeerByteChannel) => PeerByteChannel; readonly sent: unknown[] } {
-	const sent: unknown[] = [];
-	return {
-		sent,
-		wrap(inner) {
-			return {
-				get peerKey() { return inner.peerKey; },
-				get lane() { return inner.lane; },
-				get label() { return inner.label; },
-				get bufferedAmount() { return inner.bufferedAmount; },
-				get closed() { return inner.closed; },
-				send: (bytes) => {
-					try {
-						sent.push(decodeRosterBridgeFrame(Buffer.from(bytes)));
-					} catch {
-						// Not a roster frame (another lane); nothing to record.
-					}
-					return inner.send(bytes);
-				},
-				close: () => inner.close(),
-				onMessage: (handler) => inner.onMessage(handler),
-			};
-		},
-	};
-}
-
-const CLONE = Object.freeze({ clone: Object.freeze({ url: "https://example.test/org/repo.git", branch: "v1.2.3" }) });
+const CLONE = { clone: { url: "https://example.test/org/repo.git", branch: "v1.2.3" } };
 
 test("a clone-declaring owner negotiates within the full 16-identifier offer and receives the exact clone on every lane", async t => {
 	const spawnCalls: OwnerSessionSpawnRequest[] = [];
-	const recorder = sendRecorder();
+	let offer: readonly string[] = [];
+	const recorder = batchingWrap(bytes => {
+		const frame = decodeRosterBridgeFrame(Buffer.from(bytes));
+		if (frame.type === "hello") offer = frame.capabilities;
+	});
 	let answer: OwnerCreateFacts | null = null;
 	const p = await pair(t, [], {
 		native: true,
@@ -1127,12 +1104,9 @@ test("a clone-declaring owner negotiates within the full 16-identifier offer and
 			return answer ?? { kind: "started", hostRunId: request.hostRunId, rowId: "spawned" };
 		},
 	});
-	const hello = recorder.sent.find((frame) => (frame as { type?: string }).type === "hello") as { capabilities: string[] };
-	assert.ok(hello, "the requester's hello was observed");
-	assert.equal(hello.capabilities.length, 16,
-		"required + Close + every production coordinator lane (Saved included) uses the whole legacy bound");
-	assert.equal(new Set(hello.capabilities).size, 16, "each identifier is offered once");
-	assert.ok(hello.capabilities.includes("roster-clone-workspace-v1"));
+	assert.equal(offer.length, 16, "the full offer fits the legacy limit");
+	assert.equal(new Set(offer).size, 16);
+	assert.ok(offer.includes("roster-clone-workspace-v1"));
 	const controller = p.requester.coordinator.ownerCreate;
 	const host = hostOf(p.requester.coordinator.read(), p.hostId);
 	assert.equal(host.cloneWorkspaceSupported, true);
@@ -1146,7 +1120,7 @@ test("a clone-declaring owner negotiates within the full 16-identifier offer and
 		STILL_CURRENT))?.kind, "owner-result");
 	assert.deepEqual(p.nativeCalls.at(-1), { hostRunId: p.hostRunId, workspace, backend: "claude", targetId: "claude", createWorkspace: CLONE });
 	for (const kind of ["pi", "claude", "codex"] as const) {
-		const mutable: { clone: { url: string; branch: string } } = { clone: { url: CLONE.clone.url, branch: CLONE.clone.branch } };
+		const mutable = { clone: { ...CLONE.clone } };
 		const pending = controller.spawnSession?.({ ...base, kind, title: "T", prompt: "P", createWorkspace: mutable }, STILL_CURRENT);
 		mutable.clone.url = "https://attacker.test/x.git";
 		assert.equal((await pending)?.kind, "owner-result");
@@ -1155,7 +1129,7 @@ test("a clone-declaring owner negotiates within the full 16-identifier offer and
 	}
 	for (const reason of ["destination", "git", "timeout", "cancelled"] as const) {
 		answer = { kind: "clone-failed", reason };
-		const expected = { kind: "owner-result", facts: { kind: "clone-failed", reason } };
+		const expected = { kind: "owner-result", facts: answer };
 		assert.deepEqual(await controller.createSession({ ...base, createWorkspace: CLONE }, STILL_CURRENT), expected);
 		assert.deepEqual(await controller.createNativeSession?.({ ...base, backend: "codex", targetId: "codex", createWorkspace: CLONE },
 			STILL_CURRENT), expected);
@@ -1168,51 +1142,26 @@ test("a clone-declaring owner negotiates within the full 16-identifier offer and
 		{ kind: "owner-result", facts: { kind: "unknown" } });
 	assert.deepEqual(await controller.createSession({ hostId: p.hostId, hostRunId: p.hostRunId, workspace, createWorkspace: {
 		clone: { url: "/local/path" } } as never }, STILL_CURRENT), { kind: "not-sent", reason: "invalid-request" });
-	// A clone the coordinator's own copy would silently drop, or a field that could
-	// change between reads, is refused before anything reaches the owner.
+	// Reject ambiguous creation on each lane without invoking user getters or proxy traps.
 	const calls = p.piCalls.length + p.nativeCalls.length + spawnCalls.length;
-	const viaPrototype = <T extends object>(fields: T): T => Object.assign(
-		Object.create(Object.defineProperty({}, "createWorkspace", { enumerable: true, get: () => CLONE })) as object, fields) as T;
+	const invalid = { kind: "not-sent", reason: "invalid-request" };
 	let reads = 0;
-	const flipping = <T extends object>(fields: T): T => Object.defineProperty({ ...fields }, "createWorkspace", {
-		enumerable: true, get: () => (reads++ === 0 ? CLONE : undefined) }) as T;
-	for (const shape of [viaPrototype, flipping]) {
-		reads = 0;
-		const invalid = { kind: "not-sent", reason: "invalid-request" };
-		assert.deepEqual(await controller.spawnSession?.(shape({ ...base, kind: "pi" as const, title: "T", prompt: "P" }), STILL_CURRENT), invalid);
-		reads = 0;
+	const trap = (): never => { reads++; throw new Error("unexpected property access"); };
+	for (const shape of [
+		<T extends object>(fields: T): T => Object.assign(Object.create({ createWorkspace: CLONE }), fields),
+		<T extends object>(fields: T): T => Object.defineProperty(fields, "createWorkspace", { enumerable: true, get: trap }),
+		<T extends object>(fields: T): T => new Proxy({ ...fields, createWorkspace: CLONE },
+			{ get: trap, has: trap, getOwnPropertyDescriptor: trap, ownKeys: trap }),
+	]) {
 		assert.deepEqual(await controller.createSession(shape({ ...base }), STILL_CURRENT), invalid);
-		reads = 0;
 		assert.deepEqual(await controller.createNativeSession?.(shape({ ...base, backend: "claude" as const, targetId: "claude" }),
 			STILL_CURRENT), invalid);
+		assert.deepEqual(await controller.spawnSession?.(shape({ ...base, kind: "pi" as const, title: "T", prompt: "P" }),
+			STILL_CURRENT), invalid);
 	}
-	// A getter on another prompted field can never erase the clone intent; it is
-	// refused without being run.
-	let ran = 0;
-	const erasing: Record<string, unknown> = { hostId: p.hostId, hostRunId: p.hostRunId, kind: "pi", workspace };
-	Object.defineProperty(erasing, "title", {
-		enumerable: true, configurable: true,
-		get() { ran += 1; delete erasing.createWorkspace; return "T"; },
-	});
-	erasing.prompt = "P";
-	erasing.createWorkspace = { clone: { url: CLONE.clone.url } };
-	assert.deepEqual(await controller.spawnSession?.(erasing as never, STILL_CURRENT), { kind: "not-sent", reason: "invalid-request" });
-	assert.equal(ran, 0);
-	// Proxied requests are refused on every lane without running a single trap.
-	const hits: string[] = [];
-	const proxied = <T extends object>(fields: T): T => new Proxy(fields, {
-		get: (t, k, r) => { hits.push(String(k)); return Reflect.get(t, k, r); },
-		has: (t, k) => { hits.push(`has:${String(k)}`); return Reflect.has(t, k); },
-		getOwnPropertyDescriptor: (t, k) => { hits.push(`gopd:${String(k)}`); return Reflect.getOwnPropertyDescriptor(t, k); },
-		ownKeys: (t) => { hits.push("ownKeys"); return Reflect.ownKeys(t); },
-	});
-	const refused = { kind: "not-sent", reason: "invalid-request" };
-	assert.deepEqual(await controller.createSession(proxied({ ...base, createWorkspace: CLONE }), STILL_CURRENT), refused);
-	assert.deepEqual(await controller.createNativeSession?.(proxied({ ...base, backend: "claude" as const, targetId: "claude",
-		createWorkspace: CLONE }), STILL_CURRENT), refused);
-	assert.deepEqual(await controller.spawnSession?.(proxied({ ...base, kind: "pi" as const, title: "T", prompt: "P",
-		createWorkspace: CLONE }), STILL_CURRENT), refused);
-	assert.deepEqual(hits, []);
+	assert.deepEqual(await controller.spawnSession?.({ ...base, kind: "pi", get title() { return trap(); },
+		prompt: "P", createWorkspace: CLONE }, STILL_CURRENT), invalid);
+	assert.equal(reads, 0);
 	assert.equal(p.piCalls.length + p.nativeCalls.length + spawnCalls.length, calls, "no owner provider was reached");
 });
 

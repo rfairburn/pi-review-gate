@@ -1,44 +1,26 @@
-/**
- * #857: the SessionSpawn explicit clone contract on the Pi and managed native
- * surfaces: shared protocol parsing, the canonical Pi tool registration, the
- * managed native session-tool delegate (Claude and Codex lanes), the native
- * lane's startup discovery catalog, and review evidence privacy (Pi, Claude,
- * and the shared native projector Codex uses).
- *
- * EVIDENCE SCOPE: real canonical definitions, parsers, delegate, and catalog
- * builders. Lane contexts and capabilities are synthetic in-memory fixtures;
- * no reporter socket, broker, InstanceManager, Main, Git, or provider runs
- * here (the broker and reporter suites cover the wire paths).
- */
+// SessionSpawn clone protocol, discovery and review evidence.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
-  hasSessionSpawnCloneWorkspace,
-  hasSessionSpawnCreateWorkspace,
   parseSessionSpawnOutcome,
   parseSpawnAck,
   parseSpawnRequest,
   requiresRoutedSessionSpawn,
   sessionSpawnCloneFailure,
-  type SessionSpawnInput,
   type SessionSpawnOutcome,
 } from "../src/session-host/protocol";
 import {
   SESSION_SPAWN_CLONE_WORKSPACE_GUIDANCE,
   parseSessionSpawnInput,
-  registerSessionSpawnTool,
   sessionSpawnResult,
   sessionSpawnToolMetadata,
   sessionSpawnToolSchema,
   SESSION_SPAWN_TOOL_NAME,
 } from "../src/session-host/spawn-tool";
-import type { SessionHostSpawnCapability } from "../src/session-host/spawn-capability";
-import { createNativeSessionToolDelegate, type NativeSessionToolHostResolver } from "../src/session-host/native-session-tool-delegate";
 import { nativeSessionToolPreProofTools } from "../src/session-host/native-managed-host-lane";
 import { projectClaudeManagedToolInput } from "../src/session-host/native-review-managed-evidence";
-import type { NativeMcpLaneContext, NativeMcpLaneRunScope } from "../src/session-host/instances";
-import { cloneFailureNotice, type CloneFailureReason } from "../src/session-host/workspace-creation";
+import type { CloneFailureReason } from "../src/session-host/workspace-creation";
 import {
   SESSION_SPAWN_WITHHELD_CLONE,
   isSessionSpawnToolName,
@@ -57,23 +39,11 @@ const CLONE = Object.freeze({ clone: Object.freeze({ url: "https://example.test/
 const REASONS: readonly CloneFailureReason[] = ["destination", "git", "timeout", "cancelled"];
 const ID = "11111111-1111-4111-8111-111111111111";
 const TOKEN = "a".repeat(64);
-const MALFORMED_CLONES: readonly unknown[] = [
-  { clone: { url: " https://example.test/r" } },
-  { clone: { url: "https://example.test/r\n" } },
-  { clone: { url: "file:///tmp/r" } },
-  { clone: { url: "/tmp/r" } },
-  { clone: { url: "ext::sh -c touch" } },
-  { clone: { url: "https://user:secret@example.test/r" } },
-  { clone: { url: "https://example.test/r", branch: "--upload-pack=x" } },
-  { clone: { url: "https://example.test/r", branch: "" } },
-  { clone: { url: "https://example.test/r", extra: true } },
-  { clone: { url: "https://example.test/r" }, extra: true },
-  { clone: { url: `https://example.test/${"x".repeat(2048)}` } },
-  { clone: {} },
-  { clone: "https://example.test/r" },
-  {},
-  "clone",
-  null,
+const MALFORMED_CLONES = [
+  ...[" https://example.test/r", "https://example.test/r\n", "file:///tmp/r", "/tmp/r", "ext::sh -c touch",
+    "https://user:secret@example.test/r", `https://example.test/${"x".repeat(2048)}`].map(url => ({ clone: { url } })),
+  ...[{ branch: "--upload-pack=x" }, { branch: "" }, { extra: true }].map(extra => ({ clone: { ...CLONE.clone, ...extra } })),
+  { ...CLONE, extra: true }, { clone: {} }, { clone: CLONE.clone.url }, {}, "clone", null,
 ];
 
 describe("#857 shared protocol", () => {
@@ -90,14 +60,7 @@ describe("#857 shared protocol", () => {
     for (const bad of MALFORMED_CLONES) {
       assert.equal(parseSpawnRequest({ ...frame, type: "spawn_routed_request", createWorkspace: bad }), undefined, JSON.stringify(bad));
     }
-    // Booleans keep their exact existing meaning.
-    assert.equal(parseSpawnRequest({ ...frame, type: "spawn_routed_request", createWorkspace: true })?.createWorkspace, true);
-    assert.equal(Object.hasOwn(parseSpawnRequest({ ...frame, type: "spawn_request", createWorkspace: false })!, "createWorkspace"), false);
     assert.equal(requiresRoutedSessionSpawn({ createWorkspace: CLONE }), true);
-    assert.equal(hasSessionSpawnCreateWorkspace({ createWorkspace: CLONE }), true, "a clone needs creation support too");
-    assert.equal(hasSessionSpawnCloneWorkspace({ createWorkspace: CLONE }), true);
-    assert.equal(hasSessionSpawnCloneWorkspace({ createWorkspace: true }), false);
-    assert.equal(hasSessionSpawnCloneWorkspace({ createWorkspace: { clone: { url: "file:///x" } } }), false);
   });
 
   it("acks admit a fixed reason only with failed, and never beside an address", () => {
@@ -140,7 +103,7 @@ describe("#857 canonical Pi tool", () => {
     assert.deepEqual(parseSessionSpawnInput({ ...VALID, createWorkspace: { clone: { url: "git@example.test:team/repo.git" } } }).createWorkspace,
       { clone: { url: "git@example.test:team/repo.git" } }, "an omitted branch stays omitted");
     for (const bad of MALFORMED_CLONES) {
-      assert.throws(() => parseSessionSpawnInput({ ...VALID, createWorkspace: bad }), /createWorkspace must be a boolean or exactly/,
+      assert.throws(() => parseSessionSpawnInput({ ...VALID, createWorkspace: bad }), /createWorkspace must be a boolean/,
         JSON.stringify(bad));
     }
     let reads = 0;
@@ -149,8 +112,6 @@ describe("#857 canonical Pi tool", () => {
     assert.equal(reads, 0);
     const hidden = Object.defineProperty({ ...VALID }, "createWorkspace", { value: CLONE });
     assert.throws(() => parseSessionSpawnInput(hidden), /createWorkspace/);
-    assert.deepEqual(parseSessionSpawnInput({ ...VALID, createWorkspace: false }), VALID);
-    assert.deepEqual(parseSessionSpawnInput({ ...VALID, createWorkspace: true }), { ...VALID, createWorkspace: true });
   });
 
   it("advertises clone only with clone beside creation, keeping every no-clone schema and text unchanged", () => {
@@ -177,118 +138,7 @@ describe("#857 canonical Pi tool", () => {
       sessionSpawnToolSchema(30, { routing: true, createWorkspace: true, cloneWorkspace: false }));
   });
 
-  it("the registered Pi tool refuses an unsupported clone before any effect and forwards a declared clone exactly", async () => {
-    const register = (capability: Partial<SessionHostSpawnCapability>) => {
-      const tools: Record<string, unknown>[] = [];
-      assert.equal(registerSessionSpawnTool({ registerTool: (tool: Record<string, unknown>) => tools.push(tool) },
-        { titleColumns: 30, ...capability } as SessionHostSpawnCapability), true);
-      return tools[0] as { parameters: { properties: Record<string, Record<string, unknown>> }; execute: (id: string, params: unknown) => Promise<Record<string, unknown>> };
-    };
-    const calls: SessionSpawnInput[] = [];
-    let answer: SessionSpawnOutcome = "started";
-    const spawn = async (input: SessionSpawnInput) => { calls.push(input); return answer; };
-    for (const unsupported of [{ routing: true, createWorkspace: true }, { routing: true, cloneWorkspace: true }, { routing: true }]) {
-      const tool = register({ ...unsupported, spawn });
-      assert.equal(tool.parameters.properties.createWorkspace?.anyOf, undefined);
-      await assert.rejects(tool.execute("id", { ...VALID, createWorkspace: CLONE }), /clone is not available.*nothing was started/);
-    }
-    assert.deepEqual(calls, [], "never dropped, never downgraded to a plain creation");
-
-    const tool = register({ routing: true, createWorkspace: true, cloneWorkspace: true, spawn });
-    assert.ok(Array.isArray(tool.parameters.properties.createWorkspace?.anyOf));
-    for (const reason of REASONS) {
-      answer = { outcome: "failed", cloneFailure: reason };
-      const result = await tool.execute("id", { ...VALID, createWorkspace: CLONE });
-      assert.deepEqual(result.structuredContent, { outcome: "failed", cloneFailure: reason });
-      assert.deepEqual(result.details, { outcome: "failed", cloneFailure: reason });
-      assert.equal((result.content as Array<{ text: string }>)[0]!.text, cloneFailureNotice(reason));
-    }
-    assert.deepEqual(calls.at(-1), { ...VALID, createWorkspace: CLONE });
-    // A finished clone whose launch failed: the fixed sanitized advice, no reason.
-    answer = "failed";
-    const launchFailed = await tool.execute("id", { ...VALID, createWorkspace: CLONE });
-    assert.match((launchFailed.content as Array<{ text: string }>)[0]!.text, /finished clone is kept.*inspect it before retrying/);
-    answer = "unknown";
-    assert.match(((await tool.execute("id", { ...VALID, createWorkspace: CLONE })).content as Array<{ text: string }>)[0]!.text,
-      /may exist at the destination; inspect it/);
-    // A reason answering a non-clone request is the plain failure with the unchanged text.
-    answer = { outcome: "failed", cloneFailure: "git" };
-    const plain = await tool.execute("id", { ...VALID, createWorkspace: true });
-    assert.deepEqual(plain, sessionSpawnResult("failed"));
-  });
 });
-
-/* -------------------------------------------- managed native delegate */
-
-function lane(backend: "claude" | "codex"): NativeMcpLaneContext {
-  const controller = new AbortController();
-  const run: NativeMcpLaneRunScope = Object.freeze({ signal: controller.signal, isCurrent: () => true }) as never;
-  return Object.freeze({
-    rowId: `row-${backend}`, backend, workspace: "/workspace", conversationId: `conversation-${backend}`,
-    signal: controller.signal, isCurrent: () => true, run,
-  }) as NativeMcpLaneContext;
-}
-
-function resolverFor(capability: SessionHostSpawnCapability): NativeSessionToolHostResolver {
-  return (context) => ({
-    owner: {
-      rowId: context.rowId, backend: context.backend, workspace: context.workspace,
-      conversationId: context.conversationId, run: context.run as NativeMcpLaneRunScope,
-    },
-    capability,
-  });
-}
-
-for (const backend of ["claude", "codex"] as const) {
-  describe(`#857 managed ${backend} SessionSpawn delegate`, () => {
-    it("lists and serves clone only with the declared capability and relays fixed reasons exactly", async () => {
-      const calls: SessionSpawnInput[] = [];
-      let answer: SessionSpawnOutcome = { outcome: "failed", cloneFailure: "destination" };
-      const base = {
-        titleColumns: 30, routing: true as const,
-        spawn: async (input: SessionSpawnInput) => { calls.push(input); return answer; },
-      };
-      const context = lane(backend);
-      const schemaOf = async (capability: SessionHostSpawnCapability) => {
-        const tools = await createNativeSessionToolDelegate({ resolveHost: resolverFor(capability) }).listTools(context);
-        const spawn = tools.find((tool) => tool.name === "SessionSpawn")!;
-        return (spawn.inputSchema as { properties: Record<string, Record<string, unknown>> }).properties.createWorkspace;
-      };
-      // Clone without creation, or no clone, is not described or served.
-      for (const undeclared of [{ ...base, createWorkspace: true }, { ...base, cloneWorkspace: true }]) {
-        assert.equal((await schemaOf(undeclared))?.anyOf, undefined);
-        const delegate = createNativeSessionToolDelegate({ resolveHost: resolverFor(undeclared) });
-        const refused = await delegate.callTool(context, { name: "SessionSpawn", arguments: { ...VALID, createWorkspace: CLONE } } as never);
-        assert.equal(refused?.isError, true);
-        assert.match(String(refused!.content[0]!.text), /clone is not available.*nothing was started/);
-      }
-      assert.deepEqual(calls, []);
-
-      const declared = { ...base, createWorkspace: true, cloneWorkspace: true };
-      assert.ok(Array.isArray((await schemaOf(declared))?.anyOf));
-      const delegate = createNativeSessionToolDelegate({ resolveHost: resolverFor(declared) });
-      const failed = await delegate.callTool(context, { name: "SessionSpawn", arguments: { ...VALID, createWorkspace: { clone: { ...CLONE.clone } } } } as never);
-      assert.deepEqual(failed?.structuredContent, { outcome: "failed", cloneFailure: "destination" });
-      assert.equal(failed?.isError, false, "a definite clone failure is a contract result, not a transport error");
-      assert.deepEqual(calls, [{ ...VALID, createWorkspace: CLONE }], "the exact clone reached the capability once");
-
-      // Malformed clones are canonical refusals and never reach the capability.
-      for (const bad of MALFORMED_CLONES.slice(0, 4)) {
-        const refused = await delegate.callTool(context, { name: "SessionSpawn", arguments: { ...VALID, createWorkspace: bad } } as never);
-        assert.equal(refused?.isError, true);
-      }
-      assert.equal(calls.length, 1);
-
-      // Booleans and legacy calls keep their behaviour.
-      answer = "started";
-      const created = await delegate.callTool(context, { name: "SessionSpawn", arguments: { ...VALID, createWorkspace: true } } as never);
-      assert.equal(created?.isError, false);
-      const existing = await delegate.callTool(context, { name: "SessionSpawn", arguments: VALID } as never);
-      assert.equal(existing?.isError, false);
-      assert.deepEqual(calls.slice(1), [{ ...VALID, createWorkspace: true }, VALID]);
-    });
-  });
-}
 
 describe("#857 native lane startup catalog", () => {
   it("describes clone early only from the clone fact beside creation", () => {

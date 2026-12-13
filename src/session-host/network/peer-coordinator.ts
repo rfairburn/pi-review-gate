@@ -180,7 +180,7 @@ import type {
 	PeerUiStorageRepairAdmission,
 	PeerUiTrustedPeer,
 } from "../peer-ui-protocol";
-import type { WorkspaceClone } from "../workspace-creation";
+import type { WorkspaceCreation } from "../workspace-creation";
 import type { PeerByteChannel } from "./channel";
 import type { PeerServerKeyDecision, PeerServerKeyPrompt } from "./gated-agent";
 import { hostname } from "node:os";
@@ -1128,14 +1128,13 @@ function normalizeCreateTarget(value: unknown): PeerCreateTarget | null {
 	// The creation field is read exactly once, through the closed field reader.
 	const read = readOwnerCreationField(value);
 	if (read === null) return null;
-	const creation = read.creation;
 	const { hostId, hostRunId, workspace } = value;
 	if (typeof hostId !== "string" || hostId.length === 0) return null;
 	if (!isRosterBridgeIdentifier(hostRunId)) return null;
 	if (!isOwnerCreateWorkspace(workspace)) return null;
 	// Only an exact `true` or the immutable copy of an exact clone carries creation
 	// intent; `false` is the legacy request.
-	return Object.freeze({ hostId, hostRunId, workspace, ...(creation === undefined ? {} : { createWorkspace: creation }) });
+	return Object.freeze({ hostId, hostRunId, workspace, ...(read.creation === undefined ? {} : { createWorkspace: read.creation }) });
 }
 
 /**
@@ -1152,7 +1151,6 @@ function normalizeNativeCreateTarget(value: unknown): PeerNativeCreateTarget | n
 	if (!isRecord(value)) return null;
 	const read = readOwnerCreationField(value);
 	if (read === null) return null;
-	const creation = read.creation;
 	const { hostId, hostRunId, workspace, backend, targetId } = value;
 	if (typeof hostId !== "string" || hostId.length === 0) return null;
 	if (!isRosterBridgeIdentifier(hostRunId)) return null;
@@ -1161,7 +1159,7 @@ function normalizeNativeCreateTarget(value: unknown): PeerNativeCreateTarget | n
 	if (!isNativeCliTargetId(targetId)) return null;
 	return Object.freeze({
 		hostId, hostRunId, workspace, backend, targetId,
-		...(creation === undefined ? {} : { createWorkspace: creation }),
+		...(read.creation === undefined ? {} : { createWorkspace: read.creation }),
 	});
 }
 
@@ -4217,10 +4215,8 @@ class OwnedPeerCoordinator implements
 			return { kind: "not-sent", reason: "capability-unsupported" };
 		}
 		// Creation intent is never dropped: without negotiated support nothing is sent.
-		// Both sources were already read into owned immutable data by normalization.
 		const creation = (spawnRequest ?? request).createWorkspace;
-		const ownedCreation = creation === false ? undefined : creation;
-		if (!this.#creationHostSupport(runtime, ownedCreation)) {
+		if (!this.#creationHostSupport(runtime, creation)) {
 			return { kind: "not-sent", reason: "capability-unsupported" };
 		}
 		const destinationEpoch = runtime.epoch;
@@ -4228,7 +4224,7 @@ class OwnedPeerCoordinator implements
 			? viewer.createSession({
 				hostRunId: request.hostRunId,
 				workspace: request.workspace,
-				...(ownedCreation === undefined ? {} : { createWorkspace: ownedCreation }),
+				...(creation ? { createWorkspace: creation } : {}),
 			}, sendOptions)
 			: viewer.spawnSession!(spawnRequest, sendOptions);
 		const result = await submit(
@@ -4332,7 +4328,7 @@ class OwnedPeerCoordinator implements
 		}
 		if (!supported) return { kind: "not-sent", reason: "capability-unsupported" };
 		// Creation intent is never dropped: without negotiated support nothing is sent.
-		const creation = request.createWorkspace === false ? undefined : request.createWorkspace;
+		const creation = request.createWorkspace;
 		if (!this.#creationHostSupport(runtime, creation)) {
 			return { kind: "not-sent", reason: "capability-unsupported" };
 		}
@@ -4353,7 +4349,7 @@ class OwnedPeerCoordinator implements
 				workspace: request.workspace,
 				backend: request.backend,
 				targetId: request.targetId,
-				...(creation === undefined ? {} : { createWorkspace: creation }),
+				...(creation ? { createWorkspace: creation } : {}),
 			},
 			{
 				stillCurrent: () => {
@@ -7621,10 +7617,9 @@ class OwnedPeerCoordinator implements
 	 * Creation intent is never dropped: `true` needs negotiated workspace creation
 	 * and a clone additionally needs negotiated clone support, or nothing is sent.
 	 */
-	#creationHostSupport(runtime: DestinationRuntime, creation: true | WorkspaceClone | undefined): boolean {
-		if (creation === undefined) return true;
-		if (!this.#createWorkspaceHostSupport(runtime)) return false;
-		return creation === true || this.#cloneWorkspaceHostSupport(runtime);
+	#creationHostSupport(runtime: DestinationRuntime, creation: WorkspaceCreation | undefined): boolean {
+		return !creation
+			|| (creation === true ? this.#createWorkspaceHostSupport(runtime) : this.#cloneWorkspaceHostSupport(runtime));
 	}
 
 	/**

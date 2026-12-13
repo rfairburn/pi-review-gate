@@ -255,37 +255,15 @@ class AcceptedCreateActivation private constructor(
 
     companion object {
         /**
-         * The controller's whole decision for a create that settled after its host
-         * route was withdrawn or replaced (#857).
-         *
-         * Returns the fixed clone notice to publish as status only when [activation]
-         * is a clone submit that is still the controller's current [submitted] create,
-         * the settlement correlates with it ([routeLostCloneNotice]), and the visible
-         * [currentStatus] is still exactly its own [pendingStatus] — so a newer
-         * operation's feedback is never overwritten. Everything else returns `null`.
-         * It never labels a form, activates a row, or asks for a retry.
-         */
-        fun routeLostCloneStatus(
-            activation: AcceptedCreateActivation?,
-            submitted: AcceptedCreateActivation?,
-            event: RosterClientEvent.OperationSettled,
-            currentStatus: String?,
-            pendingStatus: String,
-        ): CloneCreateNotice? {
-            if (activation == null || submitted !== activation || currentStatus != pendingStatus) return null
-            return activation.routeLostCloneNotice(event)
-        }
-
-        /**
          * The default-visible, dismiss-only result for a create that settled after its
          * host route or owner binding was lost (#857): the route's generation changed,
          * or [ownerBindingHolds] no longer holds ([routeLost]).
          *
          * Returns the fixed clone notice only when [activation] is a clone submit that
          * is still the controller's current [submitted] create and the settlement
-         * correlates with it ([routeLostCloneNotice]). Unlike [routeLostCloneStatus] it
-         * does not depend on the diagnostic status text, so it also covers a settlement
-         * processed before admission returned, when no pending text was ever shown.
+         * correlates with it ([routeLostCloneNotice]). It does not depend on the
+         * diagnostic status text, so it also covers a settlement processed before
+         * admission returned, when no pending text was ever shown.
          * It never labels a form, activates a row, or asks for a retry.
          */
         fun routeLostCloneResult(

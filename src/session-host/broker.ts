@@ -227,10 +227,7 @@ import {
   SESSION_SPAWN_CREATE_WORKSPACE_MODE,
   SESSION_SPAWN_CLONE_WORKSPACE_MODE,
   encodeSessionHostsResultFrames,
-  hasSessionSpawnCreateWorkspace,
-  hasSessionSpawnCloneWorkspace,
   sessionSpawnCloneFailure,
-  requiresRoutedSessionSpawn,
   type LegacySessionSpawnInput,
   type SessionHostActivityRequest,
   type SessionHostActivityResult,
@@ -385,16 +382,7 @@ export interface StatusBrokerStatusHandlers {
    * implementation support only, never a permission.
    */
   routedSpawnCreateWorkspace?: boolean;
-  /**
-   * Declared clone support (issue #857): `true` only when
-   * {@link onRoutedSpawnRequest} also honors an explicit
-   * `createWorkspace: { clone: { url, branch? } }` and answers its definite
-   * clone failures as `{ outcome: "failed", cloneFailure }`. Meaningful only
-   * beside {@link routedSpawnCreateWorkspace}; only then does the bootstrap
-   * advertise `spawnCloneWorkspace`. A clone request on a registration without
-   * it is refused with a definite `failed` before any payload read.
-   * Implementation support only, never a permission.
-   */
+  /** Routed clone support requires directory creation support on the same handler. */
   routedSpawnCloneWorkspace?: boolean;
   /**
    * Optional read-only SessionHosts discovery source for this registration's
@@ -4122,7 +4110,8 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     }
 
     // Only an explicit clone request may wait on the longer clone deadline.
-    const clone = hasSessionSpawnCloneWorkspace(request);
+    const { createWorkspace } = request;
+    const clone = typeof createWorkspace === "object";
     const timer = setTimeout(() => {
       const current = record.pendingSpawns.get(request.requestId);
       if (current) this.#settleSpawn(record, current, "unknown");
@@ -4146,23 +4135,18 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     // handler receives exactly the input shape it accepts, values unchanged.
     const legacyHandler = record.handlers.onSpawnRequest;
     const routedHandler = record.handlers.onRoutedSpawnRequest;
-    // A creation request reaches only a routed handler whose registration declared
-    // that it honors it; otherwise it is refused here, before any payload read.
-    // A clone request additionally needs the declared clone support; it is
-    // delivered as the exact immutable clone object, never downgraded to `true`.
-    const createWorkspace = hasSessionSpawnCreateWorkspace(request);
-    const requested = request.createWorkspace;
-    const invokeHost: ((prompt: string) => Promise<SessionSpawnOutcome>) | undefined = requiresRoutedSessionSpawn(request)
+    // parseSpawnRequest already matched the frame family to the creation choice and selectors.
+    const invokeHost: ((prompt: string) => Promise<SessionSpawnOutcome>) | undefined = request.type === "spawn_routed_request"
       ? typeof routedHandler === "function"
-        && (!createWorkspace || hasSessionSpawnCreateWorkspaceHandlers(record.handlers))
-        && (!clone || hasSessionSpawnCloneWorkspaceHandlers(record.handlers))
+        && (!createWorkspace || record.handlers.routedSpawnCreateWorkspace === true)
+        && (!clone || record.handlers.routedSpawnCloneWorkspace === true)
         ? (prompt) => routedHandler({
           workspace: request.workspace,
           title: request.title,
           prompt,
           ...(request.host === undefined ? {} : { host: request.host }),
           ...(request.kind === undefined ? {} : { kind: request.kind }),
-          ...(requested === undefined ? {} : { createWorkspace: requested }),
+          ...(createWorkspace === undefined ? {} : { createWorkspace }),
         })
         : undefined
       : typeof legacyHandler === "function"

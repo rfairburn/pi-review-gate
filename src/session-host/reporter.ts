@@ -75,8 +75,6 @@ import {
   isValidNativeSessionFile,
   isValidRenameName,
   hasCompleteSessionIdle,
-  hasSessionSpawnCreateWorkspace,
-  hasSessionSpawnCloneWorkspace,
   requiresRoutedSessionSpawn,
   parseBootstrap,
   parseHostsRequest,
@@ -115,7 +113,7 @@ import {
   type SessionSpawnOutcome,
 } from "./protocol";
 import { isRecord } from "../record-guard";
-import { parseWorkspaceCreation, type WorkspaceClone } from "./workspace-creation";
+import { parseWorkspaceCreation } from "./workspace-creation";
 import {
   SESSION_PEER_TIMEOUT_MS,
   isSessionPeerSend,
@@ -1059,6 +1057,11 @@ function createReporter(
     }
   };
 
+  // Advertise and enforce the same capabilities before staging any payload.
+  const routing = bootstrap.spawnRouting === SESSION_SPAWN_ROUTING_MODE;
+  const canCreate = routing && bootstrap.spawnCreateWorkspace === SESSION_SPAWN_CREATE_WORKSPACE_MODE;
+  const canClone = canCreate && bootstrap.spawnCloneWorkspace === SESSION_SPAWN_CLONE_WORKSPACE_MODE;
+
   const requestSessionSpawn = (input: SessionSpawnInput, signal?: AbortSignal): Promise<SessionSpawnOutcome> => {
     if (signal?.aborted || shutdownRequested || !active || connecting || !socket || socket.destroyed) {
       return Promise.resolve("failed"); // Definitely not sent: no child was requested.
@@ -1071,49 +1074,20 @@ function createReporter(
       return Promise.resolve("failed");
     }
 
-    let fields: {
-      workspace: unknown; title: unknown; prompt: unknown; host: unknown; kind: unknown; createWorkspace: unknown;
-    };
+    let fields: SessionSpawnInput;
     try {
-      const raw = input as unknown as Record<string, unknown>;
-      fields = {
-        workspace: raw.workspace, title: raw.title, prompt: raw.prompt, host: raw.host, kind: raw.kind,
-        createWorkspace: raw.createWorkspace,
-      };
+      const { workspace, title, prompt, host, kind, createWorkspace } = input;
+      fields = { workspace, title, prompt, host, kind, createWorkspace: parseWorkspaceCreation(createWorkspace) };
     } catch {
       return Promise.resolve("failed");
     }
     if (typeof fields.prompt !== "string" || fields.prompt.length === 0 || fields.prompt.includes("\0")) {
       return Promise.resolve("failed");
     }
-    // A present creation field must be an exact boolean or an exact explicit
-    // clone; `false` is the noncreating request and is never put on the wire. A
-    // malformed clone is refused, never dropped or downgraded to `true`.
-    let requestedCreation: true | WorkspaceClone | undefined;
-    try {
-      requestedCreation = parseWorkspaceCreation(fields.createWorkspace);
-    } catch {
-      return Promise.resolve("failed");
-    }
-    fields.createWorkspace = requestedCreation;
-    const createWorkspace = hasSessionSpawnCreateWorkspace(fields);
-    if (createWorkspace && (bootstrap.spawnRouting !== SESSION_SPAWN_ROUTING_MODE
-      || bootstrap.spawnCreateWorkspace !== SESSION_SPAWN_CREATE_WORKSPACE_MODE)) {
-      // The host registration did not declare workspace-creation support. Never
-      // send a request it could ignore: definitely not sent, nothing staged.
-      return Promise.resolve("failed");
-    }
-    const clone = hasSessionSpawnCloneWorkspace(fields);
-    if (clone && bootstrap.spawnCloneWorkspace !== SESSION_SPAWN_CLONE_WORKSPACE_MODE) {
-      // The host registration did not declare clone support: definitely not
-      // sent, nothing staged, never degraded to a plain directory creation.
-      return Promise.resolve("failed");
-    }
+    const creation = fields.createWorkspace;
+    const clone = typeof creation === "object";
     const routed = requiresRoutedSessionSpawn(fields);
-    if (routed && bootstrap.spawnRouting !== SESSION_SPAWN_ROUTING_MODE) {
-      // The host registration did not advertise routed-spawn support (an older
-      // or not-yet-integrated host). Never send selectors it could drop, and
-      // never degrade to a legacy own-host Pi request: definitely not sent.
+    if ((routed && !routing) || (creation && !canCreate) || (clone && !canClone)) {
       return Promise.resolve("failed");
     }
     let staged: StagedSessionHostPayload;
@@ -1137,7 +1111,7 @@ function createReporter(
       payload: staged.descriptor,
       ...(fields.host === undefined ? {} : { host: fields.host }),
       ...(fields.kind === undefined ? {} : { kind: fields.kind }),
-      ...(requestedCreation === undefined ? {} : { createWorkspace: requestedCreation }),
+      ...(creation === undefined ? {} : { createWorkspace: creation }),
     };
     const validated = parseSpawnRequest(requestCandidate);
     if (!validated) {
@@ -2890,27 +2864,10 @@ function createReporter(
       // 0 is deliberately invalid: without a host-issued visible-layout budget
       // the model-visible tool must not invent a constant width recommendation.
       titleColumns: titleColumns ?? 0,
-      // Derived only from the immutable host-issued bootstrap marker; the same
-      // marker gates requestSessionSpawn, so the two can never disagree.
-      routing: bootstrap.spawnRouting === SESSION_SPAWN_ROUTING_MODE,
-      // Workspace creation is offered only from the host's declared marker (which
-      // the protocol admits only with routing); the same marker gates the request.
-      ...(bootstrap.spawnRouting === SESSION_SPAWN_ROUTING_MODE
-        && bootstrap.spawnCreateWorkspace === SESSION_SPAWN_CREATE_WORKSPACE_MODE
-        ? { createWorkspace: true }
-        : {}),
-      // Clone is offered only from the host's declared clone marker (admitted only
-      // beside creation); the same marker gates the request.
-      ...(bootstrap.spawnRouting === SESSION_SPAWN_ROUTING_MODE
-        && bootstrap.spawnCreateWorkspace === SESSION_SPAWN_CREATE_WORKSPACE_MODE
-        && bootstrap.spawnCloneWorkspace === SESSION_SPAWN_CLONE_WORKSPACE_MODE
-        ? { cloneWorkspace: true }
-        : {}),
-      // Read-only discovery exists only when the host advertised an actual
-      // inspection handler (which the protocol admits only with routing).
-      ...(bootstrap.sessionHosts === SESSION_HOSTS_DISCOVERY_MODE && bootstrap.spawnRouting === SESSION_SPAWN_ROUTING_MODE
-        ? { inspectHosts: requestSessionHosts }
-        : {}),
+      routing,
+      ...(canCreate ? { createWorkspace: true } : {}),
+      ...(canClone ? { cloneWorkspace: true } : {}),
+      ...(routing && bootstrap.sessionHosts === SESSION_HOSTS_DISCOVERY_MODE ? { inspectHosts: requestSessionHosts } : {}),
       // SessionPeers/SessionSend exists only under the host's opt-in grant.
       ...(messagingEnabled ? { messaging: messagingClient } : {}),
     });

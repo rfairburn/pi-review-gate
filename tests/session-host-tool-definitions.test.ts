@@ -25,6 +25,7 @@ import {
   sessionSpawnToolSchema,
   type SessionSpawnToolDefinition,
 } from "../src/session-host/spawn-tool";
+import { cloneFailureNotice } from "../src/session-host/workspace-creation";
 import type { SessionHostSpawnCapability } from "../src/session-host/spawn-capability";
 import type {
   SessionHostsInspection,
@@ -296,6 +297,31 @@ describe("canonical SessionSpawn definition", () => {
     }
   });
 
+  const cloneInput = {
+    workspace: "/new", title: "Child", prompt: "Start.",
+    createWorkspace: { clone: { url: "https://example.test/r", branch: "v2" } },
+  };
+
+  it("Pi forwards an exact clone and only returns fixed failure reasons for clones", async () => {
+    const enabled = { routing: true, createWorkspace: true, cloneWorkspace: true };
+    for (const cloneFailure of ["destination", "git", "timeout", "cancelled"] as const) {
+      const answer = { outcome: "failed", cloneFailure } as const;
+      const { capability, calls } = spawnCapability(enabled, answer);
+      const execute = registeredSpawn(capability)!.execute as PiExecute;
+      assert.deepEqual(await execute("id", cloneInput), {
+        content: [{ type: "text", text: cloneFailureNotice(cloneFailure) }],
+        details: answer, structuredContent: answer,
+      });
+      assert.deepEqual(calls.map(c => c.input), [cloneInput]);
+      assert.deepEqual(await execute("id", { ...cloneInput, createWorkspace: true }), sessionSpawnResult("failed"));
+    }
+    for (const [answer, advice] of [["failed", /finished clone is kept.*inspect it/], ["unknown", /may exist.*inspect it/]] as const) {
+      const { capability } = spawnCapability(enabled, answer);
+      const result = await (registeredSpawn(capability)!.execute as PiExecute)("id", cloneInput);
+      assert.match((result.content as Array<{ text: string }>)[0].text, advice);
+    }
+  });
+
   it("forwards the exact input with native defaults and the same launch-only result on both paths", async () => {
     for (const outcome of ["started", "failed", "unknown"] as const) {
       const { capability, calls } = spawnCapability({ routing: true, createWorkspace: true }, outcome);
@@ -326,6 +352,9 @@ describe("canonical SessionSpawn definition", () => {
 
   it("refuses undeclared selectors and invalid input identically on both paths without launching", async () => {
     const cases: ReadonlyArray<{ overrides: Partial<SessionHostSpawnCapability>; params: unknown; message: RegExp }> = [
+      ...[{ createWorkspace: true }, { cloneWorkspace: true }, {}].map(flags => ({
+        overrides: { routing: true, ...flags }, params: cloneInput, message: /clone is not available.*nothing was started/,
+      })),
       { overrides: {}, params: { workspace: "/w", title: "t", prompt: "p", host: "peer-a" }, message: /^SessionSpawn host\/kind routing is not available in this session, so nothing was started\./ },
       { overrides: {}, params: { workspace: "/w", title: "t", prompt: "p", kind: "pi" }, message: /^SessionSpawn host\/kind routing is not available/ },
       { overrides: { createWorkspace: true }, params: { workspace: "/w", title: "t", prompt: "p", createWorkspace: true }, message: /^SessionSpawn createWorkspace is not available in this session, so nothing was started\./ },

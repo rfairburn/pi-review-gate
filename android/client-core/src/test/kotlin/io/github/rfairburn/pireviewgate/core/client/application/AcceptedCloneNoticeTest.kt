@@ -184,28 +184,6 @@ class AcceptedCloneNoticeTest {
     }
 
     @Test
-    fun `the route-lost status replaces only this current submit's own pending text`() {
-        val pending = "CREATE: pending owner outcome"
-        val lost = settled(RosterRequestResult.Unknown)
-        val activation = captured(dialog())
-        assertEquals(
-            CloneCreateNotice.NotStarted,
-            AcceptedCreateActivation.routeLostCloneStatus(activation, activation, lost, pending, pending),
-        )
-        // A newer operation's feedback is never overwritten.
-        assertNull(AcceptedCreateActivation.routeLostCloneStatus(activation, activation, lost, "RENAME: renamed", pending))
-        // A newer create submit owns the status now.
-        val newer = captured(dialog())
-        assertNull(AcceptedCreateActivation.routeLostCloneStatus(activation, newer, lost, pending, pending))
-        assertNull(AcceptedCreateActivation.routeLostCloneStatus(activation, null, lost, pending, pending))
-        // No create at all.
-        assertNull(AcceptedCreateActivation.routeLostCloneStatus(null, null, lost, pending, pending))
-        // A plain create keeps the existing silent fence.
-        val plain = captured(dialog(cloneWorkspace = false))
-        assertNull(AcceptedCreateActivation.routeLostCloneStatus(plain, plain, lost, pending, pending))
-    }
-
-    @Test
     fun `the route-lost result needs no pending text and covers a lane lost on the same generation`() {
         val lost = settled(RosterRequestResult.Unknown)
         val activation = captured(dialog())
@@ -215,7 +193,6 @@ class AcceptedCloneNoticeTest {
             CloneCreateNotice.NotStarted,
             AcceptedCreateActivation.routeLostCloneResult(activation, activation, lost, routeLost = true),
         )
-        assertNull(AcceptedCreateActivation.routeLostCloneStatus(activation, activation, lost, null, "CREATE: pending owner outcome"))
         assertEquals(
             CloneCreateNotice.Failed(CloneFailureReason.GIT),
             AcceptedCreateActivation.routeLostCloneResult(activation, activation,

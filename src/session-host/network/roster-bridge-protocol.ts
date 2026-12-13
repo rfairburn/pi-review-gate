@@ -117,15 +117,14 @@ import { isOwnerCloseFacts, type OwnerCloseFacts } from "./peer-close";
 import { isProxy } from "node:util/types";
 import {
   copyOwnerCreateFacts,
-  ownCreationDescriptor,
-  readOwnerWorkspaceCreation,
+  readOwnerCreationField,
   isOwnerCreateFacts,
   isOwnerCreateWorkspace,
   copyRemoteNativeCliTargets,
   type OwnerCreateFacts,
   type RemoteNativeCliTarget,
 } from "./peer-create";
-import { isWorkspaceClone, parseWorkspaceCreation, type WorkspaceClone } from "../workspace-creation";
+import { parseWorkspaceCreation, type WorkspaceClone } from "../workspace-creation";
 import {
   isNativeCliBackend,
   isNativeCliTargetId,
@@ -1414,40 +1413,26 @@ function readBoolean(value: unknown): boolean {
  */
 function readCreateWorkspace(record: Record<string, unknown>): { readonly createWorkspace?: true | WorkspaceClone } {
   if (!Object.prototype.hasOwnProperty.call(record, "createWorkspace")) return {};
-  const value = record.createWorkspace;
-  if (typeof value === "boolean") return value ? { createWorkspace: true } : {};
-  let creation: true | WorkspaceClone | undefined;
   try {
-    creation = parseWorkspaceCreation(value);
+    const creation = parseWorkspaceCreation(record.createWorkspace);
+    return creation === undefined ? {} : { createWorkspace: creation };
   } catch {
     fail("bad_frame");
   }
-  if (creation === undefined || creation === true) fail("bad_frame");
-  return { createWorkspace: creation };
 }
 
 /**
- * This side emits the creation field only as `true` or an exact clone request;
- * `false` must be omitted, never encoded.
+ * Decode one closed create fact into its fresh frozen copy, including the clone
+ * failure reason; a `started` fact's ids must also fit this side's bounds.
  */
-function validateEncodedCreateWorkspace(frame: { readonly createWorkspace?: unknown }): void {
-  if (Object.prototype.hasOwnProperty.call(frame, "createWorkspace")
-    && frame.createWorkspace !== true && !isWorkspaceClone(frame.createWorkspace)) {
-    fail("invalid_frame");
-  }
-}
-
-/** One immutable copy of a closed create fact, including the clone failure reason. */
-function copyCreateOutcome(outcome: OwnerCreateFacts, bounds: RosterBridgeBounds): OwnerCreateFacts {
+function readCreateOutcome(value: unknown, bounds: RosterBridgeBounds): OwnerCreateFacts {
+  const outcome = copyOwnerCreateFacts(value);
+  if (outcome === null) fail("bad_frame");
   if (outcome.kind === "started") {
-    return Object.freeze({
-      kind: "started" as const,
-      hostRunId: readIdentifier(outcome.hostRunId, bounds.maxIdentifierBytes),
-      rowId: readIdentifier(outcome.rowId, bounds.maxIdentifierBytes),
-    });
+    readIdentifier(outcome.hostRunId, bounds.maxIdentifierBytes);
+    readIdentifier(outcome.rowId, bounds.maxIdentifierBytes);
   }
-  if (outcome.kind === "clone-failed") return Object.freeze({ kind: "clone-failed" as const, reason: outcome.reason });
-  return Object.freeze({ kind: outcome.kind });
+  return outcome;
 }
 
 const SAVED_ENTRY_KEYS: ReadonlySet<string> = new Set(OWNER_SAVED_ENTRY_KEYS);
@@ -1872,7 +1857,6 @@ function validateFrame(frame: RosterBridgeFrame, bounds: RosterBridgeBounds): Ro
       // The anti-replay scalar must be a positive safe integer; the per-channel
       // high-water comparison itself belongs to the two endpoints.
       if (!Number.isSafeInteger(frame.sequence) || frame.sequence < 1) fail("invalid_frame");
-      validateEncodedCreateWorkspace(frame);
       return frame;
     }
     case "spawn_result":
@@ -1901,7 +1885,6 @@ function validateFrame(frame: RosterBridgeFrame, bounds: RosterBridgeBounds): Ro
       // The anti-replay scalar is the SAME channel-wide counter the Pi create
       // uses; the high-water comparison itself belongs to the two endpoints.
       if (!Number.isSafeInteger(frame.sequence) || frame.sequence < 1) fail("invalid_frame");
-      validateEncodedCreateWorkspace(frame);
       return frame;
     }
     case "create_native_result": {
@@ -2097,18 +2080,13 @@ function canonicalCreateFrame(frame: RosterBridgeFrame, type: string): RosterBri
   }
   if (snapshot.type !== type) fail("invalid_frame");
   if (request) {
-    if (!Object.hasOwn(snapshot, "createWorkspace")) {
-      // Inherited (or proxy-backed) creation is refused without running any code.
-      const found = ownCreationDescriptor(frame);
-      if (found === null || found.descriptor !== undefined) fail("invalid_frame");
-    } else {
-      // Read once through the owner reader, which refuses a proxy at either clone
-      // level before parsing, so no trap or getter of the caller's value runs.
-      const creation = readOwnerWorkspaceCreation(snapshot.createWorkspace);
-      // This side never encodes `false` or an explicit `undefined`.
-      if (creation === null || creation === undefined) fail("invalid_frame");
-      snapshot.createWorkspace = creation;
+    // The shared field reader refuses inherited, proxied, or invalid creation
+    // without running caller code. This side never encodes `false` or `undefined`.
+    const read = readOwnerCreationField(frame);
+    if (read === null || (read.creation === undefined && Object.hasOwn(snapshot, "createWorkspace"))) {
+      fail("invalid_frame");
     }
+    if (read.creation !== undefined) snapshot.createWorkspace = read.creation;
   } else {
     const outcome = copyOwnerCreateFacts(snapshot.outcome);
     if (outcome === null) fail("invalid_frame");
@@ -2221,15 +2199,14 @@ function buildFrame(record: Record<string, unknown>, bounds: RosterBridgeBounds)
     }
     case "spawn_result":
     case "create_result": {
-      const outcome = ownField(record, "outcome");
       // The fact boundary is closed: one fixed kind, and for `started` exactly the
       // owner run and row it names. Nothing else is carried.
-      if (!isOwnerCreateFacts(outcome)
-        || (type === "spawn_result" && outcome.kind === "workspace-missing")) fail("bad_frame");
+      const outcome = readCreateOutcome(ownField(record, "outcome"), bounds);
+      if (type === "spawn_result" && outcome.kind === "workspace-missing") fail("bad_frame");
       return Object.freeze({
         type,
         requestId: readIdentifier(ownField(record, "requestId"), bounds.maxIdentifierBytes),
-        outcome: copyCreateOutcome(outcome, bounds),
+        outcome,
       });
     }
     case "create_native_request": {
@@ -2252,14 +2229,13 @@ function buildFrame(record: Record<string, unknown>, bounds: RosterBridgeBounds)
       });
     }
     case "create_native_result": {
-      const outcome = ownField(record, "outcome");
       // The same closed fact set as the Pi create, and the same refusal of
       // anything else: no backend, target, native tuple, or owner text rides along.
-      if (!isOwnerCreateFacts(outcome)) fail("bad_frame");
+      const outcome = readCreateOutcome(ownField(record, "outcome"), bounds);
       return Object.freeze({
         type,
         requestId: readIdentifier(ownField(record, "requestId"), bounds.maxIdentifierBytes),
-        outcome: copyCreateOutcome(outcome, bounds),
+        outcome,
       });
     }
     case "rename_request": {

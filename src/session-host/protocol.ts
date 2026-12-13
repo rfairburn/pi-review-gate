@@ -62,7 +62,6 @@ import { isAbsolute, posix as posixPath } from "node:path";
 import { isRecord } from "../record-guard";
 import {
   isCloneFailureReason,
-  isWorkspaceClone,
   parseWorkspaceCreation,
   type CloneFailureReason,
   type WorkspaceClone,
@@ -192,15 +191,7 @@ export interface SessionHostBootstrap {
    * other value rejects the whole bootstrap.
    */
   spawnCreateWorkspace?: 1;
-  /**
-   * Closed SessionSpawn clone support marker (issue #857). Present (only as mode
-   * version 1, and only together with {@link spawnCreateWorkspace}) exactly when
-   * the host registration declared that its routed spawn handler honors an
-   * explicit `createWorkspace: { clone: { url, branch? } }` request. Absence
-   * means the reporter refuses such a request before staging or sending
-   * anything. Implementation support only, never a permission. Any other value
-   * rejects the whole bootstrap.
-   */
+  /** Requires spawnCreateWorkspace. Older hosts omit it and callers must refuse clones. */
   spawnCloneWorkspace?: 1;
   /**
    * Closed opt-in SessionPeers/SessionSend messaging marker (issue #1020).
@@ -467,10 +458,7 @@ export interface SessionHostSpawnAck {
   outcome: "started" | "failed" | "unknown";
   /** Optional public address of the started child; admitted only with `started`. */
   address?: SessionPeerAddress;
-  /**
-   * Fixed clone failure reason (issue #857); admitted only with `failed`, and
-   * only ever sent in reply to a clone request. Never raw Git output or a path.
-   */
+  /** Only for failed clones. Never send raw Git output. */
   cloneFailure?: CloneFailureReason;
 }
 
@@ -519,33 +507,11 @@ export function hasSessionSpawnRouting(value: { readonly host?: unknown; readonl
   return value.host !== undefined || value.kind !== undefined;
 }
 
-/**
- * True only when the input or request asks for destination workspace creation:
- * an exact `true` or a well-formed explicit clone request. A clone request is
- * creation too, so it always needs the creation support as well.
- */
-export function hasSessionSpawnCreateWorkspace(value: { readonly createWorkspace?: unknown }): boolean {
-  return value.createWorkspace === true || hasSessionSpawnCloneWorkspace(value);
-}
-
-/** True only when the input or request carries a well-formed explicit clone request (issue #857). */
-export function hasSessionSpawnCloneWorkspace(value: { readonly createWorkspace?: unknown }): boolean {
-  try {
-    return isWorkspaceClone(value.createWorkspace);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * True when a request must travel as the routed family: any routing selector,
- * or a creation request. Older brokers either do not decode that family or route
- * it only to a handler whose registration declared what it honors.
- */
+/** A parsed creation choice (true or clone) needs the routed family, just like a host or kind. */
 export function requiresRoutedSessionSpawn(
-  value: { readonly host?: unknown; readonly kind?: unknown; readonly createWorkspace?: unknown },
+  value: Pick<SessionSpawnInput, "host" | "kind" | "createWorkspace">,
 ): boolean {
-  return hasSessionSpawnRouting(value) || hasSessionSpawnCreateWorkspace(value);
+  return hasSessionSpawnRouting(value) || !!value.createWorkspace;
 }
 
 /**
@@ -578,16 +544,6 @@ export function sessionSpawnCloneFailure(outcome: SessionSpawnOutcome): CloneFai
   return typeof outcome === "object" && outcome.outcome === "failed" ? outcome.cloneFailure : undefined;
 }
 
-/** Options for {@link parseSessionSpawnOutcome}. */
-export interface SessionSpawnOutcomeParseOptions {
-  /**
-   * True only when the outcome answers an explicit clone request. Only then is
-   * a `{ outcome: "failed", cloneFailure }` object admitted; otherwise it is
-   * reported as the plain definite `failed` it still is.
-   */
-  readonly clone?: boolean;
-}
-
 /** The plain launch outcome of either SessionSpawnOutcome form. */
 export function sessionSpawnOutcomeKind(outcome: SessionSpawnOutcome): SessionHostSpawnAck["outcome"] {
   return typeof outcome === "string" ? outcome : outcome.outcome;
@@ -605,17 +561,16 @@ export function sessionSpawnOutcomeKind(outcome: SessionSpawnOutcome): SessionHo
  */
 export function parseSessionSpawnOutcome(
   value: unknown,
-  options: SessionSpawnOutcomeParseOptions = {},
+  options: { clone?: boolean } = {},
 ): SessionSpawnOutcome | undefined {
   if (value === "started" || value === "failed" || value === "unknown") return value;
   try {
     if (!isRecord(value)) return undefined;
     if (value.outcome === "failed") {
-      if ("address" in value || (options.clone !== true && !hasExactKeys(value, ["outcome", "cloneFailure"]))) return undefined;
+      const exact = hasExactKeys(value, ["outcome", "cloneFailure"]);
+      if ("address" in value || (!options.clone && !exact)) return undefined;
       const reason: unknown = Object.getOwnPropertyDescriptor(value, "cloneFailure")?.value;
-      if (options.clone !== true || !hasExactKeys(value, ["outcome", "cloneFailure"]) || !isCloneFailureReason(reason)) {
-        return "failed";
-      }
+      if (options.clone !== true || !exact || !isCloneFailureReason(reason)) return "failed";
       return Object.freeze({ outcome: "failed" as const, cloneFailure: reason });
     }
     if (value.outcome !== "started") return undefined;

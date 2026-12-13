@@ -6634,6 +6634,15 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     }
   }
 
+  function peerSupportsCreation(controller: PeerCreateController, hostId: string, choice: true | WorkspaceClone): boolean {
+    try {
+      return controller.supportsCreateWorkspace?.(hostId) === true
+        && (choice === true || controller.supportsCloneWorkspace?.(hostId) === true);
+    } catch {
+      return false;
+    }
+  }
+
   // Compare the exact creation method and both fields. A freshly rendered
   // object can represent the same intent without sharing its identity.
   function sameCreation(a: unknown, b: unknown): boolean {
@@ -8086,17 +8095,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     if (!supported) return "failed";
     // Creation intent goes only to a destination that negotiated it; it is never
     // dropped, and this requester never stats or creates the remote path itself.
-    let createWorkspace;
-    try { createWorkspace = parseWorkspaceCreation(request.createWorkspace); } catch { return "failed"; }
-    if (createWorkspace) {
-      let creationSupported = false;
-      try {
-        creationSupported = controller.supportsCreateWorkspace?.(hostId) === true
-          && (createWorkspace === true || controller.supportsCloneWorkspace?.(hostId) === true);
-      } catch {
-        creationSupported = false;
-      }
-      if (!creationSupported) return "failed";
+    const creation = ownerCreationOptions(request);
+    if (!creation || (creation.createWorkspace && !peerSupportsCreation(controller, hostId, creation.createWorkspace))) {
+      return "failed";
     }
     const destination = peerUiSnapshot?.hosts?.find((candidate) => candidate.id === hostId);
     const hostRunId = destination?.roster.hostRunId;
@@ -8121,7 +8122,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         workspace: request.workspace,
         title: request.title,
         prompt: request.prompt,
-        ...(createWorkspace ? { createWorkspace } : {}),
+        ...creation,
       }, { stillCurrent });
     } catch {
       return "unknown";
@@ -9409,24 +9410,12 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       scheduleRedraw();
       return;
     }
-    if (action.createWorkspace) {
-      // A creating request goes only to a destination whose current channel
-      // negotiated workspace creation. Without it nothing is sent, and the
-      // request is never sent without its creation intent instead.
-      let creationSupported = false;
-      try {
-        creationSupported = controller.supportsCreateWorkspace?.(action.hostId) === true
-          && (action.createWorkspace === true || controller.supportsCloneWorkspace?.(action.hostId) === true);
-      } catch {
-        creationSupported = false;
-      }
-      if (!creationSupported) {
-        activeSidebar.failCreateOnPeer(action.requestId,
-          action.createWorkspace === true ? CREATE_ON_PEER_CREATE_WORKSPACE_UNSUPPORTED_MESSAGE : CLONE_UNSUPPORTED_MESSAGE);
-        reconcileLayout(true);
-        scheduleRedraw();
-        return;
-      }
+    if (action.createWorkspace && !peerSupportsCreation(controller, action.hostId, action.createWorkspace)) {
+      activeSidebar.failCreateOnPeer(action.requestId,
+        action.createWorkspace === true ? CREATE_ON_PEER_CREATE_WORKSPACE_UNSUPPORTED_MESSAGE : CLONE_UNSUPPORTED_MESSAGE);
+      reconcileLayout(true);
+      scheduleRedraw();
+      return;
     }
     startCreateOnPeer({
       requestId: action.requestId,

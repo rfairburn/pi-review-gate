@@ -1,38 +1,28 @@
 package io.github.rfairburn.pireviewgate.ui
 
-import android.os.Build
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyAncestor
-import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.test.platform.app.InstrumentationRegistry
 import io.github.rfairburn.pireviewgate.client.application.ClientApplicationController
-import io.github.rfairburn.pireviewgate.client.platform.AndroidClientPlatform
 import io.github.rfairburn.pireviewgate.core.client.application.AcceptedCreateActivation
 import io.github.rfairburn.pireviewgate.core.client.application.FrozenAction
-import io.github.rfairburn.pireviewgate.core.client.connection.*
-import io.github.rfairburn.pireviewgate.core.client.platform.CachedLocalNetworkAdmission
 import io.github.rfairburn.pireviewgate.core.client.roster.*
 import io.github.rfairburn.pireviewgate.core.client.runtime.*
 import io.github.rfairburn.pireviewgate.core.client.ui.*
-import io.github.rfairburn.pireviewgate.core.hosts.*
-import io.github.rfairburn.pireviewgate.core.presentation.RemotePresentationOrderCoordinator
-import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliBackend
-import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliTarget
+import io.github.rfairburn.pireviewgate.core.hosts.HostId
 import io.github.rfairburn.pireviewgate.core.protocol.roster.CloneFailureReason
 import io.github.rfairburn.pireviewgate.core.protocol.roster.CloneWorkspaceRequest
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerCreateFacts
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteSessionMetadata
-import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterLifecycle
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterFrame
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterProtocol
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterWire
@@ -43,33 +33,17 @@ import io.github.rfairburn.pireviewgate.core.transport.PeerChannelClose
 import io.github.rfairburn.pireviewgate.core.transport.PeerKey
 import io.github.rfairburn.pireviewgate.core.transport.PeerSendGuard
 import io.github.rfairburn.pireviewgate.core.transport.PeerSendReceipt
-import io.github.rfairburn.pireviewgate.storage.AndroidClientStorage
 import io.github.rfairburn.pireviewgate.ui.client.RootUIScreen
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.channels.Channel as KChannel
 import org.junit.After
 import org.junit.Assert.*
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.security.KeyPairGenerator
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicReference
-
-/**
- * The registry snapshot below reports connection generation 1; the controller observes
- * hosts through the route directory, which publishes that direct generation as this
- * value, so attached lanes carry it.
- */
-private val DIRECT_GENERATION: Long = HostRouteDirectory.directGeneration(1)
 
 /**
  * The production controller's explicit New Session clone mode (#857): every mode
@@ -77,51 +51,21 @@ private val DIRECT_GENERATION: Long = HostRouteDirectory.directGeneration(1)
  * drafts are verbatim and survive mode changes, the existing checkbox intent still
  * switches modes, a held clone choice survives an owner change and blocks submit on
  * an owner that cannot honour it, an invalid or mismatched clone submit is refused,
- * and a reopened form starts at "Use existing" again. Synthetic registry/runtime
- * observations; the clone result cases also attach a real roster lane over a scripted
- * in-memory owner channel, so the owner run comes from the same live lane production
- * reads. No host, network transport, owner process, or Git is involved.
+ * and a reopened form starts at "Use existing" again. The clone result cases also
+ * attach a real roster lane over a scripted in-memory owner channel, so the owner run
+ * comes from the same live lane production reads, and render the real root screen
+ * with diagnostic messaging off. No host, network transport, owner process, or Git
+ * is involved.
  */
 @RunWith(AndroidJUnit4::class)
-class CloneWorkspaceControllerComponentTest {
-    @get:Rule val compose = createAndroidComposeRule<UiVerificationActivity>()
-
-    private var controller: ClientApplicationController? = null
-    private var platform: AndroidClientPlatform? = null
-    /** The runtime flow the controller actually reads, kept for later observation changes. */
-    private var observedRuntime: MutableStateFlow<ClientRuntimeState>? = null
+class CloneWorkspaceControllerComponentTest : WorkspaceControllerHarness() {
     private val url = "https://git.example.test/team/repo.git"
-    /** Scripted owner channels this test attached; each is closed at teardown. */
+    private val request = "clone-request-1"
+    /** Scripted owner channels this test attached; each is lost before the harness teardown. */
     private val scriptedOwners = CopyOnWriteArrayList<ScriptedOwner>()
 
-    @After fun tearDown() {
-        controller?.let { c ->
-            runCatching {
-                val field = ClientApplicationController::class.java.getDeclaredField("scope")
-                field.isAccessible = true
-                (field.get(c) as CoroutineScope).cancel()
-            }
-            runCatching { runBlocking { withTimeout(10_000) { c.runtime.close() } } }
-        }
+    @After fun loseOwners() {
         scriptedOwners.forEach { it.lose() }
-        platform?.let { p -> runCatching { compose.runOnIdle { p.close() } } }
-    }
-
-    private fun ClientApplicationController.form(): CreateSessionDialog =
-        requireNotNull(ui.value.dialogs.createSession)
-
-    private fun submitted(controller: ClientApplicationController): AcceptedCreateActivation? {
-        val field = ClientApplicationController::class.java.getDeclaredField("submittedCreate")
-        field.isAccessible = true
-        return field.get(controller) as AcceptedCreateActivation?
-    }
-
-    private fun commit(proof: UiActionProof) {
-        val mutable = proof as MutableUiActionProof
-        val epoch = mutable.beginDraw()
-        mutable.setCriticalIdentityReadable(true)
-        assertTrue(mutable.markCommitted(epoch))
-        assertTrue(proof.grantsAction())
     }
 
     private fun openOn(start: ClientApplicationController, host: HostId) {
@@ -182,12 +126,16 @@ class CloneWorkspaceControllerComponentTest {
 
     @Test fun heldCloneChoiceOnAnOlderOwnerIsRefusedNotDroppedOrDowngraded() {
         val start = start()
+        // The older owner supports mkdir, so a silent downgrade to it would be possible.
+        observe(start, ObservedState.runtime(mkdirOnC = true))
         openOn(start, ObservedState.hostA)
         compose.runOnIdle { start.intent(ClientIntent.SetCreateWorkspaceMode(CreateWorkspaceMode.CLONE)) }
         compose.runOnIdle { start.intent(ClientIntent.UpdateDraft(ClientDraft.CloneUrl(url))) }
 
         compose.runOnIdle { start.intent(ClientIntent.SelectCreateOwner(ObservedState.hostC)) }
         val held = start.form()
+        assertEquals(true, held.selectedOwner?.createWorkspaceEligible)
+        assertEquals(false, held.selectedOwner?.cloneWorkspaceEligible)
         assertEquals(CreateWorkspaceMode.CLONE, held.workspaceMode)
         assertTrue(held.showsCloneWorkspace)
         assertTrue(held.cloneWorkspaceBlocked)
@@ -250,10 +198,7 @@ class CloneWorkspaceControllerComponentTest {
         val start = start()
         openOn(start, ObservedState.hostA)
         val form = start.form()
-        val field = ClientApplicationController::class.java.getDeclaredField("busyForms")
-        field.isAccessible = true
-        @Suppress("UNCHECKED_CAST")
-        val busy = field.get(start) as MutableSet<UiActionProof>
+        val busy = busyForms(start)
         compose.runOnIdle { busy.add(form.proof) }
         compose.runOnIdle { start.intent(ClientIntent.SetCreateWorkspaceMode(CreateWorkspaceMode.CLONE)) }
         compose.runOnIdle { start.intent(ClientIntent.UpdateDraft(ClientDraft.CloneUrl(url))) }
@@ -264,15 +209,11 @@ class CloneWorkspaceControllerComponentTest {
     }
 
     /**
-     * A clone submitted through the production intent on a real attached lane whose
-     * owner run is CURRENT, so the form receipt names that run exactly as production
-     * does (#857). After "pending owner outcome" is shown the channel is lost: the
-     * lane settles the sent request as unknown on an unchanged route generation. With
-     * diagnostic messaging off (the default) the dismiss-only result still shows the
-     * destination inspection advice; the form is not labeled, no row
-     * activates, and the request is never resent. Covering New Session retires its
-     * receipt, so dismissing the result keeps the owner and drafts but requires a
-     * fresh receipt.
+     * After "pending owner outcome" is shown the channel is lost, so the lane settles
+     * the sent request as unknown on an unchanged route generation. The dismiss-only
+     * result shows the destination inspection advice; the diagnostic slot replaces
+     * only its own pending text. Covering New Session retires its receipt, so
+     * dismissing the result keeps the owner and drafts but requires a fresh receipt.
      */
     @Test fun aCloneLostAfterPendingTextShowsDefaultVisibleInspectionAdvice() {
         val start = start(consumeRuntimeEvents = true)
@@ -283,17 +224,12 @@ class CloneWorkspaceControllerComponentTest {
         owner.lose()
         awaitSettled(start, activation)
 
-        assertEquals(CloneCreateNotice.NotStarted, start.ui.value.dialogs.cloneRouteResult)
-        assertNoActivationOrResend(start, activation, owner)
+        assertDismissOnlyResult(start, activation, owner, CloneCreateNotice.NotStarted)
         assertTrue(start.ui.value.dialogs.isCovered(ClientDialogKind.CREATE_SESSION))
         assertFalse("the covered form's receipt is retired", form.proof.isCurrent)
-        assertNull(start.form().cloneNotice)
-        // The diagnostic slot still replaces only its own pending text.
         assertTrue(start.status.value.orEmpty().contains("check the destination on the host before retrying"))
 
-        render(start)
-        compose.onAllNodesWithText("the request was not retried", substring = true).assertCountEquals(1)
-        compose.onNodeWithText("finished or partial clone in the destination", substring = true).assertIsDisplayed()
+        assertRendered(start, "the request was not retried", "finished or partial clone in the destination")
         // Only the editable URL field under the result keeps the operator's own draft.
         compose.onAllNodes(hasText("example.test", substring = true) and !hasSetTextAction())
             .assertCountEquals(0)
@@ -308,13 +244,10 @@ class CloneWorkspaceControllerComponentTest {
     }
 
     /**
-     * The owner ends the roster subscription while a clone sent through the production
-     * intent is pending, and the lane stays attached on the same route generation
-     * (#857). The owner's later `clone-failed` answer still arrives on that lane, but
-     * New Session drops an owner-bound notice once no CURRENT run backs it, so the
-     * fixed failure reason and inspection advice are shown in the dismiss-only result,
-     * visible with diagnostics off, without claiming the connection changed. Nothing
-     * activates or is resent.
+     * The owner ends the roster subscription while the clone is pending and the lane
+     * stays attached on the same route generation. Its later `clone-failed` still
+     * arrives, but New Session drops an owner-bound notice once no CURRENT run backs
+     * it, so the dismiss-only result shows it without claiming the connection changed.
      */
     @Test fun aCloneSettledAfterItsRosterWentStaleOnAnAttachedLaneShowsItsResult() {
         val start = start(consumeRuntimeEvents = true)
@@ -329,14 +262,9 @@ class CloneWorkspaceControllerComponentTest {
                 it.lane == HostLanePhase.ATTACHED && it.roster.projection.state == RosterProjectionState.STALE
             } == true
         }
-        // The projection the controller reads follows the lane, as production publishes it.
-        compose.runOnIdle {
-            requireNotNull(observedRuntime).value = ObservedState.runtime(staleRosterOnA = true)
-            refresh(start)
-        }
+        observe(start, ObservedState.runtime(staleRosterOnA = true))
         assertEquals(RosterFreshness.STALE, start.ui.value.hostState(ObservedState.hostA)?.roster?.freshness)
-        // While the request is pending the busy form deliberately keeps its submitted
-        // owner binding; it is reconciled only after settlement releases the receipt.
+        // The busy form keeps its submitted owner binding until settlement releases the receipt.
         assertEquals("the busy form keeps its submitted owner run", ObservedState.runA,
             start.form().selectedOwner?.hostRunId)
 
@@ -344,57 +272,38 @@ class CloneWorkspaceControllerComponentTest {
         awaitSettled(start, activation)
 
         assertNull("the settled form no longer has a CURRENT owner run", start.form().selectedOwner?.hostRunId)
-        assertEquals(CloneCreateNotice.Failed(CloneFailureReason.TIMEOUT), start.ui.value.dialogs.cloneRouteResult)
-        assertNoActivationOrResend(start, activation, owner)
-        assertNull(start.form().cloneNotice)
-
-        render(start)
-        compose.onAllNodesWithText("Git clone timed out.", substring = true).assertCountEquals(1)
-        compose.onNodeWithText("partial files stay in the destination", substring = true).assertIsDisplayed()
+        assertDismissOnlyResult(start, activation, owner, CloneCreateNotice.Failed(CloneFailureReason.TIMEOUT))
+        assertRendered(start, "Git clone timed out.")
         compose.onAllNodesWithText("connection changed", substring = true).assertCountEquals(0)
     }
 
     /**
-     * A clone whose settlement reached the controller before its admission returned,
-     * so no pending text was ever shown (#857). The receipt is minted against the real
-     * attached lane's CURRENT owner run, as production does; the activation then takes
-     * exactly the admitted state the admission step gives it, and the lane is lost.
-     * Which of the admission continuation and the settlement runs first cannot be
-     * forced on a real lane, so the buffered settlement is handed to the production
-     * settlement entry directly, as the operation tracker does. The owner's fixed
-     * failure reason and the inspection advice are rendered with diagnostics off,
-     * while the diagnostic slot keeps the newer feedback it already showed.
+     * The settlement reaches the controller before its admission returned, so no
+     * pending text was ever shown. Which of the two runs first cannot be forced on a
+     * real lane, so the activation takes exactly the admitted state the admission step
+     * gives it and the buffered settlement enters the production settlement entry
+     * directly, as the operation tracker does. The diagnostic slot keeps its newer
+     * feedback.
      */
     @Test fun aCloneSettledBeforeAdmissionReturnedStillShowsItsResult() {
         val start = start(consumeRuntimeEvents = true)
         val owner = attachOwner(start)
-        val (activation, context) = admittedClone(start)
+        val admitted = admittedClone(start)
         compose.runOnIdle { start.report("SAVED: earlier feedback") }
         owner.lose()
         compose.waitUntil(10_000) { start.runtime.hostState(ObservedState.hostA)?.lane != HostLanePhase.ATTACHED }
 
-        compose.runOnIdle {
-            finish(start, context, settled(RosterRequestResult.OwnerResult(
-                RosterOwnerOutcome.Create(OwnerCreateFacts.CloneFailed(CloneFailureReason.GIT)))))
-            refresh(start)
-        }
+        settleCloneFailed(start, admitted, CloneFailureReason.GIT)
 
-        assertEquals(CloneCreateNotice.Failed(CloneFailureReason.GIT), start.ui.value.dialogs.cloneRouteResult)
         assertEquals("newer feedback is never overwritten", "SAVED: earlier feedback", start.status.value)
-        assertNoActivationOrResend(start, activation, owner)
-        assertNull(start.form().cloneNotice)
-
-        render(start)
-        compose.onAllNodesWithText("Git clone failed.", substring = true).assertCountEquals(1)
-        compose.onNodeWithText("partial files stay in the destination", substring = true).assertIsDisplayed()
+        assertDismissOnlyResult(start, admitted.activation, owner, CloneCreateNotice.Failed(CloneFailureReason.GIT))
+        assertRendered(start, "Git clone failed.")
     }
 
     /**
-     * A clone submitted through the production intent settles with `clone-failed` on
-     * a live, CURRENT owner run (#857). The in-form copy can sit below the form's
-     * scroll viewport on a short screen, so the fixed reason and inspection advice are
-     * also shown as the dismiss-only result outside that body, visible with
-     * diagnostics off. The drafts stay on the form; nothing is retried or activated.
+     * `clone-failed` on a live, CURRENT owner run. The in-form copy can sit below the
+     * form's scroll viewport on a short screen, so the result is also shown outside
+     * that body. The drafts stay on the form.
      */
     @Test fun aLiveRouteCloneFailureIsShownOutsideTheScrollingForm() {
         val start = start(consumeRuntimeEvents = true)
@@ -407,10 +316,8 @@ class CloneWorkspaceControllerComponentTest {
         awaitSettled(start, activation)
 
         val failed = CloneCreateNotice.Failed(CloneFailureReason.GIT)
-        assertEquals(failed, start.ui.value.dialogs.cloneRouteResult)
-        assertEquals("the exact submitted form keeps its copy", failed, start.form().cloneNotice)
+        assertDismissOnlyResult(start, activation, owner, failed, inForm = failed)
         assertEquals(form.cloneRequest, start.form().cloneRequest)
-        assertNoActivationOrResend(start, activation, owner)
 
         render(start)
         compose.onNode(hasText("Clone result") and hasAnyAncestor(isDialog())).assertIsDisplayed()
@@ -418,63 +325,41 @@ class CloneWorkspaceControllerComponentTest {
         assertSomeDisplayed(hasText("partial files stay in the destination", substring = true))
     }
 
-    /** At least one node matching [matcher] is on screen without any scrolling. */
-    private fun assertSomeDisplayed(matcher: SemanticsMatcher) {
-        val count = compose.onAllNodes(matcher).fetchSemanticsNodes().size
-        assertTrue("no node matches", count > 0)
-        val shown = (0 until count).any { index ->
-            runCatching { compose.onAllNodes(matcher)[index].assertIsDisplayed() }.isSuccess
-        }
-        assertTrue("a matching node is displayed without scrolling", shown)
-    }
-
     /**
-     * The native catalog changes while a native clone is pending on a live, CURRENT
-     * owner run (#857). The busy form keeps its exact receipt, so the settled
-     * `clone-failed` labels it and is also shown as the dismiss-only result; the next
-     * reconciliation then withdraws the native choice and with it the in-form copy,
-     * while the dismiss-only result stays. Rendered with diagnostics off.
+     * The native catalog changes while a native clone is pending. The busy form keeps
+     * its exact receipt; the next reconciliation after the settled `clone-failed`
+     * withdraws the native choice and with it the in-form copy, while the dismiss-only
+     * result stays.
      */
     @Test fun aNativeCatalogChangeNeverHidesTheCloneResult() {
         val start = start(consumeRuntimeEvents = true)
-        attachOwner(start)
+        val owner = attachOwner(start)
         val native = CreateProviderSelection.choiceOf(ObservedState.target, ObservedState.scopeA)
-        val (activation, context) = admittedClone(start, native)
+        val admitted = admittedClone(start, native)
         val busy = busyForms(start)
-        compose.runOnIdle { busy.add(context.proof()) }
-        compose.runOnIdle {
-            requireNotNull(observedRuntime).value = ObservedState.runtime(catalogEpochA = 2L)
-            refresh(start)
-        }
+        compose.runOnIdle { busy.add(admitted.proof) }
+        observe(start, ObservedState.runtime(catalogEpochA = 2L))
         assertEquals("a busy form is never rebound", native, start.form().provider)
 
-        compose.runOnIdle {
-            finish(start, context, settled(RosterRequestResult.OwnerResult(
-                RosterOwnerOutcome.Create(OwnerCreateFacts.CloneFailed(CloneFailureReason.GIT)))))
-            refresh(start)
-        }
+        settleCloneFailed(start, admitted, CloneFailureReason.GIT)
 
         assertNull("the changed catalog withdraws the native choice", start.form().provider)
-        assertNull(start.form().cloneNotice)
-        assertEquals(CloneCreateNotice.Failed(CloneFailureReason.GIT), start.ui.value.dialogs.cloneRouteResult)
-        assertNull(submitted(start))
-        assertFalse(activation.mayActivate)
-
-        render(start)
-        compose.onAllNodesWithText("Git clone failed.", substring = true).assertCountEquals(1)
-        compose.onNodeWithText("partial files stay in the destination", substring = true).assertIsDisplayed()
+        assertDismissOnlyResult(start, admitted.activation, owner, CloneCreateNotice.Failed(CloneFailureReason.GIT))
+        assertRendered(start, "Git clone failed.")
     }
 
-    private val request = "clone-request-1"
-
-    private fun settled(result: RosterRequestResult) =
-        RosterClientEvent.OperationSettled(RosterOperationKind.CREATE, request, ObservedState.runA, result)
+    /** Change the runtime projection the controller reads, as production publishes it, and project it. */
+    private fun observe(start: ClientApplicationController, state: ClientRuntimeState) = compose.runOnIdle {
+        requireNotNull(observedRuntime).value = state
+        refresh(start)
+    }
 
     /** Attach the scripted owner's APP channel and wait for its CURRENT owner run. */
     private fun attachOwner(start: ClientApplicationController): ScriptedOwner {
-        val owner = ScriptedOwner(ObservedState.runA, ObservedState.supporting).also { scriptedOwners += it }
+        val owner = ScriptedOwner(ObservedState.runA, ObservedState.supporting, ObservedState.row)
+            .also { scriptedOwners += it }
         assertEquals(HostAttachResult.Accepted,
-            start.runtime.attachHost(HostChannelBinding(ObservedState.hostA, owner, DIRECT_GENERATION)))
+            start.runtime.attachHost(HostChannelBinding(ObservedState.hostA, owner, ObservedState.generation)))
         compose.waitUntil(10_000) { start.runtime.hostState(ObservedState.hostA)?.roster?.phase == RosterClientPhase.READY }
         runBlocking { start.runtime.subscribeRoster(ObservedState.hostA) }
         compose.waitUntil(10_000) {
@@ -485,7 +370,7 @@ class CloneWorkspaceControllerComponentTest {
         return owner
     }
 
-    /** Open a clone form on owner A; its receipt must name the live CURRENT owner run. */
+    /** Open a committed clone form on owner A; its receipt must name the live CURRENT owner run. */
     private fun openClone(start: ClientApplicationController, provider: CreateProviderChoice? = null): CreateSessionDialog {
         openOn(start, ObservedState.hostA)
         provider?.let { compose.runOnIdle { start.intent(ClientIntent.SelectCreateProvider(it)) } }
@@ -518,18 +403,18 @@ class CloneWorkspaceControllerComponentTest {
         compose.runOnIdle { refresh(start) }
     }
 
+    /** A captured clone activation, its committed receipt, and the controller's private operation context. */
+    private class Admitted(val activation: AcceptedCreateActivation, val proof: UiActionProof, val context: Any)
+
     /**
      * The exact state the admission step leaves for a clone form submitted against the
      * live CURRENT owner run: the captured activation, admitted with its pending
      * create, as the controller's current submit.
      */
-    private fun admittedClone(
-        start: ClientApplicationController,
-        provider: CreateProviderChoice? = null,
-    ): Pair<AcceptedCreateActivation, OperationContextHandle> {
+    private fun admittedClone(start: ClientApplicationController, provider: CreateProviderChoice? = null): Admitted {
         val form = openClone(start, provider)
         val activation = requireNotNull(AcceptedCreateActivation.capture(
-            ObservedState.hostA, DIRECT_GENERATION, ObservedState.runA, form.workspaceDraft, form,
+            ObservedState.hostA, ObservedState.generation, ObservedState.runA, form.workspaceDraft, form,
             requireNotNull(FrozenAction.capture(form.proof)), ClientRoute.Sessions, clone = form.cloneRequest,
         ))
         activation.admitted(RosterPendingOperation(RosterOperationKind.CREATE, request, ObservedState.runA,
@@ -539,20 +424,47 @@ class CloneWorkspaceControllerComponentTest {
             field.isAccessible = true
             field.set(start, activation)
         }
-        return activation to OperationContextHandle(
-            operationContext(ObservedState.hostA, DIRECT_GENERATION, form.proof, activation), form.proof)
+        // The private OperationContext. HostId is an inline value class, so its real
+        // (private, non-synthetic) constructor takes the id's string.
+        val type = ClientApplicationController::class.java.declaredClasses.single { it.simpleName == "OperationContext" }
+        val ctor = type.declaredConstructors.single { !it.isSynthetic }
+        ctor.isAccessible = true
+        val args = arrayOfNulls<Any>(ctor.parameterTypes.size)
+        args[0] = ObservedState.hostA.value
+        args[1] = ObservedState.generation
+        args[2] = form.proof
+        args[ctor.parameterTypes.indexOfFirst { it == AcceptedCreateActivation::class.java }] = activation
+        return Admitted(activation, form.proof, ctor.newInstance(*args))
     }
 
-    /** The controller's private context, with the receipt it carries. */
-    private class OperationContextHandle(val value: Any, private val receipt: UiActionProof) {
-        fun proof(): UiActionProof = receipt
+    /** Hand an owner `clone-failed` for [admitted] to the production settlement entry, then project it. */
+    private fun settleCloneFailed(start: ClientApplicationController, admitted: Admitted, reason: CloneFailureReason) {
+        val event = RosterClientEvent.OperationSettled(RosterOperationKind.CREATE, request, ObservedState.runA,
+            RosterRequestResult.OwnerResult(RosterOwnerOutcome.Create(OwnerCreateFacts.CloneFailed(reason))))
+        val finish = ClientApplicationController::class.java.declaredMethods.single {
+            it.name == "finish" && it.parameterCount == 2
+        }
+        finish.isAccessible = true
+        compose.runOnIdle {
+            finish.invoke(start, admitted.context, event)
+            refresh(start)
+        }
     }
 
-    @Suppress("UNCHECKED_CAST")
-    private fun busyForms(start: ClientApplicationController): MutableSet<UiActionProof> {
-        val field = ClientApplicationController::class.java.getDeclaredField("busyForms")
-        field.isAccessible = true
-        return field.get(start) as MutableSet<UiActionProof>
+    /**
+     * [expected] is the dismiss-only result and [inForm] the form's own copy; the
+     * submit is retired, no row is activated, the form stays open, and nothing is resent.
+     */
+    private fun assertDismissOnlyResult(
+        start: ClientApplicationController,
+        activation: AcceptedCreateActivation,
+        owner: ScriptedOwner,
+        expected: CloneCreateNotice,
+        inForm: CloneCreateNotice? = null,
+    ) {
+        assertEquals(expected, start.ui.value.dialogs.cloneRouteResult)
+        assertEquals(inForm, start.form().cloneNotice)
+        assertNoActivationOrResend(start, activation, owner)
     }
 
     private fun assertNoActivationOrResend(
@@ -569,35 +481,25 @@ class CloneWorkspaceControllerComponentTest {
         assertTrue("never resent", owner.createRequests().size <= 1)
     }
 
-    /**
-     * The controller's private per-operation context. [HostId] is an inline value
-     * class, so its real (private, non-synthetic) constructor takes the id's string.
-     */
-    private fun operationContext(host: HostId, generation: Long, proof: UiActionProof,
-                                 created: AcceptedCreateActivation): Any {
-        val type = ClientApplicationController::class.java.declaredClasses.single { it.simpleName == "OperationContext" }
-        val ctor = type.declaredConstructors.single { !it.isSynthetic }
-        ctor.isAccessible = true
-        val parameters = ctor.parameterTypes
-        val args = arrayOfNulls<Any>(parameters.size)
-        args[0] = host.value
-        args[1] = generation
-        args[2] = proof
-        args[parameters.indexOfFirst { it == AcceptedCreateActivation::class.java }] = created
-        return ctor.newInstance(*args)
+    /** Render with diagnostics off: [reason] is on screen exactly once and [advice] is displayed. */
+    private fun assertRendered(
+        start: ClientApplicationController,
+        reason: String,
+        advice: String = "partial files stay in the destination",
+    ) {
+        render(start)
+        compose.onAllNodesWithText(reason, substring = true).assertCountEquals(1)
+        compose.onNodeWithText(advice, substring = true).assertIsDisplayed()
     }
 
-    /** The production settlement entry an accepted operation's result reaches. */
-    private fun finish(
-        controller: ClientApplicationController,
-        context: OperationContextHandle,
-        event: RosterClientEvent.OperationSettled,
-    ) {
-        val method = ClientApplicationController::class.java.declaredMethods.single {
-            it.name == "finish" && it.parameterCount == 2
+    /** At least one node matching [matcher] is on screen without any scrolling. */
+    private fun assertSomeDisplayed(matcher: SemanticsMatcher) {
+        val count = compose.onAllNodes(matcher).fetchSemanticsNodes().size
+        assertTrue("no node matches", count > 0)
+        val shown = (0 until count).any { index ->
+            runCatching { compose.onAllNodes(matcher)[index].assertIsDisplayed() }.isSuccess
         }
-        method.isAccessible = true
-        method.invoke(controller, context.value, event)
+        assertTrue("a matching node is displayed without scrolling", shown)
     }
 
     /** The real root screen with diagnostic messaging off, as shipped by default. */
@@ -617,214 +519,19 @@ class CloneWorkspaceControllerComponentTest {
         }
         compose.waitForIdle()
     }
-
-    /**
-     * Build the production controller over the synthetic observations. With
-     * [consumeRuntimeEvents] it is also started on the main thread, after those
-     * observations are installed, so its own runtime-event consumer settles every
-     * operation a real lane reports, exactly as in production.
-     */
-    private fun start(consumeRuntimeEvents: Boolean = false): ClientApplicationController {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val settings = AndroidClientStorage.settingsStore(context)
-        val pins = AndroidClientStorage.pinStore(context)
-        val identity = AndroidClientStorage.identityStore(context)
-        val presentation = AndroidClientStorage.presentationOrderStore(context)
-        val registry = HostConnectionRegistry(settings, pins, identity, { false })
-        runBlocking { withContext(Dispatchers.IO) { registry.start() } }
-        val platformCtor = AndroidClientPlatform::class.java.declaredConstructors.single {
-            it.parameterCount == 7 && !it.isSynthetic
-        }
-        platformCtor.isAccessible = true
-        val builtPlatform = platformCtor.newInstance(
-            context.applicationContext, settings, pins, identity, presentation,
-            CachedLocalNetworkAdmission(Build.VERSION.SDK_INT), registry,
-        ) as AndroidClientPlatform
-        val controllerCtor = ClientApplicationController::class.java.declaredConstructors.single {
-            it.parameterCount == 3 && !it.isSynthetic
-        }
-        controllerCtor.isAccessible = true
-        val built = controllerCtor.newInstance(
-            builtPlatform,
-            RemotePresentationOrderCoordinator(),
-            AtomicReference<ClientApplicationController.PromptStanding?>(null),
-        ) as ClientApplicationController
-        installRuntimeObservation(built.runtime, ObservedState.runtime())
-        setRegistrySnapshot(registry, ObservedState.registry())
-        compose.runOnIdle { refresh(built) }
-        if (consumeRuntimeEvents) compose.runOnIdle { built.start() }
-        controller = built
-        platform = builtPlatform
-        return built
-    }
-
-    private fun setRegistrySnapshot(registry: HostConnectionRegistry, snapshot: ConnectionRegistrySnapshot) {
-        val field = HostConnectionRegistry::class.java.getDeclaredField("_snapshot")
-        field.isAccessible = true
-        @Suppress("UNCHECKED_CAST")
-        (field.get(registry) as MutableStateFlow<ConnectionRegistrySnapshot>).value = snapshot
-    }
-
-    private fun refresh(controller: ClientApplicationController) {
-        val method = ClientApplicationController::class.java.getDeclaredMethod("refresh")
-        method.isAccessible = true
-        method.invoke(controller)
-    }
-
-    /**
-     * Publish the synthetic lane observation on the flow the controller reads, and keep it
-     * there for the whole scenario.
-     *
-     * `ClientRuntime.publishState()` rebuilds the published state from the host lanes that
-     * are actually attached, and both [ClientApplicationController.intent] and
-     * `refresh()` report terminal coverage through
-     * [ClientRuntime.setTerminalInputCoverage], which republishes on every call. So one
-     * write to the runtime's own flow is rebuilt away during the very first refresh, and
-     * the next projection honestly sees three hosts with no roster, no acknowledged
-     * capability, and no advertised catalog — the create form then offers only Pi and the
-     * native choice can never be admitted or preserved.
-     *
-     * This scenario installs no lane by contract (no transport and no owner operation),
-     * so the runtime's internal publication target is pointed at a separate flow nothing
-     * reads, and the observation above stays the only thing the controller projects. Only
-     * where the observation comes from changes: the controller still projects, mints and
-     * invalidates proofs, admits, and reconciles the provider choice through production
-     * code, and no owner, catalog, capability, proof, or timing rule is relaxed.
-     */
-    private fun installRuntimeObservation(runtime: ClientRuntime, state: ClientRuntimeState) {
-        val field = ClientRuntime::class.java.getDeclaredField("stateFlow")
-        field.isAccessible = true
-        @Suppress("UNCHECKED_CAST")
-        val published = field.get(runtime) as MutableStateFlow<ClientRuntimeState>
-        // `ClientRuntime.state` is this same object, and it is what the controller reads.
-        published.value = state
-        observedRuntime = published
-        // Production republishes land here instead, and nothing reads this one.
-        field.set(runtime, MutableStateFlow(state))
-    }
-
-    private object ObservedState {
-        /** An owner that acknowledged clone beside mkdir and both create lanes. */
-        val hostA = HostId.parse("clone-controller-a")
-        /** An older owner: mkdir and Pi create, but it has never heard of clone. */
-        val hostC = HostId.parse("clone-controller-c")
-        /** A native-only owner that acknowledged clone. */
-        val hostE = HostId.parse("clone-controller-e")
-        val runA = "11111111-1111-4111-8111-111111111111"
-        val runC = "33333333-3333-4333-8333-333333333333"
-        val runE = "55555555-5555-4555-8555-555555555555"
-        val target = NativeCliTarget("claude", NativeCliBackend.CLAUDE, "Claude default")
-        val codex = NativeCliTarget("codex", NativeCliBackend.CODEX, "Codex default")
-        val scopeA = NativeCatalogScope(runA, 1L, 1L)
-        val scopeE = NativeCatalogScope(runE, 1L, 1L)
-        val supporting = listOf(
-            RosterWire.CLOSE_CAPABILITY,
-            RosterWire.CREATE_CAPABILITY,
-            RosterWire.NATIVE_CAPABILITY,
-            RosterWire.NATIVE_NAME_CAPABILITY,
-            RosterWire.NATIVE_AVAILABILITY_CAPABILITY,
-            RosterWire.CREATE_WORKSPACE_CAPABILITY,
-            RosterWire.CLONE_WORKSPACE_CAPABILITY,
-        )
-        val legacyPi = listOf(
-            RosterWire.CLOSE_CAPABILITY, RosterWire.CREATE_CAPABILITY, RosterWire.CREATE_WORKSPACE_CAPABILITY,
-        )
-        val nativeOnly = supporting - RosterWire.CREATE_CAPABILITY
-
-        fun registry() = ConnectionRegistrySnapshot(
-            generation = 1,
-            settingsGeneration = 1,
-            foreground = true,
-            autoReconnectEnabled = false,
-            viewerRemoteInputEnabled = false,
-            identity = DeviceIdentityObservation.NeverInitialized,
-            storage = StorageObservation(StorageHandleState(available = true), StorageHandleState(available = true)),
-            hosts = listOf(hostA, hostC, hostE).mapIndexed { index, hostId ->
-                HostConnectionSnapshot(
-                    hostId, Endpoint("clone-controller-$index.invalid", 8443), "Clone owner $index",
-                    HostConnectionPhase.CONNECTED, HostConnectionReason.NONE,
-                    generation = 1, previouslyConnected = true, reconnectSuppressed = false,
-                    autoEligible = false, peerFingerprint = null,
-                )
-            },
-            pendingConsents = emptyList(),
-            notice = null,
-        )
-
-        fun runtime(staleRosterOnA: Boolean = false, catalogEpochA: Long = 1L) = ClientRuntimeState(
-            hosts = listOf(
-                HostRuntimeState(hostA, DIRECT_GENERATION, HostLanePhase.ATTACHED,
-                    roster(hostA, runA, NativeCatalogScope(runA, 1L, catalogEpochA), listOf(target), supporting,
-                        stale = staleRosterOnA)),
-                HostRuntimeState(hostC, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(hostC, runC, null, emptyList(), legacyPi)),
-                HostRuntimeState(hostE, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(
-                    hostE, runE, scopeE, listOf(target, codex), nativeOnly,
-                )),
-            ),
-            selection = null,
-            pendingSelection = null,
-            rememberedTarget = null,
-            restoreArmed = false,
-            visibility = VisibilitySnapshot(appForeground = true, terminalInputCovered = true),
-            viewport = null,
-            inputPolicy = io.github.rfairburn.pireviewgate.core.client.content.ContentInputPolicy(false, 0),
-            terminalInputAdmissionOpen = false,
-            closed = false,
-        )
-
-        private fun roster(
-            hostId: HostId,
-            run: String,
-            scope: NativeCatalogScope?,
-            targets: List<NativeCliTarget>,
-            capabilities: List<String>,
-            stale: Boolean = false,
-        ): RosterClientState = RosterClientState(
-            hostId = hostId.value,
-            generation = 1,
-            // A stale roster is an ended subscription on a still-negotiated lane.
-            phase = if (stale) RosterClientPhase.READY else RosterClientPhase.SUBSCRIBED,
-            projection = RosterProjection(
-                state = if (stale) RosterProjectionState.STALE else RosterProjectionState.CURRENT,
-                rows = listOf(RemoteSessionMetadata(
-                    id = "workspace-row",
-                    label = "Synthetic row",
-                    workspace = "/synthetic/existing",
-                    lifecycle = RosterLifecycle.ALIVE,
-                    hasLiveProcess = true,
-                    inputSurface = false,
-                )),
-                hostRunId = run,
-                revision = 1L,
-                subscriptionId = if (stale) null else "synthetic-clone-$run",
-                reason = if (stale) RosterStalenessReason.SOURCE_UNAVAILABLE else null,
-                nativeCliTargets = targets,
-                nativeCatalogScope = scope,
-            ),
-            subscriptionId = if (stale) null else "synthetic-clone-$run",
-            subscriptionRunId = if (stale) null else run,
-            capabilities = capabilities,
-            savedPolicy = null,
-            savedOwnership = null,
-            pending = emptyList(),
-            inFlightTransfer = null,
-            retiringSubscriptionId = null,
-            stopRequested = false,
-            createSequence = 0,
-            renameSequence = 0,
-            savedSequence = 0,
-            armedCloseConfirmationRows = emptyList(),
-        )
-    }
 }
 
 /**
  * A scripted owner on one in-memory APP-lane channel: it acknowledges the offered
- * capabilities it supports, publishes one CURRENT snapshot for [run] on subscribe,
- * confirms an unsubscribe, records every frame it is sent, and answers a create only
- * when the test says so. [lose] ends the channel the way a lost route does.
+ * capabilities it supports, publishes one CURRENT snapshot of [row] for [run] on
+ * subscribe, confirms an unsubscribe, records every frame it is sent, and answers a
+ * create only when the test says so. [lose] ends the channel the way a lost route does.
  */
-private class ScriptedOwner(private val run: String, private val supported: List<String>) : PeerByteChannel {
+private class ScriptedOwner(
+    private val run: String,
+    private val supported: List<String>,
+    private val row: RemoteSessionMetadata,
+) : PeerByteChannel {
     override val peerKey: PeerKey = PeerKey.fromSpkiDer(
         KeyPairGenerator.getInstance("EC").apply { initialize(256) }.generateKeyPair().public.encoded,
     )
@@ -873,14 +580,6 @@ private class ScriptedOwner(private val run: String, private val supported: List
     }
 
     private fun snapshot(id: String) {
-        val row = RemoteSessionMetadata(
-            id = "workspace-row",
-            label = "Synthetic row",
-            workspace = "/synthetic/existing",
-            lifecycle = RosterLifecycle.ALIVE,
-            hasLiveProcess = true,
-            inputSurface = false,
-        )
         deliver(RosterFrame.SnapshotBegin(subscriptionId = id, transferId = "transfer-1", hostRunId = run,
             revision = 1L, totalRows = 1L, pageCount = 1L))
         deliver(RosterFrame.SnapshotPage(subscriptionId = id, transferId = "transfer-1", pageIndex = 0L, rows = listOf(row)))

@@ -97,42 +97,31 @@ export type OwnerSessionSpawnHandler = (
 
 /**
  * Capture one outbound prompted spawn from its OWN data descriptors, without
- * running any request getter: an accessor-backed field, an inherited or
- * non-enumerable `createWorkspace`, an explicit `undefined`, or an invalid
- * creation value is refused (`null`) rather than read, dropped, or downgraded.
- * The creation choice is read exactly once and that same immutable value is
- * both returned and placed in the payload; only an explicit `false` is omitted,
- * so a noncreating payload keeps the caller's key order and exact legacy bytes.
- * With `routed`, the local `hostId` handle is returned separately and never
- * enters the payload.
+ * running any request getter or proxy trap. The creation choice is read once by
+ * {@link readOwnerCreationField}; an explicit `undefined` or any accessor field is
+ * refused (`null`), never read, dropped, or downgraded. Only an explicit `false`
+ * is omitted, so a noncreating payload keeps the caller's key order and exact
+ * legacy bytes. With `routed`, the local `hostId` handle is returned separately
+ * and never enters the payload.
  */
 export function captureOwnerSessionSpawn(value: unknown, routed = false): {
 	readonly payload: OwnerSessionSpawnRequest;
 	readonly hostId: unknown;
 	readonly creation: true | WorkspaceClone | undefined;
 } | null {
+	const read = readOwnerCreationField(value);
+	if (read === null) return null;
 	try {
-		if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-		// Refuses proxies and an inherited field before any descriptor enumeration.
-		if (ownCreationDescriptor(value) === null) return null;
-		const fields = Object.getOwnPropertyDescriptors(value);
 		const entries: [string, unknown][] = [];
 		let hostId: unknown;
-		let creation: true | WorkspaceClone | undefined;
-		for (const [key, field] of Object.entries(fields)) {
-			if (!field.enumerable) {
-				if (key === "createWorkspace") return null;
-				continue;
-			}
+		for (const [key, field] of Object.entries(Object.getOwnPropertyDescriptors(value as object))) {
+			if (!field.enumerable) continue;
 			if (!("value" in field)) return null;
 			if (routed && key === "hostId") {
 				hostId = field.value;
 			} else if (key === "createWorkspace") {
 				if (field.value === undefined) return null;
-				const parsed = readOwnerWorkspaceCreation(field.value);
-				if (parsed === null) return null;
-				creation = parsed;
-				if (creation !== undefined) entries.push([key, creation]);
+				if (read.creation !== undefined) entries.push([key, read.creation]);
 			} else {
 				entries.push([key, field.value]);
 			}
@@ -140,9 +129,7 @@ export function captureOwnerSessionSpawn(value: unknown, routed = false): {
 		// Built with data-property semantics only; the closed key check refuses any
 		// extra key (including `__proto__`) before the payload is ever used.
 		const payload = Object.fromEntries(entries);
-		return isCapturedSpawnPayload(payload)
-			? { payload: Object.freeze(payload), hostId, creation }
-			: null;
+		return isCapturedSpawnPayload(payload) ? { payload: Object.freeze(payload), hostId, creation: read.creation } : null;
 	} catch {
 		return null;
 	}
@@ -150,26 +137,18 @@ export function captureOwnerSessionSpawn(value: unknown, routed = false): {
 
 /**
  * Share the exact local prompt/title/workspace validation, not its IPC schema.
- * The value is read only through {@link captureOwnerSessionSpawn}: no request
- * getter or proxy trap runs, and an accessor-backed, inherited, or
- * non-enumerable `createWorkspace` is refused rather than treated as absent.
+ * The value is read only through {@link captureOwnerSessionSpawn}.
  */
 export function isOwnerSessionSpawnRequest(value: unknown): value is OwnerSessionSpawnRequest {
 	return captureOwnerSessionSpawn(value) !== null;
 }
 
-/**
- * The closed key set and primitive field checks for a payload that
- * {@link captureOwnerSessionSpawn} already rebuilt from own data descriptors
- * (a plain, non-proxy object with data properties only).
- */
+/** The closed key set and primitive checks for a payload rebuilt by {@link captureOwnerSessionSpawn}. */
 function isCapturedSpawnPayload(record: Record<string, unknown>): record is OwnerSessionSpawnRequest {
 	const keys = Object.keys(record);
-	const hasCreateWorkspace = keys.includes("createWorkspace");
-	if (keys.length !== (hasCreateWorkspace ? 6 : 5)
+	if (keys.length !== (keys.includes("createWorkspace") ? 6 : 5)
 		|| !["hostRunId", "kind", "workspace", "title", "prompt"].every(key => keys.includes(key))
 		|| !isFactIdentifier(record.hostRunId) || !isSessionBackend(record.kind)) return false;
-	if (hasCreateWorkspace && !isOwnerWorkspaceCreation(record.createWorkspace)) return false;
 	try {
 		parseSessionSpawnInput({ workspace: record.workspace, title: record.title, prompt: record.prompt });
 		return true;
@@ -179,62 +158,47 @@ function isCapturedSpawnPayload(record: Record<string, unknown>): record is Owne
 }
 
 /**
- * True for an exact boolean or one strictly valid clone request. A clone request is
- * never trimmed or repaired; anything else is not a representable creation choice.
+ * Read a request's optional `createWorkspace` field exactly once, without running
+ * caller code. Absent everywhere is the existing-workspace request; an own
+ * enumerable data property is parsed by the shared {@link parseWorkspaceCreation}
+ * into `true` or a frozen clone copy (`false` is the legacy request). A proxy, an
+ * inherited, accessor, or non-enumerable field (which a copy could drop or a later
+ * read could change), or an invalid value is `null`: refused, never downgraded.
  */
-export function isOwnerWorkspaceCreation(value: unknown): value is WorkspaceCreation {
-	if (typeof value === "boolean") return true;
-	// The same reader transport admission uses, so the guard never disagrees with it.
-	const creation = readOwnerWorkspaceCreation(value);
-	return creation !== null && creation !== undefined;
-}
-
-/**
- * Read one optional creation field exactly once into its owned immutable form:
- * `undefined` (existing workspace only), `true` (recursive mkdir/reuse), or a frozen
- * copy of the exact clone. `null` means the value is not representable; it is never
- * downgraded to a plain or mkdir create.
- */
-export function readOwnerWorkspaceCreation(value: unknown): true | WorkspaceClone | undefined | null {
+export function readOwnerCreationField(value: unknown): { readonly creation: true | WorkspaceClone | undefined } | null {
 	try {
-		// A proxy's traps are caller code: refuse one at either clone level before
-		// the strict parser enumerates its keys.
-		if (isProxy(value)) return null;
-		if (typeof value === "object" && value !== null) {
-			const clone = Object.getOwnPropertyDescriptor(value, "clone");
-			const body: unknown = clone !== undefined && Object.hasOwn(clone, "value") ? clone.value : undefined;
-			// A proxied clone body is refused, and Git's default ref is valid only when
-			// the caller truly supplied no branch: an inherited one is never dropped.
-			if (typeof body === "object" && body !== null
-				&& ownOptionalDescriptor(body, "branch") === null) return null;
-		}
-		return parseWorkspaceCreation(value);
+		if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+		const descriptor = ownDescriptor(value, "createWorkspace");
+		if (descriptor === undefined) return { creation: undefined };
+		if (descriptor === null || descriptor.enumerable !== true || !("value" in descriptor)) return null;
+		// The parser reads own keys only: refuse a proxy at either clone level (its
+		// traps are caller code) and an inherited branch (Git's default ref would
+		// silently replace it).
+		const creation: unknown = descriptor.value;
+		if (isProxy(creation)) return null;
+		const body: unknown = typeof creation === "object" && creation !== null
+			? Object.getOwnPropertyDescriptor(creation, "clone")?.value
+			: undefined;
+		if (typeof body === "object" && body !== null && ownDescriptor(body, "branch") === null) return null;
+		return { creation: parseWorkspaceCreation(creation) };
 	} catch {
 		return null;
 	}
 }
 
 /**
- * Find a request's own `createWorkspace` descriptor WITHOUT running caller code:
- * no `in` test, no property get, and no proxy trap. A proxy anywhere on the
- * object or its prototype chain is refused (`null`), as is a field found only on
- * the chain (a copy would drop it). `descriptor: undefined` means the field is
- * absent everywhere, which is the existing-workspace request.
+ * One optional field's own descriptor, found without an `in` test, a property get,
+ * or a proxy trap: `undefined` when it is absent everywhere, and `null` for a
+ * proxy anywhere on the chain or a field found only on the chain.
  */
-export function ownCreationDescriptor(value: object): { readonly descriptor: PropertyDescriptor | undefined } | null {
-	return ownOptionalDescriptor(value, "createWorkspace");
-}
-
-/** The same no-caller-code descriptor walk for any optional own field. */
-function ownOptionalDescriptor(value: object, key: string): { readonly descriptor: PropertyDescriptor | undefined } | null {
+function ownDescriptor(value: object, key: string): PropertyDescriptor | undefined | null {
 	if (isProxy(value)) return null;
 	const own = Object.getOwnPropertyDescriptor(value, key);
-	if (own !== undefined) return { descriptor: own };
+	if (own !== undefined) return own;
 	for (let proto: object | null = Object.getPrototypeOf(value); proto !== null; proto = Object.getPrototypeOf(proto)) {
-		if (isProxy(proto)) return null;
-		if (Object.getOwnPropertyDescriptor(proto, key) !== undefined) return null;
+		if (isProxy(proto) || Object.getOwnPropertyDescriptor(proto, key) !== undefined) return null;
 	}
-	return { descriptor: undefined };
+	return undefined;
 }
 
 /** One owner-routed create of one blank child in exactly one owner run. */
@@ -364,26 +328,6 @@ export function isOwnerCreateFacts(value: unknown): value is OwnerCreateFacts {
 	return copyOwnerCreateFacts(value) !== null;
 }
 
-/**
- * Read a request's optional `createWorkspace` field exactly once. Absent anywhere
- * on the object is the existing-workspace request; an own enumerable data property
- * is parsed into owned immutable data. An inherited, accessor, or non-enumerable
- * field — which a copy could silently drop or a later read could change — and an
- * invalid value are `null`, so the request is refused rather than downgraded.
- */
-export function readOwnerCreationField(value: object): { readonly creation: true | WorkspaceClone | undefined } | null {
-	try {
-		const found = ownCreationDescriptor(value);
-		if (found === null) return null;
-		const descriptor = found.descriptor;
-		if (descriptor === undefined) return { creation: undefined };
-		if (descriptor.enumerable !== true || !("value" in descriptor)) return null;
-		const creation = readOwnerWorkspaceCreation(descriptor.value);
-		return creation === null ? null : { creation };
-	} catch {
-		return null;
-	}
-}
 
 /**
  * The metadata lane's fixed opaque-identifier shape, mirrored here so a fact this

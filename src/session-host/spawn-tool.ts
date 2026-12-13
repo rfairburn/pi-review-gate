@@ -9,7 +9,7 @@ import {
   type SessionSpawnInput,
   type SessionSpawnOutcome,
 } from "./protocol";
-import { CLONE_BRANCH_MAX_BYTES, CLONE_URL_MAX_BYTES, cloneFailureNotice, isWorkspaceClone, parseWorkspaceCreation, type WorkspaceClone } from "./workspace-creation";
+import { CLONE_BRANCH_MAX_BYTES, CLONE_URL_MAX_BYTES, cloneFailureNotice, parseWorkspaceCreation } from "./workspace-creation";
 import { MAX_PEER_DESTINATION_ID_CHARS } from "./peer-destination-id";
 import { SESSION_BACKENDS, isSessionBackend } from "./session-backend";
 import { hasSessionHostsInspection, type SessionHostSpawnCapability } from "./spawn-capability";
@@ -58,24 +58,12 @@ export function parseSessionSpawnInput(value: unknown): SessionSpawnInput {
   if (hasKind && !isSessionBackend(value.kind)) {
     throw new Error(`SessionSpawn kind must be one of ${SESSION_BACKENDS.join(", ")}.`);
   }
-  // The one canonical creation contract: booleans keep their meaning; an explicit
-  // clone is admitted only exactly (strict shape and content), copied immutably,
-  // and never trimmed, defaulted, or downgraded to `true`.
-  let createWorkspace: true | WorkspaceClone | undefined;
-  if (Object.hasOwn(value, "createWorkspace")) {
-    // Refuse a computed or hidden choice. Checking and then re-reading an
-    // accessor could turn a clone into an ordinary launch.
-    const choice = Object.getOwnPropertyDescriptor(value, "createWorkspace");
-    const input: unknown = choice?.enumerable ? choice.value : undefined;
-    try {
-      createWorkspace = parseWorkspaceCreation(input);
-    } catch {
-      createWorkspace = undefined;
-    }
-    if (createWorkspace === undefined && input !== false) {
-      throw new Error("SessionSpawn createWorkspace must be a boolean or exactly {\"clone\":{\"url\":string,\"branch\"?:string}} with an HTTPS or SSH repository URL (no inline credentials, local paths, helpers, or options) and an optional well-formed branch or tag name.");
-    }
+  // Read the explicit choice once. Accessors and hidden fields cannot silently drop a clone.
+  const choice = Object.getOwnPropertyDescriptor(value, "createWorkspace");
+  if (choice && (!choice.enumerable || choice.value === undefined)) {
+    throw new Error("SessionSpawn createWorkspace must be a boolean or an explicit clone.");
   }
+  const createWorkspace = parseWorkspaceCreation(choice?.value);
   return {
     workspace,
     title,
@@ -97,11 +85,7 @@ export interface SessionSpawnToolSchemaOptions {
    * the optional `createWorkspace` property. Absent: the schema is unchanged.
    */
   readonly createWorkspace?: boolean;
-  /**
-   * True only with an actual declared routed clone capability beside
-   * {@link createWorkspace} (issue #857); widens `createWorkspace` to also admit
-   * an explicit clone request. Absent: the schema is unchanged.
-   */
+  /** Extends createWorkspace only when the owner advertises clone support. */
   readonly cloneWorkspace?: boolean;
   /** When the title-space snapshot was taken; see {@link SessionSpawnTitleSnapshot}. */
   readonly titleSnapshot?: SessionSpawnTitleSnapshot;
@@ -118,11 +102,16 @@ export type SessionSpawnTitleSnapshot = "child-launch" | "host-startup";
 
 /** Truthful wording for the optional destination workspace creation. */
 export const SESSION_SPAWN_CREATE_WORKSPACE_GUIDANCE =
-  "Set createWorkspace to true only when the workspace directory may not exist yet: the destination host then creates it, and any missing parent directories, like a recursive mkdir before launching the child normally; an existing directory is reused unchanged. It never creates worktrees, clones, or branches, never changes permissions, and directories it created are not removed if the launch then fails. Omit it (or pass false) to require an existing workspace.";
+  "Omit createWorkspace or pass false to require an existing directory. Set it to true for recursive mkdir. "
+  + "This reuses existing directories unchanged and never creates worktrees, clones, or branches. "
+  + "New directories are not removed if the launch then fails.";
 
 /** Truthful wording for the optional explicit clone request (issue #857), shown only with declared clone support. */
 export const SESSION_SPAWN_CLONE_WORKSPACE_GUIDANCE =
-  "To clone a Git repository instead, set createWorkspace to exactly {\"clone\":{\"url\":\"<repository URL>\"}}, optionally adding \"branch\" with a branch or tag name (omitted means the repository's default branch). The destination host creates any missing parent directories and clones into the exact workspace directory, which must be new or empty. Only HTTPS and SSH URLs (including user@host:path) are accepted, without inline credentials, local paths, transport helpers, or extra Git options; values are used exactly as given. If the clone fails, times out, or is cancelled, no child is launched, the result names a fixed reason, and remaining files are left in place. A finished checkout is kept even if the launch then fails. Inspect the destination before retrying.";
+  'To clone into a new or empty workspace, set createWorkspace to {"clone":{"url":"<HTTPS or SSH URL>","branch":"<optional branch or tag>"}}. '
+  + 'Omit branch for the default. SSH includes user@host:path. Use host credentials, never inline secrets. '
+  + 'The host creates missing parents and runs Git at the exact destination. Failure, timeout or cancellation prevents launch. '
+  + 'Inspect files left by Git or a completed clone before retrying.';
 
 /**
  * Truthful routed prompt-delivery wording: a Pi child is unchanged, while a
@@ -135,6 +124,13 @@ export const SESSION_SPAWN_ROUTED_PROMPT_DELIVERY =
 /** Static SessionHosts pointer used only when the actual inspection capability exists. */
 export const SESSION_SPAWN_DISCOVERY_GUIDANCE =
   "Omit host for this session's own host; omit kind for Pi. Use SessionHosts for paired host ids and authorized relay destinations, their display labels, and current kind observations. Labels may repeat, so pass the listed id, not the label, as host.";
+
+function workspaceRequirement({ routing, createWorkspace, cloneWorkspace }: SessionSpawnToolSchemaOptions): string {
+  if (!routing || !createWorkspace) return "The workspace directory must already exist.";
+  return cloneWorkspace
+    ? "Use an existing directory by default. Set createWorkspace to true to create a directory or supply a clone object to check out a repository."
+    : "The workspace directory must already exist unless createWorkspace is true.";
+}
 
 export function sessionSpawnToolSchema(
   titleColumns: number,
@@ -152,11 +148,7 @@ export function sessionSpawnToolSchema(
         type: "string",
         minLength: 1,
         maxLength: MAX_SESSION_SPAWN_WORKSPACE_BYTES,
-        description: options.createWorkspace === true && options.cloneWorkspace === true
-          ? "Workspace directory for the new independent sidebar child. It must already exist unless createWorkspace is true or an explicit clone request. The host never creates a worktree or branch, and clones only on an explicit createWorkspace clone request."
-          : options.createWorkspace === true
-          ? "Workspace directory for the new independent sidebar child. It must already exist unless createWorkspace is true. The host never creates a worktree, clone, or branch."
-          : "Existing workspace directory for the new independent sidebar child. The host never creates a worktree, clone, or branch.",
+        description: workspaceRequirement(options),
       },
       title: {
         type: "string",
@@ -188,41 +180,22 @@ export function sessionSpawnToolSchema(
           enum: [...SESSION_BACKENDS],
           description: "Optional backend for the new child: pi, claude, or codex. Omit it for pi. If the requested backend cannot be started on the selected host, the spawn is refused; it never falls back to a Pi child.",
         },
-        ...(options.createWorkspace === true && options.cloneWorkspace === true ? {
-          createWorkspace: {
-            anyOf: [
-              { type: "boolean" },
-              {
-                type: "object",
-                additionalProperties: false,
-                required: ["clone"],
-                properties: {
-                  clone: {
-                    type: "object",
-                    additionalProperties: false,
-                    required: ["url"],
-                    properties: {
-                      url: {
-                        type: "string",
-                        minLength: 1,
-                        maxLength: CLONE_URL_MAX_BYTES,
-                        description: "HTTPS or SSH repository URL, used exactly as given.",
-                      },
-                      branch: {
-                        type: "string",
-                        minLength: 1,
-                        maxLength: CLONE_BRANCH_MAX_BYTES,
-                        description: "Optional branch or tag to check out; omit it for the repository's default branch.",
-                      },
-                    },
+        ...(options.createWorkspace === true ? {
+          createWorkspace: options.cloneWorkspace === true ? {
+            anyOf: [{ type: "boolean" }, {
+              type: "object", additionalProperties: false, required: ["clone"],
+              properties: {
+                clone: {
+                  type: "object", additionalProperties: false, required: ["url"],
+                  properties: {
+                    url: { type: "string", minLength: 1, maxLength: CLONE_URL_MAX_BYTES, description: "HTTPS or SSH repository URL." },
+                    branch: { type: "string", minLength: 1, maxLength: CLONE_BRANCH_MAX_BYTES, description: "Branch or tag. Omit for Git’s default." },
                   },
                 },
               },
-            ],
-            description: `Optional. ${SESSION_SPAWN_CREATE_WORKSPACE_GUIDANCE} ${SESSION_SPAWN_CLONE_WORKSPACE_GUIDANCE} If the selected host cannot honor either request, the spawn is refused rather than started without it.`,
-          },
-        } : options.createWorkspace === true ? {
-          createWorkspace: {
+            }],
+            description: `Optional. ${SESSION_SPAWN_CREATE_WORKSPACE_GUIDANCE} ${SESSION_SPAWN_CLONE_WORKSPACE_GUIDANCE}`,
+          } : {
             type: "boolean",
             description: `Optional. ${SESSION_SPAWN_CREATE_WORKSPACE_GUIDANCE} If the selected host cannot honor it, the spawn is refused rather than started without it.`,
           },
@@ -297,36 +270,23 @@ export function sessionSpawnToolMetadata(facts: SessionSpawnToolFacts | undefine
   // Clone extends creation: advertised only beside the declared creation capability.
   const cloneWorkspace = createWorkspace && facts.cloneWorkspace === true;
   const hostStartup = facts.titleSnapshot === "host-startup";
+  const workspace = workspaceRequirement({ routing, createWorkspace, cloneWorkspace });
   return Object.freeze({
     name: SESSION_SPAWN_TOOL_NAME,
     label: SESSION_SPAWN_TOOL_NAME,
     description:
-      (cloneWorkspace
-        ? "Create a fresh independent sidebar child (a Pi child on this session's own host unless the optional host or kind selects another host or session kind) using an existing workspace (or one the destination host creates when createWorkspace is true, or clones into when createWorkspace is an explicit clone request), a friendly title, and an exact initial request. "
-        : createWorkspace
-        ? "Create a fresh independent sidebar child (a Pi child on this session's own host unless the optional host or kind selects another host or session kind) using an existing workspace (or one the destination host creates when createWorkspace is true), a friendly title, and an exact initial request. "
-        : routing
-        ? "Create a fresh independent sidebar child (a Pi child on this session's own host unless the optional host or kind selects another host or session kind) using an existing workspace, a friendly title, and an exact initial request. "
-        : "Create a fresh independent native Pi child in the session-host sidebar using an existing workspace, a friendly title, and an exact initial prompt. ") +
-      (cloneWorkspace
-        ? "The host does not create worktrees or branches and clones only on an explicit clone request, and the new child starts in the background without changing selection, focus, or sidebar visibility. "
-        : "The host does not create worktrees, clones, or branches, and the new child starts in the background without changing selection, focus, or sidebar visibility. ") +
+      (routing
+        ? "Create a fresh independent sidebar child (a Pi child on this session's own host unless the optional host or kind selects another host or session kind). "
+        : "Create a fresh independent native Pi child in the session-host sidebar. ") +
+      workspace + " The child starts in the background without changing selection, focus, or sidebar visibility. " +
       (hostStartup
         ? `The visible-layout sidebar title-space snapshot at host startup was ${titleColumns} terminal columns; this is`
         : `The visible-layout sidebar title-space snapshot at child launch is ${titleColumns} terminal columns; this is`) +
       ` an optimal/soft target, not a title limit or truncation guarantee, and can change after terminal resize. ` +
       "A successful result confirms child launch only, not that its prompt has completed.",
-    promptSnippet: cloneWorkspace
-      ? "Use SessionSpawn only to add a fresh independent session-host sidebar child. Supply a workspace (existing, created as a plain directory when createWorkspace is true, or cloned into when createWorkspace is an explicit clone request), friendly title, and exact initial prompt; no worktree, branch, focus change, or prompt-completion claim is involved."
-      : createWorkspace
-      ? "Use SessionSpawn only to add a fresh independent session-host sidebar child. Supply a workspace (existing, or created as a plain directory when createWorkspace is true), friendly title, and exact initial prompt; no worktree, clone, branch, focus change, or prompt-completion claim is involved."
-      : "Use SessionSpawn only to add a fresh independent session-host sidebar child. Supply an existing workspace, friendly title, and exact initial prompt; no worktree, clone, branch, focus change, or prompt-completion claim is involved.",
+    promptSnippet: "Add an independent sidebar child with a workspace, friendly title and exact initial prompt.",
     promptGuidelines: Object.freeze([
-      cloneWorkspace
-        ? "The requested workspace must already exist unless createWorkspace is true or an explicit clone request. SessionSpawn never creates worktrees or branches, and clones only on an explicit clone request."
-        : createWorkspace
-        ? "The requested workspace must already exist unless createWorkspace is true. SessionSpawn never creates worktrees, clones, or branches."
-        : "The requested workspace must already exist. SessionSpawn never creates worktrees, clones, or branches.",
+      workspace,
       routing
         ? "Pass the title and prompt as requested. A title-length recommendation is soft guidance only; long titles are accepted within the transport safety bound, and the host does not clip or shorten them to fit. Each child kind's normal title persistence may normalize surrounding whitespace."
         : "Pass the title and prompt as requested. A title-length recommendation is soft guidance only; long titles are accepted within the transport safety bound, and the host does not clip or shorten them to fit. Pi's native title persistence may normalize surrounding whitespace.",
@@ -341,10 +301,7 @@ export function sessionSpawnToolMetadata(facts: SessionSpawnToolFacts | undefine
     ]),
     executionMode: "sequential",
     parameters: sessionSpawnToolSchema(titleColumns, {
-      routing,
-      discovery,
-      ...(createWorkspace ? { createWorkspace: true } : {}),
-      ...(cloneWorkspace ? { cloneWorkspace: true } : {}),
+      routing, discovery, createWorkspace, cloneWorkspace,
       ...(hostStartup ? { titleSnapshot: "host-startup" as const } : {}),
     }),
   });
@@ -359,16 +316,14 @@ export function sessionSpawnToolDefinition(
 ): SessionSpawnToolDefinition | undefined {
   if (!capability) return undefined;
   const routing = capability.routing === true;
-  const metadata = sessionSpawnToolMetadata({
-    titleColumns: capability.titleColumns,
-    routing,
-    inspection: hasSessionHostsInspection(capability),
-    createWorkspace: capability.createWorkspace === true,
-    cloneWorkspace: capability.cloneWorkspace === true,
-  });
-  if (metadata === undefined) return undefined;
   const createWorkspace = routing && capability.createWorkspace === true;
   const cloneWorkspace = createWorkspace && capability.cloneWorkspace === true;
+  const metadata = sessionSpawnToolMetadata({
+    titleColumns: capability.titleColumns,
+    inspection: hasSessionHostsInspection(capability),
+    routing, createWorkspace, cloneWorkspace,
+  });
+  if (metadata === undefined) return undefined;
   return Object.freeze({
     ...metadata,
     execute: async (params: unknown, signal?: AbortSignal) => {
@@ -377,7 +332,7 @@ export function sessionSpawnToolDefinition(
         // Never drop explicit selectors and launch a local Pi child instead.
         throw new Error("SessionSpawn host/kind routing is not available in this session, so nothing was started. Omit host and kind to start a Pi child on this session's own host.");
       }
-      const clone = isWorkspaceClone(input.createWorkspace);
+      const clone = typeof input.createWorkspace === "object";
       if (clone && !cloneWorkspace) {
         // Never downgrade a clone to a plain directory or drop it.
         throw new Error("SessionSpawn createWorkspace clone is not available in this session, so nothing was started. Clone the repository first and pass its existing workspace, or omit createWorkspace.");
@@ -387,7 +342,7 @@ export function sessionSpawnToolDefinition(
         throw new Error("SessionSpawn createWorkspace is not available in this session, so nothing was started. Create the workspace first, or omit createWorkspace to use an existing workspace.");
       }
       const outcome = await capability.spawn(input, signal);
-      return sessionSpawnResult(outcome, clone ? { clone: true } : {});
+      return sessionSpawnResult(outcome, { clone });
     },
   });
 }
@@ -414,26 +369,17 @@ export function registerSessionSpawnTool(
   return true;
 }
 
-/** Options for {@link sessionSpawnResult}. */
-export interface SessionSpawnResultOptions {
-  /** True only when the outcome answers an explicit clone request (issue #857). */
-  readonly clone?: boolean;
-}
-
 export function sessionSpawnResult(
   outcomeValue: SessionSpawnOutcome,
-  options: SessionSpawnResultOptions = {},
+  { clone = false }: { clone?: boolean } = {},
 ): Record<string, unknown> {
-  const clone = options.clone === true;
-  // Only an exactly admitted outcome is described: a clone reason only for a
-  // clone request (otherwise the plain definite failure), anything else unknown.
   const outcome = parseSessionSpawnOutcome(outcomeValue, { clone }) ?? "unknown";
   const cloneFailure = sessionSpawnCloneFailure(outcome);
   if (cloneFailure !== undefined) {
     return {
       content: [{ type: "text", text: cloneFailureNotice(cloneFailure) }],
-      details: { outcome: "failed", cloneFailure },
-      structuredContent: { outcome: "failed", cloneFailure },
+      details: outcome,
+      structuredContent: outcome,
     };
   }
   const address = typeof outcome === "object" ? outcome.address : undefined;

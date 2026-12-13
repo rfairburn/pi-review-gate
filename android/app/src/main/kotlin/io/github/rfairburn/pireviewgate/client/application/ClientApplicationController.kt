@@ -1416,22 +1416,15 @@ class ClientApplicationController private constructor(
             }
             // The clone drafts (#857) edit the form exactly like the workspace draft:
             // verbatim text, a fresh receipt, and every earlier result notice cleared.
-            is ClientDraft.CloneUrl -> dialogs.createSession?.let { form ->
-                if (form.proof in busyForms || form.cloneUrlDraft == draft.value) return
+            is ClientDraft.CloneUrl, is ClientDraft.CloneBranch -> dialogs.createSession?.let { form ->
+                val edited = when (draft) {
+                    is ClientDraft.CloneUrl -> form.copy(cloneUrlDraft = draft.value)
+                    else -> form.copy(cloneBranchDraft = (draft as ClientDraft.CloneBranch).value)
+                }
+                if (form.proof in busyForms || edited == form) return
                 (form.proof as? MutableUiActionProof)?.invalidate(UiProofInvalidationReason.TARGET_CHANGE)
-                dialogs = dialogs.copy(createSession = form.copy(cloneUrlDraft = draft.value,
-                    missingWorkspaceNotice = false, cloneNotice = null,
-                    proof = proof(listOf("create-clone-url", form.selectedHostId, form.workspaceDraft, draft,
-                        CreateProviderSelection.key(form.provider), form.workspaceMode, ++proofGeneration),
-                        UiProofScreen.SESSION_CREATE,
-                        form.selectedHostId ?: localFormHost, form.selectedHostId?.let { currentRun(it) })))
-            }
-            is ClientDraft.CloneBranch -> dialogs.createSession?.let { form ->
-                if (form.proof in busyForms || form.cloneBranchDraft == draft.value) return
-                (form.proof as? MutableUiActionProof)?.invalidate(UiProofInvalidationReason.TARGET_CHANGE)
-                dialogs = dialogs.copy(createSession = form.copy(cloneBranchDraft = draft.value,
-                    missingWorkspaceNotice = false, cloneNotice = null,
-                    proof = proof(listOf("create-clone-branch", form.selectedHostId, form.workspaceDraft, draft,
+                dialogs = dialogs.copy(createSession = edited.copy(missingWorkspaceNotice = false, cloneNotice = null,
+                    proof = proof(listOf("create-clone-draft", form.selectedHostId, form.workspaceDraft, draft,
                         CreateProviderSelection.key(form.provider), form.workspaceMode, ++proofGeneration),
                         UiProofScreen.SESSION_CREATE,
                         form.selectedHostId ?: localFormHost, form.selectedHostId?.let { currentRun(it) })))
@@ -1652,13 +1645,13 @@ class ClientApplicationController private constructor(
             // Form changes and activation stay fenced to the old route. The diagnostic
             // status keeps its ownership check: it changes only while it still shows
             // this create's own pending text, so newer feedback is never overwritten.
-            val lostStatus = AcceptedCreateActivation.routeLostCloneStatus(
-                context.created, submittedCreate, event, notice.value, pendingText(RosterOperationKind.CREATE),
-            )
+            val ownsStatus = notice.value == pendingText(RosterOperationKind.CREATE)
             context.created?.let { cancelSubmittedCreate(it) }
             if (event.kind == RosterOperationKind.SAVED_DELETE) report(resultText(event))
-            lostClone?.let { dialogs = dialogs.copy(cloneRouteResult = it) }
-            lostStatus?.let { report(routeLostCloneText(it)) }
+            lostClone?.let {
+                dialogs = dialogs.copy(cloneRouteResult = it)
+                if (ownsStatus) report(routeLostCloneText(it))
+            }
             return
         }
         // A rename result acts only on the exact form/request that submitted it, and only

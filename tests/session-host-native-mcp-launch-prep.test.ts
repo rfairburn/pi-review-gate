@@ -2100,7 +2100,7 @@ test("a failure at any staging point rolls back every created entry, and an unpr
   }, 0o700, acl);
 });
 
-test("a group/other-writable parent is rejected before any staging point is reached", { skip: POSIX_ONLY }, async () => {
+test("a world-writable, non-sticky parent is rejected before any staging point is reached", { skip: POSIX_ONLY }, async () => {
   // POSIX mode bits only; Windows unprotected parents are refused by the real
   // policy in the relay-entry/parent test above.
   await fixture(async (root) => {

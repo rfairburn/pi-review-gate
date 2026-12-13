@@ -39,7 +39,7 @@ import {
 	type WindowsAclEvidence,
 } from "../src/session-host/network/peer-state-windows-permissions";
 import { peerStorageDiagnostic } from "../src/session-host/network/peer-storage-diagnostics";
-import { assessPeerStorageProtection, repairPeerStorageProtection } from "../src/session-host/network/peer-storage-remediation";
+import { assessPeerStorageProtection, preflightHostStorage, repairPeerStorageProtection } from "../src/session-host/network/peer-storage-remediation";
 import { ensureHostStateDir } from "../src/session-host/roster-store";
 
 const creator = require(join(process.cwd(), "scripts", "session-host-state-directory.cjs")) as {
@@ -124,7 +124,7 @@ function ownCreatedFixture(root: string, target: string): void {
 	assert.deepEqual({ ...after.evidence, ownerSid: before.evidence.ownerSid }, before.evidence, "only the owner changed; the broad DACL is intact");
 }
 
-test("native: an absent session-host under a broad parent is created private at creation", { skip: SKIP }, (t) => {
+test("native: an absent session-host under a broad parent is created private at creation", { skip: SKIP }, async (t) => {
 	const root = broadRoot(t);
 	const agentDir = join(root, "agent");
 	mkdirSync(agentDir);
@@ -146,6 +146,23 @@ test("native: an absent session-host under a broad parent is created private at 
 	// A child file created later inherits only the private grants.
 	writeFileSync(join(second, "session-host", "roster.json"), "{}\n");
 	assert.equal(grantsAuthenticatedUsers(observe(join(second, "session-host", "roster.json")).evidence), false);
+	assert.equal(await preflightHostStorage(second, async () => assert.fail("private inherited roster")), "ready");
+});
+
+test("native: startup repairs a broad root and roster only with consent", { skip: SKIP }, async t => {
+	const root = broadRoot(t);
+	const state = join(root, "session-host");
+	const roster = join(state, "roster.json");
+	mkdirSync(state);
+	writeFileSync(roster, "{}");
+	ownCreatedFixture(root, state);
+	ownCreatedFixture(root, roster);
+	assert.equal(await preflightHostStorage(root, async () => false), "declined");
+	assert.equal(grantsAuthenticatedUsers(observe(roster).evidence), true);
+	assert.equal(await preflightHostStorage(root, async () => true), "ready");
+	assert.ok(isPrivate(state, "dir"));
+	assert.ok(isPrivate(roster, "file"));
+	assert.ok(grantsAuthenticatedUsers(observe(root).evidence));
 });
 
 test("native: an existing broad session-host is never altered automatically", { skip: SKIP }, (t) => {

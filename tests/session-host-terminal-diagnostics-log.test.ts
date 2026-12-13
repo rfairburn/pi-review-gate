@@ -279,14 +279,14 @@ test("a world-writable or unwritable state directory fails visibly without writi
 		chmodSync(stateDir, 0o500);
 		const readOnly = new TerminalDiagnosticsLog({ agentDir: dir });
 		readOnly.appendDiagnostic("row", record());
-		assert.deepEqual(await readOnly.close(), { settled: true, flushed: false, status: "failed", failure: "open-failed" });
+		assert.deepEqual(await readOnly.close(), { settled: true, flushed: false, status: "failed", failure: "unsafe-state-dir" });
 		chmodSync(stateDir, 0o700);
 		assert.deepEqual(readdirSync(stateDir), []);
 
 		chmodSync(stateDir, 0o775);
 		const groupWritable = new TerminalDiagnosticsLog({ agentDir: dir });
 		groupWritable.appendDiagnostic("row", record());
-		assert.deepEqual(await groupWritable.close(), { settled: true, flushed: true, status: "ok" });
+		assert.deepEqual(await groupWritable.close(), { settled: true, flushed: false, status: "failed", failure: "unsafe-state-dir" });
 
 		const missing = new TerminalDiagnosticsLog({ agentDir: join(dir, "does-not-exist") });
 		missing.appendDiagnostic("row", record());

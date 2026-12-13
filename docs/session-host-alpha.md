@@ -277,6 +277,23 @@ below. Put native Pi arguments after a literal `--`; allowed arguments retain
 their original order and bytes. There are no initial host `--workspace`,
 `--profile`, or `--label` options.
 
+### Startup permission repair
+
+Before opening the sidebar or restoring sessions, the host checks its own
+`session-host/` storage. If permissions need repair, answer **Yes** to fix
+and verify the recognized items before continuing. **No** (the default)
+exits without repairing. If the host cannot safely inspect or verify storage,
+it exits. A failed repair can leave some permissions already tightened.
+
+On Linux and macOS this means `0700` for directories and the executable hook,
+and `0600` for data files. Windows uses private access lists. The check covers
+the roster, ownership and coordination files, appearance and shortcuts,
+Network storage, MCP name, Claude attachment routes, managed associations,
+stable Codex hook and terminal diagnostics. It does not change the Pi agent
+directory, unknown entries, review checkpoints or worker output. An ordinary
+POSIX umask of `0002` is supported. Repair cannot undo earlier exposure of
+secrets such as a peer private key.
+
 ### Sidebar Settings and themes
 
 The sidebar's **Settings** entry appears above **Quit host** and groups
@@ -4024,7 +4041,7 @@ transmitted, and there is no polling, daemon, or new setting.
 Persistence is ownership-safe and fails closed:
 
 - The state directory must be a real directory, not a symlink. On POSIX it must
-  also be owned by the current user and must not be world-writable.
+  also be owned by the current user with mode `0700`.
 - Log files must be regular, single-link files owned by the current user, opened
   without following symlinks. New files are created exclusively with mode
   `0600`. On POSIX, an existing active or rotation file with any group or other

@@ -264,9 +264,9 @@ second `--settings`. An owned Codex row's backend receives two `-c hooks.*` entr
 that run one stable script kept in the host's state directory: the script is
 rewritten only when its contents change, and a link or foreign file in its place is
 replaced rather than followed. Like Pi's own data, the lane's directories are created
-private as a best effort (`0700` on POSIX, a protected DACL on Windows) and are never
-a reason to refuse: the permissions of Pi's agent directory, the host's state
-directory, or the temporary directory are not inspected, so a sandbox grant such as
+private as a best effort (`0700` on POSIX, a protected DACL on Windows). Host
+startup checks the private state directory and stable hook separately, not the
+permissions of Pi's agent directory or the temporary directory. A sandbox grant such as
 the one a default Codex Windows sandbox install adds to the Pi agent directory and
 `%LOCALAPPDATA%\Temp` leaves automatic review working. Whoever can write there can
 already change Pi's own settings and extensions, and the review is advisory. Codex
@@ -313,9 +313,10 @@ to be private and owned by the current user.
 
 Claude inventory, restore and version checks accept group write on the
 executable itself as well as its ancestors. The same policy applies to Claude
-inbox directories, existing MCP name lookups, peer storage parents (including
-repair checks), and the terminal diagnostics directory. Private files and
-credential directories still require their existing protections.
+inbox directories. This does not make `session-host/` an operator-managed
+ancestor: the host checks that directory and its recognized private state
+before loading sessions. The MCP name and terminal diagnostics also require
+a private state directory on POSIX.
 
 Trust the groups with write access to these paths. Their members could change
 an executable or redirect a socket or artifact path even if the artifact

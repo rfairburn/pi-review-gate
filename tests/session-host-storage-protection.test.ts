@@ -44,6 +44,7 @@ import {
 import { peerStorageDiagnostic } from "../src/session-host/network/peer-storage-diagnostics";
 import {
 	assessPeerStorageProtection,
+	preflightHostStorage,
 	PEER_STORAGE_REMEDIATION_HELPER_BOOTSTRAP,
 	PEER_STORAGE_REMEDIATION_HELPER_SCRIPT,
 	repairPeerStorageProtection,
@@ -1310,6 +1311,81 @@ const WIN_PATHS = {
 	prefsDir: `${WIN_AGENT}\\session-host\\peer-preferences`,
 	prefs: `${WIN_AGENT}\\session-host\\peer-preferences\\preferences.json`,
 };
+
+test("startup: one consent repairs private host state but not agent ancestors or unrelated entries", { skip: POSIX_SKIP }, async t => {
+	const { agentDir, stateDir } = agentFixture(t);
+	chmodSync(agentDir, 0o775);
+	const unexpected = async (): Promise<boolean> => { throw new Error("unexpected prompt"); };
+	assert.equal(await preflightHostStorage(agentDir, unexpected), "ready");
+	assert.deepEqual(readdirSync(agentDir), []);
+	existingLayout(stateDir);
+	const hooks = path.join(stateDir, "native-review", "codex-hook");
+	const routes = path.join(stateDir, "native-claude-attach-route");
+	mkdirSync(hooks, { recursive: true, mode: 0o700 });
+	mkdirSync(routes, { mode: 0o700 });
+	const executable = path.join(hooks, "codex-review-hook");
+	const unknown = path.join(routes, "other.json");
+	const files = [path.join(stateDir, "roster.json"), path.join(routes, "a".repeat(32) + ".json"),
+		path.join(stateDir, "terminal-diagnostics.jsonl.1"), path.join(stateDir, "native-mcp-server-name.json")];
+	for (const file of [...files, executable, unknown]) {
+		writeFileSync(file, "opaque");
+		chmodSync(file, 0o664);
+	}
+	const credential = path.join(stateDir, "peers", "state.json");
+	chmodSync(credential, 0o644);
+	chmodSync(stateDir, 0o775);
+	chmodSync(hooks, 0o755);
+	assert.equal(await preflightHostStorage(agentDir, async () => false), "declined");
+	assert.equal(modeOf(stateDir), 0o775);
+	assert.equal(modeOf(credential), 0o644);
+	let prompts = 0;
+	assert.equal(await preflightHostStorage(agentDir, async () => ++prompts === 1), "ready");
+	assert.equal(prompts, 1);
+	for (const file of [...files, credential]) assert.equal(modeOf(file), 0o600);
+	for (const item of [hooks, executable, stateDir]) assert.equal(modeOf(item), 0o700);
+	assert.equal(modeOf(unknown), 0o664);
+	assert.equal(modeOf(agentDir), 0o775);
+	assert.equal(await preflightHostStorage(agentDir, unexpected), "ready");
+});
+
+test("startup: failed chmod, unverifiable repair and linked state never admit the host", { skip: POSIX_SKIP }, async t => {
+	const { agentDir, stateDir } = agentFixture(t);
+	mkdirSync(stateDir);
+	chmodSync(stateDir, 0o775);
+	for (const fchmod of [() => { throw new Error("denied"); }, () => {}]) {
+		assert.equal(await preflightHostStorage(agentDir, async () => true, { fchmod }), "failed");
+	}
+	const outside = path.join(agentDir, "outside");
+	writeFileSync(outside, "unchanged");
+	chmodSync(outside, 0o664);
+	symlinkSync(outside, path.join(stateDir, "roster.json"));
+	assert.equal(await preflightHostStorage(agentDir, async () => true), "failed");
+	assert.equal(modeOf(outside), 0o664);
+	assert.equal(modeOf(stateDir), 0o775);
+});
+
+test("startup (Windows fixtures): repair broad DACLs, accept private inheritance under a protected root, never inspect ancestors", async t => {
+	const { agentDir, stateDir } = agentFixture(t);
+	const roster = path.join(stateDir, "roster.json");
+	const lock = path.join(stateDir, "host-coordination.lock");
+	const host = fakeWindowsHost({
+		[stateDir]: fakeObject("dir", 1, true),
+		[roster]: fakeObject("file", 2, true),
+		[lock]: { ...fakeObject("file", 3, false), protectedDacl: false },
+	});
+	const probe = winProbe(host);
+	assert.equal(await preflightHostStorage(agentDir, async () => false, probe), "declined");
+	assert.equal(host.requests.some(req => req.op === "repair"), false);
+	assert.equal(await preflightHostStorage(agentDir, async () => true, probe), "ready");
+	assert.deepEqual(host.requests.filter(req => req.op === "repair").map(req => req.path), [stateDir, roster]);
+	assert.equal(await preflightHostStorage(agentDir, async () => assert.fail("already private"), probe), "ready");
+	for (const req of host.requests.filter(req => req.op === "inspect")) {
+		for (const target of req.targets as string[]) assert.ok(target === stateDir || target.startsWith(stateDir + path.sep));
+	}
+	host.objects.set(roster, fakeObject("file", 4, true));
+	host.onRepair = () => "crash";
+	assert.equal(await preflightHostStorage(agentDir, async () => true, probe), "failed");
+});
 
 function winProbe(host: FakeHost) {
 	return {

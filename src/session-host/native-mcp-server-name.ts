@@ -23,7 +23,7 @@
  * - Valid file: loaded unchanged. Reading never rewrites it.
  * - Protection is proven with the repository's platform permission policy
  *   ({@link createPeerStatePermissionPolicy}): the state directory must be
- *   owner-controlled and the name file private (POSIX owner and exact `0600`
+ *   private and the name file private (POSIX owner and exact `0600`
  *   plus the macOS ACL proof; Windows owner and protected DACL through the
  *   trusted helper). On POSIX a new temporary is set to exactly `0600` on its
  *   own descriptor, independent of the process umask. On every supported
@@ -212,7 +212,7 @@ function trustedStateDirectory(stateDir: string, permissions: PeerStatePermissio
     return undefined;
   }
   if (stats.isSymbolicLink() || !stats.isDirectory() || !ownedAndNotWorldWritable(stats)) return undefined;
-  if (policyRefusal(() => permissions.assertOwnerControlledDirectory(stateDir)) !== undefined) return undefined;
+  if (policyRefusal(() => permissions.assertPrivateDirectory(stateDir)) !== undefined) return undefined;
   let after: BigIntStats;
   try {
     after = lstatSync(stateDir, { bigint: true });
@@ -228,7 +228,8 @@ function stateDirectoryUnchanged(stateDir: string, identity: FileIdentity): bool
   try {
     const current = lstatSync(stateDir, { bigint: true });
     return !current.isSymbolicLink() && current.isDirectory() && sameIdentity(current, identity)
-      && ownedAndNotWorldWritable(current);
+      && ownedAndNotWorldWritable(current)
+      && (typeof process.getuid !== "function" || (current.mode & 0o7777n) === 0o700n);
   } catch {
     return false;
   }
@@ -456,7 +457,7 @@ function publishNew(
 ): NativeMcpServerNameResult {
   // The temporary's directory entry carries the minted name, and file modes do
   // not hide names: prove the directory private before minting anything. The
-  // owner-controlled check at resolve deliberately admits listable directories.
+  // check at resolve also applies to previously stored names.
   if (policyRefusal(() => seams.permissions.assertPrivateDirectory(stateDir)) !== undefined) {
     return refuse("unsafe-storage");
   }
@@ -501,7 +502,8 @@ function publishNew(
     }
     if (!temporaryReadsBack(temporary, temporaryIdentity, body)) return refuse("publish-failed");
     seams.beforePublish?.();
-    if (!stateDirectoryUnchanged(stateDir, identity)) return refuse("unsafe-storage");
+    if (policyRefusal(() => seams.permissions.assertPrivateDirectory(stateDir)) !== undefined
+      || !stateDirectoryUnchanged(stateDir, identity)) return refuse("unsafe-storage");
     try {
       linkSync(temporary, path);
     } catch (error) {

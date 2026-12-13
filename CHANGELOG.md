@@ -15,6 +15,239 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.392]
+
+- Show `input none` when ordinary chat dismisses the earlier async questions
+  on the same running Codex turn and no other input is pending or uncertain.
+  This sidebar assumption doesn't answer the questions or change delivery
+  guards. A newer question or approval still shows as pending. An observed
+  server-started turn's end retires that turn's questions only.
+
+- Document what the hosted Codex shell count measures, and extend its census
+  regression to cover two overlapping terminals through turn changes, a poll,
+  and separate exits before result collection.
+
+- Stabilize two CI fixtures that failed on timing rather than on the behavior
+  they check: the attach-route legacy acknowledgement stage on Linux and the
+  native Windows non-Node raw-editor readiness.
+
+  In `tests/session-host-native-hook-attach-route.test.ts`, "a marked attempt
+  whose broker never answers ends inside that ceiling" measured the legacy
+  1500 ms acknowledgement stage on the wall clock and required at least
+  1500 ms; CI measured 1499 ms. The relay arms that stage with `setTimeout`,
+  which runs on libuv's loop time truncated to whole milliseconds, so measured
+  from any instant before it was armed a 1500 ms stage is guaranteed only to
+  exceed 1499 ms. Both legs now use `performance.now()` and the legacy bound
+  is exactly that guarantee. The relay's stage constants, the marked ceiling,
+  the separate legacy wait, and the marked-shorter-than-legacy check are
+  unchanged, and a legacy path that ran the marked 1200 ms budget still fails
+  the case.
+
+  In `tests/session-host-native-raw-editor.test.ts`, "a non-Node editor
+  program receives the hosted row's raw bytes, with no framing text"
+  repeatedly reached the PowerShell recorder but published no ready record
+  within 30 s. Timed stages on native Windows CI placed the delay at the
+  recorder's first cmdlet: with the fixture's private, empty module-analysis
+  cache and 157 runner modules ahead of the built-in ones, that one lookup
+  took about 20 s, so even passing runs were near the bound. The recorder now
+  uses only the PowerShell language and direct .NET calls, including its own
+  JSON encoder and a single atomic rename for the ready record, and an
+  otherwise identical instrumented run reached readiness in about 0.4 s. The
+  30 s readiness bound, real ConPTY row, Ctrl+G gesture, console reader,
+  exact raw-byte and no-framing assertions, startup witness, and the
+  settlement and cleanup contract are unchanged.
+
+- Restore Review Gate's managed tools in Linux and macOS Claude Code sidebar
+  rows when `~/.pi` is group-writable, as on a default Ubuntu install with
+  umask `0002`. The native MCP relay no longer refuses a group-writable
+  ancestor directory; Review Gate's own state and launch artifacts must still
+  be private.
+- Stop reporting a phantom review change when an untracked file created under
+  umask `0002` (mode `0664`) is committed as Git's `100644`. Review now
+  compares file modes the way Git records them, so a real executable-bit
+  change is still reported.
+
+- `SubtasksInspect` evidence reads now list a running task's modified tracked
+  files that are not yet in a checkpoint, next to the checkpoint's tracked paths
+  and the untracked task files. Before the first checkpoint, the tracked list was
+  empty even while the worker had edited files.
+
+- Assert the exact native nested cwd in the wave worktrees fixture.
+
+  The `worktrees — nested requested cwd is preserved` case captured a
+  repository from `src/lib` and then judged the worker's effective cwd
+  with a hard-coded POSIX spelling:
+  `ok(worker.effectiveCwd.endsWith("src/lib"))`. On native Windows the
+  worktree is created successfully, but `createWorkerWorktree` resolves
+  the effective cwd as `join(worktreeRoot, relativeCwd)`, so the real
+  path carries backslash separators and the suffix predicate failed
+  after the successful creation. The case now asserts strict equality
+  against the same native join the production code performs:
+  `join(worker.worktreeRoot, "src", "lib")`. That is stronger than the
+  replaced root-prefix and suffix predicates because it pins the whole
+  path at once on every platform, and it introduces no path
+  normalization. The independent slash-form Git-relative assertion
+  `capture.discovery.relativeCwd === "src/lib"`, the real directory
+  stat of the effective cwd, and the clean-teardown `removeWorktree`
+  call stay unchanged, and the sibling controls
+  `nested effective cwd created when no files tracked there` and
+  `clean worktree is removed successfully` keep their existing
+  coverage untouched. This is a test-only fixture correction; no
+  production worktree code changed.
+
+- Replace the Bash `find`/`shasum` observer in the GitRead no-mutation
+  test with a portable Node inventory. The test now walks the disposable
+  repository's `.git` subtree with `node:fs` directory reads, digests
+  each regular file's raw bytes with `node:crypto`, and compares the
+  sorted, NUL-framed path-and-digest entries. Symlink names are
+  recorded but never followed, filesystem errors fail the test instead
+  of being silenced, and additions, removals, renames, and content
+  changes all stay observable with no byte normalization. The fixture
+  setup, GitRead actions, engine limits, and worktree and `.git`
+  equality assertions are unchanged, so the check no longer needs a
+  POSIX shell toolchain and runs identically on Windows.
+
+- Run the three Git checkpoint capture parent-redirection fixtures
+  against a real Windows directory junction. Natively these fixtures
+  failed at fixture setup, not at the guard: creating a directory
+  symlink needs privileges the Windows test host does not grant (EPERM),
+  which surfaced as `git_failed` or `untracked_unreadable` instead of
+  the capture guard's `untracked_capture_race`. On win32 the renamed
+  parent is now relinked to the owned outside directory with a real
+  directory junction; POSIX keeps the unchanged real directory symlink.
+  Node's `lstat` reports a junction as a symbolic link and follows
+  neither, so the guard's no-follow parent checks refuse the redirected
+  parent for the same reason on either host: before the first parent
+  stat, after listing at the read seam, and for the persistent parent
+  swap whose hardlinked leaf identity is unchanged. Titles, hook
+  timing, failure reasons, pin and scratch cleanup, and
+  outside-directory byte assertions are unchanged, and no production
+  code changed. Both Windows Git checkpoint smoke jobs now select these
+  three exact anchored titles alongside the existing broad native
+  pattern, and the Windows coverage manifest registers them as required
+  native cases so the junction proof stays enforced.
+
+- Resolve the CI progress reporter fixture through a file URL on Windows.
+
+  The three real-child cases in `ci-test-file-progress` spawn a bounded
+  `node --test` with the exact CI full-suite command shape, including the
+  stderr-bound progress reporter. The fixture passed that reporter as the
+  absolute path built from `__dirname`, and the test runner loads custom
+  reporters through the ESM loader, which on Windows reads a drive-letter
+  prefix like `C:\` as the URL scheme `c:` and refuses it with
+  `ERR_UNSUPPORTED_ESM_URL_SCHEME` ("On Windows, absolute paths must be
+  valid file:// URLs"). The child aborted before any test started, so all
+  three cases exited 7 with empty stdout on native Windows while the
+  synthetic unit case passed. The fixture now passes
+  `pathToFileURL(reporterPath).href` as the reporter CLI specifier only,
+  the spelling the loader accepts identically on POSIX and Windows and
+  the form the outer native full-suite diagnostic already used. The
+  direct `require` of the reporter by path, the real reporter module, the
+  exact flags and spec-versus-progress stdout/stderr split, per-file
+  order and exact progress-line counts, the 1.5-second streaming control
+  with its 1-second threshold, the 500-millisecond hung-test timeout and
+  30-second parent guards, and every expected exit code and failure
+  diagnostic stay unchanged, as do the production CI command and its
+  relative reporter path.
+
+- Run the two GitRead inventory cases that assert a committed pathname
+  containing a literal tab natively on the Windows CI job. Native
+  Windows cannot create such a worktree file, so on Windows the two
+  fixtures now graft the tabbed entries onto the captured revisions as
+  pure Git objects: the ordinary tree is read with `git ls-tree -z`, the
+  blob is written with `git hash-object -w --no-filters --stdin`, one
+  literal-tab tree record is appended through `git mktree -z`, and
+  `git commit-tree` records the result; the listFiles case then moves
+  only its disposable fixture repository's HEAD with a compare-and-set
+  `git update-ref`. Nothing is materialized on disk, the live index and
+  worktree stay untouched, and POSIX keeps creating real tabbed files in
+  the worktree. Every byte-exact path, blob-size, status, numstat,
+  rename, and patch-paging assertion is unchanged, so real Git for
+  Windows now proves that `-z` inventory parsing keeps literal tab
+  pathnames verbatim.
+
+- Run the native initial-prompt staging fixture natively on Windows. The
+  fixture now redirects the temporary-directory resolver the host actually
+  reads — `TEMP`/`TMP` on Windows, `TMPDIR` unchanged on POSIX — and restores
+  each original value, including an originally unset one, even when a lease
+  cleanup refuses, so staged roots land under the fixture's private parent on
+  every host. Three owned-root inventory assertions now expect the documented
+  Windows hard-link ownership pin beside the owned payload and prove it is
+  that pin through exact entry sets plus bigint device/inode equality on
+  no-follow stats, while the POSIX singleton, mode-bit, refusal-retention,
+  foreign-byte, and neighboring-root assertions stay exact. These three cases
+  now run as a focused native selection on the Windows CI job through the
+  standard scratch wrapper. No production behavior changes.
+
+- Make the exact initial-prompt quoting fixture stage on native Windows.
+  The awkward temporary parent `a b"c'd\e $x;--flag` cannot exist there as
+  one component: `"` is forbidden in a Windows file name and `\` is a
+  separator, so the fixture failed in `mkdirSync` with EINVAL before any
+  staging. The POSIX spelling stays byte-identical; on Windows the parent
+  keeps the same single component minus exactly those two characters —
+  spaces, a literal apostrophe, `$`, `;`, and flag-looking text — under a
+  full path whose separators are real backslashes, so the same JSON
+  quoting, exact instruction quotation, payload read-back, and cleanup
+  assertions still run unchanged. The case joins the existing native
+  selection of the Windows initial-prompt CI step, whose three anchored
+  titles stay intact. No production behavior changes.
+
+- Make the copied-index racy-clean checkpoint fixture set an explicit
+  strictly-newer mtime on its disposable alternate index copy instead of
+  relying on `fs.copyFile` freshness. On native Windows `fs.copyFile`
+  preserves the source timestamps, so the copy kept the deliberately
+  backdated index mtime, stayed older than the stat-identical cached entry,
+  and Git still reported the racy worktree edit from the copy — the
+  fixture's false-negative precondition
+  (`fixture must reproduce the copied-index false negative`, `288 !== 0`)
+  failed there while POSIX's fresh copy mtime passed. The fixture now
+  stamps the copy with the leaf's known stat-identical mtime plus the same
+  two-second separation `racyRewrite` already used, so the copy is
+  deterministically newer on every host with no sleep or clock dependence.
+  The live index, the original racy rewrite, the exact false-negative
+  assertion, and the post-arm staged/unstaged binary capture and
+  comparison assertions are unchanged. Updated test: copied-index
+  racy-clean binary edits survive staged and unstaged capture and
+  comparison. POSIX behavior is unchanged.
+
+- Match wave-worktree registrations by exact Git path records on Windows.
+
+  Five wave-worktrees cases failed as false negatives on native Windows:
+  each genuine registration had landed, but the fixtures probed the raw
+  `git worktree list --porcelain` listing with a substring `includes()`
+  of the native path spelling, and Git for Windows records every
+  `worktree ` path field with each backslash separator byte spelled as
+  a forward slash, so a native-path substring can never match there.
+  The probes now read the NUL-framed `git worktree list --porcelain -z`
+  records as raw bytes and test exact set membership of the recorded
+  `worktree ` path fields, keeping each observed path byte for byte so
+  an invalid UTF-8 path byte stays distinct from the UTF-8 encoding of
+  U+FFFD. Only the expected Git-for-Windows spelling is constructed
+  from the expected native path, and only on win32, so on POSIX the
+  recorded spelling is the native path itself and a backslash in a
+  path stays literal. There is no case folding, no realpath, no
+  separator or other normalization of observations, and no prefix or
+  basename matching. Every presence and absence check is retained,
+  including the cleanup-before-release oracle, which now compares the
+  leftover against the same exact record membership, and the
+  lease-ordering assertions and all teardown stay unchanged. This is a
+  test-only fixture correction; no production worktree or coordination
+  code changed.
+
+- The mode-cycle hotkey is now session-only: pressing it advances only this
+  Pi session's live operating mode through the same shared transition (status,
+  next-turn prompt, and tool policy), and it never writes the config file, so
+  a missing or unwritable config can never block cycling. The switched mode
+  shows in the next `/review-settings` transaction, where an explicit
+  **Save changes** persists it; Cancel or an unsaved exit leaves the saved
+  file bytes and fresh activations unchanged. The binding itself, the
+  host-key occupancy guard, and the existing settings Save/Cancel/Escape
+  semantics are unchanged.
+
+- Reject a New Session submission before it starts a child or adds a roster row
+  when the workspace is missing and directory creation was not requested. The
+  owning host checks the path, including for a paired New Session.
+
 ## [0.1.0-dev.391]
 
 - Add GPT-6.1 Terra, GPT-6.2 Sol, GPT-6.2 Astra, and GPT-6.3 Astra to the

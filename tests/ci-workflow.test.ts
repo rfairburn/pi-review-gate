@@ -635,8 +635,8 @@ function suiteStepOf(full: string): string {
 
 /** The suite step must run exactly the documented command: unchanged coverage plus only the two CI-only diagnostics. */
 function assertExactSuiteCommand(scope: string): void {
-  assert.match(scope, new RegExp(`^        run: ${escapeRegExp(FULL_SUITE_COMMAND)}\\s*$`, "m"),
-    "the Full test suite step must keep the exact suite command line: the same dist-test/tests/*.test.js glob and four-file concurrency as npm run test:run, plus only --test-timeout=300000 and the spec+progress reporter/destination pair; any other change alters coverage or diagnostics");
+  assert.match(scope, new RegExp(`^        run: \\|\\n          umask 0002\\n          ${escapeRegExp(FULL_SUITE_COMMAND)}\\s*$`, "m"),
+    "the Full test suite step must run under umask 0002 (the modern Ubuntu default, #1045) and keep the exact suite command line: the same dist-test/tests/*.test.js glob and four-file concurrency as npm run test:run, plus only --test-timeout=300000 and the spec+progress reporter/destination pair; any other change alters coverage or diagnostics");
 }
 
 test("full-suite compiles the test bundle and runs the compiled suite without mutating live dist", () => {

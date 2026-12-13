@@ -2040,8 +2040,18 @@ function state(entry: GitCheckpointUntrackedEntry): ReviewCheckpointState {
   return entry.kind === "file" ? { kind: "file", mode: entry.mode, bytes: Buffer.from(entry.contentB64!, "base64") }
     : { kind: "symlink", mode: entry.mode, target: entry.target };
 }
+/**
+ * Git-side equality merges raw untracked `lstat` modes with Git's normalized
+ * tracked modes, so it compares modes the way Git records them (#1045): a
+ * regular file by its owner-executable bit (100644 vs 100755), a symlink not
+ * at all. Otherwise an untracked 0664 file (umask 0002) that is then committed
+ * as 100644 would show as a phantom change.
+ */
+function sameGitMode(old: ReviewCheckpointState, next: ReviewCheckpointState): boolean {
+  return old.kind === "symlink" || (old.mode & 0o100) === (next.mode & 0o100);
+}
 function sameState(old: ReviewCheckpointState | undefined, next: ReviewCheckpointState | undefined): boolean {
-  if (!old || !next || old.kind !== next.kind || old.mode !== next.mode) return false;
+  if (!old || !next || old.kind !== next.kind || !sameGitMode(old, next)) return false;
   if (old.kind === "file") return Buffer.isBuffer(old.bytes) && Buffer.isBuffer(next.bytes) && old.bytes.equals(next.bytes);
   return typeof old.target === "string" && old.target === next.target;
 }

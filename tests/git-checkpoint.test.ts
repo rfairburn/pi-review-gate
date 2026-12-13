@@ -54,11 +54,13 @@ const GIT_ENV: NodeJS.ProcessEnv = {
 const EXPECTED_HOST_WORKTREE_MODE = process.platform === "win32" ? 0o666 : 0o644;
 
 /**
- * The same host observation for untracked snapshot modes, which are recorded
- * from `lstat` at arm time and keep their type bits: native Windows reports
- * `0o100666` for a writable regular file, POSIX the exact `0o100644`.
+ * The same host observation for untracked snapshot modes of a fixture file the
+ * test created WITHOUT a chmod. They are recorded from `lstat` at arm time and
+ * keep their type bits: native Windows reports `0o100666` for a writable
+ * regular file, POSIX `0o666` masked by the process umask (`0o100644` under
+ * 0022, `0o100664` under the Ubuntu default 0002, #1045).
  */
-const EXPECTED_HOST_SNAPSHOT_MODE = process.platform === "win32" ? 0o100666 : 0o100644;
+const EXPECTED_HOST_SNAPSHOT_MODE = process.platform === "win32" ? 0o100666 : 0o100000 | (0o666 & ~process.umask());
 
 /**
  * The link type for a redirected parent directory the host can actually
@@ -1588,6 +1590,38 @@ test("compare keeps ignored untracked out and tracked-but-ignored in", async () 
   assert.deepEqual(cmp.value.untrackedChanges, []);
 });
 
+test("review comparison ignores a group-write-only mode difference across commit but keeps an executable-bit change (#1045)", { skip: process.platform === "win32" }, async () => {
+  // Independent of the process umask: the untracked files are pinned to 0664
+  // (what umask 0002 creates). Git records them as 100644 once committed, so
+  // the review must not report the group-write bit as a change; an
+  // owner-executable change is a real Git mode change and stays reported.
+  const repo = await initRepo();
+  await writeFile(join(repo, "base.txt"), "base\n");
+  await commitAll(repo, "base");
+  await writeFile(join(repo, "plain.txt"), "same bytes\n");
+  await chmod(join(repo, "plain.txt"), 0o664);
+  await writeFile(join(repo, "tool.sh"), "#!/bin/sh\n");
+  await chmod(join(repo, "tool.sh"), 0o664);
+  const before = await armGitCheckpoint(repo, "review-mode-before");
+  assert.equal(before.status, "ok", JSON.stringify(before));
+  if (before.status !== "ok") return;
+  assert.equal(before.value.record.untracked.find((entry) => entry.path === "plain.txt")?.mode, 0o100664);
+
+  await chmod(join(repo, "tool.sh"), 0o775);
+  await commitAll(repo, "commit both");
+  const after = await armGitCheckpoint(repo, "review-mode-after");
+  assert.equal(after.status, "ok", JSON.stringify(after));
+  if (after.status !== "ok") return;
+  const review = await compareReviewCheckpoints(repo,
+    { kind: "git", checkpoint: before.value.descriptor },
+    { kind: "git", checkpoint: after.value.descriptor });
+  assert.equal(review.status, "ok", JSON.stringify(review));
+  if (review.status === "ok") {
+    assert.deepEqual(review.value.changes.map((change) => change.path), ["tool.sh"],
+      "only the executable-bit change is reported; group write alone is not a Git mode change");
+  }
+});
+
 test("compareGitCheckpoints compares frozen dirty worktree baselines after live drift, HEAD movement, and GC", async () => {
   const repo = await initRepo();
   await writeFile(join(repo, ".gitignore"), "*.ignored\n");
@@ -1669,11 +1703,14 @@ test("compareGitCheckpoints preserves binary, mode, symlink, and trackedness tra
   await writeFile(join(repo, "mode.sh"), "#!/bin/sh\necho mode\n");
   await chmod(join(repo, "mode.sh"), 0o644);
   await writeFile(join(repo, "tracked-to-untracked.txt"), transitionBytes);
+  await chmod(join(repo, "tracked-to-untracked.txt"), 0o644);
   await writeFile(join(repo, "target-a.txt"), "target a\n");
   await writeFile(join(repo, "target-b.txt"), "target b\n");
   await symlink("target-a.txt", join(repo, "tracked-link"));
   await commitAll(repo, "tracked comparison entries");
   await writeFile(join(repo, "untracked-to-tracked.bin"), addedTracked);
+  // Pinned like mode.sh: the snapshot records the raw mode, which the umask would otherwise decide.
+  await chmod(join(repo, "untracked-to-tracked.bin"), 0o644);
   await symlink("before-target", join(repo, "u-link"));
   const uLinkMode = (await lstat(join(repo, "u-link"))).mode;
 

@@ -1292,8 +1292,8 @@ test("missing or relative relay entry points and unusable or unprotected artifac
   });
 });
 
-test("a group/other-writable artifact parent is declined with nothing left behind", { skip: POSIX_ONLY }, async () => {
-  // A parent another local user could rename entries in (group/other-writable,
+test("an other-writable artifact parent is declined with nothing left behind", { skip: POSIX_ONLY }, async () => {
+  // A parent another local user could rename entries in (other-writable,
   // not sticky, not shielded by a private ancestor) is refused before the token
   // is ever written, exactly as the relay would refuse it. POSIX mode bits only:
   // Windows has no `chmod 0777` equivalent; its unprotected-parent refusals
@@ -1305,6 +1305,28 @@ test("a group/other-writable artifact parent is declined with nothing left behin
     unavailable(await prepareNativeMcpLaunch(input("claude", [], { artifactParent: open })), "artifact-path-unprotected");
     assert.deepEqual(readdirSync(open), [], "the rejected root was removed");
   }, 0o755);
+});
+
+test("a private state directory under a group-writable ancestor (umask 0002) is prepared (#1045)", { skip: POSIX_ONLY }, async () => {
+  // The live shape: `~/.pi/agent` is 0775 under a umask of 0002 while the
+  // session-host state directory inside it is 0700. Group write on an ancestor
+  // outside this product's control is the operator's choice, not a refusal.
+  await fixture(async (root) => {
+    const agent = join(root, "agent");
+    await mkdir(agent);
+    await chmod(agent, 0o775);
+    const state = join(agent, "session-host");
+    await mkdir(state);
+    await chmod(state, 0o700);
+    const outcome = prepared(await prepareNativeMcpLaunch(input("claude", [], { artifactParent: state })));
+    try {
+      assert.ok(outcome.lease.root.startsWith(`${realpathSync(state)}${sep}`));
+      assert.equal(readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease)).ok, true, "the relay accepts the staged bootstrap");
+    } finally {
+      await outcome.lease.cleanup();
+    }
+    assert.deepEqual(readdirSync(state), [], "nothing was left in the state directory");
+  }, 0o775);
 });
 
 test("cleanup removes only the exact inodes it created and preserves a replaced file or a foreign entry", async () => {

@@ -1223,11 +1223,14 @@ export interface NativeMcpSocketPathCheckOptions {
  *
  * - every component must be a real directory (never a symlink), owned by
  *   root or this user;
- * - a component must not sit in a parent that is group/other-writable unless
- *   that parent is sticky (others cannot rename entries they do not own) or an
+ * - a component must not sit in a parent that is other-writable unless that
+ *   parent is sticky (others cannot rename entries they do not own) or an
  *   ancestor already shields it: once a component owned by this user grants
  *   no group/other permission at all, other users cannot search into it, so
- *   nothing beneath it can be renamed or replaced by them;
+ *   nothing beneath it can be renamed or replaced by them. Group write on an
+ *   ancestor is accepted (#1045): directories outside this product's control,
+ *   such as `~/.pi` under a umask of 0002, are the operator's to secure, just
+ *   as ssh accepts a private `~/.ssh` under a group-writable home;
  * - the socket's own directory must be private to this user, and the socket
  *   must be a socket owned by this user.
  *
@@ -1285,7 +1288,8 @@ function nativeMcpPathTrust(
     for (const dir of directories) {
       const stats = lstat(dir);
       if (!stats.isDirectory() || (stats.uid !== 0n && stats.uid !== uid)) return "unprotected";
-      if (!shielded && parent && (parent.mode & 0o022n) !== 0n && (parent.mode & 0o1000n) === 0n) return "unprotected";
+      // #1045: group write on an ancestor is the operator's choice (umask 0002), not ours to refuse.
+      if (!shielded && parent && (parent.mode & 0o002n) !== 0n && (parent.mode & 0o1000n) === 0n) return "unprotected";
       if (stats.uid === uid && (stats.mode & 0o077n) === 0n) shielded = true;
       parent = stats;
     }

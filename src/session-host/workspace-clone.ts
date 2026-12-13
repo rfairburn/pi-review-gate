@@ -522,6 +522,13 @@ export interface WindowsPin {
   readonly ino: string;
 }
 
+// Read the redirected pipe directly. A hidden PowerShell process need not
+// have a console, and its OEM code page must never reinterpret a path.
+const WINDOWS_READ_REQUEST = [
+  "$reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false, $true), $false)",
+  "$r = $reader.ReadToEnd() | ConvertFrom-Json",
+];
+
 // Keep every caller-derived value out of the encoded PowerShell command.
 // The parent supplies one bounded UTF-8 JSON document on a private pipe.
 // Reserved exits 251-253 are wrapper setup failures.
@@ -530,8 +537,7 @@ function windowsJobWrapperScript(): string {
     "$ErrorActionPreference = 'Stop'",
     `try { Add-Type -TypeDefinition '${WINDOWS_JOB_CLASS}' } catch { exit 251 }`,
     "if (-not [PiReviewCloneJob]::Own()) { exit 252 }",
-    "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false, $true)",
-    "$r = [Console]::In.ReadToEnd() | ConvertFrom-Json",
+    ...WINDOWS_READ_REQUEST,
     // Every component is held without delete sharing through Git's exit.
     "foreach ($pin in $r.pins) {",
     `  if (-not [PiReviewCloneJob]::Pin([string]$pin.path, [string]$pin.dev, [string]$pin.ino)) { exit ${LAUNCH_REFUSED} }`,
@@ -761,8 +767,7 @@ function windowsNativeScript(body: readonly string[]): string {
     "$ErrorActionPreference = 'Stop'",
     `try { Add-Type -TypeDefinition '${windowsCloneClass(WINDOWS_STAGING_MEMBERS)}' } catch { exit 251 }`,
     "try {",
-    "  [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)",
-    "  $r = [Console]::In.ReadToEnd() | ConvertFrom-Json",
+    ...WINDOWS_READ_REQUEST,
     // The parent is never enumerated: pinned without listing access.
     "  if (-not [PiReviewCloneJob]::Pin([string]$r.parent, [string]$r.parentId.dev, [string]$r.parentId.ino, $false)) { exit 125 }",
     ...body,
@@ -1478,17 +1483,28 @@ function pathHasIdentity(path: string, expected: Identity): boolean {
 // Carry the metadata observed before final Git verification through the
 // manager's last synchronous launch check. A directory identity alone does
 // not detect removal, substitution or in-place changes to its files.
-function checkoutMetadata(path: string, unborn: boolean): string | undefined {
+function checkoutMetadata(path: string, verified: VerifiedCheckout): string | undefined {
   const stamps: string[] = [];
-  for (const name of ["HEAD", "index", "config", "packed-refs"]) {
+  const names = ["HEAD", "index", "config", "packed-refs"];
+  // A symbolic HEAD can stay byte-identical when its loose branch disappears.
+  // Only use a repository-relative ref name, never an arbitrary Git path.
+  const ref = verified.headRef;
+  if (ref !== undefined) {
+    if (!ref.startsWith("refs/") || /[:\\\0]/u.test(ref)
+      || ref.split("/").some(part => part === "" || part === "." || part === "..")) return undefined;
+    names.push(ref);
+  }
+  for (const name of names) {
     try {
       const file = lstatSync(join(path, ".git", name), { bigint: true });
       if (!file.isFile() || file.isSymbolicLink()) return undefined;
       stamps.push([file.dev, file.ino, file.size, file.ctimeNs, file.mtimeNs].join(":"));
     } catch (error) {
-      // A valid empty clone need not have an index. Git need not pack refs.
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT"
-        || !(name === "packed-refs" || (name === "index" && unborn))) return undefined;
+      // Unborn branches may lack an index. Packed refs need no loose file,
+      // and reftable repositories can have a sentinel file at refs/heads.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && !(name === ref && code === "ENOTDIR")) return undefined;
+      if (name !== ref && name !== "packed-refs" && !(name === "index" && verified.headCommit === undefined)) return undefined;
       stamps.push("absent");
     }
   }
@@ -2549,8 +2565,7 @@ function windowsSkeletonScript(): string {
     "$ErrorActionPreference = 'Stop'",
     `try { Add-Type -TypeDefinition '${WINDOWS_SKELETON_CLASS}' } catch { exit 251 }`,
     "try {",
-    "  [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)",
-    "  $r = [Console]::In.ReadToEnd() | ConvertFrom-Json",
+    ...WINDOWS_READ_REQUEST,
     "  if (-not [PiReviewCloneJob]::Pin([string]$r.staging, [string]$r.stagingId.dev, [string]$r.stagingId.ino)) { exit 125 }",
     // Only children are created or opened relative to the parent: no listing access.
     "  $parent = [PiReviewCloneJob]::Through([string]$r.parent)",
@@ -2844,17 +2859,16 @@ async function prepare(
     if (signal.aborted) return failed("cancelled");
     if (performance.now() >= context.deadline) return failed("timeout");
     if (!sameRoot()) return failed("destination");
-    const unborn = verified.headCommit === undefined;
-    const metadata = checkoutMetadata(destination, unborn);
+    const metadata = checkoutMetadata(destination, verified);
     if (metadata === undefined) return failed("checkout");
-    const stillCurrent = (): boolean => sameRoot() && checkoutMetadata(destination, unborn) === metadata;
+    const stillCurrent = (): boolean => sameRoot() && checkoutMetadata(destination, verified) === metadata;
     const final = await verifyCheckout(context, { path: destination, identity }, branch, hooks, gitDirIdentity);
     if (signal.aborted) return failed("cancelled");
     if (performance.now() >= context.deadline) return failed("timeout");
     if (!sameRoot()) return failed("destination");
     if (typeof final === "string") return failed(final);
     if (final.headRef !== verified.headRef || final.headCommit !== verified.headCommit
-      || checkoutMetadata(destination, unborn) !== metadata) return failed("checkout");
+      || checkoutMetadata(destination, verified) !== metadata) return failed("checkout");
     // Slow filesystem reads above never turn an expired request into success.
     if (signal.aborted) return failed("cancelled");
     if (performance.now() >= context.deadline) return failed("timeout");

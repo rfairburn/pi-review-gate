@@ -1393,6 +1393,18 @@ test("a verified checkout loses launch eligibility when Git metadata changes", a
   assert.equal(readFileSync(join(destination, "README"), "utf8"), "two\n");
 });
 
+test("a verified checkout loses launch eligibility when its loose branch disappears", async () => {
+  const f = fixture();
+  const destination = join(scratch(f, "loose-ref"), "checkout");
+  const result = await clone(f, destination, request(URL_SCP));
+  assert.ok(result.ok && result.stillCurrent());
+  const head = join(destination, ".git", "HEAD");
+  assert.equal(readFileSync(head, "utf8").trim(), "ref: refs/heads/main");
+  rmSync(join(destination, ".git", "refs", "heads", "main"));
+  assert.equal(result.stillCurrent(), false);
+  assert.equal(readFileSync(head, "utf8").trim(), "ref: refs/heads/main");
+});
+
 test("an optional cleanup that outlasts the budget before final verification never becomes a late success", async () => {
   const f = fixture();
   const parent = scratch(f, "slow-cleanup");
@@ -2452,7 +2464,9 @@ test("Windows job wrapper quoting and script carry no caller text as syntax", ()
   const script = Buffer.from(clone.args.at(-1)!, "base64").toString("utf16le");
   assert.equal(script.includes(url), false);
   assert.equal(script.includes(path), false);
-  assert.match(script, /In\.ReadToEnd\(\) \| ConvertFrom-Json/u);
+  assert.match(script, /\[Console\]::OpenStandardInput\(\), \[Text\.UTF8Encoding\]::new\(\$false, \$true\)/u);
+  assert.doesNotMatch(script, /InputEncoding/u);
+  assert.match(script, /\$reader\.ReadToEnd\(\) \| ConvertFrom-Json/u);
   assert.match(script, /\$psi\.Arguments = \[string\]\$r\.commandLine/u);
   assert.match(script, /\$psi\.UseShellExecute = \$false/u);
   const own = script.indexOf("[PiReviewCloneJob]::Own()");

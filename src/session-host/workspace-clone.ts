@@ -531,10 +531,12 @@ const WINDOWS_READ_REQUEST = [
 
 // Keep every caller-derived value out of the encoded PowerShell command.
 // The parent supplies one bounded UTF-8 JSON document on a private pipe.
-// Reserved exits 251-253 are wrapper setup failures.
+// Git uses exit 1 for absent configuration and detached HEAD. Unhandled
+// PowerShell failures must be distinguishable from those valid answers.
 function windowsJobWrapperScript(): string {
   return [
     "$ErrorActionPreference = 'Stop'",
+    "try {",
     `try { Add-Type -TypeDefinition '${WINDOWS_JOB_CLASS}' } catch { exit 251 }`,
     "if (-not [PiReviewCloneJob]::Own()) { exit 252 }",
     ...WINDOWS_READ_REQUEST,
@@ -567,6 +569,7 @@ function windowsJobWrapperScript(): string {
     "  $out.Flush()",
     "}",
     "exit $child.ExitCode",
+    "} catch { exit 254 }",
   ].join("\n");
 }
 
@@ -1486,6 +1489,12 @@ function pathHasIdentity(path: string, expected: Identity): boolean {
 function checkoutMetadata(path: string, verified: VerifiedCheckout): string | undefined {
   const stamps: string[] = [];
   const names = ["HEAD", "index", "config", "packed-refs"];
+  // A reftable update publishes a new table list without touching HEAD.
+  const tables = lstatOrUndefined(join(path, ".git", "reftable"));
+  if (tables !== undefined) {
+    if (!tables.isDirectory() || tables.isSymbolicLink()) return undefined;
+    names.push("reftable/tables.list");
+  }
   // A symbolic HEAD can stay byte-identical when its loose branch disappears.
   // Only use a repository-relative ref name, never an arbitrary Git path.
   const ref = verified.headRef;

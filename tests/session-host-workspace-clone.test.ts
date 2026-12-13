@@ -121,6 +121,7 @@ function fixture(): Fixture {
     GIT_COMMITTER_NAME: "Fixture",
     GIT_COMMITTER_EMAIL: "fixture@example.invalid",
     GIT_ADVICE: "0",
+    GIT_DEFAULT_REF_FORMAT: "files",
   });
   const fakeSsh = join(root, "fake-ssh.cjs");
   writeFileSync(fakeSsh, FAKE_SSH_SOURCE);
@@ -347,7 +348,7 @@ test("the owner Git budget is the fixed 300000 ms contract", () => {
 
 test("default clone creates missing parents and returns the canonical verified root", async () => {
   const f = fixture();
-  const destination = join(scratch(f, "default"), "a", "b", "checkout");
+  const destination = join(scratch(f, "default"), "a", "日本語", "checkout");
   const result = await clone(f, destination, request(URL_SCP));
   assert.equal(result.ok, true);
   assert.ok(result.ok);
@@ -1417,6 +1418,24 @@ test("a verified checkout loses launch eligibility when its loose branch disappe
   assert.equal(readFileSync(head, "utf8").trim(), "ref: refs/heads/main");
 });
 
+test("a verified checkout loses launch eligibility when a reftable branch changes", async (t) => {
+  const f = fixture();
+  const parent = scratch(f, "reftable");
+  const env = cloneEnv(f, { GIT_DEFAULT_REF_FORMAT: "reftable" });
+  const probe = join(parent, "probe");
+  git(env, parent, ["init", "-q", probe]);
+  if (!existsSync(join(probe, ".git", "reftable", "tables.list"))) {
+    t.skip("Git does not support selecting reftable via GIT_DEFAULT_REF_FORMAT");
+    return;
+  }
+  const destination = join(parent, "checkout");
+  const result = await clone(f, destination, request(URL_SCP), { env });
+  assert.ok(result.ok && result.stillCurrent());
+  assert.ok(existsSync(join(destination, ".git", "reftable", "tables.list")));
+  git(env, destination, ["update-ref", "-d", "refs/heads/main"]);
+  assert.equal(result.stillCurrent(), false);
+});
+
 test("an optional cleanup that outlasts the budget before final verification never becomes a late success", async () => {
   const f = fixture();
   const parent = scratch(f, "slow-cleanup");
@@ -2431,6 +2450,15 @@ test("the Windows native skeleton listing yields exactly its named directories a
   }
 });
 
+test("Windows wrapper input failure is distinct from Git finding no matching config",
+  { skip: process.platform !== "win32" && "Windows PowerShell" }, () => {
+    const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const invocation = windowsJobInvocation("git.exe", ["config", "--get-regexp", "^protocol[.]"], process.cwd(), true, []);
+    assert.ok(invocation);
+    assert.throws(() => execFileSync(powershell, invocation.args,
+      { input: Buffer.from([0xff]), stdio: "pipe", windowsHide: true }), { status: 254 });
+  });
+
 test("Windows job wrapper quoting and script carry no caller text as syntax", () => {
   assert.equal(quoteWindowsArgument("clone"), "clone");
   assert.equal(quoteWindowsArgument(""), "\"\"");
@@ -2453,6 +2481,7 @@ test("Windows job wrapper quoting and script carry no caller text as syntax", ()
     file, cwd, capture: false, pins, commandLine: 'clone -- ' + url + ' "' + path + '"',
   });
   const script = Buffer.from(clone.args.at(-1)!, "base64").toString("utf16le");
+  assert.match(script, /try \{\n[\s\S]*ReadToEnd\(\)[\s\S]*exit \$child\.ExitCode\n\} catch \{ exit 254 \}$/u);
   assert.equal(script.includes(url), false);
   assert.equal(script.includes(path), false);
   assert.match(script, /\[Console\]::OpenStandardInput\(\), \[Text\.UTF8Encoding\]::new\(\$false, \$true\)/u);

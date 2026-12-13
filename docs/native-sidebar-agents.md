@@ -65,10 +65,10 @@ boundaries; [Development](development.md) owns verification commands.
   revalidates it at submission. The terminal form opens on **Path**. Lines are drawn
   in the order **Host**, **Provider**, the **Workspace** selector, then the workspace
   fields, and the keyboard ring follows that drawn order: `Shift+Tab` from **Path**
-  reaches **Workspace** and **Provider** when drawn, then **Host**. `Tab` moves
-  forward except in Local **Path** and **Destination**, where it keeps native
-  completion. `Up`/`Down` cycle the focused selector, and `Enter` in a field
-  submits (see [Starting and owning sessions](session-host-alpha.md#starting-and-owning-sessions)).
+  reaches **Workspace** and **Provider** when drawn, then **Host**. By default,
+  `Tab` advances or completes a local path and `Enter` submits. If you bind
+  submit to `Tab`, it submits from fields and advances from selectors.
+  `Up`/`Down` cycle the focused selector (see [Starting and owning sessions](session-host-alpha.md#starting-and-owning-sessions)).
   Click the **Provider** label to focus it or click its value to cycle.
   The line appears when the host offers native targets and the pane has room
   above the path editor. Hidden choices cannot be changed by keyboard or mouse.

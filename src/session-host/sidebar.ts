@@ -12180,7 +12180,12 @@ export class SidebarController {
     if (next !== undefined) this.selectNewFormProvider(next);
   }
 
-  /** Tab follows the visible controls. Local paths keep the editor's completion key. */
+  /** Selectors always advance. Editable fields keep their configured submit key. */
+  private newFormTabAdvances(): boolean {
+    return this.formHostFocused || this.formProviderFocused || this.formModeFocused
+      || ((this.newFormCloneSlotActive() || this.newFormHostIsRemote()) && !this.formMatchesSubmit("\t"));
+  }
+
   private handleNewFormSelectionKey(data: string): boolean {
     if (this.formKind !== "new") return false;
     if (!this.newFormProviderDrawn()) this.formProviderFocused = false;
@@ -12189,8 +12194,10 @@ export class SidebarController {
       : this.formModeFocused ? "mode" : this.newFormActiveSlot;
     if (this.newFormCloneSlotActive() && !this.cloneSlotDrawn()) return true;
     const back = matchesShiftTab(data);
-    if (back || (matchesKey(data, "tab") && (focus !== "workspace" || this.newFormHostIsRemote()))) {
-      if (isKeyRelease(data) || isKeyRepeat(data)) return true;
+    const tab = matchesKey(data, "tab");
+    // A Tab press can move from a selector into a field where Tab submits.
+    if ((back || tab) && (isKeyRelease(data) || isKeyRepeat(data))) return true;
+    if (back || (tab && this.newFormTabAdvances())) {
       const ring: NewFormFocus[] = ["host"];
       if (this.newFormProviderDrawn()) ring.push("provider");
       if (this.workspaceModeDrawn()) ring.push("mode");
@@ -18808,11 +18815,14 @@ export class SidebarController {
     const localPath = newForm && !selector && !this.newFormCloneSlotActive() && !this.newFormHostIsRemote();
     const { submit, cancel, complete: completionKey } = this.formHints;
     const key = (name: string) => name === "escape" ? "Esc" : name.charAt(0).toUpperCase() + name.slice(1);
+    const advance = newForm && this.newFormTabAdvances();
+    const forward = advance ? ["Tab next"] : localPath && completionKey !== "unbound" ? [`${key(completionKey)} complete`] : [];
+    const actions = [`${key(submit)} create`, `${key(cancel)} cancel`];
     const hints = selector
       ? ["←/→ change", "Tab next", "Shift+Tab previous", "Esc back"]
-      : [localPath ? `${key(completionKey)} complete` : "Tab next", "Shift+Tab previous", `${key(submit)} create`, `${key(cancel)} cancel`];
+      : [...forward, "Shift+Tab previous", ...actions];
     const compact = selector ? ["←/→ change", "Tab next", "Esc back"]
-      : [localPath ? hints[0]! : "Tab/⇧Tab", ...hints.slice(2)];
+      : [advance ? "Tab/⇧Tab" : forward[0] ?? "Shift+Tab previous", ...actions];
     const footerLines = editing
       ? wrapHintLines([`${submit} save`, `${cancel} cancel`, `${this.formHints.clear} clear`, `${this.formHints.externalEditor} external editor`], cols)
       : wrapHintLines(cols < 60 && rows < 16 ? compact : [" " + hints[0], ...hints.slice(1)], cols, " · ");

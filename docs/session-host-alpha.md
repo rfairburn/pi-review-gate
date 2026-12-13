@@ -649,13 +649,15 @@ order and only through offered choices, **Use existing directory** (the default)
 `(default)`), and **Destination**, in that order between shared horizontal rules,
 where Destination is the exact checkout path. A choice the selected host does not
 support stays selected and visible until you change it; it is refused at submission,
-never downgraded. `Tab` moves forward, except that a Local **Path** or
-**Destination** keeps native `Tab` completion. `Shift+Tab` moves back in drawn order
+never downgraded. By default, `Tab` moves forward except in Local **Path** and
+**Destination**, where it completes paths. If you bind `tui.input.submit` to
+`Tab`, it submits from editable fields and still advances from selectors.
+`Shift+Tab` moves back in drawn order
 and wraps: from **Path** it reaches **Workspace** and **Provider** when drawn, then
 **Host**. `Up`/`Down` cycle the focused selector and `Space` also cycles
 **Workspace**; a selector cycled by key keeps focus, and `Tab` from **Workspace** enters
-the first field. `Esc` on a selector returns to **Path** or **Destination**, and `Enter` in a
-field submits, acting on an open completion menu first. A click on the **Provider** or
+the first field. `Esc` on a selector returns to **Path** or **Destination**.
+The submit key (`Enter` by default) accepts an open completion first. A click on the **Provider** or
 **Workspace** label focuses it, and a click on its bracketed value cycles from the
 presentation currently drawn; on **Workspace** that click focuses **Repository** when entering clone mode
 and **Path** when leaving it. Clicking inside a field's own text places the insertion

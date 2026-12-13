@@ -10052,6 +10052,39 @@ async function enterRepository(harness: Harness, url: string, branch?: string): 
   assert.match(plain(harness.writer.frames.at(-1)?.frame), /Clone Git repository/);
 }
 
+test("Tab bound to submit creates once from a written remote Path or Repository", async t => {
+  for (const clone of [false, true]) {
+    const peer = new FakePeerCoordinatorWithCreate();
+    Object.assign(peer.ownerCreate, { supportsCloneWorkspace: () => true });
+    const { harness } = await peerMainHarness(t, undefined, {}, peer);
+    const workspace = "/srv/owner/project";
+    const url = "https://example.test/team/repo";
+    try {
+      writeFileSync(join(peer.options!.agentDir, "keybindings.json"), JSON.stringify({ "tui.input.submit": "tab" }));
+      harness.terminal.setSize(120, 30);
+      peer.publish({ hosts: [{ ...connectedCreatingHost(), createSupported: true, cloneWorkspaceSupported: true }] });
+      await nextTurn();
+      await fillRemoteNewForm(harness, workspace);
+      if (clone) await enterRepository(harness, url);
+      const frame = plain(harness.writer.frames.at(-1)?.frame);
+      assert.match(frame, /Tab create/);
+      assert.doesNotMatch(frame, /Tab next/);
+      harness.terminal.emitInput("\x1b[9;1:2u"); // Holding Tab after leaving a selector must not submit.
+      await nextTurn();
+      assert.deepEqual(peer.createTargets, []);
+      harness.terminal.emitInput("\t");
+      await nextTurn();
+      assert.deepEqual(peer.createTargets, [{
+        hostId: "lab-a", hostRunId: "run-a", workspace,
+        ...(clone ? { createWorkspace: { clone: { url } } } : {}),
+      }]);
+      assert.deepEqual(peer.createProofs, [true]);
+    } finally {
+      assert.equal(await closeWithSignal(harness), 0);
+    }
+  }
+});
+
 test("New Session submits only a written local clone, including its branch", async () => {
   const harness = createHarness({}, { platform: process.platform });
   const manager = await ready(harness);

@@ -48,6 +48,12 @@ public data class OwnerChoice(
      * submit gate only; the flag is never a permission.
      */
     public val createWorkspaceEligible: Boolean = false,
+    /**
+     * True only when this owner acknowledged the Git clone choice on a live
+     * connection ([HostUiState.canCloneWorkspace], #857). Presentation and submit
+     * gate only; the choice is never a permission.
+     */
+    public val cloneWorkspaceEligible: Boolean = false,
 ) {
     public companion object {
         /**
@@ -76,6 +82,7 @@ public data class OwnerChoice(
                 nativeCatalogScope = if (nativeEligible) host.nativeCatalogScope else null,
                 nativeCreateEligible = nativeEligible,
                 createWorkspaceEligible = host.canCreateWorkspace,
+                cloneWorkspaceEligible = host.canCloneWorkspace,
             )
         }
     }

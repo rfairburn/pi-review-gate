@@ -1021,3 +1021,54 @@ test("each owner creation provider forwards createWorkspace into the one admitte
     assert.equal(await closeWithSignal(harness), 0);
   }
 });
+
+test("nested clone reaches only the selected owner through local, remote and prompted routes", async t => {
+  const { harness, peer, manager } = await spawnHarness(t);
+  try {
+    const parent = await localParent(harness, manager);
+    const createWorkspace = { clone: { url: "git@example.test:team/repo", branch: "release/v1" } };
+    const request = { workspace: "/owner/checkout", title: TITLE, prompt: "hello", createWorkspace };
+    const remote = { ...request, host: "lab-b" };
+    assert.equal(manager.options.routedSpawnCloneWorkspace, true);
+    const before = manager.createOptions.length;
+    Object.assign(peer.ownerCreate, { supportsCreateWorkspace: () => true });
+    assert.equal(await routed(manager)(parent, remote, () => true), "failed");
+    assert.equal(peer.spawns.length, 0, "directory creation support alone is insufficient");
+    assert.equal(manager.createOptions.length, before);
+    Object.assign(peer.ownerCreate, { supportsCloneWorkspace: (id: string) => id === "lab-b" });
+    for (const kind of ["pi", "claude", "codex"] as const) {
+      assert.equal(await routed(manager)(parent, { ...remote, kind }, () => true), "started");
+      assert.deepEqual(peer.spawns.at(-1), { ...request, hostId: "lab-b", hostRunId: "run-b", kind });
+      assert.equal(await routed(manager)(parent, { ...request, kind }, () => true), "started");
+      assert.deepEqual(manager.createOptions.at(-1)?.createWorkspace, createWorkspace);
+    }
+    peer.result = { kind: "owner-result", facts: { kind: "clone-failed", reason: "destination" } };
+    assert.deepEqual(await routed(manager)(parent, remote, () => true),
+      { outcome: "failed", cloneFailure: "destination" });
+    assert.equal(manager.createOptions.length, before + 3);
+    const options = peer.options as unknown as Record<string, unknown>;
+    assert.equal(options.cloneWorkspaceSupported, true);
+    const hostRunId = ownerRun(peer);
+    for (const [lane, fields] of [
+      ["createOwnedSession", {}],
+      ["nativeCreateOwnedSession", { backend: "claude", targetId: "claude" }],
+    ] as const) {
+      const invoke = options[lane] as (request: unknown, guard: () => boolean) => Promise<{ kind: string }>;
+      const input = { ...fields, hostRunId, workspace: request.workspace, createWorkspace };
+      const count = manager.createOptions.length;
+      assert.equal((await invoke({ ...input, createWorkspace: { clone: {} } }, () => true)).kind, "refused");
+      assert.equal(manager.createOptions.length, count);
+      let reads = 0;
+      const changing = { ...input, get createWorkspace() { return ++reads === 1 ? createWorkspace : undefined; } };
+      assert.equal((await invoke(changing, () => true)).kind, "started");
+      assert.equal(reads, 1);
+      assert.deepEqual(manager.createOptions.at(-1)?.createWorkspace, createWorkspace);
+      assert.equal((await invoke(input, () => false)).kind, "refused");
+    }
+    assert.equal((await ownerSpawn(peer)({ ...request, kind: "pi", hostRunId }, () => true)).kind, "started");
+    assert.deepEqual(manager.createOptions.at(-1)?.createWorkspace, createWorkspace);
+    assert.equal(manager.createOptions.length, before + 6);
+  } finally {
+    assert.equal(await closeWithSignal(harness), 0);
+  }
+});

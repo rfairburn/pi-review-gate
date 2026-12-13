@@ -250,11 +250,14 @@ class ProofGate internal constructor(
      * It is the viewport the critical-identity check measures against, which is why
      * the gate owns it: content scrolled out of this container is out of the frame
      * that will be committed, and must not be counted as readable.
+     *
+     * [modifier] is applied before the scroll, so a dialog can bound the body (for
+     * example with a non-filling weight) and keep its action row measurable.
      */
     @Composable
-    fun Body(content: @Composable ColumnScope.() -> Unit) {
+    fun Body(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
         Column(
-            modifier = Modifier.verticalScroll(scrollState),
+            modifier = modifier.verticalScroll(scrollState),
             verticalArrangement = Arrangement.spacedBy(8.dp),
             content = content,
         )

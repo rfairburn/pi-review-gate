@@ -1,6 +1,7 @@
 package io.github.rfairburn.pireviewgate.core.client.roster
 
 import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliBackend
+import io.github.rfairburn.pireviewgate.core.protocol.roster.CloneWorkspaceRequest
 
 /** Default local patience for a Saved LIST/SEARCH first reply: sixty seconds. */
 public const val DEFAULT_SAVED_FIRST_REPLY_TIMEOUT_MS: Long = 60_000L
@@ -72,6 +73,8 @@ public sealed interface RosterSendProof {
         public val ui: RosterUiProof,
         /** The create-workspace choice the written form held; must equal the command's. */
         public val createWorkspace: Boolean = false,
+        /** The clone choice the written form held (#857); must equal the command's. */
+        public val clone: CloneWorkspaceRequest? = null,
     ) : RosterSendProof
 
     /**
@@ -92,6 +95,8 @@ public sealed interface RosterSendProof {
         public val ui: RosterUiProof,
         /** The create-workspace choice the written form held; must equal the command's. */
         public val createWorkspace: Boolean = false,
+        /** The clone choice the written form held (#857); must equal the command's. */
+        public val clone: CloneWorkspaceRequest? = null,
     ) : RosterSendProof
 
     /**
@@ -161,6 +166,13 @@ public data class RosterCreateCommand(
      * submitted unless this owner acknowledged the create-workspace capability.
      */
     public val createWorkspace: Boolean = false,
+    /**
+     * Ask the owner to clone this repository into the exact [workspace] before
+     * launch (#857). `null` (the default) sends the frame unchanged; a clone is
+     * refused as never submitted unless this owner acknowledged the clone
+     * capability, and it is never combined with [createWorkspace] or downgraded.
+     */
+    public val clone: CloneWorkspaceRequest? = null,
 )
 
 /**
@@ -180,6 +192,8 @@ public data class RosterNativeCreateCommand(
     public val proof: RosterSendProof.NativeForm? = null,
     /** The same request-specific create-workspace flag as [RosterCreateCommand.createWorkspace]. */
     public val createWorkspace: Boolean = false,
+    /** The same request-specific clone choice as [RosterCreateCommand.clone]. */
+    public val clone: CloneWorkspaceRequest? = null,
 )
 
 /** Ask this owner to rename exactly one row, fenced to that row's native conversation tuple. */

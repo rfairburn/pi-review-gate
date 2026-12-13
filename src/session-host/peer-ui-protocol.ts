@@ -155,6 +155,17 @@ export interface PeerUiHost {
 	 */
 	readonly createWorkspaceSupported?: boolean;
 	/**
+	 * Optional descriptive Git CLONE destination support (#857): the owner
+	 * negotiated `roster-clone-workspace-v1` beside workspace creation, so every
+	 * creation lane it acknowledged honors the exact
+	 * `createWorkspace: { clone: { url, branch? } }` request and may answer the
+	 * fixed clone failure. Absent (an older coordinator or fake) or `false` means NOT
+	 * supported: a UI must not offer cloning for this destination and a clone request
+	 * is never sent to it, nor downgraded to a plain or mkdir create. Descriptive
+	 * only — never a permission; the owner re-proves everything per request.
+	 */
+	readonly cloneWorkspaceSupported?: boolean;
+	/**
 	 * Optional native-lane capability and the owner's advertised launch targets.
 	 * Absent (an older coordinator, a fake, or a destination with no current
 	 * native observation) means NOT supported and no choices: the New form offers

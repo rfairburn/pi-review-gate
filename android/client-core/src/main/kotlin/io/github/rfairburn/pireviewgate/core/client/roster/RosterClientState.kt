@@ -329,6 +329,18 @@ public data class RosterClientState(
         get() = capabilities.contains(RosterWire.CREATE_WORKSPACE_RESULT_CAPABILITY) &&
             (capabilities.contains(RosterWire.CREATE_CAPABILITY) || capabilities.contains(RosterWire.NATIVE_CAPABILITY))
 
+    /**
+     * True only when this owner acknowledged the Git clone choice (#857) beside the
+     * create-workspace flag it nests in and at least one create lane. All three are
+     * read again so this can never describe a lane the channel does not carry. Only
+     * here may a clone request be sent, and only for such a request may a
+     * `clone-failed` result be trusted.
+     */
+    public val supportsCloneWorkspace: Boolean
+        get() = capabilities.contains(RosterWire.CLONE_WORKSPACE_CAPABILITY) &&
+            capabilities.contains(RosterWire.CREATE_WORKSPACE_CAPABILITY) &&
+            (capabilities.contains(RosterWire.CREATE_CAPABILITY) || capabilities.contains(RosterWire.NATIVE_CAPABILITY))
+
     /** True only when this owner acknowledged the SEPARATE native host-caption lane. */
     public val supportsNativeName: Boolean get() = capabilities.contains(RosterWire.NATIVE_NAME_CAPABILITY)
 

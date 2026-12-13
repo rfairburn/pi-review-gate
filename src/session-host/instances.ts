@@ -1,4 +1,6 @@
 import { Buffer } from "node:buffer";
+import { prepareWorkspaceClone } from "./workspace-clone";
+import { cloneFailureNotice, parseWorkspaceCreation, type CloneFailureReason, type WorkspaceCreation, type WorkspaceClone } from "./workspace-creation";
 import { readNativeCallbackDelivery, type NativeCallbackDeliveryState } from "./native-callback-delivery-state";
 import { spawnSync as nodeSpawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -880,6 +882,8 @@ export interface InstanceStatusHandlers {
 	 * `spawnCreateWorkspace` marker, never a permission.
 	 */
 	routedSpawnCreateWorkspace?: boolean;
+	/** Explicit declaration of the nested clone mode, in addition to directory creation. */
+	routedSpawnCloneWorkspace?: boolean;
 	/**
 	 * An authenticated read-only SessionHosts inspection on this exact child
 	 * registration. Supplied only together with {@link onRoutedSpawnRequest} and
@@ -1029,6 +1033,7 @@ export interface NativeInstanceView {
 	readonly exitCode?: number;
 	/** Bounded single-line public failure text; set only on `error` rows. */
 	readonly error?: string;
+	readonly cloneFailure?: CloneFailureReason;
 	readonly claudeRestoreProblem?: NativeClaudeDaemonRestoreError["reason"];
 }
 
@@ -1103,7 +1108,9 @@ export interface CreateInstanceOptions {
 	 */
 	claudeRestoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void };
 	/**
-	 * Opt-in destination workspace creation (issue #493). Only an exact `true`
+	 * A nested clone request prepares a new or empty destination before either
+	 * provider path. It never enables the directory-only reuse policy.
+	 * Opt-in destination directory creation (issue #493). Only an exact `true`
 	 * makes this row's own launch preparation ensure its workspace exists with one
 	 * ordinary recursive directory creation (the shared workspace resolver's
 	 * `createWorkspace`), on this host, after every existing admission, and before
@@ -1115,15 +1122,14 @@ export interface CreateInstanceOptions {
 	 * noncreating launch. It is refused beside a saved conversation or a native
 	 * resume, whose workspace is already recorded.
 	 */
-	createWorkspace?: boolean;
+	createWorkspace?: WorkspaceCreation;
 }
 
 /**
  * Caller-scoped create controls that are deliberately NOT part of
  * {@linkcode CreateInstanceOptions}, so no option object that is forwarded,
  * spread, persisted, or routed (SessionSpawn, saved or remembered restore, a
- * peer request) can ever carry them. Only the owning host's deliberate blank
- * New seam passes them.
+ * peer request) can ever carry them. They are supplied by the owning host.
  */
 export interface CreateInstanceControls {
 	/**
@@ -1140,6 +1146,8 @@ export interface CreateInstanceControls {
 	 * preflight is judged by them). A checked creation ignores this control.
 	 */
 	readonly refuseMissingWorkspace?: boolean;
+	/** Owner-only proof to recheck across asynchronous clone preparation. */
+	readonly cloneStillAuthorized?: () => boolean;
 }
 
 const MISSING_WORKSPACE_REFUSALS = new WeakSet<Error>();
@@ -2069,6 +2077,8 @@ export interface InstanceManagerOptions {
 	 * `false`: a creation request is refused before anything is staged or sent.
 	 */
 	routedSpawnCreateWorkspace?: boolean;
+	/** Explicit declaration of the nested clone mode, in addition to directory creation. */
+	routedSpawnCloneWorkspace?: boolean;
 	/**
 	 * The host's explicit declaration (#682) that {@link onRoutedSpawnRequest}
 	 * re-reads its `parentStillCurrent` at the last admission of its OWN-HOST
@@ -2612,6 +2622,8 @@ interface ManagedInstance {
 	 * a settled row is never "cancellable" again.
 	 */
 	nativeCliLaunchPending?: boolean;
+	cloneController?: AbortController;
+	cloneFailure?: CloneFailureReason;
 	/**
 	 * The row-level cancellation notification a confirmed Stop publishes while this row's
 	 * launch is still awaiting its provider. The launch races it, exactly as it races the
@@ -4676,6 +4688,7 @@ export class InstanceManager {
 	readonly #onSpawnRequest?: (parentInstanceId: string, request: SessionSpawnInput) => Promise<SessionSpawnOutcome>;
 	readonly #onRoutedSpawnRequest?: InstanceManagerOptions["onRoutedSpawnRequest"];
 	readonly #routedSpawnCreateWorkspace: boolean;
+	readonly #routedSpawnCloneWorkspace: boolean;
 	readonly #routedSpawnOwnHostParentProof: boolean;
 	readonly #onSessionHostsRequest?: InstanceManagerOptions["onSessionHostsRequest"];
 	/** #1020: the host's per-row peer messaging factory, or absent (no peer surface anywhere). */
@@ -4810,6 +4823,10 @@ export class InstanceManager {
 		}
 		this.#routedSpawnCreateWorkspace = options.routedSpawnCreateWorkspace === true
 			&& options.onRoutedSpawnRequest !== undefined;
+		this.#routedSpawnCloneWorkspace = this.#routedSpawnCreateWorkspace && options.routedSpawnCloneWorkspace === true;
+		if (options.routedSpawnCloneWorkspace !== undefined && typeof options.routedSpawnCloneWorkspace !== "boolean") {
+			throw new Error("session-host: routedSpawnCloneWorkspace must be a boolean or absent");
+		}
 		if (options.routedSpawnOwnHostParentProof !== undefined && typeof options.routedSpawnOwnHostParentProof !== "boolean") {
 			throw new Error("session-host: routedSpawnOwnHostParentProof must be a boolean or absent");
 		}
@@ -4993,6 +5010,7 @@ export class InstanceManager {
 				workspace: record.workspace,
 				agentDir: record.agentDir,
 				lifecycle: record.lifecycle,
+				...(record.cloneFailure === undefined ? {} : { cloneFailure: record.cloneFailure }),
 				// One component's exit never makes this row "gone": the row stays live while
 				// either its TUI handle or its owned backend remains unsettled.
 				hasLiveProcess: Boolean((record.pty && !record.ptyExited)
@@ -5187,11 +5205,12 @@ export class InstanceManager {
 			// launch races — which is what makes a later provider answer create neither a
 			// backend nor a TUI. Without that intent retained here, a stopped row would
 			// simply launch when its provider finally returned.
-			if (this.#pendingOwnedCodexPreparation(record)) {
+			if (record.cloneController || this.#pendingOwnedCodexPreparation(record)) {
 				if (options?.confirmed !== true) return { status: "confirmation-required", forced: false };
 				record.stopAdmissionClosed = true;
 				this.#closeStartupInput(record, true);
 				this.#retireNativeStatusRun(record.nativeStatusRun);
+				record.cloneController?.abort();
 				this.#cancelNativeLaunch(record);
 				return { status: "unconfirmed", forced: ownedForceEscalationAttempted(record) };
 			}
@@ -5261,7 +5280,7 @@ export class InstanceManager {
 	 * ({@linkcode CreateInstanceControls}); absent, the create is unchanged.
 	 */
 	create(options: CreateInstanceOptions, controls?: CreateInstanceControls): Promise<string> {
-		return this.#createInstance(options, controls?.refuseMissingWorkspace === true);
+		return this.#createInstance(options, controls);
 	}
 
 	/**
@@ -5269,7 +5288,7 @@ export class InstanceManager {
 	 * and the guarded saved Resume handoff. Private so a guarded handoff can never be
 	 * redirected through an overridden or injected method.
 	 */
-	async #createInstance(options: CreateInstanceOptions, refuseMissingWorkspace = false): Promise<string> {
+	async #createInstance(options: CreateInstanceOptions, controls?: CreateInstanceControls): Promise<string> {
 		if (this.#disposed || this.#stopping) {
 			throw new Error("session-host: the instance manager is shut down; no new instances can be created");
 		}
@@ -5280,7 +5299,8 @@ export class InstanceManager {
 		const label = isNativeCliBackend(backend)
 			? sessionBackendDisplayLabel(backend)
 			: (options?.label === undefined ? "(session starting)" : validateLabel(options.label));
-		if (typeof options?.workspace !== "string" || options.workspace === "") {
+		const workspace = options?.workspace;
+		if (typeof workspace !== "string" || workspace === "") {
 			throw new Error("session-host: create requires an explicit workspace directory");
 		}
 		const profile = options.profile;
@@ -5293,17 +5313,20 @@ export class InstanceManager {
 		}
 		// The exact saved header cwd determines the child workspace; a
 		// conflicting explicit workspace is refused, never silently substituted.
-		if (savedSession !== undefined && options.workspace !== savedSession.workspace) {
+		if (savedSession !== undefined && workspace !== savedSession.workspace) {
 			throw new Error("session-host: a saved-session selection uses the conversation's recorded workspace");
 		}
 		const initialRequest = options.initialRequest === undefined ? undefined : validateInitialRequest(options.initialRequest);
-		// Opt-in workspace creation is an exact boolean; only `true` creates anything.
-		// A recorded workspace (saved conversation or native resume) is never created.
-		const createWorkspaceOption: unknown = options.createWorkspace;
-		if (createWorkspaceOption !== undefined && typeof createWorkspaceOption !== "boolean") {
-			throw new Error("session-host: the create-workspace option must be a boolean");
+		// Take one immutable snapshot before posting a row. Saved or resumed
+		// conversations can never opt in to either form of creation.
+		let createWorkspace;
+		try {
+			createWorkspace = parseWorkspaceCreation(options.createWorkspace);
+		} catch {
+			throw new Error("session-host: the create-workspace option must be a boolean or a valid clone request");
 		}
-		const createWorkspace = createWorkspaceOption === true;
+		const clone = typeof createWorkspace === "object" ? createWorkspace : undefined;
+		const cloneStillAuthorized = controls?.cloneStillAuthorized;
 		if (createWorkspace && savedSession !== undefined) {
 			throw new Error("session-host: a saved conversation uses its recorded workspace; it cannot be combined with workspace creation");
 		}
@@ -5379,7 +5402,7 @@ export class InstanceManager {
 		// the same synchronous stretch as the row post below, so nothing yields
 		// between this read and the row. Only an exact ENOENT refuses; anything else
 		// continues into the unchanged create and its ordinary launch checks.
-		if (refuseMissingWorkspace && !createWorkspace && isWorkspaceDirectoryMissing(options.workspace)) {
+		if (controls?.refuseMissingWorkspace === true && !createWorkspace && isWorkspaceDirectoryMissing(workspace)) {
 			throw missingWorkspaceRefusal();
 		}
 		const id = randomUUID();
@@ -5388,7 +5411,7 @@ export class InstanceManager {
 			id,
 			label,
 			nativeSession: null,
-			workspace: options.workspace,
+			workspace,
 			agentDir: "",
 			lifecycle: "starting",
 			...(options.backend === undefined ? {} : { backend }),
@@ -5417,6 +5440,7 @@ export class InstanceManager {
 			// A native CLI row's launch is in preparation from the moment this row exists,
 			// so a confirmed Stop can cancel it before any child of it is created.
 			nativeCliLaunchPending: isNativeCliBackend(options.backend),
+			...(clone ? { cloneController: new AbortController() } : {}),
 			activity: [],
 			cols: this.#cols,
 			rows: this.#rows,
@@ -5446,12 +5470,13 @@ export class InstanceManager {
 		this.#records.set(id, record);
 		this.#safeChanged(id);
 		const launch = this.#launchInstance(record, {
-			workspace: options.workspace,
+			workspace,
 			profile,
 			savedSession,
 			initialRequest,
 			...(nativeCliTarget === undefined ? {} : { nativeCliTarget }),
-			...(createWorkspace ? { createWorkspace: true } : {}),
+			...(createWorkspace === true ? { createWorkspace: true } : {}),
+			...(clone ? { clone, cloneStillAuthorized } : {}),
 		});
 		this.#inflightCreates.add(launch);
 		try {
@@ -5461,6 +5486,7 @@ export class InstanceManager {
 			// This exact row's launch has positively finished: no later spawn can
 			// occur for it, whatever the launch settled as. The flag is per record,
 			// so a sibling's pending or failing launch can never qualify this row.
+			record.cloneController = undefined;
 			record.launchSettled = true;
 		}
 		return id;
@@ -7918,7 +7944,8 @@ export class InstanceManager {
 				// re-reads this lane's proof at its create: refused, never dispatched.
 				return "failed";
 			}
-			if (request.createWorkspace === true && !this.#routedSpawnCreateWorkspace) {
+			if ((request.createWorkspace === true && !this.#routedSpawnCreateWorkspace)
+				|| (typeof request.createWorkspace === "object" && !this.#routedSpawnCloneWorkspace)) {
 				// Undeclared creation is refused before anything is sent, never dropped.
 				return "failed";
 			}
@@ -7931,7 +7958,7 @@ export class InstanceManager {
 			} catch {
 				return "unknown";
 			}
-			return parseSessionSpawnOutcome(outcome) ?? "unknown";
+			return parseSessionSpawnOutcome(outcome, { clone: typeof request.createWorkspace === "object" }) ?? "unknown";
 		};
 
 		const inspect = this.#onSessionHostsRequest;
@@ -7994,6 +8021,7 @@ export class InstanceManager {
 			titleColumns: this.#sidebarTitleColumnsSnapshot() ?? 0,
 			routing: true,
 			...(this.#routedSpawnCreateWorkspace ? { createWorkspace: true } : {}),
+			...(this.#routedSpawnCloneWorkspace ? { cloneWorkspace: true } : {}),
 			...(messaging === undefined ? {} : { messaging }),
 			spawn,
 			...(inspectHosts === undefined ? {} : { inspectHosts }),
@@ -13398,6 +13426,7 @@ export class InstanceManager {
 		// down host stops probing and no waiting row can be handed to a spawn.
 		for (const record of this.#records.values()) {
 			try {
+				record.cloneController?.abort();
 				record.nativeRestoreWait?.controller.abort();
 			} catch {
 				// Contained: the shutdown notice below still ends every launch.
@@ -13610,6 +13639,7 @@ export class InstanceManager {
 	async #launchNativeCliInstance(
 			record: ManagedInstance,
 			options: { workspace: string; backend: NativeCliBackend; targetId?: string; initialRequest?: { title: string; prompt: string }; createWorkspace?: boolean },
+			checkClone?: () => void,
 		): Promise<void> {
 		// The OPTIONAL native status source of this launch, armed below before the provider
 		// runs. Declared outside the try so every failure path can retire it.
@@ -13627,6 +13657,7 @@ export class InstanceManager {
 			// existing absolute directory, canonicalized. No provider configuration,
 			// agent directory, profile, or skill work happens on this path. An opted-in
 			// row first ensures the directory exists through the same shared resolver.
+			checkClone?.();
 			const workspace = canonicalNativeWorkspace(options.workspace, options.createWorkspace === true);
 			record.workspace = workspace;
 			record.agentDir = this.#hostAgentDir();
@@ -13675,6 +13706,7 @@ export class InstanceManager {
 			// launch's own and can be handed to the provider. A manager without the
 			// optional pair returns undefined and this request is exactly the request it
 			// always sent.
+			checkClone?.();
 			statusRun = this.#armNativeStatusRun(record, options.backend);
 			const nativeHook = statusRun?.bootstrap === undefined
 				? undefined
@@ -13711,9 +13743,9 @@ export class InstanceManager {
 			const attachSlot = options.backend === "claude" && nativeMcp !== undefined && nativeHook !== undefined
 				&& this.#claudeAttachSlot !== undefined
 				? this.#claudeAttachSlot(record.id) : undefined;
-			const pendingProvider = Promise.resolve().then(() => launch(options.backend, {
+			const providerRequest: NativeCliLaunchRequest = {
 				workspace,
-				env: { ...this.#env },
+				env: { ...this.#env, ...(checkClone ? { PWD: workspace } : {}) },
 				...(options.targetId === undefined ? {} : { targetId: options.targetId }),
 				...(nativeHook === undefined ? {} : { nativeHook }),
 				...(nativeMcp === undefined ? {} : { nativeMcp }),
@@ -13739,7 +13771,11 @@ export class InstanceManager {
 				...(this.#nativeCodexCallback && options.backend === "codex" && nativeMcp !== undefined
 					? { codexCallbackCompatibility: true }
 					: {}),
-			}));
+			};
+			const pendingProvider = Promise.resolve().then(() => {
+				checkClone?.();
+				return launch(options.backend, providerRequest);
+			});
 			// The provider is raced against three notifications, never against a timeout of
 			// its own: this manager shutting down, and THIS row being stopped by its operator
 			// (a confirmed Stop of a row that has produced no process yet has nothing else to
@@ -13869,6 +13905,7 @@ export class InstanceManager {
 				if (record.stopAdmissionClosed) {
 					throw new Error("session-host: the row was stopped before its native CLI child existed");
 				}
+				checkClone?.();
 				ownedBackend = this.#createOwnedCodexBackend(record, ownedPlan, statusRun, namedStartupTitle);
 				const ready = await this.#awaitOwnedCodexBackendReady(record, ownedBackend, namedStartupTitle !== undefined);
 				// THE final fence, re-proved on THIS caller's continuation and not on the
@@ -13940,13 +13977,14 @@ export class InstanceManager {
 				// synchronous stretch as the spawn: a row never owns a live provider child
 				// whose input scope key does not exist yet, and a replacement child never
 				// inherits its predecessor's. Nothing derived from it is ever published.
+				checkClone?.();
 				record.nativeCliIncarnation = randomBytes(NATIVE_CLI_INCARNATION_BYTES);
 				pty = this.#ptyFactory({
 					file: launchTarget.file,
 					args: launchTarget.args,
 					...(launchTarget.commandLine === undefined ? {} : { commandLine: launchTarget.commandLine }),
-					env: nativeCliChildEnv(launchTarget.env),
-					cwd: launchTarget.cwd,
+					env: nativeCliChildEnv(checkClone ? { ...launchTarget.env, PWD: workspace } : launchTarget.env),
+					cwd: checkClone ? workspace : launchTarget.cwd,
 					cols: record.cols,
 					rows: record.rows,
 				});
@@ -14144,8 +14182,60 @@ export class InstanceManager {
 	 */
 	async #launchInstance(
 			record: ManagedInstance,
-			options: { workspace: string; profile?: string; savedSession?: SavedSessionAdmission; initialRequest?: { title: string; prompt: string }; nativeCliTarget?: string; createWorkspace?: boolean },
+			options: {
+				workspace: string; profile?: string; savedSession?: SavedSessionAdmission;
+				initialRequest?: { title: string; prompt: string }; nativeCliTarget?: string;
+				createWorkspace?: boolean; clone?: WorkspaceClone; cloneStillAuthorized?: () => boolean;
+			},
 		): Promise<void> {
+		// Only an admitted, owned starting row can prepare a clone. Keep this
+		// inside inflightCreates and ahead of both provider setup paths.
+		let checkClone: (() => void) | undefined;
+		if (options.clone) {
+			const controller = record.cloneController!;
+			const authorized = options.cloneStillAuthorized;
+			const current = () => (!authorized || callerAuthorized(authorized))
+				&& !this.#stopping && !this.#disposed && !controller.signal.aborted
+				&& !record.stopAdmissionClosed && this.#records.get(record.id) === record;
+			const fail = (reason: CloneFailureReason): void => {
+				record.cloneFailure = reason;
+				record.error = cloneFailureNotice(reason);
+				record.lifecycle = "error";
+				record.nativeCliLaunchPending = false;
+				this.#releaseRegistration(record);
+				this.#releaseProfile(record);
+				this.#safeChanged(record.id);
+			};
+			if (!current()) return fail("cancelled");
+			// Caller liveness and owner grants are synchronous proofs, with no
+			// shared revocation event. Bound the time spent fetching after either
+			// lapses, in addition to immediate Stop and shutdown cancellation.
+			const monitor = authorized && setInterval(() => {
+				if (!current()) controller.abort();
+			}, 500);
+			monitor?.unref();
+			let result;
+			try {
+				result = await prepareWorkspaceClone(options.workspace, options.clone, controller.signal);
+			} catch {
+				return fail("git");
+			} finally {
+				clearInterval(monitor);
+			}
+			if (!result.ok) return fail(result.reason);
+			if (!current()) return fail("cancelled");
+			const { workspace, stillCurrent } = result;
+			if (!callerAuthorized(stillCurrent)) return fail("checkout");
+			options.workspace = workspace;
+			record.workspace = workspace;
+			// From this point on we have a finished checkout. A later problem
+			// follows the ordinary launch failure path, including provider cleanup.
+			checkClone = () => {
+				if (!current() || !callerAuthorized(stillCurrent)) {
+					throw new Error("session-host: workspace clone launch is no longer current");
+				}
+			};
+		}
 		const nativeBackend = isNativeCliBackend(record.backend) ? record.backend : undefined;
 		if (nativeBackend !== undefined) {
 			// One dispatch point, chosen from the row's own recorded backend: a native
@@ -14157,7 +14247,7 @@ export class InstanceManager {
 				...(options.nativeCliTarget === undefined ? {} : { targetId: options.nativeCliTarget }),
 				...(options.initialRequest === undefined ? {} : { initialRequest: options.initialRequest }),
 				...(options.createWorkspace === true ? { createWorkspace: true } : {}),
-			});
+			}, checkClone);
 			return;
 		}
 		let stagedStartup: ReturnType<typeof stageSessionHostStartupRequest> | undefined;
@@ -14189,6 +14279,7 @@ export class InstanceManager {
 			// This stretch through registration and spawn never yields, so a
 			// file/header/root replacement landing at the checkpoint above is
 			// caught by the revalidation instead of reaching the child.
+			checkClone?.();
 			const descriptor: NativeLaunchDescriptor = prepareNativeLaunch({
 				nativeSetup: this.#nativeSetup,
 				packageRoot: this.#packageRoot,
@@ -14230,6 +14321,7 @@ export class InstanceManager {
 					},
 					// Declared only when this host's routed handler really honors it.
 					...(this.#routedSpawnCreateWorkspace ? { routedSpawnCreateWorkspace: true } : {}),
+					...(this.#routedSpawnCloneWorkspace ? { routedSpawnCloneWorkspace: true } : {}),
 				}),
 				// Read-only discovery is forwarded only beside routed spawn, with the SAME
 				// per-call parent proof. A parent that is no longer current is an
@@ -14279,6 +14371,10 @@ export class InstanceManager {
 			let pty: InstancePty | undefined;
 			try {
 				const spawnEnv = { ...descriptor.env };
+				if (checkClone) {
+					if (descriptor.cwd !== options.workspace) throw new Error("session-host: checkout root changed");
+					spawnEnv.PWD = options.workspace;
+				}
 				const titleColumns = this.#sidebarTitleColumnsSnapshot();
 				if (titleColumns !== undefined) spawnEnv[SESSION_HOST_TITLE_COLUMNS_ENV] = String(titleColumns);
 				if (options.initialRequest !== undefined) {
@@ -14295,6 +14391,7 @@ export class InstanceManager {
 					spawnEnv[SESSION_HOST_STARTUP_REQUEST_ENV] = JSON.stringify(stagedStartup.descriptor);
 				}
 				spawnEnv[SESSION_HOST_BOOTSTRAP_ENV] = JSON.stringify(handle.bootstrap);
+				checkClone?.();
 				pty = this.#ptyFactory({
 					file: descriptor.file,
 					args: descriptor.args,

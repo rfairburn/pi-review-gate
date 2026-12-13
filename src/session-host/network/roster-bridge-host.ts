@@ -117,12 +117,13 @@ import {
   type OwnerCloseRequest,
 } from "./peer-close";
 import {
-  isOwnerCreateFacts,
+  copyOwnerCreateFacts,
   type OwnerCreateFacts,
   type OwnerCreateHandler,
   type OwnerSessionSpawnHandler,
   type OwnerSessionSpawnRequest,
   isOwnerSessionSpawnRequest,
+  readOwnerWorkspaceCreation,
   type OwnerCreateRequest,
   copyRemoteNativeCliTargets,
   findRemoteNativeCliTarget,
@@ -159,6 +160,7 @@ import {
 } from "./peer-saved";
 import { isRemoteSessionMetadataError, toRemoteSessionMetadata, type RemoteSessionMetadata } from "./roster-metadata";
 import type { NativeCliBackend } from "../session-backend";
+import { isWorkspaceClone, type WorkspaceClone } from "../workspace-creation";
 import {
   ReviewSettingsPayloadAssembler,
   encodeReviewSettingsEnvelope,
@@ -181,6 +183,7 @@ import {
   ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_LANES,
   ROSTER_BRIDGE_CREATE_WORKSPACE_LANES,
+  ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
   ROSTER_BRIDGE_SESSION_SPAWN_CAPABILITY,
   type RosterBridgeSessionSpawnFrame,
   ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY,
@@ -367,6 +370,18 @@ export interface RosterBridgeHostOptions {
   /** The blank or native New providers can report the fixed workspace-missing fact. */
   readonly createWorkspaceResultSupported?: boolean;
   /**
+   * The owner's explicit declaration (#857) that EVERY creation provider supplied
+   * here honors the exact nested `createWorkspace: { clone: { url, branch? } }`
+   * request within its own fixed Git budget and may answer the fixed
+   * `clone-failed` fact. Only `true` acknowledges
+   * {@link ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY}, and only beside acknowledged
+   * workspace creation. Absent or `false`: a clone request is a protocol violation
+   * that reaches no provider and is never served as a plain or mkdir create. A
+   * non-boolean value, or `true` without `createWorkspaceSupported: true`, is
+   * refused at construction.
+   */
+  readonly cloneWorkspaceSupported?: boolean;
+  /**
    * The exact-thread Codex provider, never the legacy host-caption handler.
    * The channel must negotiate it beside the native row/backend lane; the live
    * grant and latest observed selection are re-proved at every guard call.
@@ -544,6 +559,11 @@ interface InFlightTransfer {
   index: number;
 }
 
+/** A decoded creation choice that names a clone (already strictly validated). */
+function isCloneCreation(creation: true | WorkspaceClone | undefined): creation is WorkspaceClone {
+  return creation !== undefined && creation !== true && isWorkspaceClone(creation);
+}
+
 /**
  * The ONE create this channel owns, whichever lane asked for it.
  *
@@ -558,6 +578,12 @@ interface InFlightCreate {
   readonly resultType: "create_result" | "create_native_result" | "spawn_result";
   /** Native only: the exact owner-advertised backend and target id this names. */
   readonly descriptor: { readonly backend: NativeCliBackend; readonly targetId: string } | null;
+  /**
+   * This request asked for a negotiated clone; only it may be answered
+   * `clone-failed`. Set once at admission (for a prompted spawn, when its complete
+   * payload is admitted) and never cleared.
+   */
+  clone?: true;
 }
 
 class OwnerBinding implements RosterBridgeChannelBinding {
@@ -965,6 +991,14 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       && acknowledged.some((capability) => ROSTER_BRIDGE_CREATE_WORKSPACE_LANES.includes(capability))) {
       acknowledged.push(ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY);
     }
+    // A clone rides the workspace-creation field, so it exists only beside that
+    // acknowledgement (which itself required a creation lane) and with the owner's
+    // own explicit clone declaration.
+    if (decision.capabilities.includes(ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY)
+      && this.#options.cloneWorkspaceSupported === true
+      && acknowledged.includes(ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY)) {
+      acknowledged.push(ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY);
+    }
     if (decision.capabilities.includes(ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY)
       && this.#options.createWorkspaceResultSupported === true
       && acknowledged.some((capability) => ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_LANES.includes(capability))) {
@@ -1208,7 +1242,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       this.#violation();
       return;
     }
-    if (frame.createWorkspace === true && !this.#createWorkspaceNegotiated()) {
+    if (!this.#creationNegotiated(frame.createWorkspace)) {
       // A creation request outside the negotiated protocol is never ignored and
       // never served as a plain create: it is a violation that reaches no provider.
       this.#violation();
@@ -1231,6 +1265,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       this.#diagnostic("create_refused");
       return;
     }
+    if (this.#isLiveCloneReplay(frame.requestId)) return;
     if (frame.sequence <= this.#createSequence) {
       // A previous or duplicated attempt number. Refused before any provider call,
       // and the high-water is unchanged, so nothing can be replayed.
@@ -1249,13 +1284,14 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     const request: OwnerCreateRequest = Object.freeze({
       hostRunId: frame.hostRunId,
       workspace: frame.workspace,
-      ...(frame.createWorkspace === true ? { createWorkspace: true } : {}),
+      ...(frame.createWorkspace === undefined ? {} : { createWorkspace: frame.createWorkspace }),
     });
     const inflight: InFlightCreate = {
       requestId: frame.requestId,
       hostRunId: frame.hostRunId,
       resultType: "create_result",
       descriptor: null,
+      ...(isCloneCreation(frame.createWorkspace) ? { clone: true as const } : {}),
     };
     this.#inflightCreate = inflight;
     this.#diagnostic("create_accepted");
@@ -1284,7 +1320,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
         // from the provider still reaches the outer `.catch` below, which settles
         // the request honestly and releases the one-in-flight bookkeeping.
         return handler(request, stillAuthorized).then(
-          (facts) => this.#completeCreate(inflight, isOwnerCreateFacts(facts) ? facts : { kind: "unknown" }, true),
+          (facts) => this.#completeCreate(inflight, copyOwnerCreateFacts(facts) ?? { kind: "unknown" }, true),
           () => this.#completeCreate(inflight, { kind: "unknown" }, true),
         );
       })
@@ -1305,6 +1341,44 @@ class OwnerBinding implements RosterBridgeChannelBinding {
   #createWorkspaceNegotiated(): boolean {
     return this.#options.createWorkspaceSupported === true
       && this.#capabilities.includes(ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY);
+  }
+
+  /**
+   * A frame on ANY creation lane that carries the request id of the clone this
+   * channel is still running. That clone's one true result is still owed by its
+   * own continuation, and `refused` would falsely claim nothing was created, so
+   * the replay is ignored: no answer, no provider call, and no attempt number is
+   * consumed. On a clone-negotiated channel the same holds for the id a prompted
+   * spawn reserved while its payload is still assembling: that payload may yet
+   * prove to be a clone, so a competing blank/native reply could already be a
+   * false claim. (Replayed prompted frames for a live clone id are ignored by the
+   * prompted lane itself.)
+   */
+  #isLiveCloneReplay(requestId: string): boolean {
+    const inflight = this.#inflightCreate;
+    if (inflight === null || inflight.requestId !== requestId) return false;
+    const live = inflight.clone === true
+      || (this.#spawnAssembly?.inflight === inflight && this.#cloneWorkspaceNegotiated());
+    if (!live) return false;
+    this.#diagnostic("create_refused");
+    return true;
+  }
+
+  /** True only when this channel also negotiated the Git clone destination. */
+  #cloneWorkspaceNegotiated(): boolean {
+    return this.#createWorkspaceNegotiated()
+      && this.#options.cloneWorkspaceSupported === true
+      && this.#capabilities.includes(ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY);
+  }
+
+  /**
+   * One decoded creation choice is inside the negotiated protocol: absent is the
+   * legacy create, `true` needs workspace creation, and a clone needs both.
+   */
+  #creationNegotiated(creation: true | WorkspaceClone | undefined): boolean {
+    if (creation === undefined) return true;
+    if (!this.#createWorkspaceNegotiated()) return false;
+    return creation === true || this.#cloneWorkspaceNegotiated();
   }
 
   #createBindingIsLive(): boolean {
@@ -1361,6 +1435,14 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       this.#writeCreateResult(inflight.resultType, inflight.requestId, { kind: "unknown" });
       return;
     }
+    if ((facts.kind === "clone-failed" && inflight.clone !== true)
+      || (facts.kind === "workspace-missing" && inflight.clone === true)) {
+      // A result that contradicts the request's creation choice establishes nothing
+      // and is never forwarded: a clone failure answers only a negotiated clone, and
+      // the existing-workspace refusal never describes an attempted clone.
+      this.#writeCreateResult(inflight.resultType, inflight.requestId, { kind: "unknown" });
+      return;
+    }
     if (!ownerEstablished && facts.kind !== "unknown") {
       // A re-proof that failed before the owner's provider was reached establishes
       // nothing about this owner's state.
@@ -1381,7 +1463,9 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     requestId: string,
     facts: OwnerCreateFacts,
   ): void {
-    const outcome: OwnerCreateFacts = facts.kind !== "workspace-missing" ? facts
+    const outcome: OwnerCreateFacts = facts.kind === "clone-failed"
+      ? (this.#cloneWorkspaceNegotiated() ? facts : { kind: "unknown" })
+      : facts.kind !== "workspace-missing" ? facts
       : resultType === "spawn_result" ? { kind: "unknown" }
       : this.#capabilities.includes(ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY) ? facts
       : { kind: "refused" };
@@ -1439,6 +1523,14 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       return;
     }
     const assembly = this.#spawnAssembly;
+    if (assembly === null && this.#inflightCreate?.clone === true
+      && this.#inflightCreate.requestId === frame.requestId) {
+      // A replayed chunk or end of the admitted clone still running here: its one
+      // true result is owed by that clone's continuation. Ignore it, exactly like
+      // the replayed header; never a violation, refusal, or second provider call.
+      this.#diagnostic("create_refused");
+      return;
+    }
     if (assembly === null || assembly.inflight.requestId !== frame.requestId) {
       this.#violation(); return;
     }
@@ -1473,7 +1565,8 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     }
     // A creation request outside the negotiated protocol is a violation, never
     // ignored; an explicit `false` is the exact noncreating request and is dropped.
-    if (value.createWorkspace === true && !this.#createWorkspaceNegotiated()) {
+    const creation = readOwnerWorkspaceCreation(value.createWorkspace);
+    if (creation === null || !this.#creationNegotiated(creation)) {
       this.#violation(); return;
     }
     const request: OwnerSessionSpawnRequest = Object.freeze({
@@ -1482,14 +1575,17 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       workspace: value.workspace,
       title: value.title,
       prompt: value.prompt,
-      ...(value.createWorkspace === true ? { createWorkspace: true } : {}),
+      ...(creation === undefined ? {} : { createWorkspace: creation }),
     });
+    // The in-flight slot was reserved at `spawn_begin`, before the payload said
+    // whether it is a clone; only a negotiated clone may be answered as one.
+    if (isCloneCreation(creation)) inflight.clone = true;
     const stillAuthorized = (): boolean => this.#nativeCreateStillAuthorized(request.hostRunId);
     this.#diagnostic("create_accepted");
     void Promise.resolve().then(() => {
       if (!stillAuthorized()) { this.#completeCreate(inflight, { kind: "unknown" }, false); return; }
       return handler(request, stillAuthorized).then(
-        facts => this.#completeCreate(inflight, isOwnerCreateFacts(facts) ? facts : { kind: "unknown" }, true),
+        facts => this.#completeCreate(inflight, copyOwnerCreateFacts(facts) ?? { kind: "unknown" }, true),
         () => this.#completeCreate(inflight, { kind: "unknown" }, true),
       );
     }).catch(() => this.#completeCreate(inflight, { kind: "unknown" }, false));
@@ -1642,7 +1738,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       this.#violation();
       return;
     }
-    if (frame.createWorkspace === true && !this.#createWorkspaceNegotiated()) {
+    if (!this.#creationNegotiated(frame.createWorkspace)) {
       // Outside the negotiated protocol: never ignored, never served without it.
       this.#violation();
       return;
@@ -1672,6 +1768,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       this.#diagnostic("create_refused");
       return;
     }
+    if (this.#isLiveCloneReplay(frame.requestId)) return;
     if (frame.sequence <= this.#createSequence) {
       if (this.#inflightCreate !== null
         && this.#inflightCreate.resultType === "create_native_result"
@@ -1710,7 +1807,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       workspace: frame.workspace,
       backend: frame.backend,
       targetId: frame.targetId,
-      ...(frame.createWorkspace === true ? { createWorkspace: true } : {}),
+      ...(frame.createWorkspace === undefined ? {} : { createWorkspace: frame.createWorkspace }),
     });
     const descriptor = Object.freeze({ backend: frame.backend, targetId: frame.targetId });
     // The exact subscription lifetime that admitted this request (live: the run
@@ -1722,6 +1819,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       hostRunId: frame.hostRunId,
       resultType: "create_native_result",
       descriptor,
+      ...(isCloneCreation(frame.createWorkspace) ? { clone: true as const } : {}),
     };
     this.#inflightCreate = inflight;
     // The provider's own re-proof carries the same lifetime fence, so Main's
@@ -1772,7 +1870,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
           return;
         }
         return handler(request, stillAuthorized).then(
-          (facts) => this.#completeCreate(inflight, isOwnerCreateFacts(facts) ? facts : { kind: "unknown" }, true),
+          (facts) => this.#completeCreate(inflight, copyOwnerCreateFacts(facts) ?? { kind: "unknown" }, true),
           () => this.#completeCreate(inflight, { kind: "unknown" }, true),
         );
       })
@@ -4002,6 +4100,13 @@ export function createRosterBridgeHost(options: RosterBridgeHostOptions): Roster
   }
   if (options.createWorkspaceResultSupported === true && options.createOwnedSession === undefined && native === null) {
     throw new TypeError("roster metadata host workspace results require a New session provider");
+  }
+  if (options.cloneWorkspaceSupported !== undefined && typeof options.cloneWorkspaceSupported !== "boolean") {
+    throw new TypeError("roster metadata host requires a boolean clone declaration");
+  }
+  if (options.cloneWorkspaceSupported === true && createWorkspaceSupported !== true) {
+    // A clone rides the workspace-creation field and its creation providers.
+    throw new TypeError("roster metadata host clone support requires workspace creation");
   }
   const bounds = resolveRosterBridgeBounds(options.bounds);
   const bindings = new Set<OwnerBinding>();

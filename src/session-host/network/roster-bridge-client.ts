@@ -133,11 +133,13 @@ import {
   findRemoteNativeCliTarget,
   type OwnerCreateRequest,
   type OwnerSessionSpawnRequest,
-  isOwnerSessionSpawnRequest,
+  captureOwnerSessionSpawn,
+  readOwnerCreationField,
   type OwnerNativeCreateRequest,
   type PeerCreateResult,
   type RemoteNativeCliTarget,
 } from "./peer-create";
+import type { WorkspaceClone } from "../workspace-creation";
 import {
   isOwnerSavedQuery,
   isOwnerSavedScalar,
@@ -184,6 +186,7 @@ import {
   ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_LANES,
+  ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
   ROSTER_BRIDGE_SESSION_SPAWN_CAPABILITY,
   SESSION_SPAWN_FRAGMENT_BYTES,
   type RosterBridgeSessionSpawnResultFrame,
@@ -517,6 +520,12 @@ export interface RosterBridgeViewer {
    * unsupported, and a creation request is then never sent.
    */
   readonly supportsCreateWorkspace?: boolean;
+  /**
+   * True only when this owner acknowledged the Git clone destination
+   * (`roster-clone-workspace-v1`) beside workspace creation and a creation lane.
+   * Descriptive only; absence means unsupported and a clone request is never sent.
+   */
+  readonly supportsCloneWorkspace?: boolean;
   spawnSession?(
     request: OwnerSessionSpawnRequest,
     options?: { readonly stillCurrent?: () => boolean },
@@ -589,9 +598,14 @@ interface PendingCreate {
   readonly hostRunId: string;
   readonly sequence: number;
   readonly resultType: "create_result" | "create_native_result" | "spawn_result";
+  /** This request asked the owner to clone; only it may be answered `clone-failed`. */
+  readonly clone: boolean;
   readonly settle: (result: PeerCreateResult) => void;
   timer: NodeJS.Timeout | null;
 }
+
+/** A creation choice this side has already read once into owned immutable data. */
+type ReadCreation = true | WorkspaceClone | undefined;
 
 interface PendingRename {
   readonly frame: RosterBridgeRenameRequestFrame;
@@ -784,15 +798,19 @@ function isCreateRequest(value: unknown, bounds: RosterBridgeBounds): value is O
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
   if (!isRosterBridgeIdentifier(record.hostRunId, bounds)) return false;
-  if (!isOptionalCreateWorkspaceFlag(record)) return false;
   return isOwnerCreateWorkspace(record.workspace);
 }
 
-/** An absent creation flag, or an exact boolean; anything else is not representable. */
-function isOptionalCreateWorkspaceFlag(record: Record<string, unknown>): boolean {
-  return !Object.prototype.hasOwnProperty.call(record, "createWorkspace")
-    || record.createWorkspace === undefined
-    || typeof record.createWorkspace === "boolean";
+/**
+ * Read a request's creation field exactly once (see {@link readOwnerCreationField}).
+ * `null` means the request is not representable: an invalid value, or a field shape
+ * (inherited, accessor, non-enumerable) a copy could drop or a later read could
+ * change. It is refused, never downgraded to a plain or mkdir create.
+ */
+function readRequestCreation(value: unknown): ReadCreation | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const read = readOwnerCreationField(value);
+  return read === null ? null : read.creation;
 }
 
 /**
@@ -806,7 +824,6 @@ function isNativeCreateRequest(value: unknown, bounds: RosterBridgeBounds): valu
   const record = value as Record<string, unknown>;
   if (!isRosterBridgeIdentifier(record.hostRunId, bounds)) return false;
   if (!isOwnerCreateWorkspace(record.workspace)) return false;
-  if (!isOptionalCreateWorkspaceFlag(record)) return false;
   if (!isNativeCliBackend(record.backend)) return false;
   return isNativeCliTargetId(record.targetId);
 }
@@ -1022,6 +1039,32 @@ class ViewerBinding implements RosterBridgeViewer {
   get supportsCreateWorkspace(): boolean {
     return this.#capabilities.includes(ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY)
       && this.#capabilities.some((capability) => ROSTER_BRIDGE_CREATE_WORKSPACE_LANES.includes(capability));
+  }
+
+  get supportsCloneWorkspace(): boolean {
+    return this.supportsCreateWorkspace && this.#capabilities.includes(ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY);
+  }
+
+  /**
+   * Decide whether one already-read creation choice may be sent here. Creation
+   * intent is sent only where it was negotiated and is never dropped: a clone
+   * without clone support is never sent as a mkdir or plain create.
+   */
+  #creationRefusal(creation: ReadCreation): PeerCreateResult | null {
+    if (creation !== undefined && !this.supportsCreateWorkspace) {
+      return { kind: "not-sent", reason: "capability-unsupported" };
+    }
+    if (creation !== undefined && creation !== true && !this.supportsCloneWorkspace) {
+      return { kind: "not-sent", reason: "capability-unsupported" };
+    }
+    return null;
+  }
+
+  /** A clone may take the owner's whole fixed Git budget; nothing else waits that long. */
+  #createDeadline(creation: ReadCreation): number {
+    return creation !== undefined && creation !== true
+      ? this.#bounds.cloneResultTimeoutMs
+      : this.#bounds.createResultTimeoutMs;
   }
 
   get supportsNative(): boolean {
@@ -1252,7 +1295,7 @@ class ViewerBinding implements RosterBridgeViewer {
    * change the projected rows.
    */
   createSession(
-    request: OwnerCreateRequest,
+    input: OwnerCreateRequest,
     options: { readonly stillCurrent?: () => boolean } = {},
   ): Promise<PeerCreateResult> {
     const refusal = this.#createRefusal();
@@ -1260,14 +1303,19 @@ class ViewerBinding implements RosterBridgeViewer {
     // The owner acknowledged no create support for this channel, so no create
     // frame exists to send at all.
     if (!this.supportsCreate) return Promise.resolve({ kind: "not-sent", reason: "capability-unsupported" });
+    // The creation field is read exactly once; this value alone is validated,
+    // negotiated, and encoded.
+    const creation = readRequestCreation(input);
+    if (creation === null) return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
+    // The destination is read exactly once too: this one snapshot is validated,
+    // correlated, and encoded, so a clone can never target an unvalidated path.
+    const request = Object.freeze({ hostRunId: input.hostRunId, workspace: input.workspace });
     if (!isCreateRequest(request, this.#bounds)) {
       return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
     }
     // Creation intent is sent only where it was negotiated; it is never dropped.
-    const createWorkspace = request.createWorkspace === true;
-    if (createWorkspace && !this.supportsCreateWorkspace) {
-      return Promise.resolve({ kind: "not-sent", reason: "capability-unsupported" });
-    }
+    const unsupported = this.#creationRefusal(creation);
+    if (unsupported !== null) return Promise.resolve(unsupported);
     if (this.#pendingCreate !== null) return Promise.resolve({ kind: "not-sent", reason: "busy" });
     if (this.#createSequence >= Number.MAX_SAFE_INTEGER) {
       // The scalar is exhausted: nothing further may be submitted on this channel.
@@ -1285,11 +1333,12 @@ class ViewerBinding implements RosterBridgeViewer {
       hostRunId: request.hostRunId,
       sequence,
       resultType: "create_result",
+      clone: creation !== undefined && creation !== true,
       settle: (result) => outcome.resolve(result),
       timer: null,
     };
     this.#pendingCreate = pending;
-    pending.timer = this.#arm(null, this.#bounds.createResultTimeoutMs, () => {
+    pending.timer = this.#arm(null, this.#createDeadline(creation), () => {
       pending.timer = null;
       // A silent owner is unobservable, not "never happened": a child may already
       // exist, and nothing is re-sent, cancelled, or replayed on its behalf.
@@ -1321,8 +1370,9 @@ class ViewerBinding implements RosterBridgeViewer {
       hostRunId: request.hostRunId,
       workspace: request.workspace,
       sequence,
-      // Emitted only as `true`: a noncreating request keeps the legacy bytes.
-      ...(createWorkspace ? { createWorkspace: true } : {}),
+      // Emitted only as `true` or the exact clone copy: a noncreating request keeps
+      // the legacy bytes.
+      ...(creation === undefined ? {} : { createWorkspace: creation }),
     }, gate).then((written) => {
       if (written.ok) return;
       if (!written.sent) {
@@ -1348,19 +1398,17 @@ class ViewerBinding implements RosterBridgeViewer {
     const refusal = this.#createRefusal();
     if (refusal !== null) return Promise.resolve(refusal);
     if (!this.supportsSessionSpawn) return Promise.resolve({ kind: "not-sent", reason: "capability-unsupported" });
-    // Capture exact immutable values before validation and the first async boundary.
-    const raw = Object.freeze({ ...request });
-    if (!isOwnerSessionSpawnRequest(raw)) return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
-    // The payload carries creation intent only as `true` (a noncreating request keeps
-    // the legacy five-key payload), and only where it was negotiated.
-    const createWorkspace = raw.createWorkspace === true;
-    if (createWorkspace && !this.supportsCreateWorkspace) {
-      return Promise.resolve({ kind: "not-sent", reason: "capability-unsupported" });
-    }
-    // The caller's own key order is kept, so a noncreating payload is byte-identical
-    // to the one sent before this field existed; only an explicit `false` is dropped.
-    const captured = Object.freeze(Object.fromEntries(Object.entries(raw)
-      .filter(([key, value]) => key !== "createWorkspace" || value === true))) as OwnerSessionSpawnRequest;
+    // Capture exact immutable values from own data descriptors before validation and
+    // the first async boundary, without running any request getter. The creation
+    // choice is read once and the same value is negotiated and sent; a noncreating
+    // payload keeps the caller's key order and legacy bytes.
+    const input = captureOwnerSessionSpawn(request);
+    if (input === null) return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
+    const { payload: captured, creation } = input;
+    // Creation intent is sent only as `true` or the exact clone copy, and only where
+    // it was negotiated.
+    const unsupported = this.#creationRefusal(creation);
+    if (unsupported !== null) return Promise.resolve(unsupported);
     const runCurrent = (): boolean => this.#projection.state === "current"
       && this.#projection.hostRunId === captured.hostRunId;
     if (!runCurrent()) return Promise.resolve({ kind: "not-sent", reason: "target-unavailable" });
@@ -1373,10 +1421,11 @@ class ViewerBinding implements RosterBridgeViewer {
     const pending: PendingCreate = {
       requestId: randomUUID(), hostRunId: captured.hostRunId,
       sequence: ++this.#createSequence, resultType: "spawn_result",
+      clone: creation !== undefined && creation !== true,
       settle: result => outcome.resolve(result), timer: null,
     };
     this.#pendingCreate = pending;
-    pending.timer = this.#arm(null, this.#bounds.createResultTimeoutMs, () => {
+    pending.timer = this.#arm(null, this.#createDeadline(creation), () => {
       pending.timer = null;
       this.#settleCreate(pending, { kind: "unknown" });
     });
@@ -1445,7 +1494,7 @@ class ViewerBinding implements RosterBridgeViewer {
    * admission and again synchronously inside the write that calls `channel.send`.
    */
   createNativeSession(
-    request: OwnerNativeCreateRequest,
+    input: OwnerNativeCreateRequest,
     options: { readonly stillCurrent?: () => boolean } = {},
   ): Promise<PeerCreateResult> {
     const refusal = this.#createRefusal();
@@ -1453,13 +1502,19 @@ class ViewerBinding implements RosterBridgeViewer {
     // The owner acknowledged no native lane for this channel, so no native create
     // frame exists to send at all — and a Pi create is never attempted in its place.
     if (!this.supportsNative) return Promise.resolve({ kind: "not-sent", reason: "capability-unsupported" });
+    const creation = readRequestCreation(input);
+    if (creation === null) return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
+    // One snapshot of the run, destination, and target is validated, correlated,
+    // encoded, and re-proved against the catalog at the send gate.
+    const request = Object.freeze({
+      hostRunId: input.hostRunId, workspace: input.workspace,
+      backend: input.backend, targetId: input.targetId,
+    });
     if (!isNativeCreateRequest(request, this.#bounds)) {
       return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
     }
-    const createWorkspace = request.createWorkspace === true;
-    if (createWorkspace && !this.supportsCreateWorkspace) {
-      return Promise.resolve({ kind: "not-sent", reason: "capability-unsupported" });
-    }
+    const unsupported = this.#creationRefusal(creation);
+    if (unsupported !== null) return Promise.resolve(unsupported);
     // The only target this side may ever name is one the owner itself advertised.
     if (!this.#nativeTargetAdvertised(request)) {
       return Promise.resolve({ kind: "not-sent", reason: "invalid-request" });
@@ -1479,11 +1534,12 @@ class ViewerBinding implements RosterBridgeViewer {
       hostRunId: request.hostRunId,
       sequence,
       resultType: "create_native_result",
+      clone: creation !== undefined && creation !== true,
       settle: (result) => outcome.resolve(result),
       timer: null,
     };
     this.#pendingCreate = pending;
-    pending.timer = this.#arm(null, this.#bounds.createResultTimeoutMs, () => {
+    pending.timer = this.#arm(null, this.#createDeadline(creation), () => {
       pending.timer = null;
       // A silent owner is unobservable, not "never happened": a child may already
       // exist, and nothing is re-sent, cancelled, or replayed on its behalf.
@@ -1517,7 +1573,7 @@ class ViewerBinding implements RosterBridgeViewer {
       backend: request.backend,
       targetId: request.targetId,
       sequence,
-      ...(createWorkspace ? { createWorkspace: true } : {}),
+      ...(creation === undefined ? {} : { createWorkspace: creation }),
     }, gate).then((written) => {
       if (written.ok) return;
       if (!written.sent) {
@@ -1546,6 +1602,11 @@ class ViewerBinding implements RosterBridgeViewer {
       this.#protocolFailure();
       return;
     }
+    if (frame.outcome.kind === "clone-failed" && !this.supportsCloneWorkspace) {
+      // A clone failure exists only on a channel that negotiated clones.
+      this.#protocolFailure();
+      return;
+    }
     const pending = this.#pendingCreate;
     if (pending === null || pending.requestId !== frame.requestId) return;
     if (pending.resultType !== frame.type) {
@@ -1555,6 +1616,15 @@ class ViewerBinding implements RosterBridgeViewer {
       return;
     }
     const facts = frame.outcome;
+    if ((facts.kind === "clone-failed" && !pending.clone)
+      || (facts.kind === "workspace-missing" && pending.clone)) {
+      // A result that contradicts the request's creation choice establishes nothing
+      // about it, and the owner broke the negotiated contract: a clone failure for a
+      // noncloning request, or the existing-workspace refusal for a clone.
+      this.#settleCreate(pending, { kind: "unknown" });
+      this.#protocolFailure();
+      return;
+    }
     if (frame.type === "spawn_result" && (this.#projection.state !== "current"
       || this.#projection.hostRunId !== pending.hostRunId)) {
       this.#settleCreate(pending, { kind: "unknown" }); return;

@@ -138,6 +138,14 @@ sealed interface RosterFrame {
          * acknowledged [RosterWire.CREATE_WORKSPACE_CAPABILITY]; false is omitted.
          */
         val createWorkspace: Boolean = false,
+        /**
+         * Ask the owner to clone this repository into the exact [workspace] before
+         * launch (#857). Only sent to an owner that acknowledged
+         * [RosterWire.CLONE_WORKSPACE_CAPABILITY]; it travels as the nested
+         * `createWorkspace` object and is mutually exclusive with
+         * [createWorkspace]. `null` keeps the frame byte-identical to before.
+         */
+        val clone: CloneWorkspaceRequest? = null,
     ) : RosterFrame {
         override val type: String get() = "create_request"
     }
@@ -190,6 +198,8 @@ sealed interface RosterFrame {
         val sequence: Long,
         /** The same optional create-workspace flag as [CreateRequest.createWorkspace]. */
         val createWorkspace: Boolean = false,
+        /** The same optional clone choice as [CreateRequest.clone]. */
+        val clone: CloneWorkspaceRequest? = null,
     ) : RosterFrame {
         override val type: String get() = "create_native_request"
     }

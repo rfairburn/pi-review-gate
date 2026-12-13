@@ -76,6 +76,7 @@ import {
   isValidRenameName,
   hasCompleteSessionIdle,
   hasSessionSpawnCreateWorkspace,
+  hasSessionSpawnCloneWorkspace,
   requiresRoutedSessionSpawn,
   parseBootstrap,
   parseHostsRequest,
@@ -93,6 +94,7 @@ import {
   SESSION_HOSTS_DISCOVERY_MODE,
   SESSION_SPAWN_ROUTING_MODE,
   SESSION_SPAWN_CREATE_WORKSPACE_MODE,
+  SESSION_SPAWN_CLONE_WORKSPACE_MODE,
   SessionHostsResultAssembler,
   type SessionHostHostsResult,
   type SessionHostsInspection,
@@ -113,6 +115,7 @@ import {
   type SessionSpawnOutcome,
 } from "./protocol";
 import { isRecord } from "../record-guard";
+import { parseWorkspaceCreation, type WorkspaceClone } from "./workspace-creation";
 import {
   SESSION_PEER_TIMEOUT_MS,
   isSessionPeerSend,
@@ -262,6 +265,11 @@ const DEFAULT_RECONNECT_DELAY_MS = 1_000;
 const DEFAULT_MAX_RECONNECT_ATTEMPTS = 3;
 const CONNECT_TIMEOUT_MS = 3_000;
 const DEFAULT_SESSION_SPAWN_TIMEOUT_MS = 65_000;
+/**
+ * Caller wait for one explicit clone request (issue #857): above the broker's
+ * 375000ms clone deadline, so the broker's own bounded answer arrives first.
+ */
+const DEFAULT_SESSION_SPAWN_CLONE_TIMEOUT_MS = 390_000;
 /** Single bounded fallback if a gate restore never reaches its completion boundary. */
 const STARTUP_RESTORE_DEADLINE_MS = 15_000;
 /** Encoded rename/shutdown replies waiting outside Node's bounded writable buffer. */
@@ -293,6 +301,8 @@ export interface SessionHostReporterOptions {
   connectSocket?: (socketPath: string) => net.Socket;
   /** Test seam: bounded caller wait for SessionSpawn. Production default is 65 seconds. */
   spawnTimeoutMs?: number;
+  /** Test seam: bounded caller wait for an explicit clone SessionSpawn. Production default is 390 seconds. */
+  cloneSpawnTimeoutMs?: number;
   /** Test seam: bounded caller wait for SessionHosts inspection. Production default is 10 seconds. */
   hostsTimeoutMs?: number;
   /** Test seam: bounded caller wait for SessionPeers list/send. Production default is 10 seconds. */
@@ -672,6 +682,8 @@ interface PendingSpawnCall {
   readonly timer: NodeJS.Timeout;
   /** Identity-checked ownership of the staged prompt until the host consumes it. */
   readonly discard: () => void;
+  /** True only for an explicit clone request: the one request a `cloneFailure` reason may answer. */
+  readonly clone: boolean;
   readonly signal?: AbortSignal;
   readonly abortListener?: () => void;
 }
@@ -1074,16 +1086,27 @@ function createReporter(
     if (typeof fields.prompt !== "string" || fields.prompt.length === 0 || fields.prompt.includes("\0")) {
       return Promise.resolve("failed");
     }
-    // A present creation flag must be an exact boolean; `false` is the noncreating
-    // request and is never put on the wire.
-    if (fields.createWorkspace !== undefined && typeof fields.createWorkspace !== "boolean") {
+    // A present creation field must be an exact boolean or an exact explicit
+    // clone; `false` is the noncreating request and is never put on the wire. A
+    // malformed clone is refused, never dropped or downgraded to `true`.
+    let requestedCreation: true | WorkspaceClone | undefined;
+    try {
+      requestedCreation = parseWorkspaceCreation(fields.createWorkspace);
+    } catch {
       return Promise.resolve("failed");
     }
+    fields.createWorkspace = requestedCreation;
     const createWorkspace = hasSessionSpawnCreateWorkspace(fields);
     if (createWorkspace && (bootstrap.spawnRouting !== SESSION_SPAWN_ROUTING_MODE
       || bootstrap.spawnCreateWorkspace !== SESSION_SPAWN_CREATE_WORKSPACE_MODE)) {
       // The host registration did not declare workspace-creation support. Never
       // send a request it could ignore: definitely not sent, nothing staged.
+      return Promise.resolve("failed");
+    }
+    const clone = hasSessionSpawnCloneWorkspace(fields);
+    if (clone && bootstrap.spawnCloneWorkspace !== SESSION_SPAWN_CLONE_WORKSPACE_MODE) {
+      // The host registration did not declare clone support: definitely not
+      // sent, nothing staged, never degraded to a plain directory creation.
       return Promise.resolve("failed");
     }
     const routed = requiresRoutedSessionSpawn(fields);
@@ -1114,7 +1137,7 @@ function createReporter(
       payload: staged.descriptor,
       ...(fields.host === undefined ? {} : { host: fields.host }),
       ...(fields.kind === undefined ? {} : { kind: fields.kind }),
-      ...(createWorkspace ? { createWorkspace: true } : {}),
+      ...(requestedCreation === undefined ? {} : { createWorkspace: requestedCreation }),
     };
     const validated = parseSpawnRequest(requestCandidate);
     if (!validated) {
@@ -1135,7 +1158,9 @@ function createReporter(
       let pending!: PendingSpawnCall;
       const timer = setTimeout(() => settleSpawnCall(requestId, pending, "unknown"), Math.max(
         0,
-        options.spawnTimeoutMs ?? DEFAULT_SESSION_SPAWN_TIMEOUT_MS,
+        clone
+          ? options.cloneSpawnTimeoutMs ?? DEFAULT_SESSION_SPAWN_CLONE_TIMEOUT_MS
+          : options.spawnTimeoutMs ?? DEFAULT_SESSION_SPAWN_TIMEOUT_MS,
       ));
       timer.unref?.();
       const abortListener = signal ? () => settleSpawnCall(requestId, pending, "unknown") : undefined;
@@ -1145,6 +1170,7 @@ function createReporter(
         resolve,
         timer,
         discard: staged.discard,
+        clone,
         ...(signal ? { signal } : {}),
         ...(abortListener ? { abortListener } : {}),
       };
@@ -2681,10 +2707,14 @@ function createReporter(
         candidate.destroy();
         return false;
       }
-      // A confirmed launch may carry the started child's public address.
-      settleSpawnCall(message.requestId, pending, message.address === undefined
-        ? message.outcome
-        : Object.freeze({ outcome: "started" as const, address: Object.freeze({ ...message.address }) }));
+      // A confirmed launch may carry the started child's public address; a
+      // definite failure of a clone request (only) may carry its fixed reason. A
+      // reason on any other request is dropped, never the failure itself.
+      settleSpawnCall(message.requestId, pending, message.address !== undefined
+        ? Object.freeze({ outcome: "started" as const, address: Object.freeze({ ...message.address }) })
+        : message.cloneFailure !== undefined && pending.clone
+          ? Object.freeze({ outcome: "failed" as const, cloneFailure: message.cloneFailure })
+          : message.outcome);
       return !candidate.destroyed;
     }
     if (message.type === "hosts_result") {
@@ -2868,6 +2898,13 @@ function createReporter(
       ...(bootstrap.spawnRouting === SESSION_SPAWN_ROUTING_MODE
         && bootstrap.spawnCreateWorkspace === SESSION_SPAWN_CREATE_WORKSPACE_MODE
         ? { createWorkspace: true }
+        : {}),
+      // Clone is offered only from the host's declared clone marker (admitted only
+      // beside creation); the same marker gates the request.
+      ...(bootstrap.spawnRouting === SESSION_SPAWN_ROUTING_MODE
+        && bootstrap.spawnCreateWorkspace === SESSION_SPAWN_CREATE_WORKSPACE_MODE
+        && bootstrap.spawnCloneWorkspace === SESSION_SPAWN_CLONE_WORKSPACE_MODE
+        ? { cloneWorkspace: true }
         : {}),
       // Read-only discovery exists only when the host advertised an actual
       // inspection handler (which the protocol admits only with routing).

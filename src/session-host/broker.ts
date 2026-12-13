@@ -44,7 +44,12 @@
  * A routed request carrying `createWorkspace: true` additionally requires the
  * registration's explicit `routedSpawnCreateWorkspace` declaration (advertised
  * as bootstrap `spawnCreateWorkspace`); without it the request is refused with a
- * definite `failed` before any payload read and no handler is invoked.
+ * definite `failed` before any payload read and no handler is invoked. An
+ * explicit clone request (`createWorkspace: { clone }`, issue #857) further
+ * requires `routedSpawnCloneWorkspace` beside that declaration (advertised as
+ * bootstrap `spawnCloneWorkspace`), is delivered with the exact immutable clone
+ * object, waits on its own longer bounded deadline, and is the only request
+ * whose `failed` acknowledgement may carry the fixed `cloneFailure` reason.
  *
  * Read-only SessionHosts discovery (issue #493) is advertised in the bootstrap
  * (`sessionHosts`) only when the caller installed BOTH `onSessionHostsRequest`
@@ -220,8 +225,11 @@ import {
   SESSION_SPAWN_ROUTING_MODE,
   SESSION_HOSTS_DISCOVERY_MODE,
   SESSION_SPAWN_CREATE_WORKSPACE_MODE,
+  SESSION_SPAWN_CLONE_WORKSPACE_MODE,
   encodeSessionHostsResultFrames,
   hasSessionSpawnCreateWorkspace,
+  hasSessionSpawnCloneWorkspace,
+  sessionSpawnCloneFailure,
   requiresRoutedSessionSpawn,
   type LegacySessionSpawnInput,
   type SessionHostActivityRequest,
@@ -378,6 +386,17 @@ export interface StatusBrokerStatusHandlers {
    */
   routedSpawnCreateWorkspace?: boolean;
   /**
+   * Declared clone support (issue #857): `true` only when
+   * {@link onRoutedSpawnRequest} also honors an explicit
+   * `createWorkspace: { clone: { url, branch? } }` and answers its definite
+   * clone failures as `{ outcome: "failed", cloneFailure }`. Meaningful only
+   * beside {@link routedSpawnCreateWorkspace}; only then does the bootstrap
+   * advertise `spawnCloneWorkspace`. A clone request on a registration without
+   * it is refused with a definite `failed` before any payload read.
+   * Implementation support only, never a permission.
+   */
+  routedSpawnCloneWorkspace?: boolean;
+  /**
    * Optional read-only SessionHosts discovery source for this registration's
    * own child. Supplying it together with {@link onRoutedSpawnRequest} is the
    * registration's actual inspection capability: only then does the bootstrap
@@ -436,6 +455,11 @@ export function hasSessionHostsDiscoveryHandlers(handlers: StatusBrokerStatusHan
 /** True when a handler set carries the declared routed workspace-creation support the bootstrap may advertise. */
 export function hasSessionSpawnCreateWorkspaceHandlers(handlers: StatusBrokerStatusHandlers): boolean {
   return typeof handlers.onRoutedSpawnRequest === "function" && handlers.routedSpawnCreateWorkspace === true;
+}
+
+/** True when a handler set carries the declared routed clone support (beside creation) the bootstrap may advertise. */
+export function hasSessionSpawnCloneWorkspaceHandlers(handlers: StatusBrokerStatusHandlers): boolean {
+  return hasSessionSpawnCreateWorkspaceHandlers(handlers) && handlers.routedSpawnCloneWorkspace === true;
 }
 
 /**
@@ -784,6 +808,12 @@ const RENAME_TIMEOUT_MS = 5000;
 const SHUTDOWN_TIMEOUT_MS = 5000;
 const ACTIVITY_TIMEOUT_MS = 5000;
 const SPAWN_TIMEOUT_MS = 60_000;
+/**
+ * Broker wait for one explicit clone request (issue #857): above the owner's
+ * 300000ms Git budget and the 360000ms roster result wait, below the
+ * reporter's 390000ms caller wait, so a late answer still reaches the caller.
+ */
+const CLONE_SPAWN_TIMEOUT_MS = 375_000;
 /** Broker-side deadline for one discovery answer; below the reporter's own caller deadline. */
 const HOSTS_TIMEOUT_MS = 5000;
 const WINDOWS_PIPE_LISTEN_TIMEOUT_MS = 5000;
@@ -1359,6 +1389,7 @@ let createServerForTests: (() => Server) | undefined;
 let windowsPipeListenTimeoutForTests: number | undefined;
 let windowsPipeCloseTimeoutForTests: number | undefined;
 let spawnTimeoutMsForTests: number | undefined;
+let cloneSpawnTimeoutMsForTests: number | undefined;
 let hostsTimeoutMsForTests: number | undefined;
 let activityTimeoutMsForTests: number | undefined;
 let peerTimeoutMsForTests: number | undefined;
@@ -1388,6 +1419,9 @@ export const __test = Object.freeze({
   },
   setSpawnTimeoutForTests(timeoutMs: number | undefined): void {
     spawnTimeoutMsForTests = timeoutMs;
+  },
+  setCloneSpawnTimeoutForTests(timeoutMs: number | undefined): void {
+    cloneSpawnTimeoutMsForTests = timeoutMs;
   },
   setHostsTimeoutForTests(timeoutMs: number | undefined): void {
     hostsTimeoutMsForTests = timeoutMs;
@@ -1805,6 +1839,10 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       // beside an installed routed handler; otherwise the reporter refuses it.
       ...(hasSessionSpawnCreateWorkspaceHandlers(handlers)
         ? { spawnCreateWorkspace: SESSION_SPAWN_CREATE_WORKSPACE_MODE }
+        : {}),
+      // Clone support only from an explicit declaration beside creation support.
+      ...(hasSessionSpawnCloneWorkspaceHandlers(handlers)
+        ? { spawnCloneWorkspace: SESSION_SPAWN_CLONE_WORKSPACE_MODE }
         : {}),
       // Messaging is advertised only from an actually installed client.
       ...(messaging === undefined ? {} : { sessionMessaging: SESSION_MESSAGING_MODE }),
@@ -4044,7 +4082,8 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
         request.payload.sha256,
         request.host ?? null,
         request.kind ?? null,
-        request.createWorkspace === true,
+        // `true`, the exact parsed clone object (fixed key order), or false.
+        request.createWorkspace ?? false,
       ]), "utf8")
       .digest("hex");
     const completed = record.completedSpawns.get(request.requestId);
@@ -4082,10 +4121,14 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       return;
     }
 
+    // Only an explicit clone request may wait on the longer clone deadline.
+    const clone = hasSessionSpawnCloneWorkspace(request);
     const timer = setTimeout(() => {
       const current = record.pendingSpawns.get(request.requestId);
       if (current) this.#settleSpawn(record, current, "unknown");
-    }, spawnTimeoutMsForTests ?? SPAWN_TIMEOUT_MS);
+    }, clone
+      ? cloneSpawnTimeoutMsForTests ?? CLONE_SPAWN_TIMEOUT_MS
+      : spawnTimeoutMsForTests ?? SPAWN_TIMEOUT_MS);
     timer.unref?.();
     const operation: PendingSpawn = {
       requestId: request.requestId,
@@ -4105,17 +4148,21 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     const routedHandler = record.handlers.onRoutedSpawnRequest;
     // A creation request reaches only a routed handler whose registration declared
     // that it honors it; otherwise it is refused here, before any payload read.
+    // A clone request additionally needs the declared clone support; it is
+    // delivered as the exact immutable clone object, never downgraded to `true`.
     const createWorkspace = hasSessionSpawnCreateWorkspace(request);
+    const requested = request.createWorkspace;
     const invokeHost: ((prompt: string) => Promise<SessionSpawnOutcome>) | undefined = requiresRoutedSessionSpawn(request)
       ? typeof routedHandler === "function"
         && (!createWorkspace || hasSessionSpawnCreateWorkspaceHandlers(record.handlers))
+        && (!clone || hasSessionSpawnCloneWorkspaceHandlers(record.handlers))
         ? (prompt) => routedHandler({
           workspace: request.workspace,
           title: request.title,
           prompt,
           ...(request.host === undefined ? {} : { host: request.host }),
           ...(request.kind === undefined ? {} : { kind: request.kind }),
-          ...(createWorkspace ? { createWorkspace: true } : {}),
+          ...(requested === undefined ? {} : { createWorkspace: requested }),
         })
         : undefined
       : typeof legacyHandler === "function"
@@ -4171,8 +4218,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
         } catch {
           outcome = "unknown";
         }
-        // Only an exactly admitted outcome is relayed; an address rides only on `started`.
-        this.#settleSpawn(record, operation, parseSessionSpawnOutcome(outcome) ?? "unknown");
+        // Only an exactly admitted outcome is relayed; an address rides only on
+        // `started`, and a fixed clone reason only on a clone request's `failed`.
+        this.#settleSpawn(record, operation, parseSessionSpawnOutcome(outcome, { clone }) ?? "unknown");
       });
     })();
   }
@@ -4715,6 +4763,8 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
   ): void {
     if (connection.destroyed || connection.superseded || !connection.authed
       || record.released || record.active !== connection) return;
+    const address = typeof outcome === "object" ? outcome.address : undefined;
+    const cloneFailure = sessionSpawnCloneFailure(outcome);
     const ack: SessionHostSpawnAck = {
       version: PROTOCOL_VERSION,
       type: "spawn_result",
@@ -4722,7 +4772,8 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       generation: this.generation,
       requestId,
       outcome: sessionSpawnOutcomeKind(outcome),
-      ...(typeof outcome === "object" ? { address: { hostId: outcome.address.hostId, sessionId: outcome.address.sessionId } } : {}),
+      ...(address === undefined ? {} : { address: { hostId: address.hostId, sessionId: address.sessionId } }),
+      ...(cloneFailure === undefined ? {} : { cloneFailure }),
     };
     try {
       this.#queueRenameFrame(connection, encodeFrame(ack));

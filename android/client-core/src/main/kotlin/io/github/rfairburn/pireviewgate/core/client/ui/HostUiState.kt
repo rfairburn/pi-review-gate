@@ -85,6 +85,12 @@ public data class HostCapabilities(
      * create lanes. Protocol support only; see [HostUiState.canCreateWorkspace].
      */
     public val createWorkspace: CapabilityStatus = CapabilityStatus.UNKNOWN,
+    /**
+     * Whether the owner honours the request-specific Git clone choice (#857) beside
+     * the create-workspace flag and a create lane. Protocol support only; see
+     * [HostUiState.canCloneWorkspace].
+     */
+    public val cloneWorkspace: CapabilityStatus = CapabilityStatus.UNKNOWN,
 ) {
     /** Support for one identifier, or [CapabilityStatus.UNKNOWN] before negotiation. */
     public fun statusOf(capability: String): CapabilityStatus = when (capability) {
@@ -97,6 +103,7 @@ public data class HostCapabilities(
         RosterWire.NATIVE_NAME_CAPABILITY -> nativeName
         RosterWire.NATIVE_AVAILABILITY_CAPABILITY -> nativeAvailability
         RosterWire.CREATE_WORKSPACE_CAPABILITY -> createWorkspace
+        RosterWire.CLONE_WORKSPACE_CAPABILITY -> cloneWorkspace
         else -> CapabilityStatus.UNKNOWN
     }
 
@@ -132,6 +139,11 @@ public data class HostCapabilities(
                 },
                 createWorkspace = if (RosterWire.createWorkspaceDependencyHolds(capabilities)) {
                     status(capabilities, RosterWire.CREATE_WORKSPACE_CAPABILITY)
+                } else {
+                    CapabilityStatus.UNSUPPORTED
+                },
+                cloneWorkspace = if (RosterWire.cloneWorkspaceDependencyHolds(capabilities)) {
+                    status(capabilities, RosterWire.CLONE_WORKSPACE_CAPABILITY)
                 } else {
                     CapabilityStatus.UNSUPPORTED
                 },
@@ -310,6 +322,16 @@ public data class HostUiState(
         get() = connection == HostConnectionState.CONNECTED &&
             capabilities.supports(RosterWire.CREATE_WORKSPACE_CAPABILITY) &&
             (capabilities.supports(RosterWire.CREATE_CAPABILITY) || capabilities.supports(RosterWire.NATIVE_CAPABILITY))
+
+    /**
+     * True only when this owner may be asked to clone a Git repository into the exact
+     * destination now (#857): live connection, the clone choice positively
+     * acknowledged beside the create-workspace flag it nests in, and at least one
+     * create lane. It grants nothing and is never inferred from history; the chosen
+     * lane's own eligibility still decides whether a create can be sent.
+     */
+    public val canCloneWorkspace: Boolean
+        get() = canCreateWorkspace && capabilities.supports(RosterWire.CLONE_WORKSPACE_CAPABILITY)
 
     /** True only when this owner can serve a Saved listing now, by the same rule. */
     public val canBrowseSaved: Boolean

@@ -632,6 +632,15 @@ jobs:
         run: npm ci
       - name: Build test bundle
         run: npm run build:test
+      - name: Written New Session clone form on local and remote hosts
+        timeout-minutes: 3
+        run: node --test --test-name-pattern="^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$" dist-test/tests/session-host-main.test.js
+      - name: Session workspace clone with host Git
+        timeout-minutes: 3
+        run: node --test --test-name-pattern="^New Session clones over HTTPS with host Git and launches at the checkout root$" dist-test/tests/session-host-native-cli-instances.test.js
+      - name: Workspace clone on Windows with Git and native process containment
+        timeout-minutes: 12
+        run: node --test --test-name-pattern="^(default clone creates missing parents|a valid empty repository|an existing empty destination|a hidden entry arriving|a colliding entry|an empty private directory|a parent swapped for a link|a staged index removed|a (tracked file removed|directory replacing a tracked file)|a target directory swapped|publication never writes through|a placed entry replaced|a link swapped into the destination|a linked parent is allowed|cancellation terminates the Git process tree|a captured Git |Windows|a repository substituted|an optional cleanup|empty staging is never removed|a parent replaced just before staging|staging replaced (just before Git|before reservation)|a policy probe|a probe )" dist-test/tests/session-host-workspace-clone.test.js
       # Same broad pattern as the launcher job: every "native Windows Git
       # checkpoint …" regression runs natively on this Node version too,
       # with the three anchored parent-redirection titles appended the same
@@ -1112,6 +1121,15 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: npm run build:test
+      - name: Written New Session clone form on local and remote hosts
+        timeout-minutes: 3
+        run: node --test --test-name-pattern="^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$" dist-test/tests/session-host-main.test.js
+      - name: Session workspace clone with host Git
+        timeout-minutes: 3
+        run: node --test --test-name-pattern="^New Session clones over HTTPS with host Git and launches at the checkout root$" dist-test/tests/session-host-native-cli-instances.test.js
+      - name: Workspace clone on macOS with host Git and linked directories
+        timeout-minutes: 4
+        run: node --test --test-name-pattern="^(default clone creates missing parents|a linked parent is allowed|executable bits, symbolic links|a valid empty repository|a requested tag|a parent replaced just before staging|an ordinary accessible path|a staged .git swapped out|a creation receipt accepts a coarse|POSIX verification runs no command|a repository substituted|an optional cleanup|a hidden entry arriving|an empty private directory|empty staging is never removed|staging replaced |a policy probe|a probe |a parent swapped for a link|a staged index removed|a (tracked file removed|directory replacing a tracked file)|a target directory swapped|publication never writes through|a placed entry replaced|a link swapped into the destination|cancellation terminates the Git process tree)" dist-test/tests/session-host-workspace-clone.test.js
       # The existing macOS-only real-Main/PTY legs, in three bounded serial
       # steps over whole compiled files. Each step sets
       # PI_REVIEW_GATE_REQUIRE_PI_HOST=1, so a missing pin, Node floor, or PTY

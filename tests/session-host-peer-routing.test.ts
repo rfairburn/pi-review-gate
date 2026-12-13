@@ -160,6 +160,8 @@ async function startSide(
 		readonly reviewSettingsProvider?: OwnerReviewSettingsHandler;
 		readonly renameOwnedSession?: OwnerRenameHandler;
 		readonly reuse?: SideStorage;
+		/** Owner-create providers and declarations, passed through unchanged. */
+		readonly ownerCreate?: Partial<PeerCoordinatorOptions>;
 	},
 ): Promise<Side & { readonly storage: SideStorage }> {
 	const storage: SideStorage = options.reuse ?? {
@@ -211,6 +213,7 @@ async function startSide(
 		...(options.renameOwnedSession === undefined
 			? {}
 			: { renameOwnedSession: options.renameOwnedSession }),
+		...options.ownerCreate,
 	} as PeerCoordinatorOptions);
 	storage.current = coordinator;
 	await coordinator.start();
@@ -356,6 +359,7 @@ async function relayFixture(
 	options: {
 		readonly reviewProvider?: OwnerReviewSettingsHandler;
 		readonly renameProvider?: OwnerRenameHandler;
+		readonly ownerCreate?: Partial<PeerCoordinatorOptions>;
 	} = {},
 ): Promise<RelayFixture> {
 	const a = await startSide(t, { inventory: createFakeInventory([]) });
@@ -364,6 +368,7 @@ async function relayFixture(
 		inventory: createFakeInventory([rowView("c1")]),
 		...(options.reviewProvider === undefined ? {} : { reviewSettingsProvider: options.reviewProvider }),
 		...(options.renameProvider === undefined ? {} : { renameOwnedSession: options.renameProvider }),
+		...(options.ownerCreate === undefined ? {} : { ownerCreate: options.ownerCreate }),
 	});
 	await listen(b);
 	await pair(a, b, "Hub B");
@@ -958,4 +963,54 @@ test("revocation, relay opt-out, and connection loss each remove the relayed ori
 	), { kind: "not-sent", reason: "target-unavailable" },
 	"the very handle that just succeeded is refused after the revocation");
 	assert.equal(provider.calls.length, loadsBeforeRevoke + 1, "the refused load reached C's provider not at all");
+});
+
+// ---------------------------------------------------------------------------
+// Relayed Git clone destinations (#857)
+// ---------------------------------------------------------------------------
+
+test("A asks C through hub B to clone on every creation lane, and C receives the exact clone and answers its fixed failure", async (t) => {
+	const clone = Object.freeze({ clone: Object.freeze({ url: "ssh://git@example.test:2222/org/repo.git", branch: "main" }) });
+	const calls: Array<{ lane: string; request: unknown }> = [];
+	let failure: "git" | null = null;
+	const answer = (lane: string) => async (request: { readonly hostRunId: string }) => {
+		calls.push({ lane, request });
+		return failure === null
+			? { kind: "started" as const, hostRunId: request.hostRunId, rowId: `${lane}-row` }
+			: { kind: "clone-failed" as const, reason: failure };
+	};
+	const fixture = await relayFixture(t, {
+		ownerCreate: {
+			createOwnedSession: answer("create"),
+			spawnOwnedSession: answer("spawn"),
+			nativeCreateOwnedSession: answer("native"),
+			nativeCliTargets: () => [{ id: "codex", backend: "codex", label: "Codex" }],
+			createWorkspaceSupported: true,
+			cloneWorkspaceSupported: true,
+		},
+	});
+	const { a, c } = fixture;
+	await completeReverse(fixture);
+	await openRelay(fixture);
+	const relayed = await waitForHost(a, "the relayed entry for C with clone support", (host) => host.fingerprint === identity(c)
+		&& host.roster.hostRunId === c.runId && host.relayLabel === "Hub B"
+		&& host.state === "connected" && host.roster.state === "current"
+		&& host.cloneWorkspaceSupported === true && host.nativeCli?.targets.some((target) => target.id === "codex") === true);
+	const controller = a.coordinator.ownerCreate;
+	assert.equal(controller.supportsCloneWorkspace?.(relayed.id), true);
+	const base = { hostId: relayed.id, hostRunId: c.runId, workspace: "/c/new/clone" };
+	const started = (lane: string) => ({ kind: "owner-result", facts: { kind: "started", hostRunId: c.runId, rowId: `${lane}-row` } });
+	assert.deepEqual(await controller.createSession({ ...base, createWorkspace: clone }, PROVEN), started("create"));
+	assert.deepEqual(await controller.createNativeSession?.({ ...base, backend: "codex", targetId: "codex", createWorkspace: clone }, PROVEN),
+		started("native"));
+	assert.deepEqual(await controller.spawnSession?.({ ...base, kind: "claude", title: "T", prompt: "P", createWorkspace: clone }, PROVEN),
+		started("spawn"));
+	assert.deepEqual(calls.map((call) => [call.lane, (call.request as { createWorkspace?: unknown }).createWorkspace]),
+		[["create", clone], ["native", clone], ["spawn", clone]]);
+	failure = "git";
+	const failed = { kind: "owner-result", facts: { kind: "clone-failed", reason: "git" } };
+	assert.deepEqual(await controller.createSession({ ...base, createWorkspace: clone }, PROVEN), failed);
+	assert.deepEqual(await controller.spawnSession?.({ ...base, kind: "pi", title: "T", prompt: "P", createWorkspace: clone }, PROVEN), failed);
+	assert.deepEqual(await controller.createSession({ ...base, createWorkspace: true }, PROVEN),
+		{ kind: "owner-result", facts: { kind: "unknown" } }, "never forwarded for a noncloning request");
 });

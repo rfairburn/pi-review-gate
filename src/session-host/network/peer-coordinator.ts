@@ -180,6 +180,7 @@ import type {
 	PeerUiStorageRepairAdmission,
 	PeerUiTrustedPeer,
 } from "../peer-ui-protocol";
+import type { WorkspaceClone } from "../workspace-creation";
 import type { PeerByteChannel } from "./channel";
 import type { PeerServerKeyDecision, PeerServerKeyPrompt } from "./gated-agent";
 import { hostname } from "node:os";
@@ -237,13 +238,14 @@ import type { OwnerCloseHandler, PeerCloseController, PeerCloseResult, PeerClose
 import {
 	isOwnerCreateRunStillCurrent,
 	isOwnerCreateWorkspace,
+	readOwnerCreationField,
 	copyRemoteNativeCliTargets,
 	findRemoteNativeCliTarget,
 	type OwnerCreateHandler,
 	type OwnerSessionSpawnHandler,
 	type OwnerSessionSpawnRequest,
 	type PeerSpawnTarget,
-	isOwnerSessionSpawnRequest,
+	captureOwnerSessionSpawn,
 	type OwnerNativeCliTargetSource,
 	type OwnerNativeCreateHandler,
 	type PeerCreateController,
@@ -340,6 +342,7 @@ import {
 	ROSTER_BRIDGE_CREATE_CAPABILITY,
 	ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
 	ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
+	ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
 	ROSTER_BRIDGE_SESSION_SPAWN_CAPABILITY,
 	ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY,
 	ROSTER_BRIDGE_NATIVE_CAPABILITY,
@@ -741,6 +744,15 @@ export interface PeerCoordinatorOptions {
 	/** The blank or native New providers can report the fixed workspace-missing fact. */
 	readonly createWorkspaceResultSupported?: boolean;
 	/**
+	 * The owner's explicit declaration (#857) that every creation provider honors
+	 * the exact nested clone request within its fixed Git budget and may answer the
+	 * fixed `clone-failed` fact. Only `true` lets the owner bridge acknowledge
+	 * `roster-clone-workspace-v1`, and only beside acknowledged workspace creation.
+	 * A non-boolean value, or `true` without `createWorkspaceSupported: true`, is
+	 * refused at construction.
+	 */
+	readonly cloneWorkspaceSupported?: boolean;
+	/**
 	 * Main's exact-thread Codex provider. The owner bridge checks the current
 	 * inventory and channel; the provider must also re-resolve and re-prove the
 	 * local selection at the write edge. No legacy caption handler is accepted.
@@ -1113,13 +1125,17 @@ function normalizeCloseTarget(value: unknown): PeerCloseTarget | null {
  */
 function normalizeCreateTarget(value: unknown): PeerCreateTarget | null {
 	if (!isRecord(value)) return null;
-	const { hostId, hostRunId, workspace, createWorkspace } = value;
+	// The creation field is read exactly once, through the closed field reader.
+	const read = readOwnerCreationField(value);
+	if (read === null) return null;
+	const creation = read.creation;
+	const { hostId, hostRunId, workspace } = value;
 	if (typeof hostId !== "string" || hostId.length === 0) return null;
 	if (!isRosterBridgeIdentifier(hostRunId)) return null;
 	if (!isOwnerCreateWorkspace(workspace)) return null;
-	if (createWorkspace !== undefined && typeof createWorkspace !== "boolean") return null;
-	// Only an exact `true` carries creation intent; `false` is the legacy request.
-	return Object.freeze({ hostId, hostRunId, workspace, ...(createWorkspace === true ? { createWorkspace: true } : {}) });
+	// Only an exact `true` or the immutable copy of an exact clone carries creation
+	// intent; `false` is the legacy request.
+	return Object.freeze({ hostId, hostRunId, workspace, ...(creation === undefined ? {} : { createWorkspace: creation }) });
 }
 
 /**
@@ -1134,16 +1150,18 @@ function normalizeCreateTarget(value: unknown): PeerCreateTarget | null {
  */
 function normalizeNativeCreateTarget(value: unknown): PeerNativeCreateTarget | null {
 	if (!isRecord(value)) return null;
-	const { hostId, hostRunId, workspace, backend, targetId, createWorkspace } = value;
+	const read = readOwnerCreationField(value);
+	if (read === null) return null;
+	const creation = read.creation;
+	const { hostId, hostRunId, workspace, backend, targetId } = value;
 	if (typeof hostId !== "string" || hostId.length === 0) return null;
 	if (!isRosterBridgeIdentifier(hostRunId)) return null;
 	if (!isOwnerCreateWorkspace(workspace)) return null;
 	if (!isNativeCliBackend(backend)) return null;
 	if (!isNativeCliTargetId(targetId)) return null;
-	if (createWorkspace !== undefined && typeof createWorkspace !== "boolean") return null;
 	return Object.freeze({
 		hostId, hostRunId, workspace, backend, targetId,
-		...(createWorkspace === true ? { createWorkspace: true } : {}),
+		...(creation === undefined ? {} : { createWorkspace: creation }),
 	});
 }
 
@@ -1895,6 +1913,7 @@ class OwnedPeerCoordinator implements
 		// Descriptive negotiated support, read live from the same viewer as the
 		// PeerUiHost field; every request still re-proves it at admission.
 		supportsCreateWorkspace: (hostId) => this.#createWorkspaceHostSupport(this.#ownerRuntime(hostId)),
+		supportsCloneWorkspace: (hostId) => this.#cloneWorkspaceHostSupport(this.#ownerRuntime(hostId)),
 		spawnSession: (target, options) => this.#spawnSession(target, options),
 		createSession: (target: PeerCreateTarget, options: PeerCreateOptions): Promise<PeerCreateResult> =>
 			this.#createSession(target, options),
@@ -2321,6 +2340,8 @@ class OwnedPeerCoordinator implements
 				// `true`; the bridge acknowledges it only beside a creation lane it serves.
 				...(this.#options.createWorkspaceSupported === true ? { createWorkspaceSupported: true } : {}),
 				...(this.#options.createWorkspaceResultSupported === true ? { createWorkspaceResultSupported: true } : {}),
+				// The clone declaration is likewise handed over only as an exact `true`.
+				...(this.#options.cloneWorkspaceSupported === true ? { cloneWorkspaceSupported: true } : {}),
 				// Only the exact-thread provider can equip the Codex rename lane, and
 				// only alongside the validated native row/backend lane.
 				...(this.#options.renameCodexOwnedSession === undefined
@@ -3908,6 +3929,11 @@ class OwnedPeerCoordinator implements
 					// a creation request and every create keeps its legacy bytes.
 					ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
 					ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
+					// The Git clone destination rides the same creation field; an owner
+					// acknowledges it only with its own clone declaration and beside
+					// workspace creation. This is the last identifier that fits the legacy
+					// 16-capability hello bound together with the required one and Close.
+					ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
 					// The Review-settings lane is offered on its own for the same reason Rename
 					// is: this implementation knows that exchange and holds the two coordinator
 					// methods. It is a statement about THIS side only — an owner acknowledges it
@@ -4129,13 +4155,15 @@ class OwnedPeerCoordinator implements
 	 * or focused locally.
 	 */
 	async #spawnSession(target: PeerSpawnTarget, options: PeerCreateOptions): Promise<PeerCreateResult> {
-		if (!isRecord(target)) return { kind: "not-sent", reason: "invalid-request" };
-		const { hostId, ...payload } = target;
-		if (typeof hostId !== "string" || hostId.length === 0 || !isOwnerSessionSpawnRequest(payload)) {
+		// Captured from own data descriptors without running any getter, so a getter on
+		// another field can never erase or change the clone intent read here; the
+		// local `hostId` handle never enters the payload. Key order is kept.
+		const input = captureOwnerSessionSpawn(target, true);
+		if (input === null || typeof input.hostId !== "string" || input.hostId.length === 0) {
 			return { kind: "not-sent", reason: "invalid-request" };
 		}
-		return this.#createSession({ hostId, hostRunId: payload.hostRunId, workspace: payload.workspace }, options,
-			Object.freeze(payload));
+		const { hostId, payload } = input;
+		return this.#createSession({ hostId, hostRunId: payload.hostRunId, workspace: payload.workspace }, options, payload);
 	}
 
 	async #createSession(target: PeerCreateTarget, options: PeerCreateOptions,
@@ -4189,8 +4217,10 @@ class OwnedPeerCoordinator implements
 			return { kind: "not-sent", reason: "capability-unsupported" };
 		}
 		// Creation intent is never dropped: without negotiated support nothing is sent.
-		const createWorkspace = (spawnRequest ?? request).createWorkspace === true;
-		if (createWorkspace && !this.#createWorkspaceHostSupport(runtime)) {
+		// Both sources were already read into owned immutable data by normalization.
+		const creation = (spawnRequest ?? request).createWorkspace;
+		const ownedCreation = creation === false ? undefined : creation;
+		if (!this.#creationHostSupport(runtime, ownedCreation)) {
 			return { kind: "not-sent", reason: "capability-unsupported" };
 		}
 		const destinationEpoch = runtime.epoch;
@@ -4198,7 +4228,7 @@ class OwnedPeerCoordinator implements
 			? viewer.createSession({
 				hostRunId: request.hostRunId,
 				workspace: request.workspace,
-				...(createWorkspace ? { createWorkspace: true } : {}),
+				...(ownedCreation === undefined ? {} : { createWorkspace: ownedCreation }),
 			}, sendOptions)
 			: viewer.spawnSession!(spawnRequest, sendOptions);
 		const result = await submit(
@@ -4302,8 +4332,8 @@ class OwnedPeerCoordinator implements
 		}
 		if (!supported) return { kind: "not-sent", reason: "capability-unsupported" };
 		// Creation intent is never dropped: without negotiated support nothing is sent.
-		const createWorkspace = request.createWorkspace === true;
-		if (createWorkspace && !this.#createWorkspaceHostSupport(runtime)) {
+		const creation = request.createWorkspace === false ? undefined : request.createWorkspace;
+		if (!this.#creationHostSupport(runtime, creation)) {
 			return { kind: "not-sent", reason: "capability-unsupported" };
 		}
 		// Only a CURRENT complete observation of this exact run can authorize a
@@ -4323,7 +4353,7 @@ class OwnedPeerCoordinator implements
 				workspace: request.workspace,
 				backend: request.backend,
 				targetId: request.targetId,
-				...(createWorkspace ? { createWorkspace: true } : {}),
+				...(creation === undefined ? {} : { createWorkspace: creation }),
 			},
 			{
 				stillCurrent: () => {
@@ -7503,6 +7533,9 @@ class OwnedPeerCoordinator implements
 			// the same viewer: the owner negotiated it beside a creation lane. Never
 			// authority; every request is re-proved and the owner decides.
 			createWorkspaceSupported: this.#createWorkspaceHostSupport(runtime),
+			// Descriptive Git clone destination support (#857), read live from the same
+			// viewer; never authority, and absent support means no clone is ever sent.
+			cloneWorkspaceSupported: this.#cloneWorkspaceHostSupport(runtime),
 			// Descriptive native-lane facts, also read live from the current viewer and
 			// this destination's current complete observation. Always present on this
 			// coordinator's own DTO (an absent field would be an older coordinator), and
@@ -7568,6 +7601,30 @@ class OwnedPeerCoordinator implements
 		} catch {
 			return false;
 		}
+	}
+
+	/**
+	 * Descriptive Git clone destination capability for one destination; never
+	 * authority. True only beside workspace-creation support, while the same live
+	 * viewer reports that its owner acknowledged `roster-clone-workspace-v1`.
+	 */
+	#cloneWorkspaceHostSupport(runtime: DestinationRuntime | undefined): boolean {
+		if (!this.#createWorkspaceHostSupport(runtime)) return false;
+		try {
+			return runtime!.viewer!.supportsCloneWorkspace === true;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * Creation intent is never dropped: `true` needs negotiated workspace creation
+	 * and a clone additionally needs negotiated clone support, or nothing is sent.
+	 */
+	#creationHostSupport(runtime: DestinationRuntime, creation: true | WorkspaceClone | undefined): boolean {
+		if (creation === undefined) return true;
+		if (!this.#createWorkspaceHostSupport(runtime)) return false;
+		return creation === true || this.#cloneWorkspaceHostSupport(runtime);
 	}
 
 	/**
@@ -7941,6 +7998,12 @@ function assertOptions(options: unknown): PeerCoordinatorOptions {
 	if (options.createWorkspaceResultSupported === true
 		&& options.createOwnedSession === undefined && nativeCreateProvider === undefined) {
 		throw new TypeError("peer coordinator workspace results require a New session provider");
+	}
+	if (options.cloneWorkspaceSupported !== undefined && typeof options.cloneWorkspaceSupported !== "boolean") {
+		throw new TypeError("peer coordinator clone declaration is invalid");
+	}
+	if (options.cloneWorkspaceSupported === true && options.createWorkspaceSupported !== true) {
+		throw new TypeError("peer coordinator clone support requires workspace creation");
 	}
 	if (options.savedCatalogViewFactory !== undefined && typeof options.savedCatalogViewFactory !== "function") {
 		// No implicit Saved provider: a non-callable value would otherwise look like

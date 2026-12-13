@@ -12,6 +12,7 @@
  */
 
 import assert from "node:assert/strict";
+import { isWorkspaceClone, parseWorkspaceCreation } from "../src/session-host/workspace-creation";
 import { createHash } from "node:crypto";
 import test, { type TestContext } from "node:test";
 
@@ -383,4 +384,37 @@ test("a viewer refuses to send creation intent the owner did not negotiate and s
   assert.deepEqual(await h.viewer.spawnSession!({ hostRunId: RUN, kind: "pi", workspace: "/w", title: "t", prompt: "p", createWorkspace: true }), unsupported);
   assert.equal(h.viewerSide.frames.length, before, "no frame was written");
   assert.deepEqual(h.recorded, { create: [], native: [], spawn: [] });
+});
+
+test("workspace creation has three distinct modes and clone intent is immutable", () => {
+  assert.equal(parseWorkspaceCreation(false), undefined);
+  assert.equal(parseWorkspaceCreation(undefined), undefined);
+  assert.equal(parseWorkspaceCreation(true), true);
+  for (const url of ["https://example.test/team/project.git", "git@example.test:team/project.git",
+    "ssh://git@host:2244/team/repo", "ssh://[::1]/repo"]) {
+    const request = { clone: { url, branch: "feature/a" } };
+    const creation = parseWorkspaceCreation(request);
+    assert.ok(isWorkspaceClone(creation));
+    assert.deepEqual(creation, request);
+    assert.ok(Object.isFrozen(creation) && Object.isFrozen(creation.clone));
+    request.clone.branch = "other";
+    assert.equal(creation.clone.branch, "feature/a");
+    assert.deepEqual(parseWorkspaceCreation({ clone: { url } }), { clone: { url } });
+  }
+});
+
+test("invalid clone options cannot turn into ordinary creates or expose supplied text", () => {
+  const url = "https://example.test/team/project.git";
+  for (const bad of [null, 1, [], {}, { clone: true }, { clone: { url }, extra: 1 },
+    { clone: { url, depth: 1 } }, { clone: { url, branch: undefined } },
+    ...["", "@", "a\u200bb", "-b", " bad ", "a\nb", "a..b", "a.lock", "a\\b", "/main", "a//b", "é".repeat(128), 3]
+      .map(branch => ({ clone: { url, branch } })),
+    ...["", "https://example.test", "https://example.test/a\u2060b", "file:///repo", "C:/repo", "/local/repo", "ext::helper", "http://host/repo",
+      "https://secret@host/repo", "https://host/repo?token=secret", "ssh://git:secret@host/repo",
+      "git@host::repo", "ssh://-oHost/repo", "https://host/repo%0a", url + "x".repeat(2048),
+      url + "\ud800", url + "\0"].map(url => ({ clone: { url } }))]) {
+    assert.equal(isWorkspaceClone(bad), false);
+    assert.throws(() => parseWorkspaceCreation(bad), (e: Error) =>
+      e.message.startsWith("createWorkspace") && !e.message.includes("secret"));
+  }
 });

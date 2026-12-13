@@ -23,6 +23,11 @@
  *   A failed result keeps no text: its diagnostic can carry worker or
  *   executor data, so a failure is its identity and failure outcome only.
  *   `SessionHosts` keeps host ids and kinds from its typed structured content.
+ * - SessionSpawn clone requests (#857): the repository URL, branch, and clone
+ *   destination `workspace` are NEVER retained; a fixed withheld marker takes
+ *   the request's place and the observation is marked incomplete. A clone
+ *   call's response keeps only an exact fixed clone failure notice, otherwise a
+ *   fixed withheld marker.
  * - peer messaging (#1020): a `SessionSend` message body is NEVER retained, in
  *   input or result; its input keeps only the public opaque peer address and a
  *   fixed withheld marker (the observation is marked incomplete). `SessionPeers`
@@ -45,6 +50,8 @@ import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES } from "../execution/tool-
 import { isRecord } from "../record-guard";
 import { redactSensitiveText } from "../redaction";
 import { isSessionPeerHostId, isSessionPeerId } from "./session-peer";
+import { SESSION_SPAWN_WITHHELD_CLONE, hasWithheldSessionSpawnCreation, redactSessionSpawnToolInput } from "./spawn-evidence";
+import { cloneFailureNotice, type CloneFailureReason } from "./workspace-creation";
 
 /**
  * Canonical session tool names, restated so this module's dependency closure
@@ -161,6 +168,17 @@ const peerSessionId: Selector = (value, lost) => {
   return undefined;
 };
 
+/**
+ * SessionSpawn `createWorkspace` (#857): a boolean is kept. A clone request (or
+ * any other non-boolean value) never reaches this selector as data: the input
+ * was already reduced to the fixed withheld marker, which alone is kept.
+ */
+const workspaceCreation: Selector = (value, lost) => {
+  if (typeof value === "boolean" || value === SESSION_SPAWN_WITHHELD_CLONE) return value;
+  lost();
+  return undefined;
+};
+
 const task = object({ title: text, instructions: text, acceptanceCriteria: list(text), relevantContext: text });
 const ids = { executionId: text, taskId: text };
 const instruction = { instructions: text, instructionId: text };
@@ -186,7 +204,7 @@ const INPUT_FIELDS: Readonly<Record<string, Fields>> = {
   SubtasksInterrupt: { ...ids, interruptMode: text, instructionId: text },
   SubtasksForceMerge: { ...ids, mergeAnyhow: boolean, instructionId: text },
   SubtasksMarkClean: {},
-  SessionSpawn: { workspace: text, title: text, prompt: text, host: text, kind: text, createWorkspace: boolean },
+  SessionSpawn: { workspace: text, title: text, prompt: text, host: text, kind: text, createWorkspace: workspaceCreation },
   SessionHosts: {},
   SessionPeers: {},
   SessionSend: { hostId: peerHostId, sessionId: peerSessionId, message: withheld },
@@ -198,6 +216,12 @@ export function projectClaudeManagedToolInput(tool: string, input: unknown, lost
   if (fields === undefined) { lost(); return undefined; }
   // A schema with no parameters may be called with an absent argument object.
   if (input === undefined && Object.keys(fields).length === 0) return {};
+  // #857: a clone request's repository, branch, and destination are never
+  // evidence; only the fixed marker is kept and the observation is incomplete.
+  if (tool === "SessionSpawn" && hasWithheldSessionSpawnCreation(input)) {
+    lost();
+    return select(fields, redactSessionSpawnToolInput(tool, input as Record<string, unknown>), lost);
+  }
   return select(fields, input, lost);
 }
 
@@ -353,17 +377,32 @@ function hostsSummary(response: unknown, lost: Lost): Record<string, unknown> | 
  * shape return `undefined`, which the caller reports as an uncaptured result
  * with the genuine outcome; failure diagnostics are never retained.
  */
+/** #857: the only SessionSpawn clone response texts evidence may keep: the exact fixed notices. */
+const SAFE_CLONE_NOTICES: ReadonlySet<string> = new Set(
+  (["destination", "git", "timeout", "checkout", "cancelled"] satisfies CloneFailureReason[]).map(cloneFailureNotice),
+);
+
+/** The fixed outcome a SessionSpawn clone response keeps in place of any other text (pinned by a focused test). */
+export const CLAUDE_REVIEW_WITHHELD_CLONE_DIAGNOSTIC = "[clone diagnostic withheld]";
+
 export function projectClaudeManagedToolResult(
   tool: string,
   response: unknown,
   isError: boolean,
   lost: Lost,
+  toolInput?: unknown,
 ): Record<string, unknown> | undefined {
   if (isError) { lost(); return undefined; }
   if (tool === "SessionHosts") return hostsSummary(response, lost);
   if (tool === "SessionPeers") return peersSummary(response, lost);
   if (tool === "SessionSend") return sendSummary(response, lost);
   const source = responseText(response);
+  // #857: a clone response may echo the repository, branch, or destination;
+  // only an exact fixed clone notice is kept, otherwise a withheld marker.
+  if (tool === "SessionSpawn" && hasWithheldSessionSpawnCreation(toolInput)) {
+    lost();
+    return { outcome: source !== undefined && SAFE_CLONE_NOTICES.has(source) ? source : CLAUDE_REVIEW_WITHHELD_CLONE_DIAGNOSTIC };
+  }
   if (source === undefined || source.length === 0) { lost(); return undefined; }
   return statusSummary(source, lost);
 }

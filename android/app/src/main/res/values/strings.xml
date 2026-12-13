@@ -162,6 +162,22 @@
     <string name="create_workspace_create_missing">Create missing workspace directory</string>
     <string name="create_workspace_create_missing_unsupported">This host does not support creating a missing workspace directory. Uncheck it or choose another host; nothing will be created until you do.</string>
     <string name="create_workspace_missing_notice">The destination workspace does not exist on this host. Nothing was created.</string>
+    <string name="create_workspace_mode_existing">Use existing workspace</string>
+    <string name="create_workspace_mode_clone">Clone Git repository</string>
+    <string name="create_clone_url_field">Repository URL (HTTPS or SSH)</string>
+    <string name="create_clone_branch_field">Branch or tag (optional)</string>
+    <string name="create_clone_note">The host clones into the workspace path above, creating missing parent folders. That folder must be new or empty. Leave the branch empty for the repository default. URLs with embedded passwords or tokens are not accepted.</string>
+    <string name="create_clone_unsupported">This host does not support cloning a Git repository. Choose another option or another host; nothing will be cloned until you do.</string>
+    <string name="create_clone_url_invalid">Enter a repository URL as https://host/path, ssh://[user@]host/path, or user@host:path, without credentials, spaces, a query, or a fragment.</string>
+    <string name="create_clone_branch_invalid">Enter a valid branch or tag name, or leave it empty.</string>
+    <string name="create_clone_failed_destination">Git clone needs a new or empty, accessible destination. No session launched. Check the destination folder and its parent for leftover .pi-clone-* folders on the host before retrying.</string>
+    <string name="create_clone_failed_git">Git clone failed. Check the repository, branch or tag, and host Git access. No session launched. Check the destination folder and its parent for leftover .pi-clone-* folders on the host before retrying.</string>
+    <string name="create_clone_failed_timeout">Git clone timed out. Partial files were left in place. No session launched. Check the destination folder and its parent for leftover .pi-clone-* folders on the host before retrying.</string>
+    <string name="create_clone_failed_checkout">Git could not prepare a usable checkout. No session launched. Check the destination folder and its parent for leftover .pi-clone-* folders on the host before retrying.</string>
+    <string name="create_clone_failed_cancelled">Git clone was cancelled. No session launched. Check the destination folder and its parent for leftover .pi-clone-* folders on the host before retrying.</string>
+    <string name="create_clone_not_started">No session was confirmed started. The host may have kept a finished checkout in the destination or partial files in a leftover .pi-clone-* folder in its parent; check both on the host before retrying.</string>
+    <string name="create_clone_route_result_title">Clone result</string>
+    <string name="create_clone_result_not_started">No session was confirmed started, and the request was not retried. The host may have kept a finished checkout in the destination or partial files in a leftover .pi-clone-* folder in its parent; check both on the host before retrying.</string>
     <string name="create_submit">Create session</string>
 
     <!-- Rename session -->

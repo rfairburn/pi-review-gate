@@ -12,6 +12,7 @@ import { expandHomePath } from "./apply-patch/paths";
 import { normalizeApplyPatchPathMarker } from "./apply-patch/tool";
 import { redactBrowserToolInput, redactSensitiveText, redactSensitiveValue } from "./redaction";
 import { isSessionSendToolName, redactSessionPeerToolInput, sessionSendEvidenceOutcome } from "./session-host/session-peer-tools";
+import { redactSessionSpawnToolInput, redactSessionSpawnToolResult } from "./session-host/spawn-evidence";
 
 export interface EvidenceState {
   nextSequence: number;
@@ -470,7 +471,12 @@ export function recordObservedToolEventEvidence(input: {
   isError?: boolean;
 }): { event: EvidenceEvent; observedPaths: string[] } {
   // #1020: a SessionSend body is never evidence; only this copy is redacted.
-  input = { ...input, toolInput: redactSessionPeerToolInput(input.toolName, input.toolInput) };
+  // #857: likewise a SessionSpawn clone request and its destination.
+  input = {
+    ...input,
+    toolInput: redactSessionSpawnToolInput(input.toolName, redactSessionPeerToolInput(input.toolName, input.toolInput)),
+    result: redactSessionSpawnToolResult(input.toolName, input.result),
+  };
   const boundedInput = boundObservedInput(input.toolInput);
   const inputDetail = detailedToolInput(input.toolName, boundedInput.displayInput, boundedInput.hasGenericData);
   // Generic fields can still overflow the serialized detail cap. Preserve the
@@ -685,7 +691,8 @@ export async function recordToolCallEvidence(input: {
   exchangeSequence?: number;
 }): Promise<void> {
   // #1020: a SessionSend body is never evidence; only this copy is redacted.
-  input = { ...input, toolInput: redactSessionPeerToolInput(input.toolName, input.toolInput) };
+  // #857: likewise a SessionSpawn clone request and its destination.
+  input = { ...input, toolInput: redactSessionSpawnToolInput(input.toolName, redactSessionPeerToolInput(input.toolName, input.toolInput)) };
   const extracted = extractCandidatePaths(input.toolName, input.toolInput);
   const candidatePaths: string[] = [];
 
@@ -721,13 +728,15 @@ export function recordToolResultEvidence(input: {
   isError?: boolean;
   exchangeSequence?: number;
 }): void {
-  input = { ...input, toolInput: redactSessionPeerToolInput(input.toolName, input.toolInput) };
+  input = { ...input, toolInput: redactSessionSpawnToolInput(input.toolName, redactSessionPeerToolInput(input.toolName, input.toolInput)) };
   // #1020: a SessionSend completion is evidence only as a closed outcome or a
   // fixed marker: never the raw result event (which carries the call input),
   // free-form text, or a diagnostic. The error flag is kept as reported.
   if (isSessionSendToolName(input.toolName)) {
     input = { ...input, result: sessionSendEvidenceOutcome(input.result, input.isError) };
   }
+  // #857: a wrapped SessionSpawn result never re-exposes a clone request's input.
+  input = { ...input, result: redactSessionSpawnToolResult(input.toolName, input.result) };
   const extracted = extractCandidatePaths(input.toolName, input.toolInput);
   input.state.events.push({
     sequence: input.state.nextSequence++,
@@ -765,7 +774,12 @@ export function projectObservedToolEvidence(input: {
   isError?: boolean;
 }): { event: Omit<EvidenceEvent, "sequence" | "exchangeSequence">; incomplete: boolean } {
   // #1020: a SessionSend body is never evidence (Pi, Codex, or Claude names).
-  input = { ...input, toolInput: redactSessionPeerToolInput(input.toolName, input.toolInput) };
+  // #857: nor is a SessionSpawn clone request or its destination.
+  input = {
+    ...input,
+    toolInput: redactSessionSpawnToolInput(input.toolName, redactSessionPeerToolInput(input.toolName, input.toolInput)),
+    result: redactSessionSpawnToolResult(input.toolName, input.result),
+  };
   const isStart = input.stage === "start";
   const budget: NativeEvidenceBudget = {
     nodes: 1000,

@@ -372,7 +372,7 @@ class ClientApplicationController private constructor(
                 val nextProof = selected?.let {
                     proof(listOf("create-binding", it.hostId, it.hostRunId, generation(it.hostId), currentRun(it.hostId),
                         it.label, it.endpointDisplayText, form.workspaceDraft, CreateProviderSelection.key(provider),
-                        form.createWorkspace),
+                        form.createWorkspace, form.workspaceMode, form.cloneUrlDraft, form.cloneBranchDraft),
                         UiProofScreen.SESSION_CREATE, it.hostId, currentRun(it.hostId))
                 } ?: form.proof
                 if (nextProof !== form.proof) (form.proof as? MutableUiActionProof)?.invalidate(UiProofInvalidationReason.TARGET_CHANGE)
@@ -381,12 +381,17 @@ class ClientApplicationController private constructor(
                 // while a replaced owner run, a lost connection, an endpoint change, or
                 // a withdrawn native choice clears it without another submit.
                 val missingWorkspaceNotice = form.missingWorkspaceNoticeRetainedByRebind(previousOwner, selected, provider)
+                // The clone result notice (#857) follows exactly the same binding rule.
+                // Every settled clone result was also shown as the dismiss-only result,
+                // so clearing this in-form copy (for example after a native catalog
+                // change) never hides the outcome or its inspection advice.
+                val cloneNotice = form.cloneNoticeRetainedByRebind(previousOwner, selected, provider)
                 if (form.owners != owners || nextProof !== form.proof || form.provider != provider ||
-                    form.missingWorkspaceNotice != missingWorkspaceNotice
+                    form.missingWorkspaceNotice != missingWorkspaceNotice || form.cloneNotice != cloneNotice
                 ) {
                     dialogs = dialogs.copy(createSession = form.copy(
                         owners = owners, provider = provider, proof = nextProof,
-                        missingWorkspaceNotice = missingWorkspaceNotice,
+                        missingWorkspaceNotice = missingWorkspaceNotice, cloneNotice = cloneNotice,
                     ))
                 }
             }
@@ -1019,9 +1024,9 @@ class ClientApplicationController private constructor(
                 // owner answered, so a stale missing-workspace notice clears with
                 // every edit (#919).
                 dialogs = dialogs.copy(createSession = form.copy(selectedHostId = intent.hostId, provider = provider,
-                    missingWorkspaceNotice = false,
+                    missingWorkspaceNotice = false, cloneNotice = null,
                     proof = proof(listOf("create", intent.hostId, form.workspaceDraft, CreateProviderSelection.key(provider),
-                        form.createWorkspace, ++proofGeneration), UiProofScreen.SESSION_CREATE, intent.hostId,
+                        form.createWorkspace, form.workspaceMode, ++proofGeneration), UiProofScreen.SESSION_CREATE, intent.hostId,
                         currentRun(intent.hostId))))
                 // A newly selected destination gets one fresh native-availability
                 // observation through the existing resync/re-subscribe. Reselecting the
@@ -1036,30 +1041,30 @@ class ClientApplicationController private constructor(
                 if (!CreateProviderSelection.admits(owner, intent.provider)) return
                 (form.proof as? MutableUiActionProof)?.invalidate(UiProofInvalidationReason.TARGET_CHANGE)
                 dialogs = dialogs.copy(createSession = form.copy(provider = intent.provider,
-                    missingWorkspaceNotice = false,
+                    missingWorkspaceNotice = false, cloneNotice = null,
                     proof = proof(listOf("create-provider", owner.hostId, owner.hostRunId, form.workspaceDraft,
-                        CreateProviderSelection.key(intent.provider), form.createWorkspace, ++proofGeneration),
+                        CreateProviderSelection.key(intent.provider), form.createWorkspace, form.workspaceMode,
+                        ++proofGeneration),
                         UiProofScreen.SESSION_CREATE, owner.hostId, owner.hostRunId)))
             }
             is ClientIntent.SetCreateWorkspace -> dialogs.createSession?.let { form ->
-                // The same busy guard as every other form edit: a form whose submit is
-                // admitting keeps its exact frozen receipt. The choice is request-specific
-                // and is never persisted; it is kept even when the selected owner does not
-                // support it, so the operator can see and clear it rather than lose it.
-                if (form.proof in busyForms || form.createWorkspace == intent.createWorkspace) return
-                (form.proof as? MutableUiActionProof)?.invalidate(UiProofInvalidationReason.TARGET_CHANGE)
-                val host = form.selectedHostId
-                dialogs = dialogs.copy(createSession = form.copy(createWorkspace = intent.createWorkspace,
-                    missingWorkspaceNotice = false,
-                    proof = proof(listOf("create-workspace", host, form.workspaceDraft,
-                        CreateProviderSelection.key(form.provider), intent.createWorkspace, ++proofGeneration),
-                        UiProofScreen.SESSION_CREATE, host ?: localFormHost, host?.let { currentRun(it) })))
+                // The existing checkbox: checking it chooses "Create directory";
+                // unchecking it returns a create-directory form to "Use existing" and
+                // never touches a held clone choice it does not describe.
+                if (intent.createWorkspace) {
+                    setCreateWorkspaceMode(form, CreateWorkspaceMode.CREATE_DIRECTORY)
+                } else if (form.createWorkspace) {
+                    setCreateWorkspaceMode(form, CreateWorkspaceMode.EXISTING)
+                }
+            }
+            is ClientIntent.SetCreateWorkspaceMode -> dialogs.createSession?.let { form ->
+                setCreateWorkspaceMode(form, intent.mode)
             }
             is ClientIntent.SubmitSessionCreate -> {
                 val form = dialogs.createSession ?: return
                 if (form.proof !== intent.proof || form.selectedHostId != intent.hostId ||
                     form.workspaceDraft != intent.workspace || form.provider != intent.provider ||
-                    form.createWorkspace != intent.createWorkspace) return
+                    form.createWorkspace != intent.createWorkspace || form.cloneRequest != intent.clone) return
                 val provider = form.provider ?: run {
                     report("Create not submitted: provider is no longer available")
                     return
@@ -1076,6 +1081,20 @@ class ClientApplicationController private constructor(
                     report("Create not submitted: this host does not support creating a missing workspace directory")
                     return
                 }
+                // A clone choice (#857) is likewise never dropped, downgraded to a
+                // plain or mkdir create, combined with mkdir, or sent with a value
+                // outside its rule. The diagnostic names no URL, branch, or path.
+                val clone = intent.clone
+                if (clone != null) {
+                    if (!owner.cloneWorkspaceEligible) {
+                        report("Create not submitted: this host does not support cloning a Git repository")
+                        return
+                    }
+                    if (intent.createWorkspace || !clone.isValid) {
+                        report("Create not submitted: the Git repository URL or branch is not valid")
+                        return
+                    }
+                }
                 val run = currentRun(intent.hostId) ?: run { report("Create not submitted: owner roster is not current"); return }
                 val gen = generation(intent.hostId) ?: return
                 if (intent.proof.target.hostRunId != run) return
@@ -1083,7 +1102,7 @@ class ClientApplicationController private constructor(
                 val inFlight = submittedCreate
                 if (inFlight != null && inFlight.formProof === form.proof && inFlight.hostId == intent.hostId &&
                     inFlight.hostRunId == run && inFlight.workspace == intent.workspace &&
-                    inFlight.createWorkspace == intent.createWorkspace) {
+                    inFlight.createWorkspace == intent.createWorkspace && inFlight.clone == intent.clone) {
                     // Same deliberate submit is already in flight; keep its one receipt.
                     report("Operation not submitted: busy")
                     return
@@ -1095,19 +1114,19 @@ class ClientApplicationController private constructor(
                 // from. Only the exact owner-returned row may later be activated, even
                 // when the form was opened from Hosts rather than Sessions.
                 val activation = AcceptedCreateActivation.capture(intent.hostId, gen, run, intent.workspace,
-                    form, frozen, route, intent.createWorkspace) ?: return
+                    form, frozen, route, intent.createWorkspace, clone) ?: return
                 submittedCreate = activation
                 operation(OperationContext(intent.hostId, gen, intent.proof, created = activation)) {
                     when (provider) {
                         CreateProviderChoice.Pi -> runtime.createSession(intent.hostId,
                             RosterCreateCommand(run, intent.workspace,
-                                RosterSendProof.Form(gen, run, intent.workspace, frozen, intent.createWorkspace),
-                                intent.createWorkspace))
+                                RosterSendProof.Form(gen, run, intent.workspace, frozen, intent.createWorkspace, clone),
+                                intent.createWorkspace, clone))
                         is CreateProviderChoice.Native -> runtime.createNativeSession(intent.hostId,
                             RosterNativeCreateCommand(run, intent.workspace, provider.backend, provider.targetId,
                                 RosterSendProof.NativeForm(gen, run, intent.workspace, provider.backend,
-                                    provider.targetId, provider.catalogScope, frozen, intent.createWorkspace),
-                                intent.createWorkspace))
+                                    provider.targetId, provider.catalogScope, frozen, intent.createWorkspace, clone),
+                                intent.createWorkspace, clone))
                     }
                 }
             }
@@ -1388,9 +1407,32 @@ class ClientApplicationController private constructor(
             is ClientDraft.Workspace -> dialogs.createSession?.let { form ->
                 if (form.proof in busyForms) return
                 dialogs = dialogs.copy(createSession = form.copy(workspaceDraft = draft.value,
-                    missingWorkspaceNotice = false,
+                    missingWorkspaceNotice = false, cloneNotice = null,
                     proof = proof(listOf("create-draft", form.selectedHostId, draft,
-                        CreateProviderSelection.key(form.provider), form.createWorkspace, ++proofGeneration),
+                        CreateProviderSelection.key(form.provider), form.createWorkspace, form.workspaceMode,
+                        ++proofGeneration),
+                        UiProofScreen.SESSION_CREATE,
+                        form.selectedHostId ?: localFormHost, form.selectedHostId?.let { currentRun(it) })))
+            }
+            // The clone drafts (#857) edit the form exactly like the workspace draft:
+            // verbatim text, a fresh receipt, and every earlier result notice cleared.
+            is ClientDraft.CloneUrl -> dialogs.createSession?.let { form ->
+                if (form.proof in busyForms || form.cloneUrlDraft == draft.value) return
+                (form.proof as? MutableUiActionProof)?.invalidate(UiProofInvalidationReason.TARGET_CHANGE)
+                dialogs = dialogs.copy(createSession = form.copy(cloneUrlDraft = draft.value,
+                    missingWorkspaceNotice = false, cloneNotice = null,
+                    proof = proof(listOf("create-clone-url", form.selectedHostId, form.workspaceDraft, draft,
+                        CreateProviderSelection.key(form.provider), form.workspaceMode, ++proofGeneration),
+                        UiProofScreen.SESSION_CREATE,
+                        form.selectedHostId ?: localFormHost, form.selectedHostId?.let { currentRun(it) })))
+            }
+            is ClientDraft.CloneBranch -> dialogs.createSession?.let { form ->
+                if (form.proof in busyForms || form.cloneBranchDraft == draft.value) return
+                (form.proof as? MutableUiActionProof)?.invalidate(UiProofInvalidationReason.TARGET_CHANGE)
+                dialogs = dialogs.copy(createSession = form.copy(cloneBranchDraft = draft.value,
+                    missingWorkspaceNotice = false, cloneNotice = null,
+                    proof = proof(listOf("create-clone-branch", form.selectedHostId, form.workspaceDraft, draft,
+                        CreateProviderSelection.key(form.provider), form.workspaceMode, ++proofGeneration),
                         UiProofScreen.SESSION_CREATE,
                         form.selectedHostId ?: localFormHost, form.selectedHostId?.let { currentRun(it) })))
             }
@@ -1557,7 +1599,7 @@ class ClientApplicationController private constructor(
                         // Do not hide/re-key the load-more or entry control before its
                         // queued writer has consumed the actual committed proof. The fixed
                         // application status slot reports pending without moving that control.
-                        if (settled == null) report("${admission.kind.name}: pending owner outcome")
+                        if (settled == null) report(pendingText(admission.kind))
                         settled?.let { finish(it.first, it.second) }
                     }
                     is RosterOperationAdmission.Refused -> {
@@ -1594,9 +1636,29 @@ class ClientApplicationController private constructor(
     }
     private fun finishSettled(context: OperationContext, event: RosterClientEvent.OperationSettled, projectRead: Boolean) {
         busyForms.remove(context.proof)
-        if (generation(context.host) != context.generation) {
+        val generationChanged = generation(context.host) != context.generation
+        // A sent clone may have left a checkout behind (#857). The in-form notice can
+        // only stay on a form still bound to the submitted owner's CURRENT roster on
+        // the submitted route. Otherwise — a withdrawn or replaced route (for example a
+        // lost relay), a stopped or detached lane, or a roster that went stale while
+        // the lane stayed attached — the exact still-current clone submit gets one
+        // fixed, dismiss-only result in the dialog layer: visible with default
+        // settings, independent of the diagnostic status and of whether pending text
+        // was ever shown, and never a retry.
+        val cloneBindingLost = context.created?.let { it.clone != null && !cloneFormBindingAvailable(it) } == true
+        val lostClone = AcceptedCreateActivation.routeLostCloneResult(context.created, submittedCreate, event,
+            routeLost = generationChanged || cloneBindingLost)
+        if (generationChanged || lostClone != null) {
+            // Form changes and activation stay fenced to the old route. The diagnostic
+            // status keeps its ownership check: it changes only while it still shows
+            // this create's own pending text, so newer feedback is never overwritten.
+            val lostStatus = AcceptedCreateActivation.routeLostCloneStatus(
+                context.created, submittedCreate, event, notice.value, pendingText(RosterOperationKind.CREATE),
+            )
             context.created?.let { cancelSubmittedCreate(it) }
             if (event.kind == RosterOperationKind.SAVED_DELETE) report(resultText(event))
+            lostClone?.let { dialogs = dialogs.copy(cloneRouteResult = it) }
+            lostStatus?.let { report(routeLostCloneText(it)) }
             return
         }
         // A rename result acts only on the exact form/request that submitted it, and only
@@ -1749,6 +1811,8 @@ class ClientApplicationController private constructor(
             report(resultText(event))
             return
         }
+        // Captured before `started`, which retires the activation on any other answer.
+        val cloneResult = activation.routeLostCloneNotice(event)
         val returned = activation.started(event, dialogs.createSession)
         if (returned == null) {
             // Refusal, uncertainty, a superseded form, or a retired receipt leaves the
@@ -1764,6 +1828,12 @@ class ClientApplicationController private constructor(
             if (noticed !== dialogs.createSession) {
                 dialogs = dialogs.copy(createSession = noticed)
             }
+            // A settled clone failure or unconfirmed start (#857) is always shown as the
+            // dismiss-only result, outside the form's scrolling body: the in-form copy
+            // can sit below the viewport on a short screen, and a replaced, closed, or
+            // rebound form (for example after a native catalog change) cannot show it at
+            // all. The drafts stay on the form; nothing is retried.
+            cloneResult?.let { dialogs = dialogs.copy(cloneRouteResult = it) }
             report(resultText(event))
             return
         }
@@ -1783,6 +1853,62 @@ class ClientApplicationController private constructor(
         report(resultText(event))
     }
 
+    /**
+     * Apply one explicit destination-mode choice to the open create form (#857).
+     *
+     * The same busy guard as every other form edit: a form whose submit is admitting
+     * keeps its exact frozen receipt. The choice is request-specific and never
+     * persisted; it is kept even when the selected owner does not support it, so the
+     * operator can see and change it rather than lose it. The clone drafts survive a
+     * mode change, and every earlier result notice clears.
+     */
+    private fun setCreateWorkspaceMode(form: CreateSessionDialog, mode: CreateWorkspaceMode) {
+        if (form.proof in busyForms || form.workspaceMode == mode) return
+        (form.proof as? MutableUiActionProof)?.invalidate(UiProofInvalidationReason.TARGET_CHANGE)
+        val host = form.selectedHostId
+        val createWorkspace = mode == CreateWorkspaceMode.CREATE_DIRECTORY
+        dialogs = dialogs.copy(createSession = form.copy(
+            createWorkspace = createWorkspace,
+            cloneWorkspace = mode == CreateWorkspaceMode.CLONE,
+            missingWorkspaceNotice = false, cloneNotice = null,
+            proof = proof(listOf("create-workspace", host, form.workspaceDraft,
+                CreateProviderSelection.key(form.provider), createWorkspace, mode, ++proofGeneration),
+                UiProofScreen.SESSION_CREATE, host ?: localFormHost, host?.let { currentRun(it) })))
+    }
+
+    /**
+     * True while the submitted clone's owner still has a CURRENT roster for the exact
+     * submitted owner run on the submitted route (#857), so the open form can keep an
+     * owner-bound notice. An attached lane can still deliver a result after its roster
+     * subscription ends, but the form cannot retain the notice then; a stopped or
+     * detached lane, or another route generation, cannot hold it either.
+     */
+    private fun cloneFormBindingAvailable(activation: AcceptedCreateActivation): Boolean {
+        val route = hosts.snapshot.value.hosts.firstOrNull { it.hostId == activation.hostId }
+        val connected = route?.phase == HostConnectionPhase.CONNECTED
+        // Both the live lane and the projection the form reconciles against must still
+        // back the notice: either one going stale first would clear it on refresh.
+        return activation.ownerBindingHolds(route?.generation, connected, runtime.hostState(activation.hostId)) &&
+            activation.ownerBindingHolds(route?.generation, connected,
+                runtime.state.value.hosts.firstOrNull { it.hostId == activation.hostId })
+    }
+
+    /** The fixed status for an accepted operation still waiting for its owner. */
+    private fun pendingText(kind: RosterOperationKind): String = "${kind.name}: pending owner outcome"
+
+    /**
+     * Fixed, path-free status for a sent clone whose route or owner binding was lost
+     * before it settled (#857). Never a URL, branch, path, or raw Git error; never a retry.
+     */
+    private fun routeLostCloneText(lost: CloneCreateNotice): String = when (lost) {
+        is CloneCreateNotice.Failed ->
+            "CREATE: clone failed (${lost.reason.wireName}); no session launched; check the destination and " +
+                "its parent for leftover .pi-clone-* folders on the host before retrying"
+        CloneCreateNotice.NotStarted ->
+            "CREATE: no session confirmed started; not retried; the host may have kept a " +
+                "checkout: check the destination and its parent for leftover .pi-clone-* folders before retrying"
+    }
+
     private fun resultText(event: RosterClientEvent.OperationSettled): String {
         val detail = when (val result = event.result) {
             RosterRequestResult.Unknown -> "outcome unknown; not retried"
@@ -1799,6 +1925,12 @@ class ClientApplicationController private constructor(
                     // destination message, distinct from the generic refusal above.
                     OwnerCreateFacts.WorkspaceMissing ->
                         "destination workspace does not exist on the host; nothing was created"
+                    // The negotiated clone failure (#857): one fixed reason word and
+                    // fixed advice, never a Git error, URL, branch, or path.
+                    is OwnerCreateFacts.CloneFailed ->
+                        "clone failed (${(outcome.facts as OwnerCreateFacts.CloneFailed).reason.wireName}); " +
+                            "no session launched; check the destination and its parent for leftover " +
+                            ".pi-clone-* folders on the host before retrying"
                     OwnerCreateFacts.Unknown -> "outcome unknown"
                 }
                 is RosterOwnerOutcome.SavedResume -> when (outcome.facts) {

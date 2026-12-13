@@ -654,7 +654,7 @@ pane has one row to spare that displaces neither the
 Workspace field's budget, a pending or error status, nor the hint footer; when it is
 not drawn, keyboard focus and pointer activation skip it entirely. The Host line names
 **Local** every time the form opens: a Local submission asks for an explicit
-workspace directory (already existing unless directory creation is checked), keeps
+workspace directory (existing unless creation or cloning is selected), keeps
 the native path editor and its completion, and immediately makes the created child the
 active Main input owner
 without a second row Enter, with the sidebar still visible. A previous remote
@@ -670,8 +670,8 @@ connection, pin, or grant.
 
 Hosted top-level Pi sessions and managed Claude Code and Codex sessions
 can use `SessionSpawn`. Standalone sessions and delegated workers are excluded. `SessionSpawn` requires a workspace path,
-a title, and a nonempty prompt; the directory must exist unless `createWorkspace`
-is `true`. When the child's host advertises routed
+a title, and a nonempty prompt. The directory must exist unless `createWorkspace`
+requests directory creation or a clone. When the child's host advertises routed
 spawning, it also accepts two optional selectors:
 
 - `kind` — `pi`, `claude`, or `codex`. Omitting it starts a Pi child.
@@ -687,18 +687,16 @@ advertise routed spawning, the `host` and `kind` selectors are unavailable, and 
 call that names either is refused with nothing started rather than having the
 selectors dropped.
 
-**Optional workspace directory creation.** `SessionSpawn` can accept the optional
-boolean `createWorkspace`, defaulting to `false`. The model-visible schema offers it
+**Optional workspace directory creation.** The boolean form of `createWorkspace`
+defaults to `false`. The model-visible schema offers it
 only when the calling child's own host advertises routed spawning and declares that
 its routed spawn handler honors workspace creation; not every host offers it. A
 call with `createWorkspace: true` in a session without that support is refused
 before anything is staged or sent, never downgraded to a noncreating request.
 Terminal and Android New offer the equivalent **Create missing workspace
-directory** checkbox when the selected destination (Local or a connected owner)
-supports creation. Every fresh form opens unchecked; this is a request-scoped
-choice, not a saved global setting. With `false`, omitted, or unchecked, the
-workspace must already be a directory. If it is missing when you submit New with
-the box unchecked, the owning host refuses the submission before adding a roster
+directory** option when the selected destination (Local or a connected owner)
+supports creation. Every fresh form starts in existing-workspace mode. With neither creation mode selected, or with `createWorkspace` omitted
+or `false`, the workspace must already be a directory. If it is missing, the owning host refuses the submission before adding a roster
 row or starting a child. New reports the missing workspace through its usual
 error path; an updated owner sends older paired viewers their existing generic
 refusal. With `true` or checked, the selected destination uses filesystem APIs
@@ -745,6 +743,62 @@ conversation on the caller's own host, with no Git setup:
 The same request with `createWorkspace` omitted or `false` fails workspace
 validation while that path is missing. This is an illustrative example, not a
 manual-test result; ordinary permissions and launch requirements still apply.
+
+**Clone a Git repository.** In terminal or Android New Session, choose the
+owner and provider, enter the exact destination in Workspace and choose **Clone
+Git repository**. Supply the repository URL and optionally an initial branch
+or tag. Leave the branch blank for Git's default. Each new form starts with
+cloning off. In hosted Pi or managed Claude Code and Codex, use the same
+workspace path and pass a clone object instead of the directory-only boolean.
+
+```json
+{
+  "workspace": "/srv/example/project",
+  "title": "Review project",
+  "prompt": "Describe the checkout.",
+  "createWorkspace": {
+    "clone": {
+      "url": "https://example.org/team/project.git",
+      "branch": "feature/docs"
+    }
+  }
+}
+```
+
+Omit `branch` for the default. A tag can give a detached checkout. A valid
+empty repository is also usable. The selected host uses its existing Git and
+noninteractive credentials. Use HTTPS, `ssh://`, or an SSH address such as
+`git@example.org:team/project.git`. Keep credentials out of the URL. Local
+sources, custom remote helpers and arbitrary Git options are unavailable.
+The URL is limited to 2048 UTF-8 bytes and the branch or tag to 255.
+
+The owner creates missing parents. The destination must be absent or an
+empty directory, including hidden entries. A symlink or junction at the
+destination is refused. The staging checks require a filesystem that
+supports private directory permissions and stable file identities. The host never chooses a subfolder
+or another host. It starts the session only after preparing the checkout, with
+its canonical root as the workspace, working directory and `PWD`. Normal
+workspace trust and provider prompts still apply. Remote requests require
+the existing create or spawn lane and negotiated `roster-clone-workspace-v1`
+support. An unsupported owner cannot receive a clone as an ordinary create.
+
+Git preparation has five minutes. On Linux and macOS, two verification
+passes add about four seconds so a directory change can be detected even
+on filesystems with coarse timestamps. Only clone requests get longer
+reply windows. A
+confirmed clone failure, timeout or unusable checkout starts no session.
+The owner prepares the checkout in a private sibling folder named
+`.pi-clone-*`. It checks that the destination is still new or empty before
+placing files there, refuses to replace existing entries and verifies the
+result again before launch. A failure can leave partial files in either
+folder. Inspect the destination and its parent before trying again. On Linux
+and macOS an empty staging folder may remain even after success. The owner
+leaves it in place because removing it by name could delete a replacement
+folder. New parent directories remain in place. If launch fails after the
+clone succeeds, use the existing workspace mode to open the completed
+checkout. A lost reply means the outcome is unknown. Check the owner's
+roster and filesystem before taking further action. Nothing retries
+automatically.
 
 The same child also exposes the read-only `SessionHosts` tool when its host
 supplies the matching inspection capability. It takes no arguments and returns one
@@ -794,7 +848,7 @@ destination's built-in default for the backend — the same normal native setup 
 New form offers — never an `externalAgents` worker definition.
 
 For every kind, the new child is a fresh process and conversation in the
-validated workspace, without creating a worktree, clone, or branch. The title and
+validated workspace. Only an explicit clone request runs Git. The title and
 prompt content are kept exactly as supplied. The child is added in the background:
 its row appears without requesting attention or changing the selected row, focus,
 active Main owner, or sidebar visibility. A `started` result confirms that the
@@ -1291,8 +1345,8 @@ through another relay. Disable either relevant relay setting, revoke the
 required grant or disconnect a link to withdraw that path.
 
 **Trust the intermediary.** Allowing relay delegates access to the relay's
-authorized peers. B can read forwarded terminal content, input, prompts and
-settings. C performs each operation under B's existing permissions. This
+authorized peers. B can read forwarded terminal content, input, prompts,
+repository URLs, branches and settings. C performs each operation under B's existing permissions. This
 includes history deletion and Review settings changes when C permits them.
 Turning off **Allow remote configuration of review settings** on C blocks
 both reads and saves without disabling other operations.
@@ -2051,16 +2105,17 @@ directional receiving grant still gate every request and reply, and capability
 negotiation grants no authority.
 
 One request names this owner's exact run, one canonical workspace, the optional
-`createWorkspace` flag, a fresh correlation id, and a per-channel monotonic attempt
+`createWorkspace` choice, a fresh correlation id, and a per-channel monotonic attempt
 number. It carries no row id, native conversation tuple, epoch, input mode, viewer,
-selected stream, displayed row, or requester-resolved path; the creation flag is
+selected stream, displayed row, or requester-resolved path. The creation choice is
 only explicit intent for the owner's own launch, so an owner whose current roster
 is empty is a valid first target. The owner's
 provider reuses the same one manager, run identity, and launch path as its own local New,
-with the workspace and optional directory-creation flag: no duplicate fence,
+with the workspace and creation choice. There is no duplicate fence,
 workspace deduplication, transport-side path resolution,
 trimming, activation, or focus change. Only an owner that acknowledged
-`roster-create-workspace-v1` receives the flag; the requester refuses a checked
+`roster-create-workspace-v1` receives a creation request. Cloning also requires
+`roster-clone-workspace-v1`. The requester refuses a checked
 request to any other owner and sends that owner nothing. The owner's own local
 Main owner, selection, and drafts stay exactly as they were. No new creation prompt or extra creation notice is
 shown to the owner; normal roster updates and runtime/persistence warnings are unchanged.
@@ -2097,11 +2152,12 @@ unchecked New requests, `workspace-missing` means the owner found no workspace a
 refused before creating a directory, adding a row, or starting a child. The owner
 sends this fixed fact for Pi or native New only when both sides negotiated
 `roster-create-workspace-result-v1`; otherwise it sends `refused`. The capability
-changes reporting only, not authorization or directory creation.
+changes reporting only. A negotiated clone can also return `clone-failed` with
+a fixed reason and no Git output. This confirms that the child did not launch.
 `unknown` claims nothing either way, and it is also what a lost reply, an elapsed
-patience window, a retired destination, or an unreadable inventory produces. The
-requester's patience is one fixed 15-second window on its own side only: it is not the
-owner's deadline, it does not cancel the owner's create, and a timeout is never retried.
+patience window, a retired destination, or an unreadable inventory produces.
+The requester waits 15 seconds for ordinary creates and six minutes for a
+clone result. Expiry does not cancel the owner's create or cause a retry.
 
 Nothing local is fabricated by a request: no local row, child, or input owner is
 created or accepted. Only the owner's roster projection lists the new row, so no
@@ -2139,7 +2195,7 @@ submission requires that exact frame — its host identity, owner run, canonical
 workspace, pane geometry, and the drawn provider identity — and one request receipt
 consumed before dispatch. The request then names the exact owner run, that one
 backend, that one advertised target id, the workspace, and the optional
-`createWorkspace` flag, and the owner reuses the same manager, run identity, and
+`createWorkspace` choice, and the owner reuses the same manager, run identity, and
 native launch path as its own local New. No target is ever selected, activated, or
 focused, and a native remote create never becomes a Pi create.
 
@@ -2347,10 +2403,13 @@ acceptance is not established, and no full parity with the desktop sidebar or
 daily-use certification is claimed. It includes the Saved delete refresh above.
 
 **New session.** The Android New-session form is a first-class peer of the
-terminal sidebar's New form and follows the same rules, including the freshly
-unchecked, request-scoped **Create missing workspace directory** checkbox described
-in [Starting and owning sessions](#starting-and-owning-sessions). Its provider
-choices are only **Pi**, **Claude Code**, and **Codex CLI**, scoped to the selected connected
+terminal sidebar's New form and follows the same rules described in
+[Starting and owning sessions](#starting-and-owning-sessions). With a
+clone-capable owner, choose **Use existing workspace** (the default),
+**Create missing workspace directory** or **Clone Git repository**. An older
+owner that supports directory creation keeps its original checkbox. Android
+forwards the URL, optional branch and destination to that owner, which runs Git.
+Its provider choices are only **Pi**, **Claude Code**, and **Codex CLI**, scoped to the selected connected
 owner: Pi, which reaches that owner only when it supports its existing create,
 and a native kind only while that owner's current catalog was produced by a fresh launch probe
 (`roster-native-availability-v1`) and lists that kind as that owner's normal native

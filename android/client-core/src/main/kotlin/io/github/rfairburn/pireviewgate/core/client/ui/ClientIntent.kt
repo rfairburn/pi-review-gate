@@ -6,6 +6,7 @@ import io.github.rfairburn.pireviewgate.core.hosts.Endpoint
 import io.github.rfairburn.pireviewgate.core.permissions.LocalNetworkRequestToken
 import io.github.rfairburn.pireviewgate.core.presentation.RemotePresentationIdentity
 import io.github.rfairburn.pireviewgate.core.presentation.RemotePresentationMovePosition
+import io.github.rfairburn.pireviewgate.core.protocol.roster.CloneWorkspaceRequest
 
 /**
  * One text draft the UI owns and reports upward.
@@ -31,6 +32,16 @@ public sealed interface ClientDraft {
 
     /** Create-session workspace draft, sent verbatim when submitted. */
     public data class Workspace(public val value: String) : ClientDraft
+
+    /** Create-session Git clone URL draft (#857), sent verbatim when submitted in clone mode. */
+    public data class CloneUrl(public val value: String) : ClientDraft {
+        override fun toString(): String = "CloneUrl(<redacted>)"
+    }
+
+    /** Create-session optional branch-or-tag draft (#857); empty means the Git default. */
+    public data class CloneBranch(public val value: String) : ClientDraft {
+        override fun toString(): String = "CloneBranch(<redacted>)"
+    }
 
     /** Rename draft for one frozen target. */
     public data class Rename(public val target: RenameTarget, public val value: String) : ClientDraft
@@ -216,6 +227,16 @@ public sealed interface ClientIntent {
      */
     public data class SetCreateWorkspace(public val createWorkspace: Boolean) : ClientIntent
 
+    /**
+     * Choose the create form's explicit destination mode (#857): use the existing
+     * workspace, create the missing directory, or clone a Git repository into it.
+     *
+     * Like [SetCreateWorkspace], it changes only the open form and retires its
+     * previous receipt; the URL and branch drafts are kept across mode changes, and
+     * nothing is created, cloned, persisted, or sent by the choice itself.
+     */
+    public data class SetCreateWorkspaceMode(public val mode: CreateWorkspaceMode) : ClientIntent
+
     /** Create one session on one explicitly chosen owner and provider, workspace verbatim. */
     public data class SubmitSessionCreate(
         public val hostId: HostId,
@@ -225,6 +246,8 @@ public sealed interface ClientIntent {
         public val provider: CreateProviderChoice = CreateProviderChoice.Pi,
         /** The form's create-workspace choice; it must equal the form's own state. */
         public val createWorkspace: Boolean = false,
+        /** The form's clone choice (#857); it must equal the form's own [CreateSessionDialog.cloneRequest]. */
+        public val clone: CloneWorkspaceRequest? = null,
     ) : ClientIntent
 
     /** Arm the rename form for one row that reports a native conversation. */

@@ -81,9 +81,10 @@ Status snapshots still exclude tool arguments, prompts, question text,
 transcripts, and credentials. The bounded native current-file path is
 authenticated deletion-guard metadata; it is not copied into sidebar display,
 diagnostics, or persisted roster state. The separate authenticated
-`spawn_request` command intentionally carries its explicit workspace and title
-plus a bounded reference to staged prompt data; its bounded launch reply
-contains only an outcome. There is no fixed prompt-length ceiling. The complete
+`spawn_request` command carries the workspace, title, optional routing and
+creation choices (including the URL and optional branch for a clone) and a
+bounded reference to staged prompt data. Its launch reply contains an outcome
+and, for a clone failure, a fixed reason. There is no fixed prompt-length ceiling. The complete
 prompt travels automatically in private temporary payload files rather than
 inside a status frame, command-line argument, or environment value. The host
 owns the fresh temporary namespace (requested mode `0700`); payloads are created
@@ -455,9 +456,9 @@ launch receipt, and every spawn is validated again. The optional `roster-native-
 only describes whether an owner's native catalog came from a fresh launch probe; it
 grants nothing, and a catalog without it has unknown availability.
 
-Workspace directory creation is explicitly request-scoped: `createWorkspace`
-defaults to `false`, and terminal/Android New opens with **Create missing workspace
-directory** unchecked. A child's `SessionSpawn` schema offers the field only when
+Directory-only workspace creation is explicitly request-scoped. The boolean form of `createWorkspace`
+defaults to `false`, and terminal/Android New opens in existing-workspace
+mode. A child's `SessionSpawn` schema offers the field only when
 its own host declares that its routed spawn handler honors it; elsewhere an
 explicit `true` is refused before anything is staged or sent. Opting in uses
 recursive filesystem directory creation only on the selected destination, for any
@@ -474,6 +475,20 @@ capability describes implementation support, not authority: a `true` request
 toward an owner without it is refused, never silently ignored, while off/omitted
 requests are unchanged.
 It adds no `SessionHosts` fields or authorization, native, or review settings.
+
+The separate clone form of `createWorkspace` allows an authorized session
+creator to ask the owner to contact an HTTPS or SSH repository using that
+owner's Git configuration, credentials and network access. Only use this with
+trusted peers and repositories. A relay can see the repository URL and branch.
+Do not include secrets. The owner refuses local sources, inline credentials
+and custom transport helpers. The owner checks the destination and prepares
+the clone before starting Pi, Claude Code or Codex. It never grants project
+trust. A negotiated `roster-clone-workspace-v1` covers the request and fixed
+failure reasons on the existing create and prompted spawn lanes. It grants
+no access. Failure reports exclude raw Git output. For a clone, review evidence
+replaces the creation arguments with a fixed marker and omits the destination.
+The session roster still shows the workspace as usual. Partial files may remain,
+and neither a lost reply nor a failed launch implies a rollback.
 
 One deliberate local selection may instead display one exact owner row's native
 viewport, on the additive content lane of the same TLS/WSS listener and `/app`

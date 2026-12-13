@@ -993,6 +993,7 @@ describe("session-host reporter status frames", () => {
       reconnectDelayMs?: number;
       maxReconnectAttempts?: number;
       spawnTimeoutMs?: number;
+      cloneSpawnTimeoutMs?: number;
       hostsTimeoutMs?: number;
       connectSocket?: (socketPath: string) => net.Socket;
       onSocket?: (socket: net.Socket) => void;
@@ -1390,6 +1391,101 @@ describe("session-host reporter status frames", () => {
     assert.equal(Object.hasOwn(legacyFrame.message, "createWorkspace"), false, "false is omitted: the legacy frame is unchanged");
     answer(legacyFrame.message.requestId, "failed");
     assert.equal(await plain, "failed");
+    await testPi.trigger("session_shutdown", { type: "session_shutdown" });
+  });
+
+  it("#857: refuses an explicit clone locally unless the host declared clone support beside creation", async () => {
+    const server = await startTestServer();
+    const session = await startSession({
+      server,
+      bootstrap: makeBootstrap(server.socketPath, { spawnRouting: 1, spawnCreateWorkspace: 1 }),
+    });
+    await server.waitForFrame((frame) => frame.message.type === "hello");
+    const capability = getSessionHostSpawnCapability();
+    assert.ok(capability);
+    assert.equal(capability.createWorkspace, true);
+    assert.equal(capability.cloneWorkspace, undefined, "clone support is never inferred from creation support");
+    const clone = { clone: { url: "https://example.test/repo.git" } };
+    for (const request of [
+      { workspace: "/new", title: "Child", prompt: "Start.", createWorkspace: clone },
+      { workspace: "/new", title: "Child", prompt: "Start.", kind: "claude" as const, createWorkspace: clone },
+      // Malformed clones are refused, never dropped to a plain or legacy request.
+      { workspace: "/new", title: "Child", prompt: "Start.", createWorkspace: { clone: { url: " https://example.test/r" } } },
+      { workspace: "/new", title: "Child", prompt: "Start.", createWorkspace: { clone: { url: "file:///tmp/r" } } },
+      { workspace: "/new", title: "Child", prompt: "Start.", createWorkspace: { clone: { url: "https://example.test/r", extra: 1 } } },
+    ]) {
+      assert.equal(await capability.spawn(request as never), "failed", "a definite refusal: nothing was sent");
+    }
+    assert.deepEqual(readdirSync(session.bootstrap.payloadDir as string), [], "nothing was staged");
+    assert.equal(server.frames.some((frame) => frame.message.type === "spawn_request" || frame.message.type === "spawn_routed_request"), false);
+    await session.testPi.trigger("session_shutdown", { type: "session_shutdown" });
+  });
+
+  it("#857: a clone marker without the creation marker rejects the whole bootstrap", () => {
+    const base = { version: 1, socketPath: "/tmp/sh-clone.sock", token: "a".repeat(64), instanceId: randomUUID(), generation: randomUUID() };
+    assert.equal(parseBootstrap({ ...base, spawnRouting: 1, spawnCloneWorkspace: 1 }), undefined);
+    for (const bad of [true, 2, "1", 0]) {
+      assert.equal(parseBootstrap({ ...base, spawnRouting: 1, spawnCreateWorkspace: 1, spawnCloneWorkspace: bad }), undefined);
+    }
+    assert.equal(parseBootstrap({ ...base, spawnRouting: 1, spawnCreateWorkspace: 1, spawnCloneWorkspace: 1 })?.spawnCloneWorkspace, 1);
+    assert.equal(Object.hasOwn(parseBootstrap({ ...base, spawnRouting: 1, spawnCreateWorkspace: 1 })!, "spawnCloneWorkspace"), false);
+  });
+
+  it("#857: sends the exact clone object, admits a fixed reason only for it, and waits on the clone deadline", async () => {
+    const server = await startTestServer();
+    const { testPi, bootstrap } = await startSession({
+      server,
+      bootstrap: makeBootstrap(server.socketPath, { spawnRouting: 1, spawnCreateWorkspace: 1, spawnCloneWorkspace: 1 }),
+      reporterOptions: { spawnTimeoutMs: 40, cloneSpawnTimeoutMs: 400 },
+    });
+    await server.waitForFrame((frame) => frame.message.type === "hello");
+    const capability = getSessionHostSpawnCapability();
+    assert.ok(capability);
+    assert.equal(capability.cloneWorkspace, true, "the capability mirrors the declared clone marker");
+    const answer = (requestId: unknown, fields: Record<string, unknown>): void => server.sendToClients(encodeFrame({
+      version: 1, type: "spawn_result", instanceId: bootstrap.instanceId, generation: bootstrap.generation, requestId, ...fields,
+    } as never));
+    const routedCount = () => server.frames.filter((frame) => frame.message.type === "spawn_routed_request").length;
+    const waitForCondition = async (predicate: () => boolean): Promise<void> => {
+      const deadline = Date.now() + 3_000;
+      while (!predicate()) {
+        if (Date.now() > deadline) throw new Error("condition not reached");
+        await sleep(5);
+      }
+    };
+
+    // The exact clone object rides the routed family, branch included.
+    const clone = { clone: { url: "git@example.test:team/repo.git", branch: "v1.2.3" } };
+    const cloning = capability.spawn({ workspace: "/destination/new", title: "Child", prompt: "Start.", createWorkspace: clone });
+    const first = await server.waitForFrame((frame) => frame.message.type === "spawn_routed_request");
+    assert.deepEqual(first.message.createWorkspace, clone, "never trimmed, defaulted, or downgraded to true");
+    // Waits beyond the ordinary spawn deadline.
+    await sleep(120);
+    answer(first.message.requestId, { outcome: "failed", cloneFailure: "timeout" });
+    assert.deepEqual(await cloning, { outcome: "failed", cloneFailure: "timeout" });
+
+    // An answer that loses the reason still keeps the definite failure.
+    const second = capability.spawn({ workspace: "/destination/b", title: "Child", prompt: "Start.", createWorkspace: { clone: { url: "https://example.test/r" } } });
+    await waitForCondition(() => routedCount() === 2);
+    const secondFrame = server.frames.filter((frame) => frame.message.type === "spawn_routed_request")[1]!;
+    assert.equal(Object.hasOwn(secondFrame.message.createWorkspace as object, "branch"), false, "an omitted branch stays omitted");
+    answer(secondFrame.message.requestId, { outcome: "failed" });
+    assert.equal(await second, "failed");
+
+    // A reason on a non-clone request is dropped; the failure is not.
+    const plain = capability.spawn({ workspace: "/destination/c", title: "Child", prompt: "Start.", createWorkspace: true });
+    await waitForCondition(() => routedCount() === 3);
+    const plainFrame = server.frames.filter((frame) => frame.message.type === "spawn_routed_request")[2]!;
+    assert.equal(plainFrame.message.createWorkspace, true);
+    answer(plainFrame.message.requestId, { outcome: "failed", cloneFailure: "git" });
+    assert.equal(await plain, "failed");
+
+    // An unanswered clone settles on the clone deadline as unknown and is never retried.
+    const lost = capability.spawn({ workspace: "/destination/d", title: "Child", prompt: "Start.", createWorkspace: clone });
+    await waitForCondition(() => routedCount() === 4);
+    assert.equal(await lost, "unknown", "a lost clone reply is unknown, never a guessed failure");
+    await sleep(20);
+    assert.equal(routedCount(), 4, "never retried");
     await testPi.trigger("session_shutdown", { type: "session_shutdown" });
   });
 
@@ -4681,6 +4777,7 @@ describe("session-host bootstrap preload", () => {
         { relative: "src/session-host/payload.js", source: join(__dirname, "..", "src/session-host/payload.js") },
         { relative: "src/session-host/session-peer.js", source: join(__dirname, "..", "src/session-host/session-peer.js") },
         { relative: "src/session-host/session-peer-pi.js", source: join(__dirname, "..", "src/session-host/session-peer-pi.js") },
+        { relative: "src/session-host/workspace-creation.js", source: join(__dirname, "..", "src/session-host/workspace-creation.js") },
       ]);
       const spacedPreload = join(root, "src/session-host/bootstrap-preload.js");
       assert.ok(spacedPreload.includes(" "), "fixture preload path contains spaces");

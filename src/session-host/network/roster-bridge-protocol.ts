@@ -114,13 +114,18 @@
 
 import { isRecord } from "../../record-guard";
 import { isOwnerCloseFacts, type OwnerCloseFacts } from "./peer-close";
+import { isProxy } from "node:util/types";
 import {
+  copyOwnerCreateFacts,
+  ownCreationDescriptor,
+  readOwnerWorkspaceCreation,
   isOwnerCreateFacts,
   isOwnerCreateWorkspace,
   copyRemoteNativeCliTargets,
   type OwnerCreateFacts,
   type RemoteNativeCliTarget,
 } from "./peer-create";
+import { isWorkspaceClone, parseWorkspaceCreation, type WorkspaceClone } from "../workspace-creation";
 import {
   isNativeCliBackend,
   isNativeCliTargetId,
@@ -306,6 +311,23 @@ export const ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_LANES: readonly string[] = Ob
   ROSTER_BRIDGE_NATIVE_CAPABILITY,
 ]);
 /**
+ * Optional capability for an explicit GIT CLONE destination (#857). It states only
+ * that this owner explicitly declared that every creation lane it acknowledges
+ * (blank create, native create, prompted SessionSpawn) honors the nested
+ * `createWorkspace: { clone: { url, branch? } }` request, and that a clone request
+ * may be answered by the one fixed `{ kind: "clone-failed", reason }` fact.
+ *
+ * It depends on {@link ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY} AND on at least
+ * one acknowledged creation lane: an owner acknowledges it only beside both, and a
+ * viewer treats any other acknowledgement as a protocol violation. On a channel
+ * that did not negotiate it a clone request is outside the protocol (an owner
+ * refuses the frame as a violation; it is never served as a plain or mkdir
+ * create), and `clone-failed` is never a valid answer. A clone-failed answer to a
+ * request that was not a clone is never forwarded. Noncloning requests keep their
+ * exact previous bytes. Implementation support only, never authority or a grant.
+ */
+export const ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY = "roster-clone-workspace-v1";
+/**
  * Optional capability for the owner Review-settings load/save exchange (#716
  * transport slice). It states only that this owner really holds BOTH a
  * Review-settings provider and a live remote-configuration opt-in callback; it
@@ -366,6 +388,7 @@ export const ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES: readonly string[] = Obje
   ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
+  ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
   ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
   ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
 ]);
@@ -428,6 +451,14 @@ export interface RosterBridgeBounds {
    * one owner-answered request, and it never bounds the owner's own rename.
    */
   readonly renameResultTimeoutMs: number;
+  /**
+   * How long a requester waits for one create, native create, or prompted spawn
+   * result when (and only when) that request asked the owner to CLONE its
+   * destination (#857). It exceeds the owner's own fixed Git budget so a bounded
+   * clone can still answer; exceeding it is `unknown`, never a retry, a cancel, a
+   * replay, or a fallback. Noncloning requests keep `createResultTimeoutMs`.
+   */
+  readonly cloneResultTimeoutMs: number;
 }
 
 export const DEFAULT_ROSTER_BRIDGE_BOUNDS: RosterBridgeBounds = Object.freeze({
@@ -447,6 +478,7 @@ export const DEFAULT_ROSTER_BRIDGE_BOUNDS: RosterBridgeBounds = Object.freeze({
   closeResultTimeoutMs: 15_000,
   createResultTimeoutMs: 15_000,
   renameResultTimeoutMs: 15_000,
+  cloneResultTimeoutMs: 360_000,
 });
 
 const BOUND_KEYS = Object.keys(DEFAULT_ROSTER_BRIDGE_BOUNDS) as ReadonlyArray<keyof RosterBridgeBounds>;
@@ -670,9 +702,11 @@ export interface RosterBridgeCreateRequestFrame {
   /**
    * Opt-in destination workspace creation. Emitted only as `true`, and only on a
    * channel that negotiated {@link ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY}; a
-   * decoded explicit `false` is dropped, so absence is the legacy request.
+   * decoded explicit `false` is dropped, so absence is the legacy request. The
+   * exact nested clone request is representable as well, and is valid only on a
+   * channel that also negotiated {@link ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY}.
    */
-  readonly createWorkspace?: true;
+  readonly createWorkspace?: true | WorkspaceClone;
 }
 
 /** One fixed owner answer for exactly one request id. */
@@ -709,7 +743,7 @@ export interface RosterBridgeNativeCreateRequestFrame {
   /** Strictly increasing, positive per-channel attempt number. */
   readonly sequence: number;
   /** Opt-in destination workspace creation; same rules as the Pi create's field. */
-  readonly createWorkspace?: true;
+  readonly createWorkspace?: true | WorkspaceClone;
 }
 
 /**
@@ -1372,20 +1406,48 @@ function readBoolean(value: unknown): boolean {
 }
 
 /**
- * Decode the optional creation flag of a create frame: a present field must be a
- * boolean (anything else is a bad frame); only `true` survives, so an explicit
- * `false` decodes to the exact legacy request.
+ * Decode the optional creation field of a create frame: a present field must be a
+ * boolean or the exact closed clone request (anything else is a bad frame). Only
+ * `true` or an immutable copy of the clone survives, so an explicit `false`
+ * decodes to the exact legacy request. Whether a clone was negotiated is the
+ * receiving endpoint's decision, never this codec's.
  */
-function readCreateWorkspace(record: Record<string, unknown>): { readonly createWorkspace?: true } {
+function readCreateWorkspace(record: Record<string, unknown>): { readonly createWorkspace?: true | WorkspaceClone } {
   if (!Object.prototype.hasOwnProperty.call(record, "createWorkspace")) return {};
-  return readBoolean(record.createWorkspace) ? { createWorkspace: true } : {};
+  const value = record.createWorkspace;
+  if (typeof value === "boolean") return value ? { createWorkspace: true } : {};
+  let creation: true | WorkspaceClone | undefined;
+  try {
+    creation = parseWorkspaceCreation(value);
+  } catch {
+    fail("bad_frame");
+  }
+  if (creation === undefined || creation === true) fail("bad_frame");
+  return { createWorkspace: creation };
 }
 
-/** This side emits the creation flag only as `true`; `false` must be omitted, never encoded. */
+/**
+ * This side emits the creation field only as `true` or an exact clone request;
+ * `false` must be omitted, never encoded.
+ */
 function validateEncodedCreateWorkspace(frame: { readonly createWorkspace?: unknown }): void {
-  if (Object.prototype.hasOwnProperty.call(frame, "createWorkspace") && frame.createWorkspace !== true) {
+  if (Object.prototype.hasOwnProperty.call(frame, "createWorkspace")
+    && frame.createWorkspace !== true && !isWorkspaceClone(frame.createWorkspace)) {
     fail("invalid_frame");
   }
+}
+
+/** One immutable copy of a closed create fact, including the clone failure reason. */
+function copyCreateOutcome(outcome: OwnerCreateFacts, bounds: RosterBridgeBounds): OwnerCreateFacts {
+  if (outcome.kind === "started") {
+    return Object.freeze({
+      kind: "started" as const,
+      hostRunId: readIdentifier(outcome.hostRunId, bounds.maxIdentifierBytes),
+      rowId: readIdentifier(outcome.rowId, bounds.maxIdentifierBytes),
+    });
+  }
+  if (outcome.kind === "clone-failed") return Object.freeze({ kind: "clone-failed" as const, reason: outcome.reason });
+  return Object.freeze({ kind: outcome.kind });
 }
 
 const SAVED_ENTRY_KEYS: ReadonlySet<string> = new Set(OWNER_SAVED_ENTRY_KEYS);
@@ -1980,14 +2042,21 @@ function validateFrame(frame: RosterBridgeFrame, bounds: RosterBridgeBounds): Ro
  * an oversized frame is an error, never a truncated or split message.
  */
 export function encodeRosterBridgeFrame(frame: RosterBridgeFrame, bounds: RosterBridgeBounds = DEFAULT_ROSTER_BRIDGE_BOUNDS): Buffer {
-  if (!isPlainRecord(frame)) fail("invalid_frame");
-  const allowed = FRAME_KEYS[frame.type];
-  if (allowed === undefined) fail("invalid_frame");
-  for (const key of Object.keys(frame)) {
-    if (!allowed.has(key)) fail("invalid_frame");
-  }
+  // A proxy's traps would run caller code during every check below.
+  if (isProxy(frame) || !isPlainRecord(frame)) fail("invalid_frame");
+  const tag = Object.getOwnPropertyDescriptor(frame, "type");
+  if (tag === undefined || tag.enumerable !== true || !("value" in tag) || typeof tag.value !== "string"
+    || !Object.hasOwn(FRAME_KEYS, tag.value)) fail("invalid_frame");
+  const allowed = FRAME_KEYS[tag.value]!;
+  // Create request and result frames are snapshotted (and canonicalized) BEFORE
+  // validation, and exactly that snapshot is serialized: nothing is read twice.
+  let encoded: RosterBridgeFrame;
   try {
-    validateFrame(frame, bounds);
+    encoded = canonicalCreateFrame(frame, tag.value);
+    for (const key of Object.keys(encoded)) {
+      if (!allowed.has(key)) fail("invalid_frame");
+    }
+    validateFrame(encoded, bounds);
   } catch (error) {
     // A frame this side built wrongly is a programming failure, not a peer one.
     if (isRosterBridgeProtocolError(error) && error.code === "bad_frame") fail("invalid_frame");
@@ -1995,7 +2064,7 @@ export function encodeRosterBridgeFrame(frame: RosterBridgeFrame, bounds: Roster
   }
   let text: string;
   try {
-    text = JSON.stringify(frame);
+    text = JSON.stringify(encoded);
   } catch {
     fail("invalid_frame");
   }
@@ -2003,6 +2072,49 @@ export function encodeRosterBridgeFrame(frame: RosterBridgeFrame, bounds: Roster
   const bytes = Buffer.from(text, "utf8");
   if (bytes.length > bounds.maxFrameBytes) fail("frame_too_large");
   return bytes;
+}
+
+/**
+ * Snapshot one create request or result frame from its OWN data descriptors,
+ * refusing accessor, non-enumerable, symbol, or inherited creation fields without
+ * running them, and replace the nested creation choice or fact with its fresh
+ * canonical copy. Validation and serialization then both use this one snapshot,
+ * so nothing beyond the closed shape (a getter that changes its answer, an
+ * inherited `toJSON`, a hidden field) reaches the wire. Key order is preserved, so
+ * the encoded bytes of a canonical frame are unchanged. Other frame types keep
+ * their existing path.
+ */
+function canonicalCreateFrame(frame: RosterBridgeFrame, type: string): RosterBridgeFrame {
+  const request = type === "create_request" || type === "create_native_request";
+  if (!request && type !== "create_result" && type !== "create_native_result" && type !== "spawn_result") return frame;
+  const fields = Object.getOwnPropertyDescriptors(frame);
+  const snapshot: Record<string, unknown> = Object.create(null);
+  for (const key of Reflect.ownKeys(fields)) {
+    if (typeof key !== "string") fail("invalid_frame");
+    const field = fields[key]!;
+    if (field.enumerable !== true || !("value" in field)) fail("invalid_frame");
+    snapshot[key] = field.value;
+  }
+  if (snapshot.type !== type) fail("invalid_frame");
+  if (request) {
+    if (!Object.hasOwn(snapshot, "createWorkspace")) {
+      // Inherited (or proxy-backed) creation is refused without running any code.
+      const found = ownCreationDescriptor(frame);
+      if (found === null || found.descriptor !== undefined) fail("invalid_frame");
+    } else {
+      // Read once through the owner reader, which refuses a proxy at either clone
+      // level before parsing, so no trap or getter of the caller's value runs.
+      const creation = readOwnerWorkspaceCreation(snapshot.createWorkspace);
+      // This side never encodes `false` or an explicit `undefined`.
+      if (creation === null || creation === undefined) fail("invalid_frame");
+      snapshot.createWorkspace = creation;
+    }
+  } else {
+    const outcome = copyOwnerCreateFacts(snapshot.outcome);
+    if (outcome === null) fail("invalid_frame");
+    snapshot.outcome = outcome;
+  }
+  return snapshot as unknown as RosterBridgeFrame;
 }
 
 function buildFrame(record: Record<string, unknown>, bounds: RosterBridgeBounds): RosterBridgeFrame {
@@ -2117,13 +2229,7 @@ function buildFrame(record: Record<string, unknown>, bounds: RosterBridgeBounds)
       return Object.freeze({
         type,
         requestId: readIdentifier(ownField(record, "requestId"), bounds.maxIdentifierBytes),
-        outcome: outcome.kind === "started"
-          ? Object.freeze({
-            kind: "started" as const,
-            hostRunId: readIdentifier(outcome.hostRunId, bounds.maxIdentifierBytes),
-            rowId: readIdentifier(outcome.rowId, bounds.maxIdentifierBytes),
-          })
-          : Object.freeze({ kind: outcome.kind }),
+        outcome: copyCreateOutcome(outcome, bounds),
       });
     }
     case "create_native_request": {
@@ -2153,13 +2259,7 @@ function buildFrame(record: Record<string, unknown>, bounds: RosterBridgeBounds)
       return Object.freeze({
         type,
         requestId: readIdentifier(ownField(record, "requestId"), bounds.maxIdentifierBytes),
-        outcome: outcome.kind === "started"
-          ? Object.freeze({
-            kind: "started" as const,
-            hostRunId: readIdentifier(outcome.hostRunId, bounds.maxIdentifierBytes),
-            rowId: readIdentifier(outcome.rowId, bounds.maxIdentifierBytes),
-          })
-          : Object.freeze({ kind: outcome.kind }),
+        outcome: copyCreateOutcome(outcome, bounds),
       });
     }
     case "rename_request": {
@@ -2397,6 +2497,13 @@ export function reviewRosterBridgeHelloAck(
   }
   if (ack.capabilities.includes(ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY)
     && !ack.capabilities.some((capability) => ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_LANES.includes(capability))) {
+    return { ok: false, code: "protocol_violation" };
+  }
+  // A clone request rides the workspace-creation field, so it can never be
+  // acknowledged without that capability and a creation lane beside it.
+  if (ack.capabilities.includes(ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY)
+    && (!ack.capabilities.includes(ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY)
+      || !ack.capabilities.some((capability) => ROSTER_BRIDGE_CREATE_WORKSPACE_LANES.includes(capability)))) {
     return { ok: false, code: "protocol_violation" };
   }
   return Object.freeze({ ok: true, minor: ack.minor, capabilities: Object.freeze([...ack.capabilities]) });

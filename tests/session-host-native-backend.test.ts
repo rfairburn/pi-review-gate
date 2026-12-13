@@ -1942,6 +1942,9 @@ test("real registered SessionSpawn delivers one exact long handoff and one short
   const trigger = "SYNTHETIC_SESSION_SPAWN_447_PARENT";
   const requests = [
     { workspace: longWorkspace, title: "Rejected empty prompt", prompt: "" },
+    // Occupied by the fixture's agent settings and instructions. Never contact a remote.
+    { workspace: longWorkspace, title: "Refuse occupied clone", prompt: "must not run",
+      createWorkspace: { clone: { url: "https://example.invalid/project.git", branch: "topic" } } },
     // A non-canonical spelling of the agent root is admitted canonically.
     { workspace: `${piParent}/./agent/`, title: "Long exact native handoff", prompt: longPrompt },
     { workspace: shortWorkspace, title: "Short exact native handoff", prompt: shortPrompt },
@@ -1983,7 +1986,8 @@ module.exports = (pi) => {
     PRG_SPAWN_PROOF_LOG: observerLog,
   };
   broker = await createStatusBroker({ socketRoot: join(root, "broker") });
-  const hostRequests: Array<{ workspace: string; title: string; prompt: string }> = [];
+  const hostRequests: SessionSpawnInput[] = [];
+  const cloneFailures: string[] = [];
   manager = new InstanceManager({
     packageRoot: candidate.packageRoot, piExecutable: pi.file,
     statusRegistrar: broker, profileRegistry: new NativeAgentRegistry({ env }),
@@ -1992,6 +1996,17 @@ module.exports = (pi) => {
     args: ["--offline", "--no-context-files", "--no-skills", "--no-themes", "--no-extensions",
       "--extension", join(repositoryRoot(), "tests", "fixtures", "session-host-native-provider.cjs"),
       "--extension", observerExtension, "--provider", "prg-native-question", "--model", "driven"],
+    routedSpawnCreateWorkspace: true,
+    routedSpawnCloneWorkspace: true,
+    onRoutedSpawnRequest: async (_parentId, input, current) => {
+      hostRequests.push(input);
+      const id = await manager!.create({ workspace: input.workspace, createWorkspace: input.createWorkspace,
+        initialRequest: { title: input.title, prompt: input.prompt } }, { cloneStillAuthorized: current });
+      const row = manager!.list().find(candidate => candidate.id === id);
+      if (!row?.cloneFailure) return "unknown";
+      cloneFailures.push(row.cloneFailure);
+      return { outcome: "failed", cloneFailure: row.cloneFailure };
+    },
     onSpawnRequest: async (_parentId, input) => {
       hostRequests.push(input);
       const id = await manager!.create({ workspace: input.workspace, initialRequest: { title: input.title, prompt: input.prompt } });
@@ -2038,6 +2053,7 @@ module.exports = (pi) => {
     });
   }
   assert.deepEqual(hostRequests, requests.slice(1), "schema rejection creates no child; each valid request reaches the production broker exactly once");
+  assert.deepEqual(cloneFailures, ["destination"], "the registered clone reaches owner validation without launching");
   assert.equal(owned.length, 3, "one parent plus exactly one long-prompt and one short-prompt child, with no automatic retry/grandchild");
   assert.deepEqual(owned.map((entry) => entry.descriptor.cwd).sort(), [parentWorkspace, agentDir, piParent].sort(),
     "the ordinary parent, canonical agent root, and its `.pi` parent are the actual native cwds");
@@ -2058,8 +2074,10 @@ module.exports = (pi) => {
     assert.equal(Object.hasOwn(schema, "maxLength"), false, "actual installed-Pi candidate registration advertises no fixed ceiling");
   }
   const results = records(observerLog).filter((record) => record.type === "result");
-  assert.equal(results.length, 3);
-  assert.equal(results.filter((record) => record.isError === true).length, 1, "the empty prompt is rejected by the actual native schema");
+  assert.equal(results.length, 4);
+  assert.equal(results.filter((record) => record.outcome === "failed").length, 1, "the clone refusal returns through the reporter");
+  assert.equal(results.filter((record) => record.isError === true && record.outcome === undefined).length, 1,
+    "the empty prompt is rejected by the actual native schema");
   assert.equal(results.filter((record) => record.outcome === "started").length, 2, "valid requests confirm launch only");
   for (const [workspace, prompt] of [[longWorkspace, longPrompt], [shortWorkspace, shortPrompt]] as const) {
     const child = owned.find((entry) => entry.descriptor.cwd === workspace)!;

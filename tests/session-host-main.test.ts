@@ -31,7 +31,7 @@ import { deleteSavedSessionFile, type SavedSessionDeletionOptions } from "../src
 import type { NativeClipboardEvent } from "../src/session-host/native-clipboard";
 import { createPeerCoordinator } from "../src/session-host/network/peer-coordinator";
 import type { OwnerCloseFacts, OwnerCloseHandler, PeerCloseController, PeerCloseResult } from "../src/session-host/network/peer-close";
-import type { OwnerCreateHandler, PeerCreateController, PeerCreateOptions, PeerCreateResult } from "../src/session-host/network/peer-create";
+import type { OwnerCreateHandler, PeerCreateController, PeerCreateOptions, PeerCreateResult, PeerCreateTarget } from "../src/session-host/network/peer-create";
 import type { PeerContentController } from "../src/session-host/network/peer-content";
 import type { SessionContentSnapshot } from "../src/session-host/network/session-content-protocol";
 import type { RemoteSessionMetadata } from "../src/session-host/network/roster-metadata";
@@ -9567,7 +9567,7 @@ class FakePeerCoordinatorWithCreate extends FakePeerCoordinator {
     readonly hostId: string;
     readonly hostRunId: string;
     readonly workspace: string;
-    readonly createWorkspace?: boolean;
+    readonly createWorkspace?: PeerCreateTarget["createWorkspace"];
   }> = [];
   /** The exact caller proofs Main handed over, retained for later re-evaluation. */
   readonly createOptions: PeerCreateOptions[] = [];
@@ -10022,17 +10022,73 @@ test("a disconnect and reconnect retires an in-flight remote create the same way
   }
 });
 
+
+// Drive the actual Main writer and keyboard. No controller action is injected.
+async function enterRepository(harness: Harness, url: string, branch?: string): Promise<void> {
+  assert.match(plain(harness.writer.frames.at(-1)?.frame), /Clone Git repository/);
+  for (const key of ["\x1b[Z", "\x1b[Z", " ", url, ...(branch ? ["\t", branch] : [])]) {
+    harness.terminal.emitInput(key);
+    await nextTurn();
+  }
+}
+
+test("New Session submits only a written local clone, including its branch", async () => {
+  const harness = createHarness({}, { platform: process.platform });
+  const manager = await ready(harness);
+  const workspace = join(process.cwd(), "local-checkout");
+  const url = "git@host:team/repo";
+  try {
+    harness.terminal.emitInput(ENTER);
+    await nextTurn();
+    harness.terminal.emitInput(workspace);
+    await nextTurn();
+    await enterRepository(harness, url, "v1");
+    harness.terminal.emitInput(ENTER);
+    await nextTurn();
+    assert.deepEqual(manager.createOptions, [{ workspace, createWorkspace: { clone: { url, branch: "v1" } } }]);
+  } finally {
+    assert.equal(await closeWithSignal(harness), 0);
+  }
+});
+
+test("New Session sends the exact remote clone once, or nothing if support was lost", async t => {
+  for (const supported of [true, false]) {
+    const peer = new FakePeerCoordinatorWithCreate();
+    Object.assign(peer.ownerCreate, { supportsCloneWorkspace: () => supported });
+    const { harness } = await peerMainHarness(t, undefined, {}, peer);
+    const workspace = "/srv/owner/checkout";
+    const url = "https://example.test/team/repo";
+    try {
+      harness.terminal.setSize(120, 30);
+      await nextTurn();
+      peer.publish({ hosts: [{ ...connectedCreatingHost(), createSupported: true, cloneWorkspaceSupported: true }] });
+      await nextTurn();
+      await fillRemoteNewForm(harness, workspace);
+      await enterRepository(harness, url);
+      harness.terminal.emitInput(ENTER);
+      await nextTurn();
+      assert.deepEqual(peer.createTargets, supported
+        ? [{ hostId: "lab-a", hostRunId: "run-a", workspace, createWorkspace: { clone: { url } } }]
+        : []);
+      assert.deepEqual(peer.createProofs, supported ? [true] : []);
+      assert.deepEqual(harnessManager(harness).createOptions, []);
+    } finally {
+      assert.equal(await closeWithSignal(harness), 0);
+    }
+  }
+});
+
 // --- #493: the New form's checked "Create missing workspace directory" box. ---
 
 const CREATE_WORKSPACE_CHECKED_ROW = "[x] Create missing workspace directory";
 
 /**
  * From the workspace editor: Shift+Tab to the Host line, Shift+Tab again to wrap
- * to the checkbox drawn below the editor, Space to check it, and Shift+Tab back up
+ * past any clone choice to the directory checkbox, Space to check it, and Shift+Tab back up
  * into the editor — each keystroke's frame written before the next, like Main.
  */
 async function checkCreateWorkspaceBox(harness: Harness): Promise<void> {
-  for (const key of ["\x1b[Z", "\x1b[Z", " ", "\x1b[Z"]) {
+  for (const key of ["\x1b[Z", "\x1b[Z", ...(plain(harness.writer.frames.at(-1)?.frame).includes("Clone Git repository") ? ["\x1b[Z"] : []), " ", "\x1b[Z"]) {
     harness.terminal.emitInput(key);
     await nextTurn();
   }
@@ -10075,7 +10131,7 @@ test("a checked Local box the writer has not written creates nothing", async () 
     // Hold the sink BEFORE checking: the operator's screen still shows the box
     // unchecked, so a creating submission has no written frame to ride.
     harness.writer.holdWrites = true;
-    for (const key of ["\x1b[Z", "\x1b[Z", " ", "\x1b[Z"]) {
+    for (const key of ["\x1b[Z", "\x1b[Z", ...(plain(harness.writer.frames.at(-1)?.frame).includes("Clone Git repository") ? ["\x1b[Z"] : []), " ", "\x1b[Z"]) {
       harness.terminal.emitInput(key);
       await nextTurn();
     }

@@ -39,6 +39,7 @@ import {
 import { createNativeCodexTuiRootFactsBinder } from "../src/session-host/native-codex-tui-root-facts";
 import {
   NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_ENTRIES,
+  NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_STRING_CHARS,
   startNativeCodexTuiRelay,
   type NativeCodexTuiRelayLease,
   type NativeCodexTuiRelayMetadataEvent,
@@ -51,6 +52,7 @@ import type { NativeCodexTuiRootFactsSnapshot } from "../src/session-host/native
 import { projectObservedToolEvidence, type EvidenceEvent } from "../src/evidence";
 import { sessionPeerHostId } from "../src/session-host/session-peer";
 import { sessionSendResult } from "../src/session-host/session-peer-tools";
+import { cloneFailureNotice } from "../src/session-host/workspace-creation";
 import { isReviewableToolObservation } from "../src/review-evidence";
 
 type ProjectedEvent = Omit<EvidenceEvent, "sequence" | "exchangeSequence">;
@@ -3738,6 +3740,111 @@ test("#1020: a SessionSend MCP call never carries its message body into Codex ev
   assert.equal(successEnd.stage, "end");
   assert.deepEqual(successEnd.result, { status: "completed", result: "accepted" });
   assert.equal(successEnd.isError, false);
+});
+
+test("#857: a SessionSpawn clone request never carries its repository, branch, or destination into Codex evidence", () => {
+  const url = "git@git.private-corp.example:secret-team/payroll-service.git";
+  const destination = "/srv/private-corp/payroll-checkout";
+  const asked: unknown[] = [];
+  const h = harness(snapshot(BOUND), {
+    project: (input) => { asked.push(input); return projectObservedToolEvidence(input); },
+  });
+  const args = { workspace: destination, title: "Clone child", prompt: "Start.", kind: "codex",
+    createWorkspace: { clone: { url, branch: "release/payroll-2026" } } };
+  h.edge(itemNotice({ itemType: "mcpToolCall", itemId: "spawn-1", server: "pi_review_gate_x", tool: "SessionSpawn", status: "inProgress", arguments: args }));
+  // A boolean creation request keeps its existing evidence exactly.
+  const plain = { workspace: "/w/plain", title: "Plain", prompt: "Go.", createWorkspace: true };
+  h.edge(itemNotice({ itemType: "mcpToolCall", itemId: "spawn-2", server: "pi_review_gate_x", tool: "SessionSpawn", status: "inProgress", arguments: plain }));
+  assert.equal(h.observations.length, 2);
+  const rendered = JSON.stringify(asked) + JSON.stringify(h.observations);
+  assert.doesNotMatch(rendered, /private-corp|payroll|secret-team/, "neither the projector nor the evidence sees the clone");
+  assert.match(rendered, /clone request withheld/);
+  assert.deepEqual((asked[0] as { toolInput: Record<string, unknown> }).toolInput,
+    { title: "Clone child", prompt: "Start.", kind: "codex", createWorkspace: "[clone request withheld]" });
+  assert.deepEqual((asked[1] as { toolInput: Record<string, unknown> }).toolInput, plain);
+  assert.equal(args.createWorkspace.clone.url, url, "the provider's own arguments are not mutated");
+});
+
+test("#857: a clone completion without arguments keeps its status and error bit but never echoed provider text", () => {
+  const url = "https://git.private-corp.example/secret-team/payroll-service.git";
+  const destination = "/srv/private-corp/payroll-checkout";
+  const asked: unknown[] = [];
+  const h = harness(snapshot(BOUND), {
+    project: (input) => { asked.push(input); return projectObservedToolEvidence(input); },
+  });
+  const args = { workspace: destination, title: "Clone", prompt: "Start.", createWorkspace: { clone: { url } } };
+  h.edge(itemNotice({ itemType: "mcpToolCall", itemId: "clone-f", server: "pi_review_gate_x", tool: "SessionSpawn", status: "inProgress", arguments: args }));
+  // Completion arguments are optional: the privacy bit rides on the paired start.
+  h.edge(itemNotice({
+    phase: "completed", itemType: "mcpToolCall", itemId: "clone-f", server: "pi_review_gate_x", tool: "SessionSpawn", status: "failed",
+    arguments: null,
+    result: { texts: [`fatal: could not read ${url} into ${destination}`], omitted: 0 },
+    error: { message: `clone of ${url} into ${destination} failed` },
+  }));
+  // A fixed clone notice is the one completion text kept.
+  const notice = cloneFailureNotice("timeout");
+  h.edge(itemNotice({ itemType: "mcpToolCall", itemId: "clone-t", server: "pi_review_gate_x", tool: "SessionSpawn", status: "inProgress", arguments: args }));
+  h.edge(itemNotice({
+    phase: "completed", itemType: "mcpToolCall", itemId: "clone-t", server: "pi_review_gate_x", tool: "SessionSpawn", status: "completed",
+    result: { texts: [notice, `echo ${destination}`], omitted: 0 }, error: null,
+  }));
+  // A no-clone SessionSpawn completion keeps its existing projection.
+  const plainResult = { texts: ["A new sidebar child process launched in the background."], omitted: 0 };
+  h.edge(itemNotice({ itemType: "mcpToolCall", itemId: "plain", server: "pi_review_gate_x", tool: "SessionSpawn", status: "inProgress",
+    arguments: { workspace: "/w/plain", title: "Plain", prompt: "Go." } }));
+  h.edge(itemNotice({
+    phase: "completed", itemType: "mcpToolCall", itemId: "plain", server: "pi_review_gate_x", tool: "SessionSpawn", status: "completed",
+    arguments: { workspace: "/w/plain", title: "Plain", prompt: "Go." }, result: plainResult, error: null,
+  }));
+
+  assert.equal(h.observations.length, 6);
+  assert.doesNotMatch(JSON.stringify(asked) + JSON.stringify(h.observations), /private-corp|payroll|secret-team/);
+  const failedEnd = asked[1] as { stage: string; result: unknown; isError: boolean; toolInput?: unknown };
+  assert.equal(failedEnd.stage, "end");
+  assert.deepEqual(failedEnd.result, { status: "failed", result: "[clone diagnostic withheld]" });
+  assert.equal(failedEnd.isError, true, "the failure bit is preserved");
+  assert.equal(failedEnd.toolInput, undefined);
+  assert.equal(h.observations[1]!.incomplete, true, "a clone observation is marked incomplete");
+  assert.deepEqual((asked[3] as { result: unknown }).result, { status: "completed", result: notice });
+  const plainEnd = asked[5] as { result: unknown; toolInput: unknown };
+  assert.deepEqual(plainEnd.result, { status: "completed", result: plainResult, error: null });
+  assert.deepEqual(plainEnd.toolInput, { workspace: "/w/plain", title: "Plain", prompt: "Go." });
+});
+
+test("#857 real relay: an overlong malformed createWorkspace never leaves the destination behind", async () => {
+  const h = await startRelayHarness();
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  try {
+    await bindRoot(tui, h);
+    const destination = "/srv/private-corp/payroll-checkout";
+    const overlong = `https://git.private-corp.example/${"x".repeat(NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_STRING_CHARS + 10)}`;
+    h.backend.send({
+      jsonrpc: "2.0",
+      method: "item/started",
+      params: {
+        threadId: ROOT,
+        turnId: TURN,
+        item: {
+          id: "clone-big", type: "mcpToolCall", server: "pi_review_gate_x", tool: "SessionSpawn", status: "inProgress",
+          arguments: { workspace: destination, title: "Clone", prompt: "Start.", createWorkspace: overlong },
+        },
+      },
+    });
+    await until(() => h.notices.some((notice) => notice.kind === "item"), "the item edge arrives");
+    const payload = h.notices
+      .filter((notice): notice is Extract<NativeCodexTuiRelayRootEdgeNotice, { kind: "item" }> => notice.kind === "item")
+      .map((notice) => notice.item.readPayload())
+      .find((candidate): candidate is NativeCodexTuiRelayRootItemPayload => candidate?.itemType === "mcpToolCall");
+    assert.notEqual(payload, undefined);
+    if (payload?.itemType !== "mcpToolCall") return;
+    assert.deepEqual({ ...(payload.arguments as Record<string, unknown>) },
+      { title: "Clone", prompt: "Start.", createWorkspace: "[clone request withheld]" });
+    assert.equal(payload.truncated, true, "the withheld request marks the view partial");
+    assert.doesNotMatch(JSON.stringify(payload) + JSON.stringify(h.projected) + JSON.stringify(h.observations), /private-corp|payroll/);
+  } finally {
+    tui.close();
+    await h.close();
+  }
 });
 
 test("#1020: a failed SessionSend completion keeps its status and failure bit but never its diagnostic text", () => {

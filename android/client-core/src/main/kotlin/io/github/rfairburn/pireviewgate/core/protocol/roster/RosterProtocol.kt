@@ -88,6 +88,7 @@ object RosterProtocol {
                 RosterWire.CREATE_WORKSPACE_CAPABILITY -> RosterWire.createWorkspaceDependencyHolds(known)
                 RosterWire.CREATE_WORKSPACE_RESULT_CAPABILITY ->
                     RosterWire.createWorkspaceResultDependencyHolds(known)
+                RosterWire.CLONE_WORKSPACE_CAPABILITY -> RosterWire.cloneWorkspaceDependencyHolds(known)
                 else -> true
             }
         }
@@ -193,7 +194,7 @@ object RosterProtocol {
                     "hostRunId" to q(encIdentifier(frame.hostRunId, bounds)),
                     "workspace" to q(encWorkspace(frame.workspace)),
                     "sequence" to n(encRange(frame.sequence, 1L, MAX_SAFE_INTEGER)),
-                ) + createWorkspaceField(frame.createWorkspace),
+                ) + createWorkspaceField(frame.createWorkspace, frame.clone),
             )
             is RosterFrame.CreateResult -> obj(
                 "type" to q("create_result"),
@@ -224,7 +225,7 @@ object RosterProtocol {
                     "backend" to q(frame.backend.wireName),
                     "targetId" to q(encNativeTargetId(frame.targetId)),
                     "sequence" to n(encRange(frame.sequence, 1L, MAX_SAFE_INTEGER)),
-                ) + createWorkspaceField(frame.createWorkspace),
+                ) + createWorkspaceField(frame.createWorkspace, frame.clone),
             )
             is RosterFrame.NativeCreateResult -> obj(
                 "type" to q("create_native_result"),
@@ -447,6 +448,7 @@ object RosterProtocol {
         OwnerCreateFacts.Unconfirmed -> obj("kind" to q("unconfirmed"))
         OwnerCreateFacts.Refused -> obj("kind" to q("refused"))
         OwnerCreateFacts.WorkspaceMissing -> obj("kind" to q("workspace-missing"))
+        is OwnerCreateFacts.CloneFailed -> obj("kind" to q("clone-failed"), "reason" to q(outcome.reason.wireName))
         OwnerCreateFacts.Unknown -> obj("kind" to q("unknown"))
     }
 
@@ -558,11 +560,22 @@ object RosterProtocol {
     private fun b(value: Boolean): String = if (value) "true" else "false"
 
     /**
-     * The optional create-workspace flag: present only when true, so an unchecked
-     * create stays byte-identical to the legacy frame an older owner already accepts.
+     * The optional create-workspace value: absent for a plain create, so an unchecked
+     * create stays byte-identical to the legacy frame an older owner already accepts;
+     * `true` for the recursive-mkdir choice; or exactly
+     * `{"clone":{"url":…[,"branch":…]}}` for the clone choice (#857). Asking for
+     * both, or a clone value outside its rule, is not encodable.
      */
-    private fun createWorkspaceField(createWorkspace: Boolean): List<Pair<String, String>> =
-        if (createWorkspace) listOf("createWorkspace" to b(true)) else emptyList()
+    private fun createWorkspaceField(
+        createWorkspace: Boolean,
+        clone: CloneWorkspaceRequest?,
+    ): List<Pair<String, String>> {
+        if (clone == null) return if (createWorkspace) listOf("createWorkspace" to b(true)) else emptyList()
+        if (createWorkspace || !clone.isValid) fail(RosterFailureCode.INVALID_FRAME)
+        val fields = mutableListOf("url" to q(clone.url))
+        clone.branch?.let { fields += "branch" to q(it) }
+        return listOf("createWorkspace" to obj("clone" to obj(fields)))
+    }
 
     /**
      * True only for a value this protocol can carry as one opaque identifier: a
@@ -780,6 +793,7 @@ object RosterProtocol {
                 workspace = readWorkspace(record["workspace"]),
                 sequence = readInteger(record["sequence"], 1L, MAX_SAFE_INTEGER),
                 createWorkspace = readOptionalCreateWorkspace(record),
+                clone = readOptionalClone(record),
             )
             "create_result" -> RosterFrame.CreateResult(id("requestId"), readCreateOutcome(record["outcome"], bounds))
             "create_native_request" -> RosterFrame.NativeCreateRequest(
@@ -790,6 +804,7 @@ object RosterProtocol {
                 targetId = readNativeCliTargetId(record["targetId"]),
                 sequence = readInteger(record["sequence"], 1L, MAX_SAFE_INTEGER),
                 createWorkspace = readOptionalCreateWorkspace(record),
+                clone = readOptionalClone(record),
             )
             "create_native_result" -> RosterFrame.NativeCreateResult(
                 id("requestId"),
@@ -891,8 +906,38 @@ object RosterProtocol {
      * must be a real JSON boolean. `null`, a string, a number, or any other shape is
      * refused rather than coerced.
      */
-    private fun readOptionalCreateWorkspace(record: JsonObject): Boolean =
-        if (record.containsKey("createWorkspace")) readBoolean(record["createWorkspace"]) else false
+    private fun readOptionalCreateWorkspace(record: JsonObject): Boolean {
+        if (!record.containsKey("createWorkspace")) return false
+        // The nested clone object is read separately and is never the boolean flag.
+        if (record["createWorkspace"] is JsonObject) return false
+        return readBoolean(record["createWorkspace"])
+    }
+
+    /**
+     * The nested clone choice (#857): `createWorkspace` is exactly one object with
+     * exactly one `clone` key, whose object carries a required `url` string and an
+     * optional `branch` string, each satisfying its rule verbatim. Any extra key, a
+     * null, a non-string, an empty or invalid value, or another shape is refused
+     * rather than trimmed, coerced, or dropped. Whether the channel negotiated it is
+     * the endpoint's decision; the codec only proves the shape.
+     */
+    private fun readOptionalClone(record: JsonObject): CloneWorkspaceRequest? {
+        val outer = record["createWorkspace"] as? JsonObject ?: return null
+        if (outer.keys != setOf("clone")) fail(RosterFailureCode.BAD_FRAME)
+        val inner = outer["clone"] as? JsonObject ?: fail(RosterFailureCode.BAD_FRAME)
+        if (!inner.containsKey("url") || inner.keys.any { it != "url" && it != "branch" }) {
+            fail(RosterFailureCode.BAD_FRAME)
+        }
+        val url = stringOf(inner["url"]) ?: fail(RosterFailureCode.BAD_FRAME)
+        val branch = if (inner.containsKey("branch")) {
+            stringOf(inner["branch"]) ?: fail(RosterFailureCode.BAD_FRAME)
+        } else {
+            null
+        }
+        val clone = CloneWorkspaceRequest(url, branch)
+        if (!clone.isValid) fail(RosterFailureCode.BAD_FRAME)
+        return clone
+    }
 
     private fun readCapabilities(element: JsonElement?, bounds: RosterBounds): List<String> {
         val array = element as? JsonArray ?: fail(RosterFailureCode.BAD_FRAME)
@@ -1026,6 +1071,14 @@ object RosterProtocol {
             // path. Whether this channel may TRUST it is the endpoint's negotiated
             // decision; the codec only proves the frame's shape.
             "workspace-missing" -> singleKindOutcome(record, kind) { OwnerCreateFacts.WorkspaceMissing }
+            // The fixed clone failure (#857): exactly `kind` and one closed `reason`
+            // word, never a Git error, URL, or path.
+            "clone-failed" -> {
+                if (record.keys != setOf("kind", "reason")) fail(RosterFailureCode.BAD_FRAME)
+                val reason = stringOf(record["reason"])?.let { CloneFailureReason.fromWireName(it) }
+                    ?: fail(RosterFailureCode.BAD_FRAME)
+                OwnerCreateFacts.CloneFailed(reason)
+            }
             "unknown" -> singleKindOutcome(record, kind) { OwnerCreateFacts.Unknown }
             else -> fail(RosterFailureCode.BAD_FRAME)
         }

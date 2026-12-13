@@ -109,6 +109,23 @@ object RosterWire {
     const val CREATE_WORKSPACE_RESULT_CAPABILITY: String = "roster-create-workspace-result-v1"
 
     /**
+     * Optional capability for the request-specific Git clone choice (#857), one
+     * negotiation covering both directions. Acknowledged, a `create_request` or
+     * `create_native_request` may carry `createWorkspace` as exactly
+     * `{"clone":{"url":…,"branch":…}}` (branch optional), and the answer to THAT
+     * request — and only that request — may carry the fixed outcome
+     * `{"kind":"clone-failed","reason":…}` with one of the [CloneFailureReason]
+     * words. It depends on the existing [CREATE_WORKSPACE_CAPABILITY] and on a create
+     * lane: an acknowledgement carrying it without both is a protocol violation.
+     *
+     * Protocol support only, never a grant. Unacknowledged, a clone request is
+     * refused locally before any write or attempt number and is never downgraded to
+     * a plain or mkdir create; a `clone-failed` answer on any channel or request that
+     * did not negotiate and ask for a clone fails the channel closed.
+     */
+    const val CLONE_WORKSPACE_CAPABILITY: String = "roster-clone-workspace-v1"
+
+    /**
      * Optional capability for the owner's per-row callback-health field (#822).
      * Acknowledged, a row may carry the optional `callbackDelivery` object while
      * that row's managed-subtask callback channel is degraded; a row without it is
@@ -134,6 +151,7 @@ object RosterWire {
         NATIVE_AVAILABILITY_CAPABILITY,
         CREATE_WORKSPACE_CAPABILITY,
         CREATE_WORKSPACE_RESULT_CAPABILITY,
+        CLONE_WORKSPACE_CAPABILITY,
         CALLBACK_HEALTH_CAPABILITY,
     )
 
@@ -143,12 +161,14 @@ object RosterWire {
      * describes, the create-workspace flag exists only beside at least one
      * create lane (Pi create or native) it can ride on, and the missing-workspace
      * result exists only beside at least one create lane (Pi create or native)
-     * whose result it can describe.
+     * whose result it can describe, and the clone choice exists only beside the
+     * create-workspace flag it nests in and a create lane it rides on.
      */
     fun dependenciesHold(capabilities: Collection<String>): Boolean =
         nativeAvailabilityDependencyHolds(capabilities) &&
             createWorkspaceDependencyHolds(capabilities) &&
-            createWorkspaceResultDependencyHolds(capabilities)
+            createWorkspaceResultDependencyHolds(capabilities) &&
+            cloneWorkspaceDependencyHolds(capabilities)
 
     /** The native availability description is present only beside the native lane. */
     fun nativeAvailabilityDependencyHolds(capabilities: Collection<String>): Boolean =
@@ -165,6 +185,15 @@ object RosterWire {
         !capabilities.contains(CREATE_WORKSPACE_RESULT_CAPABILITY) ||
             capabilities.contains(CREATE_CAPABILITY) ||
             capabilities.contains(NATIVE_CAPABILITY)
+
+    /**
+     * The clone choice is present only beside the create-workspace flag it nests in
+     * and a Pi create or native create lane.
+     */
+    fun cloneWorkspaceDependencyHolds(capabilities: Collection<String>): Boolean =
+        !capabilities.contains(CLONE_WORKSPACE_CAPABILITY) ||
+            capabilities.contains(CREATE_WORKSPACE_CAPABILITY) &&
+            (capabilities.contains(CREATE_CAPABILITY) || capabilities.contains(NATIVE_CAPABILITY))
 
     /** One metadata subscription per channel; not configurable. */
     const val MAX_SUBSCRIPTIONS_PER_CHANNEL: Int = 1

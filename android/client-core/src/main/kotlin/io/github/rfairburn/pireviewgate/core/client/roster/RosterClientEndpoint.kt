@@ -4,6 +4,7 @@ import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliBackend
 import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliTarget
 import io.github.rfairburn.pireviewgate.core.protocol.native.isNativeCliTargetId
 import io.github.rfairburn.pireviewgate.core.protocol.native.isNativeDisplayName
+import io.github.rfairburn.pireviewgate.core.protocol.roster.CloneWorkspaceRequest
 import io.github.rfairburn.pireviewgate.core.protocol.roster.MAX_SAFE_INTEGER
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerCloseFacts
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerCreateFacts
@@ -481,7 +482,7 @@ public class RosterClientEndpoint(
                 }
                 // A checked Pi create re-proves the same current-run fence it was
                 // admitted under; a retirement or run change while queued refuses it.
-                if (native == null && pending.createWorkspace && !ownerRunCurrent(pending.hostRunId)) {
+                if (native == null && (pending.createWorkspace || pending.clone) && !ownerRunCurrent(pending.hostRunId)) {
                     return RosterSendRefusal.PROOF_UNAVAILABLE
                 }
                 null
@@ -711,6 +712,7 @@ public class RosterClientEndpoint(
         if (command.createWorkspace && !snapshot().supportsCreateWorkspace) {
             return refuse(RosterOperationKind.CREATE, RosterNotSentReason.CAPABILITY_UNSUPPORTED)
         }
+        cloneAdmissionRefusal(command.clone, command.createWorkspace)?.let { return refuse(RosterOperationKind.CREATE, it) }
         if (!isIdentifier(command.hostRunId) || !RosterText.isCreateWorkspace(command.workspace)) {
             return refuse(RosterOperationKind.CREATE, RosterNotSentReason.INVALID_REQUEST)
         }
@@ -719,7 +721,8 @@ public class RosterClientEndpoint(
             proof.channelGeneration != generation ||
             proof.hostRunId != command.hostRunId ||
             proof.workspace != command.workspace ||
-            proof.createWorkspace != command.createWorkspace
+            proof.createWorkspace != command.createWorkspace ||
+            proof.clone != command.clone
         ) {
             return refuse(RosterOperationKind.CREATE, RosterNotSentReason.INVALID_REQUEST)
         }
@@ -729,7 +732,7 @@ public class RosterClientEndpoint(
         // A checked create is fenced to the CURRENT observation of the exact owner run,
         // exactly as a native create is: a retired, stale, or replaced run never takes
         // it. An unchecked create keeps its existing legacy admission unchanged.
-        if (command.createWorkspace && !ownerRunCurrent(command.hostRunId)) {
+        if ((command.createWorkspace || command.clone != null) && !ownerRunCurrent(command.hostRunId)) {
             return refuse(RosterOperationKind.CREATE, RosterNotSentReason.TARGET_UNAVAILABLE)
         }
         if (pendingCreate != null) return refuse(RosterOperationKind.CREATE, RosterNotSentReason.BUSY)
@@ -739,17 +742,21 @@ public class RosterClientEndpoint(
         // write is refused or the request later times out.
         createSequence = sequence
         val requestId = idFactory()
+        val resultTimeoutMs = createResultTimeoutMs(command.clone)
         pendingCreate = PendingCreate(
             requestId = requestId,
             hostRunId = command.hostRunId,
             sequence = sequence,
-            deadlineAt = clock() + bounds.createResultTimeoutMs,
+            deadlineAt = clock() + resultTimeoutMs,
             createWorkspace = command.createWorkspace,
+            clone = command.clone != null,
         )
-        armDeadline(RosterDeadlineKind.CREATE_RESULT, requestId, bounds.createResultTimeoutMs)
+        armDeadline(RosterDeadlineKind.CREATE_RESULT, requestId, resultTimeoutMs)
         events += RosterClientEvent.OperationAccepted(RosterOperationKind.CREATE, requestId, command.hostRunId)
         val sent = send(
-            RosterFrame.CreateRequest(requestId, command.hostRunId, command.workspace, sequence, command.createWorkspace),
+            RosterFrame.CreateRequest(
+                requestId, command.hostRunId, command.workspace, sequence, command.createWorkspace, command.clone,
+            ),
             SendPurpose.CREATE,
             requestId,
             proof,
@@ -779,6 +786,7 @@ public class RosterClientEndpoint(
         if (command.createWorkspace && !snapshot().supportsCreateWorkspace) {
             return refuse(RosterOperationKind.CREATE, RosterNotSentReason.CAPABILITY_UNSUPPORTED)
         }
+        cloneAdmissionRefusal(command.clone, command.createWorkspace)?.let { return refuse(RosterOperationKind.CREATE, it) }
         if (!isIdentifier(command.hostRunId) || !RosterText.isCreateWorkspace(command.workspace) ||
             !isNativeCliTargetId(command.targetId)
         ) {
@@ -792,7 +800,8 @@ public class RosterClientEndpoint(
             proof.backend != command.backend ||
             proof.targetId != command.targetId ||
             proof.catalogScope.hostRunId != command.hostRunId ||
-            proof.createWorkspace != command.createWorkspace
+            proof.createWorkspace != command.createWorkspace ||
+            proof.clone != command.clone
         ) {
             return refuse(RosterOperationKind.CREATE, RosterNotSentReason.INVALID_REQUEST)
         }
@@ -808,6 +817,7 @@ public class RosterClientEndpoint(
             targetId = command.targetId,
             sequence = 1L,
             createWorkspace = command.createWorkspace,
+            clone = command.clone,
         )
         try {
             RosterProtocol.encode(probe, bounds)
@@ -822,14 +832,16 @@ public class RosterClientEndpoint(
         val sequence = createSequence + 1L
         createSequence = sequence
         val requestId = idFactory()
+        val resultTimeoutMs = createResultTimeoutMs(command.clone)
         pendingCreate = PendingCreate(
             requestId = requestId,
             hostRunId = command.hostRunId,
             sequence = sequence,
-            deadlineAt = clock() + bounds.createResultTimeoutMs,
+            deadlineAt = clock() + resultTimeoutMs,
             native = PendingNativeCreate(command.backend, command.targetId, proof.catalogScope),
+            clone = command.clone != null,
         )
-        armDeadline(RosterDeadlineKind.CREATE_RESULT, requestId, bounds.createResultTimeoutMs)
+        armDeadline(RosterDeadlineKind.CREATE_RESULT, requestId, resultTimeoutMs)
         events += RosterClientEvent.OperationAccepted(RosterOperationKind.CREATE, requestId, command.hostRunId)
         val sent = send(
             RosterFrame.NativeCreateRequest(
@@ -840,6 +852,7 @@ public class RosterClientEndpoint(
                 targetId = command.targetId,
                 sequence = sequence,
                 createWorkspace = command.createWorkspace,
+                clone = command.clone,
             ),
             SendPurpose.CREATE,
             requestId,
@@ -850,6 +863,23 @@ public class RosterClientEndpoint(
         }
         return step()
     }
+
+    /**
+     * The clone choice's own admission (#857), shared by both create lanes. A clone
+     * is never sent to an owner that did not acknowledge it (and is never quietly
+     * downgraded to a plain or mkdir create), never combined with the mkdir flag,
+     * and never sent with a URL or branch outside its verbatim rule.
+     */
+    private fun cloneAdmissionRefusal(clone: CloneWorkspaceRequest?, createWorkspace: Boolean): RosterNotSentReason? {
+        if (clone == null) return null
+        if (!snapshot().supportsCloneWorkspace) return RosterNotSentReason.CAPABILITY_UNSUPPORTED
+        if (createWorkspace || !clone.isValid) return RosterNotSentReason.INVALID_REQUEST
+        return null
+    }
+
+    /** Only a clone create waits the longer clone budget; every other create is unchanged. */
+    private fun createResultTimeoutMs(clone: CloneWorkspaceRequest?): Long =
+        if (clone != null) bounds.cloneCreateResultTimeoutMs else bounds.createResultTimeoutMs
 
     // ------------------------------------------------------------- rename
 
@@ -1433,6 +1463,13 @@ public class RosterClientEndpoint(
             protocolFailure()
             return
         }
+        if (facts is OwnerCreateFacts.CloneFailed && !cloneFailureTrusted(pending)) {
+            // A clone failure answers only a clone request on a channel that
+            // negotiated clone; anywhere else it is an unagreed extension and the
+            // channel fails closed instead of trusting or downgrading it.
+            protocolFailure()
+            return
+        }
         if (facts is OwnerCreateFacts.Started && facts.hostRunId != pending.hostRunId) {
             // The request named one exact run; an answer about another run establishes
             // nothing about this one.
@@ -1441,6 +1478,10 @@ public class RosterClientEndpoint(
         }
         settleCreate(pending, RosterRequestResult.OwnerResult(RosterOwnerOutcome.Create(facts)))
     }
+
+    /** A `clone-failed` answer is trusted only for a clone request on a clone-negotiated channel. */
+    private fun cloneFailureTrusted(pending: PendingCreate): Boolean =
+        pending.clone && snapshot().supportsCloneWorkspace
 
     private fun settleCreate(pending: PendingCreate, result: RosterRequestResult) {
         if (pendingCreate !== pending) return
@@ -1520,6 +1561,10 @@ public class RosterClientEndpoint(
             // The native lane holds the same trust rule as the Pi lane: an
             // unnegotiated specific missing-workspace result fails the channel
             // closed instead of being trusted or quietly read as a generic refusal.
+            protocolFailure()
+            return
+        }
+        if (facts is OwnerCreateFacts.CloneFailed && !cloneFailureTrusted(pending)) {
             protocolFailure()
             return
         }
@@ -2690,6 +2735,8 @@ public class RosterClientEndpoint(
         val native: PendingNativeCreate? = null,
         /** True for a checked create-workspace request: dispatch re-proves the current run. */
         val createWorkspace: Boolean = false,
+        /** True for a clone request (#857): dispatch re-proves the run, and only it may be answered `clone-failed`. */
+        val clone: Boolean = false,
     )
 
     private class PendingNativeCreate(

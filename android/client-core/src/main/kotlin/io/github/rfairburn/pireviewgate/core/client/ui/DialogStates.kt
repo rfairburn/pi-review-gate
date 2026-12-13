@@ -1,6 +1,9 @@
 package io.github.rfairburn.pireviewgate.core.client.ui
 
 import io.github.rfairburn.pireviewgate.core.hosts.HostId
+import io.github.rfairburn.pireviewgate.core.protocol.roster.CloneFailureReason
+import io.github.rfairburn.pireviewgate.core.protocol.roster.CloneWorkspaceRequest
+import io.github.rfairburn.pireviewgate.core.protocol.roster.CloneWorkspaceText
 
 /** Which dialog a dismiss intent refers to. Fixed kinds only. */
 public enum class ClientDialogKind {
@@ -13,6 +16,8 @@ public enum class ClientDialogKind {
     NATIVE_RENAME_SESSION,
     CLOSE_SESSION,
     SAVED_DELETE,
+    /** The dismiss-only result of a settled clone that started no session (#857). */
+    CLONE_ROUTE_RESULT,
 }
 
 /**
@@ -70,6 +75,39 @@ public data class RemoveHostDialog(
 )
 
 /**
+ * The create form's explicit destination mode (#857). Exactly one is chosen; a fresh
+ * form uses [EXISTING]. [CREATE_DIRECTORY] is the existing recursive-mkdir choice and
+ * [CLONE] asks the owner to clone a Git repository into the exact destination.
+ */
+public enum class CreateWorkspaceMode {
+    EXISTING,
+    CREATE_DIRECTORY,
+    CLONE,
+}
+
+/**
+ * The fixed, path-free result notice for one clone submit on the still-open form
+ * (#857). Display information only: it grants, arms, retries, and selects nothing.
+ */
+public sealed interface CloneCreateNotice {
+    /**
+     * The owner reported the clone did not finish; nothing was launched. Partial
+     * files may remain in the destination or in a private `.pi-clone-*` staging
+     * folder in its parent, so the operator is told to check both before retrying.
+     */
+    public data class Failed(public val reason: CloneFailureReason) : CloneCreateNotice
+
+    /**
+     * The clone request was sent but no session was confirmed started (refused,
+     * unconfirmed, or unknown, including a lost reply or the local wait running out).
+     * The owner may have kept a finished checkout in the destination or partial
+     * files in a `.pi-clone-*` staging folder in its parent, so the operator is told
+     * to check both before retrying; nothing is retried here.
+     */
+    public data object NotStarted : CloneCreateNotice
+}
+
+/**
  * Create one session on one explicitly chosen owner.
  *
  * [owners] is every configured host, connected or not: the operator chooses an owner
@@ -107,10 +145,101 @@ public data class CreateSessionDialog(
      * arms nothing, retries nothing, and selects or navigates nothing.
      */
     public val missingWorkspaceNotice: Boolean = false,
+    /**
+     * Ask the chosen owner to clone a Git repository into the exact workspace (#857).
+     * Fresh forms: false. Mutually exclusive with [createWorkspace]; the controller
+     * switches between them only on an explicit mode choice.
+     */
+    public val cloneWorkspace: Boolean = false,
+    /** The operator's clone URL text, sent verbatim in clone mode; never trimmed. */
+    public val cloneUrlDraft: String = "",
+    /** The operator's optional branch-or-tag text; empty means the Git default. Never trimmed. */
+    public val cloneBranchDraft: String = "",
+    /**
+     * The fixed result notice for this exact still-open form's clone submit, under
+     * the same exact-form and rebind rules as [missingWorkspaceNotice].
+     */
+    public val cloneNotice: CloneCreateNotice? = null,
 ) {
     /** The explicitly chosen owner, or `null` when nothing is chosen yet. */
     public val selectedOwner: OwnerChoice?
         get() = selectedHostId?.let { id -> owners.firstOrNull { it.hostId == id } }
+
+    /** The form's one explicit destination mode. */
+    public val workspaceMode: CreateWorkspaceMode
+        get() = when {
+            cloneWorkspace -> CreateWorkspaceMode.CLONE
+            createWorkspace -> CreateWorkspaceMode.CREATE_DIRECTORY
+            else -> CreateWorkspaceMode.EXISTING
+        }
+
+    /**
+     * The exact clone request this form would submit, or `null` outside clone mode.
+     * The drafts are carried verbatim; only an empty branch means "Git default".
+     */
+    public val cloneRequest: CloneWorkspaceRequest?
+        get() = if (cloneWorkspace) CloneWorkspaceRequest(cloneUrlDraft, cloneBranchDraft.ifEmpty { null }) else null
+
+    /**
+     * True when the three-way destination choice is drawn: the selected owner
+     * supports clone, or the form already holds a clone choice that must stay
+     * visible and changeable after switching to an owner that does not.
+     */
+    public val showsCloneWorkspace: Boolean
+        get() = cloneWorkspace || selectedOwner?.cloneWorkspaceEligible == true
+
+    /**
+     * True when the clone choice cannot be honoured by the selected owner. Submit is
+     * refused until the operator picks another mode or a supporting owner; the
+     * choice is never dropped, downgraded, or sent to that owner.
+     */
+    public val cloneWorkspaceBlocked: Boolean
+        get() = cloneWorkspace && selectedOwner?.cloneWorkspaceEligible != true
+
+    /** True in clone mode while the URL draft is outside the clone URL rule. */
+    public val cloneUrlInvalid: Boolean
+        get() = cloneWorkspace && !CloneWorkspaceText.isUrl(cloneUrlDraft)
+
+    /** True in clone mode while a non-empty branch draft is outside the branch rule. */
+    public val cloneBranchInvalid: Boolean
+        get() = cloneWorkspace && cloneBranchDraft.isNotEmpty() && !CloneWorkspaceText.isBranch(cloneBranchDraft)
+
+    /**
+     * True when the destination mode itself refuses submit: an unsupported held
+     * choice, an invalid clone value, or (never produced by the controller) both
+     * create choices at once.
+     */
+    public val workspaceModeBlocksSubmit: Boolean
+        get() = createWorkspaceBlocked || cloneWorkspaceBlocked || cloneUrlInvalid || cloneBranchInvalid ||
+            createWorkspace && cloneWorkspace
+
+    /**
+     * Whether the selected owner is still the same live destination this form's
+     * submitted proof names, so a result notice may survive an owner
+     * reconciliation with no explicit edit.
+     */
+    private fun noticeBindingRetained(
+        previousOwner: OwnerChoice?,
+        selected: OwnerChoice?,
+        reconciledProvider: CreateProviderChoice?,
+    ): Boolean = selected != null &&
+        selected.connection == HostConnectionState.CONNECTED &&
+        selected.hostRunId != null &&
+        selected.hostRunId == proof.target.hostRunId &&
+        selected.endpointDisplayText == previousOwner?.endpointDisplayText &&
+        reconciledProvider == provider &&
+        CreateProviderSelection.admits(selected, reconciledProvider)
+
+    /**
+     * This form's clone result notice after an owner reconciliation with no explicit
+     * edit (#857): kept by exactly the rule of [missingWorkspaceNoticeRetainedByRebind],
+     * otherwise cleared. A form without a notice never gains one here.
+     */
+    public fun cloneNoticeRetainedByRebind(
+        previousOwner: OwnerChoice?,
+        selected: OwnerChoice?,
+        reconciledProvider: CreateProviderChoice?,
+    ): CloneCreateNotice? = cloneNotice?.takeIf { noticeBindingRetained(previousOwner, selected, reconciledProvider) }
 
     /**
      * Whether this form's missing-destination notice survives an owner
@@ -129,14 +258,7 @@ public data class CreateSessionDialog(
         previousOwner: OwnerChoice?,
         selected: OwnerChoice?,
         reconciledProvider: CreateProviderChoice?,
-    ): Boolean = missingWorkspaceNotice &&
-        selected != null &&
-        selected.connection == HostConnectionState.CONNECTED &&
-        selected.hostRunId != null &&
-        selected.hostRunId == proof.target.hostRunId &&
-        selected.endpointDisplayText == previousOwner?.endpointDisplayText &&
-        reconciledProvider == provider &&
-        CreateProviderSelection.admits(selected, reconciledProvider)
+    ): Boolean = missingWorkspaceNotice && noticeBindingRetained(previousOwner, selected, reconciledProvider)
 
     /** Providers this owner may be addressed with right now, in Host -> Provider order. */
     public val providerOptions: List<CreateProviderChoice>
@@ -229,12 +351,20 @@ public data class ClientDialogs(
     public val nativeRenameSession: NativeRenameSessionDialog? = null,
     public val closeSession: CloseSessionDialog? = null,
     public val savedDelete: SavedDeleteDialog? = null,
+    /**
+     * The fixed, dismiss-only result of a sent clone that settled without starting a
+     * session (#857), whether or not its route or owner binding survived. Independent
+     * of the New Session form's scrolling body and of the diagnostic status line, so
+     * it is visible on any screen height with default settings; it carries no URL,
+     * path, or raw Git error and offers no retry.
+     */
+    public val cloneRouteResult: CloneCreateNotice? = null,
 ) {
     /** True when any modal dialog covers the screen. */
     public val hasModal: Boolean
         get() = addHost != null || editHostAddress != null || removeHost != null || firstContactConsent != null ||
             createSession != null || renameSession != null || nativeRenameSession != null ||
-            closeSession != null || savedDelete != null
+            closeSession != null || savedDelete != null || cloneRouteResult != null
 
     /**
      * The open dialogs in the order their layers are composed, bottom first.
@@ -255,6 +385,7 @@ public data class ClientDialogs(
             if (nativeRenameSession != null) add(ClientDialogKind.NATIVE_RENAME_SESSION)
             if (closeSession != null) add(ClientDialogKind.CLOSE_SESSION)
             if (savedDelete != null) add(ClientDialogKind.SAVED_DELETE)
+            if (cloneRouteResult != null) add(ClientDialogKind.CLONE_ROUTE_RESULT)
         }
 
     /**
@@ -280,6 +411,7 @@ public data class ClientDialogs(
         ClientDialogKind.NATIVE_RENAME_SESSION -> copy(nativeRenameSession = null)
         ClientDialogKind.CLOSE_SESSION -> copy(closeSession = null)
         ClientDialogKind.SAVED_DELETE -> copy(savedDelete = null)
+        ClientDialogKind.CLONE_ROUTE_RESULT -> copy(cloneRouteResult = null)
     }
 
     public companion object {

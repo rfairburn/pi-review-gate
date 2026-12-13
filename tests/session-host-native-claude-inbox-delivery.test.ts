@@ -210,7 +210,10 @@ class FakeSocket extends Duplex {
 }
 
 test("sends one auth frame then one user frame with the exact session id and reports only sent_unconfirmed", { skip: !posix }, async () => {
-  const inbox = await mockInbox();
+  const directory = join(scratch, `group${nameSeq++}`);
+  mkdirSync(directory);
+  chmodSync(directory, 0o775);
+  const inbox = await mockInbox(undefined, directory);
   try {
     const result = await sendClaudeInboxMessage(capabilityFor(inbox.path), MESSAGE);
     // Check the outcome first so a regression refuses visibly instead of
@@ -490,7 +493,7 @@ test("a peer that drops the connection never yields a delivery claim and nothing
 });
 
 test("refuses a matching socket whose namespace another user could replace, before any byte", { skip: !posix }, async () => {
-  const cases: [string, number][] = [["world-writable parent", 0o777], ["group-writable parent", 0o770]];
+  const cases: [string, number][] = [["world-writable parent", 0o777], ["other-write only", 0o702]];
   for (const [label, mode] of cases) {
     const directory = join(scratch, `open${nameSeq++}`);
     mkdirSync(directory);

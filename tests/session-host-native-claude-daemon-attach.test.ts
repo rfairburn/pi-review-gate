@@ -99,10 +99,12 @@ before(async () => {
   await writeFile(join(configDir, ".claude.json"), "{}\n");
   if (process.platform === "linux" || process.platform === "darwin") {
     const bin = join(fixtureRoot, "bin");
-    await mkdir(bin, { mode: 0o755 });
+    await mkdir(bin);
+    // Exercise the real inventory runner with umask 0002 modes even on 0022 CI.
+    await chmod(bin, 0o775);
     trustedNode = join(bin, "claude");
     await copyFile(NODE, trustedNode);
-    await chmod(trustedNode, 0o755);
+    await chmod(trustedNode, 0o775);
     const stats = await lstat(trustedNode, { bigint: true });
     trustedIdentity = { dev: stats.dev, ino: stats.ino };
   }
@@ -1469,7 +1471,7 @@ test("an identity mismatch, a replaceable ancestor, or a linked ancestor refuses
     identity: { dev: trustedIdentity.dev, ino: trustedIdentity.ino + 1n },
   })), refused, "not the launcher-resolved identity");
 
-  for (const mode of [0o775, 0o757, 0o777]) {
+  for (const mode of [0o757, 0o777]) {
     const open = join(fixtureRoot, `replaceable-${mode.toString(8)}`);
     await mkdir(open);
     await chmod(open, mode);

@@ -4024,7 +4024,7 @@ test("a detected parent protection refusal closes the remote review opt-in befor
 	// The existing session-host parent stops meeting owner-controlled protection.
 	// The next save detects that refusal before publication, so the loaded On must
 	// stop being authority even though the preferences handle is still readable.
-	chmodSync(fixture.sessionHostDir, 0o775);
+	chmodSync(fixture.sessionHostDir, 0o777);
 	try {
 		await side.coordinator.perform({ type: "peer-bell", enabled: false });
 		assert.equal(side.coordinator.readRemoteReviewSettingsEnabled(), false,
@@ -4054,7 +4054,7 @@ test("a trust-side session-host refusal closes the remote review opt-in before C
 	// The trust store is still uninitialized. Its identity initialization shares the
 	// same session-host parent as the loaded preferences, so a refusal there is
 	// authority loss for the opt-in even though the settings store reported nothing.
-	chmodSync(fixture.sessionHostDir, 0o775);
+	chmodSync(fixture.sessionHostDir, 0o777);
 	try {
 		await side.coordinator.perform({ type: "peer-connect", hostId });
 		const snapshot = side.coordinator.read();

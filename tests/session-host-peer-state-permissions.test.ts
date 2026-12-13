@@ -203,7 +203,7 @@ test("POSIX: owner-controlled parent accepts private or public-read modes and re
 	const groupWritable = path.join(root, "group-writable");
 	mkdirSync(groupWritable);
 	chmodSync(groupWritable, 0o775);
-	assert.throws(() => policy.assertOwnerControlledDirectory(groupWritable), (error) => isFixedFailure(error, root));
+	policy.assertOwnerControlledDirectory(groupWritable);
 	assert.equal(modeOf(groupWritable), 0o775);
 
 	const setgid = path.join(root, "setgid");

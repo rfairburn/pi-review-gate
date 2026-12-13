@@ -1,10 +1,9 @@
 /**
  * Explicit permission remediation for existing fixed Network storage (Refs #494).
  *
- * This is a separate, explicitly called authority. Nothing here runs at import,
- * at startup, when a store opens, or when a store refuses: the protected stores
- * keep their no-repair semantics, and only a caller that deliberately invokes
- * {@link repairPeerStorageProtection} can tighten anything.
+ * The Network action below and the separate startup preflight share the same
+ * descriptor-based assessment and explicit repair. Only startup includes other
+ * recognized host state; the Network action retains its fixed scope.
  *
  * Fixed targets, in parent-first order, and nothing else:
  *
@@ -78,6 +77,7 @@ import {
 	fstatSync,
 	lstatSync,
 	openSync,
+	readdirSync,
 	realpathSync,
 	type BigIntStats,
 } from "node:fs";
@@ -95,6 +95,7 @@ import { MAX_PEER_STATE_FILE_BYTES, PEER_STATE_DIRNAME, PEER_STATE_FILENAME } fr
 import {
 	classifyOwnerControlledAclEvidence,
 	classifyPrivateAclEvidence,
+	classifyHostChildDescriptor,
 	encodeWindowsHelperRequest,
 	isModelledWindowsAcl,
 	KNOWN_ACCESS_MASK,
@@ -225,7 +226,12 @@ interface TargetSpec {
 	readonly kind: TargetKind;
 	readonly path: string;
 	readonly requirement: Requirement;
-	/** Inclusive upper size bound for a document; 0 for directories. */
+	readonly executable?: boolean;
+	/** Ordinary host children can inherit a verified private Windows parent. */
+	readonly allowPrivateInheritance?: boolean;
+	/** Startup only: let the reader validate an interrupted publication. Never repair through either name. */
+	readonly allowPrivatePublicationLink?: boolean;
+	/** Inclusive size bound for Network documents; 0 for metadata-only checks. */
 	readonly maxBytes: number;
 	/** Index of the containing fixed directory target, or -1. */
 	readonly parent: number;
@@ -234,7 +240,7 @@ interface TargetSpec {
 const PRIVATE_DIRECTORY_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const ALL_MODE_BITS = 0o7777;
-const PARENT_FORBIDDEN_MODE_BITS = 0o0022 | 0o6000;
+const PARENT_FORBIDDEN_MODE_BITS = 0o0002 | 0o6000;
 const PARENT_REQUIRED_MODE_BITS = 0o0100;
 const TRUSTED_OS_PRIVILEGED_UID = 0;
 const POSIX_PLATFORMS: readonly NodeJS.Platform[] = ["darwin", "linux"];
@@ -298,7 +304,7 @@ function aclPurpose(spec: TargetSpec): ExtendedAclPurpose {
 }
 
 function desiredMode(spec: TargetSpec): number {
-	return spec.kind === "dir" ? PRIVATE_DIRECTORY_MODE : PRIVATE_FILE_MODE;
+	return spec.kind === "dir" || spec.executable ? PRIVATE_DIRECTORY_MODE : PRIVATE_FILE_MODE;
 }
 
 function modeMeetsRequirement(spec: TargetSpec, mode: number): boolean {
@@ -333,7 +339,7 @@ function closeQuietly(fd: number): void {
  * comes from the held descriptor; the caller has already proven it is the same
  * object as the no-follow `lstat` of the fixed path.
  */
-function posixMetadataRefusal(spec: TargetSpec, stats: BigIntStats, uid: number): PeerStorageReason | null {
+function posixMetadataRefusal(spec: TargetSpec, stats: BigIntStats, uid: number, readOnly = false): PeerStorageReason | null {
 	if (spec.kind === "dir" ? !stats.isDirectory() : !stats.isFile()) return "unsafe-object";
 	const owner = Number(stats.uid);
 	if (owner !== uid) {
@@ -342,8 +348,8 @@ function posixMetadataRefusal(spec: TargetSpec, stats: BigIntStats, uid: number)
 		if (!(spec.requirement === "owner-controlled" && owner === TRUSTED_OS_PRIVILEGED_UID)) return "foreign-owner";
 	}
 	if (spec.kind === "file") {
-		if (stats.nlink !== 1n) return "unsafe-object";
-		if (stats.size <= 0n || stats.size > BigInt(spec.maxBytes)) return "malformed";
+		if (stats.nlink !== 1n && !(readOnly && spec.allowPrivatePublicationLink && stats.nlink === 2n)) return "unsafe-object";
+		if (spec.maxBytes > 0 && (stats.size <= 0n || stats.size > BigInt(spec.maxBytes))) return "malformed";
 	}
 	return null;
 }
@@ -466,7 +472,7 @@ function assessPosixTarget(spec: TargetSpec, platform: NodeJS.Platform, probe: P
 		if (held.dev !== named.dev || held.ino !== named.ino) return { status: "refused", reason: "changed" };
 		// From here every observation names the exact held object.
 		const identity = { dev: held.dev, ino: held.ino };
-		const metadata = posixMetadataRefusal(spec, held, uid);
+		const metadata = posixMetadataRefusal(spec, held, uid, true);
 		if (metadata !== null) return { status: "refused", reason: metadata, ...identity };
 		const acl = fencedAclVerdict(spec, identity, platform, probe);
 		if (acl === "changed") return { status: "refused", reason: "changed", ...identity };
@@ -475,6 +481,7 @@ function assessPosixTarget(spec: TargetSpec, platform: NodeJS.Platform, probe: P
 		const mode = Number(held.mode) & ALL_MODE_BITS;
 		const modeMeets = modeMeetsRequirement(spec, mode);
 		if (modeMeets && acl !== "untrusted") return { status: "protected", reason: null, ...identity };
+		if (spec.kind === "file" && held.nlink !== 1n) return { status: "refused", reason: "unsafe-object", ...identity };
 		// A repair would have to modify an object this account does not own.
 		if (Number(held.uid) !== uid) return { status: "refused", reason: "foreign-owner", ...identity };
 		// The reason follows the stores' own check order: mode first, then ACL.
@@ -535,8 +542,8 @@ function repairPosixTarget(
 		// Mode first: an ACL deny entry may be the only thing narrowing broad mode
 		// bits, so the ACL is removed only once the exact owner-only mode is
 		// established and verified on the held descriptor — even for the base,
-		// whose owner-controlled requirement alone would also admit group/other
-		// read and search. A mode failure leaves the ACL as it was.
+		// whose owner-controlled requirement alone would also admit group write and
+		// public read and search. A mode failure leaves the ACL as it was.
 		const chmodNeeded = !modeMeetsRequirement(spec, modeBefore) || (removeAcl && modeBefore !== desiredMode(spec));
 		if (chmodNeeded) {
 			mutated = true;
@@ -784,7 +791,7 @@ try {
 			if ($maskBefore -eq 0 -or ($maskBefore -band [int64]${UNKNOWN_ACCESS_MASK_BITS}) -ne 0) { Refuse 'protection-unsupported' }
 		}
 		# Document size bounds are re-proved on the same handle too.
-		if ($kind -eq 'file' -and ($evidenceBefore.fileLength -le 0 -or $evidenceBefore.fileLength -gt $maxBytes)) { Refuse 'malformed' }
+		if ($kind -eq 'file' -and $maxBytes -gt 0 -and ($evidenceBefore.fileLength -le 0 -or $evidenceBefore.fileLength -gt $maxBytes)) { Refuse 'malformed' }
 		$aceFlags = ''
 		if ($kind -eq 'dir') { $aceFlags = 'OICI' }
 		$sddl = 'D:P(A;' + $aceFlags + ';FA;;;' + $current + ')(A;' + $aceFlags + ';FA;;;SY)(A;' + $aceFlags + ';FA;;;BA)'
@@ -920,6 +927,9 @@ function verifierEvidence(spec: TargetSpec, evidence: WindowsAclEvidence): Windo
 
 function windowsProtectionReason(spec: TargetSpec, evidence: WindowsAclEvidence, currentSid: string): PeerStorageReason | null {
 	const composed = verifierEvidence(spec, evidence);
+	if (spec.allowPrivateInheritance) {
+		return classifyHostChildDescriptor(composed, currentSid, spec.kind);
+	}
 	return spec.requirement === "owner-controlled"
 		? classifyOwnerControlledAclEvidence(composed, currentSid)
 		: classifyPrivateAclEvidence(composed, currentSid, spec.kind);
@@ -945,12 +955,15 @@ function assessWindowsObservation(spec: TargetSpec, observation: WindowsObservat
 	if (spec.kind === "file") {
 		// Every NTFS name of a file shares one descriptor: an extra link would make
 		// a repair change objects outside the fixed target set.
-		if (observation.links !== 1) return { status: "refused", reason: "unsafe-object", id };
-		if (evidence.fileLength <= 0 || evidence.fileLength > spec.maxBytes) return { status: "refused", reason: "malformed", id };
+		if (observation.links !== 1 && !(spec.allowPrivatePublicationLink && observation.links === 2)) {
+			return { status: "refused", reason: "unsafe-object", id };
+		}
+		if (spec.maxBytes > 0 && (evidence.fileLength <= 0 || evidence.fileLength > spec.maxBytes)) return { status: "refused", reason: "malformed", id };
 	}
 	if (!isModelledWindowsAcl(evidence)) return { status: "refused", reason: "protection-unsupported", id };
 	const reason = windowsProtectionReason(spec, evidence, currentSid);
 	if (reason === null) return { status: "protected", reason: null, id };
+	if (spec.kind === "file" && observation.links !== 1) return { status: "refused", reason: "unsafe-object", id };
 	if (evidence.ownerSid !== currentSid) return { status: "refused", reason: "foreign-owner", id };
 	if (reason !== "unsafe-permissions") return { status: "refused", reason, id };
 	return { status: "repairable", reason, id };
@@ -1049,13 +1062,17 @@ function plan(options: PeerStorageRemediationOptions, probe: PeerStorageRemediat
 			targets: specs.map((spec) => ({ spec, assessment: Object.freeze({ target: spec.target, status: "refused", reason: "protection-unsupported" }) })),
 		};
 	}
-	const planned: PlannedTarget[] = [];
+	return { supported: true, targets: assessSpecs(specs, probe) };
+}
+
+function assessSpecs(specs: TargetSpec[], probe: PeerStorageRemediationProbe, planned: PlannedTarget[] = []): PlannedTarget[] {
+	const platform = probe.platform ?? process.platform;
 	if (platform === "win32") {
 		const response = runRemediationHelper({ op: "inspect", targets: specs.map((spec) => spec.path) }, probe.windows ?? {});
 		const results = response !== null && Array.isArray(response.results) ? response.results : null;
 		const currentSid = response !== null ? (response.currentSid as string).toUpperCase() : "";
 		specs.forEach((spec, index) => {
-			const parentSpec = spec.parent >= 0 ? specs[spec.parent] : undefined;
+			const parentSpec = planned[spec.parent]?.spec;
 			const inherited = inheritedStatus(spec.parent >= 0 ? planned[spec.parent]?.assessment : undefined);
 			if (inherited !== null) {
 				planned.push({ spec, assessment: finishAssessment(spec, inherited, null) });
@@ -1069,10 +1086,10 @@ function plan(options: PeerStorageRemediationOptions, probe: PeerStorageRemediat
 			const assessed = assessWindowsObservation(spec, observation, currentSid);
 			planned.push({ spec, windows: assessed, assessment: finishAssessment(spec, assessed.status, assessed.reason, parentSpec) });
 		});
-		return { supported: true, targets: planned };
+		return planned;
 	}
 	specs.forEach((spec) => {
-		const parentSpec = spec.parent >= 0 ? specs[spec.parent] : undefined;
+		const parentSpec = planned[spec.parent]?.spec;
 		const inherited = inheritedStatus(spec.parent >= 0 ? planned[spec.parent]?.assessment : undefined);
 		if (inherited !== null) {
 			planned.push({ spec, assessment: finishAssessment(spec, inherited, null) });
@@ -1081,13 +1098,99 @@ function plan(options: PeerStorageRemediationOptions, probe: PeerStorageRemediat
 		const observed = assessPosixTarget(spec, platform, probe);
 		planned.push({ spec, posix: observed, assessment: finishAssessment(spec, observed.status, observed.reason, parentSpec) });
 	});
-	return { supported: true, targets: planned };
+	return planned;
 }
 
 function summarize(supported: boolean, targets: readonly PeerStorageTargetAssessment[]): PeerStorageAssessment {
 	const blocked = targets.find((target) => target.status === "refused") ?? null;
 	const repairable = blocked === null && targets.some((target) => target.status === "repairable");
 	return Object.freeze({ supported, targets: Object.freeze([...targets]), repairable, blocked });
+}
+
+/**
+ * Metadata only. Inspect each level before naming children, and enumerate only
+ * the two stores with generated document names. Never recurse through arbitrary
+ * profiles, native launch workspaces, output, or unrecognized directory entries.
+ */
+function startupPlan(agentDir: string, probe: PeerStorageRemediationProbe): PlannedTarget[] {
+	const canonical = canonicalAgentDirectory(agentDir);
+	if (canonical === "absent") return [];
+	if (canonical === "unusable") throw new Error("Invalid agent directory");
+	const [root, peers, state, preferences, document] = targetsFor(canonical);
+	const planned: PlannedTarget[] = [];
+	function inspect(specs: TargetSpec[]): void {
+		// Stay inside the existing Windows request and response bounds.
+		const batchSize = (probe.platform ?? process.platform) === "win32" ? 5 : specs.length;
+		for (let start = 0; start < specs.length; start += batchSize) {
+			const first = planned.length;
+			assessSpecs(specs.slice(start, start + batchSize), probe, planned);
+			if (planned.slice(first).some(item => item.assessment.status === "refused")) {
+				throw new Error("Cannot safely assess session host storage");
+			}
+		}
+	}
+	function present(index: number): boolean {
+		return planned[index].assessment.status !== "absent";
+	}
+	function child(parent: number, name: string, kind: TargetKind, strict = false): TargetSpec {
+		return {
+			target: "session-host", parent, path: join(planned[parent].spec.path, name), kind,
+			requirement: "private", maxBytes: 0, allowPrivateInheritance: !strict,
+		};
+	}
+	inspect([{ ...root, requirement: "private" }]);
+	if (!present(0)) return planned;
+	// Network credentials and Claude routes retain their protected-DACL rules.
+	inspect([
+		peers, preferences, child(0, "native-claude-attach-route", "dir", true),
+		child(0, "native-managed-associations", "dir"), child(0, "native-review", "dir"),
+	]);
+	const [peerDir, preferencesDir, routes, associations, review] = [1, 2, 3, 4, 5];
+	const entries: TargetSpec[] = [];
+	if (present(peerDir)) entries.push({ ...state, parent: peerDir });
+	if (present(preferencesDir)) entries.push({ ...document, parent: preferencesDir });
+	for (const name of ["roster.json", "host-ownership.json", "host-coordination.lock", "appearance.json",
+		"keybindings.json", "native-mcp-server-name.json", "terminal-diagnostics.jsonl",
+		"terminal-diagnostics.jsonl.1", "terminal-diagnostics.jsonl.2"]) {
+		entries.push({
+			...child(0, name, "file", name === "native-mcp-server-name.json"),
+			allowPrivatePublicationLink: name === "host-coordination.lock" || name === "native-mcp-server-name.json",
+		});
+	}
+	for (const [parent, pattern] of [
+		[routes, /^[0-9a-f]{32}(?:\.seed)?\.json$/u], [associations, /^[0-9a-f]{64}\.json$/u],
+	] as const) {
+		if (!present(parent)) continue;
+		for (const name of readdirSync(planned[parent].spec.path).sort()) {
+			if (pattern.test(name)) entries.push(child(parent, name, "file", parent === routes));
+		}
+	}
+	if (present(review)) entries.push(child(review, "codex-hook", "dir"));
+	inspect(entries);
+	const hook = planned.length - 1;
+	if (present(review) && present(hook)) {
+		const windows = (probe.platform ?? process.platform) === "win32";
+		inspect([{ ...child(hook, windows ? "codex-review-hook.cmd" : "codex-review-hook", "file"), executable: true }]);
+	}
+	return planned;
+}
+
+/** No state contents are loaded until the caller receives "ready". */
+export async function preflightHostStorage(
+	agentDir: string,
+	confirm: () => Promise<boolean>,
+	probe: PeerStorageRemediationProbe = {},
+): Promise<"ready" | "declined" | "failed"> {
+	try {
+		const targets = startupPlan(agentDir, probe);
+		if (!targets.some(item => item.assessment.status === "repairable")) return "ready";
+		if (!await confirm()) return "declined";
+		// Keep the identities assessed before consent, including unchanged children.
+		const report = repairPlan({ targets }, probe, () => startupPlan(agentDir, probe));
+		return report.outcome === "repaired" ? "ready" : "failed";
+	} catch {
+		return "failed";
+	}
 }
 
 /** Assessed object identity: POSIX device/inode or the full Windows file ID. */
@@ -1142,8 +1245,15 @@ export function repairPeerStorageProtection(
 	options: PeerStorageRemediationOptions,
 	probe: PeerStorageRemediationProbe = {},
 ): PeerStorageRepairReport {
+	return repairPlan(plan(options, probe), probe, () => plan(options, probe).targets);
+}
+
+function repairPlan(
+	planned: { targets: PlannedTarget[] },
+	probe: PeerStorageRemediationProbe,
+	recheck: () => PlannedTarget[],
+): PeerStorageRepairReport {
 	const platform = probe.platform ?? process.platform;
-	const planned = plan(options, probe);
 	const assessments = planned.targets.map((target) => target.assessment);
 	const priorExposurePossible = assessments.some((target) => target.status === "repairable");
 	const blocked = assessments.some((target) => target.status === "refused");
@@ -1200,14 +1310,15 @@ export function repairPeerStorageProtection(
 	// identity, with its containing fixed directories re-proved the same way)
 	// and must now meet its protection. Success is never reported from the
 	// earlier assessment alone.
-	const reproved = plan(options, probe).targets;
+	const reproved = recheck();
+	if (reproved.length !== planned.targets.length) allVerified = false;
 	for (let index = 0; index < results.length; index += 1) {
 		const result = results[index];
 		const before = planned.targets[index];
 		const after = reproved[index];
 		if (result === undefined || before === undefined) continue;
 		if (result.outcome !== "repaired" && result.outcome !== "already-protected" && result.outcome !== "absent") continue;
-		const failure = reproofFailure(before, after);
+		const failure = before.spec.path === after?.spec.path ? reproofFailure(before, after) : "changed";
 		if (failure === null) continue;
 		results[index] = Object.freeze({ target: result.target, outcome: "unverified", reason: failure });
 		allVerified = false;

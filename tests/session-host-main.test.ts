@@ -1189,6 +1189,20 @@ test("Windows-cased parent session storage override rejects before any dependenc
   assert.doesNotMatch(harness.reports.join(""), /synthetic-storage-secret/);
 });
 
+test("storage refusal stops Main before configuration, restore, probing or sidebar setup", async () => {
+  for (const result of ["declined", "failed"] as const) {
+    let configured = false;
+    const harness = createHarness({}, {
+      checkHostStorage: async () => result,
+      nativeCliHosting: () => { configured = true; throw new Error("unexpected configuration"); },
+    });
+    assert.equal(await harness.result, 1);
+    assert.equal(configured, false);
+    assert.deepEqual(harness.events, []);
+    assert.match(harness.reports.join(""), /declined|could not be verified or repaired/);
+  }
+});
+
 test("direct Main preflight rejects role input before native Pi probing", async () => {
   const harness = createHarness({ env: { PATH: process.env.PATH, PI_REVIEW_GATE_RUNTIME_ROLE: "role-secret" } });
   assert.equal(await harness.result, 1);

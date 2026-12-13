@@ -927,15 +927,37 @@ export function classifyPrivateDescriptorEvidence(
 	currentSid: string,
 	kind: "dir" | "file",
 ): PeerStorageReason | null {
+	return classifyHostDescriptor(evidence, currentSid, kind, false);
+}
+
+/**
+ * Ordinary children (e.g. the roster and launcher lock) inherit the host's
+ * private DACL and may be created by an elevated token. Only use where the
+ * entire private parent chain is checked separately. Never for credentials.
+ */
+export function classifyHostChildDescriptor(
+	evidence: WindowsAclDescriptorEvidence,
+	currentSid: string,
+	kind: "dir" | "file",
+): PeerStorageReason | null {
+	return classifyHostDescriptor(evidence, currentSid, kind, true);
+}
+
+function classifyHostDescriptor(
+	evidence: WindowsAclDescriptorEvidence,
+	currentSid: string,
+	kind: "dir" | "file",
+	ordinaryChild: boolean,
+): PeerStorageReason | null {
 	if (kind === "dir") {
 		if (!evidence.isDirectory) return "unsafe-object";
 	} else if (evidence.isDirectory || evidence.fileLength < 0) {
 		return "unsafe-object";
 	}
 	if (evidence.isReparsePoint || evidence.parentIsReparsePoint || !evidence.parentExists) return "unsafe-object";
-	if (!evidence.daclPresent || !evidence.daclProtected) return "unsafe-permissions";
+	if (!evidence.daclPresent || (!ordinaryChild && !evidence.daclProtected)) return "unsafe-permissions";
 	if (evidence.aces.length === 0) return "unsafe-permissions";
-	if (evidence.ownerSid !== currentSid) return "foreign-owner";
+	if (ordinaryChild ? !trustedSid(evidence.ownerSid, currentSid) : evidence.ownerSid !== currentSid) return "foreign-owner";
 	if (!aclEnumerationIsComplete(evidence)) return "protection-unsupported";
 	const required = kind === "dir" ? PRIVATE_DIRECTORY_REQUIRED_RIGHTS : PRIVATE_FILE_REQUIRED_RIGHTS;
 	let accountRights = false;

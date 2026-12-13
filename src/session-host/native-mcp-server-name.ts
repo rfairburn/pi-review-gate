@@ -23,7 +23,7 @@
  * - Valid file: loaded unchanged. Reading never rewrites it.
  * - Protection is proven with the repository's platform permission policy
  *   ({@link createPeerStatePermissionPolicy}): the state directory must be
- *   owner-controlled and the name file private (POSIX owner and exact `0600`
+ *   private and the name file private (POSIX owner and exact `0600`
  *   plus the macOS ACL proof; Windows owner and protected DACL through the
  *   trusted helper). On POSIX a new temporary is set to exactly `0600` on its
  *   own descriptor, independent of the process umask. On every supported
@@ -183,15 +183,15 @@ function closeQuietly(fd: number): void {
 }
 
 /**
- * Cheap POSIX pre-check: owned by this account and not group/other writable.
+ * Cheap POSIX pre-check: owned by this account and not world-writable.
  * It is never the whole proof — the platform permission policy always runs as
  * well, and on Windows (no numeric owner or mode bits) the policy's DACL proof
  * is the check.
  */
-function ownedAndNotShared(stats: BigIntStats): boolean {
+function ownedAndNotWorldWritable(stats: BigIntStats): boolean {
   if (typeof process.getuid !== "function") return true;
   if (stats.uid !== BigInt(process.getuid())) return false;
-  return (stats.mode & 0o022n) === 0n;
+  return (stats.mode & 0o002n) === 0n;
 }
 
 /** Run one policy proof; `undefined` on success, else the fixed refusal detail. */
@@ -211,8 +211,8 @@ function trustedStateDirectory(stateDir: string, permissions: PeerStatePermissio
   } catch {
     return undefined;
   }
-  if (stats.isSymbolicLink() || !stats.isDirectory() || !ownedAndNotShared(stats)) return undefined;
-  if (policyRefusal(() => permissions.assertOwnerControlledDirectory(stateDir)) !== undefined) return undefined;
+  if (stats.isSymbolicLink() || !stats.isDirectory() || !ownedAndNotWorldWritable(stats)) return undefined;
+  if (policyRefusal(() => permissions.assertPrivateDirectory(stateDir)) !== undefined) return undefined;
   let after: BigIntStats;
   try {
     after = lstatSync(stateDir, { bigint: true });
@@ -228,7 +228,8 @@ function stateDirectoryUnchanged(stateDir: string, identity: FileIdentity): bool
   try {
     const current = lstatSync(stateDir, { bigint: true });
     return !current.isSymbolicLink() && current.isDirectory() && sameIdentity(current, identity)
-      && ownedAndNotShared(current);
+      && ownedAndNotWorldWritable(current)
+      && (typeof process.getuid !== "function" || (current.mode & 0o7777n) === 0o700n);
   } catch {
     return false;
   }
@@ -315,7 +316,7 @@ function readExisting(path: string, permissions: PeerStatePermissionPolicy): Nat
   if (before === "absent") return { status: "absent" };
   if (before === "unreadable") return refuse("unreadable");
   // A symlink, FIFO, socket, device, or directory is never opened.
-  if (before.isSymbolicLink() || !before.isFile() || !ownedAndNotShared(before)) return refuse("unsafe-entry");
+  if (before.isSymbolicLink() || !before.isFile() || !ownedAndNotWorldWritable(before)) return refuse("unsafe-entry");
   if (before.size > BigInt(MAX_NATIVE_MCP_SERVER_NAME_FILE_BYTES)) return refuse("oversized");
   if (before.nlink !== 1n && before.nlink !== 2n) return refuse("unsafe-entry");
   if (before.nlink === 2n && POSIX_PROOF_PLATFORMS.includes(process.platform)) {
@@ -345,7 +346,7 @@ function readExisting(path: string, permissions: PeerStatePermissionPolicy): Nat
     } catch {
       return refuse("unreadable");
     }
-    if (!opened.isFile() || !sameIdentity(opened, before) || !ownedAndNotShared(opened)
+    if (!opened.isFile() || !sameIdentity(opened, before) || !ownedAndNotWorldWritable(opened)
       || (opened.nlink !== 1n && opened.nlink !== 2n)
       || (typeof process.getuid === "function" && (opened.mode & 0o7777n) !== BigInt(PRIVATE_FILE_MODE))) {
       return refuse("unsafe-entry");
@@ -456,7 +457,7 @@ function publishNew(
 ): NativeMcpServerNameResult {
   // The temporary's directory entry carries the minted name, and file modes do
   // not hide names: prove the directory private before minting anything. The
-  // owner-controlled check at resolve deliberately admits listable directories.
+  // check at resolve also applies to previously stored names.
   if (policyRefusal(() => seams.permissions.assertPrivateDirectory(stateDir)) !== undefined) {
     return refuse("unsafe-storage");
   }
@@ -501,7 +502,8 @@ function publishNew(
     }
     if (!temporaryReadsBack(temporary, temporaryIdentity, body)) return refuse("publish-failed");
     seams.beforePublish?.();
-    if (!stateDirectoryUnchanged(stateDir, identity)) return refuse("unsafe-storage");
+    if (policyRefusal(() => seams.permissions.assertPrivateDirectory(stateDir)) !== undefined
+      || !stateDirectoryUnchanged(stateDir, identity)) return refuse("unsafe-storage");
     try {
       linkSync(temporary, path);
     } catch (error) {

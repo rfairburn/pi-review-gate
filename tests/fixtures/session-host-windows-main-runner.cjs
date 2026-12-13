@@ -242,7 +242,9 @@ async function main(trace) {
   const rawBefore = inputStream.isRaw;
   const observation = installPtyObservation(mainEntry, expectedPtyModule, ptyJournal);
   trace.stage('pty-observation-installed');
-  outputStream.write(`\x1b[2J\x1b[H${baseline}`);
+  // Finish the marker line before Main starts: an interactive startup prompt
+  // can redraw its current line before the host enters the alternate buffer.
+  outputStream.write(`\x1b[2J\x1b[H${baseline}\r\n`);
   trace.stage('baseline-written');
 
   // Census after the baseline write so the baseline is not counted, and before

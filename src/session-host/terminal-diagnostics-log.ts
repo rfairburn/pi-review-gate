@@ -14,7 +14,7 @@
  *
  * - Nothing is created until the first diagnostic of a run is recorded.
  * - The state directory must be a real directory (never a symlink) and, on
- *   POSIX, owned by the current user without group/other write access.
+ *   POSIX, owned by the current user with mode 0700.
  * - Every log file must be a regular, single-link file owned by the current
  *   user and opened without following symlinks; the opened descriptor is
  *   rechecked against the inspected identity. New files are created
@@ -512,7 +512,7 @@ export class TerminalDiagnosticsLog implements TerminalDiagnosticsLogLike {
 		const uid = currentUid();
 		if (stats.isSymbolicLink() || !stats.isDirectory()
 			|| (uid !== undefined && stats.uid !== BigInt(uid))
-			|| (stats.mode & 0o022n) !== 0n) {
+			|| (stats.mode & 0o7777n) !== 0o700n) {
 			throw new LogFailure("unsafe-state-dir");
 		}
 	}

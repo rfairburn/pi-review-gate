@@ -29,9 +29,9 @@
  * (no SO_PEERCRED), so the peer is never verified directly. Instead the socket
  * must sit in a protected namespace: a canonical path with no symlinked
  * component, where every ancestor directory is owned by root or the current
- * user and any group/world-writable ancestor is sticky with a child entry owned
- * by root or the current user. Only root or the same user can then replace the
- * socket between the identity check, connect, and the post-connect recheck.
+ * user and any world-writable ancestor is sticky with a child entry owned
+ * by root or the current user. Group write is trusted, so a group member
+ * could replace an entry between the checks.
  * A path whose stability cannot be established is refused before any byte.
  *
  * macOS (#682): Darwin ACLs can grant replacement independently of the mode
@@ -1050,14 +1050,13 @@ async function checkEndpoint(state: CapabilityState, mayContinue: () => boolean)
   return checkProtectedNamespace(state.socketPath, BigInt(uid), stats.uid, mayContinue);
 }
 
-const S_IWGRP = 0o020n;
 const S_IWOTH = 0o002n;
 const S_ISVTX = 0o1000n;
 
 /**
- * Establish that only root or the current user can replace the socket entry:
+ * Check the socket namespace under the POSIX group-write policy:
  * walk every ancestor from `/` down. Each must be a real directory (no symlink)
- * owned by root or the current user; a group/world-writable ancestor must be
+ * owned by root or the current user; a world-writable ancestor must be
  * sticky and its child entry owned by root or the current user.
  */
 async function checkProtectedNamespace(
@@ -1090,7 +1089,7 @@ async function checkProtectedNamespace(
 }
 
 function childProtected(parent: BigIntStats, childUid: bigint, trusted: (owner: bigint) => boolean): boolean {
-  if ((parent.mode & (S_IWGRP | S_IWOTH)) === 0n) return true;
+  if ((parent.mode & S_IWOTH) === 0n) return true;
   return (parent.mode & S_ISVTX) !== 0n && trusted(childUid);
 }
 

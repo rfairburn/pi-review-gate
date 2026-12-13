@@ -44,7 +44,9 @@ import {
 } from "./instances";
 import type { NativeCodexNameEdit, NativeCodexNameEditResult, SessionGeometry } from "./instances";
 import { resolveNativePi, RUNTIME_ROLE_ENV, EXECUTOR_TOOL_CATALOG_ENV, snapshotNativeEnvironment, supportsSessionHostKittyGraphics } from "./launch";
-import { configResolutionForEnv, NativeAgentRegistry, type ProfilePreparer } from "./profiles";
+import { createInterface } from "node:readline";
+import { configResolutionForEnv, NativeAgentRegistry, nativePiAgentDir, type ProfilePreparer } from "./profiles";
+import { preflightHostStorage } from "./network/peer-storage-remediation";
 import { SessionPeerDirectory, type SessionPeerNetwork } from "./session-peer-directory";
 import { createPeerCoordinator, PEER_REMOTE_REVIEW_SETTINGS_WAIT_MAX_MS, type PeerCoordinatorOptions, type PeerCoordinatorWithRemoteReviewSettingsExchange } from "./network/peer-coordinator";
 import type {
@@ -1027,6 +1029,7 @@ interface HostSnapshot {
 }
 
 interface MainDependencies {
+  readonly checkHostStorage: (env: NodeJS.ProcessEnv) => "ready" | ReturnType<typeof preflightHostStorage>;
   readonly platform: NodeJS.Platform;
   readonly nodeVersion: string;
   readonly stdin: MainStdin;
@@ -1766,8 +1769,23 @@ function toSidebarItem(view: NativeInstanceView): SidebarItem {
   return item;
 }
 
+async function confirmHostStorageRepair(): Promise<boolean> {
+  const prompt = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+  try {
+    return await new Promise<boolean>((resolve) => {
+      prompt.once("close", () => resolve(false));
+      prompt.once("SIGINT", () => resolve(false));
+      prompt.question("Session host storage permissions are not private. Repair them now? [y/N] ",
+        answer => resolve(/^(?:y|yes)$/iu.test(answer.trim())));
+    });
+  } finally {
+    prompt.close();
+  }
+}
+
 function productionDependencies(): MainDependencies {
   return {
+    checkHostStorage: env => preflightHostStorage(nativePiAgentDir(env), confirmHostStorageRepair),
     platform: process.platform,
     nodeVersion: process.versions.node,
     stdin: process.stdin as unknown as MainStdin,
@@ -1852,6 +1870,14 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     relativeConfigOverride = configOverride.relative;
     packageRoot = assertStartupOptions(snapshot);
     assertPreflight(snapshot, dependencies);
+    // Before configuration, roster/restore, Network, broker or terminal setup.
+    const check = dependencies.checkHostStorage(snapshot.env);
+    const storage = check === "ready" ? check : await check;
+    if (storage !== "ready") {
+      safeReport(dependencies, storage === "declined" ? "Session host permission repair declined. Exiting."
+        : "Session host storage permissions could not be verified or repaired. Exiting.");
+      return 1;
+    }
   } catch (error) {
     safeReport(dependencies, error instanceof MainFailure && error.phase === "startup-options"
       ? "Session host startup options were rejected."
@@ -11748,6 +11774,6 @@ export const __test = Object.freeze({
     } catch {
       return Promise.resolve(1);
     }
-    return runSessionHostController(snapshot, { ...productionDependencies(), ...overrides });
+    return runSessionHostController(snapshot, { ...productionDependencies(), checkHostStorage: () => "ready", ...overrides });
   },
 });

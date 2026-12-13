@@ -311,9 +311,16 @@ directories and files Review Gate creates for its own credentials, such as the
 session-host state directory, the launch artifact root, and the bootstrap file,
 to be private and owned by the current user.
 
-This accepts the same residual risk as the Windows policy above: a group
-member who can rename entries in a group-writable ancestor could redirect an
-artifact path, even though the artifact itself is private.
+Claude inventory, restore and version checks accept group write on the
+executable itself as well as its ancestors. The same policy applies to Claude
+inbox directories, existing MCP name lookups, peer storage parents (including
+repair checks), and the terminal diagnostics directory. Private files and
+credential directories still require their existing protections.
+
+Trust the groups with write access to these paths. Their members could change
+an executable or redirect a socket or artifact path even if the artifact
+itself is private. On Linux, group mode bits also include the POSIX ACL mask,
+so this trust extends to writers granted access through that mask.
 
 ### Session-host peer network (optional)
 

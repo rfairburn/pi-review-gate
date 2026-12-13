@@ -20,11 +20,11 @@
  *    {@linkcode assessDarwinDirectSpawnPrecondition}); a relative,
  *    non-normalized, or over-long path; any ancestor that is a symlink, not a
  *    directory, owned by someone other than root or the current effective
- *    user, writable by group/other (unless root-owned and sticky), or whose
+ *    user, world-writable (unless root-owned and sticky), or whose
  *    macOS extended ACL grants more than read/traverse to others (each verdict
  *    bound to identical before/after observations, change time included); a
  *    target that
- *    is not a regular file, is owned by anyone else, is group/other writable,
+ *    is not a regular file, is owned by anyone else, is world-writable,
  *    is setuid/setgid, is not executable by its owning class, or whose
  *    no-follow descriptor identity differs from its path identity or from the
  *    identity the caller resolved; and any target whose header is not
@@ -168,7 +168,7 @@ const RECOGNIZED_CPU_TYPES: ReadonlySet<number> = new Set([CPU_TYPE_ARM64, CPU_T
 const S_IFMT = 0o170000;
 const S_IFREG = 0o100000;
 const S_IFDIR = 0o040000;
-const GROUP_OTHER_WRITE = 0o022;
+const OTHER_WRITE = 0o002;
 const SET_ID_BITS = 0o6000;
 const STICKY = 0o1000;
 
@@ -528,7 +528,7 @@ function sameContent(a: DarwinFileFacts, b: DarwinFileFacts): boolean {
 
 function trustedAncestor(facts: DarwinFileFacts, owners: ReadonlySet<number>): boolean {
   if (kindOf(facts.mode) !== S_IFDIR || !owners.has(facts.uid)) return false;
-  if ((facts.mode & GROUP_OTHER_WRITE) === 0) return true;
+  if ((facts.mode & OTHER_WRITE) === 0) return true;
   // A root-owned sticky directory (`/private/tmp`) lets others add entries but
   // not rename or remove the trusted entry beneath it.
   return facts.uid === 0 && (facts.mode & STICKY) !== 0;
@@ -536,7 +536,7 @@ function trustedAncestor(facts: DarwinFileFacts, owners: ReadonlySet<number>): b
 
 function trustedTarget(facts: DarwinFileFacts, owners: ReadonlySet<number>, euid: number): boolean {
   if (kindOf(facts.mode) !== S_IFREG || !owners.has(facts.uid)) return false;
-  if ((facts.mode & (GROUP_OTHER_WRITE | SET_ID_BITS)) !== 0) return false;
+  if ((facts.mode & (OTHER_WRITE | SET_ID_BITS)) !== 0) return false;
   const executeBit = facts.uid === euid ? 0o100 : 0o001;
   return (facts.mode & executeBit) !== 0;
 }

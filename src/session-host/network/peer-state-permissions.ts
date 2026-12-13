@@ -73,8 +73,8 @@ const PRIVATE_DIRECTORY_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 /** Permission and special bits, all of which must match exactly when private. */
 const ALL_MODE_BITS = 0o7777;
-/** A parent may be publicly readable, but never group/other writable, setuid or setgid. */
-const PARENT_FORBIDDEN_MODE_BITS = 0o0022 | 0o6000;
+/** A parent may be publicly readable, but never world-writable, setuid or setgid. */
+const PARENT_FORBIDDEN_MODE_BITS = 0o0002 | 0o6000;
 /** Without owner search permission the state directory cannot be managed at all. */
 const PARENT_REQUIRED_MODE_BITS = 0o0100;
 /** Explicitly trusted OS-privileged owner for a parent directory only. */

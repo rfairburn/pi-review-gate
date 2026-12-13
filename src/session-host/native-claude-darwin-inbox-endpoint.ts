@@ -17,7 +17,7 @@
  *
  * 1. The Linux mode/owner/sticky rule on every actual canonical ancestor:
  *    each is a real directory (no symlink) owned by root or the current user,
- *    and a group/world-writable ancestor is sticky with a child entry owned by
+ *    and a world-writable ancestor is sticky with a child entry owned by
  *    root or the current user. The socket itself is a socket owned by the
  *    current user (and, when the host captured one, the exact dev/ino/uid).
  * 2. Complete, conservative ACL evidence for every object whose entry could
@@ -712,7 +712,7 @@ function ancestorsOf(path: string): string[] {
 }
 
 function childProtected(parent: ClaudeDarwinLstat, childUid: bigint, trusted: (owner: bigint) => boolean): boolean {
-  if ((parent.mode & (S_IWGRP | S_IWOTH)) === 0n) return true;
+  if ((parent.mode & S_IWOTH) === 0n) return true;
   return (parent.mode & S_ISVTX) !== 0n && trusted(childUid);
 }
 

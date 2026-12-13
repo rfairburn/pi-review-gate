@@ -356,7 +356,7 @@ test("diagnostics: store refusals keep their public codes and add a fixed reason
 test("diagnostics: a creation refusal on an unsafe base names the base, not the child", { skip: POSIX_SKIP }, async (t) => {
 	const fixture = agentFixture(t);
 	mkdirSync(fixture.stateDir);
-	chmodSync(fixture.stateDir, 0o775);
+	chmodSync(fixture.stateDir, 0o777);
 	const real = createPeerStatePermissionPolicy();
 	// Admit the base at open and at the store's own base check so the real
 	// policy's protectCreatedDirectory is the check that refuses — on its parent.
@@ -369,7 +369,7 @@ test("diagnostics: a creation refusal on an unsafe base names the base, not the 
 		return true;
 	});
 	store.close();
-	assert.equal(modeOf(fixture.stateDir), 0o775, "a refusal never repairs the base");
+	assert.equal(modeOf(fixture.stateDir), 0o777, "a refusal never repairs the base");
 	assert.deepEqual(readdirSync(path.join(fixture.stateDir, "peers")), [], "no key material was written");
 
 	assert.deepEqual(trustDiagnostic(fixture.agentDir), { reason: "unsafe-permissions", object: "session-host" }, "the real open names the base too");
@@ -488,7 +488,7 @@ test("remediation (POSIX): absent storage stays absent; a missing initialized do
 
 	const partial = agentFixture(t);
 	mkdirSync(path.join(partial.stateDir, "peers"), { recursive: true });
-	chmodSync(partial.stateDir, 0o755);
+	chmodSync(partial.stateDir, 0o775);
 	chmodSync(path.join(partial.stateDir, "peers"), 0o755);
 	const report = repairPeerStorageProtection({ agentDir: partial.agentDir });
 	assert.equal(report.outcome, "repaired");
@@ -499,7 +499,7 @@ test("remediation (POSIX): absent storage stays absent; a missing initialized do
 		["peer-preferences", "absent", null],
 		["preferences-document", "absent", null],
 	]);
-	assert.equal(modeOf(partial.stateDir), 0o755, "a base that already meets the store requirement is left alone");
+	assert.equal(modeOf(partial.stateDir), 0o775, "a base that already meets the store requirement is left alone");
 	assert.deepEqual(readdirSync(path.join(partial.stateDir, "peers")), [], "no document or key is created");
 	assert.throws(() => lstatSync(path.join(partial.stateDir, "peer-preferences")));
 	assert.deepEqual(trustDiagnostic(partial.agentDir), { reason: "missing-initialized", object: "peer-state" });

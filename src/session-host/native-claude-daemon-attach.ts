@@ -18,10 +18,10 @@
  *   `--version` and `agents --json --all`.
  * - Before any spawn, the existing trusted-path rules of the Darwin Claude
  *   probe apply to every ancestor and the target: no links, owned by root or
- *   the effective user, not group/other writable (a root-owned sticky ancestor
+ *   the effective user, not world-writable (a root-owned sticky ancestor
  *   excepted), no setuid/setgid, executable; on macOS each object's extended
- *   ACL must be absent or owner-only (on Linux a POSIX ACL that grants write is
- *   visible as the group-class write bit, which is refused). The no-follow
+ *   ACL must be absent or owner-only. Group write is accepted, including the
+ *   Linux POSIX ACL mask represented by the group bits. The no-follow
  *   descriptor must be the resolved identity and a recognized native image
  *   (host ELF on Linux; on macOS the launcher's Darwin rules: the libuv
  *   `posix_spawn` precondition and the Mach-O classifier). The chain is
@@ -201,7 +201,7 @@ const ELF_MACHINE_BY_ARCH: Readonly<Record<string, number>> = Object.freeze({ x6
 const S_IFMT = 0o170000;
 const S_IFREG = 0o100000;
 const S_IFDIR = 0o040000;
-const GROUP_OTHER_WRITE = 0o022;
+const OTHER_WRITE = 0o002;
 const SET_ID_BITS = 0o6000;
 const STICKY = 0o1000;
 const MAX_PATH_BYTES = 1024;
@@ -292,7 +292,7 @@ function ancestorsOf(file: string): string[] | null {
 
 function trustedAncestor(state: NativeClaudeObjectState, euid: number): boolean {
   if ((state.mode & S_IFMT) !== S_IFDIR || (state.uid !== 0 && state.uid !== euid)) return false;
-  if ((state.mode & GROUP_OTHER_WRITE) === 0) return true;
+  if ((state.mode & OTHER_WRITE) === 0) return true;
   // A root-owned sticky directory lets others add entries but not rename or
   // remove the trusted entry beneath it.
   return state.uid === 0 && (state.mode & STICKY) !== 0;
@@ -300,7 +300,7 @@ function trustedAncestor(state: NativeClaudeObjectState, euid: number): boolean 
 
 function trustedTarget(state: NativeClaudeObjectState, euid: number): boolean {
   if ((state.mode & S_IFMT) !== S_IFREG || (state.uid !== 0 && state.uid !== euid)) return false;
-  if ((state.mode & (GROUP_OTHER_WRITE | SET_ID_BITS)) !== 0) return false;
+  if ((state.mode & (OTHER_WRITE | SET_ID_BITS)) !== 0) return false;
   const executeBit = state.uid === euid ? 0o100 : 0o001;
   return (state.mode & executeBit) !== 0;
 }

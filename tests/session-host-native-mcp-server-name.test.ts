@@ -485,6 +485,9 @@ test("a protected session-host directory mints and reuses the name under a 0775 
     assert.equal(statSync(agentDir).mode & 0o777, 0o775, "the agent directory is not repaired");
     assert.equal(statSync(stateDir).mode & 0o777, 0o700);
     assert.equal(statSync(path).mode & 0o777, 0o600);
+    chmodSync(stateDir, 0o775);
+    assert.deepEqual(readNativeMcpServerName(agentDir), { status: "loaded", serverName });
+    assert.deepEqual(readOrCreateNativeMcpServerName(agentDir), { status: "loaded", serverName });
   } finally {
     chmodSync(agentDir, 0o700);
   }

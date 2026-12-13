@@ -4024,7 +4024,7 @@ transmitted, and there is no polling, daemon, or new setting.
 Persistence is ownership-safe and fails closed:
 
 - The state directory must be a real directory, not a symlink. On POSIX it must
-  also be owned by the current user and must not be writable by group or others.
+  also be owned by the current user and must not be world-writable.
 - Log files must be regular, single-link files owned by the current user, opened
   without following symlinks. New files are created exclusively with mode
   `0600`. On POSIX, an existing active or rotation file with any group or other

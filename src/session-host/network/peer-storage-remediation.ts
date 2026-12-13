@@ -234,7 +234,7 @@ interface TargetSpec {
 const PRIVATE_DIRECTORY_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const ALL_MODE_BITS = 0o7777;
-const PARENT_FORBIDDEN_MODE_BITS = 0o0022 | 0o6000;
+const PARENT_FORBIDDEN_MODE_BITS = 0o0002 | 0o6000;
 const PARENT_REQUIRED_MODE_BITS = 0o0100;
 const TRUSTED_OS_PRIVILEGED_UID = 0;
 const POSIX_PLATFORMS: readonly NodeJS.Platform[] = ["darwin", "linux"];
@@ -535,8 +535,8 @@ function repairPosixTarget(
 		// Mode first: an ACL deny entry may be the only thing narrowing broad mode
 		// bits, so the ACL is removed only once the exact owner-only mode is
 		// established and verified on the held descriptor — even for the base,
-		// whose owner-controlled requirement alone would also admit group/other
-		// read and search. A mode failure leaves the ACL as it was.
+		// whose owner-controlled requirement alone would also admit group write and
+		// public read and search. A mode failure leaves the ACL as it was.
 		const chmodNeeded = !modeMeetsRequirement(spec, modeBefore) || (removeAcl && modeBefore !== desiredMode(spec));
 		if (chmodNeeded) {
 			mutated = true;

@@ -408,6 +408,8 @@ test("with production seams on a non-Darwin host the probe refuses without touch
 test("a trusted direct native target yields exact version evidence from one exact direct spawn", async () => {
   for (const content of [machO(), machO({ cpu: CPU_X86_64 }), universal()]) {
     const w = world(content);
+    w.entries.set(DIR, facts(0o040775, EUID));
+    w.entries.set(FILE, facts(0o100775, EUID, BigInt(content.length)));
     const timersBefore = activeTimeouts();
     const req = request(w);
     assert.deepEqual(await probeDarwinClaudeVersion(req), VERIFIED);
@@ -491,7 +493,6 @@ test("linked, missing, foreign-owned, replaceable, or ACL-widened ancestors are 
     ["file as ancestor", (w) => w.entries.set("/Users/dev/.local", facts(0o100755, EUID))],
     ["missing ancestor", (w) => w.entries.delete("/Users/dev/.local/share")],
     ["foreign owner", (w) => w.entries.set("/Users/dev/.local/share", facts(0o040755, 502))],
-    ["group writable", (w) => w.entries.set(DIR, facts(0o040775, EUID))],
     ["world writable", (w) => w.entries.set(DIR, facts(0o040777, EUID))],
     ["user-owned sticky world writable", (w) => w.entries.set(DIR, facts(0o041777, EUID))],
     ["root world writable without sticky", (w) => w.entries.set("/Users", facts(0o040777, 0))],
@@ -512,7 +513,6 @@ test("a target with an unexpected type, owner, mode, identity, or ACL is refused
     ["directory target", "untrusted-target", (w) => w.entries.set(FILE, facts(0o040755, EUID, 16_384n))],
     ["fifo target", "untrusted-target", (w) => w.entries.set(FILE, facts(0o010755, EUID, 16_384n))],
     ["foreign owner", "untrusted-target", (w) => w.entries.set(FILE, facts(0o100755, 502, 16_384n))],
-    ["group writable", "untrusted-target", (w) => w.entries.set(FILE, facts(0o100775, EUID, 16_384n))],
     ["world writable", "untrusted-target", (w) => w.entries.set(FILE, facts(0o100757, EUID, 16_384n))],
     ["setuid", "untrusted-target", (w) => w.entries.set(FILE, facts(0o104755, EUID, 16_384n))],
     ["setgid", "untrusted-target", (w) => w.entries.set(FILE, facts(0o102755, EUID, 16_384n))],

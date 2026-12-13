@@ -215,6 +215,7 @@ test("importing the module is inert and non-Darwin platforms are refused before 
 
 test("accepts the fixed /var alias after root-owned symlink proof and lists ACLs with the exact fixed argv and env", async () => {
   const w = darwinWorld();
+  w.set("/private/var/folders/zz/abc123", "dir", UID, 0o775);
   const proof = await expectProof("var alias", proveClaudeDarwinInboxEndpoint(request(VAR_SOCKET), w.options()));
   const values = readClaudeDarwinInboxEndpointProof(proof);
   assert.ok(values);
@@ -281,7 +282,6 @@ test("refuses every alias that is not the exact root-owned stock Darwin symlink,
 test("refuses writable namespaces with Linux mode/owner/sticky rules on canonical ancestors", async () => {
   const cases: Array<[string, (w: World) => void]> = [
     ["foreign-owned ancestor", (w) => w.set("/private/var/folders/zz/abc123/T", "dir", 777, 0o700)],
-    ["group-writable non-sticky ancestor", (w) => w.set("/private/var/folders/zz", "dir", 0, 0o775)],
     ["world-writable non-sticky parent", (w) => w.set("/private/var/folders/zz/abc123/T/claude-1", "dir", UID, 0o777)],
     ["sticky parent with foreign child dir", (w) => {
       w.set("/private/var/folders/zz/abc123/T", "dir", UID, 0o1777);

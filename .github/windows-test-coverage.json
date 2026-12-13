@@ -1350,11 +1350,12 @@
     },
     "tests/session-host-native-initial-prompt.test.ts": {
       "triage": "a",
-      "reason": "Three cases prove the fixture injects the temporary-directory resolver the host's os.tmpdir() actually reads (TEMP/TMP on Windows, TMPDIR on POSIX) and that a live or refusal-preserved owned root holds exactly the owned payload plus the documented Windows hard-link ownership pin, verified as exact entries with bigint device/inode equality on no-follow stats. The remaining POSIX symlink, mode-bit, and unsafe-parent cases skip on win32.",
+      "reason": "Four cases prove the fixture injects the temporary-directory resolver the host's os.tmpdir() actually reads (TEMP/TMP on Windows, TMPDIR on POSIX), that a live or refusal-preserved owned root holds exactly the owned payload plus the documented Windows hard-link ownership pin, verified as exact entries with bigint device/inode equality on no-follow stats, and that an awkward temporary parent stages under a native-legal component (spaces, a literal apostrophe, `$`, `;`, and flag-looking text; the literal double quote and backslash exist only in the POSIX spelling) with unambiguous JSON quoting and exact read-back. The remaining POSIX symlink, mode-bit, and unsafe-parent cases skip on win32.",
       "nativeCases": [
         "stages an exact >128KiB multiline Unicode flag-looking prompt and cleans up",
         "a moved-away root is unverifiable and preserved",
-        "a temporary parent replaced by another real directory holding the moved root is preserved"
+        "a temporary parent replaced by another real directory holding the moved root is preserved",
+        "spaces and quotes in the temporary parent are quoted unambiguously"
       ],
       "invocations": [
         {
@@ -1362,7 +1363,8 @@
           "filter": [
             "^stages an exact >128KiB multiline Unicode flag-looking prompt and cleans up$",
             "^a moved-away root is unverifiable and preserved$",
-            "^a temporary parent replaced by another real directory holding the moved root is preserved$"
+            "^a temporary parent replaced by another real directory holding the moved root is preserved$",
+            "^spaces and quotes in the temporary parent are quoted unambiguously$"
           ]
         }
       ]

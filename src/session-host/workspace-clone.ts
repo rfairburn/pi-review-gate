@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, resolve } from "node:path";
 import { runPromptProcess } from "../adapters/process";
+import { isWindowsRootRelative, resolveApplicationCommand } from "../application-command";
 import { expandUserPath } from "./profiles";
 import type { CloneFailureReason, WorkspaceClone } from "./workspace-creation";
 
@@ -30,10 +31,22 @@ export async function prepareWorkspaceClone(
     }
   }
   try {
+    // Never let the startup directory supply Git before workspace trust is established.
+    const windows = process.platform === "win32";
+    const pathKey = windows
+      ? Object.keys(env).sort().find(key => key.toUpperCase() === "PATH") ?? "Path"
+      : "PATH";
+    env[pathKey] = (env[pathKey] ?? "").split(delimiter)
+      .map(entry => windows ? entry.replace(/^"([^"]*)"$/u, "$1") : entry)
+      .filter(entry => isAbsolute(entry) && (!windows || !isWindowsRootRelative(entry)))
+      .join(delimiter);
+    const command = await resolveApplicationCommand(windows ? "git.exe" : "git", { PATH: env[pathKey] });
+    if (signal.aborted) return { ok: false, reason: "cancelled" };
+    if (!command) return { ok: false, reason: "git" };
     const result = await runPromptProcess({
-      command: "git",
+      command,
       args: ["clone", ...(branch ? ["--branch", branch] : []), "--", url, destination],
-      cwd: process.cwd(),
+      cwd: windows ? dirname(command) : process.cwd(),
       env,
       signal,
       timeoutMs: 300_000,

@@ -2,32 +2,44 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 
 import * as runner from "../src/adapters/process";
+import * as discovery from "../src/application-command";
 import { prepareWorkspaceClone } from "../src/session-host/workspace-clone";
 
 const url = "git@fixture.invalid:project.git";
 
-test("Git receives the exact destination and its exit code decides success", async t => {
+test("only absolute PATH entries supply Git and its exit code decides success at the exact destination", async t => {
   const root = mkdtempSync(join(tmpdir(), "direct-clone-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  const windows = process.platform === "win32";
+  const git = join(root, windows ? "git.exe" : "git");
+  writeFileSync(git, "", { mode: 0o755 });
+  const saved = process.env;
+  t.after(() => { process.env = saved; });
+  const pathKey = windows ? "Path" : "PATH";
+  process.env = { [pathKey]: ["", ".", "relative", windows ? `"${root}"` : root].join(delimiter) };
+  const lookup = t.mock.method(discovery, "resolveApplicationCommand");
   const workspace = join(root, "new folder");
   const controller = new AbortController();
   let calls = 0;
   t.mock.method(runner, "runPromptProcess", async (input: Parameters<typeof runner.runPromptProcess>[0]) => {
     calls++;
     assert.deepEqual(input.args, ["clone", "--branch", "feature/topic", "--", url, workspace]);
-    assert.equal(input.command, "git");
+    assert.equal(input.command, git);
+    assert.equal(input.cwd, windows ? root : process.cwd());
+    assert.equal(input.env?.[pathKey], root);
     assert.equal(input.signal, controller.signal);
     assert.equal(input.timeoutMs, 300_000);
     assert.equal(input.env?.GIT_TERMINAL_PROMPT, "0");
-    assert.deepEqual(readdirSync(root), []);
+    assert.deepEqual(readdirSync(root), [windows ? "git.exe" : "git"]);
     return { code: 0 };
   });
   const result = await prepareWorkspaceClone(workspace, { clone: { url, branch: "feature/topic" } }, controller.signal);
   assert.deepEqual(result, { ok: true, workspace });
+  assert.deepEqual(lookup.mock.calls[0].arguments[1], { PATH: root });
   assert.equal(calls, 1);
 });
 

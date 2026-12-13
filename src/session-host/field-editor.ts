@@ -266,7 +266,6 @@ export class SessionHostTextField {
   private readonly options: SessionHostFieldOptions;
   private readonly actionBindings: Required<NonNullable<SessionHostFieldOptions["actionBindings"]>>;
   private readonly liveKeybindings?: SessionHostFieldKeybindings;
-  private readonly restoreKeybindings?: () => void;
   private readonly maxNameBytes: number;
   /** Effective UTF-8-byte bound of a generic `text` field; unused by other kinds. */
   private readonly maxTextBytes: number;
@@ -353,9 +352,6 @@ export class SessionHostTextField {
       externalEditor: options.actionBindings?.externalEditor ?? EXTERNAL_EDITOR_ACTION,
     };
     this.liveKeybindings = options.keybindings ?? getKeybindings();
-    this.restoreKeybindings = options.keybindings === undefined
-      ? undefined
-      : installLiveKeybindings(options.keybindings);
 
     const port = new FieldTerminalPort();
     this.tui = new SessionHostFieldTUI(port, () => {
@@ -389,7 +385,6 @@ export class SessionHostTextField {
     } catch (error) {
       this.suppressNativeChange = false;
       this.tui.close();
-      this.restoreKeybindings?.();
       throw error;
     }
   }
@@ -428,16 +423,8 @@ export class SessionHostTextField {
     // them normalized exactly as the native Editor stores them before the
     // comparison, the limit check, and the Editor write, so an ordinary
     // editor result is applied rather than silently refused.
-    const input = normalizeFieldInput(this.options.kind, this.multiline, text);
-    const safe = sanitizeForKind(this.options.kind, this.multiline, input);
-    if (safe !== input) {
-      this.reject("unsafe-text");
-      return false;
-    }
-    if (!this.isWithinLimit(this.options.kind, input)) {
-      this.reject("text-limit");
-      return false;
-    }
+    const input = this.safeInput(text);
+    if (input === undefined || !this.withinLimitOrReject(input)) return false;
     const changed = this.expandedEditorText() !== input;
     this.suppressNativeChange = true;
     try {
@@ -456,6 +443,36 @@ export class SessionHostTextField {
     }
     this.invalidate();
     return true;
+  }
+
+  /**
+   * Inserts single-line text at the caret LITERALLY, bypassing the pinned
+   * native editor's large-paste marker (#857 review): a Git clone field must
+   * show exactly the pasted bytes or not accept them — a `[paste #…]` marker
+   * would let a host certify text the operator never saw. The combined value
+   * passes the same normalization, sanitization, and limit rejection as
+   * {@link setText}; a refused insertion leaves the value unchanged. The
+   * Editor's own insert keeps the caret after the text and records one undo.
+   */
+  insertLiteralText(text: string): boolean {
+    if (this.disposed || this.settled || this.multiline
+      || typeof text !== "string" || text.length === 0) return false;
+    const input = this.safeInput(text);
+    if (input === undefined) return false;
+    // An old paste marker would make the preflight and the insertion speak
+    // different texts, so refuse rather than guess.
+    const current = this.editor.getText();
+    if (current !== this.expandedEditorText()) {
+      this.reject("unsafe-text");
+      return false;
+    }
+    const cursor = this.editor.getCursor();
+    const at = cursor.line === 0 ? Math.max(0, Math.min(current.length, cursor.col)) : current.length;
+    const combined = current.slice(0, at) + input + current.slice(at);
+    if (!this.withinLimitOrReject(combined)) return false;
+    this.editor.insertTextAtCursor(input);
+    this.invalidate();
+    return this.editor.getText() === combined;
   }
 
   /** Route one key/paste packet to the real Editor, with app-level actions handled explicitly. */
@@ -633,7 +650,6 @@ export class SessionHostTextField {
     this.pendingCompletion = undefined;
     this.activeCompletion = undefined;
     this.tui.close();
-    this.restoreKeybindings?.();
   }
 
   private feedOutsidePaste(data: string): void {
@@ -761,8 +777,19 @@ export class SessionHostTextField {
     if (forceNativeAction === undefined && !data.includes(BRACKETED_PASTE_START) && !this.preflightInput(data)) return;
     const previousStoredText = this.editor.getText();
     this.advanceNativeJumpState(data, forceNativeAction);
-    if (forceNativeAction) this.handleEditorInputAs(data, forceNativeAction);
-    else this.editor.handleInput(data);
+    // The pinned Editor reads the process-global keybinding manager, so the
+    // field's own manager is installed only for this one synchronous call and
+    // restored after it: a form holding several fields (#857) never leaves one
+    // field's manager in place for a sibling or after disposal.
+    const restore = this.options.keybindings === undefined
+      ? undefined
+      : installLiveKeybindings(this.options.keybindings);
+    try {
+      if (forceNativeAction) this.handleEditorInputAs(data, forceNativeAction);
+      else this.editor.handleInput(data);
+    } finally {
+      restore?.();
+    }
     this.reconcileEditorChange(previousStoredText);
     if (this.editor.getText() === this.acceptedStoredText && this.expandedEditorText() === this.acceptedText) {
       this.acceptedCursor = this.editor.getCursor();
@@ -1095,6 +1122,20 @@ export class SessionHostTextField {
 
   private expandedEditorText(): string {
     return this.editor.getExpandedText();
+  }
+
+  /** Normalize text exactly as the native Editor stores it, or reject it as unsafe. */
+  private safeInput(text: string): string | undefined {
+    const input = normalizeFieldInput(this.options.kind, this.multiline, text);
+    if (sanitizeForKind(this.options.kind, this.multiline, input) === input) return input;
+    this.reject("unsafe-text");
+    return undefined;
+  }
+
+  private withinLimitOrReject(value: string): boolean {
+    if (this.isWithinLimit(this.options.kind, value)) return true;
+    this.reject("text-limit");
+    return false;
   }
 
   private isWithinLimit(kind: FieldKind, value: string): boolean {

@@ -65,15 +65,30 @@ import {
   type RuntimePin,
   type SessionRecord,
 } from "./session-host-native-main-harness";
+import {
+  NEW_FORM_LABEL_COLUMNS,
+  NEW_FORM_PATH_LABEL,
+  NEW_FORM_PATH_PREFIX,
+} from "./session-host-native-windows-contracts";
+import {
+  NEW_FORM_PATH_FOOTER,
+  NEW_FORM_SELECTOR_FOOTER,
+  newFormFooterCloses,
+  newFormPathEditorAt as newFormPathEditor,
+} from "./session-host-native-new-form-witness";
 
 export { TEST_TIMEOUT_MS, EVENT_TIMEOUT_MS, OwnedPidExitWatcher };
 export type { CandidatePackage, NativePtyHandle, NativePtyModule, RuntimePin, SessionRecord };
 
+// The shared native Main outer width, pinned by the suites that use this harness.
+export const OUTER_COLS = 160;
 // Wide enough for the longest socket-safe fixture path: the broker-socket budget
 // caps the configured temporary root at 67 bytes, so the deepest owned workspace
 // plus the provider's quoted completion is 111 columns, which is exactly what
-// the field's one labelled body row has at this outer width.
-export const OUTER_COLS = 160;
+// the field's one labelled body row has at this outer width (the pane minus the
+// New form's 17-column label column, #857). Only the Saved Main scenario, which
+// completes that deepest path, opts into it through `outerCols`.
+export const SAVED_MAIN_OUTER_COLS = 164;
 export const OUTER_ROWS = 50;
 export const OUTER_RESTORATION_BASELINE = "PRG-SAVED-MAIN";
 export const OBSERVER_FIXTURE = join(process.cwd(), "tests", "fixtures", "session-host-main-observer.cjs");
@@ -309,6 +324,8 @@ export interface JournalSnapshot {
 
 export interface SavedMainStartOptions {
   readonly ptyModule: NativePtyModule;
+  /** Outer terminal width; absent keeps the shared `OUTER_COLS`. */
+  readonly outerCols?: number;
   readonly scratchRoot: string;
   /** Distinct per-host artifact namespace when one fixture agent root is reopened. */
   readonly runLabel?: string;
@@ -348,15 +365,19 @@ function readJsonl<T>(path: string): T[] {
   return output;
 }
 
+/**
+ * The New form's Path value: the complete bordered Editor body beside the
+ * focused Path label in the form pane, rejoined across wrapped rows, or nothing
+ * when no complete labelled Editor box is drawn.
+ */
 function workspaceFieldValue(text: string): string | undefined {
-  const marker = "> Workspace:";
-  const rows = text.split("\n");
-  const index = rows.findIndex((line) => line.includes(marker));
-  if (index < 0) return undefined;
-  const start = rows[index]!.indexOf(marker) + marker.length + 1;
-  // The label sits beside the editable content row, so the value is read from
-  // the labelled row itself rather than the Editor's rule above it.
-  return rows[index]!.slice(start).trim();
+  const pane = rightPaneText(text).split("\n");
+  for (let row = 1; row < pane.length; row += 1) {
+    if (!pane[row]!.startsWith(NEW_FORM_PATH_PREFIX)) continue;
+    const editor = newFormPathEditor(pane, row - 1, true);
+    if (editor !== undefined) return editor.value.trim();
+  }
+  return undefined;
 }
 
 /**
@@ -502,6 +523,7 @@ export class SavedMainDriver {
     readonly controlReceipt: { readonly dev: bigint; readonly ino: bigint };
     readonly observerWatcher: FSWatcher;
     readonly ptyWatcher: FSWatcher;
+    readonly outerCols: number;
   }) {
     this.pty = options.pty;
     this.observerFile = options.observerFile;
@@ -512,7 +534,7 @@ export class SavedMainDriver {
     this.stateRoot = options.stateRoot;
     this.observerWatcher = options.observerWatcher;
     this.ptyWatcher = options.ptyWatcher;
-    this.surface = new TerminalSurface(OUTER_COLS, OUTER_ROWS, {
+    this.surface = new TerminalSurface(options.outerCols, OUTER_ROWS, {
       onReply: (reply) => {
         this.replyLog.push(reply);
         try { this.pty.write(reply); } catch { /* the exact owned outer PTY may already have exited */ }
@@ -647,7 +669,7 @@ export class SavedMainDriver {
       options.onSpawnAttempt?.();
       pty = options.ptyModule.spawn(process.execPath, [RUNNER_FIXTURE], {
         name: "xterm-256color",
-        cols: OUTER_COLS,
+        cols: options.outerCols ?? OUTER_COLS,
         rows: OUTER_ROWS,
         cwd: process.cwd(),
         env: hostEnv,
@@ -671,6 +693,7 @@ export class SavedMainDriver {
         controlReceipt,
         observerWatcher,
         ptyWatcher,
+        outerCols: options.outerCols ?? OUTER_COLS,
       });
     } catch (error) {
       closeAcquiredWatchers(createdWatchers,
@@ -1254,117 +1277,81 @@ export function assertNoForbiddenSessionArgs(args: readonly string[]): void {
 }
 
 const NEW_FORM_PANE_HEADER = "New session";
-/** The fixed New-form Host line with the default Local destination, unfocused and focused. */
-const NEW_FORM_LOCAL_HOST_ROWS = new Set(["Host: [ Local ]", "> Host: [ Local ]"]);
 /**
- * The New form's Provider line drawn completely as its default: the unfocused
- * marker beside the default Pi choice. A focused control, another provider, a
- * clipped or truncated value, or any other Provider-shaped caption is never
- * this drawn default, so only this exact row may occupy the optional row.
+ * One New-form selector row exactly as the form draws a short value (#857): the
+ * focus marker and label padded to the shared value column, then the value
+ * padded inside its 30-column bracketed choice.
  */
-const NEW_FORM_DEFAULT_PI_PROVIDER_ROW = "Provider: [ Pi ]";
-/**
- * A right-pane row drawn as the New form's own Provider control: the optional
- * focus marker followed by the Provider label. The labelled Workspace row never
- * matches, so a draft whose text merely mentions a provider stays untouched.
- */
-const PROVIDER_CONTROL_ROW = /^(?:>\s*)?Provider:/u;
-const WORKSPACE_FIELD_LABEL = "> Workspace:";
-/**
- * The New form's workspace-creation checkbox drawn completely as its default
- * (#493): unfocused and unchecked. Every New form opens with it off, so a checked,
- * focused, clipped, truncated, or "unsupported" spelling is never this drawn
- * default and never evidence of a freshly opened form.
- */
-const NEW_FORM_DEFAULT_CREATE_WORKSPACE_ROW = "[ ] Create missing workspace directory";
-/**
- * A right-pane row drawn as the New form's own checkbox control: the optional
- * focus marker, a drawn box, and the checkbox caption. The labelled Workspace row
- * never matches, so a draft that merely mentions the caption stays body content.
- */
-const CREATE_WORKSPACE_CONTROL_ROW = /^(?:>\s*)?\[[^\]]*\]?\s*Create missing/u;
-/**
- * The rows that may legitimately sit directly below the Editor's bottom rule when
- * the form drew NO checkbox because the pane had no row to spare for it: the
- * footer's own first hint row, or a bounded notice/status row. A blank or any
- * other row there is a partial paint, never the completed form.
- */
-const NEW_FORM_FOOTER_FIRST_HINT = "enter create";
-/** Below this a run of `─` is a transcript divider or decoration, not the field's own border. */
-const MIN_NATIVE_EDITOR_RULE_COLUMNS = 20;
-
-/**
- * One native Editor border row: the gutter above the field label stays blank and
- * the row is a pure `─` run from the field's value column on. Returns the rule's
- * visible width, or undefined when the row is absent, blank, or not a rule.
- */
-function nativeEditorRuleWidth(row: string | undefined, valueColumn: number): number | undefined {
-  if (row === undefined || valueColumn < 1) return undefined;
-  if (row.slice(0, valueColumn).trim() !== "") return undefined;
-  const rule = row.slice(valueColumn).trimEnd();
-  if (rule.length < MIN_NATIVE_EDITOR_RULE_COLUMNS || !/^─+$/.test(rule)) return undefined;
-  return rule.length;
+function newFormSelectorRow(label: string, value: string, focused: boolean): string {
+  return `${`${focused ? ">" : " "} ${label}`.padEnd(NEW_FORM_LABEL_COLUMNS)}[ ${value.padEnd(26)} ]`;
 }
-
+/** The New form's Host selector with the default Local destination, mapped to whether it owns focus. */
+const NEW_FORM_LOCAL_HOST_ROWS = new Map([
+  [newFormSelectorRow("Host", "Local", false), false],
+  [newFormSelectorRow("Host", "Local", true), true],
+]);
+/**
+ * The New form's Provider selector drawn completely as its default: unfocused
+ * beside the default Pi choice. A focused control, another provider, a clipped
+ * or truncated value, or any other Provider-shaped caption is never this drawn
+ * default, so only this exact row may occupy the optional row.
+ */
+const NEW_FORM_DEFAULT_PI_PROVIDER_ROW = newFormSelectorRow("Provider", "Pi", false);
+/**
+ * The New form's Workspace selector drawn completely as its default (#857):
+ * unfocused on "Use existing directory". Every New form opens on it, so another
+ * mode, an "(unsupported here)" intent, or a focused, clipped, or truncated
+ * spelling is never evidence of a freshly opened form.
+ */
+const NEW_FORM_DEFAULT_WORKSPACE_ROW = newFormSelectorRow("Workspace", "Use existing directory", false);
+/**
+ * A right-pane row drawn as one of the New form's own selector controls: the
+ * focus marker column, then the label at the pane's left edge. A Path body or
+ * continuation row starts at the value column, so a draft that merely mentions
+ * a label never matches.
+ */
+const PROVIDER_CONTROL_ROW = /^[> ] Provider(?: |$)/u;
+const WORKSPACE_CONTROL_ROW = /^[> ] Workspace(?: |$)/u;
 /**
  * Positive witness for the completed Local New form exactly as the native host
- * draws it in the right-hand form pane:
+ * draws it in the right-hand form pane (#857):
  *
  *   New session
- *     Host: [ Local ]
- *     Provider: [ Pi ]          optional: drawn only when this host offers a
- *                               provider and the pane has the row to spare
- *                ────────────   Editor top rule (blank gutter above the label)
- *   > Workspace: <draft>        the Editor's own labelled content row
- *                ────────────   Editor bottom rule, same width
- *     [ ] Create missing workspace directory
- *                               default-off checkbox (#493), drawn directly
- *                               below the Editor whenever the pane has the row
+ *                                 optional spacer (with the one below)
+ *     Host           [ Local                      ]
+ *     Provider       [ Pi                         ]   optional: offered providers
+ *     Workspace      [ Use existing directory     ]   required for wide Local
+ *                                 optional spacer
+ *                    ────────────   Editor top rule (blank gutter left of it)
+ *   > Path           <draft>        the Editor's own labelled body row
+ *                    ────────────   Editor bottom rule, same width
+ *                                   blank rows (or a `!` notice)
+ *    Tab complete · Shift+Tab previous · Enter create · Esc cancel
  *
- * The Provider line sits between the Host line and the workspace field, so the
- * drawn order is Header, Host, Provider, Workspace; the legacy layout with no
- * Provider line — a host that offers none, or a pane with no row to spare —
- * keeps its Header, Host, Workspace geometry and stays accepted.
- *
- * The form draws at most one Provider control, so the whole form pane is
- * surveyed, not just the one optional slot: zero Provider rows is the legacy
- * layout, and one is usable only in its drawn slot with the complete unfocused
- * default value. A second Provider row, one below the Editor's bottom border,
- * or one in place of the drawn default — focused, another provider, clipped —
- * rejects the frame instead of matching around a stale or duplicated control.
- *
- * The checkbox is surveyed the same way: at most one checkbox control row, and
- * one is usable only directly below the Editor's bottom rule with the complete
- * unfocused, unchecked default. A Local form always shows it, so when none is
- * drawn the row below the bottom rule must be one the pane legitimately puts
- * there when it had no row to spare (the footer's first hint row or a notice
- * row); a blank or other row there is the checkbox row not yet painted.
+ * The drawn order is Header, Host, Provider, Workspace, Path. The form draws at
+ * most one Provider and one Workspace selector, so the whole form pane is
+ * surveyed, not just the optional slots: each is usable only in its drawn slot
+ * with its complete unfocused default value. A second selector, one below the
+ * Editor, or one in place of the drawn default — focused, another value,
+ * clipped — rejects the frame instead of matching around a stale or duplicated
+ * control. Exactly one row owns focus: the Path field, or the Host selector with
+ * the selector footer.
  *
  * Every actual New-open wait uses this so a partial incremental paint — header,
  * Host line, top rule and labelled row with the bottom rule not yet written, or
- * the bottom rule written and the checkbox row not yet — is never mistaken for
- * the open form. A left-roster caption, a lone label, an
- * open completion menu, a Main-transcript rule, or the Main transcript itself
- * are never evidence. The body is deliberately not required to be empty: New
- * retains its Local workspace draft across reopens, and the caller decides what
- * the body must contain.
+ * the bottom rule written and the footer not yet — is never mistaken for the
+ * open form. A left-roster caption, a lone label, an open completion menu, a
+ * Main-transcript rule, or the Main transcript itself are never evidence. The
+ * body is deliberately not required to be empty: New retains its Local
+ * workspace draft across reopens, and the caller decides what the body must
+ * contain.
  */
 export function isCompleteLocalNewFormFrame(text: string): boolean {
   const pane = rightPaneText(text).split("\n");
   const controls = surveyLocalNewFormControls(pane);
   if (controls === undefined) return false;
-  const { checkboxRow } = controls;
-  return localNewFormEditorCandidates(pane, controls.providerRow).some(({ fieldTopRow }) => {
-    if (checkboxRow !== undefined) {
-      // The pane's single checkbox control, in its drawn slot directly below the
-      // Editor, with the complete unfocused default-off value.
-      return checkboxRow.index === fieldTopRow + 3 && checkboxRow.row === NEW_FORM_DEFAULT_CREATE_WORKSPACE_ROW;
-    }
-    // No checkbox drawn: only the layout that had no row to spare for it, whose
-    // next drawn row is the footer's first hint row or a notice/status row.
-    const next = pane[fieldTopRow + 3]?.trim() ?? "";
-    return next.startsWith(NEW_FORM_FOOTER_FIRST_HINT) || next.startsWith("!");
-  });
+  return localNewFormEditorCandidates(pane, controls).some(({ bottomRow, hostFocused }) =>
+    newFormFooterCloses(pane, bottomRow + 1, hostFocused ? NEW_FORM_SELECTOR_FOOTER : NEW_FORM_PATH_FOOTER));
 }
 
 interface SurveyedPaneRow {
@@ -1372,65 +1359,70 @@ interface SurveyedPaneRow {
   readonly index: number;
 }
 
+interface LocalNewFormControls {
+  readonly providerRow?: SurveyedPaneRow;
+  readonly workspaceRow: SurveyedPaneRow;
+}
+
 /**
- * The single Provider and checkbox control rows the form pane draws, in drawn
- * order, or undefined when either control is drawn more than once.
+ * The single Provider and Workspace selector rows the form pane draws, or
+ * undefined when Workspace is missing or either control is duplicated. A Local
+ * host always offers directory creation and the wide pane has room for the
+ * selector, so its absence is never an alternate layout.
  */
-function surveyLocalNewFormControls(pane: readonly string[]):
-  { readonly providerRow?: SurveyedPaneRow; readonly checkboxRow?: SurveyedPaneRow } | undefined {
-  const rows = pane.map((row, index) => ({ row: row.trim(), index }));
-  // Every Provider control row the form pane actually draws, in drawn order.
+function surveyLocalNewFormControls(pane: readonly string[]): LocalNewFormControls | undefined {
+  const rows = pane.map((row, index) => ({ row: row.trimEnd(), index }));
   const providerRows = rows.filter((entry) => PROVIDER_CONTROL_ROW.test(entry.row));
-  if (providerRows.length > 1) return undefined;
-  // Every workspace-creation checkbox row the form pane draws, in drawn order.
-  const checkboxRows = rows.filter((entry) => CREATE_WORKSPACE_CONTROL_ROW.test(entry.row));
-  if (checkboxRows.length > 1) return undefined;
-  return { providerRow: providerRows[0], checkboxRow: checkboxRows[0] };
+  const workspaceRows = rows.filter((entry) => WORKSPACE_CONTROL_ROW.test(entry.row));
+  if (providerRows.length > 1 || workspaceRows.length !== 1) return undefined;
+  return { providerRow: providerRows[0], workspaceRow: workspaceRows[0]! };
 }
 
 interface LocalNewFormEditorGeometry {
-  /** Pane row of the Editor's top rule; the labelled body and bottom rule follow it. */
-  readonly fieldTopRow: number;
-  /** Pane column where the Editor's own content (and anything it renders) begins. */
-  readonly valueColumn: number;
+  /** Pane row of the Path Editor's bottom rule; whatever follows is left to the caller. */
+  readonly bottomRow: number;
+  /** The Path body rejoined without the renderer's right padding. */
+  readonly value: string;
+  /** True when the Host selector, not the Path field, owns the form's focus. */
+  readonly hostFocused: boolean;
 }
 
 /**
- * Every drawn Local New-form header whose Host line, optional default Provider
- * line, and complete equal-width bordered Workspace Editor sit in their drawn
- * slots. What follows the Editor's bottom rule is left to the caller.
+ * Every drawn Local New-form header whose Host selector, optional default
+ * Provider and Workspace selectors, optional spacer pair, and complete
+ * equal-width bordered Path Editor sit in their drawn slots.
  */
 function localNewFormEditorCandidates(
   pane: readonly string[],
-  providerRow: SurveyedPaneRow | undefined,
+  controls: LocalNewFormControls,
 ): LocalNewFormEditorGeometry[] {
   const candidates: LocalNewFormEditorGeometry[] = [];
+  const optional = [
+    [controls.providerRow, NEW_FORM_DEFAULT_PI_PROVIDER_ROW],
+    [controls.workspaceRow, NEW_FORM_DEFAULT_WORKSPACE_ROW],
+  ] as const;
   for (let header = 0; header < pane.length; header += 1) {
-    const headerRow: string | undefined = pane[header];
-    if (headerRow?.trim() !== NEW_FORM_PANE_HEADER) continue;
-    const hostRow: string | undefined = pane[header + 1];
-    if (hostRow === undefined || !NEW_FORM_LOCAL_HOST_ROWS.has(hostRow.trim())) continue;
-    // No Provider row is the legacy layout and the Editor block sits directly
-    // below the Host line. A drawn Provider row shifts that block down by its
-    // one row only when it is the pane's single Provider control, sits in its
-    // drawn slot directly below Host, and carries the complete unfocused
-    // default; anywhere else, or in any other spelling, this form never matches.
-    if (providerRow !== undefined) {
-      if (providerRow.index !== header + 2) continue;
-      if (providerRow.row !== NEW_FORM_DEFAULT_PI_PROVIDER_ROW) continue;
+    if (pane[header]?.trim() !== NEW_FORM_PANE_HEADER) continue;
+    let row = header + 1;
+    // The form spends its two spacer rows together or not at all.
+    const spacing = pane[row]?.trim() === "";
+    if (spacing) row += 1;
+    const hostFocused = NEW_FORM_LOCAL_HOST_ROWS.get(pane[row]?.trimEnd() ?? "");
+    if (hostFocused === undefined) continue;
+    row += 1;
+    let slotted = true;
+    for (const [drawn, expected] of optional) {
+      if (drawn === undefined) continue;
+      if (drawn.index !== row || drawn.row !== expected) slotted = false;
+      row += 1;
     }
-    const fieldTopRow = providerRow === undefined ? header + 2 : header + 3;
-    const labelledRow: string | undefined = pane[fieldTopRow + 1];
-    if (labelledRow === undefined) continue;
-    const label = labelledRow.indexOf(WORKSPACE_FIELD_LABEL);
-    // The labelled row is the editable body row: the label plus its one-space
-    // gutter must be drawn so a real (possibly empty) content region follows.
-    if (label < 0 || labelledRow[label + WORKSPACE_FIELD_LABEL.length] !== " ") continue;
-    const valueColumn = label + WORKSPACE_FIELD_LABEL.length + 1;
-    const top = nativeEditorRuleWidth(pane[fieldTopRow], valueColumn);
-    const bottom = nativeEditorRuleWidth(pane[fieldTopRow + 2], valueColumn);
-    if (top === undefined || top !== bottom) continue;
-    candidates.push({ fieldTopRow, valueColumn });
+    if (!slotted) continue;
+    if (spacing) {
+      if (pane[row]?.trim() !== "") continue;
+      row += 1;
+    }
+    const editor = newFormPathEditor(pane, row, !hostFocused);
+    if (editor !== undefined) candidates.push({ ...editor, hostFocused });
   }
   return candidates;
 }
@@ -1442,7 +1434,7 @@ export function workspaceOnlyNewFrame(text: string): boolean {
 
 /** The exact native workspace autocomplete state a completion wait expects. */
 export interface NewFormWorkspaceCompletion {
-  /** The literal Workspace draft typed through the native Editor, drawn exactly as its body. */
+  /** The literal Path draft typed through the native Editor, drawn exactly as its body. */
   readonly draft: string;
   /**
    * The one suggestion the filesystem provider must draw, selected: the owned
@@ -1457,28 +1449,28 @@ const NATIVE_COMPLETION_SELECTED_MARKER = "→ ";
 /**
  * Positive witness for the Local New form while the native Editor shows its
  * filesystem completion for one expected owned folder, exactly as the host draws
- * it: the form places the checkbox after the Editor's ENTIRE native render, and
- * the pinned SDK Editor renders its open completion list below its own bottom
- * rule, indented to the Editor's content column like every other Editor row:
+ * it: the pinned SDK Editor renders its open completion list below its own
+ * bottom rule, indented to the Editor's value column like every other Editor
+ * row, and the form's footer still closes the pane:
  *
  *   New session
- *     Host: [ Local ]
- *     Provider: [ Pi ]          optional, in its drawn slot (as the New-open witness)
- *                ────────────   Editor top rule
- *   > Workspace: <draft>        the exact typed draft as the Editor body
- *                ────────────   Editor bottom rule, same width
- *                → <folder>/    the single selected suggestion at the content column
- *     [ ] Create missing workspace directory
- *                               default-off checkbox directly below the list
+ *     Host           [ Local                      ]
+ *     Provider / Workspace selectors, optional, in their drawn slots
+ *                    ────────────   Editor top rule
+ *   > Path           <draft>        the exact typed draft as the Editor body
+ *                    ────────────   Editor bottom rule, same width
+ *                    → <folder>/    the single selected suggestion at the value column
+ *                                   blank rows
+ *    Tab complete · Shift+Tab previous · Enter create · Esc cancel
  *
  * This is deliberately separate from the New-open witness, which keeps rejecting
  * an open completion menu. It is bound to one exact expectation: the draft body,
  * one selected suggestion row whose value is exactly the expected folder
- * basename plus slash at the Editor's content column, and the checkbox in the
- * one row after it. The fixture workspace has exactly one matching folder, so a
- * second, partial, stale, or unrelated suggestion row, a scroll or no-match row,
- * a suggestion drawn anywhere else (including the left roster), a missing or
- * misplaced checkbox, or a checked/focused/clipped checkbox never qualifies.
+ * basename plus slash at the Editor's value column directly below the bottom
+ * rule, and nothing but blank rows before the Path footer. The fixture workspace
+ * has exactly one matching folder, so a second, partial, stale, or unrelated
+ * suggestion row, a scroll or no-match row, a suggestion drawn anywhere else
+ * (including the left roster), or a missing footer never qualifies.
  */
 export function isLocalNewFormWorkspaceCompletionFrame(text: string, expected: NewFormWorkspaceCompletion): boolean {
   const { draft, suggestion } = expected;
@@ -1491,19 +1483,18 @@ export function isLocalNewFormWorkspaceCompletionFrame(text: string, expected: N
   const pane = rightPaneText(text).split("\n");
   const controls = surveyLocalNewFormControls(pane);
   if (controls === undefined) return false;
-  const { checkboxRow } = controls;
-  if (checkboxRow === undefined || checkboxRow.row !== NEW_FORM_DEFAULT_CREATE_WORKSPACE_ROW) return false;
   // The pane draws exactly one completion-list row at all, and the expected
   // suggestion exactly once: no duplicated, stale, or second list survives.
   if (pane.filter((row) => row.includes(NATIVE_COMPLETION_SELECTED_MARKER.trim())).length !== 1) return false;
   if (pane.filter((row) => row.includes(suggestion)).length !== 1) return false;
-  return localNewFormEditorCandidates(pane, controls.providerRow).some(({ fieldTopRow, valueColumn }) => {
-    const labelledRow = pane[fieldTopRow + 1]!;
-    if (labelledRow.slice(valueColumn).trimEnd() !== draft) return false;
-    const completionRow = pane[fieldTopRow + 3];
-    if (completionRow === undefined || completionRow.slice(0, valueColumn).trim() !== "") return false;
-    if (completionRow.slice(valueColumn).trimEnd() !== `${NATIVE_COMPLETION_SELECTED_MARKER}${suggestion}`) return false;
-    return checkboxRow.index === fieldTopRow + 4;
+  return localNewFormEditorCandidates(pane, controls).some(({ bottomRow, value, hostFocused }) => {
+    if (hostFocused || value !== draft) return false;
+    const completionRow = pane[bottomRow + 1];
+    if (completionRow === undefined || completionRow.slice(0, NEW_FORM_LABEL_COLUMNS).trim() !== "") return false;
+    if (completionRow.slice(NEW_FORM_LABEL_COLUMNS).trimEnd() !== `${NATIVE_COMPLETION_SELECTED_MARKER}${suggestion}`) {
+      return false;
+    }
+    return newFormFooterCloses(pane, bottomRow + 2, NEW_FORM_PATH_FOOTER);
   });
 }
 
@@ -1514,7 +1505,7 @@ export function workspaceOnlyNewCompletionFrame(text: string, expected: NewFormW
 }
 
 export function isEmptyWorkspaceField(text: string): boolean {
-  return nativeFormFieldIsEmpty(text, "> Workspace:");
+  return nativeFormFieldIsEmpty(text, NEW_FORM_PATH_LABEL);
 }
 
 export function getWorkspaceFieldValue(text: string): string | undefined {

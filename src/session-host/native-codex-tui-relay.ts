@@ -235,6 +235,7 @@ import { isUtf8 } from "node:buffer";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import net from "node:net";
 import { isRecord } from "../record-guard";
+import { redactSessionSpawnToolInput, SESSION_SPAWN_WITHHELD_CLONE } from "./spawn-evidence";
 import type { OwnedCodexBackendReady, OwnedCodexTuiConnection } from "./native-codex-backend";
 
 /* ------------------------------------------------------------------ bounds */
@@ -1697,13 +1698,23 @@ class CaptureReader {
   }
 
   /** Pi projects object arguments only. An absent member is not an omission. */
-  toolArguments(value: unknown): NativeCodexTuiRelayBoundedValue {
+  toolArguments(value: unknown, toolName: unknown): NativeCodexTuiRelayBoundedValue {
     if (value === undefined) return null;
     if (!isRecord(value)) {
       this.truncated = true;
       return undefined;
     }
-    return this.#value(value, 0);
+    // #857: a SessionSpawn clone request and its destination are withheld BEFORE
+    // the generic bounds run, so an overlong malformed creation field can never
+    // be dropped while the destination is kept. The marker always survives.
+    const safe = redactSessionSpawnToolInput(toolName, value);
+    const bounded = this.#value(safe, 0);
+    if (safe === value) return bounded;
+    this.truncated = true;
+    return {
+      ...(isRecord(bounded) ? bounded as Record<string, NativeCodexTuiRelayJsonValue> : {}),
+      createWorkspace: SESSION_SPAWN_WITHHELD_CLONE,
+    };
   }
 
   /** A bounded JSON subtree. Anything outside the bounds becomes `undefined`. */
@@ -1979,7 +1990,7 @@ function readRootItemPayload(
       server: reqName(rawItem.server),
       tool: reqName(rawItem.tool),
       status: reqStatus(rawItem.status),
-      arguments: reader.toolArguments(rawItem.arguments),
+      arguments: reader.toolArguments(rawItem.arguments, rawItem.tool),
       // CLOSED projections. The provider's MCP result is `{ content: JsonValue[],
       // structuredContent: JsonValue | null, _meta: JsonValue | null }` and its
       // error is `{ message }`: the arbitrary JSON members are never read, and a
@@ -2025,7 +2036,7 @@ function readRootItemPayload(
       tool: reqName(rawItem.tool),
       status: reqStatus(rawItem.status),
       success: resultSide(() => reader.boolean(rawItem.success)),
-      arguments: reader.toolArguments(rawItem.arguments),
+      arguments: reader.toolArguments(rawItem.arguments, rawItem.tool),
       // CLOSED projection of `contentItems`: the pinned element union is
       // `inputText | inputImage | inputAudio`, and only text is copied. Image and
       // audio references are opaque pointers, so they are counted, not carried.

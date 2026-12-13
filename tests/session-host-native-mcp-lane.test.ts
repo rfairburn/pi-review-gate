@@ -1149,6 +1149,47 @@ test("stdio -> relay -> real broker -> endpoint forwards only validated operatio
   assert.equal(JSON.stringify(client.frames).includes(registration.bootstrap.token), false);
 });
 
+for (const backend of ["codex", "claude"] as const) {
+  test(`#857 ${backend} bootstrap selects the relay deadline for ordinary and clone calls`, posixBootstrap, async (t) => {
+    const broker = await makeBroker();
+    const endpoint = new RecordingEndpoint();
+    endpoint.hold = true;
+    const registration = broker.registerNativeMcpSource(INSTANCE_A, backend, endpoint);
+    const client = new StdioClient();
+    const relay = startRelay(writeBootstrapFile(registration.bootstrap), client);
+    try {
+      const { session } = await relay.started;
+      await client.initialize();
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      try {
+        for (const [id, createWorkspace] of [true, { clone: { url: "https://example.org/sample.git" } }].entries()) {
+          client.send({ jsonrpc: "2.0", id: id + 1, method: "tools/call", params: {
+            name: "SessionSpawn", arguments: { title: "test", prompt: "hello", workspace: "/dst", createWorkspace },
+          } });
+        }
+        assert.equal(session.inFlightCount, 2);
+        t.mock.timers.tick(60_000);
+      } finally {
+        t.mock.timers.reset();
+      }
+      // A later request on the same socket proves the broker has processed
+      // both calls and any cancellation sent at the deadline.
+      client.send({ jsonrpc: "2.0", id: 3, method: "tools/list" });
+      assert.deepEqual((await client.response(3)).result, { tools: TOOLS });
+      assert.deepEqual(endpoint.calls.map((call) => call.signal.aborted), [backend === "codex", false]);
+      for (const call of endpoint.held) call.resolve({ content: [{ type: "text", text: "done" }] });
+      await waitFor(() => session.inFlightCount === 0, "both owner calls settled");
+      if (backend === "codex") assert.match((await client.response(1)).error.message, /unknown/);
+      else assert.equal((await client.response(1)).result.content[0].text, "done");
+      assert.equal((await client.response(2)).result.content[0].text, "done");
+    } finally {
+      for (const call of endpoint.held) call.resolve(undefined);
+      client.input.end();
+      await relay.outcome;
+    }
+  });
+}
+
 test("MCP cancellation crosses as one cancel; stdin end aborts in-flight work at the owner", posixBootstrap, async () => {
   const broker = await makeBroker();
   const endpoint = new RecordingEndpoint();

@@ -1,16 +1,16 @@
 /**
  * Test-only POSITIVE witnesses for one real keystroke in the real New form's
- * Workspace field (issue #277 native Main host acceptance).
+ * Path field (issue #277 native Main host acceptance; #857 form layout).
  *
  * `MainPtyDriver.createNativeSession` and the native CLI Main scenario press one
- * Enter into the Workspace field and then have to decide, from what the drawn
+ * Enter into the Path field and then have to decide, from what the drawn
  * frame actually shows, whether that Enter already took the submission or only
  * accepted the field's exact owned-folder completion (the field's documented
  * semantics: Enter confirms the highlighted completion while that list is open
  * and submits only when it is not). Deciding that from the ABSENCE of the
- * `> Workspace:` row is a false positive: `SessionHostFrameWriter` repaints only
+ * `> Path` row is a false positive: `SessionHostFrameWriter` repaints only
  * the rows that changed, with no atomic frame marker, so a partial redraw can
- * briefly draw no Workspace row at all while the form is still open, still owns
+ * briefly draw no Path row at all while the form is still open, still owns
  * focus, and has submitted nothing. A driver that reads that as "submitted"
  * skips the one intended second Enter and the New form is never taken.
  *
@@ -28,7 +28,7 @@
  * (`borderedEditorContentMatches` in
  * `session-host-native-windows-contracts.ts`), so the frame that authorises the
  * one intended second Enter is by construction a frame on which that later
- * assertion holds. Without it, a repaint that still drew the labelled Workspace
+ * assertion holds. Without it, a repaint that still drew the labelled Path
  * row but had not yet redrawn the Editor's own bottom rule was a positive
  * completion witness, and the caller's own bordered assertion then failed on the
  * frame it had already accepted.
@@ -45,19 +45,40 @@
  * Main frame and a fixture's own journal showed to this driver; they are never a
  * provider's activity or status, and they add no key, retry, or sleep anywhere.
  */
-import { NATIVE_PANE_START } from "./session-host-native-roster-witness";
-import { borderedEditorContentMatches } from "./session-host-native-windows-contracts";
+import { visibleWidth } from "pi-session-host-tui";
 
-/** The drawn New form's editable Workspace row, exactly as `SidebarController` labels it. */
-export const NEW_FORM_WORKSPACE_MARKER = "> Workspace:";
+import { NATIVE_PANE_START } from "./session-host-native-roster-witness";
+import {
+  NEW_FORM_LABEL_COLUMNS,
+  NEW_FORM_PATH_LABEL,
+  NEW_FORM_PATH_PREFIX,
+  borderedEditorContentMatches,
+} from "./session-host-native-windows-contracts";
+
+/**
+ * The drawn New form's focused editable Path row prefix, exactly as
+ * `SidebarController` labels it: `> Path` padded to the form's value column.
+ */
+export const NEW_FORM_WORKSPACE_MARKER = NEW_FORM_PATH_PREFIX;
 /** The New form's own form-pane header row. */
 const NEW_FORM_PANE_HEADER = "New session";
+/** The wide Local form's unfocused Host selector (#857). */
+const LOCAL_HOST_ROW = "  Host           [ Local                      ]";
+/** The wide Local form's unfocused Workspace selector on its default mode (#857). */
+const EXISTING_WORKSPACE_ROW = "  Workspace      [ Use existing directory     ]";
+/** An unfocused Provider selector, drawn only when the host offers providers. */
+const UNFOCUSED_PROVIDER_ROW = /^ {2}Provider {7}\[ .+ \]$/u;
+/** The footer a Local New form draws while its Path field owns focus (#857). */
+export const NEW_FORM_PATH_FOOTER = "Tab complete · Shift+Tab previous · Enter create · Esc cancel";
+/** The footer a New form draws while one of its selectors owns focus (#857). */
+export const NEW_FORM_SELECTOR_FOOTER = "←/→ change · Tab next · Shift+Tab previous · Esc back";
 /**
- * Hints ONLY the New form's footer draws (`enter create`, `tab complete`; the
- * Edit form draws `save`/`cancel` instead and the roster draws `open`/`hide`).
+ * Hints ONLY the New form's footer draws while its local Path field owns focus
+ * (`Enter create`, `Tab complete`; a focused selector draws `Tab next`/`Esc
+ * back`, the Edit form draws `save`/`cancel`, and the roster `open`/`hide`).
  * A New form whose footer is not drawn is not a complete New form.
  */
-const NEW_FORM_FOOTER_HINTS = ["enter create", "tab complete"] as const;
+const NEW_FORM_FOOTER_HINTS = ["Enter create", "Tab complete"] as const;
 /** The host's own pending-create row, as drawn while a create request is in flight. */
 const PENDING_CREATE_ROW = /(?:^|[^\w])Starting \(request \d+\)/u;
 
@@ -97,29 +118,27 @@ function formPaneRows(frame: string): string[] {
 }
 
 /**
- * The value drawn on a labelled Workspace row, or nothing when that row is not
- * drawn. The label sits beside the row that carries the editable content, so the
- * value is read from the labelled row itself, never from the Editor's rule above
- * it; a label with nothing drawn after it has no content region to read.
+ * The value drawn on a labelled Path row, or nothing when that row is not
+ * drawn. The label sits at the form pane's left edge beside the row that
+ * carries the editable content, so the value is read from the labelled row
+ * itself, never from the Editor's rule above it; a label with nothing drawn
+ * after it has no content region to read.
  */
-function rowWorkspaceValue(row: string, marker: string = NEW_FORM_WORKSPACE_MARKER): string | undefined {
-  const index = row.indexOf(marker);
-  if (index < 0) return undefined;
-  const drawn = row.slice(index + marker.length);
+function rowWorkspaceValue(row: string): string | undefined {
+  if (!row.startsWith(NEW_FORM_WORKSPACE_MARKER)) return undefined;
+  const drawn = row.slice(NEW_FORM_WORKSPACE_MARKER.length);
   if (drawn.length === 0) return undefined;
   return drawn.trim();
 }
 
 /**
- * The value drawn on the New form's labelled Workspace row in the form pane, or
- * nothing when no such row is drawn.
+ * The value drawn on the New form's labelled Path row in the form pane, or
+ * nothing when no such row is drawn. Only the labelled row is read; whether the
+ * Editor's complete body holds a value is `nativeEditorBodyShowsCompletion`.
  */
-export function newFormWorkspaceValue(
-  frame: string,
-  marker: string = NEW_FORM_WORKSPACE_MARKER,
-): string | undefined {
+export function newFormWorkspaceValue(frame: string): string | undefined {
   for (const row of formPaneRows(frame)) {
-    const value = rowWorkspaceValue(row, marker);
+    const value = rowWorkspaceValue(row);
     if (value !== undefined) return value;
   }
   return undefined;
@@ -137,7 +156,7 @@ export function newFormPendingCreateDrawn(frame: string): boolean {
 
 /**
  * True only when the frame draws the public native Editor's COMPLETE bordered
- * content body for the Workspace field — its own top rule, its labelled
+ * content body for the Path field — its own top rule, its labelled
  * editable rows, and its own bottom rule — and that whole body reads as exactly
  * `completedPath`. A labelled row that merely shows the path is not enough: an
  * Editor box whose bottom rule has not been repainted yet, whose body row is
@@ -153,25 +172,106 @@ export function newFormPendingCreateDrawn(frame: string): boolean {
  */
 export function nativeEditorBodyShowsCompletion(frame: string, completedPath: string): boolean {
   try {
-    return borderedEditorContentMatches(frame, NEW_FORM_WORKSPACE_MARKER, completedPath);
+    return borderedEditorContentMatches(frame, NEW_FORM_PATH_LABEL, completedPath);
   } catch {
     return false;
   }
 }
 
+/** Below this a run of `─` is a transcript divider or decoration, not the field's own border. */
+const MIN_NATIVE_EDITOR_RULE_COLUMNS = 20;
+
 /**
- * True only for a COMPLETELY drawn New form: its own form-pane header row, a
- * labelled Workspace row drawn below it, and its own footer hints on screen. The
- * left roster's identically named `New session` action is not the form pane, and
- * a repaint that lost the label or the footer is not a complete form — so marker
- * absence alone is never read as a submitted form.
+ * One native Editor border row: the gutter left of the value column stays blank
+ * and the row is a pure `─` run from the field's value column on. Returns the
+ * rule's visible width, or undefined when the row is absent, blank, or not a rule.
+ */
+function nativeEditorRuleWidth(row: string | undefined): number | undefined {
+  if (row === undefined || row.slice(0, NEW_FORM_LABEL_COLUMNS).trim() !== "") return undefined;
+  const rule = row.slice(NEW_FORM_LABEL_COLUMNS).trimEnd();
+  if (rule.length < MIN_NATIVE_EDITOR_RULE_COLUMNS || !/^─+$/u.test(rule)) return undefined;
+  return rule.length;
+}
+
+/**
+ * The complete bordered Path Editor whose top rule is form-pane row `topRow`:
+ * a labelled body row directly below it (`> Path`, or `  Path` when a selector
+ * owns focus, padded to the value column), any wrapped continuation rows with a
+ * blank gutter and drawn content, and an equal-width bottom rule. Every body row
+ * must cover the rule's full width in terminal columns: a row that ends early
+ * is clipped, even when the exact draft is still visible. Returns the
+ * bottom rule's row and the body rejoined without the renderer's right padding,
+ * or undefined for any incomplete or altered box.
+ */
+export function newFormPathEditorAt(
+  pane: readonly string[],
+  topRow: number,
+  pathFocused: boolean,
+): { readonly bottomRow: number; readonly value: string } | undefined {
+  const top = nativeEditorRuleWidth(pane[topRow]);
+  const labelled = pane[topRow + 1];
+  const label = `${pathFocused ? ">" : " "} Path`.padEnd(NEW_FORM_LABEL_COLUMNS);
+  // The label must be followed by the full rule-width content region, measured
+  // in terminal columns so wide characters still count as fully drawn.
+  if (top === undefined || labelled === undefined || !labelled.startsWith(label)
+    || visibleWidth(labelled.slice(NEW_FORM_LABEL_COLUMNS)) < top) return undefined;
+  const body = [labelled.slice(NEW_FORM_LABEL_COLUMNS)];
+  for (let row = topRow + 2; row < pane.length; row += 1) {
+    const width = nativeEditorRuleWidth(pane[row]);
+    if (width !== undefined) {
+      return width === top ? { bottomRow: row, value: body.map((part) => part.trimEnd()).join("") } : undefined;
+    }
+    const continuation = pane[row]!;
+    const content = continuation.slice(NEW_FORM_LABEL_COLUMNS);
+    if (continuation.slice(0, NEW_FORM_LABEL_COLUMNS).trim() !== ""
+      || content.trim() === "" || visibleWidth(content) < top) return undefined;
+    body.push(content);
+  }
+  return undefined;
+}
+
+/**
+ * True when the form's own footer closes the pane: the last drawn pane row is
+ * exactly `footer`, and every row between `from` and it is blank or a bounded
+ * `!` notice row. An open completion list, a pending or stale row, a synthetic
+ * field, or a footer clipped or not yet repainted is never the completed form.
+ */
+export function newFormFooterCloses(pane: readonly string[], from: number, footer: string): boolean {
+  let last = pane.length - 1;
+  while (last >= from && pane[last]!.trim() === "") last -= 1;
+  if (last < from || pane[last]!.trim() !== footer) return false;
+  return pane.slice(from, last).every((row) => row.trim() === "" || row.trim().startsWith("! "));
+}
+
+/**
+ * True only for a COMPLETELY drawn, settled wide Local New form whose Path field
+ * owns focus, read in drawn order from the form pane's first row: the header,
+ * an optional spacer, the unfocused Local Host selector, an optional unfocused
+ * Provider selector (only hosts that offer providers draw one), the unfocused
+ * Workspace selector on "Use existing directory" (a Local host always offers
+ * creation, so the wide form always draws it), the matching spacer, a complete
+ * focused bordered Path Editor (top rule, `> Path` body, equal-width bottom
+ * rule), and the complete Path footer closing the pane with nothing but blank
+ * or notice rows between. The left roster's identically named `New session`
+ * action is not the form pane; a repaint that lost a selector, the label, the
+ * bottom rule, or part of the footer is not a complete form; and an Editor whose
+ * completion menu is still open is not settled — so marker absence alone is
+ * never read as a submitted form, and a partial or menu-bearing frame never
+ * authorises input. The footer is matched whole, so this reads the wide layouts
+ * the native drivers use (pane >= 63 columns), where the footer fits one row.
  */
 export function completeNewFormDrawn(frame: string): boolean {
-  if (!newFormFooterDrawn(frame)) return false;
   const pane = formPaneRows(frame);
-  const header = pane.findIndex((row) => row.trim() === NEW_FORM_PANE_HEADER);
-  if (header < 0) return false;
-  return pane.slice(header + 1).some((row) => rowWorkspaceValue(row) !== undefined);
+  if (pane[0]?.trim() !== NEW_FORM_PANE_HEADER) return false;
+  let row = 1;
+  const spaced = pane[row]?.trim() === "";
+  if (spaced) row += 1;
+  if (pane[row++]?.trimEnd() !== LOCAL_HOST_ROW) return false;
+  if (UNFOCUSED_PROVIDER_ROW.test(pane[row]?.trimEnd() ?? "")) row += 1;
+  if (pane[row++]?.trimEnd() !== EXISTING_WORKSPACE_ROW) return false;
+  if (spaced && pane[row++]?.trim() !== "") return false;
+  const editor = newFormPathEditorAt(pane, row, true);
+  return editor !== undefined && newFormFooterCloses(pane, editor.bottomRow + 1, NEW_FORM_PATH_FOOTER);
 }
 
 /**
@@ -218,12 +318,12 @@ export function captureStartIdentities(records: readonly StartEventCandidate[]):
  *
  * The witnesses are checked in that order of consequence: the host's own
  * pending-create row, then a freshly reported start for this exact workspace,
- * and only then the exact completed owned folder inside a complete New form
- * whose native Editor box is itself completely drawn, so a start the real host
+ * and only then the exact completed owned folder inside a complete, settled New
+ * form (no completion menu open) whose native Editor box is itself completely drawn, so a start the real host
  * already took can never be outranked by a form frame that is merely still on
  * screen — the second Enter is never sent into a child that has taken input
  * ownership. Anything else — an empty frame, a partial repaint, a frame that
- * simply lost the Workspace row, a frame whose Editor box is missing its bottom
+ * simply lost the Path row, a frame whose Editor box is missing its bottom
  * rule or whose body is clipped, truncated, or ambiguous, a field holding
  * another path or an error — returns nothing and the caller keeps waiting.
  */
@@ -239,9 +339,9 @@ export function observeWorkspaceSubmitWitness<TFreshStart>(
   if (newFormPendingCreateDrawn(frame)) return { kind: "pending-create", frame };
   const start = options.freshStart();
   if (start !== undefined) return { kind: "fresh-start", frame, start };
-  if (completeNewFormDrawn(frame)
-    && newFormWorkspaceValue(frame) === options.completedPath
-    && nativeEditorBodyShowsCompletion(frame, options.completedPath)) {
+  // The exact path is read from the Editor's WHOLE body, so a completed path
+  // that wraps past the first body row still authorises the second Enter.
+  if (completeNewFormDrawn(frame) && nativeEditorBodyShowsCompletion(frame, options.completedPath)) {
     return { kind: "owned-folder-completion", frame, completedPath: options.completedPath };
   }
   return undefined;

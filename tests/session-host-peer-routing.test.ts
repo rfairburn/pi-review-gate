@@ -3,6 +3,8 @@
  * Only the inventory and owner-side Review and rename handlers are synthetic.
  */
 import assert from "node:assert/strict";
+import * as rosterBridge from "../src/session-host/network/roster-bridge-client";
+import { decodeRosterBridgeFrame } from "../src/session-host/network/roster-bridge-protocol";
 import { SessionPeerDirectory } from "../src/session-host/session-peer-directory";
 import type { SessionPeerEnvelope } from "../src/session-host/session-peer";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -160,6 +162,8 @@ async function startSide(
 		readonly reviewSettingsProvider?: OwnerReviewSettingsHandler;
 		readonly renameOwnedSession?: OwnerRenameHandler;
 		readonly reuse?: SideStorage;
+		/** Owner-create providers and declarations, passed through unchanged. */
+		readonly ownerCreate?: Partial<PeerCoordinatorOptions>;
 	},
 ): Promise<Side & { readonly storage: SideStorage }> {
 	const storage: SideStorage = options.reuse ?? {
@@ -211,6 +215,7 @@ async function startSide(
 		...(options.renameOwnedSession === undefined
 			? {}
 			: { renameOwnedSession: options.renameOwnedSession }),
+		...options.ownerCreate,
 	} as PeerCoordinatorOptions);
 	storage.current = coordinator;
 	await coordinator.start();
@@ -356,6 +361,7 @@ async function relayFixture(
 	options: {
 		readonly reviewProvider?: OwnerReviewSettingsHandler;
 		readonly renameProvider?: OwnerRenameHandler;
+		readonly ownerCreate?: Partial<PeerCoordinatorOptions>;
 	} = {},
 ): Promise<RelayFixture> {
 	const a = await startSide(t, { inventory: createFakeInventory([]) });
@@ -364,6 +370,7 @@ async function relayFixture(
 		inventory: createFakeInventory([rowView("c1")]),
 		...(options.reviewProvider === undefined ? {} : { reviewSettingsProvider: options.reviewProvider }),
 		...(options.renameProvider === undefined ? {} : { renameOwnedSession: options.renameProvider }),
+		...(options.ownerCreate === undefined ? {} : { ownerCreate: options.ownerCreate }),
 	});
 	await listen(b);
 	await pair(a, b, "Hub B");
@@ -958,4 +965,144 @@ test("revocation, relay opt-out, and connection loss each remove the relayed ori
 	), { kind: "not-sent", reason: "target-unavailable" },
 	"the very handle that just succeeded is refused after the revocation");
 	assert.equal(provider.calls.length, loadsBeforeRevoke + 1, "the refused load reached C's provider not at all");
+});
+
+// ---------------------------------------------------------------------------
+// Relayed Git clone destinations (#857)
+// ---------------------------------------------------------------------------
+
+test("A asks C through hub B to clone on every creation lane, and C receives the exact clone and answers its fixed failure", async (t) => {
+	const clone = Object.freeze({ clone: Object.freeze({ url: "ssh://git@example.test:2222/org/repo.git", branch: "main" }) });
+	const calls: Array<{ lane: string; request: unknown }> = [];
+	let failure: "git" | null = null;
+	const answer = (lane: string) => async (request: { readonly hostRunId: string }) => {
+		calls.push({ lane, request });
+		return failure === null
+			? { kind: "started" as const, hostRunId: request.hostRunId, rowId: `${lane}-row` }
+			: { kind: "clone-failed" as const, reason: failure };
+	};
+	const fixture = await relayFixture(t, {
+		ownerCreate: {
+			createOwnedSession: answer("create"),
+			spawnOwnedSession: answer("spawn"),
+			nativeCreateOwnedSession: answer("native"),
+			nativeCliTargets: () => [{ id: "codex", backend: "codex", label: "Codex" }],
+			createWorkspaceSupported: true,
+			cloneWorkspaceSupported: true,
+		},
+	});
+	const { a, c } = fixture;
+	await completeReverse(fixture);
+	await openRelay(fixture);
+	const relayed = await waitForHost(a, "the relayed entry for C with clone support", (host) => host.fingerprint === identity(c)
+		&& host.roster.hostRunId === c.runId && host.relayLabel === "Hub B"
+		&& host.state === "connected" && host.roster.state === "current"
+		&& host.cloneWorkspaceSupported === true && host.nativeCli?.targets.some((target) => target.id === "codex") === true);
+	const controller = a.coordinator.ownerCreate;
+	assert.equal(controller.supportsCloneWorkspace?.(relayed.id), true);
+	const base = { hostId: relayed.id, hostRunId: c.runId, workspace: "/c/new/clone" };
+	const started = (lane: string) => ({ kind: "owner-result", facts: { kind: "started", hostRunId: c.runId, rowId: `${lane}-row` } });
+	assert.deepEqual(await controller.createSession({ ...base, createWorkspace: clone }, PROVEN), started("create"));
+	assert.deepEqual(await controller.createNativeSession?.({ ...base, backend: "codex", targetId: "codex", createWorkspace: clone }, PROVEN),
+		started("native"));
+	assert.deepEqual(await controller.spawnSession?.({ ...base, kind: "claude", title: "T", prompt: "P", createWorkspace: clone }, PROVEN),
+		started("spawn"));
+	assert.deepEqual(calls.map((call) => [call.lane, (call.request as { createWorkspace?: unknown }).createWorkspace]),
+		[["create", clone], ["native", clone], ["spawn", clone]]);
+	failure = "git";
+	const failed = { kind: "owner-result", facts: { kind: "clone-failed", reason: "git" } };
+	assert.deepEqual(await controller.createSession({ ...base, createWorkspace: clone }, PROVEN), failed);
+	assert.deepEqual(await controller.spawnSession?.({ ...base, kind: "pi", title: "T", prompt: "P", createWorkspace: clone }, PROVEN), failed);
+	assert.deepEqual(await controller.createSession({ ...base, createWorkspace: true }, PROVEN),
+		{ kind: "owner-result", facts: { kind: "unknown" } }, "never forwarded for a noncloning request");
+});
+
+test("a lost relayed roster during SessionSpawn recovers on the same offer without replaying the launch", async t => {
+	type Channel = rosterBridge.RosterBridgeViewerOptions["channel"];
+	const viewsOfA: Channel[] = [];
+	const viewsOfC: Channel[] = [];
+	let calls = 0;
+	const fixture = await relayFixture(t, { ownerCreate: {
+		createWorkspaceSupported: true,
+		cloneWorkspaceSupported: true,
+		spawnOwnedSession: async request => {
+			calls++;
+			if (calls === 1) {
+				a.inventory.setRows([rowView("after")]);
+				await waitForHost(c, "A goes stale before the stream closes", host =>
+					host.roster.hostRunId === a.runId && host.roster.state === "stale");
+				assert.equal(viewsOfA.length, 1);
+			} else if (calls === 2) {
+				await viewsOfC[0].close();
+			}
+			return { kind: "started", hostRunId: request.hostRunId, rowId: "started" };
+		},
+	} });
+	const { a, b, c } = fixture;
+	await completeReverse(fixture);
+	await setRouting(a, "bidirectionalSyncEnabled", true);
+	await approveReverseConsent(a, identity(b));
+	await waitForHost(b, "B sees A", host => host.roster.hostRunId === a.runId);
+	a.inventory.setRows([rowView("before")]);
+
+	// Both of B's subscriptions are established. Capture only the two relayed views.
+	const attach = rosterBridge.attachRosterBridgeViewer;
+	t.mock.method(rosterBridge, "attachRosterBridgeViewer", (options: rosterBridge.RosterBridgeViewerOptions) => {
+		const { channel } = options;
+		if (channel.peerKey.fingerprint === identity(c)) viewsOfC.push(channel);
+		if (channel.peerKey.fingerprint !== identity(a)) return attach(options);
+		viewsOfA.push(channel);
+		if (viewsOfA.length !== 1) return attach(options);
+
+		// Let the first snapshot through. Stall the refresh during spawn, then
+		// withhold the unsubscribe acknowledgement so the viewer closes itself.
+		return attach({
+			...options,
+			bounds: { ...options.bounds, transferIdleTimeoutMs: 1000, stopAckTimeoutMs: 500 },
+			channel: {
+				...channel,
+				onMessage: handler => channel.onMessage(bytes => {
+					if (calls > 0) {
+						const { type } = decodeRosterBridgeFrame(bytes);
+						if (type === "snapshot_end" || type === "unsubscribed") return;
+					}
+					handler(bytes);
+				}),
+			},
+		});
+	});
+	const target = await openRelay(fixture);
+	await setRouting(a, "allowHostRelay", true);
+	const origin = await waitForHost(c, "C sees A via B", host => host.roster.hostRunId === a.runId
+		&& host.roster.rows?.[0]?.id === "before");
+	const start = c.log.snapshots.length;
+	const spawn = () => a.coordinator.ownerCreate.spawnSession!({
+		hostId: target.id, hostRunId: c.runId, workspace: "/c/clone", kind: "claude", title: "T", prompt: "P",
+		createWorkspace: { clone: { url: "https://example.test/org/repo.git" } },
+	}, PROVEN);
+	// Losing C's view of A leaves the independent launch reply intact.
+	assert.deepEqual(await spawn(), { kind: "owner-result", facts: { kind: "started", hostRunId: c.runId, rowId: "started" } });
+	await waitForHost(c, "fresh A on the original route", host => host.id === origin.id
+		&& host.roster.state === "current" && host.roster.rows?.[0]?.id === "after");
+	const observations = c.log.snapshots.slice(start).map(snapshot => hostByRun(snapshot, a.runId));
+	assert.ok(observations.every(host => host?.id === origin.id));
+	assert.ok(observations.some(host => host?.roster.state === "stale" && host.roster.rows?.[0]?.id === "before"));
+	assert.equal(calls, 1);
+	assert.equal(viewsOfA.length, 2);
+
+	// Losing A's view of C interrupts the request itself. A fresh roster
+	// cannot establish its outcome and must not submit the launch again.
+	assert.deepEqual(await spawn(), { kind: "unknown" });
+	await waitForHost(a, "C restored", host => host.id === target.id && host.roster.state === "current");
+	assert.equal(viewsOfC.length, 2);
+	assert.equal(calls, 2);
+
+	// Lose the replacement before it receives any snapshot. No open/refuse loop.
+	await viewsOfA[1].close();
+	assert.equal(viewsOfA.length, 3);
+	await viewsOfA[2].close();
+	await waitForNoHost(c, "failed subscription retired", host => host.fingerprint === identity(a));
+	b.inventory.setRows([rowView("unrelated")]);
+	await waitForHost(c, "unrelated update", host => host.roster.rows?.[0]?.id === "unrelated");
+	assert.equal(viewsOfA.length, 3);
 });

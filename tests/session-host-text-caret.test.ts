@@ -70,7 +70,7 @@ function texts(harness: Harness, cols = COLS, rows = ROWS): string[] {
 }
 
 function rowStarting(lines: readonly string[], prefix: string): number {
-  const row = lines.findIndex((line) => line.startsWith(prefix));
+  const row = lines.findIndex((line) => line.startsWith(prefix) || (prefix === WORKSPACE && line.startsWith("  " + prefix.slice(2))));
   assert.ok(row >= 0, `no row starting ${JSON.stringify(prefix)} in:\n${lines.join("\n")}`);
   return row;
 }
@@ -100,7 +100,7 @@ function openNewForm(): Harness {
   return harness;
 }
 
-const WORKSPACE = "> Workspace: ";
+const WORKSPACE = "> Path".padEnd(17);
 
 test("New form Workspace: a press after /srv/ then X yields /srv/Xexample", () => {
   const harness = openNewForm();
@@ -148,10 +148,11 @@ test("a paste in flight, a pending create, or a closed form refuses; a focused H
   harness.send(`cd${PASTE_END}`);
   assert.equal(rowValue(harness, WORKSPACE), "/srv/exampleabcd", "the paste landed at the unmoved caret");
 
+  harness.send(SHIFT_TAB); // Workspace selector
   harness.send(SHIFT_TAB); // the Host line takes the form's focus
-  assert.ok(texts(harness).some((line) => line.startsWith("> Host: ")), "the Host line owns the form's focus");
+  assert.ok(texts(harness).some((line) => line.startsWith("> Host ")), "the Host line owns the form's focus");
   assert.equal(pressText(harness, WORKSPACE, 1), true, "the drawn Workspace text accepts the press from the Host line");
-  assert.ok(texts(harness).some((line) => line.startsWith("  Host: ")), "the press handed the focus to the Workspace");
+  assert.ok(texts(harness).some((line) => line.startsWith("  Host ")), "the press handed the focus to the Workspace");
 
   const lines = texts(harness);
   const row = rowStarting(lines, WORKSPACE);
@@ -298,7 +299,7 @@ test("Saved query: the native Input press places the caret; a pending open refus
   assert.equal(harness.controller.savedQuery, before);
 });
 
-/** The New form with a Provider line (one native target) and the create checkbox drawn. */
+/** The New form with a Provider line (one native target) and the Workspace selector drawn. */
 function openFullNewForm(): Harness {
   const harness = makeHarness({
     nativeCliTargets: [{ id: "claude", backend: "claude", label: "Claude Code (default)" }],
@@ -313,26 +314,24 @@ function openFullNewForm(): Harness {
   return harness;
 }
 
-/** The drawn rows that carry the New form's Host/Provider/checkbox choices and focus markers. */
+/** The drawn rows that carry the New form's Host/Provider/Workspace selector choices and focus markers. */
 function controlRows(harness: Harness): string[] {
-  return texts(harness).filter((line) => /^[> ] (Host: |Provider: |\[[ x]\] )/u.test(line));
+  return texts(harness).filter((line) => /^[> ] (Host |Provider |Workspace )/u.test(line));
 }
 
-test("New form: a Workspace text press while Host, Provider, or the checkbox has focus only moves focus and caret", () => {
+test("New form: a Workspace text press while Host, Provider, or the Workspace selector has focus only moves focus and caret", () => {
   const harness = openFullNewForm();
   const unfocused = controlRows(harness);
-  assert.equal(unfocused.length, 3, `Host, Provider, and the checkbox are drawn:\n${texts(harness).join("\n")}`);
+  assert.equal(unfocused.length, 3, `Host, Provider, and the Workspace selector are drawn:\n${texts(harness).join("\n")}`);
   assert.ok(unfocused.every((line) => line.startsWith("  ")), "the Workspace starts with the focus");
   const baseline = harness.actions.length;
   const nonForward = (): SidebarAction[] => harness.actions.slice(baseline).filter((action) => action.type !== "forward");
 
   const focusCases: Array<{ name: string; keys: string[]; marker: RegExp; column: number; insert: string; expected: string }> = [
-    // Shift+Tab from the Workspace enters the Provider line drawn above it.
-    { name: "Provider", keys: [SHIFT_TAB], marker: /^> Provider: /u, column: 5, insert: "X", expected: "/srv/Xexample" },
-    // A second Shift+Tab steps up to the Host line.
-    { name: "Host", keys: [SHIFT_TAB, SHIFT_TAB], marker: /^> Host: /u, column: 0, insert: "<", expected: "</srv/Xexample" },
-    // The backward wrap from the Host line lands on the checkbox at the bottom.
-    { name: "checkbox", keys: [SHIFT_TAB, SHIFT_TAB, SHIFT_TAB], marker: /^> \[ \] /u, column: 14, insert: ">", expected: "</srv/Xexample>" },
+    // Start from Path each time, with the caret moving through the same draft.
+    { name: "Provider", keys: [SHIFT_TAB, SHIFT_TAB], marker: /^> Provider /u, column: 5, insert: "X", expected: "/srv/Xexample" },
+    { name: "Host", keys: [SHIFT_TAB, SHIFT_TAB, SHIFT_TAB], marker: /^> Host /u, column: 0, insert: "<", expected: "</srv/Xexample" },
+    { name: "Workspace", keys: [SHIFT_TAB], marker: /^> Workspace /u, column: 14, insert: ">", expected: "</srv/Xexample>" },
   ];
   for (const focusCase of focusCases) {
     for (const key of focusCase.keys) harness.send(key);
@@ -341,36 +340,38 @@ test("New form: a Workspace text press while Host, Provider, or the checkbox has
       `${focusCase.name} owns the form's focus:\n${focused.join("\n")}`);
     assert.equal(pressText(harness, WORKSPACE, focusCase.column), true, `${focusCase.name}: the drawn Workspace text accepts the press`);
     // Focus only: every control is drawn unfocused with its exact prior choice.
-    assert.deepEqual(controlRows(harness), unfocused, `${focusCase.name}: no Host/Provider/checkbox choice changed`);
+    assert.deepEqual(controlRows(harness), unfocused, `${focusCase.name}: no Host/Provider/Workspace selector choice changed`);
     harness.send(focusCase.insert);
     assert.equal(rowValue(harness, WORKSPACE), focusCase.expected, `${focusCase.name}: the next key edits the Workspace at the clicked caret`);
     assert.deepEqual(controlRows(harness), unfocused, `${focusCase.name}: the key went to the Workspace, not to a control`);
   }
-  assert.deepEqual(nonForward(), [], "no press emitted a create, host, provider, or checkbox action");
+  assert.deepEqual(nonForward(), [], "no press emitted a create, host, provider, or Workspace selector action");
 
   // The control rows themselves keep their own meaning: a press on a control
   // row's label is still that control's own focus gesture, never a caret.
   const lines = texts(harness);
-  const hostRow = lines.findIndex((line) => line.startsWith("  Host: "));
+  const hostRow = lines.findIndex((line) => line.startsWith("  Host "));
   assert.ok(hostRow >= 0);
   assert.equal(harness.controller.captureMousePresentation().activateFormRowAt(0, hostRow, COLS, ROWS), true);
-  assert.ok(controlRows(harness).some((line) => line.startsWith("> Host: ")), "a Host label press still focuses Host");
+  assert.ok(controlRows(harness).some((line) => line.startsWith("> Host ")), "a Host label press still focuses Host");
   harness.send("Z");
   assert.equal(rowValue(harness, WORKSPACE), "</srv/Xexample>", "a focused Host consumes a typed key as before");
 
   // The ordinary Enter still submits the Workspace with the untouched choices.
   harness.send("\t"); // Host -> Provider
   harness.send("\t"); // Provider -> Workspace
+  harness.send("\t"); // Workspace -> Path
   harness.send(ENTER);
   const create = harness.actions.slice(baseline).find((action) => action.type === "create");
   assert.ok(create !== undefined && "workspace" in create && create.workspace === "</srv/Xexample>",
     `the create carries the clicked edits: ${JSON.stringify(create)}`);
-  assert.ok(!("createWorkspace" in create) || create.createWorkspace !== true, "the checkbox stayed unchecked");
+  assert.ok(!("createWorkspace" in create) || create.createWorkspace !== true, "the selector stayed on Use existing directory");
 });
 
 test("New form: with a focused sibling control, a paste in flight and a stale written frame still refuse", () => {
   const harness = openFullNewForm();
   harness.send(SHIFT_TAB);
+  harness.send(SHIFT_TAB); // Provider
   harness.send(SHIFT_TAB); // Host
   const lines = texts(harness);
   const row = rowStarting(lines, WORKSPACE);
@@ -380,10 +381,11 @@ test("New form: with a focused sibling control, a paste in flight and a stale wr
   assert.equal(harness.controller.captureMousePresentation()
     .activateFormRowAt(visibleWidth(WORKSPACE) + 1, row, COLS, ROWS), false, "a paste in flight refuses while Host is focused");
   harness.send(PASTE_END);
-  assert.ok(controlRows(harness).some((line) => line.startsWith("> Host: ")), "the refused press left Host focused");
+  assert.ok(controlRows(harness).some((line) => line.startsWith("> Host ")), "the refused press left Host focused");
   // A capture taken before later redraws is still fenced by the field's own frame.
   harness.send("\t");
-  harness.send("\t"); // back to the Workspace
+  harness.send("\t");
+  harness.send("\t"); // back to Path
   harness.send("Y");
   assert.equal(written.activateFormRowAt(visibleWidth(WORKSPACE) + 1, row, COLS, ROWS), false, "the old written frame refuses");
 });

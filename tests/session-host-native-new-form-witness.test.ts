@@ -3,11 +3,11 @@
  * (`tests/helpers/session-host-native-new-form-witness.ts`).
  *
  * These are the witnesses `MainPtyDriver.createNativeSession` and the native CLI
- * Main scenario use to decide whether one Workspace Enter already took the New
+ * Main scenario use to decide whether one Path Enter already took the New
  * submission or only accepted the field's exact owned-folder completion. The
  * behaviour under test is the false positive they replace: a real Main frame is
  * repainted row by row with no atomic frame marker, so a partial redraw can
- * briefly draw no `> Workspace:` row at all while the form is still open and has
+ * briefly draw no `> Path` row at all while the form is still open and has
  * submitted nothing. Nothing here touches a real PTY, host, or child: every
  * frame is synthetic fixture text at the real 120-column outer geometry, and no
  * timing is involved.
@@ -32,6 +32,7 @@ import {
   type StartEventCandidate,
   type WorkspaceSubmitWitness,
 } from "./helpers/session-host-native-new-form-witness";
+import { renderRealNewFormPane } from "./helpers/session-host-native-new-form-render";
 
 const WORKSPACE = "/owned/scratch/workspace-alpha";
 const COMPLETED = `${WORKSPACE}/`;
@@ -43,8 +44,12 @@ const COMPLETED = `${WORKSPACE}/`;
 const OUTER_COLUMNS = 120;
 const ROSTER_COLUMNS = SIDEBAR_COLUMNS;
 const FORM_PANE_COLUMNS = OUTER_COLUMNS - NATIVE_PANE_START;
-/** The New form's own footer, drawn only while the New form is on screen. */
-const NEW_FORM_FOOTER = "enter create | esc cancel | tab complete | ctrl+c clear | ctrl+g external editor";
+/** The New form's own footer, drawn only while the New form is on screen (#857). */
+const NEW_FORM_FOOTER = " Tab complete · Shift+Tab previous · Enter create · Esc cancel";
+/** The New form's Local Host selector exactly as drawn (#857). */
+const LOCAL_HOST_ROW = "  Host           [ Local                      ]";
+/** The wide Local form's default Workspace selector, drawn above Path (#857). */
+const EXISTING_WORKSPACE_ROW = "  Workspace      [ Use existing directory     ]";
 const LEFT_ROSTER = ["  Saved conversations", "> New session", "  Quit host"];
 
 /** One host frame whose form-pane (right) rows are exactly the supplied rows. */
@@ -62,8 +67,8 @@ function rawHostFrame(rows: readonly string[]): string {
   return rows.join("\n");
 }
 
-/** The Workspace label as drawn, its trailing space being the Editor's field column. */
-const WORKSPACE_LABEL = "> Workspace: ";
+/** The focused Path label as drawn, padded to the Editor's field column (#857). */
+const WORKSPACE_LABEL = "> Path           ";
 /**
  * The pinned public Editor draws its own horizontal rules at its field column,
  * so the field body always sits between two of them.
@@ -74,7 +79,7 @@ const EDITOR_RULE_LINE = "─".repeat(EDITOR_FIELD_COLUMNS);
 const EDITOR_RULE = EDITOR_INDENT + EDITOR_RULE_LINE;
 
 /**
- * The New form's Workspace field exactly as the public native Editor draws it:
+ * The New form's Path field exactly as the public native Editor draws it:
  * its own top rule, then the labelled editable row (the label sits immediately
  * left of the field column, never beside a rule), then its own bottom rule.
  */
@@ -83,16 +88,16 @@ function editorBox(fieldValue: string): string[] {
 }
 
 /**
- * A New form whose Workspace field is one specific drawn Editor box, so a single
+ * A New form whose Path field is one specific drawn Editor box, so a single
  * geometry defect can be isolated from everything else about the frame.
  */
 function formWithEditor(box: readonly string[]): string {
-  return hostFrame([" New session ", "  Host: [ Local ]", ...box, NEW_FORM_FOOTER]);
+  return hostFrame([" New session ", LOCAL_HOST_ROW, EXISTING_WORKSPACE_ROW, ...box, NEW_FORM_FOOTER]);
 }
 
 /**
  * A frame shaped like the real wide New form: the form's own header, the fixed
- * Local Host line, the labelled Workspace row, and the New form's footer.
+ * Local Host line, the labelled Path row, and the New form's footer.
  * `fieldValue === undefined` drops that labelled row entirely, the way a partial
  * repaint does.
  */
@@ -100,7 +105,7 @@ function newFormFrame(fieldValue: string | undefined, options: {
   readonly footer?: boolean;
   readonly pending?: boolean;
 } = {}): string {
-  const pane = [" New session ", "  Host: [ Local ]"];
+  const pane = [" New session ", LOCAL_HOST_ROW, EXISTING_WORKSPACE_ROW];
   if (fieldValue !== undefined) pane.push(...editorBox(fieldValue));
   if (options.pending === true) pane.push(" Starting (request 1) ");
   if (options.footer !== false) pane.push(NEW_FORM_FOOTER);
@@ -128,7 +133,7 @@ test("positive witnesses ignore an empty, partial, or marker-missing redraw", ()
   assert.equal(observeWorkspaceSubmitWitness("", noFreshStart), undefined, "an empty frame is never a witness");
   assert.equal(observeWorkspaceSubmitWitness(" Session host ", noFreshStart), undefined,
     "Main's own header alone is never a witness");
-  assert.equal(observeWorkspaceSubmitWitness(hostFrame([" New session ", "  Host: [ Local ]"]), noFreshStart), undefined,
+  assert.equal(observeWorkspaceSubmitWitness(hostFrame([" New session ", LOCAL_HOST_ROW]), noFreshStart), undefined,
     "a New-form header and Host line with no drawn field is not a complete New form");
   // A New form whose own footer is not drawn is not a complete New form.
   assert.equal(observeWorkspaceSubmitWitness(newFormFrame(COMPLETED, { footer: false }), noFreshStart), undefined,
@@ -159,16 +164,16 @@ test("positive witnesses recognize the exact completed owned folder in a complet
       `${JSON.stringify(value)} is not the exact completed owned folder`);
   }
   // A label truncated by the terminal edge has no drawn content region at all.
-  assert.equal(newFormWorkspaceValue(rawHostFrame([" Session host ", `> Workspace:`])), undefined,
+  assert.equal(newFormWorkspaceValue(rawHostFrame([" Session host ", `${" ".repeat(ROSTER_COLUMNS)}│> Path`])), undefined,
     "a clipped label with no drawn content region is never a value");
   // The same geometry drawn in the left roster pane is never form-pane evidence.
   const wrongPane = rawHostFrame([
     " Session host ",
-    ...[" New session ", "  Host: [ Local ]", `> Workspace: ${COMPLETED}`, NEW_FORM_FOOTER]
+    ...[" New session ", LOCAL_HOST_ROW, `${WORKSPACE_LABEL}${COMPLETED}`, NEW_FORM_FOOTER]
       .map((row) => row.padEnd(ROSTER_COLUMNS) + "│" + " ".repeat(FORM_PANE_COLUMNS)),
   ]);
   assert.equal(wrongPane.includes("New session"), true);
-  assert.equal(wrongPane.includes("> Workspace:"), true);
+  assert.equal(wrongPane.includes(WORKSPACE_LABEL), true);
   assert.equal(completeNewFormDrawn(wrongPane), false, "the roster pane never draws the New form");
   assert.equal(observeWorkspaceSubmitWitness(wrongPane, noFreshStart), undefined);
 });
@@ -189,7 +194,7 @@ test("a completion witness needs the complete bordered Editor body, not just a l
     // A body row that stops short of the Editor's own field column.
     {
       name: "clipped body row",
-      frame: rawHostFrame([" Session host ", ...[" New session ", "  Host: [ Local ]", ...box, NEW_FORM_FOOTER]
+      frame: rawHostFrame([" Session host ", ...[" New session ", LOCAL_HOST_ROW, ...box, NEW_FORM_FOOTER]
         .map(unwrappedPaneRow)]),
     },
     // A scrolled Editor replaces its top rule with its own scroll indicator.
@@ -203,7 +208,6 @@ test("a completion witness needs the complete bordered Editor body, not just a l
     { name: "stale content after the path", frame: formWithEditor([box[0]!, box[1]!, `${EDITOR_INDENT}stale`, box[2]!]) },
   ];
   for (const { name, frame } of cases) {
-    assert.equal(completeNewFormDrawn(frame), true, `${name}: the New form itself is completely drawn`);
     assert.equal(newFormWorkspaceValue(frame), COMPLETED, `${name}: the labelled row holds the exact completion`);
     assert.equal(nativeEditorBodyShowsCompletion(frame, COMPLETED), false,
       `${name}: an incomplete, clipped, or ambiguous Editor body is not completion evidence`);
@@ -222,7 +226,7 @@ test("a completion witness needs the complete bordered Editor body, not just a l
     `${EDITOR_INDENT}${EDITOR_RULE_LINE}`,
   ];
   const superseded = rawHostFrame([" Session host ",
-    ...[" New session ", "  Host: [ Local ]", ...supersededBox, NEW_FORM_FOOTER].map(unwrappedPaneRow)]);
+    ...[" New session ", LOCAL_HOST_ROW, ...supersededBox, NEW_FORM_FOOTER].map(unwrappedPaneRow)]);
   for (const frame of [superseded, formWithEditor([COMPLETED]), EDITOR_RULE_LINE]) {
     assert.equal(observeWorkspaceSubmitWitness(frame, noFreshStart), undefined,
       "an unparseable Editor box is never a witness and never throws out of the wait");
@@ -320,4 +324,71 @@ test("a pre-existing record can never stand in for this create's fresh child", (
   assert.equal(observeFreshStart([{ type: "hello", cwd: WORKSPACE, pid: 5150 }],
     { workspace: WORKSPACE, startType: "hello", fence: fixtureFence })?.pid, 5150,
   "the fixture's own fresh report is recognized");
+});
+
+test("positive witnesses read the real production New form and reject its partial redraws (#857)", () => {
+  // The real public SidebarController draws the pane: Host, Workspace selector,
+  // the bordered Path Editor with `> Path` padded to the value column, and the
+  // Path footer. The synthetic fixtures above must describe exactly this.
+  const pane = renderRealNewFormPane({ cols: FORM_PANE_COLUMNS, rows: 20, typed: COMPLETED });
+  const frame = hostFrame(pane);
+  const label = pane.findIndex((row) => row.startsWith(`${WORKSPACE_LABEL}${COMPLETED}`));
+  assert.ok(label > 0, JSON.stringify(pane));
+  assert.equal(pane[2], LOCAL_HOST_ROW.padEnd(FORM_PANE_COLUMNS), "the real Host selector is the fixture's row");
+  assert.equal(pane.at(-1)!.trimEnd(), NEW_FORM_FOOTER, "the real Path footer is the fixture's footer");
+  assert.equal(completeNewFormDrawn(frame), true);
+  assert.equal(newFormWorkspaceValue(frame), COMPLETED);
+  assert.equal(nativeEditorBodyShowsCompletion(frame, COMPLETED), true);
+  assert.equal(requiresSecondWorkspaceEnter(observeWorkspaceSubmitWitness(frame, noFreshStart)), true);
+
+  // The bottom rule not yet repainted, or the footer not yet repainted, proves nothing.
+  const blank = (index: number): string => hostFrame(pane.map((row, at) => at === index ? "" : row));
+  assert.equal(observeWorkspaceSubmitWitness(blank(label + 1), noFreshStart), undefined);
+  assert.equal(observeWorkspaceSubmitWitness(blank(pane.length - 1), noFreshStart), undefined);
+  assert.equal(observeWorkspaceSubmitWitness(blank(label), noFreshStart), undefined);
+
+  // Shift+Tab hands focus to the Workspace selector: the Path row loses its
+  // focus marker and the footer becomes the selector's, so no Enter is authorised.
+  const selector = hostFrame(renderRealNewFormPane({
+    cols: FORM_PANE_COLUMNS, rows: 20, typed: COMPLETED, keys: ["\x1b[Z"],
+  }));
+  assert.equal(completeNewFormDrawn(selector), false);
+  assert.equal(observeWorkspaceSubmitWitness(selector, noFreshStart), undefined);
+});
+
+test("the second-Enter witness reads the whole real Editor body and only a settled complete form (#857)", () => {
+  // A completed path longer than one body row wraps in the real Editor. Its
+  // first row alone is not the path, yet the whole body is, so the one intended
+  // second Enter is authorised instead of the driver timing out.
+  const wrappedPath = `/owned/scratch/${"w".repeat(70)}/`;
+  const pane = renderRealNewFormPane({ cols: FORM_PANE_COLUMNS, rows: 20, typed: wrappedPath });
+  const label = pane.findIndex((row) => row.startsWith(WORKSPACE_LABEL));
+  const bottom = pane.findIndex((row, index) => index > label && /^ +─+ *$/u.test(row));
+  assert.ok(label > 0 && bottom > label + 1, `the real Editor wraps the path: ${JSON.stringify(pane)}`);
+  const frame = hostFrame(pane);
+  assert.notEqual(newFormWorkspaceValue(frame), wrappedPath, "the first body row alone is not the path");
+  const witness = observeWorkspaceSubmitWitness(frame, { completedPath: wrappedPath, freshStart: () => undefined });
+  assert.equal(witness?.kind, "owned-folder-completion");
+  assert.equal(requiresSecondWorkspaceEnter(witness), true);
+
+  // The same real frame with a required Local selector not yet repainted, its
+  // bottom rule not yet repainted, its footer clipped after `Enter create`, or
+  // its completion menu still open below the Editor proves nothing: no witness, no Enter, and not a complete form.
+  const footer = pane.length - 1;
+  const menuRow = bottom + 1;
+  assert.equal(pane[menuRow]!.trim(), "", "the real pane leaves a blank row below the Editor");
+  const variants: readonly (readonly [string, string[]])[] = [
+    ["missing Host selector", pane.map((row) => row.trimEnd() === LOCAL_HOST_ROW ? "" : row)],
+    ["missing Workspace selector", pane.map((row) => row.trimEnd() === EXISTING_WORKSPACE_ROW ? "" : row)],
+    ["missing bottom rule", pane.map((row, index) => index === bottom ? "" : row)],
+    ["clipped footer", pane.map((row, index) => index === footer ? row.slice(0, row.indexOf("Enter create") + 12) : row)],
+    ["open completion menu", pane.map((row, index) => index === menuRow ? `${" ".repeat(17)}→ workspace-alpha/` : row)],
+  ];
+  for (const [name, rows] of variants) {
+    const partial = hostFrame(rows);
+    assert.equal(completeNewFormDrawn(partial), false, `${name}: not a complete settled New form`);
+    assert.equal(observeWorkspaceSubmitWitness(partial, { completedPath: wrappedPath, freshStart: () => undefined }),
+      undefined, `${name}: no second-Enter witness`);
+  }
+  assert.equal(completeNewFormDrawn(frame), true, "the unaltered real frame is the complete form");
 });

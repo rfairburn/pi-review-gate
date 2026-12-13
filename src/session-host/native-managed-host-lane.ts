@@ -289,6 +289,14 @@ export interface NativeManagedHostLaneSessionToolFacts {
   /** The manager receives `routedSpawnCreateWorkspace: true`. */
   readonly createWorkspace: boolean;
   /**
+   * OPTIONAL (#857): the manager also receives `routedSpawnCloneWorkspace: true`
+   * beside `routedSpawnCreateWorkspace: true`, so SessionSpawn is described early
+   * with the explicit clone request. Absent or false (or without
+   * {@link createWorkspace}) describes no clone; it never grants, and the proved
+   * listing still follows each row's actual capability.
+   */
+  readonly cloneWorkspace?: boolean;
+  /**
    * OPTIONAL (#1020): the manager's scope may carry the host's live peer
    * messaging client for eligible top-level rows, so SessionPeers and
    * SessionSend are described early. Absent or false lists neither early; it
@@ -474,6 +482,7 @@ export function nativeSessionToolPreProofTools(facts: NativeManagedHostLaneSessi
     routing: true,
     inspection: facts.inspection === true,
     createWorkspace: facts.createWorkspace === true,
+    cloneWorkspace: facts.createWorkspace === true && facts.cloneWorkspace === true,
     // Fixed once at host startup and answered for every later launch: the
     // wording names the startup snapshot, never a launch it cannot describe.
     titleSnapshot: "host-startup",
@@ -498,12 +507,20 @@ function bindSessionTools(value: unknown): NativeManagedHostLaneSessionTools | u
     if (typeof value !== "object" || value === null) return undefined;
     const { resolveScope, startup } = value as Partial<NativeManagedHostLaneSessionTools>;
     if (typeof resolveScope !== "function" || typeof startup !== "object" || startup === null) return undefined;
-    const { titleColumns, inspection, createWorkspace, messaging } = startup;
+    const { titleColumns, inspection, createWorkspace, cloneWorkspace, messaging } = startup;
     if (typeof titleColumns !== "number" || typeof inspection !== "boolean" || typeof createWorkspace !== "boolean") return undefined;
     if (messaging !== undefined && typeof messaging !== "boolean") return undefined;
+    // Clone extends creation: a malformed fact, or one without creation, fails closed.
+    if (cloneWorkspace !== undefined && (typeof cloneWorkspace !== "boolean" || (cloneWorkspace && !createWorkspace))) return undefined;
     return Object.freeze({
       resolveScope,
-      startup: Object.freeze({ titleColumns, inspection, createWorkspace, ...(messaging === true ? { messaging: true } : {}) }),
+      startup: Object.freeze({
+        titleColumns,
+        inspection,
+        createWorkspace,
+        ...(cloneWorkspace === true ? { cloneWorkspace: true } : {}),
+        ...(messaging === true ? { messaging: true } : {}),
+      }),
     });
   } catch {
     return undefined;

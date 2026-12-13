@@ -221,6 +221,14 @@ import {
   type NativeMcpToolDescriptor,
   type NativeMcpToolEndpoint,
 } from "./native-mcp-stdio";
+import { SESSION_SPAWN_TOOL_NAME } from "./spawn-tool";
+import { isWorkspaceClone } from "./workspace-creation";
+
+/** Codex can only set a server-wide ceiling. Keep its ordinary call budget
+ * here, inside that ceiling. Timing grants no authority to dispatch a call. */
+export function codexRelayToolTimeoutMs(name: string, args: Record<string, unknown>): number {
+  return name === SESSION_SPAWN_TOOL_NAME && isWorkspaceClone(args.createWorkspace) ? 390_000 : 60_000;
+}
 
 /** The only accepted argv shape is exactly this flag followed by one absolute path. */
 export const NATIVE_MCP_RELAY_BOOTSTRAP_FLAG = "--bootstrap-file";
@@ -2239,6 +2247,7 @@ export async function runNativeMcpRelay(options: NativeMcpRelayOptions = {}): Pr
         input: options.input ?? process.stdin,
         output: options.output ?? process.stdout,
         endpoint: lane,
+        ...(bootstrap?.backend === "codex" ? { toolTimeoutMs: codexRelayToolTimeoutMs } : {}),
         serverInfo: { ...NATIVE_MCP_RELAY_SERVER_INFO },
         ...(recovering === undefined ? {} : { toolsListChanged: true }),
         limits: { maxInFlightRequests: MAX_NATIVE_MCP_IN_FLIGHT_PER_CONNECTION },

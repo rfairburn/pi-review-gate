@@ -780,7 +780,8 @@ function projectClaudeToolObservation(
   if (managed !== undefined) {
     // Review Gate's own MCP tools: exact schema projections, never a recursive copy.
     const managedInput = projectClaudeManagedToolInput(managed.tool, value.tool_input, lost);
-    const managedResult = projectClaudeManagedToolResult(managed.tool, response, isError, lost);
+    // #857: the raw input identifies a SessionSpawn clone, whose response text is withheld.
+    const managedResult = projectClaudeManagedToolResult(managed.tool, response, isError, lost, value.tool_input);
     const call = managedInput === undefined ? undefined : projectObservedToolEvidence({ ...common, stage: "start", toolInput: managedInput });
     const end = managedResult === undefined ? undefined
       : projectObservedToolEvidence({ ...common, stage: "end", result: managedResult, isError });

@@ -29,7 +29,11 @@
  * A request carrying `createWorkspace: true` also travels as the routed family,
  * and only when the bootstrap additionally advertised `spawnCreateWorkspace`
  * (the registration's declared creation support), so an older routed host can
- * never silently ignore it.
+ * never silently ignore it. An explicit clone request
+ * (`createWorkspace: { clone: { url, branch? } }`, issue #857) additionally
+ * needs `spawnCloneWorkspace` (only beside `spawnCreateWorkspace`), and only a
+ * clone request may receive the fixed `cloneFailure` reason on a `failed`
+ * acknowledgement.
  * A registration whose bootstrap advertises `sessionHosts` (only together
  * with `spawnRouting`) also lets the child send one read-only `hosts_request`;
  * the host answers with one or more bounded, token-authenticated, ordered
@@ -56,6 +60,13 @@
 
 import { isAbsolute, posix as posixPath } from "node:path";
 import { isRecord } from "../record-guard";
+import {
+  isCloneFailureReason,
+  parseWorkspaceCreation,
+  type CloneFailureReason,
+  type WorkspaceClone,
+  type WorkspaceCreation,
+} from "./workspace-creation";
 import {
   MAX_PEER_DESTINATIONS,
   MAX_PEER_DESTINATION_ID_CHARS,
@@ -180,6 +191,8 @@ export interface SessionHostBootstrap {
    * other value rejects the whole bootstrap.
    */
   spawnCreateWorkspace?: 1;
+  /** Requires spawnCreateWorkspace. Older hosts omit it and callers must refuse clones. */
+  spawnCloneWorkspace?: 1;
   /**
    * Closed opt-in SessionPeers/SessionSend messaging marker (issue #1020).
    * Present (only as mode version 1) exactly when the host registration
@@ -428,10 +441,11 @@ export interface SessionHostSpawnRequest {
   kind?: SessionBackend;
   /**
    * Opt-in destination workspace creation (routed requests only). Carried only as
-   * `true`; absence (or an admitted explicit `false`, which the parser drops) is
-   * the noncreating request exactly.
+   * `true` or as the exact immutable explicit clone request (issue #857);
+   * absence (or an admitted explicit `false`, which the parser drops) is the
+   * noncreating request exactly.
    */
-  createWorkspace?: true;
+  createWorkspace?: true | WorkspaceClone;
 }
 
 /** Host acknowledgement is about launch, never model completion or prompt processing. */
@@ -444,6 +458,8 @@ export interface SessionHostSpawnAck {
   outcome: "started" | "failed" | "unknown";
   /** Optional public address of the started child; admitted only with `started`. */
   address?: SessionPeerAddress;
+  /** Only for failed clones. Never send raw Git output. */
+  cloneFailure?: CloneFailureReason;
 }
 
 /**
@@ -466,9 +482,13 @@ export interface SessionSpawnInput {
    * exists with one ordinary recursive directory creation before its normal
    * launch; it is never performed by a requester for a remote path. Absent or
    * `false` is the noncreating request exactly. A `true` value is never dropped:
-   * it is honored by a handler that declared support or refused.
+   * it is honored by a handler that declared support or refused. An explicit
+   * `{ clone: { url, branch? } }` (issue #857) asks the destination to clone into
+   * a new or empty exact folder instead; it is carried exactly (never trimmed,
+   * defaulted, or downgraded to `true`) and is honored only by a handler that
+   * declared clone support, or refused.
    */
-  createWorkspace?: boolean;
+  createWorkspace?: WorkspaceCreation;
 }
 
 /**
@@ -487,20 +507,11 @@ export function hasSessionSpawnRouting(value: { readonly host?: unknown; readonl
   return value.host !== undefined || value.kind !== undefined;
 }
 
-/** True only when the input or request asks for destination workspace creation (an exact `true`). */
-export function hasSessionSpawnCreateWorkspace(value: { readonly createWorkspace?: unknown }): boolean {
-  return value.createWorkspace === true;
-}
-
-/**
- * True when a request must travel as the routed family: any routing selector,
- * or a creation request. Older brokers either do not decode that family or route
- * it only to a handler whose registration declared what it honors.
- */
+/** A parsed creation choice (true or clone) needs the routed family, just like a host or kind. */
 export function requiresRoutedSessionSpawn(
-  value: { readonly host?: unknown; readonly kind?: unknown; readonly createWorkspace?: unknown },
+  value: Pick<SessionSpawnInput, "host" | "kind" | "createWorkspace">,
 ): boolean {
-  return hasSessionSpawnRouting(value) || hasSessionSpawnCreateWorkspace(value);
+  return hasSessionSpawnRouting(value) || !!value.createWorkspace;
 }
 
 /**
@@ -517,12 +528,21 @@ export function isValidSessionSpawnHost(value: unknown): value is string {
 
 /**
  * A SessionSpawn launch outcome. The bare strings keep their existing meaning;
- * the object form is a confirmed `started` launch that also carries the new
+ * the `started` object form is a confirmed launch that also carries the new
  * child's public opaque SessionPeers address (descriptive, never authority).
+ * The `failed` object form (issue #857) is a definite non-launch of a clone
+ * request with its fixed clone failure reason; it is only ever produced for a
+ * clone request. `address` stays readable on every object form.
  */
 export type SessionSpawnOutcome =
   | SessionHostSpawnAck["outcome"]
-  | { readonly outcome: "started"; readonly address: SessionPeerAddress };
+  | { readonly outcome: "started"; readonly address: SessionPeerAddress; readonly cloneFailure?: never }
+  | { readonly outcome: "failed"; readonly cloneFailure: CloneFailureReason; readonly address?: never };
+
+/** The fixed clone failure reason of an outcome, or undefined for every other outcome. */
+export function sessionSpawnCloneFailure(outcome: SessionSpawnOutcome): CloneFailureReason | undefined {
+  return typeof outcome === "object" && outcome.outcome === "failed" ? outcome.cloneFailure : undefined;
+}
 
 /** The plain launch outcome of either SessionSpawnOutcome form. */
 export function sessionSpawnOutcomeKind(outcome: SessionSpawnOutcome): SessionHostSpawnAck["outcome"] {
@@ -531,15 +551,29 @@ export function sessionSpawnOutcomeKind(outcome: SessionSpawnOutcome): SessionHo
 
 /**
  * Admits a handler-returned outcome. The plain strings pass through; an object
- * is admitted only as exactly `{ outcome: "started", address }`. A started
+ * is admitted only as exactly `{ outcome: "started", address }` or, for a clone
+ * request only, exactly `{ outcome: "failed", cloneFailure }`. A started
  * object whose address is malformed still reports the launch as a plain
- * `started` (the launch happened; only its descriptive address is dropped);
- * anything else is undefined.
+ * `started` (the launch happened; only its descriptive address is dropped); a
+ * failed object with a malformed, extra, or unrequested reason is likewise the
+ * plain definite `failed`. A failed launch carrying a child's address is
+ * contradictory and always yields undefined.
  */
-export function parseSessionSpawnOutcome(value: unknown): SessionSpawnOutcome | undefined {
+export function parseSessionSpawnOutcome(
+  value: unknown,
+  options: { clone?: boolean } = {},
+): SessionSpawnOutcome | undefined {
   if (value === "started" || value === "failed" || value === "unknown") return value;
   try {
-    if (!isRecord(value) || value.outcome !== "started") return undefined;
+    if (!isRecord(value)) return undefined;
+    if (value.outcome === "failed") {
+      const exact = hasExactKeys(value, ["outcome", "cloneFailure"]);
+      if ("address" in value || (!options.clone && !exact)) return undefined;
+      const reason: unknown = Object.getOwnPropertyDescriptor(value, "cloneFailure")?.value;
+      if (options.clone !== true || !exact || !isCloneFailureReason(reason)) return "failed";
+      return Object.freeze({ outcome: "failed" as const, cloneFailure: reason });
+    }
+    if (value.outcome !== "started") return undefined;
     if (!hasExactKeys(value, ["outcome", "address"]) || !isSessionPeerAddress(value.address)) return "started";
     return Object.freeze({
       outcome: "started" as const,
@@ -868,6 +902,9 @@ export const SESSION_HOSTS_DISCOVERY_MODE = 1 as const;
 /** The only admitted SessionSpawn workspace-creation support bootstrap marker version. */
 export const SESSION_SPAWN_CREATE_WORKSPACE_MODE = 1 as const;
 
+/** The only admitted SessionSpawn clone support bootstrap marker version (issue #857). */
+export const SESSION_SPAWN_CLONE_WORKSPACE_MODE = 1 as const;
+
 /**
  * Validates a parsed bootstrap value. Returns undefined (never throws) when
  * any field is missing, unbounded, or malformed.
@@ -907,6 +944,11 @@ export function parseBootstrap(value: unknown): SessionHostBootstrap | undefined
     && (value.spawnCreateWorkspace !== SESSION_SPAWN_CREATE_WORKSPACE_MODE || value.spawnRouting === undefined)) {
     return undefined;
   }
+  // Clone support extends the creation support, so it is admitted only beside it.
+  if (value.spawnCloneWorkspace !== undefined
+    && (value.spawnCloneWorkspace !== SESSION_SPAWN_CLONE_WORKSPACE_MODE || value.spawnCreateWorkspace === undefined)) {
+    return undefined;
+  }
   // Messaging is an independent closed opt-in marker.
   if (value.sessionMessaging !== undefined && value.sessionMessaging !== SESSION_MESSAGING_MODE) return undefined;
   return {
@@ -919,6 +961,7 @@ export function parseBootstrap(value: unknown): SessionHostBootstrap | undefined
     ...(value.spawnRouting === undefined ? {} : { spawnRouting: SESSION_SPAWN_ROUTING_MODE }),
     ...(value.sessionHosts === undefined ? {} : { sessionHosts: SESSION_HOSTS_DISCOVERY_MODE }),
     ...(value.spawnCreateWorkspace === undefined ? {} : { spawnCreateWorkspace: SESSION_SPAWN_CREATE_WORKSPACE_MODE }),
+    ...(value.spawnCloneWorkspace === undefined ? {} : { spawnCloneWorkspace: SESSION_SPAWN_CLONE_WORKSPACE_MODE }),
     ...(value.sessionMessaging === undefined ? {} : { sessionMessaging: SESSION_MESSAGING_MODE }),
   };
 }
@@ -1201,12 +1244,18 @@ export function parseSpawnRequest(value: unknown): SessionHostSpawnRequest | und
   const hasKind = Object.prototype.hasOwnProperty.call(value, "kind");
   if (hasHost && !isValidSessionSpawnHost(value.host)) return undefined;
   if (hasKind && !isSessionBackend(value.kind)) return undefined;
-  // A present creation flag must be a boolean; only `true` asks for creation, and
-  // it fixes the routed family exactly like a selector does.
-  const hasCreateWorkspace = Object.prototype.hasOwnProperty.call(value, "createWorkspace");
-  if (hasCreateWorkspace && typeof value.createWorkspace !== "boolean") return undefined;
-  const createWorkspace = value.createWorkspace === true;
-  if ((value.type === "spawn_routed_request") !== (hasHost || hasKind || createWorkspace)) return undefined;
+  // A present creation field must be a boolean or an exact explicit clone; only
+  // `true` or a clone asks for creation, and it fixes the routed family exactly
+  // like a selector does. A malformed clone is never dropped to `false`.
+  let createWorkspace: true | WorkspaceClone | undefined;
+  if (Object.prototype.hasOwnProperty.call(value, "createWorkspace")) {
+    try {
+      createWorkspace = parseWorkspaceCreation(value.createWorkspace);
+    } catch {
+      return undefined;
+    }
+  }
+  if ((value.type === "spawn_routed_request") !== (hasHost || hasKind || createWorkspace !== undefined)) return undefined;
   if (!isValidId(value.instanceId) || !isValidId(value.generation) || !isValidToken(value.token)
     || !isValidId(value.requestId)) return undefined;
   if (typeof value.workspace !== "string" || value.workspace.length === 0
@@ -1228,7 +1277,7 @@ export function parseSpawnRequest(value: unknown): SessionHostSpawnRequest | und
     payload,
     ...(hasHost ? { host: value.host as string } : {}),
     ...(hasKind ? { kind: value.kind as SessionBackend } : {}),
-    ...(createWorkspace ? { createWorkspace: true as const } : {}),
+    ...(createWorkspace === undefined ? {} : { createWorkspace }),
   };
   // The prompt text is out-of-band; the bounded reference and title must still
   // fit the shared raw-frame limit before the reporter attempts a write.
@@ -1244,6 +1293,9 @@ export function parseSpawnAck(value: unknown): SessionHostSpawnAck | undefined {
   const hasAddress = Object.prototype.hasOwnProperty.call(value, "address");
   // An address describes only a confirmed launch and must be exactly valid.
   if (hasAddress && (value.outcome !== "started" || !isSessionPeerAddress(value.address))) return undefined;
+  // A clone failure reason describes only a definite non-launch and is one fixed value.
+  const hasCloneFailure = Object.prototype.hasOwnProperty.call(value, "cloneFailure");
+  if (hasCloneFailure && (value.outcome !== "failed" || !isCloneFailureReason(value.cloneFailure))) return undefined;
   return {
     version: 1,
     type: "spawn_result",
@@ -1254,6 +1306,7 @@ export function parseSpawnAck(value: unknown): SessionHostSpawnAck | undefined {
     ...(hasAddress
       ? { address: { hostId: (value.address as SessionPeerAddress).hostId, sessionId: (value.address as SessionPeerAddress).sessionId } }
       : {}),
+    ...(hasCloneFailure ? { cloneFailure: value.cloneFailure as CloneFailureReason } : {}),
   };
 }
 

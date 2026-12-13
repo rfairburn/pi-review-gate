@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
+import { codexRelayToolTimeoutMs } from "../src/session-host/native-mcp-relay";
 import {
   NATIVE_MCP_ERROR,
   NATIVE_MCP_SUPPORTED_PROTOCOL_VERSIONS,
@@ -69,7 +70,7 @@ class Harness {
   private buffer = "";
   private waiters: Array<() => void> = [];
 
-  constructor(options: { endpoint?: FakeEndpoint; limits?: Partial<NativeMcpStdioLimits>; output?: PassThrough; instructions?: string } = {}) {
+  constructor(options: { codex?: boolean; endpoint?: FakeEndpoint; limits?: Partial<NativeMcpStdioLimits>; output?: PassThrough; instructions?: string } = {}) {
     this.endpoint = options.endpoint ?? new FakeEndpoint();
     this.output = options.output ?? new PassThrough();
     this.output.setEncoding("utf8");
@@ -86,6 +87,7 @@ class Harness {
       input: this.input,
       output: this.output,
       endpoint: this.endpoint,
+      ...(options.codex ? { toolTimeoutMs: codexRelayToolTimeoutMs } : {}),
       serverInfo: { name: "prg-native-tools", version: "1.0.0" },
       ...(options.instructions !== undefined ? { instructions: options.instructions } : {}),
       ...(options.limits ? { limits: options.limits } : {}),
@@ -437,6 +439,46 @@ test("frames split across chunks, CRLF endings, and blank lines are handled", as
     const [response] = await harness.waitFor(1);
     assert.equal(response!.result.protocolVersion, "2025-06-18");
     assert.equal(harness.frames.length, 1, "blank lines are not frames");
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("#857 only a Codex SessionSpawn clone outlives the ordinary tool deadline", async (t) => {
+  const harness = new Harness({ codex: true });
+  const held = deferred<NativeMcpCallToolResult>();
+  const success = deferred<NativeMcpCallToolResult>();
+  try {
+    await harness.initialize();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    harness.endpoint.respond = (request) => request.arguments.title === "success" ? success.promise : held.promise;
+    const clone = { clone: { url: "https://example.org/repo.git" } };
+    const call = (id: number, name: string, createWorkspace: unknown, title = "hold") =>
+      harness.write({ jsonrpc: "2.0", id, method: "tools/call", params: {
+        name, arguments: { workspace: "/dst", title, prompt: "hello", createWorkspace },
+      } });
+    call(1, "SessionSpawn", true);
+    call(2, "SessionHosts", clone);
+    call(3, "SessionSpawn", clone, "success");
+    call(4, "SessionSpawn", clone);
+    await settle();
+    t.mock.timers.tick(60_000);
+    await settle();
+    assert.deepEqual(harness.endpoint.calls.map((c) => c.signal.aborted), [true, true, false, false]);
+    t.mock.timers.tick(250_000);
+    success.resolve({ content: [{ type: "text", text: "started" }] });
+    await settle();
+    assert.equal(harness.responses.find((r) => r.id === 3)?.result.content[0].text, "started");
+    t.mock.timers.tick(80_000);
+    await settle();
+    assert.deepEqual(harness.endpoint.calls.map((c) => c.signal.aborted), [true, true, false, true]);
+    assert.equal(harness.session.inFlightCount, 3);
+    held.resolve({ content: [{ type: "text", text: "late" }] });
+    await settle();
+    assert.equal(harness.session.inFlightCount, 0);
+    assert.deepEqual(harness.responses.filter((r) => r.error).map((r) => r.id), [1, 2, 4]);
+    assert.ok(harness.responses.filter((r) => r.error).every((r) => /unknown/.test(r.error.message)));
+    assert.equal(harness.responses.length, 5, "one initialization and exactly one response per call");
   } finally {
     harness.dispose();
   }

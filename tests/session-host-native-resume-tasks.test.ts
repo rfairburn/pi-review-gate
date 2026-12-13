@@ -462,7 +462,7 @@ async function submitWorkspaceOnlyNew(
   driver.pty.write(KEYS.enter);
   await driver.waitFrame(workspaceOnlyNewFrame,
     "the genuine native New form opens with only its Workspace field", beforeOpen.frameRevision);
-  assert.equal(nativeFormFieldIsEmpty(driver.currentText(), "> Workspace:"), true,
+  assert.equal(nativeFormFieldIsEmpty(driver.currentText(), "> Path"), true,
     "the actual New Workspace Editor starts empty");
 
   const prefix = nativePathCompletionInput(join(scratch, "resume-workspace-"));

@@ -108,6 +108,7 @@ import {
 } from "../src/session-host/native-hook-protocol";
 import { encodeNativeMcpHello } from "../src/session-host/native-mcp-protocol";
 import type { NativeMcpToolEndpoint } from "../src/session-host/native-mcp-stdio";
+import { cloneFailureNotice } from "../src/session-host/workspace-creation";
 import {
   MAX_STATUS_FRAME_BYTES,
 } from "../src/session-host/protocol";
@@ -2668,6 +2669,42 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     result: claudeReviewIdentityEvidence("mcp__probe_echo__Echo", "toolu_echo_envelope", true), incomplete: true,
   });
   assert.equal(JSON.stringify(observations.slice(16)).includes("executor-private-diagnostic"), false);
+  // #857: a managed SessionSpawn clone keeps neither its repository, branch, nor
+  // destination: not from its input, and not from a response that echoes them.
+  const spawnTool = `mcp__pi_review_gate_${"a".repeat(32)}__SessionSpawn`;
+  const cloneUrl = "https://git.private-corp.example/secret-team/payroll-service.git";
+  const cloneBranch = "release/payroll-2026";
+  const cloneDestination = "/srv/private-corp/payroll-checkout";
+  const cloneInput = { workspace: cloneDestination, title: "Clone child", prompt: "Start.",
+    createWorkspace: { clone: { url: cloneUrl, branch: cloneBranch } } };
+  await post("PostToolUse", {
+    ...CLAUDE_BASH_POST, tool_use_id: "toolu_clone_echo", tool_name: spawnTool, tool_input: cloneInput,
+    tool_response: [{ type: "text", text: `Cloned ${cloneUrl} at ${cloneBranch} into ${cloneDestination}` }],
+  });
+  const timeoutNotice = cloneFailureNotice("timeout");
+  await post("PostToolUse", {
+    ...CLAUDE_BASH_POST, tool_use_id: "toolu_clone_notice", tool_name: spawnTool, tool_input: cloneInput,
+    tool_response: [{ type: "text", text: timeoutNotice }],
+  });
+  await post("PostToolUse", {
+    ...CLAUDE_BASH_POST, tool_use_id: "toolu_spawn_create", tool_name: spawnTool,
+    tool_input: { workspace: "/w/plain-create", title: "Plain", prompt: "Go.", createWorkspace: true },
+    tool_response: [{ type: "text", text: "A new sidebar child process launched in the background." }],
+  });
+  assert.equal(observations.length, 22);
+  const [echoed, noticed, created] = observations.slice(19);
+  assert.equal(echoed!.incomplete, true);
+  assert.match(echoed!.call?.detail ?? "", /clone request withheld/);
+  assert.match(echoed!.result?.detail ?? "", /clone diagnostic withheld/);
+  assert.match(noticed!.result?.detail ?? "", /Git clone timed out\./);
+  assert.doesNotMatch(noticed!.result?.detail ?? "", /clone diagnostic withheld/);
+  assert.match(created!.call?.detail ?? "", /"createWorkspace": true/);
+  assert.match(created!.call?.detail ?? "", /plain-create/);
+  assert.match(created!.result?.detail ?? "", /A new sidebar child process launched in the background\./);
+  const cloneEvidence = JSON.stringify(observations.slice(19, 21));
+  for (const secret of ["private-corp", "payroll", "secret-team"]) {
+    assert.equal(cloneEvidence.includes(secret), false, `no clone value (${secret}) reaches the callback`);
+  }
   assert.equal(children.size, 0, "every relay process and its stdio settled");
   assert.equal(recorded.requests.length, 0);
   assert.equal(observer.events.length, 0);

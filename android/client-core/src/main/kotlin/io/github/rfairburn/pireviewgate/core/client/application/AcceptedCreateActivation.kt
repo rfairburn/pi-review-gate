@@ -1,17 +1,23 @@
 package io.github.rfairburn.pireviewgate.core.client.application
 
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterClientEvent
+import io.github.rfairburn.pireviewgate.core.client.roster.RosterClientPhase
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterOperationKind
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterOwnerOutcome
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterPendingOperation
+import io.github.rfairburn.pireviewgate.core.client.roster.RosterProjectionState
 import io.github.rfairburn.pireviewgate.core.client.roster.RosterRequestResult
+import io.github.rfairburn.pireviewgate.core.client.runtime.HostLanePhase
+import io.github.rfairburn.pireviewgate.core.client.runtime.HostRuntimeState
 import io.github.rfairburn.pireviewgate.core.client.runtime.TerminalTarget
 import io.github.rfairburn.pireviewgate.core.client.ui.ClientRoute
+import io.github.rfairburn.pireviewgate.core.client.ui.CloneCreateNotice
 import io.github.rfairburn.pireviewgate.core.client.ui.CreateProviderChoice
 import io.github.rfairburn.pireviewgate.core.client.ui.CreateSessionDialog
 import io.github.rfairburn.pireviewgate.core.client.ui.UiActionProof
 import io.github.rfairburn.pireviewgate.core.client.ui.UiProofScreen
 import io.github.rfairburn.pireviewgate.core.hosts.HostId
+import io.github.rfairburn.pireviewgate.core.protocol.roster.CloneWorkspaceRequest
 import io.github.rfairburn.pireviewgate.core.protocol.roster.OwnerCreateFacts
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -43,6 +49,8 @@ class AcceptedCreateActivation private constructor(
     val provider: CreateProviderChoice,
     /** The exact create-workspace choice of the submitted form. */
     val createWorkspace: Boolean,
+    /** The exact clone choice of the submitted form (#857), or `null` for no clone. */
+    val clone: CloneWorkspaceRequest?,
     val formProof: UiActionProof,
     val originRoute: ClientRoute,
     private val click: FrozenAction,
@@ -117,7 +125,8 @@ class AcceptedCreateActivation private constructor(
         if (event.kind != RosterOperationKind.CREATE || event.requestId != pending.requestId ||
             event.hostRunId != hostRunId || form == null || form.proof !== formProof ||
             form.selectedHostId != hostId || form.workspaceDraft != workspace ||
-            form.createWorkspace != createWorkspace || click.target != formProof.target) {
+            form.createWorkspace != createWorkspace || form.cloneRequest != clone ||
+            click.target != formProof.target) {
             cancel()
             return null
         }
@@ -156,13 +165,77 @@ class AcceptedCreateActivation private constructor(
             event.hostRunId != hostRunId ||
             form.proof !== formProof || form.selectedHostId != hostId ||
             form.workspaceDraft != workspace || form.createWorkspace != createWorkspace ||
-            form.provider != provider
+            form.cloneRequest != clone || form.provider != provider
         ) {
             return form
         }
         val facts = ((event.result as? RosterRequestResult.OwnerResult)?.outcome as? RosterOwnerOutcome.Create)?.facts
         val notice = facts === OwnerCreateFacts.WorkspaceMissing
-        return if (form.missingWorkspaceNotice == notice) form else form.copy(missingWorkspaceNotice = notice)
+        val cloneNotice = if (clone == null) null else cloneNoticeFor(event)
+        return if (form.missingWorkspaceNotice == notice && form.cloneNotice == cloneNotice) {
+            form
+        } else {
+            form.copy(missingWorkspaceNotice = notice, cloneNotice = cloneNotice)
+        }
+    }
+
+    /**
+     * The fixed clone result for THIS accepted clone submit when its host route was
+     * withdrawn or replaced before it settled (#857), for example a relay that went
+     * away after the clone write.
+     *
+     * The form and navigation belong to the old route, so nothing here labels a
+     * form, opens a row, or retries: the controller only publishes a fixed status.
+     * Returns the same notice [settledCreateNotice] would give — the owner's failure
+     * reason, or "not started; check the destination" for any other sent
+     * answer including unknown — and `null` for a request that was never sent, a
+     * started session, a non-clone create, a cancelled activation, or a settlement
+     * that does not correlate with this exact accepted request.
+     */
+    fun routeLostCloneNotice(event: RosterClientEvent.OperationSettled): CloneCreateNotice? {
+        if (clone == null || !live.get()) return null
+        val pending = accepted ?: return null
+        if (event.kind != RosterOperationKind.CREATE || event.requestId != pending.requestId ||
+            event.hostRunId != hostRunId
+        ) {
+            return null
+        }
+        return cloneNoticeFor(event)
+    }
+
+    /**
+     * True while the open form can still hold an owner-bound result for this submit
+     * (#857): the route is connected on the exact submitted generation
+     * ([routeGeneration], [routeConnected]) and [lane] is this owner's attached lane on
+     * that generation, not stopping or detached, with a CURRENT roster for the exact
+     * submitted owner run. An attached lane can still deliver a create result after
+     * its roster subscription ends, but the form drops an owner-bound notice once no
+     * CURRENT run backs it, so the controller uses the dismiss-only result instead.
+     */
+    fun ownerBindingHolds(routeGeneration: Long?, routeConnected: Boolean, lane: HostRuntimeState?): Boolean {
+        if (!routeConnected || routeGeneration != connectionGeneration || lane == null) return false
+        val roster = lane.roster
+        return lane.hostId == hostId && lane.lane == HostLanePhase.ATTACHED &&
+            lane.connectionGeneration == connectionGeneration &&
+            !roster.stopRequested && roster.phase != RosterClientPhase.DETACHED &&
+            roster.projection.state == RosterProjectionState.CURRENT && roster.projection.hostRunId == hostRunId
+    }
+
+    /**
+     * A clone submit's fixed result (#857): the owner's own failure reason, or — for
+     * any other sent-and-not-started answer, including an unknown outcome — the
+     * advice to check the destination before retrying, because a finished or
+     * partial clone may remain there. A never-sent request cloned
+     * nothing, and a started session needs no advice.
+     */
+    private fun cloneNoticeFor(event: RosterClientEvent.OperationSettled): CloneCreateNotice? {
+        val facts = ((event.result as? RosterRequestResult.OwnerResult)?.outcome as? RosterOwnerOutcome.Create)?.facts
+        return when {
+            facts is OwnerCreateFacts.CloneFailed -> CloneCreateNotice.Failed(facts.reason)
+            facts is OwnerCreateFacts.Started -> null
+            event.result is RosterRequestResult.NotSent -> null
+            else -> CloneCreateNotice.NotStarted
+        }
     }
 
     /** True only for the exact returned row, on the exact connection attempt. */
@@ -182,6 +255,28 @@ class AcceptedCreateActivation private constructor(
 
     companion object {
         /**
+         * The default-visible, dismiss-only result for a create that settled after its
+         * host route or owner binding was lost (#857): the route's generation changed,
+         * or [ownerBindingHolds] no longer holds ([routeLost]).
+         *
+         * Returns the fixed clone notice only when [activation] is a clone submit that
+         * is still the controller's current [submitted] create and the settlement
+         * correlates with it ([routeLostCloneNotice]). It does not depend on the
+         * diagnostic status text, so it also covers a settlement processed before
+         * admission returned, when no pending text was ever shown.
+         * It never labels a form, activates a row, or asks for a retry.
+         */
+        fun routeLostCloneResult(
+            activation: AcceptedCreateActivation?,
+            submitted: AcceptedCreateActivation?,
+            event: RosterClientEvent.OperationSettled,
+            routeLost: Boolean,
+        ): CloneCreateNotice? {
+            if (!routeLost || activation == null || submitted !== activation) return null
+            return activation.routeLostCloneNotice(event)
+        }
+
+        /**
          * Capture the committed form receipt at the synchronous submit boundary.
          *
          * The form, selected owner, workspace, create-workspace choice, and live click
@@ -198,16 +293,17 @@ class AcceptedCreateActivation private constructor(
             click: FrozenAction,
             originRoute: ClientRoute,
             createWorkspace: Boolean = false,
+            clone: CloneWorkspaceRequest? = null,
         ): AcceptedCreateActivation? {
             val token = form.proof.target
             if (!click.isStillCurrent() || click.target != token ||
                 token.screen != UiProofScreen.SESSION_CREATE || token.hostId != hostId ||
                 token.hostRunId != hostRunId || token.rowId != null ||
                 form.selectedHostId != hostId || form.workspaceDraft != workspace ||
-                form.createWorkspace != createWorkspace) return null
+                form.createWorkspace != createWorkspace || form.cloneRequest != clone) return null
             val provider = form.provider ?: return null
             return AcceptedCreateActivation(hostId, connectionGeneration, hostRunId, workspace, provider,
-                createWorkspace, form.proof, originRoute, click)
+                createWorkspace, clone, form.proof, originRoute, click)
         }
     }
 }

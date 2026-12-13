@@ -26,16 +26,10 @@ import {
   SIDEBAR_GENERATED_SGR_ALLOWLIST,
   type SidebarAction,
   type SidebarControllerOptions,
-  type SidebarFieldFactoryOptions,
-  type SidebarFieldFactoryResult,
   type SidebarItem,
   type SidebarNativeCliTarget,
   SidebarController,
 } from "../src/session-host/sidebar";
-import type {
-  SessionHostFieldRender,
-  SessionHostFieldSubmission,
-} from "../src/session-host/field-editor";
 import type { PeerUiHost, PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
 
 const SGR_PATTERN = /\x1b\[[0-9;]*m/g;
@@ -105,7 +99,7 @@ function rosterWith(items: SidebarItem[], options: SidebarControllerOptions = {}
 }
 
 /** Open the New form and return the drawn pane text plus the harness. */
-function newForm(options: SidebarControllerOptions = {}, cols = 48, rows = 14): { harness: Harness; texts: string[] } {
+function newForm(options: SidebarControllerOptions = {}, cols = 87, rows = 20): { harness: Harness; texts: string[] } {
   const harness = makeController({ initialVisible: false, ...options });
   harness.controller.updateItems([makeItem({ id: "a" })]);
   harness.send(ALT_LEFT); // show -> focus sidebar (New row selected)
@@ -117,7 +111,7 @@ function newForm(options: SidebarControllerOptions = {}, cols = 48, rows = 14): 
   return { harness, texts };
 }
 
-function paneTexts(harness: Harness, cols = 48, rows = 14): string[] {
+function paneTexts(harness: Harness, cols = 87, rows = 20): string[] {
   const rendered = harness.controller.render(cols, rows);
   for (const line of rendered.lines) {
     for (const sgr of line.match(SGR_PATTERN) ?? []) {
@@ -148,6 +142,44 @@ function drawnNotice(texts: string[], message: string): boolean {
     }
   }
   return false;
+}
+
+/**
+ * True when a drawn row shows the named selector control with this exact
+ * bracketed value (#857 draws `  Name           [ value ]` with a `> ` focus
+ * marker replacing the leading spaces on the focused control's row).
+ */
+function drawsSelector(
+  texts: string[], name: string, value: string, focused: boolean | "any" = "any",
+): boolean {
+  const marker = focused === "any" ? "[> ] " : focused ? "> " : "  ";
+  const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`^${marker}${name}\\s+\\[\\s*${escaped}\\s*\\]`, "u");
+  return texts.some((line) => re.test(line));
+}
+
+/** The drawn row index of the named selector control, or -1 when not drawn. */
+function selectorRowIndex(texts: string[], name: string): number {
+  return texts.findIndex((line) => new RegExp(`^(?:  |> )${name}\\s+\\[`, "u").test(line));
+}
+
+/** Shift+Tab back along the DRAWN focus ring until the named selector owns it. */
+function focusSelector(harness: Harness, which: "Host" | "Provider" | "Workspace"): void {
+  const re = new RegExp(`^> ${which}\\s+\\[`, "u");
+  for (let step = 0; step < 5; step += 1) {
+    if (paneTexts(harness).some((line) => re.test(line))) return;
+    harness.send(SHIFT_TAB);
+  }
+  assert.fail(`the New form never drew a focused ${which} selector`);
+}
+
+/** Tab forward along the DRAWN focus ring until the Path/Destination field owns it. */
+function focusPath(harness: Harness): void {
+  for (let step = 0; step < 5; step += 1) {
+    if (paneTexts(harness).some((line) => /^> (?:Path|Destination)\s/u.test(line))) return;
+    harness.send(TAB);
+  }
+  assert.fail("the New form never returned its focus to the Path field");
 }
 
 function peerHost(id: string, label: string): PeerUiHost {
@@ -186,8 +218,8 @@ function peerSnapshot(hosts: readonly PeerUiHost[]): PeerUiSnapshot {
 test("a host with no native target draws no Provider line and submits the unchanged Pi create", () => {
   const { harness, texts } = newForm();
   assert.ok(texts.some((line) => line.includes("New session")));
-  assert.ok(texts.some((line) => line.startsWith("  Host: [ Local ]")), JSON.stringify(texts));
-  assert.equal(texts.some((line) => line.includes("Provider:")), false,
+  assert.ok(drawsSelector(texts, "Host", "Local"), JSON.stringify(texts));
+  assert.ok(selectorRowIndex(texts, "Provider") < 0,
     "without an offered target the New form keeps its exact pre-native layout");
 
   harness.send("/workspace");
@@ -198,7 +230,7 @@ test("a host with no native target draws no Provider line and submits the unchan
 
 test("the Provider line offers Pi first and an ordinary submission still carries no provider", () => {
   const { harness, texts } = newForm({ nativeCliTargets: TARGETS });
-  assert.ok(texts.some((line) => line.startsWith("  Provider: [ Pi ]")), JSON.stringify(texts));
+  assert.ok(drawsSelector(texts, "Provider", "Pi"), JSON.stringify(texts));
   assert.equal(texts.some((line) => line.includes("Claude Code")), false,
     "the default choice is Pi, not the first offered native target");
 
@@ -211,45 +243,55 @@ test("the Provider line offers Pi first and an ordinary submission still carries
 test("Shift+Tab walks Provider then Host, cycles the drawn choice, and Tab follows the drawn order", () => {
   const { harness } = newForm({ nativeCliTargets: TARGETS });
   harness.send("/draft");
-  // The drawn order is Header, Host, Provider, Workspace, and the ring follows
-  // it: one Shift+Tab from the workspace field reaches the Provider line drawn
-  // directly above it, a second reaches the Host line above that.
+  // The drawn order is Header, Host, Provider, Workspace, Path, and the focus
+  // ring follows it: Shift+Tab from the Path field walks back over the drawn
+  // controls — first the Workspace selector, then the Provider line, then Host.
   harness.send(SHIFT_TAB);
   let texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.startsWith("  Host: [ Local ]")), JSON.stringify(texts));
-  assert.ok(texts.some((line) => line.startsWith("> Provider: [ Pi ]")),
+  assert.ok(drawsSelector(texts, "Host", "Local"), JSON.stringify(texts));
+  assert.ok(drawsSelector(texts, "Workspace", "Use existing directory", true),
     `the first Shift+Tab owns the control drawn above the field: ${JSON.stringify(texts)}`);
 
   harness.send(SHIFT_TAB);
   texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.startsWith("> Host: [ Local ]")),
+  assert.ok(drawsSelector(texts, "Provider", "Pi", true),
+    "the next step of the focus ring owns the Provider line");
+
+  harness.send(SHIFT_TAB);
+  texts = paneTexts(harness);
+  assert.ok(drawsSelector(texts, "Host", "Local", true),
     "continuing the focus ring reaches the Host line");
-  assert.ok(texts.some((line) => line.startsWith("  Provider: [ Pi ]")), JSON.stringify(texts));
+  assert.ok(drawsSelector(texts, "Provider", "Pi"), JSON.stringify(texts));
 
   // Tab forward from Host steps down onto the Provider line, not past it.
   harness.send(TAB);
   texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.startsWith("> Provider: [ Pi ]")),
+  assert.ok(drawsSelector(texts, "Provider", "Pi", true),
     `Tab follows the drawn order into the Provider line: ${JSON.stringify(texts)}`);
 
   harness.send(DOWN);
   texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.startsWith("> Provider: [ Claude Code (default) ]")), JSON.stringify(texts));
+  assert.ok(drawsSelector(texts, "Provider", "Claude Code (default)", true), JSON.stringify(texts));
   harness.send(DOWN);
   texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.startsWith("> Provider: [ Codex CLI (default) ]")), JSON.stringify(texts));
+  assert.ok(drawsSelector(texts, "Provider", "Codex CLI (default)", true), JSON.stringify(texts));
   harness.send(DOWN);
   texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.startsWith("> Provider: [ review-box (Codex CLI) ]")), JSON.stringify(texts));
+  assert.ok(drawsSelector(texts, "Provider", "review-box (Codex CLI)", true), JSON.stringify(texts));
   harness.send(UP);
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Provider: [ Codex CLI (default) ]")),
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "Codex CLI (default)", true),
     "the cycle is bounded and reversible");
 
+  // Tab follows the drawn order back down: Provider -> Workspace -> the Path field.
   harness.send(TAB);
   texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.startsWith("  Provider: [ Codex CLI (default) ]")),
+  assert.ok(drawsSelector(texts, "Workspace", "Use existing directory", true),
+    `Tab follows the drawn order onto the Workspace selector: ${JSON.stringify(texts)}`);
+  harness.send(TAB);
+  texts = paneTexts(harness);
+  assert.ok(texts.some((line) => /^> Path\s/u.test(line)),
     "Tab returns the focus to the workspace editor without changing the choice");
-  assert.equal(texts.some((line) => line.includes("> Provider:")), false);
+  assert.equal(drawsSelector(texts, "Provider", "Codex CLI (default)", true), false);
   assert.equal(harness.focusedActions().length, 0, "cycling a provider emits no backend action by itself");
 
   harness.send(ENTER);
@@ -265,11 +307,11 @@ test("Shift+Tab walks Provider then Host, cycles the drawn choice, and Tab follo
 test("an explicit configured target travels unchanged as backend plus target id", () => {
   const { harness } = newForm({ nativeCliTargets: TARGETS });
   harness.send("/srv/app");
-  harness.send(SHIFT_TAB); // Provider
+  focusSelector(harness, "Provider"); // walk back over the drawn controls
   harness.send(DOWN); // claude
   harness.send(DOWN); // codex
   harness.send(DOWN); // external:review-box
-  harness.send(TAB); // back to the workspace field
+  focusPath(harness); // Tab follows the drawn order back into the Path field
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), [{
     type: "create",
@@ -283,20 +325,22 @@ test("an explicit configured target travels unchanged as backend plus target id"
 test("every New opening resets the provider to Pi", () => {
   const { harness } = newForm({ nativeCliTargets: TARGETS });
   harness.send("/keep");
-  harness.send(SHIFT_TAB);
+  focusSelector(harness, "Provider");
   harness.send(DOWN);
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Provider: [ Claude Code (default) ]")));
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "Claude Code (default)", true));
 
-  harness.send(ESC); // leave the selection control
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("  Provider: [ Claude Code (default) ]")));
+  harness.send(ESC); // leave the selection control: focus returns to the Path field
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "Claude Code (default)"));
   harness.send(ESC); // cancel the form back to the visible roster
   assert.equal(harness.controller.focus, "sidebar");
   void harness.controller.render(40, 20);
   harness.send(ENTER); // reopen New
   assert.equal(harness.controller.focus, "form");
   const texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.startsWith("  Provider: [ Pi ]")),
+  assert.ok(drawsSelector(texts, "Provider", "Pi"),
     `a native choice is never the remembered default of the next New form: ${JSON.stringify(texts)}`);
+  assert.ok(texts.some((line) => /^> Path\s/u.test(line)),
+    "the reopened form opens with the Path field focused");
   harness.baseline = harness.actions.length;
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), [{ type: "create", requestId: 1, workspace: "/keep" }],
@@ -306,28 +350,28 @@ test("every New opening resets the provider to Pi", () => {
 test("a drawn Provider value click cycles only the drawn provider control", () => {
   const { harness } = newForm({ nativeCliTargets: TARGETS });
   const texts = paneTexts(harness);
-  const providerRow = texts.findIndex((line) => line.startsWith("  Provider: [ Pi ]"));
+  const providerRow = selectorRowIndex(texts, "Provider");
   assert.ok(providerRow >= 0, JSON.stringify(texts));
   const presentation = harness.controller.captureMousePresentation();
-  assert.equal(presentation.activateFormProviderAt?.(4, providerRow, 48, 14), true,
+  assert.equal(presentation.activateFormRowAt?.(4, providerRow, 87, 20), true,
     "a press on the drawn row focuses the control");
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Provider: [ Pi ]")));
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "Pi", true));
 
   const focused = harness.controller.captureMousePresentation();
-  assert.equal(focused.activateFormProviderAt?.(14, providerRow, 48, 14), true,
+  assert.equal(focused.activateFormRowAt?.(20, providerRow, 87, 20), true,
     "a press on the drawn value span cycles the provider");
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Provider: [ Claude Code (default) ]")));
-  assert.equal(focused.activateFormProviderAt?.(14, providerRow, 48, 14), false,
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "Claude Code (default)", true));
+  assert.equal(focused.activateFormRowAt?.(20, providerRow, 87, 20), false,
     "the same written frame cannot cycle the provider again after its option list changed");
-  assert.equal(focused.activateFormProviderAt?.(14, providerRow + 1, 48, 14), false,
+  assert.equal(focused.activateFormProviderAt?.(20, providerRow + 1, 87, 20), false,
     "a press on another row acts on nothing");
 });
 
-/** Which of the two selector lines the drawn frame marks as focused. */
+/** Which of the selector lines the drawn frame marks as focused. */
 function focusedSelectors(lines: string[]): string[] {
   return lines
-    .filter((line) => line.startsWith("> Host: ") || line.startsWith("> Provider: "))
-    .map((line) => line.slice(2, line.indexOf(":")));
+    .filter((line) => /^> (?:Host|Provider|Workspace)\s+\[/u.test(line))
+    .map((line) => line.slice(2).trim().split(/\s+/u)[0]!);
 }
 
 test("a label click owns exactly one selector, and the keys follow the drawn marker", () => {
@@ -336,25 +380,25 @@ test("a label click owns exactly one selector, and the keys follow the drawn mar
   // drawn across the Host cycle and this test keeps exercising focus ownership.
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHostNative("lab-a", "Lab Alpha")]));
   const drawn = paneTexts(harness);
-  const hostRow = drawn.findIndex((line) => line.startsWith("  Host: [ Local ]"));
-  const providerRow = drawn.findIndex((line) => line.startsWith("  Provider: [ Pi ]"));
+  const hostRow = selectorRowIndex(drawn, "Host");
+  const providerRow = selectorRowIndex(drawn, "Provider");
   assert.ok(hostRow >= 0 && providerRow >= 0, JSON.stringify(drawn));
 
   // Keyboard focus reaches the Provider line, then a mouse press on the HOST
   // label transfers the single focus: the drawn marker moves, and the very same
   // keys now act on Host instead of the previously focused Provider.
-  harness.send(SHIFT_TAB); // Provider line (drawn directly above the field)
+  focusSelector(harness, "Provider"); // walk back over the drawn controls
   assert.deepEqual(focusedSelectors(paneTexts(harness)), ["Provider"]);
   const shown = harness.controller.captureMousePresentation();
-  assert.equal(shown.activateFormHostAt?.(0, hostRow, 48, 14), true,
+  assert.equal(shown.activateFormRowAt?.(0, hostRow, 87, 20), true,
     "a press on the drawn Host label focuses that control");
   assert.deepEqual(focusedSelectors(paneTexts(harness)), ["Host"],
     "the Provider line loses its focus in the same act, so one control owns the keys");
   harness.send(DOWN); // must act on Host, not on the previously focused Provider
   const afterHostCycle = paneTexts(harness);
-  assert.ok(afterHostCycle.some((line) => line.startsWith("> Host: [ Lab Alpha ]")),
+  assert.ok(drawsSelector(afterHostCycle, "Host", "Lab Alpha", true),
     JSON.stringify(afterHostCycle));
-  assert.ok(afterHostCycle.some((line) => line.startsWith("  Provider: [ Pi ]")),
+  assert.ok(drawsSelector(afterHostCycle, "Provider", "Pi"),
     "a Host change never reinterprets the provider selection: it stays Pi");
 
   // The reverse transition: a forward Tab from the Host line steps back down
@@ -363,28 +407,29 @@ test("a label click owns exactly one selector, and the keys follow the drawn mar
   harness.send(TAB); // Host -> Provider (keyboard, following the drawn order)
   assert.deepEqual(focusedSelectors(paneTexts(harness)), ["Provider"]);
   const relabel = harness.controller.captureMousePresentation();
-  assert.equal(relabel.activateFormHostAt?.(0, hostRow, 48, 14), true);
+  assert.equal(relabel.activateFormRowAt?.(0, hostRow, 87, 20), true);
   assert.deepEqual(focusedSelectors(paneTexts(harness)), ["Host"]);
   harness.send(DOWN); // cycles Host back to Local; the provider never moves
   const afterSecondHostCycle = paneTexts(harness);
-  assert.ok(afterSecondHostCycle.some((line) => line.startsWith("> Host: [ Local ]")),
+  assert.ok(drawsSelector(afterSecondHostCycle, "Host", "Local", true),
     JSON.stringify(afterSecondHostCycle));
-  assert.ok(afterSecondHostCycle.some((line) => line.startsWith("  Provider: [ Pi ]")));
+  assert.ok(drawsSelector(afterSecondHostCycle, "Provider", "Pi"));
 
   // A Provider label click transfers focus the other way, and its keys act on
   // the Provider line alone.
   const providerShown = harness.controller.captureMousePresentation();
-  assert.equal(providerShown.activateFormProviderAt?.(0, providerRow, 48, 14), true,
+  assert.equal(providerShown.activateFormRowAt?.(0, providerRow, 87, 20), true,
     "a press on the drawn Provider label focuses that control");
   assert.deepEqual(focusedSelectors(paneTexts(harness)), ["Provider"]);
   harness.send(DOWN); // -> Claude, and Host stays Local
   const afterProviderCycle = paneTexts(harness);
-  assert.ok(afterProviderCycle.some((line) => line.startsWith("> Provider: [ Claude Code (default) ]")),
+  assert.ok(drawsSelector(afterProviderCycle, "Provider", "Claude Code (default)", true),
     JSON.stringify(afterProviderCycle));
-  assert.ok(afterProviderCycle.some((line) => line.startsWith("  Host: [ Local ]")));
+  assert.ok(drawsSelector(afterProviderCycle, "Host", "Local"));
 
-  // Tab from a mouse-focused control returns to the ordinary workspace field.
-  harness.send(TAB);
+  // Tab from a mouse-focused control returns to the ordinary workspace field,
+  // following the drawn order back down through the Workspace selector.
+  focusPath(harness);
   assert.equal(harness.controller.focus, "form");
   harness.baseline = harness.actions.length;
   harness.send("/srv/app");
@@ -419,10 +464,9 @@ test("a native-less remote owner offers no native choice and keeps Pi-only behav
   const { harness } = newForm({ nativeCliTargets: TARGETS });
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHost("lab-a", "Lab Alpha")]));
   void paneTexts(harness);
-  harness.send(SHIFT_TAB); // Provider line (the control drawn above the field)
-  harness.send(SHIFT_TAB); // Host line
+  focusSelector(harness, "Host"); // walk back over the drawn controls to Host
   harness.send(DOWN); // -> Lab Alpha
-  harness.send(TAB); // the focus ring skips the undrawn Provider and reaches Workspace
+  focusPath(harness); // the ring skips the undrawn Provider and Workspace
   harness.baseline = harness.actions.length;
   harness.send("/srv/app");
   settleNewForm(harness);
@@ -431,8 +475,8 @@ test("a native-less remote owner offers no native choice and keeps Pi-only behav
   // for it at all: no native choice exists to make, and the submission stays the
   // ordinary Pi remote create this owner has always answered.
   const drawn = paneTexts(harness);
-  assert.equal(drawn.some((line) => line.includes("Provider:")), false,
-    `a native-less owner draws no Provider line: ${JSON.stringify(drawn)}`);
+  assert.equal(selectorRowIndex(drawn, "Provider") < 0,
+    true, `a native-less owner draws no Provider line: ${JSON.stringify(drawn)}`);
   const actions = harness.focusedActions();
   assert.deepEqual(actions.map((action) => action.type), ["create-on-peer"],
     `an unchanged remote submission keeps its exact Pi shape: ${JSON.stringify(actions)}`);
@@ -443,19 +487,19 @@ test("an explicit native choice is never reinterpreted for another destination",
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHost("lab-a", "Lab Alpha")]));
   void paneTexts(harness);
   // Choose a LOCAL native target first.
-  harness.send(SHIFT_TAB); // Provider line
+  focusSelector(harness, "Provider"); // walk back over the drawn controls
   harness.send(DOWN); // -> Claude (this host's own target)
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Provider: [ Claude Code (default) ]")));
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "Claude Code (default)", true));
   harness.baseline = harness.actions.length;
   // Now change the Host to an owner that never advertised native targets. The
   // explicit choice is dropped AND stated: it is never quietly kept as if the
   // owner had a same-named configuration, and never quietly relabelled as Pi.
-  harness.send(SHIFT_TAB); // Host line
+  focusSelector(harness, "Host"); // one more step back along the drawn ring
   harness.send(DOWN); // -> Lab Alpha
   const drawn = paneTexts(harness);
   assert.ok(showsNotice(drawn, "is not available on"),
     JSON.stringify(drawn));
-  assert.equal(drawn.some((line) => line.startsWith("> Provider: [ Claude")), false,
+  assert.equal(selectorRowIndex(drawn, "Provider"), -1,
     `the stale native choice is not drawn as if it still applied: ${JSON.stringify(drawn)}`);
   assert.deepEqual(harness.focusedActions(), [],
     "a Host change never submits or launches anything");
@@ -466,14 +510,13 @@ test("a target the owner withdrew is refused instead of silently becoming Pi", (
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHostNative("lab-a", "Lab Alpha")]));
   void paneTexts(harness);
   // Select the OWNER destination first, then pick the target it advertises.
-  harness.send(SHIFT_TAB); // Provider line
-  harness.send(SHIFT_TAB); // Host line
+  focusSelector(harness, "Host"); // walk back over the drawn controls to Host
   harness.send(DOWN); // -> Lab Alpha
-  harness.send(TAB); // Host -> Provider, following the drawn order
+  focusSelector(harness, "Provider"); // the drawn order now includes the Provider line
   harness.send(DOWN); // -> Claude (owner)
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Provider: [ Claude (owner) ]")),
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "Claude (owner)", true),
     JSON.stringify(paneTexts(harness)));
-  harness.send(TAB); // back to the workspace field
+  focusPath(harness); // back to the workspace field
   harness.send("/srv/app");
   // The owner still advertises the native lane, but no longer this target.
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHostNative("lab-a", "Lab Alpha", [])]));
@@ -494,14 +537,13 @@ test("an older owner's advertised named worker profile is never a remote NEW cho
     { id: "claude", backend: "claude", label: "Claude (owner)" },
   ])]));
   void paneTexts(harness);
-  harness.send(SHIFT_TAB); // Provider line
-  harness.send(SHIFT_TAB); // Host line
+  focusSelector(harness, "Host"); // walk back over the drawn controls to Host
   harness.send(DOWN); // -> Lab Alpha
-  harness.send(TAB); // Host -> Provider
+  focusSelector(harness, "Provider"); // Tab-free: the ring still owns the keys
   // The remote cycle is Pi plus the owner's default target only.
   for (const expected of ["Claude (owner)", "Pi", "Claude (owner)"]) {
     harness.send(DOWN);
-    assert.ok(paneTexts(harness).some((line) => line.startsWith(`> Provider: [ ${expected} ]`)),
+    assert.ok(drawsSelector(paneTexts(harness), "Provider", expected, true),
       JSON.stringify(paneTexts(harness)));
   }
   assert.equal(paneTexts(harness).join("\n").includes("workhorse"), false,
@@ -514,16 +556,15 @@ test("an older owner's advertised named worker profile is never a remote NEW cho
     { id: "external:workhorse", backend: "codex", label: "workhorse (Codex CLI)" },
   ])]));
   void paneTexts(pi);
-  pi.send(SHIFT_TAB); // Provider line
-  pi.send(SHIFT_TAB); // Host line
+  focusSelector(pi, "Host"); // walk back over the drawn controls to Host
   pi.send(DOWN); // -> Lab Alpha
-  pi.send(TAB); // no Provider line is drawn, so the ring reaches Workspace
+  focusPath(pi); // no Provider line is drawn, so the ring reaches the Path field
   pi.baseline = pi.actions.length;
   pi.send("/srv/app");
   settleNewForm(pi);
   pi.send(ENTER);
   const drawn = paneTexts(pi);
-  assert.equal(drawn.some((line) => line.includes("Provider:")), false, JSON.stringify(drawn));
+  assert.equal(selectorRowIndex(drawn, "Provider") < 0, true, JSON.stringify(drawn));
   assert.deepEqual(pi.focusedActions().map((action) => action.type), ["create-on-peer"]);
 });
 
@@ -533,14 +574,13 @@ test("an older owner's advertised named worker profile is never a remote NEW cho
  */
 function chooseNativeOnOwner(harness: Harness, label = "Claude (owner)"): void {
   void paneTexts(harness);
-  harness.send(SHIFT_TAB); // Provider line
-  harness.send(SHIFT_TAB); // Host line
+  focusSelector(harness, "Host"); // walk back over the drawn controls to Host
   harness.send(DOWN); // -> the owner destination
-  harness.send(TAB); // Host -> Provider, following the drawn order
+  focusSelector(harness, "Provider"); // the Provider line is drawn for this owner
   harness.send(DOWN); // -> the owner's advertised target
-  assert.ok(paneTexts(harness).some((line) => line.startsWith(`> Provider: [ ${label} ]`)),
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", label, true),
     JSON.stringify(paneTexts(harness)));
-  harness.send(TAB); // back to the workspace field
+  focusPath(harness); // back to the workspace field
   harness.send("/srv/app");
   void paneTexts(harness);
 }
@@ -596,57 +636,12 @@ test("a target withdrawn and then restored never revives a native provider choic
 });
 
 /**
- * A workspace field that can overflow its own row budget by one row. That is the
- * layout condition under which the New form gives up the Provider line: the field,
- * a pending/error status, and the hint footer are never displaced by a provider
- * control, so the provider control is the one that disappears.
+ * The #857 layout yields the optional selectors before the field, a
+ * pending/error status, and the hint footer: with a status row present, a
+ * pane this short drops the Provider line while still holding the provider
+ * selection underneath — the layout condition these two tests exercise.
  */
-class BudgetField {
-  /** When true this render fills its budget plus one row. */
-  overflow = false;
-  private text: string;
-  constructor(
-    initialText: string,
-    private readonly onSubmit: (submission: SessionHostFieldSubmission) => void,
-  ) {
-    this.text = initialText;
-  }
-  handleInput(data: string): void {
-    if (data === ENTER) {
-      this.onSubmit({ text: this.text, value: this.text, source: "typed" });
-      return;
-    }
-    if (!data.startsWith("\x1b")) this.text += data;
-  }
-  getValue(): string { return this.text; }
-  dispose(): void { /* owns nothing */ }
-  render(cols: number, rows: number): SessionHostFieldRender {
-    // The New form gives up its Provider line exactly when the field fills its own
-    // budget AND a pending/error status row is present: neither may be displaced.
-    const count = Math.max(3, this.overflow ? rows : 3);
-    const body = `${this.text.slice(0, Math.max(0, cols - 1))}${" ".repeat(cols)}`;
-    const lines = ["\u2500".repeat(cols)];
-    for (let index = 1; index < count - 1; index += 1) lines.push(index === 1 ? body : " ".repeat(cols));
-    lines.push("\u2500".repeat(cols));
-    return { lines, cursor: { column: 1, row: 1, visible: true }, contentRow: 1 };
-  }
-}
-
-/** Open the New form with a workspace field the test can make overflow its budget. */
-function budgetNewForm(): { harness: Harness; field: () => BudgetField | undefined } {
-  let field: BudgetField | undefined;
-  const harness = makeController({
-    nativeCliTargets: TARGETS,
-    createTextField: (options: SidebarFieldFactoryOptions): SidebarFieldFactoryResult => {
-      field = new BudgetField(options.initialText ?? "", options.onSubmit);
-      return { field: field as unknown as SidebarFieldFactoryResult["field"] };
-    },
-  });
-  void harness.controller.render(40, 20);
-  harness.send(ENTER); // the default "New session" row opens the form
-  assert.equal(harness.controller.focus, "form");
-  return { harness, field: () => field };
-}
+const SUPPRESSING_ROWS = 7;
 
 test("a provider scope that moves after submission retires the in-flight native create", () => {
   const catalog = [{ id: "claude", backend: "claude" as const, label: "Claude (owner)" }];
@@ -682,12 +677,12 @@ test("a provider scope that moves after submission retires the in-flight native 
 });
 
 test("a Provider line this pane suppressed never authorizes a native create", () => {
-  const { harness, field } = budgetNewForm();
+  const { harness } = newForm({ nativeCliTargets: TARGETS });
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHostNative("lab-a", "Lab Alpha")]));
   chooseNativeOnOwner(harness);
-  // An earlier failed create leaves a status row, and the field now fills its whole
-  // budget. Neither may be displaced, so the provider control is what disappears
-  // from a pane that still holds the native selection underneath.
+  // An earlier failed create leaves a status row. Neither the status nor the
+  // footer may be displaced, so the provider control is what disappears from a
+  // pane that still holds the native selection underneath.
   settleNewForm(harness);
   harness.send(ENTER);
   const first = harness.focusedActions();
@@ -697,12 +692,9 @@ test("a Provider line this pane suppressed never authorizes a native create", ()
     (first[0] as { readonly requestId: number }).requestId,
     "the owner refused that session",
   );
-  const editor = field();
-  assert.ok(editor !== undefined, "the New form must own a workspace field");
-  editor!.overflow = true;
-  const narrow = paneTexts(harness);
-  assert.equal(narrow.some((line) => line.includes("Provider:")), false,
-    `an overflowing field must suppress the Provider line: ${JSON.stringify(narrow)}`);
+  const narrow = paneTexts(harness, 87, SUPPRESSING_ROWS);
+  assert.equal(selectorRowIndex(narrow, "Provider") < 0, true,
+    `a pane this short with a status row must suppress the Provider line: ${JSON.stringify(narrow)}`);
   harness.baseline = harness.actions.length;
   const drawn = harness.controller.captureCreateFormPresentation();
   assert.ok(drawn !== undefined, "the drawn New form must be capturable");
@@ -711,22 +703,20 @@ test("a Provider line this pane suppressed never authorizes a native create", ()
     `a suppressed Provider line leaves no provider receipt: ${JSON.stringify(drawn)}`);
   assert.equal(harness.controller.settleCreateFormRender(drawn!.renderToken), true);
   harness.send(ENTER);
-  const after = paneTexts(harness);
+  const after = paneTexts(harness, 87, SUPPRESSING_ROWS);
   assert.deepEqual(harness.focusedActions(), [],
     "a frame that never displayed the provider launches nothing");
   assert.ok(showsNotice(after, "No Provider line is drawn here"), JSON.stringify(after));
 });
 
 test("a suppressed Provider line still submits the ordinary Pi remote create", () => {
-  const { harness, field } = budgetNewForm();
+  const { harness } = newForm({ nativeCliTargets: TARGETS });
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHostNative("lab-a", "Lab Alpha")]));
   // Select the owner WITHOUT touching the provider, so the choice stays Pi.
   void paneTexts(harness);
-  harness.send(SHIFT_TAB); // Provider line
-  harness.send(SHIFT_TAB); // Host line
+  focusSelector(harness, "Host"); // walk back over the drawn controls to Host
   harness.send(DOWN); // -> the owner destination
-  harness.send(TAB); // -> Provider, still Pi
-  harness.send(TAB); // -> Workspace
+  focusPath(harness); // Tab past the still-Pi Provider line into the Path field
   harness.send("/srv/app");
   settleNewForm(harness);
   harness.send(ENTER);
@@ -736,12 +726,9 @@ test("a suppressed Provider line still submits the ordinary Pi remote create", (
     (first[0] as { readonly requestId: number }).requestId,
     "the owner refused that session",
   );
-  const editor = field();
-  assert.ok(editor !== undefined, "the New form must own a workspace field");
-  editor!.overflow = true;
-  const narrow = paneTexts(harness);
-  assert.equal(narrow.some((line) => line.includes("Provider:")), false,
-    `an overflowing field must suppress the Provider line: ${JSON.stringify(narrow)}`);
+  const narrow = paneTexts(harness, 87, SUPPRESSING_ROWS);
+  assert.equal(selectorRowIndex(narrow, "Provider") < 0, true,
+    `a pane this short with a status row must suppress the Provider line: ${JSON.stringify(narrow)}`);
   harness.baseline = harness.actions.length;
   const drawn = harness.controller.captureCreateFormPresentation();
   assert.ok(drawn !== undefined, "the drawn New form must be capturable");
@@ -951,16 +938,16 @@ test("a malformed provider identity is dropped rather than guessed", () => {
   void harness.controller.render(40, 20);
   harness.send(ENTER);
   const texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.startsWith("  Provider: [ Pi ]")), JSON.stringify(texts));
-  harness.send(SHIFT_TAB);
+  assert.ok(drawsSelector(texts, "Provider", "Pi"), JSON.stringify(texts));
+  focusSelector(harness, "Provider"); // walk back over the drawn controls
   harness.send(DOWN);
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Provider: [ first wins ]")),
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "first wins", true),
     "only the first entry of a duplicated id survives, and malformed ids and backends are gone");
   harness.send(DOWN);
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Provider: [ Codex ]")),
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "Codex", true),
     "a blank label falls back to the backend's stable provider label");
   harness.send(DOWN);
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Provider: [ Pi ]")),
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "Pi", true),
     "the cycle stays bounded to Pi plus the two surviving targets");
   assert.equal(paneTexts(harness).some((line) => line.includes("no id") || line.includes("no backend")), false);
 });
@@ -980,13 +967,13 @@ test("a target the manager would refuse is dropped at the exact shared bound", (
   void harness.controller.render(40, 20);
   harness.send(ENTER);
   const texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.startsWith("  Provider: [ Pi ]")), JSON.stringify(texts));
-  harness.send(SHIFT_TAB);
+  assert.ok(drawsSelector(texts, "Provider", "Pi"), JSON.stringify(texts));
+  focusSelector(harness, "Provider"); // walk back over the drawn controls
   harness.send(DOWN);
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Provider: [ at the bound ]")),
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "at the bound", true),
     "an id exactly at the manager's bound is a real offer");
   harness.send(DOWN);
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Provider: [ Pi ]")),
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "Pi", true),
     "the cycle holds only Pi plus the one target inside the bound");
   const drawn = paneTexts(harness).join("\n");
   assert.equal(drawn.includes("one over"), false, "an id past the bound would fail create, so it is never drawn");
@@ -1000,14 +987,14 @@ test("fresh native choices: a New form offers none until its own refresh settles
   assert.equal(refreshes.length, 1, "opening the New form asks Main for one fresh observation");
   const first = refreshes[0] as Extract<SidebarAction, { type: "new-form-native-refresh" }>;
   assert.equal(first.hostId, undefined, "the form opens on Local");
-  assert.ok(!texts.join("\n").includes("Provider:"), "no unprobed static target is drawn before the probe settles");
+  assert.ok(selectorRowIndex(texts, "Provider") < 0, "no unprobed static target is drawn before the probe settles");
   assert.equal(harness.controller.focus, "form", "the workspace field keeps its initial focus");
 
   assert.equal(harness.controller.settleNewFormNativeRefresh(first.refreshId + 1, { kind: "local", targets: TARGETS }), false,
     "an answer for another request is ignored");
   assert.equal(harness.controller.settleNewFormNativeRefresh(first.refreshId, { kind: "remote", hostRunId: "run" }), true,
     "the outstanding request is consumed");
-  assert.ok(!paneTexts(harness).join("\n").includes("Provider:"), "a remote-shaped answer offers nothing for Local");
+  assert.ok(selectorRowIndex(paneTexts(harness), "Provider") < 0, "a remote-shaped answer offers nothing for Local");
   assert.equal(harness.controller.settleNewFormNativeRefresh(first.refreshId, { kind: "local", targets: TARGETS }), false,
     "a request settles at most once");
 
@@ -1021,8 +1008,7 @@ test("fresh native choices: a New form offers none until its own refresh settles
     Extract<SidebarAction, { type: "new-form-native-refresh" }>;
   assert.ok(second.refreshId > first.refreshId);
   assert.equal(harness.controller.settleNewFormNativeRefresh(second.refreshId, { kind: "local", targets: [TARGETS[1]!] }), true);
-  const drawn = paneTexts(harness).join("\n");
-  assert.match(drawn, /Provider: \[ Pi \]/, "Pi stays the default once a native choice appears");
+  assert.ok(drawsSelector(paneTexts(harness), "Provider", "Pi"), "Pi stays the default once a native choice appears");
   assert.equal(harness.controller.focus, "form", "settling moves no focus");
   assert.deepEqual(harness.actions.filter((action) => action.type === "create" || action.type === "select"), [],
     "settling submits and selects nothing");
@@ -1039,20 +1025,21 @@ test("an owner that cannot create Pi still lets the operator select and submit i
     const { harness } = newForm();
     harness.controller.setPeerUiSnapshot(peerSnapshot([noPi()]));
     void paneTexts(harness);
-    harness.send(SHIFT_TAB); // Host line (Local draws no Provider line)
+    focusSelector(harness, "Host"); // walk back over the drawn controls to Host
     harness.send(DOWN); // -> Lab Alpha
     const drawn = paneTexts(harness);
-    const providerRow = drawn.findIndex((line) => line.includes("Provider: [ choose ]"));
-    assert.ok(providerRow >= 0, `an unoffered Pi is never drawn as the choice: ${JSON.stringify(drawn)}`);
-    assert.ok(!drawn.some((line) => line.includes("Provider: [ Pi ]")));
+    const providerRow = selectorRowIndex(drawn, "Provider");
+    assert.ok(providerRow >= 0 && drawsSelector(drawn, "Provider", "choose"),
+      `an unoffered Pi is never drawn as the choice: ${JSON.stringify(drawn)}`);
+    assert.equal(drawsSelector(drawn, "Provider", "Pi"), false);
     if (gesture === "key") {
       harness.send(TAB); // Host -> Provider
       harness.send(DOWN); // the sole native target
     } else {
       const shown = harness.controller.captureMousePresentation();
-      assert.equal(shown.activateFormProviderAt?.(14, providerRow, 48, 14), true, "a press on the drawn value selects");
+      assert.equal(shown.activateFormRowAt?.(20, providerRow, 87, 20), true, "a press on the drawn value selects");
     }
-    assert.ok(paneTexts(harness).some((line) => line.includes("Provider: [ Claude (owner) ]")),
+    assert.ok(drawsSelector(paneTexts(harness), "Provider", "Claude (owner)"),
       `${gesture}: the sole native provider is selectable`);
     // Back to the workspace field: Tab leaves the focused Provider line; after a
     // value click the Host line still owns the keys, and Escape leaves it.

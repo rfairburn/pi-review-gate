@@ -2,10 +2,14 @@ package io.github.rfairburn.pireviewgate.ui.client
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AlertDialogDefaults
 import androidx.compose.material3.BasicAlertDialog
 import androidx.compose.material3.Button
@@ -16,6 +20,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -41,10 +46,13 @@ import io.github.rfairburn.pireviewgate.core.client.ui.ClientDialogKind
 import io.github.rfairburn.pireviewgate.core.client.ui.ClientDraft
 import io.github.rfairburn.pireviewgate.core.client.ui.ClientIntent
 import io.github.rfairburn.pireviewgate.core.client.ui.ClientUiState
+import io.github.rfairburn.pireviewgate.core.client.ui.CloneCreateNotice
 import io.github.rfairburn.pireviewgate.core.client.ui.CloseSessionDialog
 import io.github.rfairburn.pireviewgate.core.client.ui.CreateProviderChoice
 import io.github.rfairburn.pireviewgate.core.client.ui.CreateProviderSelection
 import io.github.rfairburn.pireviewgate.core.client.ui.CreateSessionDialog
+import io.github.rfairburn.pireviewgate.core.client.ui.CreateWorkspaceMode
+import io.github.rfairburn.pireviewgate.core.protocol.roster.CloneFailureReason
 import io.github.rfairburn.pireviewgate.core.client.ui.FirstContactConsentDialog
 import io.github.rfairburn.pireviewgate.core.client.ui.FirstContactConsentTarget
 import io.github.rfairburn.pireviewgate.core.client.ui.HostConnectionState
@@ -113,6 +121,30 @@ fun ClientDialogLayer(
     dialogs.savedDelete?.let {
         SavedDeleteDialogView(it, dialogs.isCovered(ClientDialogKind.SAVED_DELETE), onIntent)
     }
+    dialogs.cloneRouteResult?.let { CloneRouteResultDialogView(it, onIntent) }
+}
+
+/**
+ * The fixed result of a settled clone that did not start a session (#857), shown
+ * outside the New Session form's scrolling body so it is visible on any screen
+ * height, including when the route or owner binding was lost. Dismiss-only:
+ * it acts on no owner, opens no row, and offers no retry. Its text is fixed and
+ * path-free and always advises checking the destination before retrying.
+ */
+@Composable
+private fun CloneRouteResultDialogView(result: CloneCreateNotice, onIntent: (ClientIntent) -> Unit) {
+    val dismiss = { onIntent(ClientIntent.DismissDialog(ClientDialogKind.CLONE_ROUTE_RESULT)) }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(stringResource(R.string.create_clone_route_result_title)) },
+        text = {
+            NoticeText(stringResource(when (result) {
+                CloneCreateNotice.NotStarted -> R.string.create_clone_result_not_started
+                is CloneCreateNotice.Failed -> cloneNoticeText(result)
+            }))
+        },
+        confirmButton = { DismissButton(dismiss) },
+    )
 }
 
 /**
@@ -129,7 +161,7 @@ private fun ClientAlertDialog(
     proof: UiActionProof,
     requiredCriticalLines: Int,
     semanticKey: Any,
-    body: @Composable (ProofGate) -> Unit,
+    body: @Composable ColumnScope.(ProofGate) -> Unit,
 ) {
     BasicAlertDialog(onDismissRequest = onDismiss) {
         Surface(
@@ -148,7 +180,7 @@ private fun ClientAlertDialog(
             ) { gate ->
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(title, style = MaterialTheme.typography.titleLarge)
-                    body(gate)
+                    this.body(gate)
                     if (!gate.commitReportingAvailable) {
                         Text(
                             text = stringResource(R.string.commit_unavailable_notice),
@@ -483,9 +515,18 @@ private fun CreateSessionDialogView(
             dialog.workspaceDraft,
             dialog.createWorkspace,
             selected?.createWorkspaceEligible,
+            dialog.workspaceMode,
+            dialog.cloneUrlDraft,
+            dialog.cloneBranchDraft,
+            selected?.cloneWorkspaceEligible,
         ),
     ) { gate ->
-        gate.Body {
+        // The New Session body can outgrow a short screen or an open keyboard with the
+        // clone fields and notices (#857). A non-filling weight measures it after the
+        // action row, so Create and Dismiss always keep their height while the body
+        // scrolls inside the gate's own viewport; the owner-identity proof still
+        // measures against that viewport.
+        gate.Body(Modifier.weight(1f, fill = false)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (selected == null) {
                     Text(
@@ -574,11 +615,17 @@ private fun CreateSessionDialogView(
             )
             NoticeText(stringResource(R.string.create_workspace_note))
 
-            // Request-specific and unchecked on every fresh form. Drawn for an owner
-            // that supports it, and kept visible and clearable while checked even
-            // after switching to an owner that does not, so the choice is never
-            // silently dropped. Only the destination owner creates the directory.
-            if (dialog.showsCreateWorkspace) {
+            // An owner that supports clone (#857), or a form already holding a clone
+            // choice, draws the explicit three-way destination choice: Use existing,
+            // Create directory, Clone Git repository. Every other form keeps the
+            // existing create-directory checkbox unchanged.
+            if (dialog.showsCloneWorkspace) {
+                CreateWorkspaceModeChoice(dialog, onEdit = { gate.retireForEdit() }, onIntent = onIntent)
+            } else if (dialog.showsCreateWorkspace) {
+                // Request-specific and unchecked on every fresh form. Drawn for an owner
+                // that supports it, and kept visible and clearable while checked even
+                // after switching to an owner that does not, so the choice is never
+                // silently dropped. Only the destination owner creates the directory.
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
@@ -612,6 +659,11 @@ private fun CreateSessionDialogView(
             if (dialog.missingWorkspaceNotice) {
                 NoticeText(stringResource(R.string.create_workspace_missing_notice))
             }
+
+            // The fixed clone result for this exact form submit (#857): a reason word
+            // mapped to fixed text, never a Git error, URL, or path, always advising
+            // inspection of the destination before retrying. It retries nothing.
+            dialog.cloneNotice?.let { NoticeText(stringResource(cloneNoticeText(it))) }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             DismissButton { onIntent(ClientIntent.DismissDialog(ClientDialogKind.CREATE_SESSION)) }
@@ -621,15 +673,109 @@ private fun CreateSessionDialogView(
                         selected?.let {
                             onIntent(ClientIntent.SubmitSessionCreate(
                                 it.hostId, dialog.workspaceDraft, dialog.proof, provider ?: return@let,
-                                dialog.createWorkspace,
+                                dialog.createWorkspace, dialog.cloneRequest,
                             ))
                         }
                     }
                 },
                 enabled = eligible && provider != null && dialog.workspaceDraft.isNotBlank() &&
-                    !dialog.createWorkspaceBlocked,
+                    !dialog.workspaceModeBlocksSubmit,
             ) { Text(stringResource(R.string.create_submit)) }
         }
+    }
+}
+
+/**
+ * The explicit destination choice of the create form (#857): Use existing, Create
+ * directory, or Clone Git repository, with the clone URL and optional branch-or-tag
+ * fields while clone is chosen. Each tap or keystroke retires the form's standing
+ * receipt first; the controller decides the new form. Nothing here validates by
+ * trimming, clones, or creates anything.
+ */
+@Composable
+private fun CreateWorkspaceModeChoice(
+    dialog: CreateSessionDialog,
+    onEdit: () -> Unit,
+    onIntent: (ClientIntent) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth().selectableGroup()) {
+        listOf(
+            CreateWorkspaceMode.EXISTING to R.string.create_workspace_mode_existing,
+            CreateWorkspaceMode.CREATE_DIRECTORY to R.string.create_workspace_create_missing,
+            CreateWorkspaceMode.CLONE to R.string.create_workspace_mode_clone,
+        ).forEach { (mode, label) ->
+            val chosen = dialog.workspaceMode == mode
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .selectable(
+                        selected = chosen,
+                        role = Role.RadioButton,
+                        onClick = {
+                            if (!chosen) {
+                                onEdit()
+                                onIntent(ClientIntent.SetCreateWorkspaceMode(mode))
+                            }
+                        },
+                    ),
+            ) {
+                RadioButton(selected = chosen, onClick = null)
+                Text(
+                    text = stringResource(label),
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.padding(start = 8.dp),
+                )
+            }
+        }
+    }
+    if (dialog.createWorkspaceBlocked) {
+        NoticeText(stringResource(R.string.create_workspace_create_missing_unsupported))
+    }
+    if (dialog.cloneWorkspace) {
+        OutlinedTextField(
+            value = dialog.cloneUrlDraft,
+            onValueChange = {
+                onEdit()
+                onIntent(ClientIntent.UpdateDraft(ClientDraft.CloneUrl(it)))
+            },
+            label = { Text(stringResource(R.string.create_clone_url_field)) },
+            singleLine = true,
+            isError = dialog.cloneUrlDraft.isNotEmpty() && dialog.cloneUrlInvalid,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = dialog.cloneBranchDraft,
+            onValueChange = {
+                onEdit()
+                onIntent(ClientIntent.UpdateDraft(ClientDraft.CloneBranch(it)))
+            },
+            label = { Text(stringResource(R.string.create_clone_branch_field)) },
+            singleLine = true,
+            isError = dialog.cloneBranchInvalid,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        NoticeText(stringResource(R.string.create_clone_note))
+        if (dialog.cloneWorkspaceBlocked) {
+            NoticeText(stringResource(R.string.create_clone_unsupported))
+        }
+        if (dialog.cloneUrlDraft.isNotEmpty() && dialog.cloneUrlInvalid) {
+            NoticeText(stringResource(R.string.create_clone_url_invalid))
+        }
+        if (dialog.cloneBranchInvalid) {
+            NoticeText(stringResource(R.string.create_clone_branch_invalid))
+        }
+    }
+}
+
+/** Fixed, path-free text for one clone result notice (#857). */
+private fun cloneNoticeText(notice: CloneCreateNotice): Int = when (notice) {
+    CloneCreateNotice.NotStarted -> R.string.create_clone_not_started
+    is CloneCreateNotice.Failed -> when (notice.reason) {
+        CloneFailureReason.DESTINATION -> R.string.create_clone_failed_destination
+        CloneFailureReason.GIT -> R.string.create_clone_failed_git
+        CloneFailureReason.TIMEOUT -> R.string.create_clone_failed_timeout
+        CloneFailureReason.CANCELLED -> R.string.create_clone_failed_cancelled
     }
 }
 

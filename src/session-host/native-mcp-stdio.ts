@@ -231,6 +231,8 @@ export interface NativeMcpStdioSessionOptions {
   input: Readable;
   output: Writable;
   endpoint: NativeMcpToolEndpoint;
+  /** Optional provider deadline for calls only, including time waiting for a lane. */
+  toolTimeoutMs?: (name: string, args: Record<string, unknown>) => number;
   serverInfo: { name: string; version: string };
   /** Optional server instructions returned from `initialize`. */
   instructions?: string;
@@ -429,6 +431,7 @@ export class NativeMcpStdioSession {
   private readonly input: Readable;
   private readonly output: Writable;
   private readonly endpoint: NativeMcpToolEndpoint;
+  private readonly toolTimeoutMs: NativeMcpStdioSessionOptions["toolTimeoutMs"];
   private readonly serverInfo: { name: string; version: string };
   private readonly instructions: string | undefined;
   private readonly limits: NativeMcpStdioLimits;
@@ -459,6 +462,7 @@ export class NativeMcpStdioSession {
     this.input = options.input;
     this.output = options.output;
     this.endpoint = options.endpoint;
+    this.toolTimeoutMs = options.toolTimeoutMs;
     this.serverInfo = { name: options.serverInfo.name, version: options.serverInfo.version };
     this.instructions = options.instructions;
     this.assertFixedResponsesFit();
@@ -828,7 +832,8 @@ export class NativeMcpStdioSession {
         // The fallback always fits (see assertFixedResponsesFit).
         if (this.sendResult(id, withheldResult(this.limits.maxOutboundFrameBytes)) === "too_large") this.close("response_unsendable");
       }
-    }, () => this.sendError(id, NATIVE_MCP_ERROR.internalError, TOOL_CALL_FAILED));
+    }, () => this.sendError(id, NATIVE_MCP_ERROR.internalError, TOOL_CALL_FAILED),
+    this.toolTimeoutMs?.(name, args));
   }
 
   /**
@@ -841,6 +846,7 @@ export class NativeMcpStdioSession {
     invoke: (signal: AbortSignal) => Promise<T>,
     onValue: (value: T) => void,
     onFailure: () => void,
+    timeoutMs?: number,
   ): void {
     if (this.inFlight.size >= this.limits.maxInFlightRequests) {
       this.sendError(id, NATIVE_MCP_ERROR.serverBusy, "Too many concurrent requests; nothing was run");
@@ -849,8 +855,21 @@ export class NativeMcpStdioSession {
     const key = idKey(id);
     const entry: InFlight = { controller: new AbortController(), cancelled: false };
     this.inFlight.set(key, entry);
+    // A provider timeout reports unknown exactly once. As with client
+    // cancellation, keep the slot until the endpoint actually settles.
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+      if (this.isClosed || entry.cancelled || this.inFlight.get(key) !== entry) return;
+      entry.cancelled = true;
+      entry.controller.abort();
+      if (!this.isClosed) onFailure();
+    }, timeoutMs);
+    if (timer !== undefined) {
+      timer.unref?.();
+      entry.controller.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+    }
     // Releases the slot; true only when the response should still be sent.
     const settle = (): boolean => {
+      clearTimeout(timer);
       if (this.inFlight.get(key) !== entry) return false;
       this.inFlight.delete(key);
       return !this.isClosed && !entry.cancelled;

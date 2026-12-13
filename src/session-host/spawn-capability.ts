@@ -24,6 +24,15 @@ export interface SessionHostSpawnCapability {
    * anything, so the request can never be silently ignored.
    */
   readonly createWorkspace?: boolean;
+  /**
+   * True only when this reporter's authenticated host registration also declared
+   * routed clone support (bootstrap `spawnCloneWorkspace`, which requires
+   * `spawnCreateWorkspace`), issue #857. Meaningful only beside
+   * {@link createWorkspace}. Absent or false: `spawn` refuses an input with an
+   * explicit `createWorkspace: { clone }` with a definite "failed" before
+   * staging or sending anything, so a clone is never downgraded or dropped.
+   */
+  readonly cloneWorkspace?: boolean;
   /** Carries the one exact {@link SessionSpawnInput}; never retries and never drops routing selectors. */
   spawn(input: SessionSpawnInput, signal?: AbortSignal): Promise<SessionSpawnOutcome>;
   /**

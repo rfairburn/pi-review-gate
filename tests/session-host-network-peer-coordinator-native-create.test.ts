@@ -87,6 +87,8 @@ async function start(
 		readonly createOwnedSession?: PeerCoordinatorOptions["createOwnedSession"];
 		readonly spawnOwnedSession?: PeerCoordinatorOptions["spawnOwnedSession"];
 		readonly createWorkspaceSupported?: boolean;
+		readonly cloneWorkspaceSupported?: boolean;
+		readonly savedViewer?: boolean;
 		readonly wrapClientChannel?: PeerCoordinatorTestHooks["wrapClientChannel"];
 	},
 ): Promise<Started> {
@@ -111,6 +113,8 @@ async function start(
 			: { renameCodexOwnedSession: options.renameCodexOwnedSession }),
 		...(options.renameOwnedSession === undefined ? {} : { renameOwnedSession: options.renameOwnedSession }),
 		...(options.createWorkspaceSupported === undefined ? {} : { createWorkspaceSupported: options.createWorkspaceSupported }),
+		...(options.cloneWorkspaceSupported === undefined ? {} : { cloneWorkspaceSupported: options.cloneWorkspaceSupported }),
+		...(options.savedViewer === undefined ? {} : { savedViewer: options.savedViewer }),
 	});
 	t.after(async () => {
 		try {
@@ -205,6 +209,10 @@ async function pair(
 		readonly spawn?: PeerCoordinatorOptions["spawnOwnedSession"];
 		/** The owner's explicit workspace-creation declaration (#493). */
 		readonly createWorkspace?: boolean;
+		/** The owner's explicit Git clone declaration (#857). */
+		readonly cloneWorkspace?: boolean;
+		/** The requester's Saved viewer opt-in, which production Main enables. */
+		readonly requesterSavedViewer?: boolean;
 		/** Fixture-only wrapper for the REQUESTER's outgoing metadata channel. */
 		readonly requesterWrap?: PeerCoordinatorTestHooks["wrapClientChannel"];
 	} = {},
@@ -222,6 +230,7 @@ async function pair(
 		inventory: ownerInventory,
 		...(ownerOptions.spawn === undefined ? {} : { spawnOwnedSession: ownerOptions.spawn }),
 		...(ownerOptions.createWorkspace === undefined ? {} : { createWorkspaceSupported: ownerOptions.createWorkspace }),
+		...(ownerOptions.cloneWorkspace === undefined ? {} : { cloneWorkspaceSupported: ownerOptions.cloneWorkspace }),
 		// The Pi provider is always present, so the Pi create lane stays live and
 		// any native refusal can be shown NOT to fall through to it.
 		createOwnedSession: ownerOptions.createPi ?? (async (request) => {
@@ -262,6 +271,7 @@ async function pair(
 		agentDir: requesterFixture.agentDir,
 		inventory: createFakeInventory(),
 		...(ownerOptions.requesterWrap === undefined ? {} : { wrapClientChannel: ownerOptions.requesterWrap }),
+		...(ownerOptions.requesterSavedViewer === undefined ? {} : { savedViewer: ownerOptions.requesterSavedViewer }),
 	});
 	const hostId = await addDestination(requester, "Owner host", port as number);
 	await connectWithApprovals(requester, owner, hostId);
@@ -895,7 +905,7 @@ test("a probing declaration without the native pair, or a non-boolean one, is re
  * own continuation resumes. Control frames (acks) always pass, so no retirement
  * waits on a held frame.
  */
-function batchingWrap(): {
+function batchingWrap(onSend?: (bytes: Uint8Array) => void): {
 	readonly wrap: (channel: PeerByteChannel) => PeerByteChannel;
 	arm(onFirstEnd: () => void, ready: (types: readonly string[]) => boolean): void;
 } {
@@ -913,7 +923,7 @@ function batchingWrap(): {
 				get label() { return inner.label; },
 				get bufferedAmount() { return inner.bufferedAmount; },
 				get closed() { return inner.closed; },
-				send: (bytes) => inner.send(bytes),
+				send: (bytes) => { onSend?.(bytes); return inner.send(bytes); },
 				close: () => inner.close(),
 				onMessage(handler) {
 					return inner.onMessage((bytes) => {
@@ -1061,4 +1071,136 @@ test("a non-declaring owner never receives creation intent: true is not sent, an
 	// Default-off requests keep working exactly as before.
 	assert.equal((await controller.createSession({ hostId: p.hostId, hostRunId: p.hostRunId, workspace }, STILL_CURRENT)).kind, "owner-result");
 	assert.deepEqual(p.piCalls, [{ hostRunId: p.hostRunId, workspace }]);
+});
+
+// --- Explicit Git clone destinations over the real paired coordinator (#857). ---
+
+const CLONE = { clone: { url: "https://example.test/org/repo.git", branch: "v1.2.3" } };
+
+test("a clone-declaring owner negotiates within the full 16-identifier offer and receives the exact clone on every lane", async t => {
+	const spawnCalls: OwnerSessionSpawnRequest[] = [];
+	let offer: readonly string[] = [];
+	const recorder = batchingWrap(bytes => {
+		const frame = decodeRosterBridgeFrame(Buffer.from(bytes));
+		if (frame.type === "hello") offer = frame.capabilities;
+	});
+	let answer: OwnerCreateFacts | null = null;
+	const p = await pair(t, [], {
+		native: true,
+		createWorkspace: true,
+		cloneWorkspace: true,
+		requesterWrap: recorder.wrap,
+		requesterSavedViewer: true,
+		createPi: async (request) => {
+			p.piCalls.push(request);
+			return answer ?? { kind: "started", hostRunId: request.hostRunId, rowId: "pi-row-1" };
+		},
+		create: async (request) => {
+			p.nativeCalls.push(request);
+			return answer ?? { kind: "started", hostRunId: request.hostRunId, rowId: "native-1" };
+		},
+		spawn: async (request) => {
+			spawnCalls.push(request);
+			return answer ?? { kind: "started", hostRunId: request.hostRunId, rowId: "spawned" };
+		},
+	});
+	assert.equal(offer.length, 16, "the full offer fits the legacy limit");
+	assert.equal(new Set(offer).size, 16);
+	assert.ok(offer.includes("roster-clone-workspace-v1"));
+	const controller = p.requester.coordinator.ownerCreate;
+	const host = hostOf(p.requester.coordinator.read(), p.hostId);
+	assert.equal(host.cloneWorkspaceSupported, true);
+	assert.equal(host.createWorkspaceSupported, true);
+	assert.equal(controller.supportsCloneWorkspace?.(p.hostId), true);
+	const workspace = "/owner/new/clone";
+	const base = { hostId: p.hostId, hostRunId: p.hostRunId, workspace };
+	assert.equal((await controller.createSession({ ...base, createWorkspace: CLONE }, STILL_CURRENT)).kind, "owner-result");
+	assert.deepEqual(p.piCalls.at(-1), { hostRunId: p.hostRunId, workspace, createWorkspace: CLONE });
+	assert.equal((await controller.createNativeSession?.({ ...base, backend: "claude", targetId: "claude", createWorkspace: CLONE },
+		STILL_CURRENT))?.kind, "owner-result");
+	assert.deepEqual(p.nativeCalls.at(-1), { hostRunId: p.hostRunId, workspace, backend: "claude", targetId: "claude", createWorkspace: CLONE });
+	for (const kind of ["pi", "claude", "codex"] as const) {
+		const mutable = { clone: { ...CLONE.clone } };
+		const pending = controller.spawnSession?.({ ...base, kind, title: "T", prompt: "P", createWorkspace: mutable }, STILL_CURRENT);
+		mutable.clone.url = "https://attacker.test/x.git";
+		assert.equal((await pending)?.kind, "owner-result");
+		assert.deepEqual(spawnCalls.at(-1), { hostRunId: p.hostRunId, kind, workspace, title: "T", prompt: "P", createWorkspace: CLONE },
+			"the owner receives the copy validated at submission");
+	}
+	for (const reason of ["destination", "git", "timeout", "cancelled"] as const) {
+		answer = { kind: "clone-failed", reason };
+		const expected = { kind: "owner-result", facts: answer };
+		assert.deepEqual(await controller.createSession({ ...base, createWorkspace: CLONE }, STILL_CURRENT), expected);
+		assert.deepEqual(await controller.createNativeSession?.({ ...base, backend: "codex", targetId: "codex", createWorkspace: CLONE },
+			STILL_CURRENT), expected);
+		assert.deepEqual(await controller.spawnSession?.({ ...base, kind: "codex", title: "T", prompt: "P", createWorkspace: CLONE },
+			STILL_CURRENT), expected);
+	}
+	// A clone failure for a noncloning request is never forwarded as one.
+	answer = { kind: "clone-failed", reason: "git" };
+	assert.deepEqual(await controller.createSession({ ...base, createWorkspace: true }, STILL_CURRENT),
+		{ kind: "owner-result", facts: { kind: "unknown" } });
+	assert.deepEqual(await controller.createSession({ hostId: p.hostId, hostRunId: p.hostRunId, workspace, createWorkspace: {
+		clone: { url: "/local/path" } } as never }, STILL_CURRENT), { kind: "not-sent", reason: "invalid-request" });
+	// Reject ambiguous creation on each lane without invoking user getters or proxy traps.
+	const calls = p.piCalls.length + p.nativeCalls.length + spawnCalls.length;
+	const invalid = { kind: "not-sent", reason: "invalid-request" };
+	let reads = 0;
+	const trap = (): never => { reads++; throw new Error("unexpected property access"); };
+	for (const shape of [
+		<T extends object>(fields: T): T => Object.assign(Object.create({ createWorkspace: CLONE }), fields),
+		<T extends object>(fields: T): T => Object.defineProperty(fields, "createWorkspace", { enumerable: true, get: trap }),
+		<T extends object>(fields: T): T => new Proxy({ ...fields, createWorkspace: CLONE },
+			{ get: trap, has: trap, getOwnPropertyDescriptor: trap, ownKeys: trap }),
+	]) {
+		assert.deepEqual(await controller.createSession(shape({ ...base }), STILL_CURRENT), invalid);
+		assert.deepEqual(await controller.createNativeSession?.(shape({ ...base, backend: "claude" as const, targetId: "claude" }),
+			STILL_CURRENT), invalid);
+		assert.deepEqual(await controller.spawnSession?.(shape({ ...base, kind: "pi" as const, title: "T", prompt: "P" }),
+			STILL_CURRENT), invalid);
+	}
+	assert.deepEqual(await controller.spawnSession?.({ ...base, kind: "pi", get title() { return trap(); },
+		prompt: "P", createWorkspace: CLONE }, STILL_CURRENT), invalid);
+	assert.equal(reads, 0);
+	assert.equal(p.piCalls.length + p.nativeCalls.length + spawnCalls.length, calls, "no owner provider was reached");
+});
+
+test("a mixed-version owner without clone support never receives a clone, while workspace creation keeps working", async t => {
+	const spawnCalls: OwnerSessionSpawnRequest[] = [];
+	const p = await pair(t, [], {
+		native: true,
+		createWorkspace: true,
+		spawn: async (request) => {
+			spawnCalls.push(request);
+			return { kind: "started", hostRunId: request.hostRunId, rowId: "spawned" };
+		},
+	});
+	const controller = p.requester.coordinator.ownerCreate;
+	assert.equal(hostOf(p.requester.coordinator.read(), p.hostId).cloneWorkspaceSupported, false);
+	assert.equal(controller.supportsCloneWorkspace?.(p.hostId), false);
+	const base = { hostId: p.hostId, hostRunId: p.hostRunId, workspace: "/owner/new" };
+	const unsupported = { kind: "not-sent", reason: "capability-unsupported" };
+	assert.deepEqual(await controller.createSession({ ...base, createWorkspace: CLONE }, STILL_CURRENT), unsupported);
+	assert.deepEqual(await controller.createNativeSession?.({ ...base, backend: "claude", targetId: "claude", createWorkspace: CLONE },
+		STILL_CURRENT), unsupported);
+	assert.deepEqual(await controller.spawnSession?.({ ...base, kind: "pi", title: "T", prompt: "P", createWorkspace: CLONE },
+		STILL_CURRENT), unsupported);
+	assert.equal(p.piCalls.length + p.nativeCalls.length + spawnCalls.length, 0, "never downgraded to mkdir or plain create");
+	assert.equal((await controller.createSession({ ...base, createWorkspace: true }, STILL_CURRENT)).kind, "owner-result");
+	assert.deepEqual(p.piCalls, [{ hostRunId: p.hostRunId, workspace: "/owner/new", createWorkspace: true }]);
+});
+
+test("the coordinator refuses a clone declaration without workspace creation", (t) => {
+	const fixture = createOwnedAgentDir(t);
+	for (const cloneWorkspaceSupported of [true, "yes"]) {
+		assert.throws(() => createPeerCoordinator({
+			agentDir: fixture.agentDir,
+			inventory: createFakeInventory(),
+			onChange: () => undefined,
+			onIncomingConsentArrival: () => undefined,
+			testHooks: hooks(),
+			createOwnedSession: async () => ({ kind: "refused" }),
+			cloneWorkspaceSupported: cloneWorkspaceSupported as boolean,
+		}), /clone/);
+	}
 });

@@ -637,6 +637,15 @@ jobs:
         run: npm ci
       - name: Build test bundle
         run: npm run build:test
+      - name: Written New Session clone form on local and remote hosts
+        timeout-minutes: 3
+        run: node --test --test-name-pattern="^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$" dist-test/tests/session-host-main.test.js
+      - name: Session workspace clone with host Git
+        timeout-minutes: 3
+        run: node --test --test-name-pattern="^New Session clones over HTTPS with host Git and launches at the checkout root$" dist-test/tests/session-host-native-cli-instances.test.js
+      - name: Direct Git clone and failure handling
+        timeout-minutes: 3
+        run: node --test dist-test/tests/session-host-workspace-clone.test.js
       # Same broad pattern as the launcher job: every "native Windows Git
       # checkpoint …" regression runs natively on this Node version too,
       # with the three anchored parent-redirection titles appended the same
@@ -1142,6 +1151,15 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: npm run build:test
+      - name: Written New Session clone form on local and remote hosts
+        timeout-minutes: 3
+        run: node --test --test-name-pattern="^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$" dist-test/tests/session-host-main.test.js
+      - name: Session workspace clone with host Git
+        timeout-minutes: 3
+        run: node --test --test-name-pattern="^New Session clones over HTTPS with host Git and launches at the checkout root$" dist-test/tests/session-host-native-cli-instances.test.js
+      - name: Direct Git clone and failure handling
+        timeout-minutes: 3
+        run: node --test dist-test/tests/session-host-workspace-clone.test.js
       # The existing macOS-only real-Main/PTY legs, in three bounded serial
       # steps over whole compiled files. Each step sets
       # PI_REVIEW_GATE_REQUIRE_PI_HOST=1, so a missing pin, Node floor, or PTY

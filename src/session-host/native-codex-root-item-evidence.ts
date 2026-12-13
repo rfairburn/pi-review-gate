@@ -134,6 +134,8 @@ import {
   SESSION_SEND_WITHHELD_DIAGNOSTIC,
   sessionSendOutcomeFromEvidenceText,
 } from "./session-peer-tools";
+import { hasWithheldSessionSpawnCreation, isSessionSpawnToolName, redactSessionSpawnToolInput } from "./spawn-evidence";
+import { SAFE_CLONE_NOTICES } from "./workspace-creation";
 import type {
   NativeCodexTuiRelayMetadataEvent,
   NativeCodexTuiRelayRootEdgeNotice,
@@ -347,6 +349,8 @@ interface OpenItem {
   readonly turnId: string;
   readonly itemType: NativeCodexTuiRelayRootItemPayload["itemType"];
   readonly readOnly: boolean;
+  /** #857: the paired start was a SessionSpawn clone request; its completion is withheld too. */
+  readonly privateSpawn: boolean;
   agentAttested: boolean;
   disclosed: boolean;
 }
@@ -416,9 +420,11 @@ function toolInputOf(payload: NativeCodexTuiRelayRootItemPayload): Record<string
     case "dynamicToolCall": {
       const args = payload.arguments;
       // #1020: a SessionSend body never leaves this lane as evidence; only the
-      // valid opaque address and a fixed withheld marker are kept.
+      // valid opaque address and a fixed withheld marker are kept. #857: a
+      // SessionSpawn clone request and its destination are likewise withheld.
       return args !== undefined && args !== null && typeof args === "object" && !Array.isArray(args)
-        ? redactSessionPeerToolInput(payload.tool, { ...(args as { readonly [key: string]: unknown }) })
+        ? redactSessionSpawnToolInput(payload.tool,
+          redactSessionPeerToolInput(payload.tool, { ...(args as { readonly [key: string]: unknown }) }))
         : undefined;
     }
     case "webSearch":
@@ -431,7 +437,20 @@ function toolInputOf(payload: NativeCodexTuiRelayRootItemPayload): Record<string
  * exit code. A `declined` approval stays `declined` (never folded into
  * `failed`), and a clipped or unreadable field is already carried by `truncated`.
  */
-function resultOf(payload: NativeCodexTuiRelayRootItemPayload): unknown {
+
+/** The fixed marker a SessionSpawn clone completion keeps in place of any other provider text or error. */
+const SESSION_SPAWN_WITHHELD_CLONE_DIAGNOSTIC = "[clone diagnostic withheld]";
+
+function resultOf(payload: NativeCodexTuiRelayRootItemPayload, privateSpawn: boolean): unknown {
+  // #857: a SessionSpawn clone completion keeps the provider status and only an
+  // exact fixed clone notice; any other result text or error (which could quote
+  // the repository or destination) becomes a fixed withheld marker. The failure
+  // classification (isErrorOf) still reads the original payload.
+  if (privateSpawn && (payload.itemType === "mcpToolCall" || payload.itemType === "dynamicToolCall")) {
+    const content = payload.itemType === "mcpToolCall" ? payload.result : payload.contentItems;
+    const notice = content?.texts.find((text) => SAFE_CLONE_NOTICES.has(text));
+    return { status: payload.status, result: notice ?? SESSION_SPAWN_WITHHELD_CLONE_DIAGNOSTIC };
+  }
   // #1020: a SessionSend completion keeps the provider status and only a
   // recognized contract outcome; any other result text or error string (which
   // could quote the message or an address) becomes a fixed withheld marker.
@@ -1288,7 +1307,12 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       return;
     }
 
-    const projection = this.#projectStage(envelope, payload);
+    // #857: a clone request is private from its start through its paired
+    // completion, whose arguments are optional and whose text is provider data.
+    const privateSpawn = open?.privateSpawn === true
+      || ((payload.itemType === "mcpToolCall" || payload.itemType === "dynamicToolCall")
+        && isSessionSpawnToolName(payload.tool) && hasWithheldSessionSpawnCreation(payload.arguments));
+    const projection = this.#projectStage(envelope, payload, privateSpawn);
     if (projection === undefined) return;
 
     const readOnly = isResult && open !== undefined ? open.readOnly : isReadOnlyItem(payload);
@@ -1297,10 +1321,10 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       this.#open.delete(envelope.itemId);
       this.#noteSettled(itemKey, envelope.itemType);
     } else {
-      this.#noteOpen(envelope, readOnly);
+      this.#noteOpen(envelope, readOnly, privateSpawn);
     }
     const incomplete
-      = projection.incomplete || payload.truncated || extraIncomplete || wasDisclosed;
+      = projection.incomplete || payload.truncated || extraIncomplete || wasDisclosed || privateSpawn;
     const event = projection.event;
     this.#deliver(isResult
       ? incomplete
@@ -1314,6 +1338,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
   #projectStage(
     envelope: NativeCodexTuiRelayRootItemEnvelope,
     payload: NativeCodexTuiRelayRootItemPayload,
+    privateSpawn: boolean,
   ): { event: NativeCodexProjectedToolEvidence; incomplete: boolean } | undefined {
     const toolName = toolNameOf(payload);
     const toolInput = toolInputOf(payload);
@@ -1329,8 +1354,8 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
           toolName,
           adapter: NATIVE_CODEX_ROOT_ITEM_EVIDENCE_ADAPTER,
           observationId,
-          ...(toolInput === undefined ? {} : { toolInput }),
-          result: resultOf(payload),
+          ...(privateSpawn || toolInput === undefined ? {} : { toolInput }),
+          result: resultOf(payload, privateSpawn),
           isError: isErrorOf(payload),
         })
         : this.#project({
@@ -1389,7 +1414,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     this.#settled.set(key, itemType);
   }
 
-  #noteOpen(envelope: NativeCodexTuiRelayRootItemEnvelope, readOnly: boolean): void {
+  #noteOpen(envelope: NativeCodexTuiRelayRootItemEnvelope, readOnly: boolean, privateSpawn: boolean): void {
     // No eviction: an OPEN id is a replay fence the moment its call was
     // published, so capacity is enforced at admission (`#precheck`, `#publish`).
     // Deleting the oldest here would let that same id return as a second call.
@@ -1398,6 +1423,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       turnId: envelope.turnId,
       itemType: envelope.itemType,
       readOnly,
+      privateSpawn,
       agentAttested: envelope.sourceScope === "agent",
       disclosed: false,
     });

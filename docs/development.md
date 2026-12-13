@@ -487,14 +487,43 @@ That POSIX-only case uses real installed Pi processes and the production
 manager's native launch path, with a scripted local faux provider (no
 credentials or external provider requests). Its parent calls the candidate's
 actual registered `SessionSpawn` tool with a synthetic structured handoff larger
-than both 8,192 characters and 128 KiB, a short prompt, and an invalid empty
-prompt. It checks exact JSON-string digests and lengths in the native children's
+than both 8,192 characters and 128 KiB, a short prompt, an invalid empty
+prompt and an explicit clone into an occupied fixture. The last request must
+reach Git on the owner through the routed tool and return a clone failure.
+The test checks exact JSON-string digests and lengths in the native children's
 first model contexts, separate native conversation identities, exactly one child
 per valid request, no child for the invalid request, and small startup
 environments. Fixtures use owned synthetic homes, workspaces, agent state and
 IPC, and teardown requires positive owned-process exits before removal. This is
 headless native process/TUI evidence, not physical-terminal focus observation,
 native Windows certification, or a live-provider context-limit test.
+
+### Workspace cloning (#857)
+
+After `npm run build:test`, run the following focused integration checks.
+
+```sh
+node scripts/test-scratch.cjs -- node --test --test-concurrency=1 \
+  dist-test/tests/session-host-create-workspace.test.js \
+  dist-test/tests/session-host-workspace-clone.test.js \
+  dist-test/tests/session-host-new-form-clone-workspace.test.js \
+  dist-test/tests/session-host-network-roster-clone-workspace.test.js \
+  dist-test/tests/session-host-spawn-clone-contract.test.js \
+  dist-test/tests/session-host-spawn-routing-main.test.js \
+  dist-test/tests/session-host-native-cli-instances.test.js \
+  dist-test/tests/session-host-native-mcp-lane-instances.test.js
+```
+
+The manager suite uses real Git and a disposable loopback HTTPS repository
+with its own certificate and Git configuration. The Windows shell and macOS
+native jobs select that case too. It checks the destination, checkout, working
+directory and `PWD` with synthetic provider children. The managed lane tests
+exercise the owner-side Claude and Codex delegates with simulated calls.
+For the registered Pi path use the native handoff command above. Run
+`./gradlew :client-core:test` in `android/` for the Android protocol and state
+tests. On a disposable Android device or emulator, run the
+`CloneWorkspaceDialogComponentTest` and `CloneWorkspaceControllerComponentTest`
+instrumentation classes for form input, remote routing and failure handling.
 
 ### Routed SessionSpawn, SessionHosts, and native session choices (#493)
 

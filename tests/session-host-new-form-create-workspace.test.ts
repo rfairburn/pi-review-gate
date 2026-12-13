@@ -1,19 +1,20 @@
 /**
- * Focused regressions for the New form's default-off "Create missing workspace
- * directory" checkbox (#493 terminal UI slice).
+ * Focused regressions for the New form's Workspace selector "Create directory"
+ * choice (#493 terminal UI slice, revised by the #857 Workspace selector).
  *
- * The checkbox is a request-specific operator intent: it is OFF at every form
- * opening, drawn directly below the workspace editor for a Host that supports
- * creation (always Local; a remote destination only while its coordinator reports
- * `createWorkspaceSupported`), and kept — visible, clearable, and refused at
- * submit — when a Host change lands on a destination that cannot honor it. A
- * checked box rides the exact written frame that drew it into the local create,
- * the remote Pi create, and the remote native create; an unchecked submission
+ * The choice is a request-specific operator intent: every form opens on "Use
+ * existing directory", the selector is drawn directly above the Path field for a
+ * Host that supports creation (always Local; a remote destination only while its
+ * coordinator reports `createWorkspaceSupported`), and a selected "Create
+ * directory" is kept — visible, changeable, and refused at submit — when a Host
+ * change lands on a destination that cannot honor it. A selected creation rides
+ * the exact written frame that drew it into the local create, the remote Pi
+ * create, and the remote native create; a "Use existing directory" submission
  * keeps every existing action shape byte for byte.
  *
  * These tests drive the real `SidebarController` with the real pinned native
- * field (or a deterministic budget stand-in where a full-budget field is needed),
- * and settle writer receipts exactly the way Main does.
+ * field (or a deterministic stand-in where a full-budget field is needed), and
+ * settle writer receipts exactly the way Main does.
  */
 
 import assert from "node:assert/strict";
@@ -49,13 +50,15 @@ const ESCAPE = "\x1b";
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 
-const COLS = 48;
-const ROWS = 14;
-const CHECKBOX_OFF = "  [ ] Create missing workspace directory";
-const CHECKBOX_ON = "  [x] Create missing workspace directory";
-const CHECKBOX_OFF_FOCUSED = "> [ ] Create missing workspace directory";
-const CHECKBOX_ON_FOCUSED = "> [x] Create missing workspace directory";
-const CHECKBOX_CAPTION = "Create missing workspace directory";
+const COLS = 87;
+const ROWS = 20;
+const EXISTING = "Use existing directory";
+const DIRECTORY = "Create directory";
+
+/** One drawn selector row at a pane at least 60 columns wide. */
+const choiceRow = (name: string, value: string, focused = false): string =>
+  `${focused ? ">" : " "} ${name.padEnd(15)}[ ${value.padEnd(Math.max(26, value.length))} ]`;
+const workspaceChoice = (value: string, focused = false): string => choiceRow("Workspace", value, focused);
 
 const TARGETS: readonly SidebarNativeCliTarget[] = [
   { id: "claude", backend: "claude", label: "Claude Code (default)" },
@@ -132,13 +135,12 @@ function rowOf(texts: readonly string[], predicate: (line: string) => boolean): 
   return texts.findIndex(predicate);
 }
 
-function checkboxRow(texts: readonly string[]): number {
-  return rowOf(texts, (line) => line.includes(CHECKBOX_CAPTION));
+function workspaceRow(texts: readonly string[]): number {
+  return rowOf(texts, (line) => /^[ >] Workspace /u.test(line));
 }
 
-/** The labelled workspace row and the Editor's bottom rule directly below it. */
-function workspaceRow(texts: readonly string[]): number {
-  return rowOf(texts, (line) => line.startsWith("> Workspace:"));
+function pathRow(texts: readonly string[]): number {
+  return rowOf(texts, (line) => /^[ >] Path(?: |$)/u.test(line));
 }
 
 /** Give the currently drawn New form the writer receipt Main would report. */
@@ -175,157 +177,165 @@ function creatingHost(id = "lab-a", label = "Lab Alpha", overrides: Partial<Peer
   return peerHost(id, label, { createWorkspaceSupported: true, ...overrides });
 }
 
-/** Walk Shift+Tab from the workspace editor to the checkbox (Host, then the wrap). */
-function focusCheckbox(harness: Harness, providerDrawn = false): void {
-  harness.send(SHIFT_TAB); // Provider (when drawn) or Host
-  if (providerDrawn) harness.send(SHIFT_TAB); // Host
-  harness.send(SHIFT_TAB); // wraps to the bottom of the drawn order: the checkbox
-  const texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.startsWith("> [")), `the checkbox did not take the focus: ${JSON.stringify(texts)}`);
-}
-
-/** Select the n-th remote destination on the Host line and return to the editor. */
-function chooseRemoteHost(harness: Harness, steps = 1): void {
+/** From Path, one Shift+Tab reaches the Workspace selector drawn directly above it. */
+function focusWorkspace(harness: Harness, cols = COLS, rows = ROWS): void {
   harness.send(SHIFT_TAB);
+  const texts = paneTexts(harness, cols, rows);
+  assert.ok(texts[workspaceRow(texts)]?.startsWith("> Workspace"),
+    `the Workspace selector did not take the focus: ${JSON.stringify(texts)}`);
+}
+
+/** From Path, focus Workspace, cycle it once to Create directory, and return to Path. */
+function chooseCreateDirectory(harness: Harness): void {
+  focusWorkspace(harness);
+  harness.send(DOWN);
+  harness.send(ESCAPE);
   const texts = paneTexts(harness);
-  if (!texts.some((line) => line.startsWith("> Host:"))) harness.send(SHIFT_TAB);
+  assert.equal(texts[workspaceRow(texts)], workspaceChoice(DIRECTORY), JSON.stringify(texts));
+}
+
+/** From Path, walk Shift+Tab up to Host, select the n-th next destination, and return to Path. */
+function chooseRemoteHost(harness: Harness, steps = 1): void {
+  for (let guard = 0; guard < 3 && !paneTexts(harness).some((line) => line.startsWith("> Host")); guard += 1) {
+    harness.send(SHIFT_TAB);
+  }
+  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Host")), "Host never took the focus");
   for (let step = 0; step < steps; step += 1) harness.send(DOWN);
-  harness.send(TAB);
-  if (paneTexts(harness).some((line) => line.startsWith("> Provider:"))) harness.send(TAB);
-  void paneTexts(harness);
+  harness.send(ESCAPE); // a selector's Escape returns to Path
+  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Path")));
 }
 
 // ---------------------------------------------------------------------------
-// Default off, request specific, drawn directly below the workspace editor.
+// Default Use existing, request specific, drawn directly above the Path field.
 // ---------------------------------------------------------------------------
 
-test("every New form opens with the checkbox off, drawn directly below the workspace editor", () => {
+test("every New form opens on Use existing directory, drawn directly above the Path field", () => {
   const harness = newForm();
   const texts = paneTexts(harness);
-  const field = workspaceRow(texts);
-  assert.ok(field > 0, JSON.stringify(texts));
-  // The real Editor draws its own bottom rule directly below the labelled row; the
-  // checkbox is the next row, unfocused and unchecked.
-  assert.equal(texts[field + 2], CHECKBOX_OFF, JSON.stringify(texts));
-  // The workspace editor — not the checkbox — owns the caret.
+  const row = workspaceRow(texts);
+  assert.ok(row > 0, JSON.stringify(texts));
+  // Workspace, a blank row, the Path field's top rule, then the focused Path row.
+  assert.equal(texts[row], workspaceChoice(EXISTING), JSON.stringify(texts));
+  assert.equal(texts[row + 1], "");
+  assert.equal(texts[row + 3], "> Path", JSON.stringify(texts));
+  // The Path editor — not the selector — owns the caret.
   const rendered = harness.controller.render(COLS, ROWS);
-  assert.deepEqual(rendered.cursor, { column: 13, row: field });
+  assert.deepEqual(rendered.cursor, { column: 17, row: row + 3 });
 
-  // Check it, abandon the form, and reopen: the intent is never remembered.
-  focusCheckbox(harness);
-  harness.send(SPACE);
-  assert.equal(paneTexts(harness)[checkboxRow(paneTexts(harness))], CHECKBOX_ON_FOCUSED);
-  harness.send(ESCAPE); // leaves the checkbox for the editor (no cancel)
-  assert.equal(harness.controller.focus, "form", "Escape on the checkbox only leaves the control");
-  harness.send(ESCAPE); // a fresh Escape in the editor cancels the form
+  // Choose Create directory, abandon the form, and reopen: the intent is never remembered.
+  focusWorkspace(harness);
+  harness.send(DOWN);
+  assert.equal(paneTexts(harness)[row], workspaceChoice(DIRECTORY, true), "the selector keeps the focus");
+  harness.send(ESCAPE); // leaves the selector for Path (no cancel)
+  assert.equal(harness.controller.focus, "form", "Escape on the selector only leaves the control");
+  assert.equal(paneTexts(harness)[row + 3], "> Path");
+  harness.send(ESCAPE); // a fresh Escape in Path cancels the form
   assert.notEqual(harness.controller.focus, "form");
   void harness.controller.render(40, 20);
   harness.send(ENTER);
   assert.equal(harness.controller.focus, "form");
   const reopened = paneTexts(harness);
-  assert.equal(reopened[checkboxRow(reopened)], CHECKBOX_OFF, "a reopened New form is off again");
+  assert.equal(reopened[workspaceRow(reopened)], workspaceChoice(EXISTING), "a reopened New form uses existing again");
   assert.deepEqual(harness.focusedActions().filter((action) => action.type !== "visibility"), [],
-    "toggling and leaving the checkbox emitted nothing");
+    "cycling and leaving the selector emitted nothing");
 });
 
-test("an unchecked Local submission keeps the exact existing create action", () => {
+test("Use existing directory keeps the exact Local create action", () => {
   const harness = newForm();
   harness.send("/workspace");
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), [{ type: "create", requestId: 1, workspace: "/workspace" }],
-    "no createWorkspace, formGeneration, or renderToken travels for an unchecked box");
+    "no createWorkspace, formGeneration, or renderToken travels for Use existing directory");
 });
 
 // ---------------------------------------------------------------------------
 // Keyboard: the ring follows the drawn order; the editor's own keys are intact.
 // ---------------------------------------------------------------------------
 
-test("Shift+Tab walks Host then the checkbox, Space toggles it, and nothing reaches the hidden editor", () => {
+test("Shift+Tab walks Workspace then Host, Space and arrows cycle Workspace, and nothing reaches the hidden editor", () => {
   const harness = newForm();
   harness.send("/draft");
-  harness.send(SHIFT_TAB);
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Host: [ Local ]")));
-  harness.send(SHIFT_TAB);
+  focusWorkspace(harness);
   let texts = paneTexts(harness);
-  assert.equal(texts[checkboxRow(texts)], CHECKBOX_OFF_FOCUSED, JSON.stringify(texts));
+  const row = workspaceRow(texts);
   // The caret belongs to the drawn control while it owns the focus.
-  const cursor = harness.controller.render(COLS, ROWS).cursor;
-  assert.equal(cursor?.row, checkboxRow(texts));
+  assert.equal(harness.controller.render(COLS, ROWS).cursor?.row, row);
 
   harness.send(SPACE);
-  texts = paneTexts(harness);
-  assert.equal(texts[checkboxRow(texts)], CHECKBOX_ON_FOCUSED);
-  // Typing, a paste, and arrows are consumed by the focused control: the
-  // workspace underneath is never edited.
+  assert.equal(paneTexts(harness)[row], workspaceChoice(DIRECTORY, true), "Space cycles Workspace");
+  // Typing and a paste are consumed by the focused control: the Path underneath
+  // is never edited.
   harness.send("zz");
   harness.send(`${PASTE_START}/pasted${PASTE_END}`);
-  harness.send(DOWN);
   texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.startsWith("> Workspace: /draft") && !line.includes("zz") && !line.includes("pasted")),
+  assert.ok(texts.some((line) => line.startsWith("  Path           /draft") && !line.includes("zz") && !line.includes("pasted")),
     JSON.stringify(texts));
-  harness.send(SPACE);
-  texts = paneTexts(harness);
-  assert.equal(texts[checkboxRow(texts)], CHECKBOX_OFF_FOCUSED, "a second Space clears it");
-  harness.send(SPACE);
+  harness.send(DOWN); // Local offers only Use existing and Create directory here: wraps
+  assert.equal(paneTexts(harness)[row], workspaceChoice(EXISTING, true));
+  harness.send("\x1b[A"); // Up steps back
+  assert.equal(paneTexts(harness)[row], workspaceChoice(DIRECTORY, true));
 
-  // Tab wraps forward to the Host line; Shift+Tab from the checkbox steps back up
-  // into the workspace editor drawn directly above it.
-  harness.send(TAB);
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Host: [ Local ]")));
-  harness.send(SHIFT_TAB); // Host -> checkbox
-  harness.send(SHIFT_TAB); // checkbox -> workspace editor
+  // Shift+Tab steps up to Host and then wraps to Path; Tab from Host walks down.
+  harness.send(SHIFT_TAB);
+  assert.ok(paneTexts(harness).includes(choiceRow("Host", "Local", true)));
+  harness.send(SHIFT_TAB);
   texts = paneTexts(harness);
-  assert.equal(texts.some((line) => line.startsWith("> [") || line.startsWith("> Host:")), false);
-  assert.equal(texts[checkboxRow(texts)], CHECKBOX_ON, "leaving the control keeps the checked intent");
+  assert.equal(texts.some((line) => line.startsWith("> ") && !line.startsWith("> Path")), false, JSON.stringify(texts));
+  assert.equal(texts[row], workspaceChoice(DIRECTORY), "leaving the control keeps the chosen intent");
   harness.send("/x");
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Workspace: /draft/x")),
+  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Path           /draft/x")),
     "the editor owns typing again");
-  assert.deepEqual(harness.focusedActions(), [], "focus moves and toggles never submit anything");
+  harness.send(SHIFT_TAB); // Workspace
+  harness.send(SHIFT_TAB); // Host
+  harness.send(TAB);
+  assert.equal(paneTexts(harness)[row], workspaceChoice(DIRECTORY, true), "Tab from Host reaches Workspace");
+  harness.send(TAB);
+  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Path")), "Tab from Workspace enters Path");
+  assert.deepEqual(harness.focusedActions(), [], "focus moves and cycles never submit anything");
 });
 
-test("with a Provider line the ring is Workspace, Provider, Host, checkbox, Workspace", () => {
+test("with a Provider line Shift+Tab from Path walks Workspace, Provider, Host, then wraps to Path", () => {
   const harness = newForm({ nativeCliTargets: TARGETS });
   harness.send(SHIFT_TAB);
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Provider:")));
+  assert.ok(paneTexts(harness).includes(workspaceChoice(EXISTING, true)));
   harness.send(SHIFT_TAB);
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Host:")));
+  assert.ok(paneTexts(harness).includes(choiceRow("Provider", "Pi", true)));
   harness.send(SHIFT_TAB);
-  let texts = paneTexts(harness);
-  assert.equal(texts[checkboxRow(texts)], CHECKBOX_OFF_FOCUSED, JSON.stringify(texts));
+  assert.ok(paneTexts(harness).includes(choiceRow("Host", "Local", true)));
   harness.send(SHIFT_TAB);
-  texts = paneTexts(harness);
-  assert.equal(texts.some((line) => line.startsWith("> [") || line.startsWith("> Host:")
-    || line.startsWith("> Provider:")), false, "the ring returned to the workspace editor");
-  // Forward Tab from the Host line still steps to the Provider line, unchanged.
-  harness.send(SHIFT_TAB);
-  harness.send(SHIFT_TAB);
+  assert.equal(paneTexts(harness).some((line) => line.startsWith("> ") && !line.startsWith("> Path")), false,
+    "the ring returned to Path");
+  // Forward Tab from the Host line walks the drawn order down to Path.
+  for (let step = 0; step < 3; step += 1) harness.send(SHIFT_TAB);
   harness.send(TAB);
-  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Provider:")));
+  assert.ok(paneTexts(harness).includes(choiceRow("Provider", "Pi", true)));
+  harness.send(TAB);
+  assert.ok(paneTexts(harness).includes(workspaceChoice(EXISTING, true)));
+  harness.send(TAB);
+  assert.ok(paneTexts(harness).some((line) => line.startsWith("> Path")));
 });
 
 // ---------------------------------------------------------------------------
-// Local checked submission rides the exact written frame.
+// Local Create directory submission rides the exact written frame.
 // ---------------------------------------------------------------------------
 
-test("a checked Local submission carries createWorkspace only with the written frame that drew it", () => {
+test("Local Create directory requires a written frame showing that choice", () => {
   const harness = newForm();
-  focusCheckbox(harness);
-  harness.send(SPACE);
-  harness.send(SHIFT_TAB); // back to the editor
+  chooseCreateDirectory(harness);
   harness.send("/srv/new");
-  // Not yet written: the drawn checked frame has no receipt, so nothing is sent
+  // Not yet written: the drawn creating frame has no receipt, so nothing is sent
   // and the request is never quietly sent as an ordinary create.
   void paneTexts(harness);
   harness.send(ENTER);
   let texts = paneTexts(harness);
-  assert.deepEqual(harness.focusedActions(), [], "an unwritten checked frame sends nothing");
+  assert.deepEqual(harness.focusedActions(), [], "an unwritten creating frame sends nothing");
   assert.ok(showsNotice(texts, CREATE_ON_PEER_UNWRITTEN_NOTICE), JSON.stringify(texts));
-  assert.equal(texts[checkboxRow(texts)], CHECKBOX_ON, "the refusal keeps the checked intent");
+  assert.equal(texts[workspaceRow(texts)], workspaceChoice(DIRECTORY), "the refusal keeps the chosen intent");
 
   settleNewForm(harness);
   const drawn = harness.controller.captureCreateFormPresentation();
   assert.equal(drawn?.hostKind, "local");
-  assert.equal(drawn?.createWorkspace, true, "the written frame records the drawn checked box");
+  assert.equal(drawn?.createWorkspace, true, "the written frame records the drawn Create directory");
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), [{
     type: "create",
@@ -337,7 +347,7 @@ test("a checked Local submission carries createWorkspace only with the written f
   }]);
   assert.equal(harness.controller.createStillCurrent({
     requestId: 1, formGeneration: drawn!.formGeneration, workspace: "/srv/new", createWorkspace: true,
-  }), true, "the pending checked request owns the form");
+  }), true, "the pending creating request owns the form");
   assert.equal(harness.controller.createStillCurrent({
     requestId: 1, formGeneration: drawn!.formGeneration, workspace: "/srv/new",
   }), false, "a proof for the other intent never holds");
@@ -345,61 +355,66 @@ test("a checked Local submission carries createWorkspace only with the written f
   assert.ok(texts.some((line) => line.includes("Starting (request 1)")), JSON.stringify(texts));
 });
 
-test("an unchecked Local form captures no receipt candidate and adds no writer boundary", () => {
+test("Use existing directory adds no Local receipt or writer boundary", () => {
   const harness = newForm();
   void paneTexts(harness);
   assert.equal(harness.controller.captureCreateFormPresentation(), undefined);
-  focusCheckbox(harness);
+  focusWorkspace(harness);
   harness.send(SPACE);
   void paneTexts(harness);
-  const checked = harness.controller.captureCreateFormPresentation();
-  assert.equal(checked?.createWorkspace, true, "checking the box mints a Local candidate");
+  const directory = harness.controller.captureCreateFormPresentation();
+  assert.equal(directory?.createWorkspace, true, "choosing Create directory mints a Local candidate");
   harness.send(SPACE);
   void paneTexts(harness);
   assert.equal(harness.controller.captureCreateFormPresentation(), undefined,
-    "clearing it returns to the unchanged receipt-free Local path");
+    "returning to Use existing directory restores the unchanged receipt-free Local path");
 });
 
 // ---------------------------------------------------------------------------
 // Pointer: only the drawn row, its drawn state, and its drawn geometry.
 // ---------------------------------------------------------------------------
 
-test("a press on the drawn checkbox toggles exactly the drawn state; anything else refuses", () => {
+test("a click cycles the drawn Workspace value and refuses stale clicks", () => {
   const harness = newForm();
   const texts = paneTexts(harness);
-  const row = checkboxRow(texts);
+  const row = workspaceRow(texts);
+  const value = 19; // inside the drawn bracketed value
   const shown = harness.controller.captureMousePresentation();
-  assert.equal(shown.activateFormCreateWorkspaceAt?.(2, row + 1, COLS, ROWS), false, "another row refuses");
-  assert.equal(shown.activateFormCreateWorkspaceAt?.(2, row, COLS - 1, ROWS), false, "another geometry refuses");
-  assert.equal(shown.activateFormCreateWorkspaceAt?.(2, row, COLS, ROWS + 1), false);
-  assert.equal(shown.activateFormCreateWorkspaceAt?.(2, row, COLS, ROWS), true, "the drawn box toggles");
-  assert.equal(paneTexts(harness)[row], CHECKBOX_ON);
-  // The same captured presentation drew the box UNCHECKED; replaying it can never
-  // flip the opposite of what that frame showed.
-  assert.equal(shown.activateFormCreateWorkspaceAt?.(2, row, COLS, ROWS), false,
+  assert.equal(shown.activateFormWorkspaceAt?.(value, row + 1, COLS, ROWS), false, "another row refuses");
+  assert.equal(shown.activateFormWorkspaceAt?.(value, row, COLS - 1, ROWS), false, "another geometry refuses");
+  assert.equal(shown.activateFormWorkspaceAt?.(value, row, COLS, ROWS + 1), false);
+  assert.equal(shown.activateFormWorkspaceAt?.(value, row, COLS, ROWS), true, "the drawn value cycles");
+  let after = paneTexts(harness);
+  assert.equal(after[row], workspaceChoice(DIRECTORY), "a value press cycles and leaves Path focused");
+  assert.equal(after[pathRow(after)], "> Path");
+  // The same captured presentation drew Use existing; replaying it can never act
+  // on a selection that frame did not show.
+  assert.equal(shown.activateFormWorkspaceAt?.(value, row, COLS, ROWS), false,
     "a stale presentation whose drawn state changed refuses");
-  assert.equal(shown.activateFormRowAt(2, row, COLS, ROWS), false, "the form-row dispatcher refuses it too");
-  // A fresh presentation of the checked frame toggles through the form-row
-  // dispatcher Main uses, and a press on the prefix only focuses the control.
+  assert.equal(shown.activateFormRowAt(value, row, COLS, ROWS), false, "the form-row dispatcher refuses it too");
+  // A fresh presentation cycles through the form-row dispatcher Main uses, and a
+  // press on the label only focuses the control.
   const fresh = harness.controller.captureMousePresentation();
-  assert.equal(fresh.activateFormRowAt(2, row, COLS, ROWS), true);
-  assert.equal(paneTexts(harness)[row], CHECKBOX_OFF);
+  assert.equal(fresh.activateFormRowAt(value, row, COLS, ROWS), true);
+  assert.equal(paneTexts(harness)[row], workspaceChoice(EXISTING));
   const again = harness.controller.captureMousePresentation();
-  assert.equal(again.activateFormRowAt(0, row, COLS, ROWS), true, "a prefix press focuses");
-  assert.equal(paneTexts(harness)[row], CHECKBOX_OFF_FOCUSED);
+  assert.equal(again.activateFormRowAt(2, row, COLS, ROWS), true, "a label press focuses");
+  after = paneTexts(harness);
+  assert.equal(after[row], workspaceChoice(EXISTING, true));
+  assert.equal(after[pathRow(after)], "  Path");
   // The authorization identity changes with the drawn state, so Main needs a new
-  // written boundary before a press can act on the toggled row.
+  // written boundary before a press can act on the changed row.
   harness.send(SPACE);
   void paneTexts(harness);
   assert.notEqual(harness.controller.captureMousePresentation().authorizationKey, again.authorizationKey);
-  assert.deepEqual(harness.focusedActions(), [], "pointer toggles submit nothing");
+  assert.deepEqual(harness.focusedActions(), [], "pointer cycles submit nothing");
 });
 
 // ---------------------------------------------------------------------------
 // Remote: supported owners show it; a Host change keeps the intent.
 // ---------------------------------------------------------------------------
 
-test("an unsupported destination shows no checkbox; a supporting one shows it off", () => {
+test("only a supporting host offers the Workspace selector on a fresh form", () => {
   const harness = newForm();
   harness.controller.setPeerUiSnapshot(peerSnapshot([
     peerHost("lab-a", "Lab Alpha"),
@@ -408,36 +423,34 @@ test("an unsupported destination shows no checkbox; a supporting one shows it of
   ]));
   chooseRemoteHost(harness, 1);
   let texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.includes("Host: [ Lab Alpha ]")), JSON.stringify(texts));
-  assert.equal(checkboxRow(texts), -1, "an owner that never reported support (legacy) offers no checkbox");
+  assert.ok(texts.includes(choiceRow("Host", "Lab Alpha")), JSON.stringify(texts));
+  assert.equal(workspaceRow(texts), -1, "an owner that never reported support (legacy) offers no selector");
   harness.send(SHIFT_TAB); // Host
-  harness.send(SHIFT_TAB); // no checkbox to wrap to: straight back to the editor
-  assert.equal(paneTexts(harness).some((line) => line.startsWith("> ")
-    && !line.startsWith("> Workspace:")), false, "the ring never stops on an absent checkbox");
+  harness.send(SHIFT_TAB); // no selector to stop on: straight back to Path
+  assert.equal(paneTexts(harness).some((line) => line.startsWith("> ") && !line.startsWith("> Path")), false,
+    "the ring never stops on an absent selector");
 
   chooseRemoteHost(harness, 1);
   texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.includes("Host: [ Lab Beta ]")), JSON.stringify(texts));
-  assert.equal(texts[checkboxRow(texts)], CHECKBOX_OFF);
+  assert.ok(texts.includes(choiceRow("Host", "Lab Beta")), JSON.stringify(texts));
+  assert.equal(texts[workspaceRow(texts)], workspaceChoice(EXISTING));
 
   chooseRemoteHost(harness, 1);
   texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.includes("Host: [ Lab Gamma ]")), JSON.stringify(texts));
-  assert.equal(checkboxRow(texts), -1, "an owner that reports false offers no checkbox");
+  assert.ok(texts.includes(choiceRow("Host", "Lab Gamma")), JSON.stringify(texts));
+  assert.equal(workspaceRow(texts), -1, "an owner that reports false offers no selector");
 });
 
-test("a Host change keeps a checked box: unsupported stays visible, refuses, and is clearable", () => {
+test("changing Host keeps Create directory visible and clearable but blocks unsupported submission", () => {
   const harness = newForm();
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHost("lab-a", "Lab Alpha")]));
-  focusCheckbox(harness);
-  harness.send(SPACE); // checked on Local
-  harness.send(SHIFT_TAB); // back to the editor
+  chooseCreateDirectory(harness);
   chooseRemoteHost(harness, 1);
   let texts = paneTexts(harness);
-  const row = checkboxRow(texts);
-  assert.ok(row > 0, `a checked box was silently dropped by a Host change: ${JSON.stringify(texts)}`);
-  // The row itself says why it cannot be honored (clipped to this narrow pane).
-  assert.ok(texts[row]!.startsWith(`${CHECKBOX_ON} (uns`), JSON.stringify(texts));
+  const row = workspaceRow(texts);
+  assert.ok(row > 0, `a chosen Create directory was silently dropped by a Host change: ${JSON.stringify(texts)}`);
+  // The row itself says why it cannot be honored, and is never downgraded.
+  assert.equal(texts[row], workspaceChoice(`${DIRECTORY} (unsupported here)`), JSON.stringify(texts));
   assert.ok(showsNotice(texts, createWorkspaceUnsupportedNotice("Lab Alpha")), JSON.stringify(texts));
 
   // Submission refuses, and is never sent without the intent.
@@ -445,47 +458,46 @@ test("a Host change keeps a checked box: unsupported stays visible, refuses, and
   settleNewForm(harness);
   harness.send(ENTER);
   texts = paneTexts(harness);
-  assert.deepEqual(harness.focusedActions(), [], "an unsupported checked box sends nothing");
+  assert.deepEqual(harness.focusedActions(), [], "an unsupported Create directory sends nothing");
   assert.ok(showsNotice(texts, createWorkspaceUnsupportedNotice("Lab Alpha")), JSON.stringify(texts));
   assert.ok(texts.some((line) => line.includes("/srv/owner/new")), "the draft survives the refusal");
 
-  // The operator clears it with the drawn control; the row then leaves the screen
-  // and takes the keyboard back to the editor, and an ordinary create proceeds.
-  focusCheckbox(harness);
-  harness.send(SPACE);
+  // The operator changes it with the drawn control; the row then leaves the screen
+  // and takes the keyboard back to Path, and an ordinary create proceeds.
+  focusWorkspace(harness);
+  harness.send(DOWN);
   texts = paneTexts(harness);
-  assert.equal(checkboxRow(texts), -1, "an unchecked box on a Host that cannot create is not shown");
+  assert.equal(workspaceRow(texts), -1, "Use existing directory on a Host that cannot create is not shown");
   assert.equal(showsNotice(texts, createWorkspaceUnsupportedNotice("Lab Alpha")), false,
-    "clearing the box clears its notice");
+    "changing the selection clears its notice");
   harness.send("x");
   assert.ok(paneTexts(harness).some((line) => line.includes("/srv/owner/newx")),
-    "the released focus belongs to the editor again");
+    "the released focus belongs to Path again");
   settleNewForm(harness);
   harness.send(ENTER);
   const actions = harness.focusedActions();
   assert.equal(actions.length, 1);
   assert.equal(actions[0]?.type, "create-on-peer");
-  assert.equal(Object.hasOwn(actions[0]!, "createWorkspace"), false, "an unchecked remote create keeps its shape");
+  assert.equal(Object.hasOwn(actions[0]!, "createWorkspace"), false, "an ordinary remote create keeps its shape");
 });
 
-test("checked remote Pi and native submissions carry createWorkspace; unchecked ones never do", () => {
+test("only Create directory sends createWorkspace for remote Pi and native launches", () => {
   for (const native of [false, true]) {
     const harness = newForm({ nativeCliTargets: TARGETS });
     const host = creatingHost("lab-a", "Lab Alpha", native
       ? { nativeCli: { supported: true, targets: [{ id: "claude", backend: "claude", label: "Claude (owner)" }] } }
       : {});
     harness.controller.setPeerUiSnapshot(peerSnapshot([host]));
-    harness.send(SHIFT_TAB); // Provider
-    harness.send(SHIFT_TAB); // Host
-    harness.send(DOWN); // -> Lab Alpha
-    harness.send(TAB); // Host -> Provider when the owner offers one, else editor
+    chooseRemoteHost(harness, 1); // -> Lab Alpha
     if (native) {
-      assert.ok(paneTexts(harness).some((line) => line.startsWith("> Provider:")));
+      harness.send(SHIFT_TAB); // Workspace
+      harness.send(SHIFT_TAB); // the owner's Provider line
+      assert.ok(paneTexts(harness).some((line) => line.startsWith("> Provider")));
       harness.send(DOWN); // -> the owner's advertised target
-      harness.send(TAB);
+      harness.send(ESCAPE);
     }
     harness.send("/srv/owner/new");
-    // Unchecked first: the exact existing shapes.
+    // Use existing directory first: the exact existing shapes.
     settleNewForm(harness);
     harness.send(ENTER);
     let actions = harness.focusedActions();
@@ -495,10 +507,8 @@ test("checked remote Pi and native submissions carry createWorkspace; unchecked 
     harness.controller.failCreateOnPeer((actions[0] as { requestId: number }).requestId, "refused");
     harness.baseline = harness.actions.length;
 
-    // Checked: the intent rides the written frame that drew it.
-    focusCheckbox(harness, native);
-    harness.send(SPACE);
-    harness.send(SHIFT_TAB);
+    // Create directory: the intent rides the written frame that drew it.
+    chooseCreateDirectory(harness);
     settleNewForm(harness);
     const drawn = harness.controller.captureCreateFormPresentation();
     assert.equal(drawn?.createWorkspace, true);
@@ -507,7 +517,7 @@ test("checked remote Pi and native submissions carry createWorkspace; unchecked 
     assert.equal(actions.length, 1, JSON.stringify(actions));
     const submitted = actions[0] as Extract<SidebarAction, { type: "create-on-peer" | "create-native-on-peer" }>;
     assert.equal(submitted.type, native ? "create-native-on-peer" : "create-on-peer");
-    assert.equal(submitted.createWorkspace, true, `the ${native ? "native" : "Pi"} lane carries the checked intent`);
+    assert.equal(submitted.createWorkspace, true, `the ${native ? "native" : "Pi"} lane carries the chosen intent`);
     assert.equal(submitted.renderToken, drawn!.renderToken);
     const proof = (createWorkspace?: boolean): boolean => harness.controller.createOnPeerStillCurrent({
       requestId: submitted.requestId,
@@ -523,17 +533,13 @@ test("checked remote Pi and native submissions carry createWorkspace; unchecked 
   }
 });
 
-test("a written frame that did not draw the checked box never authorizes a creating remote submit", () => {
+test("a remote directory creation requires a written frame showing Create directory", () => {
   const harness = newForm();
   harness.controller.setPeerUiSnapshot(peerSnapshot([creatingHost()]));
   chooseRemoteHost(harness, 1);
   harness.send("/srv/owner/new");
-  settleNewForm(harness); // the UNCHECKED frame is written
-  focusCheckbox(harness);
-  harness.send(SPACE);
-  harness.send(SHIFT_TAB);
-  // Re-render (a new unwritten token for the checked frame), but do not settle.
-  void paneTexts(harness);
+  settleNewForm(harness); // the Use existing frame is written
+  chooseCreateDirectory(harness); // re-renders: a new unwritten token for the creating frame
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions(), []);
   assert.ok(showsNotice(paneTexts(harness), CREATE_ON_PEER_UNWRITTEN_NOTICE));
@@ -547,9 +553,7 @@ test("a support change retires the written receipt even when it returns before a
   const harness = newForm();
   harness.controller.setPeerUiSnapshot(peerSnapshot([creatingHost()]));
   chooseRemoteHost(harness, 1);
-  focusCheckbox(harness);
-  harness.send(SPACE);
-  harness.send(SHIFT_TAB);
+  chooseCreateDirectory(harness);
   harness.send("/srv/owner/new");
   settleNewForm(harness);
   const written = harness.controller.captureCreateFormPresentation()!;
@@ -592,9 +596,7 @@ test("a support change fails an in-flight creating request as uncertain; an ordi
   harness.controller.setPeerUiSnapshot(peerSnapshot([creatingHost()]));
   harness.baseline = harness.actions.length;
 
-  focusCheckbox(harness);
-  harness.send(SPACE);
-  harness.send(SHIFT_TAB);
+  chooseCreateDirectory(harness);
   settleNewForm(harness);
   harness.send(ENTER);
   const creating = harness.focusedActions()[0] as Extract<SidebarAction, { type: "create-on-peer" }>;
@@ -606,11 +608,12 @@ test("a support change fails an in-flight creating request as uncertain; an ordi
     "a creating request loses its last-instant proof even if support comes straight back");
   const texts = paneTexts(harness);
   assert.ok(showsNotice(texts, CREATE_ON_PEER_UNCERTAIN_NOTICE), JSON.stringify(texts));
-  assert.equal(texts[checkboxRow(texts)], CHECKBOX_ON, "the intent is kept for an explicit retry");
+  assert.equal(texts[workspaceRow(texts)], workspaceChoice(DIRECTORY), "the intent is kept for an explicit retry");
 });
 
 // ---------------------------------------------------------------------------
-// Tiny layouts: the field budget and footer win; an undrawn box has no authority.
+// Tiny layouts: the Path field, status, and footer win; an undrawn selector has
+// no authority.
 // ---------------------------------------------------------------------------
 
 /** A deterministic field that fills its whole render budget when `full` is set. */
@@ -651,78 +654,91 @@ function budgetNewForm(): { harness: Harness; field: () => BudgetField } {
   return { harness, field: () => field! };
 }
 
-test("the checkbox never changes the field budget and yields to the status and footer", () => {
+// The smallest New form: header, Host, a three-row Path field, one status row,
+// and the one-row footer. One more row spares exactly the Workspace selector.
+const TIGHT_ROWS = 7;
+
+test("the Workspace selector keeps the field width and yields to the status and footer", () => {
   const { harness, field } = budgetNewForm();
   harness.send("/workspace");
   const before = paneTexts(harness, 87, 47);
-  assert.equal(before[checkboxRow(before)], CHECKBOX_OFF);
-  assert.equal(field().budgets.at(-1), `${87 - 13}x${47 - 4}`, "the pre-checkbox native field budget");
+  const row = workspaceRow(before);
+  assert.equal(before[row], workspaceChoice(EXISTING));
+  assert.equal(field().budgets.at(-1)?.split("x")[0], `${87 - 17}`, "the field sits beside the label column");
   assert.equal(before.length, 47);
-  assert.ok(before.at(-1)!.includes("enter create"));
+  assert.ok(before.at(-1)!.includes("Enter create"));
 
-  // A real status plus a field that fills its whole budget leaves nothing to give:
-  // no checkbox row, the status and footer stay, and the budget is unchanged.
+  // A real status plus a field that fills its whole budget still leaves the
+  // selector, the status, and the footer drawn: the field only yields height.
   harness.send(ENTER);
   harness.controller.failCreate(1, "workspace could not be opened");
   field().full = true; // the reopened field now fills its budget
   const full = paneTexts(harness, 87, 47);
-  assert.equal(checkboxRow(full), -1, `a checkbox was drawn into a full pane: ${JSON.stringify(full)}`);
+  assert.equal(full[workspaceRow(full)], workspaceChoice(EXISTING), JSON.stringify(full));
   assert.ok(full.some((line) => line.includes("! workspace could not be opened")));
   assert.equal(full.length, 47);
-  assert.ok(full.at(-1)!.includes("enter create"));
-  assert.equal(field().budgets.at(-1), `${87 - 13}x${47 - 4}`);
+  assert.ok(full.at(-1)!.includes("Enter create"));
+
+  // A pane with no spare row beside the status draws no selector at all.
+  const tight = paneTexts(harness, 87, TIGHT_ROWS);
+  assert.equal(workspaceRow(tight), -1, `a selector was drawn into a full pane: ${JSON.stringify(tight)}`);
+  assert.ok(tight.some((line) => line.includes("! workspace could not be opened")));
+  assert.ok(tight.some((line) => line.startsWith("> Path           /workspace")), JSON.stringify(tight));
+  assert.equal(tight.length, TIGHT_ROWS);
+  assert.ok(tight.at(-1)!.includes("Enter create"));
   const presentation = harness.controller.captureMousePresentation();
-  assert.equal(presentation.activateFormCreateWorkspaceAt?.(2, checkboxRow(before), 87, 47), false,
-    "no drawn checkbox, no pointer target");
-  assert.equal(presentation.activateFormRowAt(2, checkboxRow(before), 87, 47), false);
+  for (let index = 0; index < TIGHT_ROWS; index += 1) {
+    assert.equal(presentation.activateFormWorkspaceAt?.(19, index, 87, TIGHT_ROWS), false,
+      "no drawn selector, no pointer target");
+  }
+  assert.equal(presentation.activateFormRowAt(19, 2, 87, TIGHT_ROWS), false);
 });
 
-test("losing the checkbox row releases its focus, and a checked undrawn box never submits", () => {
+test("hiding Workspace releases focus and prevents an unseen Create directory submission", () => {
   const { harness, field } = budgetNewForm();
   harness.send("/workspace");
   harness.send(ENTER);
   harness.controller.failCreate(1, "workspace could not be opened"); // a status row now exists
-  let texts = paneTexts(harness, 87, 47);
-  assert.equal(texts[checkboxRow(texts)], CHECKBOX_OFF, "an ordinary field leaves a filler row for it");
-  harness.send(SHIFT_TAB); // Host
-  void paneTexts(harness, 87, 47);
-  harness.send(SHIFT_TAB); // the checkbox
-  void paneTexts(harness, 87, 47);
+  let texts = paneTexts(harness, 87, TIGHT_ROWS + 1);
+  assert.equal(texts[workspaceRow(texts)], workspaceChoice(EXISTING), "one spare row is enough for the selector");
+  focusWorkspace(harness, 87, TIGHT_ROWS + 1);
   harness.send(SPACE);
-  texts = paneTexts(harness, 87, 47);
-  assert.equal(texts[checkboxRow(texts)], CHECKBOX_ON_FOCUSED);
+  texts = paneTexts(harness, 87, TIGHT_ROWS + 1);
+  assert.equal(texts[workspaceRow(texts)], workspaceChoice(DIRECTORY, true));
 
-  // The field now fills its budget: the row is gone, and so is the keyboard
-  // ownership it held — in the same render.
-  field().full = true;
-  texts = paneTexts(harness, 87, 47);
-  assert.equal(checkboxRow(texts), -1, `the checkbox survived a full pane: ${JSON.stringify(texts)}`);
+  // One row shorter: the selector is gone, and so is the keyboard ownership it
+  // held — in the same render.
+  texts = paneTexts(harness, 87, TIGHT_ROWS);
+  assert.equal(workspaceRow(texts), -1, `the selector survived a full pane: ${JSON.stringify(texts)}`);
   assert.ok(texts.some((line) => line.includes("! workspace could not be opened")), "the status keeps its row");
-  harness.send(SPACE); // reaches the editor, never toggles an invisible box
-  assert.equal(field().getValue(), "/workspace ", "Space belongs to the workspace editor");
-  harness.send(SHIFT_TAB); // editor -> Host
-  void paneTexts(harness, 87, 47);
-  harness.send(SHIFT_TAB); // Host: no drawn checkbox to wrap to, so back to the editor
-  texts = paneTexts(harness, 87, 47);
-  assert.equal(texts.some((line) => line.startsWith("> ") && !line.startsWith("> Workspace:")), false,
-    `an undrawn checkbox took the focus ring: ${JSON.stringify(texts)}`);
+  assert.ok(texts.some((line) => line.startsWith("> Path")), JSON.stringify(texts));
+  harness.send(SPACE); // reaches the editor, never cycles an invisible selector
+  assert.equal(field().getValue(), "/workspace ", "Space belongs to the Path editor");
+  harness.send(SHIFT_TAB); // Path -> Host
+  void paneTexts(harness, 87, TIGHT_ROWS);
+  harness.send(SHIFT_TAB); // Host: no drawn selector to stop on, so back to Path
+  texts = paneTexts(harness, 87, TIGHT_ROWS);
+  assert.equal(texts.some((line) => line.startsWith("> ") && !line.startsWith("> Path")), false,
+    `an undrawn selector took the focus ring: ${JSON.stringify(texts)}`);
 
-  // The written frame drew no checkbox, so the checked intent cannot ride it, and
-  // it is never sent as an ordinary create either.
+  // The written frame drew no Workspace selector, so the creating intent cannot
+  // ride it, and it is never sent as an ordinary create either.
   const drawn = harness.controller.captureCreateFormPresentation();
-  assert.ok(drawn !== undefined, "a checked Local form is captured even when the row is suppressed");
-  assert.equal(Object.hasOwn(drawn!, "createWorkspace"), false, "the receipt records no drawn checkbox");
+  assert.ok(drawn !== undefined, "a creating Local form is captured even when the row is suppressed");
+  assert.equal(Object.hasOwn(drawn!, "createWorkspace"), false, "the receipt records no drawn selector");
   assert.equal(harness.controller.settleCreateFormRender(drawn!.renderToken), true);
   harness.baseline = harness.actions.length;
   harness.send(ENTER);
-  assert.deepEqual(harness.focusedActions(), [], "an undrawn checked box never submits, and never as unchecked");
-  texts = paneTexts(harness, 87, 47);
+  assert.deepEqual(harness.focusedActions(), [], "an undrawn Create directory never submits, and never as ordinary");
+  texts = paneTexts(harness, 87, TIGHT_ROWS);
   assert.ok(showsNotice(texts, CREATE_WORKSPACE_NOT_DRAWN_NOTICE), JSON.stringify(texts));
+  texts = paneTexts(harness);
+  assert.equal(texts[workspaceRow(texts)], workspaceChoice(DIRECTORY), "the intent survives for a taller pane");
 });
 
-test("a too-small fallback retires the checked Local receipt and the checkbox focus", () => {
+test("a too-small fallback retires the Local creation receipt and Workspace focus", () => {
   const harness = newForm();
-  focusCheckbox(harness);
+  focusWorkspace(harness);
   harness.send(SPACE);
   settleNewForm(harness);
   const written = harness.controller.captureCreateFormPresentation()!;
@@ -730,7 +746,8 @@ test("a too-small fallback retires the checked Local receipt and the checkbox fo
   void paneTexts(harness, 20, 4); // too small to draw the form at all
   assert.equal(harness.controller.captureCreateFormPresentation(), undefined);
   assert.equal(harness.controller.isCreateFormRenderCurrent(written.renderToken), false);
-  harness.send(SPACE); // the hidden checkbox is not toggled by an invisible control
+  harness.send(SPACE); // the hidden selector is not cycled by an invisible control
   const texts = paneTexts(harness);
-  assert.equal(texts[checkboxRow(texts)], CHECKBOX_ON, "the checked intent is unchanged");
+  assert.equal(texts[workspaceRow(texts)], workspaceChoice(DIRECTORY), "the chosen intent is unchanged");
+  assert.equal(texts[pathRow(texts)], "> Path", "the released focus belongs to Path");
 });

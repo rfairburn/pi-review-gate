@@ -26,6 +26,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Rule
@@ -49,42 +50,7 @@ private val DIRECT_GENERATION: Long = HostRouteDirectory.directGeneration(1)
  * operation is installed, and nothing here creates a directory.
  */
 @RunWith(AndroidJUnit4::class)
-class CreateWorkspaceControllerComponentTest {
-    @get:Rule val compose = createAndroidComposeRule<UiVerificationActivity>()
-
-    private var controller: ClientApplicationController? = null
-    private var platform: AndroidClientPlatform? = null
-
-    @After fun tearDown() {
-        controller?.let { c ->
-            runCatching {
-                val field = ClientApplicationController::class.java.getDeclaredField("scope")
-                field.isAccessible = true
-                (field.get(c) as CoroutineScope).cancel()
-            }
-            runCatching { runBlocking { c.runtime.close() } }
-        }
-        platform?.let { p -> runCatching { compose.runOnIdle { p.close() } } }
-    }
-
-    private fun ClientApplicationController.form(): CreateSessionDialog =
-        requireNotNull(ui.value.dialogs.createSession)
-
-    private fun submitted(controller: ClientApplicationController): AcceptedCreateActivation? {
-        val field = ClientApplicationController::class.java.getDeclaredField("submittedCreate")
-        field.isAccessible = true
-        return field.get(controller) as AcceptedCreateActivation?
-    }
-
-    /** Stand in for the dialog's committed frame so a submit can freeze a receipt. */
-    private fun commit(proof: UiActionProof) {
-        val mutable = proof as MutableUiActionProof
-        val epoch = mutable.beginDraw()
-        mutable.setCriticalIdentityReadable(true)
-        assertTrue(mutable.markCommitted(epoch))
-        assertTrue(proof.grantsAction())
-    }
-
+class CreateWorkspaceControllerComponentTest : WorkspaceControllerHarness() {
     @Test fun freshFormIsUncheckedAndEveryToggleRetiresTheReceipt() {
         val start = start()
         compose.runOnIdle { start.intent(ClientIntent.RequestSessionCreate) }
@@ -201,10 +167,7 @@ class CreateWorkspaceControllerComponentTest {
         compose.runOnIdle { start.intent(ClientIntent.RequestSessionCreate) }
         compose.runOnIdle { start.intent(ClientIntent.SelectCreateOwner(ObservedState.hostA)) }
         val form = start.form()
-        val field = ClientApplicationController::class.java.getDeclaredField("busyForms")
-        field.isAccessible = true
-        @Suppress("UNCHECKED_CAST")
-        val busy = field.get(start) as MutableSet<UiActionProof>
+        val busy = busyForms(start)
         compose.runOnIdle { busy.add(form.proof) }
         compose.runOnIdle { start.intent(ClientIntent.SetCreateWorkspace(true)) }
         assertFalse("an admitting form is never edited", start.form().createWorkspace)
@@ -236,8 +199,66 @@ class CreateWorkspaceControllerComponentTest {
         assertEquals(CreateProviderChoice.Pi, start.form().provider)
         assertFalse(start.form().createWorkspace)
     }
+}
 
-    private fun start(): ClientApplicationController {
+/**
+ * The production controller over synthetic registry/runtime observations, shared by
+ * the New Session workspace controller tests ([CreateWorkspaceControllerComponentTest],
+ * [CloneWorkspaceControllerComponentTest]). Nothing here installs a host, transport,
+ * or owner operation; a subclass that attaches a lane closes it itself.
+ */
+abstract class WorkspaceControllerHarness {
+    @get:Rule val compose = createAndroidComposeRule<UiVerificationActivity>()
+
+    private var controller: ClientApplicationController? = null
+    private var platform: AndroidClientPlatform? = null
+    /** The runtime flow the controller actually reads, kept for later observation changes. */
+    protected var observedRuntime: MutableStateFlow<ClientRuntimeState>? = null
+
+    @After fun tearDown() {
+        controller?.let { c ->
+            runCatching {
+                val field = ClientApplicationController::class.java.getDeclaredField("scope")
+                field.isAccessible = true
+                (field.get(c) as CoroutineScope).cancel()
+            }
+            runCatching { runBlocking { withTimeout(10_000) { c.runtime.close() } } }
+        }
+        platform?.let { p -> runCatching { compose.runOnIdle { p.close() } } }
+    }
+
+    protected fun ClientApplicationController.form(): CreateSessionDialog =
+        requireNotNull(ui.value.dialogs.createSession)
+
+    protected fun submitted(controller: ClientApplicationController): AcceptedCreateActivation? {
+        val field = ClientApplicationController::class.java.getDeclaredField("submittedCreate")
+        field.isAccessible = true
+        return field.get(controller) as AcceptedCreateActivation?
+    }
+
+    /** Stand in for the dialog's committed frame so a submit can freeze a receipt. */
+    protected fun commit(proof: UiActionProof) {
+        val mutable = proof as MutableUiActionProof
+        val epoch = mutable.beginDraw()
+        mutable.setCriticalIdentityReadable(true)
+        assertTrue(mutable.markCommitted(epoch))
+        assertTrue(proof.grantsAction())
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    protected fun busyForms(start: ClientApplicationController): MutableSet<UiActionProof> {
+        val field = ClientApplicationController::class.java.getDeclaredField("busyForms")
+        field.isAccessible = true
+        return field.get(start) as MutableSet<UiActionProof>
+    }
+
+    /**
+     * Build the production controller over the synthetic observations. With
+     * [consumeRuntimeEvents] it is also started on the main thread, after those
+     * observations are installed, so its own runtime-event consumer settles every
+     * operation a real lane reports, exactly as in production.
+     */
+    protected fun start(consumeRuntimeEvents: Boolean = false): ClientApplicationController {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val settings = AndroidClientStorage.settingsStore(context)
         val pins = AndroidClientStorage.pinStore(context)
@@ -265,6 +286,7 @@ class CreateWorkspaceControllerComponentTest {
         installRuntimeObservation(built.runtime, ObservedState.runtime())
         setRegistrySnapshot(registry, ObservedState.registry())
         compose.runOnIdle { refresh(built) }
+        if (consumeRuntimeEvents) compose.runOnIdle { built.start() }
         controller = built
         platform = builtPlatform
         return built
@@ -277,7 +299,7 @@ class CreateWorkspaceControllerComponentTest {
         (field.get(registry) as MutableStateFlow<ConnectionRegistrySnapshot>).value = snapshot
     }
 
-    private fun refresh(controller: ClientApplicationController) {
+    protected fun refresh(controller: ClientApplicationController) {
         val method = ClientApplicationController::class.java.getDeclaredMethod("refresh")
         method.isAccessible = true
         method.invoke(controller)
@@ -310,15 +332,17 @@ class CreateWorkspaceControllerComponentTest {
         val published = field.get(runtime) as MutableStateFlow<ClientRuntimeState>
         // `ClientRuntime.state` is this same object, and it is what the controller reads.
         published.value = state
+        observedRuntime = published
         // Production republishes land here instead, and nothing reads this one.
         field.set(runtime, MutableStateFlow(state))
     }
 
-    private object ObservedState {
+    protected object ObservedState {
+        /** An owner that acknowledged mkdir and clone (#857) beside both create lanes. */
         val hostA = HostId.parse("workspace-controller-a")
         /** A legacy Pi-only owner that never heard of the create-workspace flag. */
         val hostC = HostId.parse("workspace-controller-c")
-        /** A native-only owner that acknowledged the flag. */
+        /** A native-only owner that acknowledged the flag and clone. */
         val hostE = HostId.parse("workspace-controller-e")
         val runA = "11111111-1111-4111-8111-111111111111"
         val runC = "33333333-3333-4333-8333-333333333333"
@@ -327,6 +351,8 @@ class CreateWorkspaceControllerComponentTest {
         val codex = NativeCliTarget("codex", NativeCliBackend.CODEX, "Codex default")
         val scopeA = NativeCatalogScope(runA, 1L, 1L)
         val scopeE = NativeCatalogScope(runE, 1L, 1L)
+        /** The route generation every attached lane carries. */
+        val generation = DIRECT_GENERATION
         val supporting = listOf(
             RosterWire.CLOSE_CAPABILITY,
             RosterWire.CREATE_CAPABILITY,
@@ -334,6 +360,7 @@ class CreateWorkspaceControllerComponentTest {
             RosterWire.NATIVE_NAME_CAPABILITY,
             RosterWire.NATIVE_AVAILABILITY_CAPABILITY,
             RosterWire.CREATE_WORKSPACE_CAPABILITY,
+            RosterWire.CLONE_WORKSPACE_CAPABILITY,
         )
         val legacyPi = listOf(RosterWire.CLOSE_CAPABILITY, RosterWire.CREATE_CAPABILITY)
         val nativeOnly = supporting - RosterWire.CREATE_CAPABILITY
@@ -358,10 +385,22 @@ class CreateWorkspaceControllerComponentTest {
             notice = null,
         )
 
-        fun runtime() = ClientRuntimeState(
+        val row = RemoteSessionMetadata(
+            id = "workspace-row",
+            label = "Synthetic row",
+            workspace = "/synthetic/existing",
+            lifecycle = RosterLifecycle.ALIVE,
+            hasLiveProcess = true,
+            inputSurface = false,
+        )
+
+        /** [mkdirOnC] lets the older owner C acknowledge mkdir (still never clone). */
+        fun runtime(staleRosterOnA: Boolean = false, catalogEpochA: Long = 1L, mkdirOnC: Boolean = false) = ClientRuntimeState(
             hosts = listOf(
-                HostRuntimeState(hostA, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(hostA, runA, scopeA, listOf(target), supporting)),
-                HostRuntimeState(hostC, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(hostC, runC, null, emptyList(), legacyPi)),
+                HostRuntimeState(hostA, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(hostA, runA,
+                    NativeCatalogScope(runA, 1L, catalogEpochA), listOf(target), supporting, stale = staleRosterOnA)),
+                HostRuntimeState(hostC, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(hostC, runC, null, emptyList(),
+                    if (mkdirOnC) legacyPi + RosterWire.CREATE_WORKSPACE_CAPABILITY else legacyPi)),
                 HostRuntimeState(hostE, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(
                     hostE, runE, scopeE, listOf(target, codex), nativeOnly,
                 )),
@@ -383,29 +422,24 @@ class CreateWorkspaceControllerComponentTest {
             scope: NativeCatalogScope?,
             targets: List<NativeCliTarget>,
             capabilities: List<String>,
+            stale: Boolean = false,
         ): RosterClientState = RosterClientState(
             hostId = hostId.value,
             generation = 1,
-            phase = RosterClientPhase.SUBSCRIBED,
+            // A stale roster is an ended subscription on a still-negotiated lane.
+            phase = if (stale) RosterClientPhase.READY else RosterClientPhase.SUBSCRIBED,
             projection = RosterProjection(
-                state = RosterProjectionState.CURRENT,
-                rows = listOf(RemoteSessionMetadata(
-                    id = "workspace-row",
-                    label = "Synthetic row",
-                    workspace = "/synthetic/existing",
-                    lifecycle = RosterLifecycle.ALIVE,
-                    hasLiveProcess = true,
-                    inputSurface = false,
-                )),
+                state = if (stale) RosterProjectionState.STALE else RosterProjectionState.CURRENT,
+                rows = listOf(row),
                 hostRunId = run,
                 revision = 1L,
-                subscriptionId = "synthetic-workspace-$run",
-                reason = null,
+                subscriptionId = if (stale) null else "synthetic-workspace-$run",
+                reason = if (stale) RosterStalenessReason.SOURCE_UNAVAILABLE else null,
                 nativeCliTargets = targets,
                 nativeCatalogScope = scope,
             ),
-            subscriptionId = "synthetic-workspace-$run",
-            subscriptionRunId = run,
+            subscriptionId = if (stale) null else "synthetic-workspace-$run",
+            subscriptionRunId = if (stale) null else run,
             capabilities = capabilities,
             savedPolicy = null,
             savedOwnership = null,

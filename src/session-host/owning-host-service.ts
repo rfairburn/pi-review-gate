@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { parseWorkspaceCreation, type CloneFailureReason } from "./workspace-creation";
 import { NATIVE_CLI_DEFAULT_TARGET_IDS, isNativeCliBackend } from "./session-backend";
 import {
   isValidNativeSessionId,
@@ -334,6 +335,7 @@ export function validateOwnedSavedSessionDeletion(
  *   no longer the host's manager. A child may exist; no result is claimed.
  */
 export type StartedSessionOutcome =
+  | { readonly status: "clone-failed"; readonly reason: CloneFailureReason }
   | { readonly status: "started"; readonly id: string }
   | { readonly status: "not-ready" }
   | { readonly status: "failed" }
@@ -852,7 +854,7 @@ export interface OwningHostService {
    * came up. Never activates, focuses, or notifies anything: presentation reads
    * the outcome.
    */
-  startSession(createOptions: CreateInstanceOptions): Promise<StartedSessionOutcome>;
+  startSession(createOptions: CreateInstanceOptions, cloneStillAuthorized?: () => boolean): Promise<StartedSessionOutcome>;
   /**
    * The deliberate blank New seam (issue #919): exactly {@link startSession},
    * except the one manager create is asked to refuse a positively missing
@@ -863,7 +865,7 @@ export interface OwningHostService {
    * every other start keep {@link startSession}. A manager that does not
    * recognize the control simply performs the unchanged create.
    */
-  startNewSession(createOptions: CreateInstanceOptions): Promise<StartedNewSessionOutcome>;
+  startNewSession(createOptions: CreateInstanceOptions, cloneStillAuthorized?: () => boolean): Promise<StartedNewSessionOutcome>;
   /**
    * Admit and create one background sibling for an authenticated child request
    * on THIS host. The parent identity comes from the manager's own registration,
@@ -1388,12 +1390,12 @@ class LocalOwningHostService implements OwningHostService {
     }
   }
 
-  startSession(createOptions: CreateInstanceOptions): Promise<StartedSessionOutcome> {
-    return this.#startSession(createOptions, undefined) as Promise<StartedSessionOutcome>;
+  startSession(createOptions: CreateInstanceOptions, cloneStillAuthorized?: () => boolean): Promise<StartedSessionOutcome> {
+    return this.#startSession(createOptions, cloneStillAuthorized ? { cloneStillAuthorized } : undefined) as Promise<StartedSessionOutcome>;
   }
 
-  startNewSession(createOptions: CreateInstanceOptions): Promise<StartedNewSessionOutcome> {
-    return this.#startSession(createOptions, { refuseMissingWorkspace: true });
+  startNewSession(createOptions: CreateInstanceOptions, cloneStillAuthorized?: () => boolean): Promise<StartedNewSessionOutcome> {
+    return this.#startSession(createOptions, { refuseMissingWorkspace: true, ...(cloneStillAuthorized ? { cloneStillAuthorized } : {}) });
   }
 
   async #startSession(
@@ -1426,6 +1428,9 @@ class LocalOwningHostService implements OwningHostService {
       // A deliberate New session has no requester to acknowledge: an unreadable
       // listing simply means no usable session came up for the operator.
       return { status: "failed" };
+    }
+    if (row?.lifecycle === "error" && row.cloneFailure !== undefined) {
+      return { status: "clone-failed", reason: row.cloneFailure };
     }
     if (row === undefined || row.lifecycle === "error" || row.lifecycle === "starting") {
       return { status: "not-ready" };
@@ -1470,7 +1475,8 @@ class LocalOwningHostService implements OwningHostService {
       // Omitted or explicit `pi` is exactly the legacy Pi create. A native kind maps
       // ONLY to that backend's default target: no configured worker profile, no
       // other backend, and no Pi fallback when that launch cannot start.
-      childId = await manager.create({
+      const createWorkspace = parseWorkspaceCreation(request.createWorkspace);
+      const options: CreateInstanceOptions = {
         workspace: request.workspace,
         initialRequest: { title: request.title, prompt: request.prompt },
         ...(kind === undefined || kind === "pi"
@@ -1478,8 +1484,15 @@ class LocalOwningHostService implements OwningHostService {
           : { backend: kind, nativeCliTarget: NATIVE_CLI_DEFAULT_TARGET_IDS[kind] }),
         // Opt-in creation of this host's own workspace, inside the same one create;
         // absence and `false` keep the exact noncreating create options.
-        ...(request.createWorkspace === true ? { createWorkspace: true } : {}),
-      });
+        ...(createWorkspace ? { createWorkspace } : {}),
+      };
+      childId = typeof createWorkspace === "object"
+        ? await manager.create(options, {
+            cloneStillAuthorized: () => this.#manager === manager && !this.dependencies.teardownRequested()
+              && (!parentStillCurrent || parentStillCurrent() === true)
+              && manager.list().some(row => row.id === parentInstanceId && row.lifecycle === "alive" && row.hasLiveProcess),
+          })
+        : await manager.create(options);
     } catch {
       return "failed";
     }
@@ -1501,6 +1514,7 @@ class LocalOwningHostService implements OwningHostService {
     // starting a TUI. None of these is a definite no-effect `failed`.
     if (child.lifecycle === "error") {
       if (child.hasLiveProcess === true || child.exitCode !== undefined) return "unknown";
+      if (child.cloneFailure !== undefined) return { outcome: "failed", cloneFailure: child.cloneFailure };
       if (kind === "codex") {
         try {
           if (manager.mayHaveCreatedNamedCodexThread?.(childId) === true) return "unknown";

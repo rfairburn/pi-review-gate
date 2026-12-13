@@ -222,6 +222,7 @@ function fencedCapability(raw: unknown, context: NativeMcpLaneContext, fence: Ca
   let titleColumns: unknown;
   let routing: unknown;
   let createWorkspace: unknown;
+  let cloneWorkspace: unknown;
   let spawn: unknown;
   let inspectHosts: unknown;
   let messaging: unknown;
@@ -243,6 +244,7 @@ function fencedCapability(raw: unknown, context: NativeMcpLaneContext, fence: Ca
     titleColumns = real.titleColumns;
     routing = real.routing;
     createWorkspace = real.createWorkspace;
+    cloneWorkspace = real.cloneWorkspace;
     spawn = real.spawn;
     inspectHosts = real.inspectHosts;
     messaging = real.messaging;
@@ -279,6 +281,8 @@ function fencedCapability(raw: unknown, context: NativeMcpLaneContext, fence: Ca
     titleColumns: titleColumns as number,
     ...(routing === true ? { routing: true } : {}),
     ...(createWorkspace === true ? { createWorkspace: true } : {}),
+    // Clone extends creation and is carried only beside it (#857).
+    ...(createWorkspace === true && cloneWorkspace === true ? { cloneWorkspace: true } : {}),
     spawn: (input, signal) => invoke(spawnMethod, [input, signal]),
     ...(typeof inspectMethod === "function"
       ? { inspectHosts: (signal?: AbortSignal) => invoke(inspectMethod, [signal]) }

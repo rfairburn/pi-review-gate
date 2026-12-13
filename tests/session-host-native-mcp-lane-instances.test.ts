@@ -1682,6 +1682,34 @@ const SPAWN_ARGS = { workspace: "/synthetic/target", title: "Sibling", prompt: "
 const toolNames = async (source: FakeSource): Promise<string[]> =>
   ((await list(source)) as { name: string }[]).map((tool) => tool.name);
 
+test("managed Claude and Codex carry clone intent under their own live SessionSpawn proof", async () => {
+  for (const backend of ["claude", "codex"] as const) {
+    const routes = new HostRoutes();
+    const delegate = new SessionToolDelegate();
+    const extra = { ...routes.options({ createWorkspace: true, ownHostProof: true }), routedSpawnCloneWorkspace: true };
+    await withHarness("clone-" + backend, async harness => {
+      delegate.manager = harness.manager;
+      const id = backend === "codex" ? (await launchOwnedCodex(harness)).id : await createClaude(harness);
+      const source = sourceFor(harness, id);
+      assert.equal(observerFor(harness, id).identity(UUID_B), true);
+      const request = { ...SPAWN_ARGS, createWorkspace: { clone: { url: "git@host:team/project", branch: "topic" } } };
+      if (backend === "codex") {
+        await assertRefused(codexCall(source, "SessionSpawn", request, UUID_C), "a different thread cannot request a checkout");
+      }
+      const invoke = backend === "codex" ? codexCall : call;
+      const result = await invoke(source, "SessionSpawn", request);
+      assert.equal(result?.isError, false);
+      assert.deepEqual(routes.launched, [request]);
+      routes.outcome = { outcome: "failed", cloneFailure: "destination" };
+      const failure = await invoke(source, "SessionSpawn", request);
+      assert.deepEqual(failure?.structuredContent, { outcome: "failed", cloneFailure: "destination" });
+      assert.equal(routes.routed[0]?.parentId, id);
+      assert.equal(routes.routed[0]?.parentStillCurrent(), false);
+      assert.equal(routes.legacy, 0);
+    }, { delegate, extra, owned: backend === "codex" });
+  }
+});
+
 test("a proved lane acquires the exact owning manager's routed SessionSpawn and SessionHosts authority", async () => {
   const routes = new HostRoutes();
   await withSessionTools("session-tools-positive", routes, {}, async (harness, delegate, id, source) => {

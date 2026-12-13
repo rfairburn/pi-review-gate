@@ -1031,8 +1031,10 @@
       ]
     },
     "tests/session-host-main.test.ts": {
-      "triage": "b",
-      "reason": "The Windows branch is exercised through an injected platform seam (platform: \"win32\", setShutdownPlatform, createHarness); real-platform lines only adapt expectations."
+      "triage": "a",
+      "reason": "Submit a local clone with a native Windows path and route a remote clone using Main’s keyboard and frame writer harness.",
+      "nativeCases": ["New Session submits only a written local clone, including its branch", "New Session sends the exact remote clone once, or nothing if support was lost"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$"] }]
     },
     "tests/session-host-native-backend.test.ts": {
       "triage": "c",
@@ -1239,6 +1241,12 @@
           "filter": "full"
         }
       ]
+    },
+    "tests/session-host-native-cli-instances.test.ts": {
+      "triage": "a",
+      "reason": "Exercise Git for Windows against a disposable loopback HTTPS repository, with native paths, clone refusal and the child workspace and PWD for each backend.",
+      "nativeCases": ["New Session clones over HTTPS with host Git and launches at the checkout root"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^New Session clones over HTTPS with host Git and launches at the checkout root$"] }]
     },
     "tests/session-host-native-cli-windows-delivery.test.ts": {
       "triage": "b",
@@ -1976,6 +1984,12 @@
           "filter": "full"
         }
       ]
+    },
+    "tests/session-host-workspace-clone.test.ts": {
+      "triage": "a",
+      "reason": "Run Git for Windows against a disposable empty repository via the SSH fixture and check direct clone outcomes.",
+      "nativeCases": ["an empty repository clones directly via the owner's SSH setup"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/session-state-atomic-write-cleanup.test.ts": {
       "triage": "b",

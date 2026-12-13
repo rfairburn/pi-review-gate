@@ -10,6 +10,7 @@ import {
   KEYS,
   OUTER_RESTORATION_BASELINE,
   OUTER_COLS,
+  SAVED_MAIN_OUTER_COLS,
   OUTER_ROWS,
   OBSERVER_FIXTURE,
   PROVIDER_FIXTURE,
@@ -840,6 +841,7 @@ test("real public Main owns native Saved conversations, duplicate refusal, /new 
   assertNoForbiddenSessionArgs(args);
   const driver = await SavedMainDriver.start({
     ptyModule: runtime.pty,
+    outerCols: SAVED_MAIN_OUTER_COLS,
     scratchRoot: scratch,
     candidate,
     runtime,
@@ -891,7 +893,7 @@ test("real public Main owns native Saved conversations, duplicate refusal, /new 
   assert.deepEqual(driver.records(), [], "the public native observer has no fabricated pre-session events");
   assert.equal(childEnv.PI_CODING_AGENT_DIR, nativeAgentRoot,
     "all native Pi children share the fixture's one ordinary root inside the isolated test HOME");
-  assert.equal(driver.surface.frame().cols, OUTER_COLS);
+  assert.equal(driver.surface.frame().cols, SAVED_MAIN_OUTER_COLS);
   assert.equal(driver.surface.frame().rows, OUTER_ROWS);
 
   const created = await submitWorkspaceOnlyNew(driver, scratch, workspace);
@@ -1314,6 +1316,7 @@ test("real public Main owns native Saved conversations, duplicate refusal, /new 
     "the unsent /new conversation remained a genuinely empty absent native file");
   assert.equal(shortBaselineFitsTwentyFourColumns(), true);
   assert.equal(OUTER_COLS, 160);
+  assert.equal(SAVED_MAIN_OUTER_COLS, 164);
   assert.equal(OUTER_ROWS, 50);
   assert.equal(OUTER_RESTORATION_BASELINE, "PRG-SAVED-MAIN");
   assert.equal(runtime.version, "1.10.0");

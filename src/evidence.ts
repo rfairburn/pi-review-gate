@@ -12,6 +12,7 @@ import { expandHomePath } from "./apply-patch/paths";
 import { normalizeApplyPatchPathMarker } from "./apply-patch/tool";
 import { redactBrowserToolInput, redactSensitiveText, redactSensitiveValue } from "./redaction";
 import { isSessionSendToolName, redactSessionPeerToolInput, sessionSendEvidenceOutcome } from "./session-host/session-peer-tools";
+import { redactSessionSpawnToolInput, redactSessionSpawnToolResult } from "./session-host/spawn-evidence";
 
 export interface EvidenceState {
   nextSequence: number;
@@ -450,6 +451,16 @@ export function recordToolEventObservability(
   }
 }
 
+/** Redact copies only. Tool handlers still receive the original arguments. */
+function redactSessionEvidence<T extends { toolName: string; toolInput?: Record<string, unknown>; result?: unknown }>(input: T): T {
+  const args = redactSessionPeerToolInput(input.toolName, input.toolInput);
+  return {
+    ...input,
+    toolInput: redactSessionSpawnToolInput(input.toolName, args),
+    result: redactSessionSpawnToolResult(input.toolName, input.result),
+  };
+}
+
 /**
  * Record structured executor observations without taking a pre-event snapshot.
  * Parent-side stream delivery is not a reliable pre-write acknowledgement, so
@@ -469,8 +480,7 @@ export function recordObservedToolEventEvidence(input: {
   result?: unknown;
   isError?: boolean;
 }): { event: EvidenceEvent; observedPaths: string[] } {
-  // #1020: a SessionSend body is never evidence; only this copy is redacted.
-  input = { ...input, toolInput: redactSessionPeerToolInput(input.toolName, input.toolInput) };
+  input = redactSessionEvidence(input);
   const boundedInput = boundObservedInput(input.toolInput);
   const inputDetail = detailedToolInput(input.toolName, boundedInput.displayInput, boundedInput.hasGenericData);
   // Generic fields can still overflow the serialized detail cap. Preserve the
@@ -684,8 +694,7 @@ export async function recordToolCallEvidence(input: {
   snapshotOptions: SnapshotOptions;
   exchangeSequence?: number;
 }): Promise<void> {
-  // #1020: a SessionSend body is never evidence; only this copy is redacted.
-  input = { ...input, toolInput: redactSessionPeerToolInput(input.toolName, input.toolInput) };
+  input = redactSessionEvidence(input);
   const extracted = extractCandidatePaths(input.toolName, input.toolInput);
   const candidatePaths: string[] = [];
 
@@ -721,7 +730,7 @@ export function recordToolResultEvidence(input: {
   isError?: boolean;
   exchangeSequence?: number;
 }): void {
-  input = { ...input, toolInput: redactSessionPeerToolInput(input.toolName, input.toolInput) };
+  input = redactSessionEvidence(input);
   // #1020: a SessionSend completion is evidence only as a closed outcome or a
   // fixed marker: never the raw result event (which carries the call input),
   // free-form text, or a diagnostic. The error flag is kept as reported.
@@ -764,8 +773,7 @@ export function projectObservedToolEvidence(input: {
   result?: unknown;
   isError?: boolean;
 }): { event: Omit<EvidenceEvent, "sequence" | "exchangeSequence">; incomplete: boolean } {
-  // #1020: a SessionSend body is never evidence (Pi, Codex, or Claude names).
-  input = { ...input, toolInput: redactSessionPeerToolInput(input.toolName, input.toolInput) };
+  input = redactSessionEvidence(input);
   const isStart = input.stage === "start";
   const budget: NativeEvidenceBudget = {
     nodes: 1000,

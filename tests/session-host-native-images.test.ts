@@ -646,7 +646,7 @@ for (const mode of ["regular", "fullscreen"] as const) {
     const beforeForm = driver.frameRevision;
     driver.pty.write(KEYS.enter);
     driver.focus = "form";
-    await driver.waitFrame((text) => text.includes("New session") && text.includes("Workspace:")
+    await driver.waitFrame((text) => text.includes("New session") && text.includes("> Path ")
       && !text.includes("> New name:"), "the real New-session form owns the main pane", beforeForm);
     await waitForNoPlacedImages(trace, "the form pane contains no stale native image placement",
       formWatermark, redBeforeForm.image.id);
@@ -654,7 +654,7 @@ for (const mode of ["regular", "fullscreen"] as const) {
     const cancelWatermark = trace.watermark();
     driver.pty.write(KEYS.escape);
     driver.focus = "sidebar";
-    await driver.waitFrame((text) => !text.includes("Workspace:")
+    await driver.waitFrame((text) => !text.includes("> Path ")
       && parseRosterFrame(text, SIDEBAR_COLUMNS).complete
       && isSidebarFocusedFrame(text, SIDEBAR_COLUMNS)
       && frameHeaderMatches(text, "Image proof A"),

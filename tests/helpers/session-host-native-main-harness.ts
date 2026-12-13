@@ -73,12 +73,18 @@ import {
 } from "./session-host-native-roster-witness";
 import {
   captureStartIdentities,
-  newFormWorkspaceValue,
   observeFreshStart,
   observeWorkspaceSubmitWitness,
   requiresSecondWorkspaceEnter,
+  completeNewFormDrawn,
+  nativeEditorBodyShowsCompletion,
   type WorkspaceSubmitWitness,
 } from "./session-host-native-new-form-witness";
+import {
+  NEW_FORM_PATH_LABEL,
+  nativeEditorFieldPrefix,
+  type NativeEditorFieldLabel,
+} from "./session-host-native-windows-contracts";
 import { NODE_SECURITY_FLOOR_TEXT, stableNodeMeetsSecurityFloor } from "./node-security-floor";
 
 export const TEST_TIMEOUT_MS = 8 * 60_000;
@@ -1594,12 +1600,13 @@ function countExitedCards(text: string, sidebarCols: number): number {
     .filter((card) => card.status === "exited (code 0)").length;
 }
 
-/** Observe the native Editor's bordered content row, not its label/top border. */
-export function nativeFormFieldIsEmpty(text: string, marker: "> Workspace:" | "> New name:"): boolean {
+/** Observe the native Editor's bordered content row. */
+export function nativeFormFieldIsEmpty(text: string, marker: NativeEditorFieldLabel): boolean {
+  const prefix = nativeEditorFieldPrefix(marker);
   const rows = text.split("\n");
-  const index = rows.findIndex((line) => line.includes(marker));
+  const index = rows.findIndex((line) => line.includes(prefix));
   if (index < 0) return false;
-  const start = rows[index]!.indexOf(marker) + marker.length + 1;
+  const start = rows[index]!.indexOf(prefix) + prefix.length;
   // The label sits beside the row that carries the editable content, and the
   // Editor's own rules are the rows directly above and below it. Require the
   // real empty single-line Editor structure: a missing content row, text draft,
@@ -1612,7 +1619,7 @@ export function nativeFormFieldIsEmpty(text: string, marker: "> Workspace:" | ">
 }
 
 function workspaceFieldIsEmpty(text: string): boolean {
-  return nativeFormFieldIsEmpty(text, "> Workspace:");
+  return nativeFormFieldIsEmpty(text, NEW_FORM_PATH_LABEL);
 }
 
 /** Main-focused roster footer hints; sidebar-only actions are stale here. */
@@ -2239,7 +2246,7 @@ export class MainPtyDriver {
     this.selectedNativeTarget = undefined;
     if (workspaceFieldIsEmpty(this.currentText())) return;
     const before = this.frameRevision;
-    this.pty.write(KEYS.ctrlC); // the real Workspace field's displayed `ctrl+c clear` binding
+    this.pty.write(KEYS.ctrlC); // the real Path field's `ctrl+c` clear binding (no longer in the #857 footer)
     await this.waitFrame(workspaceFieldIsEmpty, description, before);
   }
 
@@ -2755,19 +2762,19 @@ export class MainPtyDriver {
     const afterOpen = this.frameRevision;
     this.pty.write(KEYS.enter);
     this.focus = "form";
-    await this.waitFrame((text) => text.includes("New session") && text.includes("Workspace:")
-      && !text.includes("Label:") && !text.includes("Profile:") && text.includes("tab complete"),
-    "the canonical Workspace-only New session form opens", afterOpen);
+    await this.waitFrame((text) => completeNewFormDrawn(text)
+      && !text.includes("Label:") && !text.includes("Profile:"),
+    "the canonical Workspace-only New session form opens with its Path field focused", afterOpen);
 
     await this.clearWorkspaceField("the native `ctrl+c clear` action removes any retained Workspace draft");
-    await this.writeAndWait(canonicalWorkspace, (text) => text.includes(canonicalWorkspace.slice(-18)),
+    await this.writeAndWait(canonicalWorkspace, (text) => nativeEditorBodyShowsCompletion(text, canonicalWorkspace),
       "the explicit workspace is entered in the real native field");
     // The one intended Enter is pressed, and the branch that may follow is
     // chosen ONLY by a positive witness captured on the frame that matched it:
     // the host's pending-create row, a fresh observer `session_start` for this
     // exact workspace fenced against every identity already recorded, or the
     // exact completed owned folder inside a complete New form. A repaint that
-    // merely lost the `> Workspace:` row is never evidence of a submission, and
+    // merely lost the `> Path` row is never evidence of a submission, and
     // no later transient frame is re-read to decide the branch.
     const beforeFirstEnter = this.frameRevision;
     const preexistingStarts = captureStartIdentities(this.records());
@@ -2792,8 +2799,8 @@ export class MainPtyDriver {
     assert.ok(firstEnter !== undefined,
       "the bounded frame wait resolves only once a positive New-form witness was captured");
     if (requiresSecondWorkspaceEnter(firstEnter)) {
-      assert.equal(newFormWorkspaceValue(firstEnter.frame), `${canonicalWorkspace}/`,
-        "first native Enter accepted the exact owned folder completion, not another path or an error");
+      assert.ok(nativeEditorBodyShowsCompletion(firstEnter.frame, `${canonicalWorkspace}/`),
+        "first native Enter accepted the exact owned folder completion across the whole Editor body, not another path or an error");
       // Exactly one further Enter, and only while the complete form still owns
       // the field: a pending create or a fresh start never receives one.
       await this.writeKeys(KEYS.enter, "a separate native Enter submits the accepted Workspace path");

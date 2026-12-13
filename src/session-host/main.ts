@@ -5,6 +5,7 @@ import { realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { Writable } from "node:stream";
 import { ProcessTerminal, matchesKey } from "pi-session-host-tui";
+import { CLONE_BRANCH_MAX_BYTES, CLONE_URL_MAX_BYTES, cloneFailureNotice, isWorkspaceClone, parseWorkspaceCreation, type WorkspaceClone } from "./workspace-creation";
 
 import {
   assertStatusRegistrationOptions,
@@ -447,6 +448,8 @@ const CREATE_ON_PEER_UNSUPPORTED_MESSAGE =
  */
 const CREATE_ON_PEER_CREATE_WORKSPACE_UNSUPPORTED_MESSAGE =
   "That destination cannot create a missing workspace directory; nothing was sent";
+const CLONE_UNSUPPORTED_MESSAGE = "That destination cannot clone repositories. Nothing was sent.";
+const CLONE_LAUNCH_UNCONFIRMED = "Session start unconfirmed. Check the host roster and destination before retrying. Any completed clone was kept.";
 const CREATE_ON_PEER_BUSY_MESSAGE =
   "Another remote create is already in progress; nothing was sent";
 const CREATE_ON_PEER_GONE_MESSAGE =
@@ -870,7 +873,7 @@ interface CreateOnPeerAttempt {
    * missing workspace directory" box (#493). Forwarded to whichever lane this
    * attempt uses, re-proved by every `stillCurrent`, and never dropped.
    */
-  readonly createWorkspace?: true;
+  readonly createWorkspace?: true | WorkspaceClone;
 }
 
 /** One bounded remote Close attempt, frozen for its notices and its marker. */
@@ -1714,6 +1717,9 @@ function statusRegistrar(broker: StatusBroker): StatusRegistrar {
         // describes, so the broker advertises it only when this host honors it.
         ...(handlers.onRoutedSpawnRequest && handlers.routedSpawnCreateWorkspace === true
           ? { routedSpawnCreateWorkspace: true }
+          : {}),
+        ...(handlers.onRoutedSpawnRequest && handlers.routedSpawnCloneWorkspace === true
+          ? { routedSpawnCloneWorkspace: true }
           : {}),
         // Forwarded only beside routed spawn, exactly as the manager installed it,
         // so the broker advertises SessionHosts only when this host really answers.
@@ -2950,6 +2956,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         // workspace only after all existing admission; so this owner declares support
         // and the bridge acknowledges it beside each creation lane it serves.
         createWorkspaceSupported: true,
+        cloneWorkspaceSupported: true,
         // Blank Pi and native New can also report a path-free pre-row refusal.
         createWorkspaceResultSupported: true,
         // Rename uses this same host's existing verified native-name operation.
@@ -3630,8 +3637,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
             && previous.hostRunId === createFormPresentation.hostRunId
             && previous.workspace === createFormPresentation.workspace
             && previous.providerKey === createFormPresentation.providerKey
-            // The drawn workspace-creation checkbox (#493) is part of the frame.
-            && previous.createWorkspace === createFormPresentation.createWorkspace
+            // Creation method, source and branch belong to this exact frame.
+            && sameCreation(previous.createWorkspace, createFormPresentation.createWorkspace)
             && previous.cols === createFormPresentation.cols
             && previous.rows === createFormPresentation.rows
             && previous.terminalCols === cols
@@ -6642,13 +6649,43 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       );
   }
 
+  // Snapshot once before a capability check or asynchronous provider probe.
+  // A malformed request must never become an existing-workspace launch.
+  function ownerCreationOptions(request: { readonly createWorkspace?: unknown }): Pick<CreateInstanceOptions, "createWorkspace"> | undefined {
+    try {
+      const createWorkspace = parseWorkspaceCreation(request.createWorkspace);
+      return createWorkspace ? { createWorkspace } : {};
+    } catch {
+      return undefined;
+    }
+  }
+
+  function peerSupportsCreation(controller: PeerCreateController, hostId: string, choice: true | WorkspaceClone): boolean {
+    try {
+      return controller.supportsCreateWorkspace?.(hostId) === true
+        && (choice === true || controller.supportsCloneWorkspace?.(hostId) === true);
+    } catch {
+      return false;
+    }
+  }
+
+  // Compare the exact creation method and both fields. A freshly rendered
+  // object can represent the same intent without sharing its identity.
+  function sameCreation(a: unknown, b: unknown): boolean {
+    if (isWorkspaceClone(a)) {
+      return isWorkspaceClone(b) && a.clone.url === b.clone.url && a.clone.branch === b.clone.branch;
+    }
+    if (a === true) return b === true;
+    return (a === undefined || a === false) && (b === undefined || b === false);
+  }
+
   /**
-   * The written-frame proof for one LOCAL New submission that carried a checked
-   * "Create missing workspace directory" box (#493). The sidebar's action names
+   * The written-frame proof for one local New submission that requested
+   * a directory or clone. The sidebar's action names
    * the form generation and render token of the frame it captured; this side
    * requires that exact frame to be the one the actual writer committed, still
    * current, for the Local host, the exact workspace, the drawn provider, and a
-   * CHECKED drawn box — and then consumes the one-shot receipt so the same
+   * matching creation choice, including the clone fields. Consume the receipt so the same
    * submission can never be launched twice. Anything else fails the request
    * without creating anything and without falling back to an ordinary create.
    */
@@ -6663,7 +6700,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       || frame.formGeneration !== action.formGeneration
       || frame.hostKind !== "local"
       || frame.workspace !== action.workspace
-      || frame.createWorkspace !== true
+      || !sameCreation(frame.createWorkspace, action.createWorkspace)
       || (frame.providerKey === undefined ? action.backend !== undefined : frame.providerKey !== expectedProvider)
       || !isCurrentCreateFormFrame(frame)) {
       activeSidebar.failCreate(action.requestId, CREATE_ON_PEER_UNWRITTEN_NOTICE);
@@ -6701,7 +6738,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
 
   function launchCreate(action: Extract<SidebarAction, { type: "create" }>): void {
     if (!manager || shutdownRequested || !negotiationReady) return;
-    if (action.createWorkspace === true) {
+    if (action.createWorkspace) {
       // The last-instant proof for a creating Local request, immediately before
       // the manager is asked — including a request that waited for negotiation:
       // its written frame's frozen terminal/pane geometry and geometry epoch must
@@ -6717,7 +6754,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
           requestId: action.requestId,
           formGeneration: action.formGeneration,
           workspace: action.workspace,
-          createWorkspace: true,
+          createWorkspace: action.createWorkspace,
         }) === true;
       } catch {
         current = false;
@@ -6746,12 +6783,13 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     // validates the backend and target, and the host's injected native launcher
     // owns discovery, argv, and environment. An absent backend is the ordinary
     // Pi create, exactly as before.
+    const failureNotice = isWorkspaceClone(action.createWorkspace) ? CLONE_LAUNCH_UNCONFIRMED : GENERIC_CREATE_FAILURE;
     const createOptions: CreateInstanceOptions = {
       workspace: action.workspace,
       ...(action.backend === undefined ? {} : { backend: action.backend }),
       ...(action.nativeCliTarget === undefined ? {} : { nativeCliTarget: action.nativeCliTarget }),
-      // The operator's checked box only; an unchecked create keeps its exact options.
-      ...(action.createWorkspace === true ? { createWorkspace: true } : {}),
+      // Never infer creation from a missing or empty path.
+      ...(action.createWorkspace ? { createWorkspace: action.createWorkspace } : {}),
     };
     let task!: Promise<void>;
     task = (async () => {
@@ -6765,8 +6803,12 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
           // changes, so no roster sync or layout reconciliation is needed.
           sidebar.failCreate(action.requestId, CREATE_MISSING_WORKSPACE_NOTICE);
           scheduleRedraw();
+        } else if (outcome.status === "clone-failed") {
+          sidebar.failCreate(action.requestId, cloneFailureNotice(outcome.reason));
+          syncRosterAndSchedule();
+          reconcileLayout(true);
         } else if (outcome.status === "failed") {
-          sidebar.failCreate(action.requestId, GENERIC_CREATE_FAILURE);
+          sidebar.failCreate(action.requestId, failureNotice);
           scheduleRedraw();
         } else {
           if (outcome.status === "started") {
@@ -6775,14 +6817,14 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
             // never reach this success path.
             sidebar.completeCreate(action.requestId, outcome.id);
           } else {
-            sidebar.failCreate(action.requestId, GENERIC_CREATE_FAILURE);
+            sidebar.failCreate(action.requestId, failureNotice);
           }
           syncRosterAndSchedule();
           reconcileLayout(true);
         }
       } catch {
         if (!shutdownRequested && sidebar) {
-          sidebar.failCreate(action.requestId, GENERIC_CREATE_FAILURE);
+          sidebar.failCreate(action.requestId, failureNotice);
           scheduleRedraw();
         }
       } finally {
@@ -7719,6 +7761,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     request: OwnerCreateRequest,
     stillAuthorized: () => boolean,
   ): Promise<OwnerCreateFacts> {
+    const creation = ownerCreationOptions(request);
+    if (!creation) return { kind: "refused" };
     // A blank create has no saved-conversation duplicate fence: the canonical form
     // text is forwarded verbatim and the manager applies its own existing launch
     // semantics.
@@ -7726,7 +7770,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       workspace: request.workspace,
       // Opt-in creation of THIS owner's workspace inside the same one create, after
       // every admission above and in startOwnedCreate; absent keeps the exact options.
-      ...(request.createWorkspace === true ? { createWorkspace: true } : {}),
+      ...creation,
     });
   }
 
@@ -7790,13 +7834,18 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     if (!authorized || shutdownRequested) return { kind: "refused" };
     let outcome: StartedNewSessionOutcome;
     try {
+      const proof = isWorkspaceClone(createOptions.createWorkspace)
+        ? () => !shutdownRequested && hostService.readInventorySnapshot()?.hostRunId === hostRunId
+          && admit() === true && stillAuthorized() === true
+        : undefined;
       outcome = await (createOptions.initialRequest === undefined
-        ? hostService.startNewSession(createOptions)
-        : hostService.startSession(createOptions));
+        ? hostService.startNewSession(createOptions, proof)
+        : hostService.startSession(createOptions, proof));
     } catch {
       return { kind: "unknown" };
     }
     if (outcome.status === "missing-workspace") return { kind: "workspace-missing" };
+    if (outcome.status === "clone-failed") return { kind: "clone-failed", reason: outcome.reason };
     // Not-ready and failed are addressed operations that produced nothing usable.
     if (outcome.status === "not-ready" || outcome.status === "failed") {
       return { kind: "unconfirmed" };
@@ -7929,6 +7978,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
   ): Promise<OwnerCreateFacts> {
     // Fence real native launch support before anything is read.
     if (nativeCliLaunch === undefined) return { kind: "refused" };
+    const creation = ownerCreationOptions(request);
+    if (!creation) return { kind: "refused" };
     // This owner's OWN current catalog is the only thing that can authorize the
     // target. A miss is a positive pre-invocation establishment, so `refused`. The
     // canonical form text is forwarded verbatim: the owner's own launcher applies
@@ -7937,7 +7988,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       workspace: request.workspace,
       backend: request.backend,
       nativeCliTarget: request.targetId,
-      ...(request.createWorkspace === true ? { createWorkspace: true } : {}),
+      ...creation,
     }, () => findRemoteNativeCliTarget(definedNativeCliTargets(), request.backend, request.targetId) !== null);
   }
 
@@ -7965,7 +8016,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     const initialRequest = { title: request.title, prompt: request.prompt };
     // Opt-in creation of THIS owner's workspace, performed only inside the one
     // admitted create below; the requester never touched this host's filesystem.
-    const createWorkspace = request.createWorkspace === true ? { createWorkspace: true } : {};
+    const createWorkspace = ownerCreationOptions(request);
+    if (!createWorkspace) return { kind: "refused" };
     if (kind === "pi") {
       return startOwnedCreate(request.hostRunId, stillAuthorized, {
         workspace: request.workspace,
@@ -8069,15 +8121,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     if (!supported) return "failed";
     // Creation intent goes only to a destination that negotiated it; it is never
     // dropped, and this requester never stats or creates the remote path itself.
-    const createWorkspace = request.createWorkspace === true;
-    if (createWorkspace) {
-      let creationSupported = false;
-      try {
-        creationSupported = controller.supportsCreateWorkspace?.(hostId) === true;
-      } catch {
-        creationSupported = false;
-      }
-      if (!creationSupported) return "failed";
+    const creation = ownerCreationOptions(request);
+    if (!creation || (creation.createWorkspace && !peerSupportsCreation(controller, hostId, creation.createWorkspace))) {
+      return "failed";
     }
     const destination = peerUiSnapshot?.hosts?.find((candidate) => candidate.id === hostId);
     const hostRunId = destination?.roster.hostRunId;
@@ -8102,7 +8148,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         workspace: request.workspace,
         title: request.title,
         prompt: request.prompt,
-        ...(createWorkspace ? { createWorkspace: true } : {}),
+        ...creation,
       }, { stillCurrent });
     } catch {
       return "unknown";
@@ -8349,6 +8395,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     const facts = isOwnerCreateFacts(settled.facts) ? settled.facts : undefined;
     if (facts?.kind === "started") return "started";
     if (facts?.kind === "refused") return "failed";
+    if (facts?.kind === "clone-failed") return { outcome: "failed", cloneFailure: facts.reason };
     return "unknown";
   }
 
@@ -9156,23 +9203,27 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
   }
 
   /** The fixed notice for one settled owner/not-sent Create result. */
-  function createOnPeerResultNotice(result: PeerCreateResult, createWorkspace = false): string {
+  function createOnPeerResultNotice(result: PeerCreateResult, createWorkspace?: true | WorkspaceClone): string {
+    const clone = isWorkspaceClone(createWorkspace);
+    const unknown = clone ? CLONE_LAUNCH_UNCONFIRMED : CREATE_ON_PEER_UNKNOWN_MESSAGE;
     if (result.kind === "owner-result") {
       const facts: OwnerCreateFacts | undefined = isOwnerCreateFacts(result.facts) ? result.facts : undefined;
-      if (facts === undefined) return CREATE_ON_PEER_UNKNOWN_MESSAGE;
+      if (facts === undefined) return unknown;
       switch (facts.kind) {
         case "started":
           // Handled by the caller; a started fact without an exact run never
           // reaches this notice.
           return CREATE_ON_PEER_OTHER_RUN_NOTICE;
         case "unconfirmed":
-          return CREATE_ON_PEER_UNCONFIRMED_MESSAGE;
+          return clone ? CLONE_LAUNCH_UNCONFIRMED : CREATE_ON_PEER_UNCONFIRMED_MESSAGE;
         case "workspace-missing":
           return CREATE_MISSING_WORKSPACE_NOTICE;
+        case "clone-failed":
+          return cloneFailureNotice(facts.reason);
         case "refused":
           return CREATE_ON_PEER_REFUSED_MESSAGE;
         case "unknown":
-          return CREATE_ON_PEER_UNKNOWN_MESSAGE;
+          return unknown;
       }
     }
     if (result.kind === "not-sent") {
@@ -9180,6 +9231,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         case "capability-unsupported":
           // A creating request is refused by name, never described as a missing
           // create lane the destination may well have.
+          if (clone) return CLONE_UNSUPPORTED_MESSAGE;
           return createWorkspace
             ? CREATE_ON_PEER_CREATE_WORKSPACE_UNSUPPORTED_MESSAGE
             : CREATE_ON_PEER_UNSUPPORTED_MESSAGE;
@@ -9193,7 +9245,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
           return CREATE_ON_PEER_BUSY_MESSAGE;
       }
     }
-    return CREATE_ON_PEER_UNKNOWN_MESSAGE;
+    return unknown;
   }
 
   /**
@@ -9233,7 +9285,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       });
       return;
     }
-    activeSidebar.failCreateOnPeer(attempt.requestId, createOnPeerResultNotice(result, attempt.createWorkspace === true));
+    activeSidebar.failCreateOnPeer(attempt.requestId, createOnPeerResultNotice(result, attempt.createWorkspace));
   }
 
   /**
@@ -9268,11 +9320,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         workspace: attempt.workspace,
         // The frozen creation intent is re-proved with everything else, so a
         // queued write can never be sent for the other intent.
-        ...(attempt.createWorkspace === true ? { createWorkspace: true } : {}),
+        ...(attempt.createWorkspace === undefined ? {} : { createWorkspace: attempt.createWorkspace }),
       });
     };
     // Present only when checked; an ordinary request keeps its exact shape.
-    const createWorkspace = attempt.createWorkspace === true ? { createWorkspace: true } : {};
+    const createWorkspace = attempt.createWorkspace === undefined ? {} : { createWorkspace: attempt.createWorkspace };
     void (async () => {
       let result: PeerCreateResult;
       try {
@@ -9338,10 +9390,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       || (native
         ? frame.providerKey !== `native:${action.targetId}`
         : frame.providerKey !== undefined && frame.providerKey !== "pi")
-      // The drawn workspace-creation checkbox is part of the written form too
-      // (#493): a creating submission needs a frame that drew it CHECKED, and an
-      // ordinary submission can never ride a frame that showed it checked.
-      || (frame.createWorkspace === true) !== (action.createWorkspace === true)
+      // The written Workspace selection must authorize this exact creation intent.
+      || !sameCreation(frame.createWorkspace, action.createWorkspace)
       || !isCurrentCreateFormFrame(frame)) {
       // A forged, stale, superseded, resized, queued, held, or unwritten DTO can
       // never send anything: the exact written form is the only authority.
@@ -9384,22 +9434,12 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       scheduleRedraw();
       return;
     }
-    if (action.createWorkspace === true) {
-      // A creating request goes only to a destination whose current channel
-      // negotiated workspace creation. Without it nothing is sent, and the
-      // request is never sent without its creation intent instead.
-      let creationSupported = false;
-      try {
-        creationSupported = controller.supportsCreateWorkspace?.(action.hostId) === true;
-      } catch {
-        creationSupported = false;
-      }
-      if (!creationSupported) {
-        activeSidebar.failCreateOnPeer(action.requestId, CREATE_ON_PEER_CREATE_WORKSPACE_UNSUPPORTED_MESSAGE);
-        reconcileLayout(true);
-        scheduleRedraw();
-        return;
-      }
+    if (action.createWorkspace && !peerSupportsCreation(controller, action.hostId, action.createWorkspace)) {
+      activeSidebar.failCreateOnPeer(action.requestId,
+        action.createWorkspace === true ? CREATE_ON_PEER_CREATE_WORKSPACE_UNSUPPORTED_MESSAGE : CLONE_UNSUPPORTED_MESSAGE);
+      reconcileLayout(true);
+      scheduleRedraw();
+      return;
     }
     startCreateOnPeer({
       requestId: action.requestId,
@@ -9416,7 +9456,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       ...(native
         ? { backend: action.backend, targetId: action.targetId }
         : {}),
-      ...(action.createWorkspace === true ? { createWorkspace: true as const } : {}),
+      ...(action.createWorkspace ? { createWorkspace: action.createWorkspace } : {}),
     }, controller);
   }
 
@@ -10292,10 +10332,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         return;
       }
       case "create":
-        // A CHECKED workspace-creation box (#493) must be proved against the exact
-        // written Local frame that drew it before anything is launched or queued;
-        // an ordinary unchecked create keeps its unchanged path.
-        if (action.createWorkspace === true && !proveLocalCreateWorkspaceFrame(action)) {
+        // Prove both forms of creation against the exact written Local frame
+        // before launching or queueing the request.
+        if (action.createWorkspace && !proveLocalCreateWorkspaceFrame(action)) {
           reconcileLayout(true);
           scheduleRedraw();
           return;
@@ -11177,7 +11216,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
           // A generic settings value (#653): the shared field's own bound, and
           // multi-line only when asked; Ctrl+G reports both to the editor call.
           : options.kind === "text"
-            ? createSessionHostTextField({ ...common, kind: "text", multiline: options.multiline === true })
+            ? createSessionHostTextField({
+              ...common, kind: "text", multiline: options.multiline === true,
+              maxTextBytes: options.purpose === "cloneUrl" ? CLONE_URL_MAX_BYTES : options.purpose === "cloneBranch" ? CLONE_BRANCH_MAX_BYTES : undefined,
+            })
             : createSessionHostTextField({ ...common, kind: "name" });
       return {
         field,
@@ -11303,6 +11345,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       // Local, or an owner refresh for a remote destination — so the Provider line
       // only ever offers what was found launchable for that form's Host choice.
       freshNativeTargets: true,
+      cloneWorkspaceSupported: true,
       onAction: handleSidebarAction,
       // The sidebar's read-only view of this host's ONE canonical mixed order
       // (#477): the current runtime identities of the cards it is drawing, in
@@ -11478,6 +11521,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
               inspection: true,
               messaging: true,
               createWorkspace: ROUTED_SPAWN_CREATE_WORKSPACE,
+              cloneWorkspace: ROUTED_SPAWN_CREATE_WORKSPACE,
             },
           },
           // Canonical completion events of a managed Claude run go to THAT run's
@@ -11615,6 +11659,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       // serves (own host and paired hosts that negotiated support), so each child's
       // bootstrap may advertise it. Creation happens only on the destination owner.
       routedSpawnCreateWorkspace: ROUTED_SPAWN_CREATE_WORKSPACE,
+      routedSpawnCloneWorkspace: ROUTED_SPAWN_CREATE_WORKSPACE,
       // On its own-host route that handler passes the caller's parent proof into
       // the one local create, which re-reads it as its last admission, after any
       // probe and with no yield before the row exists; this declaration is what

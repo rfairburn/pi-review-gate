@@ -1680,6 +1680,7 @@ test("Main hands the real manager the native lane from host facts and drains its
     inspection: typeof options.onSessionHostsRequest === "function" && typeof options.onRoutedSpawnRequest === "function",
     messaging: typeof options.sessionMessaging === "function",
     createWorkspace: options.routedSpawnCreateWorkspace === true,
+    cloneWorkspace: options.routedSpawnCloneWorkspace === true,
   });
   assert.equal(options.routedSpawnOwnHostParentProof, true);
   assert.deepEqual(lane.preProofTools, nativeManagedHostLanePreProofTools(sessionTools.startup));

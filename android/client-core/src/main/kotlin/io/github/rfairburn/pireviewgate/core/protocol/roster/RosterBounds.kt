@@ -45,6 +45,13 @@ class RosterBounds(
     val createResultTimeoutMs: Long = 15_000,
     /** How long a requester waits for one `rename_result`. */
     val renameResultTimeoutMs: Long = 15_000,
+    /**
+     * How long a requester waits for the answer to one CLONE create (#857). The
+     * owner's Git budget is five minutes; this wait covers it plus launch, and it
+     * applies only to a create that asked for a clone. Every other create keeps
+     * [createResultTimeoutMs]. Exceeding it is an unknown outcome, never a retry.
+     */
+    val cloneCreateResultTimeoutMs: Long = 360_000,
 ) {
     init {
         val values = longArrayOf(
@@ -52,6 +59,7 @@ class RosterBounds(
             maxCapabilities, maxCapabilityIdBytes, maxIdentifierBytes,
             helloTimeoutMs, handshakeTimeoutMs, snapshotStartTimeoutMs, transferIdleTimeoutMs,
             stopAckTimeoutMs, closeResultTimeoutMs, createResultTimeoutMs, renameResultTimeoutMs,
+            cloneCreateResultTimeoutMs,
         )
         // The source accepts a positive safe integer here, not any positive Long: an
         // unsafe ceiling would let the derived Saved frame count overflow.

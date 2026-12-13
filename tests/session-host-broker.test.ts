@@ -9,6 +9,7 @@
  */
 
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -3115,6 +3116,133 @@ test("workspace creation is advertised only from an explicit declaration and an 
   ));
   assert.equal(declaredReceived.length, 1, "a creation-altered replay never invokes the host again");
   await disposeBroker(broker);
+});
+
+function cloneFrame(bootstrap: SessionHostBootstrap, createWorkspace: SessionSpawnInput["createWorkspace"]) {
+  const { instanceId, generation, token } = bootstrap;
+  return {
+    version: 1, type: "spawn_routed_request", instanceId, generation, token, requestId: randomUUID(),
+    workspace: "/destination/clone", title: "Clone child", kind: "codex",
+    payload: spawnPayload(bootstrap, "Clone prompt."), createWorkspace,
+  } as const;
+}
+
+test("#857: a clone needs both creation and clone support before reading the prompt", async () => {
+  const broker = await createStatusBroker({ socketRoot: makeSocketRoot() });
+  const received: SessionSpawnInput[] = [];
+  const handlers = {
+    onStatus: () => undefined, onDisconnect: () => undefined,
+    onRoutedSpawnRequest: async (input: SessionSpawnInput) => { received.push(input); return "started" as const; },
+  };
+  const cloneOnly = broker.register(INSTANCE_A, { ...handlers, routedSpawnCloneWorkspace: true });
+  const { bootstrap } = broker.register(INSTANCE_B, { ...handlers, routedSpawnCreateWorkspace: true });
+  assert.equal(cloneOnly.bootstrap.spawnCloneWorkspace, undefined);
+  assert.equal(bootstrap.spawnCloneWorkspace, undefined);
+  const client = await connectClient(broker.socketPath);
+  const replies = collectReplies(client);
+  const frame = cloneFrame(bootstrap, { clone: { url: "https://example.test/r" } });
+  client.write(encodeFrame(helloFrame(bootstrap) as never) + encodeFrame(frame as never));
+  await waitFor(() => replies.length === 1);
+  assert.equal(replies[0]!.outcome, "failed");
+  assert.equal(Object.hasOwn(replies[0]!, "cloneFailure"), false);
+  assert.deepEqual(received, []);
+  await disposeBroker(broker);
+});
+
+test("#857: a declared clone reaches the handler exactly, relays only fixed reasons for clones, and fingerprints the clone", async () => {
+  const broker = await createStatusBroker({ socketRoot: makeSocketRoot() });
+  const received: SessionSpawnInput[] = [];
+  const answers: unknown[] = [];
+  const registration = broker.register(INSTANCE_A, {
+    onStatus: () => undefined,
+    onDisconnect: () => undefined,
+    onRoutedSpawnRequest: (input) => { received.push(input); return Promise.resolve(answers.shift() as SessionSpawnOutcome); },
+    routedSpawnCreateWorkspace: true,
+    routedSpawnCloneWorkspace: true,
+  });
+  const bootstrap = registration.bootstrap;
+  assert.equal(parseBootstrap(JSON.parse(JSON.stringify(bootstrap)))?.spawnCloneWorkspace, 1);
+  const client = await connectClient(broker.socketPath);
+  const replies = collectReplies(client);
+  client.write(encodeFrame(helloFrame(bootstrap) as never));
+
+  const clone = { clone: { url: "ssh://git@example.test:2222/team/repo.git", branch: "release/1.0" } };
+  answers.push({ outcome: "failed", cloneFailure: "git" });
+  const first = cloneFrame(bootstrap, clone);
+  client.write(encodeFrame(first as never));
+  await waitFor(() => replies.length === 1);
+  assert.deepEqual({ outcome: replies[0]!.outcome, cloneFailure: replies[0]!.cloneFailure }, { outcome: "failed", cloneFailure: "git" });
+  assert.deepEqual(received[0], {
+    workspace: "/destination/clone", title: "Clone child", prompt: "Clone prompt.", kind: "codex", createWorkspace: clone,
+  }, "the exact clone object, never downgraded to true");
+  assert.equal(Object.isFrozen(received[0]!.createWorkspace), true, "the handler receives the owned immutable copy");
+
+  // An exact replay coalesces to the same fixed answer without another call.
+  client.write(encodeFrame(first as never));
+  await waitFor(() => replies.length === 2);
+  assert.equal(replies[1]!.cloneFailure, "git");
+  assert.equal(received.length, 1);
+
+  // Strip malformed and unsolicited reasons, but retain the definite failure.
+  for (const [choice, reason] of [[clone, "fatal: /home/private"], [true, "git"]] as const) {
+    answers.push({ outcome: "failed", cloneFailure: reason });
+    const count = replies.length;
+    client.write(encodeFrame(cloneFrame(bootstrap, choice) as never));
+    await waitFor(() => replies.length > count);
+    assert.equal(replies.at(-1)!.outcome, "failed");
+    assert.equal(Object.hasOwn(replies.at(-1)!, "cloneFailure"), false);
+    assert.deepEqual(received.at(-1)!.createWorkspace, choice);
+  }
+
+  const address = { hostId: `h_${"a".repeat(43)}`, sessionId: `s_${"b".repeat(43)}` };
+  answers.push({ outcome: "started", address });
+  client.write(encodeFrame(cloneFrame(bootstrap, { clone: { url: "https://example.test/r" } }) as never));
+  await waitFor(() => replies.length === 5);
+  assert.equal(replies[4]!.outcome, "started");
+  assert.deepEqual(replies[4]!.address, address);
+
+  // The clone is part of the replay fingerprint: a changed branch under a used id is a violation.
+  const altered = await connectClient(broker.socketPath);
+  await expectClientClose(altered, () => altered.write(encodeFrame(helloFrame(bootstrap) as never)
+    + encodeFrame({ ...first, createWorkspace: { clone: { ...clone.clone, branch: "main" } } } as never)));
+  assert.equal(received.length, 4, "a clone-altered replay never invokes the host again");
+  await disposeBroker(broker);
+});
+
+test("#857: only a clone waits on the longer clone deadline, and its expiry is unknown, never retried", async () => {
+  brokerTest.setSpawnTimeoutForTests(30);
+  brokerTest.setCloneSpawnTimeoutForTests(250);
+  try {
+    const broker = await createStatusBroker({ socketRoot: makeSocketRoot() });
+    let calls = 0;
+    const registration = broker.register(INSTANCE_A, {
+      onStatus: () => undefined,
+      onDisconnect: () => undefined,
+      onRoutedSpawnRequest: () => { calls += 1; return new Promise<never>(() => undefined); },
+      routedSpawnCreateWorkspace: true,
+      routedSpawnCloneWorkspace: true,
+    });
+    const bootstrap = registration.bootstrap;
+    const plain = cloneFrame(bootstrap, true);
+    const clone = cloneFrame(bootstrap, { clone: { url: "https://example.test/r" } });
+    const client = await connectClient(broker.socketPath);
+    const replies = collectReplies(client);
+    const started = Date.now();
+    client.write(encodeFrame(helloFrame(bootstrap) as never)
+      + encodeFrame(plain as never) + encodeFrame(clone as never));
+    await waitFor(() => replies.length === 1);
+    assert.equal(replies[0]!.requestId, plain.requestId, "ordinary creation keeps its deadline");
+    assert.equal(replies[0]!.outcome, "unknown");
+    await waitFor(() => replies.length === 2);
+    assert.equal(replies[1]!.outcome, "unknown");
+    assert.equal(Object.hasOwn(replies[1]!, "cloneFailure"), false, "a lost clone outcome is unknown, never a guessed reason");
+    assert.ok(Date.now() - started >= 200, "the clone waited on its own deadline");
+    assert.equal(calls, 2, "each request invoked the handler once");
+    await disposeBroker(broker);
+  } finally {
+    brokerTest.setSpawnTimeoutForTests(undefined);
+    brokerTest.setCloneSpawnTimeoutForTests(undefined);
+  }
 });
 
 // ---------------------------------------------------------------------------

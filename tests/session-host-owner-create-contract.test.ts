@@ -15,6 +15,7 @@ import {
   OWNER_CREATE_FACT_KINDS,
   OWNER_CREATE_WORKSPACE_MAX_BYTES,
   OWNER_CREATE_WORKSPACE_MAX_CODEPOINTS,
+  copyOwnerCreateFacts,
   isOwnerCreateFacts,
   isOwnerCreateRunStillCurrent,
   isOwnerCreateWorkspace,
@@ -35,6 +36,7 @@ import {
   ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES,
   ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
+  ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
   ROSTER_BRIDGE_MAJOR,
   ROSTER_BRIDGE_MINOR,
   ROSTER_BRIDGE_REQUIRED_CAPABILITY,
@@ -78,9 +80,11 @@ function refusedFrame(frame: unknown): boolean {
 }
 
 test("owner-create facts are one closed shape and overstate nothing", () => {
-  assert.deepEqual([...OWNER_CREATE_FACT_KINDS], ["started", "unconfirmed", "refused", "workspace-missing", "unknown"]);
+  assert.deepEqual([...OWNER_CREATE_FACT_KINDS],
+    ["started", "unconfirmed", "refused", "workspace-missing", "clone-failed", "unknown"]);
   assert.equal(isOwnerCreateFacts({ kind: "started", hostRunId: RUN_A, rowId: "native-1" }), true);
-  for (const facts of [{ kind: "unconfirmed" }, { kind: "refused" }, { kind: "workspace-missing" }, { kind: "unknown" }]) {
+  for (const facts of [{ kind: "unconfirmed" }, { kind: "refused" }, { kind: "workspace-missing" }, { kind: "unknown" },
+    { kind: "clone-failed", reason: "destination" }, { kind: "clone-failed", reason: "cancelled" }]) {
     assert.equal(isOwnerCreateFacts(facts), true);
   }
   for (const value of [
@@ -106,6 +110,11 @@ test("owner-create facts are one closed shape and overstate nothing", () => {
     { kind: "unconfirmed", hostRunId: RUN_A },
     { kind: "refused", rowId: "native-1" },
     { kind: "unknown", extra: 1 },
+    // A clone failure carries exactly one fixed reason: no Git output, URL, or path.
+    { kind: "clone-failed" },
+    { kind: "clone-failed", reason: "fatal: repository not found" },
+    { kind: "clone-failed", reason: "git", stderr: "x" },
+    { kind: "clone-failed", reason: "timeout", workspace: "/srv/x" },
   ]) {
     assert.equal(isOwnerCreateFacts(value), false, `${JSON.stringify(value)} must never be a reportable fact`);
   }
@@ -172,6 +181,16 @@ test("the workspace bound is the New form's own 2048 code points and 8192 UTF-8 
   }
 });
 
+test("a valid started fact keeps the caller's key order and exact bytes, rebuilt from validated values only", () => {
+  const outcome = { rowId: "native-1", kind: "started", hostRunId: RUN_A };
+  const copy = copyOwnerCreateFacts(outcome);
+  assert.notEqual(copy, outcome, "a fresh copy, never the caller's object");
+  assert.deepEqual(Object.keys(copy!), ["rowId", "kind", "hostRunId"]);
+  assert.ok(Object.isFrozen(copy));
+  const frame = { type: "create_result", requestId: "r1", outcome } as const;
+  assert.equal(encodeRosterBridgeFrame(frame as never).toString("utf8"), JSON.stringify(frame));
+});
+
 test("create frames are an optional capability that is never offered by default", () => {
   assert.deepEqual([...ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES],
     [ROSTER_BRIDGE_CLOSE_CAPABILITY, ROSTER_BRIDGE_CREATE_CAPABILITY, ROSTER_BRIDGE_SESSION_SPAWN_CAPABILITY,
@@ -184,6 +203,7 @@ test("create frames are an optional capability that is never offered by default"
       ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY,
       ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
       ROSTER_BRIDGE_CREATE_WORKSPACE_RESULT_CAPABILITY,
+      ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY,
       ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
       ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY]);
   const decision = negotiateRosterBridgeHello({

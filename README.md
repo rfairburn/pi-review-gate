@@ -72,18 +72,15 @@ told.
   owned PTY surfaces, with its own sidebar card that reports only what the host
   owns and leaves provider activity honestly unknown
   ([Native Claude Code and Codex sessions](docs/native-sidebar-agents.md)). New
-  sessions — from the terminal sidebar, the Android application, or a hosted Pi
-  child's `SessionSpawn` on its own or an exact authorized host — choose among Pi,
-  Claude Code, and Codex CLI as currently available on the destination; configured
-  external review/execution workers are not session choices and are unchanged.
-  Workspace directories must already exist unless that request opts into recursive
-  directory creation with `SessionSpawn`'s `createWorkspace: true` (offered only
-  when the caller's own host supports it) or the terminal or Android New checkbox
-  **Create missing workspace directory** (freshly unchecked). An opted-in request
-  to an unsupported destination is refused rather than ignored. The requested
-  workspace is created only on the selected destination and needs no Git repository;
-  directories are not rolled back if creation or launch fails (see
-  [Starting and owning sessions](docs/session-host-alpha.md#starting-and-owning-sessions)).
+  sessions from the terminal sidebar, Android or `SessionSpawn` can use Pi,
+  Claude Code or Codex CLI as available on the selected host. Hosted Pi and
+  managed Claude Code and Codex sessions share the same `SessionSpawn` options.
+  Choose an existing workspace, create missing directories (`createWorkspace: true`),
+  or clone a Git repository into a new or empty folder
+  (`createWorkspace: {clone: {url, branch?}}`). The selected host uses its own Git
+  access and starts the session at the checkout root. Unsupported requests fail
+  without switching hosts or workspace modes. See
+  [Starting and owning sessions](docs/session-host-alpha.md#starting-and-owning-sessions).
 - **[Host synchronization and relay](docs/session-host-alpha.md#bidirectional-connections-and-relay)** — two hosts can share one
   connection after approving access in each direction. A participating host can
   also relay sessions between authorized peers, one hop only. All three Network

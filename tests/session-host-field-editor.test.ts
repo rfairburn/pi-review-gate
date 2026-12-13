@@ -888,3 +888,38 @@ test("Ctrl+C clears, Ctrl+G is an explicit async external-editor hook, and Escap
     field.dispose();
   }
 });
+
+test("overlapping fields with different native managers stay isolated and never swap the process manager", () => {
+  // Two live clone-style editors with different editing bindings (#857 review):
+  // a field's manager is installed ONLY around the synchronous editor call, so
+  // creating, typing in, or disposing one field — in any order — never changes
+  // what the other field or the rest of the app sees as the live manager.
+  const original = getKeybindings();
+  const managerA = new KeybindingsManager(TUI_KEYBINDINGS, { "tui.editor.deleteCharBackward": "q" });
+  const managerB = new KeybindingsManager(TUI_KEYBINDINGS, { "tui.editor.deleteCharBackward": "w" });
+  const fieldA = createSessionHostTextField({ kind: "name", maxNameBytes: 80, keybindings: managerA });
+  const fieldB = createSessionHostTextField({ kind: "name", maxNameBytes: 80, keybindings: managerB });
+  try {
+    assert.equal(getKeybindings(), original, "creating fields never swaps the process keybinding manager");
+    fieldA.setText("abcd");
+    fieldB.setText("abcd");
+    fieldA.handleInput("q"); // A's custom backward delete
+    assert.equal(fieldA.getText(), "abc");
+    fieldB.handleInput("q"); // no binding for B: ordinary typed text
+    assert.equal(fieldB.getText(), "abcdq");
+    fieldB.handleInput("w"); // B's custom backward delete
+    assert.equal(fieldB.getText(), "abcd");
+    assert.equal(getKeybindings(), original, "typing never leaves a field manager installed");
+    // Dispose the SECOND-created field first: the still-live field must keep
+    // its own bindings and the process manager must be untouched.
+    fieldB.dispose();
+    assert.equal(getKeybindings(), original, "disposal restores nothing it never replaced");
+    fieldA.handleInput("q");
+    assert.equal(fieldA.getText(), "ab", "the surviving field still edits through its own manager");
+    fieldA.dispose();
+    assert.equal(getKeybindings(), original, "the process manager is intact after both fields are gone");
+  } finally {
+    fieldA.dispose();
+    fieldB.dispose();
+  }
+});

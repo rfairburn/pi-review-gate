@@ -171,12 +171,11 @@ class CloneWorkspaceDialogComponentTest {
         val first = proof()
         val fixture = NativeUiFixture(state(cloneOwner, first, clone = true, urlDraft = url))
         show(fixture, first)
-        compose.onAllNodesWithText(".pi-clone-", substring = true).assertCountEquals(0)
+        compose.onAllNodesWithText("check it on the host", substring = true).assertCountEquals(0)
         for ((notice, text) in listOf(
-            CloneCreateNotice.Failed(CloneFailureReason.DESTINATION) to "new or empty, accessible destination",
+            CloneCreateNotice.Failed(CloneFailureReason.DESTINATION) to "missing or empty, accessible destination",
             CloneCreateNotice.Failed(CloneFailureReason.GIT) to "Git clone failed",
             CloneCreateNotice.Failed(CloneFailureReason.TIMEOUT) to "Git clone timed out",
-            CloneCreateNotice.Failed(CloneFailureReason.CHECKOUT) to "usable checkout",
             CloneCreateNotice.Failed(CloneFailureReason.CANCELLED) to "Git clone was cancelled",
             CloneCreateNotice.NotStarted to "No session was confirmed started",
         )) {
@@ -184,11 +183,9 @@ class CloneWorkspaceDialogComponentTest {
             compose.runOnIdle { fixture.state = state(cloneOwner, formProof, clone = true, urlDraft = url, notice = notice) }
             compose.waitUntil(10_000) { formProof.grantsAction() }
             checkScrollableNotice(text)
-            // Every notice advises checking the destination and its parent for a
-            // leftover private staging folder before retrying.
+            // Every notice advises checking the destination, where partial files stay.
             dialogControl(text, substring = true)
-                .assertTextContains(".pi-clone-", substring = true)
-                .assertTextContains("parent", substring = true)
+                .assertTextContains("in the destination; check it on the host before retrying", substring = true)
             // The fixed text never repeats the URL; only the editable URL field holds it.
             compose.onAllNodes(hasText(url, substring = true) and hasAnyAncestor(isDialog()) and !hasSetTextAction())
                 .assertCountEquals(0)
@@ -258,7 +255,8 @@ class CloneWorkspaceDialogComponentTest {
         compose.onNode(hasText("Clone result") and hasAnyAncestor(isDialog())).assertIsDisplayed()
         compose.onNode(hasText("Git clone failed.", substring = true) and hasAnyAncestor(resultDialog))
             .assertIsDisplayed()
-        compose.onNode(hasText(".pi-clone-", substring = true) and hasAnyAncestor(resultDialog)).assertIsDisplayed()
+        compose.onNode(hasText("check it on the host", substring = true) and hasAnyAncestor(resultDialog))
+            .assertIsDisplayed()
         compose.onAllNodes(hasText("example.test", substring = true) and hasAnyAncestor(resultDialog))
             .assertCountEquals(0)
 

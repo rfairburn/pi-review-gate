@@ -489,7 +489,7 @@ credentials or external provider requests). Its parent calls the candidate's
 actual registered `SessionSpawn` tool with a synthetic structured handoff larger
 than both 8,192 characters and 128 KiB, a short prompt, an invalid empty
 prompt and an explicit clone into an occupied fixture. The last request must
-reach the owner through the routed tool and return a destination failure.
+reach Git on the owner through the routed tool and return a clone failure.
 The test checks exact JSON-string digests and lengths in the native children's
 first model contexts, separate native conversation identities, exactly one child
 per valid request, no child for the invalid request, and small startup

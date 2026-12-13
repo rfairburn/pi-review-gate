@@ -14224,14 +14224,12 @@ export class InstanceManager {
 			}
 			if (!result.ok) return fail(result.reason);
 			if (!current()) return fail("cancelled");
-			const { workspace, stillCurrent } = result;
-			if (!callerAuthorized(stillCurrent)) return fail("checkout");
-			options.workspace = workspace;
-			record.workspace = workspace;
+			options.workspace = result.workspace;
+			record.workspace = result.workspace;
 			// From this point on we have a finished checkout. A later problem
 			// follows the ordinary launch failure path, including provider cleanup.
 			checkClone = () => {
-				if (!current() || !callerAuthorized(stillCurrent)) {
+				if (!current()) {
 					throw new Error("session-host: workspace clone launch is no longer current");
 				}
 			};
@@ -14371,10 +14369,7 @@ export class InstanceManager {
 			let pty: InstancePty | undefined;
 			try {
 				const spawnEnv = { ...descriptor.env };
-				if (checkClone) {
-					if (descriptor.cwd !== options.workspace) throw new Error("session-host: checkout root changed");
-					spawnEnv.PWD = options.workspace;
-				}
+				if (checkClone) spawnEnv.PWD = descriptor.cwd;
 				const titleColumns = this.#sidebarTitleColumnsSnapshot();
 				if (titleColumns !== undefined) spawnEnv[SESSION_HOST_TITLE_COLUMNS_ENV] = String(titleColumns);
 				if (options.initialRequest !== undefined) {

@@ -1987,18 +1987,9 @@
     },
     "tests/session-host-workspace-clone.test.ts": {
       "triage": "a",
-      "reason": "Exercise Git for Windows, native destination identity and junction checks, workspace permissions and job lifetime with disposable offline repositories.",
-      "nativeCases": [
-        "default clone creates missing parents and returns the canonical verified root",
-        "a link swapped into the destination while Git runs is never written through",
-        "Windows staging is private and published files inherit the destination's ACL",
-        "Windows: a running Git's staging path and its parent cannot be renamed",
-        "Windows: an ordinary UNC share path clones as before, and a replaced UNC parent is refused",
-        "a captured Git call that exits naturally while a descendant keeps its stdout settles promptly and the descendant dies",
-        "Windows: a clone pins through an ancestor the account may traverse but not list (immediate parent)",
-        "Windows: a clone pins through an ancestor the account may traverse but not list (higher ancestor)"
-      ],
-      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^(default clone creates missing parents|a valid empty repository|an existing empty destination|a hidden entry arriving|a colliding entry|an empty private directory|a parent swapped for a link|a staged index removed|a (tracked file removed|directory replacing a tracked file)|a target directory swapped|publication never writes through|a placed entry replaced|a link swapped into the destination|a linked parent is allowed|cancellation terminates the Git process tree|a captured Git |Windows|a repository substituted|an optional cleanup|empty staging is never removed|a parent replaced just before staging|staging replaced (just before Git|before reservation)|a policy probe|a probe )"] }]
+      "reason": "Run Git for Windows against a disposable empty repository via the SSH fixture and check direct clone outcomes.",
+      "nativeCases": ["an empty repository clones directly via the owner's SSH setup"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/session-state-atomic-write-cleanup.test.ts": {
       "triage": "b",

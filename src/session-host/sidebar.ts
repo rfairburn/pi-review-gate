@@ -5008,15 +5008,10 @@ export class SidebarController {
    * exact focus ring it had before native provider hosting.
    */
   private formProviderRowSuppressed = false;
-  /**
-   * The New form's one "Create missing workspace directory" intent (#493). It is
-   * OFF at every form opening, never remembered across forms, and never set by
-   * anything but the operator's own keyboard or pointer gesture on the drawn
-   * checkbox. A Host change keeps it exactly as it was: a checked box on a Host
-   * that cannot honor it stays visible and clearable and refuses submission; it
-   * is never silently cleared and never silently dropped from a request.
-   */
-  private newFormCreateWorkspace = false;
+  // Preserve the operator's choice across host changes, even when unsupported.
+  private workspaceMode: "existing" | "directory" | "clone" = "existing";
+  private get newFormCreateWorkspace(): boolean { return this.workspaceMode === "directory"; }
+  private get newFormCloneWorkspace(): boolean { return this.workspaceMode === "clone"; }
   /** True only while the checkbox row owns the form's keyboard focus. */
   private formCreateWorkspaceFocused = false;
   /**
@@ -5027,18 +5022,8 @@ export class SidebarController {
   private formCreateWorkspaceRowSuppressed = false;
   /** The checkbox row the last complete New-form render drew, or undefined. */
   private formCreateWorkspaceDisplay: DisplayedFormCreateWorkspaceRow | undefined;
-  /**
-   * The New form's default-off "Clone Git repository" choice (#857): a third
-   * creation method beside Use existing (both boxes off) and Create directory
-   * (the #493 box). It is OFF at every form opening, never remembered, and it
-   * and the #493 box are mutually exclusive because one request carries one
-   * creation intent. Checking it opens the URL and branch-or-tag field rows.
-   */
-  private newFormCloneWorkspace = false;
-  /** True once Clone was selected during THIS form opening (#857 review): the
-   * ordinary Local submit must then prove the unchecked frame replaced the
-   * drawn Clone frame, even after the box is unchecked again. */
-  private newFormCloneModeSelected = false;
+  // Clearing Clone still needs a written frame showing the new choice.
+  private cloneWasSelected = false;
   /** Drafts of the Git URL and optional branch or tag, kept across refusals. */
   private cloneUrlDraft = "";
   private cloneBranchDraft = "";
@@ -6424,7 +6409,7 @@ export class SidebarController {
     this.pendingCreate = undefined;
     if (this.formKind === "new" && this.formField) this.workspaceDraft = this.formField.getValue();
     this.disposeCloneFields();
-    this.resetNewFormCloneState();
+    this.resetNewFormWorkspaceMode();
     this.disposeFormField();
     this.formKind = undefined;
     this.formError = undefined;
@@ -12009,16 +11994,13 @@ export class SidebarController {
     // render never meets a stale suppression from an earlier, differently sized
     // form.
     this.formProviderRowSuppressed = false;
-    // Workspace creation is OFF at every opening (#493): a box checked on an
-    // earlier form is a request-specific intent, never a remembered default.
-    this.newFormCreateWorkspace = false;
     this.formCreateWorkspaceFocused = false;
     this.formCreateWorkspaceRowSuppressed = false;
     this.formCreateWorkspaceDisplay = undefined;
     // The Git clone choice is likewise OFF at every opening (#857): its
     // checkbox, its two field rows, and their drafts are never remembered.
     this.disposeCloneFields();
-    this.resetNewFormCloneState();
+    this.resetNewFormWorkspaceMode();
     if (wasRemote) this.workspaceDraft = "";
     this._focus = "form";
     this.createFormField(this.workspaceDraft);
@@ -12585,11 +12567,9 @@ export class SidebarController {
     if (this.formKind !== "new" || this.pendingCreate !== undefined) return;
     if (!this.newFormCreateWorkspaceShown()) return;
     const unsupportedNotice = createWorkspaceUnsupportedNotice(this.currentNewFormHostLabel());
-    this.newFormCreateWorkspace = !this.newFormCreateWorkspace;
-    if (this.newFormCreateWorkspace && this.newFormCloneWorkspace) {
-      // One request carries ONE creation intent (#857): checking the directory
-      // box clears the Git clone choice exactly as the clone box clears this one.
-      this.newFormCloneWorkspace = false;
+    const wasClone = this.newFormCloneWorkspace;
+    this.workspaceMode = this.newFormCreateWorkspace ? "existing" : "directory";
+    if (wasClone) {
       this.disposeCloneFields();
       this.newFormActiveSlot = "workspace";
       this.formCloneWorkspaceFocused = false;
@@ -12703,7 +12683,6 @@ export class SidebarController {
       : this.newFormActiveSlot === "cloneBranch" ? this.newFormCloneBranchDrawn() : false;
   }
 
-  /** The field the form's keyboard belongs to right now: an active clone field or the workspace editor. */
   /** The field that currently owns one New-form text slot, or undefined if it has none. */
   private newFormSlotFieldFor(slot: string): SessionHostTextField | undefined {
     if (this.formKind !== "new") return undefined;
@@ -12714,9 +12693,9 @@ export class SidebarController {
   }
 
   /** Forget every drawn or remembered Git clone choice fact when the form closes. */
-  private resetNewFormCloneState(): void {
-    this.newFormCloneWorkspace = false;
-    this.newFormCloneModeSelected = false;
+  private resetNewFormWorkspaceMode(): void {
+    this.workspaceMode = "existing";
+    this.cloneWasSelected = false;
     this.cloneUrlDraft = "";
     this.cloneBranchDraft = "";
     this.newFormActiveSlot = "workspace";
@@ -12786,14 +12765,10 @@ export class SidebarController {
     if (this.formKind !== "new" || this.pendingCreate !== undefined) return;
     if (!this.newFormCloneWorkspaceShown()) return;
     if (!this.newFormCloneWorkspace) {
-      this.newFormCloneWorkspace = true;
-      this.newFormCloneModeSelected = true;
-      if (this.newFormCreateWorkspace) {
-        this.newFormCreateWorkspace = false;
-        this.formCreateWorkspaceFocused = false;
-        if (this.formError === createWorkspaceUnsupportedNotice(this.currentNewFormHostLabel())
-          || this.formError === CREATE_WORKSPACE_NOT_DRAWN_NOTICE) this.formError = undefined;
-      }
+      this.workspaceMode = "clone";
+      this.cloneWasSelected = true;
+      if (this.formError === createWorkspaceUnsupportedNotice(this.currentNewFormHostLabel())
+        || this.formError === CREATE_WORKSPACE_NOT_DRAWN_NOTICE) this.formError = undefined;
       this.createCloneFields();
       this.newFormActiveSlot = "cloneUrl";
       // The keyboard moves into the URL field with the intent: no sibling
@@ -12804,7 +12779,7 @@ export class SidebarController {
       this.formProviderFocused = false;
       this.formCreateWorkspaceFocused = false;
     } else {
-      this.newFormCloneWorkspace = false;
+      this.workspaceMode = "existing";
       this.disposeCloneFields();
       this.newFormActiveSlot = "workspace";
       if (this.formError === cloneWorkspaceUnsupportedNotice(this.currentNewFormHostLabel())) this.formError = undefined;
@@ -15973,395 +15948,81 @@ export class SidebarController {
         return;
       }
     }
-    if (this.newFormHostIsRemote()) {
-      if (providerBackend === "pi") this.submitCreateOnPeer(submission);
-      else this.submitNativeCreateOnPeer(submission, providerBackend, providerTargetId ?? "");
-      return;
-    }
     const workspace = submission.value;
-    if (workspace.length === 0) {
-      this.formError = "Workspace is required";
-      this.workspaceDraft = "";
-      this.createFormField("");
-      return;
-    }
-    if (sanitizeCellText(workspace) !== workspace || countCodePoints(workspace) > PATH_FIELD_MAX_CODEPOINTS) {
-      this.formError = `Path exceeds ${PATH_FIELD_MAX_CODEPOINTS} characters or contains unsafe text`;
-      this.workspaceDraft = this.formField?.getValue() ?? "";
+    const refuse = (message: string): void => {
+      this.formError = message;
       this.createFormField(this.workspaceDraft);
-      return;
-    }
-    this.workspaceDraft = workspace;
-    // A CHECKED workspace-creation box (#493) is the one Local intent that must
-    // ride the exact written frame that drew it: the candidate this render
-    // captured for the checked Local form, written by Main's actual writer, for
-    // this generation, this Local host, this exact workspace, and the drawn
-    // provider. Anything else refuses here and is never sent as an ordinary
-    // (non-creating) create. An unchecked submission takes the unchanged path.
-    let createWorkspaceFrame: { readonly formGeneration: number; readonly renderToken: number } | undefined;
-    if (this.newFormCreateWorkspace) {
-      const drawn = this.createFormCandidate;
-      if (drawn !== undefined && drawn.createWorkspace === undefined) {
-        this.formError = CREATE_WORKSPACE_NOT_DRAWN_NOTICE;
-        this.createFormField(workspace);
-        return;
-      }
-      const drawnProviderMatches = drawn !== undefined && (drawn.providerKey === undefined
-        ? providerBackend === "pi"
-        : drawn.providerKey === this.newFormProviderKey());
-      if (drawn === undefined || !drawn.written
-        || drawn.formGeneration !== this.formGeneration
-        || drawn.hostKind !== "local"
-        || drawn.workspace !== workspace
-        || drawn.createWorkspace !== true
-        || !drawnProviderMatches) {
-        this.formError = CREATE_ON_PEER_UNWRITTEN_NOTICE;
-        this.createFormField(workspace);
-        return;
-      }
-      createWorkspaceFrame = { formGeneration: drawn.formGeneration, renderToken: drawn.token };
-    }
-    else if (cloneIntent !== undefined) {
-      // A checked Git clone choice (#857) must ride the exact written frame
-      // that drew its box checked AND both of its field rows with this exact
-      // text. Anything else refuses here and is never sent as an ordinary or
-      // directory-creating create.
-      const drawn = this.createFormCandidate;
-      if (drawn !== undefined
-          && (drawn.clone === undefined || !(drawn.clone.urlDrawn && drawn.clone.branchDrawn))) {
-        this.formError = CLONE_WORKSPACE_NOT_DRAWN_NOTICE;
-        this.createFormField(workspace);
-        return;
-      }
-      const drawnProviderMatches = drawn !== undefined && (drawn.providerKey === undefined
-        ? providerBackend === "pi"
-        : drawn.providerKey === this.newFormProviderKey());
-      if (drawn === undefined || !drawn.written
-        || drawn.formGeneration !== this.formGeneration
-        || drawn.hostKind !== "local"
-        || drawn.workspace !== workspace
-        || drawn.clone === undefined
-        || !this.drawnCloneMatches(drawn.clone, cloneIntent)
-        || !drawnProviderMatches) {
-        this.formError = CREATE_ON_PEER_UNWRITTEN_NOTICE;
-        this.createFormField(workspace);
-        return;
-      }
-      createWorkspaceFrame = { formGeneration: drawn.formGeneration, renderToken: drawn.token };
-    }
-    if (createWorkspaceFrame === undefined && this.newFormCloneModeSelected) {
-      // Clone was selected during this opening: leaving it must not emit an
-      // ordinary create while the terminal may still show Clone checked
-      // (#857 review). The ordinary Local request now requires the exact
-      // WRITTEN frame that drew both boxes unchecked — the legacy no-receipt
-      // path stays for forms that never selected Clone.
-      const drawn = this.createFormCandidate;
-      const providerMatches = drawn !== undefined && (drawn.providerKey === undefined
-        ? providerBackend === "pi" : drawn.providerKey === this.newFormProviderKey());
-      if (drawn === undefined || !drawn.written || drawn.formGeneration !== this.formGeneration
-        || drawn.hostKind !== "local" || drawn.workspace !== workspace || !providerMatches
-        || drawn.createWorkspace === true || drawn.clone?.checked === true) {
-        this.formError = CREATE_ON_PEER_UNWRITTEN_NOTICE;
-        this.createFormField(workspace);
-        return;
-      }
-    }
-    const requestId = this.nextRequestId++;
-    this.pendingCreate = createWorkspaceFrame === undefined
-      ? { requestId }
-      : { requestId, createWorkspace: cloneIntent ?? true };
-    this.formError = undefined;
-    // Claim only the exact submit key that fired this submission: its
-    // repeat/release must not reach the newly focused native child after a
-    // successful completion, while any other configured submit binding stays
-    // ordinary input. The captured key survives the field teardown.
-    const submitKey = this.formInputSubmitKey;
-    this.formSubmitClaim = submitKey === undefined
-      ? undefined
-      : (data: string) => matchesKey(data, submitKey);
-    this.emit({
-      type: "create",
-      requestId,
-      workspace,
-      // An ordinary Pi submission keeps the exact existing action shape; the
-      // provider identity travels only for an explicit native choice.
-      ...(providerBackend === "pi" ? {} : { backend: providerBackend }),
-      ...(providerBackend === "pi" || providerTargetId === undefined
-        ? {} : { nativeCliTarget: providerTargetId }),
-      // The creation intent travels only when checked, and then always with the
-      // written frame that drew it; an unchecked create keeps its exact shape.
-      ...(createWorkspaceFrame === undefined ? {} : {
-        createWorkspace: cloneIntent ?? (true as const),
-        formGeneration: createWorkspaceFrame.formGeneration,
-        renderToken: createWorkspaceFrame.renderToken,
-      }),
-    });
-  }
-
-  /**
-   * One deliberate REMOTE New submission. The workspace text is the operator's
-   * canonical value for the OWNER's filesystem: it is forwarded verbatim (only
-   * the form's own single-line/limit safety rule applies), never resolved,
-   * completed, guessed, or validated locally. Nothing is emitted unless the
-   * form that is actually on screen is the one this renderer drew completely and
-   * the writer reported written, and unless the chosen destination is still
-   * connected with the EXACT owner run that was drawn.
-   */
-  private submitCreateOnPeer(submission: SessionHostFieldSubmission): void {
-    const workspace = submission.value;
-    if (workspace.length === 0) {
-      this.formError = "Workspace is required";
-      this.workspaceDraft = "";
-      this.createFormField("");
-      return;
-    }
-    if (sanitizeCellText(workspace) !== workspace || countCodePoints(workspace) > PATH_FIELD_MAX_CODEPOINTS) {
-      this.formError = `Path exceeds ${PATH_FIELD_MAX_CODEPOINTS} characters or contains unsafe text`;
-      this.workspaceDraft = this.formField?.getValue() ?? "";
-      this.createFormField(this.workspaceDraft);
-      return;
-    }
-    this.workspaceDraft = workspace;
-    const target = this.currentNewFormHostOption();
-    const chosen = this.newFormHost;
-    if (chosen.kind !== "remote" || target === undefined || target.kind !== "remote"
-      || !target.connected) {
-      // A destination that disconnected, retired, or vanished is refused here
-      // instead of silently becoming Local, connecting, or another host.
-      this.formError = CREATE_ON_PEER_TARGET_CHANGED_NOTICE;
-      this.createFormField(workspace);
-      return;
-    }
-    if (target.hostRunId === null || target.hostRunId.length === 0) {
-      // No exact owner run is observed, so nothing can be addressed. This is
-      // never guessed from a label, endpoint, native tuple, or an older run.
-      this.formError = CREATE_ON_PEER_NO_RUN_NOTICE;
-      this.createFormField(workspace);
-      return;
-    }
-    const drawn = this.createFormCandidate;
-    const createWorkspace = this.newFormCreateWorkspace;
-    const cloneIntent = this.newFormCloneWorkspace ? this.currentCloneRequest() : undefined;
-    if (this.newFormCloneWorkspace && cloneIntent === undefined) {
-      this.formError = CLONE_WORKSPACE_INVALID_NOTICE;
-      this.createFormField(workspace);
-      return;
-    }
-    if (createWorkspace && drawn !== undefined && drawn.createWorkspace === undefined) {
-      this.formError = CREATE_WORKSPACE_NOT_DRAWN_NOTICE;
-      this.createFormField(workspace);
-      return;
-    }
-    if (cloneIntent !== undefined && drawn !== undefined
-          && (drawn.clone === undefined || !(drawn.clone.urlDrawn && drawn.clone.branchDrawn))) {
-      this.formError = CLONE_WORKSPACE_NOT_DRAWN_NOTICE;
-      this.createFormField(workspace);
-      return;
-    }
-    // One explicit creation mode per request (#857): the written frame must
-    // have shown exactly the mode being submitted. An existing-workspace
-    // request rejects a frame that showed EITHER creation checkbox checked
-    // — even a frame that could not fit the clone fields — so unchecking
-    // Clone and pressing Enter before the next write can never ride a frame
-    // that still displayed the clone box checked.
-    const frameCloneChecked = drawn?.clone?.checked === true;
-    const frameDirChecked = drawn?.createWorkspace === true;
-    const intentMatches = cloneIntent !== undefined
-      ? drawn !== undefined && drawn.clone !== undefined && this.drawnCloneMatches(drawn.clone, cloneIntent)
-        // The drawn Provider line is part of a cloning frame too (#857
-        // review): a frame that showed a native provider never authorizes a
-        // Pi clone submitted before the new provider is written.
-        && (drawn.providerKey === undefined || drawn.providerKey === this.newFormProviderKey())
-      : createWorkspace
-        ? frameDirChecked && !frameCloneChecked
-        : !frameDirChecked && !frameCloneChecked;
-    if (drawn === undefined || !drawn.written
-      || drawn.formGeneration !== this.formGeneration
-      || drawn.hostKind !== "remote"
-      || drawn.hostId !== target.hostId
-      || drawn.hostRunId !== target.hostRunId
-      || drawn.workspace !== workspace
-      // The drawn checkbox is part of the written form (#493): a creating
-      // submission needs a frame that drew it CHECKED, and an ordinary one can
-      // never ride a frame that showed it checked.
-      || !intentMatches) {
-      // The exact displayed form is the only thing that may submit: a too-small,
-      // covered, queued, held, or since-changed frame sends nothing.
-      this.formError = CREATE_ON_PEER_UNWRITTEN_NOTICE;
-      this.createFormField(workspace);
-      return;
-    }
-    const requestId = this.nextRequestId++;
-    this.pendingCreate = {
-      requestId,
-      ...(cloneIntent !== undefined
-        ? { createWorkspace: cloneIntent }
-        : createWorkspace ? { createWorkspace: true as const } : {}),
-      peer: {
-        formGeneration: drawn.formGeneration,
-        renderToken: drawn.token,
-        hostId: target.hostId,
-        hostRunId: target.hostRunId,
-        workspace,
-      },
     };
-    this.formError = undefined;
-    const submitKey = this.formInputSubmitKey;
-    this.formSubmitClaim = submitKey === undefined
-      ? undefined
-      : (data: string) => matchesKey(data, submitKey);
-    this.emit({
-      type: "create-on-peer",
-      requestId,
-      formGeneration: drawn.formGeneration,
-      renderToken: drawn.token,
-      hostId: target.hostId,
-      hostRunId: target.hostRunId,
-      workspace,
-      ...(cloneIntent !== undefined
-        ? { createWorkspace: cloneIntent }
-        : createWorkspace ? { createWorkspace: true as const } : {}),
-    });
-  }
-
-  /**
-   * One deliberate REMOTE New submission of a NATIVE session on the explicitly
-   * selected owner. It reuses every fence the Pi remote New applies — the exact
-   * written frame, the still-connected destination, the exact drawn owner run, and
-   * the verbatim workspace — and adds the provider's own proof: the backend and
-   * owner-advertised target id must be the exact choice THIS drawn frame showed, so
-   * a provider change cannot borrow an older frame's receipt and a requester-side
-   * configured id can never be addressed as the owner's same-named one. The
-   * workspace is forwarded exactly as typed: the owner resolves `~`, relative, and
-   * absolute text against its OWN home and working directory.
-   */
-  private submitNativeCreateOnPeer(
-    submission: SessionHostFieldSubmission,
-    backend: NativeCliBackend,
-    targetId: string,
-  ): void {
-    const workspace = submission.value;
-    if (workspace.length === 0) {
-      this.formError = "Workspace is required";
-      this.workspaceDraft = "";
-      this.createFormField("");
-      return;
-    }
-    if (sanitizeCellText(workspace) !== workspace || countCodePoints(workspace) > PATH_FIELD_MAX_CODEPOINTS) {
-      this.formError = `Path exceeds ${PATH_FIELD_MAX_CODEPOINTS} characters or contains unsafe text`;
-      this.workspaceDraft = this.formField?.getValue() ?? "";
-      this.createFormField(this.workspaceDraft);
-      return;
-    }
     this.workspaceDraft = workspace;
-    const target = this.currentNewFormHostOption();
-    const chosen = this.newFormHost;
-    if (chosen.kind !== "remote" || target === undefined || target.kind !== "remote"
-      || !target.connected) {
-      this.formError = CREATE_ON_PEER_TARGET_CHANGED_NOTICE;
-      this.createFormField(workspace);
-      return;
+    if (!workspace) return refuse("Workspace is required");
+    if (sanitizeCellText(workspace) !== workspace || countCodePoints(workspace) > PATH_FIELD_MAX_CODEPOINTS) {
+      this.workspaceDraft = this.formField?.getValue() ?? "";
+      return refuse(`Path exceeds ${PATH_FIELD_MAX_CODEPOINTS} characters or contains unsafe text`);
     }
-    if (target.hostRunId === null || target.hostRunId.length === 0) {
-      this.formError = CREATE_ON_PEER_NO_RUN_NOTICE;
-      this.createFormField(workspace);
-      return;
+
+    // Remote paths are passed verbatim. Only the selected owner resolves them.
+    const remote = this.newFormHostIsRemote();
+    const native = remote && providerBackend !== "pi"
+      ? { backend: providerBackend, targetId: providerTargetId ?? "" } : undefined;
+    let owner: { hostId: string; hostRunId: string } | undefined;
+    if (remote) {
+      const target = this.currentNewFormHostOption();
+      if (target?.kind !== "remote" || !target.connected) {
+        return refuse(CREATE_ON_PEER_TARGET_CHANGED_NOTICE);
+      }
+      if (!target.hostRunId) return refuse(CREATE_ON_PEER_NO_RUN_NOTICE);
+      if (native && (!isNativeCliTargetId(native.targetId)
+        || findRemoteNativeCliTarget(this.newFormNativeTargets(), native.backend, native.targetId) === null)) {
+        return refuse(NATIVE_PROVIDER_SCOPE_CHANGED_NOTICE);
+      }
+      owner = { hostId: target.hostId, hostRunId: target.hostRunId };
     }
-    if (!isNativeCliTargetId(targetId)
-      || findRemoteNativeCliTarget(this.newFormNativeTargets(), backend, targetId) === null) {
-      // The choice must still be one this owner advertises RIGHT NOW. Nothing falls
-      // back to a default target, to the other backend, or to a Pi create.
-      this.formError = NATIVE_PROVIDER_SCOPE_CHANGED_NOTICE;
-      this.createFormField(workspace);
-      return;
+
+    // All remote requests and explicit creation choices require the exact
+    // written form. After clearing Clone, wait for the unchecked frame too.
+    const creation = cloneIntent ?? (this.newFormCreateWorkspace ? true : undefined);
+    let frame: { formGeneration: number; renderToken: number } | undefined;
+    if (owner || creation || this.cloneWasSelected) {
+      const drawn = this.createFormCandidate;
+      if (!drawn) return refuse(CREATE_ON_PEER_UNWRITTEN_NOTICE);
+      if (creation === true && drawn.createWorkspace === undefined) return refuse(CREATE_WORKSPACE_NOT_DRAWN_NOTICE);
+      if (cloneIntent && (!drawn.clone?.urlDrawn || !drawn.clone.branchDrawn)) {
+        return refuse(CLONE_WORKSPACE_NOT_DRAWN_NOTICE);
+      }
+      if (native && drawn.providerKey === undefined) return refuse(NATIVE_PROVIDER_NOT_DRAWN_NOTICE);
+      const providerMatches = drawn.providerKey === undefined
+        ? providerBackend === "pi" : drawn.providerKey === this.newFormProviderKey();
+      const intentMatches = cloneIntent
+        ? drawn.clone && this.drawnCloneMatches(drawn.clone, cloneIntent)
+        : !drawn.clone?.checked && (drawn.createWorkspace === true) === (creation === true);
+      if (!drawn.written || drawn.formGeneration !== this.formGeneration || drawn.workspace !== workspace
+        || drawn.hostKind !== (owner ? "remote" : "local")
+        || (owner && (drawn.hostId !== owner.hostId || drawn.hostRunId !== owner.hostRunId))
+        || ((!owner || native || cloneIntent) && !providerMatches) || !intentMatches) {
+        return refuse(CREATE_ON_PEER_UNWRITTEN_NOTICE);
+      }
+      frame = { formGeneration: drawn.formGeneration, renderToken: drawn.token };
     }
-    const providerKey = newFormProviderOptionKey({ backend, targetId });
-    const drawn = this.createFormCandidate;
-    const createWorkspace = this.newFormCreateWorkspace;
-    const cloneIntent = this.newFormCloneWorkspace ? this.currentCloneRequest() : undefined;
-    if (this.newFormCloneWorkspace && cloneIntent === undefined) {
-      this.formError = CLONE_WORKSPACE_INVALID_NOTICE;
-      this.createFormField(workspace);
-      return;
-    }
-    if (createWorkspace && drawn !== undefined && drawn.createWorkspace === undefined) {
-      this.formError = CREATE_WORKSPACE_NOT_DRAWN_NOTICE;
-      this.createFormField(workspace);
-      return;
-    }
-    if (cloneIntent !== undefined && drawn !== undefined
-          && (drawn.clone === undefined || !(drawn.clone.urlDrawn && drawn.clone.branchDrawn))) {
-      this.formError = CLONE_WORKSPACE_NOT_DRAWN_NOTICE;
-      this.createFormField(workspace);
-      return;
-    }
-    if (drawn !== undefined && drawn.providerKey === undefined) {
-      // This frame drew no Provider line at all — the pane suppressed it, or this
-      // owner offers no native target. Either way the operator never saw the
-      // provider they are about to launch, so nothing is sent, and nothing falls
-      // back to a Pi create on the same destination.
-      this.formError = NATIVE_PROVIDER_NOT_DRAWN_NOTICE;
-      this.createFormField(workspace);
-      return;
-    }
-    // One explicit creation mode per request (#857), identical to the Pi
-    // peer path: an existing-workspace or directory-creating native request
-    // rejects a frame that showed the clone box checked, and a clone request
-    // needs the drawn clone state to match exactly.
-    const frameCloneChecked = drawn?.clone?.checked === true;
-    const frameDirChecked = drawn?.createWorkspace === true;
-    const intentMatches = cloneIntent !== undefined
-      ? drawn !== undefined && drawn.clone !== undefined && this.drawnCloneMatches(drawn.clone, cloneIntent)
-      : createWorkspace
-        ? frameDirChecked && !frameCloneChecked
-        : !frameDirChecked && !frameCloneChecked;
-    if (drawn === undefined || !drawn.written
-      || drawn.formGeneration !== this.formGeneration
-      || drawn.hostKind !== "remote"
-      || drawn.hostId !== target.hostId
-      || drawn.hostRunId !== target.hostRunId
-      || drawn.workspace !== workspace
-      || drawn.providerKey !== providerKey
-      || !intentMatches) {
-      this.formError = CREATE_ON_PEER_UNWRITTEN_NOTICE;
-      this.createFormField(workspace);
-      return;
-    }
+
     const requestId = this.nextRequestId++;
-    this.pendingCreate = {
-      requestId,
-      ...(cloneIntent !== undefined
-        ? { createWorkspace: cloneIntent }
-        : createWorkspace ? { createWorkspace: true as const } : {}),
-      peer: {
-        formGeneration: drawn.formGeneration,
-        renderToken: drawn.token,
-        hostId: target.hostId,
-        hostRunId: target.hostRunId,
-        workspace,
-        backend,
-        targetId,
-      },
-    };
+    const intent: { createWorkspace?: true | WorkspaceClone } = creation === undefined ? {} : { createWorkspace: creation };
+    const peer = owner && frame ? { ...owner, ...frame, workspace } : undefined;
+    this.pendingCreate = { requestId, ...intent, ...(peer ? { peer: { ...peer, ...native } } : {}) };
     this.formError = undefined;
     const submitKey = this.formInputSubmitKey;
-    this.formSubmitClaim = submitKey === undefined
-      ? undefined
-      : (data: string) => matchesKey(data, submitKey);
-    this.emit({
-      type: "create-native-on-peer",
-      requestId,
-      formGeneration: drawn.formGeneration,
-      renderToken: drawn.token,
-      hostId: target.hostId,
-      hostRunId: target.hostRunId,
-      workspace,
-      backend,
-      targetId,
-      ...(cloneIntent !== undefined
-        ? { createWorkspace: cloneIntent }
-        : createWorkspace ? { createWorkspace: true as const } : {}),
-    });
+    this.formSubmitClaim = submitKey === undefined ? undefined : data => matchesKey(data, submitKey);
+    if (peer) {
+      this.emit(native
+        ? { type: "create-native-on-peer", requestId, ...peer, ...native, ...intent }
+        : { type: "create-on-peer", requestId, ...peer, ...intent });
+    } else {
+      this.emit({
+        type: "create", requestId, workspace,
+        ...(providerBackend === "pi" ? {} : { backend: providerBackend, ...(providerTargetId === undefined
+          ? {} : { nativeCliTarget: providerTargetId }) }),
+        ...(creation ? { ...intent, ...frame } : {}),
+      });
+    }
   }
 
   /**
@@ -16389,7 +16050,7 @@ export class SidebarController {
     this.formProviderFocused = false;
     this.formCreateWorkspaceFocused = false;
     this.disposeCloneFields();
-    this.resetNewFormCloneState();
+    this.resetNewFormWorkspaceMode();
     this.invalidateFormPanePresentations();
     if (this._focus !== "form") return; // the request no longer owns the pane
     this._focus = "main";
@@ -16596,7 +16257,7 @@ export class SidebarController {
     this.formProviderFocused = false;
     this.formCreateWorkspaceFocused = false;
     this.disposeCloneFields();
-    this.resetNewFormCloneState();
+    this.resetNewFormWorkspaceMode();
     this.invalidateFormPanePresentations();
     this.disposeFormField();
     this.formKind = undefined;
@@ -20070,7 +19731,7 @@ export class SidebarController {
     // intent must ride the exact written frame that drew it. An ordinary
     // unchecked Local submission keeps its exact previous path, needs no
     // receipt, and therefore adds no extra writer boundary either.
-    if (newForm && (this.newFormHostIsRemote() || this.newFormCreateWorkspace || this.newFormCloneModeSelected)) {
+    if (newForm && (this.newFormHostIsRemote() || this.newFormCreateWorkspace || this.cloneWasSelected)) {
       this.captureCreateFormCandidate(
         this.formField.getValue(),
         cols,

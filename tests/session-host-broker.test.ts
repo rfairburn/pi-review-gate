@@ -3179,11 +3179,11 @@ test("#857: a declared clone reaches the handler exactly, relays only fixed reas
   const ids = ["e1e1e1e1-e1e1-4e1e-8e1e-e1e1e1e1e1e1", "e2e2e2e2-e2e2-4e2e-8e2e-e2e2e2e2e2e2",
     "e3e3e3e3-e3e3-4e3e-8e3e-e3e3e3e3e3e3", "e4e4e4e4-e4e4-4e4e-8e4e-e4e4e4e4e4e4"];
   // A fixed reason for a clone is relayed exactly.
-  answers.push({ outcome: "failed", cloneFailure: "checkout" });
+  answers.push({ outcome: "failed", cloneFailure: "git" });
   const first = frame(ids[0]!, clone);
   client.write(encodeFrame(first as never));
   await waitFor(() => replies.length === 1);
-  assert.deepEqual({ outcome: replies[0]!.outcome, cloneFailure: replies[0]!.cloneFailure }, { outcome: "failed", cloneFailure: "checkout" });
+  assert.deepEqual({ outcome: replies[0]!.outcome, cloneFailure: replies[0]!.cloneFailure }, { outcome: "failed", cloneFailure: "git" });
   assert.deepEqual(received[0], {
     workspace: "/destination/clone", title: "Clone child", prompt: "Clone prompt.", kind: "codex", createWorkspace: clone,
   }, "the exact clone object, never downgraded to true");
@@ -3192,7 +3192,7 @@ test("#857: a declared clone reaches the handler exactly, relays only fixed reas
   // An exact replay coalesces to the same fixed answer without another call.
   client.write(encodeFrame(first as never));
   await waitFor(() => replies.length === 2);
-  assert.equal(replies[1]!.cloneFailure, "checkout");
+  assert.equal(replies[1]!.cloneFailure, "git");
   assert.equal(received.length, 1);
 
   // Malformed or extra reasons degrade to the plain definite failure, never a leak.

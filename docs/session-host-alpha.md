@@ -772,37 +772,23 @@ noninteractive credentials. Use HTTPS, `ssh://`, or an SSH address such as
 sources, custom remote helpers and arbitrary Git options are unavailable.
 The URL is limited to 2048 UTF-8 bytes and the branch or tag to 255.
 
-The owner creates missing parents. The destination must be absent or an
-empty directory, including hidden entries. A symlink or junction at the
-destination is refused. The staging checks require a filesystem that
-supports private directory permissions and stable file identities. The host never chooses a subfolder
-or another host. It starts the session only after preparing the checkout, with
-its canonical root as the workspace, working directory and `PWD`. Normal
-workspace trust and provider prompts still apply. Remote requests require
-the existing create or spawn lane and negotiated `roster-clone-workspace-v1`
-support. An unsupported owner cannot receive a clone as an ordinary create.
+The owner creates missing parents and runs `git clone` directly at the
+workspace path. Git accepts a missing or empty folder and rejects a populated
+one. A zero exit code starts normal session preparation, even if Git printed
+a warning. The owner uses the checkout root for the workspace, working
+directory and `PWD`. Normal trust and provider prompts still apply. Remote
+owners must advertise `roster-clone-workspace-v1`. There is no fallback to
+another workspace or host.
 
-Git preparation has five minutes. On Linux and macOS, two verification
-passes add about four seconds so a directory change can be detected even
-on filesystems with coarse timestamps. Only clone requests get longer
-reply windows. For managed Codex, the host sets a seven-minute ceiling on
-its own temporary MCP server definition. The relay allows 390 seconds for
-a clone and keeps the ordinary 60-second limit for other tool calls. This
-leaves time to deliver the result without changing saved settings.
+Git has five minutes. Only clone requests get longer reply windows. For
+managed Codex, the temporary MCP server has a seven-minute ceiling. The relay
+allows 390 seconds for a clone and 60 seconds for other calls.
 
-A confirmed clone failure, timeout or unusable checkout starts no session.
-The owner prepares the checkout in a private sibling folder named
-`.pi-clone-*`. It checks that the destination is still new or empty before
-placing files there, refuses to replace existing entries and verifies the
-result again before launch. A failure can leave partial files in either
-folder. Inspect the destination and its parent before trying again. On Linux
-and macOS an empty staging folder may remain even after success. The owner
-leaves it in place because removing it by name could delete a replacement
-folder. New parent directories remain in place. If launch fails after the
-clone succeeds, use the existing workspace mode to open the completed
-checkout. A lost reply means the outcome is unknown. Check the owner's
-roster and filesystem before taking further action. Nothing retries
-automatically.
+A failed, timed-out or cancelled clone starts no session. Inspect the
+destination before retrying. The host leaves any files Git retains in
+place. If the session fails to start after a successful clone, use the
+existing workspace mode to open it. A lost reply leaves the result unknown.
+Check the owner's roster and the destination. Nothing retries automatically.
 
 The same child also exposes the read-only `SessionHosts` tool when its host
 supplies the matching inspection capability. It takes no arguments and returns one

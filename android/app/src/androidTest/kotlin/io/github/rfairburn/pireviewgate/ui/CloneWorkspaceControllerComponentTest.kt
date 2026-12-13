@@ -269,7 +269,7 @@ class CloneWorkspaceControllerComponentTest {
      * does (#857). After "pending owner outcome" is shown the channel is lost: the
      * lane settles the sent request as unknown on an unchanged route generation. With
      * diagnostic messaging off (the default) the dismiss-only result still shows the
-     * destination and parent inspection advice; the form is not labeled, no row
+     * destination inspection advice; the form is not labeled, no row
      * activates, and the request is never resent. Covering New Session retires its
      * receipt, so dismissing the result keeps the owner and drafts but requires a
      * fresh receipt.
@@ -289,12 +289,11 @@ class CloneWorkspaceControllerComponentTest {
         assertFalse("the covered form's receipt is retired", form.proof.isCurrent)
         assertNull(start.form().cloneNotice)
         // The diagnostic slot still replaces only its own pending text.
-        assertTrue(start.status.value.orEmpty().contains(".pi-clone-"))
+        assertTrue(start.status.value.orEmpty().contains("check the destination on the host before retrying"))
 
         render(start)
         compose.onAllNodesWithText("the request was not retried", substring = true).assertCountEquals(1)
-        compose.onNodeWithText("in its parent", substring = true).assertIsDisplayed()
-        compose.onNodeWithText(".pi-clone-", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("finished or partial clone in the destination", substring = true).assertIsDisplayed()
         // Only the editable URL field under the result keeps the operator's own draft.
         compose.onAllNodes(hasText("example.test", substring = true) and !hasSetTextAction())
             .assertCountEquals(0)
@@ -341,18 +340,17 @@ class CloneWorkspaceControllerComponentTest {
         assertEquals("the busy form keeps its submitted owner run", ObservedState.runA,
             start.form().selectedOwner?.hostRunId)
 
-        owner.answerCreate(requestId, OwnerCreateFacts.CloneFailed(CloneFailureReason.CHECKOUT))
+        owner.answerCreate(requestId, OwnerCreateFacts.CloneFailed(CloneFailureReason.TIMEOUT))
         awaitSettled(start, activation)
 
         assertNull("the settled form no longer has a CURRENT owner run", start.form().selectedOwner?.hostRunId)
-        assertEquals(CloneCreateNotice.Failed(CloneFailureReason.CHECKOUT), start.ui.value.dialogs.cloneRouteResult)
+        assertEquals(CloneCreateNotice.Failed(CloneFailureReason.TIMEOUT), start.ui.value.dialogs.cloneRouteResult)
         assertNoActivationOrResend(start, activation, owner)
         assertNull(start.form().cloneNotice)
 
         render(start)
-        compose.onAllNodesWithText("Git could not prepare a usable checkout.", substring = true).assertCountEquals(1)
-        compose.onNodeWithText("destination folder and its parent", substring = true).assertIsDisplayed()
-        compose.onNodeWithText(".pi-clone-", substring = true).assertIsDisplayed()
+        compose.onAllNodesWithText("Git clone timed out.", substring = true).assertCountEquals(1)
+        compose.onNodeWithText("partial files stay in the destination", substring = true).assertIsDisplayed()
         compose.onAllNodesWithText("connection changed", substring = true).assertCountEquals(0)
     }
 
@@ -388,8 +386,7 @@ class CloneWorkspaceControllerComponentTest {
 
         render(start)
         compose.onAllNodesWithText("Git clone failed.", substring = true).assertCountEquals(1)
-        compose.onNodeWithText("destination folder and its parent", substring = true).assertIsDisplayed()
-        compose.onNodeWithText(".pi-clone-", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("partial files stay in the destination", substring = true).assertIsDisplayed()
     }
 
     /**
@@ -418,7 +415,7 @@ class CloneWorkspaceControllerComponentTest {
         render(start)
         compose.onNode(hasText("Clone result") and hasAnyAncestor(isDialog())).assertIsDisplayed()
         assertSomeDisplayed(hasText("Git clone failed.", substring = true))
-        assertSomeDisplayed(hasText("destination folder and its parent", substring = true))
+        assertSomeDisplayed(hasText("partial files stay in the destination", substring = true))
     }
 
     /** At least one node matching [matcher] is on screen without any scrolling. */
@@ -465,7 +462,7 @@ class CloneWorkspaceControllerComponentTest {
 
         render(start)
         compose.onAllNodesWithText("Git clone failed.", substring = true).assertCountEquals(1)
-        compose.onNodeWithText("destination folder and its parent", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("partial files stay in the destination", substring = true).assertIsDisplayed()
     }
 
     private val request = "clone-request-1"

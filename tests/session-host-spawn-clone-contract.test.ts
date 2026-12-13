@@ -54,7 +54,7 @@ import {
 
 const VALID = { workspace: "/destination/new", title: "Child", prompt: "Start." };
 const CLONE = Object.freeze({ clone: Object.freeze({ url: "https://example.test/team/repo.git", branch: "v2.0.0" }) });
-const REASONS: readonly CloneFailureReason[] = ["destination", "git", "timeout", "checkout", "cancelled"];
+const REASONS: readonly CloneFailureReason[] = ["destination", "git", "timeout", "cancelled"];
 const ID = "11111111-1111-4111-8111-111111111111";
 const TOKEN = "a".repeat(64);
 const MALFORMED_CLONES: readonly unknown[] = [

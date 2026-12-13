@@ -1429,38 +1429,7 @@ test("#953 the restore wait is admitted only for one exact Claude resume, reache
   }
 });
 
-test("clone preparation gates every provider, canonical workspace, cwd and PWD", async t => {
-  const harness = makeNativeHarness("clone-preparation");
-  const createWorkspace = { clone: { url: "https://example.test/repository", branch: "v1" } };
-  const calls: string[] = [];
-  t.mock.method(workspaceClone, "prepareWorkspaceClone", async (destination: string, request: unknown) => {
-    assert.deepEqual(request, createWorkspace);
-    calls.push(destination);
-    assert.equal(harness.spawned.length, calls.length - 1);
-    mkdirSync(destination, { recursive: true });
-    return { ok: true, workspace: realpathSync(destination), stillCurrent: () => true };
-  });
-  try {
-    for (const backend of [undefined, "claude", "codex"] as const) {
-      const workspace = join(harness.root, "nested", "clone " + (backend ?? "pi"));
-      const id = await harness.manager.create({ workspace, backend, createWorkspace }, { refuseMissingWorkspace: true });
-      assert.equal(calls.at(-1), workspace);
-      const root = realpathSync(workspace);
-      const row = viewOf(harness.manager, id);
-      assert.equal(row.workspace, root);
-      assert.notEqual(row.lifecycle, "error");
-      const child = lastPty(harness).spawnDescriptor;
-      assert.equal(child.cwd, root);
-      assert.equal(child.env.PWD, root);
-    }
-    assert.equal(harness.spawned.length, 3);
-  } finally {
-    await harness.manager.dispose();
-    rmSync(harness.root, { recursive: true, force: true });
-  }
-});
-
-test("clone refusal, revoked authority, checkout replacement and Stop never reach provider launch", async t => {
+test("clone refusal, revoked authority and Stop never reach provider launch", async t => {
   const harness = makeNativeHarness("clone-fences");
   const createWorkspace = { clone: { url: "git@host:team/repo" } };
   const workspace = harness.workspace;
@@ -1471,11 +1440,11 @@ test("clone refusal, revoked authority, checkout replacement and Stop never reac
     if (mode === "failure") return { ok: false, reason: "git" };
     if (mode === "revoke") current = false;
     if (mode === "stop") await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
-    return { ok: true, workspace, stillCurrent: () => mode !== "replace" };
+    return { ok: true, workspace };
   });
   try {
     await assert.rejects(harness.manager.create({ ...request, nativeResumeConversationId: randomUUID() }));
-    for (mode of ["failure", "revoke", "replace", "stop"]) {
+    for (mode of ["failure", "revoke", "stop"]) {
       current = true;
       const pending = harness.manager.create(request, { cloneStillAuthorized: () => current });
       if (mode === "stop") {
@@ -1485,7 +1454,7 @@ test("clone refusal, revoked authority, checkout replacement and Stop never reac
       }
       const row = viewOf(harness.manager, await pending);
       assert.equal(row.lifecycle, "error");
-      assert.equal(row.cloneFailure, mode === "failure" ? "git" : mode === "replace" ? "checkout" : "cancelled");
+      assert.equal(row.cloneFailure, mode === "failure" ? "git" : "cancelled");
       assert.doesNotMatch(row.error!, /git@host/);
     }
     assert.equal(harness.spawned.length, 0);
@@ -1526,7 +1495,7 @@ test("a lost authorization aborts an in-progress checkout without waiting for Gi
   }
 });
 
-test("New Session clones over HTTPS with host Git and launches at the checkout root", { timeout: process.platform === "win32" ? 240_000 : 60_000 }, async t => {
+test("New Session clones over HTTPS with host Git and launches at the checkout root", { timeout: 60_000 }, async () => {
   const harness = makeNativeHarness("https-clone");
   const savedEnv = { ...process.env };
   let server: import("node:https").Server | undefined;
@@ -1555,7 +1524,7 @@ test("New Session clones over HTTPS with host Git and launches at the checkout r
     git("config", "--file", config, "http.sslCAInfo", ca);
     git("init", "--initial-branch=trunk");
     git("config", "core.autocrlf", "false");
-    writeFileSync(join(repo, "message"), "verified checkout");
+    writeFileSync(join(repo, "message"), "from Git");
     git("add", "message");
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "fixture");
     git("tag", "v1");
@@ -1581,7 +1550,7 @@ test("New Session clones over HTTPS with host Git and launches at the checkout r
     assert.ok(address && typeof address !== "string");
     const url = "https://127.0.0.1:" + address.port + "/repo.git";
     for (const backend of [undefined, "claude", "codex"] as const) {
-      const workspace = join(harness.root, "clone destination", backend ?? "pi");
+      const workspace = join(harness.root, "clone 日本語", backend ?? "pi");
       const clone = backend === "claude" ? { url, branch: "v1" } : { url };
       if (backend === "codex") mkdirSync(workspace);
       const id = await harness.manager.create({ workspace, backend, createWorkspace: { clone } }, { refuseMissingWorkspace: true });
@@ -1591,36 +1560,22 @@ test("New Session clones over HTTPS with host Git and launches at the checkout r
       assert.equal(row.workspace, realpathSync(workspace));
       assert.equal(descriptor.cwd, row.workspace);
       assert.equal(descriptor.env.PWD, row.workspace);
-      assert.equal(readFileSync(join(workspace, "message"), "utf8"), "verified checkout");
+      assert.equal(readFileSync(join(workspace, "message"), "utf8"), "from Git");
       const head = readFileSync(join(workspace, ".git", "HEAD"), "utf8").trim();
       if (backend === "claude") assert.match(head, /^[0-9a-f]{40,64}$/);
       else assert.equal(head, "ref: refs/heads/trunk");
       const refused = await harness.manager.create({ workspace, backend, createWorkspace: { clone } });
-      assert.equal(viewOf(harness.manager, refused).cloneFailure, "destination");
-      assert.equal(readFileSync(join(workspace, "message"), "utf8"), "verified checkout");
+      assert.equal(viewOf(harness.manager, refused).cloneFailure, "git");
+      assert.equal(readFileSync(join(workspace, "message"), "utf8"), "from Git");
     }
     assert.equal(harness.spawned.length, 3);
 
-    // Invalidate the published checkout during cleanup. The real owner
-    // must report a broken checkout and leave its files for inspection.
-    const broken = join(harness.root, "clone destination", "broken");
-    let removed = false;
-    t.mock.method(workspaceClone, "prepareWorkspaceClone", (path: string,
-      creation: Parameters<typeof workspaceClone.prepareWorkspaceClone>[1], signal: AbortSignal) =>
-      workspaceClone.prepareWorkspaceCloneWithOptions(path, creation, signal, {
-        onPublishStep(step) {
-          if (step === "before-cleanup") {
-            rmSync(join(path, ".git", "HEAD"));
-            removed = true;
-          }
-        },
-      }));
-    const id = await harness.manager.create({ workspace: broken, createWorkspace: { clone: { url } } });
-    assert.ok(removed);
-    assert.equal(viewOf(harness.manager, id).cloneFailure, "checkout");
-    assert.equal(harness.spawned.length, 3, "no fourth session launched");
-    assert.equal(readFileSync(join(broken, "message"), "utf8"), "verified checkout");
-    assert.equal(existsSync(join(broken, ".git", "HEAD")), false);
+    const missingBranch = await harness.manager.create({
+      workspace: join(harness.root, "clone 日本語", "missing-branch"),
+      createWorkspace: { clone: { url, branch: "absent" } },
+    });
+    assert.equal(viewOf(harness.manager, missingBranch).cloneFailure, "git");
+    assert.equal(harness.spawned.length, 3, "a failed Git command never launches a child");
   } finally {
     for (const k of Object.keys(process.env)) if (!(k in savedEnv)) delete process.env[k];
     Object.assign(process.env, savedEnv);

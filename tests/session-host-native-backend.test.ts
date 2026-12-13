@@ -2053,7 +2053,7 @@ module.exports = (pi) => {
     });
   }
   assert.deepEqual(hostRequests, requests.slice(1), "schema rejection creates no child; each valid request reaches the production broker exactly once");
-  assert.deepEqual(cloneFailures, ["destination"], "the registered clone reaches owner validation without launching");
+  assert.deepEqual(cloneFailures, ["git"], "Git rejects the occupied destination without launching");
   assert.equal(owned.length, 3, "one parent plus exactly one long-prompt and one short-prompt child, with no automatic retry/grandchild");
   assert.deepEqual(owned.map((entry) => entry.descriptor.cwd).sort(), [parentWorkspace, agentDir, piParent].sort(),
     "the ordinary parent, canonical agent root, and its `.pi` parent are the actual native cwds");

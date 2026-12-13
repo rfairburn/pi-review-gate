@@ -129,8 +129,7 @@ fun ClientDialogLayer(
  * outside the New Session form's scrolling body so it is visible on any screen
  * height, including when the route or owner binding was lost. Dismiss-only:
  * it acts on no owner, opens no row, and offers no retry. Its text is fixed and
- * path-free and always advises checking the destination and its parent for leftover
- * `.pi-clone-*` folders before retrying.
+ * path-free and always advises checking the destination before retrying.
  */
 @Composable
 private fun CloneRouteResultDialogView(result: CloneCreateNotice, onIntent: (ClientIntent) -> Unit) {
@@ -776,7 +775,6 @@ private fun cloneNoticeText(notice: CloneCreateNotice): Int = when (notice) {
         CloneFailureReason.DESTINATION -> R.string.create_clone_failed_destination
         CloneFailureReason.GIT -> R.string.create_clone_failed_git
         CloneFailureReason.TIMEOUT -> R.string.create_clone_failed_timeout
-        CloneFailureReason.CHECKOUT -> R.string.create_clone_failed_checkout
         CloneFailureReason.CANCELLED -> R.string.create_clone_failed_cancelled
     }
 }

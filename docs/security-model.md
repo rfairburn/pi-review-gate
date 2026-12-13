@@ -480,10 +480,13 @@ The separate clone form of `createWorkspace` allows an authorized session
 creator to ask the owner to contact an HTTPS or SSH repository using that
 owner's Git configuration, credentials and network access. Only use this with
 trusted peers and repositories. A relay can see the repository URL and branch.
-Do not include secrets. The owner refuses local sources, inline credentials
-and custom transport helpers. The owner checks the destination and prepares
-the clone before starting Pi, Claude Code or Codex. It never grants project
-trust. A negotiated `roster-clone-workspace-v1` covers the request and fixed
+Do not include secrets. Requests cannot specify local sources, inline
+credentials or custom transport helpers. The owner's Git configuration,
+including URL rewrites, applies. Git clones directly to the requested path
+and its exit status determines success. Use a path under your control.
+The host does not protect against concurrent changes to that path or
+verify the worktree independently. Cloning grants no project trust.
+A negotiated `roster-clone-workspace-v1` covers the request and fixed
 failure reasons on the existing create and prompted spawn lanes. It grants
 no access. Failure reports exclude raw Git output. For a clone, review evidence
 replaces the creation arguments with a fixed marker and omits the destination.

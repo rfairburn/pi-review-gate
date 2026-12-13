@@ -194,7 +194,7 @@ class RosterCloneWorkspaceProtocolTest {
     @Test
     fun `the fixed clone failure round trips on both create result frames for every reason`() {
         assertEquals(
-            listOf("destination", "git", "timeout", "checkout", "cancelled"),
+            listOf("destination", "git", "timeout", "cancelled"),
             CloneFailureReason.entries.map { it.wireName },
         )
         for (reason in CloneFailureReason.entries) {
@@ -217,6 +217,7 @@ class RosterCloneWorkspaceProtocolTest {
         for (outcome in listOf(
             """{"kind":"clone-failed"}""",
             """{"kind":"clone-failed","reason":"network"}""",
+            """{"kind":"clone-failed","reason":"checkout"}""",
             """{"kind":"clone-failed","reason":"git","detail":"fatal: repository not found"}""",
             """{"kind":"clone-failed","reason":"git","url":"https://git.example.test/repo.git"}""",
             """{"kind":"clone-failed","reason":null}""",

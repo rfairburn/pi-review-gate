@@ -289,7 +289,7 @@ export type OwnerCreateFacts
 	 * before adding a row or starting a child, and creation was not requested. */
 	| { readonly kind: "workspace-missing" }
 	/** Clone requests only, on a channel that negotiated the clone capability: the
-	 * owner's clone did not produce a usable checkout, so no session was launched.
+	 * owner reported clone failure, so no session was launched.
 	 * The reason is one fixed value; no Git output, URL, or path rides along, and
 	 * any files or parents the attempt left are left alone. */
 	| { readonly kind: "clone-failed"; readonly reason: CloneFailureReason }

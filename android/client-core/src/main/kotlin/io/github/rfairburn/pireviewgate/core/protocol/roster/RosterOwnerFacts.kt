@@ -63,9 +63,8 @@ sealed interface OwnerCreateFacts {
 
     /**
      * The requested Git clone did not finish, so nothing was launched (#857). Only
-     * the fixed [reason] word is carried: no Git error, URL, path, or status. The
-     * owner stages the clone in a private `.pi-clone-*` folder beside the
-     * destination (so a racing writer cannot be overwritten) and leaves any partial
+     * the fixed [reason] word is carried: no Git error, URL, path, or status. Git
+     * clones directly into the exact destination, and the owner leaves any partial
      * files and created parents in place for inspection. It is a trusted fact only
      * as the answer to a clone request on a channel that negotiated
      * [RosterWire.CLONE_WORKSPACE_CAPABILITY]; anywhere else it fails the channel.

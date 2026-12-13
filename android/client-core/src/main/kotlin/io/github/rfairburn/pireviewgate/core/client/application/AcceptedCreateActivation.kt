@@ -187,7 +187,7 @@ class AcceptedCreateActivation private constructor(
      * The form and navigation belong to the old route, so nothing here labels a
      * form, opens a row, or retries: the controller only publishes a fixed status.
      * Returns the same notice [settledCreateNotice] would give — the owner's failure
-     * reason, or "not started; check for a leftover checkout" for any other sent
+     * reason, or "not started; check the destination" for any other sent
      * answer including unknown — and `null` for a request that was never sent, a
      * started session, a non-clone create, a cancelled activation, or a settlement
      * that does not correlate with this exact accepted request.
@@ -224,8 +224,8 @@ class AcceptedCreateActivation private constructor(
     /**
      * A clone submit's fixed result (#857): the owner's own failure reason, or — for
      * any other sent-and-not-started answer, including an unknown outcome — the
-     * advice to check for a leftover checkout before retrying, because a finished
-     * checkout or partial staging files may remain. A never-sent request cloned
+     * advice to check the destination before retrying, because a finished or
+     * partial clone may remain there. A never-sent request cloned
      * nothing, and a started session needs no advice.
      */
     private fun cloneNoticeFor(event: RosterClientEvent.OperationSettled): CloneCreateNotice? {

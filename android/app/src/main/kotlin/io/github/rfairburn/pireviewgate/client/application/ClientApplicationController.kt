@@ -1637,7 +1637,7 @@ class ClientApplicationController private constructor(
     private fun finishSettled(context: OperationContext, event: RosterClientEvent.OperationSettled, projectRead: Boolean) {
         busyForms.remove(context.proof)
         val generationChanged = generation(context.host) != context.generation
-        // A sent clone may have left a checkout behind (#857). The in-form notice can
+        // A sent clone may have left files in the destination (#857). The in-form notice can
         // only stay on a form still bound to the submitted owner's CURRENT roster on
         // the submitted route. Otherwise — a withdrawn or replaced route (for example a
         // lost relay), a stopped or detached lane, or a roster that went stale while
@@ -1901,13 +1901,16 @@ class ClientApplicationController private constructor(
      * before it settled (#857). Never a URL, branch, path, or raw Git error; never a retry.
      */
     private fun routeLostCloneText(lost: CloneCreateNotice): String = when (lost) {
-        is CloneCreateNotice.Failed ->
-            "CREATE: clone failed (${lost.reason.wireName}); no session launched; check the destination and " +
-                "its parent for leftover .pi-clone-* folders on the host before retrying"
+        is CloneCreateNotice.Failed -> "CREATE: ${cloneFailedText(lost.reason)}"
         CloneCreateNotice.NotStarted ->
-            "CREATE: no session confirmed started; not retried; the host may have kept a " +
-                "checkout: check the destination and its parent for leftover .pi-clone-* folders before retrying"
+            "CREATE: no session confirmed started; not retried; a finished or partial clone may remain; " +
+                CLONE_DESTINATION_ADVICE
     }
+
+    /** Fixed status for an owner-reported clone failure (#857): the reason word and advice only. */
+    private fun cloneFailedText(reason: CloneFailureReason): String =
+        "clone failed (${reason.wireName}); no session launched; any partial files stay in place; " +
+            CLONE_DESTINATION_ADVICE
 
     private fun resultText(event: RosterClientEvent.OperationSettled): String {
         val detail = when (val result = event.result) {
@@ -1928,9 +1931,7 @@ class ClientApplicationController private constructor(
                     // The negotiated clone failure (#857): one fixed reason word and
                     // fixed advice, never a Git error, URL, branch, or path.
                     is OwnerCreateFacts.CloneFailed ->
-                        "clone failed (${(outcome.facts as OwnerCreateFacts.CloneFailed).reason.wireName}); " +
-                            "no session launched; check the destination and its parent for leftover " +
-                            ".pi-clone-* folders on the host before retrying"
+                        cloneFailedText((outcome.facts as OwnerCreateFacts.CloneFailed).reason)
                     OwnerCreateFacts.Unknown -> "outcome unknown"
                 }
                 is RosterOwnerOutcome.SavedResume -> when (outcome.facts) {
@@ -2019,6 +2020,10 @@ class ClientApplicationController private constructor(
         val decision = AtomicReference<FrozenAction?>()
     }
     companion object {
+        /** Path-free advice for any sent clone that did not start a session (#857). */
+        private const val CLONE_DESTINATION_ADVICE =
+            "check the destination on the host before retrying"
+
         suspend fun create(context: Context): ClientApplicationController {
             val prompt = AtomicReference<PromptStanding?>()
             val platform = AndroidClientPlatform.create(context, CommittedPromptValidator { consent ->

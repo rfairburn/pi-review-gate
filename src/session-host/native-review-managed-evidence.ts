@@ -51,7 +51,7 @@ import { isRecord } from "../record-guard";
 import { redactSensitiveText } from "../redaction";
 import { isSessionPeerHostId, isSessionPeerId } from "./session-peer";
 import { SESSION_SPAWN_WITHHELD_CLONE, hasWithheldSessionSpawnCreation, redactSessionSpawnToolInput } from "./spawn-evidence";
-import { cloneFailureNotice, type CloneFailureReason } from "./workspace-creation";
+import { SAFE_CLONE_NOTICES } from "./workspace-creation";
 
 /**
  * Canonical session tool names, restated so this module's dependency closure
@@ -377,10 +377,6 @@ function hostsSummary(response: unknown, lost: Lost): Record<string, unknown> | 
  * shape return `undefined`, which the caller reports as an uncaptured result
  * with the genuine outcome; failure diagnostics are never retained.
  */
-/** #857: the only SessionSpawn clone response texts evidence may keep: the exact fixed notices. */
-const SAFE_CLONE_NOTICES: ReadonlySet<string> = new Set(
-  (["destination", "git", "timeout", "checkout", "cancelled"] satisfies CloneFailureReason[]).map(cloneFailureNotice),
-);
 
 /** The fixed outcome a SessionSpawn clone response keeps in place of any other text (pinned by a focused test). */
 export const CLAUDE_REVIEW_WITHHELD_CLONE_DIAGNOSTIC = "[clone diagnostic withheld]";

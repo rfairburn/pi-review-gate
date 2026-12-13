@@ -1153,7 +1153,7 @@ test("a clone-declaring owner negotiates within the full 16-identifier offer and
 		assert.deepEqual(spawnCalls.at(-1), { hostRunId: p.hostRunId, kind, workspace, title: "T", prompt: "P", createWorkspace: CLONE },
 			"the owner receives the copy validated at submission");
 	}
-	for (const reason of ["destination", "git", "timeout", "checkout", "cancelled"] as const) {
+	for (const reason of ["destination", "git", "timeout", "cancelled"] as const) {
 		answer = { kind: "clone-failed", reason };
 		const expected = { kind: "owner-result", facts: { kind: "clone-failed", reason } };
 		assert.deepEqual(await controller.createSession({ ...base, createWorkspace: CLONE }, STILL_CURRENT), expected);

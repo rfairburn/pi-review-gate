@@ -10,9 +10,8 @@ export type WorkspaceCreation = boolean | WorkspaceClone;
 
 const FAILURE_NOTICES = {
   destination: "Git clone needs a new or empty, accessible destination.",
-  git: "Git clone failed. Check the repository, branch or tag, and host Git access.",
+  git: "Git clone failed. Check the destination, repository, branch or tag, and host Git access.",
   timeout: "Git clone timed out.",
-  checkout: "Git could not prepare a usable checkout.",
   cancelled: "Clone request cancelled. Any completed checkout was kept.",
 } as const;
 export type CloneFailureReason = keyof typeof FAILURE_NOTICES;
@@ -22,8 +21,13 @@ export function isCloneFailureReason(value: unknown): value is CloneFailureReaso
 }
 
 export function cloneFailureNotice(reason: CloneFailureReason): string {
-  return FAILURE_NOTICES[reason] + " No session launched. Check the destination and its parent for .pi-clone-* folders before retrying.";
+  return FAILURE_NOTICES[reason] + " No session launched. Inspect the destination before retrying.";
 }
+
+/** Only fixed failure messages may be included in managed review evidence. */
+export const SAFE_CLONE_NOTICES: ReadonlySet<string> = new Set(
+  (Object.keys(FAILURE_NOTICES) as CloneFailureReason[]).map(cloneFailureNotice),
+);
 
 function field(value: unknown, bytes: number): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= bytes

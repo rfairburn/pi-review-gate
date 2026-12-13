@@ -92,17 +92,16 @@ public enum class CreateWorkspaceMode {
 public sealed interface CloneCreateNotice {
     /**
      * The owner reported the clone did not finish; nothing was launched. Partial
-     * files may remain in the destination or in a private `.pi-clone-*` staging
-     * folder in its parent, so the operator is told to check both before retrying.
+     * files may remain in the destination, so the operator is told to check it
+     * before retrying.
      */
     public data class Failed(public val reason: CloneFailureReason) : CloneCreateNotice
 
     /**
      * The clone request was sent but no session was confirmed started (refused,
      * unconfirmed, or unknown, including a lost reply or the local wait running out).
-     * The owner may have kept a finished checkout in the destination or partial
-     * files in a `.pi-clone-*` staging folder in its parent, so the operator is told
-     * to check both before retrying; nothing is retried here.
+     * A finished or partial clone may remain in the destination, so the operator is
+     * told to check it before retrying; nothing is retried here.
      */
     public data object NotStarted : CloneCreateNotice
 }

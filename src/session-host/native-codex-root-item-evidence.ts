@@ -135,7 +135,7 @@ import {
   sessionSendOutcomeFromEvidenceText,
 } from "./session-peer-tools";
 import { hasWithheldSessionSpawnCreation, isSessionSpawnToolName, redactSessionSpawnToolInput } from "./spawn-evidence";
-import { cloneFailureNotice, type CloneFailureReason } from "./workspace-creation";
+import { SAFE_CLONE_NOTICES } from "./workspace-creation";
 import type {
   NativeCodexTuiRelayMetadataEvent,
   NativeCodexTuiRelayRootEdgeNotice,
@@ -437,10 +437,6 @@ function toolInputOf(payload: NativeCodexTuiRelayRootItemPayload): Record<string
  * exit code. A `declined` approval stays `declined` (never folded into
  * `failed`), and a clipped or unreadable field is already carried by `truncated`.
  */
-/** #857: the only SessionSpawn clone completion texts evidence may keep: the exact fixed notices. */
-const SAFE_CLONE_NOTICES: ReadonlySet<string> = new Set(
-  (["destination", "git", "timeout", "checkout", "cancelled"] satisfies CloneFailureReason[]).map(cloneFailureNotice),
-);
 
 /** The fixed marker a SessionSpawn clone completion keeps in place of any other provider text or error. */
 const SESSION_SPAWN_WITHHELD_CLONE_DIAGNOSTIC = "[clone diagnostic withheld]";

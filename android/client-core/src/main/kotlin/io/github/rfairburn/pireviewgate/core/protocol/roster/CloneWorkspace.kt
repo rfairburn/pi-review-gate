@@ -35,14 +35,12 @@ data class CloneWorkspaceRequest(val url: String, val branch: String? = null) {
  * expressible: no raw Git error, URL, path, or exit status can ride along.
  */
 enum class CloneFailureReason(val wireName: String) {
-    /** The destination is not a new or empty, accessible folder. */
+    /** The destination is not a missing or empty, accessible folder. */
     DESTINATION("destination"),
     /** Git failed (repository, branch or tag, or the host's Git access). */
     GIT("git"),
     /** The owner's bounded clone budget ran out. */
     TIMEOUT("timeout"),
-    /** Git could not prepare a usable checkout. */
-    CHECKOUT("checkout"),
     /** The owner cancelled the clone (for example while shutting down). */
     CANCELLED("cancelled"),
     ;

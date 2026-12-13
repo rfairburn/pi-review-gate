@@ -61,7 +61,7 @@ const CLONE: WorkspaceClone = Object.freeze({ clone: Object.freeze({ url: "https
 const BRANCH_CLONE: WorkspaceClone = Object.freeze({
   clone: Object.freeze({ url: "git@example.test:org/repo.git", branch: "release/v1.2" }),
 });
-const REASONS: readonly CloneFailureReason[] = ["destination", "git", "timeout", "checkout", "cancelled"];
+const REASONS: readonly CloneFailureReason[] = ["destination", "git", "timeout", "cancelled"];
 const LANES = [ROSTER_BRIDGE_CREATE_CAPABILITY, ROSTER_BRIDGE_NATIVE_CAPABILITY, ROSTER_BRIDGE_SESSION_SPAWN_CAPABILITY];
 
 const isCode = (code: string) => (error: unknown) => (error as { code?: string }).code === code;

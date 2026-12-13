@@ -777,6 +777,8 @@ test("context: live modified tracked files are listed before the first checkpoin
   await mkdir(wt, { recursive: true });
   const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: wt });
   git("init", "-q");
+  // Pin rename detection so the staged move below exercises the rename parser regardless of ambient Git config.
+  git("config", "status.renames", "true");
   for (const name of ["a.txt", "b.txt", "c.txt"]) await writeFile(join(wt, name), `${name}\n`);
   git("add", "-A");
   git("commit", "-qm", "captured base");

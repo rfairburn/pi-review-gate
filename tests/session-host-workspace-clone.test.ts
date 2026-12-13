@@ -41,7 +41,7 @@ import {
   prepareWorkspaceCloneWithOptions,
   quoteWindowsArgument,
   resolveTrustedGitExecutable,
-  windowsJobWrapperScript,
+  windowsJobInvocation,
   workspaceCloneLiveChildCount,
   WINDOWS_CAPTURE_DRAIN_MS,
   WORKSPACE_CLONE_GIT_BUDGET_MS,
@@ -356,7 +356,8 @@ test("default clone creates missing parents and returns the canonical verified r
   assert.equal(readGit(f, destination, ["rev-parse", "HEAD"]), f.commits.main);
   assert.equal(realpathSync(readGit(f, destination, ["rev-parse", "--show-toplevel"])), result.workspace);
   assert.equal(readFileSync(join(destination, "README"), "utf8"), "two\n");
-  assert.equal(readGit(f, destination, ["status", "--porcelain"]), "");
+  // Inspect without letting status refresh and replace the verified index.
+  assert.equal(readGit(f, destination, ["--no-optional-locks", "status", "--porcelain"]), "");
   assertNoStagedContent(dirname(destination));
   assert.equal(result.stillCurrent(), true);
   assert.ok(Object.isFrozen(result));
@@ -442,7 +443,8 @@ test("an existing empty destination is filled in place: the very same folder, mo
   assert.equal(after.birthtimeNs, original.birthtimeNs);
   assert.equal(after.mode, original.mode);
   assert.equal(readFileSync(join(destination, "README"), "utf8"), "two\n");
-  assert.equal(readGit(f, destination, ["status", "--porcelain"]), "");
+  // Inspect without letting status refresh and replace the verified index.
+  assert.equal(readGit(f, destination, ["--no-optional-locks", "status", "--porcelain"]), "");
   assertNoStagedContent(dirname(destination));
   assert.equal(result.stillCurrent(), true);
 });
@@ -1380,11 +1382,22 @@ test("an unborn repository with no refs but an indexed file is not an empty repo
   assert.equal(existsSync(join(parent, "checkout")), false);
 });
 
-test("an optional cleanup that outlasts the budget after verification never becomes a late success", async () => {
+test("a verified checkout loses launch eligibility when Git metadata changes", async () => {
+  const f = fixture();
+  const destination = join(scratch(f, "metadata"), "checkout");
+  const result = await clone(f, destination, request(URL_SCP));
+  assert.ok(result.ok && result.stillCurrent());
+  const index = join(destination, ".git", "index");
+  rmSync(index);
+  assert.equal(result.stillCurrent(), false, "a missing index invalidates the pre-spawn check");
+  assert.equal(readFileSync(join(destination, "README"), "utf8"), "two\n");
+});
+
+test("an optional cleanup that outlasts the budget before final verification never becomes a late success", async () => {
   const f = fixture();
   const parent = scratch(f, "slow-cleanup");
   const destination = join(parent, "checkout");
-  // POSIX: room for both verification passes' namespace fences (2.1 s each).
+  // Allow the first verification and publication to finish before the delay.
   const budgetMs = process.platform === "win32" ? 90_000 : 15_000;
   const started = performance.now();
   let reached = false;
@@ -1398,7 +1411,7 @@ test("an optional cleanup that outlasts the budget after verification never beco
       if (remaining > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, remaining);
     },
   });
-  assert.ok(reached, "the checkout was fully verified before the cleanup step");
+  assert.ok(reached, "the published checkout reached cleanup");
   assert.deepEqual(result, { ok: false, reason: "timeout" });
   assert.equal(readFileSync(join(destination, "README"), "utf8"), "two\n", "the published checkout is left alone");
 });
@@ -2422,52 +2435,50 @@ test("Windows job wrapper quoting and script carry no caller text as syntax", ()
   assert.equal(quoteWindowsArgument("C:\\dir with space\\"), "\"C:\\dir with space\\\\\"");
   assert.equal(quoteWindowsArgument("a\"b"), "\"a\\\"b\"");
   assert.equal(quoteWindowsArgument("a\\\"b"), "\"a\\\\\\\"b\"");
-  const url = "git@example.invalid:o/r.git";
-  const script = windowsJobWrapperScript("C:\\Git\\cmd\\git.exe", ["clone", "--", url, "C:\\x y\\.pi-clone-1"], "C:\\x y");
+  const file = "C:\\Git\\cmd\\git.exe";
+  const cwd = "C:\\Git\\cmd";
+  const url = "https://example.invalid/".padEnd(2048, "x");
+  const path = ("C:\\long path\\" + "folder\\".repeat(494) + "checkout").padEnd(3500, "x");
+  assert.equal(path.length, 3500);
+  const pins = [{ path, dev: "7", ino: "9" }];
+  const clone = windowsJobInvocation(file, ["clone", "--", url, path], cwd, false, pins);
+  const short = windowsJobInvocation(file, ["clone", "--", "git@example.invalid:o/r.git", "C:\\repo"], cwd, false, []);
+  assert.ok(clone && short);
+  assert.deepEqual(clone.args, short.args, "caller data does not grow the PowerShell command");
+  assert.ok(clone.args.join(" ").length + 260 < 32767);
+  assert.deepEqual(JSON.parse(clone.input), {
+    file, cwd, capture: false, pins, commandLine: 'clone -- ' + url + ' "' + path + '"',
+  });
+  const script = Buffer.from(clone.args.at(-1)!, "base64").toString("utf16le");
   assert.equal(script.includes(url), false);
-  assert.equal(script.includes("C:\\x y"), false);
+  assert.equal(script.includes(path), false);
+  assert.match(script, /In\.ReadToEnd\(\) \| ConvertFrom-Json/u);
+  assert.match(script, /\$psi\.Arguments = \[string\]\$r\.commandLine/u);
+  assert.match(script, /\$psi\.UseShellExecute = \$false/u);
   const own = script.indexOf("[PiReviewCloneJob]::Own()");
   const start = script.indexOf("[System.Diagnostics.Process]::Start");
-  assert.ok(own > 0 && start > own, "the job owns the wrapper before Git starts");
+  const pin = script.indexOf("[PiReviewCloneJob]::Pin(");
+  assert.ok(own > 0 && pin > own && start > pin, "the wrapper owns the job and checks each pin before Git starts");
+  assert.match(script, /foreach \(\$pin in \$r\.pins\)/u);
+  assert.match(script, /\[PiReviewCloneJob\]::Pin\([^\n]*\)\) \{ exit 125 \}/u);
   assert.match(script, /0x2000/u);
   assert.doesNotMatch(script, /0x800|0x1000/u);
-  const encoded = /\$psi\.Arguments = \[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/u.exec(script);
-  assert.ok(encoded);
-  assert.equal(Buffer.from(encoded[1], "base64").toString("utf8"), `clone -- ${url} "C:\\x y\\.pi-clone-1"`);
-  assert.doesNotMatch(script, /RedirectStandardOutput/u);
-  // Captured invocations forward Git's stdout as raw bytes from inside the job.
-  const captured = windowsJobWrapperScript("C:\\Git\\cmd\\git.exe", ["config", "-z", "--get-regexp", "^protocol[.]"], "C:\\x y", true);
-  const redirect = captured.indexOf("$psi.RedirectStandardOutput = $true");
-  const pump = captured.indexOf("$pump = $child.StandardOutput.BaseStream.CopyToAsync($out)");
-  const waitGit = captured.indexOf("$child.WaitForExit()");
-  const drain = captured.indexOf(`$pump.Wait(${WINDOWS_CAPTURE_DRAIN_MS})`);
-  assert.ok(captured.indexOf("[PiReviewCloneJob]::Own()") < captured.indexOf("[System.Diagnostics.Process]::Start"));
-  assert.ok(redirect > 0 && pump > captured.indexOf("[System.Diagnostics.Process]::Start"));
-  // The wrapper waits for Git, never synchronously for the pipe; the drain is bounded and after Git's exit.
-  assert.ok(waitGit > pump && drain > waitGit);
-  assert.ok(captured.indexOf("if (-not $drained) { exit 250 }") > drain);
-  assert.doesNotMatch(captured, /BaseStream\.CopyTo\(|Out-String|Write-Output|ReadToEnd/u);
-  // A staged write pins the staging path inside the job, after the job owns
-  // the wrapper and before Git starts; a refusal exits 125 (`destination`).
-  const pinned = windowsJobWrapperScript("C:\\Git\\cmd\\git.exe", ["init", "-q", "--", "C:\\x y\\.pi-clone-1"], "C:\\Git\\cmd",
-    false, { path: "C:\\x y\\.pi-clone-1", dev: "7", ino: "9" });
-  const pin = pinned.indexOf("[PiReviewCloneJob]::Pin(");
-  assert.ok(pin > pinned.indexOf("[PiReviewCloneJob]::Own()") && pin < pinned.indexOf("[System.Diagnostics.Process]::Start"));
-  assert.match(pinned, /\[PiReviewCloneJob\]::Pin\([^\n]*\)\) \{ exit 125 \}/u);
-  assert.equal(pinned.includes("C:\\x y"), false);
-  assert.doesNotMatch(pinned, /0x800|0x1000/u);
-  assert.equal(script.includes("::Pin("), false, "a read-only invocation pins nothing");
-  // A verification command pins its root, then its `.git`, both before Git starts.
-  const bound = windowsJobWrapperScript("C:\\Git\\cmd\\git.exe", ["rev-parse", "HEAD"], "C:\\x y\\checkout", true, [
-    { path: "C:\\x y\\checkout", dev: "7", ino: "9" },
-    { path: "C:\\x y\\checkout\\.git", dev: "7", ino: "10" },
-  ]);
-  assert.equal(bound.match(/\[PiReviewCloneJob\]::Pin\(/gu)?.length, 2);
-  assert.ok(bound.lastIndexOf("[PiReviewCloneJob]::Pin(") < bound.indexOf("[System.Diagnostics.Process]::Start"));
-  assert.equal(bound.includes("C:\\x y"), false);
+  const both = [...pins, { path: path + "\\.git", dev: "7", ino: "10" }];
+  const verify = windowsJobInvocation(file, ["rev-parse", "HEAD"], path, true, both);
+  assert.ok(verify);
+  assert.deepEqual(verify.args, clone.args);
+  assert.deepEqual(JSON.parse(verify.input), { file, cwd: path, capture: true, pins: both, commandLine: "rev-parse HEAD" });
+  assert.equal(windowsJobInvocation(file, ["x".repeat(524289)], cwd, true, []), undefined);
+  const redirect = script.indexOf("$psi.RedirectStandardOutput = $r.capture");
+  const pump = script.indexOf("$pump = $child.StandardOutput.BaseStream.CopyToAsync($out)");
+  const waitGit = script.indexOf("$child.WaitForExit()");
+  const drain = script.indexOf(`$pump.Wait(${WINDOWS_CAPTURE_DRAIN_MS})`);
+  assert.ok(redirect > 0 && redirect < start && pump > start && waitGit > pump && drain > waitGit);
+  assert.ok(script.indexOf("if (-not $drained) { exit 250 }") > drain);
+  assert.doesNotMatch(script, /BaseStream\.CopyTo\(|Out-String|Write-Output|StandardOutput\.ReadToEnd/u);
   // Intermediate components are pinned without FILE_LIST_DIRECTORY (1048704); only the leaf lists.
-  assert.match(bound, /static IntPtr Through\(string path\) \{ return Keep\(CreateFileW\(Ext\(path\),1048704,3,/u);
-  assert.match(bound, /h = k == parts\.Length - 1 && list \? Open\(prefix\) : Through\(prefix\)/u);
+  assert.match(script, /static IntPtr Through\(string path\) \{ return Keep\(CreateFileW\(Ext\(path\),1048704,3,/u);
+  assert.match(script, /h = k == parts\.Length - 1 && list \? Open\(prefix\) : Through\(prefix\)/u);
   assert.ok(WINDOWS_CAPTURE_DRAIN_MS > 0 && WINDOWS_CAPTURE_DRAIN_MS <= 5_000);
 });
 

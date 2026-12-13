@@ -1526,7 +1526,7 @@ test("a lost authorization aborts an in-progress checkout without waiting for Gi
   }
 });
 
-test("New Session clones over HTTPS with host Git and launches at the checkout root", { timeout: process.platform === "win32" ? 150_000 : 60_000 }, async () => {
+test("New Session clones over HTTPS with host Git and launches at the checkout root", { timeout: process.platform === "win32" ? 240_000 : 60_000 }, async t => {
   const harness = makeNativeHarness("https-clone");
   const savedEnv = { ...process.env };
   let server: import("node:https").Server | undefined;
@@ -1600,6 +1600,27 @@ test("New Session clones over HTTPS with host Git and launches at the checkout r
       assert.equal(readFileSync(join(workspace, "message"), "utf8"), "verified checkout");
     }
     assert.equal(harness.spawned.length, 3);
+
+    // Invalidate the published checkout during cleanup. The real owner
+    // must report a broken checkout and leave its files for inspection.
+    const broken = join(harness.root, "clone destination", "broken");
+    let removed = false;
+    t.mock.method(workspaceClone, "prepareWorkspaceClone", (path: string,
+      creation: Parameters<typeof workspaceClone.prepareWorkspaceClone>[1], signal: AbortSignal) =>
+      workspaceClone.prepareWorkspaceCloneWithOptions(path, creation, signal, {
+        onPublishStep(step) {
+          if (step === "before-cleanup") {
+            rmSync(join(path, ".git", "HEAD"));
+            removed = true;
+          }
+        },
+      }));
+    const id = await harness.manager.create({ workspace: broken, createWorkspace: { clone: { url } } });
+    assert.ok(removed);
+    assert.equal(viewOf(harness.manager, id).cloneFailure, "checkout");
+    assert.equal(harness.spawned.length, 3, "no fourth session launched");
+    assert.equal(readFileSync(join(broken, "message"), "utf8"), "verified checkout");
+    assert.equal(existsSync(join(broken, ".git", "HEAD")), false);
   } finally {
     for (const k of Object.keys(process.env)) if (!(k in savedEnv)) delete process.env[k];
     Object.assign(process.env, savedEnv);

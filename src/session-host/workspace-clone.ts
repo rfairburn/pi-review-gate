@@ -72,8 +72,8 @@
  *   `.pi-clone-<16 hex>` (Windows: `.pi-clone-<UUID>`) sibling of the
  *   destination for the owner to inspect.
  *   Parents and anything at the destination are always left alone.
- * - The published directory's identity (device/inode, and its `.git`) is
- *   verified after publication and again on demand through `stillCurrent()`.
+ * - The published root, .git directory and critical metadata are checked
+ *   through final verification and again before spawn via stillCurrent().
  *
  * Git contract:
  * - Git is an ABSOLUTE native executable resolved once per request from the
@@ -515,17 +515,6 @@ const WINDOWS_SKELETON_CLASS = windowsCloneClass(WINDOWS_NAMES_MEMBER);
 /** Bounded drain of captured output after Git exited (Windows wrapper). */
 export const WINDOWS_CAPTURE_DRAIN_MS = 2_000;
 
-function base64Utf8(text: string): string {
-  return Buffer.from(text, "utf8").toString("base64");
-}
-
-/**
- * Windows PowerShell wrapper script: put THIS process in a fresh kill-on-close
- * job before anything else starts, then run the exact executable with the
- * exact pre-quoted command line and propagate its exit code. Every
- * caller-derived value travels base64-encoded, never as PowerShell syntax.
- * Reserved exits 251-253 are setup failures (nothing, or nothing owned, ran).
- */
 /** A staging directory the Windows wrapper pins before Git starts. */
 export interface WindowsPin {
   readonly path: string;
@@ -533,35 +522,27 @@ export interface WindowsPin {
   readonly ino: string;
 }
 
-export function windowsJobWrapperScript(
-  file: string,
-  args: readonly string[],
-  cwd: string,
-  capture = false,
-  pin?: WindowsPin | readonly WindowsPin[],
-): string {
-  const pins: readonly WindowsPin[] = pin === undefined ? [] : "path" in pin ? [pin as WindowsPin] : pin as readonly WindowsPin[];
-  const commandLine = args.map(quoteWindowsArgument).join(" ");
-  const decode = (value: string): string => `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${base64Utf8(value)}'))`;
+// Keep every caller-derived value out of the encoded PowerShell command.
+// The parent supplies one bounded UTF-8 JSON document on a private pipe.
+// Reserved exits 251-253 are wrapper setup failures.
+function windowsJobWrapperScript(): string {
   return [
     "$ErrorActionPreference = 'Stop'",
     `try { Add-Type -TypeDefinition '${WINDOWS_JOB_CLASS}' } catch { exit 251 }`,
     "if (-not [PiReviewCloneJob]::Own()) { exit 252 }",
-    // A bound invocation: every component of each pinned path is held open
-    // without delete sharing (none can be renamed, replaced, or removed until
-    // this wrapper exits, after Git), and only then is each leaf's identity
-    // proven; a refusal starts nothing.
-    ...pins.map((each) =>
-      `if (-not [PiReviewCloneJob]::Pin(${decode(each.path)}, ${decode(each.dev)}, ${decode(each.ino)})) { exit ${LAUNCH_REFUSED} }`),
+    "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false, $true)",
+    "$r = [Console]::In.ReadToEnd() | ConvertFrom-Json",
+    // Every component is held without delete sharing through Git's exit.
+    "foreach ($pin in $r.pins) {",
+    `  if (-not [PiReviewCloneJob]::Pin([string]$pin.path, [string]$pin.dev, [string]$pin.ino)) { exit ${LAUNCH_REFUSED} }`,
+    "}",
     "$psi = New-Object System.Diagnostics.ProcessStartInfo",
-    `$psi.FileName = ${decode(file)}`,
-    `$psi.Arguments = ${decode(commandLine)}`,
-    `$psi.WorkingDirectory = ${decode(cwd)}`,
+    "$psi.FileName = [string]$r.file",
+    "$psi.Arguments = [string]$r.commandLine",
+    "$psi.WorkingDirectory = [string]$r.cwd",
     "$psi.UseShellExecute = $false",
     "$psi.CreateNoWindow = $true",
-    // Captured output is forwarded as raw bytes (never re-encoded), so NUL
-    // delimited listings survive intact.
-    ...(capture ? ["$psi.RedirectStandardOutput = $true"] : []),
+    "$psi.RedirectStandardOutput = $r.capture",
     "try { $child = [System.Diagnostics.Process]::Start($psi) } catch { exit 253 }",
     // The pump runs asynchronously, so the wait below is on Git itself, never
     // on the pipe: a descendant that keeps Git's stdout open cannot hold the
@@ -569,23 +550,29 @@ export function windowsJobWrapperScript(
     // remaining output is drained for a bounded time; an undrained pipe (a
     // retained writer) is reserved exit 250, a failure. Either way the wrapper
     // then exits, which closes the kill-on-close job and kills the writer.
-    ...(capture ? ["$out = [Console]::OpenStandardOutput()", "$pump = $child.StandardOutput.BaseStream.CopyToAsync($out)"] : []),
+    "if ($r.capture) {",
+    "  $out = [Console]::OpenStandardOutput()",
+    "  $pump = $child.StandardOutput.BaseStream.CopyToAsync($out)",
+    "}",
     "$child.WaitForExit()",
-    ...(capture
-      ? [
-        `try { $drained = $pump.Wait(${WINDOWS_CAPTURE_DRAIN_MS}) } catch { exit 250 }`,
-        "if (-not $drained) { exit 250 }",
-        "$out.Flush()",
-      ]
-      : []),
+    "if ($r.capture) {",
+    `  try { $drained = $pump.Wait(${WINDOWS_CAPTURE_DRAIN_MS}) } catch { exit 250 }`,
+    "  if (-not $drained) { exit 250 }",
+    "  $out.Flush()",
+    "}",
     "exit $child.ExitCode",
   ].join("\n");
 }
 
-function windowsJobWrapperArgs(file: string, args: readonly string[], cwd: string, capture: boolean,
-  pin?: WindowsPin | readonly WindowsPin[]): string[] {
-  const encoded = Buffer.from(windowsJobWrapperScript(file, args, cwd, capture, pin), "utf16le").toString("base64");
-  return ["-NoLogo", "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded];
+/** Build the exact invocation, including up to two pins (checkout and .git). @internal */
+export function windowsJobInvocation(file: string, args: readonly string[], cwd: string, capture: boolean,
+  pins: readonly WindowsPin[]): { args: string[]; input: string } | undefined {
+  const commandLine = args.map(quoteWindowsArgument).join(" ");
+  const input = JSON.stringify({ file, commandLine, cwd, capture, pins });
+  // Allow for multiple UTF-8 copies of extended-length Windows paths.
+  if (pins.length > 2 || Buffer.byteLength(input, "utf8") > 512 * 1024) return undefined;
+  const encoded = Buffer.from(windowsJobWrapperScript(), "utf16le").toString("base64");
+  return { args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], input };
 }
 
 // ── Implementation ───────────────────────────────────────────────────────────
@@ -1252,10 +1239,11 @@ function runProcess(
  * `cwd`.
  */
 function runGit(context: RunContext, cwd: string, args: readonly string[], capture = true,
-  pin?: WindowsPin | readonly WindowsPin[]): Promise<ProcessOutcome> {
+  pins: readonly WindowsPin[] = []): Promise<ProcessOutcome> {
   if (context.powershell !== undefined) {
-    return runProcess(context, context.powershell,
-      windowsJobWrapperArgs(context.gitExecutable, args, cwd, capture, pin), dirname(context.gitExecutable), capture);
+    const job = windowsJobInvocation(context.gitExecutable, args, cwd, capture, pins);
+    if (job === undefined) return Promise.resolve({ kind: "spawn-failed" });
+    return runProcess(context, context.powershell, job.args, dirname(context.gitExecutable), capture, undefined, job.input);
   }
   return runProcess(context, context.gitExecutable, args, cwd, capture);
 }
@@ -1324,7 +1312,7 @@ async function runStagedGit(
   if (context.powershell !== undefined || process.platform === "win32") {
     const gitDirEnv = withGitDir ? { ...context.env, GIT_DIR: join(staging.path, ".git") } : context.env;
     const pin: WindowsPin = { path: staging.path, dev: String(staging.identity.dev), ino: String(staging.identity.ino) };
-    const outcome = await runGit({ ...context, env: gitDirEnv }, dirname(context.gitExecutable), build(staging.path), capture, pin);
+    const outcome = await runGit({ ...context, env: gitDirEnv }, dirname(context.gitExecutable), build(staging.path), capture, [pin]);
     return outcome.kind === "exit" && outcome.code === LAUNCH_REFUSED ? "destination" : outcome;
   }
   // Relative to the proven working directory: the staging directory's own `.git`.
@@ -1485,6 +1473,26 @@ function pathHasIdentity(path: string, expected: Identity): boolean {
   } catch {
     return false;
   }
+}
+
+// Carry the metadata observed before final Git verification through the
+// manager's last synchronous launch check. A directory identity alone does
+// not detect removal, substitution or in-place changes to its files.
+function checkoutMetadata(path: string, unborn: boolean): string | undefined {
+  const stamps: string[] = [];
+  for (const name of ["HEAD", "index", "config", "packed-refs"]) {
+    try {
+      const file = lstatSync(join(path, ".git", name), { bigint: true });
+      if (!file.isFile() || file.isSymbolicLink()) return undefined;
+      stamps.push([file.dev, file.ino, file.size, file.ctimeNs, file.mtimeNs].join(":"));
+    } catch (error) {
+      // A valid empty clone need not have an index. Git need not pack refs.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT"
+        || !(name === "packed-refs" || (name === "index" && unborn))) return undefined;
+      stamps.push("absent");
+    }
+  }
+  return stamps.join("/");
 }
 
 interface VerifiedCheckout {
@@ -2819,7 +2827,7 @@ async function prepare(
     if (typeof published === "string") return failed(published);
     hooks.onStep?.("published");
     const { root: identity, git: gitDirIdentity } = published;
-    const stillCurrent = (): boolean => {
+    const sameRoot = (): boolean => {
       try {
         return isRealDirectory(destination, identity) !== undefined
           && isRealDirectory(join(destination, ".git"), gitDirIdentity) !== undefined
@@ -2828,28 +2836,28 @@ async function prepare(
         return false;
       }
     };
-    // Published: whatever happens now, the destination is left alone.
-    if (!stillCurrent()) return failed("destination");
-    // Verify again where the checkout will actually launch, under the same
-    // budget: the published root, its pinned `.git`, and the same HEAD state.
-    const final = await verifyCheckout(context, { path: destination, identity }, branch, hooks, gitDirIdentity);
-    if (signal.aborted) return failed("cancelled");
-    if (performance.now() >= context.deadline) return failed("timeout");
-    if (!stillCurrent()) return failed("destination");
-    if (typeof final === "string") return failed(final);
-    if (final.headRef !== verified.headRef || final.headCommit !== verified.headCommit) return failed("checkout");
-    // The optional empty-staging cleanup runs BEFORE the final deadline and
-    // cancellation checks: it can never delay an already selected success.
+    // Cleanup can await a Windows helper. Finish it before verifying the
+    // published checkout, with no further await between verification and return.
     hooks.onStep?.("before-cleanup");
     cleaned = true;
     await removeEmptyStaging(staging);
     if (signal.aborted) return failed("cancelled");
     if (performance.now() >= context.deadline) return failed("timeout");
-    const current = stillCurrent();
+    if (!sameRoot()) return failed("destination");
+    const unborn = verified.headCommit === undefined;
+    const metadata = checkoutMetadata(destination, unborn);
+    if (metadata === undefined) return failed("checkout");
+    const stillCurrent = (): boolean => sameRoot() && checkoutMetadata(destination, unborn) === metadata;
+    const final = await verifyCheckout(context, { path: destination, identity }, branch, hooks, gitDirIdentity);
+    if (signal.aborted) return failed("cancelled");
+    if (performance.now() >= context.deadline) return failed("timeout");
+    if (!sameRoot()) return failed("destination");
+    if (typeof final === "string") return failed(final);
+    if (final.headRef !== verified.headRef || final.headCommit !== verified.headCommit
+      || checkoutMetadata(destination, unborn) !== metadata) return failed("checkout");
     // Slow filesystem reads above never turn an expired request into success.
     if (signal.aborted) return failed("cancelled");
     if (performance.now() >= context.deadline) return failed("timeout");
-    if (!current) return failed("destination");
     return Object.freeze({ ok: true as const, workspace: destination, stillCurrent });
   } finally {
     // Failure paths: the same optional cleanup, still bounded by the

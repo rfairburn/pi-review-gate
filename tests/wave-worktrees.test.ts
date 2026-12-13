@@ -495,9 +495,10 @@ test("worktrees — nested requested cwd is preserved", async () => {
 
     const worker = await createWorkerWorktree(capture, "task-nested");
 
-    // Effective cwd should be under the worktree root with the relative path.
-    assert.ok(worker.effectiveCwd.startsWith(worker.worktreeRoot));
-    assert.ok(worker.effectiveCwd.endsWith("src/lib"));
+    // Effective cwd is the native join of the worktree root and the
+    // relative path: strict equality pins the root prefix and the nested
+    // suffix together on every platform, with no separator normalization.
+    assert.equal(worker.effectiveCwd, join(worker.worktreeRoot, "src", "lib"));
 
     // The effective cwd directory should exist (created by createWorkerWorktree).
     const { stat } = await import("node:fs/promises");

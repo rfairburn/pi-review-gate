@@ -12491,6 +12491,7 @@ export class SidebarController {
       // keyboard (#857 review).
       this.focusNewForm("cloneUrl");
     } else if (was === "clone") {
+      this.commitCloneDrafts();
       this.disposeCloneFields();
       this.newFormActiveSlot = "workspace";
       if (now === "directory") this.formCloneWorkspaceFocused = false;

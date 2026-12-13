@@ -928,6 +928,20 @@ test("a settled Local clone between paste chunks forwards nothing to the newly f
 // Pointer: only the drawn row, its drawn state, and its drawn geometry.
 // ---------------------------------------------------------------------------
 
+for (const branch of [undefined, "topic"]) {
+  test(`clicking Clone off before redraw preserves the last ${branch ? "branch" : "URL"} edit`, () => {
+    const harness = localClone(REPO_URL, branch);
+    const row = cloneRow(paneTexts(harness));
+    const shown = harness.controller.captureMousePresentation();
+    harness.send("X");
+    assert.equal(shown.activateFormCloneWorkspaceAt?.(4, row, COLS, ROWS), true);
+    const offRow = cloneRow(paneTexts(harness));
+    assert.equal(harness.controller.captureMousePresentation().activateFormCloneWorkspaceAt?.(4, offRow, COLS, ROWS), true);
+    const clone = branch ? { url: REPO_URL, branch: branch + "X" } : { url: REPO_URL + "X" };
+    assert.deepEqual(witnessedClone(harness), { clone });
+  });
+}
+
 test("a press on the drawn clone box toggles exactly the drawn state; anything else refuses", () => {
   const harness = newForm({ cloneWorkspaceSupported: true });
   const row = cloneRow(paneTexts(harness));

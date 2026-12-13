@@ -249,6 +249,7 @@ import {
   nativeClaudeAttachRouteArgv,
   resolveNativeClaudeAttachRouteCarrier,
 } from "./native-claude-attach-route-carrier";
+import { isPrivatePosixClaudeAttachStateRoot } from "./native-claude-attach-routing-store";
 import {
   NATIVE_MCP_BOOTSTRAP_FILE_NAME as BOOTSTRAP_FILE_NAME,
   NATIVE_MCP_RELAY_BOOTSTRAP_FLAG,
@@ -536,6 +537,14 @@ export interface NativeMcpLaunchPreparationInput {
    * falls back. Its access control is never read.
    */
   readonly artifactParent?: string;
+  /**
+   * #1045: the product-owned session-host state root a routed POSIX Claude
+   * launch stages into. Unlike a generic parent it must itself be private and
+   * owned by this user (the attach store's state-root proof); its
+   * operator-managed ancestors are only walked, so a group-writable `~/.pi`
+   * stays accepted. A non-private root declines before anything is staged.
+   */
+  readonly posixClaudeStateRoot?: string;
   /**
    * Test seam only: called at fixed staging points so a test can inject a
    * failure (by throwing). Production passes nothing.
@@ -1641,8 +1650,12 @@ export async function prepareNativeMcpLaunch(
   // created and no fallback proof is attempted.
   const protection = windows === undefined ? undefined : windowsArtifactProtection(windows);
   if (windows !== undefined && protection === undefined) return unavailable(backend, "artifact-path-unprotected");
+  if (windows === undefined && input.posixClaudeStateRoot !== undefined
+    && !isPrivatePosixClaudeAttachStateRoot(input.posixClaudeStateRoot)) {
+    return unavailable(backend, "artifact-path-unprotected");
+  }
   const parent = windows === undefined
-    ? protectedArtifactParent(input.artifactParent ?? tmpdir())
+    ? protectedArtifactParent(input.posixClaudeStateRoot ?? input.artifactParent ?? tmpdir())
     : input.artifactParent !== undefined
       ? windowsArtifactParent(input.artifactParent)
       // Always resolved on Windows; an empty stand-in could only decline.

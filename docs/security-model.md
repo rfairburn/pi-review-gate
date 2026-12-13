@@ -297,6 +297,24 @@ configuration by file path; it does not try to restore the ancestor guarantee
 by other means. Sandbox principals are not inherently trusted. This policy does
 not change the separate Network identity or pairing protections.
 
+### POSIX group-writable ancestors (umask 0002)
+
+The same boundary applies on Linux and macOS. A modern Ubuntu default install
+uses umask `0002`, so `~/.pi` and `~/.pi/agent` are typically `0775`. Group
+write on a directory outside Review Gate's control is the operator's choice and
+is never a reason to refuse, much as ssh accepts a private `~/.ssh` under a
+group-writable home. The native MCP relay's path check therefore refuses an
+ancestor only when it is world-writable and not sticky (unless a private
+ancestor above it shields the path). It still requires every component to be a
+real directory owned by root or the current user, and it still requires the
+directories and files Review Gate creates for its own credentials, such as the
+session-host state directory, the launch artifact root, and the bootstrap file,
+to be private and owned by the current user.
+
+This accepts the same residual risk as the Windows policy above: a group
+member who can rename entries in a group-writable ancestor could redirect an
+artifact path, even though the artifact itself is private.
+
 ### Session-host peer network (optional)
 
 The optional `pi-review-sessions` host can expose a **Network** sidebar for

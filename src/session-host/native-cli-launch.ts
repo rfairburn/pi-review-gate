@@ -4080,7 +4080,10 @@ export function createNativeCliLauncher(
           env,
           ownedCodexBackend: ownedFacts !== undefined,
           serverName: mcpServerName,
-          ...(routeArtifactParent === undefined ? {} : { artifactParent: routeArtifactParent }),
+          // #1045: on POSIX the routed state root is product-owned and must itself be
+          // private; Windows keeps its existing artifact-parent handling unchanged.
+          ...(routeArtifactParent === undefined ? {}
+            : platform === "win32" ? { artifactParent: routeArtifactParent } : { posixClaudeStateRoot: routeArtifactParent }),
           ...routeLaneStaging,
         });
       } catch (error) {

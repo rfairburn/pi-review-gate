@@ -555,6 +555,8 @@ test("launcher helper first launch creates a private zero-model default config i
   const piSettings = join(fixture.home, ".pi", "settings.json");
   await mkdir(join(fixture.home, ".pi"), { recursive: true });
   await writeFile(piSettings, '{"pi":"owns this"}\n', "utf8");
+  // Captured, not assumed: the umask decides it (0775 under the Ubuntu default 0002, #1045).
+  const preExistingPiMode = isWindows ? undefined : await posixMode(join(fixture.home, ".pi"));
 
   // An inherited PI_REVIEW_GATE_CONFIG must not redirect the first launch:
   // sanitization still applies, and initialization targets the default path.
@@ -580,7 +582,7 @@ test("launcher helper first launch creates a private zero-model default config i
     assert.equal(await posixMode(fixture.agentDir), 0o700, "new agent directory must be private (0700)");
     // A pre-existing .pi (Pi's own directory, created by the fixture) keeps its
     // mode: initialization only creates missing levels and never re-chmods.
-    assert.equal(await posixMode(join(fixture.home, ".pi")), 0o755);
+    assert.equal(await posixMode(join(fixture.home, ".pi")), preExistingPiMode);
   }
   await assertNoTempLitter(fixture.agentDir);
 });

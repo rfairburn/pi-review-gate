@@ -1643,6 +1643,15 @@ function verifiedStateRootIdentity(path: unknown, win: StorageBackend): FileIden
 }
 
 /**
+ * #1045: the POSIX state-root proof alone (owner-private, canonical, real
+ * directory), without creating or reading a route. It checks only this
+ * product-owned directory, never its operator-managed ancestors.
+ */
+export function isPrivatePosixClaudeAttachStateRoot(path: string): boolean {
+  return verifiedStateRootIdentity(path, undefined) !== undefined;
+}
+
+/**
  * The Windows file-shape authority (the DACL is proven separately): an ordinary
  * regular file, never a symlink, junction, or other reparse object as Node
  * reports it, reachable under exactly one name. NTFS hard links share one

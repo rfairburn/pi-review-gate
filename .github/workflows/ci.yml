@@ -315,8 +315,13 @@ jobs:
         #   reporter keeps writing stdout. Unmatched start lines identify files
         #   with no observed completion, not proof their processes remain alive.
         #   Local commands in package.json are unchanged.
+        # The suite runs under umask 0002, the default on a modern Ubuntu install
+        # (#1045): hosted runners default to 0022, which hid a refusal of
+        # group-writable ancestors such as a 0775 ~/.pi.
         timeout-minutes: 25
-        run: node --test --test-concurrency=4 --test-timeout=300000 --test-reporter=spec --test-reporter=./scripts/ci/test-file-progress.cjs --test-reporter-destination=stdout --test-reporter-destination=stderr dist-test/tests/*.test.js
+        run: |
+          umask 0002
+          node --test --test-concurrency=4 --test-timeout=300000 --test-reporter=spec --test-reporter=./scripts/ci/test-file-progress.cjs --test-reporter-destination=stdout --test-reporter-destination=stderr dist-test/tests/*.test.js
 
   windows-launcher:
     # Native Windows coverage for the .cmd entry point and its Node helper

@@ -1292,8 +1292,8 @@ test("missing or relative relay entry points and unusable or unprotected artifac
   });
 });
 
-test("a group/other-writable artifact parent is declined with nothing left behind", { skip: POSIX_ONLY }, async () => {
-  // A parent another local user could rename entries in (group/other-writable,
+test("an other-writable artifact parent is declined with nothing left behind", { skip: POSIX_ONLY }, async () => {
+  // A parent another local user could rename entries in (other-writable,
   // not sticky, not shielded by a private ancestor) is refused before the token
   // is ever written, exactly as the relay would refuse it. POSIX mode bits only:
   // Windows has no `chmod 0777` equivalent; its unprotected-parent refusals
@@ -1304,6 +1304,37 @@ test("a group/other-writable artifact parent is declined with nothing left behin
     await chmod(open, 0o777);
     unavailable(await prepareNativeMcpLaunch(input("claude", [], { artifactParent: open })), "artifact-path-unprotected");
     assert.deepEqual(readdirSync(open), [], "the rejected root was removed");
+  }, 0o755);
+});
+
+test("routed POSIX MCP requires a private state root but accepts a group-writable ancestor (#1045)", { skip: POSIX_ONLY }, async () => {
+  // The live shape: `~/.pi/agent` is 0775 under a umask of 0002 while the
+  // session-host state directory inside it is 0700. The 0o755 fixture selects
+  // the UNSHIELDED base (no private ancestor), so the positive case fails under
+  // the old group-write ancestor refusal. A product-owned state root that is
+  // not private must still decline, before anything is staged.
+  await fixture(async (root) => {
+    const agent = join(root, "agent");
+    await mkdir(agent);
+    await chmod(agent, 0o775);
+    const state = join(agent, "session-host");
+    await mkdir(state);
+    await chmod(state, 0o700);
+    const outcome = prepared(await prepareNativeMcpLaunch(input("claude", [], { posixClaudeStateRoot: realpathSync(state) })));
+    try {
+      assert.ok(outcome.lease.root.startsWith(`${realpathSync(state)}${sep}`));
+      assert.equal(readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease)).ok, true, "the relay accepts the staged bootstrap");
+    } finally {
+      await outcome.lease.cleanup();
+    }
+    assert.deepEqual(readdirSync(state), [], "nothing was left in the state directory");
+
+    await chmod(state, 0o775);
+    unavailable(await prepareNativeMcpLaunch(input("claude", [], {
+      posixClaudeStateRoot: realpathSync(state),
+      stagingProbe: () => assert.fail("a non-private state root must not be staged into"),
+    })), "artifact-path-unprotected");
+    assert.deepEqual(readdirSync(state), [], "a declined state root is left untouched");
   }, 0o755);
 });
 
@@ -2069,7 +2100,7 @@ test("a failure at any staging point rolls back every created entry, and an unpr
   }, 0o700, acl);
 });
 
-test("a group/other-writable parent is rejected before any staging point is reached", { skip: POSIX_ONLY }, async () => {
+test("a world-writable, non-sticky parent is rejected before any staging point is reached", { skip: POSIX_ONLY }, async () => {
   // POSIX mode bits only; Windows unprotected parents are refused by the real
   // policy in the relay-entry/parent test above.
   await fixture(async (root) => {

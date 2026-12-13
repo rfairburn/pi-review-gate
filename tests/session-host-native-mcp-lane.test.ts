@@ -1396,7 +1396,7 @@ test("#912 a marked MCP launch whose route cannot be read dials nothing and forw
   await broker.dispose();
 });
 
-test("the socket-path walk trusts only paths no other local user can replace", () => {
+test("the socket-path walk accepts group-writable ancestors but requires a private socket directory", () => {
   const me = 1000n;
   type Entry = { uid: bigint; mode: number; kind: "dir" | "socket" | "symlink" };
   // The walk is host-generic: it demands a normalized absolute path, then walks
@@ -1445,7 +1445,13 @@ test("the socket-path walk trusts only paths no other local user can replace", (
   assert.equal(check(writableAncestor), false, "a world-writable ancestor makes the path replaceable");
   const groupWritable = base();
   groupWritable[A] = { uid: me, mode: 0o775, kind: "dir" };
-  assert.equal(check(groupWritable), false, "group write on a non-sticky parent is refused too");
+  assert.equal(check(groupWritable), true, "group write on an ancestor (umask 0002) is the operator's choice (#1045)");
+  const groupWritableRoot = base();
+  groupWritableRoot[SRV] = { uid: 0n, mode: 0o775, kind: "dir" };
+  assert.equal(check(groupWritableRoot), true, "a group-writable root-owned ancestor is accepted too");
+  const groupWritableLeafDir = base();
+  groupWritableLeafDir[B] = { uid: me, mode: 0o770, kind: "dir" };
+  assert.equal(check(groupWritableLeafDir), false, "the socket's own directory must still be private");
 
   const sticky = base();
   sticky[SRV] = { uid: 0n, mode: 0o1777, kind: "dir" };

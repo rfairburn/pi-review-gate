@@ -2041,17 +2041,17 @@ function state(entry: GitCheckpointUntrackedEntry): ReviewCheckpointState {
     : { kind: "symlink", mode: entry.mode, target: entry.target };
 }
 /**
- * Git-side equality merges raw untracked `lstat` modes with Git's normalized
- * tracked modes, so it compares modes the way Git records them (#1045): a
- * regular file by its owner-executable bit (100644 vs 100755), a symlink not
- * at all. Otherwise an untracked 0664 file (umask 0002) that is then committed
- * as 100644 would show as a phantom change.
+ * #1045: equality ACROSS a tracking transition only, where one side is a raw
+ * untracked `lstat` snapshot and the other Git's normalized tracked entry. It
+ * compares modes the way Git records them: a regular file by its
+ * owner-executable bit (100644 vs 100755), a symlink by target alone.
+ * Otherwise an untracked 0664 file (umask 0002) later committed as 100644
+ * would show as a phantom change. Entries that stay on one side keep the
+ * underlying comparison's exact modes.
  */
-function sameGitMode(old: ReviewCheckpointState, next: ReviewCheckpointState): boolean {
-  return old.kind === "symlink" || (old.mode & 0o100) === (next.mode & 0o100);
-}
-function sameState(old: ReviewCheckpointState | undefined, next: ReviewCheckpointState | undefined): boolean {
-  if (!old || !next || old.kind !== next.kind || !sameGitMode(old, next)) return false;
+function sameAcrossTrackingBoundary(old: ReviewCheckpointState | undefined, next: ReviewCheckpointState | undefined): boolean {
+  if (!old || !next || old.kind !== next.kind) return false;
+  if (old.kind === "file" && (old.mode & 0o100) !== (next.mode & 0o100)) return false;
   if (old.kind === "file") return Buffer.isBuffer(old.bytes) && Buffer.isBuffer(next.bytes) && old.bytes.equals(next.bytes);
   return typeof old.target === "string" && old.target === next.target;
 }
@@ -2064,7 +2064,7 @@ export async function compareReviewCheckpoints(root: string, before: ReviewCheck
     const compared = await compareGitCheckpoints(checkpointRoot, before.checkpoint, after.checkpoint, gitOptions(options), true);
     if (compared.status !== "ok") return compared;
     // Tracked symlinks are Git blobs, not necessarily UTF-8 text. Refuse a
-    // lossy decode before sameState can collapse distinct targets to U+FFFD.
+    // lossy decode before equality can collapse distinct targets to U+FFFD.
     for (const item of compared.value.trackedChanges) {
       for (const [kind, bytes] of [[item.oldKind, item.oldBytes], [item.newKind, item.newBytes]] as const) {
         if (kind === "symlink" && (!bytes || !Buffer.from(bytes.toString("utf8"), "utf8").equals(bytes)))
@@ -2079,9 +2079,13 @@ export async function compareReviewCheckpoints(root: string, before: ReviewCheck
       const existing = merged.get(item.path);
       const old = item.old && { kind: item.old.kind, mode: item.old.mode, bytes: item.old.content, target: item.old.target };
       const next = item.new && { kind: item.new.kind, mode: item.new.mode, bytes: item.new.content, target: item.new.target };
-      merged.set(item.path, { path: item.path, old: old ?? existing?.old, new: next ?? existing?.new });
+      const combined = { path: item.path, old: old ?? existing?.old, new: next ?? existing?.new };
+      const crossesTrackingBoundary = (old !== undefined && existing?.new !== undefined)
+        || (next !== undefined && existing?.old !== undefined);
+      if (crossesTrackingBoundary && sameAcrossTrackingBoundary(combined.old, combined.new)) merged.delete(item.path);
+      else merged.set(item.path, combined);
     }
-    return { status: "ok", value: { changes: [...merged.values()].filter((item) => !sameState(item.old, item.new)).sort((a, b) => a.path.localeCompare(b.path)) } };
+    return { status: "ok", value: { changes: [...merged.values()].sort((a, b) => a.path.localeCompare(b.path)) } };
   }
   if (before.kind !== "raw" || after.kind !== "raw") return fail("mixed Git/raw checkpoints cannot be compared");
   const a = await loadReviewCheckpoint(root, before, options);

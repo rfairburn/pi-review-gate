@@ -22,11 +22,11 @@
  * worker-role marker is present. It then reads the bootstrap exactly once,
  * and only when:
  *
- * - the path is absolute and canonical, its parent is a real directory
- *   private to this user, and no component from `/` down to that parent can
- *   be replaced by another local user (the same walk as the broker socket
- *   check, {@link isProtectedNativeMcpSocketPath}), so the pathname cannot be
- *   swapped between validation, open, and unlink;
+ * - the path is absolute and canonical and passes the same directory walk as
+ *   the broker socket check ({@link isProtectedNativeMcpSocketPath}), ending
+ *   in a parent that is a real directory private to this user. The walk
+ *   accepts the risk of replacement through group-writable operator-managed
+ *   ancestors (#1045);
  * - the file is a regular file (never a symlink, FIFO, or device), has a
  *   single link, is owned by this user with no group/other bits (POSIX), is
  *   non-empty and at most {@link MAX_NATIVE_MCP_BOOTSTRAP_BYTES}, is opened
@@ -75,8 +75,8 @@
  *
  * Endpoint trust. The hello carries the token in the relay's first write, so
  * on POSIX the relay first verifies (see {@link isProtectedNativeMcpSocketPath})
- * that no other local user could have replaced any component of the socket
- * path, and otherwise refuses (`unprotected`) without connecting. On Windows
+ * that the socket path passes its filesystem checks, and otherwise refuses
+ * (`unprotected`) without connecting. On Windows
  * the relay dials only the existing broker's generated local named pipe,
  * checked with the protocol's one canonical shape check
  * ({@link isNativeMcpLocalPipeAddress}); anything else (a filesystem path, a
@@ -126,7 +126,7 @@
  * A live registration that is only at its connection bound answers `capacity`,
  * and recovery keeps retrying (at the capped delay) instead of counting that
  * toward the burst. An endpoint that currently fails the trust check
- * (`unprotected`: a socket path another local user could replace, or on
+ * (`unprotected`: a socket path that fails the POSIX path check, or on
  * Windows anything but the broker's local pipe) is scheduled the same way:
  * nothing is dialed and no credential is sent, but the check is re-run at the
  * capped backoff, so a path whose protection is restored is picked up again
@@ -454,9 +454,9 @@ type ProvenLaunchFile =
 /**
  * The POSIX proof shared by the bootstrap reader and (#911) the Codex startup
  * catalog reader, for an already bounded absolute path: before the first file
- * lookup, every directory component must be a real, root/self-owned directory
- * that no other local user can replace, ending in a private parent, so the
- * separate lstat/open lookups that follow all name the same file; the file
+ * lookup, the directory walk ({@link isProtectedNativeMcpSocketPath}) must
+ * accept the path and its private parent (group-writable operator-managed
+ * ancestors are accepted with their replacement risk, #1045); the file
  * must then be a private, single-link, non-empty regular file of at most
  * `maxBytes`.
  */
@@ -1193,8 +1193,8 @@ export class NativeMcpBrokerLane implements NativeMcpRelayLane {
 }
 
 /**
- * `unprotected`: the POSIX socket path could be replaced by another local
- * user, so the hello (which carries the bearer token) was never sent.
+ * `unprotected`: the endpoint failed the platform trust check, so the hello
+ * (which carries the bearer token) was never sent.
  * `capacity` (#911, Claude or Codex continuity bootstraps only): the broker
  * authenticated the hello but its registration is at its concurrent bound, a
  * temporary refusal; on any other bootstrap that frame is a `protocol` error.
@@ -1217,17 +1217,17 @@ export interface NativeMcpSocketPathCheckOptions {
 }
 
 /**
- * True only when no other local user can replace any component of a POSIX
- * broker socket path, so the token-bearing hello can only reach a socket this
- * user (or root) put there. Walking from `/` down to the socket's directory:
+ * True when a POSIX broker socket path passes the checks below. Group write
+ * on operator-managed ancestors is accepted with its replacement risk (#1045).
+ * Walking from `/` down to the socket's directory:
  *
  * - every component must be a real directory (never a symlink), owned by
  *   root or this user;
  * - a component must not sit in a parent that is other-writable unless that
  *   parent is sticky (others cannot rename entries they do not own) or an
  *   ancestor already shields it: once a component owned by this user grants
- *   no group/other permission at all, other users cannot search into it, so
- *   nothing beneath it can be renamed or replaced by them. Group write on an
+ *   no group/other permission at all, other users cannot search through it
+ *   to rename entries below it directly. Group write on an
  *   ancestor is accepted (#1045): directories outside this product's control,
  *   such as `~/.pi` under a umask of 0002, are the operator's to secure, just
  *   as ssh accepts a private `~/.ssh` under a group-writable home;
@@ -1327,8 +1327,8 @@ export interface NativeMcpLaneOpenOptions {
 /**
  * True only when the token-bearing hello may be sent to `socketPath` on
  * `platform`: on Windows, exactly the existing broker's generated local named
- * pipe ({@link isNativeMcpLocalPipeAddress}); on POSIX, a socket path no other
- * local user can replace ({@link isProtectedNativeMcpSocketPath}). Never
+ * pipe ({@link isNativeMcpLocalPipeAddress}); on POSIX, a socket path passing
+ * {@link isProtectedNativeMcpSocketPath}. Never
  * throws.
  */
 export function isExpectedNativeMcpBrokerEndpoint(socketPath: string, platform: NodeJS.Platform = process.platform): boolean {
@@ -1362,8 +1362,8 @@ export function openNativeMcpBrokerLane(
   options: NativeMcpLaneOpenOptions = {},
 ): Promise<NativeMcpLaneOpenResult> {
   // The hello carries the bearer token in its first write, before any broker
-  // reply could prove anything: on POSIX, never connect to a path another
-  // local user could have replaced; on Windows, never dial anything but the
+  // reply could prove anything: on POSIX, require the filesystem path check;
+  // on Windows, never dial anything but the
   // existing broker's generated local named pipe. A continuity bootstrap's
   // absent socket leaf under a verified private parent is temporary
   // unavailability (#911): reported `unreachable`, still with nothing dialed.

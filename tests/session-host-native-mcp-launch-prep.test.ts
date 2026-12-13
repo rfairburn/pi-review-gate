@@ -1307,10 +1307,12 @@ test("an other-writable artifact parent is declined with nothing left behind", {
   }, 0o755);
 });
 
-test("a private state directory under a group-writable ancestor (umask 0002) is prepared (#1045)", { skip: POSIX_ONLY }, async () => {
+test("routed POSIX MCP requires a private state root but accepts a group-writable ancestor (#1045)", { skip: POSIX_ONLY }, async () => {
   // The live shape: `~/.pi/agent` is 0775 under a umask of 0002 while the
-  // session-host state directory inside it is 0700. Group write on an ancestor
-  // outside this product's control is the operator's choice, not a refusal.
+  // session-host state directory inside it is 0700. The 0o755 fixture selects
+  // the UNSHIELDED base (no private ancestor), so the positive case fails under
+  // the old group-write ancestor refusal. A product-owned state root that is
+  // not private must still decline, before anything is staged.
   await fixture(async (root) => {
     const agent = join(root, "agent");
     await mkdir(agent);
@@ -1318,7 +1320,7 @@ test("a private state directory under a group-writable ancestor (umask 0002) is 
     const state = join(agent, "session-host");
     await mkdir(state);
     await chmod(state, 0o700);
-    const outcome = prepared(await prepareNativeMcpLaunch(input("claude", [], { artifactParent: state })));
+    const outcome = prepared(await prepareNativeMcpLaunch(input("claude", [], { posixClaudeStateRoot: realpathSync(state) })));
     try {
       assert.ok(outcome.lease.root.startsWith(`${realpathSync(state)}${sep}`));
       assert.equal(readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease)).ok, true, "the relay accepts the staged bootstrap");
@@ -1326,7 +1328,14 @@ test("a private state directory under a group-writable ancestor (umask 0002) is 
       await outcome.lease.cleanup();
     }
     assert.deepEqual(readdirSync(state), [], "nothing was left in the state directory");
-  }, 0o775);
+
+    await chmod(state, 0o775);
+    unavailable(await prepareNativeMcpLaunch(input("claude", [], {
+      posixClaudeStateRoot: realpathSync(state),
+      stagingProbe: () => assert.fail("a non-private state root must not be staged into"),
+    })), "artifact-path-unprotected");
+    assert.deepEqual(readdirSync(state), [], "a declined state root is left untouched");
+  }, 0o755);
 });
 
 test("cleanup removes only the exact inodes it created and preserves a replaced file or a foreign entry", async () => {

@@ -1590,7 +1590,7 @@ test("compare keeps ignored untracked out and tracked-but-ignored in", async () 
   assert.deepEqual(cmp.value.untrackedChanges, []);
 });
 
-test("review comparison ignores a group-write-only mode difference across commit but keeps an executable-bit change (#1045)", { skip: process.platform === "win32" }, async () => {
+test("review comparison ignores a group-write-only mode difference across commit but keeps executable-bit and untracked permission changes (#1045)", { skip: process.platform === "win32" }, async () => {
   // Independent of the process umask: the untracked files are pinned to 0664
   // (what umask 0002 creates). Git records them as 100644 once committed, so
   // the review must not report the group-write bit as a change; an
@@ -1602,13 +1602,19 @@ test("review comparison ignores a group-write-only mode difference across commit
   await chmod(join(repo, "plain.txt"), 0o664);
   await writeFile(join(repo, "tool.sh"), "#!/bin/sh\n");
   await chmod(join(repo, "tool.sh"), 0o664);
+  // Stays untracked throughout: its exact permission change is real evidence.
+  const privatePath = join(repo, "private.txt");
+  await writeFile(privatePath, "unchanged bytes\n");
+  await chmod(privatePath, 0o600);
   const before = await armGitCheckpoint(repo, "review-mode-before");
   assert.equal(before.status, "ok", JSON.stringify(before));
   if (before.status !== "ok") return;
   assert.equal(before.value.record.untracked.find((entry) => entry.path === "plain.txt")?.mode, 0o100664);
 
   await chmod(join(repo, "tool.sh"), 0o775);
-  await commitAll(repo, "commit both");
+  await chmod(privatePath, 0o664);
+  await git(repo, "add", "--", "plain.txt", "tool.sh");
+  await git(repo, "commit", "-q", "-m", "commit plain and tool");
   const after = await armGitCheckpoint(repo, "review-mode-after");
   assert.equal(after.status, "ok", JSON.stringify(after));
   if (after.status !== "ok") return;
@@ -1617,8 +1623,11 @@ test("review comparison ignores a group-write-only mode difference across commit
     { kind: "git", checkpoint: after.value.descriptor });
   assert.equal(review.status, "ok", JSON.stringify(review));
   if (review.status === "ok") {
-    assert.deepEqual(review.value.changes.map((change) => change.path), ["tool.sh"],
-      "only the executable-bit change is reported; group write alone is not a Git mode change");
+    assert.deepEqual(review.value.changes.map((change) => change.path), ["private.txt", "tool.sh"],
+      "group write alone across the commit is not a Git mode change; the executable bit and an untracked permission change are");
+    const permissionChange = review.value.changes[0];
+    assert.equal(permissionChange?.old?.mode, 0o100600);
+    assert.equal(permissionChange?.new?.mode, 0o100664);
   }
 });
 

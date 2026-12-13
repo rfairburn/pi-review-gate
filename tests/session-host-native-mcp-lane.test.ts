@@ -1396,7 +1396,7 @@ test("#912 a marked MCP launch whose route cannot be read dials nothing and forw
   await broker.dispose();
 });
 
-test("the socket-path walk trusts only paths no other local user can replace", () => {
+test("the socket-path walk accepts group-writable ancestors but requires a private socket directory", () => {
   const me = 1000n;
   type Entry = { uid: bigint; mode: number; kind: "dir" | "socket" | "symlink" };
   // The walk is host-generic: it demands a normalized absolute path, then walks

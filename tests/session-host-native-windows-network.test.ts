@@ -7,7 +7,8 @@
  * ConPTY against a task-created synthetic agent directory that this test broadens
  * with an inheritable Authenticated Users Modify grant (the earlier inherited
  * shape) through the fixed system `icacls`. It observes, through the actual
- * written frames: specific sanitized refusal reasons with Windows mitigation, the
+ * written frames: startup refusal and consent, then a new permission problem
+ * after startup, specific sanitized refusal reasons with Windows mitigation, the
  * explicit written repair confirmation, the persistent restart status, then a
  * deliberate restart with the same key and explicit Off values, and explicit
  * Hosting and Connect admission. The only listener and connection are
@@ -203,17 +204,17 @@ async function closeNetwork(driver: WindowsMainPtyDriver, label: string): Promis
     `${label}: the written roster proves public sidebar focus before the roster is walked again`);
 }
 
-async function highlightPaneRow(driver: WindowsMainPtyDriver, text: string): Promise<void> {
+async function highlightPaneRow(driver: WindowsMainPtyDriver, text: string, key = WINDOWS_KEYS.down): Promise<void> {
   for (let step = 0; step < 24; step += 1) {
     if (highlighted(driver.currentText()).includes(text)) return;
     const before = highlighted(driver.currentText());
-    await driver.sendKeys(WINDOWS_KEYS.down, `the Network highlight moves toward ${text}`,
+    await driver.sendKeys(key, `the Network highlight moves toward ${text}`,
       (frame) => highlighted(frame) !== before);
   }
   assert.fail(`the Network pane never drew ${text}`);
 }
 
-test("real public Main shows Windows Network storage refusal, repairs only after the written confirmation, and reopens after restart", {
+test("real public Main asks before Windows startup repair, handles a later Network refusal, and reopens after restart", {
   timeout: WINDOWS_TEST_TIMEOUT_MS,
   skip: optIn ? false : `${WINDOWS_REQUIRE_ENV}=1 is required; this is not Windows host proof`,
 }, async (t) => {
@@ -268,20 +269,51 @@ test("real public Main shows Windows Network storage refusal, repairs only after
   assert.ok(grantsAuthenticatedUsers(stateDir) && grantsAuthenticatedUsers(join(stateDir, "peers", "state.json")),
     "the fixture really is the inherited broad shape");
 
-  // ---- First run: truthful refusal, written confirmation, repair, restart status.
-  const first = startRun(runtime, root, nativeAgentDir, home, temporary, "run-1");
-  runs.push(first);
-  await first.driver.waitFrame((frame) => frame.includes("Welcome") && frame.includes("Quit host"),
-    "actual public Main renders its welcome frame");
-  await openNetwork(first.driver, (pane) => pane.includes("session-host does not meet the required access permissions.")
-    && pane.includes("Repair Network storage permissions"), "Network shows the sanitized refusal and the offered repair");
+  const targets = [[stateDir, "dir"], [join(stateDir, "peers"), "dir"], [join(stateDir, "peers", "state.json"), "file"],
+    [join(stateDir, "peer-preferences"), "dir"], [join(stateDir, "peer-preferences", "preferences.json"), "file"]] as const;
+  async function startUpgrade(name: string): Promise<Run> {
+    const run = startRun(runtime, root, nativeAgentDir, home, temporary, name);
+    runs.push(run);
+    await run.driver.waitFrame(frame => frame.includes("Repair them now? [y/N]"), "startup asks before loading the sidebar");
+    assert.doesNotMatch(run.driver.currentText(), /Welcome|Quit host/u);
+    return run;
+  }
+
+  const before = targets.map(([target]) => protectionOf(target));
+  const declined = await startUpgrade("decline");
+  declined.driver.pty.write(`no${WINDOWS_KEYS.enter}`);
+  const exit = await declined.driver.waitForExit();
+  assert.equal(exit.exitCode, 1);
+  assert.ok(!exit.signal);
+  const result = JSON.parse(readFileSync(declined.driver.resultFile, "utf8"));
+  assert.equal(result.threw, false);
+  assert.equal(result.status, 1);
+  assert.deepEqual(targets.map(([target]) => protectionOf(target)), before, "declining leaves every ACL unchanged");
+
+  const first = await startUpgrade("run-1");
+  await first.driver.sendKeys(`yes${WINDOWS_KEYS.enter}`, "verified startup repair continues to the welcome frame",
+    frame => frame.includes("Welcome") && frame.includes("Quit host"), 60_000);
+  for (const [target, kind] of targets) assert.ok(isPrivate(target, kind), "startup protected each Network target");
+  const unrelated = join(stateDir, "unrelated.json");
+  assert.ok(grantsAuthenticatedUsers(unrelated), "startup repair leaves the unrelated inherited grant alone");
+  await openNetwork(first.driver, pane => pane.includes(`identity key: ${identity.key.fingerprint}`),
+    "Network opens the existing identity without a restart");
+  await highlightPaneRow(first.driver, "Incoming bell: off");
+
+  // Introduce a separate, non-inheriting grant after startup. The attempted
+  // preference write must detect it before committing the bell change.
+  execFileSync(icacls(), [stateDir, "/grant", `*${AUTHENTICATED_USERS}:M`], { stdio: "ignore", timeout: 30_000, windowsHide: true });
+  const unrelatedBeforeRepair = protectionOf(unrelated);
+  await first.driver.sendKeys(WINDOWS_KEYS.enter, "Network shows the sanitized refusal and the offered repair",
+    frame => paneText(frame).includes("session-host does not meet the required access permissions.")
+      && paneText(frame).includes("Repair Network storage permissions"), 60_000);
   const refused = paneText(first.driver.currentText());
   assert.ok(refused.includes("your account, SYSTEM, and Administrators"), "Windows mitigation is shown");
-  assert.ok(refused.includes("hosting: unknown (settings unavailable)"), "unsafe settings are never defaults");
+  assert.ok(refused.includes("Incoming bell: off"), "the refused write did not change the loaded preference");
   assert.equal(/S-1-5|[A-Za-z]:\\/u.test(refused), false, "no SID or private path is drawn");
   assert.ok(grantsAuthenticatedUsers(stateDir), "showing the refusal changes nothing");
 
-  await highlightPaneRow(first.driver, "Repair Network storage permissions");
+  await highlightPaneRow(first.driver, "Repair Network storage permissions", WINDOWS_KEYS.up);
   await first.driver.sendKeys(WINDOWS_KEYS.enter, "the repair confirmation is written",
     (frame) => paneText(frame).includes("Repair Network storage permissions?") && paneText(frame).includes("> Cancel"));
   const confirmation = paneText(first.driver.currentText());
@@ -301,11 +333,11 @@ test("real public Main shows Windows Network storage refusal, repairs only after
   const repaired = paneText(first.driver.currentText());
   assert.ok(repaired.includes("Network stays unavailable until you restart Pi"));
   assert.ok(repaired.includes("replace the identity key separately"));
-  for (const [target, kind] of [[stateDir, "dir"], [join(stateDir, "peers"), "dir"], [join(stateDir, "peers", "state.json"), "file"],
-    [join(stateDir, "peer-preferences"), "dir"], [join(stateDir, "peer-preferences", "preferences.json"), "file"]] as const) {
+  assert.ok(repaired.includes("hosting: unknown (settings unavailable)"), "repaired settings are unavailable until restart");
+  for (const [target, kind] of targets) {
     assert.ok(isPrivate(target, kind), `${target.slice(stateDir.length) || "session-host"} is private after the repair`);
   }
-  assert.ok(grantsAuthenticatedUsers(join(stateDir, "unrelated.json")), "an unrelated child keeps its inherited grant");
+  assert.deepEqual(protectionOf(unrelated), unrelatedBeforeRepair, "Network repair leaves the unrelated ACL alone");
   assert.ok(grantsAuthenticatedUsers(nativeAgentDir), "the agent directory is never modified");
   assert.deepEqual(readFileSync(join(stateDir, "peers", "state.json")), stateBytes, "the key document is byte-identical");
   assert.deepEqual(readFileSync(join(stateDir, "peer-preferences", "preferences.json")), preferenceBytes);

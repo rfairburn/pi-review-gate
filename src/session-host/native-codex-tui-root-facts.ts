@@ -1074,7 +1074,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   #pendingTool: NativeCodexTuiRootToolFact | undefined;
   /** Asking item id → closed question knowledge, for the current queue only. */
   readonly #questions = new Map<string, QuestionItem>();
-  #chatDismissedQuestion: QuestionItem | undefined;
+  #chatDismissed: { turnId: string; before: number } | undefined;
   /** The one not-yet-confirmed turn's questions; never pending proof. */
   #provisional: ProvisionalQuestionTurn | undefined;
   /**
@@ -1421,7 +1421,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#tool = undefined;
     this.#pendingTool = undefined;
     this.#questions.clear();
-    this.#chatDismissedQuestion = undefined;
+    this.#chatDismissed = undefined;
     this.#provisional = undefined;
     this.#gapTurns.clear();
     this.#gapUnattributedAt = undefined;
@@ -1942,14 +1942,13 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     if (root === undefined) return;
     if (event.threadId !== undefined && event.threadId !== root) return;
     const turnId = this.#rootTurnId;
-    const assumed = event.threadId === root && turnId !== undefined && event.steerTurnId === turnId
-      ? [...this.#questions.values()].find((item) => item.turnId === turnId
-        && item.pending.size === 1 && item.uncertain.size === 0 && item.gap === undefined)
-      : undefined;
+    // The native composer drops its whole queue on ordinary chat. For display
+    // only, assume dismissal of this turn's pre-submission questions. Keep
+    // their identities and uncertainty for guards and exact replies.
+    if (event.threadId === root && turnId !== undefined && event.steerTurnId === turnId) {
+      this.#chatDismissed = { turnId, before: this.#ingested };
+    }
     this.#invalidatePendingWitnesses();
-    // Sidebar policy only: trust that ordinary chat dismissed the one known
-    // question. Keep its identity and uncertainty for guards and exact replies.
-    if (assumed !== undefined) this.#chatDismissedQuestion = assumed;
     this.#publish();
   }
 
@@ -2155,7 +2154,9 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       if (item.pending.size > 0) return "pending";
       if (item.gap !== undefined) unknown = true;
       if (item.uncertain.size > 0) {
-        if (item === this.#chatDismissedQuestion && item.turnId === this.#rootTurnId) chatDismissed = true;
+        const dismissal = this.#chatDismissed;
+        if (dismissal !== undefined && dismissal.turnId === this.#rootTurnId
+          && item.turnId === dismissal.turnId && item.since < dismissal.before) chatDismissed = true;
         else unknown = true;
       }
     }

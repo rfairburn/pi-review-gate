@@ -954,10 +954,11 @@ lane or guessing a value.
   rejected. A tool completion is never presented as rest.
 - **Input** is `pending` when the provider's own waiting-for-approval or
   waiting-for-user-input flag is set on that root, or when one of that root's own
-  asynchronous questions is still unanswered. It is `none` only when both are
-  positively known to be clear, and `unknown` otherwise. This host never answers,
-  forwards, or guesses either kind. A descendant's own pending prompt, or a helper
-  thread's question, never changes the root's agent or input axes. Once the root
+  asynchronous questions is still unanswered. It is `none` when both are
+  positively known to be clear or the display-only exception below applies, and
+  `unknown` otherwise. This host never answers or forwards either kind. A
+  descendant's own pending prompt, or a helper thread's question, never changes
+  the root's agent or input axes. Once the root
   facts needed for a status update are proved, an independent foreground or
   input update, including a fresh bound tool type or its clear, need not wait
   for another background census. Only the last committed counts accompany it.
@@ -976,10 +977,10 @@ lane or guessing a value.
   unanswered questions. A question can still be on its way to the UI when that
   happens, though, so the row cannot prove which ones were dropped. When the relay
   sees that client's own ordinary prompt for the root, earlier questions become
-  uncertain. For an ordinary reply sent into the same running turn with one known
-  question and no other uncertainty, the sidebar shows `input none`, assuming the
-  client dismissed it. That assumption is neither a structured answer nor proof
-  for sending messages or idle-only actions. A newer question or an approval still
+  uncertain. For an ordinary reply sent into the same running turn, the sidebar
+  assumes the client dismissed all that turn's earlier questions and shows
+  `input none` when no other input is pending or uncertain. That assumption is
+  neither a structured answer nor proof for sending messages or idle-only actions. A newer question or an approval still
   shows `pending`. A helper's prompt, a prompt on another thread or
   connection, or the backend echoing a user message clears nothing. The provider's
   UI drops its whole remaining queue when that thread's current live turn ends. A

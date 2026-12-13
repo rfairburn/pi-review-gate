@@ -3270,7 +3270,7 @@ function uncertainReasons(harness: Harness): string[] {
   return eventsOfKind(harness.events, "input-uncertain").map((event) => event.kind === "input-uncertain" ? event.reason : "");
 }
 
-test("#1015: chat assumes dismissal of a known current question without clearing newer questions or approvals", async () => {
+test("#1015: chat assumes dismissal of all earlier current-turn questions without clearing newer questions or approvals", async () => {
   const { harness, tui, binder, mask, serverInput } = await bound911();
   try {
     const notify = async (method: string, params: Record<string, unknown>, kind: NativeCodexTuiRelayMetadataEvent["kind"]) => {
@@ -3293,10 +3293,11 @@ test("#1015: chat assumes dismissal of a known current question without clearing
     }, "turn-terminal");
     const input = () => binder.current().asyncInput;
 
-    await question(TURN_911, "call-original");
+    await question(TURN_911, "call-original-a");
+    await question(TURN_911, "call-original-b");
     assert.equal(input(), "pending");
     await steer(TURN_911);
-    assert.equal(input(), "chat-dismissed", "the running sidebar may assume dismissal, not proof of none");
+    assert.equal(input(), "chat-dismissed", "display clears both questions at Enter, not as proof of none");
     await question(TURN_911, "call-race");
     assert.equal(input(), "pending", "a question arriving during submission still counts");
     harness.upstream.send(jsonFrame({ id: `steer-${TURN_911}`, result: { turnId: TURN_911 } }));

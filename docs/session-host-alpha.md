@@ -621,9 +621,9 @@ position as a bounded error entry. Restoration runs before any deliberate user
 action is admitted, and the remembered active entry becomes the active Main
 input owner only when no deliberate user action happened while restoration was
 still running, so a slow restoration can never take over a user's own focus or
-action. Each **New session** has one explicit **Workspace** field, one **Provider**
-line, and one **Host** line, drawn in that order from top to bottom as **Host**,
-**Provider**, then the field; there is no separate host display-label field. The
+action. Each terminal **New session** draws, top to bottom, one **Host** line, one
+**Provider** line when offered, a **Workspace** selector, and the workspace fields;
+there is no separate host display-label field. The form opens focused on **Path**. The
 Provider line names **Pi** every time the form opens, so a native
 **Claude Code**/**Codex CLI** row is always a deliberate choice (see
 [Native Claude Code and Codex rows](#native-claude-code-and-codex-rows)). The
@@ -641,27 +641,39 @@ An offered choice is an observation, not a grant: the destination still
 revalidates it at submission, and a kind that became unavailable in between is
 refused. An explicit native choice is never reinterpreted for another destination
 or a replaced owner run — it is dropped and stated, never quietly turned into Pi.
-`Shift+Tab`
-moves **Workspace** → **Provider** → **Host** — or **Workspace** → **Host** directly
-when no Provider line is drawn — and `Tab` steps back down through **Provider** to
-**Workspace**; `Up`/`Down` cycle the displayed choice on the focused line; a click
-on the **Provider** label focuses it, and a click on its value cycles from the
-presentation currently drawn. Clicking inside the **Workspace** field's own text
-places the insertion caret there (see
+The **Workspace** selector is drawn while the selected host supports directory
+creation or cloning, or while a non-default choice is selected. It cycles, in this
+order and only through offered choices, **Use existing directory** (the default),
+**Create directory**, and **Clone Git repository**. The first two draw **Path**;
+**Clone Git repository** instead draws **Repository**, **Branch/tag** (empty shows
+`(default)`), and **Destination**, in that order between shared horizontal rules,
+where Destination is the exact checkout path. A choice the selected host does not
+support stays selected and visible until you change it; it is refused at submission,
+never downgraded. `Tab` moves forward, except that a Local **Path** or
+**Destination** keeps native `Tab` completion. `Shift+Tab` moves back in drawn order
+and wraps: from **Path** it reaches **Workspace** and **Provider** when drawn, then
+**Host**. `Up`/`Down` cycle the focused selector and `Space` also cycles
+**Workspace**; a selector cycled by key keeps focus, and `Tab` from **Workspace** enters
+the first field. `Esc` on a selector returns to **Path** or **Destination**, and `Enter` in a
+field submits, acting on an open completion menu first. A click on the **Provider** or
+**Workspace** label focuses it, and a click on its bracketed value cycles from the
+presentation currently drawn; on **Workspace** that click focuses **Repository** when entering clone mode
+and **Path** when leaving it. Clicking inside a field's own text places the insertion
+caret there (see
 [Clicking editable text places the caret](#clicking-editable-text-places-the-caret)).
-The **Provider** line appears only while that host offers native targets and the
-pane has one row to spare that displaces neither the
-Workspace field's budget, a pending or error status, nor the hint footer; when it is
-not drawn, keyboard focus and pointer activation skip it entirely. The Host line names
+The **Provider** line appears when the host offers native targets and there
+is room above the path editor. Keyboard and mouse navigation skip hidden controls.
+Short panes drop spacing and extra rules first. If a repository or branch
+cannot be displayed in full, enlarge the pane before submitting. The Host line names
 **Local** every time the form opens: a Local submission asks for an explicit
 workspace directory (existing unless creation or cloning is selected), keeps
 the native path editor and its completion, and immediately makes the created child the
 active Main input owner
 without a second row Enter, with the sidebar still visible. A previous remote
-choice is never carried forward, an actual Host change clears the Workspace
-value, and choosing the same Host again is a no-op, so no per-host history is
-kept. Choosing one already-connected saved destination makes Workspace plain
-bounded text for that owner's filesystem and submits a single create request to
+choice is never carried forward, an actual Host change clears the entered
+workspace path, and choosing the same Host again is a no-op, so no per-host history is
+kept. Choosing one already-connected saved destination makes **Path** and
+**Destination** plain bounded text for that owner's filesystem and submits a single create request to
 that owner, which creates one blank child of the chosen kind in its own run with no
 initial prompt (see
 [Owner Create transport foundation](#owner-create-transport-foundation)). That
@@ -693,9 +705,9 @@ only when the calling child's own host advertises routed spawning and declares t
 its routed spawn handler honors workspace creation; not every host offers it. A
 call with `createWorkspace: true` in a session without that support is refused
 before anything is staged or sent, never downgraded to a noncreating request.
-Terminal and Android New offer the equivalent **Create missing workspace
-directory** option when the selected destination (Local or a connected owner)
-supports creation. Every fresh form starts in existing-workspace mode. With neither creation mode selected, or with `createWorkspace` omitted
+Terminal New offers the equivalent **Create directory** Workspace choice, and
+Android New the **Create missing workspace directory** option, when the selected
+destination (Local or a connected owner) supports creation. Every fresh form starts in existing-workspace mode. With neither creation mode selected, or with `createWorkspace` omitted
 or `false`, the workspace must already be a directory. If it is missing, the owning host refuses the submission before adding a roster
 row or starting a child. New reports the missing workspace through its usual
 error path; an updated owner sends older paired viewers their existing generic
@@ -720,7 +732,7 @@ were changed.
 
 The optional `roster-create-workspace-v1` wire capability describes implementation
 support only, not permission to create or launch. A request with
-`createWorkspace: true` (or a checked New form) to an older or unsupported owner is
+`createWorkspace: true` (or New with creation selected) to an older or unsupported owner is
 refused without sending anything to that owner rather than silently ignoring the
 flag, even if the directory already exists. Unchecked New uses the same request
 format as before. Host/kind defaults, exact id and label handling, authorization,
@@ -744,11 +756,12 @@ The same request with `createWorkspace` omitted or `false` fails workspace
 validation while that path is missing. This is an illustrative example, not a
 manual-test result; ordinary permissions and launch requirements still apply.
 
-**Clone a Git repository.** In terminal or Android New Session, choose the
-owner and provider, enter the exact destination in Workspace and choose **Clone
-Git repository**. Supply the repository URL and optionally an initial branch
-or tag. Leave the branch blank for Git's default. Each new form starts with
-cloning off. In hosted Pi or managed Claude Code and Codex, use the same
+**Clone a Git repository.** In terminal New Session, choose the owner and
+provider, set **Workspace** to **Clone Git repository**, and fill
+**Repository**, optionally **Branch/tag**, and the exact checkout path in
+**Destination**. Android New Session takes the repository URL, optional branch
+or tag, and destination. Leave the branch blank for Git's default. Each new
+form starts with cloning off. In hosted Pi or managed Claude Code and Codex, use the same
 workspace path and pass a clone object instead of the directory-only boolean.
 
 ```json
@@ -929,7 +942,7 @@ for that exact conversation. After the resumed row proves the same conversation,
 the owner and authorized paired viewers see that label even if no live name is
 observed and without needing to activate the row (see
 [Restart restoration of native rows](native-sidebar-agents.md#restart-restoration-of-native-rows)).
-A Local New's Workspace field uses Pi's
+A Local New's **Path** and **Destination** fields use Pi's
 native path completion, with relative suggestions rooted at the host startup
 working directory; this does not select that directory as the workspace. A New
 form whose Host line names a destination keeps plain owner-interpreted text
@@ -1117,7 +1130,7 @@ Code** or **Codex CLI** session as its own sidebar row: the operator's own CLI a
 ordinary PTY child with one workspace, one frame, and one owned handle, selected on
 the New-session form's **Provider** line, which **defaults to Pi every time the
 form opens**. Choosing a native provider changes nothing else about the form — the
-**Workspace** field and its initial focus behave exactly as before.
+workspace fields and the initial **Path** focus are unchanged.
 
 A native row is deliberately a plain provider child rather than a Pi child:
 
@@ -2397,10 +2410,10 @@ incomplete: real-host Saved full-catalog, search, resume, network, and lifecycle
 acceptance is not established, and no full parity with the desktop sidebar or
 daily-use certification is claimed. It includes the Saved delete refresh above.
 
-**New session.** The Android New-session form is a first-class peer of the
-terminal sidebar's New form and follows the same rules described in
-[Starting and owning sessions](#starting-and-owning-sessions). With a
-clone-capable owner, choose **Use existing workspace** (the default),
+**New session.** Android New shares the terminal form's owner-side workspace
+and provider checks described in
+[Starting and owning sessions](#starting-and-owning-sessions), but uses its own
+controls. With a clone-capable owner, choose **Use existing workspace** (the default),
 **Create missing workspace directory** or **Clone Git repository**. An older
 owner that supports directory creation keeps its original checkbox. Android
 forwards the URL, optional branch and destination to that owner, which runs Git.
@@ -2745,33 +2758,31 @@ over the detached view. `n` is a roster-focus control: inside a form field it
 stays ordinary typed text.
 
 In the Local New session form, Enter (or the configured native submit binding)
-submits the explicit workspace path; the native Editor provides path completion
-and its current Pi editing bindings. A New form whose Host line names a
+in a field submits; the native Editor provides **Path** and **Destination**
+completion and its current Pi editing bindings. A New form whose Host line names a
 destination keeps the same native editing bindings but no requester filesystem
-completion, and its Workspace text is forwarded verbatim. The form's single Host
-line is one host-owned selection control: Shift+Tab moves the form focus to it,
-when no Provider line is drawn (with a drawn Provider line it takes a second
-Shift+Tab), Tab or one fresh Escape returns to the Workspace editor, and Up/Left and
-Down/Right step through Local and the connected saved destinations while it
-holds that focus. Every other press there is consumed instead of editing the
-hidden Workspace text, and a bracketed paste is consumed too. A single left
+completion, and its Path or Destination text is forwarded verbatim. The form's
+single Host line is one host-owned selection control, reached and left through the
+focus order in [Starting and owning sessions](#starting-and-owning-sessions); Up/Left
+and Down/Right step through Local and the connected saved destinations while it
+holds that focus. Every other press there is consumed instead of editing hidden
+field text, and a bracketed paste is consumed too. A single left
 press on the Host value the render actually drew cycles that one selection; a
 press elsewhere on that same drawn row only focuses the control, and any other
-row, geometry, or option list refuses. Changing the Host clears the Workspace
-value, and a chosen destination that later disconnects stays named but cannot be
-submitted. The Host line uses the single spacer row the form already reserved,
-so the editable body keeps its previous row budget. A successful Local
+row, geometry, or option list refuses. Changing the Host clears the entered
+workspace path, and a chosen destination that later disconnects stays named but cannot be
+submitted. A successful Local
 submission activates the created child as the active Main input owner, while a
 successful remote submission only selects the viewport of the returned owner run
 and row, and never makes it a local input owner; input to it follows the
 [native I/O bridge](#native-input-and-copy). The submission key's repeat/release
 is fenced in both cases so it is never replayed as native input. In a Local
-form, if a completion menu is open, the first Escape/cancel action dismisses
+field with a completion menu open, the first Escape/cancel action dismisses
 that native menu and keeps the form; the next fresh Escape cancels only New and
 returns to the visible roster without hiding the sidebar. New and Edit
 cancellation are both local to their own form: the active Main owner, native
 process, native input draft, persisted name, selection, and geometry are
-preserved, a retained Local New **Workspace** draft is still offered by a later
+preserved, a retained Local New **Path** draft is still offered by a later
 Local form, a previous remote Host choice resets to Local and clears that draft,
 and the held Escape's repeat/release neither hides the roster nor reaches the
 child as native input. A form can also be abandoned while a launch/rename result
@@ -3142,7 +3153,7 @@ keeps its own job-control behavior.
 
 Every extension-owned text field places the insertion caret where you click
 inside its drawn text, and the next typed or pasted edit lands there. In the New
-session form's **Workspace** field, for example, typing `/srv/example` and then
+session form's **Path** field, for example, typing `/srv/example` and then
 clicking between `/srv/` and `example` puts the caret at that boundary, so
 typing `X` leaves `/srv/Xexample` instead of editing at the previous caret
 position.
@@ -3150,7 +3161,7 @@ position.
 The audited surface is every field the extension owns, not only the field where
 this was reported:
 
-- The New session form's **Workspace** field — the native path editor with
+- The New session form's **Path** and **Destination** fields — the native path editor with
   completion for a **Local** destination, and the plain bounded text for a
   connected owner — and the **New name** field that renames a native row
   locally, on a remote owner, or for a remote-native row.

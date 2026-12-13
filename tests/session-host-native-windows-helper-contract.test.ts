@@ -7,9 +7,13 @@ import test, { type TestContext } from "node:test";
 import { Worker } from "node:worker_threads";
 
 import {
+  NEW_FORM_PATH_LABEL,
   assertNativeEditorFieldEmpty,
   borderedEditorContentMatches,
   classifyFirstWorkspaceEnter,
+  nativeEditorFieldPrefix,
+  newFormPathRowDrawn,
+  type NativeEditorFieldLabel,
   readBorderedEditorContent,
   requireFolderCompletedObservation,
   sameFileIdentity,
@@ -26,6 +30,7 @@ import {
   WindowsMainPtyDriver,
   type NativePtyHandle,
 } from "./helpers/session-host-native-windows-harness";
+import { renderRealNewFormPane } from "./helpers/session-host-native-new-form-render";
 
 const READY_EXPECTATION: WindowsWitnessExpectation = {
   requestNonce: "nonce_0123456789abcdef01234567",
@@ -83,16 +88,17 @@ test("Windows native helper contract compares filesystem identities without Numb
 
 /**
  * The real pinned Editor contract as the session host draws it: the field label
- * sits immediately left of the field column on the first editable body row, and
- * the Editor's own top and bottom rules stay unlabeled.
+ * (the New form's `> Path` padded to its value column, #857) sits immediately
+ * left of the field column on the first editable body row, and the Editor's own
+ * top and bottom rules stay unlabeled.
  */
 function publicEditorFrame(
-  fieldLabel: "> Workspace:" | "> New name:",
+  fieldLabel: NativeEditorFieldLabel,
   bodyRows: readonly string[],
   width = 24,
 ): string {
   const indent = "     ";
-  const prefix = `${fieldLabel} `;
+  const prefix = nativeEditorFieldPrefix(fieldLabel);
   const gutter = `${indent}${" ".repeat(prefix.length)}`;
   const rule = "─".repeat(width);
   return [
@@ -105,12 +111,12 @@ function publicEditorFrame(
 
 /** The superseded mislabelled Editor: the label sits beside the top rule. */
 function publicEditorFrameLabelOnTopRule(
-  fieldLabel: "> Workspace:" | "> New name:",
+  fieldLabel: NativeEditorFieldLabel,
   bodyRows: readonly string[],
   width = 24,
 ): string {
   const indent = "     ";
-  const prefix = `${fieldLabel} `;
+  const prefix = nativeEditorFieldPrefix(fieldLabel);
   const bodyIndent = `${indent}${" ".repeat(prefix.length)}`;
   const rule = "─".repeat(width);
   return [
@@ -123,71 +129,71 @@ function publicEditorFrameLabelOnTopRule(
 
 test("Windows native helper contract requires the field label inside the content body", () => {
   // The corrected alignment is read as the field's own complete body.
-  const labelled = publicEditorFrame("> Workspace:", ["", "C:\\owned\\project"]);
-  assert.equal(readBorderedEditorContent(labelled, "> Workspace:"), "C:\\owned\\project");
+  const labelled = publicEditorFrame(NEW_FORM_PATH_LABEL, ["", "C:\\owned\\project"]);
+  assert.equal(readBorderedEditorContent(labelled, NEW_FORM_PATH_LABEL), "C:\\owned\\project");
   assertNativeEditorFieldEmpty(publicEditorFrame("> New name:", ["", ""]), "> New name:");
   assert.throws(() => assertNativeEditorFieldEmpty(
-    publicEditorFrame("> Workspace:", ["", "draft"]), "> Workspace:",
+    publicEditorFrame(NEW_FORM_PATH_LABEL, ["", "draft"]), NEW_FORM_PATH_LABEL,
   ), /not empty/);
 
   // The superseded layout, where the label sat beside the top rule and the body
   // rows were unlabeled, is never accepted as a field.
-  const mislabelled = publicEditorFrameLabelOnTopRule("> Workspace:", ["C:\\owned\\project"]);
-  assert.throws(() => readBorderedEditorContent(mislabelled, "> Workspace:"), /horizontal top rule/);
+  const mislabelled = publicEditorFrameLabelOnTopRule(NEW_FORM_PATH_LABEL, ["C:\\owned\\project"]);
+  assert.throws(() => readBorderedEditorContent(mislabelled, NEW_FORM_PATH_LABEL), /horizontal top rule/);
   assert.throws(() => readBorderedEditorContent(publicEditorFrameLabelOnTopRule("> New name:", [""]), "> New name:"),
     /horizontal top rule/);
   // A label beside no field column at all is still not a field.
-  assert.throws(() => assertNativeEditorFieldEmpty(" > Workspace: ", "> Workspace:"), /horizontal top rule/);
+  assert.throws(() => assertNativeEditorFieldEmpty(" > Path ", NEW_FORM_PATH_LABEL), /horizontal top rule/);
   // And a labelled block with no bottom rule is never a complete body.
-  const truncated = publicEditorFrame("> Workspace:", ["", ""]).split("\n").slice(0, -1).join("\n");
-  assert.throws(() => assertNativeEditorFieldEmpty(truncated, "> Workspace:"), /horizontal bottom rule/);
+  const truncated = publicEditorFrame(NEW_FORM_PATH_LABEL, ["", ""]).split("\n").slice(0, -1).join("\n");
+  assert.throws(() => assertNativeEditorFieldEmpty(truncated, NEW_FORM_PATH_LABEL), /horizontal bottom rule/);
   // A body row whose left gutter carries other text is not aligned field content.
-  const crowded = publicEditorFrame("> Workspace:", ["", "x"]).split("\n");
+  const crowded = publicEditorFrame(NEW_FORM_PATH_LABEL, ["", "x"]).split("\n");
   const crowdedRow = crowded[3]!;
   crowded[3] = `${crowdedRow.slice(0, 10)}x${crowdedRow.slice(11)}`;
-  assert.throws(() => readBorderedEditorContent(crowded.join("\n"), "> Workspace:"),
+  assert.throws(() => readBorderedEditorContent(crowded.join("\n"), NEW_FORM_PATH_LABEL),
     /not aligned under its visible field column/);
   // Two labelled field boxes in one frame never resolve to "the first one".
-  const doubled = `${publicEditorFrame("> Workspace:", ["", ""])}\n${publicEditorFrame("> Workspace:", ["", ""])}`;
-  assert.throws(() => readBorderedEditorContent(doubled, "> Workspace:"), /ambiguous/);
+  const doubled = `${publicEditorFrame(NEW_FORM_PATH_LABEL, ["", ""])}\n${publicEditorFrame(NEW_FORM_PATH_LABEL, ["", ""])}`;
+  assert.throws(() => readBorderedEditorContent(doubled, NEW_FORM_PATH_LABEL), /ambiguous/);
 });
 
 test("Windows native helper contract parses the pinned Editor's horizontal rules and complete empty bodies", () => {
-  const workspace = publicEditorFrame("> Workspace:", [""]);
-  assert.equal(readBorderedEditorContent(workspace, "> Workspace:"), "");
-  assertNativeEditorFieldEmpty(workspace, "> Workspace:");
+  const workspace = publicEditorFrame(NEW_FORM_PATH_LABEL, [""]);
+  assert.equal(readBorderedEditorContent(workspace, NEW_FORM_PATH_LABEL), "");
+  assertNativeEditorFieldEmpty(workspace, NEW_FORM_PATH_LABEL);
 
   const edit = publicEditorFrame("> New name:", [""]);
   assertNativeEditorFieldEmpty(edit, "> New name:");
-  assert.throws(() => assertNativeEditorFieldEmpty(publicEditorFrame("> Workspace:", ["draft"]), "> Workspace:"), /not empty/);
-  assert.throws(() => assertNativeEditorFieldEmpty(" > Workspace: ", "> Workspace:"), /horizontal top rule/);
-  assert.throws(() => assertNativeEditorFieldEmpty(`${workspace.split("\n").slice(0, -1).join("\n")}\n`, "> Workspace:"), /horizontal bottom rule/);
+  assert.throws(() => assertNativeEditorFieldEmpty(publicEditorFrame(NEW_FORM_PATH_LABEL, ["draft"]), NEW_FORM_PATH_LABEL), /not empty/);
+  assert.throws(() => assertNativeEditorFieldEmpty(" > Path ", NEW_FORM_PATH_LABEL), /horizontal top rule/);
+  assert.throws(() => assertNativeEditorFieldEmpty(`${workspace.split("\n").slice(0, -1).join("\n")}\n`, NEW_FORM_PATH_LABEL), /horizontal bottom rule/);
 });
 
 test("Windows native helper contract observes an exact typed workspace across a suffix-splitting wrap", () => {
   const workspace = "C:\\owned\\" + "x".repeat(64) + "\\a";
-  const frame = publicEditorFrame("> Workspace:", [workspace.slice(0, 73), workspace.slice(73)], 74);
+  const frame = publicEditorFrame(NEW_FORM_PATH_LABEL, [workspace.slice(0, 73), workspace.slice(73)], 74);
   assert.equal(frame.includes(workspace.slice(-18)), false);
-  assert.equal(borderedEditorContentMatches(frame, "> Workspace:", workspace), true);
-  const partial = publicEditorFrame("> Workspace:", [workspace.slice(0, 73), workspace.slice(73, -1)], 74);
-  assert.equal(borderedEditorContentMatches(partial, "> Workspace:", workspace), false);
+  assert.equal(borderedEditorContentMatches(frame, NEW_FORM_PATH_LABEL, workspace), true);
+  const partial = publicEditorFrame(NEW_FORM_PATH_LABEL, [workspace.slice(0, 73), workspace.slice(73, -1)], 74);
+  assert.equal(borderedEditorContentMatches(partial, NEW_FORM_PATH_LABEL, workspace), false);
 });
 
 test("Windows native helper contract reconstructs wrapped Editor rows and forward-slash completion display", () => {
   const expected = windowsDirectoryCompletionCandidates("C:\\owned\\project");
   assert.equal(expected[0], "C:/owned/project/");
   const wrappedRows = ["C:/owned", "/project", "/"];
-  const frame = publicEditorFrame("> Workspace:", wrappedRows, 9);
-  assert.equal(readBorderedEditorContent(frame, "> Workspace:"), expected[0]);
-  assert.equal(borderedEditorContentMatches(frame, "> Workspace:", expected), true);
+  const frame = publicEditorFrame(NEW_FORM_PATH_LABEL, wrappedRows, 9);
+  assert.equal(readBorderedEditorContent(frame, NEW_FORM_PATH_LABEL), expected[0]);
+  assert.equal(borderedEditorContentMatches(frame, NEW_FORM_PATH_LABEL, expected), true);
   assert.deepEqual(classifyFirstWorkspaceEnter(frame, expected), {
     state: "folder-completed",
     acceptedPath: expected[0],
   });
 
   const quotedExpected = windowsDirectoryCompletionCandidates("C:\\Owned Space\\project");
-  const quotedFrame = publicEditorFrame("> Workspace:", ['"C:/Owned ', 'Space/project/"'], 20);
-  assert.equal(borderedEditorContentMatches(quotedFrame, "> Workspace:", quotedExpected), true,
+  const quotedFrame = publicEditorFrame(NEW_FORM_PATH_LABEL, ['"C:/Owned ', 'Space/project/"'], 20);
+  assert.equal(borderedEditorContentMatches(quotedFrame, NEW_FORM_PATH_LABEL, quotedExpected), true,
     "wrapped native quoting and a word-boundary space are accepted only around the exact owned completion");
   assert.deepEqual(classifyFirstWorkspaceEnter("Session host · Starting (request 1)", expected), { state: "submitted" });
   assert.deepEqual(classifyFirstWorkspaceEnter("Session host · Welcome", expected), { state: "submitted" });
@@ -202,7 +208,7 @@ test("Windows native helper contract rejects direct submission as completion evi
   assert.throws(() => requireFolderCompletedObservation(submitted), /direct submission is not completion evidence/);
   // A verified folder completion is accepted.
   const wrappedRows = ["C:/owned", "/project", "/"];
-  const frame = publicEditorFrame("> Workspace:", wrappedRows, 9);
+  const frame = publicEditorFrame(NEW_FORM_PATH_LABEL, wrappedRows, 9);
   const completed = classifyFirstWorkspaceEnter(frame, expected);
   assert.equal(requireFolderCompletedObservation(completed).acceptedPath, expected[0]);
 });
@@ -437,4 +443,47 @@ test("the outer Main PTY exit wait keeps its unchanged deadline and appends the 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Windows native helper contract reads the real production New form's Path Editor (#857)", () => {
+  // The public SidebarController draws the pane at the 120-column outer layout;
+  // the shared parser must read exactly what production draws, beside the roster.
+  const roster = (row: string): string => `${"  roster".padEnd(35)}│${row}`;
+  const typed = "C:/owned/project/";
+  const pane = renderRealNewFormPane({ cols: 84, rows: 20, typed });
+  const frame = ["Session host", ...pane.map(roster)].join("\n");
+  assert.equal(readBorderedEditorContent(frame, NEW_FORM_PATH_LABEL), typed);
+  assert.deepEqual(classifyFirstWorkspaceEnter(frame, windowsDirectoryCompletionCandidates("C:\\owned\\project")),
+    { state: "folder-completed", acceptedPath: typed });
+  assertNativeEditorFieldEmpty(["Session host", ...renderRealNewFormPane({ cols: 84, rows: 20 }).map(roster)].join("\n"),
+    NEW_FORM_PATH_LABEL);
+  assert.equal(newFormPathRowDrawn(frame), true);
+
+  // A wrapped real value is rejoined; a lost bottom rule never parses.
+  const long = `C:/owned/${"x".repeat(90)}/`;
+  const wrapped = ["Session host", ...renderRealNewFormPane({ cols: 84, rows: 20, typed: long }).map(roster)];
+  assert.equal(readBorderedEditorContent(wrapped.join("\n"), NEW_FORM_PATH_LABEL), long);
+  const label = wrapped.findIndex((row) => row.includes(nativeEditorFieldPrefix(NEW_FORM_PATH_LABEL)));
+  assert.throws(() => readBorderedEditorContent(wrapped.filter((_, index) => index !== label + 2).join("\n"),
+    NEW_FORM_PATH_LABEL), /horizontal bottom rule/);
+
+  // Wide characters take two terminal columns but one code point: the complete
+  // drawn value is read in terminal columns, and a clipped row is still refused.
+  const wide = "/tmp/資料/workspace-a";
+  const widePane = renderRealNewFormPane({ cols: 84, rows: 20, typed: wide }).map(roster);
+  const wideFrame = ["Session host", ...widePane].join("\n");
+  assert.equal(readBorderedEditorContent(wideFrame, NEW_FORM_PATH_LABEL), wide);
+  assert.equal(borderedEditorContentMatches(wideFrame, NEW_FORM_PATH_LABEL, wide), true);
+  const wideLabel = widePane.findIndex((row) => row.includes(nativeEditorFieldPrefix(NEW_FORM_PATH_LABEL)));
+  const clippedWide = widePane.map((row, index) => index === wideLabel ? row.slice(0, row.length - 4) : row);
+  assert.throws(() => readBorderedEditorContent(["Session host", ...clippedWide].join("\n"), NEW_FORM_PATH_LABEL),
+    /clipped/);
+
+  // The Path row is found focused or not, at wide and narrow label columns,
+  // and never in a frame without the form.
+  const narrow = renderRealNewFormPane({ cols: 52, rows: 29 }).join("\n");
+  assert.equal(newFormPathRowDrawn(narrow), true);
+  assert.equal(newFormPathRowDrawn(renderRealNewFormPane({ cols: 84, rows: 20, keys: ["\x1b[Z"] })
+    .map(roster).join("\n")), true);
+  assert.equal(newFormPathRowDrawn(["Session host", roster("  the transcript mentions > Path        ")].join("\n")), false);
 });

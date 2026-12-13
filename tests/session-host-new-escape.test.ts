@@ -200,7 +200,7 @@ test("Escape in the New form cancels only the form and returns to the visible ro
   assert.deepEqual(harness.sinceActions(), [],
     "cancel emits no create/stop/quit/select/visibility or forwarded native input");
   const texts = rosterTexts(harness.controller);
-  assert.ok(!texts.some((line) => line.includes("Workspace:")), "the New form is gone");
+  assert.ok(!texts.some((line) => line.includes("> Path ")), "the New form is gone");
   assert.ok(texts.some((line) => line.includes("Sessions (1)")), "the roster is restored");
 });
 
@@ -271,7 +271,7 @@ test("New cancel while creation is pending keeps the roster visible and the crea
   // The sidebar prefixes only the first Editor row with the field label; the
   // native Editor renders its own input viewport below it, so check the label
   // and the retained path independently rather than on one line.
-  assert.ok(form.some((line) => line.includes("Workspace:")),
+  assert.ok(form.some((line) => line.includes("> Path ")),
     `the New form shows its workspace label: ${JSON.stringify(form)}`);
   assert.ok(form.join("\n").includes("/pending/workspace"),
     `the retained workspace draft survives the cancel: ${JSON.stringify(form)}`);

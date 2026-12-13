@@ -2274,14 +2274,14 @@ test("New session has only an explicit workspace field and creates without a man
   const first = harness.controller.render(40, 10);
   const texts = assertPaneSafe(first.lines, 40, 10);
   assert.ok(texts[0].includes("New session"));
-  assert.ok(texts.some((line) => line.includes("Workspace:")));
+  assert.ok(texts.some((line) => line.includes("Workspace ")));
   assert.ok(!texts.some((line) => /Label:|Profile:/.test(line)));
-  assert.ok(texts.some((line) => line.includes("Host:")), "the New form carries its one Host line");
-  assert.equal(first.cursor?.row, 3, "the New form's Host row sits above the native Editor's completion viewport and path cursor");
-  assert.equal(first.cursor?.column, 13);
-  assert.equal(texts[first.cursor!.row]?.slice(0, 13), "> Workspace: ",
+  assert.ok(texts.some((line) => line.includes("Host ")), "the New form carries its one Host line");
+  assert.equal(first.cursor?.row, 4, "the New form's Host row sits above the native Editor's completion viewport and path cursor");
+  assert.equal(first.cursor?.column, 14);
+  assert.equal(texts[first.cursor!.row]?.slice(0, 14), "> Path        ",
     "the label is beside the actual empty insertion row");
-  assert.equal(texts[first.cursor!.row]?.slice(13).trim(), "",
+  assert.equal(texts[first.cursor!.row]?.slice(14).trim(), "",
     "the labelled native body contains no workspace draft yet");
   harness.send("/workspace");
   harness.send(ENTER); // workspace submits directly
@@ -2511,20 +2511,20 @@ test("exact-width form text reserves a visible end-of-value caret", () => {
   for (const char of "abcdefghijk") {
     harness.send(char);
   }
-  const frame = harness.controller.render(24, 20);
-  const texts = assertPaneSafe(frame.lines, 24, 20);
-  assert.ok(texts[3]?.startsWith("> Workspace: "), JSON.stringify(texts));
-  assert.ok(texts[3]?.slice(13).trimEnd().endsWith("abcdefghij"), JSON.stringify(texts));
-  assert.ok(texts[4]?.startsWith(" ".repeat(13)), JSON.stringify(texts));
-  assert.ok(texts[4]?.slice(13).trimEnd().endsWith("k"), JSON.stringify(texts));
-  assert.deepEqual(frame.cursor, { column: 14, row: 4 }, "hardware cursor follows the native Editor's wrapped value");
-  assert.equal(texts[frame.cursor!.row]?.slice(13, frame.cursor!.column), "k", "cursor is at the insertion cell after the wrapped character");
-  assert.notEqual(frame.cursor?.row, 3,
+  const frame = harness.controller.render(25, 20);
+  const texts = assertPaneSafe(frame.lines, 25, 20);
+  assert.ok(texts[6]?.startsWith("> Path        "), JSON.stringify(texts));
+  assert.ok(texts[6]?.slice(14).trimEnd().endsWith("abcdefghij"), JSON.stringify(texts));
+  assert.ok(texts[7]?.startsWith(" ".repeat(14)), JSON.stringify(texts));
+  assert.ok(texts[7]?.slice(14).trimEnd().endsWith("k"), JSON.stringify(texts));
+  assert.deepEqual(frame.cursor, { column: 15, row: 7 }, "hardware cursor follows the native Editor's wrapped value");
+  assert.equal(texts[frame.cursor!.row]?.slice(14, frame.cursor!.column), "k", "cursor is at the insertion cell after the wrapped character");
+  assert.notEqual(frame.cursor?.row, 6,
     "the caret wrapped to a later row while the label stayed on the field's first editable row");
 });
 
 test("a wrapped value keeps its label on the field's first editable row as the caret moves", () => {
-  const harness = formWith({ cols: 24 });
+  const harness = formWith({ cols: 25 });
   for (const char of "abcdefghijk") {
     harness.send(char);
   }
@@ -2532,16 +2532,16 @@ test("a wrapped value keeps its label on the field's first editable row as the c
   // as every other pane witness here does; the caret is asserted against the
   // original frame's cursor DTO.
   const pane = () => {
-    const frame = harness.controller.render(24, 20);
-    return { rows: assertPaneSafe(frame.lines, 24, 20), cursor: frame.cursor };
+    const frame = harness.controller.render(25, 20);
+    return { rows: assertPaneSafe(frame.lines, 25, 20), cursor: frame.cursor };
   };
   const labelRow = (rows: readonly string[]): number =>
-    rows.findIndex((line) => line.startsWith("> Workspace: "));
+    rows.findIndex((line) => line.startsWith("> Path        "));
 
   const wrapped = pane();
   const firstLabelRow = labelRow(wrapped.rows);
-  assert.equal(firstLabelRow, 3, "the label sits beside the first editable row, below the Host line and the Editor's own top border");
-  assert.equal(wrapped.rows[firstLabelRow]?.slice(13).trimEnd(), "abcdefghij",
+  assert.equal(firstLabelRow, 6, "the label sits beside the first editable row, below the Host line and the Editor's own top border");
+  assert.equal(wrapped.rows[firstLabelRow]?.slice(14).trimEnd(), "abcdefghij",
     "the labelled row carries the field's first wrapped segment, not a border or help row");
   assert.equal(wrapped.cursor?.row, firstLabelRow + 1, "the caret wrapped to the following row");
 
@@ -2551,14 +2551,14 @@ test("a wrapped value keeps its label on the field's first editable row as the c
   const atHome = pane();
   assert.equal(labelRow(atHome.rows), firstLabelRow, "Home leaves the label on the same row");
   assert.equal(atHome.cursor?.row, firstLabelRow, "the caret is now on the labelled row itself");
-  assert.equal(atHome.rows.filter((line) => line.startsWith("> Workspace: ")).length, 1,
+  assert.equal(atHome.rows.filter((line) => line.startsWith("> Path        ")).length, 1,
     "the field never gains a second label row");
 
   harness.send("\x1b[4~");
   const atEnd = pane();
   assert.equal(labelRow(atEnd.rows), firstLabelRow, "End leaves the label on the same row");
   assert.equal(atEnd.cursor?.row, firstLabelRow + 1, "the caret wrapped away again");
-  assert.equal(atEnd.rows[firstLabelRow]?.slice(13).trimEnd(), "abcdefghij",
+  assert.equal(atEnd.rows[firstLabelRow]?.slice(14).trimEnd(), "abcdefghij",
     "the labelled row still carries the first wrapped segment of the value");
   assert.deepEqual(atEnd.cursor, wrapped.cursor,
     "the native caret geometry is exactly what it was before the round trip");
@@ -2569,24 +2569,24 @@ test("empty, populated, Unicode, and Edit cursors sit on their labelled native t
   const emptyFrame = empty.controller.render(44, 10);
   const emptyRows = assertPaneSafe(emptyFrame.lines, 44, 10);
   assert.ok(emptyFrame.cursor);
-  assert.equal(emptyRows[emptyFrame.cursor.row]?.slice(0, 13), "> Workspace: ",
+  assert.equal(emptyRows[emptyFrame.cursor.row]?.slice(0, 14), "> Path        ",
     "the label sits beside the editable content row, not the Editor's top rule");
-  assert.equal(emptyRows[emptyFrame.cursor.row]?.slice(13).trim(), "");
+  assert.equal(emptyRows[emptyFrame.cursor.row]?.slice(14).trim(), "");
 
   empty.send("/a");
   const populatedFrame = empty.controller.render(44, 10);
   const populatedRows = assertPaneSafe(populatedFrame.lines, 44, 10);
   assert.ok(populatedFrame.cursor);
-  assert.equal(populatedRows[populatedFrame.cursor.row]?.slice(13, populatedFrame.cursor.column), "/a");
+  assert.equal(populatedRows[populatedFrame.cursor.row]?.slice(14, populatedFrame.cursor.column), "/a");
 
   const unicode = formWith({ cols: 44, rows: 10 });
   unicode.send("雪");
   const unicodeFrame = unicode.controller.render(44, 10);
   const unicodeRows = assertPaneSafe(unicodeFrame.lines, 44, 10);
   assert.ok(unicodeFrame.cursor);
-  assert.equal(unicodeRows[unicodeFrame.cursor.row]?.slice(0, 13), "> Workspace: ");
-  assert.equal(unicodeRows[unicodeFrame.cursor.row]?.slice(13).trimStart().startsWith("雪"), true);
-  assert.equal(visibleWidth(" ".repeat(13) + "雪"), unicodeFrame.cursor.column,
+  assert.equal(unicodeRows[unicodeFrame.cursor.row]?.slice(0, 14), "> Path        ");
+  assert.equal(unicodeRows[unicodeFrame.cursor.row]?.slice(14).trimStart().startsWith("雪"), true);
+  assert.equal(visibleWidth(" ".repeat(14) + "雪"), unicodeFrame.cursor.column,
     "the Unicode grapheme occupies two terminal cells before the insertion point");
 
   const edit = makeRoster(["a"]);
@@ -2608,15 +2608,15 @@ test("home/end navigate the native path field and scroll horizontally to the cur
   harness.controller.handleInput("/Users/dev/" + "0123456789".repeat(3));
   const atEnd = harness.controller.render(44, 20);
   assert.ok(
-    (atEnd.cursor?.column ?? 0) >= 13 && (atEnd.cursor?.column ?? 0) <= 43,
+    (atEnd.cursor?.column ?? 0) >= 14 && (atEnd.cursor?.column ?? 0) <= 43,
     `end caret out of pane: ${JSON.stringify(atEnd.cursor)}`,
   );
   harness.controller.handleInput("\x1b[H"); // home: cursor scrolls back left
   const atHome = harness.controller.render(44, 20);
-  assert.equal(atHome.cursor?.row, 3);
+  assert.equal(atHome.cursor?.row, 6);
   harness.controller.handleInput("\x1b[4~"); // end again
   const atEndAgain = harness.controller.render(44, 20);
-  assert.ok((atEndAgain.cursor?.column ?? 0) > 13);
+  assert.ok((atEndAgain.cursor?.column ?? 0) > 14);
   // 0-based pane coordinates on every render.
   assert.ok((atHome.cursor?.row ?? 0) >= 0);
 });
@@ -3336,7 +3336,7 @@ test("wide layout renders roster and form as independent panes", () => {
   const harness = formWith();
   // render() dispatches to the focused pane (the form) with its cursor.
   const formPane = harness.controller.render(47, 23);
-  assert.deepEqual(formPane.cursor, { column: 13, row: 3 });
+  assert.deepEqual(formPane.cursor, { column: 14, row: 6 });
   assert.ok(assertPaneSafe(formPane.lines, 47, 23)[0].includes("New session"));
   // The roster pane is still available beside it on wide terminals; its
   // return type carries no cursor, so it can never claim one.
@@ -3361,9 +3361,9 @@ test("footer hints wrap across reserved rows and never ellipsize", () => {
   const form = formWith({ cols: 24 });
   const texts = assertPaneSafe(form.controller.render(24, 10).lines, 24, 10);
   const footer = texts.join(" ");
-  assert.ok(footer.includes("enter create"), JSON.stringify(texts));
-  assert.ok(footer.includes("esc cancel"), JSON.stringify(texts));
-  assert.ok(footer.includes("external editor"), JSON.stringify(texts));
+  assert.ok(footer.includes("Enter create"), JSON.stringify(texts));
+  assert.ok(footer.includes("Esc cancel"), JSON.stringify(texts));
+  assert.ok(footer.includes("Tab complete"), JSON.stringify(texts));
 });
 
 test("roster requires a visible entry row; otherwise it falls back to too-small", () => {
@@ -3420,12 +3420,12 @@ test("long validated toggle chords render in full, wrapping or falling back inst
 
 test("tiny form and confirm geometry falls back to a truthful too-small pane", () => {
   const form = formWith();
-  // 24x8 cannot fit the header, editable field, status, and wrapped native hints.
-  const tooSmallForm = form.controller.render(24, 8);
+  // 24x6 cannot fit the header, editable field, status, and wrapped native hints.
+  const tooSmallForm = form.controller.render(24, 6);
   assert.ok(tooSmallForm.lines.some((line) => line.includes("too small")));
   assert.equal(tooSmallForm.cursor, undefined);
   const fits = form.controller.render(24, 20);
-  assert.deepEqual(fits.cursor, { column: 13, row: 3 });
+  assert.deepEqual(fits.cursor, { column: 14, row: 6 });
   assertPaneSafe(fits.lines, 24, 20);
 
   const confirm = makeRoster(["alive"]);
@@ -4010,8 +4010,8 @@ function newFormPeerSnapshot(hosts: readonly PeerUiHost[]): PeerUiSnapshot {
   };
 }
 
-/** Column of the drawn Host value (`  Host: ` is eight cells wide). */
-const HOST_VALUE_COLUMN = 9;
+/** A cell inside the Host value in the compact layout. */
+const HOST_VALUE_COLUMN = 15;
 const SHIFT_TAB = "\x1b[Z";
 const TAB = "\t";
 
@@ -4054,6 +4054,7 @@ function createsOnPeer(harness: Harness): Extract<SidebarAction, { type: "create
 /** Selects the next Host choice with real host input only. */
 function cycleHost(harness: Harness): void {
   harness.send(SHIFT_TAB);
+  harness.send(SHIFT_TAB);
   harness.send(DOWN);
   harness.send(TAB);
 }
@@ -4062,8 +4063,8 @@ test("the New form opens on Local and its ordinary path submission is unchanged"
   const harness = hostLineForm([newFormPeerHost({ id: "lab-a", label: "Lab Alpha" })], { cols: 40, rows: 12 });
   const texts = harness.texts();
   assert.equal(texts[0]?.includes("New session"), true);
-  assert.equal(texts[1]?.startsWith("  Host: [ Local ]"), true, JSON.stringify(texts));
-  assert.equal(texts[3]?.startsWith("> Workspace: "), true,
+  assert.equal(texts[1]?.startsWith("  Host        [ Local "), true, JSON.stringify(texts));
+  assert.equal(texts[4]?.startsWith("> Path        "), true,
     "the workspace editor keeps its own labelled body row");
   harness.send("/workspace");
   harness.send(ENTER);
@@ -4078,22 +4079,23 @@ test("Shift+Tab reaches the Host line and Tab returns to the workspace", () => {
     newFormPeerHost({ id: "lab-a", label: "Lab Alpha" }),
   ], { cols: 48, rows: 14 });
   harness.send("/draft");
-  assert.equal(harness.render().cursor?.row, 3, "the workspace editor keeps the caret while it has the focus");
+  assert.equal(harness.render().cursor?.row, 4, "the workspace editor keeps the caret while it has the focus");
 
   harness.send(SHIFT_TAB);
+  harness.send(SHIFT_TAB);
   const hostFocused = harness.render();
-  assert.equal(assertPaneSafe(hostFocused.lines, 48, 14)[1]?.startsWith("> Host: [ Local ]"), true,
+  assert.equal(assertPaneSafe(hostFocused.lines, 48, 14)[1]?.startsWith("> Host        [ Local "), true,
     "the drawn Host line takes the form's focus marker");
   assert.equal(hostFocused.cursor?.row, 1, "the hardware cursor moves to the drawn Host line");
 
   harness.send(DOWN);
   const afterTexts = harness.texts();
-  assert.equal(afterTexts[1]?.startsWith("> Host: [ Lab Alpha ]"), true, JSON.stringify(afterTexts));
-  assert.equal(afterTexts[3]?.slice(13).trim(), "", "the actual Host change cleared the workspace value");
+  assert.equal(afterTexts[1]?.startsWith("> Host        [ Lab Alpha "), true, JSON.stringify(afterTexts));
+  assert.equal(afterTexts[3]?.slice(14).trim(), "", "the actual Host change cleared the workspace value");
   assert.deepEqual(harness.focusedActions(), [], "cycling a host emits no backend action by itself");
 
   harness.send(TAB);
-  assert.equal(harness.texts()[1]?.startsWith("  Host: [ Lab Alpha ]"), true,
+  assert.equal(harness.texts()[1]?.startsWith("  Host        [ Lab Alpha "), true,
     "Tab returns the focus to the workspace editor");
 });
 
@@ -4103,18 +4105,19 @@ test("every actual Host change clears the workspace and the same destination kee
     newFormPeerHost({ id: "lab-b", label: "Lab Beta" }),
   ], { cols: 48, rows: 14 });
   const hostLine = (): string => harness.texts()[1] ?? "";
-  const body = (): string => (harness.texts()[3] ?? "").slice(13).trim();
+  const body = (): string => harness.texts().find(line => line.startsWith("> Path "))?.slice(14).trim() ?? "";
   /** One deliberate host change: focus the Host line, step once, return to the body. */
   const step = (): void => {
+    if (hostLine().includes("[ Local ")) harness.send(SHIFT_TAB);
     harness.send(SHIFT_TAB);
     harness.send(DOWN);
-    harness.send(TAB);
+    harness.send("\x1b");
   };
 
   harness.send("/local-draft");
   assert.equal(body(), "/local-draft");
   step(); // Local -> Lab Alpha: an actual change
-  assert.equal(hostLine().includes("[ Lab Alpha ]"), true, JSON.stringify(harness.texts()));
+  assert.equal(hostLine().includes("[ Lab Alpha "), true, JSON.stringify(harness.texts()));
   assert.equal(body(), "");
   harness.send("/remote-draft");
   assert.equal(body(), "/remote-draft");
@@ -4132,10 +4135,10 @@ test("every actual Host change clears the workspace and the same destination kee
   assert.deepEqual(harness.focusedActions(), [], "no action is emitted by a snapshot update");
 
   step(); // Lab Alpha -> Lab Beta: another actual change
-  assert.equal(hostLine().includes("[ Lab Beta ]"), true, JSON.stringify(harness.texts()));
+  assert.equal(hostLine().includes("[ Lab Beta "), true, JSON.stringify(harness.texts()));
   assert.equal(body(), "");
   step(); // Lab Beta -> Local: back to the default
-  assert.equal(hostLine().includes("[ Local ]"), true, JSON.stringify(harness.texts()));
+  assert.equal(hostLine().includes("[ Local "), true, JSON.stringify(harness.texts()));
   assert.equal(body(), "");
   step(); // Local -> Lab Alpha again: no per-host history is restored
   assert.equal(body(), "", "a returning host starts empty; the previous value is never restored");
@@ -4177,6 +4180,7 @@ test("a remote Host uses a plain owner-path entry, never the local path complete
   ]));
   void harness.controller.render(48, 14);
   assert.deepEqual(kinds, ["path"], "the default Local New form keeps the native path editor");
+  harness.send(SHIFT_TAB);
   harness.send(SHIFT_TAB);
   harness.send(DOWN);
   assert.deepEqual(kinds, ["path", "plain"],
@@ -4240,6 +4244,7 @@ test("a missing owner run or a disconnected destination refuses truthfully", () 
   const disconnected = hostLineForm([
     newFormPeerHost({ id: "lab-a", label: "Lab Alpha" }),
   ], { cols: 100, rows: 14 });
+  disconnected.send(SHIFT_TAB);
   disconnected.send(SHIFT_TAB);
   disconnected.send(DOWN);
   disconnected.controller.setPeerUiSnapshot(newFormPeerSnapshot([
@@ -4359,7 +4364,7 @@ test("the Host line answers only its own drawn geometry and its own option list"
   const shown = harness.controller.captureMousePresentation();
   assert.equal(shown.activateFormHostAt(HOST_VALUE_COLUMN, 1, 48, 14), true,
     "a press on the drawn Host value cycles the one selection");
-  assert.equal(harness.texts()[1]?.includes("[ Lab Alpha ]"), true,
+  assert.equal(harness.texts()[1]?.includes("[ Lab Alpha "), true,
     "the drawn Host line now names the next destination");
   assert.equal(shown.activateFormHostAt(HOST_VALUE_COLUMN, 2, 48, 14), false,
     "a press on the row this render drew as the workspace body never touches the Host line");
@@ -4369,7 +4374,7 @@ test("the Host line answers only its own drawn geometry and its own option list"
   // A press elsewhere on the drawn row only focuses the control.
   const focused = harness.controller.captureMousePresentation();
   assert.equal(focused.activateFormRowAt(1, 1, 48, 14), true);
-  assert.equal(harness.texts()[1]?.startsWith("> Host: "), true);
+  assert.equal(harness.texts()[1]?.startsWith("> Host "), true);
 
   // A stale option list is refused as well: same drawn row, changed list.
   const stale = harness.controller.captureMousePresentation();

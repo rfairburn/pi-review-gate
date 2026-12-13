@@ -62,24 +62,16 @@ boundaries; [Development](development.md) owns verification commands.
   kinds this host's own launch probe finds startable when it names **Local**, and
   only what a connected owner's freshly probed catalog reports when it names that
   owner. An offered choice is an observation, not a grant; the destination
-  revalidates it at submission. The **Workspace** field and its initial focus
-  behave exactly as before:
-  the form still opens on **Workspace**. The lines above it are drawn in the order
-  **Host**, then **Provider**, then the field, and the keyboard ring follows that
-  drawn order: `Shift+Tab` once from **Workspace** reaches **Provider** (or **Host**
-  when no Provider line is drawn), `Shift+Tab` again reaches **Host**, `Tab` from
-  **Host** steps to **Provider** and then back to **Workspace**, `Up`/`Down` cycle
-  the displayed choice on the focused line, and `Enter` still submits. With the mouse,
-  clicking the **Provider** label focuses that line and clicking its value cycles to
-  the next displayed choice — and only from the presentation currently drawn, so a
-  stale frame never acts. The line is drawn only while the host offers native
-  targets and the pane has one row to spare: it never takes a row from the
-  Workspace field's budget, a pending or error status, or the hint footer. A pane
-  with nothing left to give draws no Provider line, and an undrawn line owns no
-  invisible control — the focus ring skips it, the render that lost the space
-  releases any focus it held, arrows cannot change an undrawn choice, and a click
-  there is refused. It returns on a later render once a row is spare again, for
-  example after a resize or once the field stops drawing a completion list.
+  revalidates it at submission. The terminal form opens on **Path**. Lines are drawn
+  in the order **Host**, **Provider**, the **Workspace** selector, then the workspace
+  fields, and the keyboard ring follows that drawn order: `Shift+Tab` from **Path**
+  reaches **Workspace** and **Provider** when drawn, then **Host**. `Tab` moves
+  forward except in Local **Path** and **Destination**, where it keeps native
+  completion. `Up`/`Down` cycle the focused selector, and `Enter` in a field
+  submits (see [Starting and owning sessions](session-host-alpha.md#starting-and-owning-sessions)).
+  Click the **Provider** label to focus it or click its value to cycle.
+  The line appears when the host offers native targets and the pane has room
+  above the path editor. Hidden choices cannot be changed by keyboard or mouse.
 - Choosing a native provider for a connected destination needs that owner to advertise
   native kinds, to hold the native owner-create provider, and to describe its catalog as
   freshly probed under `roster-native-availability-v1`. If it does, the form offers
@@ -88,13 +80,13 @@ boundaries; [Development](development.md) owns verification commands.
   choice is offered for that destination, and the choice is never carried across
   destinations or quietly turned into Pi. The product description is
   [Remote native create and provider names](session-host-alpha.md#remote-native-create-and-provider-names).
-- The native **Workspace** field accepts exactly the spellings the Pi workspace field
+- The native **Path** field accepts exactly the spellings the Pi workspace path
   already accepts, because both go through the host's one existing resolver: a bare
   `~` or a `~/…` path is the host's own home directory, a relative spelling resolves
   against the process working directory the host was started in, and an absolute
   spelling is used as given. Whatever the spelling, the row and the child are anchored
-  at the single canonical real directory, and a path that is missing or is not a
-  directory is refused before anything spawns. No shell is involved, so a `~otheruser`
+  at the single canonical real directory. A path that is not a directory, or that
+  is missing in **Use existing directory** mode, is refused before anything spawns. No shell is involved, so a `~otheruser`
   form and a `$VAR` form are not expanded here for either backend — that expansion
   stays the invoking shell's job.
 - **The provider owns the sidebar name.** A native row shows the observed name of
@@ -1570,13 +1562,14 @@ PI_CODING_AGENT_DIR="$STAGE/pi-agent" STAGE="$STAGE" PI_CLI="$PI_CLI" node -e '
 What to expect, and what this does and does not prove:
 
 - The host opens its own sidebar in this terminal with an empty roster. The New
-  session form opens focused on **Workspace** with **Provider** set to **Pi** —
+  session form opens focused on **Path** with **Provider** set to **Pi** —
   that is the unchanged default, and it is the first thing worth confirming. A pane
   too short to spare a row draws no **Provider** line and skips it in the focus
   ring; make the terminal taller.
-- To create a native row: press `Shift+Tab` once (**Workspace** → **Provider**),
-  use `Up`/`Down` to reach the provider you want, press `Tab` back to
-  **Workspace**, enter an existing directory, and submit. The Provider line offers
+- To create a native row: press `Shift+Tab` until **Provider** is focused
+  (**Path** → **Workspace**, when drawn → **Provider**), use `Up`/`Down` to reach
+  the provider you want, press `Esc` to return to **Path**, enter an existing
+  directory, and submit. The Provider line offers
   only Pi plus the Claude Code and Codex CLI kinds this host's launch probe finds
   startable, so a provider CLI that is not installed is not offered. With a connected
   **Host** line it offers only that owner's freshly probed native kinds, or no native

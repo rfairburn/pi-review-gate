@@ -515,21 +515,22 @@ function inspect(manager: FakeManager, parent: string, current: () => boolean = 
 async function offeredProviders(harness: Harness): Promise<string[]> {
   const providerLine = (): string => {
     const lines = harness.writer.frames.at(-1)?.frame.lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, "")) ?? [];
-    for (const line of lines) for (const part of line.split("│")) if (part.includes("Provider:")) return part.trim();
+    for (const line of lines) for (const part of line.split("│")) if (part.includes("Provider ")) return part.trim();
     return "";
   };
   if (providerLine() === "") return [];
+  harness.terminal.emitInput(SHIFT_TAB); // Workspace selector
   harness.terminal.emitInput(SHIFT_TAB);
   await nextTurn();
   const seen: string[] = [];
   for (let step = 0; step < 6; step += 1) {
-    const label = /\[ (.*) \]/.exec(providerLine())?.[1] ?? "";
+    const label = /\[ (.*) \]/.exec(providerLine())?.[1]?.trimEnd() ?? "";
     if (seen.includes(label)) break;
     seen.push(label);
     harness.terminal.emitInput(DOWN);
     await nextTurn();
   }
-  harness.terminal.emitInput("\t");
+  harness.terminal.emitInput("\x1b");
   await nextTurn();
   return seen;
 }

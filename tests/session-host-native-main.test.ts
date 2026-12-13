@@ -46,6 +46,8 @@ import {
   parseRosterFrame,
   SIDEBAR_COLUMNS,
 } from "./helpers/session-host-native-roster-witness";
+import { NEW_FORM_PATH_FOOTER, completeNewFormDrawn } from "./helpers/session-host-native-new-form-witness";
+import { NEW_FORM_PATH_PREFIX, newFormPathRowDrawn } from "./helpers/session-host-native-windows-contracts";
 
 // Scope boundary: this is an owned virtual-PTY proof of the public Main API,
 // not a physical-keyboard or full-CLI test. The question flow and live-child
@@ -1226,9 +1228,9 @@ test("real public Main owns native Pi focus, settings/editor, resize, normal chi
   const beforeNewForm = driver.frameRevision;
   driver.pty.write(KEYS.enter);
   driver.focus = "form";
-  await driver.waitFrame((text) => text.includes("New session") && text.includes("Workspace:")
+  await driver.waitFrame((text) => completeNewFormDrawn(text)
     && !text.includes("Label:") && !text.includes("Profile:")
-    && text.includes("tab complete") && text.includes("ctrl+g external editor"),
+    && text.includes(NEW_FORM_PATH_FOOTER),
   "the real right-pane New form has only Workspace and readable native-editor hints", beforeNewForm);
   assert.equal(driver.records().filter((record) => record.type === "resize").length, resizeCountBeforeNewForm,
     "opening the right-pane New form leaves both native child geometries unchanged");
@@ -1252,7 +1254,7 @@ test("real public Main owns native Pi focus, settings/editor, resize, normal chi
   // form replaces its pane but never transfers ownership), so B alone follows
   // the outer resize and the unviewed A keeps the pane it was created with.
   await driver.setOuterSize(52, 30, { viewed: sessionB, retained: [sessionA] }, 52, 29);
-  const expectedHints = ["enter create", "escape cancel", "tab complete", "ctrl+c clear", "ctrl+g external editor"];
+  const expectedHints = NEW_FORM_PATH_FOOTER.split(" · ");
   await driver.waitFrame((text) => expectedHints.every((hint) => text.replace(/\s+/g, " ").includes(hint)),
     "the actual narrow New form finishes painting every wrapped native hint after resize");
   const wrappedHints = driver.currentText().replace(/\s+/g, " ");
@@ -1260,7 +1262,7 @@ test("real public Main owns native Pi focus, settings/editor, resize, normal chi
     assert.ok(wrappedHints.includes(hint), `the narrow New form keeps its wrapped ${hint} hint readable\n${driver.currentText()}`);
   }
   await driver.setOuterSize(24, 5, { viewed: sessionB, retained: [sessionA] }, 24, 4);
-  await driver.waitFrame((text) => text.includes("too small") && !text.includes("Workspace:"),
+  await driver.waitFrame((text) => text.includes("too small") && !newFormPathRowDrawn(text),
     "the real New form paints its bounded tiny-pane message without fabricating a field");
   await driver.setOuterSize(52, 30, { viewed: sessionB, retained: [sessionA] }, 52, 29);
   assert.deepEqual(driver.paneGeometry(sessionA), { cols: OUTER_COLS - SIDEBAR_COLUMNS - 1, rows: 49 },
@@ -1268,10 +1270,10 @@ test("real public Main owns native Pi focus, settings/editor, resize, normal chi
   assert.deepEqual(driver.paneGeometry(sessionB), { cols: 52, rows: 29 },
     "the displayed row tracks the current pane exactly");
   await driver.setOuterSize(OUTER_COLS, 30, { viewed: sessionB, retained: [sessionA] }, OUTER_COLS - NATIVE_PANE_START, 29);
-  await driver.waitFrame((text) => text.includes("Workspace:"), "the New form returns after restoring usable geometry");
+  await driver.waitFrame(newFormPathRowDrawn, "the New form returns after restoring usable geometry");
   await driver.clearWorkspaceField("the native clear binding empties B's retained workspace before filesystem completion");
   const partialWorkspace = nativePathCompletionInput(join(scratch, "workspace-new-"));
-  await driver.writeAndWait(partialWorkspace, (text) => text.includes(`> Workspace: ${partialWorkspace}`),
+  await driver.writeAndWait(partialWorkspace, (text) => text.includes(`${NEW_FORM_PATH_PREFIX}${partialWorkspace}`),
     "the New form's real workspace Editor accepts an absolute fixture-only completion prefix");
   // Only the plain prefix auto-opens the list; Tab on a visible list would accept it.
   if (!partialWorkspace.startsWith('"')) {
@@ -1279,12 +1281,12 @@ test("real public Main owns native Pi focus, settings/editor, resize, normal chi
       "typing the native path prefix automatically displays both owned folder suggestions");
     const beforeAutomaticDismiss = driver.frameRevision;
     driver.pty.write(KEYS.escape);
-    await driver.waitFrame((text) => text.includes("Workspace:")
+    await driver.waitFrame((text) => newFormPathRowDrawn(text)
       && !text.includes(completionTargetNameA) && !text.includes(completionTargetNameB),
     "native Escape dismisses the automatically opened completion while retaining New", beforeAutomaticDismiss);
   }
   await driver.setOuterSize(52, 30, { viewed: sessionB, retained: [sessionA] }, 52, 29);
-  await driver.waitFrame((text) => text.includes("Workspace:")
+  await driver.waitFrame((text) => newFormPathRowDrawn(text)
     && !text.includes(completionTargetNameA) && !text.includes(completionTargetNameB),
   "the narrow New form is ready for explicit Tab completion");
   const beforeCompletion = driver.frameRevision;
@@ -1293,7 +1295,7 @@ test("real public Main owns native Pi focus, settings/editor, resize, normal chi
     "the native filesystem provider displays both fixture-owned matching workspace completions", beforeCompletion);
   const beforeCompletionEscape = driver.frameRevision;
   driver.pty.write(KEYS.escape);
-  await driver.waitFrame((text) => text.includes("New session") && text.includes("Workspace:")
+  await driver.waitFrame((text) => text.includes("New session") && newFormPathRowDrawn(text)
     && !text.includes(completionTargetNameA) && !text.includes(completionTargetNameB),
   "the first Escape dismisses native completion without canceling New", beforeCompletionEscape);
   assert.equal(driver.focus, "form", "completion dismissal retains form ownership");
@@ -1310,7 +1312,7 @@ test("real public Main owns native Pi focus, settings/editor, resize, normal chi
   const narrowColumns = 52;
   driver.focus = "sidebar";
   driver.sidebarVisible = true;
-  await driver.waitFrame((text) => !text.includes("> Workspace:")
+  await driver.waitFrame((text) => !newFormPathRowDrawn(text)
     && parseRosterFrame(text, narrowColumns).complete
     && isSidebarFocusedFrame(text, narrowColumns)
     && frameHeaderMatches(text, labelB),

@@ -54,6 +54,8 @@ import {
   restoredNativeEditorFrame,
 } from "./session-host-native-main-harness";
 import {
+  NEW_FORM_PATH_LABEL,
+  NEW_FORM_PATH_PREFIX,
   assertNativeEditorFieldEmpty,
   borderedEditorContentMatches,
   classifyFirstWorkspaceEnter,
@@ -65,7 +67,9 @@ import {
   type FileIdentity,
   type WindowsExitWitness,
   type WindowsWitnessExpectation,
+  newFormPathRowDrawn,
 } from "./session-host-native-windows-contracts";
+import { completeNewFormDrawn } from "./session-host-native-new-form-witness";
 import {
   ModeWitnessLedger,
   formatModeWitnessDiagnostic,
@@ -837,7 +841,7 @@ export function isWindowsOwnerDraftFrame(text: string, displayName: string, draf
 
 function workspaceFieldEmpty(frame: string): boolean {
   try {
-    assertNativeEditorFieldEmpty(frame, "> Workspace:");
+    assertNativeEditorFieldEmpty(frame, NEW_FORM_PATH_LABEL);
     return true;
   } catch {
     return false;
@@ -1443,7 +1447,7 @@ export class WindowsMainPtyDriver {
     if (this.focus === "sidebar" && this.sidebarVisible) return;
     if (this.focus === "form") {
       this.pty.write(WINDOWS_KEYS.escape);
-      await this.waitFrame((frame) => !frame.includes("Workspace:") && !frame.includes("Edit native session name"),
+      await this.waitFrame((frame) => !newFormPathRowDrawn(frame) && !frame.includes("Edit native session name"),
         "public Escape cancels an incomplete sidebar form");
       this.focus = "main";
     }
@@ -1472,19 +1476,19 @@ export class WindowsMainPtyDriver {
     const canonicalWorkspace = realpathSync(workspace);
     await this.ensureSidebarFocus();
     await this.moveRosterTo("New session");
-    await this.send(WINDOWS_KEYS.enter, "Workspace-only New form opens", (frame) => frame.includes("New session") && frame.includes("Workspace:")
+    await this.send(WINDOWS_KEYS.enter, "Workspace-only New form opens", (frame) => completeNewFormDrawn(frame)
       && !frame.includes("Label:") && !frame.includes("Profile:"));
     this.focus = "form";
     if (!workspaceFieldEmpty(this.currentText())) {
       const before = this.frameRevision;
       this.pty.write(WINDOWS_KEYS.ctrlC);
-      await this.waitFrame(workspaceFieldEmpty, "public Workspace clear binding empties the bordered New Editor content row", before);
+      await this.waitFrame(workspaceFieldEmpty, "public Path clear binding empties the bordered New Editor content row", before);
     }
-    assertNativeEditorFieldEmpty(this.currentText(), "> Workspace:");
+    assertNativeEditorFieldEmpty(this.currentText(), NEW_FORM_PATH_LABEL);
     await this.send(canonicalWorkspace, "the selected absolute workspace is visible in the public New form",
       (frame) => {
         try {
-          return borderedEditorContentMatches(frame, "> Workspace:", canonicalWorkspace);
+          return borderedEditorContentMatches(frame, NEW_FORM_PATH_LABEL, canonicalWorkspace);
         } catch {
           return false;
         }
@@ -1499,7 +1503,9 @@ export class WindowsMainPtyDriver {
     await this.waitFrame((frame) => {
       try {
         requireFolderCompletedObservation(classifyFirstWorkspaceEnter(frame, expectedCompletions));
-        return true;
+        // Only a complete, settled form (no completion menu open) authorises
+        // the later second Enter.
+        return completeNewFormDrawn(frame);
       } catch {
         return false;
       }
@@ -1516,14 +1522,14 @@ export class WindowsMainPtyDriver {
       && samePath(record.cwd ?? "", canonicalWorkspace)), false,
     "completion acceptance is not mistaken for a New submission");
     const beforeSubmit = this.frameRevision;
-    assert.ok(this.currentText().includes("Workspace:"), "form remains open after folder completion");
-    assert.ok(borderedEditorContentMatches(this.currentText(), "> Workspace:", acceptedPath),
+    assert.ok(this.currentText().includes(NEW_FORM_PATH_PREFIX), "form remains open after folder completion");
+    assert.ok(borderedEditorContentMatches(this.currentText(), NEW_FORM_PATH_LABEL, acceptedPath),
       "second Enter is authorized only while the accepted exact path remains in the visible Editor body");
     this.pty.write(WINDOWS_KEYS.enter);
-    await this.waitFrame((frame) => frame.includes("Starting (request ") || !frame.includes("Workspace:"),
+    await this.waitFrame((frame) => frame.includes("Starting (request ") || !newFormPathRowDrawn(frame),
       "distinct second Enter submits the accepted directory", beforeSubmit);
     afterFirstEnter = this.currentText();
-    assert.ok(afterFirstEnter.includes("Starting (request ") || !afterFirstEnter.includes("Workspace:"),
+    assert.ok(afterFirstEnter.includes("Starting (request ") || !newFormPathRowDrawn(afterFirstEnter),
       "New request reached its submitted/closed state before lifecycle ownership is claimed");
     const matchingRecords = await this.waitForNative((records) => records.some((record) => record.type === "session_start"
       && samePath(record.cwd ?? "", canonicalWorkspace)

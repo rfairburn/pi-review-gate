@@ -68,17 +68,35 @@ function recordingHosting(calls: LaunchCall[]) {
   });
 }
 
+/** True when the last written frame marks the named New-form control as focused. */
+function focusedFormLine(harness: ReturnType<typeof createHarness>, name: string): boolean {
+  return (harness.writer.frames.at(-1)?.frame.lines ?? []).some((line) =>
+    line.replace(/\x1b\[[0-9;]*m/g, "").includes(`> ${name} `));
+}
+
 /** Open the New form, let its fresh probe settle, choose the nth native provider choice, and submit. */
 async function submitNativeNew(harness: ReturnType<typeof createHarness>, workspace: string, cycles: number): Promise<void> {
   harness.terminal.emitInput(ENTER); // the selected New session row
   // Native choices exist only after this form's fresh launch probe settles.
   await nextTurn();
   harness.terminal.emitInput("\x15"); // replace any retained draft
-  // The New form draws Host, then Provider, then Workspace: one Shift+Tab from
-  // the workspace field lands on the Provider line drawn directly above it.
-  harness.terminal.emitInput(SHIFT_TAB); // the form's Provider line
-  for (let index = 0; index < cycles; index += 1) harness.terminal.emitInput(DOWN);
-  harness.terminal.emitInput(TAB); // back to the workspace field
+  await nextTurn();
+  // The New form opens with the Path focused and draws Host, then Provider,
+  // then Workspace: Shift+Tab walks back over the drawn controls until the
+  // Provider line owns the form's one focus.
+  for (let step = 0; step < 4 && !focusedFormLine(harness, "Provider"); step += 1) {
+    harness.terminal.emitInput(SHIFT_TAB);
+    await nextTurn();
+  }
+  for (let index = 0; index < cycles; index += 1) {
+    harness.terminal.emitInput(DOWN);
+    await nextTurn();
+  }
+  // Tab follows the drawn order back into the Path field.
+  for (let step = 0; step < 4 && !focusedFormLine(harness, "Path"); step += 1) {
+    harness.terminal.emitInput(TAB);
+    await nextTurn();
+  }
   harness.terminal.emitInput(workspace);
   harness.terminal.emitInput(ENTER);
 }
@@ -93,7 +111,7 @@ test("a host with no native hosting injects no launcher and draws no Provider li
   await nextTurn();
   const opened = plain(harness.writer.frames.at(-1)?.frame);
   assert.match(opened, /New session/);
-  assert.doesNotMatch(opened, /Provider:/, "no offered target means no provider control");
+  assert.equal(/Provider\s+\[/u.test(opened), false, "no offered target means no provider control");
 
   harness.terminal.emitInput("\x15");
   harness.terminal.emitInput("/plain/pi/workspace");
@@ -113,7 +131,7 @@ test("the host wires one native launcher into the manager and offers its targets
   harness.terminal.emitInput(ENTER); // open the New form
   await nextTurn();
   const opened = plain(harness.writer.frames.at(-1)?.frame);
-  assert.match(opened, /Provider: \[ Pi \]/, "the form offers the provider choice, defaulting to Pi");
+  assert.match(opened, /Provider\s+\[\s*Pi\s*\]/u, "the form offers the provider choice, defaulting to Pi");
   assert.doesNotMatch(opened, /Claude Code/, "Pi stays the default; no target is preselected");
 
   // The wired callback is the host's own launcher: the backend, target id, and
@@ -179,7 +197,7 @@ test("a default target selection carries its exact id and a later New still defa
   harness.terminal.emitInput(ENTER);
   await nextTurn();
   await nextTurn();
-  assert.match(plain(harness.writer.frames.at(-1)?.frame), /Provider: \[ Pi \]/,
+  assert.match(plain(harness.writer.frames.at(-1)?.frame), /Provider\s+\[\s*Pi\s*\]/u,
     "a native choice is never remembered as the next form's default");
 
   harness.terminal.emitInput("\x15");

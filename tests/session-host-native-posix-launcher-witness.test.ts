@@ -5,13 +5,13 @@
  *
  * `PosixLauncherPtyDriver.createNativeSession` decides from the shared positive
  * witnesses (`session-host-native-new-form-witness.ts`) whether one real
- * Workspace Enter already took the New submission or only accepted the field's
+ * Path Enter already took the New submission or only accepted the field's
  * exact owned-folder completion. The launcher's own contribution is which
  * journals may prove a start and what fences them: the native observer's public
  * `session_start`, or the original public PTY's `pty_spawn` receipt, each fenced
  * against every PID and conversation id already recorded BEFORE the keystroke,
  * so an older child can never stand in and a frame that merely lost its
- * `> Workspace:` row is never read as a submission.
+ * `> Path` row is never read as a submission.
  *
  * Nothing here starts a PTY, host, wrapper, or child: every frame and record is
  * synthetic fixture text and no timing is involved.
@@ -45,7 +45,9 @@ const COMPLETED = `${WORKSPACE}/`;
 const OUTER_COLUMNS = 120;
 const ROSTER_COLUMNS = SIDEBAR_COLUMNS;
 const FORM_PANE_COLUMNS = OUTER_COLUMNS - NATIVE_PANE_START;
-const NEW_FORM_FOOTER = "enter create | esc cancel | tab complete | ctrl+c clear | ctrl+g external editor";
+/** The New form's Path footer and Local Host selector exactly as drawn (#857). */
+const NEW_FORM_FOOTER = " Tab complete · Shift+Tab previous · Enter create · Esc cancel";
+const LOCAL_HOST_ROW = "  Host           [ Local                      ]";
 const LEFT_ROSTER = ["  Saved conversations", "> New session", "  Quit host"];
 
 /** One host frame whose form-pane (right) rows are exactly the supplied rows. */
@@ -58,20 +60,20 @@ function hostFrame(right: readonly string[]): string {
   return rows.join("\n");
 }
 
-/** The Workspace label as drawn; its trailing space is where the Editor's field column starts. */
-const WORKSPACE_LABEL = "> Workspace: ";
+/** The focused Path label as drawn, padded to where the Editor's field column starts (#857). */
+const WORKSPACE_LABEL = "> Path           ";
 /** The pinned public Editor draws its own horizontal rules at that field column. */
 const EDITOR_FIELD_COLUMNS = 40;
 const EDITOR_RULE = " ".repeat(WORKSPACE_LABEL.length) + "─".repeat(EDITOR_FIELD_COLUMNS);
 
-/** The Workspace field exactly as the public native Editor draws it: top rule, labelled body row, bottom rule. */
+/** The Path field exactly as the public native Editor draws it: top rule, labelled body row, bottom rule. */
 function editorBox(fieldValue: string): string[] {
   return [EDITOR_RULE, `${WORKSPACE_LABEL}${fieldValue}`, EDITOR_RULE];
 }
 
-/** A complete New form whose Workspace field draws `fieldValue`; `undefined` drops that field. */
+/** A complete New form whose Path field draws `fieldValue`; `undefined` drops that field. */
 function newFormFrame(fieldValue: string | undefined, options: { readonly pending?: boolean } = {}): string {
-  const pane = [" New session ", "  Host: [ Local ]"];
+  const pane = [" New session ", LOCAL_HOST_ROW, "  Workspace      [ Use existing directory     ]"];
   if (fieldValue !== undefined) pane.push(...editorBox(fieldValue));
   if (options.pending === true) pane.push(" Starting (request 1) ");
   pane.push(NEW_FORM_FOOTER);
@@ -79,7 +81,7 @@ function newFormFrame(fieldValue: string | undefined, options: { readonly pendin
 }
 
 /** The repaint that used to be read as "submitted": the form is open, nothing was submitted. */
-const PARTIAL_REPAINT = hostFrame([" New session ", "  Host: [ Local ]", NEW_FORM_FOOTER]);
+const PARTIAL_REPAINT = hostFrame([" New session ", LOCAL_HOST_ROW, NEW_FORM_FOOTER]);
 
 const NO_FENCE: StartIdentityFence = { pids: new Set<number>(), sessionIds: new Set<string>() };
 
@@ -147,7 +149,7 @@ test("the launcher witness keeps the shared New-form branch positive in both dir
     () => observePosixLauncherFreshStart(records, spawns, { workspace: WORKSPACE, fence: NO_FENCE });
 
   // No positive evidence at all: no witness, so the caller keeps waiting instead
-  // of treating a missing `> Workspace:` row as a submission.
+  // of treating a missing `> Path` row as a submission.
   assert.equal(observeWorkspaceSubmitWitness(PARTIAL_REPAINT, {
     completedPath: COMPLETED,
     freshStart: freshStartFor([], []),
@@ -180,16 +182,16 @@ test("the launcher witness keeps the shared New-form branch positive in both dir
   });
   assert.equal(requiresSecondWorkspaceEnter(completion), true);
   assert.ok(completion !== undefined && completion.kind === "owned-folder-completion");
-  assert.equal(completion.frame.includes("> Workspace:"), true,
+  assert.equal(completion.frame.includes(WORKSPACE_LABEL), true,
     "the witness carries the frame that proved the completion, never a later transient one");
   // A repaint that kept the labelled row but lost the Editor's bottom rule is the
   // same frame the POSIX driver's own bordered assertion rejects, so it is never
   // a completion witness either; the caller keeps waiting for a settled frame.
   const lostBottomRule = newFormFrame(COMPLETED).split("\n");
-  const labelledRow = lostBottomRule.findIndex((line) => line.includes("> Workspace:"));
+  const labelledRow = lostBottomRule.findIndex((line) => line.includes(WORKSPACE_LABEL));
   lostBottomRule.splice(labelledRow + 1, 1);
   const partialEditor = lostBottomRule.join("\n");
-  assert.equal(partialEditor.includes("> Workspace:"), true);
+  assert.equal(partialEditor.includes(WORKSPACE_LABEL), true);
   assert.equal(observeWorkspaceSubmitWitness(partialEditor, {
     completedPath: COMPLETED,
     freshStart: freshStartFor([], []),

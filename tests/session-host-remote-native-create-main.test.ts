@@ -391,9 +391,9 @@ async function openNewForm(harness: Harness): Promise<void> {
 }
 
 /**
- * Move the form's single focus onto the named drawn selector line. The reverse
- * order is Workspace -> Provider -> Host, and a narrow pane can suppress the
- * Provider line, so the scan follows the DRAWN marker instead of counting tabs.
+ * Move the form's single focus onto the named drawn selector line. Shift+Tab
+ * walks back over the DRAWN controls (Workspace and Provider are optional), so
+ * the scan follows the DRAWN marker instead of counting tabs.
  */
 async function focusSelector(harness: Harness, which: "Host" | "Provider"): Promise<void> {
   const drawn = (): string => {
@@ -402,12 +402,12 @@ async function focusSelector(harness: Harness, which: "Host" | "Provider"): Prom
     // The form may be drawn in either pane, so each pane's own text is checked.
     for (const line of lines) {
       for (const part of line.split("\u2502")) {
-        if (part.trim().startsWith(`> ${which}:`)) return part.trim();
+        if (part.trim().startsWith(`> ${which} `)) return part.trim();
       }
     }
     return "";
   };
-  for (let step = 0; step < 4; step += 1) {
+  for (let step = 0; step < 5; step += 1) {
     if (drawn() !== "") return;
     harness.terminal.emitInput(SHIFT_TAB);
     await nextTurn();
@@ -420,6 +420,19 @@ async function settleNewForm(harness: Harness): Promise<void> {
   for (let step = 0; step < 12; step += 1) await nextTurn();
 }
 
+/** Move the form's focus back onto the drawn Path field, following the ring. */
+async function focusPathField(harness: Harness): Promise<void> {
+  const drawn = (): boolean => {
+    const lines = harness.writer.frames.at(-1)?.frame.lines
+      .map((line) => line.replace(/\x1b\[[0-9;]*m/g, "")) ?? [];
+    return lines.some((line) => line.includes("> Path ") || line.includes("> Destination "));
+  };
+  for (let step = 0; step < 5 && !drawn(); step += 1) {
+    harness.terminal.emitInput(TAB);
+    await nextTurn();
+  }
+}
+
 async function openNativeNewOnPeer(harness: Harness, workspace: string): Promise<void> {
   // Open the New form, move to the Host line, choose the remote owner, then the
   // owner's advertised provider, then submit the workspace.
@@ -430,7 +443,7 @@ async function openNativeNewOnPeer(harness: Harness, workspace: string): Promise
   await focusSelector(harness, "Provider");
   harness.terminal.emitInput(DOWN); // -> Claude (owner)
   await nextTurn();
-  harness.terminal.emitInput(TAB); // -> Workspace
+  await focusPathField(harness); // Tab follows the drawn order into Path
   harness.terminal.emitInput(workspace);
   await nextTurn();
 }
@@ -460,7 +473,7 @@ test("a native provider choice on a remote destination reaches the native create
   }
 });
 
-test("a checked workspace-creation box rides the native create lane and is never dropped (#493)", async (t) => {
+test("the native create request preserves Create directory (#493)", async (t) => {
   const peer = new CreatePeer();
   peer.createWorkspaceSupported = true;
   const { harness } = await peerMainHarness(t, undefined, {}, peer);
@@ -468,14 +481,15 @@ test("a checked workspace-creation box rides the native create lane and is never
     peer.publish({ hosts: [{ ...nativeOwnerHost(), createWorkspaceSupported: true }] });
     await nextTurn();
     await openNativeNewOnPeer(harness, "/srv/new-app");
-    // Workspace -> Provider -> Host -> the checkbox drawn below the editor, check
-    // it, and step back up into the editor; Main writes a frame between keys.
-    for (const key of [SHIFT_TAB, SHIFT_TAB, SHIFT_TAB, " ", SHIFT_TAB]) {
+    // From the Path field: Shift+Tab focuses the Workspace selector, one Space
+    // cycles it to Create directory, and Tab returns to the Path field; Main
+    // writes a frame between keys.
+    for (const key of [SHIFT_TAB, " ", TAB]) {
       harness.terminal.emitInput(key);
       await nextTurn();
     }
-    assert.equal(plain(harness.writer.frames.at(-1)?.frame).includes("[x] Create missing workspace directory"), true,
-      "the written native New form draws the checked box");
+    assert.equal(plain(harness.writer.frames.at(-1)?.frame).includes("Create directory"), true,
+      "the written native New form draws the Create directory choice");
     await settleNewForm(harness);
     harness.terminal.emitInput(ENTER);
     await nextTurn();
@@ -487,7 +501,7 @@ test("a checked workspace-creation box rides the native create lane and is never
       backend: "claude",
       targetId: "claude",
       createWorkspace: true,
-    }], "the native lane receives the checked intent with the exact drawn target");
+    }], "the native lane receives the directory choice with the exact drawn target");
   } finally {
     assert.equal(await closeWithSignal(harness), 0);
   }
@@ -504,7 +518,7 @@ test("an unchanged remote New submission keeps the exact Pi create shape", async
     harness.terminal.emitInput(DOWN); // -> owner-a
     await nextTurn();
     await focusSelector(harness, "Provider"); // Pi stays selected: no cycle
-    harness.terminal.emitInput(TAB); // -> Workspace
+    await focusPathField(harness); // Tab follows the drawn order into Path
     harness.terminal.emitInput("/srv/app");
     await nextTurn();
     await settleNewForm(harness);
@@ -536,9 +550,9 @@ test("a destination that offers no native target draws no provider choice and cr
     harness.terminal.emitInput(DOWN); // -> owner-b
     await nextTurn();
     const opened = plain(harness.writer.frames.at(-1)?.frame);
-    assert.equal(opened.includes("Provider:"), false,
+    assert.equal(/Provider\s+\[/u.test(opened), false,
       "a native-less owner draws no Provider line at all");
-    harness.terminal.emitInput(TAB);
+    harness.terminal.emitInput(TAB); // -> Path (no Provider or Workspace line is drawn)
     harness.terminal.emitInput("/srv/app");
     await nextTurn();
     await settleNewForm(harness);
@@ -626,7 +640,7 @@ function drawnProviderLine(harness: Harness): string {
     .map((line) => line.replace(/\x1b\[[0-9;]*m/g, "")) ?? [];
   for (const line of lines) {
     for (const part of line.split("\u2502")) {
-      if (part.includes("Provider:")) return part.trim();
+      if (/Provider\s+\[/u.test(part)) return part.trim();
     }
   }
   return "";
@@ -670,7 +684,7 @@ test("a remote New offers native choices only after its owner refresh, and only 
     harness.terminal.emitInput(DOWN);
     await nextTurn();
     await nextTurn();
-    assert.match(drawnProviderLine(harness), /Provider: \[ Pi \]/, "Pi stays the default once native choices appear");
+    assert.match(drawnProviderLine(harness), /Provider\s+\[\s*Pi\s*\]/u, "Pi stays the default once native choices appear");
     assert.equal(harness.sidebar!.focus, "form", "no refresh moved the form's focus");
     assert.deepEqual(peer.piCreates, []);
     assert.deepEqual(peer.nativeCreates, []);
@@ -691,7 +705,7 @@ test("a remote owner that did not negotiate the blank create is never offered or
     await focusSelector(harness, "Host");
     harness.terminal.emitInput(DOWN); // -> owner-c
     await nextTurn();
-    harness.terminal.emitInput(TAB);
+    harness.terminal.emitInput(TAB); // -> Path (neither Provider nor Workspace is drawn)
     harness.terminal.emitInput("/srv/app");
     await nextTurn();
     await settleNewForm(harness);

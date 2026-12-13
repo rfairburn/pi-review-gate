@@ -2314,11 +2314,10 @@ async function submitNativeNew(harness: Harness, workspace: string, cycles = 1, 
   harness.terminal.emitInput(ENTER); // New session
   await waitForProbe(); // native choices exist only after this form's fresh launch probe
   harness.terminal.emitInput("\x15"); // clear any retained draft
-  // The New form draws Host, then Provider, then Workspace: one Shift+Tab from
-  // the workspace field lands on the Provider line drawn directly above it.
+  harness.terminal.emitInput(SHIFT_TAB); // Workspace selector
   harness.terminal.emitInput(SHIFT_TAB); // the form's Provider line
   for (let index = 0; index < cycles; index += 1) harness.terminal.emitInput(DOWN);
-  harness.terminal.emitInput(TAB); // back to the workspace field
+  harness.terminal.emitInput("\x1b"); // back to the path field
   harness.terminal.emitInput(workspace);
   harness.terminal.emitInput(ENTER);
 }
@@ -2998,9 +2997,10 @@ test("#919 a local New on a missing workspace shows the fixed notice with no row
 
     // Claude in the same still-open form, after its fresh launch probe.
     await until(() => probed, "the New form's native launch probe");
+    harness.terminal.emitInput(SHIFT_TAB); // Workspace selector
     harness.terminal.emitInput(SHIFT_TAB); // the Provider line
     harness.terminal.emitInput(DOWN); // Claude
-    harness.terminal.emitInput(TAB); // back to the workspace field
+    harness.terminal.emitInput("\x1b"); // back to the path field
     harness.terminal.emitInput("\x15");
     harness.terminal.emitInput(missingClaude);
     harness.terminal.emitInput(ENTER);

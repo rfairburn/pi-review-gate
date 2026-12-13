@@ -10,8 +10,9 @@
  *    the pinned real Pi 1.10.0 offline with `--no-tools --no-context-files
  *    --no-themes` (no model call, no prompt, no context file read);
  * 2. two native provider rows created through the SAME New form's actual
- *    Provider control (Shift+Tab to Host, Shift+Tab to Provider, arrow-cycled,
- *    Tab back to Workspace, submitted), which carries the operator's explicit
+ *    Provider control (Shift+Tab from Path through the Local form's Workspace
+ *    selector to Provider, arrow-cycled, Tab forward through Workspace to Path,
+ *    submitted), which carries the operator's explicit
  *    choice through the production sidebar action, host create options, manager,
  *    and `createNativeCliLauncher` into a real PTY child. Both rows are the
  *    built-in DEFAULT targets — the only native choices a New session offers
@@ -107,7 +108,7 @@
  * admits ONLY a journal record positively labeled as the interactive TUI, with
  * its own real terminal and the expected lease-issued remote flags; a backend
  * `app-server` start is structurally unable to satisfy it even though it is a
- * new PID with a fresh journal record. A frame that merely lost the Workspace
+ * new PID with a fresh journal record. A frame that merely lost the Path
  * row to a partial repaint is not a witness at all, so the driver keeps waiting
  * instead of concluding a submission that never happened. No extra Enter, no
  * Escape, no retry, no sleep is added anywhere, so a New form that never takes
@@ -178,6 +179,7 @@ import {
 import {
   captureStartIdentities,
   completeNewFormDrawn,
+  nativeEditorBodyShowsCompletion,
   newFormPendingCreateDrawn,
   newFormWorkspaceValue,
   observeFreshStart,
@@ -185,6 +187,7 @@ import {
   requiresSecondWorkspaceEnter,
   type WorkspaceSubmitWitness,
 } from "./helpers/session-host-native-new-form-witness";
+import { NEW_FORM_LABEL_COLUMNS, NEW_FORM_PATH_LABEL } from "./helpers/session-host-native-windows-contracts";
 import {
   NATIVE_PANE_START,
   SIDEBAR_COLUMNS,
@@ -241,8 +244,7 @@ const FORBIDDEN_SESSION_ARGS = new Set([
   "--continue", "--resume", "--fork",
 ]);
 
-/** The drawn New form's editable Workspace row and the provider default. */
-const NEW_FORM_FIELD_MARKER = "> Workspace:";
+/** The provider default, as `providerValue` normalizes a drawn selector value. */
 const PI_PROVIDER_VALUE = "[ Pi ]";
 /** The host's bounded public create-failure notice, as `runSessionHost` words it. */
 const CREATE_REFUSAL_NOTICE = "Session could not be started";
@@ -610,8 +612,8 @@ async function untilNativeLaunch(
     assert.ok(Date.now() < deadline,
       `timed out after ${timeoutMs}ms waiting for ${description}; the host's pending-create row is drawn: `
       + `${newFormPendingCreateDrawn(frame)}, a complete New form is still drawn: `
-      + `${completeNewFormDrawn(frame)}, its Workspace field holds `
-      + `${JSON.stringify(workspaceFieldValue(frame))}; fixture journal was:\n`
+      + `${completeNewFormDrawn(frame)}, its Path field holds `
+      + `${JSON.stringify(newFormWorkspaceValue(frame))}; fixture journal was:\n`
       + records.slice(-16).map((record) => JSON.stringify(record)).join("\n")
       + `\nActual owned Main frame:\n${frame}`);
     await sleep(25);
@@ -719,16 +721,34 @@ function nativePaneText(frame: string): string {
   return contentPaneLines(frame).join("");
 }
 
-/** The New form's Provider line, read only inside the content pane that draws the form. */
-function providerRow(text: string): string | undefined {
-  return contentPaneLines(text).find((line) => line.trimStart().endsWith("]")
-    && line.trimStart().replace(/^>\s+/u, "").startsWith("Provider: "));
+/**
+ * One New-form selector row (#857), read only inside the content pane that
+ * draws the form: the focus marker column and the label at the pane's left
+ * edge, then a bracketed value. A Path body row never matches.
+ */
+function selectorRow(text: string, label: "Host" | "Provider" | "Workspace"): string | undefined {
+  const pattern = new RegExp(`^[> ] ${label} +\\[ .* \\]$`, "u");
+  return contentPaneLines(text).find((line) => pattern.test(line));
 }
 
+/** The New form's Provider selector row. */
+function providerRow(text: string): string | undefined {
+  return selectorRow(text, "Provider");
+}
+
+/** True when `row` is a drawn selector row that owns the form's focus. */
+const selectorFocused = (row: string | undefined): boolean => row?.startsWith("> ") === true;
+
+/** The drawn value with the selector's inner padding removed, e.g. `[ Pi ]`. */
 function providerValue(row: string | undefined): string {
-  if (row === undefined) return "";
-  const index = row.indexOf("Provider:");
-  return row.slice(index + "Provider:".length).trim();
+  const match = row === undefined ? null : /(\[ .*? ) *\]$/u.exec(row);
+  return match === null ? "" : `${match[1]}]`;
+}
+
+/** The focused (`> Path`) or unfocused New-form Path label row in the content pane. */
+function pathRowIndex(lines: readonly string[], focused: boolean): number {
+  const label = focused ? NEW_FORM_PATH_LABEL : "  Path";
+  return lines.findIndex((line) => line === label || line.startsWith(label.padEnd(NEW_FORM_LABEL_COLUMNS)));
 }
 
 /* -------------------------------------------------------------------------- *
@@ -1088,8 +1108,7 @@ async function openNewForm(driver: MainPtyDriver): Promise<void> {
   driver.focus = "form";
   await driver.waitFrame((text) => {
     const pane = contentPaneLines(text);
-    return pane.some((line) => line.trim() === "New session")
-      && pane.some((line) => line.includes(NEW_FORM_FIELD_MARKER))
+    return completeNewFormDrawn(text)
       && !pane.some((line) => line.includes("> New name:"))
       && providerValue(providerRow(text)) === PI_PROVIDER_VALUE;
   },
@@ -1097,25 +1116,34 @@ async function openNewForm(driver: MainPtyDriver): Promise<void> {
 }
 
 /**
- * Shift+Tab once to the Provider line — the control drawn directly ABOVE the
- * workspace field and BELOW the Host line — still on Pi, and witness that drawn
- * order in the same frame.
+ * Shift+Tab from the focused Path field to the Provider selector, still on Pi,
+ * and witness the drawn order Host, Provider, Workspace, Path in each frame.
+ * The drawn order is also the focus ring's (#857), and this Local destination
+ * always draws the Workspace selector between Provider and Path, so the first
+ * Shift+Tab must positively land on Workspace and exactly one more on Provider.
  */
 async function focusProviderLine(driver: MainPtyDriver): Promise<void> {
+  const drawnInOrder = (text: string, focused: "Provider" | "Workspace"): boolean => {
+    const lines = contentPaneLines(text);
+    const host = selectorRow(text, "Host");
+    const provider = providerRow(text);
+    const workspace = selectorRow(text, "Workspace");
+    if (host === undefined || provider === undefined || workspace === undefined) return false;
+    if (selectorFocused(host) || providerValue(provider) !== PI_PROVIDER_VALUE) return false;
+    if (selectorFocused(provider) !== (focused === "Provider")) return false;
+    if (selectorFocused(workspace) !== (focused === "Workspace")) return false;
+    const order = [host, provider, workspace].map((row) => lines.indexOf(row));
+    order.push(pathRowIndex(lines, false));
+    return order.every((index, at) => index >= 0 && (at === 0 || index > order[at - 1]!));
+  };
+  const afterFirst = driver.frameRevision;
+  driver.pty.write(SHIFT_TAB);
+  await driver.waitFrame((text) => drawnInOrder(text, "Workspace"),
+    "one Shift+Tab from Path focuses the Workspace selector", afterFirst);
   const afterProvider = driver.frameRevision;
   driver.pty.write(SHIFT_TAB);
-  await driver.waitFrame((text) => {
-    const focusedProvider = providerRow(text);
-    if (focusedProvider?.trimStart().startsWith("> Provider: ") !== true) return false;
-    if (providerValue(focusedProvider) !== PI_PROVIDER_VALUE) return false;
-    const lines = contentPaneLines(text);
-    const bare = (line: string): string => line.trimStart().replace(/^>\s+/u, "");
-    const hostIndex = lines.findIndex((line) => bare(line).startsWith("Host: ["));
-    const providerIndex = lines.findIndex((line) => line === focusedProvider);
-    const workspaceIndex = lines.findIndex((line) => bare(line).startsWith("Workspace: "));
-    return hostIndex >= 0 && providerIndex > hostIndex
-      && (workspaceIndex < 0 || workspaceIndex > providerIndex);
-  }, "one Shift+Tab focuses the Provider line drawn between Host and Workspace", afterProvider);
+  await driver.waitFrame((text) => drawnInOrder(text, "Provider"),
+    "one more Shift+Tab focuses the Provider line drawn between Host and Workspace", afterProvider);
 }
 
 /**
@@ -1147,30 +1175,32 @@ async function cycleProviderTo(driver: MainPtyDriver, steps: number): Promise<st
   return providerValue(providerRow(driver.currentText()));
 }
 
-/** The New form's Workspace field content row value, read in the content pane. */
-function workspaceFieldValue(text: string): string | undefined {
-  const rows = contentPaneLines(text);
-  const index = rows.findIndex((line) => line.includes(NEW_FORM_FIELD_MARKER));
-  if (index < 0) return undefined;
-  const column = rows[index]!.indexOf(NEW_FORM_FIELD_MARKER) + NEW_FORM_FIELD_MARKER.length + 1;
-  return rows[index]!.slice(column).trim();
-}
-
-/** Hand the form's focus back to the Workspace field and submit an exact path. */
+/** Hand the form's focus back to the Path field and submit an exact path. */
 async function submitWorkspace(
   driver: MainPtyDriver,
   workspace: string,
   journalFile: string,
   tuiArgvMatches: (argv: readonly string[] | undefined) => boolean,
 ): Promise<void> {
+  // Tab walks the drawn order forward (#857): this Local destination always
+  // draws the Workspace selector, so the first Tab must stop on it and only the
+  // second reaches a completely drawn Path field. Each Tab is witnessed on its
+  // own frame, and the chosen provider is never cycled on the way.
+  const chosen = providerValue(providerRow(driver.currentText()));
+  const pathFocused = (text: string): boolean => completeNewFormDrawn(text)
+    && providerValue(providerRow(text)) === chosen;
   const afterTab = driver.frameRevision;
   driver.pty.write(TAB);
-  await driver.waitFrame((text) => providerRow(text)?.trimStart().startsWith("> ") === false
-    && text.includes(NEW_FORM_FIELD_MARKER),
-  "Tab returns the New form's focus from the Provider line to the Workspace field", afterTab);
+  await driver.waitFrame((text) => selectorFocused(selectorRow(text, "Workspace"))
+    && !selectorFocused(providerRow(text)) && providerValue(providerRow(text)) === chosen
+    && pathRowIndex(contentPaneLines(text), false) >= 0,
+  "Tab moves focus from Provider to Workspace", afterTab);
+  const afterSecondTab = driver.frameRevision;
+  driver.pty.write(TAB);
+  await driver.waitFrame(pathFocused, "one more Tab moves focus from Workspace to Path", afterSecondTab);
 
   await driver.clearWorkspaceField("the native `ctrl+c clear` action removes any retained Workspace draft");
-  await driver.writeAndWait(workspace, (text) => text.includes(workspace.slice(-18)),
+  await driver.writeAndWait(workspace, (text) => nativeEditorBodyShowsCompletion(text, workspace),
     "the explicit workspace is entered in the real native field");
 
   // Exactly the harness's two-step submit and nothing more: the first Enter
@@ -1208,8 +1238,8 @@ async function submitWorkspace(
   assert.ok(firstEnter !== undefined,
     "the bounded frame wait resolves only once a positive New-form witness was captured");
   if (requiresSecondWorkspaceEnter(firstEnter)) {
-    assert.equal(newFormWorkspaceValue(firstEnter.frame), `${workspace}/`,
-      "first native Enter accepted the exact owned folder completion, not another path or an error");
+    assert.ok(nativeEditorBodyShowsCompletion(firstEnter.frame, `${workspace}/`),
+      "first native Enter accepted the exact owned folder completion across the whole Editor body, not another path or an error");
     await driver.writeKeys(KEYS.enter, "a separate native Enter submits the accepted Workspace path");
   }
 }

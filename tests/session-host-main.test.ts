@@ -1905,8 +1905,9 @@ test("Main applies native app.clear and app.interrupt bindings and reloads them 
     await ready(harness);
     harness.terminal.emitInput(ENTER);
     const initialHints = harness.sidebar?.renderForm(80, 24).lines.join("\n") ?? "";
-    assert.ok(initialHints.includes("ctrl+l clear"), initialHints);
-    assert.ok(initialHints.includes("ctrl+x cancel"), initialHints);
+    // The New form's footer names only the keys it owns (#857); app.clear stays
+    // a silent binding exercised by the behavior checks below.
+    assert.ok(initialHints.includes("Ctrl+x cancel"), initialHints);
     harness.terminal.emitInput("/first/workspace");
     harness.terminal.emitInput("\x0c"); // configured app.clear = Ctrl+L
     assert.ok(!(harness.sidebar?.renderForm(80, 24).lines.join("\n") ?? "").includes("/first/workspace"));
@@ -1920,8 +1921,7 @@ test("Main applies native app.clear and app.interrupt bindings and reloads them 
     await nextTurn(); // Draw the restored roster before another targeted action.
     harness.terminal.emitInput(ENTER);
     const reopenedHints = harness.sidebar?.renderForm(80, 24).lines.join("\n") ?? "";
-    assert.ok(reopenedHints.includes("ctrl+u clear"), reopenedHints);
-    assert.ok(reopenedHints.includes("ctrl+z cancel"), reopenedHints);
+    assert.ok(reopenedHints.includes("Ctrl+z cancel"), reopenedHints);
     harness.terminal.emitInput("/second/workspace");
     harness.terminal.emitInput("\x0c"); // old binding is no longer clear
     assert.ok((harness.sidebar?.renderForm(80, 24).lines.join("\n") ?? "").includes("/second/workspace"));
@@ -2073,7 +2073,9 @@ test("absent native keybindings are silent with real defaults while unavailable/
     const absentForm = noticeInForm(absent);
     assert.equal(absentForm.includes("Native keybindings.json"), false,
       "a genuinely absent optional keybindings file renders no warning");
-    for (const hint of ["enter create", "escape cancel", "tab complete", "ctrl+c clear", "ctrl+g external editor"]) {
+    // The #857 New-form footer names exactly the keys the form owns; the real
+    // default app.clear binding is verified by behavior just below.
+    for (const hint of ["Enter create", "Esc cancel", "Tab complete", "Shift+Tab previous"]) {
       assert.ok(absentForm.includes(hint),
         `absent keybindings silently use Pi's real default ${hint} hint\n${absentForm}`);
     }
@@ -2413,9 +2415,10 @@ test("wide form temporarily replaces the right pane; the child stays alive, unre
   assert.ok(right.trimStart().startsWith("New session"), `form owns the right pane: ${JSON.stringify(right)}`);
   assert.ok(!frame.lines.join("\n").includes("frame:native-1"), "the child frame is hidden, not destroyed, while the form is open");
   // The retained workspace draft ("first" + "draft label") puts the caret at
-  // pane column 13 + 16 = 29, offset by the right pane origin. The Host selector
-  // adds one row above the unchanged Workspace Editor content row.
-  assert.deepEqual(frame.cursor, { column: 65, row: 4, visible: true }, "form caret offsets into the right pane and native Editor completion viewport");
+  // pane column 14 + 16 = 30, offset by the right pane origin. The drawn order
+  // Header, blank, Host, Workspace, blank, rule, Path places the Path Editor's
+  // content row at pane row 6, offset by the composed frame's one-row title.
+  assert.deepEqual(frame.cursor, { column: 66, row: 7, visible: true }, "form caret offsets into the right pane and native Editor completion viewport");
   assert.equal(manager.resizeCalls.length, resizesBeforeForm, "opening the form never resizes the child");
   assert.deepEqual(manager.writes, [], "form input is never broadcast to the child");
 
@@ -9615,19 +9618,33 @@ function connectedCreateHost(
 
 /** The drawn Host line of the New form pane, which exists only while it is open. */
 function formHostLineOpen(harness: Harness): boolean {
-  return plain(harness.writer.frames.at(-1)?.frame).includes("Host: [ Lab Alpha ]");
+  return /Host\s+\[\s*Lab Alpha\s*\]/u.test(plain(harness.writer.frames.at(-1)?.frame));
+}
+
+/** True when the last written frame marks the named New-form control as focused. */
+function focusedFormLine(harness: Harness, name: string): boolean {
+  return (harness.writer.frames.at(-1)?.frame.lines ?? []).some((line) =>
+    line.replace(/\x1b\[[0-9;]*m/g, "").includes(`> ${name} `));
 }
 
 /** Opens the New form, selects the one connected destination, and types a path. */
 async function fillRemoteNewForm(harness: Harness, workspace: string): Promise<void> {
   harness.terminal.emitInput(ENTER); // New session row (default highlight)
   await nextTurn();
-  harness.terminal.emitInput("\x1b[Z"); // Shift+Tab: the form's Host line
-  await nextTurn();
+  // Shift+Tab walks back over the DRAWN selectors (#857) — Workspace when
+  // offered, then Provider — until the Host line owns the form's one focus.
+  for (let step = 0; step < 4 && !focusedFormLine(harness, "Host"); step += 1) {
+    harness.terminal.emitInput("\x1b[Z");
+    await nextTurn();
+  }
   harness.terminal.emitInput("\x1b[B"); // Local -> the one destination
   await nextTurn();
-  harness.terminal.emitInput("\t"); // Tab: back to the workspace editor
-  await nextTurn();
+  // Tab follows the drawn order back into the Path field.
+  for (let step = 0; step < 4
+    && !focusedFormLine(harness, "Path") && !focusedFormLine(harness, "Destination"); step += 1) {
+    harness.terminal.emitInput("\t");
+    await nextTurn();
+  }
   harness.terminal.emitInput(workspace);
   await nextTurn(); // the typed value's frame must be written before Enter
   assert.equal(harness.sidebar!.focus, "form");
@@ -10025,11 +10042,14 @@ test("a disconnect and reconnect retires an in-flight remote create the same way
 
 // Drive the actual Main writer and keyboard. No controller action is injected.
 async function enterRepository(harness: Harness, url: string, branch?: string): Promise<void> {
-  assert.match(plain(harness.writer.frames.at(-1)?.frame), /Clone Git repository/);
-  for (const key of ["\x1b[Z", "\x1b[Z", " ", url, ...(branch ? ["\t", branch] : [])]) {
+  // From the Destination/Path field: Shift+Tab focuses the Workspace selector,
+  // two Spaces cycle Use existing -> Create directory -> Clone Git repository,
+  // and Tab then enters the Repository field; the next Tab reaches Branch/tag.
+  for (const key of ["\x1b[Z", " ", " ", "\t", url, ...(branch ? ["\t", branch] : [])]) {
     harness.terminal.emitInput(key);
     await nextTurn();
   }
+  assert.match(plain(harness.writer.frames.at(-1)?.frame), /Clone Git repository/);
 }
 
 test("New Session submits only a written local clone, including its branch", async () => {
@@ -10078,22 +10098,22 @@ test("New Session sends the exact remote clone once, or nothing if support was l
   }
 });
 
-// --- #493: the New form's checked "Create missing workspace directory" box. ---
+// --- #493/#857: the New form's Workspace selector on the "Create directory" choice. ---
 
-const CREATE_WORKSPACE_CHECKED_ROW = "[x] Create missing workspace directory";
+const CREATE_WORKSPACE_INTENT_ROW = "Create directory";
 
 /**
- * From the workspace editor: Shift+Tab to the Host line, Shift+Tab again to wrap
- * past any clone choice to the directory checkbox, Space to check it, and Shift+Tab back up
- * into the editor — each keystroke's frame written before the next, like Main.
+ * From the Path field: Shift+Tab focuses the Workspace selector, one Space
+ * cycles it to Create directory, and Tab returns the focus to the Path field —
+ * each keystroke's frame written before the next, like Main.
  */
-async function checkCreateWorkspaceBox(harness: Harness): Promise<void> {
-  for (const key of ["\x1b[Z", "\x1b[Z", ...(plain(harness.writer.frames.at(-1)?.frame).includes("Clone Git repository") ? ["\x1b[Z"] : []), " ", "\x1b[Z"]) {
+async function selectCreateDirectory(harness: Harness): Promise<void> {
+  for (const key of ["\x1b[Z", " ", "\t"]) {
     harness.terminal.emitInput(key);
     await nextTurn();
   }
-  assert.equal(plain(harness.writer.frames.at(-1)?.frame).includes(CREATE_WORKSPACE_CHECKED_ROW), true,
-    "the written New form draws the checked box");
+  assert.equal(plain(harness.writer.frames.at(-1)?.frame).includes(CREATE_WORKSPACE_INTENT_ROW), true,
+    "the written New form draws the Create directory choice");
 }
 
 /** One connected destination that reports workspace-creation support. */
@@ -10101,26 +10121,26 @@ function connectedCreatingHost(supported = true): PeerUiHost {
   return { ...connectedCreateHost(), createWorkspaceSupported: supported } as PeerUiHost;
 }
 
-test("a checked Local New form asks the manager to create the workspace only from its written frame", async () => {
+test("local Create directory needs a written frame before asking the manager to create the workspace", async () => {
   const harness = createHarness();
   const manager = await ready(harness);
   try {
     harness.terminal.emitInput(ENTER); // New session
     await nextTurn();
-    await checkCreateWorkspaceBox(harness);
+    await selectCreateDirectory(harness);
     harness.terminal.emitInput("/srv/new-workspace");
     await nextTurn();
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(manager.createOptions, [{ workspace: "/srv/new-workspace", createWorkspace: true }],
-      "the checked intent reaches the one local create, exactly once");
+      "the directory choice reaches the one local create, exactly once");
     assert.equal(harness.sidebar!.focus, "main", "the created child takes Main exactly like an ordinary create");
   } finally {
     assert.equal(await closeWithSignal(harness), 0);
   }
 });
 
-test("a checked Local box the writer has not written creates nothing", async () => {
+test("an unwritten local Create directory selection creates nothing", async () => {
   const harness = createHarness();
   const manager = await ready(harness);
   try {
@@ -10128,10 +10148,9 @@ test("a checked Local box the writer has not written creates nothing", async () 
     await nextTurn();
     harness.terminal.emitInput("/srv/new-workspace");
     await nextTurn();
-    // Hold the sink BEFORE checking: the operator's screen still shows the box
-    // unchecked, so a creating submission has no written frame to ride.
+    // Hold the sink while the screen still shows Use existing directory.
     harness.writer.holdWrites = true;
-    for (const key of ["\x1b[Z", "\x1b[Z", ...(plain(harness.writer.frames.at(-1)?.frame).includes("Clone Git repository") ? ["\x1b[Z"] : []), " ", "\x1b[Z"]) {
+    for (const key of ["\x1b[Z", " ", "\t"]) {
       harness.terminal.emitInput(key);
       await nextTurn();
     }
@@ -10143,7 +10162,7 @@ test("a checked Local box the writer has not written creates nothing", async () 
     await nextTurn();
     const form = harness.sidebar!.renderForm(100, 20).lines.join(" ").replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, " ");
     assert.equal(form.includes("That New session form is not the displayed form; nothing was sent"), true, form);
-    assert.equal(form.includes(CREATE_WORKSPACE_CHECKED_ROW), true, "the refusal keeps the checked intent");
+    assert.equal(form.includes(CREATE_WORKSPACE_INTENT_ROW), true, "the refusal keeps the Create directory intent visibly selected");
     assert.deepEqual(manager.createOptions, []);
   } finally {
     harness.writer.holdWrites = false;
@@ -10151,14 +10170,14 @@ test("a checked Local box the writer has not written creates nothing", async () 
   }
 });
 
-test("a checked Local create queued for negotiation is re-proved before it may create anything", async () => {
-  // Kept: the queued request still owns its checked form when negotiation settles.
+test("a local directory creation queued for negotiation is re-proved before it may create anything", async () => {
+  // Kept: the queued request still owns its directory choice when negotiation settles.
   {
     const harness = createHarness();
     const manager = await started(harness);
     harness.terminal.emitInput(ENTER);
     await nextTurn();
-    await checkCreateWorkspaceBox(harness);
+    await selectCreateDirectory(harness);
     harness.terminal.emitInput("/srv/queued");
     await nextTurn();
     harness.terminal.emitInput(ENTER);
@@ -10176,7 +10195,7 @@ test("a checked Local create queued for negotiation is re-proved before it may c
     const manager = await started(harness);
     harness.terminal.emitInput(ENTER);
     await nextTurn();
-    await checkCreateWorkspaceBox(harness);
+    await selectCreateDirectory(harness);
     harness.terminal.emitInput("/srv/abandoned");
     await nextTurn();
     harness.terminal.emitInput(ENTER);
@@ -10190,7 +10209,7 @@ test("a checked Local create queued for negotiation is re-proved before it may c
   }
 });
 
-test("a queued checked Local create never outlives a resize of its written frame's geometry", async () => {
+test("a queued local directory creation never outlives a resize of its written frame's geometry", async () => {
   for (const scenario of ["too-small", "away-and-back"] as const) {
     const harness = createHarness();
     const manager = await started(harness);
@@ -10199,7 +10218,7 @@ test("a queued checked Local create never outlives a resize of its written frame
       const rows = harness.terminal.rows;
       harness.terminal.emitInput(ENTER);
       await nextTurn();
-      await checkCreateWorkspaceBox(harness);
+      await selectCreateDirectory(harness);
       harness.terminal.emitInput("/srv/queued");
       await nextTurn();
       harness.terminal.emitInput(ENTER);
@@ -10229,11 +10248,11 @@ test("a queued checked Local create never outlives a resize of its written frame
   }
 });
 
-test("a checked remote New form forwards createWorkspace through the one Create controller", async (t) => {
+test("remote Create directory forwards createWorkspace through the one Create controller", async (t) => {
   const { harness, peer } = await remoteCreateMainHarness(t, { createWorkspaceSupported: true });
   const manager = harnessManager(harness);
   try {
-    await checkCreateWorkspaceBox(harness);
+    await selectCreateDirectory(harness);
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.createTargets, [{
@@ -10241,19 +10260,19 @@ test("a checked remote New form forwards createWorkspace through the one Create 
       hostRunId: "run-a",
       workspace: "/srv/owner/project",
       createWorkspace: true,
-    }], "the checked intent is never dropped on the way to the owner");
-    assert.deepEqual(peer.createProofs, [true], "the last-instant proof held for the checked intent");
+    }], "the directory choice is never dropped on the way to the owner");
+    assert.deepEqual(peer.createProofs, [true], "the last-instant proof held for the directory choice");
     assert.deepEqual(manager.createOptions, [], "no local child, and no local directory, for a remote create");
   } finally {
     assert.equal(await closeWithSignal(harness), 0);
   }
 });
 
-test("an unchecked remote New form to a supporting owner keeps the exact existing target", async (t) => {
+test("remote Use existing directory to a supporting owner keeps the exact existing target", async (t) => {
   const { harness, peer } = await remoteCreateMainHarness(t, { createWorkspaceSupported: true });
   try {
-    assert.equal(plain(harness.writer.frames.at(-1)?.frame).includes("[ ] Create missing workspace directory"), true,
-      "a supporting owner draws the default-off box");
+    assert.equal(plain(harness.writer.frames.at(-1)?.frame).includes("Use existing directory"), true,
+      "a supporting owner draws the default Use existing directory choice");
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.createTargets, [{ hostId: "lab-a", hostRunId: "run-a", workspace: "/srv/owner/project" }]);
@@ -10262,16 +10281,18 @@ test("an unchecked remote New form to a supporting owner keeps the exact existin
   }
 });
 
-test("a checked remote create whose controller lost creation support sends nothing", async (t) => {
+test("a remote directory creation whose controller lost creation support sends nothing", async (t) => {
   const { harness, peer } = await remoteCreateMainHarness(t, { createWorkspaceSupported: true });
   try {
-    await checkCreateWorkspaceBox(harness);
+    await selectCreateDirectory(harness);
     peer.createWorkspaceSupported = false; // the live channel no longer negotiated it
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.deepEqual(peer.createTargets, [], "never sent, and never sent without the intent");
     assert.equal(plain(harness.writer.frames.at(-1)?.frame).includes(
       "That destination cannot create a missing workspace directory; nothing was sent"), true);
+    assert.equal(plain(harness.writer.frames.at(-1)?.frame).includes(CREATE_WORKSPACE_INTENT_ROW), true,
+      "the refusal keeps the Create directory intent visibly selected");
   } finally {
     assert.equal(await closeWithSignal(harness), 0);
   }
@@ -10280,8 +10301,7 @@ test("a checked remote create whose controller lost creation support sends nothi
 test("a forged create intent that differs from the written frame is refused before dispatch", async (t) => {
   const { harness, peer, dispatch } = await remoteCreateMainHarness(t, { createWorkspaceSupported: true });
   try {
-    // The written frame drew the box UNCHECKED; a DTO claiming the opposite intent
-    // for that exact frame sends nothing.
+    // The screen showed Use existing directory. A request to create one must fail.
     const written = harness.sidebar!.captureCreateFormPresentation();
     assert.ok(written !== undefined && written.createWorkspace === false, JSON.stringify(written));
     dispatch({
@@ -10301,10 +10321,10 @@ test("a forged create intent that differs from the written frame is refused befo
   }
 });
 
-test("a creation-support change retires an in-flight checked remote create even when it returns", async (t) => {
+test("a creation-support change retires an in-flight remote directory creation even when it returns", async (t) => {
   const { harness, peer, content } = await remoteCreateMainHarness(t, { createWorkspaceSupported: true });
   try {
-    await checkCreateWorkspaceBox(harness);
+    await selectCreateDirectory(harness);
     let release: (() => void) | undefined;
     peer.createGate = new Promise<void>((resolve) => { release = resolve; });
     harness.terminal.emitInput(ENTER);

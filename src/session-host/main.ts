@@ -9364,9 +9364,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       || (native
         ? frame.providerKey !== `native:${action.targetId}`
         : frame.providerKey !== undefined && frame.providerKey !== "pi")
-      // The drawn workspace-creation checkbox is part of the written form too
-      // (#493): a creating submission needs a frame that drew it CHECKED, and an
-      // ordinary submission can never ride a frame that showed it checked.
+      // The written Workspace selection must authorize this exact creation intent.
       || !sameCreation(frame.createWorkspace, action.createWorkspace)
       || !isCurrentCreateFormFrame(frame)) {
       // A forged, stale, superseded, resized, queued, held, or unwritten DTO can

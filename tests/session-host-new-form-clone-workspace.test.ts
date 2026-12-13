@@ -1,19 +1,18 @@
 /**
- * Focused regressions for the New form's default-off "Clone Git repository"
- * choice (#857 terminal UI slice).
+ * Focused regressions for the New form's "Clone Git repository" Workspace
+ * mode (#857 terminal UI slice).
  *
- * The Git clone choice is a third creation method beside Use existing (both
- * boxes off) and the #493 "Create missing workspace directory" box: it is OFF
- * at every form opening, drawn directly below the directory checkbox for a
- * Host that supports cloning (Local only while Main supplied the managed
- * startup fact; a remote destination only while its coordinator reports
- * `cloneWorkspaceSupported`), and it opens one Git URL row plus one optional
- * branch-or-tag row edited as plain single-line text — never path editing.
- * One request carries ONE creation intent: the two boxes exclude each other.
- * A checked clone choice rides the exact written frame that drew its box
- * checked AND both field rows into the local create, the remote Pi create,
- * and the remote native create; every non-clone submission keeps its exact
- * existing action shape, and the requester's workspace text is never touched.
+ * The New form draws Host, an optional Provider, and a Workspace selector
+ * (Use existing directory by default, then Create directory and Clone Git
+ * repository, each only while the selected Host offers it) above the Path
+ * field. Clone draws Repository, Branch/tag (empty shows "(default)") and
+ * Destination in that order with shared horizontal rules; the destination is
+ * the exact path. One request carries ONE creation intent. A selected clone
+ * rides the exact written frame that drew the selector AND both field rows
+ * into the local create, the remote Pi create, and the remote native create;
+ * every non-clone submission keeps its exact existing action shape, and the
+ * requester's workspace text is never touched. An unsupported intent stays
+ * visible until the operator changes it; it is never downgraded.
  *
  * These tests drive the real `SidebarController` with the real pinned native
  * field (or a deterministic budget stand-in where a layout-suppressed field
@@ -46,9 +45,11 @@ import {
 
 const SGR_PATTERN = /\x1b\[[0-9;]*m/g;
 const ENTER = "\r";
+const ESC = "\x1b";
 const ALT_LEFT = "\x1b[1;3D";
 const SHIFT_TAB = "\x1b[Z";
 const TAB = "\t";
+const UP = "\x1b[A";
 const DOWN = "\x1b[B";
 const SPACE = " ";
 const PASTE_START = "\x1b[200~";
@@ -56,17 +57,29 @@ const PASTE_END = "\x1b[201~";
 
 const COLS = 87;
 const ROWS = 20;
-const CLONE_OFF = "  [ ] Clone Git repository";
-const CLONE_ON = "  [x] Clone Git repository";
-const CLONE_OFF_FOCUSED = "> [ ] Clone Git repository";
-const CLONE_ON_FOCUSED = "> [x] Clone Git repository";
-// Rows are compared with trailing blanks trimmed, so an empty focused field ends at its colon.
-const URL_FOCUSED = "> Git URL:";
-const BRANCH_FOCUSED = "> Branch or tag (optional):";
+/** Every label column, focused or not, is padded to this width; values start here. */
+const LEFT = 17;
+const MODES = {
+  existing: "Use existing directory",
+  directory: "Create directory",
+  clone: "Clone Git repository",
+} as const;
+type Mode = keyof typeof MODES;
+const UNSUPPORTED_CLONE = `[ ${MODES.clone} (unsupported here)`;
 const PI_LANE_REFUSAL = "cannot start a Pi session";
+const LOCAL_PATH_FOOTER = " Tab complete · Shift+Tab previous · Enter create · Esc cancel";
 
 const REPO_URL = "https://example.com/team/repo.git";
 const TWO_ROW_URL = `https://example.com/${"a".repeat(80)}/tail.git`; // wraps to two rows at 87 columns
+
+/** One drawn selector row, as trimmed by `paneTexts`. */
+const selector = (name: string, value: string, focused = false): string =>
+  `${focused ? ">" : " "} ${name.padEnd(LEFT - 2)}[ ${value.padEnd(26)} ]`;
+/** One drawn text-field row; an empty value trims to the bare label. */
+const fieldRow = (name: string, value: string, focused = false): string =>
+  value === "" ? `${focused ? ">" : " "} ${name}` : `${focused ? ">" : " "} ${name.padEnd(LEFT - 2)}${value}`;
+/** The one horizontal rule drawn above, between, and below the text fields. */
+const rule = (cols = COLS): string => " ".repeat(LEFT) + "─".repeat(cols - LEFT);
 
 const TARGETS: readonly SidebarNativeCliTarget[] = [
   { id: "claude", backend: "claude", label: "Claude Code (default)" },
@@ -147,20 +160,70 @@ function paneTexts(harness: Harness, cols = COLS, rows = ROWS): string[] {
 }
 
 const rowOf = (texts: readonly string[], pattern: RegExp): number => texts.findIndex((line) => pattern.test(line));
-const cloneRow = (texts: readonly string[]): number => rowOf(texts, /^\s*>? \[[ x]\] Clone Git repository/);
-const urlRow = (texts: readonly string[]): number => rowOf(texts, /^>? Git URL:/);
-const branchRow = (texts: readonly string[]): number => rowOf(texts, /^>? Branch or tag \(optional\):/);
-const workspaceRow = (texts: readonly string[]): number => rowOf(texts, /^(> | {2})Workspace:/);
-const providerRow = (texts: readonly string[]): number => rowOf(texts, /^ {2}Provider:/);
+const modeRow = (texts: readonly string[]): number => rowOf(texts, /^[> ] Workspace +\[/);
+const providerRow = (texts: readonly string[]): number => rowOf(texts, /^[> ] Provider +\[/);
+const urlRow = (texts: readonly string[]): number => rowOf(texts, /^[> ] Repository(?: |$)/);
+const branchRow = (texts: readonly string[]): number => rowOf(texts, /^[> ] Branch\/tag(?: |$)/);
+/** The Path field row, labelled Destination while Clone is selected. */
+const workspaceRow = (texts: readonly string[]): number => rowOf(texts, /^[> ] (?:Path|Destination)(?: |$)/);
 
-/** The URL value as drawn: the focused first row plus its indented continuation rows. */
+/** The one control that carries the focus marker, by its drawn label. */
+function focused(harness: Harness, cols = COLS, rows = ROWS): string {
+  const marked = paneTexts(harness, cols, rows).filter((line) => line.startsWith("> "));
+  assert.equal(marked.length, 1, `exactly one control is focused: ${JSON.stringify(marked)}`);
+  return marked[0]!.slice(2).split(/\s+/u)[0]!;
+}
+
+/** Press `key` once per expected label, requiring the focus to land on each in turn. */
+function walk(harness: Harness, key: string, labels: readonly string[]): void {
+  for (const label of labels) {
+    harness.send(key);
+    assert.equal(focused(harness), label, `${JSON.stringify(key)} should focus ${label}`);
+  }
+}
+
+/** Shift+Tab through the drawn order until the control labelled `label` is focused. */
+function focusBack(harness: Harness, label: string): void {
+  for (let step = 0; step < 8 && focused(harness) !== label; step += 1) harness.send(SHIFT_TAB);
+  assert.equal(focused(harness), label);
+}
+
+/** Focus the Workspace selector and cycle it with Down until it shows `mode`; it keeps the focus. */
+function selectMode(harness: Harness, mode: Mode): void {
+  focusBack(harness, "Workspace");
+  for (let step = 0; step < 3; step += 1) {
+    const texts = paneTexts(harness);
+    if (texts[modeRow(texts)]!.includes(`[ ${MODES[mode]}`)) return;
+    harness.send(DOWN);
+  }
+  assert.fail(`the selector never offered ${mode}: ${JSON.stringify(paneTexts(harness))}`);
+}
+
+/** Select Clone, Tab into Repository, then type the URL and optional branch drafts. */
+function checkClone(harness: Harness, url?: string, branch?: string): void {
+  selectMode(harness, "clone");
+  harness.send(TAB); // Tab from the selector enters the first clone field
+  if (url !== undefined) harness.send(url);
+  if (branch === undefined) return;
+  harness.send(TAB);
+  harness.send(branch);
+}
+
+/** From a clone field, step back to the selector and Esc into Destination. */
+function toDestination(harness: Harness): void {
+  focusBack(harness, "Workspace");
+  harness.send(ESC);
+  assert.equal(focused(harness), "Destination");
+}
+
+/** The URL value as drawn: the focused first row plus its indented continuation rows (never a rule). */
 function shownUrl(texts: readonly string[]): string {
   const first = urlRow(texts);
-  assert.ok(first > 0 && texts[first]!.startsWith(URL_FOCUSED), `no focused URL row: ${JSON.stringify(texts)}`);
-  const indent = " ".repeat(`${URL_FOCUSED} `.length);
-  let shown = texts[first]!.slice(indent.length);
-  for (let row = first + 1; row < texts.length && texts[row]!.startsWith(indent); row += 1) {
-    shown += texts[row]!.slice(indent.length);
+  assert.ok(first > 0 && texts[first]!.startsWith("> Repository"), `no focused Repository row: ${JSON.stringify(texts)}`);
+  const indent = " ".repeat(LEFT);
+  let shown = texts[first]!.slice(LEFT);
+  for (let row = first + 1; row < texts.length && texts[row]!.startsWith(indent) && texts[row]![LEFT] !== "─"; row += 1) {
+    shown += texts[row]!.slice(LEFT);
   }
   return shown;
 }
@@ -174,7 +237,7 @@ function settleNewForm(harness: Harness, cols = COLS, rows = ROWS) {
   return drawn;
 }
 
-/** The clone intent the current frame's written witness advertises, after drawing it. */
+/** The creation intent the current frame's written witness advertises, after drawing it. */
 function witnessedClone(harness: Harness, cols = COLS, rows = ROWS): unknown {
   void paneTexts(harness, cols, rows);
   return harness.controller.captureCreateFormPresentation()?.createWorkspace;
@@ -252,37 +315,6 @@ function setLabAlpha(harness: Harness, overrides: Partial<PeerUiHost> = {}): voi
   harness.controller.setPeerUiSnapshot(peerSnapshot([cloningHost(overrides)]));
 }
 
-/** Walk Shift+Tab from the workspace editor to the clone checkbox. */
-function focusCloneCheckbox(harness: Harness): void {
-  harness.send(SHIFT_TAB); // Provider (when drawn) or Host
-  let texts = paneTexts(harness);
-  if (!texts.some((line) => line.startsWith("> Host:"))) {
-    harness.send(SHIFT_TAB); // Provider -> Host
-    texts = paneTexts(harness);
-    assert.ok(texts.some((line) => line.startsWith("> Host:")), JSON.stringify(texts));
-  }
-  harness.send(SHIFT_TAB); // wraps to the bottom of the drawn order
-  texts = paneTexts(harness);
-  assert.equal(texts[cloneRow(texts)], CLONE_OFF_FOCUSED, `the clone box did not take the focus: ${JSON.stringify(texts)}`);
-}
-
-/** Check the clone box from the workspace editor, then type the URL and optional branch drafts. */
-function checkClone(harness: Harness, url?: string, branch?: string): void {
-  focusCloneCheckbox(harness);
-  harness.send(SPACE); // checking moves the keyboard into the URL row
-  if (url !== undefined) harness.send(url);
-  if (branch === undefined) return;
-  harness.send(TAB);
-  harness.send(branch);
-}
-
-/** From the focused URL row, step back over the clone and directory boxes into the workspace editor. */
-function backToWorkspace(harness: Harness): void {
-  harness.send(SHIFT_TAB); // URL row -> clone checkbox
-  harness.send(SHIFT_TAB); // clone checkbox -> directory box (drawn: the Host supports both)
-  harness.send(SHIFT_TAB); // directory box -> workspace editor
-}
-
 /** A Local New form with the managed fact and "/srv/repo" typed. */
 function localForm(options: SidebarControllerOptions = {}): Harness {
   const harness = newForm({ cloneWorkspaceSupported: true, ...options });
@@ -290,25 +322,24 @@ function localForm(options: SidebarControllerOptions = {}): Harness {
   return harness;
 }
 
-/** A Local New form whose clone box is checked, with the given drafts typed. */
+/** A Local New form in Clone mode, with the given drafts typed. */
 function localClone(url?: string, branch?: string): Harness {
   const harness = localForm();
   checkClone(harness, url, branch);
   return harness;
 }
 
-/** Select the remote destination on the Host line (and its advertised provider when `native`), then return to the editor. */
+/** Select the remote destination on the Host line (and its advertised provider when `native`), then Esc to the path. */
 function chooseRemoteHost(harness: Harness, native = false): void {
-  harness.send(SHIFT_TAB);
-  if (!paneTexts(harness).some((line) => line.startsWith("> Host:"))) harness.send(SHIFT_TAB);
+  focusBack(harness, "Host");
   harness.send(DOWN);
-  harness.send(TAB);
-  if (paneTexts(harness).some((line) => line.startsWith("> Provider:"))) {
+  if (providerRow(paneTexts(harness)) >= 0) {
+    if (native) walk(harness, TAB, ["Provider"]);
     if (native) harness.send(DOWN); // -> the owner's advertised target
-    harness.send(TAB);
   } else {
     assert.equal(native, false, "the owner's native provider row is not drawn");
   }
+  harness.send(ESC); // a selector's Esc returns to the path field
   void paneTexts(harness);
 }
 
@@ -331,15 +362,21 @@ function pressProvider(harness: Harness): void {
   void paneTexts(harness);
 }
 
+/** Press the drawn Workspace selector: its value (column 20) cycles, its label (column 0) focuses. */
+function pressWorkspace(harness: Harness, column = 20): boolean {
+  const row = modeRow(paneTexts(harness));
+  return harness.controller.captureMousePresentation().activateFormWorkspaceAt?.(column, row, COLS, ROWS) === true;
+}
+
 // ---------------------------------------------------------------------------
-// Default off; the ordinary form is untouched; editing stays plain text.
+// The approved layout, focus order, and mode cycling.
 // ---------------------------------------------------------------------------
 
 test("without the managed startup fact no clone row is drawn and the ordinary form is unchanged", () => {
   const harness = newForm();
   harness.send("/workspace");
   const texts = paneTexts(harness);
-  assert.equal(cloneRow(texts), -1, "Local offers no clone choice while Main has not enabled the fact");
+  assert.equal(texts[modeRow(texts)], selector("Workspace", MODES.existing));
   assert.equal(urlRow(texts), -1);
   assert.equal(branchRow(texts), -1);
   harness.send(ENTER);
@@ -347,90 +384,138 @@ test("without the managed startup fact no clone row is drawn and the ordinary fo
     "an ordinary submission keeps the exact existing create action");
 });
 
-test("the clone box is off at every opening, drawn below the directory box, and opens both field rows", () => {
+test("the approved layout at 87x20 and 84x23 draws selectors, shared rules, and the (default) placeholder", () => {
+  const blank = (count: number): string[] => Array.from({ length: count }, () => "");
+  const harness = newForm({ cloneWorkspaceSupported: true });
+  assert.deepEqual(paneTexts(harness), [
+    " New session", "",
+    selector("Host", "Local"),
+    selector("Workspace", MODES.existing),
+    "", rule(), fieldRow("Path", "", true), rule(),
+    ...blank(11),
+    LOCAL_PATH_FOOTER,
+  ], "the initial focus is Path, below Host and Workspace");
+  harness.send("/srv/repo");
+  assert.equal(paneTexts(harness)[6], `${"> Path".padEnd(LEFT)}/srv/repo`, "the path label pads to the value column");
+
+  checkClone(harness, REPO_URL);
+  const clone = paneTexts(harness, 84, 23);
+  assert.deepEqual(clone.slice(0, -1), [
+    " New session", "",
+    selector("Host", "Local"),
+    selector("Workspace", MODES.clone),
+    "", rule(84),
+    fieldRow("Repository", REPO_URL, true), rule(84),
+    fieldRow("Branch/tag", "(default)"), rule(84),
+    fieldRow("Destination", "/srv/repo"), rule(84),
+    ...blank(10),
+  ], "Clone draws Repository, Branch/tag and Destination with one shared rule between each");
+  harness.send(TAB);
+  assert.equal(paneTexts(harness)[8], fieldRow("Branch/tag", "(default)", true), "the focused empty branch shows the placeholder");
+  harness.send("v1");
+  assert.equal(paneTexts(harness)[8], fieldRow("Branch/tag", "v1", true), "a typed branch replaces the placeholder");
+  harness.send(TAB);
+  assert.equal(paneTexts(harness).at(-1), LOCAL_PATH_FOOTER, "the local Destination keeps native Tab completion");
+
+  // With a Provider line the selectors keep their order and the path moves down one row.
+  const provider = paneTexts(newForm({ cloneWorkspaceSupported: true, nativeCliTargets: TARGETS }));
+  assert.deepEqual(provider.slice(0, 9), [
+    " New session", "",
+    selector("Host", "Local"), selector("Provider", "Pi"), selector("Workspace", MODES.existing),
+    "", rule(), fieldRow("Path", "", true), rule(),
+  ]);
+});
+
+test("Shift+Tab follows the drawn order and wraps; selectors keep the focus; Tab enters the first field", () => {
+  const harness = localForm({ nativeCliTargets: TARGETS });
+  assert.equal(focused(harness), "Path");
+  harness.send(TAB);
+  assert.equal(focused(harness), "Path", "a local Path keeps native Tab completion");
+  walk(harness, SHIFT_TAB, ["Workspace", "Provider", "Host", "Path"]);
+  harness.send(SHIFT_TAB);
+  for (const [key, mode] of [[DOWN, "directory"], [DOWN, "clone"], [UP, "directory"], [SPACE, "clone"]] as const) {
+    harness.send(key);
+    const texts = paneTexts(harness);
+    assert.equal(texts[modeRow(texts)], selector("Workspace", MODES[mode], true), "a cycled selector keeps the focus");
+  }
+  walk(harness, TAB, ["Repository", "Branch/tag", "Destination"]);
+  harness.send(TAB);
+  assert.equal(focused(harness), "Destination", "a local Destination keeps native Tab completion too");
+  walk(harness, SHIFT_TAB, ["Branch/tag", "Repository", "Workspace", "Provider", "Host", "Destination"]);
+  walk(harness, SHIFT_TAB, ["Branch/tag", "Repository", "Workspace"]);
+  walk(harness, ESC, ["Destination"]); // Esc from a selector returns to the path field
+  walk(harness, SHIFT_TAB, ["Branch/tag", "Repository", "Workspace", "Provider"]);
+  walk(harness, ESC, ["Destination"]);
+  assert.deepEqual(harness.focusedActions().filter((action) => action.type !== "visibility"), [],
+    "moving the focus and cycling the selector emitted nothing");
+});
+
+test("the Workspace selector cycles existing, directory, clone in that order and only when offered", () => {
+  const cycle = (harness: Harness, key: string): string => {
+    harness.send(key);
+    const texts = paneTexts(harness);
+    return texts[modeRow(texts)]!.slice(LEFT + 2).replace(/\s*\]$/u, "");
+  };
+  const local = localForm();
+  focusBack(local, "Workspace");
+  assert.deepEqual([DOWN, DOWN, DOWN].map((key) => cycle(local, key)), [MODES.directory, MODES.clone, MODES.existing]);
+  assert.deepEqual([UP, SPACE].map((key) => cycle(local, key)), [MODES.clone, MODES.existing]);
+
+  const noFact = newForm();
+  focusBack(noFact, "Workspace");
+  assert.deepEqual([DOWN, DOWN].map((key) => cycle(noFact, key)), [MODES.directory, MODES.existing],
+    "Clone is skipped without the managed startup fact");
+  const noClone = remoteForm({ cloneWorkspaceSupported: false });
+  focusBack(noClone, "Workspace");
+  assert.deepEqual([DOWN, DOWN].map((key) => cycle(noClone, key)), [MODES.directory, MODES.existing],
+    "Clone is skipped on an owner that does not report it");
+  assert.equal(modeRow(paneTexts(remoteForm({ createWorkspaceSupported: false }))), -1,
+    "an owner without the creation lane draws no Workspace selector at all");
+
+  // One request, one creation intent: the selector names exactly one.
+  const harness = localClone(REPO_URL);
+  assert.deepEqual(witnessedClone(harness), { clone: { url: REPO_URL } });
+  selectMode(harness, "directory");
+  assert.equal(witnessedClone(harness), true, "Create directory carries only the directory intent");
+  assert.equal(urlRow(paneTexts(harness)), -1, "leaving Clone removes its rows");
+});
+
+test("Clone is off at every opening, its rows sit above Destination, and it is never remembered", () => {
   const harness = newForm({ cloneWorkspaceSupported: true });
   let texts = paneTexts(harness);
-  assert.equal(texts[cloneRow(texts)], CLONE_OFF, JSON.stringify(texts));
-  assert.equal(urlRow(texts), -1, "the field rows appear only while the choice is checked");
-  assert.equal(branchRow(texts), -1);
-
+  assert.equal(texts[modeRow(texts)], selector("Workspace", MODES.existing));
+  assert.equal(urlRow(texts), -1, "the field rows appear only while Clone is selected");
   checkClone(harness);
   texts = paneTexts(harness);
-  assert.equal(texts[cloneRow(texts)], CLONE_ON,
-    "checking the box moves the keyboard into the URL row, which takes the marker");
-  assert.ok(texts[urlRow(texts)]!.startsWith(URL_FOCUSED), JSON.stringify(texts));
-  assert.ok(urlRow(texts) > cloneRow(texts), `the URL row must follow the checkbox: ${JSON.stringify(texts)}`);
-  assert.ok(branchRow(texts) > urlRow(texts), `the branch row must follow the URL row: ${JSON.stringify(texts)}`);
-
-  // Tab from the focused checked box steps into the drawn URL row, not past it.
-  harness.send(SHIFT_TAB);
-  texts = paneTexts(harness);
-  assert.equal(texts[cloneRow(texts)], CLONE_ON_FOCUSED, JSON.stringify(texts));
-  harness.send(TAB);
-  texts = paneTexts(harness);
-  assert.ok(texts[urlRow(texts)]!.startsWith(URL_FOCUSED),
-    `the drawn order continues into the URL row: ${JSON.stringify(texts)}`);
-
+  assert.ok(modeRow(texts) < urlRow(texts) && urlRow(texts) < branchRow(texts) && branchRow(texts) < workspaceRow(texts),
+    `selector, Repository, Branch/tag, Destination: ${JSON.stringify(texts)}`);
   // Reopen: never remembered.
-  backToWorkspace(harness);
-  harness.send("\x1b"); // a fresh Escape in the editor cancels the form
+  toDestination(harness);
+  harness.send(ESC); // a fresh Escape in the path editor cancels the form
   void harness.controller.render(40, 20);
   harness.send(ENTER);
   assert.equal(harness.controller.focus, "form");
   texts = paneTexts(harness);
-  assert.equal(texts[cloneRow(texts)], CLONE_OFF, "a reopened New form is off again");
+  assert.equal(texts[modeRow(texts)], selector("Workspace", MODES.existing), "a reopened New form is back on Use existing");
   assert.equal(urlRow(texts), -1);
   assert.deepEqual(harness.focusedActions().filter((action) => action.type !== "visibility"), [],
-    "toggling and leaving the checkbox emitted nothing");
+    "selecting and leaving Clone emitted nothing");
 });
 
 test("URL and branch are plain text rows; the workspace draft and its text are never touched", () => {
   const harness = localClone(REPO_URL);
   let texts = paneTexts(harness);
-  assert.ok(texts[urlRow(texts)]!.startsWith(URL_FOCUSED) && texts[urlRow(texts)]!.includes(REPO_URL),
-    JSON.stringify(texts));
-  assert.ok(texts.some((line) => line.startsWith("> Workspace: /srv/repo")),
-    "the workspace row still shows exactly the operator's own text");
-  // The branch row takes an optional value through the same plain editor.
+  assert.equal(texts[urlRow(texts)], fieldRow("Repository", REPO_URL, true));
+  assert.equal(texts[workspaceRow(texts)], fieldRow("Destination", "/srv/repo"),
+    "the destination row still shows exactly the operator's own text");
   harness.send(TAB);
   harness.send("v1.2.3");
-  texts = paneTexts(harness);
-  assert.ok(texts[branchRow(texts)]!.startsWith(BRANCH_FOCUSED) && texts[branchRow(texts)]!.includes("v1.2.3"),
-    JSON.stringify(texts));
   // A paste belongs to the field being typed in, never the hidden workspace editor.
   harness.send(`${PASTE_START}feature/x${PASTE_END}`);
   texts = paneTexts(harness);
-  assert.ok(texts[branchRow(texts)]!.includes("feature/x"), JSON.stringify(texts));
-  assert.ok(texts.some((line) => line.startsWith("> Workspace: /srv/repo")),
-    "the workspace text is still exactly what the operator typed");
+  assert.equal(texts[branchRow(texts)], fieldRow("Branch/tag", "v1.2.3feature/x", true));
+  assert.equal(texts[workspaceRow(texts)], fieldRow("Destination", "/srv/repo"));
   assert.deepEqual(harness.focusedActions(), [], "editing clone fields never submits anything");
-});
-
-test("the two creation boxes exclude each other: one request, one creation intent", () => {
-  const harness = newForm({ cloneWorkspaceSupported: true });
-  // Check the directory box first, then the clone box: the directory box clears.
-  harness.send(SHIFT_TAB); // Host
-  harness.send(SHIFT_TAB); // wrap: the clone box is the drawn bottom
-  harness.send(SHIFT_TAB); // clone box -> directory box
-  let texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.startsWith("> [ ] Create missing workspace directory")), JSON.stringify(texts));
-  harness.send(SPACE);
-  texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.includes("[x] Create missing workspace directory")), JSON.stringify(texts));
-  harness.send(TAB); // -> clone box
-  harness.send(SPACE);
-  texts = paneTexts(harness);
-  assert.equal(texts[cloneRow(texts)], CLONE_ON, JSON.stringify(texts));
-  assert.ok(texts.some((line) => line.includes("[ ] Create missing workspace directory")),
-    "checking the clone box cleared the directory box");
-  // And back the other way: URL field -> clone checkbox -> directory box.
-  harness.send(SHIFT_TAB);
-  harness.send(SHIFT_TAB);
-  harness.send(SPACE);
-  texts = paneTexts(harness);
-  assert.ok(texts.some((line) => line.includes("[x] Create missing workspace directory")), JSON.stringify(texts));
-  assert.equal(texts[cloneRow(texts)], CLONE_OFF, "checking the directory box cleared the clone box and its rows");
-  assert.equal(urlRow(texts), -1);
 });
 
 // ---------------------------------------------------------------------------
@@ -468,7 +553,7 @@ const HOST_KINDS: ReadonlyArray<{
 ];
 
 for (const kind of HOST_KINDS) {
-  test(`${kind.name}: a clone rides its written frame; unchecking needs a written unchecked frame`, () => {
+  test(`${kind.name}: a clone rides its written frame; leaving Clone needs a written frame without it`, () => {
     const harness = kind.open();
     const assertOrdinary = (action: CreateAction, when: string): void => {
       assert.equal(action.type, kind.type, `${when}: wrong lane`);
@@ -479,14 +564,14 @@ for (const kind of HOST_KINDS) {
       }
     };
 
-    // Unchecked first: the exact existing shape, no clone field (a remote lane
-    // also needs its written frame; an untouched Local form has none to settle).
+    // Use existing first: the exact existing shape, no clone field (a remote
+    // lane also needs its written frame; an untouched Local form has none).
     if (kind.type !== "create") settleNewForm(harness);
     const ordinary = submitOne(harness);
     assertOrdinary(ordinary, "before Clone");
     failAndRearm(harness, ordinary);
 
-    // Checked: the clone request rides the written frame that drew box and fields;
+    // Clone: the request rides the written frame that drew the selector and fields;
     // an omitted branch travels as no branch at all and the URL travels verbatim.
     checkClone(harness, kind.url);
     const drawn = settleNewForm(harness);
@@ -507,21 +592,18 @@ for (const kind of HOST_KINDS) {
     }
 
     // A fresh form that selected Clone and left it before dispatching anything:
-    // unchecked with no repaint and no new receipt in between, nothing travels
-    // as another mode until the unchecked frame is actually written.
+    // with no repaint and no new receipt in between, nothing travels as another
+    // mode until the frame without Clone is actually written.
     const fresh = kind.open();
     checkClone(fresh, kind.url);
-    settleNewForm(fresh); // the checked frame earns its receipt
-    fresh.send(SHIFT_TAB); // URL field -> clone checkbox
-    const texts = paneTexts(fresh);
-    assert.equal(texts[cloneRow(texts)], CLONE_ON_FOCUSED, JSON.stringify(texts));
-    fresh.send(SPACE);
-    fresh.send(SHIFT_TAB); // checkbox -> directory box
-    fresh.send(SHIFT_TAB); // directory box -> workspace editor (Enter on a checkbox never submits)
-    assertRefused(fresh, "Enter right after the uncheck sends nothing while any frame may show Clone");
-    void paneTexts(fresh); // an UNWRITTEN redraw of the unchecked frame
-    assertRefused(fresh, "an unwritten redraw does not launder the unchecked frame");
-    settleNewForm(fresh); // now the unchecked frame is actually written
+    settleNewForm(fresh); // the Clone frame earns its receipt
+    fresh.send(SHIFT_TAB); // Repository -> Workspace selector
+    fresh.send(DOWN); // Clone -> Use existing (wraps)
+    fresh.send(ESC); // back to Path, with no repaint in between
+    assertRefused(fresh, "Enter right after leaving Clone sends nothing while any frame may show Clone");
+    void paneTexts(fresh); // an UNWRITTEN redraw without Clone
+    assertRefused(fresh, "an unwritten redraw does not launder the frame without Clone");
+    settleNewForm(fresh); // now the frame without Clone is actually written
     assertOrdinary(submitOne(fresh), "after leaving Clone");
   });
 }
@@ -529,7 +611,7 @@ for (const kind of HOST_KINDS) {
 test("a Local clone with a branch needs its written frame and owns the form only with that branch", () => {
   const harness = localClone(REPO_URL, "v1.2.3");
   void paneTexts(harness);
-  assertRefused(harness, "an unwritten checked frame sends nothing, never an ordinary create",
+  assertRefused(harness, "an unwritten Clone frame sends nothing, never an ordinary create",
     CREATE_ON_PEER_UNWRITTEN_NOTICE);
 
   const drawn = settleNewForm(harness);
@@ -552,10 +634,10 @@ test("a Local clone with a branch needs its written frame and owns the form only
 
 const FULLY_DRAWN: ReadonlyArray<{ name: string; url: string; rows: number; paste?: boolean }> = [
   { name: "a two-row URL at 87x20", url: TWO_ROW_URL, rows: 20 },
-  { name: "a two-row URL with the branch row at 87x11", url: TWO_ROW_URL, rows: 11 },
+  { name: "a two-row URL with the branch row at 87x12", url: TWO_ROW_URL, rows: 12 },
   { name: "a 900-character URL at 87x30", url: `https://example.com/${"a".repeat(900)}.git`, rows: 30 },
   // Over the editor's 1,000-character paste-marker bound: the clone field stays literal.
-  { name: "a pasted 1,300-character URL at 87x30", url: `https://example.com/${"c".repeat(1300)}.git`, rows: 30, paste: true },
+  { name: "a pasted 1,300-character URL at 87x32", url: `https://example.com/${"c".repeat(1300)}.git`, rows: 32, paste: true },
 ];
 
 for (const { name, url, rows, paste } of FULLY_DRAWN) {
@@ -566,7 +648,7 @@ for (const { name, url, rows, paste } of FULLY_DRAWN) {
     assert.ok(!texts.some((line) => line.includes("[paste #")), `the clone field never shows a paste marker: ${JSON.stringify(texts)}`);
     assert.equal(shownUrl(texts), url, `the whole URL must sit on the written pane: ${JSON.stringify(texts)}`);
     assert.ok(branchRow(texts) > urlRow(texts), `the branch row keeps its place below the full URL: ${JSON.stringify(texts)}`);
-    assert.ok(workspaceRow(texts) >= 0, "the workspace row stays visible");
+    assert.ok(workspaceRow(texts) > branchRow(texts), "the destination row stays visible below the clone rows");
     assert.ok(texts.some((line) => line.includes("create")), "the submit hints stay visible");
     assert.deepEqual(settleNewForm(harness, COLS, rows).createWorkspace, { clone: { url } },
       "the fully drawn URL certifies exactly");
@@ -593,25 +675,23 @@ for (const { url, rows } of CLIPPED) {
   });
 }
 
-test("a width-only squeeze that hides the tag row retires the witness and the settled frame", () => {
-  const harness = localClone(REPO_URL, "v1.2.3");
-  const expected = { clone: { url: REPO_URL, branch: "v1.2.3" } };
+test("a width-only squeeze that clips the URL retires the witness and the settled frame", () => {
+  const url = `https://example.com/${"w".repeat(180)}.git`; // three rows at 87 columns, far more at 25
+  const harness = localClone(url, "v1.2.3");
+  const expected = { clone: { url, branch: "v1.2.3" } };
   assert.deepEqual(settleNewForm(harness).createWorkspace, expected, "a fully drawn valid clone is advertised exactly");
-  // At 25 columns the branch label eats the whole row, so the tag is invisible
-  // even though a row could nominally be allocated.
-  const texts = paneTexts(harness, 25, 20);
-  assert.equal(branchRow(texts), -1, `the squeezed pane drew a tag row anyway: ${JSON.stringify(texts)}`);
-  assert.equal(witnessedClone(harness, 25, 20), undefined,
-    "the witness never claims a clone whose field row the frame does not contain");
-  assertRefused(harness, "a hidden tag never rides the squeezed frame", CLONE_WORKSPACE_NOT_DRAWN_NOTICE);
+  const texts = paneTexts(harness, 25, ROWS);
+  assert.ok(urlRow(texts) > 0, `the narrow pane still draws the URL viewport: ${JSON.stringify(texts)}`);
+  assert.equal(witnessedClone(harness, 25, ROWS), undefined,
+    "the witness never claims a clone whose value the frame does not show whole");
+  assertRefused(harness, "a clipped URL never rides the squeezed frame", CLONE_WORKSPACE_NOT_DRAWN_NOTICE);
   // Widened and rewritten, the very same intent submits again.
   settleNewForm(harness);
   assert.deepEqual(submitOne(harness).createWorkspace, expected);
 });
 
-/** A deterministic field that fills its whole render budget when `full` is set. */
+/** A deterministic three-row field stand-in whose text is set directly. */
 class BudgetField {
-  full = false;
   private text: string;
   constructor(initialText: string, private readonly onSubmit: (submission: SessionHostFieldSubmission) => void) {
     this.text = initialText;
@@ -625,17 +705,14 @@ class BudgetField {
   }
   getValue(): string { return this.text; }
   dispose(): void { /* owns nothing */ }
-  render(cols: number, rows: number): SessionHostFieldRender {
-    const count = this.full ? Math.max(3, rows) : 3;
-    const lines = ["─".repeat(cols), `${this.text}`.padEnd(cols).slice(0, cols)];
-    while (lines.length < count - 1) lines.push(" ".repeat(cols));
-    lines.push("─".repeat(cols));
+  render(cols: number): SessionHostFieldRender {
+    const lines = ["─".repeat(cols), `${this.text}`.padEnd(cols).slice(0, cols), "─".repeat(cols)];
     return { lines, cursor: { column: 1, row: 1, visible: true }, contentRow: 1 };
   }
 }
 
-/** A checked Local clone form whose fields are budget stand-ins, with the URL (and optional branch) typed. */
-function budgetClone(branch?: string): { harness: Harness; primary: () => BudgetField } {
+/** A Local Clone form whose fields are budget stand-ins, with the URL (and optional branch) typed. */
+function budgetClone(branch?: string): { harness: Harness } {
   const fields = new Map<string, BudgetField>();
   const harness = newForm({
     cloneWorkspaceSupported: true,
@@ -649,29 +726,23 @@ function budgetClone(branch?: string): { harness: Harness; primary: () => Budget
   checkClone(harness);
   fields.get("cloneUrl")!.handleInput(REPO_URL);
   if (branch !== undefined) fields.get("cloneBranch")!.handleInput(branch);
-  return { harness, primary: () => fields.get("primary")! }; // the workspace field may be recreated
+  return { harness };
 }
 
+// Short panes: a status row plus this height leaves the selector and URL but no branch row.
+const SHORT_ROWS = 9;
+
 test("a clone choice whose field rows this pane cannot fit is never submitted", () => {
-  const { harness, primary } = budgetClone();
+  const { harness } = budgetClone();
   settleNewForm(harness); // the fully drawn 87x20 frame earns its receipt
   failAndRearm(harness, submitOne(harness), "workspace could not be opened"); // a status row now exists
-  // The same form in a short pane: the checkboxes fit but the branch row does not.
-  const texts = paneTexts(harness, COLS, 10);
-  assert.ok(cloneRow(texts) > 0, JSON.stringify(texts));
+  const texts = paneTexts(harness, COLS, SHORT_ROWS);
+  assert.ok(modeRow(texts) > 0, JSON.stringify(texts));
   assert.ok(urlRow(texts) > 0, JSON.stringify(texts));
   assert.equal(branchRow(texts), -1, `a squeezed pane drew the branch row anyway: ${JSON.stringify(texts)}`);
+  assert.ok(texts[workspaceRow(texts)]!.endsWith("/srv/repo"), "the destination keeps its row");
   assertRefused(harness, "a clone choice with a hidden field row sends nothing, and never as another intent",
-    CLONE_WORKSPACE_NOT_DRAWN_NOTICE, COLS, 10);
-
-  // A field that fills its whole budget hides the rows entirely; the intent is
-  // kept, the refusal stands, and the workspace editor keeps its exact budget.
-  primary().full = true;
-  const full = paneTexts(harness, COLS, 10);
-  assert.equal(cloneRow(full), -1, `the clone box survived a full pane: ${JSON.stringify(full)}`);
-  assertRefused(harness, "a full pane refuses the hidden clone too", CLONE_WORKSPACE_NOT_DRAWN_NOTICE, COLS, 10);
-  assert.ok(full.some((line) => line.includes("Workspace: /srv/repo")),
-    "the workspace row keeps its row; the one status row carries the newest refusal");
+    CLONE_WORKSPACE_NOT_DRAWN_NOTICE, COLS, SHORT_ROWS);
 });
 
 test("a pending status row that hides the branch row still settles the owner reply", () => {
@@ -679,47 +750,46 @@ test("a pending status row that hides the branch row still settles the owner rep
   settleNewForm(harness);
   const action = submitOne(harness);
   // The pending status row itself squeezes the branch row out of this pane.
-  const texts = paneTexts(harness, COLS, 10);
+  const texts = paneTexts(harness, COLS, SHORT_ROWS);
   assert.equal(branchRow(texts), -1, JSON.stringify(texts));
   assert.ok(texts.some((line) => line.includes("Starting")), "the form shows the request in flight");
   assert.equal(proofHolds(harness, action, action.createWorkspace), true,
     "ownership of the dispatched result survives the squeeze");
   harness.controller.failCreate(action.requestId, "clone failed");
-  const after = paneTexts(harness, COLS, 10);
+  const after = paneTexts(harness, COLS, SHORT_ROWS);
   assert.ok(after.some((line) => line.includes("clone failed")), JSON.stringify(after));
   assert.ok(!after.some((line) => line.includes("Starting")), "the reply settled; nothing is stuck");
 });
 
 test("a zero-row budget hides the URL row, keeps the footer, and releases its focus", () => {
   const harness = localClone();
-  const texts = paneTexts(harness, COLS, 8); // both checkboxes fit; no clone field row is left
+  const texts = paneTexts(harness, COLS, 7); // the selector fits; no clone field row is left
+  assert.ok(modeRow(texts) > 0, JSON.stringify(texts));
   assert.ok(texts.some((line) => line.includes("create")), "the submit footer survives");
   assert.equal(urlRow(texts), -1, "no URL row is drawn on a zero-row budget");
-  // The hidden field released the keyboard in the same render: typing edits the workspace.
+  // The hidden field released the keyboard in the same render: typing edits the destination.
   harness.send("X");
-  const after = paneTexts(harness, COLS, 8);
-  assert.ok(after.some((line) => line.startsWith("> Workspace: /srv/repoX")), JSON.stringify(after));
+  const after = paneTexts(harness, COLS, 7);
+  assert.equal(after[workspaceRow(after)], fieldRow("Destination", "/srv/repoX", true), JSON.stringify(after));
 });
 
 test("a too-small pane revokes keyboard and pointer access to the hidden clone controls", () => {
   const harness = localClone(REPO_URL, "v1.2.3");
+  const row = modeRow(paneTexts(harness));
   const shown = harness.controller.captureMousePresentation();
-  const row = cloneRow(paneTexts(harness));
   // Shrink below any drawable form: the presentation is invalidated, and the
   // previous render's clone visibility flags must not survive it.
-  void harness.controller.render(COLS, 5);
-  assert.equal(shown.activateFormCloneWorkspaceAt?.(4, row, COLS, ROWS), false,
-    "the old checkbox press is refused once the row is gone, even at its old geometry");
+  assert.equal(modeRow(paneTexts(harness, COLS, 4)), -1, "the 4-row pane draws no form");
+  assert.equal(shown.activateFormWorkspaceAt?.(20, row, COLS, ROWS), false,
+    "the old selector press is refused once the row is gone, even at its old geometry");
   // Shift+Tab twice, then a keystroke, BEFORE the next paint: the ring may
   // never reacquire a hidden clone field (#857 review).
   harness.send(SHIFT_TAB);
   harness.send(SHIFT_TAB);
   harness.send("X");
   const texts = paneTexts(harness);
-  assert.ok(texts[urlRow(texts)]!.includes(REPO_URL) && !texts[urlRow(texts)]!.includes("X"),
-    `the URL draft is untouched: ${JSON.stringify(texts)}`);
-  assert.ok(texts[branchRow(texts)]!.includes("v1.2.3") && !texts[branchRow(texts)]!.includes("X"),
-    `the branch draft is untouched: ${JSON.stringify(texts)}`);
+  assert.equal(texts[urlRow(texts)]!.slice(LEFT), REPO_URL, `the URL draft is untouched: ${JSON.stringify(texts)}`);
+  assert.equal(texts[branchRow(texts)]!.slice(LEFT), "v1.2.3", `the branch draft is untouched: ${JSON.stringify(texts)}`);
 });
 
 test("a clone failure keeps its full fixed advice and the footer at 87 columns", () => {
@@ -767,34 +837,35 @@ test("a full redraw after invalidation lets the URL field submit again", () => {
   const harness = localClone(REPO_URL);
   settleNewForm(harness);
   harness.controller.invalidateCreateFormPresentation();
-  harness.send("X"); // the last drawn Git URL still owns focus; Workspace is never edited
+  harness.send("X"); // the last drawn Repository still owns focus; Destination is never edited
   assertRefused(harness, "the invalidated URL field cannot submit before a repaint");
   assert.equal(shownUrl(paneTexts(harness)), REPO_URL, "the full redraw keeps URL focus and the original draft");
   settleNewForm(harness); // the repaint earns a fresh receipt
   const action = submitOne(harness);
-  assert.equal(action.workspace, "/srv/repo", "the invalidated input did not edit Workspace");
+  assert.equal(action.workspace, "/srv/repo", "the invalidated input did not edit Destination");
   assert.deepEqual(action.createWorkspace, { clone: { url: REPO_URL } });
 });
 
 // Each invalidated focus target consumes input until the next render resolves
 // the focus, and a paste it opened keeps that ownership across the redraw.
-const INVALIDATED_TARGETS: ReadonlyArray<{ name: string; onToggle: boolean; rows: number }> = [
-  { name: "URL field", onToggle: false, rows: 8 }, // no clone field row fits this pane
-  { name: "Clone toggle", onToggle: true, rows: 7 }, // no clone checkbox row fits this pane
+const INVALIDATED_TARGETS: ReadonlyArray<{ name: string; onSelector: boolean; rows: number }> = [
+  { name: "URL field", onSelector: false, rows: 7 }, // no clone field row fits this pane
+  { name: "Workspace selector", onSelector: true, rows: 6 }, // no selector row fits this pane
 ];
 
-for (const { name, onToggle, rows } of INVALIDATED_TARGETS) {
+for (const { name, onSelector, rows } of INVALIDATED_TARGETS) {
   test(`input to the invalidated ${name} edits nothing and its paste never reaches Workspace`, () => {
     const harness = localClone(REPO_URL);
     settleNewForm(harness);
-    if (onToggle) harness.send(SHIFT_TAB); // back up onto the drawn Clone toggle
+    if (onSelector) harness.send(SHIFT_TAB); // back up onto the drawn Workspace selector
     harness.controller.invalidateCreateFormPresentation();
     harness.send("X");
     assertRefused(harness, "a retired receipt authorizes nothing before a repaint");
     harness.send(`${PASTE_START}https://evil.example/`); // the stream OPENS on the invalidated target
-    // The redraw resolves the focus: the Workspace editor takes the keyboard.
-    void harness.controller.render(COLS, rows);
-    harness.send("leak.git"); // the tail and the closer arrive with Workspace focused
+    // The redraw resolves the focus: the Destination editor takes the keyboard.
+    const texts = paneTexts(harness, COLS, rows);
+    assert.equal((onSelector ? modeRow : urlRow)(texts), -1, `the ${name} is hidden here: ${JSON.stringify(texts)}`);
+    harness.send("leak.git"); // the tail and the closer arrive with Destination focused
     harness.send(PASTE_END);
     settleNewForm(harness); // a fresh complete frame may authorize again
     const action = submitOne(harness);
@@ -827,7 +898,7 @@ for (const { name, inBranch, chunks, probe } of REFUSED_PASTES) {
     // The editor never saw a fragment, so it is not stuck in paste mode.
     harness.send("Q");
     texts = paneTexts(harness);
-    assert.ok(texts[row(texts)]!.endsWith("Q"), `typing after the refused paste lands normally: ${JSON.stringify(texts)}`);
+    assert.ok(texts[row(texts)]!.endsWith(" Q"), `typing after the refused paste lands normally: ${JSON.stringify(texts)}`);
     settleNewForm(harness);
     assertRefused(harness, "nothing is submitted after a refused paste");
   });
@@ -893,20 +964,19 @@ test("a paste arriving while a clone request is pending is consumed and dropped"
 test("clicking Clone off between paste chunks leaves the Workspace draft untouched", () => {
   const harness = localClone();
   harness.send(`${PASTE_START}git@example.com:team/`);
-  // The operator clicks the checked box OFF while the paste stream is open:
-  // the fields go away, but the stream's bytes still belong to the paste gate.
-  let texts = paneTexts(harness);
-  assert.equal(harness.controller.captureMousePresentation().activateFormCloneWorkspaceAt?.(4, cloneRow(texts), COLS, ROWS),
-    true, "the drawn checked box still toggles");
+  // The operator clicks the selector value OFF Clone while the paste stream is
+  // open: the fields go away, but the stream's bytes still belong to the paste gate.
+  assert.equal(pressWorkspace(harness), true, "the drawn selector value still cycles");
   harness.send("repo.git"); // the body's tail arrives after the dismissal
   harness.send(PASTE_END);
-  texts = paneTexts(harness);
+  let texts = paneTexts(harness);
   assert.ok(!texts.some((line) => line.includes("git@example.com")), `the abandoned stream reaches nothing: ${JSON.stringify(texts)}`);
-  const row = workspaceRow(texts);
-  assert.ok(texts[row]!.includes("/srv/repo"), "the Workspace draft is exactly what the operator typed");
+  assert.equal(texts[workspaceRow(texts)], fieldRow("Path", "/srv/repo", true),
+    "leaving Clone by pointer focuses Path, whose draft is exactly what the operator typed");
   harness.send("X"); // the first ordinary key after the closer routes normally
   texts = paneTexts(harness);
-  assert.ok(texts[row]!.includes("/srv/repoX"), `typing after the drained stream lands in the workspace editor: ${JSON.stringify(texts)}`);
+  assert.equal(texts[workspaceRow(texts)], fieldRow("Path", "/srv/repoX", true),
+    "typing after the drained stream lands in the path editor");
 });
 
 test("a settled Local clone between paste chunks forwards nothing to the newly focused child", () => {
@@ -931,41 +1001,46 @@ test("a settled Local clone between paste chunks forwards nothing to the newly f
 for (const branch of [undefined, "topic"]) {
   test(`clicking Clone off before redraw preserves the last ${branch ? "branch" : "URL"} edit`, () => {
     const harness = localClone(REPO_URL, branch);
-    const row = cloneRow(paneTexts(harness));
+    const row = modeRow(paneTexts(harness));
     const shown = harness.controller.captureMousePresentation();
     harness.send("X");
-    assert.equal(shown.activateFormCloneWorkspaceAt?.(4, row, COLS, ROWS), true);
-    const offRow = cloneRow(paneTexts(harness));
-    assert.equal(harness.controller.captureMousePresentation().activateFormCloneWorkspaceAt?.(4, offRow, COLS, ROWS), true);
+    assert.equal(shown.activateFormWorkspaceAt?.(20, row, COLS, ROWS), true, "Clone -> Use existing");
+    for (const mode of ["directory", "clone"] as const) {
+      assert.equal(pressWorkspace(harness), true);
+      const texts = paneTexts(harness);
+      assert.equal(texts[modeRow(texts)], selector("Workspace", MODES[mode]));
+    }
     const clone = branch ? { url: REPO_URL, branch: branch + "X" } : { url: REPO_URL + "X" };
     assert.deepEqual(witnessedClone(harness), { clone });
   });
 }
 
-test("a press on the drawn clone box toggles exactly the drawn state; anything else refuses", () => {
-  const harness = newForm({ cloneWorkspaceSupported: true });
-  const row = cloneRow(paneTexts(harness));
+test("a press on the drawn Workspace selector cycles exactly the drawn state; anything else refuses", () => {
+  const harness = localForm();
+  const row = modeRow(paneTexts(harness));
   const shown = harness.controller.captureMousePresentation();
-  assert.equal(shown.activateFormCloneWorkspaceAt?.(2, row + 1, COLS, ROWS), false, "another row refuses");
-  assert.equal(shown.activateFormCloneWorkspaceAt?.(2, row, COLS - 1, ROWS), false, "another geometry refuses");
-  assert.equal(shown.activateFormCloneWorkspaceAt?.(2, row, COLS, ROWS), true, "the drawn box toggles");
-  assert.ok(urlRow(paneTexts(harness)) > 0, "the drawn press opened the field rows");
-  // The same captured presentation drew the box UNCHECKED; replaying it can
-  // never flip the opposite of what that frame showed.
-  assert.equal(shown.activateFormCloneWorkspaceAt?.(2, row, COLS, ROWS), false,
+  assert.equal(shown.activateFormWorkspaceAt?.(20, row + 1, COLS, ROWS), false, "another row refuses");
+  assert.equal(shown.activateFormWorkspaceAt?.(20, row, COLS - 1, ROWS), false, "another geometry refuses");
+  assert.equal(shown.activateFormWorkspaceAt?.(20, row, COLS, ROWS), true, "the drawn value cycles");
+  assert.equal(paneTexts(harness)[row], selector("Workspace", MODES.directory));
+  assert.equal(focused(harness), "Path", "a value press that does not enter Clone leaves the keyboard on Path");
+  // The same captured presentation drew Use existing; replaying it can never
+  // cycle from a state that frame did not show.
+  assert.equal(shown.activateFormWorkspaceAt?.(20, row, COLS, ROWS), false,
     "a stale presentation whose drawn state changed refuses");
-  assert.equal(shown.activateFormRowAt(2, row, COLS, ROWS), false, "the form-row dispatcher refuses it too");
-  assert.equal(harness.controller.captureMousePresentation().activateFormRowAt(2, row, COLS, ROWS), true);
-  assert.equal(paneTexts(harness)[row], CLONE_OFF);
+  assert.equal(shown.activateFormRowAt(20, row, COLS, ROWS), false, "the form-row dispatcher refuses it too");
+  assert.equal(harness.controller.captureMousePresentation().activateFormRowAt(20, row, COLS, ROWS), true);
+  assert.equal(focused(harness), "Repository", "a value press that enters Clone focuses Repository");
   const again = harness.controller.captureMousePresentation();
-  assert.equal(again.activateFormRowAt(0, row, COLS, ROWS), true, "a prefix press focuses");
-  assert.equal(paneTexts(harness)[row], CLONE_OFF_FOCUSED);
+  assert.equal(again.activateFormRowAt(0, row, COLS, ROWS), true, "a label press focuses");
+  assert.equal(paneTexts(harness)[row], selector("Workspace", MODES.clone, true));
   // The authorization identity changes with the drawn state, so Main needs a
-  // new written boundary before a press can act on the toggled row.
+  // new written boundary before a press can act on the cycled row.
   harness.send(SPACE);
   void paneTexts(harness);
   assert.notEqual(harness.controller.captureMousePresentation().authorizationKey, again.authorizationKey);
-  assert.deepEqual(harness.focusedActions(), [], "pointer toggles submit nothing");
+  assert.equal(focused(harness), "Workspace", "a key-cycled selector keeps the focus");
+  assert.deepEqual(harness.focusedActions(), [], "pointer cycling submits nothing");
 });
 
 test("mouse-enabled clone takes the keyboard from every sibling and each drawn field row takes it back", () => {
@@ -974,89 +1049,67 @@ test("mouse-enabled clone takes the keyboard from every sibling and each drawn f
     assert.equal(harness.controller.captureMousePresentation().activateFormRowAt(column, row, COLS, ROWS), true,
       `the press at row ${row}, column ${column} must act`);
   };
-  const row = cloneRow(paneTexts(harness));
-  for (const column of [0, 4]) { // a prefix press focuses the box, then a value press toggles it ON
-    assert.equal(harness.controller.captureMousePresentation().activateFormCloneWorkspaceAt?.(column, row, COLS, ROWS), true);
-    void paneTexts(harness);
-  }
+  assert.equal(pressWorkspace(harness, 0), true, "a label press focuses the selector");
+  assert.equal(focused(harness), "Workspace");
+  for (let step = 0; step < 2; step += 1) assert.equal(pressWorkspace(harness), true); // -> directory -> clone
+  assert.equal(focused(harness), "Repository", "the mouse-selected clone owns the keyboard in its first field");
+  // The destination row keeps a written target: a press returns the keyboard.
   let shown = paneTexts(harness);
-  assert.ok(shown[urlRow(shown)]!.startsWith(URL_FOCUSED),
-    `the mouse-enabled clone owns the keyboard in its URL row: ${JSON.stringify(shown)}`);
-  assert.ok(!shown.some((line) => line.startsWith("> Host:") || line.startsWith("> [")),
-    "no Host line or checkbox keeps the focus while a field owns the keyboard");
-  // The workspace row keeps a written target: a press returns the keyboard.
   press(20, workspaceRow(shown));
-  shown = paneTexts(harness);
-  assert.ok(shown[workspaceRow(shown)]!.startsWith("> Workspace:"), JSON.stringify(shown));
-  assert.ok(!shown.some((line) => line.startsWith("> Host:")));
+  assert.equal(focused(harness), "Destination");
   // The URL and branch rows are clickable too, in either order.
-  for (const [find, prefix, column, key] of [[urlRow, URL_FOCUSED, 20, "Z"], [branchRow, BRANCH_FOCUSED, 40, "q"]] as const) {
+  for (const [find, label, column, key] of [[urlRow, "Repository", 20, "Z"], [branchRow, "Branch/tag", 40, "q"]] as const) {
     press(column, find(shown));
     harness.send(key);
     shown = paneTexts(harness);
-    assert.ok(shown[find(shown)]!.startsWith(prefix) && shown[find(shown)]!.includes(key),
-      `a press on the drawn row takes the keyboard back: ${JSON.stringify(shown)}`);
+    assert.equal(shown[find(shown)], fieldRow(label, key, true), `a press on the drawn row takes the keyboard back`);
   }
-});
-
-test("a directory-row pointer focus takes the keyboard from the URL field", () => {
-  const harness = newForm({ cloneWorkspaceSupported: true });
-  checkClone(harness); // the keyboard is in the URL field
-  const dirRow = rowOf(paneTexts(harness), /Create missing workspace directory/);
-  assert.equal(harness.controller.captureMousePresentation().activateFormCreateWorkspaceAt?.(0, dirRow, COLS, ROWS), true,
-    "a prefix press focuses the directory box");
-  const focused = paneTexts(harness);
-  assert.ok(focused[dirRow]!.startsWith("> [ ]"), `the directory box shows the focus marker: ${JSON.stringify(focused)}`);
+  // A label press from a field takes the keyboard; Space then leaves Clone with the selector still focused.
+  assert.equal(pressWorkspace(harness, 0), true);
   harness.send(SPACE);
-  const after = paneTexts(harness);
-  assert.ok(after[dirRow]!.includes("[x]"), "Space toggles the choice the operator sees focused");
-  assert.ok(after[cloneRow(after)]!.includes("[ ]"), "checking the directory box cleared the clone choice");
+  shown = paneTexts(harness);
+  assert.equal(shown[modeRow(shown)], selector("Workspace", MODES.existing, true));
+  assert.equal(urlRow(shown), -1, "leaving Clone removes its rows");
+  walk(harness, TAB, ["Path"]);
 });
 
 // ---------------------------------------------------------------------------
-// Remote capabilities: the box and its proof follow the owner's reported lanes.
+// Remote capabilities: the selector and its proof follow the owner's reported lanes.
 // ---------------------------------------------------------------------------
 
-test("an unsupported destination shows no clone box; a checked box moves with the Host and refuses", () => {
+test("an unsupported destination keeps a selected Clone visible and refuses it until changed", () => {
   const harness = newForm({ cloneWorkspaceSupported: true });
   harness.controller.setPeerUiSnapshot(peerSnapshot([peerHost("lab-a", "Lab Alpha")]));
-  checkClone(harness); // checked on Local
-  backToWorkspace(harness);
+  checkClone(harness); // selected on Local
   chooseRemoteHost(harness);
   const notice = cloneWorkspaceUnsupportedNotice("Lab Alpha");
   let texts = paneTexts(harness);
-  const row = cloneRow(texts);
-  assert.ok(row > 0, `a checked clone box was silently dropped by a Host change: ${JSON.stringify(texts)}`);
-  assert.ok(texts[row]!.startsWith(`${CLONE_ON} (uns`), JSON.stringify(texts));
+  assert.ok(texts[modeRow(texts)]?.startsWith(`  Workspace      ${UNSUPPORTED_CLONE}`),
+    `a selected Clone was silently dropped or downgraded by a Host change: ${JSON.stringify(texts)}`);
   assert.ok(showsNotice(texts, notice), JSON.stringify(texts));
   settleNewForm(harness);
-  assertRefused(harness, "an unsupported checked box sends nothing", notice);
-  // Clearing it clears the notice and the row. With the box checked the drawn
-  // bottom is the branch field, so the ring is Host, branch, URL, clone box.
-  harness.send(SHIFT_TAB); // editor -> Host
-  harness.send(SHIFT_TAB); // Host -> branch field (the drawn bottom)
-  harness.send(SHIFT_TAB); // branch -> URL
-  harness.send(SHIFT_TAB); // URL -> clone checkbox
+  assertRefused(harness, "an unsupported Clone sends nothing", notice);
+  // Changing it clears the notice; this Host offers no other mode, so the selector goes.
+  focusBack(harness, "Workspace");
+  harness.send(DOWN);
   texts = paneTexts(harness);
-  assert.ok(texts[cloneRow(texts)]!.startsWith("> [x]"), JSON.stringify(texts));
-  harness.send(SPACE);
-  texts = paneTexts(harness);
-  assert.equal(cloneRow(texts), -1, "an unchecked box on a Host that cannot clone is not shown");
+  assert.equal(modeRow(texts), -1, "Use existing on a Host that cannot create draws no selector");
   assert.equal(showsNotice(texts, notice), false);
+  assert.equal(focused(harness), "Path");
 });
 
 // Each capability the remote clone builds on: clone support itself, the
 // existing-workspace creation lane, and the owner's affirmative Pi lane.
-const WITHDRAWALS: ReadonlyArray<{ name: string; withdrawn: PeerUiHost; refusal: string; boxUnsupported: boolean }> = [
+const WITHDRAWALS: ReadonlyArray<{ name: string; withdrawn: PeerUiHost; refusal: string; modeUnsupported: boolean }> = [
   { name: "clone support", withdrawn: peerHost("lab-a", "Lab Alpha"),
-    refusal: cloneWorkspaceUnsupportedNotice("Lab Alpha"), boxUnsupported: true },
+    refusal: cloneWorkspaceUnsupportedNotice("Lab Alpha"), modeUnsupported: true },
   { name: "existing-workspace support alone", withdrawn: cloningHost({ createWorkspaceSupported: false }),
-    refusal: cloneWorkspaceUnsupportedNotice("Lab Alpha"), boxUnsupported: true },
+    refusal: cloneWorkspaceUnsupportedNotice("Lab Alpha"), modeUnsupported: true },
   { name: "the Pi lane alone", withdrawn: cloningHost({ createSupported: false }),
-    refusal: PI_LANE_REFUSAL, boxUnsupported: false },
+    refusal: PI_LANE_REFUSAL, modeUnsupported: false },
 ];
 
-for (const { name, withdrawn, refusal, boxUnsupported } of WITHDRAWALS) {
+for (const { name, withdrawn, refusal, modeUnsupported } of WITHDRAWALS) {
   test(`withdrawing ${name} retires the written receipt and fails an in-flight clone as uncertain`, () => {
     const harness = remoteForm();
     const withdraw = (): void => harness.controller.setPeerUiSnapshot(peerSnapshot([withdrawn]));
@@ -1089,8 +1142,8 @@ for (const { name, withdrawn, refusal, boxUnsupported } of WITHDRAWALS) {
     let texts = paneTexts(harness);
     assert.ok(showsNotice(texts, CREATE_ON_PEER_UNCERTAIN_NOTICE),
       `withdrawing ${name} shows uncertainty before the capability returns: ${JSON.stringify(texts)}`);
-    if (boxUnsupported) {
-      assert.ok(texts[cloneRow(texts)]!.startsWith(`${CLONE_ON} (uns`),
+    if (modeUnsupported) {
+      assert.ok(texts[modeRow(texts)]!.includes(UNSUPPORTED_CLONE),
         `the intent is kept, visibly unsupported, for an explicit retry: ${JSON.stringify(texts)}`);
     }
     setLabAlpha(harness);
@@ -1100,12 +1153,12 @@ for (const { name, withdrawn, refusal, boxUnsupported } of WITHDRAWALS) {
 }
 
 test("a remote clone offer requires the creation lane, and a Pi clone the owner's affirmative Pi lane", () => {
-  // Clone support alone: an unchecked box on that destination is not drawn at all.
+  // Clone support alone: no Workspace selector is drawn on that destination at all.
   const bare = remoteForm({ createWorkspaceSupported: false });
-  assert.equal(cloneRow(paneTexts(bare)), -1, "clone support alone never offers the box without the creation lane");
+  assert.equal(modeRow(paneTexts(bare)), -1, "clone support alone never offers Clone without the creation lane");
 
   // An absent lane flag keeps its legacy meaning for ordinary creates but
-  // never vouches for a Pi clone: the box is offered, the submission refuses.
+  // never vouches for a Pi clone: Clone is offered, the submission refuses.
   const missing = remoteForm({ createSupported: undefined });
   checkClone(missing, REPO_URL);
   settleNewForm(missing);
@@ -1143,22 +1196,22 @@ test("an early provider refusal from the URL field re-arms it for the next Enter
 test("an early provider refusal from the Workspace row leaves that row ready for the retry", () => {
   const harness = remoteForm();
   checkClone(harness, REPO_URL);
-  backToWorkspace(harness);
-  // The owner withdraws the Pi lane; Enter FROM THE WORKSPACE ROW is refused
+  toDestination(harness);
+  // The owner withdraws the Pi lane; Enter FROM THE DESTINATION ROW is refused
   // early — before any frame proof — and must not settle the submitting row.
   setLabAlpha(harness, { createSupported: false });
   void paneTexts(harness);
   assertRefused(harness, "the refusal sends nothing", PI_LANE_REFUSAL);
-  // The SAME Workspace row must still accept edits...
+  // The SAME Destination row must still accept edits...
   harness.send("Z");
   const texts = paneTexts(harness);
-  assert.ok(texts[workspaceRow(texts)]!.startsWith("> Workspace:") && texts[workspaceRow(texts)]!.includes("newZ"),
-    `the Workspace row still takes keystrokes after the refusal: ${JSON.stringify(texts)}`);
+  assert.equal(texts[workspaceRow(texts)], fieldRow("Destination", "/srv/owner/newZ", true),
+    `the Destination row still takes keystrokes after the refusal: ${JSON.stringify(texts)}`);
   harness.send("\x7f"); // remove the probe keystroke
   // ...and a fresh written frame must let it submit the retry.
   setLabAlpha(harness);
   void paneTexts(harness);
   settleNewForm(harness);
   assert.deepEqual(submitOne(harness).createWorkspace, { clone: { url: REPO_URL } },
-    "the refusal never leaves the Workspace editor swallowing Enter");
+    "the refusal never leaves the Destination editor swallowing Enter");
 });

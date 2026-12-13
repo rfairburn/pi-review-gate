@@ -32,7 +32,7 @@ import {
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 const CTRL_U = "\x15";
-const WORKSPACE = "> Workspace: ";
+const WORKSPACE = "> Path        ";
 const SHIFT_TAB = "\x1b[Z";
 const ESCAPE = "\x1b";
 
@@ -145,15 +145,15 @@ test("a press in the unrelated New form never resolves a parked lone-Escape past
     // Shift+Tab onto the host-owned Host control, then a raw Escape back to the
     // workspace editor: the form stays open and the caret stays where it was.
     for (let step = 0; step < 3; step += 1) {
-      if (plainLines(harness).some((line) => line.includes("> Host:"))) break;
+      if (plainLines(harness).some((line) => line.includes("> Host "))) break;
       harness.terminal.emitInput(SHIFT_TAB);
       await nextTurn();
     }
-    assert.ok(plainLines(harness).some((line) => line.includes("> Host:")),
+    assert.ok(plainLines(harness).some((line) => line.includes("> Host ")),
       `Shift+Tab focused the Host control:\n${plainLines(harness).join("\n")}`);
     harness.terminal.emitInput(ESCAPE);
     await nextTurn();
-    assert.ok(!plainLines(harness).some((line) => line.includes("> Host:")), "Escape returned to the editor");
+    assert.ok(!plainLines(harness).some((line) => line.includes("> Host ")), "Escape returned to the editor");
     assert.equal(harness.sidebar?.focus, "form", "the New form stays open");
 
     // That same lone Escape is a possible split bracketed-paste opener, so the

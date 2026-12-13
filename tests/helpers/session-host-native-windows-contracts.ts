@@ -1,5 +1,7 @@
 /** Shared Windows native acceptance contracts; Quit witnesses use the production renderer. */
 
+import { sliceByColumn, visibleWidth } from "pi-session-host-tui";
+
 import { SidebarController, type SidebarItem } from "../../src/session-host/sidebar";
 import { stripGeneratedSgr } from "../../src/session-host/terminal-surface";
 
@@ -75,29 +77,69 @@ interface NativeEditorContent {
   readonly rows: readonly string[];
 }
 
+/**
+ * The focused New-form Path field label (#857). The New form pads every row
+ * label to one shared value column (17 at the native panes' widths), so the
+ * drawn prefix is the label padded to that column; the Edit form keeps its
+ * `> New name: ` prefix.
+ */
+export const NEW_FORM_PATH_LABEL = "> Path";
+/** The New form's shared label/value column at the native panes' widths (#857). */
+export const NEW_FORM_LABEL_COLUMNS = 17;
+/** The exact drawn prefix of the focused New-form Path row. */
+export const NEW_FORM_PATH_PREFIX = NEW_FORM_PATH_LABEL.padEnd(NEW_FORM_LABEL_COLUMNS);
+export type NativeEditorFieldLabel = typeof NEW_FORM_PATH_LABEL | "> New name:";
+
+/**
+ * A New-form Path label row, focused or not, at the left edge of the form pane
+ * (a line start, or right of the roster divider): the label padded to the
+ * value column, 17 at wide panes and 14 below 60 columns.
+ */
+const NEW_FORM_PATH_ROW = /(?:^|│)[> ] Path {8}/mu;
+
+/**
+ * True while a New-form Path row is drawn, focused or not. Only the open New
+ * form draws one, so its absence is what an Escape cancel waits for.
+ */
+export function newFormPathRowDrawn(frame: string): boolean {
+  return NEW_FORM_PATH_ROW.test(frame);
+}
+
+/** The exact drawn prefix of a labelled native Editor body row. */
+export function nativeEditorFieldPrefix(fieldLabel: NativeEditorFieldLabel): string {
+  return fieldLabel === NEW_FORM_PATH_LABEL ? NEW_FORM_PATH_PREFIX : `${fieldLabel} `;
+}
+
 const HORIZONTAL_RULE = "─";
 
-function readNativeEditorContent(frame: string, fieldLabel: "> Workspace:" | "> New name:"): NativeEditorContent {
+function readNativeEditorContent(frame: string, fieldLabel: NativeEditorFieldLabel): NativeEditorContent {
   const lines = frame.split("\n");
-  const prefix = `${fieldLabel} `;
+  const prefix = nativeEditorFieldPrefix(fieldLabel);
 
   // The Editor block is identified by its own horizontal rules, never by an
   // assumed offset from the label. A rule is a maximal run of rule glyphs that
   // starts the field column (line start or a space to its left) and runs to the
-  // right edge of the field.
+  // right edge of the field. Every position below is a TERMINAL column, never a
+  // string index: a wide character (a CJK path segment, say) occupies two
+  // columns but one code point, so string offsets would drift past it.
   interface RuleRun { topRow: number; column: number; width: number }
   interface FieldBlock { topRow: number; bottomRow: number; column: number; width: number }
+  const columns = (line: string, start: number, width: number): string => sliceByColumn(line, start, width, true);
   const runs: RuleRun[] = [];
   for (let row = 0; row < lines.length; row += 1) {
-    const line = lines[row]!;
-    for (let column = 0; column < line.length; column += 1) {
-      if (line[column] !== HORIZONTAL_RULE) continue;
-      if (column > 0 && line[column - 1] !== " ") continue;
-      let end = column;
-      while (end < line.length && line[end] === HORIZONTAL_RULE) end += 1;
-      if (line.slice(end).trim() !== "") continue;
-      runs.push({ topRow: row, column, width: end - column });
-      column = end;
+    const glyphs = Array.from(lines[row]!);
+    let column = 0;
+    for (let index = 0; index < glyphs.length;) {
+      if (glyphs[index] !== HORIZONTAL_RULE || (index > 0 && glyphs[index - 1] !== " ")) {
+        column += visibleWidth(glyphs[index]!);
+        index += 1;
+        continue;
+      }
+      let end = index;
+      while (end < glyphs.length && glyphs[end] === HORIZONTAL_RULE) end += 1;
+      if (glyphs.slice(end).join("").trim() === "") runs.push({ topRow: row, column, width: end - index });
+      column += end - index;
+      index = end;
     }
   }
 
@@ -109,14 +151,14 @@ function readNativeEditorContent(frame: string, fieldLabel: "> Workspace:" | "> 
   const candidates: FieldBlock[] = [];
   for (const run of runs) {
     const labelledRow = run.topRow + 1;
-    if (lines[labelledRow] === undefined
-      || lines[labelledRow]!.slice(run.column - prefix.length, run.column) !== prefix) continue;
+    if (lines[labelledRow] === undefined || run.column < prefix.length
+      || columns(lines[labelledRow]!, run.column - prefix.length, prefix.length) !== prefix) continue;
     // The Editor may wrap one logical value over several unboxed rows. Use the
     // matching bottom rule, not an assumed single content row or corner glyph.
     let bottomRow = -1;
     const rule = HORIZONTAL_RULE.repeat(run.width);
     for (let row = run.topRow + 1; row < lines.length; row += 1) {
-      if (lines[row]!.slice(run.column, run.column + run.width) === rule) bottomRow = row;
+      if (columns(lines[row]!, run.column, run.width) === rule) bottomRow = row;
     }
     if (bottomRow <= labelledRow) {
       throw new Error(
@@ -140,11 +182,11 @@ function readNativeEditorContent(frame: string, fieldLabel: "> Workspace:" | "> 
   const rows: string[] = [];
   for (let row = topRow + 1; row < bottomRow; row += 1) {
     const line = lines[row]!;
-    if (row !== labelRow && line.slice(fieldColumn - prefix.length, fieldColumn).trim() !== "") {
+    if (row !== labelRow && columns(line, fieldColumn - prefix.length, prefix.length).trim() !== "") {
       throw new Error(`public native Editor ${fieldLabel} content is not aligned under its visible field column`);
     }
-    const content = line.slice(fieldColumn, fieldColumn + fieldWidth);
-    if (content.length !== fieldWidth) {
+    const content = columns(line, fieldColumn, fieldWidth);
+    if (visibleWidth(content) !== fieldWidth) {
       throw new Error(`public native Editor ${fieldLabel} content row is clipped`);
     }
     rows.push(content);
@@ -153,13 +195,13 @@ function readNativeEditorContent(frame: string, fieldLabel: "> Workspace:" | "> 
 }
 
 /** Return the visible body rows joined without renderer-added right padding. */
-export function readBorderedEditorContent(frame: string, fieldLabel: "> Workspace:" | "> New name:"): string {
+export function readBorderedEditorContent(frame: string, fieldLabel: NativeEditorFieldLabel): string {
   return readNativeEditorContent(frame, fieldLabel).rows.map((row) => row.trimEnd()).join("");
 }
 
 export function borderedEditorContentMatches(
   frame: string,
-  fieldLabel: "> Workspace:" | "> New name:",
+  fieldLabel: NativeEditorFieldLabel,
   expectedValues: string | readonly string[],
 ): boolean {
   const expected = typeof expectedValues === "string" ? [expectedValues] : expectedValues;
@@ -190,7 +232,7 @@ export function windowsDirectoryCompletionCandidates(canonicalWorkspace: string)
   return [...new Set([completion, `"${completion}"`, `'${completion}'`])];
 }
 
-export function assertNativeEditorFieldEmpty(frame: string, fieldLabel: "> Workspace:" | "> New name:"): void {
+export function assertNativeEditorFieldEmpty(frame: string, fieldLabel: NativeEditorFieldLabel): void {
   if (readNativeEditorContent(frame, fieldLabel).rows.some((row) => row.trim() !== "")) {
     throw new Error(`public native Editor ${fieldLabel} was not empty in its complete visible content body`);
   }
@@ -201,14 +243,14 @@ export function classifyFirstWorkspaceEnter(
   frame: string,
   expectedOwnedDirectoryCompletions: string | readonly string[],
 ): FirstWorkspaceEnterObservation {
-  if (frame.includes("Starting (request ") || !frame.includes("Workspace:")) {
+  if (frame.includes("Starting (request ") || !frame.includes(NEW_FORM_PATH_PREFIX)) {
     return { state: "submitted" };
   }
   const candidates = typeof expectedOwnedDirectoryCompletions === "string"
     ? [expectedOwnedDirectoryCompletions]
     : expectedOwnedDirectoryCompletions;
   const acceptedPath = candidates.find((candidate) =>
-    borderedEditorContentMatches(frame, "> Workspace:", candidate));
+    borderedEditorContentMatches(frame, NEW_FORM_PATH_LABEL, candidate));
   if (acceptedPath === undefined) {
     throw new Error("first Workspace Enter did not accept the exact owned forward-slash directory completion");
   }

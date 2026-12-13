@@ -2109,6 +2109,31 @@
       "nativeCases": ["wave-worker runs one executor turn and normalizes to candidate"],
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^wave-worker runs one executor turn and normalizes to candidate$"] }]
     },
+    "tests/wave-worktrees.test.ts": {
+      "triage": "a",
+      "reason": "The six changed registration cases compare the exact worktree path fields real Git for Windows records in the repository's shared administration (`worktree list --porcelain -z`, raw latin1 byte keys) byte for byte against the expected native spelling built by the fixture's win32 branch — every separator spelled as a forward slash while the drive letter and case bytes stay exactly as the native join spelled them — so a real Windows runner with real Git for Windows is required to prove the record membership and the separator conversion. The scratch wrapper owns the fixture's temporary roots and removes only those. The file's remaining cases, including the unchanged nested-cwd control, stay in the Linux full suite.",
+      "nativeCases": [
+        "worktrees — concurrent worker registrations all land in shared administration",
+        "worktrees — administration boundary excludes same-repository preparations",
+        "worktrees — administration boundary never admits a cancelled queued preparation",
+        "worktrees — failed creation cleans up before the waiting preparation enters",
+        "worktrees — removal revalidates cleanliness after waiting and preserves ignored data",
+        "worktrees — removal revalidates cleanliness inside the lease, not before it"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^worktrees \\u2014 concurrent worker registrations all land in shared administration$",
+            "^worktrees \\u2014 administration boundary excludes same-repository preparations$",
+            "^worktrees \\u2014 administration boundary never admits a cancelled queued preparation$",
+            "^worktrees \\u2014 failed creation cleans up before the waiting preparation enters$",
+            "^worktrees \\u2014 removal revalidates cleanliness after waiting and preserves ignored data$",
+            "^worktrees \\u2014 removal revalidates cleanliness inside the lease, not before it$"
+          ]
+        }
+      ]
+    },
     "tests/web-launcher.test.ts": {
       "triage": "c",
       "reason": "The production web launcher is a POSIX shell wrapper (L45)."

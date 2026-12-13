@@ -982,6 +982,31 @@ jobs:
           --test-name-pattern="^diff inventories all affected files with statuses and stats$"
           --test-name-pattern="^listFiles inventories the tree at a revision with sizes$"
           dist-test/tests/git-read.test.js
+      # #833: the worktree registration fixture compares the exact path fields
+      # real Git for Windows records in the repository's shared worktree
+      # administration (`worktree list --porcelain -z`, raw latin1 byte keys)
+      # byte for byte against the expected native spelling, whose win32 branch
+      # spells every separator as a forward slash while keeping the drive
+      # letter and case bytes exactly as the native join spelled them, so only
+      # a native runner proves the record membership and the conversion. The
+      # scratch wrapper owns the fixture's temporary roots and removes only
+      # those. Exactly these six titles are declared for this file in
+      # .github/windows-test-coverage.json; the rest of the file, including
+      # the unchanged nested-cwd control, stays in the Linux full suite. The
+      # titles' em dashes are matched with the literal \u2014 regex escape so
+      # the step stays ASCII; a filter that matched nothing would pass
+      # silently.
+      - name: Windows worktree registration records with real Git for Windows (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^worktrees \u2014 concurrent worker registrations all land in shared administration$"
+          --test-name-pattern="^worktrees \u2014 administration boundary excludes same-repository preparations$"
+          --test-name-pattern="^worktrees \u2014 administration boundary never admits a cancelled queued preparation$"
+          --test-name-pattern="^worktrees \u2014 failed creation cleans up before the waiting preparation enters$"
+          --test-name-pattern="^worktrees \u2014 removal revalidates cleanliness after waiting and preserves ignored data$"
+          --test-name-pattern="^worktrees \u2014 removal revalidates cleanliness inside the lease, not before it$"
+          dist-test/tests/wave-worktrees.test.js
 
   windows-session-host:
     # Read-only caller of the native Windows session-host alpha matrix, so the

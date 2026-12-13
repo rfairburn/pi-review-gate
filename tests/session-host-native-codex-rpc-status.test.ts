@@ -2264,6 +2264,24 @@ test("async pending combines with the provider input axis and never changes the 
   }
 });
 
+test("#1015: assumed chat dismissal is visible only while working and cannot hide approval", async () => {
+  const h = await startHarness({}, { asyncInput: "chat-dismissed" });
+  try {
+    assert.equal(h.latest().pendingInput, null, "not idle proof");
+    h.server.setStatus(ROOT, activeStatus([]));
+    h.server.broadcast("thread/status/changed", { threadId: ROOT, status: { type: "active", activeFlags: [] } });
+    await settle(25);
+    assert.equal(h.latest().busy, true);
+    assert.equal(h.latest().pendingInput, false, "the running sidebar shows none");
+    h.server.setStatus(ROOT, activeStatus(["waitingOnApproval"]));
+    h.server.broadcast("thread/status/changed", { threadId: ROOT, status: { type: "active", activeFlags: ["waitingOnApproval"] } });
+    await settle(25);
+    assert.equal(h.latest().pendingInput, true, "approval wins over the display assumption");
+  } finally {
+    await h.close();
+  }
+});
+
 test("a superseded census that read the root before its own work never publishes a stale Ready", async () => {
   const h = await startHarness({ delayMs: { "thread/backgroundTerminals/list": 80 } });
   try {

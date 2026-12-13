@@ -138,6 +138,9 @@
  *   unused.
  *   A retirement is never an answer, and the terminal is one recovery path,
  *   not the only one.
+ * - For a bound fresh root, an observed live start and terminal of a turn
+ *   without an own start response can retire questions on that exact turn.
+ *   It does not establish a baseline for questions from other turns.
  * - Only the first or the confirmed CURRENT root turn's questions are pending
  *   proof. Another turn's questions (the next own turn before its start
  *   projection, or an old turn's replay) occupy one provisional slot that makes
@@ -561,9 +564,10 @@ export type NativeCodexTuiRootWithdrawalReason =
 
 /**
  * Closed current state of the candidate/root's async question queue: positively
- * pending, positively none, or unknown after an input-metadata gap.
+ * pending, positively none, or unknown. `chat-dismissed` is the same as
+ * unknown for guards; only the running sidebar treats it as none.
  */
-export type NativeCodexTuiRootAsyncInput = "none" | "pending" | "unknown";
+export type NativeCodexTuiRootAsyncInput = "none" | "pending" | "unknown" | "chat-dismissed";
 
 /** Closed lifecycle of the retained source. */
 export type NativeCodexTuiRootPhase =
@@ -1070,6 +1074,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   #pendingTool: NativeCodexTuiRootToolFact | undefined;
   /** Asking item id → closed question knowledge, for the current queue only. */
   readonly #questions = new Map<string, QuestionItem>();
+  #chatDismissed: { turnId: string; before: number } | undefined;
   /** The one not-yet-confirmed turn's questions; never pending proof. */
   #provisional: ProvisionalQuestionTurn | undefined;
   /**
@@ -1416,6 +1421,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#tool = undefined;
     this.#pendingTool = undefined;
     this.#questions.clear();
+    this.#chatDismissed = undefined;
     this.#provisional = undefined;
     this.#gapTurns.clear();
     this.#gapUnattributedAt = undefined;
@@ -1537,15 +1543,17 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       case "ordinary-input":
         this.#observeOrdinaryInput(event);
         return;
-      case "turn-terminal":
+      case "turn-terminal": {
+        const active = this.#activity;
         this.#trackTurnTerminal(event);
         if (event.threadId === this.#queueThread() && this.#reviewTurnFences
           && this.#reviewTurnFences.size < MAX_REVIEW_TURN_FENCES) {
           this.#reviewTurnFences.add(terminalKey(event.threadId, event.turnId));
         }
         this.#syncReviewTurn();
-        this.#observeTurnTerminal(event);
+        this.#observeTurnTerminal(event, active.state === "busy" && active.turnId === event.turnId);
         return;
+      }
       case "turn-started":
         this.#trackTurnStarted(event);
         this.#syncReviewTurn();
@@ -1933,6 +1941,13 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     const root = this.#queueThread();
     if (root === undefined) return;
     if (event.threadId !== undefined && event.threadId !== root) return;
+    const turnId = this.#rootTurnId;
+    // The native composer drops its whole queue on ordinary chat. For display
+    // only, assume dismissal of this turn's pre-submission questions. Keep
+    // their identities and uncertainty for guards and exact replies.
+    if (event.threadId === root && turnId !== undefined && event.steerTurnId === turnId) {
+      this.#chatDismissed = { turnId, before: this.#ingested };
+    }
     this.#invalidatePendingWitnesses();
     this.#publish();
   }
@@ -1977,7 +1992,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     }
   }
 
-  #observeTurnTerminal(event: TurnTerminalEvent): void {
+  #observeTurnTerminal(event: TurnTerminalEvent, wasActive: boolean): void {
     const root = this.#queueThread();
     if (root === undefined || event.threadId !== root) return;
     const turnId = event.turnId;
@@ -2003,6 +2018,16 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     if (!isCurrent && !isProvisional && !tracked) return;
     const provisional = this.#provisional;
     if (provisional !== undefined && isProvisional && !isCurrent) {
+      if (wasActive && provisional.terminalAt === undefined
+        && this.#rootThreadId !== undefined && this.#expectedThreadId === undefined && this.#recoveredAt === undefined) {
+        // A server-started turn can run without a native turn/start response.
+        // Its observed end retires only that turn's questions, not another
+        // turn's uncertainty or server input (such as an open approval).
+        for (const item of provisional.items.values()) retireQuestionItem(item);
+        this.#retireQueue(turnId, false, this.#ingested);
+        this.#publish();
+        return;
+      }
       // A terminal for the held, UNCONFIRMED provisional turn is no queue
       // boundary yet: it may be a stale copy of a long ended turn. It is not
       // retirement proof, so the slot is kept and nothing else is cleared. It
@@ -2124,9 +2149,16 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
 
   #asyncInput(): NativeCodexTuiRootAsyncInput {
     let unknown = this.#successorGapAt !== undefined || this.#gapUnattributedAt !== undefined || this.#gapTurns.size > 0;
+    let chatDismissed = false;
     for (const item of this.#questions.values()) {
       if (item.pending.size > 0) return "pending";
-      if (item.uncertain.size > 0 || item.gap !== undefined) unknown = true;
+      if (item.gap !== undefined) unknown = true;
+      if (item.uncertain.size > 0) {
+        const dismissal = this.#chatDismissed;
+        if (dismissal !== undefined && dismissal.turnId === this.#rootTurnId
+          && item.turnId === dismissal.turnId && item.since < dismissal.before) chatDismissed = true;
+        else unknown = true;
+      }
     }
     // Provisional questions are never pending proof: unresolved ones are unknown.
     const provisional = this.#provisional;
@@ -2135,7 +2167,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
         if (isUnresolved(item)) unknown = true;
       }
     }
-    return unknown ? "unknown" : "none";
+    return unknown ? "unknown" : chatDismissed ? "chat-dismissed" : "none";
   }
 
   #observeInitialize(event: InitializeEvent): void {

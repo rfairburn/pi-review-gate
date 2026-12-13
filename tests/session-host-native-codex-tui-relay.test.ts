@@ -1857,7 +1857,7 @@ test("own ordinary turn/start and turn/steer input projects at the client frame;
     const native = { kind: "ordinary-input", requestIdKind: "native", threadId: THREAD_Q };
     assert.deepEqual(ordinary, [
       native, // ordinary turn/start
-      native, // ordinary turn/steer
+      { ...native, steerTurnId: TURN_Q }, // ordinary turn/steer
       native, // envelope beside an image
       native, // malformed envelope
       native, // local image only
@@ -3269,6 +3269,68 @@ async function bound911(): Promise<{
 function uncertainReasons(harness: Harness): string[] {
   return eventsOfKind(harness.events, "input-uncertain").map((event) => event.kind === "input-uncertain" ? event.reason : "");
 }
+
+test("#1015: chat assumes dismissal of all earlier current-turn questions without clearing newer questions or approvals", async () => {
+  const { harness, tui, binder, mask, serverInput } = await bound911();
+  try {
+    const notify = async (method: string, params: Record<string, unknown>, kind: NativeCodexTuiRelayMetadataEvent["kind"]) => {
+      const count = eventsOfKind(harness.events, kind).length;
+      harness.upstream.send(jsonFrame({ method, params }));
+      await until(() => eventsOfKind(harness.events, kind).length > count, kind);
+    };
+    const question = (turnId: string, id: string) => notify("item/completed", {
+      threadId: ROOT_911, turnId, item: {
+        type: "agentMessage", id, text: "", delivery: "async", questions: [{ title: QUESTION_SENTINEL }],
+      },
+    }, "async-questions");
+    const steer = (turnId: string) => tuiRequest(tui, harness.upstream, jsonFrame({
+      id: `steer-${turnId}`, method: "turn/steer", params: {
+        threadId: ROOT_911, expectedTurnId: turnId, input: [{ type: "text", text: PROMPT_SENTINEL }],
+      },
+    }, { maskKey: mask() }));
+    const end = (id: string, threadId = ROOT_911) => notify("turn/completed", {
+      threadId, turn: { id, status: "completed" },
+    }, "turn-terminal");
+    const input = () => binder.current().asyncInput;
+
+    await question(TURN_911, "call-original-a");
+    await question(TURN_911, "call-original-b");
+    assert.equal(input(), "pending");
+    await steer(TURN_911);
+    assert.equal(input(), "chat-dismissed", "display clears both questions at Enter, not as proof of none");
+    await question(TURN_911, "call-race");
+    assert.equal(input(), "pending", "a question arriving during submission still counts");
+    harness.upstream.send(jsonFrame({ id: `steer-${TURN_911}`, result: { turnId: TURN_911 } }));
+    await notify("item/completed", {
+      threadId: ROOT_911, turnId: TURN_911, item: { type: "userMessage", id: "reply-race", content: [{
+        type: "text", text: replyEnvelope([{
+          questionItemId: questionKey("call-race", 0), question: QUESTION_SENTINEL, answer: ANSWER_SENTINEL,
+        }]),
+      }] },
+    }, "async-question-reply");
+    assert.equal(input(), "chat-dismissed", "the reply cleared only the newer question");
+    await end(TURN_911);
+    assert.equal(input(), "none");
+
+    // A provider-started turn has no TUI turn/start response to bind its queue.
+    const queued = "turn-dispatched-by-provider";
+    await notify("turn/started", { threadId: ROOT_911, turn: { id: queued, status: "inProgress" } }, "turn-started");
+    await question(queued, "call-dispatched");
+    await steer(queued);
+    harness.upstream.send(jsonFrame({ id: 73, method: "item/commandExecution/requestApproval", params: { threadId: ROOT_911 } }));
+    await until(() => serverInput() === "pending", "approval still pending");
+    await end(queued, "thread-unrelated");
+    await end(TURN_911);
+    assert.equal(input(), "unknown", "foreign and replayed terminals prove nothing about this question");
+    await end(queued);
+    assert.equal(input(), "none", "the exact observed turn ended without a structured answer");
+    assert.equal(serverInput(), "pending", "async retirement must not clear an approval");
+    assert.equal(binder.current().rootTurnId, TURN_911, "queue recovery does not change the owned turn");
+  } finally {
+    tui.destroy();
+    await harness.teardown();
+  }
+});
 
 test("#911: an exact-root elicitation whose id the relay cannot key is forwarded with payload-free uncertainty that keeps the binder's callback fenced", async () => {
   const flow = await bound911();

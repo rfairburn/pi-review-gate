@@ -78,18 +78,31 @@ async function worktreeConfinement(worktreeRoot: string, waveRoot: string | unde
   }
 }
 
-/** Untracked files in the isolated worktree (task-created; land with the candidate). */
-async function listWorktreeUntracked(worktreeRoot: string): Promise<string[] | undefined> {
+/**
+ * Live worktree status: untracked files (task-created; land with the
+ * candidate) and modified tracked files. The worktree's HEAD is the latest
+ * checkpoint/candidate commit, or the captured base before the first one, so
+ * modified tracked paths are the live edits not yet in a checkpoint (#766).
+ */
+async function listWorktreeStatus(worktreeRoot: string): Promise<{ untracked: string[]; modified: string[] } | undefined> {
   try {
     const { stdout } = await execFileAsync("git", ["-C", worktreeRoot, "status", "--porcelain=v1", "-z"], {
       timeout: 5_000,
       maxBuffer: 4 * 1024 * 1024,
     });
-    return stdout
-      .split("\0")
-      .filter((entry) => entry.startsWith("?? "))
-      .map((entry) => entry.slice(3))
-      .slice(0, MAX_PATHS);
+    const untracked: string[] = [];
+    const modified: string[] = [];
+    const entries = stdout.split("\0");
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index]!;
+      if (entry.length < 4) continue;
+      const code = entry.slice(0, 2);
+      if (code === "??") untracked.push(entry.slice(3));
+      else if (code !== "!!") modified.push(entry.slice(3));
+      // A rename/copy entry is followed by its original path as its own field.
+      if (code.includes("R") || code.includes("C")) index += 1;
+    }
+    return { untracked: untracked.slice(0, MAX_PATHS), modified: modified.slice(0, MAX_PATHS) };
   } catch {
     return undefined; // worktree gone or git unavailable: enumeration is optional
   }
@@ -164,16 +177,17 @@ export async function buildSubtaskEvidenceContext(
     if (landingStatus === "unlanded" && checkpoint) {
       noteParts.push("Unlanded until the candidate is landed; paths below are not yet in the source tree.");
     }
-    let untracked: string[] | undefined;
+    let live: { untracked: string[]; modified: string[] } | undefined;
     if (input.worktreeRoot) {
       const confinement = await worktreeConfinement(input.worktreeRoot, input.waveRoot);
-      if (confinement === "inside") untracked = await listWorktreeUntracked(input.worktreeRoot);
+      if (confinement === "inside") live = await listWorktreeStatus(input.worktreeRoot);
       else if (confinement === "outside") noteParts.push("Untracked enumeration skipped: the recorded worktree does not resolve inside the task's wave root.");
     }
     context.changedFiles = {
       landingStatus,
       trackedPaths: (checkpoint?.changedPaths ?? []).slice(0, MAX_PATHS).map((path) => redactedText(path)),
-      ...(untracked && untracked.length > 0 ? { untrackedPaths: untracked.map((path) => redactedText(path)) } : {}),
+      ...(live && live.modified.length > 0 ? { modifiedTrackedPaths: live.modified.map((path) => redactedText(path)) } : {}),
+      ...(live && live.untracked.length > 0 ? { untrackedPaths: live.untracked.map((path) => redactedText(path)) } : {}),
       note: redactedText(noteParts.join(" ")),
     };
   }

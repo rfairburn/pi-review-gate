@@ -770,6 +770,52 @@ test("context: untracked enumeration is confined to the task's wave root", async
   assert.deepEqual(inside.context?.changedFiles?.untrackedPaths, ["new-file.txt"]);
 });
 
+test("context: live modified tracked files are listed before the first checkpoint and after a later one (#766)", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { waveRoot, artifactDir } = await makeTaskArtifacts("modified");
+  const wt = join(waveRoot, "worktrees", "task-1");
+  await mkdir(wt, { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: wt });
+  git("init", "-q");
+  for (const name of ["a.txt", "b.txt", "c.txt"]) await writeFile(join(wt, name), `${name}\n`);
+  git("add", "-A");
+  git("commit", "-qm", "captured base");
+  const operation = {
+    version: 1, revision: 1, operationId: "op-m", waveId: "wave-1", taskId: "task-1", title: "t",
+    state: "running" as const, effectiveCwd: wt, artifactDir, worktreeRoot: wt,
+    generation: 1, retryBudget: 0, assignments: [], attempts: [], incidents: [],
+    instructions: [], nextInstructionSequence: 1,
+    createdAt: "2025-06-01T09:00:00.000Z", updatedAt: "2025-06-01T09:40:00.000Z",
+  };
+  const read = async (op: Record<string, unknown>) => (await buildSubtaskEvidence({
+    taskId: "task-1", waveRoot, artifactDir, operation: op as never, worktreeRoot: wt, state: "running",
+  })).context!.changedFiles!;
+
+  // Before any checkpoint: the tracked edit is visible live; nothing is checkpointed yet.
+  await writeFile(join(wt, "a.txt"), "edited before checkpoint\n");
+  await writeFile(join(wt, "new.txt"), "new\n");
+  const before = await read(operation);
+  assert.deepEqual(before.trackedPaths, []);
+  assert.deepEqual(before.modifiedTrackedPaths, ["a.txt"]);
+  assert.deepEqual(before.untrackedPaths, ["new.txt"]);
+
+  // The harness moves the worktree HEAD to each checkpoint commit; later edits stay live.
+  git("add", "-A");
+  git("commit", "-qm", "checkpoint");
+  const checkpoint = {
+    checkpointId: "cp-m", commitSha: "abc", treeSha: "def", ref: "refs/candidates/task-1",
+    differsFromBase: true, createdAt: "2025-06-01T09:40:00.000Z", verified: true,
+    changedPaths: ["a.txt", "new.txt"],
+  };
+  await writeFile(join(wt, "a.txt"), "edited again after checkpoint\n");
+  await writeFile(join(wt, "b.txt"), "edited after checkpoint\n");
+  git("mv", "c.txt", "d.txt");
+  const after = await read({ ...operation, checkpoint });
+  assert.deepEqual(after.trackedPaths, ["a.txt", "new.txt"]);
+  assert.deepEqual([...(after.modifiedTrackedPaths ?? [])].sort(), ["a.txt", "b.txt", "d.txt"]);
+  assert.equal(after.untrackedPaths, undefined);
+});
+
 // ---------------------------------------------------------------------------
 // End-to-end through the registered SubtasksInspect tool and controller
 // ---------------------------------------------------------------------------

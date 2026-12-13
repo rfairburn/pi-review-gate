@@ -1128,9 +1128,10 @@ function renderAuthoritativeContext(lines: LineBuilder, context: unknown, detail
   const changed = isRecord(context.changedFiles) ? context.changedFiles : undefined;
   if (changed) {
     const tracked = Array.isArray(changed.trackedPaths) ? changed.trackedPaths : [];
+    const modified = Array.isArray(changed.modifiedTrackedPaths) ? changed.modifiedTrackedPaths : [];
     const untracked = Array.isArray(changed.untrackedPaths) ? changed.untrackedPaths : [];
-    const paths = untracked.length > 0
-      ? `[tracked: ${tracked.join(", ")} | untracked task files: ${untracked.join(", ")}]`
+    const paths = modified.length > 0 || untracked.length > 0
+      ? `[tracked: ${tracked.join(", ")}${modified.length > 0 ? ` | modified tracked: ${modified.join(", ")}` : ""}${untracked.length > 0 ? ` | untracked task files: ${untracked.join(", ")}` : ""}]`
       : `paths: ${tracked.join(", ") || "(none recorded)"}`;
     lines.add(`  changed files (${stringOr(changed.landingStatus, "?")}, authoritative landing state): ${paths} — ${stringOr(changed.note, "")}`);
   }

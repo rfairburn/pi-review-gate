@@ -213,6 +213,8 @@ export interface SubtaskEvidenceCommandRecord {
 export interface SubtaskEvidenceChangedFiles {
   landingStatus: "unlanded" | "landed" | "conflicted" | "unknown";
   trackedPaths: string[];
+  /** Live tracked edits in the worktree not yet in a checkpoint (#766). */
+  modifiedTrackedPaths?: string[];
   untrackedPaths?: string[];
   note: string;
 }

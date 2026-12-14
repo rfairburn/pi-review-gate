@@ -278,7 +278,15 @@ class FakePty implements InstancePty {
   rows: number;
   readonly spawnDescriptor: InstanceSpawnDescriptor;
   readonly writes: (string | Buffer)[] = [];
-  readonly killSignals: string[] = [];
+  /**
+   * The exact argument of every kill() call, never a synthesized signal name:
+   * public node-pty's forced Windows owned-handle operation is kill() with NO
+   * argument, and a graceful Windows child records no call at all. Inventing a
+   * POSIX signal here would let a Windows run assert a sequence it never ran.
+   */
+  readonly killSignals: (string | undefined)[] = [];
+  /** Arity of every kill() call: 0 is the no-argument Windows force. */
+  readonly killArgumentCounts: number[] = [];
   pauseCount = 0;
   resumeCount = 0;
   paused = false;
@@ -290,7 +298,7 @@ class FakePty implements InstancePty {
   resumeError?: Error;
   /** Which signal (if any) makes this otherwise well-behaved fake child exit. */
   exitsOnSignal: "SIGTERM" | "SIGKILL" | "none" = "none";
-  killHook?: (signal: string) => void;
+  killHook?: (signal: string | undefined) => void;
   /** Simulate UnixTerminal's close/exit callback firing inside its error listener. */
   exitBeforeReadErrorListenerCountCheck = false;
   exitOnSubscription?: { exitCode: number; signal?: number };
@@ -366,11 +374,11 @@ class FakePty implements InstancePty {
   }
 
   kill(signal?: string): void {
-    const name = signal ?? "SIGHUP";
-    this.killSignals.push(name);
-    this.killHook?.(name);
-    if (!this.exited && this.exitsOnSignal === name) {
-      this.emitExit(0, name === "SIGKILL" ? 9 : 15);
+    this.killSignals.push(signal);
+    this.killArgumentCounts.push(arguments.length);
+    this.killHook?.(signal);
+    if (!this.exited && signal !== undefined && this.exitsOnSignal === signal) {
+      this.emitExit(0, signal === "SIGKILL" ? 9 : 15);
     }
   }
 
@@ -704,13 +712,26 @@ test("create posts a truthful starting-to-alive row with an independently admitt
     const pty = harness.spawned[0];
     assert.ok(pty);
     const descriptor = pty.spawnDescriptor;
-    assert.equal(descriptor.file, realpathSync(harness.piExecutable));
-    assert.equal(descriptor.cwd, realpathSync(harness.workspace));
-    assert.deepEqual(descriptor.args.slice(0, 4), [
+    // The complete host-specific descriptor, exactly as prepareNativeLaunch
+    // composes it: Windows runs the canonical Pi CLI through the host Node
+    // executable with the CLI as argv[0]; POSIX execs the canonical CLI
+    // directly. Then the reporter and gate extension pairs, then the manager
+    // args byte-for-byte — no session pair, and no argument left unverified.
+    const canonicalPi = realpathSync(harness.piExecutable);
+    const extensionPairs = [
       "--extension", join(harness.packageRoot, "dist", "src", "session-host", "reporter.js"),
       "--extension", join(harness.packageRoot, "dist", "src", "index.js"),
-    ]);
-    assert.deepEqual(descriptor.args.slice(4), ["--model", "test-model"]);
+    ];
+    if (process.platform === "win32") {
+      assert.equal(descriptor.file, process.execPath, "Windows launches the canonical Pi CLI through the host Node executable");
+      assert.deepEqual(descriptor.args, [canonicalPi, ...extensionPairs, "--model", "test-model"],
+        "the complete Windows argv leads with the canonical Pi CLI and nothing else is composed");
+    } else {
+      assert.equal(descriptor.file, canonicalPi, "POSIX execs the canonical Pi CLI directly");
+      assert.deepEqual(descriptor.args, [...extensionPairs, "--model", "test-model"],
+        "the complete POSIX argv carries no Node host prefix and nothing else is composed");
+    }
+    assert.equal(descriptor.cwd, realpathSync(harness.workspace));
     assert.equal(descriptor.env.PI_CODING_AGENT_DIR, agentDir);
     assert.equal(descriptor.env.PI_REVIEW_GATE_CONFIG, join(agentDir, "review-gate.json"));
     assert.equal(descriptor.env.PI_IMAGE_PROTOCOL, "none");
@@ -2252,15 +2273,37 @@ test("resize updates hidden and visible live children while containing per-insta
 });
 
 test("graceful shutdown settles a well-behaved owned child within the grace window", async () => {
-  const harness = makeHarness("graceful");
+  // Windows has no PTY signal to call graceful: the same bounded stop asks THIS
+  // row's own authenticated registration for native shutdown and settles only
+  // on that child's real exit event. The fake registrar binds the request
+  // handler before registration, so the registration carries it exactly as the
+  // broker's own shutdown does. POSIX keeps the SIGTERM ladder unchanged.
+  let requestedEntry: RegistrarEntry | undefined;
+  let politeChild: FakePty | undefined;
+  const harness = makeHarness("graceful", process.platform === "win32" ? {
+    shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+      requestedEntry = entry;
+      const child = politeChild;
+      assert.ok(child, "a graceful request only arrives for a row that owns a live child");
+      child.emitExit(0);
+      return { requestId: `synthetic-graceful-${entry.instanceId}`, status: "requested" };
+    },
+  } : {});
   try {
     const id = await harness.manager.create({ label: "polite", workspace: harness.workspace });
     const pty = harness.spawned[0];
-    pty.exitsOnSignal = "SIGTERM";
+    politeChild = pty;
+    if (process.platform !== "win32") pty.exitsOnSignal = "SIGTERM";
     const result = await harness.manager.shutdown({ graceMs: 500, killMs: 200 });
     assert.deepEqual(result.forcedIds, [], "no escalation needed");
     assert.deepEqual(result.remainingIds, [], "exit confirmed within grace");
-    assert.deepEqual(pty.killSignals, ["SIGTERM"], "exactly the owned handle was signaled");
+    if (process.platform === "win32") {
+      assert.strictEqual(requestedEntry, harness.registrar.entryFor(id), "the request went to exactly this row's own registration");
+      assert.deepEqual(pty.killSignals, [], "the child's own exit event settles it: no PTY signal is graceful on Windows");
+      assert.deepEqual(pty.killArgumentCounts, [], "and no owned-handle kill() happens either");
+    } else {
+      assert.deepEqual(pty.killSignals, ["SIGTERM"], "exactly the owned handle was signaled");
+    }
     const view = viewFor(harness.manager, id);
     assert.equal(view.lifecycle, "exited");
     assert.equal(registrationEntryReleased(harness.registrar, id), true);
@@ -2271,14 +2314,34 @@ test("graceful shutdown settles a well-behaved owned child within the grace wind
 });
 
 test("bounded escalation SIGKILLs only the owned handle and reports forced ids honestly", async () => {
-  const harness = makeHarness("escalate");
+  // On Windows neither ladder step is a PTY signal: the polite sibling settles
+  // on its OWN exit event during its OWN registration's graceful request, while
+  // the stubborn one gets no graceful exit and is forced exactly once through
+  // the owned handle's no-argument kill(), confirming its exit only after that
+  // call. The POSIX SIGTERM/SIGKILL sequence stays exactly as written.
+  const gracefulRequests: RegistrarEntry[] = [];
+  const gracefulChildren = new Map<string, FakePty>();
+  const harness = makeHarness("escalate", process.platform === "win32" ? {
+    shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+      gracefulRequests.push(entry);
+      gracefulChildren.get(entry.instanceId)?.emitExit(0);
+      return { requestId: `synthetic-escalate-${entry.instanceId}`, status: "requested" };
+    },
+  } : {});
   try {
     const idA = await harness.manager.create({ label: "stubborn", workspace: harness.workspace });
     const idB = await harness.manager.create({ label: "polite", workspace: harness.workspace2 });
     const stubborn = harness.spawned[0];
     const polite = harness.spawned[1];
-    stubborn.exitsOnSignal = "SIGKILL";
-    polite.exitsOnSignal = "SIGTERM";
+    if (process.platform === "win32") {
+      // Only the polite row has a graceful exit to confirm; the stubborn child
+      // exits solely because of the forced owned-handle call below.
+      gracefulChildren.set(idB, polite);
+      stubborn.killHook = () => stubborn.emitExit(0, 9);
+    } else {
+      stubborn.exitsOnSignal = "SIGKILL";
+      polite.exitsOnSignal = "SIGTERM";
+    }
     // Never call real process.kill: escalation must go through the owned pty only.
     const processKill = process.kill;
     let processKillCalls = 0;
@@ -2289,12 +2352,21 @@ test("bounded escalation SIGKILLs only the owned handle and reports forced ids h
     try {
       const result = await harness.manager.shutdown({ graceMs: 100, killMs: 100 });
       assert.deepEqual(result.forcedIds, [idA], "escalation reported for the stubborn child");
-      assert.deepEqual(result.remainingIds, [], "SIGKILL settled it within the kill window");
+      assert.deepEqual(result.remainingIds, [], "the forced owned-handle step settled it within the kill window");
     } finally {
       process.kill = processKill;
     }
-    assert.deepEqual(stubborn.killSignals, ["SIGTERM", "SIGKILL"]);
-    assert.deepEqual(polite.killSignals, ["SIGTERM"]);
+    if (process.platform === "win32") {
+      assert.deepEqual(stubborn.killSignals, [undefined], "the forced step carries no unsupported signal argument");
+      assert.deepEqual(stubborn.killArgumentCounts, [0], "exactly one zero-argument kill() on the owned handle");
+      assert.deepEqual(polite.killSignals, [], "the polite sibling never received a signal of any kind");
+      assert.deepEqual(gracefulRequests.map((entry) => entry.instanceId).sort(), [idA, idB].sort(), "every owned registration received exactly one graceful request");
+      assert.strictEqual(gracefulRequests.find((entry) => entry.instanceId === idB), harness.registrar.entryFor(idB), "the polite sibling settled on its own registration's request");
+      assert.strictEqual(gracefulRequests.find((entry) => entry.instanceId === idA), harness.registrar.entryFor(idA), "the stubborn row's acknowledgement is not an exit");
+    } else {
+      assert.deepEqual(stubborn.killSignals, ["SIGTERM", "SIGKILL"]);
+      assert.deepEqual(polite.killSignals, ["SIGTERM"]);
+    }
     assert.equal(processKillCalls, 0, "no global process scan, no arbitrary pid signaling");
     assert.equal(viewFor(harness.manager, idA).lifecycle, "exited");
     assert.equal(viewFor(harness.manager, idA).exitCode, 0);
@@ -2329,7 +2401,12 @@ test("a child that never settles keeps its admission and is reported with remain
     const retry = await manager.shutdown({ graceMs: 1, killMs: 1 });
     assert.deepEqual(retry.forcedIds, [id], "a repeat reports the earlier escalation");
     assert.deepEqual(retry.remainingIds, [id], "a repeat retains the live handle honestly");
-    assert.deepEqual(pty.killSignals, ["SIGTERM", "SIGKILL"], "a repeat does not resignal the owned PTY");
+    if (process.platform === "win32") {
+      assert.deepEqual(pty.killSignals, [undefined], "Windows forced the owned handle with kill() and no signal argument");
+      assert.deepEqual(pty.killArgumentCounts, [0], "across both shutdowns the owned handle was forced exactly once");
+    } else {
+      assert.deepEqual(pty.killSignals, ["SIGTERM", "SIGKILL"], "a repeat does not resignal the owned PTY");
+    }
     const hung = viewFor(manager, id);
     assert.equal(hung.lifecycle, "alive", "truthful: the owned child never confirmed exit");
     assert.equal(manager.hasLiveProcesses(), true);
@@ -2637,7 +2714,24 @@ test("prepareNativeLaunch parity: the manager reuses the landed contract unchang
       args: [],
       env: cleanTestEnv(),
     });
-    assert.equal(descriptor.file, realpathSync(harness.piExecutable));
+    // The same host-specific contract as the manager's spawn: Windows gets
+    // the host Node executable with the canonical Pi CLI as argv[0], POSIX
+    // execs the canonical CLI, and the complete argv is exactly the two
+    // extension pairs — no manager args and no session pair.
+    const canonicalPi = realpathSync(harness.piExecutable);
+    const extensionPairs = [
+      "--extension", join(harness.packageRoot, "dist", "src", "session-host", "reporter.js"),
+      "--extension", join(harness.packageRoot, "dist", "src", "index.js"),
+    ];
+    if (process.platform === "win32") {
+      assert.equal(descriptor.file, process.execPath, "Windows parity: the host Node executable launches the canonical Pi CLI");
+      assert.deepEqual(descriptor.args, [canonicalPi, ...extensionPairs],
+        "the complete Windows parity argv leads with the canonical Pi CLI and nothing else is composed");
+    } else {
+      assert.equal(descriptor.file, canonicalPi, "POSIX parity: the canonical Pi CLI is execed directly");
+      assert.deepEqual(descriptor.args, [...extensionPairs],
+        "the complete POSIX parity argv carries no Node host prefix and nothing else is composed");
+    }
     assert.equal(descriptor.cwd, realpathSync(harness.workspace));
     assert.equal(descriptor.env[SESSION_HOST_BOOTSTRAP_ENV], undefined, "preparation never carries the token; only spawn injection does");
     rmSync(join(agentDir, "review-gate.json"), { force: true });

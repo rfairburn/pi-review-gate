@@ -646,6 +646,34 @@ jobs:
       - name: Direct Git clone and failure handling
         timeout-minutes: 3
         run: node --test dist-test/tests/session-host-workspace-clone.test.js
+      # #833: five session-instance cases run natively on this Windows runner.
+      # The two real host-descriptor cases assert the complete platform-native
+      # descriptor composed by src/session-host/launch.ts: Windows runs the
+      # canonical Pi CLI through the host Node executable with the CLI as
+      # argv[0], POSIX execs the canonical CLI directly, and both carry exactly
+      # the reporter and gate extension pairs followed by the exact model tail
+      # (or no tail). The three owned-shutdown cases assert the same bounded
+      # ladder with no PTY signal on Windows: a well-behaved child settles on
+      # its own exit event during its own registration's graceful request with
+      # zero kill calls, an unresponsive child is forced exactly once by the
+      # owned handle's zero-argument kill() and confirms its exit only after
+      # that call, and a child that never settles keeps its admission and stays
+      # in remainingIds. The fake PTY records the real argument of every kill()
+      # call, so a Windows run can never claim a POSIX SIGTERM/SIGKILL sequence
+      # it did not send; those POSIX sequences stay asserted by the Linux full
+      # suite. The filter selects exactly the five titles declared for this
+      # file in .github/windows-test-coverage.json; the rest of the file stays
+      # in the Linux full suite. The scratch wrapper owns the run's temporary
+      # roots.
+      - name: Windows session-instance launch descriptors and owned shutdown ladder (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^create posts a truthful starting-to-alive row with an independently admitted profile, descriptor, registration, and pty$"
+          --test-name-pattern="^prepareNativeLaunch parity: the manager reuses the landed contract unchanged$"
+          --test-name-pattern="^graceful shutdown settles a well-behaved owned child within the grace window$"
+          --test-name-pattern="^bounded escalation SIGKILLs only the owned handle and reports forced ids honestly$"
+          --test-name-pattern="^a child that never settles keeps its admission and is reported with remaining ids$"
+          dist-test/tests/session-host-instances.test.js
       # Same broad pattern as the launcher job: every "native Windows Git
       # checkpoint …" regression runs natively on this Node version too,
       # with the three anchored parent-redirection titles appended the same

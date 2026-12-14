@@ -1625,6 +1625,23 @@ jobs:
           node --test
           --test-name-pattern="^a symlinked workspace is classified by its physical location$"
           dist-test/tests/entrypoint-non-git-workspace-warning.test.js
+      # #833: the fresh-session reviewer case's fake Codex CLI runs as a real
+      # child on Windows through a sibling fake-codex.cmd shim that the
+      # codex-cli adapter renders through the trusted cmd.exe provider launch
+      # preparation: the .mjs cannot be exec'd directly, and process.execPath
+      # as the command fails because the adapter appends its own argv after
+      # the command, so exec reaches node first. The shim resolves the host
+      # Node from the case's agent-scoped PRG_TEST_REVIEWER_NODE, and the two
+      # fresh sessions, the stable bundle, the telemetry, and the cleanup run
+      # against real children. Exactly this title is declared for this file in
+      # .github/windows-test-coverage.json; the rest of the file stays in the
+      # Linux full suite.
+      - name: Fresh reviewer sessions through a real Windows cmd shim (native)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^automatic correction starts each reviewer in a fresh session against the stable window bundle$"
+          dist-test/tests/entrypoint-review-lifecycle.test.js
       - name: Durable execution artifact mode observations (native Windows)
         # Observe mode bits from real filesystem writes; these are not ACL checks.
         # The scratch wrapper owns artifacts left by the real wave fixtures.

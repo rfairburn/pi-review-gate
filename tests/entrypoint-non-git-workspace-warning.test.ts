@@ -24,7 +24,7 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, chmod, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
@@ -37,6 +37,7 @@ import {
   type WorkspaceGitKind,
 } from "../src/activation/non-git-workspace";
 import { createSessionRuntime, indexTestConfig, trigger } from "./entrypoint-harness";
+import { plantDirectoryLink } from "./helpers/directory-link";
 
 const run = promisify(execFile);
 
@@ -331,7 +332,7 @@ test("a symlinked workspace is classified by its physical location", async (t) =
   const healthySub = join(healthy.workspace, "nested", "deep");
   await mkdir(healthySub, { recursive: true });
   const healthyAlias = join(healthy.root, "alias");
-  await symlink(healthySub, healthyAlias);
+  await plantDirectoryLink(healthySub, healthyAlias);
   assert.equal(await probeWorkspaceGitKind(healthyAlias), "git");
 
   // The regression case: an alias into a subdirectory beneath malformed
@@ -344,7 +345,7 @@ test("a symlinked workspace is classified by its physical location", async (t) =
   await writeFile(join(broken.workspace, ".git", "config"), "[broken\n", "utf8");
   await mkdir(brokenSub, { recursive: true });
   const brokenAlias = join(broken.root, "alias");
-  await symlink(brokenSub, brokenAlias);
+  await plantDirectoryLink(brokenSub, brokenAlias);
   assert.equal(await probeWorkspaceGitKind(brokenAlias), "unknown");
 
   // Through the real startup notice path as well.

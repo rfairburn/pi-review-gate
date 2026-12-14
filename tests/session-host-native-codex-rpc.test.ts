@@ -36,6 +36,7 @@ import {
   FakeCodexAppServer,
   type FakeCodexServerOptions,
 } from "./session-host-native-codex-rpc-fixture";
+import { plantDirectoryLinkSync } from "./helpers/directory-link";
 
 const ROOT = "11111111-1111-4111-8111-111111111111";
 
@@ -872,14 +873,17 @@ test("decoders keep ids, status enums, flags, and cursors and drop the rest", ()
 
 /* ------------------------------------------- caller-supplied workspace match */
 
-function withWorkspaceDirs(run: (dirs: { readonly real: string; readonly alias: string; readonly other: string }) => Promise<void> | void): Promise<void> {
+function withWorkspaceDirs(
+  run: (dirs: { readonly real: string; readonly alias: string; readonly other: string }) => Promise<void> | void,
+  plantAlias: (target: string, link: string) => void = (target, link) => fs.symlinkSync(target, link, "dir"),
+): Promise<void> {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "prg-codex-ws-"));
   const real = path.join(base, "workspace");
   const other = path.join(base, "other");
   const alias = path.join(base, "alias");
   fs.mkdirSync(real);
   fs.mkdirSync(other);
-  fs.symlinkSync(real, alias, "dir");
+  plantAlias(real, alias);
   return Promise.resolve()
     .then(() => run({ real: fs.realpathSync.native(real), alias, other }))
     .finally(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -899,7 +903,7 @@ test("the workspace comparison matches only the same existing directory and neve
     assert.equal(nativeCodexWorkspaceMatches(42, real), false);
     assert.equal(nativeCodexWorkspaceMatches(real, ""), false);
     assert.equal(nativeCodexWorkspaceMatches(`/${"x".repeat(5_000)}`, real), false);
-  });
+  }, plantDirectoryLinkSync);
 });
 
 test("the workspace-comparing decode keeps the row closed and drops the provider cwd", () => {

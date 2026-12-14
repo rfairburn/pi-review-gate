@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -29,6 +29,7 @@ import { SessionStateStore } from "../src/session-state";
 import { disposableAgentDir, testCheckpointScope } from "./checkpoint-scope-helpers";
 import { agentCatalog, fakeNeedsChangesConfig } from "./helpers";
 import { waitForProcessClose } from "./helpers/owned-fixture-root";
+import { plantDirectoryLink } from "./helpers/directory-link";
 import {
   countingPassReviewerWithPromptDump, createSessionRuntime, extractBundleDir,
   indexTestConfig, releaseGatedCountingPassReviewer, testAgentDir, trigger, triggerAgentEnd, waitForCondition, waitForFile,
@@ -3491,7 +3492,7 @@ async function symlinkedGitLossFixture(label: string) {
   const config = reviewerConfig(marker, "always");
   await mkdir(join(base, "workspace"));
   // The workspace itself is a real directory; only its parent is a link.
-  await symlink(base, join(base, "alias"));
+  await plantDirectoryLink(base, join(base, "alias"));
   const cwd = join(base, "alias", "workspace");
   const realWorkspace = join(base, "workspace");
   await writeFile(join(cwd, "story.txt"), original);

@@ -38,12 +38,18 @@
     },
     "tests/background-controller-fresh-dispatch-checkpoint-transition.test.ts": {
       "triage": "a",
-      "reason": "The real same-root clone exercises Git for Windows top-level path spelling against Node realpath before normal controller review and landing.",
-      "nativeCases": ["#875 raw -> Git: a window cloned into still dispatches, reviews, and lands, and both raw owners keep their evidence"],
+      "reason": "The real same-root clone exercises Git for Windows top-level path spelling against Node realpath before normal controller review and landing. The retargeted-ancestor control plants its workspace alias with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — and retargets that same alias live as final wave discovery runs, so the fresh-admission refusal before any worker base is captured is proven through a genuine Windows ancestor link.",
+      "nativeCases": [
+        "#875 raw -> Git: a window cloned into still dispatches, reviews, and lands, and both raw owners keep their evidence",
+        "#875 control: an ancestor retargeted as final wave discovery runs refuses fresh admission before capture"
+      ],
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
-          "filter": ["#875 raw -> Git: a window cloned into still dispatches, reviews, and lands, and both raw owners keep their evidence"]
+          "filter": [
+            "#875 raw -> Git: a window cloned into still dispatches, reviews, and lands, and both raw owners keep their evidence",
+            "^#875 control: an ancestor retargeted as final wave discovery runs refuses fresh admission before capture$"
+          ]
         }
       ]
     },
@@ -52,8 +58,15 @@
       "reason": "Cases needing proof of owned process-group shutdown skip on win32."
     },
     "tests/background-controller-landed-review.test.ts": {
-      "triage": "b",
-      "reason": "Parent checkpoint and landed review cases are platform-neutral except for a raw directory permission fixture that skips on win32."
+      "triage": "a",
+      "reason": "Parent checkpoint and landed review cases are platform-neutral except for a raw directory permission fixture that skips on win32. The retargeted-raw-path case arms its owner in a real workspace reached through an ancestor alias planted with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — and retargets that alias from inside the real raw advance, so the ledger's own revalidation refuses promotion, handoff, offset reset, and sidecar writes natively.",
+      "nativeCases": ["a raw workspace path retargeted during the advance cannot promote composed evidence: no promotion, handoff, offset reset, or sidecar write"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^a raw workspace path retargeted during the advance cannot promote composed evidence: no promotion, handoff, offset reset, or sidecar write$"]
+        }
+      ]
     },
     "tests/background-controller-lifecycle.test.ts": {
       "triage": "a",
@@ -343,25 +356,34 @@
     },
     "tests/entrypoint-checkpoint-transition.test.ts": {
       "triage": "a",
-      "reason": "The two manual-review cases that defer a proven Git-loss adoption while tracked background work runs, and adopt on retry, launch their tracked writer as one detached, shell-free host-Node child (process.execPath; a native Windows host has no sleep binary) and hand the ShellStart event the pid that launch actually reported, so Windows answers through the documented legacy readiness route — the actual child pid rather than a detached POSIX process group. The deferral is a live-child decision and the retry depends on that same child's exit and handle release being observed through its own handle, so only a real Windows runner proves them. Only those two cases are scheduled; the rest of the file stays in the Linux full suite, and its unrelated symlinked-ancestor case remains a native Windows EPERM failure of its own and is not claimed here. Retention is wrapper-scoped and is not claimed for this lane: when the suite runs through scripts/test-scratch.cjs an unresolved cleanup refusal makes that wrapper retain its invocation root and any artifacts still present, while the direct Windows step runs node --test with no PI_TEST_SCRATCH_ROOT, so the fixture's refusal hook is inert there and the fixture's teardown still attempts to remove its own case root. Selected through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32; the file has no platform comparison of its own.",
+      "reason": "The two manual-review cases that defer a proven Git-loss adoption while tracked background work runs, and adopt on retry, launch their tracked writer as one detached, shell-free host-Node child (process.execPath; a native Windows host has no sleep binary) and hand the ShellStart event the pid that launch actually reported, so Windows answers through the documented legacy readiness route — the actual child pid rather than a detached POSIX process group. The deferral is a live-child decision and the retry depends on that same child's exit and handle release being observed through its own handle, so only a real Windows runner proves them. The canonical-path candidate case now runs natively too: its fixture plants the workspace's alias ancestor with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so a Git-loss candidate named by its canonical path stays in-workspace through a genuine aliased ancestor. Only those three cases are scheduled; the rest of the file stays in the Linux full suite. Retention is wrapper-scoped and is not claimed for this lane: when the suite runs through scripts/test-scratch.cjs an unresolved cleanup refusal makes that wrapper retain its invocation root and any artifacts still present, while the direct Windows step runs node --test with no PI_TEST_SCRATCH_ROOT, so the fixture's refusal hook is inert there and the fixture's teardown still attempts to remove its own case root. Selected through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32.",
       "via": "tests/helpers/scratch-fixture-base.ts",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
           "filter": [
             "^a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback Off$",
-            "^a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback On$"
+            "^a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback On$",
+            "^a Git-loss candidate named by its canonical path stays in-workspace through a symlinked ancestor$"
           ]
         }
       ],
       "nativeCases": [
         "a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback Off",
-        "a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback On"
+        "a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback On",
+        "a Git-loss candidate named by its canonical path stays in-workspace through a symlinked ancestor"
       ]
     },
     "tests/entrypoint-non-git-workspace-warning.test.ts": {
-      "triage": "c",
-      "reason": "ShellStart process-group readiness or a POSIX signal fixture; those cases skip on win32."
+      "triage": "a",
+      "reason": "The symlinked-workspace classification case reaches a healthy repository and a malformed-metadata tree through alias directories planted with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so the physical-location Git verdict, the indeterminate broken-metadata result through the real startup notice path, and the unresolvable-path control are proven with genuine directory links. The file's ShellStart process-group readiness and POSIX signal fixture cases skip on win32 and stay in the Linux full suite.",
+      "nativeCases": ["a symlinked workspace is classified by its physical location"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^a symlinked workspace is classified by its physical location$"]
+        }
+      ]
     },
     "tests/entrypoint-primary-review-toggle.test.ts": {
       "triage": "c",
@@ -581,6 +603,16 @@
       ],
       "nativeCases": [
         "native Windows PowerShell host support keeps both-shell parity with the default probe"
+      ]
+    },
+    "tests/native-session-refs.test.ts": {
+      "triage": "a",
+      "reason": "The symlinked-roots case plants a wave root's alias and an executor layout link that leaves a real root with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so the ownership guard's refusal of a linked root, the collector's refusal to traverse the linked executor layout directory, and the removal that drops only the link itself are proven with genuine directory links. The file's platform-neutral cleanup-contract cases and its file-link case stay in the Linux full suite.",
+      "nativeCases": [
+        "symlinked roots and artifact directories grant no deletion authority"
+      ],
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": ["^symlinked roots and artifact directories grant no deletion authority$"] }
       ]
     },
     "tests/native-session-storage-windows.test.ts": {
@@ -806,6 +838,17 @@
         {
           "job": "ci.yml#windows-launcher",
           "filter": ["raw-after ignore matching never writes under the live Git directory"]
+        }
+      ]
+    },
+    "tests/review-checkpoint-fresh-transition-classifier.test.ts": {
+      "triage": "a",
+      "reason": "The retargeted-ancestor case arms its raw owner through a supplied spelling that reaches the workspace through an ancestor alias planted with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — and live-retargets that alias in the middle of the guard's final Git observations, so only re-resolving the supplied path can refuse, natively. The file's other guard cases use renames and in-place rewrites only and stay in the Linux full suite.",
+      "nativeCases": ["#875: the fresh raw guard refuses an ancestor retargeted during its final Git observations"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^#875: the fresh raw guard refuses an ancestor retargeted during its final Git observations$"]
         }
       ]
     },
@@ -1101,13 +1144,32 @@
       "reason": "\"native session-host backend compatibility is POSIX-only in this alpha\" (L176 / L226)."
     },
     "tests/session-host-native-background-counts.test.ts": {
-      "triage": "c",
-      "reason": "Real native PTY family (macOS job); the FIFO leg is POSIX-only (L2170)."
+      "triage": "a",
+      "reason": "The path-contract case arms its linked service directory through the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — while the fixture keeps its exclusive creation, pinned receipts, recorded link text, and identity-checked disposal, so the refusal of a symlinked service directory before any mutation is proven natively. Only that title is scheduled; the file's real native PTY family stays in the macOS job and its POSIX-only FIFO leg (L2170) in the Linux full suite.",
+      "nativeCases": [
+        "the job fixture path contract refuses unsafe service directories before mutation"
+      ],
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": ["^the job fixture path contract refuses unsafe service directories before mutation$"] }
+      ]
     },
     "tests/session-host-native-candidate-copy.test.ts": {
-      "triage": "b",
-      "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. No platform gate of its own; the cases test candidate copy into owned fixture roots.",
-      "via": "tests/helpers/scratch-fixture-base.ts"
+      "triage": "a",
+      "reason": "Selected through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. The linked-source-ancestor and linked-destination cases plant their directory links with the shared directory-link helper — real junctions on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so the copier's refusal of a linked intermediate source ancestor above a real final directory, and of a linked destination root or ancestor without following it, is proven with genuine directory links. Only these two titles are scheduled; the file's other cases stay in the Linux full suite.",
+      "via": "tests/helpers/scratch-fixture-base.ts",
+      "nativeCases": [
+        "candidate copy refuses a symlinked intermediate source ancestor above a real final directory",
+        "candidate copy refuses a linked destination root or ancestor without following it"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^candidate copy refuses a symlinked intermediate source ancestor above a real final directory$",
+            "^candidate copy refuses a linked destination root or ancestor without following it$"
+          ]
+        }
+      ]
     },
     "tests/session-host-native-claude-acquisition.test.ts": {
       "triage": "a",
@@ -1343,9 +1405,9 @@
     },
     "tests/session-host-native-cli-instances.test.ts": {
       "triage": "a",
-      "reason": "Exercise Git for Windows against a disposable loopback HTTPS repository, with native paths, clone refusal and the child workspace and PWD for each backend.",
-      "nativeCases": ["New Session clones over HTTPS with host Git and launches at the checkout root"],
-      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^New Session clones over HTTPS with host Git and launches at the checkout root$"] }]
+      "reason": "Exercise Git for Windows against a disposable loopback HTTPS repository, with native paths, clone refusal and the child workspace and PWD for each backend. The workspace-spellings case plants its symlink spelling with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so absolute, relative, and genuine Windows linked spellings resolving to one canonical directory is proven natively.",
+      "nativeCases": ["New Session clones over HTTPS with host Git and launches at the checkout root", "a native row accepts absolute, relative, and symlink workspace spellings as one canonical directory"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^New Session clones over HTTPS with host Git and launches at the checkout root$", "^a native row accepts absolute, relative, and symlink workspace spellings as one canonical directory$"] }]
     },
     "tests/session-host-native-cli-windows-delivery.test.ts": {
       "triage": "b",
@@ -1395,7 +1457,7 @@
     },
     "tests/session-host-native-codex-rpc.test.ts": {
       "triage": "a",
-      "reason": "Thirteen transport-neutral native Codex RPC wire cases run the real client against the real fake backend over the product's already-supported authenticated IPv4 loopback WebSocket on native Windows, where the host refuses an AF_UNIX bind; each case is selected by its exact anchored title. The file's two real-Unix-socket custody cases and its two symlink cases stay outside the native step and remain Linux full-suite evidence; nothing is skipped or gated in source.",
+      "reason": "Fourteen transport-neutral native Codex RPC wire cases run the real client against the real fake backend over the product's already-supported authenticated IPv4 loopback WebSocket on native Windows, where the host refuses an AF_UNIX bind; each case is selected by its exact anchored title. The workspace-comparison case plants its workspace alias with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so the same-directory match through a genuine Windows link is proven natively; the file's remaining alias-using case keeps its ordinary directory symlink. The file's two real-Unix-socket custody cases and that remaining case stay outside the native step and remain Linux full-suite evidence; nothing is skipped or gated in source.",
       "nativeCases": [
         "correlates responses, and drops late or unknown ids without adopting them",
         "builds only the allowlisted read-only census requests",
@@ -1409,9 +1471,10 @@
         "a refused request surfaces only a closed code, never the server's text",
         "malformed frames are one protocol anomaly, not a stream of failures",
         "close() rejects pending requests, stops callbacks, and is idempotent",
-        "an unexpected disconnect reports one closed code"
+        "an unexpected disconnect reports one closed code",
+        "the workspace comparison matches only the same existing directory and never scans"
       ],
-      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": ["^correlates responses, and drops late or unknown ids without adopting them$", "^builds only the allowlisted read-only census requests$", "^never answers a server request: zero reply bytes for approvals and questions$", "^a server request cannot be laundered into the pending request map$", "^reassembles a large fragmented response across TCP segments$", "^caps an oversize message with a closed code and no retained content$", "^times out a request that never answers and leaks nothing$", "^an upgraded peer that never answers initialize is bounded and leaves no socket$", "^an initialize rejection closes the socket instead of abandoning it$", "^a refused request surfaces only a closed code, never the server\\x27s text$", "^malformed frames are one protocol anomaly, not a stream of failures$", "^close\\(\\) rejects pending requests, stops callbacks, and is idempotent$", "^an unexpected disconnect reports one closed code$"] }]
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": ["^correlates responses, and drops late or unknown ids without adopting them$", "^builds only the allowlisted read-only census requests$", "^never answers a server request: zero reply bytes for approvals and questions$", "^a server request cannot be laundered into the pending request map$", "^reassembles a large fragmented response across TCP segments$", "^caps an oversize message with a closed code and no retained content$", "^times out a request that never answers and leaks nothing$", "^an upgraded peer that never answers initialize is bounded and leaves no socket$", "^an initialize rejection closes the socket instead of abandoning it$", "^a refused request surfaces only a closed code, never the server\\x27s text$", "^malformed frames are one protocol anomaly, not a stream of failures$", "^close\\(\\) rejects pending requests, stops callbacks, and is idempotent$", "^an unexpected disconnect reports one closed code$", "^the workspace comparison matches only the same existing directory and never scans$"] }]
     },
     "tests/session-host-native-codex-tui-relay.test.ts": {
       "triage": "b",
@@ -1905,9 +1968,15 @@
       "reason": "\"POSIX policy ... proves nothing on Windows\"; real owner/mode fixtures skip on win32. The Windows counterparts are the *-windows-native files."
     },
     "tests/session-host-package.test.ts": {
-      "triage": "b",
-      "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. No platform gate of its own; the cases are package and source smoke checks.",
-      "via": "tests/helpers/scratch-fixture-base.ts"
+      "triage": "a",
+      "reason": "Selected through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. The symlinked-root refusal case plants its linked scratch root with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so removeOwnedScratch's rejection of a symlinked root with the rejected link and its target left in place is proven with a genuine directory link. Only that title is scheduled; the file's other package and source smoke cases stay in the Linux full suite.",
+      "via": "tests/helpers/scratch-fixture-base.ts",
+      "nativeCases": [
+        "removeOwnedScratch rejects non-directory and symlinked roots"
+      ],
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": ["^removeOwnedScratch rejects non-directory and symlinked roots$"] }
+      ]
     },
     "tests/session-host-payload-transport.test.ts": {
       "triage": "a",
@@ -2256,7 +2325,7 @@
     },
     "tests/wave-landing.test.ts": {
       "triage": "a",
-      "reason": "Native Windows case at L118 (skip !== win32), handle-bound source identity; the existing --test-name-pattern=\"native Windows wave\" matches it. The mode change action case now stages its executable-bit delta through git update-index --chmod=+x on Windows and runs natively in a dedicated scratch-wrapped step that adds only that case's exact anchored title to the native-wave filter, declared as the second invocation.",
+      "reason": "Native Windows case at L118 (skip !== win32), handle-bound source identity; the existing --test-name-pattern=\"native Windows wave\" matches it. The mode change action case now stages its executable-bit delta through git update-index --chmod=+x on Windows and runs natively in a dedicated scratch-wrapped step that adds only that case's exact anchored title to the native-wave filter, declared as the second invocation. Three genuine directory-link refusal cases (the symlinked inner-ancestor conflict, the alias-to-a-different-root rejection, and the rename-and-symlink dev+ino source-root identity check) now plant their absolute real-directory targets with the shared directory-link helper, a real junction on win32 where unprivileged directory symlink creation reproducibly fails EPERM and verified through lstat and exact realpath, and run natively in a dedicated step declared as the third invocation.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
@@ -2270,6 +2339,15 @@
             "native Windows wave",
             "^wave-landing \\u2014 mode change action$"
           ]
+        },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "native Windows wave",
+            "^wave-landing \\u2014 repeated ancestor segment names with symlinked inner ancestor$",
+            "^wave-landing \\u2014 symlink alias to different root is rejected$",
+            "^wave-landing \\u2014 rejects source root replaced by symlink via dev\\+ino check$"
+          ]
         }
       ],
       "nativeCases": [
@@ -2278,13 +2356,22 @@
     },
     "tests/wave-repository.test.ts": {
       "triage": "a",
-      "reason": "Native Windows cases: the mode-noise capture at L218 (skip !== win32) selected by the private wave name filter, and the capture-record default-mode case, whose child sets a real process umask and which on native Windows compares the published record and wave root against independent plain writeFile and mkdtemp observations on the same volume rather than numeric Unix umask semantics; both titles are selected by the exact filters below.",
+      "reason": "Native Windows cases: the mode-noise capture at L218 (skip !== win32) selected by the private wave name filter, and the capture-record default-mode case, whose child sets a real process umask and which on native Windows compares the published record and wave root against independent plain writeFile and mkdtemp observations on the same volume rather than numeric Unix umask semantics; both titles are selected by the exact filters below. The artifactDir-alias rejection and the symlinked-ancestor capture refusal now plant their absolute real-directory targets with the same directory-link helper, a real junction on win32 where unprivileged directory symlink creation reproducibly fails EPERM and verified through lstat and exact realpath, and run natively in a dedicated step declared as the second invocation, whose filter also repeats the two existing native case patterns so every required native case stays inside each declared filter.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
           "filter": [
             "native Windows wave",
             "^capture \\u2014 the capture record keeps the plain-writeFile default mode under the process umask$"
+          ]
+        },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "native Windows wave",
+            "^capture \\u2014 the capture record keeps the plain-writeFile default mode under the process umask$",
+            "^capture \\u2014 rejects artifactDir symlink pointing inside source tree$",
+            "^capture \\u2014 rejects symlinked ancestor directory before reading file bytes$"
           ]
         }
       ],

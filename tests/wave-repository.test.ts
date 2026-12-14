@@ -25,6 +25,7 @@ import {
 import { executeWaveLanding, planWaveLanding } from "../src/execution/wave-landing";
 import { integrationRefName } from "../src/execution/wave-worktrees";
 import { isSourceIdentity } from "../src/execution/source-identity";
+import { plantDirectoryLink } from "./helpers/directory-link";
 
 const execFileAsync = promisify(execFile);
 
@@ -1177,7 +1178,7 @@ test("capture — rejects artifactDir symlink pointing inside source tree", asyn
 
     // Create a symlink outside the source that points inside it.
     const linkPath = join(outsideDir, "link-to-source");
-    await symlink(dir, linkPath);
+    await plantDirectoryLink(dir, linkPath);
 
     // The symlink resolves inside the source tree and should be rejected.
     await assert.rejects(
@@ -1671,7 +1672,7 @@ test("capture — rejects symlinked ancestor directory before reading file bytes
     // The tracked path "subdir/file.txt" now resolves to outside/marker.txt
     // if the symlink is followed.
     await rm(join(dir, "subdir"), { recursive: true, force: true });
-    await symlink(outsideDir, join(dir, "subdir"));
+    await plantDirectoryLink(outsideDir, join(dir, "subdir"));
 
     // Capture must reject the symlinked ancestor before reading any bytes.
     // The symlink may be caught either by the ancestor check or by the

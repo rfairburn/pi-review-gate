@@ -26,8 +26,7 @@
 // still advances its parent owner exactly as before.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { symlink, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
@@ -46,6 +45,7 @@ import { activeExchangeBaseline, beginAgentRun, createState, rememberUserRequest
 import { isActiveTaskState } from "../src/execution/task-state";
 import { readWaveCaptureRecord } from "../src/execution/wave-repository";
 import { initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
+import { plantDirectoryLink } from "./helpers/directory-link";
 import { disposableAgentDir, testCheckpointScope } from "./checkpoint-scope-helpers";
 
 // #301: raw records live in this disposable agent dir's session namespace.
@@ -1261,7 +1261,7 @@ test("#875 control: an ancestor retargeted as final wave discovery runs refuses 
     await mkdir(altWs, { recursive: true });
     await writeFile(join(altWs, "elsewhere.txt"), "elsewhere\n", "utf8");
     const alias = join(base, "alias");
-    await symlink(real, alias);
+    await plantDirectoryLink(real, alias);
     const state = parentState();
     // A proven Git GAIN: this admission has no proven-absent Git owner, so the
     // strict absence recheck does not apply and this control keeps proving the
@@ -1282,7 +1282,7 @@ test("#875 control: an ancestor retargeted as final wave discovery runs refuses 
       // sits untouched and passes an inode-only check, while an independent read
       // of the same spelling now lands in the replacement workspace.
       await unlink(alias);
-      await symlink(alt, alias);
+      await plantDirectoryLink(alt, alias);
       retargeted = true;
       return result;
     };

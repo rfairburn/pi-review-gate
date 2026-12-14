@@ -13,6 +13,7 @@ import os from "node:os";
 import { createRequire } from "node:module";
 import { join, sep } from "node:path";
 import test, { type TestContext } from "node:test";
+import { plantDirectoryLinkSync } from "./helpers/directory-link";
 import { disposableFixtureBase } from "./helpers/scratch-fixture-base";
 
 interface RuntimeLoad {
@@ -432,7 +433,7 @@ test("removeOwnedScratch rejects non-directory and symlinked roots", (t) => {
   const realDir = join(base, "real-dir");
   mkdirSync(realDir);
   const linkRoot = join(base, "link-root");
-  symlinkSync(realDir, linkRoot);
+  plantDirectoryLinkSync(realDir, linkRoot);
   assert.throws(() => smoke.removeOwnedScratch(linkRoot), /must not be a symlink/);
   // The rejected symlink root and its target are left in place.
   assert.ok(existsSync(realDir));

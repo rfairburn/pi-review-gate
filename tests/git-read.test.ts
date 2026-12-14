@@ -98,6 +98,46 @@ function graftTabbedTreeEntry(fx: Fixture, rev: string, content: string, parent:
   return gitRaw(["commit-tree", tree, "-p", parent, "-m", "tabbed tree fixture"]).toString("utf8").trim();
 }
 
+// Native Windows cannot create a worktree file whose name contains a
+// literal colon: Win32 parses `name:stream` as an NTFS alternate data
+// stream, so the write lands as a stream on an empty base file and the
+// colon-named path never enters the tree. The colon search fixture
+// grafts both colon entries as pure Git objects instead (see
+// graftTabbedTreeEntry for the shared mechanics): each exact blob goes
+// through `hash-object -w --no-filters --stdin`, `a:b.ts` is appended
+// to the `src` subtree read with `ls-tree -z` and rewritten through
+// `mktree -z`, the rewritten subtree replaces only the top-level `src`
+// record's object id beside the appended top-level `x:2` record, a
+// second `mktree -z` writes the top tree, and `commit-tree` records the
+// result on top of the base commit. Nothing is materialized, and the
+// live index, HEAD, and worktree stay untouched (verified against real
+// Git for Windows before adoption).
+function graftColonTreeEntries(fx: Fixture, rev: string, parent: string): string {
+  const gitRaw = (args: string[], input?: Buffer): Buffer =>
+    execFileSync("git", ["-C", fx.root, ...args], { input, env: FIXTURE_ENV });
+  const blob = (content: string): string =>
+    gitRaw(["hash-object", "-w", "--no-filters", "--stdin"], Buffer.from(content)).toString("utf8").trim();
+  const writeTree = (records: Buffer[]): string =>
+    gitRaw(["mktree", "-z"], Buffer.concat(records)).toString("utf8").trim();
+  const record = (text: string): Buffer => Buffer.from(`${text}\0`, "utf8");
+  const colonOid = blob("colon needle here\n");
+  const digitOid = blob("colon digit needle\n");
+  const srcOid = writeTree([
+    gitRaw(["ls-tree", "-z", `${rev}:src`]),
+    record(`100644 blob ${colonOid}\ta:b.ts`),
+  ]);
+  const topRecords = gitRaw(["ls-tree", "-z", rev]).toString("utf8").split("\0")
+    .filter((entry) => entry !== "")
+    .map((entry) => {
+      if (!entry.endsWith("\tsrc")) return record(entry);
+      const fields = entry.slice(0, entry.indexOf("\t")).split(" ");
+      fields[2] = srcOid;
+      return record(`${fields.join(" ")}\tsrc`);
+    });
+  const topOid = writeTree([...topRecords, record(`100644 blob ${digitOid}\tx:2`)]);
+  return gitRaw(["commit-tree", topOid, "-p", parent, "-m", "colon tree fixture"]).toString("utf8").trim();
+}
+
 function engineFor(fx: Fixture, options: Record<string, unknown> = {}): GitReadEngine {
   return new GitReadEngine({ cwd: () => fx.root, timeoutMs: 30_000, ...options });
 }
@@ -795,16 +835,30 @@ test("readFile returns tracked content at a revision with paging", async () => {
 
 test("search finds historical tracked content with literal and regex modes", async () => {
   await withFixture("search", async (fx) => {
-    fx.commit("one", {
+    const files: Record<string, string> = {
       "src/a.ts": "const needle = 1;\nexport {};\n",
       "src/b.ts": "NEEDLE again\n",
+      "docs/guide.md": "the needle moves\n",
+    };
+    if (!IS_WINDOWS) {
       // A ':' in the pathname: grep -z records delimit the path with NUL, so
       // colons inside the path cannot be mistaken for field boundaries.
-      "src/a:b.ts": "colon needle here\n",
+      files["src/a:b.ts"] = "colon needle here\n";
       // ':' immediately before digits must not be mistaken for a boundary.
-      "x:2": "colon digit needle\n",
-      "docs/guide.md": "the needle moves\n",
-    });
+      files["x:2"] = "colon digit needle\n";
+    }
+    const ordinary = fx.commit("one", files);
+    if (IS_WINDOWS) {
+      // Native Windows cannot create the colon-named worktree files (the
+      // write becomes an NTFS alternate data stream on an empty base
+      // file), so graft both entries onto the sole commit's tree as pure
+      // Git objects and move only this disposable fixture's HEAD to the
+      // augmented commit with a compare-and-set update-ref (no checkout,
+      // no real-index write). The searches below then resolve the
+      // augmented tree.
+      const augmented = graftColonTreeEntries(fx, ordinary, ordinary);
+      fx.git("update-ref", "HEAD", augmented, ordinary);
+    }
 
     const engine = engineFor(fx);
     const literal = await engine.execute({ action: "search", pattern: "needle", rev: "HEAD" });
@@ -1082,7 +1136,11 @@ test("--no-ext-diff/--no-textconv prevent configured diff programs from running"
     fx.commit("two", { "a.txt": "2\n" });
     const pwned = join(fx.root, "pwned");
     writeFileSync(join(fx.root, ".gitattributes"), "*.txt diff=plain\n");
-    fx.git("config", "diff.plain.command", `touch ${pwned}`);
+    // Git runs the driver through sh at the repository root and appends seven
+    // arguments. A fixture-relative redirect creates exactly `pwned` there:
+    // `:` swallows the appended arguments, and no Windows absolute path is
+    // interpolated unquoted (sh would strip its backslashes).
+    fx.git("config", "diff.plain.command", ": >pwned");
 
     // Baseline: a plain `git diff` in this armed repository runs the program.
     execFileSync("git", ["-c", "core.pager=cat", "diff", a, "HEAD"], { cwd: fx.root, env: FIXTURE_ENV });
@@ -1158,7 +1216,10 @@ test("hostile user config and inherited GIT_* environment are ignored", async ()
       process.env.GIT_WORK_TREE = otherRoot;
       const result = await engine.execute({ action: "log", rev: "HEAD" });
       assert.equal(result.isError, false, `expected success despite hostile env, got: ${result.text}`);
-      assert.equal((detailsOf(result).repoRoot as string), fx.root, "operates on the runtime-cwd repository");
+      // Git spells the worktree root with forward slashes; convert only this
+      // host's separators so the expected root stays exact and independent.
+      const expectedRoot = fx.root.split(sep).join("/");
+      assert.equal((detailsOf(result).repoRoot as string), expectedRoot, "operates on the runtime-cwd repository");
       assert.equal((detailsOf(result).pinned as any).rev, head);
     } finally {
       process.env.HOME = previous.HOME;

@@ -20,6 +20,7 @@ import assert from "node:assert/strict";
 import {
   appendFileSync,
   chmodSync,
+  closeSync,
   constants,
   existsSync,
   lstatSync,
@@ -94,7 +95,15 @@ test("candidate copy preserves regular bytes, Unicode names, and permissions", (
   const bytes = Buffer.from(Array.from({ length: 256 }, (_, index) => index));
   const unicodeName = "h\u00e9llo-\u03c0-\u2603.txt";
   writeFileSync(join(source, unicodeName), bytes);
-  chmodSync(join(source, unicodeName), 0o751);
+  // POSIX keeps the exact 0751. On Windows the observable permission is the
+  // read-only attribute, so the source is made genuinely read-only and the
+  // mode independently observed on the pre-copy source drives the after
+  // check. No ACL claim is made on either platform.
+  const isWindows = process.platform === "win32";
+  chmodSync(join(source, unicodeName), isWindows ? 0o444 : 0o751);
+  const observedSourceMode = statSync(join(source, unicodeName)).mode & 0o777;
+  assert.equal(observedSourceMode, isWindows ? 0o444 : 0o751,
+    "the pre-copy source carries the mode independently observed from the filesystem");
   mkdirSync(join(source, "nested"), { mode: 0o700 });
   writeFileSync(join(source, "nested", "small.txt"), "nested-bytes", "utf8");
 
@@ -102,7 +111,7 @@ test("candidate copy preserves regular bytes, Unicode names, and permissions", (
 
   assert.deepEqual(readFileSync(join(destination, unicodeName)), bytes,
     "the copied leaf carries the exact source bytes");
-  assert.equal(statSync(join(destination, unicodeName)).mode & 0o777, 0o751,
+  assert.equal(statSync(join(destination, unicodeName)).mode & 0o777, observedSourceMode,
     "the copied leaf carries the source permissions, applied through its descriptor");
   assert.equal(readFileSync(join(destination, "nested", "small.txt"), "utf8"), "nested-bytes",
     "a nested regular leaf is copied through an owned destination directory");
@@ -216,19 +225,46 @@ test("candidate copy detects a replaced destination ancestor mid-copy and retain
   const retainedSub = join(root, "retained-sub");
 
   let swapped = false;
-  const fileIo: Partial<CandidateCopyFileIo> = {
-    write: (fd, buffer, offset, length, position) => {
-      const delta = writeSync(fd, buffer, offset, length, position);
-      if (!swapped) {
-        swapped = true;
-        // Replace the established destination ancestor mid-copy: move it aside
-        // (retained) and put a different real directory at the same path.
-        renameSync(join(destination, "sub"), retainedSub);
-        mkdirSync(join(destination, "sub"), { mode: 0o700 });
-      }
-      return delta;
-    },
-  };
+  const closedFds: number[] = [];
+  let writtenFd: number | undefined;
+  // POSIX keeps its swap inside the write, while the destination descriptor
+  // is open. Windows refuses to rename a directory while a file inside it
+  // has an open handle, so there the write seam performs the real write and
+  // retains the fd it wrote, and the close seam — which really closes each
+  // descriptor it receives exactly once — moves the established ancestor
+  // aside and plants a different real directory at the original path only
+  // after that written descriptor's close succeeds: still inside tree
+  // staging, before copyBoundedTree's next verifyOwnedDirectories.
+  const fileIo: Partial<CandidateCopyFileIo> = process.platform === "win32"
+    ? {
+      write: (fd, buffer, offset, length, position) => {
+        const delta = writeSync(fd, buffer, offset, length, position);
+        if (delta > 0) writtenFd = fd;
+        return delta;
+      },
+      close: (fd) => {
+        closeSync(fd);
+        closedFds.push(fd);
+        if (fd === writtenFd && !swapped) {
+          renameSync(join(destination, "sub"), retainedSub);
+          mkdirSync(join(destination, "sub"), { mode: 0o700 });
+          swapped = true;
+        }
+      },
+    }
+    : {
+      write: (fd, buffer, offset, length, position) => {
+        const delta = writeSync(fd, buffer, offset, length, position);
+        if (!swapped) {
+          swapped = true;
+          // Replace the established destination ancestor mid-copy: move it aside
+          // (retained) and put a different real directory at the same path.
+          renameSync(join(destination, "sub"), retainedSub);
+          mkdirSync(join(destination, "sub"), { mode: 0o700 });
+        }
+        return delta;
+      },
+    };
 
   assert.throws(() => stageCandidateTreeForTest(source, destination, { fileIo }),
     /replaced or linked destination ancestor/,
@@ -238,6 +274,14 @@ test("candidate copy detects a replaced destination ancestor mid-copy and retain
     "bytes written before the ancestor swap are retained at the original directory");
   assert.equal(existsSync(join(destination, "sub", "payload.txt")), false,
     "no output was published into the replacement directory");
+  if (process.platform === "win32") {
+    assert.notEqual(writtenFd, undefined,
+      "the write seam retained a real destination descriptor that received bytes");
+    assert.equal(closedFds.filter((closed) => closed === writtenFd).length, 1,
+      "the written destination descriptor was closed exactly once through the close seam");
+    assert.equal(new Set(closedFds).size, closedFds.length,
+      "the close seam closed every real descriptor it received exactly once");
+  }
 });
 
 test("candidate copy refuses to overwrite an existing destination leaf and preserves it", () => {
@@ -248,7 +292,15 @@ test("candidate copy refuses to overwrite an existing destination leaf and prese
   mkdirSync(destination, { mode: 0o700 });
   writeFileSync(join(source, "keep.txt"), "new-content", "utf8");
   writeFileSync(join(destination, "keep.txt"), "original-content", "utf8");
-  chmodSync(join(destination, "keep.txt"), 0o600);
+  // POSIX keeps the exact 0600. On Windows the collision leaf is made
+  // genuinely read-only and the mode independently observed on the
+  // pre-existing destination before the refusal drives the after check.
+  // No ACL claim is made on either platform.
+  const isWindows = process.platform === "win32";
+  chmodSync(join(destination, "keep.txt"), isWindows ? 0o444 : 0o600);
+  const observedCollisionMode = statSync(join(destination, "keep.txt")).mode & 0o777;
+  assert.equal(observedCollisionMode, isWindows ? 0o444 : 0o600,
+    "the pre-existing destination leaf carries the mode independently observed before the refusal");
 
   assert.throws(() => stageCandidateTreeForTest(source, destination),
     /EEXIST|already exists/,
@@ -256,8 +308,8 @@ test("candidate copy refuses to overwrite an existing destination leaf and prese
 
   assert.equal(readFileSync(join(destination, "keep.txt"), "utf8"), "original-content",
     "the pre-existing destination leaf is preserved, never overwritten");
-  assert.equal(statSync(join(destination, "keep.txt")).mode & 0o777, 0o600,
-    "the pre-existing destination leaf permissions are preserved");
+  assert.equal(statSync(join(destination, "keep.txt")).mode & 0o777, observedCollisionMode,
+    "the pre-existing destination leaf permissions are preserved exactly as observed");
 });
 
 test("candidate copy enforces its leaf, file, byte, directory, and depth bounds", () => {

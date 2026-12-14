@@ -1238,18 +1238,24 @@
     },
     "tests/session-host-native-candidate-copy.test.ts": {
       "triage": "a",
-      "reason": "Selected through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. The linked-source-ancestor and linked-destination cases plant their directory links with the shared directory-link helper — real junctions on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so the copier's refusal of a linked intermediate source ancestor above a real final directory, and of a linked destination root or ancestor without following it, is proven with genuine directory links. Only these two titles are scheduled; the file's other cases stay in the Linux full suite.",
+      "reason": "Selected through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. The linked-source-ancestor and linked-destination cases plant their directory links with the shared directory-link helper — real junctions on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so the copier's refusal of a linked intermediate source ancestor above a real final directory, and of a linked destination root or ancestor without following it, is proven with genuine directory links. The Unicode-permission and existing-leaf-collision cases make the fixture genuinely read-only on win32, independently observe the actual 0444 mode on the pre-copy source and the pre-existing destination, and prove the copied and refused leaves carry exactly that observed mode and the exact bytes with the EEXIST refusal; the file keeps its exact 0751 and 0600 POSIX assertions and makes no ACL claim. The replaced-destination-ancestor case keeps its swap inside the write on POSIX; on win32, where a directory rename is refused while a file inside it has an open handle, the seam performs the real write, closes each real descriptor exactly once, and moves the established ancestor aside and plants a different real directory at the original path only after that written descriptor's close succeeds, still inside tree staging and before the next ancestor verification, with the exact refusal, retained payload, and no publication into the replacement. Only these five titles are scheduled; the file's other cases stay in the Linux full suite.",
       "via": "tests/helpers/scratch-fixture-base.ts",
       "nativeCases": [
         "candidate copy refuses a symlinked intermediate source ancestor above a real final directory",
-        "candidate copy refuses a linked destination root or ancestor without following it"
+        "candidate copy refuses a linked destination root or ancestor without following it",
+        "candidate copy preserves regular bytes, Unicode names, and permissions",
+        "candidate copy refuses to overwrite an existing destination leaf and preserves it",
+        "candidate copy detects a replaced destination ancestor mid-copy and retains partial output"
       ],
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
           "filter": [
             "^candidate copy refuses a symlinked intermediate source ancestor above a real final directory$",
-            "^candidate copy refuses a linked destination root or ancestor without following it$"
+            "^candidate copy refuses a linked destination root or ancestor without following it$",
+            "^candidate copy preserves regular bytes, Unicode names, and permissions$",
+            "^candidate copy refuses to overwrite an existing destination leaf and preserves it$",
+            "^candidate copy detects a replaced destination ancestor mid-copy and retains partial output$"
           ]
         }
       ]

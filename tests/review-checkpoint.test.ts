@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import test from "node:test";
 import { captureReviewCheckpoint as rawCaptureReviewCheckpoint, compareReviewCheckpoints as rawCompareReviewCheckpoints, loadReviewCheckpoint, rawReviewCheckpointRecordPath, releaseReviewCheckpoint as rawReleaseReviewCheckpoint, type ReviewCheckpointDescriptor, type ReviewCheckpointScope } from "../src/review-checkpoint";
 import { checkpointRefForWindow, SCRATCH_SUBDIR } from "../src/checkpoint/record";
-import { disposableFixtureBase } from "./helpers/scratch-fixture-base";
+import { disposableFixtureBase, preserveRequested } from "./helpers/scratch-fixture-base";
 
 const exec = promisify(execFile);
 // The helper is resolved from the COMPILED test (dist-test/tests -> package root), never
@@ -551,14 +551,6 @@ function trackCheckpointRemovedPath(path: string): void {
   if (entry !== undefined) entry.ownership.untrackTree(path);
 }
 
-/** Explicit preservation is 1, default removal is 0/unset, anything else is refused. */
-function fixturePreservationRequested(): boolean {
-  const value = process.env.PI_TEST_SCRATCH_PRESERVE;
-  if (value === undefined || value === "0") return false;
-  if (value === "1") return true;
-  throw new Error(`PI_TEST_SCRATCH_PRESERVE must be 1 or 0 when set; got ${JSON.stringify(value)}`);
-}
-
 /** Remove only the exact directory this receipt proves, then confirm its absence. */
 function removeCreatedDirectory(path: string, receipt: import("node:fs").BigIntStats): void {
   const current = lstatSync(path, { bigint: true, throwIfNoEntry: false });
@@ -642,6 +634,7 @@ async function fixture(
   afterFirstRoot?: (path: string, ownership: FixtureOwnership, resolveRefusal: () => void) => void,
   afterUnresolvedAllocation?: (path: string | undefined, resolveRefusal: () => void) => void,
 ): Promise<void> {
+  const preserve = preserveRequested();
   const previous = process.env.GIT_CEILING_DIRECTORIES;
   const resolveRefusal = signalCleanupRefusal("review-checkpoint fixture cleanup pending");
   const ownership = new FixtureOwnership();
@@ -663,7 +656,6 @@ async function fixture(
     if (previous === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
     else process.env.GIT_CEILING_DIRECTORIES = previous;
     scope = undefined;
-    const preserve = fixturePreservationRequested();
     await cleanupFixture(ownership, roots, preserve);
     if (!allocation.unresolved) resolveRefusal();
     else {
@@ -1137,7 +1129,7 @@ test("raw frozen comparison selects changed files only; mode, symlink, missing a
 }));
 
 test("a failed comparison cleanup leaves its mkdtemp scratch receipted for teardown", async () => {
-  const preserve = fixturePreservationRequested();
+  const preserve = preserveRequested();
   let rootPath = "";
   let ownership: FixtureOwnership | undefined;
   let compareDir = "";
@@ -1838,7 +1830,7 @@ test("a ref recreated after release deletion is retained with the refusal pendin
 });
 
 test("review-checkpoint fixture cleanup handles failure after the first root allocation", async (t) => {
-  const preserve = fixturePreservationRequested();
+  const preserve = preserveRequested();
   let rootPath = "";
   let ownership: FixtureOwnership | undefined;
   t.after(() => { if (preserve) ownership?.verify(); });
@@ -1870,7 +1862,7 @@ test("review-checkpoint fixture cleanup handles failure after the first root all
 });
 
 test("review-checkpoint entries left by a failed payload write are invocation-owned in both teardown modes", async (t) => {
-  const preserve = fixturePreservationRequested();
+  const preserve = preserveRequested();
   let rootPath = "";
   let partialPath = "";
   let ownership: FixtureOwnership | undefined;
@@ -2308,7 +2300,7 @@ test("review-checkpoint load does not adopt an unreceipted sibling and teardown 
 });
 
 test("review-checkpoint fixture cleanup keeps the original body failure and honors teardown mode", async (t) => {
-  const preserve = fixturePreservationRequested();
+  const preserve = preserveRequested();
   let rootPath = "";
   let agentPath = "";
   let ownership: FixtureOwnership | undefined;

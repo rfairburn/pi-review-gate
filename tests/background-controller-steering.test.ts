@@ -324,8 +324,8 @@ test("queued steering is incorporated before startup and landing events distingu
       externalAgents: {
         "steerable": {
           adapter: "run-as-binary",
-          command: executor,
-          execution: { protocol: "pi-review-executor-jsonl-v1" }
+          command: process.execPath,
+          execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] }
         }
       },
       execution: {

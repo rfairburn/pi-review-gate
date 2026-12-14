@@ -349,7 +349,7 @@ test("force-merge salvage lands into the review window while the policy is on an
   const root = await mkdtemp(join(tmpdir(), "pi-review-landed-force-merge-"));
   let controller: BackgroundExecutionController | undefined;
   try {
-    await initGitRepo(root);
+    await initExecutorFixtureRepo(root);
     const executor = join(root, "landed-merge-executor.cjs");
     await writeFile(executor, [
       "#!/usr/bin/env node",
@@ -365,8 +365,8 @@ test("force-merge salvage lands into the review window while the policy is on an
       externalAgents: {
         "salvage-fake": {
           adapter: "run-as-binary",
-          command: executor,
-          execution: { protocol: "pi-review-executor-jsonl-v1" }
+          command: process.execPath,
+          execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] }
         }
       },
       execution: {
@@ -439,7 +439,7 @@ test("explicit salvage force-merge keeps the by-construction-unreviewed diff in 
   const root = await mkdtemp(join(tmpdir(), "pi-review-landed-salvage-"));
   let controller: BackgroundExecutionController | undefined;
   try {
-    await initGitRepo(root);
+    await initExecutorFixtureRepo(root);
     const executor = join(root, "salvage-executor.cjs");
     await writeFile(executor, [
       "#!/usr/bin/env node",
@@ -455,8 +455,8 @@ test("explicit salvage force-merge keeps the by-construction-unreviewed diff in 
       externalAgents: {
         "salvage-fake": {
           adapter: "run-as-binary",
-          command: executor,
-          execution: { protocol: "pi-review-executor-jsonl-v1" }
+          command: process.execPath,
+          execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] }
         }
       },
       execution: {
@@ -1074,7 +1074,7 @@ test("force-merge with an active parent checkpoint keeps unrelated edits anchore
     await chmod(executor, 0o755);
     const config = normalizeConfig({
       enabled: true, review: { activeReviewers: [] },
-      externalAgents: { "force-fake": { adapter: "run-as-binary", command: executor, execution: { protocol: "pi-review-executor-jsonl-v1" } } },
+      externalAgents: { "force-fake": { adapter: "run-as-binary", command: process.execPath, execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] } } },
       execution: { maxWorkers: 1, workerResources: { default: { selection: { source: "external", id: "force-fake" }, maxConcurrent: 1 } },
         routes: { execute: [{ resourceId: "default" }], research: [] } }, retainBundles: "always",
     });

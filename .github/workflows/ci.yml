@@ -970,26 +970,29 @@ jobs:
           node scripts/test-scratch.cjs -- node --test --test-name-pattern="^wave-worker runs one executor turn and normalizes to candidate$" dist-test/tests/wave-worker.test.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/test-scratch.cjs -- node --test --test-name-pattern="^the durable exclusive publisher stages the complete record before the final release name exists$" dist-test/tests/session-host-native-resume-worker-release.test.js
-      # #833: the two GitRead inventory cases that assert a committed
-      # pathname containing a literal tab. Native Windows cannot create
-      # such a worktree file, so on win32 the fixtures graft the tabbed
-      # entries onto the captured revisions as pure Git objects (ls-tree
-      # -z, hash-object -w --no-filters --stdin, one literal-tab mktree -z
-      # record, commit-tree; the listFiles case then moves only the
+      # #833: the three GitRead cases that assert committed pathnames a
+      # native Windows worktree cannot create: the two inventory cases
+      # with a literal tab in the pathname, and the search case whose
+      # colon-named paths land as NTFS alternate data streams on empty
+      # base files, so neither colon path entered the old fixture's tree.
+      # On win32 the fixtures graft those entries onto the captured
+      # revisions as pure Git objects (ls-tree -z, hash-object -w
+      # --no-filters --stdin, literal-tab or colon mktree -z records,
+      # commit-tree; the listFiles and search cases then move only the
       # disposable fixture's HEAD with a compare-and-set update-ref).
       # Nothing is materialized and every byte-exact path, size, status,
-      # and numstat assertion is unchanged. Only these two titles are
-      # scheduled, exactly as declared for this file in
+      # numstat, rename, literal/regex, digit-colon, case-insensitive,
+      # and path-filter assertion is unchanged. Only these three titles
+      # are scheduled, exactly as declared for this file in
       # .github/windows-test-coverage.json; the rest of the file stays in
-      # the Linux full suite, and its remaining native failures (colon
-      # paths, huge-file teardown, the ext-diff driver, and the bash
-      # no-mutation case) are separate issues.
-      - name: Windows GitRead tabbed inventory fixtures (Node 24)
+      # the Linux full suite.
+      - name: Windows GitRead tabbed and colon pathname fixtures (Node 24)
         timeout-minutes: 5
         run: >-
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^diff inventories all affected files with statuses and stats$"
           --test-name-pattern="^listFiles inventories the tree at a revision with sizes$"
+          --test-name-pattern="^search finds historical tracked content with literal and regex modes$"
           dist-test/tests/git-read.test.js
       # #833: the worktree registration fixture compares the exact path fields
       # real Git for Windows records in the repository's shared worktree

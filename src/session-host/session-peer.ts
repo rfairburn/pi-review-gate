@@ -30,8 +30,10 @@ export interface SessionPeerEnvelope {
 /**
  * `claude_inbox_delivered` (#1078): the whole message was written to a Claude
  * peer's inbox. It reports inbox delivery only, not that the model read or
- * acted on the message. A peer or host build that predates this value rejects
- * it through {@linkcode isSessionPeerResult} and reports `unknown` (fail-safe).
+ * acted on the message. Across the peer network, a host build that predates
+ * this value rejects it through {@linkcode isSessionPeerResult} and the sender
+ * reports `unknown` (fail-safe); a local reporter and broker always share one
+ * build generation.
  */
 export type SessionPeerResult = "accepted" | "unavailable" | "refused" | "unknown" | "claude_inbox_delivered";
 export interface SessionPeerListing {

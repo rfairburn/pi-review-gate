@@ -756,7 +756,7 @@ describe("review evidence never retains a peer message", () => {
     recordToolResultEvidence({ state, toolName: SESSION_SEND_TOOL_NAME, toolInput: { ...SEND }, result: delivered, isError: false });
     assert.equal(state.events.length, 1);
     const rendered = `${state.events[0]!.summary}${state.events[0]!.detail ?? ""}`;
-    assert.match(rendered, /claude_inbox_delivered|delivered to Claude's inbox/);
+    assert.match(rendered, /claude_inbox_delivered/, "evidence keeps the closed outcome word");
     assert.doesNotMatch(rendered, /canary|PR 7|withheld/);
   });
 

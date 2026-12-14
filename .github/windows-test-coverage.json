@@ -1035,6 +1035,20 @@
         }
       ]
     },
+    "tests/review-evidence-capture-classification.test.ts": {
+      "triage": "a",
+      "reason": "All three Git capture stage cases run natively. The injected owned-scratch cleanup fault matches the arm directory under the native checkpoints\\stage-capture\\ tree — the fragment is built with the host separator and keeps its trailing delimiter — so on Windows the failing removal is the real cleanup of this arm's scratch directory, and the case asserts the interception actually fired instead of passing without the fault. The injected content-read and revalidation EACCES, the acquisition-only fallback eligibility, the untracked_unreadable reason, and the fixture's Git baseline and settled-directory teardown are unchanged. Only these three parameterized titles are scheduled; the file's reason-names case stays in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^Git capture acquisition: only acquisition with confirmed owned cleanup is fallback eligible$",
+            "^Git capture revalidation: only acquisition with confirmed owned cleanup is fallback eligible$",
+            "^Git capture cleanup: only acquisition with confirmed owned cleanup is fallback eligible$"
+          ]
+        }
+      ]
+    },
     "tests/review-evidence-settlement-failure.test.ts": {
       "triage": "b",
       "reason": "Shared settlement outcomes use synthetic checkpoint failures; POSIX permissions, raw-byte filenames and symlink targets, and FIFO fixtures skip on Windows."
@@ -1044,8 +1058,19 @@
       "reason": "The Windows branch only leaves out POSIX symlink, mode or binary fixtures; the remaining assertions are platform-neutral."
     },
     "tests/review.test.ts": {
-      "triage": "b",
-      "reason": "The Windows branch only leaves out POSIX symlink, mode or binary fixtures; the remaining assertions are platform-neutral."
+      "triage": "a",
+      "reason": "The temp-like side-effect framing case runs natively: on Windows the recorded Bash redirect names its outside target in the single-quoted slash spelling the shell token scan reads (embedded apostrophes escaped; POSIX keeps the raw spelling), the raw fixture write and cleanup keep the native spelling, and the reviewer-side expectation compares against the forward-slash label the captured side-effect summary carries on every host. The submitted-versus-side-effect split, the external_temp_like heuristic framing, and every positive and negative prompt assertion are unchanged. The file's remaining POSIX symlink, mode or binary fixtures stay in the Linux full suite.",
+      "nativeCases": [
+        "runReview frames temp-like outside files as captured side effects, not submitted changes"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^runReview frames temp-like outside files as captured side effects, not submitted changes$"
+          ]
+        }
+      ]
     },
     "tests/salvage.test.ts": {
       "triage": "a",

@@ -1782,6 +1782,39 @@ jobs:
           node --test
           --test-name-pattern="^the job fixture path contract refuses unsafe service directories before mutation$"
           dist-test/tests/session-host-native-background-counts.test.js
+      - name: Review side-effect framing with a native temp-like path (native)
+        # The side-effect framing case records a Bash redirect to a temp-like
+        # outside path with the single-quoted slash spelling the shell token
+        # scan reads on Windows (embedded apostrophes escaped; POSIX keeps
+        # the raw spelling), keeps the native raw fixture write, and pins
+        # the reviewer-side label to the slash spelling the captured
+        # side-effect summary carries. The submitted-versus-side-effect
+        # split, the temp-like heuristic framing, and every positive and
+        # negative prompt assertion are unchanged. The file's other cases
+        # stay in the Linux full suite.
+        timeout-minutes: 3
+        run: >-
+          node --test
+          --test-name-pattern="^runReview frames temp-like outside files as captured side effects, not submitted changes$"
+          dist-test/tests/review.test.js
+      - name: Git capture stage cleanup with the native checkpoint tree (native)
+        # All three capture-stage cases run natively. The injected owned
+        # scratch cleanup fault now matches the arm directory under the
+        # native checkpoints\stage-capture\ tree (host separator, trailing
+        # delimiter kept), so on Windows the failing removal is the real
+        # cleanup of this arm's scratch directory and the case asserts the
+        # interception actually fired before it claims an unconfirmed
+        # cleanup. The injected EACCES reads, the acquisition-only fallback
+        # eligibility, the reason, and the fixture's own settled teardown
+        # are unchanged. The file's reason-names case stays in the Linux
+        # full suite.
+        timeout-minutes: 3
+        run: >-
+          node --test
+          --test-name-pattern="^Git capture acquisition: only acquisition with confirmed owned cleanup is fallback eligible$"
+          --test-name-pattern="^Git capture revalidation: only acquisition with confirmed owned cleanup is fallback eligible$"
+          --test-name-pattern="^Git capture cleanup: only acquisition with confirmed owned cleanup is fallback eligible$"
+          dist-test/tests/review-evidence-capture-classification.test.js
       - name: Candidate copy refusals, read-only preservation, and real destination replacement (native)
         # The copier's refusal of a linked intermediate source ancestor
         # above a real final directory, and of a linked destination root or

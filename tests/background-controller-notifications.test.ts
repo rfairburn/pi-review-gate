@@ -675,8 +675,10 @@ async function setupInterruptedSiblingPair(
     externalAgents: {
       [`dedupe-sibling-${unique}`]: {
         adapter: "run-as-binary",
-        command: executor,
-        execution: { protocol: "pi-review-executor-jsonl-v1" }
+        // The host Node executable runs the synthetic .cjs executor: a shebang
+        // script is not directly executable on native Windows.
+        command: process.execPath,
+        execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] }
       }
     },
     execution: {

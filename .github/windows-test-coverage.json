@@ -389,7 +389,7 @@
     },
     "tests/executor-adapters.test.ts": {
       "triage": "a",
-      "reason": "The #971 Pi RPC correction- and background-transition cases launch a real fake-Pi .cjs child through the host Node executable (admittedCommand), so they need a native runner. The older adapter fixtures in this file spawn a shebang .cjs directly, which win32 cannot execute, and no Windows invocation selects them.",
+      "reason": "The #971 Pi RPC correction- and background-transition cases launch a real fake-Pi .cjs child through the host Node executable (admittedCommand), so they need a native runner. Two real-launch Codex research cases (#833) keep the owned shebang .cjs app-server fixture as the adapter command; only on win32 a test-scoped node:child_process seam relaunches that exact owned fixture through the host Node executable after the adapter's sandbox-argument guard has dispatched the exact guarded app-server argv to the real child, so the real JSON-RPC wire, steering, and reasoning-config behavior runs natively beside the two pre-launch refusal controls. The remaining shebang .cjs adapter fixtures in this file still cannot execute on win32 and stay in the Linux full suite.",
       "nativeCases": [
         "Pi executor rechecks #971 correction text after an ownership-only revision without needing another settlement",
         "Pi executor authenticates a #971 correction replacement that shares one stdout delivery with the busy get_state answer it raced",
@@ -407,7 +407,19 @@
         "Pi executor inspects once when a #971 blocked settlement's last job clears during the held probe with no wake",
         "Pi executor hands off a #971 wake settlement authenticated during the held probe without a fallback inspection"
       ],
-      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["#971"] }]
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": ["#971"] },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "#971",
+            "^Codex research executor preserves the full allowed catalog with app-server steering$",
+            "^Codex research executor retains safe model reasoning configuration$",
+            "^Codex research executor rejects launch arguments that could bypass its sandbox$",
+            "^Codex research launch sends no startup request without the authoritative tool allowlist$"
+          ]
+        }
+      ]
     },
     "tests/executor-protection-scope.test.ts": {
       "triage": "c",

@@ -44,6 +44,38 @@ function piFakeRpcLaunch(command: string): Pick<PiExecutorOptions, "command" | "
     : { command };
 }
 
+// #833: the two real-launch Codex research cases below keep the owned `.cjs`
+// app-server fixture as the adapter command on every platform, and the adapter
+// still runs its sandbox-argument guard and dispatches the exact guarded
+// app-server argv. Native Windows cannot exec that shebang fixture directly,
+// so only on win32 those two cases wrap the shared `node:child_process`
+// exports (the same mutable-module precedent the #231 startup-race case uses):
+// the wrapper matches only that test's exact fixture command, verifies the
+// adapter's guarded argv at real child dispatch — after the guard has run —
+// relaunches that one fixture through the host Node executable with the
+// original options, forwards every other launch unchanged, and is restored
+// even when the run fails. POSIX keeps the unchanged shebang launch.
+function installWindowsCodexFixtureSpawn(command: string, guardedArgv: readonly string[]): {
+  launches(): number;
+  restore(): void;
+} | undefined {
+  if (process.platform !== "win32") return undefined;
+  type TestSpawn = (file: string, args?: readonly string[], options?: SpawnOptions) => ChildProcess;
+  const childProcessExports = require("node:child_process") as { spawn: TestSpawn };
+  const realSpawn = childProcessExports.spawn;
+  let launches = 0;
+  childProcessExports.spawn = ((file: string, args?: readonly string[], options?: SpawnOptions) => {
+    if (file !== command) return realSpawn(file, args, options);
+    assert.deepEqual(args, guardedArgv, "the Codex adapter must dispatch its guarded app-server argv to the real child");
+    launches += 1;
+    return realSpawn(process.execPath, [command, ...(args ?? [])], options);
+  }) as TestSpawn;
+  return {
+    launches: () => launches,
+    restore: () => { childProcessExports.spawn = realSpawn; },
+  };
+}
+
 test("Pi executor refuses to launch without an authoritative native --tools allowlist", async () => {
   const adapter = new PiExecutorAdapter({ model: "provider/model", command: "must-not-launch" });
   await assert.rejects(
@@ -1695,6 +1727,7 @@ test("Pi executor interrupt steering without an active turn reports no interrupt
 
 test("Codex research executor preserves the full allowed catalog with app-server steering", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-codex-app-server-"));
+  let launchSeam: ReturnType<typeof installWindowsCodexFixtureSpawn>;
   try {
     const artifactDir = join(root, "artifacts");
     const capture = join(root, "capture.jsonl");
@@ -1714,6 +1747,10 @@ test("Codex research executor preserves the full allowed catalog with app-server
       "}});",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
+    // #833: on win32 only, this exact owned fixture relaunches through the
+    // host Node executable; the adapter still guards its argv and dispatches
+    // it to the real child. POSIX keeps the direct shebang launch.
+    launchSeam = installWindowsCodexFixtureSpawn(command, ["app-server", "--listen", "stdio://"]);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
     const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command, model: "gpt-test" });
@@ -1749,7 +1786,11 @@ test("Codex research executor preserves the full allowed catalog with app-server
     assert.deepEqual(threadStart.params.environments, []);
     assert.deepEqual(threadStart.params.dynamicTools, []);
     assert.ok(calls.some((call) => call.method === "initialized"));
+    if (launchSeam) {
+      assert.equal(launchSeam.launches(), 1, "the Windows launch seam must observe exactly one real launch of this fixture");
+    }
   } finally {
+    launchSeam?.restore();
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -2166,6 +2207,7 @@ test("Codex research executor rejects launch arguments that could bypass its san
 
 test("Codex research executor retains safe model reasoning configuration", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-codex-safe-config-"));
+  let launchSeam: ReturnType<typeof installWindowsCodexFixtureSpawn>;
   try {
     const artifactDir = join(root, "artifacts");
     const command = join(root, "codex-safe-config.cjs");
@@ -2181,6 +2223,10 @@ test("Codex research executor retains safe model reasoning configuration", async
       "}});",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
+    // #833: the seam verifies the guarded -c configuration plus app-server
+    // argv reaches the real child dispatch before relaunching this exact
+    // owned fixture through the host Node executable on win32 only.
+    launchSeam = installWindowsCodexFixtureSpawn(command, ["-c", "model_reasoning_effort=\"high\"", "app-server", "--listen", "stdio://"]);
     const adapter = new CodexExecutorAdapter({
       id: "codex",
       adapter: "codex-cli",
@@ -2200,7 +2246,11 @@ test("Codex research executor retains safe model reasoning configuration", async
       },
     });
     assert.equal(result.text, "done");
+    if (launchSeam) {
+      assert.equal(launchSeam.launches(), 1, "the Windows launch seam must observe exactly one real launch of this fixture");
+    }
   } finally {
+    launchSeam?.restore();
     await rm(root, { recursive: true, force: true });
   }
 });

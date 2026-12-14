@@ -1786,6 +1786,92 @@ jobs:
           node --test
           --test-name-pattern="^removeOwnedScratch rejects non-directory and symlinked roots$"
           dist-test/tests/session-host-package.test.js
+      # #833: four prepared-generation cases run natively. Three owning-chain
+      # fixtures plant their aliases with the shared directory-link helper — a
+      # real Windows junction here, where unprivileged directory symlink
+      # creation reproducibly fails EPERM, verified through lstat symlink
+      # identity and exact realpath — so the unavailable-owning-coordination
+      # refusal, the mid-wait alias revalidation, and the symlinked
+      # managed-state-parent refusal run natively through genuine directory
+      # links. The metadata-guards case plants its retargeted dist/src alias
+      # the same way and keeps both real chmod calls: Windows files carry no
+      # execute bits, so each attempt observes zero execute bits on the
+      # source before and after, a staged file with zero execute bits, and a
+      # current mode on the unchanged prepared root, because chmod cannot
+      # move those bits there; POSIX keeps its prepared transitions and exact
+      # execute-bit assertions. Exactly these four titles are declared for
+      # this file in .github/windows-test-coverage.json; the file's other
+      # cases stay in the Linux full suite.
+      - name: Windows prepared-generation owning-chain alias refusals (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^a completed generation whose owning coordination is unavailable fails closed without installing$"
+          --test-name-pattern="^an owning path aliased while the consumer waits is revalidated before leasing$"
+          --test-name-pattern="^a symlinked managed state parent is refused instead of executing prepared code$"
+          --test-name-pattern="^same-size rewrites, permission changes, replaced roots, and retargeted entries are detected$"
+          dist-test/tests/prepare-application.test.js
+      # #833: the artifact-root escape refusal now plants its outside tree with
+      # the shared directory-link helper — a real Windows junction here, where
+      # unprivileged directory symlink creation reproducibly fails EPERM,
+      # verified through lstat symlink identity and exact realpath — so the
+      # controller's refusal of an artifact root escaping its wave root before
+      # any context read is proven through a genuine directory link. Exactly
+      # this title is declared for this file in
+      # .github/windows-test-coverage.json; the file's leaf file-symlink cases
+      # stay in the Linux full suite.
+      - name: Windows subtask evidence artifact-root alias refusal (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^controller: artifact root escaping the wave root is refused before any context read$"
+          dist-test/tests/subtask-evidence.test.js
+      # #833: three bundle-initialization cleanup fixtures run natively. The
+      # two symlink substitutions now plant their absolute real-directory
+      # targets with the shared directory-link helper — real Windows junctions
+      # here, where unprivileged directory symlink creation reproducibly fails
+      # EPERM, verified through lstat symlink identity and exact realpath — so
+      # the unsafe-ownership cleanup refusal beside an initialization failure
+      # and both rename-boundary quarantine substitutions are proven through
+      # genuine directory links. The shared quarantine warning is matched as
+      # the exact JSON-encoded expected path inside the serialized warning, so
+      # the native backslash spelling cannot erase the refusal evidence.
+      # Exactly these three titles are declared for this file in
+      # .github/windows-test-coverage.json; the file's other cases stay in the
+      # Linux full suite.
+      - name: Windows bundle quarantine substitution fixtures (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^symlink: cleanup refuses unsafe ownership without masking initialization failure$"
+          --test-name-pattern="^directory substitution at the rename boundary is preserved in quarantine, never deleted$"
+          --test-name-pattern="^symlink substitution at the rename boundary is preserved in quarantine, never deleted$"
+          dist-test/tests/bundle-initialization.test.js
+      - name: Displaced arm directory staging refusal through a junction (native)
+        # The displaced-arm staging refusal is proven through a genuine
+        # Windows directory link: the owned arm is renamed aside and the
+        # shared directory-link helper plants a real junction to the
+        # outside target at the arm path (unprivileged directory symlink
+        # creation reproducibly fails EPERM on win32), verified through
+        # lstat and exact realpath, and the unowned replacement is
+        # receipted synchronously right after planting with no await or
+        # adoption. Staging still refuses before any temporary record,
+        # the outside target stays empty, and the replacement survives
+        # the ownership refusal and cleanup in both preserve modes.
+        # Only this title is scheduled; the file's other cases stay in
+        # the Linux full suite.
+        # Scope this step's tmpdir to the runner-provided external temp
+        # directory: the hosted default resolves through the short profile
+        # alias (C:\Users\RUNNER~1\...), which the canonical fixture-root
+        # check rejects before the staging refusal is exercised.
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        timeout-minutes: 3
+        run: >-
+          node --test
+          --test-name-pattern="^a displaced arm directory stops staging before creating a temporary record$"
+          dist-test/tests/review-checkpoint.test.js
 
   windows-session-host:
     # Read-only caller of the native Windows session-host alpha matrix, so the

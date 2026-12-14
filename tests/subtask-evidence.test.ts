@@ -11,6 +11,7 @@ import {
   type SubtaskEvidenceBundle,
   type SubtaskEvidenceEntryView,
 } from "../src/execution/subtask-evidence";
+import { plantDirectoryLink } from "./helpers/directory-link";
 
 let root: string;
 
@@ -1398,7 +1399,7 @@ test("controller: artifact root escaping the wave root is refused before any con
     attempts: [], incidents: [], instructions: [], nextInstructionSequence: 1, createdAt: now, updatedAt: now,
   };
   await writeFile(join(outside, "operation.json"), JSON.stringify(validRecord));
-  await symlink(join(base, "outside-arts"), join(waveRoot, "artifacts"));
+  await plantDirectoryLink(join(base, "outside-arts"), join(waveRoot, "artifacts"));
 
   const task = newTask({ title: "t-symroot", instructions: "fixture", acceptanceCriteria: ["done"] });
   task.taskId = "t-symroot";

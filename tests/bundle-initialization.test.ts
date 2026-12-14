@@ -7,6 +7,7 @@ import { basename, join } from "node:path";
 import test from "node:test";
 import { createReviewBundle, createReviewerQuestionBundle, removeTransientWindowBundle, type ReviewBundleInput } from "../src/bundle";
 import type { ReviewExchangeContext } from "../src/state";
+import { plantDirectoryLinkSync } from "./helpers/directory-link";
 
 const mutableFs = createRequire(__filename)("node:fs") as typeof fs;
 const mutableFsp = createRequire(__filename)("node:fs/promises") as typeof fsp;
@@ -235,7 +236,7 @@ for (const substitution of ["directory", "symlink", "identity-unknown", "capture
           if (substitution === "directory") {
             real.mkdirSync(roots[0]!);
             real.writeFileSync(join(roots[0]!, "foreign"), "preserve");
-          } else fs.symlinkSync(neighbor, roots[0]!, "dir");
+          } else plantDirectoryLinkSync(neighbor, roots[0]!);
         }
         if (substitution === "identity-unknown") failLookup = true;
         throw failure;
@@ -278,7 +279,7 @@ for (const substitution of ["directory", "symlink"] as const) {
         if (substitution === "directory") {
           real.mkdirSync(from);
           real.writeFileSync(join(from, "foreign"), "preserve");
-        } else fs.symlinkSync(neighbor, from, "dir");
+        } else plantDirectoryLinkSync(neighbor, from);
         relocated = to;
         real.renameSync(from, to);
       });
@@ -287,7 +288,10 @@ for (const substitution of ["directory", "symlink"] as const) {
       else assert.ok(fs.lstatSync(relocated!).isSymbolicLink());
       assert.ok(fs.existsSync(join(parent, "original-root")));
       assert.ok(fs.existsSync(roots[1]!));
-      assert.ok(warnings.some((warning) => JSON.stringify(warning).includes(relocated!)));
+      // The warning is compared inside its serialized JSON, so the expected
+      // path must be matched in its exact JSON-encoded form (a native
+      // Windows path's backslashes are escaped there), not normalized.
+      assert.ok(warnings.some((warning) => JSON.stringify(warning).includes(JSON.stringify(relocated!).slice(1, -1))));
     });
   });
 }

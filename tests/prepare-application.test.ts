@@ -27,6 +27,7 @@ import type { Readable } from "node:stream";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { PRESERVE_FIXTURE_FILES, createOwnedFixtureRoot, disposeOwnedFixtures, waitForProcessClose, type OwnedFixtureRoot } from "./helpers/owned-fixture-root";
+import { plantDirectoryLinkSync } from "./helpers/directory-link";
 import {
   chmodSync,
   cpSync,
@@ -1342,7 +1343,7 @@ test("a completed generation whose owning coordination is unavailable fails clos
   // coordination is unavailable and no lease can be published there.
   const ownerStateDir = prepare.applicationStateRoot(ownerAgent);
   renameSync(ownerStateDir, `${ownerStateDir}-real`);
-  symlinkSync(`${ownerStateDir}-real`, ownerStateDir);
+  plantDirectoryLinkSync(`${ownerStateDir}-real`, ownerStateDir);
 
   let prepareCalls = 0;
   const blocked = await prepare.prepareApplication({
@@ -1395,7 +1396,7 @@ test("an owning path aliased while the consumer waits is revalidated before leas
       // this consumer is waiting: the generation's receipt and directory
       // identity still match, so only the revalidated owning chain can refuse it.
       renameSync(ownerCache, `${ownerCache}-real`);
-      symlinkSync(`${ownerCache}-real`, ownerCache);
+      plantDirectoryLinkSync(`${ownerCache}-real`, ownerCache);
       holder.release();
     },
     prepare: async () => {
@@ -1515,21 +1516,49 @@ test("same-size rewrites, permission changes, replaced roots, and retargeted ent
 
   // Restoring identical bytes is a touch-only change: still current.
   writeFileSync(target, "export const value = 1;\n", "utf8");
-  assert.equal((await prepareWith(fixture)).mode, "current");
-  // Executable bits are part of the staged input identity: a chmod-only change
-  // produces a new generation and the staged copy keeps the new bits.
+  const warm = await prepareWith(fixture);
+  assert.equal(warm.mode, "current");
+  const warmRoot = warm.preparedRoot as string;
+  // Executable bits are part of the staged input identity: a chmod-only
+  // change produces a new generation and the staged copy keeps the new
+  // bits. Windows files carry no execute bits, so the same real chmod
+  // cannot move the recorded identity there: each attempt keeps the
+  // source at zero execute bits before and after, the staged file at
+  // zero execute bits, and the preparation current on the unchanged
+  // prepared root.
+  if (process.platform === "win32") {
+    assert.equal(lstatSync(target).mode & 0o111, 0, "the source starts with zero execute bits");
+  }
   chmodSync(target, 0o755);
   const executable = await prepareWith(fixture);
-  assert.equal(executable.mode, "prepared", "a chmod-only change is a real input change");
-  assert.equal(lstatSync(join(executable.preparedRoot as string, "src", "index.ts")).mode & 0o111, 0o111);
+  if (process.platform === "win32") {
+    assert.equal(executable.mode, "current", "a chmod-only change cannot move Windows execute bits");
+    assert.equal(executable.preparedRoot, warmRoot, "the unchanged identity keeps the same prepared root");
+    assert.equal(lstatSync(join(executable.preparedRoot as string, "src", "index.ts")).mode & 0o111, 0, "the staged file keeps zero execute bits");
+    assert.equal(lstatSync(target).mode & 0o111, 0, "the source keeps zero execute bits after the chmod attempt");
+  } else {
+    assert.equal(executable.mode, "prepared", "a chmod-only change is a real input change");
+    assert.equal(lstatSync(join(executable.preparedRoot as string, "src", "index.ts")).mode & 0o111, 0o111);
+  }
   assert.equal(status().current, true);
+  if (process.platform === "win32") {
+    assert.equal(lstatSync(target).mode & 0o111, 0, "the source has zero execute bits before the second attempt");
+  }
   chmodSync(target, 0o644);
   const restored = await prepareWith(fixture);
-  assert.equal(restored.mode, "prepared", "removing executable bits is also a real change");
-  assert.equal(lstatSync(join(restored.preparedRoot as string, "src", "index.ts")).mode & 0o111, 0);
+  if (process.platform === "win32") {
+    assert.equal(restored.mode, "current", "removing nonexistent execute bits changes nothing on Windows");
+    assert.equal(restored.preparedRoot, warmRoot, "the prepared root stays unchanged");
+    assert.equal(lstatSync(join(restored.preparedRoot as string, "src", "index.ts")).mode & 0o111, 0, "the staged file keeps zero execute bits");
+    assert.equal(lstatSync(target).mode & 0o111, 0, "the source keeps zero execute bits after the second chmod attempt");
+  } else {
+    assert.equal(restored.mode, "prepared", "removing executable bits is also a real change");
+    assert.equal(lstatSync(join(restored.preparedRoot as string, "src", "index.ts")).mode & 0o111, 0);
+  }
 
   // A replaced prepared root is detected by its recorded identity. Use the
-  // currently published root (the chmod-only steps produced newer generations).
+  // currently published root (on POSIX the chmod-only steps produced newer
+  // generations).
   const root = JSON.parse(readFileSync(markerPath(fixture.agentDir), "utf8")).preparedRoot as string;
   // The prepared root is replaced by a different directory with the same name.
   const moved = `${root}-moved`;
@@ -1546,7 +1575,9 @@ test("same-size rewrites, permission changes, replaced roots, and retargeted ent
   renameSync(distSrc, `${distSrc}-real`);
   const outside = makeFixture("metadata-junction");
   writeRequiredOutputs(outside);
-  symlinkSync(join(outside, "dist", "src"), distSrc);
+  // A genuine directory link (junction on win32) to the real absolute
+  // outside target, verified through lstat and exact realpath.
+  plantDirectoryLinkSync(join(outside, "dist", "src"), distSrc);
   assert.equal(status().current, false, "a symlinked required-entry ancestor is refused");
 });
 
@@ -1964,7 +1995,7 @@ test("a symlinked managed state parent is refused instead of executing prepared 
   const runtime = join(fixture.agentDir, ".pi-review-gate");
   const moved = `${runtime}-real`;
   renameSync(runtime, moved);
-  symlinkSync(moved, runtime);
+  plantDirectoryLinkSync(moved, runtime);
   const status = prepare.applicationStatus({ packageRoot: fixture.root, agentDir: fixture.agentDir });
   assert.equal(status.current, false);
   const refused = await prepareWith(fixture);

@@ -1241,9 +1241,48 @@
       "reason": "POSIX reader contract (one no-follow, nonblocking Node open and numeric dev/ino identity); every case skips on win32 by design. Native Windows reads go through the exact handle reader, covered by session-host-native-windows-claude-transcript-reader (alpha)."
     },
     "tests/session-host-native-claude-daemon-attach.test.ts": {
-      "triage": "c",
-      "reason": "Real daemon inventory launch and executable trust cases are POSIX-only. Portable selector cases use synthetic inventories and the Windows refusal uses an injected platform.",
-      "via": "tests/helpers/scratch-fixture-base.ts"
+      "triage": "a",
+      "reason": "The resolver admits only POSIX normalized-absolute configuration paths, so these fourteen synthetic-runner resolver cases hand it the real scratch configuration directory spelled drive-less and slash-separated on Windows (current-drive rooted) and proved to be the same real directory before any use — exact path.resolve equality plus one nonzero bigint device/inode pair on no-follow stats, refused otherwise — so the resolver's real configuration reads, mutations, and refusals run on the native Windows runner, and the injected-platform unsupported-platform control runs there unchanged. The resolver itself stays POSIX-only: the real-spawn runner, image-trust, ACL, symlink, and mode-bit cases remain POSIX-only, and no case here claims real Windows daemon support.",
+      "via": "tests/helpers/scratch-fixture-base.ts",
+      "nativeCases": [
+        "the resolver proves the build, then reads `agents --json --all`, through the exact file, identity, env, cwd, and bounds",
+        "the build floor admits stable builds at or above it, including the #912 ticket's 2.1.335, and nothing else",
+        "an unattributed row reaches neither absence nor an attach invocation through the resolver",
+        "configuration observations are bounded by the deadline and the signal and are never late evidence",
+        "abort during the final configuration handoff does not publish inventory evidence",
+        "runner failures in either run map to closed unavailable reasons",
+        "invalid requests and a pre-aborted signal spawn nothing",
+        "the resolver reads each request field once, before any await, and never rereads mutated launch inputs",
+        "a request mutated in place while the resolver awaits changes no launch authority",
+        "an attach invocation renders only from an issued, fresh exact live job of an admitted build",
+        "#953 a one-time config write discards the first inventory and uses only a stable fresh answer",
+        "a replaced Claude profile refuses before issuing a fresh inventory read",
+        "#953 a same-profile config change before inventory needs no extra command",
+        "a configuration removed during the build check is rechecked before the inventory, which never runs",
+        "Windows and other non-POSIX hosts are unsupported-platform and spawn nothing"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^the resolver proves the build, then reads \\x60agents --json --all\\x60, through the exact file, identity, env, cwd, and bounds$",
+            "^the build floor admits stable builds at or above it, including the #912 ticket\\x27s 2[.]1[.]335, and nothing else$",
+            "^an unattributed row reaches neither absence nor an attach invocation through the resolver$",
+            "^configuration observations are bounded by the deadline and the signal and are never late evidence$",
+            "^abort during the final configuration handoff does not publish inventory evidence$",
+            "^runner failures in either run map to closed unavailable reasons$",
+            "^invalid requests and a pre-aborted signal spawn nothing$",
+            "^the resolver reads each request field once, before any await, and never rereads mutated launch inputs$",
+            "^a request mutated in place while the resolver awaits changes no launch authority$",
+            "^an attach invocation renders only from an issued, fresh exact live job of an admitted build$",
+            "^#953 a one-time config write discards the first inventory and uses only a stable fresh answer$",
+            "^a replaced Claude profile refuses before issuing a fresh inventory read$",
+            "^#953 a same-profile config change before inventory needs no extra command$",
+            "^a configuration removed during the build check is rechecked before the inventory, which never runs$",
+            "^Windows and other non-POSIX hosts are unsupported-platform and spawn nothing$"
+          ]
+        }
+      ]
     },
     "tests/session-host-native-claude-darwin-inbox-endpoint.test.ts": {
       "triage": "c",

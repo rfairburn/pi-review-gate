@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { appendFileSync, chmodSync, realpathSync, renameSync, rmSync, utimesSync } from "node:fs";
+import { appendFileSync, chmodSync, lstatSync, realpathSync, renameSync, rmSync, utimesSync } from "node:fs";
 import {
   appendFile, chmod, chown, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, rename, rm, symlink, writeFile,
 } from "node:fs/promises";
 import { release } from "node:os";
-import { join } from "node:path";
+import { join, posix, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import test, { after, before } from "node:test";
 import { promisify } from "node:util";
@@ -81,6 +81,10 @@ function classify(stdout: string): NativeClaudeDaemonAttachOutcome {
 let fixtureRoot = "";
 let fixtureIdentity: NativeClaudeExecutableIdentity | undefined;
 let configDir = "";
+/** The resolver-facing spelling of the same real `configDir`: POSIX normalized-absolute. */
+let resolverConfigDir = "";
+/** Restores the original process cwd when the scratch root lives on another Windows volume. */
+let restoreScratchCwd: (() => void) | undefined;
 const NODE = realpathSync(process.execPath);
 /** A private copy of the Node binary in a trusted (private, non-writable-by-others) directory. */
 let trustedNode = "";
@@ -92,11 +96,30 @@ before(async () => {
   // path proof; this fixture still owns its own sibling root, so the churn and
   // authority-change cases below touch only directories it created.
   fixtureRoot = await mkdtemp(join(retainedFixtureBase(), "native-claude-daemon-attach-"));
+  // The resolver admits only POSIX normalized-absolute configuration paths. A
+  // Windows fixture spelling without a drive letter resolves against the
+  // process's current drive, so when the scratch root lives on another volume
+  // this file's process is scoped to the scratch drive (restored in after(),
+  // including on the error path). The scratch itself is never redirected or
+  // moved, and no fixture read ever happens before the identity proof below.
+  if (process.platform === "win32") {
+    const scratchDrive = /^[A-Za-z]:/.exec(resolve(fixtureRoot))?.[0];
+    const cwdDrive = /^[A-Za-z]:/.exec(process.cwd())?.[0];
+    if (scratchDrive !== undefined && cwdDrive !== undefined
+      && scratchDrive.toUpperCase() !== cwdDrive.toUpperCase()) {
+      const originalCwd = process.cwd();
+      process.chdir(`${scratchDrive}\\`);
+      restoreScratchCwd = () => { process.chdir(originalCwd); };
+    }
+  }
   const root = await lstat(fixtureRoot, { bigint: true });
   fixtureIdentity = { dev: root.dev, ino: root.ino };
   configDir = join(fixtureRoot, "cfg");
   await mkdir(configDir);
   await writeFile(join(configDir, ".claude.json"), "{}\n");
+  // The resolver sees the same real directory spelled POSIX-normalized-absolute;
+  // the native path above stays the spelling for every fixture write and cleanup.
+  resolverConfigDir = posixResolverSpelling(configDir);
   if (process.platform === "linux" || process.platform === "darwin") {
     const bin = join(fixtureRoot, "bin");
     await mkdir(bin);
@@ -111,15 +134,20 @@ before(async () => {
 });
 
 after(async () => {
-  if (fixtureRoot === "") return;
-  if (preserveRequested()) {
-    console.info(`retained native Claude daemon fixture: ${fixtureRoot}`);
-    return;
+  try {
+    if (fixtureRoot === "") return;
+    if (preserveRequested()) {
+      console.info(`retained native Claude daemon fixture: ${fixtureRoot}`);
+      return;
+    }
+    const root = await lstat(fixtureRoot, { bigint: true });
+    assert.ok(root.isDirectory() && root.dev === fixtureIdentity?.dev && root.ino === fixtureIdentity.ino,
+      `refusing cleanup of a changed native Claude daemon fixture: ${fixtureRoot}`);
+    await rm(fixtureRoot, { recursive: true });
+  } finally {
+    restoreScratchCwd?.();
+    restoreScratchCwd = undefined;
   }
-  const root = await lstat(fixtureRoot, { bigint: true });
-  assert.ok(root.isDirectory() && root.dev === fixtureIdentity?.dev && root.ino === fixtureIdentity.ino,
-    `refusing cleanup of a changed native Claude daemon fixture: ${fixtureRoot}`);
-  await rm(fixtureRoot, { recursive: true });
 });
 
 async function freshConfig(name: string, content: string | null = "{}\n"): Promise<string> {
@@ -127,6 +155,37 @@ async function freshConfig(name: string, content: string | null = "{}\n"): Promi
   await mkdir(dir);
   if (content !== null) await writeFile(join(dir, ".claude.json"), content);
   return dir;
+}
+
+/**
+ * The exact same real directory in the only spelling the POSIX-only resolver
+ * admits: normalized-absolute with forward slashes. On POSIX that is the
+ * native path unchanged. On Windows the spelling drops the drive letter, so
+ * it is rooted at the process's current drive — the scratch drive for this
+ * file's whole run per the before() scoping. Identity is proved before any
+ * use, never assumed: both spellings must resolve to the exact same native
+ * path, and both no-follow bigint stats must report the same nonzero
+ * device/inode pair. Anything else — including a spelling that would resolve
+ * onto another volume — is refused instead of being speculatively read.
+ */
+function posixResolverSpelling(nativeDir: string): string {
+  const native = resolve(nativeDir);
+  const created = lstatSync(native, { bigint: true });
+  assert.ok(created.isDirectory() && created.dev !== 0n && created.ino !== 0n,
+    `resolver fixture is not a real directory with bigint identity: ${native}`);
+  if (process.platform !== "win32") {
+    assert.ok(posix.normalize(native) === native, `POSIX resolver fixture is not normalized: ${native}`);
+    return native;
+  }
+  assert.ok(/^[A-Za-z]:\\/.test(native), `Windows resolver fixture is not drive-qualified: ${native}`);
+  const spelling = `/${native.slice(3).split("\\").join("/")}`;
+  assert.ok(posix.normalize(spelling) === spelling, `Windows resolver fixture spelling is not POSIX-normalized: ${spelling}`);
+  assert.equal(resolve(spelling), native, `Windows resolver fixture spelling resolves elsewhere: ${spelling}`);
+  const observed = lstatSync(spelling, { bigint: true });
+  assert.ok(observed.isDirectory() && observed.dev === created.dev && observed.ino === created.ino
+    && observed.dev !== 0n && observed.ino !== 0n,
+    `Windows resolver fixture spelling is not the same real directory: ${spelling}`);
+  return spelling;
 }
 
 // --- Classification ---
@@ -381,7 +440,7 @@ function request(overrides: Partial<NativeClaudeDaemonAttachRequest> = {}): Nati
   return {
     file: FILE,
     identity: IDENTITY,
-    env: { CLAUDE_CONFIG_DIR: configDir, PATH: "/usr/bin", DROPPED: undefined },
+    env: { CLAUDE_CONFIG_DIR: resolverConfigDir, PATH: "/usr/bin", DROPPED: undefined },
     cwd: CWD,
     sessionId: SESSION,
     workspace: WORKSPACE,
@@ -404,7 +463,7 @@ test("the resolver proves the build, then reads `agents --json --all`, through t
   for (const run of runs) {
     assert.equal(run.file, FILE);
     assert.deepEqual(run.options.identity, IDENTITY);
-    assert.deepEqual({ ...run.options.env }, { CLAUDE_CONFIG_DIR: configDir, PATH: "/usr/bin" });
+    assert.deepEqual({ ...run.options.env }, { CLAUDE_CONFIG_DIR: resolverConfigDir, PATH: "/usr/bin" });
     assert.equal(run.options.cwd, CWD);
     assert.ok(run.options.timeoutMs > 0 && run.options.timeoutMs <= 2_500, "both runs share one whole-resolution bound");
     assert.equal(run.options.maxOutputBytes, CLAUDE_AGENTS_INVENTORY_MAX_OUTPUT_BYTES);
@@ -538,7 +597,7 @@ test("#953 a one-time config write discards the first inventory and uses only a 
     if (useHome) await mkdir(profile);
     const runs: RecordedRun[] = [];
     const answer = await resolveNativeClaudeDaemonAttach(request({
-      env: useHome ? { HOME: dir } : { CLAUDE_CONFIG_DIR: dir },
+      env: useHome ? { HOME: posixResolverSpelling(dir) } : { CLAUDE_CONFIG_DIR: posixResolverSpelling(dir) },
       runner: async (file, args, options) => {
         runs.push({ file, args, options });
         if (args[0] === "--version") return completed(`${VERIFIED} (Claude Code)\n`);
@@ -568,7 +627,7 @@ test("a replaced Claude profile refuses before issuing a fresh inventory read", 
     const other = await freshConfig(`replacement-${key}-${beforeSpawn}`);
     const runs: RecordedRun[] = [];
     const answer = await resolveNativeClaudeDaemonAttach(request({
-      env: key === "CLAUDE_CONFIG_DIR" ? { CLAUDE_CONFIG_DIR: home } : { HOME: home },
+      env: key === "CLAUDE_CONFIG_DIR" ? { CLAUDE_CONFIG_DIR: posixResolverSpelling(home) } : { HOME: posixResolverSpelling(home) },
       runner: async (file, args, options) => {
         runs.push({ file, args, options });
         if (runs.length === (beforeSpawn ? 1 : 2)) {
@@ -588,7 +647,7 @@ test("#953 a same-profile config change before inventory needs no extra command"
   const runs: RecordedRun[] = [];
   let observations = 0;
   const outcome = await resolveNativeClaudeDaemonAttach(request({
-    env: { CLAUDE_CONFIG_DIR: dir },
+    env: { CLAUDE_CONFIG_DIR: posixResolverSpelling(dir) },
     onConfigObserved: () => { observations += 1; },
     runner: async (file, args, options) => {
       runs.push({ file, args, options });
@@ -724,7 +783,7 @@ test("a configuration removed during the build check is rechecked before the inv
   const dir = await freshConfig("cfg-removed-during-version");
   const runs: string[] = [];
   const outcome = await resolveNativeClaudeDaemonAttach(request({
-    env: { CLAUDE_CONFIG_DIR: dir },
+    env: { CLAUDE_CONFIG_DIR: posixResolverSpelling(dir) },
     runner: async (_file, args) => {
       runs.push(args.join(" "));
       if (args[0] === "--version") {
@@ -963,7 +1022,7 @@ test("the resolver reads each request field once, before any await, and never re
   for (const run of runs) {
     assert.equal(run.file, FILE);
     assert.deepEqual(run.options.identity, IDENTITY);
-    assert.deepEqual({ ...run.options.env }, { CLAUDE_CONFIG_DIR: configDir, PATH: "/usr/bin" });
+    assert.deepEqual({ ...run.options.env }, { CLAUDE_CONFIG_DIR: resolverConfigDir, PATH: "/usr/bin" });
     assert.equal(run.options.cwd, CWD);
     assert.equal(run.options.signal, controller.signal);
     assert.ok(run.options.timeoutMs > 1 && run.options.timeoutMs <= 2_500);
@@ -975,7 +1034,7 @@ test("the resolver reads each request field once, before any await, and never re
     assert.equal(ready.invocation.file, FILE);
     assert.equal(ready.invocation.cwd, CWD);
     assert.deepEqual(ready.invocation.args, ["attach", SHORT]);
-    assert.deepEqual({ ...ready.invocation.env }, { CLAUDE_CONFIG_DIR: configDir, PATH: "/usr/bin" });
+    assert.deepEqual({ ...ready.invocation.env }, { CLAUDE_CONFIG_DIR: resolverConfigDir, PATH: "/usr/bin" });
   }
 });
 
@@ -984,7 +1043,7 @@ test("a request mutated in place while the resolver awaits changes no launch aut
   const runs: RecordedRun[] = [];
   const swappedRuns: RecordedRun[] = [];
   const identity = { dev: IDENTITY.dev, ino: IDENTITY.ino };
-  const env: NodeJS.ProcessEnv = { CLAUDE_CONFIG_DIR: configDir, PATH: "/usr/bin" };
+  const env: NodeJS.ProcessEnv = { CLAUDE_CONFIG_DIR: resolverConfigDir, PATH: "/usr/bin" };
   const mutable: { -readonly [K in keyof NativeClaudeDaemonAttachRequest]: NativeClaudeDaemonAttachRequest[K] } = request({
     identity, env, runner: syntheticRunner(completed(stdout), runs, completed(`${VERIFIED} (Claude Code)\n`), async () => {
       // Mid-resolution, between the build check and the inventory answer.
@@ -1011,14 +1070,14 @@ test("a request mutated in place while the resolver awaits changes no launch aut
     assert.equal(run.options.cwd, CWD);
     assert.deepEqual(run.options.identity, IDENTITY);
     assert.ok(Object.isFrozen(run.options.identity));
-    assert.equal(run.options.env.CLAUDE_CONFIG_DIR, configDir);
+    assert.equal(run.options.env.CLAUDE_CONFIG_DIR, resolverConfigDir);
   }
   const ready = buildNativeClaudeAttachInvocation(outcome);
   assert.equal(ready.status, "ready");
   if (ready.status === "ready") {
     assert.equal(ready.invocation.cwd, CWD);
     assert.equal(ready.invocation.file, FILE);
-    assert.equal(ready.invocation.env.CLAUDE_CONFIG_DIR, configDir);
+    assert.equal(ready.invocation.env.CLAUDE_CONFIG_DIR, resolverConfigDir);
   }
 });
 
@@ -1063,7 +1122,7 @@ test("the classifier reads its target once", () => {
 test("an attach invocation renders only from an issued, fresh exact live job of an admitted build", async () => {
   let now = 1_000;
   const clock = () => now;
-  const env: NodeJS.ProcessEnv = { CLAUDE_CONFIG_DIR: configDir, PATH: "/usr/bin" };
+  const env: NodeJS.ProcessEnv = { CLAUDE_CONFIG_DIR: resolverConfigDir, PATH: "/usr/bin" };
   const outcome = await resolveNativeClaudeDaemonAttach(request({
     env, clock, runner: syntheticRunner(completed(inventory(liveJob()))),
   }));
@@ -1073,7 +1132,7 @@ test("an attach invocation renders only from an issued, fresh exact live job of 
   if (ready.status === "ready") {
     assert.equal(ready.invocation.file, FILE);
     assert.deepEqual(ready.invocation.args, ["attach", SHORT]);
-    assert.deepEqual({ ...ready.invocation.env }, { CLAUDE_CONFIG_DIR: configDir, PATH: "/usr/bin" });
+    assert.deepEqual({ ...ready.invocation.env }, { CLAUDE_CONFIG_DIR: resolverConfigDir, PATH: "/usr/bin" });
     assert.equal(ready.invocation.cwd, CWD);
     assert.ok(Object.isFrozen(ready.invocation) && Object.isFrozen(ready.invocation.args));
     assert.ok(!ready.invocation.args.includes(SESSION), "the full UUID is never an attach selector");

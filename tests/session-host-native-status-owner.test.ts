@@ -409,6 +409,35 @@ async function createNative(harness: OwnerHarness, backend: NativeCliBackend = "
   return harness.manager.create({ workspace: harness.workspace, backend } as CreateInstanceOptions);
 }
 
+/** The real host platform decides which retirement proof runs; nothing is simulated. */
+const IS_WINDOWS = process.platform === "win32";
+
+/**
+ * The shared win32 retirement-boundary probe. The caller has just started a
+ * stop or disposal WITHOUT awaiting it and captured its exact owned PTY.
+ * Windows never sends a PTY signal inside the stop ladder's grace window, so
+ * after exactly one setImmediate turn that operation is still pending on a
+ * still-live child — and the row's native status source and observer must
+ * ALREADY be retired, the child must never have been touched, and a prepared
+ * launch's staged files must still be untouched. The caller then delivers the
+ * child's own exit and awaits the same operation.
+ */
+async function assertRetiredBeforeOwnedExit(
+  harness: OwnerHarness,
+  id: string,
+  pty: SpyPty,
+  lease?: SpyLease,
+): Promise<void> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(harness.nativeRegistrar.releases, [id], "the source is released while its child is still live");
+  assert.equal(lastObserver(harness).disposeCount, 1, "the observer is disposed with the source");
+  assert.equal(pty.exited, false, "the exact owned child has not settled");
+  assert.deepEqual(pty.killSignals, [], "Windows sends no PTY signal inside the grace window");
+  if (lease !== undefined) {
+    assert.equal(lease.cleanupCount, 0, "retirement never releases a live child's staged files");
+  }
+}
+
 /* -------------------------------------------------------------------------- *
  * Absence of the optional pair is the unchanged existing behavior             *
  * -------------------------------------------------------------------------- */
@@ -827,12 +856,23 @@ test("stop retires the source and observer immediately, before the child has set
     const observer = lastObserver(harness);
     assert.equal(observer.emit({ busy: true }).accepted, true);
 
-    const result = await harness.manager.stop(id, { confirmed: true });
+    const pty = lastPty(harness);
+    const stopping = harness.manager.stop(id, { confirmed: true });
+    if (IS_WINDOWS) {
+      // The Windows stop ladder has sent no signal yet, so the stop is still
+      // pending: the retirement must already have landed on this live child.
+      await assertRetiredBeforeOwnedExit(harness, id, pty);
+      pty.emitExit(15);
+    }
+    const result = await stopping;
     assert.equal(result.status, "exited");
 
     assert.deepEqual(harness.nativeRegistrar.releases, [id]);
     assert.equal(observer.disposeCount, 1);
     assert.equal(observer.emit({ busy: true }).accepted, false);
+    if (IS_WINDOWS) {
+      assert.deepEqual(pty.killSignals, [], "the graceful exit ended the stop with no signal at all");
+    }
   } finally {
     await harness.manager.dispose();
   }
@@ -1038,7 +1078,15 @@ test("a confirmed Stop retires callbacks at once but releases the staged files o
     assert.equal(observer.emit({ busy: true }).accepted, true);
     assert.equal(leases[0]!.cleanupCount, 0);
 
-    const result = await harness.manager.stop(id, { confirmed: true });
+    const pty = lastPty(harness);
+    const stopping = harness.manager.stop(id, { confirmed: true });
+    if (IS_WINDOWS) {
+      // Still inside the grace window: the callbacks are already retired while
+      // this exact child is live, untouched, and still holding its files.
+      await assertRetiredBeforeOwnedExit(harness, id, pty, leases[0]!);
+      pty.emitExit(15);
+    }
+    const result = await stopping;
     assert.equal(result.status, "exited");
     await settle();
 
@@ -1046,6 +1094,9 @@ test("a confirmed Stop retires callbacks at once but releases the staged files o
     assert.deepEqual(harness.nativeRegistrar.releases, [id]);
     assert.equal(observer.disposeCount, 1);
     assert.equal(leases[0]!.cleanupCount, 1, "the stop's retirement must not strand the lease");
+    if (IS_WINDOWS) {
+      assert.deepEqual(pty.killSignals, [], "the child's own exit ended the stop with no signal sent");
+    }
   } finally {
     await harness.manager.dispose();
   }
@@ -1079,13 +1130,23 @@ test("manager disposal releases a prepared lease through that child's exit, not 
   const id = await createNative(harness, "codex");
   const pty = lastPty(harness);
 
-  await harness.manager.dispose();
+  const disposing = harness.manager.dispose();
+  if (IS_WINDOWS) {
+    // One turn into disposal: the source and observer are already retired
+    // while the exact child is still live, untouched, and holding its files.
+    await assertRetiredBeforeOwnedExit(harness, id, pty, leases[0]!);
+    pty.emitExit(15);
+  }
+  await disposing;
   await settle();
 
   assert.deepEqual(harness.nativeRegistrar.releases, [id]);
   assert.equal(lastObserver(harness).disposeCount, 1);
   assert.equal(pty.exited, true);
   assert.equal(leases[0]!.cleanupCount, 1, "disposal must not strand what the launch staged");
+  if (IS_WINDOWS) {
+    assert.deepEqual(pty.killSignals, [], "disposal ended with the child's own exit, never a signal");
+  }
 });
 
 test("a wiring failure after the child exists keeps its staged files until that child settles", async () => {
@@ -1458,10 +1519,19 @@ test("the owner states the launch baseline once the capture is live and no hook 
     assert.equal(viewOf(harness.manager, id).busy, true);
 
     // Retirement still collapses the row to unknown; the baseline is not a hold-over.
-    await harness.manager.stop(id, { confirmed: true });
+    const pty = lastPty(harness);
+    const stopping = harness.manager.stop(id, { confirmed: true });
+    if (IS_WINDOWS) {
+      await assertRetiredBeforeOwnedExit(harness, id, pty);
+      pty.emitExit(15);
+    }
+    await stopping;
     const stopped = viewOf(harness.manager, id);
     assert.equal(stopped.busy, null, "a retired run never keeps a launch baseline");
     assert.equal(stopped.activeTasks, null);
+    if (IS_WINDOWS) {
+      assert.deepEqual(pty.killSignals, [], "the baseline row's own exit ended the stop with no signal sent");
+    }
   } finally {
     await harness.manager.dispose();
   }

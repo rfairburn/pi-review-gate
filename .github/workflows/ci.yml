@@ -702,6 +702,34 @@ jobs:
           --test-name-pattern="^bounded escalation SIGKILLs only the owned handle and reports forced ids honestly$"
           --test-name-pattern="^a child that never settles keeps its admission and is reported with remaining ids$"
           dist-test/tests/session-host-instances.test.js
+      # #833: four native-status-owner retirement cases are proven natively on
+      # this host's real Windows stop ladder. Each captures its exact owned
+      # PTY, starts the existing stop or disposal WITHOUT awaiting it, and one
+      # setImmediate later asserts the row's native hook source is already
+      # released and its observer disposed while that PTY is still live with
+      # an empty kill log (Windows sends no PTY signal inside the grace
+      # window) and a prepared launch's staged files are still untouched. The
+      # case then delivers the child's own exit event and awaits the same
+      # operation, which must report the exit with the kill log still empty:
+      # retirement precedes the child's settlement, and a graceful exit never
+      # escalates to a signal. The synthetic PTY records the real argument of
+      # every kill() call, so a Windows run can never claim a no-signal
+      # boundary it did not observe; the unchanged POSIX branches keep their
+      # original synchronous SIGTERM sequence with no added yield. The filter
+      # selects exactly the four titles declared for this file in
+      # .github/windows-test-coverage.json; the rest of the file stays in the
+      # Linux full suite. The two titles' apostrophes are matched with the
+      # literal \x27 regex escape so the selection survives the manifest
+      # contract's quote-stripping tokenizer while staying exactly anchored.
+      - name: Windows native-status owner retirement before owned PTY exit (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^stop retires the source and observer immediately, before the child has settled$"
+          --test-name-pattern="^a confirmed Stop retires callbacks at once but releases the staged files only at that child\x27s exit$"
+          --test-name-pattern="^manager disposal releases a prepared lease through that child\x27s exit, not through retirement$"
+          --test-name-pattern="^the owner states the launch baseline once the capture is live and no hook has arrived$"
+          dist-test/tests/session-host-native-status-owner.test.js
       # Same broad pattern as the launcher job: every "native Windows Git
       # checkpoint …" regression runs natively on this Node version too,
       # with the three anchored parent-redirection titles appended the same

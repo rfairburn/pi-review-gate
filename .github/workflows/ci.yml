@@ -739,6 +739,42 @@ jobs:
       # #971 cases declared for this file in .github/windows-test-coverage.json.
       - name: Windows Pi RPC correction settlement regressions (Node 24)
         run: node --test --test-name-pattern="#971" dist-test/tests/executor-adapters.test.js
+      # #833: the daemon-attach resolver admits only POSIX normalized-absolute
+      # configuration paths, so the fixture now also spells its real scratch
+      # configuration directory drive-less and slash-separated on Windows —
+      # proved to be the same real directory before any use by exact
+      # path.resolve equality plus one nonzero bigint device/inode pair on
+      # no-follow stats, and refused otherwise (never a wrong-drive read). The
+      # ten synthetic-runner resolver cases that use the shared fixture
+      # directory, the four that build their own real configuration
+      # directories, and the injected-platform unsupported-platform control
+      # therefore observe real Windows fixture paths; every mutation, read,
+      # deadline, and expected outcome is unchanged, and cleanup keeps the
+      # native spelling. This step selects exactly these fifteen titles
+      # declared for this file in .github/windows-test-coverage.json (the
+      # literal backticks and apostrophe use regex escapes so PowerShell and
+      # the manifest parser see them intact); the real-spawn, symlink, and
+      # mode-bit cases stay in the Linux full suite, and the resolver itself
+      # remains POSIX-only.
+      - name: Windows Claude daemon-attach resolver fixture paths (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^the resolver proves the build, then reads \x60agents --json --all\x60, through the exact file, identity, env, cwd, and bounds$"
+          --test-name-pattern="^the build floor admits stable builds at or above it, including the #912 ticket\x27s 2[.]1[.]335, and nothing else$"
+          --test-name-pattern="^an unattributed row reaches neither absence nor an attach invocation through the resolver$"
+          --test-name-pattern="^configuration observations are bounded by the deadline and the signal and are never late evidence$"
+          --test-name-pattern="^abort during the final configuration handoff does not publish inventory evidence$"
+          --test-name-pattern="^runner failures in either run map to closed unavailable reasons$"
+          --test-name-pattern="^invalid requests and a pre-aborted signal spawn nothing$"
+          --test-name-pattern="^the resolver reads each request field once, before any await, and never rereads mutated launch inputs$"
+          --test-name-pattern="^a request mutated in place while the resolver awaits changes no launch authority$"
+          --test-name-pattern="^an attach invocation renders only from an issued, fresh exact live job of an admitted build$"
+          --test-name-pattern="^#953 a one-time config write discards the first inventory and uses only a stable fresh answer$"
+          --test-name-pattern="^a replaced Claude profile refuses before issuing a fresh inventory read$"
+          --test-name-pattern="^#953 a same-profile config change before inventory needs no extra command$"
+          --test-name-pattern="^a configuration removed during the build check is rechecked before the inventory, which never runs$"
+          --test-name-pattern="^Windows and other non-POSIX hosts are unsupported-platform and spawn nothing$"
+          dist-test/tests/session-host-native-claude-daemon-attach.test.js
       # #405: PowerShell discovery follows Pi's chain (PATH plus the standard
       # install locations) with one retry when `where` times out, and this
       # job's runner image provides PowerShell 7 — so an absence here is a

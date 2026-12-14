@@ -248,6 +248,9 @@ test("dirty Git source: working-tree-over-index capture, untracked included, ign
   try {
     // Initialize Git repo with committed content
     await git(["init", "--quiet"], sourceDir);
+    // Capture and restoration compare exact LF bytes; pin this disposable
+    // repo locally instead of inheriting host Git defaults.
+    await git(["config", "--local", "core.autocrlf", "false"], sourceDir);
     await writeFile(join(sourceDir, "committed.txt"), "committed content\n", "utf8");
     await git(["add", "."], sourceDir);
     await git(["commit", "--quiet", "-m", "initial commit"], sourceDir);

@@ -315,7 +315,7 @@ test("#191 /subtask-interrupt on a queued continuation describes only the queued
   await assert.rejects(readFile(join(h.root, "draft.txt"), "utf8"), /ENOENT/, "nothing landed in main");
 }));
 
-test("#191 /subtask-interrupt merge whose save fails after an acknowledged stop and before forceMerge reports the merge unrecorded, not failed", async () => {
+test("#191 /subtask-interrupt merge whose save fails after an acknowledged stop and before forceMerge reports the confirmed stop and skipped merge", async () => {
   let controller: BackgroundExecutionController | undefined;
   let target: string | undefined;
   let injected = false;
@@ -343,14 +343,15 @@ test("#191 /subtask-interrupt merge whose save fails after an acknowledged stop 
     target = taskId;
     await h.slash(`${executionId} ${taskId} merge`);
     assert.equal(injected, true, "the save fault fired");
-    assert.equal(h.notices.at(-1)?.level, "error", "the command still fails in the UI");
+    assert.equal(h.notices.at(-1)?.level, "warning", "the stop was confirmed");
+    assert.match(h.notices.at(-1)!.message, /Durability warning: .*injected save failure after quiescence/);
     const entry = h.feedback().at(-1);
     const settled = assertUserFeedback(entry, { taskId, executionId, kind: "execute", mode: "interrupt_with_merge" });
     assert.match(settled, /Stop: acknowledged\./);
-    assert.match(settled, /Merge: no merge record exists for this request; it failed after the stop was acknowledged, so whether a merge was attempted is unknown and no landing is confirmed\. See the request error\./);
-    assert.match(settled, /Request error: injected save failure after quiescence/);
+    assert.match(settled, /Merge: no merge was attempted by this request\./);
+    assert.match(settled, /Durability warning: .*injected save failure after quiescence/);
     assert.doesNotMatch(settled, /mechanical merge failed|merge attempt was acknowledged|failed before it was recorded/);
-    assert.equal(entry!.message.details?.merge, "unrecorded");
+    assert.equal(entry!.message.details?.merge, "not_attempted");
     assert.equal(entry!.message.details?.stop, "acknowledged");
     const task = h.controller.inspect(executionId, taskId).tasks[0]!;
     assert.equal(task.commands.some((command) => command.action === "force_merge"), false, "forceMerge was never called");
@@ -441,6 +442,25 @@ test("#191 /subtask-interrupt with an unverified writer keeps the intent qualifi
   assert.match(settled, /Merge: no merge was attempted because the stop was not confirmed\./);
   assert.doesNotMatch(settled, /Stop: acknowledged|Writer quiesced/);
   assert.equal(h.feedback().at(-1)!.message.details?.stop, "unconfirmed");
+}));
+
+test("#823 an abort with unverified quiescence and a failed save never confirms a stop or attempts a merge", () => withHarness("unconfirmed-save", async (h) => {
+  const { executionId, taskId } = await startRunning(h, "unconfirmed stop");
+  const task = controllerInternals(h.controller).groups.get(executionId)!.tasks[0]!;
+  (h.controller as unknown as { unverifiedWriterAfterInterrupt: () => Promise<string> }).unverifiedWriterAfterInterrupt =
+    async () => "unknown writer";
+  h.controller.setFaultHooks({ save() {
+    if (task.interruptionMode === undefined && task.commands.at(-1)?.status === "failed") throw new Error("ENOSPC");
+  } });
+  try {
+    await h.slash(`${executionId} ${taskId} merge`);
+    assert.equal(h.notices.at(-1)?.level, "error");
+    assert.match(h.notices.at(-1)!.message, /stop unconfirmed.*Writer quiescence was not verified.*ENOSPC/);
+    assert.equal(h.feedback().at(-1)?.message.details?.stop, "unconfirmed");
+    assert.equal(task.commands.some((command) => command.action === "force_merge"), false);
+  } finally {
+    h.controller.setFaultHooks(undefined);
+  }
 }));
 
 test("#191 inplace /subtask-interrupt is failure-only and a rejected merge request reports that nothing was stopped", () => withHarness("inplace", { executorLines: IDLE_EXECUTOR }, async (h) => {

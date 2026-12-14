@@ -790,7 +790,12 @@ export class ExecutionToolManager {
           const originIsCurrent = this.commandOriginGuard(ctx);
           try {
             const value = await handler(args, ctx, originIsCurrent);
-            if (value !== undefined) await notifyUserCommand(ctx, this.input.notify, formatUserCommandResult(value), "info");
+            // #823: a call-local durability warning raises the notice to the
+            // host's warning level; it never turns the result into an error.
+            if (value !== undefined) {
+              const warned = (Array.isArray(value) ? value : [value]).some((entry) => durabilityWarningOf(entry) !== undefined);
+              await notifyUserCommand(ctx, this.input.notify, formatUserCommandResult(value), warned ? "warning" : "info");
+            }
           } catch (error) {
             await notifyUserCommand(ctx, this.input.notify, `review gate: /${name} failed: ${messageOf(error)}`, "error");
           }
@@ -883,7 +888,7 @@ export class ExecutionToolManager {
         }, { actionNoticeGate: gate.pending });
         const task = inspection.tasks.find((candidate) => candidate.taskId === taskId);
         const command = task?.commands.find((candidate) => candidate.instructionId === instructionId);
-        const notice = command && task ? formatHumanSteerNotice(inspection.executionId, task.taskId, command) : undefined;
+        const notice = command && task ? formatHumanSteerNotice(inspection.executionId, task.taskId, command, inspection.durabilityWarning) : undefined;
         if (notice && originIsCurrent()) {
           const outcome = await deliverSubtaskNotice(this.input.pi, notice);
           if (outcome === "unavailable") {
@@ -984,8 +989,13 @@ export class ExecutionToolManager {
     }
     if (target && target.kind === "execute" && mode === "interrupt_with_merge") send(formatUserInterruptRequestedFeedback(target));
     let requestError: string | undefined;
+    // #823: the controller's own returned inspection carries this call's
+    // call-local durability warning, which a fresh inspect would not. Re-inspect
+    // only when the request threw and returned nothing.
+    let returned: BackgroundInspection | undefined;
     try {
-      return await this.controller.interrupt({ executionId, taskId, mode, instructionId, actor: "user" });
+      returned = await this.controller.interrupt({ executionId, taskId, mode, instructionId, actor: "user" });
+      return returned;
     } catch (error) {
       requestError = messageOf(error);
       throw error;
@@ -994,7 +1004,7 @@ export class ExecutionToolManager {
         let settlement: ReturnType<typeof interruptSettlementOf>;
         try {
           settlement = interruptSettlementOf({
-            inspection: this.controller.inspect(target.executionId, taskId),
+            inspection: returned ?? this.controller.inspect(target.executionId, taskId),
             taskId,
             instructionId,
             mode,
@@ -1654,8 +1664,10 @@ export class ExecutionToolManager {
           const aggregates = (cleared.completionAggregates ?? [])
             .map((entry) => `Group aggregate for ${entry.executionId} / ${entry.taskId}:\n${entry.aggregate}`)
             .join("\n\n");
+          const markCleanWarning = durabilityWarningOf(cleared);
           return result(
             [
+              ...(markCleanWarning ? [formatDurabilityWarningLine(markCleanWarning)] : []),
               cleared.cleared
                 ? `Conflict gate cleared for ${cleared.paths.length} path(s); each landed task's group aggregate is included below instead of a separate completion notification.`
                 : "No workspace conflict gate is active.",
@@ -2213,13 +2225,17 @@ function backgroundResult(
     ? ` Scheduler at acceptance: ${scheduling.dispatchAssigned} task(s) assigned and starting, ${scheduling.dispatchPending} still pending dispatch; ${scheduling.activeWorkers}/${scheduling.configuredWorkerLimit} global workers and ${scheduling.activePoolLeases}/${scheduling.configuredPoolCapacity} executor-pool slots are occupied; ${scheduling.estimatedImmediatelyAvailableSlots} slot(s) appear immediately available. Assignment is not proof that executor startup has completed.`
     : "";
   const toolName = EXECUTION_TOOL_NAMES[action];
+  const durabilityWarning = durabilityWarningOf(inspection);
   let summary = action === "start" || action === "add"
     ? `${toolName} accepted: ${inspection.kind} group ${inspection.executionId} has ${active} active task(s).${startupDelay}${schedulingSummary} Queued state and stable task handles are included below. ${notificationContract}`
     : action === "force_merge"
       ? `${toolName}: execution ${inspection.executionId}, ${active} active task(s). Force-merge only reports a mechanical landing attempt; always inspect the main workspace manually because it does not prove the requested changes are present or correct.`
     : action === "interrupt" && inspection.tasks.some((task) => task.commands.some((command) => command.action === "interrupt" && command.mode === "interrupt_with_merge"))
-      ? `${toolName}: execution ${inspection.executionId}, ${active} active task(s). Interrupt-with-merge only attempted a mechanical checkpoint landing; always inspect the main workspace manually because this status does not prove the requested changes are present or correct.`
+      ? durabilityWarning
+        ? `${toolName}: execution ${inspection.executionId}, ${active} active task(s). Check the interrupt settlement below; always inspect the main workspace manually because this status does not prove the requested changes are present or correct.`
+        : `${toolName}: execution ${inspection.executionId}, ${active} active task(s). Interrupt-with-merge only attempted a mechanical checkpoint landing; always inspect the main workspace manually because this status does not prove the requested changes are present or correct.`
       : `${toolName}: ${inspection.kind} group ${inspection.executionId}, ${active} active task(s).`;
+  if (durabilityWarning) summary = `${formatDurabilityWarningLine(durabilityWarning)}\n${summary}`;
   // #805: a resumed task's outcome cannot be promised as a turn either.
   if (action === "continue" && deliveryUnavailable) summary += ` ${notificationContract}`;
   // #117: when the synchronous landing's completion wake was suppressed, its
@@ -2356,6 +2372,22 @@ function formatInspectionForModel(summary: string, inspection: BackgroundInspect
 
 function result(summary: string, details: unknown, isError: boolean): Record<string, unknown> {
   return { content: [{ type: "text", text: summary }], details, isError };
+}
+
+/**
+ * #823: the optional call-local `durabilityWarning` the controller attaches to
+ * an inspection or mark-clean result. Read structurally so presentation does
+ * not depend on the field's declaration; only a nonempty string counts.
+ */
+function durabilityWarningOf(value: unknown): string | undefined {
+  if (!isRecord(value)) return undefined;
+  const warning = value.durabilityWarning;
+  return typeof warning === "string" && warning.trim() ? warning.trim() : undefined;
+}
+
+/** #823: one prominent line carrying the warning text verbatim. */
+function formatDurabilityWarningLine(warning: string): string {
+  return `DURABILITY WARNING (this call): ${warning}`;
 }
 
 /**
@@ -3009,6 +3041,12 @@ function splitFirst(value: string): [string | undefined, string] {
 
 function formatUserCommandResult(value: unknown): string {
   const inspections = Array.isArray(value) ? value : [value];
+  // #823: call-local durability warnings lead the human result verbatim.
+  const prefix = inspections
+    .map(durabilityWarningOf)
+    .filter((warning): warning is string => warning !== undefined)
+    .map((warning) => `${formatDurabilityWarningLine(warning)}\n`)
+    .join("");
   const lines: string[] = [];
   for (const inspection of inspections) {
     if (!isRecord(inspection) || typeof inspection.executionId !== "string" || !Array.isArray(inspection.tasks)) continue;
@@ -3027,15 +3065,15 @@ function formatUserCommandResult(value: unknown): string {
       }
     }
   }
-  if (lines.length > 0) return `review gate subtasks:\n${lines.join("\n")}`;
-  return `review gate subtasks: ${JSON.stringify(value)}`;
+  if (lines.length > 0) return `${prefix}review gate subtasks:\n${lines.join("\n")}`;
+  return `${prefix}review gate subtasks: ${JSON.stringify(value)}`;
 }
 
 async function notifyUserCommand(
   ctx: unknown,
   fallback: ((message: string) => void | Promise<void>) | undefined,
   message: string,
-  level: "info" | "error",
+  level: "info" | "warning" | "error",
 ): Promise<void> {
   if (isRecord(ctx) && isRecord(ctx.ui) && typeof ctx.ui.notify === "function") {
     await ctx.ui.notify(message, level);

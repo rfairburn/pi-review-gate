@@ -62,6 +62,7 @@ import {
   EFFECT_GUARD_INSPECT_REVOKED,
   EFFECT_GUARD_MARK_CLEAN_REVOKED,
   EFFECT_GUARD_START_REVOKED,
+  type BackgroundExecutionController,
   type HostActivityCensus,
   type HostActivityCensusRead,
 } from "../src/execution/background-controller";
@@ -1659,6 +1660,59 @@ async function twoOwners(actions: SharedManagedToolAction[]) {
   };
   return { hostA, hostB, delegate: createNativeManagedToolDelegate({ resolveScope }) };
 }
+
+test("#823 native Pi and the managed MCP lane distinguish acknowledgement from a failed save", async () => {
+  const actions: SharedManagedToolAction[] = ["start", "steer"];
+  const host = await hostManager(actions);
+  const pi = await managedToolFixture();
+  try {
+    const lane = laneContext();
+    const delegate = createNativeManagedToolDelegate({ resolveScope: exactResolver(lane, host, actions).resolver });
+    for (const surface of ["Pi", "MCP"] as const) {
+      const manager = surface === "Pi" ? pi.manager : host.manager;
+      const executionId = surface === "Pi"
+        ? ((await pi.piExecute("SubtasksStart")("start", startArgs("parity"), undefined, undefined, {})).details as Record<string, string>).executionId!
+        : await host.startDirect("parity");
+      const { controller } = manager as unknown as { controller: OwnedController & Pick<BackgroundExecutionController, "setFaultHooks"> & { runtimes: Map<string, unknown> } };
+      const task = controller.groups.get(executionId)!.tasks[0]!;
+      const args = { executionId, taskId: task.taskId, instructions: "change course", instructionId: "steer-once" };
+      const invoke = () => surface === "Pi"
+        ? pi.piExecute("SubtasksSteer")("call", args, undefined, undefined, {})
+        : delegate.callTool(lane.context, { name: "SubtasksSteer", arguments: args });
+      let deliveries = 0;
+      // Synthetic transport only. No executor starts in these fixtures.
+      controller.runtimes.set(task.taskId, { control: {
+        capabilities: { steer: true, interrupt: false },
+        steer: async () => {
+          deliveries++;
+          return { status: "acknowledged", message: "accepted" };
+        },
+      } });
+      controller.setFaultHooks({ save() {
+        if (task.commands.at(-1)?.status === "acknowledged") throw new Error("ENOSPC writing execution.json");
+      } });
+      try {
+        const result = await invoke();
+        assert.equal(result?.isError, false, surface);
+        const text = (result?.content[0] as { text: string }).text;
+        assert.match(text.split("Task handles")[0]!, /delivered, not durably recorded.*Do not resend.*ENOSPC/, surface);
+        if (surface === "Pi") assert.match((result as { details: { durabilityWarning: string } }).details.durabilityWarning, /ENOSPC/);
+        assert.doesNotMatch(text, /SubtasksSteer failed/);
+        const duplicate = await invoke();
+        assert.equal(duplicate?.isError, false);
+        assert.match(JSON.stringify(duplicate?.content), /delivered, not durably recorded/);
+        assert.deepEqual(commandsOf(task, "steer"), ["acknowledged"]);
+        assert.equal(deliveries, 1);
+      } finally {
+        controller.runtimes.delete(task.taskId);
+        controller.setFaultHooks(undefined);
+      }
+    }
+  } finally {
+    await host.dispose();
+    await pi.dispose();
+  }
+});
 
 test("Steer through the lane commits synchronously after admission, reaches only its own owner, and finishes its save when the lane falls afterwards", async () => {
   const { hostA, hostB, delegate } = await twoOwners(["start", "inspect", "steer"]);

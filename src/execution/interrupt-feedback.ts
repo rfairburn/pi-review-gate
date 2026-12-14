@@ -74,6 +74,7 @@ export interface InterruptSettlement {
   evidence: string[];
   state: string;
   summary?: string;
+  durabilityWarning?: string;
   requestError?: string;
 }
 
@@ -166,6 +167,7 @@ export function interruptSettlementOf(input: {
     evidence,
     state: task.state,
     ...(task.summary ? { summary: task.summary } : {}),
+    ...(input.inspection.durabilityWarning ? { durabilityWarning: input.inspection.durabilityWarning } : {}),
     ...(input.requestError ? { requestError: input.requestError } : {}),
   };
 }
@@ -233,6 +235,7 @@ export function formatUserInterruptSettlementFeedback(settlement: InterruptSettl
     "Subtask interrupt result from the human /subtask-interrupt command (context only).",
     taskLine(settlement),
     USER_INTERRUPT_INTENT_LINE,
+    ...(settlement.durabilityWarning ? [clip(settlement.durabilityWarning, 500)] : []),
     ...settlementLines(settlement),
     `Current task state: ${settlement.state}.${outcome}`,
   ];

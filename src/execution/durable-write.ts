@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { link, open, mkdir, rename, unlink, type FileHandle } from "node:fs/promises";
+import { link, open, mkdir, rename, stat, unlink, type FileHandle } from "node:fs/promises";
 import { dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { syncDirectoryBestEffort } from "../file-publication";
 
 /**
@@ -114,6 +115,23 @@ async function runStage(
  */
 type StagedPublication = "replace" | "exclusive";
 
+/** Match the launcher's renameIntoPlaceWithContentionRetry without blocking
+ * the event loop. Retry only the commit of this already synced, closed temp. */
+async function replaceStaged(temporary: string, path: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await rename(temporary, path);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (process.platform !== "win32" || attempt >= 5
+        || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw error;
+      if ((await stat(path).catch(() => undefined))?.isDirectory()) throw error;
+      await delay(50);
+    }
+  }
+}
+
 /**
  * Atomically replace `path` with `body`, durably.
  * See the module documentation for the exact durability guarantees.
@@ -200,7 +218,7 @@ async function publishStaged(
       await unlink(temporary).catch(() => undefined);
       ownsTemp = false;
     } else {
-      await rename(temporary, path);
+      await replaceStaged(temporary, path);
       ownsTemp = false;
       await runStage("after_rename", path, hooks, "afterRename");
     }

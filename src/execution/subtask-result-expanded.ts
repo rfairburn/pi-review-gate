@@ -352,7 +352,12 @@ export const renderSubtaskResultExpanded: SubtaskExpandedResultRenderer = (value
     lines.add(summary);
     lines.add("No expandable Subtasks details were returned; only the returned summary is shown.", "muted");
   }
-  return expandedComponent(lines.build(), theme);
+  const built = lines.build();
+  const warning = details.durabilityWarning;
+  if (typeof warning === "string" && warning.trim()) {
+    built.splice(1, 0, { text: `⚠ Durability warning (this call): ${displayRecord(warning)}`, color: "warning", bold: true });
+  }
+  return expandedComponent(built, theme);
 };
 
 function argsOf(context: unknown): Record<string, any> | undefined {
@@ -1359,7 +1364,11 @@ function renderForceMerge(lines: LineBuilder, details: Record<string, any>, args
     lines.add("Result: landed");
     lines.add("Manual workspace inspection is still required; a mechanical landing never proves the requested changes are present or correct.", "muted");
   } else if (state && !isActiveTaskState(state as BackgroundTaskState)) {
-    lines.add(`Result: ${state} (landing attempt did not complete)`, "warning");
+    // #823: the call-local durability warning, when present, states what was
+    // attempted; never contradict it with an attempt claim of our own.
+    lines.add(typeof details.durabilityWarning === "string" && details.durabilityWarning.trim()
+      ? `Result: ${state} (see the durability warning above)`
+      : `Result: ${state} (landing attempt did not complete)`, "warning");
     lines.add("Manual workspace inspection is still required; a mechanical landing never proves the requested changes are present or correct.", "muted");
   } else if (state) {
     lines.add(`Result: in progress (state ${state})`, "warning");

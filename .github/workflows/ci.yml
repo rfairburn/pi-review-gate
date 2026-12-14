@@ -696,14 +696,42 @@ jobs:
       - name: Windows private wave capture mode smoke (Node 24)
         run: >-
           node --test --test-name-pattern="native Windows wave"
-          dist-test/tests/wave-repository.test.js
           dist-test/tests/wave-landing.test.js
+      # #833: the capture-record default-mode case sets a real child process
+      # umask and compares the published record and the wave root against
+      # independent plain writeFile and mkdtemp observations; on native Windows
+      # it verifies the exact record and wave-root modes against those real
+      # same-volume references instead of asserting numeric Unix umask
+      # semantics, so it must run on the native runner too. This step selects
+      # exactly the two titles declared for this file in
+      # .github/windows-test-coverage.json; the file's other cases stay in the
+      # Linux full suite.
+      - name: Windows private wave capture record default mode under process umask (Node 24)
+        run: >-
+          node --test --test-name-pattern="native Windows wave"
+          --test-name-pattern="^capture \u2014 the capture record keeps the plain-writeFile default mode under the process umask$"
+          dist-test/tests/wave-repository.test.js
       - name: Windows CRLF subtask landing and conflict gate regressions
         run: node --test dist-test/tests/landing-line-endings.test.js
       - name: Windows CRLF landing retry with installed attributes
         run: node --test --test-name-pattern="landing retries recognize CRLF copies of already-installed attributes" dist-test/tests/conflict-materialization.test.js
       - name: Windows prompt-process termination tests (Node 24)
         run: node --test dist-test/tests/process-telemetry.test.js
+      # #833: the mode-change fixture now stages its executable-bit delta
+      # through `git update-index --chmod=+x` in the worker's disposable
+      # index on Windows, which candidate normalization's `git add .`
+      # preserves into the written tree, so the exact anchored title runs
+      # natively. This dedicated scratch-wrapped step is that title's new
+      # home; the shared native-wave smoke step above is unchanged, and
+      # these two patterns are exactly the second invocation declared for
+      # this file in .github/windows-test-coverage.json.
+      - name: Windows wave-landing mode change action fixture (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="native Windows wave"
+          --test-name-pattern="^wave-landing \u2014 mode change action$"
+          dist-test/tests/wave-landing.test.js
       # #971: a Pi RPC correction turn whose replacement settlement races the
       # adapter's own get_state probe. These are real-process adapter cases (the
       # fake Pi child runs through the host Node executable), so they run on the

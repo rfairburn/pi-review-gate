@@ -313,9 +313,17 @@ test("wave-landing — mode change action", async () => {
       artifactDir,
     });
 
-    // Create a worker that makes the script executable.
+    // Create a worker that makes the script executable. On Windows the
+    // checkout runs with core.fileMode=false and NTFS has no executable bit,
+    // so a filesystem chmod leaves no Git delta at all; stage the mode change
+    // explicitly in the worker's disposable index instead. Candidate
+    // normalization's `git add .` preserves the staged 100755 entry.
     const worker = await createWorkerWorktree(capture, "task-mode");
-    await chmod(join(worker.worktreeRoot, "script.sh"), 0o755);
+    if (process.platform === "win32") {
+      await git(["update-index", "--chmod=+x", "--", "script.sh"], worker.worktreeRoot);
+    } else {
+      await chmod(join(worker.worktreeRoot, "script.sh"), 0o755);
+    }
     const candidate = await normalizeCandidate(capture, worker.worktreeRoot, "task-mode", "Make executable");
     await pinCommit(capture, candidate.commitSha, { type: "worker", taskId: "task-mode" });
 
@@ -333,6 +341,8 @@ test("wave-landing — mode change action", async () => {
     assert.equal(path.action, "apply");
     assert.equal(path.base!.mode, "100644");
     assert.equal(path.result!.mode, "100755");
+    // Only the executable bit differs: base and result share one content blob.
+    assert.equal(path.result!.blobId, path.base!.blobId);
   } finally {
     await rm(artifactDir, { recursive: true, force: true });
   }

@@ -15,6 +15,831 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.394]
+
+- Make `/subtasks-view` status rows truthful about review and keep the fixed
+  subtask and background shell rows from moving under you.
+
+  After **SubtasksContinue**, a renewed review now shows `[reviewing]` with
+  that cycle's own reviewers, and the row shows no reviewer segment while
+  the executor works. Continuation progress updates the task's review
+  status through the same projection as wave progress, and the record is
+  scoped to the task generation it was written in, so an earlier cycle's
+  reviewers are never republished as current.
+
+  - The reviewer segment shows only when its phase matches the live state
+    (`reviewing` with `reviewing`/`confirming`, `running` with
+    `correcting`/`confirming`, landing states with `accepted`), so
+    `[running]` no longer pairs with a stale `(reviewing)`.
+  - The command receipt (`continue delivered`, `steer queued`) stays a
+    separate trailing segment. Older persisted review records still load,
+    and full history remains available through **SubtasksInspect**.
+  - Active subtask rows, expanded and compact, are listed oldest first by
+    creation time with ties broken by task ID, so progress, command
+    receipts and phase changes no longer reorder them. The omitted-row
+    count, the CRITICAL conflict line and the recent-activity feed order
+    are unchanged.
+  - In the interactive TUI, the subtask and background shell widgets mount
+    once and update in place, so they no longer swap positions below the
+    editor, and their `⟳` status lines start at the same column. Non-TUI
+    (RPC) hosts keep receiving plain line widgets.
+
+- Report a completed `SessionSend` write to a Claude Code peer's inbox as
+  delivered instead of as an unknown outcome. The sender now sees exactly
+  "The message was delivered to Claude's inbox." with the new result
+  `claude_inbox_delivered`, so a finished write no longer suggests a
+  duplicate resend.
+
+  The result reports inbox delivery, not that Claude read or acted on the
+  message. An inbox write that may not have completed still reports
+  `unknown`. Refusals, unavailable destinations, and other providers are
+  unchanged. A peer host that predates the new result reports `unknown` in
+  its place.
+
+- Search saved conversations' message text in fixed-size windows instead of
+  lowercasing and whitespace-normalizing a whole copy of every transcript on
+  each keystroke. Results, tiers, and ordering are unchanged. Typing in the
+  Saved picker no longer briefly doubles the memory held by large
+  transcripts.
+
+  Under CPU load those whole-text copies outlived garbage-collection cycles
+  and pushed the bounded-heap Saved search test past its 176 MB heap with
+  `SIGABRT`. The test keeps that bound and its full `n`, `l`, `b`, phrase
+  sequence, and now measures a lower peak. New tests compare the windowed
+  matcher with the whole-text form across window boundaries, long whitespace
+  runs, surrogate pairs, and expanding lowercase characters. Text containing
+  a Greek capital sigma (U+03A3) still uses the whole-text form, because its
+  lowercase depends on context.
+
+  Test-only: the Claude transcript-gap test now checks that the summary row
+  produced Ready before it replaces the transcript. The earlier check also
+  counted the question pause as idle, and that let a pre-#878 version fail
+  intermittently with `busy` true.
+
+- Keep native launch and review checkpoint evidence when preservation is
+  requested. The POSIX source-launcher and row-lifecycle tests now account for
+  partial writes and wait for the outer PTY if driver setup fails. The managed
+  generation and session-host entrypoint tests restore permissions and report
+  cleanup refusals even when run directly.
+
+- Retry brief Windows file contention when replacing subtask state. If a
+  steer was acknowledged or another action committed but saving its outcome
+  failed, report the effect and a durability warning so callers don't repeat it.
+
+- Defer automatic Claude Code and Codex Stop reviews while the conversation's
+  managed subtasks are active. The first eligible Stop after all background
+  work settles reviews the accumulated changes against the original baseline.
+
+- Classify the Darwin Claude inbox sender on real Windows. The sender's send
+  gate requires the host's actual POSIX process.getuid even when the injected
+  platform seam makes the rule match darwin, so the five send/re-proof cases
+  now skip on win32 with that stated reason and every POSIX assertion in them
+  stays in force unchanged on Linux; the platform-split, proof-minting, and
+  capability platform-refusal cases stay active on Windows, and the refusal
+  case additionally asserts the real host's missing process.getuid refuses a
+  Darwin capability under a matching rule with zero proof and zero connect.
+  Windows CI runs the whole file under the matching triage-a manifest entry.
+
+- Pin host-native serialized paths in the entrypoint, completion-guidance,
+  and lifecycle-parity fixtures. The sidecar quarantine assertions still
+  check the raw JSON key and encoded bytes as a literal
+  `"cwd":${JSON.stringify(dir)}` substring, and the uncertain-transmission
+  notice still requires the native `node:path` separator around `reviews`
+  and `0001` beside `inspect `. The completion prompt now asserts the
+  serialized skill path with `includes(JSON.stringify(installed))` while
+  keeping the raw resolver equality, and the twin `maskTwin` masks now
+  serialize the expected workspace and `tmpdir()` plus `node:path` `sep`
+  prefix with `JSON.stringify(...).slice(1, -1)` before matching the
+  already JSON-stringified payload, keeping the same basename class,
+  handle, and digit masking and comparison scope. This pins
+  Windows-escaped path bytes without normalizing observed paths or
+  widening separator classes; the payload, refusal, durability, restart,
+  deduplication, failure, and POSIX permission assertions are unchanged.
+  The malformed-sidecar restore fixture now pads its three synthetic path
+  segments with `repeat(22)` instead of `repeat(50)` because, with the
+  longer padding, the test process was observed to abort in a native
+  `execution_async_id` assertion on some hosts; this host-neutral padding
+  still leaves the sidecar path past the 160-character notice bound on
+  every host including a short POSIX `/tmp`, and every segment count,
+  truncation, sentinel, and sidecar-byte preservation assertion is
+  unchanged.
+
+- Settle the two stale `detach` origin human-notice fixtures before their
+  harness removes the fixture root. Both failed with `EBUSY` on both Windows
+  pins: the observed mid-test `manager.detach()` leaves one executor runtime
+  pending — the removal is attempted while that runtime is still unsettled,
+  before its executor has even spawned — and no evidence identifies which OS
+  handle pins the directory, so none is claimed. The harness now captures
+  only the owned runtime promises through the existing test-only private
+  `runtimes` seam immediately before the explicit detach, and close — after
+  releasing the hold and running the normal manager shutdown and detach —
+  bounded-awaits every captured promise with the shared `awaitBounded`
+  helper under a finite 8-second deadline before removing the root.
+  Rejections and timeouts propagate, and an unsettled runtime retains the
+  root instead of forcing removal. The stale-notice timing, the wrapped
+  start gate, the exact detach point before finish, and every assertion are
+  unchanged; no product code changed.
+- Note the related readiness boundary in the overlapping-launch-gate steer
+  fixture, the third reproduced cleanup failure in the same file. Its native
+  Windows baseline hit `EBUSY` root removal on Node 26 because shutdown
+  interrupted the initial Git work before the fake executor started, so no
+  runtime was tracked to settle. After all causal-ordering assertions, at
+  the end of the successful try and before close releases the hold, the
+  test now waits for the executor's real `ready` marker, exactly like the
+  next test. The isolated diagnostic showed this lets the actual executor
+  launch and settle before a successful removal on both pins; no exact OS
+  lock holder is claimed. The causal timing, `finally` cleanup, and every
+  assertion are unchanged, and every other case is untouched.
+
+- Make the `#191` interrupt-feedback fixtures work on native Windows: the
+  fake executor now starts through Node itself, and the one case that
+  asserts exact landed bytes keeps them.
+
+  `tests/subtask-interrupt-feedback.test.ts` named its fake `run-as-binary`
+  executor script directly as the agent command. Windows refuses to start a
+  plain `.cjs` file, so every case that waits for the executor's first write
+  hit its setup deadline. The agent now runs `process.execPath` with
+  `execution.args` naming the script, matching the established background
+  controller fixtures; the protocol, real child processes, cancellation
+  acknowledgements, and every assertion and deadline are unchanged.
+
+  The `merge-landed` case, which asserts the exact bytes a landing wrote,
+  now creates its scratch repository through the existing executor-fixture
+  helper whose repository-local `core.autocrlf=false` supersedes an ambient
+  host `core.autocrlf=true`, so the merged worker draft keeps its LF bytes
+  instead of the host's CRLF checkout form. The opt-in is a harness option,
+  so every other case keeps the shared repository setup unchanged.
+
+- Pin literal LF bytes in three disposable Git fixtures — the accepted
+  continuation handoff, landing-conflict-contract `makeRepo` (D1 text
+  conflict), and the wave end-to-end dirty Git source case — by setting
+  `core.autocrlf=false` locally right after `git init`. An ambient
+  Windows `core.autocrlf=true` could rewrite checked-out bytes to CRLF
+  and break the exact-LF, conflict, and restoration assertions.
+
+- Prove two more saved-session directory-alias cases on a real Windows
+  runner. The SDK-loader case that refuses a public entry escaping through
+  an intermediate directory symlink, and the scoped-catalog case that
+  plants a symlinked sessions root for its bounded early-return issue,
+  now plant their link through this file's existing `plantDirectoryLink`
+  helper: a symlink on POSIX hosts, and on Windows a real absolute-target
+  junction, where unprivileged default symlink creation reproducibly
+  fails. Each planted link is verified before the case reads the tree —
+  lstat reports the symlink identity the refusal paths observe, and the
+  link's realpath equals the real existing absolute target's realpath —
+  so the escape refusal before any external module is evaluated, the
+  never-written marker, the scoped bounded issue, the scoped-revision
+  accounting, the default/supersede invariants, and teardown all run
+  natively on Windows while every case keeps its original POSIX
+  behavior. The Windows saved-session directory-link CI step and its
+  coverage manifest now select exactly these six titles.
+
+- Match serialized paths in wake and completion prompt assertions. The
+  completion-guidance case in `entrypoint-deferred-discovery` searched
+  the JSON-serialized `before_agent_start` prompt for the raw skill
+  path, but production embeds the path as `JSON.stringify(skillPath)`
+  and the test's prompt helper serializes the hook results with
+  `JSON.stringify` again, so a Windows path's single backslashes are
+  doubled twice and the raw path never appears as a substring there.
+  All three positive prompt checks now assert the exact JSON-encoded
+  quoted path, `JSON.stringify(JSON.stringify(skillPath)).slice(1, -1)`.
+  The wake failure diagnostics case in
+  `background-controller-notifications` searched the whole failure
+  message for the raw durable-bundle wave root, but that path only
+  appears inside the JSON-serialized recovery diagnostic, where each
+  backslash is escaped, so the check now asserts
+  `JSON.stringify(join(scenario.root, "wave-root"))` against the
+  serialized `diagnosticJson`. Both assertions now match the quoted
+  path byte-for-byte on POSIX and Windows alike. Every size bound,
+  privacy exclusion, negative, availability, and toggle assertion is
+  unchanged, the files add no platform branch, no production behavior
+  changes, and no CI or manifest edit is required.
+
+- Prove native ApplyPatch file-mode preservation and the exact
+  directory-cleanup failure path on Windows runners. The mode case keeps
+  its chmod(0600), pins the mode the host actually reports for the
+  regular file before the update (0666 on Windows, where chmod is
+  advisory for a writable file; 0600 on POSIX), and then requires the
+  update to leave that observed mode unchanged; no ACL or Unix-privacy
+  claim is made. The directory-cleanup case matches the injected rmdir
+  failure's exact reported substring, naming the created directory
+  through join(dir, 'sub', 'dir') with host separators on Windows, while
+  POSIX keeps its slash-path regex; the slash operation path and every
+  applied, failed, and not-attempted accounting assertion are unchanged,
+  and neither case adds a skip. Windows CI schedules exactly these two
+  titles declared in .github/windows-test-coverage.json; the rest of the
+  file stays in the Linux full suite.
+
+- Prove nine Windows fixtures natively: seven artifact-alias and
+  quarantine fixtures and two staging-refusal fixtures. Six directory
+  aliases across the prepared-generation owning-chain, subtask-evidence
+  artifact-root, and bundle-cleanup substitution fixtures now plant their
+  absolute real-directory targets with the shared directory-link helper —
+  a real junction on Windows, where unprivileged default directory symlink
+  creation reproducibly fails EPERM, and the unchanged ordinary symlink
+  elsewhere — each verified through lstat symbolic-link identity and exact
+  realpath to its target before the case proceeds, so the fail-closed
+  refusals, quarantines, and revalidations are observed through genuine
+  directory links while every original POSIX assertion, refusal, shutdown,
+  and cleanup stays unchanged; the shared rename quarantine warning is now
+  matched as the exact JSON-encoded expected path inside the serialized
+  warning, so a native Windows path's escaped backslashes cannot erase the
+  refusal evidence. The displaced-arm checkpoint case renames the owned
+  arm aside and plants a genuine directory link at its path the same way,
+  receipting the unowned replacement synchronously right after planting,
+  so staging still refuses before any temporary record, the outside target
+  stays empty, and the replacement survives the ownership refusal and
+  cleanup in both preserve modes. The prepared-input metadata guards plant
+  their retargeted `dist/src` alias the same way and keep both real
+  `chmodSync` calls: on Windows, where files carry no execute bits, each
+  attempt keeps the source at zero execute bits before and after, the
+  staged file at zero execute bits, and the preparation current on the
+  unchanged prepared root, while POSIX keeps its `prepared` transitions
+  and exact `0o111` checks; the same-size rewrite, replaced-root identity,
+  and retarget refusals are unchanged. Windows CI schedules all nine
+  titles through exact anchored coverage filters.
+
+- Prove candidate-copy read-only preservation and real destination
+  replacement on Windows runners. The Unicode-permission and collision
+  cases make the fixture genuinely read-only and assert the copied and
+  refused leaves carry the actual 0444 mode observed on the pre-copy
+  source and pre-existing destination; POSIX keeps its exact 0751 and
+  0600 assertions, and no ACL claim is made. The replaced-ancestor
+  case swaps inside the write on POSIX; on Windows, where renaming a
+  directory is refused while a handle inside it is open, the swap
+  fires only after the copier's own close of the written descriptor,
+  before the next ancestor verification. Windows CI binds five titles.
+
+- Schedule two Windows checkpoint refusal fixtures natively so their
+  Windows-only branches run where they were observed. The genuine
+  no-review artifact-sync failure in
+  `tests/review-checkpoint-abort-recovery.test.ts` plants a regular file
+  at the bundle path, and native Windows reports the concurrent
+  `manifest.json` and `REVIEW.md` opens below that file as `ENOENT`
+  rather than `ENOTDIR`, either open rejecting first: the case now
+  requires code `ENOENT`, syscall `open`, and a path exactly equal to
+  one of those two `join(bundlePath, leaf)` values below that file, and
+  proves the fixture keeps its exact bytes, so an unrelated missing path
+  cannot pass. POSIX keeps its original `ENOTDIR`/`EEXIST` match. The
+  #875 `.git`-file retarget case in
+  `tests/review-checkpoint-fresh-transition-classifier.test.ts` copies the
+  outside gitdir with `node:fs/promises` `cp` recursive (preserved
+  timestamps, verbatim symlinks) where the external `cp -a` was missing
+  natively, and rewrites the marker in place through an `r+` handle —
+  truncate, write, close — where the plain truncating write to it was
+  refused natively. Its same marker inode, two opens, exact replacement
+  bytes including the newline, changed-during-verification refusal, and
+  intact owner record are asserted on Windows too, and every POSIX
+  command and refusal is unchanged. Windows CI selects exactly these
+  titles through `.github/workflows/ci.yml` and
+  `.github/windows-test-coverage.json`; no production code changed.
+
+- Run three Claude eligibility and outcome controls natively on Windows.
+  The Linux and macOS ineligible controls configured their wrapper with
+  the host's absolute path, which the simulated POSIX launch platforms
+  refuse as a backslash spelling, so on a Windows host the wrapper now
+  carries the bare command `claude` and the launch environment's isolated
+  PATH bin still resolves it to that very same fixture file — the
+  same-file wrapper-target control is unchanged. In the macOS ineligible
+  control the real executable stands directly at `bin/claude` instead of
+  the default-layout symlink an unprivileged Windows account cannot
+  create, because no case there asserts the link identity and no eligible
+  macOS launch probes; in the Darwin outcomes control the same versioned
+  real file is created and passed by realpath, with no unconsumed
+  `bin/claude` symlink, and the versioned-file setup is factored into one
+  narrow helper the POSIX layout keeps using. Every decline, exact
+  identity and deadline bound, malicious-outcome, and zero-call assertion
+  is unchanged, POSIX layouts are preserved exactly, and nothing skips.
+  Windows CI schedules exactly the three titles declared in
+  .github/windows-test-coverage.json; the prepared macOS default exact
+  file-symlink case and the mixed Linux MCP case stay in the Linux full
+  suite, where their real symlink and relay prerequisites hold.
+
+- Fix the Claude daemon-attach resolver fixtures on Windows. The resolver
+  admits only POSIX absolute paths, so the fourteen cases handing it a
+  real scratch config directory failed invalid-request there. The fixture
+  now spells that same real directory drive-less and slash-separated,
+  proves it is the same directory by exact path.resolve and bigint
+  device/inode identity before use, and refuses otherwise; fixture writes
+  and cleanup keep the native path, and every deadline and expected
+  outcome is unchanged. Windows CI runs exactly these fifteen titles;
+  the resolver stays POSIX-only.
+
+- Run the fresh-session reviewer case's fake Codex CLI as a real child on
+  Windows. The case configured `fake-codex.mjs` as the command, which never
+  runs natively: Windows cannot exec a shebang script, and `process.execPath`
+  with the config args fails because Codex puts `exec` first. On win32 the
+  case now configures a sibling `fake-codex.cmd` shim — `wx`-written CRLF
+  `@echo off`, `setlocal DisableDelayedExpansion`,
+  `"%PRG_TEST_REVIEWER_NODE%" "%~dp0fake-codex.mjs" %*` — and sets
+  `PRG_TEST_REVIEWER_NODE: process.execPath` in that one external agent's
+  `env`; no PATH or global environment changes. POSIX keeps the executable
+  script path. Every argv, stdin, two-fresh-session, stable-bundle,
+  telemetry, review-outcome, cleanup, and deadline check is unchanged, and
+  Windows CI selects exactly this title.
+
+- Run the two real-launch Codex research executor fixtures as real Windows
+  children. Both cases keep the owned shebang `.cjs` app-server fixture as
+  the adapter command, and the adapter still runs its sandbox-argument guard
+  first; because native Windows cannot exec that shebang directly, only
+  these two tests install a win32-only seam on the shared
+  `node:child_process` exports (the existing #231 precedent). The seam
+  matches only the exact fixture command, verifies the guarded argv at real
+  child dispatch — `["app-server", "--listen", "stdio://"]`, or
+  `["-c", "model_reasoning_effort=\"high\"", ...]` ahead of it — relaunches
+  that one fixture through the host Node executable with the original
+  options, forwards every other launch unchanged, and is restored even when
+  the run fails, with exactly one launch observed. Every JSON-RPC wire,
+  steering, sandbox, catalog, and refusal assertion is unchanged; no child
+  is faked and no case is skipped. Windows CI adds one separate anchored
+  step carrying the four exact controls — the two real launches plus the
+  two pre-launch refusal cases (sandbox-bypass arguments and the missing
+  authoritative tool allowlist) — while preserving the existing #971
+  selection, as every invocation of this file must cover its required
+  native cases; the manifest declares the matching invocation.
+
+- Run background-controller executor fixture scripts through the Node
+  executable with the script as a direct argument instead of launching
+  the .cjs file as a binary, which Windows does not run: six controller
+  fixtures previously timed out in their marker file waits. Three
+  force-merge cases and the model-less widget identity case also seed
+  their fixture repository with line-ending conversion disabled so the
+  landed bytes they assert stay exactly LF.
+
+- Run the controller sibling and registered-tool test executors through
+  host Node, so eight background-controller feedback cases no longer time
+  out on native Windows.
+
+  The `dedupe-sibling` harness in
+  `background-controller-notifications.test.ts` and the `tools` harness in
+  `background-controller-subtask-commands.test.ts` launched their `.cjs`
+  executor script directly, and a shebang script is not directly
+  executable on native Windows, so the spawn failed with `EFTYPE` and no
+  executor turn ever ran. Both now pass that same script to
+  `process.execPath`, so the three #117 registered-tool results and the
+  two #117 plus three #160 armed-watch cases actually launch their
+  executor instead of waiting on a marker that could never land.
+  Test-only; no production code changed.
+
+- Run three batched line-ending probe cases on native Windows. Fix the
+  never-written case's fixture paths for Git for Windows: the two trace2
+  basenames and the fsmonitor hook's quoted touch target now use Git
+  slash spelling, with nothing about Git's own output changed. Give the
+  two instrumentGit cases a Windows Git spawn recorder for the `which`
+  and `/bin/sh` shim they cannot use: a scoped, Git-only replacement of
+  the CommonJS node:child_process `spawn` property logs each real
+  command line in the shim's byte format, mutates the worktree or index
+  through a typed callback in the probe's real cwd just before the exact
+  `ls-files -s -z --eol` probe, forwards a delayed `rev-parse` after its
+  sleep through a real host Node child that exits with real Git's
+  status, and restores the property on stop and teardown. The POSIX
+  shim, both cases' timings, argv, ordering, and assertions are
+  unchanged. Windows CI schedules exactly the three proven titles
+  declared in .github/windows-test-coverage.json; the deeply nested
+  chunking case stays unscheduled because Git for Windows warns Filename
+  too long on its 100-level fixture, a separately deferred issue.
+
+- Run the whole field-editor suite natively on Windows. Four cases could
+  not: two created fixture directories whose names hold a literal double
+  quote pair, which Windows forbids, so they failed in `mkdirSync` before
+  any completion; the leading-slash routing case only reaches a leading
+  slash through a POSIX fixture path, and the tilde case rooted at `HOME`,
+  which `os.homedir()` ignores on Windows. On Windows the two quoted
+  fixture names now carry the same quote pair as apostrophes while POSIX
+  keeps the exact double-quoted names, and every label, the provider's
+  generated outer double-quote pair, the completed disk path with its
+  inner pair, the completion provenance, and the typed double-quoted
+  values (including the submitted value) stay asserted unchanged on both
+  platforms. The absolute case first asserts the ordinary drive-rooted
+  native fixture path and an exact `path.resolve` round trip, then drives
+  completion from that same prefix's rooted slash spelling on the current
+  drive — never a drive or filesystem root query. The tilde case scopes
+  `USERPROFILE` beside `HOME` to the fixture home and restores both
+  variables' exact values and presence even if field construction or
+  disposal throws, so the real user home is never consulted. All 23 cases
+  now run as one dedicated Windows shell CI step, and the coverage
+  manifest classifies the file with that full-file invocation. No
+  production behavior changes.
+
+- Fix five Windows-only false negatives in the #833 fresh-checkpoint
+  controls: the `git rev-parse --show-toplevel` checks in
+  `tests/review-checkpoint-fresh-transition-classifier.test.ts` and
+  `tests/background-controller-fresh-dispatch-checkpoint-transition.test.ts`
+  compared Git for Windows' slash spelling to the native backslash
+  `await realpath(root)`. Each expected side is now
+  `(await realpath(root)).split(sep).join("/")`, while the actual
+  stays the raw trimmed Git result under strict equality. On POSIX
+  `sep` is `/`, so the expected value and literal backslashes are
+  unchanged. Refusal logic, cleanup, deadlines and every other
+  control are untouched; no production code changed.
+
+- Fix three GitRead test fixtures on Windows. Store colon-named paths as
+  Git objects so searches exercise the literal names rather than NTFS
+  alternate data streams. Compare the expected repository root using Git's
+  forward slashes without changing the returned path. Have the external
+  diff driver write a relative marker so shell parsing cannot strip Windows
+  separators. The Windows CI job now runs the colon-path search case.
+
+- Strengthen the real session-instance launch and owned-shutdown cases in
+  session-host-instances.test.ts and run all five natively on the Windows CI
+  runner under exact-title filters. The two launch cases assert the complete
+  platform-native launch descriptor instead of a sliced prefix: Windows runs
+  the canonical Pi CLI through the host Node executable with the CLI first,
+  POSIX execs the canonical CLI directly, and both carry exactly the reporter
+  and gate extension pairs followed by the exact model tail (or no tail). The
+  three lifecycle cases assert the same bounded shutdown ladder with no PTY
+  signal on Windows: a well-behaved child settles on its own exit event during
+  its own registration's graceful request with zero kill calls, an
+  unresponsive child is forced exactly once by the owned handle's
+  zero-argument kill() and confirms its exit only after that call, and a child
+  that never settles keeps its profile admission and stays in the reported
+  remaining ids. The fake PTY now records the real argument of every kill()
+  call, so a Windows run can never be reported as a POSIX SIGTERM/SIGKILL
+  sequence; those POSIX sequences stay asserted by the Linux full suite. Test
+  and CI coverage only; no product change.
+
+- Run four more `session-host-native-cli-instances.test.ts` cases and
+  four `session-host-native-codex-owned-manager.test.ts` cases natively
+  on Windows CI. Every pinned case keeps its exact title, its POSIX
+  signals, results, deadlines, status reporting, privacy, and row
+  ownership unchanged; each adds only a real-`process.platform` branch
+  that asserts what the same manager code genuinely does on a Windows
+  owned PTY handle, where grace has no signal at all.
+- CLI: the three-backends case now asserts the host-native Pi argv
+  natively — Windows the exact `process.execPath` file with the exact
+  `harness.piExecutable` prefix plus both `--extension` path pairs,
+  POSIX the unchanged direct-CLI descriptor — beside native rows that
+  own no status registration, which the case never fakes.
+- CLI: the settlement and provider-failure cases prove the same
+  bounded owned stop ladder with no PTY signal on Windows. After the
+  unconfirmed-stop refusal, a confirmed stop, and a manager shutdown
+  with a pending provider or a live sibling, the case invokes the
+  operation, proves the child still live with zero kill calls, and
+  delivers the child's own `emitExit(15)` inside the grace window as
+  the causal stop evidence — no sleep, and the pending-provider
+  timeout stays. The hung row gets exactly one zero-argument `kill()`
+  and stays live until its late explicit exit; graceful rows assert
+  no kill before or after. The fake PTY now records each `kill()`
+  call's real argument count, so a Windows run can never claim a
+  POSIX SIGTERM/SIGKILL sequence it did not send.
+- CLI: the #919 leaves-a-regular-file case gains a Windows exception
+  for the under-file spelling. The Windows kernel reports
+  `statSync(join(file, "under"))` as `ENOENT`, not POSIX `ENOTDIR`, so
+  the exact-ENOENT preflight in `isWorkspaceDirectoryMissing` answers
+  positively and `refuseMissingWorkspace: true` yields the typed
+  `isMissingWorkspaceRefusal` with the same timeout and an unchanged
+  roster instead of the ordinary error row; the case asserts the
+  exact stat code, then the typed refusal for Pi, Claude, and Codex,
+  then the original ordinary error-row assertion for that same path
+  with the control explicitly false. The regular file, the
+  inaccessible path, every POSIX case, and the exact row count, bytes,
+  and zero provider calls/children are unchanged.
+- Codex: the four owned-backend stop cases await the existing lease
+  stop request exactly once, prove the TUI still live with zero kill
+  calls during Windows grace, and settle it with its own `emitExit(0)`
+  inside grace, preserving independent backend settlement and force
+  history. The SIGTERM-only and fencing cases invoke shutdown first,
+  prove live-and-no-kill after one `setImmediate`, and then exit the
+  first graceful PTY (SIGTERM-only) or both PTYs (fencing) — so the
+  only force evidence left is the backend's own report and one row's
+  backend force attempt never taints a sibling. The existing
+  `exitsOnForcedHandleCall` is armed only on the deliberately forced
+  PTY, and the forced escalation is asserted by actual argument counts
+  `[0]`, never by a synthetic `SIGHUP` signal name.
+- Windows CI selects exactly these eight titles with exact anchored
+  patterns — the four CLI titles extend the existing
+  `session-host-native-cli-instances.test.js` step and the four Codex
+  titles run in one new step — and the coverage manifest declares the
+  same titles and patterns; the existing CLI titles, both files'
+  classifications, and all other selections are untouched. No product
+  code changed.
+
+- Run the `session-host-launch.test.ts` unresponsive-wrapper probe and
+  caller-path refusal cases natively in one dedicated Windows CI step:
+  the wrapper uses `nodeEntryShebang` and the host PATH `delimiter`, and
+  the missing Pi path asserts the exact Windows readable-file refusal;
+  POSIX assertions are unchanged. The manifest drops the file's
+  `nativeCases`, which would otherwise bind to both disjoint steps.
+
+- Run six more inline Pi launch probe fixtures in
+  `session-host-launch.test.ts` natively on Windows CI, in the same
+  filtered version-probe step as the four already scheduled. They wrote
+  their fake pi shebang inline as `#!` plus the raw `process.execPath`,
+  which the positive Node-entry gate rejects on Windows (a
+  backslash-bearing path is never the bare `node` basename), and they
+  joined the fixture directory onto `PATH` with a literal `:`, so the
+  PATH lookup skipped the fixture and fell through to an ambient npm
+  `pi`. Each fixture now carries the shared `nodeEntryShebang` marker
+  and prepends its directory with the `node:path` `delimiter`, exactly
+  like the four probe cases scheduled before them. The explicit-path
+  command-string refusal now asserts the platform's exact production
+  wording: POSIX expects `not an executable regular file` and Windows
+  expects `not a readable regular file`, without broadening the match.
+  The PATH tails, real host-Node probes, environment and secret
+  refusals, format assertions, deadlines, and receipt/teardown
+  ownership are unchanged, and POSIX behavior is identical.
+- Run seven more launch fixtures and four `session-host-profiles.test.ts`
+  fixtures natively on Windows too. Their setup deliberately aliases a
+  real absolute directory — a displaced skill directory, a symlinked
+  skills directory, a noncanonical allocation path, a renamed fixture
+  ancestor, a retargeted workspace, a swapped project directory, a
+  dependency alias, and four profile roots — so create that link as a
+  real NTFS junction on win32, where a real directory symlink needs a
+  creation privilege the account may lack, and keep the real POSIX
+  directory symlink elsewhere. Junctions report as links to `lstat`, so
+  the synchronous receipt, interloper timing, no-follow cleanup,
+  rollback, refusal, outside-bytes, identity, and policy checks see the
+  same semantics and ownership stays unchanged. Windows CI selects
+  exactly these seventeen launch titles in the one probe step and these
+  four profile titles in a dedicated step, and the coverage manifest
+  declares them with the same anchored patterns; the POSIX behavior is
+  identical.
+
+- Land nested additions on Windows by creating each missing parent
+  directory one native segment at a time. The ancestor list came from
+  splitting the destination's dirname on forward slash, so a native
+  backslash path arrived as one bogus segment, staging failed ENOENT,
+  and the transaction rolled back. The split now uses `split(sep)`;
+  POSIX behavior and reverse-order rollback are unchanged. The test
+  pins LF checkouts, proves both parents exist at a genuine staging
+  refusal, and now runs natively on the Windows runner.
+
+- Prove guard-admitted Start and Add for all four routes natively on
+  Windows via recording fixtures the real adapters resolve: host Node
+  ahead of the Codex `app-server` argv, a `.js` stub the real SDK runs
+  via Node, and a resolver-confirmed `pi.cmd` shim on a `pi.exe`-free
+  PATH; POSIX and binary paths unchanged, no production changes.
+
+- Run the two `evidence.test.ts` outside-worktree pre-capture cases
+  natively on Windows. The write case hands the host temp path to the
+  write tool raw and compares the returned evidence path, unchanged,
+  against `outside.split(sep).join('/')` — the slash spelling the
+  capture machinery gives every outside-worktree path on every host —
+  so the exact one-change count, the `added` status, the omitted new
+  content, and the `outside_workspace` omission reason are proven on a
+  real Windows host without normalizing any actual value. The Bash
+  case now quotes its synthetic redirection target as a single-quoted
+  literal on Windows, so shell tokenization keeps the path's
+  backslashes and the pre-captured `before` bytes surface as a
+  `modified` outside-worktree change with both contents omitted; the
+  POSIX command stays unquoted. Every original assertion, the
+  content-omission privacy boundaries, and the cleanup are unchanged,
+  nothing skips, and the file's remaining POSIX `/dev/null` and
+  assignment-syntax cases keep their documented win32 skips. The
+  coverage manifest declares both scheduled titles with the same
+  anchored filters the Windows shell step runs.
+
+- Supply a genuinely owner-controlled parent to the nine native Windows
+  peer-ACL fixtures that run the parent proof first. On the native runner
+  the raw `mkdtemp` root is owned by the current account but carries only
+  inherited full-control ACEs for System, Administrators, and one other
+  principal, with no ACE for the current account, so the real classifier
+  refused it as `unsafe-permissions` and those cases failed on the fixture
+  before their intended proofs. Each of the nine now creates one fresh
+  empty fixture parent inside the same disposable root through the
+  existing exact identity-bound Windows directory permission helper
+  (`createPrivateArtifactDirectory`); creation installs a protected
+  descriptor owned by the current account holding inheritable full
+  control for that account, System, and Administrators only, so children
+  created inside inherit the right defaults. All real grants, raw
+  numeric DACL evidence, reparse refusals, diagnostics, secret ordering,
+  no-repair, and cleanup assertions are unchanged, no ACL or assertion is
+  relaxed, no object outside the freshly created disposable fixture is
+  touched, and every other case keeps the raw `mkdtemp` root. Test-only;
+  no production code changed.
+
+- Give the network sidebar coordinator's injected protection fixtures the
+  genuine Windows permission policy instead of the POSIX-only test policy.
+
+  On Windows the coordinator fixtures now receive the real
+  `createPeerStatePermissionPolicy()` behind a coordinator-local recording
+  wrapper: each of the five mandatory operations performs its real native
+  ACL check or protection first, and only then records the call and injects
+  the test's refusal as the exact same error, `.calls` entry, and `.fail`
+  hook the POSIX fixtures already used. `protectCreatedFile` records the
+  file's size before native protection and `assertPrivateFile` records the
+  real size of the verified private file, so the pre-write protection proof
+  holds natively. Every other native policy capability is forwarded with the
+  native policy as the method receiver. POSIX keeps
+  `createPosixTestPolicy()` unchanged, and no test skips, mocks a success,
+  or grants a real account a permission to make a check pass.
+
+  The two shared-parent refusal fixtures now run on that real policy on
+  Windows: POSIX keeps the original `0777` chmod refusal and `0700` restore,
+  and Windows produces the same refusal natively with one non-inheriting
+  explicit allow write-data (WD) ACE for the NULL SID `S-1-0-0` — no real
+  account, never Everyone or Users — applied through the fixed system
+  `icacls.exe` to only the fixture's canonical `session-host` directory,
+  observed from native descriptor evidence as `unsafe-permissions`, removed
+  on every path, proven fully restored, and never repaired by the product.
+  The two late state-directory receipt-refusal fixtures keep the original
+  swap timing inside the real `protectCreatedFile` call on POSIX. Only on
+  Windows, because a directory rename is refused while a file inside it has
+  an open handle, they arm on that call and perform the real shared-parent
+  swap exactly once, immediately after the store's own `closeSync` of that
+  exact protected-temporary descriptor succeeds and before the store's next
+  receipt check, observed only through a test-local binding of the real
+  `fs.openSync` and `fs.closeSync` on the mutable `node:fs` module object
+  for that one store operation: only real successful opens are recorded, the
+  exact descriptor binds the exact protected path, nothing is synthesized or
+  intercepted, and the real functions are always restored. Windows CI now
+  runs seven anchored bounded cases — fresh-sidebar defaults and settings
+  save, saved hosting with a missing identity, a first-save protection
+  failure, the two shared-parent refusals, and the two late state-directory
+  receipt refusals — through the real policy; the manifest classifies the
+  file and binds those exact titles.
+
+- Run the `session-host-persisted-defaults.test.ts` real-child fixtures
+  natively on Windows. Six cases aliased this build's absolute compiled
+  directory into a synthetic package root with a real directory symlink,
+  which unprivileged Windows cannot create, so the alias is now a real
+  NTFS junction on `win32` — verified by `lstat` plus target identity,
+  never a copy or a simulated link — and the ordinary POSIX symlink
+  elsewhere. The `darwin` override expectation now spells its POSIX
+  resolution with `posix.resolve` so it holds on any host, and only the
+  relative-override Main case supplies the native `win32` platform
+  through `createHarness`'s existing dependency parameter on a Windows
+  host, so Main's resolver matches the host startup `process.cwd()`
+  while the existing POSIX harness and the distinct absolute POSIX
+  control stay unchanged. The child environment now carries a synthetic
+  `USERPROFILE` beside `HOME` on `win32`, because `loadConfig`'s
+  fallback discovery reads `os.homedir()`, and its `PATH` uses the host
+  delimiter with only the Node directory on Windows without importing
+  the operator's `PATH`, so no fallback lookup reaches the operator's
+  profile or environment. The only operator environment variable it
+  passes through verbatim is `SystemRoot`, asserted nonempty and carried
+  as the Windows OS prerequisite a real child Node process needs to
+  initialize at all. The real PTY children, keys, broker, status,
+  late-bound config reloads, role-marker refusals, timeouts, and
+  ownership cleanup are unchanged, with no new precedence or product
+  behavior. One Windows CI step now runs the whole bounded file, and the
+  coverage manifest declares it with its exact native case titles.
+
+- Run the two session-host launch preload-quoting fixtures on real
+  Windows. The parser-safe `--require` fixture named its package
+  directory with an embedded double quote, which is illegal in a Windows
+  filename: POSIX keeps that fixture and its embedded-quote assertion,
+  and Windows uses the real legal `pkg with spaces` directory and
+  asserts the doubled backslashes inside the expected require path
+  instead. The serialized restoration-frame boundary case compared the
+  quoted `--require` prefix against an unescaped path that native
+  separators break; the expected prefix is now built independently with
+  `JSON.stringify`, matching the Node parser escape on both Node pins.
+  The whole `NODE_OPTIONS` equality, the inherited flag, the byte-exact
+  restoration, the overlong and control-character refusals, and every
+  UTF-8 byte boundary are unchanged. Windows CI selects exactly these
+  two anchored titles in the existing filtered invocation, and the
+  coverage manifest declares the same two anchored filters.
+
+- Run six more `session-host-instances.test.ts` PTY lifecycle cases
+  natively on Windows in the same anchored session-instance step, beside
+  the eleven already scheduled. On Windows every stop goes through the
+  existing registrar shutdown handler and the real manager: each graceful
+  request is matched to that row's own registration, an acknowledgement
+  never counts as an exit, a graceful child settles only on its fake PTY's
+  actual exit with zero kill calls, and a forced row records exactly one
+  zero-argument `kill()` (`[undefined]`, arity `[0]`) — never a POSIX
+  `SIGTERM`. The six prove expected `UnixTerminal` read-error-code
+  filtering with listener cleanup, secret redaction (argv, provider env,
+  config, bootstrap tokens) when resize and query-write fail, recomputed
+  forced/remaining results when a late exit lands mid-shutdown, a pending
+  create aborted with no second child and no leaked token, idempotent
+  `dispose()` that releases only owned resources and preserves profile,
+  workspace, and unknown files, and a fresh dispose-only forced row that
+  never re-escalates while its late exit and a new dispose-only child
+  still settle. POSIX signals, deadlines, and every original assertion
+  stay unchanged, and the coverage manifest declares all seventeen
+  scheduled titles with the same anchored filters the step runs.
+
+Six failure-owned-stop lifecycle fixtures in
+`session-host-instances.test.ts` (synchronous output-queue failure, PTY
+setup failure, native PTY read error, throwing resume, throwing pause, and
+resize with a failing child) now run natively on the Windows runner in the
+existing filtered session-instance step. Each asserted a POSIX `SIGTERM`
+the real `#runGracefulStop` path never sends there. On Windows each case
+binds a registrar shutdown handler before creation and asserts the real
+native path: the failed row's own registration receives exactly one
+shutdown request, the graceful path records zero kill() calls of any
+arity, the acknowledgement never substitutes for the child's real exit
+event — the error row, live-process truth, held admission, and untouched
+siblings persist until the test's explicit exit — and a healthy sibling at
+final shutdown settles only on its own registration's request. No case
+needs forced escalation (the failed owner exits inside its grace window,
+the sibling on its own request), so no zero-argument `kill()` is asserted
+here; the already-scheduled escalation cases keep that. POSIX keeps every
+original signal assertion, deadline, and containment check unchanged, and
+the coverage manifest declares all eleven scheduled titles with the same
+anchored filters the step runs.
+
+- Match the native checkpoint scratch path so the cleanup test proves its
+  injected refusal fired. Quote Windows Bash redirect targets and expect
+  forward slashes in reviewer labels without changing native file writes.
+
+- Prove the saved-session catalog's four directory-link behaviors on a
+  real Windows runner. Those checks now plant a real directory link: a
+  symlink on macOS and Linux, and a junction with the same absolute
+  target on Windows, where unprivileged default symlink creation
+  reproducibly fails. Each planted link is verified before the catalog
+  reads the tree, so the directory-symlink skip, the symlinked-root
+  refusal, both swap revalidations, the exact listing counts, the
+  untouched foreign trees, and the link-preserving cleanup are observed
+  natively on Windows while every case keeps its original POSIX
+  behavior.
+
+- Run the scheduled-runtime controller executors and the salvage restart
+  executor through host Node, because Windows cannot launch a `.cjs`
+  script directly, and pin the restart repository to
+  `core.autocrlf=false` so its landed bytes stay LF. Windows CI now runs
+  these five cases, including the fail-closed worker-pin control.
+
+- Run five background-shell result-view cases on real Windows PowerShell
+  through production `ShellStart` and the registered renderers. POSIX
+  commands, assertions, and deadlines are unchanged; Windows asserts the
+  documented identity split (numeric `pid` on both platforms, no
+  `processGroupId`, no expanded `  PID: ` row, numeric pids in the
+  returned records), and the three `ShellLog` producers write
+  byte-identical UTF-8 payloads — LF endings, ten `TAIL-D` lines, 120
+  `⏰✅` pairs plus 45 `⏰`, and the ESC/OSC/DCS-heavy line — via
+  `[Console]::OpenStandardOutput().Write` of base64 built from readable
+  strings with `Buffer`. The `TAIL-D` case now requires the tail and
+  `done` in one snapshot, because real pilots saw the tail while the job
+  was still `running`. Windows CI runs exactly these five anchored titles
+  beside the native shell step, and the coverage manifest binds them.
+
+- Prove natively on Windows that the native status owner retires before
+  its owned PTY exits. On `win32` the four retirement cases start the
+  existing `stop`/`dispose` without awaiting it and, one `setImmediate`
+  later, assert the row's hook source is released and its observer
+  disposed while the exact owned PTY is still live with an empty
+  `killSignals` log and, where a lease is prepared, untouched staged
+  files; the child's own `emitExit(15)` then settles the awaited
+  operation with the kill log still empty. The Windows stop ladder sends
+  no PTY signal inside its grace window, so the boundary is observable
+  strictly before settlement; POSIX keeps its unchanged synchronous
+  SIGTERM sequence, and no production code, deadline, skip, or existing
+  assertion changed. Windows CI runs exactly these four anchored titles
+  through its own step; the manifest classifies the file and binds them.
+
+- Run three Git executable-mode wave tests on Windows CI. Windows file
+  permissions have no executable bit, so these tests set it in Git's index
+  with `git update-index --chmod=+x` while POSIX keeps chmod. They check
+  that capture, the candidate tree, and the review patch show only a
+  100644 to 100755 mode change with identical file content.
+
+- Test capture and landing modes on Windows without assuming Unix file
+  permissions. Compare the capture record and wave directory with files
+  and directories created independently on the same volume. Stage the
+  executable bit in the worker's Git index so the landing plan sees a
+  mode-only change with identical content. Windows CI runs both cases;
+  POSIX retains the original umask and chmod checks.
+
+- Pin the exact native and Git root spellings in two #833 fixtures so
+  both titles run natively on Windows. The `tests/salvage.test.ts`
+  symlink-confinement case now builds its synthetic worker root with
+  `resolve("/worker-worktree")`, so the production `node:path`
+  confinement compares against the same absolute host path on
+  Windows, where a bare `"/worker-worktree"` never prefixes the
+  drive-qualified resolution; every raw relative, absolute and
+  escaping target and its exact refusal assertion stays unchanged.
+  The `tests/wave-repository.test.ts` committed-repo discovery case
+  compares `gitTopLevel` and `captureRoot` against the expected root
+  as `dir.split(sep).join("/")`, Git for Windows' forward-slash
+  spelling of the same realpath'd directory; the actual values stay
+  raw under strict equality, and POSIX `sep` is `/` so the expected
+  strings are exactly `dir` there. The salvage step and both
+  `wave-repository` Windows steps now select these titles with exact
+  anchored patterns whose em dashes use the ASCII `\u2014` escape,
+  declared beside them in the coverage manifest. No production code
+  changed.
+
+Three Wave worker lifecycle fixtures now prove their contract on a real
+Windows runner. The mode-only candidate case stages its executable bit
+through the worker's own Git (`git update-index --chmod=+x -- app.js`,
+checked status) instead of `fs.chmodSync`, because Windows worktree stat
+carries no executable bit; the accepted candidate must still differ from
+the base only by `app.js` moving `100644` -> `100755` over an identical
+blob, and the POSIX branch keeps the real filesystem chmod. The isolated
+path-mapping case expects the reviewer payload to carry the worker root
+plus the literal `/absolute-output.txt` remainder: `rewriteSourcePaths`
+replaces only the source-root prefix of a mixed-slash task path, and the
+reviewer still refuses any source or alias spelling. The abort case arms
+its `100 ms` cancellation exactly once, on the real run-as-binary stdout
+progress (`phase executing`, message `binary executor running`) forwarded
+through the lifecycle, so it cancels a running executor instead of racing
+the pre-executor workspace snapshot that rejected first on Windows. All
+three cases run in the Windows shell job under anchored name filters and
+are classified in the Windows coverage manifest.
+
+- Retarget seventeen workspace-alias fixtures across checkpoint, native-session,
+  wave capture, and landing cases onto genuine directory links so they run
+  natively on Windows: one shared helper plants a real junction on Windows,
+  where unprivileged default directory-symlink creation reproducibly fails
+  EPERM, and the unchanged ordinary POSIX directory symlink elsewhere,
+  verifying each planted link through lstat symbolic-link identity and exact
+  realpath to its target before the case proceeds. Each case keeps its
+  existing refusals, identity checks, and teardown unchanged, and Windows CI
+  schedules all seventeen titles through exact anchored coverage filters.
+
 ## [0.1.0-dev.393]
 
 - Support POSIX umask `0002` on ordinary Claude installation and inbox paths. On Linux, macOS, and Windows, offer to repair private session-host storage before loading the sidebar or restoring sessions.

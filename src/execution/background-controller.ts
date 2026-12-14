@@ -249,6 +249,8 @@ export interface BackgroundMarkCleanAggregate {
 }
 
 export interface BackgroundMarkCleanResult {
+  /** Call-local evidence only; never a claim about the restored snapshot. */
+  durabilityWarning?: string;
   cleared: boolean;
   paths: string[];
   /**
@@ -682,6 +684,8 @@ export interface BackgroundFaultHooks {
 }
 
 export interface BackgroundInspection {
+  /** Call-local evidence only; never a claim about the restored snapshot. */
+  durabilityWarning?: string;
   executionId: string;
   kind: BackgroundTaskKind;
   revision: number;
@@ -982,6 +986,9 @@ export class BackgroundExecutionController {
   /** Reserve command admission before recovery's first await, including bundle adoption. */
   private readonly continuationAdmissions = new Set<string>();
   private readonly saveTails = new Map<string, Promise<void>>();
+  // A single flush can deliver several callers' commands, including a command
+  // enqueued while another caller awaited its adapter. Correlate by identity.
+  private readonly steerWarnings = new WeakMap<BackgroundCommandRecord, string>();
   private readonly steeringTails = new Map<string, Promise<void>>();
   private readonly archivedTasks = new Map<string, { updatedAt: string; integritySha256: string; executionId?: string; legacy?: boolean }>();
   /**
@@ -4502,7 +4509,7 @@ export class BackgroundExecutionController {
   }, options?: { actionNoticeGate?: Promise<void> }): Promise<BackgroundInspection> {
     const { group, task } = this.resolveTask(input.executionId, input.taskId);
     const duplicate = task.commands.find((command) => command.instructionId === input.instructionId);
-    if (duplicate) return this.inspect(group.executionId, task.taskId);
+    if (duplicate) return this.steerResult(group, task, duplicate);
     // Human command notices must precede even an immediate transport-driven
     // outcome. Install before persistence or live steering can yield control.
     if (options?.actionNoticeGate) this.wakes.setLaunchNoticeGate(group.executionId, options.actionNoticeGate);
@@ -4517,7 +4524,7 @@ export class BackgroundExecutionController {
     };
     task.commands.push(command);
     this.addActivity(task, "steer", `Steering queued (${input.instructionId}).`);
-    await this.save(group);
+    await this.saveSteerPrerequisite(group, command, "queued");
     const runtime = this.runtimes.get(task.taskId);
     const control = runtime?.control;
     if (!runtime || !control) {
@@ -4529,9 +4536,15 @@ export class BackgroundExecutionController {
       await this.save(group);
       throw new Error(command.error);
     }
-    await this.flushQueuedSteering(group, task, runtime, control);
+    await this.flushQueuedSteering(group, task, runtime, control, command);
     if (command.status === "failed") throw new Error(command.error ?? "Steering was not acknowledged.");
-    return this.inspect(group.executionId, task.taskId);
+    return this.steerResult(group, task, command);
+  }
+
+  private steerResult(group: BackgroundExecutionGroup, task: BackgroundTaskRecord, command: BackgroundCommandRecord): BackgroundInspection {
+    const inspection = this.inspect(group.executionId, task.taskId);
+    const durabilityWarning = this.steerWarnings.get(command);
+    return durabilityWarning ? { ...inspection, durabilityWarning } : inspection;
   }
 
   async interrupt(input: {
@@ -4591,7 +4604,11 @@ export class BackgroundExecutionController {
       requireEffectGuard(effectGuard, EFFECT_GUARD_INTERRUPT_MERGE_REVOKED);
     }
     this.addActivity(task, "interrupt", "Interrupt-with-merge is attempting a mechanical checkpoint landing; workspace contents still require manual inspection afterward regardless of landing status.");
-    await this.save(group);
+    try {
+      await this.save(group);
+    } catch (error) {
+      return this.interruptWarning(group, task, input.mode, error);
+    }
     // #682: the merge must belong to the owner this interrupt was admitted
     // under. Checked in the same synchronous turn in which forceMerge
     // resolves the task, so an owner transition during the awaits above can
@@ -4651,10 +4668,7 @@ export class BackgroundExecutionController {
         command.acknowledgedAt = new Date().toISOString();
         this.addActivity(task, "interrupt", "Cancelled a force-merge that was waiting for source workspace access; no checkpoint landed and the main workspace is unchanged.");
       }
-      await this.save(group);
-      await this.publishAssociations();
-      this.updateIndicator();
-      return { kind: "settled", inspection: this.inspect(group.executionId, task.taskId) };
+      return this.persistStoppedTask(group, task, command);
     }
     const runtime = this.runtimes.get(task.taskId);
     if (!runtime && task.state !== "queued") throw new Error(`Task ${task.taskId} has no live or queued writer to interrupt.`);
@@ -4681,10 +4695,7 @@ export class BackgroundExecutionController {
         ? "Interrupted before executor startup; there was no task checkpoint to merge."
         : "Interrupted before executor startup; the source workspace is unchanged.";
       this.addActivity(task, "interrupt", task.summary);
-      await this.save(group);
-      await this.publishAssociations();
-      this.updateIndicator();
-      return { kind: "settled", inspection: this.inspect(group.executionId, task.taskId) };
+      return this.persistStoppedTask(group, task, command);
     }
     task.interruptionMode = input.mode;
     // A registered runtime does not imply the continuation was dispatched: a
@@ -4729,7 +4740,11 @@ export class BackgroundExecutionController {
         ? command.error
         : `${command.error} ${transportMessage}`);
       task.interruptionMode = undefined;
-      await this.save(group);
+      try {
+        await this.save(group);
+      } catch (error) {
+        throw new Error(`Abort requested, stop unconfirmed. ${command.error} Durability warning: ${messageOf(error)}`, { cause: error });
+      }
       return { kind: "settled", inspection: this.inspect(group.executionId, task.taskId) };
     }
     command.status = "acknowledged";
@@ -4737,8 +4752,34 @@ export class BackgroundExecutionController {
     command.error = undefined;
     this.addActivity(task, "interrupt", `Writer quiesced. ${transportMessage}`);
     task.interruptionMode = undefined;
-    await this.save(group);
+    try {
+      await this.save(group);
+    } catch (error) {
+      return { kind: "settled", inspection: this.interruptWarning(group, task, input.mode, error) };
+    }
     if (input.mode === "interrupt_with_merge") return { kind: "merge" };
+    return { kind: "settled", inspection: this.inspect(group.executionId, task.taskId) };
+  }
+
+  private interruptWarning(
+    group: BackgroundExecutionGroup, task: BackgroundTaskRecord,
+    mode: BackgroundCommandRecord["mode"], error: unknown,
+  ): BackgroundInspection {
+    const effect = mode === "interrupt_with_merge" ? "Interrupt acknowledged; merge not attempted" : "Interrupt acknowledged";
+    return { ...this.inspect(group.executionId, task.taskId), durabilityWarning: durabilityFailure(effect, error) };
+  }
+
+  private async persistStoppedTask(
+    group: BackgroundExecutionGroup, task: BackgroundTaskRecord, command: BackgroundCommandRecord,
+  ): Promise<{ kind: "settled"; inspection: BackgroundInspection }> {
+    try {
+      await this.save(group);
+      await this.publishAssociations();
+    } catch (error) {
+      if (command.status !== "acknowledged") throw error;
+      return { kind: "settled", inspection: this.interruptWarning(group, task, command.mode, error) };
+    }
+    this.updateIndicator();
     return { kind: "settled", inspection: this.inspect(group.executionId, task.taskId) };
   }
 
@@ -5131,6 +5172,11 @@ export class BackgroundExecutionController {
       maxSnapshotBytes: this.input.config.maxSnapshotBytes,
       reuseUnchangedFrom: snapshotBaseline,
     }) : undefined;
+    const warnings: string[] = [];
+    const recordWarning = (step: string, error: unknown): void => {
+      const effect = task.state === "conflicted" ? "Force-merge materialized conflicts; gate remains active" : "Force-merge landed mechanically";
+      warnings.push(durabilityFailure(`${effect} (${step})`, error));
+    };
     let landingGuard = preTaskSnapshot;
     let release: (() => void) | undefined;
     try {
@@ -5252,7 +5298,7 @@ export class BackgroundExecutionController {
           this.checkpointParent(reviewWindowId, parentBaseline, landingGuard, group.cwd,
             materialized.appliedPaths, { executionId: group.executionId, taskId: task.taskId },
             this.landedReviewStatus(task, source)), "conflicted");
-        await this.save(group);
+        await this.completeLandedBookkeeping(task, "durable save", () => this.save(group), "conflicted", recordWarning);
         if (command.salvage) {
           const salvageProvenance = command.salvage;
           await this.completeLandedBookkeeping(task, "salvage provenance", () =>
@@ -5261,9 +5307,10 @@ export class BackgroundExecutionController {
               conflictPaths: materialized.paths,
             }), "conflicted");
         }
-        await this.publishAssociations();
+        await this.completeLandedBookkeeping(task, "association publish", () => this.publishAssociations(), "conflicted", recordWarning);
         await this.wake(task, "failure", this.criticalPrompt(conflictGate)!);
-        return this.inspect(group.executionId, task.taskId);
+        const inspection = this.inspect(group.executionId, task.taskId);
+        return warnings.length ? { ...inspection, durabilityWarning: warnings.join("\n") } : inspection;
       }
       transitionTaskState(task, "landing");
       landingGuard = await this.landingParentGuard(group.cwd, preTaskSnapshot) ?? (preTaskSnapshot instanceof Map ? undefined : preTaskSnapshot);
@@ -5302,10 +5349,8 @@ export class BackgroundExecutionController {
           recordSalvageProvenanceIncident(task, salvageProvenance));
       }
       transitionTaskState(task, "landed");
-      await this.completeLandedBookkeeping(task, "durable save", async () => {
-        await this.save(group);
-      });
-      await this.completeLandedBookkeeping(task, "association publish", () => this.publishAssociations());
+      await this.completeLandedBookkeeping(task, "durable save", () => this.save(group), "landed", recordWarning);
+      await this.completeLandedBookkeeping(task, "association publish", () => this.publishAssociations(), "landed", recordWarning);
       // #117: a model tool call's direct result already confirms this
       // synchronous landing, so the follow-up completion wake is suppressed
       // and its group aggregate is folded into the returned inspection instead.
@@ -5328,11 +5373,12 @@ export class BackgroundExecutionController {
       }
       // Always persist the landed state and any bookkeeping diagnostics recorded
       // after the initial save (e.g., when the first save failed).
-      await this.completeLandedBookkeeping(task, "durable save", async () => {
-        await this.save(group);
-      });
-      const inspection = this.inspect(group.executionId, task.taskId);
-      return completionAggregate ? { ...inspection, completionAggregate } : inspection;
+      await this.completeLandedBookkeeping(task, "durable save", () => this.save(group), "landed", recordWarning);
+      return {
+        ...this.inspect(group.executionId, task.taskId),
+        ...(completionAggregate ? { completionAggregate } : {}),
+        ...(warnings.length ? { durabilityWarning: warnings.join("\n") } : {}),
+      };
     } catch (error) {
       const cancelledWhileWaiting = !pending.acquired && pending.abort.signal.aborted;
       // #682: a request whose attachment is gone (owner transition) touches
@@ -5491,7 +5537,15 @@ export class BackgroundExecutionController {
         transitionTaskState(task, "landed");
         task.summary = "Conflict resolution was validated and marked landed.";
         task.updatedAt = new Date().toISOString();
-        await this.save(group!);
+        try {
+          await this.save(group!);
+        } catch (error) {
+          // A later gate's prerequisite is not a follow-up to its clearance.
+          // Preserve the refusal without hiding earlier irreversible releases.
+          if (!cleared.length) throw error;
+          const released = cleared.map(({ gate }) => gate.taskId).join(", ");
+          throw new Error(`Conflict gates already cleared for ${released}. Durability warning: clearance incomplete; ${gate.taskId} was not released. ${messageOf(error)}`, { cause: error });
+        }
       }
       // #25: same-directory identity guard as checkpointParent — a conflict
       // gate on a foreign target must not merge that repository's files into
@@ -5525,7 +5579,12 @@ export class BackgroundExecutionController {
     const foreignHeldRoots = new Set(cleared
       .filter(({ gate }) => this.conflictGates.blockedState(gate.sourceRoot).foreign)
       .map(({ key }) => key));
-    await this.publishAssociations();
+    const warnings: string[] = [];
+    try {
+      await this.publishAssociations();
+    } catch (error) {
+      warnings.push(durabilityFailure("Conflict gate clearance committed; associations not durably recorded", error));
+    }
     const completionAggregates: BackgroundMarkCleanAggregate[] = [];
     for (const { key, gate } of cleared) {
       const group = this.groups.get(gate.executionId);
@@ -5534,7 +5593,11 @@ export class BackgroundExecutionController {
         this.addActivity(task, "landed", foreignHeldRoots.has(key)
           ? "Conflict resolution validated; this session's conflict gate was cleared. Another overlapping conflict gate was still active at clearance."
           : "Conflict resolution validated; queued landing attempts released.");
-        await this.save(group!);
+        try {
+          await this.save(group!);
+        } catch (error) {
+          warnings.push(durabilityFailure(`Conflict gate cleared for ${task.taskId}; completion activity not durably recorded`, error));
+        }
         // #117: a model tool call's direct result already confirms each
         // validated landing, so its completion wake is suppressed and the group
         // aggregate is folded into this result instead.
@@ -5554,9 +5617,11 @@ export class BackgroundExecutionController {
       }
     }
     this.updateIndicator();
-    return completionAggregates.length > 0
-      ? { cleared: true, paths: clearedPaths, completionAggregates }
-      : { cleared: true, paths: clearedPaths };
+    return {
+      cleared: true, paths: clearedPaths,
+      ...(completionAggregates.length ? { completionAggregates } : {}),
+      ...(warnings.length ? { durabilityWarning: warnings.join("\n") } : {}),
+    };
   }
 
   /**
@@ -6317,10 +6382,12 @@ export class BackgroundExecutionController {
      * "landed" (default; every ordinary call site) or "conflicted" for the
      * mergeAnyhow salvage branch that materialized markers without landing. */
     outcome: "landed" | "conflicted" = "landed",
+    onFailure?: (step: string, error: unknown) => void,
   ): Promise<void> {
     try {
       await run();
     } catch (error) {
+      onFailure?.(step, error);
       const message = messageOf(error);
       task.updatedAt = new Date().toISOString();
       this.addActivity(
@@ -6432,15 +6499,37 @@ export class BackgroundExecutionController {
     return pending.map((command) => ({ instruction: command.text!, instructionId: command.instructionId }));
   }
 
+  /** Do not let a failed admission hitch a ride on a later flush, or
+   * leave a pre-transport reservation looking like confirmed delivery. */
+  private async saveSteerPrerequisite(
+    group: BackgroundExecutionGroup, command: BackgroundCommandRecord, expected: "queued" | "delivered",
+  ): Promise<void> {
+    try {
+      await this.save(group);
+    } catch (error) {
+      // A concurrent handoff may already have claimed a queued command.
+      if (command.status === expected) {
+        command.status = "failed";
+        command.deliveredAt = undefined;
+        command.error = `Steering not sent: ${messageOf(error)}`;
+      }
+      throw error;
+    }
+  }
+
   private async flushQueuedSteering(
     group: BackgroundExecutionGroup,
     task: BackgroundTaskRecord,
     runtime: RuntimeTaskHandle,
     control: ExecutorLiveControl,
+    through?: BackgroundCommandRecord,
   ): Promise<void> {
+    // Do not let a later request's prerequisite failure reject a call that
+    // already received its own acknowledgement.
+    const commands = through ? task.commands.slice(0, task.commands.indexOf(through) + 1) : task.commands.slice();
     const prior = this.steeringTails.get(task.taskId) ?? Promise.resolve();
     const next = prior.then(async () => {
-      for (const command of task.commands) {
+      for (const command of commands) {
         if (command.action !== "steer" || command.status !== "queued" || !command.text) continue;
         if (!control.capabilities.steer) {
           command.error = undefined;
@@ -6455,7 +6544,7 @@ export class BackgroundExecutionController {
         // as an interruption.
         command.status = "delivered";
         command.deliveredAt = new Date().toISOString();
-        await this.save(group);
+        await this.saveSteerPrerequisite(group, command, "delivered");
         const generation = task.generation;
         try {
           const acknowledgement = await control.steer(command.text, command.instructionId, command.interrupt === true ? { interrupt: true } : undefined);
@@ -6473,7 +6562,16 @@ export class BackgroundExecutionController {
           command.error = messageOf(error);
           this.addActivity(task, "steer", `Steering failed: ${command.error}`);
         }
-        await this.save(group);
+        try {
+          await this.save(group);
+        } catch (error) {
+          if (command.status !== "acknowledged") throw error;
+          const warning = durabilityFailure(`Steering ${command.instructionId} delivered, not durably recorded`, error);
+          this.steerWarnings.set(command, warning);
+          // A control-registration flush may have no waiting tool caller.
+          this.addActivity(task, "steer", warning);
+          if (this.input.notify) void Promise.resolve().then(() => this.input.notify?.(warning)).catch(() => undefined);
+        }
         if (command.status === "failed") {
           void this.wake(task, "failure", `Steering ${command.instructionId} was not applied: ${command.error ?? "unknown failure"}`);
         }
@@ -6910,6 +7008,10 @@ async function continuationEntryId(task: BackgroundTaskRecord): Promise<string |
   const inspection = await inspectOperation(task.bundle);
   const operation = await readOperationRecord(inspection.record.artifactDir + "/operation.json");
   return operation.assignments.at(-1)?.entryId;
+}
+
+function durabilityFailure(effect: string, error: unknown): string {
+  return `${effect}. Durability warning: follow-up persistence failed. Do not resend; inspect state before recovery. ${messageOf(error)}`;
 }
 
 function messageOf(error: unknown): string {

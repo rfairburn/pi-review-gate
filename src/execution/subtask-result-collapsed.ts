@@ -39,6 +39,7 @@
 import { isActiveTaskState, type BackgroundTaskState } from "./task-state";
 import { readToolProtectionRefusal } from "../tool-protection/display";
 import { visibleTerminalText } from "../tool-result-text";
+import { wrapAtWordBoundaries } from "../tool-result-wrap";
 import { redactSensitiveText } from "../redaction";
 import {
   streamFailureCollapsedLines,
@@ -111,7 +112,15 @@ interface CardLine {
   bold?: boolean;
   /** Multi-style line (headers: bold tool title + accent summary). */
   parts?: CardSegment[];
+  /**
+   * #823: wrap `text` across up to this many rows at render width instead of
+   * clipping it to one row (the last row is clipped with an ellipsis).
+   */
+  wrapRows?: number;
 }
+
+/** #823: row budget for a call-local durability warning on the compact card. */
+const MAX_DURABILITY_WARNING_ROWS = 6;
 
 /**
  * The collapsed renderer callback for the Subtasks* family, wired as
@@ -164,7 +173,7 @@ export const renderSubtaskResultCollapsed: SubtaskCollapsedResultRenderer = (val
   }
 
   const lines = renderByAction(action, details, args);
-  if (lines) return cardComponent(lines, theme);
+  if (lines) return cardComponent(withDurabilityWarning(lines, details), theme);
 
   // A returned details record we do not recognize: show the returned summary
   // only — nothing invented.
@@ -589,8 +598,13 @@ function interruptCard(details: Record<string, any>, args: Record<string, any> |
     typeof command?.mode === "string" ? command.mode : undefined,
     typeof task?.interruptionMode === "string" ? task.interruptionMode : undefined,
   ], "");
+  // #823: a call-local durability warning may say the merge was NOT attempted,
+  // so the header defers to it instead of asserting an attempt.
+  const warned = durabilityWarningText(details) !== undefined;
   const outcome = state === "interrupted" || state === "failed"
-    ? mergeMode === "interrupt_with_merge" ? "checkpoint landing attempted" : "stopped without landing"
+    ? mergeMode === "interrupt_with_merge"
+      ? warned ? "stopped; see durability warning" : "checkpoint landing attempted"
+      : "stopped without landing"
     : state === "conflicted"
       ? "stopped; conflicts materialized in main"
       : state && isActiveTaskState(state as BackgroundTaskState)
@@ -642,6 +656,34 @@ function markCleanCard(details: Record<string, any>): CardLine[] {
     return lines;
   }
   return headerLines("SubtasksMarkClean", "no active conflict gate");
+}
+
+// ---------------------------------------------------------------------------
+// #823 call-local durability warning
+// ---------------------------------------------------------------------------
+
+/**
+ * The optional `durabilityWarning` carried by an inspection or mark-clean
+ * result. Only a nonempty string counts; the text already states the exact
+ * confirmed effect, no-resend advice, and diagnostic, so it is shown verbatim
+ * (control characters display-encoded) and never reworded.
+ */
+function durabilityWarningText(details: Record<string, any>): string | undefined {
+  const warning = details.durabilityWarning;
+  return typeof warning === "string" && warning.trim() ? warning.trim() : undefined;
+}
+
+/** Inserts the warning directly under the card header so it leads the body;
+ * every existing aggregate and manual-inspection line is kept. */
+function withDurabilityWarning(lines: CardLine[], details: Record<string, any>): CardLine[] {
+  const warning = durabilityWarningText(details);
+  if (warning === undefined) return lines;
+  const block: CardLine = {
+    text: ` ⚠ Durability warning: ${visibleTerminalText(warning)}`,
+    color: "warning",
+    wrapRows: MAX_DURABILITY_WARNING_ROWS,
+  };
+  return [...lines.slice(0, 1), block, ...lines.slice(1)];
 }
 
 // ---------------------------------------------------------------------------
@@ -824,7 +866,13 @@ function cardComponent(lines: readonly CardLine[], theme: SubtaskCollapsedRender
   return {
     render: (width: number): string[] => {
       const bounded = Math.max(0, Math.min(width, width - 2));
-      return lines.map((line) => {
+      return lines.flatMap((line) => {
+        if (line.wrapRows !== undefined && line.text !== undefined) {
+          const rows = bounded ? wrapAtWordBoundaries(compactLine(line.text), bounded) : [""];
+          const shown = rows.slice(0, line.wrapRows);
+          if (rows.length > shown.length) shown[shown.length - 1] += "…";
+          return shown.map((row) => theme.fg(line.color ?? "toolTitle", clipToDisplayCells(row, bounded)));
+        }
         if (line.parts) {
           let used = 0;
           const rendered: string[] = [];

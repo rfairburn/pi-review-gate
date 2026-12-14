@@ -12,9 +12,76 @@ import type { ExecutorLiveControl } from "../src/execution/types";
 import {
   initExecutorFixtureRepo,
   initGitRepo,
+  setupInterruptedMergeTask,
   waitFor,
 } from "./helpers/background-controller-fixtures";
 
+
+test("#823 execution.json contention after live acknowledgement never resends the steer", async (t) => {
+  const scenario = await setupInterruptedMergeTask("steer-persistence", undefined, { interruptInSetup: false });
+  const { controller, started, taskId } = scenario;
+  const fs = require("node:fs/promises") as typeof import("node:fs/promises");
+  const rename = fs.rename;
+  const manifest = join(started.root, "execution.json");
+  let failures = 0;
+  let attempts = 0;
+  const deliveries: string[] = [];
+  try {
+    const runtime = (controller as unknown as { runtimes: Map<string, { control?: ExecutorLiveControl }> }).runtimes.get(taskId)!;
+    runtime.control = {
+      adapter: "test-binary", generation: 1, capabilities: { steer: true, interrupt: false },
+      steer: async (_, id) => {
+        deliveries.push(id);
+        if (id === "uncertain") throw new Error("transport lost");
+        failures = id === "brief" ? 1 : Infinity;
+        return { status: "acknowledged", message: "accepted" };
+      },
+      interrupt: async () => ({ status: "acknowledged", message: "unused" }),
+    };
+    t.mock.method(fs, "rename", async (...args: Parameters<typeof rename>) => {
+      if (args[1] === manifest && failures > 0) {
+        attempts++;
+        failures--;
+        throw Object.assign(new Error("EPERM replacing execution.json"), { code: "EPERM" });
+      }
+      return rename(...args);
+    });
+    const steer = (instructionId: string) => controller.steer({
+      executionId: started.executionId, taskId, instructionId, actor: "model", instructions: "adjust course",
+    });
+    for (const [id, saveNumber] of [["queue", 1], ["reserve", 2]] as const) {
+      let saves = 0;
+      const failure = new Error(`ENOSPC at ${id}`);
+      controller.setFaultHooks({ save() { if (++saves === saveNumber) throw failure; } });
+      try {
+        await assert.rejects(steer(id), (error) => error === failure);
+        assert.equal(controller.inspect(started.executionId, taskId).tasks[0]?.commands.at(-1)?.status, "failed");
+      } finally {
+        controller.setFaultHooks(undefined);
+      }
+    }
+    assert.equal(deliveries.length, 0);
+    await assert.rejects(steer("uncertain"), /transport lost/);
+    if (process.platform === "win32") {
+      const brief = await steer("brief");
+      assert.equal(attempts, 1);
+      assert.equal(brief.durabilityWarning, undefined);
+      assert.equal(brief.tasks[0]?.commands.at(-1)?.status, "acknowledged");
+      assert.equal(JSON.parse(await readFile(manifest, "utf8")).tasks[0].commands.at(-1).status, "acknowledged");
+    }
+    attempts = 0;
+    const result = await steer("persistent");
+    assert.equal(attempts, process.platform === "win32" ? 5 : 1);
+    assert.equal(result.tasks[0]?.commands.at(-1)?.status, "acknowledged");
+    assert.match(result.durabilityWarning!, /delivered, not durably recorded.*Do not resend.*EPERM replacing execution.json/);
+    assert.equal(JSON.parse(await readFile(manifest, "utf8")).tasks[0].commands.at(-1).status, "delivered");
+    assert.equal((await steer("persistent")).durabilityWarning, result.durabilityWarning);
+    assert.deepEqual(deliveries, process.platform === "win32" ? ["uncertain", "brief", "persistent"] : ["uncertain", "persistent"]);
+  } finally {
+    t.mock.restoreAll();
+    await scenario.cleanup();
+  }
+});
 
 test("steering unsupported by a live turn is applied after it settles even when review is disabled", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-background-deferred-steer-"));

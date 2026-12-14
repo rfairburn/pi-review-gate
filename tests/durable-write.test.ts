@@ -46,6 +46,54 @@ async function tempFiles(directory: string): Promise<string[]> {
  */
 const EXPECTED_PUBLISHED_MODE = process.platform === "win32" ? 0o666 : 0o600;
 
+test("#823 atomicWrite retries only Windows replacement contention with the same staged file", async (t) => {
+  const root = await tempDir("durable-retry-");
+  const target = join(root, "task-record.json");
+  const fs = require("node:fs/promises") as typeof import("node:fs/promises");
+  const rename = fs.rename;
+  let faults: Error[] = [];
+  const attempts: string[] = [];
+  t.mock.method(fs, "rename", async (...args: Parameters<typeof rename>) => {
+    attempts.push(String(args[0]));
+    if (faults.length) throw faults.shift();
+    return rename(...args);
+  });
+  try {
+    await writeFile(target, "old");
+    for (const code of ["EPERM", "EBUSY", "EACCES", "ENOSPC", "EXDEV"]) {
+      attempts.length = 0;
+      faults = Array.from({ length: 5 }, () => Object.assign(new Error(code), { code }));
+      const expected = process.platform === "win32" && ["EPERM", "EBUSY", "EACCES"].includes(code) ? 5 : 1;
+      const last = faults[expected - 1];
+      await assert.rejects(atomicWrite(target, "new"), (error) => error === last);
+      assert.equal(attempts.length, expected);
+      assert.equal(new Set(attempts).size, 1);
+      assert.equal(await readFile(target, "utf8"), "old");
+      assert.deepEqual(await tempFiles(root), ["task-record.json"]);
+    }
+    const denied = Object.assign(new Error("directory"), { code: "EPERM" });
+    faults = [denied];
+    attempts.length = 0;
+    const directory = join(root, "directory");
+    await mkdir(directory);
+    await assert.rejects(atomicWrite(directory, "new"), (error) => error === denied);
+    assert.equal(attempts.length, 1);
+
+    attempts.length = 0;
+    faults = process.platform === "win32" ? [denied] : [];
+    await atomicWrite(target, "new");
+    assert.equal(attempts.length, process.platform === "win32" ? 2 : 1);
+    assert.equal(new Set(attempts).size, 1);
+    assert.equal(await readFile(target, "utf8"), "new");
+    await atomicWriteExclusive(join(root, "exclusive"), "only");
+    assert.equal(attempts.length, process.platform === "win32" ? 2 : 1);
+    assert.deepEqual(await tempFiles(root), ["directory", "exclusive", "task-record.json"]);
+  } finally {
+    t.mock.restoreAll();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("atomicWrite replaces target content, uses restrictive modes, and leaves no temp litter", async () => {
   const root = await tempDir("durable-write-ok-");
   try {

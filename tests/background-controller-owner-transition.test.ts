@@ -216,6 +216,47 @@ test("mark-clean validated before an owner restore refuses and leaves the next o
   }
 });
 
+test("#823 conflict materialization and gate clearance report only committed effects on save failure", async () => {
+  let stage = "merge";
+  const scenario = await setupInterruptedMergeTask("durability", undefined, { faults: {
+    save: ({ taskStates }) => {
+      if (stage === "merge" && taskStates?.includes("conflicted")) throw new Error("conflict save failed");
+      if (stage === "before" || stage === "after") throw new Error(`save ${stage} clearance`);
+    },
+    publishAssociations: () => {
+      if (stage === "publish") {
+        stage = "after";
+        throw new Error("association storage full");
+      }
+    },
+  } });
+  const { root, controller, started, taskId } = scenario;
+  try {
+    await writeFile(join(root, "draft.txt"), "main side\n", "utf8");
+    const merge = await controller.forceMerge({
+      executionId: started.executionId, taskId, mergeAnyhow: true, instructionId: "force", actor: "model",
+    });
+    assert.equal(merge.tasks[0]?.state, "conflicted");
+    assert.equal(merge.tasks[0]?.commands.at(-1)?.status, "acknowledged");
+    assert.match(merge.durabilityWarning!, /materialized conflicts.*conflict save failed/);
+    await assert.rejects(controller.markClean(), /Conflict markers remain/);
+    await writeFile(join(root, "draft.txt"), "resolved\n", "utf8");
+    stage = "before";
+    await assert.rejects(controller.markClean(), /save before clearance/);
+    assert.equal(controller.associations().conflictGates?.length, 1);
+    stage = "publish";
+    const result = await controller.markClean({ actor: "model" });
+    assert.equal(result.cleared, true);
+    assert.match(result.durabilityWarning!, /clearance committed.*association storage full/);
+    assert.match(result.durabilityWarning!, /gate cleared.*save after clearance/);
+    assert.equal(result.completionAggregates?.[0]?.taskId, taskId);
+    assert.deepEqual(await controller.markClean(), { cleared: false, paths: [] });
+  } finally {
+    stage = "done";
+    await scenario.cleanup();
+  }
+});
+
 test("mark-clean that began committing drains under its owner before a restore installs the next owner's gate (#682)", async () => {
   const publish = barrier();
   const scenario = await setupInterruptedMergeTask("owner-markclean-commit", undefined, { faults: { publishAssociations: () => publish.hook() } });

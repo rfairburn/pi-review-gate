@@ -1029,13 +1029,28 @@ for first-line leading-`/` tokens, never slash-command items — and the
 established single-line input first, editor behind a cancelled input, on
 non-interactive hosts.
 
+On Windows, replacing a durable record retries a sharing error (`EPERM`,
+`EBUSY`, or `EACCES`) up to four times, 50 ms apart. Only the rename is
+retried, never the action. POSIX replacements still make one attempt.
+
+A **durability warning** on a native Pi or managed MCP result distinguishes a
+confirmed effect from a failed follow-up save. For example, a worker may have
+acknowledged a steer even though the saved group still lacks that acknowledgement.
+**Do not resend** the instruction. Inspect the task and its activity before
+recovery; a restored snapshot can be stale. Acknowledgement does not prove that
+the worker applied the instruction. Likewise, a released conflict gate, a
+confirmed stop, or a mechanical merge can outlive a failed bookkeeping write.
+A stop alone does not confirm a merge, and materialized conflicts still require
+resolution. A failed prerequisite write or an unconfirmed action is not reported
+as a confirmed effect.
+
 A successful human steer (explicit or interactive) also sends one bounded,
 redacted acceptance notice to its originating session's model with the
-execution/task/request ids, submitted instruction excerpt, and durable request
-status. Queued or transport- acknowledged is not proof that the worker has
-applied the instruction or completed work. The notice uses non-aborting steering
-delivery: a busy parent receives it at its next supported boundary; an idle
-parent wakes. Dependent outcome notifications wait for the notice delivery
+execution/task/request ids, submitted instruction excerpt, and request
+status, including any durability warning. Neither queueing nor acknowledgement
+proves the worker applied the instruction or completed work. The notice uses
+non-aborting steering delivery: a busy parent receives it at its next supported
+boundary; an idle parent wakes. Dependent outcome notifications wait for the notice delivery
 attempt. Cancelled, empty, rejected, or failed requests send no success notice,
 and retired-session notices are suppressed. An unavailable or unacknowledged
 model channel is reported best-effort without undoing an accepted request.

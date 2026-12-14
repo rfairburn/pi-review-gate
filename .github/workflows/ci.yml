@@ -868,6 +868,9 @@ jobs:
         # native line through the host-admitted JS command seam.
         timeout-minutes: 5
         run: node --test dist-test/tests/agentic-reviewer-adapters.test.js dist-test/tests/pi-model-adapter.test.js
+      - name: Windows atomic replacement and steering persistence
+        timeout-minutes: 5
+        run: node scripts/test-scratch.cjs -- node --test --test-name-pattern="^#823 " dist-test/tests/durable-write.test.js dist-test/tests/background-controller-steering.test.js
       - name: Controller interrupted force-merge ownership handoff (native)
         # The manifest parser strips quotes, so match the title's apostrophe with \x27.
         timeout-minutes: 5

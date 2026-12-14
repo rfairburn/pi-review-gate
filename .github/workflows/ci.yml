@@ -1140,6 +1140,32 @@ jobs:
       - name: Windows Darwin inbox sender host getuid refusal (Node 24)
         timeout-minutes: 5
         run: node --test dist-test/tests/session-host-native-claude-darwin-inbox-sender.test.js
+      # #833: three Claude eligibility and outcome controls run natively here.
+      # Both ineligible controls configure the wrapper with the bare command
+      # claude on a Windows host, because the simulated POSIX launch platforms
+      # refuse the host's backslash path spelling; the launch environment's
+      # isolated PATH bin still resolves that bare name to the very same
+      # fixture file, so the same-file wrapper-target control is unchanged. In
+      # the macOS ineligible control the real executable stands directly at
+      # bin/claude instead of the default-layout symlink an unprivileged
+      # Windows account cannot create, because no case there asserts the link
+      # identity and no eligible macOS launch probes; in the Darwin outcomes
+      # control the same versioned real file is created and passed by realpath
+      # with no unconsumed bin/claude symlink. Every decline, exact identity
+      # and deadline bound, malicious-outcome and zero-call assertion is
+      # unchanged, and POSIX layouts are preserved exactly. This step selects
+      # exactly the three titles declared for this file in
+      # .github/windows-test-coverage.json; the prepared macOS default exact
+      # file-symlink case and the mixed Linux MCP case stay in the Linux full
+      # suite, where their real symlink and relay prerequisites hold.
+      - name: Windows Claude eligibility and outcome controls (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^ineligible requests are declined without running anything$"
+          --test-name-pattern="^#682: ineligible macOS requests never run any probe$"
+          --test-name-pattern="^#682: Darwin probe outcomes map to fixed declines; only exact supported evidence verifies$"
+          dist-test/tests/session-host-native-claude-version-probe.test.js
       # #405: PowerShell discovery follows Pi's chain (PATH plus the standard
       # install locations) with one retry when `where` times out, and this
       # job's runner image provides PowerShell 7 — so an absence here is a

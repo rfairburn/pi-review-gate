@@ -241,7 +241,7 @@ test("the platform split: Linux keeps its rule, macOS gets only the Darwin proof
   }
 });
 
-test("a fresh Darwin proof mints an opaque capability; each send re-proves before and after connect and writes the Linux wire bytes to the canonical spelling", async () => {
+test("a fresh Darwin proof mints an opaque capability; each send re-proves before and after connect and writes the Linux wire bytes to the canonical spelling", { skip: process.platform === "win32" ? "Darwin send requires POSIX process.getuid on the host" : false }, async () => {
   const w = darwinWorld();
   useDarwin(w);
   const capability = await darwinCapability();
@@ -325,6 +325,13 @@ test("a capability is usable only on its own platform: Darwin on Linux, Linux on
   const expectRefused = async (label: string, result: ClaudeInboxSendResult): Promise<void> => {
     assert.deepEqual(result, { disposition: "refused", reason: "unsupported_platform" }, label);
   };
+  if (process.platform === "win32") {
+    // Still on the matching darwin rule here, so this refusal can only come
+    // from the real host's missing POSIX process.getuid, never a rule
+    // mismatch; the zero-proof and zero-connect checks below cover it too.
+    assert.notEqual(typeof process.getuid, "function", "a real Windows host has no POSIX process.getuid");
+    await expectRefused("darwin capability under a matching rule on a Windows host without process.getuid", await sendClaudeInboxMessage(darwin, MESSAGE));
+  }
   await expectRefused("linux capability on darwin", await sendClaudeInboxMessage((linux as { capability: ClaudeInboxSendCapability }).capability, MESSAGE));
   for (const platform of ["linux", "win32", "freebsd"] as NodeJS.Platform[]) {
     setClaudeInboxPlatformForTests(platform);
@@ -334,7 +341,7 @@ test("a capability is usable only on its own platform: Darwin on Linux, Linux on
   assert.equal(w.aclPaths.length, listed, "no refusal ran a proof");
 });
 
-test("a failed pre-connect re-proof never connects: ACL allow, replacement, removal, alias change, unprotected parent, stale run", async () => {
+test("a failed pre-connect re-proof never connects: ACL allow, replacement, removal, alias change, unprotected parent, stale run", { skip: process.platform === "win32" ? "Darwin send requires POSIX process.getuid on the host" : false }, async () => {
   const cases: Array<[string, (w: World, setCurrent: (value: boolean) => void) => void, string]> = [
     ["allow ACL on the socket", (w) => { w.acl.set(TMP_CANONICAL, ["user:mallory allow delete"]); w.touch(TMP_CANONICAL); }, "endpoint_unprotected"],
     ["allow ACL on a parent", (w) => { w.acl.set("/private/tmp/claude-2", ["group:staff allow add_file,delete_child"]); w.touch("/private/tmp/claude-2"); }, "endpoint_unprotected"],
@@ -360,7 +367,7 @@ test("a failed pre-connect re-proof never connects: ACL allow, replacement, remo
   }
 });
 
-test("a failed post-connect re-proof writes no byte", async () => {
+test("a failed post-connect re-proof writes no byte", { skip: process.platform === "win32" ? "Darwin send requires POSIX process.getuid on the host" : false }, async () => {
   const cases: Array<[string, (w: World, setCurrent: (value: boolean) => void) => void, string]> = [
     ["replaced after connect", (w) => { w.set(TMP_CANONICAL, "sock", UID, 0o600); }, "endpoint_mismatch"],
     ["allow ACL after connect", (w) => { w.acl.set(TMP_CANONICAL, ["user:mallory allow delete"]); w.touch(TMP_CANONICAL); }, "endpoint_unprotected"],
@@ -381,7 +388,7 @@ test("a failed post-connect re-proof writes no byte", async () => {
   }
 });
 
-test("the re-proof runs only inside the send's finite remaining deadline and is ended with the attempt", async () => {
+test("the re-proof runs only inside the send's finite remaining deadline and is ended with the attempt", { skip: process.platform === "win32" ? "Darwin send requires POSIX process.getuid on the host" : false }, async () => {
   // A listing that never answers: the send's own deadline ends the proof and aborts the child.
   const w = darwinWorld();
   useDarwin(w);
@@ -415,7 +422,7 @@ test("the re-proof runs only inside the send's finite remaining deadline and is 
   if (connectedAt !== undefined) assert.equal(tight.aclPaths.length, connectedAt, "no post-connect proof started without budget");
 });
 
-test("cancellation during a re-proof refuses and aborts the listing child", async () => {
+test("cancellation during a re-proof refuses and aborts the listing child", { skip: process.platform === "win32" ? "Darwin send requires POSIX process.getuid on the host" : false }, async () => {
   const w = darwinWorld();
   useDarwin(w);
   const capability = await darwinCapability();

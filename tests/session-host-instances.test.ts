@@ -1966,7 +1966,23 @@ test("a native PTY read error is contained to its owner until that child confirm
 });
 
 test("expected UnixTerminal read-error codes do not fail healthy instances or mislabel normal exits", async () => {
-  const harness = makeHarness("expected-pty-read-errors");
+  // Windows: the expected-code filtering and listener cleanup proven here are
+  // the manager's handling of the synthetic fake's read errors, not native
+  // ConPTY/UnixTerminal read-error provenance. The graceful tail settles the
+  // healthy child on its own registration's shutdown request through its real
+  // exit event with zero kill calls; POSIX keeps the SIGTERM tail unchanged.
+  const windows = process.platform === "win32";
+  const gracefulRequests: RegistrarEntry[] = [];
+  let healthyChild: FakePty | undefined;
+  const harness = makeHarness("expected-pty-read-errors", windows ? {
+    shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+      gracefulRequests.push(entry);
+      const child = healthyChild;
+      assert.ok(child, "a graceful request only arrives for a row that owns a live child");
+      child.emitExit(0);
+      return { requestId: `synthetic-expected-${entry.instanceId}`, status: "requested" };
+    },
+  } : {});
   try {
     const manager = new InstanceManager({
       packageRoot: harness.packageRoot,
@@ -2002,8 +2018,17 @@ test("expected UnixTerminal read-error codes do not fail healthy instances or mi
       assert.equal(registrationEntryReleased(harness.registrar, id), true);
     }
 
-    eagainPty.exitsOnSignal = "SIGTERM";
-    await manager.shutdown({ graceMs: 30, killMs: 30 });
+    if (windows) {
+      healthyChild = eagainPty;
+      await manager.shutdown({ graceMs: 30, killMs: 30 });
+      assert.deepEqual(gracefulRequests.map((entry) => entry.instanceId), [eagainId], "only the healthy row's registration was asked, exactly once");
+      assert.strictEqual(gracefulRequests[0], harness.registrar.entryFor(eagainId), "the request went to exactly this row's own registration");
+      assert.deepEqual(eagainPty.killSignals, [], "the child's own exit event settles it: no PTY signal is graceful on Windows");
+      assert.deepEqual(eagainPty.killArgumentCounts, [], "and no owned-handle kill() happens either");
+    } else {
+      eagainPty.exitsOnSignal = "SIGTERM";
+      await manager.shutdown({ graceMs: 30, killMs: 30 });
+    }
     assert.equal(viewFor(manager, eagainId).lifecycle, "exited");
     assert.equal(viewFor(manager, eagainId).hasLiveProcess, false);
   } finally {
@@ -2119,7 +2144,19 @@ test("failed spawn before a child exists is truthful and exposes no upstream dia
 });
 
 test("resize and query-write failures never expose argv, provider env, config, or long bootstrap tokens", async () => {
-  const harness = makeHarness("runtime-diagnostic-privacy");
+  // Windows: a fatal resize/query failure asks the failed row's own
+  // registration for native shutdown, and the acknowledgement is never an
+  // exit — the failed owner stays retained, still blocking its profile
+  // admission, until its actual exit event settles it. Every secret and
+  // admission assertion runs unchanged on both platforms.
+  const windows = process.platform === "win32";
+  const gracefulRequests: RegistrarEntry[] = [];
+  const harness = makeHarness("runtime-diagnostic-privacy", windows ? {
+    shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+      gracefulRequests.push(entry);
+      return { requestId: `synthetic-privacy-${entry.instanceId}`, status: "requested" };
+    },
+  } : {});
   try {
     const registry = new ProfileRegistry({ stateRoot: harness.stateRoot });
     const agentDir = join(harness.root, "private-profile");
@@ -2134,7 +2171,7 @@ test("resize and query-write failures never expose argv, provider env, config, o
     managerEnv.PROVIDER_SECRET = providerSecret;
     const factory: PtyFactory = (descriptor) => {
       const pty = harness.ptyFactory(descriptor) as FakePty;
-      pty.exitsOnSignal = "SIGTERM";
+      if (!windows) pty.exitsOnSignal = "SIGTERM";
       const bootstrap = descriptor.env[SESSION_HOST_BOOTSTRAP_ENV];
       assert.ok(bootstrap);
       const upstreamDetails = [
@@ -2165,11 +2202,39 @@ test("resize and query-write failures never expose argv, provider env, config, o
     manager.resize(101, 31);
     assert.equal(viewFor(manager, resizeId).error, "session-host: instance PTY resize failed");
 
+    if (windows) {
+      // The failed owner is retained: its child stays owned until its actual
+      // exit, so the same profile cannot be admitted again while it lives.
+      assert.strictEqual(gracefulRequests.length, 1, "the fatal resize error asked exactly one registration");
+      assert.strictEqual(gracefulRequests[0], harness.registrar.entryFor(resizeId), "the request went to the failed row's own registration");
+      assert.deepEqual(harness.spawned[0].killSignals, [], "Windows never signals a PTY gracefully");
+      assert.deepEqual(harness.spawned[0].killArgumentCounts, [], "and no owned-handle kill() happens while graceful");
+      const blockedId = await manager.create({ label: "blocked", workspace: harness.workspace2, profile: agentDir });
+      assert.equal(viewFor(manager, blockedId).lifecycle, "error", "the retained admission blocks the second create");
+      assert.equal(harness.spawned.length, 1, "the blocked create spawned no child");
+      assert.equal(harness.registrar.entries.some((entry) => entry.instanceId === blockedId), false, "the blocked create acquired no registration or token");
+      // Settle the first failed owner through its own in-flight graceful stop:
+      // the explicit exit arrives while the stop still waits, so no force runs.
+      harness.spawned[0].emitExit(0);
+      await sleep(0);
+      assert.deepEqual(harness.spawned[0].killArgumentCounts, [], "the explicit exit settled it before any force");
+    }
+
     harness.registrar.nextToken = token;
     const queryId = await manager.create({ label: "query-private", workspace: harness.workspace2, profile: agentDir });
     harness.spawned[1].emitData("\x1b[>7u\x1b[?u");
     await manager.surface(queryId)!.flush();
     assert.equal(viewFor(manager, queryId).error, "session-host: instance query reply write failed");
+
+    if (windows) {
+      assert.equal(harness.spawned.length, 2, "both children genuinely launched");
+      assert.strictEqual(gracefulRequests.length, 2, "the query-write failure asked exactly one more registration");
+      assert.strictEqual(gracefulRequests[1], harness.registrar.entryFor(queryId), "the second request went to the query row's own registration");
+      assert.deepEqual(harness.spawned[1].killSignals, [], "the query child was never signaled");
+      assert.deepEqual(harness.spawned[1].killArgumentCounts, []);
+      harness.spawned[1].emitExit(0);
+      await sleep(0);
+    }
 
     for (const id of [resizeId, queryId]) {
       const error = viewFor(manager, id).error ?? "";
@@ -2568,7 +2633,21 @@ test("a child that never settles keeps its admission and is reported with remain
 });
 
 test("shutdown recomputes remaining handles after a timed-out child exits while a sibling is still stopping", async () => {
-  const harness = makeHarness("late-exit-during-shutdown");
+  // Windows: neither child is graceful by signal. The sibling's pre-existing
+  // default ladder and the first child's short shutdown ladder each receive
+  // exactly one registration request, acknowledged but never exiting either
+  // child; the first child is then forced exactly once through the
+  // zero-argument owned-handle kill(), and only the original hook delay later
+  // do the two actual exits arrive while the sibling's ladder still waits.
+  // The recomputed forced/remaining results are unchanged.
+  const windows = process.platform === "win32";
+  const gracefulRequests: RegistrarEntry[] = [];
+  const harness = makeHarness("late-exit-during-shutdown", windows ? {
+    shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+      gracefulRequests.push(entry);
+      return { requestId: `synthetic-late-${entry.instanceId}`, status: "requested" };
+    },
+  } : {});
   let firstPty: FakePty | undefined;
   let slowSiblingPty: FakePty | undefined;
   let lateExitTimer: NodeJS.Timeout | undefined;
@@ -2595,12 +2674,18 @@ test("shutdown recomputes remaining handles after a timed-out child exits while 
     slowSiblingPty.emitData("\x1b[>7u\x1b[?u");
     await manager.surface(slowSiblingId)!.flush();
     assert.equal(viewFor(manager, slowSiblingId).lifecycle, "error");
-    assert.deepEqual(slowSiblingPty.killSignals, ["SIGTERM"]);
+    if (windows) {
+      assert.deepEqual(slowSiblingPty.killSignals, [], "the fatal query error asks the registration, never a PTY signal");
+      assert.strictEqual(gracefulRequests.length, 1, "the sibling's own default ladder received exactly one request");
+      assert.strictEqual(gracefulRequests[0], harness.registrar.entryFor(slowSiblingId), "the request went to the sibling's own registration");
+    } else {
+      assert.deepEqual(slowSiblingPty.killSignals, ["SIGTERM"]);
+    }
 
     const graceMs = 40;
     const killMs = 40;
     firstPty.killHook = (signal) => {
-      if (signal !== "SIGKILL") return;
+      if (windows ? signal !== undefined : signal !== "SIGKILL") return;
       // The short ladder's kill wait expires at killMs. Confirm exit after
       // that timeout, while the sibling's pre-existing default ladder waits.
       lateExitTimer = setTimeout(() => {
@@ -2611,8 +2696,17 @@ test("shutdown recomputes remaining handles after a timed-out child exits while 
     shutdownPromise = manager.shutdown({ graceMs, killMs });
     const result = await shutdownPromise;
 
-    assert.deepEqual(firstPty.killSignals, ["SIGTERM", "SIGKILL"]);
-    assert.deepEqual(slowSiblingPty.killSignals, ["SIGTERM"], "shutdown shares the sibling's existing stop ladder");
+    if (windows) {
+      assert.deepEqual(firstPty.killSignals, [undefined], "the first child was forced through the zero-argument owned-handle kill()");
+      assert.deepEqual(firstPty.killArgumentCounts, [0], "the first child was forced exactly once");
+      assert.deepEqual(slowSiblingPty.killSignals, [], "only the first child was forced");
+      assert.deepEqual(slowSiblingPty.killArgumentCounts, [], "the sibling was never signaled or forced");
+      assert.strictEqual(gracefulRequests.length, 2, "each row's own registration received exactly one request");
+      assert.strictEqual(gracefulRequests[1], harness.registrar.entryFor(firstId), "the shutdown asked the first row's own registration");
+    } else {
+      assert.deepEqual(firstPty.killSignals, ["SIGTERM", "SIGKILL"]);
+      assert.deepEqual(slowSiblingPty.killSignals, ["SIGTERM"], "shutdown shares the sibling's existing stop ladder");
+    }
     assert.deepEqual(result.forcedIds, [firstId], "escalation history is preserved");
     assert.deepEqual(result.remainingIds, [], "a handle that exited before all ladders finished is not reported remaining");
     assert.equal(viewFor(manager, firstId).hasLiveProcess, false);
@@ -2628,10 +2722,25 @@ test("shutdown recomputes remaining handles after a timed-out child exits while 
 });
 
 test("shutdown during a pending create aborts the spawn; nothing revives or leaks a token", async () => {
-  const harness = makeHarness("concurrent");
+  // Windows: the first child settles gracefully on its own registration's
+  // shutdown request through its real exit event — zero kill calls — while the
+  // pending create is still aborted with no second spawn and no token.
+  const windows = process.platform === "win32";
+  const gracefulRequests: RegistrarEntry[] = [];
+  let firstChild: FakePty | undefined;
+  const harness = makeHarness("concurrent", windows ? {
+    shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+      gracefulRequests.push(entry);
+      const child = firstChild;
+      assert.ok(child, "a graceful request only arrives for a row that owns a live child");
+      child.emitExit(0);
+      return { requestId: `synthetic-concurrent-${entry.instanceId}`, status: "requested" };
+    },
+  } : {});
   try {
     const idFirst = await harness.manager.create({ label: "first", workspace: harness.workspace });
-    harness.spawned[0].exitsOnSignal = "SIGTERM";
+    firstChild = harness.spawned[0];
+    if (!windows) harness.spawned[0].exitsOnSignal = "SIGTERM";
     const latePromise = harness.manager.create({ label: "late", workspace: harness.workspace2 });
     // The late row is posted and genuinely 'starting' while pending.
     const lateRow = harness.manager.list().find((row) => row.label === "late");
@@ -2648,6 +2757,12 @@ test("shutdown during a pending create aborts the spawn; nothing revives or leak
     assert.equal(harness.registrar.entries.some((entry) => entry.instanceId === lateId), false, "the aborted row never acquired a registration or token");
     assert.equal(harness.manager.hasLiveProcesses(), false, "the first child settled gracefully in the same shutdown");
     assert.equal(viewFor(harness.manager, idFirst).lifecycle, "exited");
+    if (windows) {
+      assert.deepEqual(gracefulRequests.map((entry) => entry.instanceId), [idFirst], "only the live first row's registration was asked, exactly once");
+      assert.strictEqual(gracefulRequests[0], harness.registrar.entryFor(idFirst), "the request went to exactly the first row's own registration");
+      assert.deepEqual(harness.spawned[0].killSignals, [], "the first child settled gracefully with no PTY signal");
+      assert.deepEqual(harness.spawned[0].killArgumentCounts, [], "and no owned-handle kill() happened");
+    }
     // Creating after shutdown is rejected.
     await assert.rejects(() => harness.manager.create({ label: "more", workspace: harness.workspace }), /shut down/);
     // A repeated shutdown is honest and idempotent.
@@ -2660,7 +2775,22 @@ test("shutdown during a pending create aborts the spawn; nothing revives or leak
 });
 
 test("dispose is idempotent, releases only owned resources, and preserves profile, workspace, and unknown files", async () => {
-  const harness = makeHarness("dispose");
+  // Windows: the explicit shutdown settles the child on its own
+  // registration's request through its real exit event (zero kill calls);
+  // the idempotent dispose and every file-preservation assertion follow
+  // unchanged.
+  const windows = process.platform === "win32";
+  const gracefulRequests: RegistrarEntry[] = [];
+  let keptChild: FakePty | undefined;
+  const harness = makeHarness("dispose", windows ? {
+    shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+      gracefulRequests.push(entry);
+      const child = keptChild;
+      assert.ok(child, "a graceful request only arrives for a row that owns a live child");
+      child.emitExit(0);
+      return { requestId: `synthetic-dispose-${entry.instanceId}`, status: "requested" };
+    },
+  } : {});
   try {
     const manager = harness.manager;
     const id = await manager.create({ label: "kept", workspace: harness.workspace });
@@ -2672,8 +2802,15 @@ test("dispose is idempotent, releases only owned resources, and preserves profil
     const unknownWorkspaceFile = join(harness.workspace, "user-owned.txt");
     writeFileSync(unknownWorkspaceFile, "keep", "utf8");
     const pty = harness.spawned[0];
-    pty.exitsOnSignal = "SIGTERM";
+    keptChild = pty;
+    if (!windows) pty.exitsOnSignal = "SIGTERM";
     await manager.shutdown({ graceMs: 300, killMs: 100 });
+    if (windows) {
+      assert.deepEqual(gracefulRequests.map((entry) => entry.instanceId), [id], "only this row's registration was asked, exactly once");
+      assert.strictEqual(gracefulRequests[0], harness.registrar.entryFor(id), "the shutdown asked exactly this row's own registration");
+      assert.deepEqual(pty.killSignals, [], "the child settled gracefully with no PTY signal");
+      assert.deepEqual(pty.killArgumentCounts, [], "and no owned-handle kill() happened");
+    }
     await manager.dispose();
     await manager.dispose(); // idempotent
     assert.equal(manager.surface(id), undefined, "owned terminal surfaces are closed");
@@ -2689,15 +2826,40 @@ test("dispose is idempotent, releases only owned resources, and preserves profil
 });
 
 test("dispose without prior shutdown gracefully stops un-signaled children; already-escalated rows stay honest", async () => {
-  const harness = makeHarness("dispose-fresh");
+  // Windows: the polite child settles on its own registration's request
+  // through its real exit event; the hung child's acknowledgement is never an
+  // exit, so it is forced exactly once through the zero-argument owned-handle
+  // kill(), stays owned through dispose, is never re-escalated, and releases
+  // only on its explicit late exit. The fresh dispose-only manager settles
+  // its new child the same graceful way.
+  const windows = process.platform === "win32";
+  const gracefulRequests: RegistrarEntry[] = [];
+  const gracefulChildren = new Map<string, FakePty>();
+  const harness = makeHarness("dispose-fresh", windows ? {
+    shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+      gracefulRequests.push(entry);
+      gracefulChildren.get(entry.instanceId)?.emitExit(0);
+      return { requestId: `synthetic-dispose-fresh-${entry.instanceId}`, status: "requested" };
+    },
+  } : {});
   try {
     const polite = await harness.manager.create({ label: "polite", workspace: harness.workspace });
-    harness.spawned[0].exitsOnSignal = "SIGTERM";
+    if (windows) gracefulChildren.set(polite, harness.spawned[0]);
+    if (!windows) harness.spawned[0].exitsOnSignal = "SIGTERM";
     const hung = await harness.manager.create({ label: "hung", workspace: harness.workspace2 });
     harness.spawned[1].exitsOnSignal = "none";
     const hangId = hung;
     const result = await harness.manager.shutdown({ graceMs: 40, killMs: 40 });
     assert.deepEqual(result.remainingIds, [hangId], "the hung child is honestly remaining");
+    if (windows) {
+      assert.deepEqual(harness.spawned[1].killSignals, [undefined], "the hung child was forced through the zero-argument owned-handle kill()");
+      assert.deepEqual(harness.spawned[1].killArgumentCounts, [0], "the hung child was forced exactly once");
+      assert.deepEqual(harness.spawned[0].killSignals, [], "the polite child never received a signal of any kind");
+      assert.deepEqual(harness.spawned[0].killArgumentCounts, [], "and no owned-handle kill() touched it");
+      assert.deepEqual(gracefulRequests.map((entry) => entry.instanceId).sort(), [polite, hangId].sort(), "every owned registration received exactly one graceful request");
+      assert.strictEqual(gracefulRequests.find((entry) => entry.instanceId === polite), harness.registrar.entryFor(polite), "the polite child settled on its own registration's request");
+      assert.strictEqual(gracefulRequests.find((entry) => entry.instanceId === hangId), harness.registrar.entryFor(hangId), "the hung child's acknowledgement is not an exit");
+    }
     const hungRegistration = harness.registrar.entryFor(hangId);
     harness.registrar.emitStatus(hungRegistration, {
       busy: true,
@@ -2708,6 +2870,9 @@ test("dispose without prior shutdown gracefully stops un-signaled children; alre
     const hungSignals = harness.spawned[1].killSignals.length;
     await harness.manager.dispose();
     assert.deepEqual(harness.spawned[1].killSignals.length, hungSignals, "dispose never re-signals an escalated child");
+    if (windows) {
+      assert.deepEqual(harness.spawned[1].killArgumentCounts, [0], "dispose never re-escalates the forced row");
+    }
     assert.equal(viewFor(harness.manager, hangId).lifecycle, "alive", "dispose keeps never-settled rows truthful");
     assert.equal(viewFor(harness.manager, hangId).busy, null, "dispose closes status reporting without a stale busy badge");
     assert.equal(viewFor(harness.manager, hangId).pendingInput, null);
@@ -2720,14 +2885,30 @@ test("dispose without prior shutdown gracefully stops un-signaled children; alre
     assert.equal(hungRegistration.released, true, "a later owned exit releases the deferred registration");
     assert.equal(harness.manager.hasLiveProcesses(), false);
     // A dispose-only manager stops fresh children within the default windows.
-    const fresh = makeHarness("dispose-only");
+    const freshRequests: RegistrarEntry[] = [];
+    const freshChildren = new Map<string, FakePty>();
+    const fresh = makeHarness("dispose-only", windows ? {
+      shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+        freshRequests.push(entry);
+        freshChildren.get(entry.instanceId)?.emitExit(0);
+        return { requestId: `synthetic-dispose-only-${entry.instanceId}`, status: "requested" };
+      },
+    } : {});
     try {
       const freshId = await fresh.manager.create({ label: "fresh", workspace: fresh.workspace });
-      fresh.spawned[0].exitsOnSignal = "SIGTERM";
+      if (windows) freshChildren.set(freshId, fresh.spawned[0]);
+      if (!windows) fresh.spawned[0].exitsOnSignal = "SIGTERM";
       await fresh.manager.dispose();
       assert.equal(viewFor(fresh.manager, freshId).lifecycle, "exited");
       assert.equal(fresh.manager.hasLiveProcesses(), false);
-      assert.deepEqual(fresh.spawned[0].killSignals, ["SIGTERM"]);
+      if (windows) {
+        assert.deepEqual(freshRequests.map((entry) => entry.instanceId), [freshId], "the new child's own registration received the only graceful request");
+        assert.strictEqual(freshRequests[0], fresh.registrar.entryFor(freshId), "the request went to exactly the new row's own registration");
+        assert.deepEqual(fresh.spawned[0].killSignals, [], "the fresh child settled gracefully with no PTY signal");
+        assert.deepEqual(fresh.spawned[0].killArgumentCounts, [], "and no owned-handle kill() happened");
+      } else {
+        assert.deepEqual(fresh.spawned[0].killSignals, ["SIGTERM"]);
+      }
     } finally {
       cleanup(fresh);
     }

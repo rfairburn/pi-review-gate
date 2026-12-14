@@ -79,6 +79,15 @@ function configWith(externalAgents: Record<string, unknown>): ReviewGateConfig {
   return normalizeConfig({ enabled: true, externalAgents });
 }
 
+/**
+ * The configured wrapper command for the ineligible-target controls. The
+ * simulated POSIX launch platforms refuse a Windows host's backslash path
+ * spelling, so on a Windows host the wrapper carries the bare name `claude`,
+ * which the launch environment's isolated PATH bin still resolves to that
+ * very same file.
+ */
+const wrapperCommand = (bin: string): string => process.platform === "win32" ? "claude" : join(bin, "claude");
+
 interface RecordedCall {
   readonly file: string;
   readonly args: readonly string[];
@@ -191,7 +200,7 @@ test("ineligible requests are declined without running anything", async () => {
     await fakeExecutable(join(bin, "claude"));
     await fakeExecutable(join(bin, "codex"));
     const { runner, calls } = syntheticRunner(completed(`${SUPPORTED} (Claude Code)\n`));
-    const config = configWith({ wrapper: { adapter: "claude-cli", command: join(bin, "claude"), review: {} } });
+    const config = configWith({ wrapper: { adapter: "claude-cli", command: wrapperCommand(bin), review: {} } });
 
     // Codex never probes.
     const codex = await launcherFor(runner, {}, config)("codex", { workspace, env: { PATH: bin }, claudeInboxCompatibility: true });
@@ -649,14 +658,20 @@ function syntheticDarwinProbe(answer: DarwinClaudeVersionOutcome | (() => Promis
 const DARWIN_VERSION = "2.1.331";
 const darwinVerified = (version = DARWIN_VERSION): DarwinClaudeVersionOutcome => ({ evidence: "version", version });
 
-/** The macOS default Claude layout: `bin/claude` links to one versioned native file. */
-async function darwinLayout(root: string, bin: string): Promise<string> {
+/** The one versioned native file the macOS default layout links to. */
+async function darwinVersionedFile(root: string): Promise<string> {
   const versions = join(root, "versions");
   await mkdir(versions, { recursive: true });
   const exact = join(versions, DARWIN_VERSION);
   await fakeExecutable(exact);
-  await symlink(exact, join(bin, "claude"));
   return realpath(exact);
+}
+
+/** The macOS default Claude layout: `bin/claude` links to one versioned native file. */
+async function darwinLayout(root: string, bin: string): Promise<string> {
+  const exact = await darwinVersionedFile(root);
+  await symlink(exact, join(bin, "claude"));
+  return exact;
 }
 
 test("#682: a prepared macOS default Claude launch uses only the Darwin probe, on the exact resolved file and its own identity", async () => {
@@ -718,10 +733,18 @@ test("#682: a prepared macOS default Claude launch uses only the Darwin probe, o
 
 test("#682: ineligible macOS requests never run any probe", async () => {
   await fixture(async (root, bin, workspace) => {
-    await darwinLayout(root, bin);
+    if (process.platform === "win32") {
+      // This control proves only declines: no case asserts bin/claude's exact
+      // link identity and no eligible macOS launch probes here, so the real
+      // executable stands directly at bin/claude instead of the symlink an
+      // unprivileged Windows account cannot create.
+      await fakeExecutable(join(bin, "claude"));
+    } else {
+      await darwinLayout(root, bin);
+    }
     const { runner, calls: linuxCalls } = syntheticRunner(completed(`${SUPPORTED} (Claude Code)\n`));
     const { probe, calls } = syntheticDarwinProbe(darwinVerified());
-    const config = configWith({ wrapper: { adapter: "claude-cli", command: join(bin, "claude"), review: {} } });
+    const config = configWith({ wrapper: { adapter: "claude-cli", command: wrapperCommand(bin), review: {} } });
     const launcher = launcherFor(runner, { platform: "darwin", darwinClaudeVersionProbe: probe }, config);
     const hook = () => ({ nativeHook: { bootstrap: bootstrapFor("claude") } });
 
@@ -766,7 +789,10 @@ test("#682: ineligible macOS requests never run any probe", async () => {
 
 test("#682: Darwin probe outcomes map to fixed declines; only exact supported evidence verifies", async () => {
   await fixture(async (root, bin, workspace) => {
-    const exact = await darwinLayout(root, bin);
+    // Every case here consumes the versioned file itself, so a Windows host
+    // creates that same real file and passes its realpath directly, without
+    // the unconsumed bin/claude symlink.
+    const exact = process.platform === "win32" ? await darwinVersionedFile(root) : await darwinLayout(root, bin);
     const unavailable: DarwinClaudeVersionRefusal[] = [
       "unsupported-platform", "runtime-precondition-unproven", "invalid-request", "untrusted-path", "untrusted-target",
       "target-identity-mismatch", "non-native-executable", "target-changed", "spawn-failed", "timeout", "oversized",

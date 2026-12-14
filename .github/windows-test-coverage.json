@@ -1465,6 +1465,25 @@
       "triage": "c",
       "reason": "Unix domain sockets and POSIX ownership; skips on win32."
     },
+    "tests/session-host-native-claude-version-probe.test.ts": {
+      "triage": "a",
+      "reason": "Three eligibility/outcome controls run natively: the Linux and macOS ineligible controls and the Darwin outcomes control. On a Windows host the ineligible controls configure the wrapper with the bare command claude (the simulated POSIX launch platforms refuse the host's backslash path spelling) and the isolated PATH bin still resolves it to the same fixture file; the macOS ineligible control puts the real executable directly at bin/claude (no case asserts link identity and no eligible launch probes) and the Darwin outcomes control passes the same versioned real file's realpath with no unconsumed bin symlink. Every decline, identity, deadline, malicious-outcome, and zero-call assertion is unchanged. The prepared macOS default exact file-symlink case, the mixed Linux MCP case, and the real-runner cases stay in the Linux full suite, where their symlink, relay, and /bin/sh prerequisites hold.",
+      "nativeCases": [
+        "ineligible requests are declined without running anything",
+        "#682: ineligible macOS requests never run any probe",
+        "#682: Darwin probe outcomes map to fixed declines; only exact supported evidence verifies"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^ineligible requests are declined without running anything$",
+            "^#682: ineligible macOS requests never run any probe$",
+            "^#682: Darwin probe outcomes map to fixed declines; only exact supported evidence verifies$"
+          ]
+        }
+      ]
+    },
     "tests/session-host-native-claude-windows-inbox-ownership-probe.test.ts": {
       "triage": "a",
       "reason": "Windows-only native named-pipe fixture legs (nativeOnly, L180); the file itself says it has no CI wiring (L134). The genuine-Claude leg stays a double opt-in skip with its stated reason.",

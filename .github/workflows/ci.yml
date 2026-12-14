@@ -668,13 +668,65 @@ jobs:
       - name: Written New Session clone form on local and remote hosts
         timeout-minutes: 3
         run: node --test --test-name-pattern="^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$" dist-test/tests/session-host-main.test.js
-      - name: Session workspace clone with host Git
+      # #833: two clone/workspace cases plus four native-CLI stop-ladder and
+      # missing-workspace cases from session-host-native-cli-instances.test.ts
+      # run natively on this Windows runner. The three-backends case asserts
+      # the host-native Pi descriptor (Windows runs the canonical Pi CLI
+      # through the host Node executable with the exact CLI as argv[0] and
+      # both --extension pairs; POSIX execs the CLI directly) beside native
+      # rows that own no status registration. The settlement and
+      # provider-failure cases prove the same bounded owned stop ladder with
+      # no PTY signal on Windows: a cooperative provider child settles on its
+      # own exit event inside the grace window with zero kill calls, a hung
+      # child is forced exactly once by the owned handle's zero-argument
+      # kill() and confirms its exit only on its late exit, and a shutdown
+      # with an unresolved provider still stops the live sibling inside the
+      # same bounded wait. The #919 case proves the under-file spelling is a
+      # positive stat ENOENT on Windows (not POSIX ENOTDIR) and therefore
+      # the typed missing-workspace refusal under the control, with the
+      # ordinary error row retained when the control is off. The fake PTY
+      # records the real argument count of every kill() call, so a Windows
+      # run can never claim a POSIX SIGTERM/SIGKILL sequence it did not
+      # send; those POSIX sequences stay asserted by the Linux full suite.
+      # The filter selects exactly the six titles declared for this file in
+      # .github/windows-test-coverage.json; the rest of the file stays in
+      # the Linux full suite.
+      - name: Session workspace clone, native stop ladder, and missing-workspace refusals
         timeout-minutes: 3
         run: >-
           node --test
           --test-name-pattern="^New Session clones over HTTPS with host Git and launches at the checkout root$"
           --test-name-pattern="^a native row accepts absolute, relative, and symlink workspace spellings as one canonical directory$"
+          --test-name-pattern="^Pi, Claude, and Codex rows in one manager keep separate PTYs, registrations, environments, and recorded backends$"
+          --test-name-pattern="^native rows report unknown activity, always require explicit stop confirmation, and settle only on their own exit$"
+          --test-name-pattern="^an unusable provider result, a foreign cwd, or a stop during a pending provider fails the row closed without a child$"
+          --test-name-pattern="^#919 refuseMissingWorkspace leaves a regular file, a path under one, and an inaccessible path on the ordinary launch failure$"
           dist-test/tests/session-host-native-cli-instances.test.js
+      # #833: four owned-Codex-backend stop cases from the owning-manager
+      # suite run natively on this Windows runner. They prove the same
+      # bounded owned stop ladder with no PTY signal on Windows: the
+      # confirmed stop and the graceful-TUI-exit cases keep the TUI live
+      # with zero kill calls until its own exit event lands inside grace,
+      # the backend's owned stop is requested exactly once and settles on
+      # its own evidence, a SIGTERM-only backend stop is never reported
+      # forced while the deliberately forced PTY answers exactly one
+      # zero-argument owned-handle kill(), and one row's backend force
+      # attempt never taints a sibling whose TUI also settled gracefully.
+      # The fake PTY records the real argument count of every kill() call,
+      # so a Windows run can never claim a POSIX SIGTERM/SIGKILL sequence
+      # it did not send; those POSIX sequences stay asserted by the Linux
+      # full suite. The filter selects exactly the four titles declared for
+      # this file in .github/windows-test-coverage.json; the rest of the
+      # file stays in the Linux full suite.
+      - name: Windows owned-Codex-backend stop ladder (Node 24)
+        timeout-minutes: 3
+        run: >-
+          node --test
+          --test-name-pattern="^a confirmed stop requests the owned backend stop once, alongside the existing PTY ladder$"
+          --test-name-pattern="^a graceful TUI exit with an owned backend force escalation reports forced, and remembers it after settlement$"
+          --test-name-pattern="^a SIGTERM-only backend stop is not forced, while a PTY escalation still is$"
+          --test-name-pattern="^one row\x27s backend force attempt never taints another row, and a failed status read reports nothing$"
+          dist-test/tests/session-host-native-codex-owned-manager.test.js
       - name: Direct Git clone and failure handling
         timeout-minutes: 3
         run: node --test dist-test/tests/session-host-workspace-clone.test.js

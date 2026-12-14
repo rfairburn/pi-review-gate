@@ -73,6 +73,8 @@ class SpyPty implements InstancePty {
   readonly spawnDescriptor: InstanceSpawnDescriptor;
   readonly writes: (string | Buffer)[] = [];
   readonly killSignals: string[] = [];
+  /** How many real arguments each kill() call carried, in call order. */
+  readonly killArgumentCounts: number[] = [];
   readonly resizes: { cols: number; rows: number }[] = [];
   pauseCount = 0;
   resumeCount = 0;
@@ -121,8 +123,9 @@ class SpyPty implements InstancePty {
     this.rows = rows;
   }
 
-  kill(signal?: string): void {
-    const name = signal ?? "SIGHUP";
+  kill(...args: [] | [signal?: string]): void {
+    this.killArgumentCounts.push(args.length);
+    const name = args[0] ?? "SIGHUP";
     this.killSignals.push(name);
     if (!this.exited && this.exitsOnSignal === name) this.emitExit(name === "SIGKILL" ? 9 : 15);
   }
@@ -369,10 +372,24 @@ test("Pi, Claude, and Codex rows in one manager keep separate PTYs, registration
     assert.notEqual(claudePty.pid, codexPty.pid);
 
     assert.ok(piPty.spawnDescriptor.env[SESSION_HOST_BOOTSTRAP_ENV], "the Pi child still receives its one-shot bootstrap");
-    assert.deepEqual(piPty.spawnDescriptor.args.slice(0, 4), [
-      "--extension", join(harness.packageRoot, "dist", "src", "session-host", "reporter.js"),
-      "--extension", join(harness.packageRoot, "dist", "src", "index.js"),
-    ], "the Pi launch path is unchanged");
+    if (process.platform === "win32") {
+      // Windows runs the canonical Pi CLI through the host Node executable:
+      // the descriptor's file is exactly process.execPath and its argv is the
+      // exact piExecutable prefix followed by both --extension path pairs,
+      // reporter first. The native rows below stay unregistered regardless.
+      assert.equal(piPty.spawnDescriptor.file, process.execPath,
+        "Windows runs the Pi CLI through the host Node executable");
+      assert.deepEqual(piPty.spawnDescriptor.args.slice(0, 5), [
+        harness.piExecutable,
+        "--extension", join(harness.packageRoot, "dist", "src", "session-host", "reporter.js"),
+        "--extension", join(harness.packageRoot, "dist", "src", "index.js"),
+      ], "the Windows Pi launch path is the host Node executable, the exact canonical CLI, and both extension pairs");
+    } else {
+      assert.deepEqual(piPty.spawnDescriptor.args.slice(0, 4), [
+        "--extension", join(harness.packageRoot, "dist", "src", "session-host", "reporter.js"),
+        "--extension", join(harness.packageRoot, "dist", "src", "index.js"),
+      ], "the Pi launch path is unchanged");
+    }
     for (const nativePty of [claudePty, codexPty]) {
       for (const key of HOST_TOKEN_KEYS) {
         assert.equal(Object.hasOwn(nativePty.spawnDescriptor.env, key), false);
@@ -519,8 +536,24 @@ test("native rows report unknown activity, always require explicit stop confirma
     assert.deepEqual(ptyA.killSignals, [], "an unconfirmed stop never signals a provider child");
 
     // Explicit confirmation uses the existing owned-handle ladder.
-    assert.deepEqual(await harness.manager.stop(idA, { confirmed: true }), { status: "exited", forced: false });
-    assert.deepEqual(ptyA.killSignals, ["SIGTERM"]);
+    const stopA = harness.manager.stop(idA, { confirmed: true });
+    if (process.platform === "win32") {
+      // A native CLI row owns no status registration, so Windows grace has
+      // neither a graceful shutdown request nor a PTY signal to wait on: the
+      // ladder waits out the grace window for this child's own exit event.
+      // Deliver that exit as the causal stop evidence — no sleep, no signal.
+      assert.equal(ptyA.exited, false, "Windows grace leaves the provider child live");
+      assert.deepEqual(ptyA.killSignals, [], "Windows grace sends no signal of any kind");
+      assert.deepEqual(ptyA.killArgumentCounts, [], "and the owned handle received no kill() call");
+      ptyA.emitExit(15);
+    }
+    assert.deepEqual(await stopA, { status: "exited", forced: false });
+    if (process.platform === "win32") {
+      assert.deepEqual(ptyA.killSignals, [], "a graceful Windows stop never reaches the forced owned-handle kill");
+      assert.deepEqual(ptyA.killArgumentCounts, [], "and it received no kill() call at all");
+    } else {
+      assert.deepEqual(ptyA.killSignals, ["SIGTERM"]);
+    }
     const exited = viewOf(harness.manager, idA);
     assert.equal(exited.lifecycle, "exited");
     assert.equal(exited.exitCode, 15);
@@ -542,10 +575,27 @@ test("native rows report unknown activity, always require explicit stop confirma
     const ptyC = lastPty(harness);
     ptyC.exitsOnSignal = "none";
     const shutdown = harness.manager.shutdown({ graceMs: 40, killMs: 40 });
+    if (process.platform === "win32") {
+      // Yield one turn so shutdown has passed its in-flight-creates wait and
+      // entered the stop ladder: the live sibling is now genuinely inside
+      // its grace window with no PTY signal sent, and its own exit event
+      // settles it there. The hung row C below receives the forced
+      // zero-argument owned-handle call instead.
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(ptyB.exited, false, "Windows grace leaves the live sibling live");
+      assert.deepEqual(ptyB.killSignals, [], "Windows grace signals no provider child");
+      assert.deepEqual(ptyB.killArgumentCounts, [], "and the owned handle received no kill() call");
+      ptyB.emitExit(15);
+    }
     const result = await shutdown;
     assert.deepEqual(result.forcedIds, [idC], "only the still-owned child was force-escalated");
     assert.deepEqual(result.remainingIds, [idC], "a force attempt is never a settlement");
-    assert.deepEqual(ptyC.killSignals, ["SIGTERM", "SIGKILL"]);
+    if (process.platform === "win32") {
+      assert.deepEqual(ptyC.killArgumentCounts, [0],
+        "the hung child is forced exactly once by the owned handle's zero-argument kill(), not a POSIX signal");
+    } else {
+      assert.deepEqual(ptyC.killSignals, ["SIGTERM", "SIGKILL"]);
+    }
     assert.equal(viewOf(harness.manager, idC).hasLiveProcess, true);
     assert.equal(harness.manager.closeExited(idC), false);
     ptyC.emitExit(137, 9);
@@ -554,7 +604,12 @@ test("native rows report unknown activity, always require explicit stop confirma
     assert.equal(harness.manager.hasLiveProcesses(), false);
     // The manager-wide shutdown settled the other native row through the same
     // owned-handle ladder, and only its own exit event ended it.
-    assert.deepEqual(ptyB.killSignals, ["SIGTERM"], "a provider child that exits on SIGTERM never needs escalation");
+    if (process.platform === "win32") {
+      assert.deepEqual(ptyB.killSignals, [], "a Windows sibling settles on its own exit event, never a signal");
+      assert.deepEqual(ptyB.killArgumentCounts, [], "and the owned handle received no kill() call");
+    } else {
+      assert.deepEqual(ptyB.killSignals, ["SIGTERM"], "a provider child that exits on SIGTERM never needs escalation");
+    }
     assert.equal(viewOf(harness.manager, idB).lifecycle, "exited");
 
     await harness.manager.dispose();
@@ -834,16 +889,36 @@ test("an unusable provider result, a foreign cwd, or a stop during a pending pro
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(harness.spawned.length, 1, "the unresolved creation owns no child yet");
 
+    const stoppingShutdown = stoppingManager.shutdown({ graceMs: 20, killMs: 20 });
+    if (process.platform === "win32") {
+      // Shutdown first settles the aborted in-flight create, then enters the
+      // stop ladder. Wait for that create the same bounded way (the provider
+      // itself stays unresolved), yield one turn, and only then is the live
+      // sibling genuinely inside its grace window with no PTY signal sent;
+      // its own exit event settles it there.
+      await withTimeout(pendingCreate, 3000, "the pending create settles on the shutdown notice", releaseProvider);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(siblingPty.exited, false, "Windows grace leaves the live sibling live");
+      assert.deepEqual(siblingPty.killSignals, [], "Windows grace signals no provider child");
+      assert.deepEqual(siblingPty.killArgumentCounts, [], "and the owned handle received no kill() call");
+      siblingPty.emitExit(15);
+    }
     const shutdownResult = await withTimeout(
-      stoppingManager.shutdown({ graceMs: 20, killMs: 20 }),
+      stoppingShutdown,
       3000,
       "shutdown completes while the provider stays unresolved",
       releaseProvider,
     );
     const pendingId = await pendingCreate;
     assert.deepEqual(shutdownResult, { forcedIds: [], remainingIds: [] });
-    assert.deepEqual(siblingPty.killSignals, ["SIGTERM"],
-      "the live sibling still reached its owned stop ladder");
+    if (process.platform === "win32") {
+      assert.deepEqual(siblingPty.killSignals, [],
+        "the live sibling settled on its own exit event: Windows grace sent no signal");
+      assert.deepEqual(siblingPty.killArgumentCounts, [], "and the owned handle received no kill() call");
+    } else {
+      assert.deepEqual(siblingPty.killSignals, ["SIGTERM"],
+        "the live sibling still reached its owned stop ladder");
+    }
     assert.equal(viewOf(stoppingManager, siblingId).lifecycle, "exited");
     assert.equal(viewOf(stoppingManager, pendingId).lifecycle, "error",
       "the aborted creation reports a truthful error row and owns no child");
@@ -1237,7 +1312,8 @@ test("#919 refuseMissingWorkspace leaves a regular file, a path under one, and a
   try {
     const file = join(harness.root, "regular-file");
     writeFileSync(file, "a file, never a workspace\n", "utf8");
-    const cases: string[] = [file, join(file, "under")];
+    const underFile = join(file, "under");
+    const cases: string[] = [file, underFile];
     // An unreadable parent makes stat fail with EACCES, never ENOENT. Exercise
     // Unix mode bits only when getuid is available and the user is unprivileged.
     const unprivileged = typeof process.getuid === "function" && process.getuid() !== 0;
@@ -1248,6 +1324,44 @@ test("#919 refuseMissingWorkspace leaves a regular file, a path under one, and a
     }
     for (const backend of [undefined, "claude", "codex"] as const) {
       for (const workspace of cases) {
+        if (process.platform === "win32" && workspace === underFile) {
+          // Windows exception for the under-file spelling: the Windows kernel
+          // reports a path under a regular file as ENOENT, not the POSIX
+          // ENOTDIR, so the #919 preflight — which answers true only for the
+          // exact ENOENT from the workspace stat itself — positively answers
+          // here and the control refuses the launch instead of posting the
+          // ordinary error row. Assert the host truth, then the typed refusal
+          // with the roster unchanged, then the same ordinary error row for
+          // this same path with the control explicitly off. The regular file
+          // and every POSIX path keep using the control exactly as before.
+          let statError: unknown;
+          try {
+            statSync(underFile);
+          } catch (error) {
+            statError = error;
+          }
+          assert.ok(statError instanceof Error, `${backend ?? "pi"}: the Windows under-file stat throws`);
+          assert.equal((statError as NodeJS.ErrnoException).code, "ENOENT",
+            `${backend ?? "pi"}: Windows reports the under-file spelling as a stat ENOENT, not ENOTDIR`);
+          const rosterBefore = harness.manager.list().length;
+          let refusal: unknown;
+          try {
+            await withTimeout(harness.manager.create({
+              workspace: underFile, ...(backend === undefined ? {} : { backend }),
+            }, { refuseMissingWorkspace: true }), 5000, "Windows under-file refusal");
+          } catch (error) {
+            refusal = error;
+          }
+          assert.ok(isMissingWorkspaceRefusal(refusal),
+            `${backend ?? "pi"}: the Windows under-file spelling is the typed missing-workspace refusal`);
+          assert.equal(harness.manager.list().length, rosterBefore, "the refusal posts no row");
+          const underId = await withTimeout(harness.manager.create({
+            workspace: underFile, ...(backend === undefined ? {} : { backend }),
+          }, { refuseMissingWorkspace: false }), 5000, "ordinary failure create");
+          assert.equal(viewOf(harness.manager, underId).lifecycle, "error", `${backend ?? "pi"} ${underFile}: the existing error row`);
+          assert.equal(viewOf(harness.manager, underId).error, "session-host: instance launch preparation failed");
+          continue;
+        }
         const id = await withTimeout(harness.manager.create({
           workspace, ...(backend === undefined ? {} : { backend }),
         }, { refuseMissingWorkspace: true }), 5000, "ordinary failure create");

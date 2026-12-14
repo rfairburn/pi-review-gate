@@ -1041,6 +1041,26 @@ jobs:
       # #971 cases declared for this file in .github/windows-test-coverage.json.
       - name: Windows Pi RPC correction settlement regressions (Node 24)
         run: node --test --test-name-pattern="#971" dist-test/tests/executor-adapters.test.js
+      # #833: the two real-launch Codex research cases keep the owned shebang
+      # .cjs app-server fixture as the adapter command; on native Windows a
+      # test-scoped node:child_process seam relaunches exactly that fixture
+      # through the host Node executable after the adapter's sandbox guard has
+      # dispatched the exact guarded app-server argv to the real child, so the
+      # real JSON-RPC wire, steering, and reasoning-config behavior runs
+      # natively beside the two pre-launch refusal controls. Like the
+      # wave-landing second step, this separate anchored step preserves the
+      # file's existing #971 selection — every invocation of this file covers
+      # its required native cases — and adds exactly the four anchored Codex
+      # controls declared for this file in .github/windows-test-coverage.json.
+      - name: Windows Codex research executor real launches and refusal controls (Node 24)
+        run: >-
+          node --test
+          --test-name-pattern="#971"
+          --test-name-pattern="^Codex research executor preserves the full allowed catalog with app-server steering$"
+          --test-name-pattern="^Codex research executor retains safe model reasoning configuration$"
+          --test-name-pattern="^Codex research executor rejects launch arguments that could bypass its sandbox$"
+          --test-name-pattern="^Codex research launch sends no startup request without the authoritative tool allowlist$"
+          dist-test/tests/executor-adapters.test.js
       # #833: the daemon-attach resolver admits only POSIX normalized-absolute
       # configuration paths, so the fixture now also spells its real scratch
       # configuration directory drive-less and slash-separated on Windows —

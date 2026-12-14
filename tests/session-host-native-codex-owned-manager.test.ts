@@ -120,6 +120,8 @@ class SpyPty implements InstancePty {
   rows: number;
   readonly spawnDescriptor: InstanceSpawnDescriptor;
   readonly killSignals: string[] = [];
+  /** How many real arguments each kill() call carried, in call order. */
+  readonly killArgumentCounts: number[] = [];
   readonly writes: (string | Buffer)[] = [];
   exitsOnSignal: "SIGTERM" | "SIGKILL" | "none" = "SIGTERM";
   /**
@@ -165,6 +167,7 @@ class SpyPty implements InstancePty {
   resume(): void { /* not exercised */ }
 
   kill(...args: [] | [signal?: string]): void {
+    this.killArgumentCounts.push(args.length);
     const name = args[0] ?? "SIGHUP";
     this.killSignals.push(name);
     if (this.exited) return;
@@ -2203,7 +2206,18 @@ test("a confirmed stop requests the owned backend stop once, alongside the exist
 
     const stopping = harness.manager.stop(id, { confirmed: true });
     await until(() => lease.requestStopCount === 1, "the owned stop request");
-    assert.ok(pty.killSignals.length >= 1, "the existing PTY ladder still runs");
+    if (process.platform === "win32") {
+      // Windows grace sends no PTY signal: the TUI is still live with zero
+      // kill calls, so its own exit event inside the grace window settles
+      // the PTY side while the backend's settlement stays independent.
+      assert.equal(pty.exited, false, "Windows grace leaves the TUI live");
+      assert.deepEqual(pty.killSignals, [], "Windows grace sends no signal of any kind");
+      assert.deepEqual(pty.killArgumentCounts, [], "and the owned handle received no kill() call");
+    } else {
+      assert.ok(pty.killSignals.length >= 1, "the existing PTY ladder still runs");
+    }
+    // On Windows this is the cooperative exit inside the grace window; on
+    // POSIX the SIGTERM ladder already settled the handle and it is inert.
     pty.emitExit(0);
     assert.equal(lease.requestStopCount, 1, "the TUI's exit never repeats it");
     assert.equal(viewOf(harness.manager, id).hasLiveProcess, true);
@@ -2300,7 +2314,18 @@ test("a graceful TUI exit with an owned backend force escalation reports forced,
     const stopping = harness.manager.stop(id, { confirmed: true });
     await until(() => lease.requestStopCount === 1, "the owned stop request");
     // The TUI exits on SIGTERM (no PTY escalation); only the backend needs its SIGKILL.
-    await until(() => pty.exited, "the TUI's graceful exit");
+    if (process.platform === "win32") {
+      // Windows grace sends no PTY signal: the TUI is still live with zero
+      // kill calls, so its own exit event inside the grace window is what
+      // settles the PTY side — the backend's own force history stays exactly
+      // as the test drives it below.
+      assert.equal(pty.exited, false, "Windows grace leaves the TUI live");
+      assert.deepEqual(pty.killSignals, [], "Windows grace sends no signal of any kind");
+      assert.deepEqual(pty.killArgumentCounts, [], "and the owned handle received no kill() call");
+      pty.emitExit(0);
+    } else {
+      await until(() => pty.exited, "the TUI's graceful exit");
+    }
     assert.equal(pty.killSignals.includes("SIGKILL"), false, "the PTY was never force-escalated");
     lease.forceEscalationAttempted = true;
     lease.markExited();
@@ -2369,15 +2394,37 @@ test("a SIGTERM-only backend stop is not forced, while a PTY escalation still is
   try {
     const gracefulId = await launchCodex(harness);
     const gracefulLease = lastLease(harness);
+    const gracefulPty = lastPty(harness);
     const forcedPtyId = await launchCodex2(harness);
     const forcedPtyLease = lastLease(harness);
     const forcedPty = lastPty(harness);
     forcedPty.exitsOnSignal = "SIGKILL";
+    if (process.platform === "win32") {
+      // Only the deliberately forced handle answers the owned handle's
+      // zero-argument forced escalation with its own exit; the graceful row
+      // below settles on its own exit event instead of any forced call.
+      forcedPty.exitsOnForcedHandleCall = true;
+    }
     // Settle both backends gracefully: neither reports a force attempt.
     gracefulLease.settle();
     forcedPtyLease.settle();
-    const result = await harness.manager.shutdown({ graceMs: 40, killMs: 40 });
-    assert.equal(forcedPty.killSignals.includes("SIGKILL"), true);
+    const shutting = harness.manager.shutdown({ graceMs: 40, killMs: 40 });
+    if (process.platform === "win32") {
+      // One full tick into the grace window Windows has sent no PTY signal
+      // of any kind: the cooperative TUI is still live, so its own exit
+      // event settles it, while the forced handle waits for the escalation.
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(gracefulPty.exited, false, "Windows grace leaves the cooperative TUI live");
+      assert.deepEqual(gracefulPty.killSignals, [], "Windows grace sends no signal of any kind");
+      gracefulPty.emitExit(0);
+    }
+    const result = await shutting;
+    if (process.platform === "win32") {
+      assert.deepEqual(forcedPty.killArgumentCounts, [0],
+        "the escalation is exactly one zero-argument owned-handle kill(), not a POSIX signal");
+    } else {
+      assert.equal(forcedPty.killSignals.includes("SIGKILL"), true);
+    }
     assert.deepEqual(result.forcedIds, [forcedPtyId], "only the PTY escalation is forced");
     assert.equal(result.forcedIds.includes(gracefulId), false, "a SIGTERM-only backend is never forced");
     assert.deepEqual(result.remainingIds, []);
@@ -2391,13 +2438,29 @@ test("one row's backend force attempt never taints another row, and a failed sta
   try {
     const forcedId = await launchCodex(harness);
     const forcedLease = lastLease(harness);
+    const forcedPty = lastPty(harness);
     const otherId = await launchCodex2(harness);
     const otherLease = lastLease(harness);
+    const otherPty = lastPty(harness);
     assert.notEqual(forcedLease, otherLease);
     forcedLease.forceEscalationAttempted = true;
     forcedLease.settle();
     otherLease.settle();
-    const result = await harness.manager.shutdown({ graceMs: 40, killMs: 40 });
+    const shutting = harness.manager.shutdown({ graceMs: 40, killMs: 40 });
+    if (process.platform === "win32") {
+      // One full tick into the grace window Windows has sent no PTY signal
+      // to either row: both TUIs are still live with zero kill calls, so
+      // each settles on its own exit event and the only force evidence left
+      // in the result can be the one backend's own report.
+      await new Promise((resolve) => setImmediate(resolve));
+      for (const pty of [forcedPty, otherPty]) {
+        assert.equal(pty.exited, false, "Windows grace leaves the TUI live");
+        assert.deepEqual(pty.killSignals, [], "Windows grace sends no signal of any kind");
+      }
+      forcedPty.emitExit(0);
+      otherPty.emitExit(0);
+    }
+    const result = await shutting;
     assert.deepEqual(result.forcedIds, [forcedId]);
     assert.equal(result.forcedIds.includes(otherId), false);
     assert.deepEqual(result.remainingIds, []);

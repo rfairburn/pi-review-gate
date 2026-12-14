@@ -829,6 +829,32 @@ jobs:
           --test-name-pattern="^manager disposal releases a prepared lease through that child\x27s exit, not through retirement$"
           --test-name-pattern="^the owner states the launch baseline once the capture is live and no hook has arrived$"
           dist-test/tests/session-host-native-status-owner.test.js
+      # #833: the error-row manager's owned-unexited-child refusal case runs
+      # natively on this Windows runner. A throwing data-subscription wiring on
+      # the already-spawned fake child leaves the row in error while it still
+      # owns that child, and the real graceful-stop path proves the Windows
+      # boundary: the errored row's OWN registration receives exactly one
+      # native shutdown request while the owned fake PTY records no kill() of
+      # any arity — before the two closeError refusals, across them, and after
+      # the child's own exit event — so the acknowledgement never substitutes
+      # for that exit. The stale busy=false/zero-count status still cannot
+      # authorize removal, the registration and profile admission stay held
+      # until that exit lands and are each released exactly once, only the
+      # exact exit makes closeError remove the row, and a repeated close, a
+      # late frame, and a late exit change nothing. POSIX keeps its unchanged
+      # synchronous SIGTERM sequence, binds no shutdown control, and keeps
+      # every original ownership, admission, release, and stale-status
+      # assertion. The fake PTY records every kill() call, so a Windows run
+      # can never claim a POSIX signal it did not send. The filter selects
+      # exactly the one title declared for this file in
+      # .github/windows-test-coverage.json; the rest of the file stays in the
+      # Linux full suite.
+      - name: Windows error-row owned child refuses until its exact exit (Node 24)
+        timeout-minutes: 3
+        run: >-
+          node --test
+          --test-name-pattern="^an errored row with an owned, unexited original child refuses until its exact exit$"
+          dist-test/tests/session-host-error-row-manager.test.js
       # Same broad pattern as the launcher job: every "native Windows Git
       # checkpoint …" regression runs natively on this Node version too,
       # with the three anchored parent-redirection titles appended the same

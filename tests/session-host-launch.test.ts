@@ -24,6 +24,7 @@ import {
   listSavedSessions,
   SavedSessionAdmission,
 } from "../src/session-host/saved-sessions";
+import { FixtureHandles, withFixtureDescriptor } from "./helpers/fixture-handles";
 import { disposableFixtureBase, preserveRequested } from "./helpers/scratch-fixture-base";
 
 const requireCjs = createRequire(join(process.cwd(), "tests", "session-host-launch.test.ts"));
@@ -107,7 +108,7 @@ async function makePiFixture(
 }
 
 // Per-entry receipts recorded when a fixture entry is created or intentionally replaced.
-class FixtureOwnership {
+class FixtureOwnership extends FixtureHandles {
   private readonly entries = new Map<string, import("node:fs").BigIntStats>();
 
   track(path: string, receipt = lstatSync(path, { bigint: true })): void { this.entries.set(resolve(path), receipt); }
@@ -164,6 +165,7 @@ class FixtureOwnership {
 
   /** Verify every receipted entry and parent without removing anything. */
   verify(root?: string): void {
+    this.assertClosed();
     const failures: unknown[] = [];
     const rootPath = root === undefined ? undefined : resolve(root);
     const expectedChildren = new Map<string, Set<string>>();
@@ -205,6 +207,7 @@ class FixtureOwnership {
   }
 
   cleanup(): void {
+    this.assertClosed();
     const failures: unknown[] = [];
     const verify = (path: string, expected: import("node:fs").BigIntStats) => {
       const current = lstatSync(path, { bigint: true });
@@ -465,7 +468,7 @@ async function writeFile(
   const exclusive = typeof options === "object" && options.flag === "wx";
   const create = exclusive || lstatSync(path, { throwIfNoEntry: false }) === undefined;
   const handle = await fsOpen(path, create ? "wx" : fsFlags.O_WRONLY | fsFlags.O_NOFOLLOW | fsFlags.O_NONBLOCK, mode);
-  try {
+  await owner.useHandle(path, handle, async () => {
     const receipt = await handle.stat({ bigint: true });
     assert.ok(receipt.isFile(), `not a fixture regular file: ${path}`);
     if (create) owner.track(path, receipt);
@@ -474,9 +477,7 @@ async function writeFile(
       await handle.truncate(0);
     }
     await handle.writeFile(data as Parameters<import("node:fs/promises").FileHandle["writeFile"]>[0], { encoding });
-  } finally {
-    await handle.close();
-  }
+  });
 }
 
 /** Every synchronous fixture write creates a new file and receipts it from its descriptor. */
@@ -484,12 +485,10 @@ function writeFileSync(path: string, data: Parameters<typeof fsWriteFileSync>[1]
   const owner = fixtureLeaseForPath(path)?.ownership;
   assert.equal(realpathSync(dirname(path)), dirname(path), `noncanonical fixture parent: ${path}`);
   const fd = fsOpenSync(path, "wx");
-  try {
+  withFixtureDescriptor(path, fd, owner, () => {
     owner?.track(path, fstatSync(fd, { bigint: true }));
     fsWriteFileSync(fd, data, encoding);
-  } finally {
-    fsCloseSync(fd);
-  }
+  });
 }
 
 /**
@@ -540,13 +539,11 @@ async function cp(
       `copy parent is not an owned directory: ${parent}`);
     const bytes = await readFile(source);
     const handle = await fsOpen(destination, "wx", entry.mode & 0o777);
-    try {
+    await lease.ownership.useHandle(destination, handle, async () => {
       lease.ownership.track(destination, await handle.stat({ bigint: true }));
       await handle.writeFile(bytes);
       await handle.chmod(entry.mode & 0o777);
-    } finally {
-      await handle.close();
-    }
+    });
   }
   if (entry.isDirectory()) {
     for (const name of await readdir(source)) await cp(join(source, name), join(destination, name), options);
@@ -745,7 +742,7 @@ function prepareNativeLaunch(
     } catch (error) {
       // The publisher never receives the descriptor when bookkeeping fails, so it can
       // never close it: close it here and let the unresolved refusal stand.
-      try { fsCloseSync(fd); } catch { /* already closed */ }
+      withFixtureDescriptor(path, fd, owner, () => { throw error; });
       throw error;
     }
     return fd;
@@ -2250,19 +2247,14 @@ test("a nested smoke child that exits nonzero still settles its process so defau
     "the preload recorded collection of the nested child before asserting on it");
   assert.equal(sequence?.includes(PRELOAD_SMOKE_SUCCEEDED), false,
     "the success marker is never written for a failed nested child");
-  // Collection is confirmed, so the owned processes have exited and default teardown must
-  // remove the fixture instead of retaining it as unsettled evidence.
   const lease = fixtureLeases.pop()!;
-  t.after(() => {
-    if (lstatSync(pkg.root, { bigint: true, throwIfNoEntry: false }) === undefined) return;
-    try {
-      cleanupFixtureLease(lease, false, t);
-    } catch {
-      // The test already failed; the refusal and evidence stay in place.
-    }
-  });
-  cleanupFixtureLease(lease, false, t);
-  assert.equal(existsSync(pkg.root), false, "default teardown removes the settled fixture");
+  cleanupFixtureLease(lease, preserveFixtures, t);
+  if (preserveFixtures) {
+    assert.deepEqual((await readFile(join(pkg.root, "marks"), "utf8")).trim().split("\n"), sequence,
+      "preservation keeps the nested child's collection evidence");
+  } else {
+    assert.equal(existsSync(pkg.root), false, "default teardown removes the settled fixture");
+  }
 });
 
 test("a missing settlement witness retains the fixture even when the smoke run succeeded", async (t) => {
@@ -3325,6 +3317,40 @@ test("owned fixture cleanup refuses to rmdir through a renamed-and-symlinked anc
     assert.throws(() => ownership.cleanup(), Error, "cleanup fails visibly when an ancestor is replaced by a symlink");
     assert.equal(existsSync(join(root, "child")), true, "the tracked child is not removed through the symlinked ancestor");
   }, () => rollback.cleanup(), resolveRollbackRefusal);
+});
+
+test("an unconfirmed close retains a partial payload and keeps the write failure primary", async (t) => {
+  const root = await makeFixtureRoot("pi-native-host-close");
+  const lease = fixtureLeaseForPath(root)!;
+  const path = join(root, "partial.txt");
+  const uncertain = new FixtureOwnership();
+  uncertain.track(root, lease.receipt);
+  const payload = new Error("injected payload failure");
+  const close = new Error("injected close failure");
+  const handle = await fsOpen(path, "wx");
+  // The enclosing lease independently witnesses the actual close. Only the
+  // inner ledger receives the injected failure after that close succeeds.
+  await assert.rejects(uncertain.useHandle(path, {
+    async close() {
+      await lease.ownership.useHandle(path, handle, async () => {});
+      throw close;
+    },
+  }, async () => {
+    const receipt = await handle.stat({ bigint: true });
+    lease.ownership.track(path, receipt);
+    uncertain.track(path, receipt);
+    await handle.writeFile("partial");
+    throw payload;
+  }), (error) => {
+    assert.ok(error instanceof AggregateError);
+    assert.equal(error.cause, payload);
+    assert.deepEqual(error.errors, [payload, close]);
+    return true;
+  });
+  assert.throws(() => cleanupFixtureLease({ ...lease, ownership: uncertain }, preserveFixtures, t),
+    /fixture close unconfirmed.*injected close failure/);
+  assert.throws(() => uncertain.cleanup(), /fixture close unconfirmed/);
+  assert.equal(await readFile(path, "utf8"), "partial");
 });
 
 test("entries created before a failed write or copy are invocation-owned in both teardown modes", async (t) => {

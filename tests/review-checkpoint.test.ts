@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 import test from "node:test";
 import { captureReviewCheckpoint as rawCaptureReviewCheckpoint, compareReviewCheckpoints as rawCompareReviewCheckpoints, loadReviewCheckpoint, rawReviewCheckpointRecordPath, releaseReviewCheckpoint as rawReleaseReviewCheckpoint, type ReviewCheckpointDescriptor, type ReviewCheckpointScope } from "../src/review-checkpoint";
 import { checkpointRefForWindow, SCRATCH_SUBDIR } from "../src/checkpoint/record";
+import { FixtureHandles } from "./helpers/fixture-handles";
 import { disposableFixtureBase, preserveRequested } from "./helpers/scratch-fixture-base";
 
 const exec = promisify(execFile);
@@ -51,7 +52,7 @@ const NO_CLEANUP_ERROR = Symbol("no review-checkpoint cleanup error");
 
 // Per-entry receipts recorded when a fixture entry is created or intentionally
 // replaced. Teardown never adopts a snapshot of whatever happens to be present.
-class FixtureOwnership {
+class FixtureOwnership extends FixtureHandles {
   private readonly entries = new Map<string, import("node:fs").BigIntStats>();
 
   track(path: string, receipt = lstatSync(path, { bigint: true })): void { this.entries.set(path, receipt); }
@@ -98,6 +99,7 @@ class FixtureOwnership {
   }
 
   verify(subtree?: string): void {
+    this.assertClosed();
     const failures: unknown[] = [];
     const expectedChildren = new Map<string, Set<string>>();
     for (const path of this.entries.keys()) {
@@ -136,6 +138,7 @@ class FixtureOwnership {
   }
 
   cleanup(subtree?: string): void {
+    this.assertClosed();
     const failures: unknown[] = [];
     const verify = (path: string, expected: import("node:fs").BigIntStats) => {
       const current = lstatSync(path, { bigint: true });
@@ -413,10 +416,7 @@ async function withCheckpointReceipts<T>(gitDir: string | undefined, run: () => 
         assertCheckpointDirectory(dirname(target), entry.ownership);
         entry.ownership.track(target, fstatSync(handle.fd, { bigint: true }));
       } catch (error) {
-        try { await handle.close(); }
-        catch (closeError) {
-          throw new AggregateError([error, closeError], `checkpoint receipt and close failed: ${target}`, { cause: error });
-        }
+        await entry.ownership.useHandle(target, handle, async () => { throw error; });
         throw error;
       }
     }
@@ -734,7 +734,7 @@ async function writeFile(
   const exclusive = typeof options === "object" && options.flag === "wx";
   const create = exclusive || lstatSync(path, { throwIfNoEntry: false }) === undefined;
   const handle = await fsOpen(path, create ? "wx" : fsFlags.O_WRONLY | fsFlags.O_NOFOLLOW | fsFlags.O_NONBLOCK, mode);
-  try {
+  await owner.useHandle(path, handle, async () => {
     const receipt = await handle.stat({ bigint: true });
     assert.ok(receipt.isFile(), `not a fixture regular file: ${path}`);
     if (create) owner.track(path, receipt);
@@ -743,9 +743,7 @@ async function writeFile(
       await handle.truncate(0);
     }
     await handle.writeFile(data as Parameters<import("node:fs/promises").FileHandle["writeFile"]>[0], { encoding });
-  } finally {
-    await handle.close();
-  }
+  });
 }
 
 /**

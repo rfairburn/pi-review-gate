@@ -3,8 +3,9 @@ import { after, test } from "node:test";
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { chmodSync, closeSync, existsSync, fchmodSync, openSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, fchmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
+import { withFixtureDescriptor } from "./helpers/fixture-handles";
 import { createOwnedFixtureRoot, disposeOwnedFixtures, killProcessAndWait, waitForProcessClose } from "./helpers/owned-fixture-root";
 
 const requireCjs = createRequire(join(process.cwd(), "tests", "managed-generations.test.ts"));
@@ -42,6 +43,7 @@ function fixture(prefix = ".generations-") {
   return {
     root,
     trackChild: ownedRoot.trackChild,
+    reportUnconfirmedSettlement: ownedRoot.reportUnconfirmedSettlement,
     agentDir,
     packageRoot,
     bin,
@@ -338,6 +340,39 @@ test("a live cleanup lock is left alone, warns, and still admits the new generat
   assert.equal(existsSync(join(f.builds, ".admission.lock")), false, "a dead owner's lock is reclaimed later");
 });
 
+test("a failed descriptor close reports unconfirmed settlement without losing earlier errors", () => {
+  const f = fixture();
+  const fs = require("node:fs") as typeof import("node:fs");
+  const original = fs.closeSync;
+  const path = join(f.root, "payload");
+  const faults: string[] = [];
+  const body = new Error("injected body failure");
+  const restore = new Error("injected restore failure");
+  const close = new Error("injected close failure");
+  const fd = openSync(path, "wx");
+  try {
+    fs.closeSync = (target) => {
+      try { original(target); } catch (error) {
+        if (target === fd) f.reportUnconfirmedSettlement(String(error));
+        throw error;
+      }
+      if (target === fd) throw close;
+    };
+    assert.throws(() => withFixtureDescriptor(path, fd, {
+      reportUnconfirmedSettlement: (detail) => faults.push(detail),
+    }, () => { throw body; }, () => { throw restore; }), (error) => {
+      assert.ok(error instanceof AggregateError);
+      assert.equal(error.cause, body);
+      assert.deepEqual(error.errors, [body, restore, close]);
+      return true;
+    });
+  } finally {
+    fs.closeSync = original;
+  }
+  assert.equal(faults.length, 1);
+  assert.match(faults[0]!, /fixture close unconfirmed.*injected close failure/);
+});
+
 test("a real filesystem cleanup failure warns and startup still proceeds", { skip: process.platform === "win32" || process.getuid?.() === 0 }, () => {
   const f = fixture();
   const blocked = seedLegacy(f.builds, ["a-blocked"]);
@@ -345,7 +380,7 @@ test("a real filesystem cleanup failure warns and startup still proceeds", { ski
   // Restore permissions on the original directory even if setup or an assertion
   // fails. A replacement at the same pathname must never receive this chmod.
   const fd = openSync(locked, "r");
-  try {
+  withFixtureDescriptor(locked, fd, f, () => {
     fchmodSync(fd, 0o500);
     seedLegacy(f.builds, ["b", "c", "d", "e", "f"]);
     const warnings: string[] = [];
@@ -357,9 +392,7 @@ test("a real filesystem cleanup failure warns and startup still proceeds", { ski
     }
     assert.ok(warnings.some((warning) => warning.includes("could not reclaim")));
     assert.equal(readFileSync(join(locked, "legacy-output.txt"), "utf8"), "disposable by location");
-  } finally {
-    try { fchmodSync(fd, 0o700); } finally { closeSync(fd); }
-  }
+  }, () => fchmodSync(fd, 0o700));
   const next = generations.admit(f.builds, () => ({ root: mkdtempSync(join(f.builds, "pi-review-sessions-")) }));
   assert.ok(existsSync(next.root));
   next.generation.release();

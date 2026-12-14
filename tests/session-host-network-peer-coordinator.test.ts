@@ -7,16 +7,34 @@
  * and the real metadata bridge; only the session manager is a minimal read-only
  * inventory stand-in. No account key, saved preference, listener, or live
  * session outside the test process is touched.
+ *
+ * The injected protection policies are the real POSIX test policy on POSIX
+ * and, on Windows, the genuine platform policy behind a coordinator-local
+ * recording wrapper (issue #833). The shared-parent refusal fixtures keep
+ * the original POSIX chmod refusal on POSIX and produce the same refusal on
+ * Windows with one non-inheriting NULL SID write-data grant applied through
+ * the fixed system icacls and removed afterwards; the late state-directory
+ * receipt fixtures keep the original in-callback parent replacement on
+ * POSIX and, only on Windows, defer it until the store closes its
+ * protected temporary, because Windows refuses a directory rename while a
+ * file inside it has an open handle.
  */
 
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import fs, { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import net from "node:net";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
 import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
+import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
+import {
+	classifyOwnerControlledAclEvidence,
+	inspectPeerStateAcl,
+	type WindowsAclAceEvidence,
+} from "../src/session-host/network/peer-state-windows-permissions";
 import {
 	PEER_UI_CONSENT_WINDOW_MS,
 	PEER_UI_PAIRING_RESPONSE_TIMEOUT_MS,
@@ -71,7 +89,11 @@ import { generatePeerIdentity, type PeerKey } from "../src/session-host/network/
 import { openPeerStateStoreWithPermissions } from "../src/session-host/network/peer-state-store";
 import type { PeerCoordinator } from "../src/session-host/peer-ui-protocol";
 import { assertRefused } from "./session-host-network-helpers";
-import { createPosixTestPolicy } from "./session-host-network-peer-state-fixtures";
+import {
+	createPosixTestPolicy,
+	type PeerStateTestPolicy,
+	type RecordedPolicyCall,
+} from "./session-host-network-peer-state-fixtures";
 import {
 	SECRET_WORKSPACE,
 	consentsOf,
@@ -83,6 +105,7 @@ import {
 	alternateLoopbackHost,
 	rowView,
 	startCoordinator,
+	type AgentFixture,
 	type FakeInventory,
 	type InventorySource,
 	type SnapshotLog,
@@ -91,13 +114,76 @@ import {
 
 const APPROVE_BOTH = Object.freeze({ approveServerKey: true, decideIncoming: "approve" as const });
 
+/**
+ * Coordinator-local recording policy for the injected protection seam.
+ *
+ * POSIX keeps the existing real `createPosixTestPolicy()` unchanged. On
+ * Windows the coordinator receives the genuine
+ * `createPeerStatePermissionPolicy()`: every one of the five mandatory
+ * operations performs its real native check or protection FIRST, and only
+ * then records the call with the same `.calls`/`.fail` contract and injects
+ * the test's refusal as the exact same error the POSIX fixture throws. The
+ * recorded `protectCreatedFile` size is the file's before-protection size,
+ * and `assertPrivateFile` records the real size of the verified private
+ * file, so pre-write protection stays provable natively. A native refusal
+ * records nothing, exactly like a POSIX refusal. Every other native policy
+ * capability is forwarded unchanged with the native policy as the method
+ * receiver.
+ */
+function createPeerProtectionTestPolicy(): PeerStateTestPolicy {
+	if (process.platform !== "win32") return createPosixTestPolicy();
+	const native = createPeerStatePermissionPolicy();
+	const calls: RecordedPolicyCall[] = [];
+	const wrapper: PeerStateTestPolicy = {
+		calls,
+		fail: null,
+		assertOwnerControlledDirectory(path) {
+			native.assertOwnerControlledDirectory(path);
+			record({ operation: "assertOwnerControlledDirectory", path, size: undefined });
+		},
+		assertPrivateDirectory(path) {
+			native.assertPrivateDirectory(path);
+			record({ operation: "assertPrivateDirectory", path, size: undefined });
+		},
+		protectCreatedDirectory(path) {
+			native.protectCreatedDirectory(path);
+			record({ operation: "protectCreatedDirectory", path, size: undefined });
+		},
+		assertPrivateFile(path) {
+			native.assertPrivateFile(path);
+			// The native ACL proof passed; record the real protected size.
+			record({ operation: "assertPrivateFile", path, size: lstatSync(path).size });
+		},
+		protectCreatedFile(path) {
+			// Before-protection size: the store writes no secret byte until
+			// this call returns, so a recorded size of zero proves the real
+			// native protection ran against the still-empty temporary.
+			const beforeSize = lstatSync(path).size;
+			native.protectCreatedFile(path);
+			record({ operation: "protectCreatedFile", path, size: beforeSize });
+		},
+	};
+	function record(call: RecordedPolicyCall): void {
+		calls.push(call);
+		if (wrapper.fail !== null && wrapper.fail(call)) throw new Error("peer state protection refused");
+	}
+	for (const key of Object.keys(native)) {
+		if (key in wrapper) continue;
+		const method = (native as unknown as Record<string, unknown>)[key];
+		if (typeof method !== "function") continue;
+		(wrapper as unknown as Record<string, unknown>)[key] = (...args: unknown[]): unknown =>
+			(method as (...rest: unknown[]) => unknown).call(native, ...args);
+	}
+	return wrapper;
+}
+
 function policies(): {
 	preferencesPermissions: PeerStatePermissionPolicy;
 	peerStatePermissions: PeerStatePermissionPolicy;
 } {
 	return {
-		preferencesPermissions: createPosixTestPolicy(),
-		peerStatePermissions: createPosixTestPolicy(),
+		preferencesPermissions: createPeerProtectionTestPolicy(),
+		peerStatePermissions: createPeerProtectionTestPolicy(),
 	};
 }
 
@@ -489,7 +575,7 @@ test("saved hosting never regenerates a missing identity at startup", async (t) 
 	const port = await reserveLoopbackPort(t);
 	const store = openPeerPreferencesStoreWithPermissions({
 		agentDir: fixture.agentDir,
-		permissions: createPosixTestPolicy(),
+		permissions: createPeerProtectionTestPolicy(),
 	});
 	store.write({
 		...DEFAULT_PEER_PREFERENCES,
@@ -1176,10 +1262,10 @@ test("an address edit refuses an invalid address, an unknown destination, and a 
 
 test("a refused address save changes nothing on disk or in memory and reconnects nothing", async (t) => {
 	const fixture = createOwnedAgentDir(t);
-	const policy = createPosixTestPolicy();
+	const policy = createPeerProtectionTestPolicy();
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
-		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPosixTestPolicy() },
+		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPeerProtectionTestPolicy() },
 	});
 	const hostId = await addDestination(side, "B laptop", 7000);
 	const onDisk = readPreferencesJson(fixture).destinations as Record<string, unknown>[];
@@ -1474,7 +1560,7 @@ test("a receiving grant without an accepted identity is a valid partial fact, no
 	const fixture = createOwnedAgentDir(t);
 	const store = openPeerStateStoreWithPermissions({
 		agentDir: fixture.agentDir,
-		permissions: createPosixTestPolicy(),
+		permissions: createPeerProtectionTestPolicy(),
 	});
 	const identity = await store.initializeIdentity("owner-main");
 	const remote = await generatePeerIdentity("remote-peer");
@@ -1909,11 +1995,11 @@ test("a Disable applies hosting to the latest preferences, preserving concurrent
 test("a Revoke whose save fails is still restrictive for this lifecycle", async (t) => {
 	const aFixture = createOwnedAgentDir(t);
 	const bFixture = createOwnedAgentDir(t);
-	const peerStatePolicy = createPosixTestPolicy();
+	const peerStatePolicy = createPeerProtectionTestPolicy();
 	const b = await startCoordinator(t, {
 		agentDir: bFixture.agentDir,
 		testHooks: {
-			preferencesPermissions: createPosixTestPolicy(),
+			preferencesPermissions: createPeerProtectionTestPolicy(),
 			peerStatePermissions: peerStatePolicy,
 		},
 	});
@@ -2261,10 +2347,10 @@ test("close rejects with the fixed shutdown error when owned cleanup fails", asy
 
 test("failed preference writes are reported, keep pre-write protection, and stop restictive actions now", async (t) => {
 	const fixture = createOwnedAgentDir(t);
-	const policy = createPosixTestPolicy();
+	const policy = createPeerProtectionTestPolicy();
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
-		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPosixTestPolicy() },
+		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPeerProtectionTestPolicy() },
 	});
 	await side.coordinator.perform({ type: "peer-add", label: "B laptop", host: "127.0.0.1", port: "40000" });
 	const protection = policy.calls.filter((call) => call.operation === "protectCreatedFile");
@@ -2297,11 +2383,11 @@ test("failed preference writes are reported, keep pre-write protection, and stop
 
 test("a first-save protection failure leaves no document and creates no trust", async (t) => {
 	const fixture = createOwnedAgentDir(t);
-	const policy = createPosixTestPolicy();
+	const policy = createPeerProtectionTestPolicy();
 	policy.fail = (call) => call.operation === "protectCreatedFile";
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
-		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPosixTestPolicy() },
+		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPeerProtectionTestPolicy() },
 	});
 	await side.coordinator.perform({ type: "peer-bell", enabled: false });
 	assert.equal(side.coordinator.read().settings?.bellEnabled, true);
@@ -3870,7 +3956,7 @@ test("an owner host's own viewer preference Off never changes what it serves to 
 
 test("viewer input/copy, owner history-deletion, and remote review opt-in persist independently and create no identity", async (t) => {
 	const fixture = createOwnedAgentDir(t);
-	const preferencesPolicy = createPosixTestPolicy();
+	const preferencesPolicy = createPeerProtectionTestPolicy();
 	const open = async (): Promise<{ coordinator: ReturnType<typeof createPeerCoordinator>; log: SnapshotLog }> => {
 		const log = createSnapshotLog();
 		const coordinator = createPeerCoordinator({
@@ -3878,7 +3964,7 @@ test("viewer input/copy, owner history-deletion, and remote review opt-in persis
 			inventory: createFakeInventory(),
 			onChange: log.onChange,
 			onIncomingConsentArrival: log.onArrival,
-			testHooks: { preferencesPermissions: preferencesPolicy, peerStatePermissions: createPosixTestPolicy() },
+			testHooks: { preferencesPermissions: preferencesPolicy, peerStatePermissions: createPeerProtectionTestPolicy() },
 			nativeIo: { authorizeInput: () => true, onCopy: () => undefined },
 		});
 		t.after(async () => {
@@ -3994,10 +4080,10 @@ test("viewer input/copy, owner history-deletion, and remote review opt-in persis
 
 test("saving the remote review opt-in does not persist an unrelated session-only change", async (t) => {
 	const fixture = createOwnedAgentDir(t);
-	const policy = createPosixTestPolicy();
+	const policy = createPeerProtectionTestPolicy();
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
-		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPosixTestPolicy() },
+		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPeerProtectionTestPolicy() },
 	});
 	await side.coordinator.perform({ type: "peer-bell", enabled: false });
 	const saved = readPreferencesJson(fixture);
@@ -4014,9 +4100,118 @@ test("saving the remote review opt-in does not persist an unrelated session-only
 	assert.equal(side.coordinator.read().settings?.autoReconnect, true);
 });
 
+/** The Windows well-known NULL SID: a fixed placeholder with no real
+ * account behind it — never Everyone, Users, or any logon-capable principal. */
+const NULL_SID = "S-1-0-0";
+
+function systemIcacls(): string {
+	const systemRoot = process.env.SystemRoot ?? process.env.WINDIR;
+	assert.ok(systemRoot !== undefined && systemRoot !== "", "SystemRoot is available on Windows");
+	return join(systemRoot, "System32", "icacls.exe");
+}
+
+function proveRealOwnedParent(parent: string): { dev: bigint; ino: bigint } {
+	const stats = lstatSync(parent, { bigint: true });
+	assert.equal(stats.isSymbolicLink(), false, "the refusal target is not a link");
+	assert.ok(stats.isDirectory(), "the refusal target is a real directory");
+	return { dev: stats.dev, ino: stats.ino };
+}
+
+/**
+ * Makes the shared `session-host` parent fail the real injected policy's
+ * owner-controlled check and returns its exact restore. POSIX keeps the
+ * original `0777` chmod refusal and `0700` restore timing and values
+ * unchanged. On Windows a chmod cannot change an ACL, so the same refusal
+ * is produced natively with one non-inheriting explicit allow write-data
+ * (WD, numeric 2) ACE for the NULL SID, applied through the fixed system
+ * `icacls.exe` with bounded arguments to only the fixture's canonical,
+ * positively identified, real owned `sessionHostDir`. Before the grant and
+ * again before the removal the exact same directory is re-proven by
+ * unchanged bigint dev+ino and no link; the original descriptor must start
+ * owner-controlled with no NULL SID; the added ACE is observed from the
+ * native descriptor evidence (explicit allow, rights 2, no inherit or
+ * propagate flags, not inherited) and classifies as `unsafe-permissions`.
+ * Removal runs on failure paths too, only on the same verified directory,
+ * only because the original descriptor carried no NULL SID, and the
+ * restored ACE set must deep-equal the original. Errors are never
+ * suppressed.
+ */
+function refuseOwnerControlledParent(fixture: AgentFixture): () => void {
+	const parent = fixture.sessionHostDir;
+	if (process.platform !== "win32") {
+		chmodSync(parent, 0o777);
+		return () => { chmodSync(parent, 0o700); };
+	}
+	const baseline = proveRealOwnedParent(parent);
+	const before = inspectPeerStateAcl(parent);
+	assert.ok(before !== null, "the native helper observes this test's own fixture");
+	assert.equal(classifyOwnerControlledAclEvidence(before.evidence, before.currentSid), null,
+		"the parent starts owner-controlled under the real native policy");
+	assert.equal(before.evidence.aces.some((ace) => ace.sid === NULL_SID), false,
+		"the original parent descriptor carries no NULL SID");
+	const originalAces = before.evidence.aces.map((ace) => ({ ...ace }));
+	const sameParent = (): void => {
+		assert.deepEqual(proveRealOwnedParent(parent), baseline,
+			"the refusal target is still the same real owned non-link directory");
+	};
+	const remove = (): void => {
+		sameParent();
+		// The original descriptor carried no NULL SID (proven above), so
+		// removing every NULL SID grant restores exactly that state.
+		execFileSync(systemIcacls(), [parent, "/remove:g", `*${NULL_SID}`], { stdio: "ignore", timeout: 30_000, windowsHide: true });
+		sameParent();
+		const restored = inspectPeerStateAcl(parent);
+		assert.ok(restored !== null);
+		assert.equal(restored.evidence.aces.some((ace) => ace.sid === NULL_SID), false,
+			"the NULL SID grant is gone from the exact same directory");
+		assert.deepEqual(restored.evidence.aces, originalAces, "the original parent ACL is fully restored");
+		assert.equal(classifyOwnerControlledAclEvidence(restored.evidence, restored.currentSid), null,
+			"the parent is owner-controlled again");
+	};
+	try {
+		execFileSync(systemIcacls(), [parent, "/grant", `*${NULL_SID}:(WD)`], { stdio: "ignore", timeout: 30_000, windowsHide: true });
+		sameParent();
+		const granted = inspectPeerStateAcl(parent);
+		assert.ok(granted !== null);
+		const nullSid = granted.evidence.aces.filter((ace) => ace.sid === NULL_SID);
+		assert.equal(nullSid.length, 1, "exactly one NULL SID ACE was added");
+		const expected: WindowsAclAceEvidence = { sid: NULL_SID, aceType: "allow", rights: 2, inherit: 0, propagate: 0, inherited: false };
+		assert.deepEqual(nullSid[0], expected, "the grant is one non-inheriting explicit allow write-data ACE");
+		assert.equal(classifyOwnerControlledAclEvidence(granted.evidence, granted.currentSid), "unsafe-permissions",
+			"the real native policy classifies the granted parent as unsafe permissions");
+	} catch (error) {
+		remove();
+		throw error;
+	}
+	return remove;
+}
+
+/** The refused protection never repairs the object it refused. */
+function assertRefusedParentNotRepaired(fixture: AgentFixture): void {
+	if (process.platform === "win32") {
+		const observed = inspectPeerStateAcl(fixture.sessionHostDir);
+		assert.ok(observed !== null);
+		assert.ok(observed.evidence.aces.some((ace) => ace.sid === NULL_SID && ace.aceType === "allow" && ace.rights === 2),
+			"the refused native protection never repairs the parent ACL");
+		return;
+	}
+	assert.equal(lstatSync(fixture.sessionHostDir).mode & 0o777, 0o777,
+		"the refused POSIX protection never repairs the parent mode");
+}
+
 test("a detected parent protection refusal closes the remote review opt-in before publication", async (t) => {
 	const fixture = createOwnedAgentDir(t);
-	const side = await startCoordinator(t, { agentDir: fixture.agentDir, testHooks: hooks() });
+	// The shared-parent refusal runs on the real injected policy on both
+	// platforms (issue #833): the original `0777` chmod refusal on POSIX, and
+	// on Windows one non-inheriting NULL SID write-data grant that the real
+	// native policy classifies as unsafe permissions.
+	const side = await startCoordinator(t, {
+		agentDir: fixture.agentDir,
+		testHooks: {
+			preferencesPermissions: createPeerProtectionTestPolicy(),
+			peerStatePermissions: createPeerProtectionTestPolicy(),
+		},
+	});
 	await side.coordinator.perform({ type: "peer-remote-review-settings", enabled: true });
 	assert.equal(side.coordinator.readRemoteReviewSettingsEnabled(), true);
 	const saved = readFileSync(fixture.preferencesPath);
@@ -4024,7 +4219,7 @@ test("a detected parent protection refusal closes the remote review opt-in befor
 	// The existing session-host parent stops meeting owner-controlled protection.
 	// The next save detects that refusal before publication, so the loaded On must
 	// stop being authority even though the preferences handle is still readable.
-	chmodSync(fixture.sessionHostDir, 0o777);
+	const restoreParent = refuseOwnerControlledParent(fixture);
 	try {
 		await side.coordinator.perform({ type: "peer-bell", enabled: false });
 		assert.equal(side.coordinator.readRemoteReviewSettingsEnabled(), false,
@@ -4037,15 +4232,25 @@ test("a detected parent protection refusal closes the remote review opt-in befor
 		assert.equal(settings?.viewerNativeInputEnabled, true);
 		assert.equal(settings?.remoteHistoryDeleteEnabled, true);
 		assert.deepEqual(readFileSync(fixture.preferencesPath), saved, "the refused save published nothing");
+		assertRefusedParentNotRepaired(fixture);
 	} finally {
-		chmodSync(fixture.sessionHostDir, 0o700);
+		restoreParent();
 	}
 });
 
 test("a trust-side session-host refusal closes the remote review opt-in before Connect opens a socket", async (t) => {
 	const fixture = createOwnedAgentDir(t);
 	const port = await reserveLoopbackPort(t);
-	const side = await startCoordinator(t, { agentDir: fixture.agentDir, testHooks: hooks() });
+	// The second shared-parent refusal fixture: the same real-policy
+	// mechanism as the first — POSIX chmod refusal, Windows NULL SID
+	// write-data grant through the fixed system icacls.
+	const side = await startCoordinator(t, {
+		agentDir: fixture.agentDir,
+		testHooks: {
+			preferencesPermissions: createPeerProtectionTestPolicy(),
+			peerStatePermissions: createPeerProtectionTestPolicy(),
+		},
+	});
 	await side.coordinator.perform({ type: "peer-remote-review-settings", enabled: true });
 	const hostId = await addDestination(side, "Unsuppressed", port);
 	assert.equal(side.coordinator.read().hosts?.find((candidate) => candidate.id === hostId)?.reconnectSuppressed, false);
@@ -4054,7 +4259,7 @@ test("a trust-side session-host refusal closes the remote review opt-in before C
 	// The trust store is still uninitialized. Its identity initialization shares the
 	// same session-host parent as the loaded preferences, so a refusal there is
 	// authority loss for the opt-in even though the settings store reported nothing.
-	chmodSync(fixture.sessionHostDir, 0o777);
+	const restoreParent = refuseOwnerControlledParent(fixture);
 	try {
 		await side.coordinator.perform({ type: "peer-connect", hostId });
 		const snapshot = side.coordinator.read();
@@ -4078,38 +4283,140 @@ test("a trust-side session-host refusal closes the remote review opt-in before C
 		assert.match(host.message ?? "", /identity|storage/i, "Connect stopped before reaching the transport");
 		assert.deepEqual(readFileSync(fixture.preferencesPath), saved, "Connect never rewrote preferences");
 		await assertRefused(port);
+		assertRefusedParentNotRepaired(fixture);
 	} finally {
-		chmodSync(fixture.sessionHostDir, 0o700);
+		restoreParent();
 	}
 });
 
+/**
+ * Windows refuses to rename a directory that contains a file with an open
+ * handle (EPERM), so on Windows the late parent replacement in the two
+ * fixtures below cannot run while the store's protected temporary is still
+ * open at protectCreatedFile time. POSIX keeps the original timing: the
+ * fixture swaps the parent directly inside the real protectCreatedFile
+ * call, and run() is a pass-through that installs no fs observation.
+ * On Windows this narrowly scoped, synchronous, test-local observation
+ * replaces fs.openSync and fs.closeSync on the mutable node:fs
+ * module object (the object the compiled stores call through) for exactly
+ * one store operation. It records only real successful opens, and the real
+ * protectCreatedFile call arms the fixture by binding the descriptor
+ * already open for that exact temporary path — no suffix guessing. The
+ * fixture's real parent swap then runs exactly once, immediately after the
+ * real closeSync of that exact descriptor succeeds and before the store's
+ * next receipt check. Results are never synthesized and failures are never
+ * intercepted; bindings clear on close, and the real fs functions are
+ * always restored, including when the operation throws.
+ */
+function createLateSwapAfterProtectedTempClose(t: TestContext): {
+	/** Bind the one real swap to the exact temporary path recorded by the
+	 * store's real protectCreatedFile call. */
+	arm(path: string, swap: () => void): void;
+	/** Run one real store operation with the observation installed, always
+	 * restoring the real fs.openSync and fs.closeSync afterwards. */
+	run<A>(operation: () => Promise<A>): Promise<A>;
+} {
+	const openDescriptors = new Map<string, number>();
+	let armedDescriptor: number | undefined;
+	let armedSwap: (() => void) | undefined;
+	let swapRan = false;
+	return {
+		arm(path, swap) {
+			if (swapRan || armedSwap !== undefined) return;
+			const descriptor = openDescriptors.get(path);
+			// Only a real successful open of this exact path can bind; a
+			// missing binding leaves the fixture's own assertion failing.
+			if (descriptor === undefined) return;
+			armedDescriptor = descriptor;
+			armedSwap = swap;
+		},
+		async run<A>(operation: () => Promise<A>): Promise<A> {
+			// Off Windows nothing is observed: POSIX never needed the delay.
+			if (process.platform !== "win32") return await operation();
+			const realOpenSync = fs.openSync;
+			const realCloseSync = fs.closeSync;
+			const openMock = t.mock.method(fs, "openSync", ((...args: unknown[]): number => {
+				const descriptor = (realOpenSync as unknown as (...rest: unknown[]) => number)(...args);
+				if (typeof args[0] === "string") openDescriptors.set(args[0], descriptor);
+				return descriptor;
+			}) as unknown as typeof fs.openSync);
+			const closeMock = t.mock.method(fs, "closeSync", ((descriptor: number): void => {
+				realCloseSync(descriptor);
+				for (const [path, openDescriptor] of openDescriptors) {
+					if (openDescriptor === descriptor) openDescriptors.delete(path);
+				}
+				if (!swapRan && armedSwap !== undefined && descriptor === armedDescriptor) {
+					const swap = armedSwap;
+					armedDescriptor = undefined;
+					armedSwap = undefined;
+					swapRan = true;
+					swap();
+				}
+			}) as unknown as typeof fs.closeSync);
+			try {
+				return await operation();
+			} finally {
+				openMock.mock.restore();
+				closeMock.mock.restore();
+			}
+		},
+	};
+}
+
 test("a trust-side late state-directory receipt refusal closes the remote review opt-in before publishing", async (t) => {
 	const fixture = createOwnedAgentDir(t);
-	const trustPolicy = createPosixTestPolicy();
+	const trustPolicy = createPeerProtectionTestPolicy();
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
-		testHooks: { preferencesPermissions: createPosixTestPolicy(), peerStatePermissions: trustPolicy },
+		testHooks: { preferencesPermissions: createPeerProtectionTestPolicy(), peerStatePermissions: trustPolicy },
 	});
 	await side.coordinator.perform({ type: "peer-remote-review-settings", enabled: true });
 	const port = await reserveLoopbackPort(t);
 	const hostId = await addDestination(side, "Late parent replacement", port);
 	const saved = readFileSync(fixture.preferencesPath);
 	const replacedParent = `${fixture.sessionHostDir}.replaced`;
+	const lateSwap = createLateSwapAfterProtectedTempClose(t);
 	let replaced = false;
 	trustPolicy.fail = (call) => {
 		if (call.operation !== "protectCreatedFile" || replaced) return false;
-		replaced = true;
-		// Replace the shared parent after identity initialization captured its receipt,
-		// then move both children into the replacement so their own receipts still
-		// match. Only the late state-directory fence can detect this replacement.
-		renameSync(fixture.sessionHostDir, replacedParent);
-		mkdirSync(fixture.sessionHostDir, { mode: 0o700 });
-		renameSync(join(replacedParent, "peers"), join(fixture.sessionHostDir, "peers"));
-		renameSync(join(replacedParent, "peer-preferences"), join(fixture.sessionHostDir, "peer-preferences"));
+		const swap = (): void => {
+			// Replace the shared parent after identity initialization captured its receipt,
+			// then move both children into the replacement so their own receipts still
+			// match. Only the late state-directory fence can detect this replacement.
+			const parentBefore = lstatSync(fixture.sessionHostDir);
+			const peersBefore = lstatSync(fixture.peersDir);
+			const preferencesBefore = lstatSync(fixture.preferencesDir);
+			renameSync(fixture.sessionHostDir, replacedParent);
+			mkdirSync(fixture.sessionHostDir, { mode: 0o700 });
+			renameSync(join(replacedParent, "peers"), join(fixture.sessionHostDir, "peers"));
+			renameSync(join(replacedParent, "peer-preferences"), join(fixture.sessionHostDir, "peer-preferences"));
+			// The swap completed only if every move landed: each exact child
+			// kept its dev/ino identity under the new parent, and the shared
+			// parent is a different object.
+			const peersAfter = lstatSync(fixture.peersDir);
+			const preferencesAfter = lstatSync(fixture.preferencesDir);
+			assert.equal(peersAfter.dev, peersBefore.dev);
+			assert.equal(peersAfter.ino, peersBefore.ino);
+			assert.equal(preferencesAfter.dev, preferencesBefore.dev);
+			assert.equal(preferencesAfter.ino, preferencesBefore.ino);
+			assert.notEqual(lstatSync(fixture.sessionHostDir).ino, parentBefore.ino);
+			replaced = true;
+		};
+		if (process.platform === "win32") {
+			// Windows refuses the parent rename while the identity temporary
+			// is still open, so arm on this exact real protectCreatedFile
+			// call: the swap runs once immediately after the real close of
+			// this exact descriptor, before the store's next receipt check.
+			lateSwap.arm(call.path, swap);
+		} else {
+			// POSIX keeps the original timing: the swap runs here, inside
+			// the real protectCreatedFile call.
+			swap();
+		}
 		return false;
 	};
 
-	await side.coordinator.perform({ type: "peer-connect", hostId });
+	await lateSwap.run(() => side.coordinator.perform({ type: "peer-connect", hostId }));
 	assert.equal(replaced, true);
 	const snapshot = side.coordinator.read();
 	assert.equal(side.coordinator.readRemoteReviewSettingsEnabled(), false,
@@ -4134,28 +4441,51 @@ test("a trust-side late state-directory receipt refusal closes the remote review
 
 test("a late state-directory receipt refusal closes the remote review opt-in without publishing", async (t) => {
 	const fixture = createOwnedAgentDir(t);
-	const policy = createPosixTestPolicy();
+	const policy = createPeerProtectionTestPolicy();
 	const side = await startCoordinator(t, {
 		agentDir: fixture.agentDir,
-		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPosixTestPolicy() },
+		testHooks: { preferencesPermissions: policy, peerStatePermissions: createPeerProtectionTestPolicy() },
 	});
 	await side.coordinator.perform({ type: "peer-remote-review-settings", enabled: true });
 	const saved = readFileSync(fixture.preferencesPath);
 	const replacedParent = `${fixture.sessionHostDir}.replaced`;
+	const lateSwap = createLateSwapAfterProtectedTempClose(t);
 	let replaced = false;
 	policy.fail = (call) => {
 		if (call.operation !== "protectCreatedFile" || replaced) return false;
-		replaced = true;
-		// Replace only the shared state directory, then move the still-receipt-matching
-		// preferences directory into it. The temp file and preferences directory keep
-		// their receipts; only the late state-directory fence fails.
-		renameSync(fixture.sessionHostDir, replacedParent);
-		mkdirSync(fixture.sessionHostDir, { mode: 0o700 });
-		renameSync(join(replacedParent, "peer-preferences"), join(fixture.sessionHostDir, "peer-preferences"));
+		const swap = (): void => {
+			// Replace only the shared state directory, then move the still-receipt-matching
+			// preferences directory into it. The temp file and preferences directory keep
+			// their receipts; only the late state-directory fence fails.
+			const parentBefore = lstatSync(fixture.sessionHostDir);
+			const preferencesBefore = lstatSync(fixture.preferencesDir);
+			renameSync(fixture.sessionHostDir, replacedParent);
+			mkdirSync(fixture.sessionHostDir, { mode: 0o700 });
+			renameSync(join(replacedParent, "peer-preferences"), join(fixture.sessionHostDir, "peer-preferences"));
+			// The swap completed only if every move landed: the exact child
+			// kept its dev/ino identity under the new parent, and the shared
+			// parent is a different object.
+			const preferencesAfter = lstatSync(fixture.preferencesDir);
+			assert.equal(preferencesAfter.dev, preferencesBefore.dev);
+			assert.equal(preferencesAfter.ino, preferencesBefore.ino);
+			assert.notEqual(lstatSync(fixture.sessionHostDir).ino, parentBefore.ino);
+			replaced = true;
+		};
+		if (process.platform === "win32") {
+			// Windows refuses the parent rename while the protected temporary
+			// is still open, so arm on this exact real protectCreatedFile
+			// call: the swap runs once immediately after the real close of
+			// this exact descriptor, before the store's next receipt check.
+			lateSwap.arm(call.path, swap);
+		} else {
+			// POSIX keeps the original timing: the swap runs here, inside
+			// the real protectCreatedFile call.
+			swap();
+		}
 		return false;
 	};
 
-	await side.coordinator.perform({ type: "peer-bell", enabled: false });
+	await lateSwap.run(() => side.coordinator.perform({ type: "peer-bell", enabled: false }));
 	assert.equal(replaced, true);
 	assert.equal(side.coordinator.readRemoteReviewSettingsEnabled(), false,
 		"a late parent receipt refusal closes the remote review opt-in");
@@ -4178,7 +4508,7 @@ test("unavailable protected preferences close viewer native I/O after a post-com
 		{ type: "peer-bell", enabled: true },
 	] as const) {
 		const fixture = createOwnedAgentDir(t);
-		const policy = createPosixTestPolicy();
+		const policy = createPeerProtectionTestPolicy();
 		const log = createSnapshotLog();
 		const coordinator = createPeerCoordinator({
 			agentDir: fixture.agentDir,

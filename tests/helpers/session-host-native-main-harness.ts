@@ -337,6 +337,9 @@ export async function rollbackPtyStartup(
     for (const signal of ["SIGTERM", "SIGKILL"]) {
       if (exited) break;
       try { pty.kill(signal); } catch (error) { report(`outer ${signal} failed: ${String(error)}`); }
+      // Without an exit subscription a delayed signal could hit a reused PID.
+      // Only the immediate termination attempt is justified in that case.
+      if (!subscription) break;
       try {
         await changed.waitFor(() => exited, timeoutMs, "outer PTY exit after failed startup");
       } catch {

@@ -977,6 +977,19 @@ test("failed driver startup disposes every resource and bounds exact outer PTY s
   }
 });
 
+test("startup rollback never signals again when it cannot observe the outer exit", async () => {
+  const events: string[] = [];
+  const faults: string[] = [];
+  await rollbackPtyStartup({
+    onExit() { throw new Error("injected subscription fault"); },
+    kill(signal) { events.push(signal!); },
+  }, [{ dispose: () => events.push("dispose") }], (detail) => faults.push(detail), 5);
+  assert.deepEqual(events, ["dispose", "SIGTERM"]);
+  assert.equal(faults.length, 2);
+  assert.match(faults[0]!, /injected subscription fault/);
+  assert.match(faults[1]!, /outer PTY exit unconfirmed/);
+});
+
 disposalTest("a PTY spawn failure releases every watcher, reports a throwing close, and keeps the spawn error primary", async () => {
   const previousRole = process.env.PI_REVIEW_GATE_RUNTIME_ROLE;
   const previousCatalog = process.env.PI_REVIEW_GATE_EXECUTOR_TOOL_CATALOG;

@@ -151,9 +151,10 @@ reader, network, and console-probe witnesses use `createWindowsHarnessRoot()`
 under checkout-local `node_modules/.winmain/`, which the wrapper does not clean.
 The Windows alpha matrix runs all five, with a separate console-probe step.
 Main and both source-launcher legs retain their witness trees even on success.
-The reader, network, and console-probe tests remove theirs on successful
-completion after teardown and report retained evidence on failure. A retained
-Main or launcher tree alone therefore does not indicate a settlement failure.
+The reader, network, and console-probe teardown hooks remove their trees on
+success and report retained evidence on failure. Setup can fail before a hook
+is registered. A retained Main or launcher tree alone therefore does not
+indicate a settlement failure.
 The native external-editor witness keeps its
 edit fixture in its own private temporary root so an interrupted edit cannot
 leave its prompt in shared temp. Native Main's skipped shutdown cases allocate

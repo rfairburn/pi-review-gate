@@ -1471,8 +1471,12 @@ test("prepareNativeLaunch never rewrites native arguments or tool policy", async
 test("prepareNativeLaunch stages the preload require with Node-parser-safe quoting and bounded, control-free values", async (t) => {
   const pkg = await makePackageFixture("pi-native-host-quote");
   // A package tree whose preload path carries spaces and a double quote
-  // exercises the two escapes Node's NODE_OPTIONS parser needs.
-  const weirdRoot = join(pkg.root, 'pkg with "quotes"');
+  // exercises the two escapes Node's NODE_OPTIONS parser needs. A double
+  // quote is illegal in a Windows filename, so Windows uses the real
+  // legal spaces-only directory and proves the doubled-backslash escape
+  // of the native path separators instead of the embedded-quote escape.
+  const hostWindows = process.platform === "win32";
+  const weirdRoot = join(pkg.root, hostWindows ? "pkg with spaces" : 'pkg with "quotes"');
   await cp(pkg.packageRoot, weirdRoot, { recursive: true });
   const quotedPreload = join(weirdRoot, "dist", "src", "session-host", "bootstrap-preload.js");
   // Same escape rule as the implementation, written out independently here:
@@ -1484,7 +1488,13 @@ test("prepareNativeLaunch stages the preload require with Node-parser-safe quoti
     env: { PATH: process.env.PATH, NODE_OPTIONS: "--no-warnings" },
   }));
   assert.equal(descriptor.env.NODE_OPTIONS, `--require="${escapedForNodeParser}" --no-warnings`);
-  assert.ok(descriptor.env.NODE_OPTIONS!.includes('\\"'), "an embedded quote must be backslash-escaped for the NODE_OPTIONS parser");
+  if (hostWindows) {
+    // The require clause is the only backslash-bearing part of this value,
+    // so doubled separators here are exactly the native path escape.
+    assert.ok(descriptor.env.NODE_OPTIONS!.includes("\\\\"), "native backslash separators must be doubled for the NODE_OPTIONS parser");
+  } else {
+    assert.ok(descriptor.env.NODE_OPTIONS!.includes('\\"'), "an embedded quote must be backslash-escaped for the NODE_OPTIONS parser");
+  }
   assert.equal(
     (JSON.parse(descriptor.env[NODE_OPTIONS_RESTORE_ENV]!) as { original: string }).original,
     "--no-warnings",
@@ -2505,7 +2515,12 @@ test("the restoration-frame bound covers the SERIALIZED sidecar in UTF-8 bytes, 
     env: { PATH: process.env.PATH, NODE_OPTIONS: fitsExactly },
   }));
   assert.equal(Buffer.byteLength(ok.env[NODE_OPTIONS_RESTORE_ENV]!, "utf8"), MAX_NATIVE_NODE_OPTIONS_BYTES);
-  assert.ok(ok.env.NODE_OPTIONS!.startsWith(`--require="${join(pkg.packageRoot, "dist", "src", "session-host", "bootstrap-preload.js")}"`));
+  // Build the expected quoted --require prefix independently of the
+  // implementation's escape rule: JSON.stringify on this control-free
+  // path doubles backslashes and backslash-escapes double quotes exactly
+  // as Node's NODE_OPTIONS parser needs, covering native separators.
+  const expectedRequirePrefix = `--require=${JSON.stringify(join(pkg.packageRoot, "dist", "src", "session-host", "bootstrap-preload.js"))}`;
+  assert.ok(ok.env.NODE_OPTIONS!.startsWith(expectedRequirePrefix));
   const oneOver = " ".repeat(MAX_NATIVE_NODE_OPTIONS_BYTES - 14);
   assert.throws(
     () => prepareNativeLaunch(baseOptions(pkg, { env: { PATH: process.env.PATH, NODE_OPTIONS: oneOver } })),

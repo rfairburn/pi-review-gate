@@ -420,6 +420,17 @@
       "triage": "c",
       "reason": "POSIX mode, 0700 or symlink cases skip on win32 (often together with getuid() === 0)."
     },
+    "tests/entrypoint-review-lifecycle.test.ts": {
+      "triage": "a",
+      "reason": "The fresh-session reviewer case launches its fake Codex CLI as a real child on both platforms. On win32 the configured command is a sibling fake-codex.cmd shim the codex-cli adapter renders through the trusted cmd.exe provider launch preparation: directly executing the .mjs never runs, and process.execPath as the command fails because the adapter appends its own argv after the command, so exec reaches node first. The shim resolves the host Node from one agent-scoped PRG_TEST_REVIEWER_NODE variable, and the batch rendering, inherited stdin, and the two real fresh reviewer sessions are proven only on a real Windows runner. POSIX keeps the executable script path. Only this one case is scheduled; the rest of the file stays in the Linux full suite.",
+      "nativeCases": ["automatic correction starts each reviewer in a fresh session against the stable window bundle"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^automatic correction starts each reviewer in a fresh session against the stable window bundle$"]
+        }
+      ]
+    },
     "tests/evidence-fidelity.test.ts": {
       "triage": "c",
       "reason": "POSIX /dev/null and assignment-syntax cases skip on win32."

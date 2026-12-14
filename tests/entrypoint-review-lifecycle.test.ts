@@ -1667,7 +1667,30 @@ test("automatic correction starts each reviewer in a fresh session against the s
       "let prompt='';process.stdin.on('data',chunk=>prompt+=chunk);",
       "process.stdin.on('end',()=>{history.at(-1).prompt=prompt;writeFileSync(argvPath,JSON.stringify(history));process.stdout.write(JSON.stringify({type:'thread.started',thread_id:'stable-review-session'})+'\\n'+JSON.stringify({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}})+'\\n')});",
     ].join("\n"), "utf8");
-    await chmod(reviewerPath, 0o755);
+    // Windows cannot exec the shebang script directly, and process.execPath
+    // cannot stand in as the command: the codex-cli adapter appends its own
+    // argv after the command, so `exec` would reach node first. Follow the
+    // fakeReviewer pattern of agentic-reviewer-adapters.test.ts: a sibling
+    // .cmd shim starts the host Node through one agent-scoped environment
+    // variable (never PATH or the global environment), finds its sibling
+    // script, and forwards argv and inherited stdin. POSIX keeps the
+    // executable script path unchanged.
+    let reviewerCommand = reviewerPath;
+    const reviewerEnv = process.platform === "win32"
+      ? { PRG_TEST_REVIEWER_NODE: process.execPath }
+      : undefined;
+    if (reviewerEnv) {
+      const shimPath = join(dir, "fake-codex.cmd");
+      await writeFile(shimPath, [
+        "@echo off",
+        "setlocal DisableDelayedExpansion",
+        '"%PRG_TEST_REVIEWER_NODE%" "%~dp0fake-codex.mjs" %*',
+        "",
+      ].join("\r\n"), { flag: "wx", encoding: "utf8" });
+      reviewerCommand = shimPath;
+    } else {
+      await chmod(reviewerPath, 0o755);
+    }
 
     const configPath = join(dir, "review-gate.json");
     await writeFile(configPath, JSON.stringify({
@@ -1675,7 +1698,8 @@ test("automatic correction starts each reviewer in a fresh session against the s
 externalAgents: {
   "codex": {
     adapter: "codex-cli",
-    command: reviewerPath,
+    command: reviewerCommand,
+    ...(reviewerEnv ? { env: reviewerEnv } : {}),
     args: [],
     review: {
       timeoutMs: 15000,

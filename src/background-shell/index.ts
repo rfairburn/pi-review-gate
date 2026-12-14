@@ -465,6 +465,14 @@ export const __test = Object.freeze({
     return `${ownedActivityTokenPrefix}:${jobId}`;
   },
   /**
+   * Drive the real indicator mount/update path (the same call the shared
+   * elapsed-time tick makes) against a test context, over the real `jobs`
+   * map. Pair with `registerJobForTests`. No process or IO is touched.
+   */
+  setIndicatorForTests(ctx: any): void {
+    setIndicator(ctx);
+  },
+  /**
    * Test seam: record one synthetic started-then-reaped job in the real
    * unsettled ledger WITHOUT adding it to `jobs` (reapAll's map clear), so the
    * resync/refresh paths can be exercised without spawning or reaping a
@@ -590,10 +598,50 @@ function setIndicator(ctx?: any): void {
   const target = ctx ?? uiCtx;
   if (ctx) uiCtx = ctx;
   if (!target?.hasUI) return;
-  const live = runningJobs();
+  renderIndicator(target, runningJobs());
+}
+
+/**
+ * The indicator component currently mounted under `INDICATOR_KEY`, with the
+ * TUI handle the factory received. Pi's setExtensionWidget removes and
+ * re-inserts the key into the below-editor Map on every call, so re-setting
+ * the widget on every elapsed-time tick moved this line to the end of the
+ * stack and swapped its vertical position with the subtask widget as the two
+ * updated alternately (#1064). The component is therefore mounted once while
+ * jobs run and updated in place afterwards; setWidget is re-called only on a
+ * genuine mount (first live job) or unmount (nothing running left). This
+ * mounted state exists only in TUI mode; a non-TUI context drops it and
+ * falls back to the pre-#1064 per-render string[] delivery below.
+ */
+let indicatorView: { setLines(lines: readonly string[]): void; dispose(): void } | null = null;
+let indicatorTui: { requestRender?(force?: boolean): void } | undefined;
+
+/** The real mount/update/unmount path, over an explicit live-job snapshot. */
+function renderIndicator(target: any, live: Array<Pick<Job, "label" | "startedAt">>): void {
   try {
+    // Component mounting with in-place updates is TUI-only (#1064
+    // follow-up): Pi's RPC-mode setWidget forwards only string arrays (or
+    // undefined) and silently drops component factories, so a component-
+    // mounted line vanishes from RPC clients. Every non-TUI context (mode
+    // present and not "tui", or absent) keeps the exact pre-#1064 delivery:
+    // a string[] line re-set on every render (truncated to the terminal
+    // columns) and cleared with undefined.
+    const tuiMode = target?.mode === "tui";
+    if (!tuiMode && indicatorView) {
+      // Falling back from a TUI mount: drop the mounted state so a later
+      // TUI context re-mounts fresh; the string[] set below replaces it.
+      indicatorView = null;
+      indicatorTui = undefined;
+    }
     if (live.length === 0) {
-      target.ui.setWidget(INDICATOR_KEY, undefined, { placement: "belowEditor" });
+      if (!tuiMode || indicatorView) {
+        // Unmount: a remove without re-insert never moves the other widgets.
+        // Non-TUI hosts keep the pre-#1064 unconditional clear so the RPC
+        // host always receives the removal.
+        target.ui.setWidget(INDICATOR_KEY, undefined, { placement: "belowEditor" });
+        indicatorView = null;
+        indicatorTui = undefined;
+      }
       return;
     }
     const now = Date.now();
@@ -603,13 +651,62 @@ function setIndicator(ctx?: any): void {
       .join(", ");
     const more = live.length > 3 ? ` +${live.length - 3}` : "";
     const noun = live.length === 1 ? "job" : "jobs";
-    const raw = `${honey("⟳")} ${live.length} background ${noun} ${gray(`— ${names}${more}`)}`;
-    target.ui.setWidget(INDICATOR_KEY, [truncateLineToWidth(raw, terminalColumns())], {
-      placement: "belowEditor",
-    });
+    const lines = [`${honey("⟳")} ${live.length} background ${noun} ${gray(`— ${names}${more}`)}`];
+    if (!tuiMode) {
+      target.ui.setWidget(INDICATOR_KEY, lines.map((line) => truncateLineToWidth(line, terminalColumns())), { placement: "belowEditor" });
+      return;
+    }
+    if (indicatorView) {
+      indicatorView.setLines(lines);
+      indicatorTui?.requestRender?.();
+      return;
+    }
+    target.ui.setWidget(INDICATOR_KEY, (tui?: { requestRender?(force?: boolean): void }) => {
+      const view = createIndicatorView(lines);
+      // The in-place path needs the TUI handle real Pi passes to the factory
+      // to request re-renders. A headless/test host that invokes the factory
+      // with no arguments keeps the previous re-set-on-every-update behavior.
+      if (tui) {
+        indicatorView = view;
+        indicatorTui = tui;
+      }
+      return view;
+    }, { placement: "belowEditor" });
   } catch {
     /* widget surface unavailable in some run modes */
   }
+}
+
+/** The below-editor component for the running-jobs line — TUI-only by
+ *  construction (see `renderIndicator`): it renders raw lines at column 0 —
+ *  Pi gives component widgets no extra padding, while a `string[]` widget
+ *  gains one Text padding column — so the line aligns with the subtask
+ *  widget's status line (#1064), and every line is capped to the render
+ *  width so a long label can never crash the renderer. Non-TUI hosts never
+ *  see this component: Pi's RPC-mode setWidget forwards only string arrays,
+ *  so `renderIndicator` delivers them the plain line widget truncated to the
+ *  terminal columns instead (#1064 follow-up). */
+function createIndicatorView(initial: readonly string[]): {
+  render(width: number): string[];
+  invalidate(): void;
+  setLines(lines: readonly string[]): void;
+  dispose(): void;
+} {
+  let lines = [...initial];
+  const view = {
+    render: (width: number) => lines.map((line) => truncateLineToWidth(line, Math.max(1, width))),
+    invalidate() {},
+    setLines(next: readonly string[]) {
+      lines = [...next];
+    },
+    dispose() {
+      if (indicatorView === view) {
+        indicatorView = null;
+        indicatorTui = undefined;
+      }
+    },
+  };
+  return view;
 }
 
 function nextId(): string {

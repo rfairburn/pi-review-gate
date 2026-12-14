@@ -29,6 +29,7 @@ import { researchProgress, type ResearchLifecycleDeps } from "../src/execution/r
 import {
   isActiveTaskState,
   newTask,
+  transitionTaskState,
   type BackgroundTaskDefinition,
   type BackgroundTaskKind,
   type BackgroundTaskRecord,
@@ -347,9 +348,13 @@ test("research progress semantics are unchanged while the shared row stays kind-
   const researchStatus = task.reviewStatus;
   assert.equal(researchStatus, undefined, "research progress must keep not projecting review status");
 
-  // The row itself is shared presentation: once a review status exists, every
-  // kind renders the identical reviewer segment after its own kind token.
+  // The row itself is shared presentation: once a consistent review status
+  // exists, every kind renders the identical reviewer segment after its own
+  // kind token. #1063: the segment shows only when the record's phase is
+  // consistent with the live state, so the research record is made a real
+  // reviewing pairing (a stale running + reviewing pairing renders nothing).
   task.reviewStatus = { phase: "reviewing", reviewers: ["gpt-5-mini (low)"], activity: [], updatedAt: new Date().toISOString() };
+  transitionTaskState(task, "reviewing");
   render();
   const inplace = inPlaceSeam();
   inPlaceProgress(inplace.group, inplace.task, { phase: "reviewing", message: "review cycle 1", reviewers: ["gpt-5-mini (low)"] }, inplace.deps);

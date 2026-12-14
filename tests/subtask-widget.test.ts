@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { normalizeConfig } from "../src/config";
 import {
+  createSubtaskLiveView,
   executorDisplayLabel,
   renderSubtaskWidget,
   type SubtaskWidgetTaskSnapshot,
@@ -38,6 +39,7 @@ function widgetTask(overrides: Partial<SubtaskWidgetTaskSnapshot> = {}): Subtask
     title: "Task one",
     state: "running" as BackgroundTaskState,
     updatedAt: "2024-01-01T00:00:00.000Z",
+    createdAt: "2024-01-01T00:00:00.000Z",
     queuedExecutorAssigned: false,
     ...overrides,
   };
@@ -194,8 +196,8 @@ workerResources: {
     expanded: true,
     tasks: [widgetTask({ executorEntryId: "external-fake", executorSelection: { source: "external" as const, id: "fake" } })],
     recent: [],
-  }, catalogGainedModel).component!().render(400);
-  const taskLine = rendered.find((line) => line.startsWith("  execute · "))!;
+  }, catalogGainedModel);
+  const taskLine = createSubtaskLiveView(rendered.lines).render(400).find((line) => line.startsWith("  execute · "))!;
   assert.ok(taskLine.includes("· fake"), taskLine);
   assert.ok(!taskLine.includes("never-served-9"), taskLine);
 
@@ -253,32 +255,35 @@ test("renderSubtaskWidget compact view renders queue states, overflow, conflicts
   assert.deepEqual(conflict.lines, ["⟳ 0 background subtasks — CRITICAL conflict: src/a.ts, src/b.ts"]);
 
   const cleared = renderSubtaskWidget({ expanded: false, tasks: [], recent: [] }, config);
-  assert.equal(cleared.lines, undefined);
+  assert.equal(cleared.mode, undefined);
+  assert.deepEqual(cleared.lines, []);
 });
 
-test("renderSubtaskWidget expanded view sorts by recency, bounds the list, and renders details", () => {
+test("renderSubtaskWidget expanded view orders fixed rows by createdAt, bounds the list, and renders details", () => {
   const tasks = Array.from({ length: 17 }, (_, index) => widgetTask({
     taskId: `task-${index}`,
     title: `Task ${index}`,
-    updatedAt: new Date(Date.parse("2024-01-01T00:00:00.000Z") + index * 1000).toISOString(),
+    createdAt: new Date(Date.parse("2024-01-01T00:00:00.000Z") + index * 1000).toISOString(),
+    // Descending updatedAt: the fixed rows must ignore it and stay oldest-first.
+    updatedAt: new Date(Date.parse("2024-01-01T00:00:00.000Z") + (16 - index) * 1000).toISOString(),
   }));
   const rendered = renderSubtaskWidget({
     expanded: true,
     tasks,
     recent: [{ taskId: "task-0", title: "Task 0", event: { sequence: 1, at: "2024-01-01T00:00:00.000Z", phase: "running", message: "a  long\nmessage that is quite long but under the bound" } }],
   }, config);
-  assert.ok(rendered.component);
-  const componentLines = rendered.component!().render(400);
+  assert.equal(rendered.mode, "expanded");
+  const componentLines = createSubtaskLiveView(rendered.lines).render(400);
   const lines = componentLines.join("\n");
   assert.ok(lines.includes("⟳ 17 active background subtasks — expanded live view (/subtasks-view to collapse)"));
   const taskLines = componentLines.filter((line) => line.startsWith("  execute · "));
   assert.equal(taskLines.length, 16);
-  assert.ok(taskLines[0]!.startsWith("  execute · Task 16 [running] · executor pending"));
+  assert.ok(taskLines[0]!.startsWith("  execute · Task 0 [running] · executor pending"));
   assert.ok(lines.includes("  … 1 additional active task omitted"));
   assert.ok(lines.includes("  Recent activity (10 newest events across all tasks):"));
   assert.ok(lines.includes("    Task 0 · running · a long message that is quite long but under the bound"));
 
-  const detailed = renderSubtaskWidget({
+  const detailed = createSubtaskLiveView(renderSubtaskWidget({
     expanded: true,
     conflictPaths: ["src/a.ts"],
     tasks: [widgetTask({
@@ -290,16 +295,16 @@ test("renderSubtaskWidget expanded view sorts by recency, bounds the list, and r
       latestCommand: { action: "steer", status: "queued" },
     })],
     recent: [],
-  }, config).component!().render(400);
+  }, config).lines).render(400);
   assert.ok(detailed.includes("CRITICAL conflict: src/a.ts"));
   assert.ok(detailed[2]!.includes(" · reviewers none (reviewing)"));
   assert.ok(detailed[2]!.endsWith(" · steer queued"));
 
-  const empty = renderSubtaskWidget({ expanded: true, tasks: [], recent: [] }, config).component!().render(400);
+  const empty = createSubtaskLiveView(renderSubtaskWidget({ expanded: true, tasks: [], recent: [] }, config).lines).render(400);
   assert.ok(empty.includes("⟳ 0 active background subtasks — expanded live view (/subtasks-view to collapse)"));
   assert.ok(empty.includes("  No active background subtasks."));
   assert.ok(empty.includes("    no activity recorded yet"));
 
-  const singular = renderSubtaskWidget({ expanded: true, tasks: [widgetTask()], recent: [] }, config).component!().render(400)[0]!;
+  const singular = createSubtaskLiveView(renderSubtaskWidget({ expanded: true, tasks: [widgetTask()], recent: [] }, config).lines).render(400)[0]!;
   assert.equal(singular, "⟳ 1 active background subtask — expanded live view (/subtasks-view to collapse)");
 });

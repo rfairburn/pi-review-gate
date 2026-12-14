@@ -49,7 +49,13 @@ const REVIEW_ACTIVITY_PHASES = ["reviewing", "correcting", "confirming"];
  * Reviewer labels are exactly what the worker emitted for this task (never
  * re-resolved from current configuration), a non-review phase never replaces
  * an established review phase, and an update carrying neither reviewers nor a
- * reviewing phase never creates review state at all. Pure presentation data:
+ * reviewing phase never creates review state at all. #1063 scopes the record
+ * to the cycle it describes: every review-activity write re-stamps the task
+ * generation (and the update's review cycle when it carries one), and a write
+ * for a generation the record does not already describe takes its reviewer
+ * labels from that generation's updates alone — an earlier cycle's labels are
+ * never republished as current. The record's bounded activity tail and the
+ * task's full history stay intact either way. Pure presentation data:
  * nothing here drives lifecycle, routing, or outcome.
  */
 export function applyReviewStatus(
@@ -64,6 +70,10 @@ export function applyReviewStatus(
     statusPhase?: string;
     /** The update settled the task as accepted (wave landing checkpoint). */
     accepted?: boolean;
+    /** #1063: the task's current generation when this update was applied. */
+    generation: number;
+    /** #1063: the worker's review-cycle number, when this update reports one. */
+    reviewCycle?: number;
   },
 ): void {
   const workerPhase = update.workerPhase;
@@ -81,6 +91,20 @@ export function applyReviewStatus(
     updatedAt: new Date().toISOString(),
   };
   if (update.reviewers?.length) task.reviewStatus.reviewers = [...update.reviewers];
+  // #1063 cycle scoping: only a review-activity write (or the accepted
+  // settlement) re-stamps the cycle the record describes, so a later
+  // non-review phase merely keeps the record alive without moving it into a
+  // new cycle. A write for a generation the record does not already describe
+  // — including a legacy record with no stamp — starts that generation's
+  // review from the update's own labels (which may be none), never from the
+  // previous cycle's retained names.
+  if (isReviewActivity || update.accepted) {
+    if (task.reviewStatus.generation !== update.generation) {
+      task.reviewStatus.reviewers = [...(update.reviewers ?? [])];
+      task.reviewStatus.generation = update.generation;
+    }
+    if (update.reviewCycle !== undefined) task.reviewStatus.reviewCycle = update.reviewCycle;
+  }
   if (phase) task.reviewStatus.phase = phase;
   if (isReviewActivity || update.accepted) {
     if (task.reviewStatus.activity.at(-1) !== update.message) task.reviewStatus.activity.push(update.message);

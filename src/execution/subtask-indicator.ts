@@ -10,7 +10,17 @@
 import type { ReviewGateConfig } from "../config";
 import type { BackgroundExecutionGroup } from "./background-group-store";
 import { isActiveTaskState, type BackgroundActivityEvent, type BackgroundTaskRecord } from "./task-state";
-import { renderSubtaskWidget } from "./subtask-widget";
+import {
+  createSubtaskLiveView,
+  renderSubtaskWidget,
+  type SubtaskLiveView,
+  type SubtaskWidgetMode,
+} from "./subtask-widget";
+
+const SUBTASK_WIDGET_KEY = "review-gate-subtasks";
+
+/** The TUI handle Pi passes to the widget component factory. */
+type WidgetTuiHandle = { requestRender?(force?: boolean): void };
 
 /** Live read-only projections the renderer needs, read at each render. */
 export interface SubtaskIndicatorSource {
@@ -29,6 +39,20 @@ export interface SubtaskIndicatorSource {
 export class SubtaskIndicator {
   private uiContext: unknown;
   private expandedView: boolean;
+  /**
+   * The widget currently mounted under the subtask key, or undefined when it
+   * is not mounted. Pi's setExtensionWidget removes and re-inserts the key
+   * into the below-editor Map on every call, so re-setting the widget on
+   * each update moves it to the end of the stack and swaps its vertical
+   * position with the background shell widget as the two update alternately
+   * (#1064). This mount-once state exists only in TUI mode: while mounted,
+   * renders update the component's lines in place and request a re-render
+   * through the TUI handle; setWidget is re-called only on a genuine
+   * mount/unmount or mode change (expanded ↔ compact, or cleared when
+   * nothing is active). Any non-TUI context drops this state and falls back
+   * to the pre-#1064 per-render delivery below.
+   */
+  private mounted: { mode: SubtaskWidgetMode; view: SubtaskLiveView; tui: WidgetTuiHandle } | undefined;
 
   constructor(source: SubtaskIndicatorSource, initialExpanded: boolean) {
     this.source = source;
@@ -69,6 +93,16 @@ export class SubtaskIndicator {
   render(): void {
     const ctx = this.uiContext;
     if (!isRecord(ctx) || !isRecord(ctx.ui) || typeof ctx.ui.setWidget !== "function") return;
+    // Component mounting with in-place updates is TUI-only (#1064
+    // follow-up): Pi's RPC-mode setWidget forwards only string arrays (or
+    // undefined) and silently drops component factories, so a component-
+    // mounted compact line vanishes from RPC clients. Every non-TUI context
+    // (mode present and not "tui", or absent) therefore keeps the exact
+    // pre-#1064 delivery: a string[] compact line re-set on every render,
+    // cleared with undefined, and the expanded view re-set as a fresh
+    // component factory on every render.
+    const tuiMode = ctx.mode === "tui";
+    if (!tuiMode && this.mounted) this.mounted = undefined;
     const tasks = this.source.activeTaskEntries()
       .filter(({ task }) => isActiveTaskState(task.state))
       .map(({ group, task }) => ({
@@ -77,16 +111,22 @@ export class SubtaskIndicator {
         title: task.definition.title,
         state: task.state,
         updatedAt: task.updatedAt,
+        createdAt: task.createdAt,
         executorEntryId: task.executorEntryId,
         executorSelection: task.executorSelection,
         executorModel: task.executorModel,
-        // Execute continuations update task.state but not reviewStatus. Use
-        // the recorded delivery, even if a newer command exists, to identify
-        // those retained labels. Fresh capture retries can also bump generation.
-        reviewStatus: task.reviewStatus && !(group.kind === "execute"
-          && task.commands.some(({ action, deliveredAt }) => action === "continue" && deliveredAt !== undefined))
-          ? { phase: task.reviewStatus.phase, reviewers: [...task.reviewStatus.reviewers] }
+        // #1063: pass the durable review record through with its cycle-
+        // scoping fields and the task's live generation; the widget owns the
+        // one reviewer-segment display rule (current cycle + phase/state
+        // consistency). Legacy records written before cycle scoping existed
+        // carry no generation: the old #826 delivered-continue suppression
+        // stays only as their fallback.
+        reviewStatus: task.reviewStatus && (task.reviewStatus.generation !== undefined
+          || !(group.kind === "execute"
+            && task.commands.some(({ action, deliveredAt }) => action === "continue" && deliveredAt !== undefined)))
+          ? { phase: task.reviewStatus.phase, reviewers: [...task.reviewStatus.reviewers], generation: task.reviewStatus.generation }
           : undefined,
+        generation: task.generation,
         latestCommand: task.commands.at(-1)
           ? { action: task.commands.at(-1)!.action, status: task.commands.at(-1)!.status }
           : undefined,
@@ -101,11 +141,51 @@ export class SubtaskIndicator {
         tasks,
         recent: this.source.recentActivity().map((entry) => ({ taskId: entry.taskId, title: entry.title, event: entry.event })),
       }, this.source.config());
-      if (rendered.component) {
-        ctx.ui.setWidget("review-gate-subtasks", rendered.component, { placement: "belowEditor" });
-      } else {
-        ctx.ui.setWidget("review-gate-subtasks", rendered.lines, { placement: "belowEditor" });
+      if (!tuiMode) {
+        if (!rendered.mode) {
+          ctx.ui.setWidget(SUBTASK_WIDGET_KEY, undefined, { placement: "belowEditor" });
+        } else if (rendered.mode === "compact") {
+          ctx.ui.setWidget(SUBTASK_WIDGET_KEY, rendered.lines, { placement: "belowEditor" });
+        } else {
+          ctx.ui.setWidget(SUBTASK_WIDGET_KEY, () => createSubtaskLiveView(rendered.lines), { placement: "belowEditor" });
+        }
+        return;
       }
+      if (this.mounted && this.mounted.mode === rendered.mode) {
+        // Same mode: repaint the mounted component in place. The widget key
+        // stays where it is in the below-editor stack.
+        this.mounted.view.setLines(rendered.lines);
+        this.mounted.tui.requestRender?.();
+        return;
+      }
+      if (!rendered.mode) {
+        // Cleared: unmount (a remove without re-insert never moves the other
+        // widgets, so clearing repeatedly is stack-neutral).
+        ctx.ui.setWidget(SUBTASK_WIDGET_KEY, undefined, { placement: "belowEditor" });
+        this.mounted = undefined;
+        return;
+      }
+      const mode = rendered.mode;
+      let created: SubtaskLiveView | undefined;
+      ctx.ui.setWidget(SUBTASK_WIDGET_KEY, (tui?: WidgetTuiHandle) => {
+        created = createSubtaskLiveView(rendered.lines, () => {
+          // The host replaced or removed the component: forget the mount so
+          // the next render re-mounts. During our own re-mount the old
+          // component is disposed before this factory runs, so the identity
+          // check below never clears the fresh mount.
+          if (this.mounted && this.mounted.view === created) this.mounted = undefined;
+        });
+        // The in-place path needs the TUI handle real Pi passes to the
+        // factory to request re-renders. A headless/test host that invokes
+        // the factory with no arguments keeps the previous behavior of
+        // re-setting the widget on every render.
+        // Only TUI contexts reach this factory: non-TUI hosts took the
+        // string[]/per-render-factory fallback above, because Pi's RPC-mode
+        // setWidget drops component factories (#1064 follow-up).
+        this.mounted = tui ? { mode, view: created, tui } : undefined;
+        return created;
+      }, { placement: "belowEditor" });
+      if (!created) this.mounted = undefined;
     } catch {
       // UI surfaces are optional in print/headless harnesses.
     }

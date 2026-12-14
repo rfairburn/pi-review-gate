@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import test from "node:test";
 import {
   captureObservedToolPathAfterStates,
@@ -661,7 +661,11 @@ test("evidence pre-captures a missing outside-worktree file before creation", as
     const changes = await collectEvidenceChanges(state, cwd, snapshotOptions);
 
     assert.equal(changes.length, 1);
-    assert.equal(changes[0]?.path, outside);
+    // Outside-worktree paths are labeled through `split(sep).join("/")`, so
+    // the Windows spelling is the same path in forward slashes. Compare the
+    // returned path unchanged against that host-independent slash form; on
+    // POSIX this is byte-identical to `outside`.
+    assert.equal(changes[0]?.path, outside.split(sep).join("/"));
     assert.equal(changes[0]?.status, "added");
     assert.equal(changes[0]?.newContent, undefined);
     assert.equal(changes[0]?.diffOmittedReason, "outside_workspace");
@@ -671,17 +675,28 @@ test("evidence pre-captures a missing outside-worktree file before creation", as
   }
 });
 
+// Bash treats an unquoted backslash as an escape, so a Windows redirection
+// target is quoted as a single-quoted literal: every path byte, separators
+// included, survives shell tokenization literally. An embedded apostrophe
+// closes the quote and reopens it with the `'\''` idiom.
+function bashSingleQuoted(value: string): string {
+  return `'${value.replace(/'/gu, "'\\''")}'`;
+}
+
 test("evidence pre-captures an existing outside-worktree file before modification", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-review-gate-evidence-cwd-"));
   const outside = join(tmpdir(), `pi-review-gate-outside-existing-${Date.now()}.txt`);
   const state = createEvidenceState();
   try {
     await writeFile(outside, "before\n", "utf8");
+    // POSIX keeps the original unquoted redirection spelling unchanged; only
+    // the Windows path is quoted so its backslashes stay literal.
+    const redirectTarget = process.platform === "win32" ? bashSingleQuoted(outside) : outside;
     await recordToolCallEvidence({
       state,
       cwd,
       toolName: "bash",
-      toolInput: { command: `printf after > ${outside}` },
+      toolInput: { command: `printf after > ${redirectTarget}` },
       snapshotOptions,
     });
     await writeFile(outside, "after\n", "utf8");
@@ -689,7 +704,9 @@ test("evidence pre-captures an existing outside-worktree file before modificatio
     const changes = await collectEvidenceChanges(state, cwd, snapshotOptions);
 
     assert.equal(changes.length, 1);
-    assert.equal(changes[0]?.path, outside);
+    // Same slash spelling as the creation case: the actual path is compared
+    // unchanged against the capture machinery's host-independent label.
+    assert.equal(changes[0]?.path, outside.split(sep).join("/"));
     assert.equal(changes[0]?.status, "modified");
     assert.equal(changes[0]?.oldContent, undefined);
     assert.equal(changes[0]?.newContent, undefined);

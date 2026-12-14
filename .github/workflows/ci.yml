@@ -835,6 +835,27 @@ jobs:
       # way so the junction fixtures are proven on both Node floors.
       - name: Windows Git checkpoint native smoke (Node 24)
         run: node --test --test-name-pattern="native Windows Git checkpoint" --test-name-pattern="^nested untracked capture refuses an outside parent before its first stat$" --test-name-pattern="^nested untracked capture refuses a parent redirected outside after listing$" --test-name-pattern="^nested untracked capture detects persistent parent swap even when leaf identity is unchanged$" dist-test/tests/git-checkpoint.test.js
+      # #833: the review evidence's two outside-worktree pre-capture cases run
+      # natively. The write case hands the host temp path to the write tool raw
+      # and compares the returned evidence path, unchanged, against the capture
+      # machinery's slash spelling of that same file, so the exact one-change
+      # count, the `added` status, the omitted new content, and the
+      # `outside_workspace` omission reason are proven on a real Windows host.
+      # The Bash case quotes its synthetic redirection target as a single-quoted
+      # literal so shell tokenization keeps the Windows backslashes and the
+      # pre-captured `before` bytes surface as a `modified` outside-worktree
+      # change with both contents omitted; the POSIX command stays unquoted. No
+      # actual value is normalized, no outside-worktree content is recorded, and
+      # nothing skips. The filter selects exactly the two titles declared for
+      # this file in .github/windows-test-coverage.json; the file's POSIX
+      # /dev/null and assignment-syntax cases keep their win32 skips, and the
+      # rest of the file stays in the Linux full suite.
+      - name: Windows outside-worktree evidence pre-capture cases (Node 24)
+        run: >-
+          node --test
+          --test-name-pattern="^evidence pre-captures a missing outside-worktree file before creation$"
+          --test-name-pattern="^evidence pre-captures an existing outside-worktree file before modification$"
+          dist-test/tests/evidence.test.js
       # #833: the shared containment guard's host-separator traversal refusal
       # and its owned redirected-parent-directory case (a real absolute-target
       # junction on this host, a symlink elsewhere) run natively. The scratch

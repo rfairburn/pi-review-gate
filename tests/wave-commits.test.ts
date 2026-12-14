@@ -181,9 +181,19 @@ test("wave-commits — mode changes are captured", async () => {
   try {
     const { capture } = await setupCapture(artifactDir);
     const worker = await createWorkerWorktree(capture, "task-mode");
+    const oid = capture.entries.find((entry) => entry.path === "app.js")?.blobId;
+    assert.ok(oid, "app.js should be captured");
+    const stage = () => git(["ls-files", "--stage", "--", "app.js"], worker.worktreeRoot);
+    assert.equal(await stage(), `100644 ${oid} 0\tapp.js`);
 
-    // Change file mode to executable.
-    await fs.chmod(join(worker.worktreeRoot, "app.js"), 0o755);
+    // Change file mode to executable. On Windows this is the Git mode only:
+    // the worktree stat carries no executable bit, so stage it in the index.
+    if (process.platform === "win32") {
+      await git(["update-index", "--chmod=+x", "--", "app.js"], worker.worktreeRoot);
+      assert.equal(await stage(), `100755 ${oid} 0\tapp.js`);
+    } else {
+      await fs.chmod(join(worker.worktreeRoot, "app.js"), 0o755);
+    }
 
     const result = await normalizeCandidate(capture, worker.worktreeRoot, "task-mode", "Make app.js executable");
 
@@ -192,6 +202,7 @@ test("wave-commits — mode changes are captured", async () => {
     // Verify the mode in the candidate tree.
     const treeInfo = await git(["ls-tree", result.commitSha, "app.js"], worker.worktreeRoot);
     assert.ok(treeInfo.startsWith("100755"), "app.js should be executable in candidate tree");
+    assert.equal(treeInfo, `100755 blob ${oid}\tapp.js`, "only the mode changes; the blob is identical");
 
     await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
   } finally {
@@ -738,10 +749,21 @@ test("wave-commits — buildCandidateReviewPatch captures mode-only changes", as
   try {
     const { capture } = await setupCapture(artifactDir);
     const worker = await createWorkerWorktree(capture, "task-patch-mode");
+    const oid = capture.entries.find((entry) => entry.path === "app.js")?.blobId;
+    assert.ok(oid, "app.js should be captured");
+    const stage = () => git(["ls-files", "--stage", "--", "app.js"], worker.worktreeRoot);
+    assert.equal(await stage(), `100644 ${oid} 0\tapp.js`);
 
-    // Change file mode to executable (content unchanged).
-    await fs.chmod(join(worker.worktreeRoot, "app.js"), 0o755);
+    // Change file mode to executable (content unchanged). On Windows stage the
+    // Git mode in the index; the worktree stat carries no executable bit.
+    if (process.platform === "win32") {
+      await git(["update-index", "--chmod=+x", "--", "app.js"], worker.worktreeRoot);
+      assert.equal(await stage(), `100755 ${oid} 0\tapp.js`);
+    } else {
+      await fs.chmod(join(worker.worktreeRoot, "app.js"), 0o755);
+    }
     const result = await normalizeCandidate(capture, worker.worktreeRoot, "task-patch-mode", "Make executable");
+    assert.equal(await git(["ls-tree", result.commitSha, "app.js"], worker.worktreeRoot), `100755 blob ${oid}\tapp.js`);
 
     const patch = await buildCandidateReviewPatch(
       capture.repositoryPath,
@@ -753,6 +775,8 @@ test("wave-commits — buildCandidateReviewPatch captures mode-only changes", as
     assert.ok(patch.changedPaths.includes("app.js"), "changedPaths should include app.js for mode change");
     assert.ok(patch.patch.includes("100644") || patch.patch.includes("100755"), "patch should contain mode info");
     assert.equal(patch.truncated, false);
+    assert.deepEqual(patch.changedPaths, ["app.js"]);
+    assert.equal(patch.patch, "diff --git a/app.js b/app.js\nold mode 100644\nnew mode 100755\n", "exact mode-only patch");
 
     await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
   } finally {

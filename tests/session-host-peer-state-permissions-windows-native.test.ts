@@ -123,6 +123,33 @@ function ownedRoot(t: { after: (fn: () => void) => void }): string {
 	return root;
 }
 
+/**
+ * The explicitly owner-controlled fixture parent for the native cases whose
+ * first intended proof is the parent proof itself: a direct
+ * `assertOwnerControlledDirectory` call, or a `protectCreatedDirectory` whose
+ * parent check runs first (#833). On the native runner the raw `mkdtemp` root
+ * is owned by this account but carries only inherited full-control ACEs for
+ * System, Administrators, and one other principal — with no ACE for the
+ * current account at all — so the real classifier refuses it as
+ * `unsafe-permissions`, and those cases would fail on the fixture before the
+ * proof they exist to run ever starts.
+ *
+ * The parent is therefore one fresh empty directory created inside the same
+ * disposable root by the exact identity-bound Windows artifact helper
+ * (`createPrivateArtifactDirectory`): creation installs the descriptor under
+ * this account's ownership — a protected DACL holding full control for this
+ * account, System, and Administrators only, each inheritable — so the parent
+ * genuinely passes the owner-controlled proof, and every child created inside
+ * it inherits exactly those rights. The receipt's own verification is that
+ * proof; nothing outside the freshly made root is read or edited, no ACL is
+ * relaxed, and every other case keeps the raw `ownedRoot` unchanged.
+ */
+function ownedFixtureParent(t: { after: (fn: () => void) => void }): string {
+	const raw = ownedRoot(t);
+	const fixture = createPeerStatePermissionPolicy().createPrivateArtifactDirectory!(join(raw, "parent-"));
+	return fixture.path;
+}
+
 function realAcl(target: string) {
 	const observed = inspectPeerStateAcl(target);
 	assert.ok(observed !== null, "the native helper must be able to observe its own fixture");
@@ -1063,7 +1090,7 @@ test("native: artifact cleanup and one-shot consumption use exact identities", {
 });
 
 test("native: a real owner-controlled parent and a protected private peers directory", { skip: SKIP }, (t) => {
-	const root = ownedRoot(t);
+	const root = ownedFixtureParent(t);
 	// The production helper seam is recorded, never altered: the real trusted
 	// helper still runs with production resolution and semantics, and only the
 	// operation and exit status are remembered for the failure diagnostic.
@@ -1130,7 +1157,7 @@ test("native: a single-ACE DACL is still observed as a complete enumeration", { 
 });
 
 test("native: a real read-only generic parent ACE is accepted with an unsigned ACCESS_MASK", { skip: SKIP }, (t) => {
-	const root = ownedRoot(t);
+	const root = ownedFixtureParent(t);
 	const policy = createPeerStatePermissionPolicy();
 	// `(GR)` is a grantable read-only advanced right. .NET reports its mask as a
 	// signed Int32 (GENERIC_READ, 0x80000000), so normalization must not turn a
@@ -1212,7 +1239,7 @@ test("native: an untrusted security parent right is refused only once the descri
 });
 
 test("native: an untrusted WRITE_DAC parent right is installed, then refused unchanged", { skip: SKIP }, (t) => {
-	const root = ownedRoot(t);
+	const root = ownedFixtureParent(t);
 	const policy = createPeerStatePermissionPolicy();
 	// The synthetic parent is genuinely owner-controlled before the grant, so the
 	// refusal below is caused by the untrusted right and not by the fixture.
@@ -1225,7 +1252,7 @@ test("native: an untrusted WRITE_DAC parent right is installed, then refused unc
 });
 
 test("native: an untrusted WRITE_OWNER parent right is installed, then refused unchanged", { skip: SKIP }, (t) => {
-	const root = ownedRoot(t);
+	const root = ownedFixtureParent(t);
 	const policy = createPeerStatePermissionPolicy();
 	policy.assertOwnerControlledDirectory(root);
 	assertUntrustedRightInstalled(root, "(WO)", WRITE_OWNER);
@@ -1236,7 +1263,7 @@ test("native: an untrusted WRITE_OWNER parent right is installed, then refused u
 });
 
 test("native: an existing broad DACL is refused and never repaired", { skip: SKIP }, (t) => {
-	const root = ownedRoot(t);
+	const root = ownedFixtureParent(t);
 	const policy = createPeerStatePermissionPolicy();
 	const peers = join(root, "peers");
 	mkdirSync(peers);
@@ -1277,7 +1304,7 @@ test("native: a parent with untrusted write or delete-child authority is refused
 });
 
 test("native: protect refuses objects that are not newly created and leaves their bytes intact", { skip: SKIP }, (t) => {
-	const root = ownedRoot(t);
+	const root = ownedFixtureParent(t);
 	const policy = createPeerStatePermissionPolicy();
 	const peers = join(root, "peers");
 	mkdirSync(peers);
@@ -1301,7 +1328,7 @@ test("native: protect refuses objects that are not newly created and leaves thei
 });
 
 test("native: protection is proven before secret bytes are written, then holds after the write", { skip: SKIP }, (t) => {
-	const root = ownedRoot(t);
+	const root = ownedFixtureParent(t);
 	const policy = createPeerStatePermissionPolicy();
 	policy.assertOwnerControlledDirectory(root);
 	const peers = join(root, "peers");
@@ -1331,7 +1358,7 @@ test("native: protection is proven before secret bytes are written, then holds a
 });
 
 test("native: a reparse point is refused for every assertion", { skip: SKIP }, (t) => {
-	const root = ownedRoot(t);
+	const root = ownedFixtureParent(t);
 	const policy = createPeerStatePermissionPolicy();
 	const target = join(root, "peers");
 	mkdirSync(target);
@@ -1350,7 +1377,7 @@ test("native: a reparse point is refused for every assertion", { skip: SKIP }, (
 });
 
 test("native: a Unicode and shell-metacharacter path stays exact path data for the helper", { skip: SKIP }, (t) => {
-	const root = ownedRoot(t);
+	const root = ownedFixtureParent(t);
 	const policy = createPeerStatePermissionPolicy();
 	policy.assertOwnerControlledDirectory(root);
 	const peers = join(root, "h\u00f4te-\u0394 ' $();");

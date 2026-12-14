@@ -5,13 +5,14 @@
 import assert from "node:assert/strict";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import test from "node:test";
 import { activate } from "../src/index";
 import { normalizeConfig } from "../src/config";
 import { freezeReviewWindowConfig } from "../src/state";
 import { SessionStateStore } from "../src/session-state";
 import {
+  escapeRegExp,
   indexTestConfig,
   trigger,
   testActivation,
@@ -123,7 +124,8 @@ test("a throwing automatic transmission is durably uncertain and surfaced once i
     assert.equal(uncertainNotices.length, 1, "exactly one in-session uncertain notice");
     assert.match(uncertainNotices[0] ?? "", /delivery [0-9a-f]{64} is uncertain/);
     assert.match(uncertainNotices[0] ?? "", /transport unavailable/);
-    assert.match(uncertainNotices[0] ?? "", /inspect .*\/reviews\/0001/);
+    const inspectPathSuffix = escapeRegExp(`${sep}reviews${sep}0001`);
+    assert.match(uncertainNotices[0] ?? "", new RegExp(`inspect .*${inspectPathSuffix}`));
     assert.doesNotMatch(uncertainNotices[0] ?? "", /was not delivered/);
 
     // The delivery is durably uncertain in the persisted state.

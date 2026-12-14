@@ -40,7 +40,7 @@
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import test from "node:test";
 import type { BackgroundExecutionController } from "../src/execution/background-controller";
 import { EXECUTION_TOOL_NAMES, SHARED_MANAGED_TOOL_ACTIONS, type ManagedToolAdmission, type SharedManagedToolAction } from "../src/execution/tool";
@@ -130,9 +130,11 @@ function taskRecord(fixture: ManagedToolFixture, executionId: string, taskId: st
  */
 function maskTwin(value: unknown, fixture: ManagedToolFixture): string {
   const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const workspace = JSON.stringify(workspaceOf(fixture)).slice(1, -1);
+  const tmpPrefix = JSON.stringify(`${tmpdir()}${sep}`).slice(1, -1);
   return JSON.stringify(value)
-    .split(workspaceOf(fixture)).join("<workspace>")
-    .replace(new RegExp(`${escape(tmpdir())}/[A-Za-z0-9._-]+`, "g"), "<tmp>")
+    .split(workspace).join("<workspace>")
+    .replace(new RegExp(`${escape(tmpPrefix)}[A-Za-z0-9._-]+`, "g"), "<tmp>")
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<id>")
     .replace(/\d+/g, "#");
 }

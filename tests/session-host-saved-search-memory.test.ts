@@ -9,17 +9,23 @@
  * catalog (`listSavedSessions` + `searchSavedSessions`), and the real composed
  * frame — inside one owned child process started with a bounded V8 heap.
  *
- * Calibration (measured on this repository's compiled tree, synthetic corpus
- * only): with the retained per-record message views, the child's LIVE heap goes
- * ~109MB -> ~211MB after the second keystroke and ~319MB once a quoted phrase
- * normalizes message text, so under `--max-old-space-size=176` the child dies
- * with a V8 heap exhaustion while processing the second keystroke and never
- * prints evidence (it still dies there at 192, 208, 224, and 256MB). With the
- * derived views scoped to one match invocation the same child stays near
- * ~109-115MB live and finishes the whole sequence; its own minimum passing heap
- * is 144MB. The 176MB bound therefore sits between the fixed peak and the
- * retention the old shape requires; it is a test budget, not a product limit,
- * and nothing in the product caps sizes, counts, or results.
+ * Calibration (measured on this repository's compiled tree, Node 24.22.3,
+ * synthetic corpus only): with the message-text views retained per record —
+ * the pre-#609 shape, restored in a scratch edit to re-measure — the child
+ * dies with a V8 heap exhaustion under `--max-old-space-size=176` (3 of 3
+ * runs) and still dies at 256MB, never printing evidence. With the bounded
+ * windowed message matcher of issue #749 (message text matched in fixed
+ * windows that never materialize a whole-text lowered or normalized copy,
+ * except the documented U+03A3 whole-text fallback) the child holds a
+ * ~143MB retained live heap after indexing the corpus, its post-Mark-Compact
+ * peak stayed at or below ~159MB across measurement rounds (151MB after the
+ * literal and phrase scans were split), and it finishes the whole sequence:
+ * 30 of 30 runs pass at 176MB with every CPU saturated by 30 owned spinners,
+ * where the whole-text copies had reached 178MB live and aborted. Its own
+ * minimum passing heap is 146MB (it fails at 145MB). The 176MB bound
+ * therefore sits between the fixed peak and the retention the old shape
+ * requires; it is a test budget, not a product limit, and nothing in the
+ * product caps sizes, counts, or results.
  *
  * Everything the child indexes is independently invented synthetic text
  * generated in `./helpers/session-host-saved-search-memory-child.ts`: no real
@@ -33,6 +39,12 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { listSavedSessions, searchSavedSessions } from "../src/session-host/saved-sessions";
+import {
+  matchSavedSessionFields,
+  MESSAGE_TEXT_WINDOW_UNITS,
+  parseSavedSearchQuery,
+  type SavedSessionSearchFields,
+} from "../src/session-host/saved-search";
 import { makeMainTestDirectory } from "./helpers/session-host-main-harness";
 import {
   CHILD_ENTRY,
@@ -272,5 +284,166 @@ test("the invocation-local message views keep phrase, mixed-token, and case-fold
       "a phrase found in no field matches nothing, whatever else matched");
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Issue #749: message-text matching runs in bounded windows instead of
+ * materializing whole-text `toLowerCase()` / whitespace-normalized copies,
+ * and must stay EXACTLY equal to the whole-text reference:
+ *
+ * - literal/fuzzy token: `fields.messages.toLowerCase().includes(lowerValue)`
+ * - phrase: `normalizeSearchWhitespace(fields.messages.toLowerCase()).includes(phrase)`
+ *
+ * With empty id/name/cwd a single non-empty token or phrase can match only
+ * the message text (fuzzy matching against an empty field never matches), and
+ * a message hit always scores `TIER_TEXT`, so each expectation below is the
+ * whole-text reference's own verdict. Coverage: matches spanning window
+ * boundaries; whitespace runs longer than a window crossing boundaries;
+ * mixed `\t`/`\n`/unicode whitespace; a surrogate pair at a boundary;
+ * U+0130 (expanding lowercase) near a boundary; the U+03A3 whole-text
+ * fallback (final sigma mid-word and word-final); non-matching cases; and a
+ * deterministic-seed randomized differential check against the reference.
+ */
+test("bounded message-text windows match the whole-text message reference exactly", () => {
+  const W = MESSAGE_TEXT_WINDOW_UNITS;
+  const referenceLower = (text: string): string => text.toLowerCase();
+  const referenceNormalized = (text: string): string =>
+    text.toLowerCase().replace(/\s+/g, " ").trim();
+  const messageFields = (messages: string): SavedSessionSearchFields =>
+    ({ id: "", name: "", messages, cwd: "" });
+  const expectMessageHit = (
+    messages: string,
+    query: string,
+    referenceHit: boolean,
+    note: string,
+  ): void => {
+    assert.deepEqual(
+      matchSavedSessionFields(messageFields(messages), parseSavedSearchQuery(query)),
+      referenceHit ? { matches: true, score: 1_000_000 } : { matches: false, score: 0 },
+      `${note} (window ${W})`,
+    );
+  };
+  /** A literal token: the reference is the whole lowered text. */
+  const lit = (text: string, needle: string, note: string): void =>
+    expectMessageHit(text, needle, referenceLower(text).includes(needle.toLowerCase()), note);
+  /** A quoted phrase (already normalized): the reference is the whole normalized text. */
+  const phr = (text: string, phrase: string, note: string): void =>
+    expectMessageHit(text, `"${phrase}"`, referenceNormalized(text).includes(phrase), note);
+
+  // Literal matches spanning one window boundary, from several offsets, and a
+  // case-folded match that exists only in the lowered text across the boundary.
+  for (const offset of [W - 1, W - 5, W, W - 17]) {
+    const text = "x".repeat(offset) + "crossingneedle" + "y".repeat(W);
+    lit(text, "crossingneedle", `literal spans the boundary at offset ${offset}`);
+  }
+  lit("x".repeat(W - 6) + "CROSSINGNEEDLE" + "y".repeat(64), "crossingneedle",
+    "case-folded literal spans the boundary");
+  // A match beyond the first window, and one spanning two window boundaries
+  // (a needle longer than a window is legal: nothing caps lengths).
+  lit("a".repeat(2 * W - 3) + "crossingneedle" + "a".repeat(32), "crossingneedle",
+    "literal spans the second-window boundary");
+  const longNeedle = "z".repeat(W + 10);
+  lit("a".repeat(5) + longNeedle + "a".repeat(5), longNeedle, "needle longer than one window matches");
+  // Non-matches: the boundary must not invent a match either.
+  lit("x".repeat(W - 5) + "crossingneedlq" + "y".repeat(W), "crossingneedle", "near-miss across the boundary");
+  lit("x".repeat(W - 5) + "crossiNgneedle" + "y".repeat(W), "crossingneedle", "case-mismatched near-miss");
+  lit("", "x", "empty message text matches nothing");
+  lit("x".repeat(W * 2), "needle", "absent needle stays absent");
+
+  // Surrogate pairs are never split at a window boundary: the pair sits so
+  // the fixed cut would land exactly between the high and low surrogate.
+  lit("p".repeat(W - 1) + "\u{1F680}" + "tail", "\u{1F680}tail", "surrogate pair at the boundary, match after it");
+  lit("p".repeat(W - 1) + "\u{1F680}" + "tail", "p\u{1F680}", "surrogate pair at the boundary, match before it");
+  lit("p".repeat(W - 1) + "\u{1F680}\u{1F600}" + "t", "\u{1F680}\u{1F600}", "two surrogate pairs at the boundary");
+  phr("p".repeat(W - 1) + "  \u{1F680}  tail", "p \u{1F680} tail", "normalized phrase across a boundary surrogate");
+
+  // U+0130 lowercases to two UTF-16 code units (i + combining dot above):
+  // a lowered match of length L comes from at most L source units, so the
+  // carry must survive the expansion right at a boundary.
+  lit("q".repeat(W - 1) + "\u0130" + "z", "i\u0307z", "U+0130 expands at the window end");
+  lit("q".repeat(W - 2) + "\u0130z", "i\u0307z", "U+0130 expands just before the window end");
+  phr("q".repeat(W - 1) + "\u0130 z", "i\u0307 z", "normalized phrase across an expanding U+0130");
+
+  // Whitespace runs longer than a window, crossing one or more boundaries,
+  // with mixed ASCII and unicode whitespace: the collapse must equal the
+  // whole-text form exactly.
+  phr("alpha" + " ".repeat(W + 100) + "omega", "alpha omega", "whitespace run longer than a window");
+  phr("alpha" + "\t \n\u00a0\u2028".repeat(Math.ceil(W / 5) + 20) + "omega", "alpha omega",
+    "mixed unicode whitespace run longer than a window");
+  phr("a".repeat(W - 2) + "   " + "b", "a b", "whitespace run starts at the boundary");
+  phr("a" + " ".repeat(W) + "b", "a b", "whitespace run ends at the boundary");
+  phr("\t \n\u00a0".repeat(W) + "hello world" + "  \t ", "hello world",
+    "leading and trailing whitespace collapse and trim away");
+  phr("start\u00a0\u2028\tfoo\uFEFFbar\nend", "start foo bar end", "unicode whitespace mid-text");
+  phr("x".repeat(W - 4) + "roll out" + "x".repeat(64), "roll out", "normalized phrase spans the boundary");
+  // Non-matching phrases: no accidental space, no accidental boundary join.
+  phr("a".repeat(W) + "b", "a b", "no space across the boundary means no match");
+  phr("a".repeat(W - 1) + " b", "b a", "reversed phrase does not match across the boundary");
+  const longPhrase = "k".repeat(W) + " l";
+  phr("z".repeat(7) + longPhrase + "z".repeat(7), longPhrase, "phrase longer than one window matches");
+  expectMessageHit("x".repeat(W * 2), '"needle"', false, "absent phrase stays absent");
+
+  // U+03A3 fallback: a text carrying a capital sigma takes the whole-text
+  // path, so the Final_Sigma context is honored exactly, including when the
+  // sigma sits at a window boundary and for both mid-word and word-final use.
+  lit("\u039f\u0394\u03a5\u03a3\u03a3\u0395\u0399\u0391", "\u03c3\u03b5\u03b9", "mid-word sigma lowercases to sigma, not final sigma");
+  lit("\u039f \u03a3", "\u03c2", "word-final sigma lowercases to final sigma");
+  lit("\u03a3", "\u03c3", "isolated capital sigma lowercases to plain sigma (Final_Sigma needs a preceding cased letter)");
+  lit("o".repeat(W - 1) + "\u03a3" + " \u03b1", "\u03c2", "final sigma at the window boundary");
+  lit("o".repeat(W - 1) + "\u03a3\u03b1", "\u03c3\u03b1", "non-final sigma at the window boundary");
+  lit("o".repeat(W - 1) + "\u03a3\u03b1", "\u03c2\u03b1", "non-final sigma is not final sigma at the boundary");
+  phr("\u039f \u03a3", "\u03bf \u03c2", "normalized phrase with a final sigma");
+  // The fallback is per invocation: a sigma far from the match still routes
+  // the whole invocation through the exact whole-text path.
+  lit("x".repeat(3 * W) + "crossingneedle" + "\u03a3", "crossingneedle",
+    "sigma far away still routes the invocation through the whole-text path");
+
+  // Deterministic randomized differential check against the reference.
+  const mulberry32 = (seed: number): (() => number) => {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = state;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+    };
+  };
+  const rng = mulberry32(749);
+  const alphabet = ["a", "b", "z", "-", " ", "\t", "\n", "\u00a0", "\u2028",
+    "\u03a3", "\u03c2", "\u03c3", "\u0130", "i", "\u0307", "\u{1F680}", "\u{1F600}"];
+  // Texts carrying U+03A3 take the whole-text fallback, so most random texts
+  // are built from a sigma-free alphabet to keep driving the windowed path.
+  const windowAlphabet = alphabet.filter((character) => character !== "\u03a3");
+  const nonWhitespace = alphabet.filter((character) => !/\s/.test(character));
+  const pick = <T>(values: readonly T[]): T => values[Math.floor(rng() * values.length)]!;
+  for (let iteration = 0; iteration < 240; iteration += 1) {
+    const length = Math.floor(rng() * (2 * W + 64));
+    const source = rng() < 0.8 ? windowAlphabet : alphabet;
+    let text = "";
+    for (let unit = 0; unit < length; unit += 1) text += pick(source);
+    if (rng() < 0.5) {
+      // Phrase query: a normalized slice of the text itself from a random
+      // offset (no leading or trailing space, as a parsed phrase never has
+      // one), so random phrases cross window boundaries; or a fixed one.
+      const normalized = referenceNormalized(text);
+      const from = Math.floor(rng() * (normalized.length + 1));
+      let phrase = normalized.slice(from, from + Math.floor(rng() * 40)).replace(/^ +| +$/g, "");
+      if (!phrase) phrase = "a b";
+      phr(text, phrase, `randomized phrase iteration ${iteration}`);
+    } else {
+      // Literal token: a whitespace-free slice of the text, uppercased half
+      // the time, or a random whitespace-free needle.
+      let needle = "";
+      if (rng() < 0.7 && text.length > 0) {
+        const from = Math.floor(rng() * text.length);
+        needle = text.slice(from, from + 1 + Math.floor(rng() * 30)).replace(/\s+/g, "");
+      }
+      if (!needle) needle = `${pick(nonWhitespace)}${pick(nonWhitespace)}`;
+      if (/\s/.test(needle)) continue;
+      if (rng() < 0.5) needle = needle.toUpperCase();
+      lit(text, needle, `randomized literal iteration ${iteration}`);
+    }
   }
 });

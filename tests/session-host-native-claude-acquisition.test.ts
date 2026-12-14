@@ -2820,7 +2820,12 @@ test("a transcript gap withdraws only the claim it supported, keeping the hook c
     await h.append(summaryRow());
     readNow(received);
     await drainObservedReads(reads);
-    assert.ok(h.readySnapshots().length > 0, "Ready should land");
+    // Assert the transcript-derived Ready itself, not merely any idle snapshot:
+    // the earlier question pause also published busy:false, so counting idle
+    // snapshots alone let the pre-#878 form proceed before the summary row was
+    // read and fail later with busy true (#749).
+    assert.equal(h.latest().busy, false, "Ready should land from the summary row");
+    assert.deepEqual(h.latest().activity, ["Ready"]);
     assert.equal(h.latest().pendingInput, false);
 
     // The bound file is replaced: the Ready was READ from it, so it goes; the

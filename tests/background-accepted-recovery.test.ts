@@ -29,6 +29,9 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 async function fixture() {
   const root = await realpath(await mkdtemp(join(tmpdir(), "accepted-recovery-")));
   await git(root, "init", "-q");
+  // The handoff asserts exact LF file bytes; pin this disposable repo
+  // locally instead of inheriting host Git defaults.
+  await git(root, "config", "--local", "core.autocrlf", "false");
   await git(root, "config", "user.email", "test@example.com");
   await git(root, "config", "user.name", "Test");
   await writeFile(join(root, "base.txt"), "base\n");

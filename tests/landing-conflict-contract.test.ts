@@ -35,6 +35,9 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 async function makeRepo(prefix: string, files: Record<string, string>): Promise<string> {
   const root = await realpath(await mkdtemp(join(tmpdir(), prefix)));
   await git(root, "init", "-q");
+  // D1 compares exact materialized LF conflict text; pin this disposable
+  // repo locally instead of inheriting host Git defaults.
+  await git(root, "config", "--local", "core.autocrlf", "false");
   await git(root, "config", "user.email", "test@example.com");
   await git(root, "config", "user.name", "Test");
   for (const [name, content] of Object.entries(files)) {

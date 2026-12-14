@@ -20,7 +20,7 @@
  * fixtures performs a branch operation.
  */
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
@@ -325,19 +325,42 @@ test("#875: the fresh raw guard refuses a `.git` file retargeted to other metada
     execFileSync("git", ["clone", "--separate-git-dir", gitdir, fixture, root]);
     assert.ok((await lstat(marker)).isFile(), "the clone must leave a gitfile marker");
     const replacement = join(base, "gitdir-copy");
-    execFileSync("cp", ["-a", gitdir, replacement]);
+    if (process.platform === "win32") {
+      // The external `cp -a` was missing on this native run, so Node's own
+      // recursive copy, keeping timestamps and leaving symlinks verbatim,
+      // archives the whole separate gitdir the same way.
+      await cp(gitdir, replacement, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+    } else {
+      execFileSync("cp", ["-a", gitdir, replacement]);
+    }
     const before = await lstat(marker);
 
     let opens = 0;
     let retargeted = false;
+    const replacementText = `gitdir: ${replacement}\n`;
     const guard = await withOneShotFsHook("open", (args) => String(args[0]).endsWith("record.json") && ++opens === 2, async () => {
       // Rewrite the marker IN PLACE during the owner reload: same marker inode,
       // same workspace, same reported top level — other metadata entirely.
-      await writeFile(marker, `gitdir: ${replacement}\n`, "utf8");
+      if (process.platform === "win32") {
+        // The plain truncating write to this marker was refused on this native
+        // run, so reopen the EXISTING marker r+ — no create, no replace — then
+        // truncate and write, so the inode survives and the bytes are exactly
+        // the replacement text.
+        const handle = await open(marker, "r+");
+        try {
+          await handle.truncate(0);
+          await handle.write(replacementText, 0, "utf8");
+        } finally {
+          await handle.close();
+        }
+      } else {
+        await writeFile(marker, replacementText, "utf8");
+      }
       retargeted = true;
     }, () => freshRawCheckpointGuard(root, descriptor, { scope }));
     assert.ok(retargeted && opens === 2, `the hook must fire on the guard's final owner reload: opens=${opens}`);
     assert.equal((await lstat(marker)).ino, before.ino, "the marker file itself was never replaced");
+    assert.equal(await readFile(marker, "utf8"), replacementText, "the marker holds exactly the replacement bytes, newline included");
     assert.equal(guard.kind, "refused", JSON.stringify(guard));
     assert.match(detailOf(guard), /changed during verification/);
     assert.equal((await loadReviewCheckpoint(root, descriptor, { scope })).status, "ok");

@@ -892,6 +892,17 @@ jobs:
           dist-test/tests/session-host-saved-sessions.test.js
       - name: Windows raw checkpoint regressions (Node 24)
         run: node --test dist-test/tests/review-checkpoint-windows.test.js dist-test/tests/review-checkpoint-session-storage.test.js
+      # #833: the genuine no-review artifact-sync failure plants a regular file
+      # where the bundle directory belongs. Native Windows reports the
+      # concurrent manifest and review document opens below that file as
+      # ENOENT, and either open can reject first, so the case pins the exact
+      # code, open syscall, and one of those two exact bundle paths and
+      # proves the fixture file keeps its bytes; POSIX keeps its
+      # ENOTDIR/EEXIST match. The anchored filter selects exactly the title
+      # declared for this file in .github/windows-test-coverage.json; the
+      # file's posixOnly cases stay in the Linux full suite.
+      - name: Windows no-review artifact-sync refusal below a file (Node 24)
+        run: node --test --test-name-pattern="^a genuine no-review artifact-sync failure preserves its error and releases the still-private recovery$" dist-test/tests/review-checkpoint-abort-recovery.test.js
       - name: Windows exact source identity regressions (Node 24)
         run: node --test dist-test/tests/wave-source-identity.test.js
       # #833: three worker lifecycle fixtures are proven natively here. The
@@ -1338,21 +1349,30 @@ jobs:
           node --test
           --test-name-pattern="^a raw workspace path retargeted during the advance cannot promote composed evidence: no promotion, handoff, offset reset, or sidecar write$"
           dist-test/tests/background-controller-landed-review.test.js
-      - name: Fresh raw guard with an ancestor retargeted mid-observation (native)
-        # #833: the classifier case arms its raw owner through a supplied
-        # spelling that reaches the workspace through an ancestor alias planted
-        # with the shared directory-link helper — a real Windows directory
-        # junction here, where unprivileged directory symlink creation
-        # reproducibly fails EPERM — and retargets that alias in the middle of
-        # the guard's final Git observations, so only re-resolving the supplied
-        # path can refuse. The refusal, the untouched owner record, and the
-        # verified link identity all run natively. Exactly this title is
-        # declared for this file in .github/windows-test-coverage.json; the
-        # file's other cases stay in the Linux full suite.
+      - name: Fresh raw guard with retargeted ancestor and gitfile marker (native)
+        # #833: the classifier's retargeted-ancestor case arms its raw owner
+        # through a supplied spelling that reaches the workspace through an
+        # ancestor alias planted with the shared directory-link helper — a real
+        # Windows directory junction here, where unprivileged directory symlink
+        # creation reproducibly fails EPERM — and retargets that alias in the
+        # middle of the guard's final Git observations, so only re-resolving
+        # the supplied path can refuse. The gitfile case clones with
+        # --separate-git-dir so the direct .git marker is a file, copies the
+        # outside gitdir with Node's recursive copy (the external cp -a was
+        # missing on this native run), and rewrites that marker in place
+        # through an r+ handle — the plain truncating write to it was refused
+        # on this native run — so the same-inode retarget, its refusal, the
+        # exact replacement bytes, and the untouched owner record run
+        # natively. Match the second title's literal backticks with \x60 and
+        # its literal dot with \x2e for the manifest parser. Exactly these two
+        # titles are declared for this file in
+        # .github/windows-test-coverage.json; the file's other cases stay in
+        # the Linux full suite.
         timeout-minutes: 5
         run: >-
           node --test
           --test-name-pattern="^#875: the fresh raw guard refuses an ancestor retargeted during its final Git observations$"
+          --test-name-pattern="^#875: the fresh raw guard refuses a \x60\x2egit\x60 file retargeted to other metadata during its final owner reload$"
           dist-test/tests/review-checkpoint-fresh-transition-classifier.test.js
       - name: Controller conflicted mark-clean notification dedup (native)
         # The shared conflict fixture launches the host Node executor natively,

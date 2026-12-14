@@ -952,12 +952,13 @@
     },
     "tests/salvage.test.ts": {
       "triage": "a",
-      "reason": "The salvage controller fixture launches its synthetic .cjs worker through the host Node executable on native Windows, so a real worker starts in the retained worktree and the salvage paths run natively: an attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work with forced-salvage provenance, one explicit force-merge materializes text conflict markers while landing the clean path, and a live writer still blocks force-merge before any salvage. The restart case launches its own worker through the host Node executable the same way and pins only its synthetic repository to core.autocrlf=false, so the landed worker bytes stay LF and a salvaged landing survives a controller restart without continuation eligibility.",
+      "reason": "The salvage controller fixture launches its synthetic .cjs worker through the host Node executable on native Windows, so a real worker starts in the retained worktree and the salvage paths run natively: an attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work with forced-salvage provenance, one explicit force-merge materializes text conflict markers while landing the clean path, and a live writer still blocks force-merge before any salvage. The restart case launches its own worker through the host Node executable the same way and pins only its synthetic repository to core.autocrlf=false, so the landed worker bytes stay LF and a salvaged landing survives a controller restart without continuation eligibility. The symlink-confinement case pins its synthetic worker root with resolve('/worker-worktree'), so the production node:path confinement compares against the same absolute host path on Windows, where a bare slash root never prefixes the drive-qualified resolution, and every raw relative, absolute and escaping target and its exact refusal assertion stays unchanged.",
       "nativeCases": [
         "salvage — attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work",
         "salvage — one explicit force-merge materializes text conflicts and lands clean paths",
         "salvage — a live writer still blocks force-merge before any salvage",
-        "salvage — a salvaged landing survives restart without continuation eligibility"
+        "salvage — a salvaged landing survives restart without continuation eligibility",
+        "salvage — symlink confinement mirrors ordinary candidate normalization"
       ],
       "invocations": [
         {
@@ -966,7 +967,8 @@
             "^salvage . attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work$",
             "^salvage . one explicit force-merge materializes text conflicts and lands clean paths$",
             "^salvage . a live writer still blocks force-merge before any salvage$",
-            "^salvage \\u2014 a salvaged landing survives restart without continuation eligibility$"
+            "^salvage \\u2014 a salvaged landing survives restart without continuation eligibility$",
+            "^salvage \\u2014 symlink confinement mirrors ordinary candidate normalization$"
           ]
         }
       ]
@@ -2499,13 +2501,14 @@
     },
     "tests/wave-repository.test.ts": {
       "triage": "a",
-      "reason": "Native Windows cases: the mode-noise capture at L218 (skip !== win32) selected by the private wave name filter, and the capture-record default-mode case, whose child sets a real process umask and which on native Windows compares the published record and wave root against independent plain writeFile and mkdtemp observations on the same volume rather than numeric Unix umask semantics; both titles are selected by the exact filters below. The artifactDir-alias rejection and the symlinked-ancestor capture refusal now plant their absolute real-directory targets with the same directory-link helper, a real junction on win32 where unprivileged directory symlink creation reproducibly fails EPERM and verified through lstat and exact realpath, and run natively in a dedicated step declared as the second invocation, whose filter also repeats the two existing native case patterns so every required native case stays inside each declared filter. The executable-mode capture stages script.sh with real git update-index --chmod=+x after git add on win32 (POSIX keeps the real chmod) and asserts the exact stage-zero 100644 -> 100755 change and the identical captured blob, the Git mode rather than Windows file permissions; it runs in a scratch-wrapped step declared as the third invocation, which repeats both native case patterns.",
+      "reason": "Native Windows cases: the mode-noise capture at L218 (skip !== win32) selected by the private wave name filter, and the capture-record default-mode case, whose child sets a real process umask and which on native Windows compares the published record and wave root against independent plain writeFile and mkdtemp observations on the same volume rather than numeric Unix umask semantics; both titles are selected by the exact filters below. The artifactDir-alias rejection and the symlinked-ancestor capture refusal now plant their absolute real-directory targets with the same directory-link helper, a real junction on win32 where unprivileged directory symlink creation reproducibly fails EPERM and verified through lstat and exact realpath, and run natively in a dedicated step declared as the second invocation, whose filter also repeats the two existing native case patterns so every required native case stays inside each declared filter. The committed-repo discovery case compares both gitTopLevel and captureRoot against the expected root in Git's forward-slash spelling - dir.split(sep).join('/') - because git rev-parse --show-toplevel prints slashes on Windows; the actual values stay raw under strict equality and POSIX sep is '/', so nothing else about the case changes. The executable-mode capture stages script.sh with real git update-index --chmod=+x after git add on win32 (POSIX keeps the real chmod) and asserts the exact stage-zero 100644 -> 100755 change and the identical captured blob, the Git mode rather than Windows file permissions; it runs in a scratch-wrapped step declared as the third invocation, which repeats all three native case patterns.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
           "filter": [
             "native Windows wave",
-            "^capture \\u2014 the capture record keeps the plain-writeFile default mode under the process umask$"
+            "^capture \\u2014 the capture record keeps the plain-writeFile default mode under the process umask$",
+            "^discoverWaveSource \\u2014 committed repo$"
           ]
         },
         {
@@ -2513,6 +2516,7 @@
           "filter": [
             "native Windows wave",
             "^capture \\u2014 the capture record keeps the plain-writeFile default mode under the process umask$",
+            "^discoverWaveSource \\u2014 committed repo$",
             "^capture \\u2014 rejects artifactDir symlink pointing inside source tree$",
             "^capture \\u2014 rejects symlinked ancestor directory before reading file bytes$"
           ]
@@ -2522,13 +2526,15 @@
           "filter": [
             "native Windows wave",
             "^capture \\u2014 the capture record keeps the plain-writeFile default mode under the process umask$",
+            "^discoverWaveSource \\u2014 committed repo$",
             "^capture \\u2014 executable mode is preserved$"
           ]
         }
       ],
       "nativeCases": [
         "native Windows wave capture ignores worktree mode noise but preserves staged chmod and worktree content",
-        "capture \u2014 the capture record keeps the plain-writeFile default mode under the process umask"
+        "capture \u2014 the capture record keeps the plain-writeFile default mode under the process umask",
+        "discoverWaveSource \u2014 committed repo"
       ]
     },
     "tests/wave-source-identity.test.ts": {

@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 import { normalizeConfig } from "../src/config";
@@ -320,7 +320,13 @@ test("salvage — incident branch names and ref selection never guess among seve
 });
 
 test("salvage — symlink confinement mirrors ordinary candidate normalization", () => {
-  const root = "/worker-worktree";
+  // Production confinement resolves the joined target with node:path, so the
+  // synthetic root must carry the host spelling: resolve() pins the same
+  // absolute host path on every platform (identity on POSIX), where a bare
+  // "/worker-worktree" never prefixes the drive-qualified resolution on
+  // native Windows. Every raw relative, absolute and escaping target below
+  // stays exactly as written.
+  const root = resolve("/worker-worktree");
   // Relative targets that stay inside the worker root transfer.
   assert.doesNotThrow(() => assertConfinedSymlinkTarget(root, "docs/link.md", "./target.md"));
   assert.doesNotThrow(() => assertConfinedSymlinkTarget(root, "a/b/link", "../sibling.txt"));

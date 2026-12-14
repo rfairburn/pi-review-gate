@@ -957,14 +957,18 @@ jobs:
       # independent plain writeFile and mkdtemp observations; on native Windows
       # it verifies the exact record and wave-root modes against those real
       # same-volume references instead of asserting numeric Unix umask
-      # semantics, so it must run on the native runner too. This step selects
-      # exactly the two titles declared for this file in
+      # semantics, so it must run on the native runner too. The committed-repo
+      # discovery case compares both gitTopLevel and captureRoot against the
+      # expected root in Git's forward-slash spelling, so the exact native
+      # roots stay pinned there as well. This step selects exactly the three
+      # titles declared for this file in
       # .github/windows-test-coverage.json; the file's other cases stay in the
       # Linux full suite.
       - name: Windows private wave capture record default mode under process umask (Node 24)
         run: >-
           node --test --test-name-pattern="native Windows wave"
           --test-name-pattern="^capture \u2014 the capture record keeps the plain-writeFile default mode under the process umask$"
+          --test-name-pattern="^discoverWaveSource \u2014 committed repo$"
           dist-test/tests/wave-repository.test.js
       # #833: the artifactDir-alias rejection and the symlinked-ancestor capture
       # refusal now plant their absolute real-directory targets with the shared
@@ -973,8 +977,9 @@ jobs:
       # verified through lstat and exact realpath - so both fail-closed capture
       # refusals run natively through a genuine directory link. This dedicated
       # step selects exactly these two titles beside the shared native-wave
-      # smoke title and this file's other declared native case, so every
-      # required native case stays inside the declared filter, as the second
+      # smoke title, the capture-record default-mode case, and the
+      # committed-repo discovery case, so every required native case stays
+      # inside the declared filter, as the second
       # invocation declared for this file in
       # .github/windows-test-coverage.json; the file's other cases stay in the
       # Linux full suite.
@@ -984,6 +989,7 @@ jobs:
           node --test
           --test-name-pattern="native Windows wave"
           --test-name-pattern="^capture \u2014 the capture record keeps the plain-writeFile default mode under the process umask$"
+          --test-name-pattern="^discoverWaveSource \u2014 committed repo$"
           --test-name-pattern="^capture \u2014 rejects artifactDir symlink pointing inside source tree$"
           --test-name-pattern="^capture \u2014 rejects symlinked ancestor directory before reading file bytes$"
           dist-test/tests/wave-repository.test.js
@@ -1025,7 +1031,7 @@ jobs:
       # #833: the source stages script.sh's executable bit with real
       # `git update-index --chmod=+x` after `git add` on Windows, and capture
       # keeps 100755 over the identical staged blob. This step repeats this
-      # file's two native case patterns beside the new exact title, the third
+      # file's three native case patterns beside the new exact title, the third
       # invocation declared for this file in .github/windows-test-coverage.json.
       - name: Windows wave-repository Git executable-mode capture (Node 24)
         timeout-minutes: 5
@@ -1033,6 +1039,7 @@ jobs:
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="native Windows wave"
           --test-name-pattern="^capture \u2014 the capture record keeps the plain-writeFile default mode under the process umask$"
+          --test-name-pattern="^discoverWaveSource \u2014 committed repo$"
           --test-name-pattern="^capture \u2014 executable mode is preserved$"
           dist-test/tests/wave-repository.test.js
       # #833: the symlinked inner-ancestor conflict, the alias-to-a-different-root
@@ -1325,9 +1332,13 @@ jobs:
         # and a live writer still refuses before any salvage. The restart case
         # launches its own worker through host Node the same way and pins its
         # repository to LF, so a salvaged landing survives a controller
-        # restart without continuation eligibility. The titles' em dashes are
-        # matched with a single-character class or \u2014 so the step stays
-        # ASCII; a filter that matched nothing would pass silently.
+        # restart without continuation eligibility. The symlink-confinement
+        # case pins its synthetic worker root with resolve('/worker-worktree')
+        # so node:path confinement compares against the same absolute host
+        # path natively, while every raw relative, absolute and escaping
+        # target and its refusal assertion stays unchanged. The titles' em
+        # dashes are matched with a single-character class or \u2014 so the
+        # step stays ASCII; a filter that matched nothing would pass silently.
         timeout-minutes: 5
         run: >-
           node --test
@@ -1335,6 +1346,7 @@ jobs:
           --test-name-pattern="^salvage . one explicit force-merge materializes text conflicts and lands clean paths$"
           --test-name-pattern="^salvage . a live writer still blocks force-merge before any salvage$"
           --test-name-pattern="^salvage \u2014 a salvaged landing survives restart without continuation eligibility$"
+          --test-name-pattern="^salvage \u2014 symlink confinement mirrors ordinary candidate normalization$"
           dist-test/tests/salvage.test.js
       - name: Scheduled controller starts through the host Node executor (native)
         # The scheduled controller fixture launches its JSONL executors through

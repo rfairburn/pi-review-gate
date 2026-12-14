@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, execSync } from "node:child_process";
 import { access, chmod, mkdir, readdir, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, delimiter, join } from "node:path";
+import { basename, delimiter, join, sep } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 import {
@@ -117,8 +117,13 @@ test("discoverWaveSource — committed repo", async () => {
 
     assert.equal(result.sourceType, "git-committed");
     assert.equal(result.isGit, true);
-    assert.equal(result.gitTopLevel, dir);
-    assert.equal(result.captureRoot, dir);
+    // Git for Windows prints the top level with forward slashes, so the
+    // expected root carries Git's spelling of the same realpath'd directory.
+    // The actual values stay raw under strict equality, and POSIX sep is "/",
+    // so the expected strings are exactly dir there.
+    const gitRoot = dir.split(sep).join("/");
+    assert.equal(result.gitTopLevel, gitRoot);
+    assert.equal(result.captureRoot, gitRoot);
     assert.equal(result.relativeCwd, ".");
     assert.equal(result.headUnborn, false);
     assert.ok(result.headCommit, "should have a HEAD commit");

@@ -1878,6 +1878,27 @@
       "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. No platform gate of its own; the cases test a synthetic shared compile.",
       "via": "tests/helpers/scratch-fixture-base.ts"
     },
+    "tests/session-host-native-status-owner.test.ts": {
+      "triage": "a",
+      "reason": "Four retirement cases prove the native status owner's retirement boundary natively on the Windows stop ladder: started without awaiting, the stop or disposal has already released this row's hook source and disposed its observer one setImmediate turn later while its exact owned PTY is still live with an empty kill log (Windows sends no PTY signal inside the grace window) and a prepared launch's staged files are untouched; the case then delivers the child's own exit and awaits the same operation, which must report the exit with the kill log still empty. The synthetic PTY records every kill() argument, so a Windows run cannot claim a no-signal boundary it did not observe; the unchanged POSIX branches keep their original synchronous SIGTERM sequence. Only these four titles are scheduled; the rest of the file stays in the Linux full suite.",
+      "nativeCases": [
+        "stop retires the source and observer immediately, before the child has settled",
+        "a confirmed Stop retires callbacks at once but releases the staged files only at that child's exit",
+        "manager disposal releases a prepared lease through that child's exit, not through retirement",
+        "the owner states the launch baseline once the capture is live and no hook has arrived"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^stop retires the source and observer immediately, before the child has settled$",
+            "^a confirmed Stop retires callbacks at once but releases the staged files only at that child\\x27s exit$",
+            "^manager disposal releases a prepared lease through that child\\x27s exit, not through retirement$",
+            "^the owner states the launch baseline once the capture is live and no hook has arrived$"
+          ]
+        }
+      ]
+    },
     "tests/session-host-native-windows-claude-host-composition.test.ts": {
       "triage": "b",
       "reason": "Injected platform, filesystem, runner and PowerShell resolver; the header states no live Windows claim."

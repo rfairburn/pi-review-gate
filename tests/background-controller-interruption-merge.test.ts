@@ -15,6 +15,7 @@ import { ConflictGateStore, type ConflictGate } from "../src/execution/conflict-
 import { operationOwnershipStatus, operationRecordPath, readOperationRecord } from "../src/execution/operation-record";
 import { denyProcessGroupSignals, mockRootPid, readMockEvents, writeMockClaudeCli } from "./helpers/claude-mock-cli";
 import {
+  initExecutorFixtureRepo,
   initGitRepo,
   setupFaultScenario,
   setupInterruptedMergeTask,
@@ -26,7 +27,7 @@ import {
 test("interrupt quiesces a writer and force-merge lands its verified checkpoint", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-background-interrupt-"));
   try {
-    await initGitRepo(root);
+    await initExecutorFixtureRepo(root);
     const executor = join(root, "slow-executor.cjs");
     await writeFile(executor, [
       "#!/usr/bin/env node",
@@ -42,8 +43,8 @@ test("interrupt quiesces a writer and force-merge lands its verified checkpoint"
       externalAgents: {
         "slow": {
           adapter: "run-as-binary",
-          command: executor,
-          execution: { protocol: "pi-review-executor-jsonl-v1" }
+          command: process.execPath,
+          execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] }
         }
       },
       execution: {

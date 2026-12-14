@@ -14,6 +14,7 @@ import { isActiveTaskState } from "../src/execution/task-state";
 import {
   boundedScalingConfig,
   controllerInternals,
+  initExecutorFixtureRepo,
   initGitRepo,
   renderWidget,
   settleOldestUnsettled,
@@ -186,7 +187,7 @@ test("widget and watch keep the recorded model-less external identity when the c
   const root = await mkdtemp(join(tmpdir(), "pi-review-background-model-less-"));
   let controller: BackgroundExecutionController | undefined;
   try {
-    await initGitRepo(root);
+    await initExecutorFixtureRepo(root);
     // Deliberately model-less external executor with a readiness/release
     // handshake: it signals ready, then holds the turn running until the test
     // writes release.txt, so active-state assertions run against a state that
@@ -215,9 +216,9 @@ test("widget and watch keep the recorded model-less external identity when the c
       externalAgents: {
         "fake": {
           adapter: "run-as-binary",
-          command: executor,
+          command: process.execPath,
           env: { PI_TEST_HANDSHAKE_DIR: root },
-          execution: { protocol: "pi-review-executor-jsonl-v1" }
+          execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] }
         }
       },
       execution: {

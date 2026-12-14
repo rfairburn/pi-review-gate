@@ -591,8 +591,9 @@ function normalizedTextContains(text: string, phrase: string): boolean {
  * does not re-scan the conversation once per token (the whole-text views
  * memoized one lowered copy across tokens; this keeps that work bounded
  * instead). The two passes stay separate and lazy, exactly like the two
- * views they replace: a token that fails on its literal never pays for a
- * phrase scan, because the match loop stops at the first failing token.
+ * views they replace: a phrase scan runs only if every token before the
+ * phrase has matched, because the match loop stops at the first failing
+ * token (and likewise for a literal scan after a phrase).
  *
  * The one documented exception is the exactness fallback: lowercasing is
  * context-free per code point in the root locale V8/ICU uses EXCEPT Greek

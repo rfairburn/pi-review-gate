@@ -1789,6 +1789,33 @@
       "triage": "c",
       "reason": "Real host, executor or paired-TLS acceptance on POSIX; skips on win32."
     },
+    "tests/session-host-network-peer-coordinator.test.ts": {
+      "triage": "a",
+      "reason": "Windows coordinator fixtures delegate the five mandatory protection operations to the genuine createPeerStatePermissionPolicy() through a recording wrapper (issue 833); real native ACL checks run on Windows. Bounded anchored representative cases run natively, including the two shared-parent refusals (one non-inheriting NULL SID write-data grant through the fixed system icacls, removed and proven restored afterwards) and the two late state-directory receipt refusals (only on Windows the parent swap runs immediately after the store closes its protected temporary, because Windows refuses a directory rename while a file inside it has an open handle; POSIX keeps the original replacement timing inside the protection callback); the rest of this slow full-loopback file stays in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-launcher",
+          "filter": [
+            "^a fresh sidebar reads honest defaults, creates nothing, and saves settings without an identity$",
+            "^saved hosting never regenerates a missing identity at startup$",
+            "^a first-save protection failure leaves no document and creates no trust$",
+            "^a detected parent protection refusal closes the remote review opt-in before publication$",
+            "^a trust-side session-host refusal closes the remote review opt-in before Connect opens a socket$",
+            "^a trust-side late state-directory receipt refusal closes the remote review opt-in before publishing$",
+            "^a late state-directory receipt refusal closes the remote review opt-in without publishing$"
+          ]
+        }
+      ],
+      "nativeCases": [
+        "a fresh sidebar reads honest defaults, creates nothing, and saves settings without an identity",
+        "saved hosting never regenerates a missing identity at startup",
+        "a first-save protection failure leaves no document and creates no trust",
+        "a detected parent protection refusal closes the remote review opt-in before publication",
+        "a trust-side session-host refusal closes the remote review opt-in before Connect opens a socket",
+        "a trust-side late state-directory receipt refusal closes the remote review opt-in before publishing",
+        "a late state-directory receipt refusal closes the remote review opt-in without publishing"
+      ]
+    },
     "tests/session-host-network-peer-state-default.test.ts": {
       "triage": "a",
       "reason": "\"Real-policy integration; Windows execution proves ACL/storage, not native UI.\" Real ACL on Windows. Keep in L.",

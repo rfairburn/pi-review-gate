@@ -33,6 +33,7 @@ const TAB = "\t";
 const BRACKETED_PASTE_START = "\x1b[200~";
 const BRACKETED_PASTE_END = "\x1b[201~";
 const SGR_PATTERN = /\x1b\[[0-9;]*m/g;
+const POSIX = process.platform !== "win32";
 
 function makeFixture(t: TestContext): string {
   const root = mkdtempSync(join(process.cwd(), "tests", "session-host-field-editor-"));
@@ -448,7 +449,13 @@ test("bracketed paste has a bounded raw-byte budget and preserves only one safe 
 
 test("native relative completion with spaces, quotes, Unicode, and nesting yields an actual fixture path", async (t) => {
   const fixture = makeFixture(t);
-  const quotedDirectory = join(fixture, 'space "quoted" 🌱');
+  // The disk name carries a literal quote pair around the quoted word. A
+  // double quote is forbidden in a Windows file name, so the native fixture
+  // carries the same pair as apostrophes while POSIX keeps the original
+  // double-quoted name unchanged. The provider still generates its outer
+  // double-quote pair around either spelling.
+  const quotedName = POSIX ? 'space "quoted" 🌱' : "space 'quoted' 🌱";
+  const quotedDirectory = join(fixture, quotedName);
   mkdirSync(join(quotedDirectory, "nested 雪"), { recursive: true });
   writeFileSync(join(fixture, "space file.txt"), "fixture");
 
@@ -460,7 +467,7 @@ test("native relative completion with spaces, quotes, Unicode, and nesting yield
     const direct = await field.nativeAutocompleteProvider?.getSuggestions(
       [query], 0, query.length, { signal: new AbortController().signal, force: true },
     );
-    const quotedNativeItem = direct?.items.find((item) => item.label === 'space "quoted" 🌱/');
+    const quotedNativeItem = direct?.items.find((item) => item.label === `${quotedName}/`);
     assert.ok(quotedNativeItem);
     assert.ok(quotedNativeItem.value.startsWith('"') && quotedNativeItem.value.endsWith('"'),
       "the pinned provider inserts a generated outer quote pair for a path with spaces");
@@ -538,6 +545,21 @@ test("absolute-leading slash routes to native file suggestions instead of slash 
   const target = join(fixture, "absolute-space dir");
   mkdirSync(target);
   const absolutePrefix = join(fixture, "absolute");
+  // The routing under test is a leading slash. POSIX fixture paths already
+  // carry one. On Windows, first prove the ordinary drive-rooted native
+  // path, then derive the rooted slash spelling from that same real prefix
+  // by dropping only its drive letter: the leading slash roots on the
+  // current drive, and resolve() proves it names the exact same native
+  // directory. Neither spelling queries a drive or filesystem root;
+  // completion reads only the explicit fixture parent.
+  const completionPrefix = POSIX
+    ? absolutePrefix
+    : absolutePrefix.slice(2).split(sep).join("/");
+  if (!POSIX) {
+    assert.match(absolutePrefix, /^[A-Za-z]:\\/, "the fixture prefix is an ordinary drive-rooted path");
+    assert.equal(resolve(completionPrefix), resolve(absolutePrefix),
+      "the rooted slash spelling resolves back to the exact native fixture prefix");
+  }
   let canceled = 0;
   let invalidations = 0;
   const field = makePathField({
@@ -546,11 +568,11 @@ test("absolute-leading slash routes to native file suggestions instead of slash 
   });
   try {
     const suggestions = await field.autocompleteProvider?.getSuggestions(
-      [absolutePrefix], 0, absolutePrefix.length, { signal: new AbortController().signal },
+      [completionPrefix], 0, completionPrefix.length, { signal: new AbortController().signal },
     );
     assert.ok(suggestions?.items.some((item) => item.label === "absolute-space dir/"));
 
-    field.setText(absolutePrefix); // Avoid querying `/` itself; completion reads only the explicit fixture parent.
+    field.setText(completionPrefix); // Avoid querying `/` itself; completion reads only the explicit fixture parent.
     const beforeTab = invalidations;
     field.handleInput(TAB);
     const afterTab = invalidations;
@@ -569,7 +591,13 @@ test("absolute-leading slash routes to native file suggestions instead of slash 
 test("typed absolute, relative, tilde, spaces, and literal quotes remain unchanged without completion provenance", (t) => {
   const fixture = makeFixture(t);
   const home = join(fixture, "home");
-  const literal = join(fixture, 'actual "quoted" directory');
+  // Same native quote-pair rule as the completion fixture: a Windows file
+  // name cannot hold a double quote, so the native disk name carries the
+  // pair as apostrophes and POSIX keeps the double-quoted name. The two
+  // fixture-path typed values follow the platform's disk spelling; only
+  // the fourth typed value, the submitted one, carries literal double
+  // quotes on every platform.
+  const literal = join(fixture, POSIX ? 'actual "quoted" directory' : "actual 'quoted' directory");
   mkdirSync(home);
   mkdirSync(join(home, "folder with spaces"));
   mkdirSync(literal);
@@ -616,24 +644,35 @@ test("tilde completion stays rooted at the explicitly supplied test HOME", async
   const home = join(fixture, "home");
   const target = join(home, "tilde space 🌙");
   mkdirSync(target, { recursive: true });
+  // os.homedir() reads HOME on POSIX and USERPROFILE on Windows, so the
+  // native run scopes both to the fixture home; the real user home is
+  // never consulted. Each variable keeps its exact prior value and
+  // presence even if field construction or disposal throws.
   const oldHome = process.env.HOME;
-  process.env.HOME = home;
-
-  const field = makePathField();
+  const oldUserProfile = process.env.USERPROFILE;
   try {
-    const query = "~/tilde ";
-    const suggestions = await field.nativeAutocompleteProvider?.getSuggestions(
-      [`\"${query}`], 0, query.length + 1, { signal: new AbortController().signal, force: true },
-    );
-    assert.ok(suggestions?.items.some((item) => item.label === "tilde space 🌙/"));
+    process.env.HOME = home;
+    if (!POSIX) process.env.USERPROFILE = home;
 
-    await acceptCompletion(field, `\"${query}`);
-    assert.equal(resolveFieldPath(field.getValue(), home), target);
-    assert.equal(statSync(resolveFieldPath(field.getValue(), home)).isDirectory(), true);
+    const field = makePathField();
+    try {
+      const query = "~/tilde ";
+      const suggestions = await field.nativeAutocompleteProvider?.getSuggestions(
+        [`\"${query}`], 0, query.length + 1, { signal: new AbortController().signal, force: true },
+      );
+      assert.ok(suggestions?.items.some((item) => item.label === "tilde space 🌙/"));
+
+      await acceptCompletion(field, `\"${query}`);
+      assert.equal(resolveFieldPath(field.getValue(), home), target);
+      assert.equal(statSync(resolveFieldPath(field.getValue(), home)).isDirectory(), true);
+    } finally {
+      field.dispose();
+    }
   } finally {
-    field.dispose();
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
+    if (oldUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = oldUserProfile;
   }
 });
 

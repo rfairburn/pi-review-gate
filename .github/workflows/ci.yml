@@ -1021,6 +1021,17 @@ jobs:
         # Native drive/PATHEXT resolution through the session-host launch path.
         timeout-minutes: 8
         run: node --test dist-test/tests/session-host-windows-launch.test.js
+      # #833: the whole field-editor suite runs natively on this Windows
+      # runner against the real pinned Editor and path provider. The quoted
+      # fixture directory names carry their literal quote pair as
+      # apostrophes (a double quote is illegal in a Windows file name;
+      # POSIX keeps the double-quoted names), the leading-slash routing
+      # case completes the fixture prefix's rooted slash spelling on the
+      # current drive, and the tilde case roots at the fixture home through
+      # HOME and USERPROFILE. The full file is classified with this
+      # invocation in .github/windows-test-coverage.json.
+      - name: Session-host field editor path completion and typed quotes (native)
+        run: node --test dist-test/tests/session-host-field-editor.test.js
       - name: Session-host launcher setup subprocesses and CLI admission (native)
         # Only the cases whose expected outcomes differ on Windows: real bounded
         # setup subprocess cleanup (no descendant claim on Windows) and the

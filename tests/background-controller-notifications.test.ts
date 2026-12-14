@@ -341,7 +341,7 @@ test("wake failure diagnostics are curated, bounded, and exclude secret task and
       detailsJson.includes("SubtasksMarkClean"),
       "the structured details carry the conflict-gate recovery action",
     );
-    assert.ok(failureMessage.includes(join(scenario.root, "wave-root")), "the durable bundle wave root is present");
+    assert.ok(diagnosticJson.includes(JSON.stringify(join(scenario.root, "wave-root"))), "the durable bundle wave root is present");
     assert.ok(failureMessage.includes("conflict-manifest.json"), "the conflict manifest path is present");
     assert.match(failureMessage, /"taskCount": 1/);
 

@@ -691,6 +691,13 @@ test("completion guidance requires its setting and live authorized YouShouldKnow
 
     const completionSkillPath = resolveCompletionSkillPath();
     assert.ok(completionSkillPath, "the packaged or launcher-installed skill is present");
+    // The prompt helper serializes the hook results with JSON.stringify and
+    // production embeds JSON.stringify(skillPath), so the serialized prompt
+    // carries the path's JSON encoding verbatim. Asserting the exact encoded,
+    // quoted path matches byte-for-byte on every host, where the raw path's
+    // single backslashes could never appear in a Windows double-encoding.
+    const encodedCompletionSkillPath =
+      JSON.stringify(JSON.stringify(completionSkillPath)).slice(1, -1);
     const prompt = async () => JSON.stringify(await triggerResults(hooks, "before_agent_start", {
       cwd: dir,
       systemPrompt: "native orchestrator prompt",
@@ -734,7 +741,7 @@ test("completion guidance requires its setting and live authorized YouShouldKnow
 
     const initiallyEnabled = await prompt();
     assert.match(initiallyEnabled, /native orchestrator prompt/);
-    assert.ok(initiallyEnabled.includes(completionSkillPath), "enabled guidance points to the installed/package skill");
+    assert.ok(initiallyEnabled.includes(encodedCompletionSkillPath), "enabled guidance points to the installed/package skill");
 
     await saveToggle("Completion guidance");
     const guidanceOff = await prompt();
@@ -792,7 +799,7 @@ test("completion guidance requires its setting and live authorized YouShouldKnow
       `re-enabled tool is available through search: ${JSON.stringify(restoredDetails)}`,
     );
     const guidanceRestored = await prompt();
-    assert.ok(guidanceRestored.includes(completionSkillPath), "the prompt returns when both settings and authorized discovery allow it");
+    assert.ok(guidanceRestored.includes(encodedCompletionSkillPath), "the prompt returns when both settings and authorized discovery allow it");
 
     const selectOperatingMode = async (label: string) => {
       assert.ok(settingsHandler);
@@ -814,7 +821,7 @@ test("completion guidance requires its setting and live authorized YouShouldKnow
     assert.doesNotMatch(await prompt(), /pi-review-gate-completion|meaningful completion point/, "plan/research mode suppresses completion guidance when the tool is not visible");
     assert.doesNotMatch(registeredTools.get("tool_search")?.description ?? "", /YouShouldKnow/, "plan/research mode excludes YouShouldKnow from discovery");
     await selectOperatingMode("Prefer orchestration");
-    assert.ok((await prompt()).includes(completionSkillPath), "guidance returns when the live mode-visible authorized tool returns");
+    assert.ok((await prompt()).includes(encodedCompletionSkillPath), "guidance returns when the live mode-visible authorized tool returns");
   } finally {
     await reapAll();
     await rm(dir, { recursive: true, force: true });

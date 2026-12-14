@@ -971,13 +971,29 @@ jobs:
           --test-name-pattern="a synthetic stream read error is never admitted as a successful build"
           --test-name-pattern="a readable Node CLI entry is probed through the admitted Node and rejected fail-closed otherwise"
           dist-test/tests/session-host-launcher.test.js
-      # #833: the four resolveNativePi version-probe fixtures run their real
-      # shell-free host-Node probes natively: bare-name PATH resolution, an
-      # explicit Node CLI entry, the fail-closed exit/garbage/oversize/timeout
-      # diagnostics, and the pinned 1.0.4 minimum refusal. Exactly these four
-      # titles are declared for this file in .github/windows-test-coverage.json;
-      # the file's independent POSIX chmod/symlink cases stay in the Linux
-      # suite. The scratch wrapper owns any artifact a fixture leaves behind.
+      # #833: seventeen session-host launch fixtures run natively in this
+      # one filtered invocation. Ten resolveNativePi cases run their real
+      # shell-free host-Node version probes: bare-name PATH resolution, an
+      # explicit Node CLI entry, the fail-closed exit/garbage/oversize/
+      # timeout diagnostics, the pinned 1.0.4 minimum refusal, the clean-
+      # probe environment marker scrubbing with its settled capture
+      # teardown and secret-safe rejected-environment refusal, explicit
+      # executable paths under directories with spaces, quotes, and
+      # parentheses, and the strict official stdout-only version formats.
+      # The six added probe fixtures carry the shared nodeEntryShebang
+      # Node-entry marker and the host PATH delimiter, like the four
+      # scheduled before them, so the fixture is found on PATH and
+      # admitted instead of the lookup falling through to an ambient npm
+      # pi. Seven further cases alias a real session, workspace, skills,
+      # or node_modules directory through a real NTFS junction on win32
+      # (a real directory symlink needs a creation privilege the runner
+      # account lacks) and keep the POSIX directory symlink elsewhere, so
+      # the receipt adjacency, interloper timing, no-follow cleanup,
+      # rollback, refusal, outside-bytes, identity, and policy checks run
+      # natively too. Exactly these seventeen titles are declared for
+      # this file in .github/windows-test-coverage.json; the file's
+      # independent POSIX chmod/symlink cases stay in the Linux suite. The
+      # scratch wrapper owns any artifact a fixture leaves behind.
       - name: Native Pi version probe fixtures (Node 24)
         timeout-minutes: 2
         run: >-
@@ -986,7 +1002,35 @@ jobs:
           --test-name-pattern="^resolveNativePi accepts an explicit actual Node Pi CLI entry path$"
           --test-name-pattern="^resolveNativePi fails closed on exit failure, garbage version, oversize output, and timeout$"
           --test-name-pattern="^resolveNativePi enforces the pinned 1[.]0[.]4 minimum with no old-compatibility scaffold$"
+          --test-name-pattern="^resolveNativePi probes a clean env: no inherited bootstrap/restore markers reach the child, user NODE_OPTIONS is preserved$"
+          --test-name-pattern="^a capture written by a pi child whose version resolution fails still settles for teardown$"
+          --test-name-pattern="^resolveNativePi does not expose rejected spawn environment values$"
+          --test-name-pattern="^resolveNativePi resolves explicit executable paths under directories with spaces, quotes, and parentheses$"
+          --test-name-pattern="^resolveNativePi rejects noisy, pre-release, and multi-number --version output \(strict official formats only\)$"
+          --test-name-pattern="^the version probe parses the official stdout format only; stderr never rescues an unsupported CLI$"
+          --test-name-pattern="^a displaced skill directory stops the staging create before any entry is written$"
+          --test-name-pattern="^prepareNativeLaunch prevalidates symlinked skill directories before ANY mkdir \(external tree untouched\)$"
+          --test-name-pattern="^strict allocation distinguishes no path returned from a path without a valid receipt$"
+          --test-name-pattern="^owned fixture cleanup refuses to rmdir through a renamed-and-symlinked ancestor$"
+          --test-name-pattern="^saved selection is bound to its admitted workspace: mismatched and retargeted workspaces refuse before spawn$"
+          --test-name-pattern="^launch revalidates the sessions path structure: a project directory swapped for a symlink refuses before spawn$"
+          --test-name-pattern="^the startup options helper resolves only the own compiled package scripts \(no ancestor fallback\)$"
           dist-test/tests/session-host-launch.test.js
+      # #833: the four profile fixtures that alias a real agent root, workspace,
+      # state root, or created workspace directory through an absolute real
+      # directory link run natively on win32 with a real NTFS junction (POSIX
+      # keeps the directory symlink), so canonical resolution, containment,
+      # and the untouched-root checks are proven on a real Windows host. These
+      # four exact anchored titles are the file's declared native cases.
+      - name: Session-host profile directory-link fixtures (native)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^NativeAgentRegistry admits simultaneous children against one untouched native root$"
+          --test-name-pattern="^workspace acceptance: tilde expansion, relative paths, and canonical directories$"
+          --test-name-pattern="^state roots are resolved through symlinks before anything is created$"
+          --test-name-pattern="^resolveWorkspaceDirectory creation keeps the shared tilde, relative, and symlink meanings$"
+          dist-test/tests/session-host-profiles.test.js
       - name: Codex stream settlement and payload transport (native)
         # A Windows-only assertion on real child settlement, and the
         # Windows-only "replaced" result on a real NTFS symlink. The opt-in makes

@@ -974,12 +974,18 @@
     },
     "tests/session-host-launch.test.ts": {
       "triage": "a",
-      "reason": "Four resolveNativePi cases run real shell-free host-Node version probes natively: bare-name PATH resolution through the host PATH delimiter, an explicit Node CLI entry accepted by the positive Node-entry gate, the fail-closed exit-3/garbage/8 KiB-limit/10-second-timeout diagnostics, and the pinned 1.0.4 minimum refusal. Only these four titles are scheduled: the file's independent POSIX chmod/symlink and getuid cases still skip on win32.",
+      "reason": "Ten resolveNativePi cases run real shell-free host-Node version probes natively: bare-name PATH resolution through the host PATH delimiter, an explicit Node CLI entry accepted by the positive Node-entry gate, the fail-closed exit-3/garbage/8 KiB-limit/10-second-timeout diagnostics, the pinned 1.0.4 minimum refusal, the clean-probe environment marker scrubbing with its settled capture teardown and secret-safe rejected-environment refusal, explicit executable paths under directories with spaces, quotes, and parentheses, and the strict official stdout-only version formats. Seven fixture cases that alias a real directory (displaced skill directory, prevalidated symlinked skill directory, noncanonical strict-allocation path, renamed-and-symlinked ancestor, retargeted admitted workspace, swapped project directory, and node_modules dependency alias) create that alias as a real NTFS junction on win32 — a real directory symlink needs a creation privilege the runner account lacks — and keep the real POSIX directory symlink, so the synchronous receipt adjacency, interloper timing, no-follow cleanup, rollback, refusal, outside-bytes, identity, and policy checks run natively. The six added probe fixtures build their fake pi with the shared nodeEntryShebang Node-entry marker and prepend the fixture directory with the host PATH delimiter, like the four scheduled before them, so Windows finds and admits the fixture instead of falling through to an ambient npm pi, and the explicit-path command-string refusal asserts its platform's exact readable-versus-executable wording. One scratch-wrapped invocation schedules exactly these seventeen titles with exact anchored filters. Only these seventeen titles are scheduled: the file's independent POSIX chmod/symlink and getuid cases still skip on win32.",
       "nativeCases": [
         "resolveNativePi resolves a PATH pi by bare filename without shell interpretation",
         "resolveNativePi accepts an explicit actual Node Pi CLI entry path",
         "resolveNativePi fails closed on exit failure, garbage version, oversize output, and timeout",
-        "resolveNativePi enforces the pinned 1.0.4 minimum with no old-compatibility scaffold"
+        "resolveNativePi enforces the pinned 1.0.4 minimum with no old-compatibility scaffold",
+        "resolveNativePi probes a clean env: no inherited bootstrap/restore markers reach the child, user NODE_OPTIONS is preserved",
+        "a capture written by a pi child whose version resolution fails still settles for teardown",
+        "resolveNativePi does not expose rejected spawn environment values",
+        "resolveNativePi resolves explicit executable paths under directories with spaces, quotes, and parentheses",
+        "resolveNativePi rejects noisy, pre-release, and multi-number --version output (strict official formats only)",
+        "the version probe parses the official stdout format only; stderr never rescues an unsupported CLI"
       ],
       "invocations": [
         {
@@ -988,7 +994,20 @@
             "^resolveNativePi resolves a PATH pi by bare filename without shell interpretation$",
             "^resolveNativePi accepts an explicit actual Node Pi CLI entry path$",
             "^resolveNativePi fails closed on exit failure, garbage version, oversize output, and timeout$",
-            "^resolveNativePi enforces the pinned 1[.]0[.]4 minimum with no old-compatibility scaffold$"
+            "^resolveNativePi enforces the pinned 1[.]0[.]4 minimum with no old-compatibility scaffold$",
+            "^resolveNativePi probes a clean env: no inherited bootstrap/restore markers reach the child, user NODE_OPTIONS is preserved$",
+            "^a capture written by a pi child whose version resolution fails still settles for teardown$",
+            "^resolveNativePi does not expose rejected spawn environment values$",
+            "^resolveNativePi resolves explicit executable paths under directories with spaces, quotes, and parentheses$",
+            "^resolveNativePi rejects noisy, pre-release, and multi-number --version output \\(strict official formats only\\)$",
+            "^the version probe parses the official stdout format only; stderr never rescues an unsupported CLI$",
+            "^a displaced skill directory stops the staging create before any entry is written$",
+            "^prepareNativeLaunch prevalidates symlinked skill directories before ANY mkdir \\(external tree untouched\\)$",
+            "^strict allocation distinguishes no path returned from a path without a valid receipt$",
+            "^owned fixture cleanup refuses to rmdir through a renamed-and-symlinked ancestor$",
+            "^saved selection is bound to its admitted workspace: mismatched and retargeted workspaces refuse before spawn$",
+            "^launch revalidates the sessions path structure: a project directory swapped for a symlink refuses before spawn$",
+            "^the startup options helper resolves only the own compiled package scripts \\(no ancestor fallback\\)$"
           ]
         }
       ]
@@ -1848,8 +1867,25 @@
       "reason": "The Windows branch is exercised through an injected platform seam (platform: \"win32\", setShutdownPlatform, createHarness); real-platform lines only adapt expectations."
     },
     "tests/session-host-profiles.test.ts": {
-      "triage": "b",
-      "reason": "The Windows branch only drops the backslash-name example (L922); the traversal logic is portable."
+      "triage": "a",
+      "reason": "Four fixtures alias a real absolute directory — the nondefault native agent root, a symlinked workspace, the out-of-tree and in-workspace state roots, and a created-workspace link — now created as a real NTFS junction on win32 (a real directory symlink needs a creation privilege the runner account lacks) with the real POSIX directory symlink retained, so canonical resolution, workspace and state containment, and untouched-root checks are proven on a real Windows host. A dedicated step schedules exactly this file's four exact anchored titles as its declared native cases. The remaining cases stay in the Linux suite, and the backslash-name example (L922) still drops only the second spelling on win32.",
+      "nativeCases": [
+        "NativeAgentRegistry admits simultaneous children against one untouched native root",
+        "workspace acceptance: tilde expansion, relative paths, and canonical directories",
+        "state roots are resolved through symlinks before anything is created",
+        "resolveWorkspaceDirectory creation keeps the shared tilde, relative, and symlink meanings"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^NativeAgentRegistry admits simultaneous children against one untouched native root$",
+            "^workspace acceptance: tilde expansion, relative paths, and canonical directories$",
+            "^state roots are resolved through symlinks before anything is created$",
+            "^resolveWorkspaceDirectory creation keeps the shared tilde, relative, and symlink meanings$"
+          ]
+        }
+      ]
     },
     "tests/session-host-remote-rename-integration.test.ts": {
       "triage": "c",

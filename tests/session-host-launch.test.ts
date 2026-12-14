@@ -75,6 +75,17 @@ const preserveFixtures = preserveRequested();
  */
 const nodeEntryShebang = process.platform === "win32" ? "#!/usr/bin/env node" : `#!${process.execPath}`;
 
+/**
+ * Link type for the fixture directory aliases this file creates on purpose.
+ * On win32 a real directory symlink needs a creation privilege the host
+ * account may lack, while a real NTFS junction needs none and is what lstat,
+ * unlink, and the no-follow cleanup paths below must see natively; POSIX keeps
+ * the real directory symlink (the type is ignored there). Callers opt in
+ * explicitly at each directory-link site — nothing here classifies a target,
+ * and file links keep the platform default spelling.
+ */
+const directoryLinkType: "junction" | "dir" = process.platform === "win32" ? "junction" : "dir";
+
 async function makePiFixture(
   version: string,
   prefix = "pi-native-host",
@@ -496,13 +507,13 @@ function writeFileSync(path: string, data: Parameters<typeof fsWriteFileSync>[1]
  * is written, and afterwards only the link itself is receipted: creating a link never
  * adopts an unexplained ancestor.
  */
-async function symlink(target: string, path: string, owner = fixtureLeaseForPath(path)?.ownership): Promise<void> {
+async function symlink(target: string, path: string, owner = fixtureLeaseForPath(path)?.ownership, directory = false): Promise<void> {
   assert.ok(owner, `symlink has no fixture ownership ledger: ${path}`);
   const parent = dirname(path);
   const parentReceipt = lstatSync(parent, { bigint: true });
   assert.ok(parentReceipt.isDirectory() && owner.matches(parent, parentReceipt) && realpathSync(parent) === parent,
     `symlink parent is not an owned fixture directory: ${parent}`);
-  fsSymlinkSync(target, path); // no await between creation and receipt
+  fsSymlinkSync(target, path, directory ? directoryLinkType : undefined); // no await between creation and receipt
   const receipt = lstatSync(path, { bigint: true });
   assert.ok(receipt.isSymbolicLink(), `fixture symlink changed after creation: ${path}`);
   owner.track(path, receipt); // the link alone, never its ancestors
@@ -1500,8 +1511,8 @@ test("prepareNativeLaunch stages the preload require with Node-parser-safe quoti
 
 test("resolveNativePi probes a clean env: no inherited bootstrap/restore markers reach the child, user NODE_OPTIONS is preserved", async (t) => {
   const fixture = await makePiFixture("1.0.4");
-  // A fake pi Node-entry fixture (execPath shebang) that prints the
-  // version (satisfying the probe) and captures the exact child
+  // A fake pi Node-entry fixture (the shared nodeEntryShebang marker) that
+  // prints the version (satisfying the probe) and captures the exact child
   // environment values of interest to a side file under the fixture root.
   const fake = join(fixture.bin, "pi");
   // The capture file is created and receipted BEFORE the child spawns, and the child
@@ -1510,7 +1521,7 @@ test("resolveNativePi probes a clean env: no inherited bootstrap/restore markers
   const capture = join(fixture.root, "env");
   await writeFile(capture, "", { flag: "wx" });
   await writeFile(fake, [
-    `#!${process.execPath}`,
+    nodeEntryShebang,
     `process.stdout.write(${JSON.stringify("pi 1.0.4\n")});`,
     'require("node:fs").writeFileSync(',
     '  process.env.CAPTURE_FILE,',
@@ -1523,7 +1534,7 @@ test("resolveNativePi probes a clean env: no inherited bootstrap/restore markers
   resolveNativePi({
     executable: "pi",
     env: {
-      PATH: `${fixture.bin}:${process.env.PATH}`,
+      PATH: `${fixture.bin}${delimiter}${process.env.PATH}`,
       CAPTURE_FILE: capture,
       PI_REVIEW_GATE_SESSION_HOST_BOOTSTRAP: "inherited-token",
       PI_REVIEW_GATE_SESSION_HOST_NODE_OPTIONS_RESTORE: '{"original":"stale"}',
@@ -1541,7 +1552,7 @@ test("a capture written by a pi child whose version resolution fails still settl
   const fake = join(fixture.bin, "pi");
   // The child writes its capture and then answers the version probe with garbage.
   await writeFile(fake, [
-    `#!${process.execPath}`,
+    nodeEntryShebang,
     `require("node:fs").writeFileSync(${JSON.stringify(capture)}, "wrote-before-failing");`,
     'process.stdout.write("not-a-version-at-all");',
   ].join("\n"), "utf8");
@@ -1549,7 +1560,7 @@ test("a capture written by a pi child whose version resolution fails still settl
   assert.throws(
     () => resolveNativePi({
       executable: "pi",
-      env: { PATH: `${fixture.bin}:${process.env.PATH}`, CAPTURE_FILE: capture },
+      env: { PATH: `${fixture.bin}${delimiter}${process.env.PATH}`, CAPTURE_FILE: capture },
     }),
     /not an exact official version format/,
     "the original resolution error is reported, not a teardown complaint about the capture",
@@ -1574,7 +1585,7 @@ test("resolveNativePi does not expose rejected spawn environment values", async 
   const secretMarker = "sk-spawn-env-private-marker";
   const fake = join(fixture.bin, "pi");
   await writeFile(fake, [
-    `#!${process.execPath}`,
+    nodeEntryShebang,
     `require("node:fs").writeFileSync(${JSON.stringify(executionMarker)}, "executed");`,
     `process.stdout.write(${JSON.stringify("pi 1.0.4\n")});`,
   ].join("\n"), "utf8");
@@ -1584,7 +1595,7 @@ test("resolveNativePi does not expose rejected spawn environment values", async 
     () => resolveNativePi({
       executable: "pi",
       env: {
-        PATH: `${fixture.bin}:${process.env.PATH}`,
+        PATH: `${fixture.bin}${delimiter}${process.env.PATH}`,
         NODE_OPTIONS: `${secretMarker}\u0000`,
       },
     }),
@@ -1636,7 +1647,7 @@ test("resolveNativePi resolves explicit executable paths under directories with 
   const dir = join(base, "pi tool dir (alpha) with 'quotes' & spaces");
   await mkdir(dir, { recursive: true });
   const fake = join(dir, "pi");
-  writeFileSync(fake, `#!${process.execPath}\nprocess.stdout.write('pi 1.0.4\\n');\n`, "utf8");
+  writeFileSync(fake, `${nodeEntryShebang}\nprocess.stdout.write('pi 1.0.4\\n');\n`, "utf8");
   chmodSync(fake, 0o755);
   const resolved = resolveNativePi({ executable: fake, env: { PATH: "/nonexistent" } });
   assert.equal(resolved.file, fake, "the exact path is canonicalized as a whole filename");
@@ -1651,14 +1662,17 @@ test("resolveNativePi resolves explicit executable paths under directories with 
     process.chdir(previousCwd);
   }
   // A shell command string with a slash in it is still never executed: it
-  // falls to path validation and fails as a nonpath.
+  // falls to path validation and fails as a nonpath. Production requires an
+  // executable regular file on POSIX and a readable regular file on Windows
+  // (the trusted host Node supplies execution), so each platform asserts its
+  // own exact wording; the match is never broadened across platforms.
   assert.throws(
-    () => resolveNativePi({ executable: "pi --version; touch /tmp/pwned", env: { PATH: `/nonexistent:${process.env.PATH}` } }),
-    /not an executable regular file/,
+    () => resolveNativePi({ executable: "pi --version; touch /tmp/pwned", env: { PATH: `/nonexistent${delimiter}${process.env.PATH}` } }),
+    process.platform === "win32" ? /not a readable regular file/ : /not an executable regular file/,
   );
   // Bare-command strings remain rejected.
   assert.throws(
-    () => resolveNativePi({ executable: "pi touch", env: { PATH: `/nonexistent:${process.env.PATH}` } }),
+    () => resolveNativePi({ executable: "pi touch", env: { PATH: `/nonexistent${delimiter}${process.env.PATH}` } }),
     /command string/,
   );
 });
@@ -1895,7 +1909,7 @@ test("a displaced skill directory stops the staging create before any entry is w
         assert.ok(current.isDirectory() && owner.matches(displaced, current),
           `displaced directory is not the receipted entry: ${displaced}`);
         realRmdir(displaced); // its file is published last, so this directory is still empty
-        realSymlink(outside, displaced);
+        realSymlink(outside, displaced, directoryLinkType);
         replacementReceipt = lstatSync(displaced, { bigint: true });
       }
       return outcome;
@@ -2301,10 +2315,10 @@ test("resolveNativePi rejects noisy, pre-release, and multi-number --version out
   ] as const;
   const fake = await makePiFixture("1.0.4");
   for (const output of cases) {
-    await writeFile(join(fake.bin, "pi"), `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(output)});\n`, "utf8");
+    await writeFile(join(fake.bin, "pi"), `${nodeEntryShebang}\nprocess.stdout.write(${JSON.stringify(output)});\n`, "utf8");
     await chmod(join(fake.bin, "pi"), 0o755);
     try {
-      resolveNativePi({ executable: "pi", env: { PATH: `${fake.bin}:${process.env.PATH}` } });
+      resolveNativePi({ executable: "pi", env: { PATH: `${fake.bin}${delimiter}${process.env.PATH}` } });
       assert.fail(`noisy output must be rejected: ${JSON.stringify(output)}`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -2314,14 +2328,14 @@ test("resolveNativePi rejects noisy, pre-release, and multi-number --version out
   }
   // Exact official formats still parse: bare, v-prefixed, and CLI-prefixed.
   for (const [output, expected] of [["1.0.4\n", "1.0.4"], ["v1.0.4\n", "1.0.4"], ["pi 1.0.4\n", "1.0.4"]] as const) {
-    await writeFile(join(fake.bin, "pi"), `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(output)});\n`, "utf8");
+    await writeFile(join(fake.bin, "pi"), `${nodeEntryShebang}\nprocess.stdout.write(${JSON.stringify(output)});\n`, "utf8");
     await chmod(join(fake.bin, "pi"), 0o755);
-    assert.equal(resolveNativePi({ executable: "pi", env: { PATH: `${fake.bin}:${process.env.PATH}` } }).version, expected);
+    assert.equal(resolveNativePi({ executable: "pi", env: { PATH: `${fake.bin}${delimiter}${process.env.PATH}` } }).version, expected);
   }
   // Pre-release at the floor is never accepted as a stable >= 4 build.
-  await writeFile(join(fake.bin, "pi"), `#!${process.execPath}\nprocess.stdout.write('pi 1.0.4-beta\\n');\n`, "utf8");
+  await writeFile(join(fake.bin, "pi"), `${nodeEntryShebang}\nprocess.stdout.write('pi 1.0.4-beta\\n');\n`, "utf8");
   await chmod(join(fake.bin, "pi"), 0o755);
-  assert.throws(() => resolveNativePi({ executable: "pi", env: { PATH: `${fake.bin}:${process.env.PATH}` } }), /official version format/);
+  assert.throws(() => resolveNativePi({ executable: "pi", env: { PATH: `${fake.bin}${delimiter}${process.env.PATH}` } }), /official version format/);
 });
 
 test("resolveNativePi rejects unreadable, unknown, and opaque non-Node entries before probing", async (t) => {
@@ -2461,7 +2475,7 @@ test("prepareNativeLaunch prevalidates symlinked skill directories before ANY mk
   const outside = join(pkg.root, "external-target");
   await mkdir(outside, { recursive: true });
   await mkdir(pkg.skillsRoot, { recursive: true });
-  await symlink(outside, join(pkg.skillsRoot, "pi-review-gate-orchestrator"));
+  await symlink(outside, join(pkg.skillsRoot, "pi-review-gate-orchestrator"), undefined, true);
   const before = await (await import("node:fs/promises")).readdir(outside);
   assert.throws(
     () => prepareNativeLaunch(baseOptions(pkg)),
@@ -2535,12 +2549,12 @@ test("the version probe parses the official stdout format only; stderr never res
   // newer version on stderr: the CLI's real version is the stdout identity.
   await writeFile(
     join(fixture.bin, "pi"),
-    `#!${process.execPath}\nprocess.stdout.write('pi 1.0.3\\nnoise-output\\n'); process.stderr.write('pi 1.0.4\\n');\n`,
+    `${nodeEntryShebang}\nprocess.stdout.write('pi 1.0.3\\nnoise-output\\n'); process.stderr.write('pi 1.0.4\\n');\n`,
     "utf8",
   );
   await chmod(join(fixture.bin, "pi"), 0o755);
   try {
-    resolveNativePi({ executable: "pi", env: { PATH: `${fixture.bin}:${process.env.PATH}` } });
+    resolveNativePi({ executable: "pi", env: { PATH: `${fixture.bin}${delimiter}${process.env.PATH}` } });
     assert.fail("noisy stdout must never be rescued by stderr");
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -2551,10 +2565,10 @@ test("the version probe parses the official stdout format only; stderr never res
   }
   // Empty stdout is likewise unparseable-strict, whatever stderr says.
   const fixture2 = await makePiFixture("1.0.4");
-  await writeFile(join(fixture2.bin, "pi"), `#!${process.execPath}\nprocess.stderr.write('pi 1.0.4\\n');\n`, "utf8");
+  await writeFile(join(fixture2.bin, "pi"), `${nodeEntryShebang}\nprocess.stderr.write('pi 1.0.4\\n');\n`, "utf8");
   await chmod(join(fixture2.bin, "pi"), 0o755);
   assert.throws(
-    () => resolveNativePi({ executable: "pi", env: { PATH: `${fixture2.bin}:${process.env.PATH}` } }),
+    () => resolveNativePi({ executable: "pi", env: { PATH: `${fixture2.bin}${delimiter}${process.env.PATH}` } }),
     /official version format/,
   );
 });
@@ -3029,7 +3043,7 @@ test("strict allocation distinguishes no path returned from a path without a val
       fsMkdirSync(holder);
       created.track(holder); // creation receipt, taken at creation
       link = `${holder}-link`;
-      fsSymlinkSync(holder, link); // the returned path resolves away from itself
+      fsSymlinkSync(holder, link, directoryLinkType); // the returned path resolves away from itself
       created.track(link);
       fsPromises.mkdtemp = (async () => link) as unknown as typeof fsPromises.mkdtemp;
     }
@@ -3312,7 +3326,7 @@ test("owned fixture cleanup refuses to rmdir through a renamed-and-symlinked anc
     rollback.untrack(child);
     rollback.track(moved);
     rollback.track(join(moved, "child"));
-    await fsSymlink(moved, root); // deliberate interloper at the displaced fixture root
+    await fsSymlink(moved, root, directoryLinkType); // deliberate interloper at the displaced fixture root
     rollback.track(root); // the replacement symlink (rollback only)
     assert.throws(() => ownership.cleanup(), Error, "cleanup fails visibly when an ancestor is replaced by a symlink");
     assert.equal(existsSync(join(root, "child")), true, "the tracked child is not removed through the symlinked ancestor");
@@ -3632,7 +3646,7 @@ test("saved selection is bound to its admitted workspace: mismatched and retarge
   const target = join(pkg.root, "workspace-target");
   await mkdir(target, { recursive: true });
   await rm(pkg.workspace, { recursive: true });
-  await symlink(target, pkg.workspace);
+  await symlink(target, pkg.workspace, undefined, true);
   assert.throws(
     () => prepareNativeLaunch(baseOptions(pkg, { nativeSetup: true, env: nativeLaunchEnv(pkg), savedSession: admission })),
     /changed since admission/,
@@ -3649,7 +3663,7 @@ test("launch revalidates the sessions path structure: a project directory swappe
   const projDir = join(pkg.agentDir, "sessions", "proj");
   const moved = join(pkg.root, "moved-proj");
   await rename(projDir, moved);
-  await symlink(moved, projDir);
+  await symlink(moved, projDir, undefined, true);
   assert.throws(
     () => prepareNativeLaunch(baseOptions(pkg, { nativeSetup: true, env: nativeLaunchEnv(pkg), savedSession: admission })),
     /outside the native agent sessions root/,
@@ -3710,7 +3724,7 @@ test("the startup options helper resolves only the own compiled package scripts 
       await cp(join(compiledRoot, file), destination);
     }
     // Resolve the real third-party dependency from the disposable fixture.
-    await symlink(join(process.cwd(), "node_modules", "pi-session-host-tui"), join(root, "node_modules", "pi-session-host-tui"));
+    await symlink(join(process.cwd(), "node_modules", "pi-session-host-tui"), join(root, "node_modules", "pi-session-host-tui"), undefined, true);
     return require(join(dist, "session-host", "launch.js")) as CompiledLaunchModule;
   };
 

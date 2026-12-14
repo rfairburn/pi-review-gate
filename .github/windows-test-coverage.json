@@ -869,8 +869,15 @@
       ]
     },
     "tests/review-checkpoint-abort-recovery.test.ts": {
-      "triage": "c",
-      "reason": "posixOnly cases skip on win32 (L60)."
+      "triage": "a",
+      "reason": "The genuine no-review artifact-sync failure plants a regular file at the bundle path; native Windows reports the concurrent manifest and review document opens below it as ENOENT, and either open can reject first, so the case pins the exact code, open syscall, and one of those two exact bundle paths and the fixture file's unchanged bytes, while POSIX keeps its ENOTDIR/EEXIST match. Only that case is scheduled; the posixOnly cases skip on win32 (L60) and stay in the Linux full suite.",
+      "nativeCases": ["a genuine no-review artifact-sync failure preserves its error and releases the still-private recovery"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^a genuine no-review artifact-sync failure preserves its error and releases the still-private recovery$"]
+        }
+      ]
     },
     "tests/review-checkpoint-after-capture.test.ts": {
       "triage": "a",
@@ -885,12 +892,18 @@
     },
     "tests/review-checkpoint-fresh-transition-classifier.test.ts": {
       "triage": "a",
-      "reason": "The retargeted-ancestor case arms its raw owner through a supplied spelling that reaches the workspace through an ancestor alias planted with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — and live-retargets that alias in the middle of the guard's final Git observations, so only re-resolving the supplied path can refuse, natively. The file's other guard cases use renames and in-place rewrites only and stay in the Linux full suite.",
-      "nativeCases": ["#875: the fresh raw guard refuses an ancestor retargeted during its final Git observations"],
+      "reason": "The retargeted-ancestor case arms its raw owner through a supplied spelling that reaches the workspace through an ancestor alias planted with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — and live-retargets that alias in the middle of the guard's final Git observations, so only re-resolving the supplied path can refuse, natively. The gitfile case clones with --separate-git-dir so the direct .git marker is a file, copies the outside gitdir with node:fs/promises cp recursive (preserveTimestamps, verbatimSymlinks) because the external cp -a was missing on that native run, and rewrites that marker in place through an r+ handle there — truncate, write, close — because the plain truncating write to it was refused on that native run; the same marker inode, the two opens, the exact replacement bytes, the changed-during-verification refusal, and the intact owner record all run natively. The file's other guard cases stay in the Linux full suite.",
+      "nativeCases": [
+        "#875: the fresh raw guard refuses an ancestor retargeted during its final Git observations",
+        "#875: the fresh raw guard refuses a `.git` file retargeted to other metadata during its final owner reload"
+      ],
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
-          "filter": ["^#875: the fresh raw guard refuses an ancestor retargeted during its final Git observations$"]
+          "filter": [
+            "^#875: the fresh raw guard refuses an ancestor retargeted during its final Git observations$",
+            "^#875: the fresh raw guard refuses a \\x60\\x2egit\\x60 file retargeted to other metadata during its final owner reload$"
+          ]
         }
       ]
     },

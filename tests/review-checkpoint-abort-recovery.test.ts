@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
-import { access, chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -723,21 +723,49 @@ test("a genuine no-review artifact-sync failure preserves its error and releases
     const { window, baseline: tool } = toolWindow(repo);
     const originalExchange = window.activeExchange;
     const originalExchangeCount = window.exchanges.length;
-    window.bundleDir = join(repo, "bundle-path-is-a-file");
-    await writeFile(window.bundleDir, "not a directory\n");
+    const bundlePath = join(repo, "bundle-path-is-a-file");
+    const bundleFileBytes = Buffer.from("not a directory\n");
+    window.bundleDir = bundlePath;
+    await writeFile(bundlePath, bundleFileBytes);
     window.activeExchange!.reviewResponseMode = "deferred";
-    await assert.rejects(
-      runReview({
-        cwd: repo,
-        request: "failing no-review synchronization",
-        before: tool,
-        window,
-        config,
-        evidencePolicy: { toolOnly: false, snapshotFailureFallback: true, scope: "worktree" },
-      }),
-      /ENOTDIR|EEXIST|not a directory/,
-      "the real artifact-sync failure remains visible",
-    );
+    const review = runReview({
+      cwd: repo,
+      request: "failing no-review synchronization",
+      before: tool,
+      window,
+      config,
+      evidencePolicy: { toolOnly: false, snapshotFailureFallback: true, scope: "worktree" },
+    });
+    if (process.platform === "win32") {
+      // Native Windows reports opening a child below a regular file as
+      // ENOENT, not ENOTDIR. The bundle sync writes manifest.json and
+      // REVIEW.md concurrently through Promise.all, so either open can
+      // reject first; pin the exact code, syscall, and one of those two
+      // exact bundle paths below this fixture file, so an unrelated
+      // missing path cannot pass.
+      await assert.rejects(
+        review,
+        (error: unknown) => {
+          const { code, syscall, path } = error as NodeJS.ErrnoException;
+          assert.equal(code, "ENOENT");
+          assert.equal(syscall, "open");
+          assert.ok(
+            path === join(bundlePath, "manifest.json") || path === join(bundlePath, "REVIEW.md"),
+            `unexpected refused path: ${String(path)}`,
+          );
+          return true;
+        },
+        "the real artifact-sync failure remains visible",
+      );
+      assert.ok((await lstat(bundlePath)).isFile(), "the bundle path is still the fixture's regular file");
+      assert.deepEqual(await readFile(bundlePath), bundleFileBytes, "the fixture file keeps its exact bytes");
+    } else {
+      await assert.rejects(
+        review,
+        /ENOTDIR|EEXIST|not a directory/,
+        "the real artifact-sync failure remains visible",
+      );
+    }
     assert.equal(window.baseline, tool);
     assert.equal(window.activeExchange, originalExchange);
     assert.equal(window.exchanges.length, originalExchangeCount);

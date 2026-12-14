@@ -2088,10 +2088,14 @@ test("capture — the capture record keeps the plain-writeFile default mode unde
     "  const recordPath = capture.waveRoot + '/capture.json';",
     "  const published = fs.readFileSync(recordPath, 'utf8');",
     "  fs.writeFileSync(capture.waveRoot + '/plain-comparison.txt', 'x');",
+    "  fs.writeFileSync(process.argv[4] + '/plain-reference.txt', 'x');",
+    "  const referenceRoot = fs.mkdtempSync(process.argv[4] + '/reference-root-');",
     "  fs.writeFileSync(process.argv[5], JSON.stringify({",
     "    recordMode: fs.statSync(recordPath).mode & 0o777,",
     "    plainMode: fs.statSync(capture.waveRoot + '/plain-comparison.txt').mode & 0o777,",
     "    rootMode: fs.statSync(capture.waveRoot).mode & 0o777,",
+    "    referenceFileMode: fs.statSync(process.argv[4] + '/plain-reference.txt').mode & 0o777,",
+    "    referenceRootMode: fs.statSync(referenceRoot).mode & 0o777,",
     "    exactBytes: published === JSON.stringify(capture, null, 2) + '\\n',",
     "  }));",
     "  process.exit(0);",
@@ -2113,12 +2117,26 @@ test("capture — the capture record keeps the plain-writeFile default mode unde
         timeout: 120_000,
       });
       const observed = JSON.parse(await readFile(resultFile, "utf8")) as {
-        recordMode: number; plainMode: number; rootMode: number; exactBytes: boolean;
+        recordMode: number; plainMode: number; rootMode: number;
+        referenceFileMode: number; referenceRootMode: number; exactBytes: boolean;
       };
       const label = `umask 0${umask.toString(8)}`;
-      assert.equal(observed.recordMode, 0o666 & ~umask, `${label}: the record keeps the filesystem default mode`);
+      if (process.platform === "win32") {
+        // Native Windows reports the mode Node derives from the file's
+        // attributes, and the process umask does not mask created files, so
+        // the numeric Unix umask semantics asserted below do not apply here.
+        // Verify the exact record and wave-root modes by comparing them to
+        // real independent writeFile and mkdtemp observations created by this
+        // same-umask child in the artifact directory — the wave root's own
+        // parent on the same native volume. This stays a mode observation; it
+        // is not ACL or security-permission coverage.
+        assert.equal(observed.recordMode, observed.referenceFileMode, `${label}: the record mode matches an independent plain writeFile on the same volume`);
+        assert.equal(observed.rootMode, observed.referenceRootMode, `${label}: the wave root mode matches an independent mkdtemp in the same parent on the same volume`);
+      } else {
+        assert.equal(observed.recordMode, 0o666 & ~umask, `${label}: the record keeps the filesystem default mode`);
+        assert.equal(observed.rootMode, 0o700, `${label}: the mkdtemp wave root keeps its 0700 mode (no restyled parent)`);
+      }
       assert.equal(observed.recordMode, observed.plainMode, `${label}: the mode matches a plain writeFile in the same directory`);
-      assert.equal(observed.rootMode, 0o700, `${label}: the mkdtemp wave root keeps its 0700 mode (no restyled parent)`);
       assert.equal(observed.exactBytes, true, `${label}: pretty bytes and trailing newline are umask-independent`);
     } finally {
       await rm(fixture, { recursive: true, force: true });

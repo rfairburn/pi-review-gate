@@ -2073,12 +2073,19 @@
     },
     "tests/wave-landing.test.ts": {
       "triage": "a",
-      "reason": "Native Windows case at L118 (skip !== win32), handle-bound source identity; the existing --test-name-pattern=\"native Windows wave\" matches it.",
+      "reason": "Native Windows case at L118 (skip !== win32), handle-bound source identity; the existing --test-name-pattern=\"native Windows wave\" matches it. The mode change action case now stages its executable-bit delta through git update-index --chmod=+x on Windows and runs natively in a dedicated scratch-wrapped step that adds only that case's exact anchored title to the native-wave filter, declared as the second invocation.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
           "filter": [
             "native Windows wave"
+          ]
+        },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "native Windows wave",
+            "^wave-landing \\u2014 mode change action$"
           ]
         }
       ],
@@ -2088,17 +2095,19 @@
     },
     "tests/wave-repository.test.ts": {
       "triage": "a",
-      "reason": "Native Windows case at L218 (skip !== win32), mode-noise capture; the same name filter matches it.",
+      "reason": "Native Windows cases: the mode-noise capture at L218 (skip !== win32) selected by the private wave name filter, and the capture-record default-mode case, whose child sets a real process umask and which on native Windows compares the published record and wave root against independent plain writeFile and mkdtemp observations on the same volume rather than numeric Unix umask semantics; both titles are selected by the exact filters below.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
           "filter": [
-            "native Windows wave"
+            "native Windows wave",
+            "^capture \\u2014 the capture record keeps the plain-writeFile default mode under the process umask$"
           ]
         }
       ],
       "nativeCases": [
-        "native Windows wave capture ignores worktree mode noise but preserves staged chmod and worktree content"
+        "native Windows wave capture ignores worktree mode noise but preserves staged chmod and worktree content",
+        "capture \u2014 the capture record keeps the plain-writeFile default mode under the process umask"
       ]
     },
     "tests/wave-source-identity.test.ts": {

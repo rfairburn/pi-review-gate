@@ -876,6 +876,21 @@ jobs:
           --test-name-pattern="^a configuration removed during the build check is rechecked before the inventory, which never runs$"
           --test-name-pattern="^Windows and other non-POSIX hosts are unsupported-platform and spawn nothing$"
           dist-test/tests/session-host-native-claude-daemon-attach.test.js
+      # #833: the Darwin inbox sender's five send/re-proof cases need the
+      # host's real POSIX process.getuid, which a Windows host never provides
+      # even when the test seam makes the platform rule match darwin, so
+      # exactly those five skip on win32 with that stated reason while every
+      # POSIX assertion in them stays in force on the Linux full suite. The
+      # whole file still runs natively here: the platform-split and
+      # proof-minting cases stay fully asserted, and the capability
+      # platform-refusal case additionally proves on this real host that a
+      # Darwin capability under a matching rule is refused for the actually
+      # missing process.getuid before any proof listing or connect. This
+      # standalone full-file step is exactly the invocation declared for the
+      # file in .github/windows-test-coverage.json.
+      - name: Windows Darwin inbox sender host getuid refusal (Node 24)
+        timeout-minutes: 5
+        run: node --test dist-test/tests/session-host-native-claude-darwin-inbox-sender.test.js
       # #405: PowerShell discovery follows Pi's chain (PATH plus the standard
       # install locations) with one retry when `where` times out, and this
       # job's runner image provides PowerShell 7 — so an absence here is a

@@ -1288,6 +1288,16 @@
       "triage": "c",
       "reason": "Unix domain sockets and POSIX ownership; skips on win32."
     },
+    "tests/session-host-native-claude-darwin-inbox-sender.test.ts": {
+      "triage": "a",
+      "reason": "Five host-only send/re-proof cases (the fresh-proof send, the failed pre-connect re-proof, the failed post-connect re-proof, the send-deadline re-proof, and the cancellation re-proof) skip on win32 with the stated reason: the sender's send gate requires the host's real POSIX process.getuid even when the injected platform seam makes the rule match darwin, so every POSIX assertion in those five stays in force on the Linux suite unchanged. The other three cases stay active on Windows: the platform split, the proof-minting refusals, and the capability platform refusal, which on this host additionally asserts the actually missing process.getuid refuses a Darwin capability under a matching rule with zero proof and zero connect. The whole file runs natively.",
+      "nativeCases": [
+        "the platform split: Linux keeps its rule, macOS gets only the Darwin proof, everything else none",
+        "minting refuses forged, foreign, non-current, stale, and expired proofs, and keeps the shared input checks",
+        "a capability is usable only on its own platform: Darwin on Linux, Linux on Darwin, and Windows are refused without a connect"
+      ],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/session-host-native-claude-inbox-instances.test.ts": {
       "triage": "c",
       "reason": "Unix domain sockets and POSIX ownership; skips on win32."

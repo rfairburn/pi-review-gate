@@ -19,7 +19,7 @@ import { SUBTASK_INTERRUPT_FEEDBACK_CUSTOM_TYPE } from "../src/execution/interru
 import { sourceMutationCoordinator } from "../src/execution/source-mutation-lease";
 import { EXECUTION_TOOL_NAMES, ExecutionToolManager } from "../src/execution/tool";
 import { createState } from "../src/state";
-import { controllerInternals, initGitRepo, waitFor, waitForAsync } from "./helpers/background-controller-fixtures";
+import { controllerInternals, initExecutorFixtureRepo, initGitRepo, waitFor, waitForAsync } from "./helpers/background-controller-fixtures";
 
 const execFileAsync = promisify(execFile);
 const INTENT = "User intent: interrupted by user; do not restart without authorization.";
@@ -133,12 +133,17 @@ async function withOwnedScope(body: (scope: OwnedScope) => Promise<void>): Promi
   if (primary) throw primary.error;
 }
 
-interface HarnessOptions { executorLines?: string[] | ((marker: string) => string[]); maxConcurrent?: number; faults?: BackgroundFaultHooks; sendThrows?: boolean; research?: boolean }
+/** `exactLandingBytes` opts a case into the executor-fixture repository (repository-local core.autocrlf=false) instead of the shared `initGitRepo` setup. */
+interface HarnessOptions { executorLines?: string[] | ((marker: string) => string[]); maxConcurrent?: number; faults?: BackgroundFaultHooks; sendThrows?: boolean; research?: boolean; exactLandingBytes?: boolean }
 
 async function harness(scope: OwnedScope, label: string, options: HarnessOptions = {}) {
   const root = await mkdtemp(join(tmpdir(), `pi-review-interrupt-feedback-${label}-`));
   scope.scratch = root;
-  await initGitRepo(root);
+  // Cases asserting the exact bytes a landing wrote opt in to the executor
+  // fixture repository: its repository-local core.autocrlf=false keeps an
+  // ambient host core.autocrlf=true from landing the worker draft as CRLF.
+  if (options.exactLandingBytes) await initExecutorFixtureRepo(root);
+  else await initGitRepo(root);
   const executor = join(root, "executor.cjs");
   const marker = join(root, ".git", "prg-executor-started");
   const lines = typeof options.executorLines === "function" ? options.executorLines(marker) : options.executorLines ?? WRITING_EXECUTOR;
@@ -154,7 +159,7 @@ async function harness(scope: OwnedScope, label: string, options: HarnessOptions
     enabled: true,
     review: { activeReviewers: [] },
     externalAgents: {
-      fake: { adapter: "run-as-binary", command: executor, execution: { protocol: "pi-review-executor-jsonl-v1" } },
+      fake: { adapter: "run-as-binary", command: process.execPath, execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] } },
       // codex-cli is research-eligible (workerResourceSupportsResearch); run-as-binary is not.
       ...(options.research ? { researcher: { adapter: "codex-cli", command: researcher, execution: {} } } : {}),
     },
@@ -354,7 +359,7 @@ test("#191 /subtask-interrupt merge whose save fails after an acknowledged stop 
   });
 });
 
-test("#191 /subtask-interrupt merge orders intent before the completion wake and reports the acknowledged landing", () => withHarness("merge-landed", async (h) => {
+test("#191 /subtask-interrupt merge orders intent before the completion wake and reports the acknowledged landing", () => withHarness("merge-landed", { exactLandingBytes: true }, async (h) => {
   const { executionId, taskId } = await startRunning(h, "merge me");
   await h.slash(`${executionId} ${taskId} merge`);
   const types = h.sent.map((entry) => entry.message.customType);

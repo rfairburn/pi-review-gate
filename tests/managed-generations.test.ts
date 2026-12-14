@@ -3,7 +3,7 @@ import { after, test } from "node:test";
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fchmodSync, openSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { createOwnedFixtureRoot, disposeOwnedFixtures, killProcessAndWait, waitForProcessClose } from "./helpers/owned-fixture-root";
 
@@ -342,15 +342,24 @@ test("a real filesystem cleanup failure warns and startup still proceeds", { ski
   const f = fixture();
   const blocked = seedLegacy(f.builds, ["a-blocked"]);
   const locked = join(blocked[0]!, "nested");
-  chmodSync(locked, 0o500);
-  seedLegacy(f.builds, ["b", "c", "d", "e", "f"]);
-  const warnings: string[] = [];
-  const stage = generations.admit(f.builds, () => ({ root: mkdtempSync(join(f.builds, "pi-review-sessions-")) }), { warn: (m: string) => warnings.push(m) });
-  assert.ok(existsSync(stage.root), "a cleanup failure never stops creation");
-  stage.generation.release();
-  assert.ok(warnings.some((warning) => warning.includes("could not reclaim")));
-  assert.equal(readFileSync(join(locked, "legacy-output.txt"), "utf8"), "disposable by location");
-  chmodSync(locked, 0o700);
+  // Restore permissions on the original directory even if setup or an assertion
+  // fails. A replacement at the same pathname must never receive this chmod.
+  const fd = openSync(locked, "r");
+  try {
+    fchmodSync(fd, 0o500);
+    seedLegacy(f.builds, ["b", "c", "d", "e", "f"]);
+    const warnings: string[] = [];
+    const stage = generations.admit(f.builds, () => ({ root: mkdtempSync(join(f.builds, "pi-review-sessions-")) }), { warn: (m: string) => warnings.push(m) });
+    try {
+      assert.ok(existsSync(stage.root), "a cleanup failure never stops creation");
+    } finally {
+      stage.generation.release();
+    }
+    assert.ok(warnings.some((warning) => warning.includes("could not reclaim")));
+    assert.equal(readFileSync(join(locked, "legacy-output.txt"), "utf8"), "disposable by location");
+  } finally {
+    try { fchmodSync(fd, 0o700); } finally { closeSync(fd); }
+  }
   const next = generations.admit(f.builds, () => ({ root: mkdtempSync(join(f.builds, "pi-review-sessions-")) }));
   assert.ok(existsSync(next.root));
   next.generation.release();

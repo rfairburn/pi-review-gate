@@ -1525,7 +1525,7 @@ export async function executeWaveLanding(
 
       // Create parent directories if needed, tracking only newly-created ones.
       if (dir && dir !== resolvedSourceRoot) {
-        const segments = dir.substring(resolvedSourceRoot.length + 1).split("/");
+        const segments = dir.substring(resolvedSourceRoot.length + 1).split(sep);
         let accumulated = resolvedSourceRoot;
         for (const seg of segments) {
           accumulated = join(accumulated, seg);

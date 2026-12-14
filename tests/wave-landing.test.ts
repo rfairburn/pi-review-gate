@@ -3,6 +3,7 @@ import { execFile, execFileSync } from "node:child_process";
 import type { ChildProcessByStdio } from "node:child_process";
 import { EventEmitter } from "node:events";
 import type { Readable, Writable } from "node:stream";
+import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -2211,6 +2212,10 @@ test("wave-landing execute — parent directory creation and rollback", async ()
   try {
     const sourceDir = await mkTmp("pi-wl-exec-dir-src-");
     await git(["init", "--quiet"], sourceDir);
+    // Pin this disposable source repo to LF checkouts so a machine-wide
+    // core.autocrlf on the Windows runner cannot render CRLF into the
+    // landing checkout, and the exact landed bytes hold on both pins.
+    await git(["config", "--local", "core.autocrlf", "false"], sourceDir);
     await writeFile(join(sourceDir, "readme.md"), "readme\n", "utf8");
     await git(["add", "."], sourceDir);
     await git(["commit", "--quiet", "-m", "init"], sourceDir);
@@ -2236,8 +2241,31 @@ test("wave-landing execute — parent directory creation and rollback", async ()
     const integration = result as WaveIntegrationSuccess;
 
     const plan = await planWaveLanding(capture, integration.finalCommitSha, sourceDir);
-    const execResult = await waveLanding.executeWaveLanding(plan, capture);
 
+    // A result blob that fails authentication is refused during staging,
+    // after this transaction has already created both new parent
+    // directories. Record their existence at the moment of substitution.
+    const parentsDuringStaging: boolean[] = [];
+    const failed = await waveLanding.executeWaveLanding(plan, capture, undefined, {
+      substituteResultBlob: (relPath: string) => {
+        assert.equal(relPath, "newdir/subdir/deep.txt");
+        parentsDuringStaging.push(
+          existsSync(join(sourceDir, "newdir")),
+          existsSync(join(sourceDir, "newdir", "subdir")),
+        );
+        return Buffer.from("trunc");
+      },
+    });
+    assert.equal(failed.status, "rolled_back", JSON.stringify(failed, null, 2));
+    assert.match(failed.failureReason, /does not match its object ID/);
+    assert.deepEqual(failed.appliedPaths, []);
+    // Both new parents really existed before the substitution refusal.
+    assert.deepEqual(parentsDuringStaging, [true, true]);
+    // Rollback removed both newly created parents in reverse order.
+    assert.equal(existsSync(join(sourceDir, "newdir", "subdir")), false);
+    assert.equal(existsSync(join(sourceDir, "newdir")), false);
+
+    const execResult = await waveLanding.executeWaveLanding(plan, capture);
     assert.equal(execResult.status, "landed");
 
     // Verify the file exists.

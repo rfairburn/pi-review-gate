@@ -731,7 +731,7 @@ jobs:
       # wrapper owns the fixture's temporary roots and removes only those.
       - name: Windows Git checkpoint containment guard regressions (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/git-checkpoint-guard.test.js
-      # #833: the saved-session catalog's four directory-link cases plant a
+      # #833: the saved-session catalog's six directory-link cases plant a
       # real directory link — a symlink on POSIX hosts, and on this host a
       # real absolute-target junction, because unprivileged default symlink
       # creation there reproducibly fails EPERM. The catalog skips or
@@ -739,8 +739,12 @@ jobs:
       # for a symlink, and the fixture teardown unlinks the link entry
       # without following it, so the setup-verified planted link, the
       # unchanged refusal, the exact listing counts, the untouched foreign
-      # tree, and cleanup all run natively. The filter selects exactly the
-      # four titles declared for this file in
+      # tree, and cleanup all run natively. The SDK-loader case refuses a
+      # public entry escaping through an intermediate directory junction
+      # before any external module is evaluated, and the scoped
+      # early-return case keeps its bounded symlinked-root issue and
+      # scoped-revision accounting on the junction. The filter selects
+      # exactly the six titles declared for this file in
       # .github/windows-test-coverage.json; the file's leaf file-symlink
       # cases stay in the Linux full suite. The scratch wrapper owns the
       # invocation's temporary root and removes only that; the fixture's own
@@ -752,6 +756,8 @@ jobs:
           --test-name-pattern="^listSavedSessions returns an honest empty catalog for a missing sessions root and refuses a symlinked root$"
           --test-name-pattern="^listSavedSessions refuses a project directory swapped for a symlink before the SDK call$"
           --test-name-pattern="^listSavedSessions refuses a sessions root swapped for a symlink between listings$"
+          --test-name-pattern="^resolveNativeSessionSdk refuses a public entry that escapes through an intermediate directory symlink$"
+          --test-name-pattern="^scoped early-return catalogs remember their scope and never supersede the default domain$"
           dist-test/tests/session-host-saved-sessions.test.js
       - name: Windows raw checkpoint regressions (Node 24)
         run: node --test dist-test/tests/review-checkpoint-windows.test.js dist-test/tests/review-checkpoint-session-storage.test.js

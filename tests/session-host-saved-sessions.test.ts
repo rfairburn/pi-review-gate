@@ -1267,7 +1267,12 @@ test("resolveNativeSessionSdk refuses a public entry that escapes through an int
     "utf8",
   );
   await rm(join(fixture.packageDir, "dist"), { recursive: true });
-  await symlink(external, join(fixture.packageDir, "dist"));
+  await plantDirectoryLink(external, join(fixture.packageDir, "dist"));
+  assert.equal(
+    await realpath(join(fixture.packageDir, "dist")),
+    await realpath(external),
+    "dist/ resolves exactly to the external directory",
+  );
 
   const probe = probeSdkLoader(fixture);
   assert.equal(probe.ok, false, `an entry escaping through a directory symlink must be refused: ${probe.error ?? ""}`);
@@ -2327,7 +2332,12 @@ test("scoped early-return catalogs remember their scope and never supersede the 
   assert.equal(scopedEmpty.revision, scoped1.revision + 1, "the empty path advances only its scope's counter");
 
   // Unsafe (symlinked) sessions root within the scope: bounded issue, scoped revision.
-  await symlink(heldSessions, fixture.sessionsRoot);
+  await plantDirectoryLink(heldSessions, fixture.sessionsRoot);
+  assert.equal(
+    await realpath(fixture.sessionsRoot),
+    await realpath(heldSessions),
+    "the sessions root link resolves exactly to the held directory",
+  );
   const scopedUnsafe = await listSavedSessions({ agentDir: fixture.agentDir, listAll, freshnessScope: scope });
   assert.ok(isSavedSessionCatalog(scopedUnsafe) && Object.isFrozen(scopedUnsafe));
   assert.equal(scopedUnsafe.issueCount, 1);

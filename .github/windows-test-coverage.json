@@ -2018,12 +2018,14 @@
     },
     "tests/session-host-saved-sessions.test.ts": {
       "triage": "a",
-      "reason": "The four listSavedSessions directory-link cases plant a real directory link: a symlink on POSIX hosts, and on win32 a real junction with the same absolute target, because unprivileged default symlink creation there reproducibly fails EPERM. The catalog's directory-symlink skip, symlinked-root refusal, and the project-swap and root-swap revalidations observe the lstat symlink identity a junction carries, and the fixture teardown unlinks the link entry without following it, so the setup-verified planted link, the unchanged refusal, the exact listing counts, the untouched foreign trees, and cleanup need native proof. Only these four titles are scheduled; the file's leaf file-symlink cases stay in the Linux full suite.",
+      "reason": "The six saved-session directory-link cases plant a real directory link: a symlink on POSIX hosts, and on win32 a real junction with the same absolute target, because unprivileged default symlink creation there reproducibly fails EPERM. The catalog's directory-symlink skip, symlinked-root refusal, and the project-swap and root-swap revalidations, the SDK loader's refusal of a public entry escaping through an intermediate directory link before any external module is evaluated, and the scoped catalog's bounded symlinked-root issue with scoped-revision accounting all observe the lstat symlink identity a junction carries, and the fixture teardown unlinks the link entry without following it, so the setup-verified planted link, the unchanged refusals, the exact listing counts, the untouched foreign trees, the never-evaluated external marker, and cleanup need native proof. Only these six titles are scheduled; the file's leaf file-symlink cases stay in the Linux full suite.",
       "nativeCases": [
         "listSavedSessions uses the public explicit flat-directory listAll only and skips directory symlinks",
         "listSavedSessions returns an honest empty catalog for a missing sessions root and refuses a symlinked root",
         "listSavedSessions refuses a project directory swapped for a symlink before the SDK call",
-        "listSavedSessions refuses a sessions root swapped for a symlink between listings"
+        "listSavedSessions refuses a sessions root swapped for a symlink between listings",
+        "resolveNativeSessionSdk refuses a public entry that escapes through an intermediate directory symlink",
+        "scoped early-return catalogs remember their scope and never supersede the default domain"
       ],
       "invocations": [
         {
@@ -2032,7 +2034,9 @@
             "^listSavedSessions uses the public explicit flat-directory listAll only and skips directory symlinks$",
             "^listSavedSessions returns an honest empty catalog for a missing sessions root and refuses a symlinked root$",
             "^listSavedSessions refuses a project directory swapped for a symlink before the SDK call$",
-            "^listSavedSessions refuses a sessions root swapped for a symlink between listings$"
+            "^listSavedSessions refuses a sessions root swapped for a symlink between listings$",
+            "^resolveNativeSessionSdk refuses a public entry that escapes through an intermediate directory symlink$",
+            "^scoped early-return catalogs remember their scope and never supersede the default domain$"
           ]
         }
       ]

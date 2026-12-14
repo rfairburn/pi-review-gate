@@ -1031,6 +1031,27 @@ jobs:
           --test-name-pattern="^state roots are resolved through symlinks before anything is created$"
           --test-name-pattern="^resolveWorkspaceDirectory creation keeps the shared tilde, relative, and symlink meanings$"
           dist-test/tests/session-host-profiles.test.js
+      # #833: the persisted-defaults fixtures failed on native Windows in
+      # six real-child cases because the synthetic package root aliased this
+      # build's absolute compiled directory with a real directory symlink,
+      # which unprivileged Windows cannot create. The alias is now a real
+      # NTFS junction on win32 (lstat link plus target identity verified,
+      # never a copy or a simulated link) with the ordinary POSIX symlink
+      # retained, the darwin override expectation resolves with
+      # posix.resolve on every host, the relative-override Main case
+      # supplies the native win32 platform through createHarness's
+      # existing dependency parameter so Main's resolver matches the host
+      # startup cwd (the absolute POSIX control stays the POSIX harness),
+      # and the child environment carries USERPROFILE beside HOME plus a
+      # host-delimited Node-only PATH on Windows so no fallback lookup
+      # reaches the operator's profile or environment. The whole file is
+      # bounded and hermetic, so this one step runs it in full natively:
+      # the real PTY children, broker, late-bound config reloads, and
+      # role-marker refusals are all proven on Windows. The declared
+      # native case titles are bound in .github/windows-test-coverage.json.
+      - name: Session-host persisted-defaults real children (native)
+        timeout-minutes: 10
+        run: node --test dist-test/tests/session-host-persisted-defaults.test.js
       - name: Codex stream settlement and payload transport (native)
         # A Windows-only assertion on real child settlement, and the
         # Windows-only "replaced" result on a real NTFS symlink. The opt-in makes

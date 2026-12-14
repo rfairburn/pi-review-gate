@@ -1866,6 +1866,27 @@
       "triage": "b",
       "reason": "The Windows branch is exercised through an injected platform seam (platform: \"win32\", setShutdownPlatform, createHarness); real-platform lines only adapt expectations."
     },
+    "tests/session-host-persisted-defaults.test.ts": {
+      "triage": "a",
+      "reason": "Six real-child fixtures alias this build's absolute compiled tree into a synthetic package root; unprivileged Windows cannot create a real directory symlink, so the alias is a real NTFS junction on win32 (verified by lstat and target identity, never a copy or a simulated link) with the ordinary POSIX symlink retained. The darwin override expectation uses posix.resolve, the relative-override Main case injects the win32 platform through createHarness's dependency parameter so Main's resolver matches the host startup cwd, and the child environment sets USERPROFILE beside HOME with a host-delimited Node-only PATH on Windows so fallback config discovery never reaches the operator profile. One step runs the whole bounded, hermetic file natively, so the real PTY children, broker routing, late-bound config reloads, and role-marker refusals are proven on a real Windows host.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "a relative managed override resolves once against the startup directory into a detached env copy",
+        "absolute, empty, and absent managed overrides pass through unchanged without a warning",
+        "Windows fully qualified overrides pass through while root-relative spellings resolve once against the startup drive",
+        "Main hands every startup consumer the startup-resolved absolute override, warns, and still starts",
+        "Main leaves an absolute override and the session setup env byte-identical with no warning",
+        "New and SessionSpawn children load the disk defaults current at their own startup; the live parent keeps B",
+        "an explicit absolute override keeps selecting that exact file for New and SessionSpawn children",
+        "a relative managed override is read from the one startup-resolved file in every child workspace",
+        "implicit canonical-then-fallback discovery and --model launch args are re-evaluated per child"
+      ]
+    },
     "tests/session-host-profiles.test.ts": {
       "triage": "a",
       "reason": "Four fixtures alias a real absolute directory — the nondefault native agent root, a symlinked workspace, the out-of-tree and in-workspace state roots, and a created-workspace link — now created as a real NTFS junction on win32 (a real directory symlink needs a creation privilege the runner account lacks) with the real POSIX directory symlink retained, so canonical resolution, workspace and state containment, and untouched-root checks are proven on a real Windows host. A dedicated step schedules exactly this file's four exact anchored titles as its declared native cases. The remaining cases stay in the Linux suite, and the backslash-name example (L922) still drops only the second spelling on win32.",

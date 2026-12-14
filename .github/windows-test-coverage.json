@@ -498,6 +498,25 @@
         }
       ]
     },
+    "tests/landing-eol-batch.test.ts": {
+      "triage": "a",
+      "reason": "Three batched line-ending probe cases run natively on Windows: the never-written case proves the batch's read-only guarantees with real trace2 and fsmonitor fixture config, whose two trace2 basenames and whose hook touch target now use Git slash spelling (the target quoted) so Git for Windows and its own sh read the identical fixture paths without changing anything Git itself outputs; the probe-ordering case mutates the worktree or index through a scoped, Git-only Windows replacement of the CommonJS child_process.spawn property (logged in the shim's byte format, restored on stop and teardown) synchronously before the exact ls-files -s -z --eol probe, then delegates the unchanged real Git; and the shutdown race proves disposal kills and settles a real delayed host Node child that forwards to real Git after its sleep, before any scratch init. The POSIX PATH shim, both cases' timings, argv, ordering, and every assertion are unchanged. The deeply nested chunking case is not scheduled: with the seam it now reaches Git, where Git for Windows warns Filename too long on its 100-level fixture, a separately deferred issue. Only these three titles are scheduled; the rest of the file stays in the Linux full suite.",
+      "nativeCases": [
+        "the source repository is never written, even with tracing and fsmonitor",
+        "an attribute change between Git probes cannot authorize conversion",
+        "closing during the first scratch initialization spawns nothing after"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^the source repository is never written, even with tracing and fsmonitor$",
+            "^an attribute change between Git probes cannot authorize conversion$",
+            "^closing during the first scratch initialization spawns nothing after$"
+          ]
+        }
+      ]
+    },
     "tests/landing-line-endings.test.ts": {
       "triage": "a",
       "reason": "Native Windows verification of ordinary landing, force merge, and CRLF conflict gate handling in a real Git checkout with core.autocrlf=true.",

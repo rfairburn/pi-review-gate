@@ -1640,11 +1640,14 @@ test("resolveNativePi ignores-SIGTERM wrappers fail within the bounded probe win
   const fake = join(bin, "pi");
   // No descendant is spawned; nothing lingers after the direct process is
   // SIGKILLed. No cleanup claim is made for arbitrary custom wrappers.
-  writeFileSync(fake, `#!${process.execPath}\nprocess.on("SIGTERM", () => {}); setInterval(() => {}, 60000);\n`, "utf8");
+  // The shared nodeEntryShebang marker and the host PATH delimiter, like the
+  // probe fixtures scheduled before it: on Windows the host Node admits and
+  // runs this JS entry, and the real SIGTERM handler and interval are kept.
+  writeFileSync(fake, `${nodeEntryShebang}\nprocess.on("SIGTERM", () => {}); setInterval(() => {}, 60000);\n`, "utf8");
   chmodSync(fake, 0o755);
   const started = Date.now();
   assert.throws(
-    () => resolveNativePi({ executable: fake, env: { PATH: `/nonexistent:${process.env.PATH}` } }),
+    () => resolveNativePi({ executable: fake, env: { PATH: `/nonexistent${delimiter}${process.env.PATH}` } }),
     /did not answer within/,
     "an unresponsive pi executable must fail with the bounded diagnostic",
   );
@@ -1779,7 +1782,16 @@ test("prepareNativeLaunch validates caller paths even though the caller passes p
   const pkg = await makePackageFixture();
   assert.throws(() => prepareNativeLaunch(baseOptions(pkg, { workspace: join(pkg.root, "missing-workspace") })), /workspace is not a directory/);
   assert.throws(() => prepareNativeLaunch(baseOptions(pkg, { agentDir: join(pkg.root, "missing-agent-dir") })), /selected registry owns its setup/);
-  assert.throws(() => prepareNativeLaunch(baseOptions(pkg, { piExecutable: join(pkg.root, "missing-bin", "pi") })), /executable regular file/);
+  // A missing Pi caller path refuses with this host's exact production
+  // wording: Windows reports the readable-file requirement and names the
+  // fixture path; POSIX keeps the unchanged executable-file diagnostic.
+  const missingPi = join(pkg.root, "missing-bin", "pi");
+  assert.throws(
+    () => prepareNativeLaunch(baseOptions(pkg, { piExecutable: missingPi })),
+    process.platform === "win32"
+      ? { name: "Error", message: `pi-review-gate: the native pi executable is not a readable regular file: ${missingPi}` }
+      : /executable regular file/,
+  );
   assert.throws(() => prepareNativeLaunch(baseOptions(pkg, { packageRoot: join(pkg.root, "missing-package-root") })), /package root/);
 });
 

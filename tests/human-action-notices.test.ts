@@ -9,7 +9,7 @@ import { BackgroundExecutionController } from "../src/execution/background-contr
 import type { ExecutorLiveControl } from "../src/execution/types";
 import { EXECUTION_TOOL_NAMES, ExecutionToolManager } from "../src/execution/tool";
 import { createState } from "../src/state";
-import { initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
+import { awaitBounded, initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
 
 // Production registered commands + real controller/persistence, recording only
 // the host message boundary. These are dispatch proofs, not native model proof.
@@ -63,8 +63,21 @@ const timer=setInterval(()=>{if(!fs.existsSync(${JSON.stringify(hold)})){clearIn
     }[title] ?? ""),
     confirm: async () => confirmed,
   });
-  return { root, hold, pi, manager, controller, messages, feedback, notices, run, start, ui, scriptedUi,
-    close: async () => { await rm(hold, { force: true }); await manager.shutdown(); await manager.detach(); await rm(root, { recursive: true, force: true }); } };
+  const detachedRuntimes: Array<Promise<void>> = [];
+  return { root, hold, pi, manager, controller, messages, feedback, notices, run, start, ui, scriptedUi, detachedRuntimes,
+    close: async () => {
+      await rm(hold, { force: true });
+      await manager.shutdown();
+      await manager.detach();
+      // A mid-test detach clears the controller's runtime map while its
+      // executor runtime is still pending, so close can otherwise remove the
+      // root before that runtime settles. Bounded-await only the promises
+      // captured before the detach; a rejection or timeout propagates and
+      // retains the root instead of forcing removal.
+      await awaitBounded(Promise.all(detachedRuntimes), 8_000,
+        "captured human-notice runtime did not settle within 8s");
+      await rm(root, { recursive: true, force: true });
+    } };
 }
 
 function liveControl(h: Awaited<ReturnType<typeof harness>>, taskId: string, steer: ExecutorLiveControl["steer"]) {
@@ -73,6 +86,14 @@ function liveControl(h: Awaited<ReturnType<typeof harness>>, taskId: string, ste
   assert.ok(runtime);
   runtime.control = { adapter: "run-as-binary", generation: 1, capabilities: { steer: true, interrupt: true },
     steer, interrupt: async () => ({ status: "acknowledged", message: "unused" }) };
+}
+
+/** Captures only the owned executor runtime promises through the controller's
+ *  test-only private runtimes seam, immediately before an explicit mid-test
+ *  detach, so close can bounded-await their settlement before root removal. */
+function captureDetachedRuntimes(h: Awaited<ReturnType<typeof harness>>): void {
+  const runtimes = (h.controller as unknown as { runtimes: Map<string, { promise: Promise<void> }> }).runtimes;
+  for (const runtime of runtimes.values()) h.detachedRuntimes.push(runtime.promise);
 }
 
 for (const destination of ["new", "existing"] as const) {
@@ -233,6 +254,10 @@ test("the human-steer gate precedes rapid dependent outcomes and survives an ove
     await pending;
     await waitFor(() => h.messages.some((m) => m.customType === "pi-review-subtask-event"));
     assert.ok(h.messages.findIndex((m) => m.customType === "pi-review-subtask-event") > h.messages.findIndex((m) => m.customType === "pi-review-subtask-steer"));
+    // Readiness boundary: the fake executor may not have started yet when the
+    // causal assertions pass. Wait for its real ready marker before close
+    // releases the hold, so the launched executor settles before removal.
+    await waitFor(() => existsSync(join(h.root, "ready")));
   } finally { release?.(); await h.close(); }
 });
 
@@ -297,7 +322,7 @@ for (const guard of ["detach", "session", "invalidated-context"] as const) {
       } };
       const pending = h.run("subtask-add", "", h.scriptedUi("new"), ctx);
       await waitFor(() => Boolean(finish));
-      if (guard === "detach") await h.manager.detach(); else sessionId = guard === "session" ? "session-two" : "retired";
+      if (guard === "detach") { captureDetachedRuntimes(h); await h.manager.detach(); } else sessionId = guard === "session" ? "session-two" : "retired";
       finish();
       await pending;
       assert.equal(h.notices("launch").length, 0);
@@ -319,7 +344,7 @@ for (const guard of ["detach", "session", "invalidated-context"] as const) {
       } };
       const pending = h.run("subtask-steer", `${started.executionId} ${taskId} Request`, h.ui, ctx);
       await waitFor(() => Boolean(finish));
-      if (guard === "detach") await h.manager.detach(); else sessionId = guard === "session" ? "session-two" : "retired";
+      if (guard === "detach") { captureDetachedRuntimes(h); await h.manager.detach(); } else sessionId = guard === "session" ? "session-two" : "retired";
       finish();
       await pending;
       assert.equal(h.notices("steer").length, 0);

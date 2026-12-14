@@ -1032,6 +1032,21 @@ jobs:
           dist-test/tests/background-shell-jobs.test.js
           dist-test/tests/background-process-readiness.test.js
           dist-test/tests/native-powershell-support.test.js
+      - name: Background shell result views through real PowerShell (native)
+        # #833: five result-view cases drive real PowerShell producers through
+        # production ShellStart and the registered renderers; the three
+        # ShellLog producers write byte-exact raw stdout bytes natively.
+        # Titles are fully anchored, \( \) escapes the literal parentheses,
+        # and \u23F0/\u2705 keep the emoji title ASCII on this line.
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^ShellStart: collapsed card is the structured summary, expanded card shows the full command and state$"
+          --test-name-pattern="^ShellList: collapsed rows are the structured summary and expansion renders every recorded command completely$"
+          --test-name-pattern="^ShellLog: collapsed previews the LAST returned lines; expansion shows the complete returned range \(no fetch\)$"
+          --test-name-pattern="^registered ShellLog keeps repeated \u23F0/\u2705 within width80 and survives narrow rows$"
+          --test-name-pattern="^registered ShellLog terminates on escape-heavy output and stays width-safe$"
+          dist-test/tests/background-shell-result-view.test.js
       - name: Native interactive CLI Windows ConPTY acceptance (Node 24)
         # Issue #277 on this job's Node line: the same real ConPTY acceptance of
         # the production native interactive CLI launch path (launcher ->

@@ -2117,6 +2117,25 @@
       "triage": "c",
       "reason": "Actual worker-lifecycle cases skip on win32 (L260-421); GIT_CONFIG NUL is fixture plumbing."
     },
+    "tests/wave-worker-lifecycle.test.ts": {
+      "triage": "a",
+      "reason": "Three lifecycle fixtures the #833 diagnostics pinned run natively. The mode-only candidate stages its executable bit through the worker's own Git (`update-index --chmod=+x -- app.js`, checked status) because Windows worktree stat carries no executable bit, so a genuine 100644 -> 100755 tree change over the identical blob runs the real capture, review, and acceptance (the POSIX branch keeps the real chmod fixture). The isolated path-mapping case proves rewriteSourcePaths replaces only the source-root prefix of a mixed-slash task path: the reviewer must see the worker root plus the literal /absolute-output.txt remainder and no source or alias spelling. The abort case arms its cancellation exactly once on forwarded run-as-binary stdout progress (phase executing, message \"binary executor running\"), cancelling a running executor instead of racing the pre-executor workspace snapshot that rejected first on Windows. The rest of the file stays in the Linux full suite.",
+      "nativeCases": [
+        "lifecycle: mode-only candidate is reviewed",
+        "lifecycle: reviewer receives the executor's isolated path mapping",
+        "lifecycle: cancelled via abort signal"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^lifecycle: mode-only candidate is reviewed$",
+            "^lifecycle: reviewer receives the executor\\x27s isolated path mapping$",
+            "^lifecycle: cancelled via abort signal$"
+          ]
+        }
+      ]
+    },
     "tests/wave-worker.test.ts": {
       "triage": "a",
       "reason": "The worker publishes task.json through the durable writer; verify its host-reported mode on the real Windows filesystem.",

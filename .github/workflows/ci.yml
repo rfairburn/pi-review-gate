@@ -662,6 +662,29 @@ jobs:
         run: node --test dist-test/tests/review-checkpoint-windows.test.js dist-test/tests/review-checkpoint-session-storage.test.js
       - name: Windows exact source identity regressions (Node 24)
         run: node --test dist-test/tests/wave-source-identity.test.js
+      # #833: three worker lifecycle fixtures are proven natively here. The
+      # mode-only candidate stages its executable bit through the worker's own
+      # Git (`update-index --chmod=+x -- app.js`, checked status), because a
+      # Windows worktree stat carries no executable bit; the accepted candidate
+      # must still differ from the base only by `app.js` moving 100644 ->
+      # 100755 over the identical blob (the POSIX branch keeps the real chmod
+      # fixture). The isolated path-mapping case proves rewriteSourcePaths
+      # replaces only the source-root prefix of a mixed-slash task path, so
+      # the reviewer sees the worker root plus the literal /absolute-output.txt
+      # remainder and no source or alias spelling. The abort case arms its
+      # cancellation once on forwarded run-as-binary stdout progress (phase
+      # executing, message "binary executor running"), so it cancels a running
+      # executor instead of racing the pre-executor workspace snapshot that
+      # rejected first on Windows. Match the second title's apostrophe with
+      # \x27 for the manifest parser.
+      - name: Windows worker lifecycle fixtures (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^lifecycle: mode-only candidate is reviewed$"
+          --test-name-pattern="^lifecycle: reviewer receives the executor\x27s isolated path mapping$"
+          --test-name-pattern="^lifecycle: cancelled via abort signal$"
+          dist-test/tests/wave-worker-lifecycle.test.js
       # #833: the web-network DDGS fixture compares process.platform, and on
       # win32 it admits its POSIX fake Python through the host Node executable
       # at the CommonJS spawn seam, so the real child's packaged-bridge argv,

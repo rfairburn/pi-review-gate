@@ -946,7 +946,7 @@
     },
     "tests/session-host-instances.test.ts": {
       "triage": "a",
-      "reason": "Eleven real cases run natively. Two host-descriptor cases compose and assert the complete platform-native launch descriptor: Windows runs the canonical Pi CLI through the host Node executable with the CLI as argv[0], POSIX execs the canonical CLI directly, and both carry exactly the extension pairs followed by the exact tail. Three owned-shutdown cases assert the same bounded ladder with no PTY signal on Windows: a well-behaved child settles on its own exit event during its own registration's graceful request with zero kill calls, an unresponsive child is forced exactly once by the owned handle's zero-argument kill() and confirms its exit only after that call, and a child that never settles keeps its admission and stays in remainingIds. Six failure-owned-stop cases (synchronous output-queue failure, PTY setup failure, native PTY read error, throwing resume, throwing pause, resize with a failing child) prove the same real graceful-stop path for a row that fails while owned: on Windows the failed row's own registration receives exactly one native shutdown request, the graceful path sends no signal and no kill(), the acknowledgement never substitutes for the child's real exit event (admission, ownership, the error row, and sibling isolation persist until that exit), and each healthy sibling settles only on its own registration's request. The fake PTY records the real argument of every kill() call, so a Windows run can never claim a POSIX SIGTERM/SIGKILL sequence it did not send. Only these eleven titles are scheduled; the rest of the file stays in the Linux full suite.",
+      "reason": "Seventeen real cases run natively. Two host-descriptor cases compose and assert the complete platform-native launch descriptor: Windows runs the canonical Pi CLI through the host Node executable with the CLI as argv[0], POSIX execs the canonical CLI directly, and both carry exactly the extension pairs followed by the exact tail. Three owned-shutdown cases assert the same bounded ladder with no PTY signal on Windows: a well-behaved child settles on its own exit event during its own registration's graceful request with zero kill calls, an unresponsive child is forced exactly once by the owned handle's zero-argument kill() and confirms its exit only after that call, and a child that never settles keeps its admission and stays in remainingIds. Six failure-owned-stop cases (synchronous output-queue failure, PTY setup failure, native PTY read error, throwing resume, throwing pause, resize with a failing child) prove the same real graceful-stop path for a row that fails while owned: on Windows the failed row's own registration receives exactly one native shutdown request, the graceful path sends no signal and no kill(), the acknowledgement never substitutes for the child's real exit event (admission, ownership, the error row, and sibling isolation persist until that exit), and each healthy sibling settles only on its own registration's request. Six further PTY lifecycle cases cover native registration shutdown, disposal, and privacy: every graceful request is matched to that row's own registration, an acknowledgement never counts as an exit, a graceful child settles only on its fake PTY's actual exit with zero kill calls, and a forced row records exactly one zero-argument kill() ([undefined] with arity [0]) — never a POSIX SIGTERM. The expected-read-error case proves the manager's synthetic expected-code filtering and listener cleanup (not native ConPTY read-error provenance) with a registration-settled graceful tail; the resize/query case proves a retained failed owner blocks a second same-profile admission until an explicit exit during its own in-flight graceful stop lets both children launch with every secret still redacted; the late-exit case acknowledges both ladders without exiting either child, forces only the first through the zero-argument kill(), and keeps the recomputed forced/remaining results unchanged; the pending-create case settles the first child gracefully while the aborted create spawns no second child and no token; the dispose case shuts down gracefully then disposes twice, preserving files; and the fresh-dispose case forces the hung row once, never re-escalates it through dispose, and settles its late exit and a fresh dispose-only child. The fake PTY records the real argument of every kill() call, so a Windows run can never claim a POSIX SIGTERM/SIGKILL sequence it did not send. Only these seventeen titles are scheduled; the rest of the file stays in the Linux full suite.",
       "nativeCases": [
         "create posts a truthful starting-to-alive row with an independently admitted profile, descriptor, registration, and pty",
         "prepareNativeLaunch parity: the manager reuses the landed contract unchanged",
@@ -958,7 +958,13 @@
         "a native PTY read error is contained to its owner until that child confirms exit",
         "a throwing resume after successful pause fails only its owner and retains admission until exit",
         "a throwing pause is a fatal owned PTY I/O error",
-        "resize updates hidden and visible live children while containing per-instance failures"
+        "resize updates hidden and visible live children while containing per-instance failures",
+        "expected UnixTerminal read-error codes do not fail healthy instances or mislabel normal exits",
+        "resize and query-write failures never expose argv, provider env, config, or long bootstrap tokens",
+        "shutdown recomputes remaining handles after a timed-out child exits while a sibling is still stopping",
+        "shutdown during a pending create aborts the spawn; nothing revives or leaks a token",
+        "dispose is idempotent, releases only owned resources, and preserves profile, workspace, and unknown files",
+        "dispose without prior shutdown gracefully stops un-signaled children; already-escalated rows stay honest"
       ],
       "invocations": [
         {
@@ -974,7 +980,13 @@
             "^a native PTY read error is contained to its owner until that child confirms exit$",
             "^a throwing resume after successful pause fails only its owner and retains admission until exit$",
             "^a throwing pause is a fatal owned PTY I/O error$",
-            "^resize updates hidden and visible live children while containing per-instance failures$"
+            "^resize updates hidden and visible live children while containing per-instance failures$",
+            "^expected UnixTerminal read-error codes do not fail healthy instances or mislabel normal exits$",
+            "^resize and query-write failures never expose argv, provider env, config, or long bootstrap tokens$",
+            "^shutdown recomputes remaining handles after a timed-out child exits while a sibling is still stopping$",
+            "^shutdown during a pending create aborts the spawn; nothing revives or leaks a token$",
+            "^dispose is idempotent, releases only owned resources, and preserves profile, workspace, and unknown files$",
+            "^dispose without prior shutdown gracefully stops un-signaled children; already-escalated rows stay honest$"
           ]
         }
       ]

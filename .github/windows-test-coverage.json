@@ -946,13 +946,19 @@
     },
     "tests/session-host-instances.test.ts": {
       "triage": "a",
-      "reason": "Five real cases run natively. Two host-descriptor cases compose and assert the complete platform-native launch descriptor: Windows runs the canonical Pi CLI through the host Node executable with the CLI as argv[0], POSIX execs the canonical CLI directly, and both carry exactly the extension pairs followed by the exact tail. Three owned-shutdown cases assert the same bounded ladder with no PTY signal on Windows: a well-behaved child settles on its own exit event during its own registration's graceful request with zero kill calls, an unresponsive child is forced exactly once by the owned handle's zero-argument kill() and confirms its exit only after that call, and a child that never settles keeps its admission and stays in remainingIds. The fake PTY records the real argument of every kill() call, so a Windows run can never claim a POSIX SIGTERM/SIGKILL sequence it did not send. Only these five titles are scheduled; the rest of the file stays in the Linux full suite.",
+      "reason": "Eleven real cases run natively. Two host-descriptor cases compose and assert the complete platform-native launch descriptor: Windows runs the canonical Pi CLI through the host Node executable with the CLI as argv[0], POSIX execs the canonical CLI directly, and both carry exactly the extension pairs followed by the exact tail. Three owned-shutdown cases assert the same bounded ladder with no PTY signal on Windows: a well-behaved child settles on its own exit event during its own registration's graceful request with zero kill calls, an unresponsive child is forced exactly once by the owned handle's zero-argument kill() and confirms its exit only after that call, and a child that never settles keeps its admission and stays in remainingIds. Six failure-owned-stop cases (synchronous output-queue failure, PTY setup failure, native PTY read error, throwing resume, throwing pause, resize with a failing child) prove the same real graceful-stop path for a row that fails while owned: on Windows the failed row's own registration receives exactly one native shutdown request, the graceful path sends no signal and no kill(), the acknowledgement never substitutes for the child's real exit event (admission, ownership, the error row, and sibling isolation persist until that exit), and each healthy sibling settles only on its own registration's request. The fake PTY records the real argument of every kill() call, so a Windows run can never claim a POSIX SIGTERM/SIGKILL sequence it did not send. Only these eleven titles are scheduled; the rest of the file stays in the Linux full suite.",
       "nativeCases": [
         "create posts a truthful starting-to-alive row with an independently admitted profile, descriptor, registration, and pty",
         "prepareNativeLaunch parity: the manager reuses the landed contract unchanged",
         "graceful shutdown settles a well-behaved owned child within the grace window",
         "bounded escalation SIGKILLs only the owned handle and reports forced ids honestly",
-        "a child that never settles keeps its admission and is reported with remaining ids"
+        "a child that never settles keeps its admission and is reported with remaining ids",
+        "a synchronous output-queue failure stays an error and stops only its owner",
+        "PTY setup failure keeps process truth and admission until the owned child exits",
+        "a native PTY read error is contained to its owner until that child confirms exit",
+        "a throwing resume after successful pause fails only its owner and retains admission until exit",
+        "a throwing pause is a fatal owned PTY I/O error",
+        "resize updates hidden and visible live children while containing per-instance failures"
       ],
       "invocations": [
         {
@@ -962,7 +968,13 @@
             "^prepareNativeLaunch parity: the manager reuses the landed contract unchanged$",
             "^graceful shutdown settles a well-behaved owned child within the grace window$",
             "^bounded escalation SIGKILLs only the owned handle and reports forced ids honestly$",
-            "^a child that never settles keeps its admission and is reported with remaining ids$"
+            "^a child that never settles keeps its admission and is reported with remaining ids$",
+            "^a synchronous output-queue failure stays an error and stops only its owner$",
+            "^PTY setup failure keeps process truth and admission until the owned child exits$",
+            "^a native PTY read error is contained to its owner until that child confirms exit$",
+            "^a throwing resume after successful pause fails only its owner and retains admission until exit$",
+            "^a throwing pause is a fatal owned PTY I/O error$",
+            "^resize updates hidden and visible live children while containing per-instance failures$"
           ]
         }
       ]

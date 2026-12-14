@@ -644,7 +644,7 @@ test("Claude reply addresses survive compaction and verified resume but reject a
   assert.deepEqual(await call("SessionSend", { ...old, message: "stale" }), { result: "unavailable" });
   assert.equal(inbox.opened(), 0);
   start("compact", replacement);
-  assert.deepEqual(await call("SessionSend", { ...next, message: "fresh" }), { result: "unknown" });
+  assert.deepEqual(await call("SessionSend", { ...next, message: "fresh" }), { result: "claude_inbox_delivered" });
   await waitFor(() => inbox.connections.length === 1);
   assert.equal(inbox.opened(), 1);
   assert.match(JSON.stringify(inbox.connections[0]), /> fresh/);
@@ -663,7 +663,7 @@ test("Claude reply addresses survive compaction and verified resume but reject a
   assert.notEqual(compacted.sessionId, direct.sessionId, "compaction changed the transcript");
   assert.deepEqual(await call("SessionSend", { ...direct, message: "before compact" }), { result: "unavailable" });
   assert.equal(inbox.opened(), 1, "the pre-compaction address opened no additional connection");
-  assert.deepEqual(await call("SessionSend", { ...compacted, message: "after compact" }), { result: "unknown" });
+  assert.deepEqual(await call("SessionSend", { ...compacted, message: "after compact" }), { result: "claude_inbox_delivered" });
   await waitFor(() => inbox.connections.length === 2);
   assert.match(JSON.stringify(inbox.connections[1]), /> after compact/);
 
@@ -684,7 +684,7 @@ test("Claude reply addresses survive compaction and verified resume but reject a
   assert.notEqual(pathless.sessionId, reused.sessionId, "an omitted path cannot establish transcript continuity");
   assert.deepEqual(await call("SessionSend", { ...reused, message: "before pathless compact" }), { result: "unavailable" });
   assert.equal(inbox.opened(), 2, "the stale address opened no additional connection");
-  assert.deepEqual(await call("SessionSend", { ...pathless, message: "new binding" }), { result: "unknown" });
+  assert.deepEqual(await call("SessionSend", { ...pathless, message: "new binding" }), { result: "claude_inbox_delivered" });
   await waitFor(() => inbox.connections.length === 3);
   assert.match(JSON.stringify(inbox.connections[2]), /> new binding/);
 });
@@ -729,7 +729,9 @@ test("SessionSend needs a one-use Claude root proof and reaches a fresh recipien
   assert.equal(emit(false).accepted, true);
   proof("SessionSend", "toolu_root");
   const result = await send("toolu_root");
-  assert.deepEqual(result?.structuredContent, { result: "unknown" }, text(result));
+  // #1078: a completed inbox write is reported as delivered with exactly one sentence.
+  assert.deepEqual(result?.structuredContent, { result: "claude_inbox_delivered" }, text(result));
+  assert.deepEqual(result?.content, [{ type: "text", text: "The message was delivered to Claude's inbox." }]);
   await assert.rejects(send("toolu_root"), /native MCP lane/);
   await waitFor(() => inbox.connections.length === 1);
   assert.equal(inbox.opened(), 1);

@@ -26,6 +26,8 @@ import {
   sessionPeersResult,
   sessionPeersToolDefinition,
   sessionPeersToolMetadata,
+  sessionSendEvidenceOutcome,
+  sessionSendOutcomeFromEvidenceText,
   sessionSendOutputSchema,
   sessionSendResult,
   sessionSendToolDefinition,
@@ -34,6 +36,7 @@ import {
 } from "../src/session-host/session-peer-tools";
 import {
   SESSION_PEER_MAX_MESSAGE_BYTES,
+  isSessionPeerResult,
   sessionPeerHostId,
   type SessionPeer,
   type SessionPeerListing,
@@ -176,7 +179,7 @@ describe("canonical SessionPeers/SessionSend definitions", () => {
     assert.equal(properties.message!.maxLength, SESSION_PEER_MAX_MESSAGE_BYTES);
     assert.equal(sessionPeersOutputSchema().type, "object");
     assert.deepEqual((sessionSendOutputSchema().properties as Record<string, { enum: string[] }>).result!.enum,
-      ["accepted", "unavailable", "refused", "unknown"]);
+      ["accepted", "claude_inbox_delivered", "unavailable", "refused", "unknown"]);
     // No dynamic roster, enum of addresses, or capability-dependent wording.
     assert.doesNotMatch(JSON.stringify([sessionPeersToolMetadata(), sessionSendToolMetadata()]), new RegExp(HOST_ID));
   });
@@ -237,7 +240,7 @@ describe("SessionPeers handler", () => {
 
 describe("SessionSend handler", () => {
   it("sends one exact fresh copy and returns each contract result without echoing the message", async () => {
-    for (const outcome of ["accepted", "unavailable", "refused", "unknown"] as SessionPeerResult[]) {
+    for (const outcome of ["accepted", "claude_inbox_delivered", "unavailable", "refused", "unknown"] as SessionPeerResult[]) {
       const capability = messagingCapability({ send: async () => outcome });
       const signal = new AbortController().signal;
       const params = { ...SEND };
@@ -256,6 +259,28 @@ describe("SessionSend handler", () => {
     assert.match(textOf(sessionSendResult("accepted")), /acceptance only/);
     assert.match(textOf(sessionSendResult("unknown")), /may or may not.*No automatic retry/);
     assert.match(textOf(sessionSendResult("unavailable")), /not delivered or queued/);
+  });
+
+  it("#1078 reports a completed Claude inbox write with exactly one fixed sentence; other results are unchanged", async () => {
+    assert.equal(isSessionPeerResult("claude_inbox_delivered"), true);
+    const capability = messagingCapability({ send: async () => "claude_inbox_delivered" });
+    const result = await sessionSendToolDefinition(capability)!.execute({ ...SEND });
+    assert.deepEqual(result, {
+      content: [{ type: "text", text: "The message was delivered to Claude's inbox." }],
+      details: { result: "claude_inbox_delivered" },
+      structuredContent: { result: "claude_inbox_delivered" },
+    });
+    assert.equal(capability.record.sends.length, 1, "exactly one attempt, never retried");
+    // Every pre-existing result keeps its byte-for-byte text.
+    const expected: Record<string, string> = {
+      accepted: "The peer's host accepted the message for live delivery to that session. This confirms acceptance only, not that the peer has read, processed, or will act on it. A reply, if any, arrives later as a separate peer message.",
+      unavailable: "The peer session is not available for live delivery (for example offline, not accepting peer messages, or no longer current). The message was not delivered or queued, and no retry was made.",
+      refused: "The message was refused and nothing was delivered. The address may not be reachable from this session, or the peer or its host does not accept it. No retry was made.",
+      unknown: "The delivery outcome is unknown: the message may or may not have reached the peer. No automatic retry was made; resend only if a duplicate message is acceptable.",
+    };
+    for (const [outcome, text] of Object.entries(expected)) {
+      assert.equal(textOf(sessionSendResult(outcome as SessionPeerResult)), text, outcome);
+    }
   });
 
   it("settles a throwing, rejecting, or out-of-contract client as unknown, once, with no detail leaked", async () => {
@@ -598,6 +623,13 @@ describe("review evidence never retains a peer message", () => {
       assert.deepEqual(projectClaudeManagedToolResult("SessionSend", response, false, () => { lost = true; }), { result: "accepted" });
       assert.equal(lost, false);
     }
+    // #1078: a completed Claude inbox write is a kept contract result, never lost.
+    for (const response of [sessionSendResult("claude_inbox_delivered"), JSON.stringify({ result: "claude_inbox_delivered" })]) {
+      let lost = false;
+      assert.deepEqual(projectClaudeManagedToolResult("SessionSend", response, false, () => { lost = true; }),
+        { result: "claude_inbox_delivered" });
+      assert.equal(lost, false);
+    }
     let bogus = false;
     assert.deepEqual(projectClaudeManagedToolResult("SessionSend", { structuredContent: { result: SECRET_MESSAGE } }, false, () => { bogus = true; }), {});
     assert.equal(bogus, true);
@@ -708,6 +740,24 @@ describe("review evidence never retains a peer message", () => {
     assert.equal(failed!.isError, true, "the error flag is kept as reported");
     assert.match(`${failed!.summary}${failed!.detail ?? ""}`, /\[peer send diagnostic withheld\]/);
     assert.doesNotMatch(`${failed!.summary}${failed!.detail ?? ""}`, /accepted|refused|unavailable/);
+  });
+
+  it("#1078 evidence projection recognizes claude_inbox_delivered from its structured result or fixed text", () => {
+    const delivered = sessionSendResult("claude_inbox_delivered");
+    assert.equal(sessionSendEvidenceOutcome(delivered), "claude_inbox_delivered");
+    assert.equal(sessionSendEvidenceOutcome({ result: delivered }), "claude_inbox_delivered");
+    // Text-only completion: only the module's own fixed sentence is recognized.
+    assert.equal(sessionSendEvidenceOutcome({ content: delivered.content }), "claude_inbox_delivered");
+    assert.equal(sessionSendOutcomeFromEvidenceText("The message was delivered to Claude's inbox."), "claude_inbox_delivered");
+    assert.equal(sessionSendOutcomeFromEvidenceText("claude_inbox_delivered"), "claude_inbox_delivered");
+    assert.equal(sessionSendOutcomeFromEvidenceText("The message was delivered to Claude's inbox. extra"), undefined);
+    assert.equal(sessionSendEvidenceOutcome(delivered, true), "[peer send diagnostic withheld]", "an error is withheld");
+    const state = createEvidenceState();
+    recordToolResultEvidence({ state, toolName: SESSION_SEND_TOOL_NAME, toolInput: { ...SEND }, result: delivered, isError: false });
+    assert.equal(state.events.length, 1);
+    const rendered = `${state.events[0]!.summary}${state.events[0]!.detail ?? ""}`;
+    assert.match(rendered, /claude_inbox_delivered|delivered to Claude's inbox/);
+    assert.doesNotMatch(rendered, /canary|PR 7|withheld/);
   });
 
   it("the shared native projector (Codex and Claude) never renders the body for a bare or MCP name", () => {

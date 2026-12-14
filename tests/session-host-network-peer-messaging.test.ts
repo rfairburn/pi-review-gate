@@ -347,6 +347,14 @@ test("codec: strict frames, requests, and responses", () => {
 		result: "unknown",
 	});
 	assert.equal(validatePeerMessagingResponse("send", { type: "error", result: "accepted" }, owner.hostId), null);
+	// #1078: a completed Claude inbox write crosses the relay as itself; it is
+	// never an error result, and the send result set stays closed.
+	assert.deepEqual(validatePeerMessagingResponse("send", { type: "send", result: "claude_inbox_delivered" }, owner.hostId), {
+		type: "send",
+		result: "claude_inbox_delivered",
+	});
+	assert.equal(validatePeerMessagingResponse("send", { type: "error", result: "claude_inbox_delivered" }, owner.hostId), null);
+	assert.equal(validatePeerMessagingResponse("send", { type: "send", result: "delivered" }, owner.hostId), null);
 	owner.routes.close();
 	other.routes.close();
 });
@@ -614,6 +622,9 @@ test("relay: one hub hop carries request and reply both ways with proven origins
 	assert.equal(a.received[0].fromHostId, c.hostId);
 	// The hub forwards with its own messaging handler absent and answers itself unavailable.
 	assert.deepEqual(await a.send(hub), { type: "error", result: "unavailable" });
+	// #1078: a completed Claude inbox write on the far spoke reaches the origin unchanged.
+	c.handler = async () => ({ type: "send", result: "claude_inbox_delivered" });
+	assert.deepEqual(await a.send(c, "to a Claude peer"), { type: "send", result: "claude_inbox_delivered" });
 	for (const node of [hub, a, c]) node.routes.close();
 });
 

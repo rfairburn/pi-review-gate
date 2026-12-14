@@ -347,7 +347,7 @@ function peersSummary(response: unknown, lost: Lost): Record<string, unknown> | 
 function sendSummary(response: unknown, lost: Lost): Record<string, unknown> | undefined {
   const outcome = structuredResult(response);
   if (outcome === undefined) { lost(); return undefined; }
-  return select({ result: oneOf(["accepted", "unavailable", "refused", "unknown"]) }, outcome, lost);
+  return select({ result: oneOf(["accepted", "claude_inbox_delivered", "unavailable", "refused", "unknown"]) }, outcome, lost);
 }
 
 /**

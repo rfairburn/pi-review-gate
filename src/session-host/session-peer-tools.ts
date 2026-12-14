@@ -22,7 +22,10 @@
  * Results are bounded text plus identical structured content and details. Every
  * outcome of the shared contract is a normal result, never an empty success:
  * a listing is `complete`, `partial`, `unavailable`, or `refused`; a send is
- * `accepted`, `unavailable`, `refused`, or `unknown`. A client that throws,
+ * `accepted`, `claude_inbox_delivered`, `unavailable`, `refused`, or
+ * `unknown`. `claude_inbox_delivered` (#1078) means the whole message was
+ * written to a Claude peer's inbox; it reports inbox delivery, not that the
+ * model read or acted on it. A client that throws,
  * rejects, or answers outside the contract is `unavailable` (listing: nothing
  * is known) or `unknown` (send: the attempt may or may not have reached the
  * peer). Invalid input is a model-facing Error raised before the client is
@@ -144,8 +147,8 @@ export function sessionSendOutputSchema(): Record<string, unknown> {
     properties: {
       result: {
         type: "string",
-        enum: ["accepted", "unavailable", "refused", "unknown"],
-        description: "accepted: the peer's host accepted the message for live delivery (not proof it was read). unavailable or refused: nothing was delivered. unknown: it may or may not have been delivered.",
+        enum: ["accepted", "claude_inbox_delivered", "unavailable", "refused", "unknown"],
+        description: "accepted: the peer's host accepted the message for live delivery (not proof it was read). claude_inbox_delivered: the whole message was written to the Claude peer's inbox (not proof it was read). unavailable or refused: nothing was delivered. unknown: it may or may not have been delivered.",
       },
     },
   };
@@ -238,6 +241,7 @@ const SEND_TEXT: Readonly<Record<SessionPeerResult, string>> = Object.freeze({
   unavailable: "The peer session is not available for live delivery (for example offline, not accepting peer messages, or no longer current). The message was not delivered or queued, and no retry was made.",
   refused: "The message was refused and nothing was delivered. The address may not be reachable from this session, or the peer or its host does not accept it. No retry was made.",
   unknown: "The delivery outcome is unknown: the message may or may not have reached the peer. No automatic retry was made; resend only if a duplicate message is acceptable.",
+  claude_inbox_delivered: "The message was delivered to Claude's inbox.",
 });
 
 /**
@@ -362,7 +366,7 @@ export function sessionSendToolMetadata(): SessionSendToolMetadata {
     description:
       `Send one plain-text message (at most ${SESSION_PEER_MAX_MESSAGE_BYTES} UTF-8 bytes) to one live peer session by its exact hostId and sessionId. `
       + "Exactly one live delivery attempt is made: the message is never queued, retried, or typed into a terminal. "
-      + "accepted confirms the peer's host took it for delivery, not that it was read; unavailable or refused means nothing was delivered; unknown means it may or may not have been delivered.",
+      + "accepted confirms the peer's host took it for delivery, not that it was read; claude_inbox_delivered means the whole message was written to the Claude peer's inbox, not that it was read; unavailable or refused means nothing was delivered; unknown means it may or may not have been delivered.",
     promptSnippet: "Use SessionSend to send one short message to a live peer session by its exact hostId and sessionId from SessionPeers or a received peer message.",
     promptGuidelines: Object.freeze([
       "Use SessionSend only when the user's request calls for messaging another live session. Address it with the exact hostId and sessionId from SessionPeers or from a received [SessionSend] peer message; never guess or edit an address.",

@@ -38,6 +38,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import test, { after } from "node:test";
+import { plantDirectoryLinkSync } from "./helpers/directory-link";
 import { disposableFixtureBase } from "./helpers/scratch-fixture-base";
 
 import {
@@ -143,7 +144,7 @@ test("candidate copy refuses a symlinked intermediate source ancestor above a re
   writeFileSync(join(outside, "real-child", "payload.txt"), "payload", "utf8");
   const trusted = join(root, "trusted");
   mkdirSync(trusted, { mode: 0o700 });
-  symlinkSync(outside, join(trusted, "linked-parent"));
+  plantDirectoryLinkSync(outside, join(trusted, "linked-parent"));
   // The final selected component is a real directory; only its intermediate
   // parent is a link, so an lstat of the selection alone would be fooled.
   const selected = join(trusted, "linked-parent", "real-child");
@@ -170,7 +171,7 @@ test("candidate copy refuses a linked destination root or ancestor without follo
   const real = join(root, "real-destination");
   mkdirSync(real, { mode: 0o700 });
   const linkedRoot = join(root, "linked-destination");
-  symlinkSync(real, linkedRoot);
+  plantDirectoryLinkSync(real, linkedRoot);
   assert.throws(() => stageCandidateTreeForTest(source, linkedRoot),
     /linked or non-directory destination/,
     "a linked destination root is refused");
@@ -179,7 +180,7 @@ test("candidate copy refuses a linked destination root or ancestor without follo
   mkdirSync(destination, { mode: 0o700 });
   const outside = join(root, "outside");
   mkdirSync(outside, { mode: 0o700 });
-  symlinkSync(outside, join(destination, "sub"));
+  plantDirectoryLinkSync(outside, join(destination, "sub"));
   assert.throws(() => stageCandidateTreeForTest(source, destination),
     /linked or non-directory destination/,
     "a linked destination ancestor is refused before descending through it");

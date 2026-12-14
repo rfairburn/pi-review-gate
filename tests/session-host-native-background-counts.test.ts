@@ -156,6 +156,7 @@ import {
 } from "./helpers/session-host-native-main-harness";
 import { TerminalSurface, stripGeneratedSgr } from "../src/session-host/terminal-surface";
 import { waitForDurableReadyLeaf } from "./helpers/change-signal";
+import { plantDirectoryLinkSync } from "./helpers/directory-link";
 import { hasFullWidthNativeEditorRule } from "./helpers/session-host-native-saved-main-harness";
 import { disposableFixtureBase } from "./helpers/scratch-fixture-base";
 import {
@@ -2866,7 +2867,10 @@ class PathContractFixture {
 
   symlink(target: string, path: string): void {
     this.assertParentOwned(path); // never create inside a replaced parent
-    symlinkSync(target, path); // exclusive: fails on any existing entry
+    // Exclusive: fails on any existing entry. A genuine directory link — a
+    // real junction on win32, the ordinary directory symlink elsewhere —
+    // verified through lstat and exact realpath at creation.
+    plantDirectoryLinkSync(target, path);
     // Pin the link itself (never its target) with a no-follow descriptor where
     // the platform offers one, so a replacement cannot recycle its inode.
     if (process.platform === "linux") {

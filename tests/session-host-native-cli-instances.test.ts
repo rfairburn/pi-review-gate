@@ -3,7 +3,7 @@ import * as workspaceClone from "../src/session-host/workspace-clone";
 import { createPrivateKey, randomBytes, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:https";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
 import test from "node:test";
@@ -38,6 +38,7 @@ import {
 import { createLocalOwningHostService, savedDeletionOwnedSessions, type OwningHostManager } from "../src/session-host/owning-host-service";
 import { isWorkspaceDirectoryMissing } from "../src/session-host/profiles";
 import { admitSavedSession, listSavedSessions, type SavedSessionAdmission } from "../src/session-host/saved-sessions";
+import { plantDirectoryLinkSync } from "./helpers/directory-link";
 
 /**
  * Focused component coverage for per-row native CLI hosting (issue 277 core
@@ -929,7 +930,7 @@ test("a native row accepts absolute, relative, and symlink workspace spellings a
   try {
     const canonical = realpathSync(harness.workspace);
     const link = join(harness.root, "workspace-link");
-    symlinkSync(harness.workspace, link);
+    plantDirectoryLinkSync(harness.workspace, link);
     const relativeSpelling = relative(process.cwd(), harness.workspace);
     assert.ok(!isAbsolute(relativeSpelling), "the fixture spelling really is relative to this process");
 

@@ -20,7 +20,7 @@
  * fixtures performs a branch operation.
  */
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
@@ -32,6 +32,7 @@ import type { FreshRawCheckpointGuard } from "../src/review-checkpoint";
 import { isProvenLostLiveArmedGitCheckpoint } from "../src/review-checkpoint-transition";
 import { disposableAgentDir, testCheckpointScope } from "./checkpoint-scope-helpers";
 import { initGitRepo } from "./helpers/background-controller-fixtures";
+import { plantDirectoryLink } from "./helpers/directory-link";
 
 const scope = testCheckpointScope(disposableAgentDir(), "fresh-transition-classifier");
 /** The live `node:fs/promises` module object the production code calls through,
@@ -275,7 +276,7 @@ test("#875: the fresh raw guard refuses an ancestor retargeted during its final 
     const ancestor = join(base, "link");
     const supplied = join(ancestor, "here");
     await mkdir(here, { recursive: true });
-    await symlink(join(base, "one"), ancestor);
+    await plantDirectoryLink(join(base, "one"), ancestor);
     const descriptor = await armRaw(supplied, "prg875-raw-link");
     execFileSync("git", ["clone", fixture, here], { cwd: base });
     await mkdir(elsewhere, { recursive: true });
@@ -295,7 +296,7 @@ test("#875: the fresh raw guard refuses an ancestor retargeted during its final 
       reloaded = true;
     }, () => withOneShotFsHook("lstat", (args) => reloaded && String(args[0]) === join(canonical, ".git") && ++markers === 1, async () => {
       await rm(ancestor);
-      await symlink(join(base, "two"), ancestor);
+      await plantDirectoryLink(join(base, "two"), ancestor);
       retargeted = true;
     }, () => freshRawCheckpointGuard(supplied, descriptor, { scope })));
     assert.ok(retargeted && reloaded && markers === 1 && opens === 2,

@@ -670,7 +670,11 @@ jobs:
         run: node --test --test-name-pattern="^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$" dist-test/tests/session-host-main.test.js
       - name: Session workspace clone with host Git
         timeout-minutes: 3
-        run: node --test --test-name-pattern="^New Session clones over HTTPS with host Git and launches at the checkout root$" dist-test/tests/session-host-native-cli-instances.test.js
+        run: >-
+          node --test
+          --test-name-pattern="^New Session clones over HTTPS with host Git and launches at the checkout root$"
+          --test-name-pattern="^a native row accepts absolute, relative, and symlink workspace spellings as one canonical directory$"
+          dist-test/tests/session-host-native-cli-instances.test.js
       - name: Direct Git clone and failure handling
         timeout-minutes: 3
         run: node --test dist-test/tests/session-host-workspace-clone.test.js
@@ -812,6 +816,27 @@ jobs:
           node --test --test-name-pattern="native Windows wave"
           --test-name-pattern="^capture \u2014 the capture record keeps the plain-writeFile default mode under the process umask$"
           dist-test/tests/wave-repository.test.js
+      # #833: the artifactDir-alias rejection and the symlinked-ancestor capture
+      # refusal now plant their absolute real-directory targets with the shared
+      # directory-link helper - a real Windows directory junction here, where
+      # unprivileged directory symlink creation reproducibly fails EPERM,
+      # verified through lstat and exact realpath - so both fail-closed capture
+      # refusals run natively through a genuine directory link. This dedicated
+      # step selects exactly these two titles beside the shared native-wave
+      # smoke title and this file's other declared native case, so every
+      # required native case stays inside the declared filter, as the second
+      # invocation declared for this file in
+      # .github/windows-test-coverage.json; the file's other cases stay in the
+      # Linux full suite.
+      - name: Windows wave-repository genuine directory-link capture refusals (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="native Windows wave"
+          --test-name-pattern="^capture \u2014 the capture record keeps the plain-writeFile default mode under the process umask$"
+          --test-name-pattern="^capture \u2014 rejects artifactDir symlink pointing inside source tree$"
+          --test-name-pattern="^capture \u2014 rejects symlinked ancestor directory before reading file bytes$"
+          dist-test/tests/wave-repository.test.js
       - name: Windows CRLF subtask landing and conflict gate regressions
         run: node --test dist-test/tests/landing-line-endings.test.js
       - name: Windows CRLF landing retry with installed attributes
@@ -832,6 +857,26 @@ jobs:
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="native Windows wave"
           --test-name-pattern="^wave-landing \u2014 mode change action$"
+          dist-test/tests/wave-landing.test.js
+      # #833: the symlinked inner-ancestor conflict, the alias-to-a-different-root
+      # rejection, and the rename-and-symlink dev+ino source-root identity refusal
+      # now plant their absolute real-directory targets with the shared
+      # directory-link helper - real Windows directory junctions here, where
+      # unprivileged directory symlink creation reproducibly fails EPERM,
+      # verified through lstat and exact realpath - so each refusal runs
+      # natively through a genuine directory link. This dedicated step selects
+      # exactly these three titles beside the shared native-wave smoke title,
+      # the third invocation declared for this file in
+      # .github/windows-test-coverage.json; the file's other cases stay in the
+      # Linux full suite.
+      - name: Windows wave-landing genuine directory-link refusals (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="native Windows wave"
+          --test-name-pattern="^wave-landing \u2014 repeated ancestor segment names with symlinked inner ancestor$"
+          --test-name-pattern="^wave-landing \u2014 symlink alias to different root is rejected$"
+          --test-name-pattern="^wave-landing \u2014 rejects source root replaced by symlink via dev\+ino check$"
           dist-test/tests/wave-landing.test.js
       # #971: a Pi RPC correction turn whose replacement settlement races the
       # adapter's own get_state probe. These are real-process adapter cases (the
@@ -984,11 +1029,54 @@ jobs:
           dist-test/tests/background-controller-persistence.test.js
       - name: Fresh execute dispatch after cloning into the workspace (native)
         # Use real Git for Windows, whose top-level spelling differs from Node's.
+        # #833: the retargeted-ancestor control plants its workspace alias with
+        # the shared directory-link helper — here a real Windows directory
+        # junction, which Node's lstat also reports as a symbolic link, because
+        # unprivileged directory symlink creation reproducibly fails EPERM —
+        # and retargets that same alias live while final wave discovery runs,
+        # so the fresh-admission refusal before any worker base is captured is
+        # proven through a genuine Windows link. Exactly these two titles are
+        # declared for this file in .github/windows-test-coverage.json; the
+        # file's other cases stay in the Linux full suite.
         timeout-minutes: 8
         run: >-
           node --test
           --test-name-pattern="#875 raw -> Git: a window cloned into still dispatches, reviews, and lands, and both raw owners keep their evidence"
+          --test-name-pattern="^#875 control: an ancestor retargeted as final wave discovery runs refuses fresh admission before capture$"
           dist-test/tests/background-controller-fresh-dispatch-checkpoint-transition.test.js
+      - name: Controller advance with a retargeted raw workspace path (native)
+        # #833: the ledger case arms a raw owner in a real workspace reached
+        # through an ancestor alias planted with the shared directory-link
+        # helper — here a real Windows directory junction, because unprivileged
+        # directory symlink creation reproducibly fails EPERM — and retargets
+        # that alias onto a different real tree from inside the real raw
+        # advance. The verified link makes the ledger's own revalidation refuse
+        # natively: no promotion, handoff, offset reset, or sidecar write, and
+        # the composite still releases at its own canonical root. Exactly this
+        # title is declared for this file in
+        # .github/windows-test-coverage.json; the rest of the file stays in the
+        # Linux full suite.
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^a raw workspace path retargeted during the advance cannot promote composed evidence: no promotion, handoff, offset reset, or sidecar write$"
+          dist-test/tests/background-controller-landed-review.test.js
+      - name: Fresh raw guard with an ancestor retargeted mid-observation (native)
+        # #833: the classifier case arms its raw owner through a supplied
+        # spelling that reaches the workspace through an ancestor alias planted
+        # with the shared directory-link helper — a real Windows directory
+        # junction here, where unprivileged directory symlink creation
+        # reproducibly fails EPERM — and retargets that alias in the middle of
+        # the guard's final Git observations, so only re-resolving the supplied
+        # path can refuse. The refusal, the untouched owner record, and the
+        # verified link identity all run natively. Exactly this title is
+        # declared for this file in .github/windows-test-coverage.json; the
+        # file's other cases stay in the Linux full suite.
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^#875: the fresh raw guard refuses an ancestor retargeted during its final Git observations$"
+          dist-test/tests/review-checkpoint-fresh-transition-classifier.test.js
       - name: Controller conflicted mark-clean notification dedup (native)
         # The shared conflict fixture launches the host Node executor natively,
         # so a real capture, conflict materialization, mark-clean, and wake
@@ -1157,9 +1245,13 @@ jobs:
         # the marker-less ShellStart event with the actual child pid instead of
         # a detached POSIX process group, and the retry depends on that child's
         # exit and handle release being observed through its own handle. Only
-        # these two titles are selected: the rest of the file stays in the Linux
-        # full suite, because its unrelated symlinked-ancestor case is still a
-        # native Windows EPERM failure and is not claimed here. Retention is
+        # these three titles are selected: the rest of the file stays in the
+        # Linux full suite. #833: the canonical-path candidate case now runs
+        # natively too — its fixture plants the workspace's alias ancestor with
+        # the shared directory-link helper, a real Windows directory junction
+        # here, where unprivileged directory symlink creation reproducibly
+        # fails EPERM — so the Git-loss settlement keeps the canonically named
+        # candidate in-workspace through a genuine aliased ancestor. Retention is
         # wrapper-scoped: when the same suite runs through
         # scripts/test-scratch.cjs, an unresolved cleanup refusal makes that
         # wrapper retain its invocation root and any artifacts still present,
@@ -1171,7 +1263,25 @@ jobs:
           node --test
           --test-name-pattern="^a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback Off$"
           --test-name-pattern="^a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback On$"
+          --test-name-pattern="^a Git-loss candidate named by its canonical path stays in-workspace through a symlinked ancestor$"
           dist-test/tests/entrypoint-checkpoint-transition.test.js
+      - name: Symlinked-workspace Git classification by physical location (native)
+        # #833: the classification case reaches a healthy repository and a
+        # malformed-metadata tree through alias directories planted with the
+        # shared directory-link helper — real Windows directory junctions here,
+        # where unprivileged directory symlink creation reproducibly fails
+        # EPERM — so the physical-location Git verdict, the indeterminate
+        # broken-metadata result through the real startup notice path, and the
+        # unresolvable-path control are proven with genuine directory links.
+        # Exactly this title is declared for this file in
+        # .github/windows-test-coverage.json; the file's POSIX signal and
+        # process-group cases keep skipping on win32 and stay in the Linux
+        # full suite.
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^a symlinked workspace is classified by its physical location$"
+          dist-test/tests/entrypoint-non-git-workspace-warning.test.js
       - name: Durable execution artifact mode observations (native Windows)
         # Observe mode bits from real filesystem writes; these are not ACL checks.
         # The scratch wrapper owns artifacts left by the real wave fixtures.
@@ -1231,6 +1341,61 @@ jobs:
           --test-name-pattern="^worktrees \u2014 removal revalidates cleanliness after waiting and preserves ignored data$"
           --test-name-pattern="^worktrees \u2014 removal revalidates cleanliness inside the lease, not before it$"
           dist-test/tests/wave-worktrees.test.js
+      # #833: five more workspace-alias cases, in four steps, now plant their
+      # directory links with the shared directory-link helper — real Windows
+      # junctions here, where unprivileged directory symlink creation
+      # reproducibly fails EPERM, each verified through lstat symlink
+      # identity and exact realpath to its target at creation. Exactly the
+      # titles selected below are declared for each file in
+      # .github/windows-test-coverage.json; every other case in these files
+      # stays in the Linux full suite (or the macOS job), unchanged.
+      - name: Native session cleanup refuses symlinked roots and layout links (native)
+        # The case plants a wave root's alias and an executor layout link
+        # that leaves a real root, so the ownership guard's refusal of a
+        # linked root, the collector's refusal to traverse the linked
+        # executor layout directory, and the removal that drops only the
+        # link itself are proven through genuine Windows directory links.
+        # The file's platform-neutral cleanup-contract cases and its file
+        # link case stay in the Linux full suite.
+        timeout-minutes: 3
+        run: >-
+          node --test
+          --test-name-pattern="^symlinked roots and artifact directories grant no deletion authority$"
+          dist-test/tests/native-session-refs.test.js
+      - name: Job fixture path contract with a junctioned service directory (native)
+        # The path-contract case arms its linked service directory through
+        # the shared helper while its fixture keeps exclusive creation,
+        # pinned receipts, the recorded link text, and identity-checked
+        # disposal, so the refusal of a symlinked service directory before
+        # any mutation is proven natively. The file's real native PTY family
+        # stays in the macOS job and its POSIX-only FIFO leg in the Linux
+        # full suite.
+        timeout-minutes: 3
+        run: >-
+          node --test
+          --test-name-pattern="^the job fixture path contract refuses unsafe service directories before mutation$"
+          dist-test/tests/session-host-native-background-counts.test.js
+      - name: Candidate copy linked source-ancestor and destination refusals (native)
+        # The copier's refusal of a linked intermediate source ancestor
+        # above a real final directory, and of a linked destination root or
+        # ancestor without following it, is proven through genuine Windows
+        # directory links; nothing is staged through either refused link.
+        timeout-minutes: 3
+        run: >-
+          node --test
+          --test-name-pattern="^candidate copy refuses a symlinked intermediate source ancestor above a real final directory$"
+          --test-name-pattern="^candidate copy refuses a linked destination root or ancestor without following it$"
+          dist-test/tests/session-host-native-candidate-copy.test.js
+      - name: removeOwnedScratch rejects a junctioned scratch root (native)
+        # The scratch smoke's rejection of a symlinked owned-scratch root,
+        # with the rejected link and its target both left in place, is
+        # proven through a genuine Windows directory link. The file's other
+        # package and source smoke cases stay in the Linux full suite.
+        timeout-minutes: 3
+        run: >-
+          node --test
+          --test-name-pattern="^removeOwnedScratch rejects non-directory and symlinked roots$"
+          dist-test/tests/session-host-package.test.js
 
   windows-session-host:
     # Read-only caller of the native Windows session-host alpha matrix, so the

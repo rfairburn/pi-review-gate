@@ -19,7 +19,7 @@
 // resolved work; only the final resolved diff becomes landed evidence.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -41,6 +41,7 @@ import { ParentCheckpointLedger } from "../src/execution/parent-checkpoint-ledge
 import { readOperationRecord, writeOperationRecord } from "../src/execution/operation-record";
 import { activeExchangeBaseline, beginAgentRun, createState, ownedReviewCheckpointDescriptors, rememberUserRequest, setReviewWindowBaseline, setReviewWindowCheckpointBaseline, snapshotOfReviewBaseline, type ReviewBaseline, type ReviewGateState, type ReviewWindow, type UnifiedReviewBaseline } from "../src/state";
 import { initExecutorFixtureRepo, initGitRepo, waitFor, waitForAsync } from "./helpers/background-controller-fixtures";
+import { plantDirectoryLink } from "./helpers/directory-link";
 import { disposableAgentDir, testCheckpointScope } from "./checkpoint-scope-helpers";
 
 // #301: raw records live in this disposable agent dir's session namespace.
@@ -1723,7 +1724,7 @@ test("a raw workspace path retargeted during the advance cannot promote composed
   const link = join(base, "workspace");
   await mkdir(realWorkspace, { recursive: true });
   await mkdir(movedWorkspace, { recursive: true });
-  await symlink(realRoot, link);
+  await plantDirectoryLink(realRoot, link);
   // The caller's live source path reaches the workspace through an ancestor
   // symlink; the descriptor binds the canonical directory behind it.
   const sourcePath = join(link, "inner");
@@ -1755,7 +1756,7 @@ test("a raw workspace path retargeted during the advance cannot promote composed
   checkpointModule.advanceRawReviewCheckpoint = async (root, rawDescriptor, paths, id, advanceOptions) => {
     const result = await originalAdvance(root, rawDescriptor, paths, id, advanceOptions);
     await rm(link, { force: true });
-    await symlink(movedRoot, link);
+    await plantDirectoryLink(movedRoot, link);
     return result;
   };
   checkpointModule.releaseReviewCheckpoint = (cwd, released, releaseOptions) => {

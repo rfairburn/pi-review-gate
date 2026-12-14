@@ -29,6 +29,7 @@ import {
   type LandingPlan,
   type LandingPath,
 } from "../src/execution/wave-landing";
+import { plantDirectoryLink } from "./helpers/directory-link";
 
 const execFileAsync = promisify(execFile);
 
@@ -1428,7 +1429,7 @@ test("wave-landing — repeated ancestor segment names with symlinked inner ance
     // Create sub/ as a real directory, but sub/sub/ as a symlink to outside sourceRoot.
     const outsideDir = await mkTmp("pi-wl-outside-");
     await mkdir(join(sourceDir, "sub"), { recursive: true });
-    await symlink(outsideDir, join(sourceDir, "sub", "sub"));
+    await plantDirectoryLink(outsideDir, join(sourceDir, "sub", "sub"));
 
     const plan = await planWaveLanding(capture, integration.finalCommitSha, sourceDir);
 
@@ -1729,7 +1730,7 @@ test("wave-landing — symlink alias to different root is rejected", async () =>
     // Create a symlink that points to the actual source.
     const symlinkDir = await mkTmp("pi-wl-sym-link-");
     const symlinkPath = join(symlinkDir, "alias");
-    await symlink(actualSourceDir, symlinkPath);
+    await plantDirectoryLink(actualSourceDir, symlinkPath);
 
     // Capture through the symlink — the capture root will resolve to the real path.
     const capture = await captureWaveBase({
@@ -2378,7 +2379,7 @@ test("wave-landing — rejects source root replaced by symlink via dev+ino check
     // Rename the real source directory and plant a symlink at the old path.
     const renamedSource = sourceDir + ".renamed";
     await fs.rename(sourceDir, renamedSource);
-    await symlink(fakeDir, sourceDir);
+    await plantDirectoryLink(fakeDir, sourceDir);
 
     // Planning should reject because the dev+ino of the current sourceDir
     // (now a symlink to fakeDir) does not match the captured identity.

@@ -341,19 +341,27 @@ jobs:
           dist-test/tests/session-host-native-codex-owned-composite.test.js
           dist-test/tests/session-host-native-codex-root-item-evidence.test.js
       - name: Codex RPC wire fixtures over authenticated loopback (native Windows)
-        # Issue #833: the thirteen transport-neutral native Codex RPC wire
+        # Issue #833: the fourteen transport-neutral native Codex RPC wire
         # cases run the real client against the real fake backend over the
         # product's already-supported authenticated 127.0.0.1 WebSocket
         # endpoint, where a fresh ephemeral test-only bearer is wired into
         # both sides, because the host refuses an AF_UNIX bind. Each case is
         # selected by its exact anchored title, so this file's two
-        # real-Unix-socket custody cases and its two symlink cases stay
-        # outside this step and remain Linux full-suite evidence; nothing is
-        # skipped, gated, or narrowed in source. The one `\x27` carries the
-        # literal apostrophe of "server's": the manifest contract strips
-        # quote characters from command tokens, so the regex escape keeps the
-        # selector exact without a quote character reaching the parser, and
-        # the anchors still select only that single title.
+        # real-Unix-socket custody cases stay outside this step and remain
+        # Linux full-suite evidence; nothing is skipped, gated, or narrowed
+        # in source. #833: the workspace-comparison case now plants its
+        # workspace alias with the shared directory-link helper — a real
+        # Windows directory junction here, where unprivileged directory
+        # symlink creation reproducibly fails EPERM, verified through lstat
+        # and exact realpath at creation — so the same-directory match
+        # through a genuine Windows link is proven natively and joins this
+        # step; the file's remaining alias-using case keeps its ordinary
+        # directory symlink and stays outside this step. The one `\x27`
+        # carries the literal apostrophe of "server's": the manifest
+        # contract strips quote characters from command tokens, so the
+        # regex escape keeps the selector exact without a quote character
+        # reaching the parser, and the anchors still select only that
+        # single title.
         timeout-minutes: 5
         run: >-
           node --test
@@ -370,6 +378,7 @@ jobs:
           --test-name-pattern="^malformed frames are one protocol anomaly, not a stream of failures$"
           --test-name-pattern="^close\(\) rejects pending requests, stops callbacks, and is idempotent$"
           --test-name-pattern="^an unexpected disconnect reports one closed code$"
+          --test-name-pattern="^the workspace comparison matches only the same existing directory and never scans$"
           dist-test/tests/session-host-native-codex-rpc.test.js
       # Issue 776: class (a) suites whose real-Windows cases no Windows job ran
       # before. Each is classified with its reason in

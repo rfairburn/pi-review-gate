@@ -14,6 +14,7 @@ import test from "node:test";
 import { removeOwnedExecutionRoot, removeOwnedWaveRoot } from "../src/execution/background-group-store";
 import { deleteRecordedNativeSession, deleteRecordedNativeSessions } from "../src/execution/native-session-refs";
 import { MAX_SESSION_HEADER_BYTES } from "../src/session-host/saved-sessions";
+import { plantDirectoryLink } from "./helpers/directory-link";
 
 function headerLine(id: string): string {
   return JSON.stringify({ type: "session", version: 3, id, timestamp: new Date("2026-01-01T00:00:00.000Z").toISOString(), cwd: "/work" });
@@ -247,7 +248,7 @@ test("symlinked roots and artifact directories grant no deletion authority", asy
     sessionFile: foreign,
   });
   const linkedRoot = join(canonicalTmp, `wave-linked-${process.pid}-${Date.now()}`);
-  await symlink(target, linkedRoot);
+  await plantDirectoryLink(target, linkedRoot);
   // A real root whose `executor` layout directory is a link out of the root.
   const realRoot = await mkdtemp(join(tmpdir(), "wave-refs-"));
   const foreignLayout = await mkdtemp(join(tmpdir(), "pi-foreign-layout-"));
@@ -256,7 +257,7 @@ test("symlinked roots and artifact directories grant no deletion authority", asy
     sessionFile: foreign,
   });
   await mkdir(join(realRoot, "artifacts", "task-0"), { recursive: true });
-  await symlink(foreignLayout, join(realRoot, "artifacts", "task-0", "executor"));
+  await plantDirectoryLink(foreignLayout, join(realRoot, "artifacts", "task-0", "executor"));
   try {
     // The existing guard accepts a symlink named like a wave root; the
     // collector must still refuse it, and removal must drop only the link.

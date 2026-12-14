@@ -325,12 +325,20 @@ test("update_file patches content and preserves mode, BOM, line endings, and tra
     const target = join(dir, "notes.txt");
     await writeFile(target, "\uFEFFone\r\ntwo\r\n", "utf8");
     await chmod(target, 0o600);
+    // Windows chmod is advisory: a writable regular file reports 0666 no
+    // matter which owner-writable bits are requested. Pin the mode the host
+    // actually reports before the operation — 0666 on Windows, 0600 on
+    // POSIX. This observes the host's mode bits only; it claims no ACL or
+    // Unix privacy semantics on Windows.
+    const observedMode = (await lstat(target)).mode & 0o777;
+    assert.equal(observedMode, process.platform === "win32" ? 0o666 : 0o600);
 
     const result = await execute(updateEnvelope("notes.txt", "@@ one\n-two\n+TWO\n"), { cwd: dir });
     assert.match(result.content[0].text, /Success\. Updated the following files:\nM notes\.txt/);
     const updated = await readFile(target, "utf8");
     assert.equal(updated, "\uFEFFone\r\nTWO\r\n");
-    assert.equal((await lstat(target)).mode & 0o777, 0o600);
+    // The update must leave the observed mode unchanged.
+    assert.equal((await lstat(target)).mode & 0o777, observedMode);
     assert.equal(result.details.changed, true);
     assert.ok(typeof result.details.finalDiff === "string" && result.details.finalDiff.includes("-two"));
 
@@ -1485,7 +1493,16 @@ test("a directory-cleanup failure is reported without discarding the partial-fai
           assert.match(error.message, /1 earlier operation\(s\) still applied/);
           assert.match(error.message, /Applied: created ok\.txt \(4 bytes\)/);
           assert.match(error.message, /Uncertain effects of the failed operation:/);
-          assert.match(error.message, /directory '.*sub\/dir' could not be removed: rmdir failed \(injected\)/);
+          if (process.platform === "win32") {
+            // Native cleanup names the created directory with host path
+            // separators; match the exact reported failure substring built
+            // from join(dir, "sub", "dir"), with no normalization of the
+            // actual message.
+            const nativeCleanup = `directory '${join(dir, "sub", "dir")}' could not be removed: rmdir failed (injected)`;
+            assert.ok(error.message.includes(nativeCleanup), `expected the host-spelled cleanup failure in: ${error.message}`);
+          } else {
+            assert.match(error.message, /directory '.*sub\/dir' could not be removed: rmdir failed \(injected\)/);
+          }
           return true;
         },
       );

@@ -33,8 +33,21 @@
       "invocations": [{ "job": "ci.yml#windows-launcher", "filter": ["^the base directory anchors Windows relative discovery without rewriting absolute spellings$"] }]
     },
     "tests/apply-patch.test.ts": {
-      "triage": "c",
-      "reason": "Symlink cases skip on win32 (\"symlink permissions vary on Windows\"); the rest is portable (USERPROFILE is fixture plumbing)."
+      "triage": "a",
+      "reason": "Symlink cases skip on win32 (\"symlink permissions vary on Windows\"); the rest is portable (USERPROFILE is fixture plumbing). Only the mode-preservation and directory-cleanup-accounting cases are scheduled natively: the mode case keeps chmod(0600), pins the mode the host actually reports before the update (0666 on Windows, where chmod is advisory for a writable regular file; 0600 on POSIX), and then requires that observed mode to survive the operation unchanged, with no ACL or Unix-privacy claim; the cleanup case matches the injected rmdir failure's exact reported substring, naming the created directory through join(dir, \"sub\", \"dir\") with host separators on Windows while POSIX keeps the slash-path regex. The slash operation path and every applied, failed, and not-attempted accounting assertion are unchanged, and the remaining cases stay in the Linux full suite.",
+      "nativeCases": [
+        "update_file patches content and preserves mode, BOM, line endings, and trailing newlines",
+        "a directory-cleanup failure is reported without discarding the partial-failure accounting"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^update_file patches content and preserves mode, BOM, line endings, and trailing newlines$",
+            "^a directory-cleanup failure is reported without discarding the partial-failure accounting$"
+          ]
+        }
+      ]
     },
     "tests/background-controller-fresh-dispatch-checkpoint-transition.test.ts": {
       "triage": "a",

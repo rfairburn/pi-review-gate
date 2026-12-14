@@ -1659,6 +1659,28 @@ jobs:
           --test-name-pattern="^candidate copy refuses to overwrite an existing destination leaf and preserves it$"
           --test-name-pattern="^candidate copy detects a replaced destination ancestor mid-copy and retains partial output$"
           dist-test/tests/session-host-native-candidate-copy.test.js
+      # #833: two apply-patch cases are proven natively here. The mode
+      # preservation case keeps its chmod(0600), pins the mode the host
+      # actually reports for the regular file before the update (0666 on
+      # Windows, where chmod is advisory for a writable file; 0600 on
+      # POSIX), and then requires the update to leave that observed mode
+      # unchanged; no ACL or Unix-privacy claim is made. The directory-
+      # cleanup case matches the injected rmdir failure's exact reported
+      # substring: on Windows the created directory is named with host
+      # separators through join(dir, "sub", "dir"), while POSIX keeps the
+      # slash-path regex. The slash operation path and every applied,
+      # failed, and not-attempted accounting assertion are unchanged, and
+      # neither case adds a skip. Only these two titles are scheduled,
+      # exactly as declared for this file in
+      # .github/windows-test-coverage.json; the rest of the file stays in
+      # the Linux full suite.
+      - name: Windows apply-patch mode preservation and directory-cleanup path (Node 24)
+        timeout-minutes: 3
+        run: >-
+          node --test
+          --test-name-pattern="^update_file patches content and preserves mode, BOM, line endings, and trailing newlines$"
+          --test-name-pattern="^a directory-cleanup failure is reported without discarding the partial-failure accounting$"
+          dist-test/tests/apply-patch.test.js
       - name: removeOwnedScratch rejects a junctioned scratch root (native)
         # The scratch smoke's rejection of a symlinked owned-scratch root,
         # with the rejected link and its target both left in place, is

@@ -15,6 +15,17 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.393]
+
+- Support POSIX umask `0002` on ordinary Claude installation and inbox paths. On Linux, macOS, and Windows, offer to repair private session-host storage before loading the sidebar or restoring sessions.
+
+- Clone a Git repository into a new or empty workspace from New Session on
+  desktop or Android, or through SessionSpawn in Pi, Claude Code and Codex.
+  The selected host uses its own Git access and opens the checkout at its
+  root. You can choose an initial branch or tag.
+  In the terminal, choose **Use existing directory**, **Create directory**,
+  or **Clone Git repository** under **Workspace**.
+
 ## [0.1.0-dev.392]
 
 - Show `input none` when ordinary chat dismisses the earlier async questions

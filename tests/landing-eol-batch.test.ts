@@ -9,13 +9,13 @@
 
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  mkdirSync, mkdtempSync, existsSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync,
+  appendFileSync, mkdirSync, mkdtempSync, existsSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import {
   createLandingEolBatch,
   type CheckoutEolConfig,
@@ -64,6 +64,15 @@ function writeAll(root: string, files: Record<string, string | Buffer>): string[
 }
 
 const raw = (text: string): Buffer => Buffer.from(text, "utf8");
+
+/** The same host path spelled the way Git itself accepts on every platform:
+ *  only the host separator is rewritten, so a literal POSIX backslash inside
+ *  a name stays the ordinary character it is and names the same file. */
+const toGitPath = (path: string): string => (sep === "\\" ? path.replace(/\\/g, "/") : path);
+
+/** One path as a single-quoted POSIX shell word: no shell expansion reaches
+ *  it, and an embedded quote closes the word, escapes, and reopens it. */
+const shQuote = (path: string): string => `'${path.replace(/'/g, "'\\''")}'`;
 
 /** A blob id, computed here rather than by Git: hashing is not conversion. */
 const blobOid = (bytes: Buffer): string =>
@@ -1075,12 +1084,19 @@ test("the source repository is never written, even with tracing and fsmonitor", 
   const staged = storedOids(src.root, ["a.txt"]).get("a.txt")!;
   const marker = join(tempDir(t, "fsmon"), "fsmonitor-ran");
   const hook = join(tempDir(t, "fsmon"), "fsmonitor.sh");
-  writeFileSync(hook, `#!/bin/sh\ntouch ${marker}\nexit 0\n`, { mode: 0o755 });
+  // Git for Windows runs this hook through its own sh, where a raw backslash
+  // target is eaten as an escape: spell the touch target with Git slashes and
+  // single-quote it, so no shell expansion reaches the path and the marker
+  // lands — or provably does not — on every host.
+  writeFileSync(hook, `#!/bin/sh\ntouch ${shQuote(toGitPath(marker))}\nexit 0\n`, { mode: 0o755 });
   git(src.root, ["config", "core.fsmonitor", hook]);
   git(src.root, ["config", "core.untrackedCache", "true"]);
   const globalConfig = join(tempDir(t, "fsmon"), "global-config");
-  writeFileSync(globalConfig, `[trace2]\n\teventTarget = parent\n\teventBasename = ${src.root}/.git/configured-trace2`
-    + `\n\tperfTarget = parent\n\tperfBasename = ${src.root}/.git/configured-trace2-perf\n`);
+  // Git for Windows parses this config itself, where the host's backslash
+  // spelling of the same target does not survive: Git slash naming names the
+  // identical file on every host, and nothing about Git's own output changes.
+  writeFileSync(globalConfig, `[trace2]\n\teventTarget = parent\n\teventBasename = ${toGitPath(src.root)}/.git/configured-trace2`
+    + `\n\tperfTarget = parent\n\tperfBasename = ${toGitPath(src.root)}/.git/configured-trace2-perf\n`);
   const traced = ["GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_ATTR_TRACE"];
   const previous = [process.env.GIT_CONFIG_GLOBAL, process.env.GIT_CONFIG_PARAMETERS];
   for (const key of traced) process.env[key] = key === "GIT_ATTR_TRACE" ? "1" : join(src.root, ".git", `${key.toLowerCase()}.log`);
@@ -1160,15 +1176,48 @@ test("an unusable source root declines instead of throwing, even with input pend
 });
 
 /**
- * Put a recording `git` ahead of the real one on `PATH`, so a test can see how many
- * processes the helper spawned and how large each argument vector was. `delayOn`
- * holds a matching command open, so disposal can start while it is still in flight,
- * and `beforeEol` runs a command just before a matching one is exec'd.
+ * Record the helper's `git` spawns so a test can see how many processes the
+ * helper spawned and how large each argument vector was. `delayOn` holds a
+ * matching command open, so disposal can start while it is still in flight,
+ * and `beforeEol` (POSIX shim) or `beforeEolSync` (Windows seam) changes the
+ * fixture just before a matching stage probe runs.
+ *
+ * On POSIX the recorder is the original shell shim: a recording `git` script
+ * ahead of the real one on `PATH`. Windows has no `which` or `/bin/sh` to
+ * build that script from, so the same recording is taken by a scoped,
+ * Git-only replacement of the `spawn` property on the shared CommonJS
+ * `node:child_process` module object, which the batch reads afresh on every
+ * call: non-Git spawns pass through untouched, every Git command line is
+ * logged in the shim's own byte-count format, the typed callback mutates the
+ * fixture synchronously in the probe's real cwd before the exact stage probe
+ * is delegated unchanged, a delayed command is forwarded after its sleep by
+ * a real host Node child that runs the real Git on inherited stdio and exits
+ * with its status, and `stop` (also armed as a teardown) restores the
+ * original property and then proves the seam did its work: every command the
+ * delay matched produced a real child that spawned and closed without a
+ * spawn error, and every matching stage probe ran the typed callback to
+ * completion — so a lost child or a failed mutation cannot hide inside the
+ * probe refusal it would cause.
  */
-function instrumentGit(t: TestContext, options: { delayOn?: string; delayMs?: number; beforeEol?: string } = {}):
-  { log: string; stop: () => void } {
+function instrumentGit(t: TestContext, options: {
+  delayOn?: string;
+  delayMs?: number;
+  /** POSIX shim: a shell fragment run just before a matching probe is exec'd. */
+  beforeEol?: string;
+  /** Windows seam: the same mutation typed, run in the probe's real cwd; a
+   *  throw fails that probe instead of running Git, like the shim's `|| exit 1`.
+   *  `stop` proves it was invoked and completed for every matching probe, so a
+   *  failed mutation cannot disappear into the expected refusal. */
+  beforeEolSync?: (cwd: string) => void;
+} = {}): { log: string; stop: () => void } {
   const dir = tempDir(t, "gitshim");
   const log = join(dir, "calls.log");
+  return process.platform === "win32" ? spawnSeam(t, dir, log, options) : shellShim(dir, log, options);
+}
+
+/** The original POSIX recorder: a recording `git` script ahead of the real one. */
+function shellShim(dir: string, log: string,
+  options: { delayOn?: string; delayMs?: number; beforeEol?: string }): { log: string; stop: () => void } {
   const real = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
   assert.ok(real !== "", "no git on PATH to wrap");
   const delay = options.delayOn === undefined ? ""
@@ -1179,6 +1228,111 @@ function instrumentGit(t: TestContext, options: { delayOn?: string; delayMs?: nu
   const previous = process.env.PATH;
   process.env.PATH = `${dir}:${previous}`;
   return { log, stop: () => { process.env.PATH = previous; } };
+}
+
+/** A `spawn` reference loose enough to forward any caller's argument shape. */
+type LooseSpawn = (command: unknown, ...rest: unknown[]) => ChildProcess;
+
+/** True when `tokens` appears in `args` as one exact, contiguous run of argv
+ *  tokens. A substring match is not enough: a path may legitimately contain
+ *  the words of a command line, and then the fixture mutation or the delay
+ *  would fire around a probe that was never meant. */
+const hasTokenRun = (args: readonly string[], tokens: readonly string[]): boolean =>
+  args.some((token, index) => token === tokens[0] && tokens.every((want, offset) => args[index + offset] === want));
+
+/** The stage probe's identifying argv run, matched token-exact. */
+const STAGE_PROBE_TOKENS = ["ls-files", "-s", "-z", "--eol"];
+
+/**
+ * The Windows recorder: a scoped replacement of the `spawn` property on the
+ * CommonJS `node:child_process` module object the batch reads on every call,
+ * so only the batch's Git children are seen and `spawnSync` — every fixture's
+ * own Git calls — is untouched.
+ */
+function spawnSeam(t: TestContext, dir: string, log: string,
+  options: { delayOn?: string; delayMs?: number; beforeEolSync?: (cwd: string) => void }): { log: string; stop: () => void } {
+  // A delayed command is forwarded by a real host Node child: it sleeps, then
+  // runs the real command on this process's inherited stdio and exits with its
+  // status, so the batch's own close and kill evidence stays actual.
+  const delayScript = join(dir, "delayed-git.cjs");
+  writeFileSync(delayScript, `
+const [ms, command, ...args] = process.argv.slice(2);
+const { spawn } = require("node:child_process");
+setTimeout(() => {
+  const child = spawn(command, args, { stdio: "inherit", windowsHide: true });
+  child.once("error", () => { process.exitCode = 1; });
+  child.once("exit", (code, signal) => {
+    if (signal !== null) {
+      try { process.kill(process.pid, signal); } catch { process.exitCode = 1; }
+      return;
+    }
+    process.exitCode = code ?? 1;
+  });
+}, Number(ms));
+`);
+  const childProcess = require("node:child_process") as { spawn: typeof import("node:child_process").spawn };
+  const original = childProcess.spawn as unknown as LooseSpawn;
+  const isGit = (command: unknown): command is string =>
+    typeof command === "string" && ["git", "git.exe"].includes(basename(command).toLowerCase());
+  // What each control was asked to touch versus what actually happened:
+  // `stop` proves the two agree once the original spawn is restored, so a
+  // delayed child that never spawned or never closed, or a mutation callback
+  // that was skipped or threw, fails the test instead of hiding inside the
+  // probe refusal it caused.
+  const stageProbe = { matched: 0, invoked: 0, completed: 0 };
+  const delayedChildren: { spawned: boolean; closed: boolean; spawnFailed: boolean }[] = [];
+  const seam: LooseSpawn = (command, ...rest) => {
+    if (!isGit(command)) return original(command, ...rest);
+    const [second, third] = rest;
+    const args: readonly string[] = Array.isArray(second) ? second as readonly string[] : [];
+    const childOptions = Array.isArray(second) ? third : second;
+    const joined = args.join(" ");
+    appendFileSync(log, `${args.reduce((bytes, arg) => bytes + Buffer.byteLength(arg, "utf8") + 1, 0)}|${joined}\n`);
+    if (options.beforeEolSync !== undefined && hasTokenRun(args, STAGE_PROBE_TOKENS)) {
+      stageProbe.matched += 1;
+      const cwd = (childOptions as { cwd?: string } | undefined)?.cwd;
+      assert.ok(typeof cwd === "string" && cwd !== "",
+        "a matching stage probe reached the seam without the cwd it runs in");
+      stageProbe.invoked += 1;
+      options.beforeEolSync(cwd);
+      stageProbe.completed += 1;
+    }
+    if (options.delayOn !== undefined && hasTokenRun(args, options.delayOn.split(" "))) {
+      const child = original(process.execPath, [delayScript, String(options.delayMs ?? 1000), command, ...args], childOptions);
+      const observed = { spawned: false, closed: false, spawnFailed: false };
+      delayedChildren.push(observed);
+      child.once("spawn", () => { observed.spawned = true; });
+      child.once("close", () => { observed.closed = true; });
+      child.once("error", () => { if (!observed.spawned) observed.spawnFailed = true; });
+      return child;
+    }
+    return original(command, args, childOptions);
+  };
+  childProcess.spawn = seam as unknown as typeof childProcess.spawn;
+  let stopped = false;
+  const stop = (): void => {
+    if (stopped) return;
+    stopped = true;
+    childProcess.spawn = original as unknown as typeof childProcess.spawn;
+    if (options.beforeEolSync !== undefined) {
+      assert.ok(stageProbe.matched > 0, "the typed mutation never matched a stage probe");
+      assert.equal(stageProbe.invoked, stageProbe.matched,
+        "a matching stage probe reached the seam without running the typed mutation");
+      assert.equal(stageProbe.completed, stageProbe.matched,
+        "the typed mutation failed, and its probe's refusal cannot be told from the expected decline");
+    }
+    if (options.delayOn !== undefined) {
+      assert.ok(delayedChildren.length > 0, "the requested delay never matched a probe");
+      assert.ok(delayedChildren.every((child) => !child.spawnFailed),
+        "a delayed command failed to spawn its host child");
+      assert.ok(delayedChildren.every((child) => child.spawned),
+        "a delayed command produced no actual child spawn");
+      assert.ok(delayedChildren.every((child) => child.closed),
+        "a delayed child never closed before the original spawn was restored");
+    }
+  };
+  t.after(stop);
+  return { log, stop };
 }
 
 const stageProbeSizes = (log: string): number[] => readFileSync(log, "utf8").split("\n")
@@ -1192,7 +1346,19 @@ test("an attribute change between Git probes cannot authorize conversion", async
     if (staged) rmSync(join(src.root, ".gitattributes"));
     const change = staged ? `git update-index --cacheinfo 100644,${oid},.gitattributes`
       : `printf '%s\\n' '${rule}' > .gitattributes`;
-    const shim = instrumentGit(t, { beforeEol: `case "$*" in *'ls-files -s -z --eol'*) ${change} || exit 1 ;; esac\n` });
+    // The same mutation as a typed callback for the Windows seam: worktree or
+    // index state is written synchronously in the probe's real cwd, and a
+    // failure throws so the probe fails without ever running Git.
+    const mutate = staged
+      ? (cwd: string): void => {
+          assert.equal(git(cwd, ["update-index", "--cacheinfo", `100644,${oid},.gitattributes`]).code, 0,
+            "the fixture's index mutation ran");
+        }
+      : (cwd: string): void => { writeFileSync(join(cwd, ".gitattributes"), `${rule}\n`); };
+    const shim = instrumentGit(t, {
+      beforeEol: `case "$*" in *'ls-files -s -z --eol'*) ${change} || exit 1 ;; esac\n`,
+      beforeEolSync: mutate,
+    });
     try {
       const { canonicalOid, reason } = await cleanOne(openBatch(t, src), "file.txt", CONTENT.crlf);
       assert.equal(canonicalOid, null);

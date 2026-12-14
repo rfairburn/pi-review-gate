@@ -1354,6 +1354,34 @@ jobs:
           --test-name-pattern="^listFiles inventories the tree at a revision with sizes$"
           --test-name-pattern="^search finds historical tracked content with literal and regex modes$"
           dist-test/tests/git-read.test.js
+      # #833: three batched line-ending probe cases run natively on this
+      # Windows runner. The never-written case proves the batch's read-only
+      # guarantees under real trace2 and fsmonitor fixture configuration,
+      # whose trace2 basenames and hook touch target use Git slash spelling
+      # so Git for Windows and its own sh read the same fixture paths the
+      # snapshot guards; nothing about Git's own output changed. The
+      # probe-ordering case changes the worktree or index through the
+      # Windows-only scoped child_process.spawn seam (Git only, logged in
+      # the shim's byte format, restored on stop and teardown) synchronously
+      # before the exact `ls-files -s -z --eol` probe and then delegates the
+      # unchanged real Git, and the shutdown case proves disposal kills and
+      # settles a real delayed host Node child — which forwards to real Git
+      # after its sleep on inherited stdio — before any scratch init. The
+      # POSIX PATH shim, both cases' timings, argv, ordering, and every
+      # assertion are unchanged. The deeply nested chunking case is not
+      # scheduled here: it now reaches Git, where Git for Windows warns
+      # Filename too long on its 100-level fixture, a separately deferred
+      # issue. Exactly these three titles are declared for this file in
+      # .github/windows-test-coverage.json; the rest of the file stays in
+      # the Linux full suite.
+      - name: Windows batched EOL probe ordering, shutdown, and trace config (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^the source repository is never written, even with tracing and fsmonitor$"
+          --test-name-pattern="^an attribute change between Git probes cannot authorize conversion$"
+          --test-name-pattern="^closing during the first scratch initialization spawns nothing after$"
+          dist-test/tests/landing-eol-batch.test.js
       # #833: the worktree registration fixture compares the exact path fields
       # real Git for Windows records in the repository's shared worktree
       # administration (`worktree list --porcelain -z`, raw latin1 byte keys)

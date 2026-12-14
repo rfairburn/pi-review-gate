@@ -17,6 +17,16 @@ import {
 } from "../src/session-host/profiles";
 import { PI_AGENT_DIR_ENV, piAgentDir } from "../src/config-path";
 
+/**
+ * Link type for the directory aliases these fixtures create on purpose. On
+ * win32 a real directory symlink needs a creation privilege the host account
+ * may lack, while a real NTFS junction needs none and is what the canonical
+ * resolution and containment checks below must see natively; POSIX keeps the
+ * real directory symlink (the type is ignored there). Only the absolute real
+ * directory targets below opt in — file links keep the platform default.
+ */
+const directoryLinkType: "junction" | "dir" = process.platform === "win32" ? "junction" : "dir";
+
 /** Unique synthetic test root inside this worker tree, with Unicode and spaces. */
 function makeTestRoot(label: string): string {
   // Realpath so expectations match canonical prepared paths on macOS (/var -> /private/var).
@@ -213,7 +223,7 @@ test("NativeAgentRegistry admits simultaneous children against one untouched nat
     const nondefault = join(root, "nondefault-agent");
     mkdirSync(nondefault);
     writeConfig(nondefault, enabledConfig());
-    symlinkSync(nondefault, join(root, "nondefault-link"));
+    symlinkSync(nondefault, join(root, "nondefault-link"), directoryLinkType);
     const custom = new NativeAgentRegistry({ env: { HOME: home, [PI_AGENT_DIR_ENV]: join(root, "nondefault-link") } });
     const customWorkspace = custom.prepare({ workspace: join(root, "nondefault-link") });
     assert.equal(customWorkspace.workspace, realpathSync(nondefault));
@@ -614,7 +624,7 @@ test("workspace acceptance: tilde expansion, relative paths, and canonical direc
 
     // A symlinked workspace canonicalizes to its real directory.
     const link = join(root, "workspace-link");
-    symlinkSync(workspace, link, "dir");
+    symlinkSync(workspace, link, directoryLinkType);
     const viaSymlink = registry.prepare({ workspace: link, profile });
     assert.equal(viaSymlink.workspace, resolve(workspace));
     viaSymlink.release();
@@ -887,7 +897,7 @@ test("state roots are resolved through symlinks before anything is created", () 
     // A symlinked state root outside the workspace is accepted and canonicalizes.
     const realState = join(root, "real-state");
     mkdirSync(realState);
-    symlinkSync(realState, join(root, "out-of-tree-state"), "dir");
+    symlinkSync(realState, join(root, "out-of-tree-state"), directoryLinkType);
     const prepared = registry.prepare({ workspace });
     assert.ok(prepared.agentDir.startsWith(join(realState, "profiles", "session-host-")));
     assert.ok(statSync(prepared.agentDir).isDirectory());
@@ -897,7 +907,7 @@ test("state roots are resolved through symlinks before anything is created", () 
     // is created inside the workspace.
     const innerState = join(workspace, "inner-state");
     mkdirSync(innerState);
-    symlinkSync(innerState, join(root, "in-workspace-state"), "dir");
+    symlinkSync(innerState, join(root, "in-workspace-state"), directoryLinkType);
     const beforeWorkspace = snapshotTree(workspace);
     const inWorkspaceRegistry = new ProfileRegistry({ stateRoot: join(root, "in-workspace-state") });
     expectError(
@@ -1331,7 +1341,7 @@ test("resolveWorkspaceDirectory creation keeps the shared tilde, relative, and s
     const real = join(root, "real");
     mkdirSync(real);
     const link = join(root, "link");
-    symlinkSync(real, link, "dir");
+    symlinkSync(real, link, directoryLinkType);
     assert.equal(resolveWorkspaceDirectory(join(link, "inside"), "workspace", { createWorkspace: true }), realpathSync(join(real, "inside")));
   } finally {
     if (priorHome === undefined) delete process.env.HOME;

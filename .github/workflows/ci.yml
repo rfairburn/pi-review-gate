@@ -901,6 +901,33 @@ jobs:
           --test-name-pattern="native Windows wave"
           --test-name-pattern="^wave-landing \u2014 mode change action$"
           dist-test/tests/wave-landing.test.js
+      # #833: the worker mode cases stage the executable bit with real
+      # `git update-index --chmod=+x -- app.js` on Windows (POSIX keeps chmod)
+      # and prove a stage-zero 100644 -> 100755 change over the captured blob,
+      # the same candidate tree blob, and the exact mode-only review patch.
+      # This is the Git mode, not a Windows file permission. These exact titles
+      # are the invocation declared for this file in
+      # .github/windows-test-coverage.json.
+      - name: Windows wave-commits Git executable-mode candidates (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^wave-commits \u2014 mode changes are captured$"
+          --test-name-pattern="^wave-commits \u2014 buildCandidateReviewPatch captures mode-only changes$"
+          dist-test/tests/wave-commits.test.js
+      # #833: the source stages script.sh's executable bit with real
+      # `git update-index --chmod=+x` after `git add` on Windows, and capture
+      # keeps 100755 over the identical staged blob. This step repeats this
+      # file's two native case patterns beside the new exact title, the third
+      # invocation declared for this file in .github/windows-test-coverage.json.
+      - name: Windows wave-repository Git executable-mode capture (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="native Windows wave"
+          --test-name-pattern="^capture \u2014 the capture record keeps the plain-writeFile default mode under the process umask$"
+          --test-name-pattern="^capture \u2014 executable mode is preserved$"
+          dist-test/tests/wave-repository.test.js
       # #833: the symlinked inner-ancestor conflict, the alias-to-a-different-root
       # rejection, and the rename-and-symlink dev+ino source-root identity refusal
       # now plant their absolute real-directory targets with the shared

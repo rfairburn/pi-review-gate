@@ -2369,6 +2369,23 @@
       "triage": "c",
       "reason": "POSIX mode, 0700 or symlink cases skip on win32 (often together with getuid() === 0)."
     },
+    "tests/wave-commits.test.ts": {
+      "triage": "a",
+      "reason": "The two worker mode cases stage the executable bit with real git update-index --chmod=+x -- app.js on win32 (POSIX keeps the real chmod), since Windows worktree stat carries no executable bit. They assert the exact stage-zero 100644 -> 100755 change over the captured blob, the same candidate tree blob, and the exact mode-only review patch. This proves the Git mode, not Windows file permissions. The rest of the file stays in the Linux full suite.",
+      "nativeCases": [
+        "wave-commits — mode changes are captured",
+        "wave-commits — buildCandidateReviewPatch captures mode-only changes"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^wave-commits \\u2014 mode changes are captured$",
+            "^wave-commits \\u2014 buildCandidateReviewPatch captures mode-only changes$"
+          ]
+        }
+      ]
+    },
     "tests/wave-inventory-overflow.test.ts": {
       "triage": "b",
       "reason": "The Windows branch only leaves out POSIX symlink, mode or binary fixtures; the remaining assertions are platform-neutral."
@@ -2406,7 +2423,7 @@
     },
     "tests/wave-repository.test.ts": {
       "triage": "a",
-      "reason": "Native Windows cases: the mode-noise capture at L218 (skip !== win32) selected by the private wave name filter, and the capture-record default-mode case, whose child sets a real process umask and which on native Windows compares the published record and wave root against independent plain writeFile and mkdtemp observations on the same volume rather than numeric Unix umask semantics; both titles are selected by the exact filters below. The artifactDir-alias rejection and the symlinked-ancestor capture refusal now plant their absolute real-directory targets with the same directory-link helper, a real junction on win32 where unprivileged directory symlink creation reproducibly fails EPERM and verified through lstat and exact realpath, and run natively in a dedicated step declared as the second invocation, whose filter also repeats the two existing native case patterns so every required native case stays inside each declared filter.",
+      "reason": "Native Windows cases: the mode-noise capture at L218 (skip !== win32) selected by the private wave name filter, and the capture-record default-mode case, whose child sets a real process umask and which on native Windows compares the published record and wave root against independent plain writeFile and mkdtemp observations on the same volume rather than numeric Unix umask semantics; both titles are selected by the exact filters below. The artifactDir-alias rejection and the symlinked-ancestor capture refusal now plant their absolute real-directory targets with the same directory-link helper, a real junction on win32 where unprivileged directory symlink creation reproducibly fails EPERM and verified through lstat and exact realpath, and run natively in a dedicated step declared as the second invocation, whose filter also repeats the two existing native case patterns so every required native case stays inside each declared filter. The executable-mode capture stages script.sh with real git update-index --chmod=+x after git add on win32 (POSIX keeps the real chmod) and asserts the exact stage-zero 100644 -> 100755 change and the identical captured blob, the Git mode rather than Windows file permissions; it runs in a scratch-wrapped step declared as the third invocation, which repeats both native case patterns.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
@@ -2422,6 +2439,14 @@
             "^capture \\u2014 the capture record keeps the plain-writeFile default mode under the process umask$",
             "^capture \\u2014 rejects artifactDir symlink pointing inside source tree$",
             "^capture \\u2014 rejects symlinked ancestor directory before reading file bytes$"
+          ]
+        },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "native Windows wave",
+            "^capture \\u2014 the capture record keeps the plain-writeFile default mode under the process umask$",
+            "^capture \\u2014 executable mode is preserved$"
           ]
         }
       ],

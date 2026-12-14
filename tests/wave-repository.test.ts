@@ -518,6 +518,17 @@ test("capture — executable mode is preserved", async () => {
     // Make it executable.
     await chmod(join(dir, "script.sh"), 0o755);
     await git(["add", "."], dir);
+    const stage = async () => (await git(["ls-files", "--stage", "--", "script.sh"], dir)).trim();
+    const staged = /^(100644|100755) ([0-9a-f]{40}) 0\tscript\.sh$/.exec(await stage());
+    assert.ok(staged, "script.sh should be staged at stage zero");
+    if (process.platform === "win32") {
+      // Git mode only: Windows stat carries no executable bit, so the index
+      // keeps 100644 until Git stages the bit itself.
+      assert.equal(staged[1], "100644");
+      await git(["update-index", "--chmod=+x", "--", "script.sh"], dir);
+    }
+    const oid = staged[2];
+    assert.equal(await stage(), `100755 ${oid} 0\tscript.sh`);
     await git(["commit", "--quiet", "-m", "init"], dir);
 
     const result = await captureWaveBase({
@@ -529,6 +540,7 @@ test("capture — executable mode is preserved", async () => {
     const fileEntry = result.entries.find((e) => e.path === "script.sh");
     assert.ok(fileEntry, "script.sh should be in entries");
     assert.equal(fileEntry.mode, "100755", "executable file should have mode 100755");
+    assert.equal(fileEntry.blobId, oid, "capture keeps the staged blob");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

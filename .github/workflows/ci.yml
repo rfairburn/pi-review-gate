@@ -1304,6 +1304,47 @@ jobs:
           --test-name-pattern="^a pinned scheduled execute entry runs even when the global execute route is empty$"
           --test-name-pattern="^a pinned group\x27s derived config carries only the pin in its role route$"
           dist-test/tests/scheduled-runtime.test.js
+      # #833: the native event-sink landing fixture launches its run-as-binary
+      # JSONL child through the host Node executable on Windows, where a
+      # shebang'd script is not an executable, while POSIX keeps the unchanged
+      # direct shebang exec. A real child therefore genuinely lands in the
+      # worker checkout here, and the real controller's one-shot delivery to a
+      # native owner sink runs natively: the landed completion reaches the sink
+      # exactly once with its identity and never the generic notify, and a
+      # throwing or rejecting sink leaves the genuine landing landed with one
+      # delivery attempt and one diagnostic. The scratch wrapper owns the run's
+      # temporary roots and removes only those. Exactly these two titles are
+      # declared for this file in .github/windows-test-coverage.json; the rest
+      # of the file stays in the Linux full suite.
+      - name: Native event-sink landings through the host Node executor (native)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^a real landed completion reaches the native sink once, with identity, and never the generic notify$"
+          --test-name-pattern="^a throwing or rejecting sink leaves the landed outcome landed, is not retried, and reports one diagnostic$"
+          dist-test/tests/managed-native-event-sink.test.js
+      # #833: the one-shot fixtures launch their JSONL executors through the
+      # host Node executable, because Windows cannot run a `.cjs` script as a
+      # binary, so a scheduled start reaches a real stdin child natively: the
+      # dispatch record fires at that delivery and consumes the one-shot entry,
+      # a recurring sibling never does, an unknown worker pin still refuses
+      # before any delivery, and a continuation and an added task never
+      # re-consume a manually re-armed entry. Each case now awaits the
+      # controller shutdown that settles the real child before its fixture
+      # root is removed, instead of detaching it. POSIX keeps the direct
+      # shebang launch, the failing child's non-zero exit, and every existing
+      # deadline and assertion. Exactly these three titles are declared for
+      # this file in .github/windows-test-coverage.json; the rest of the file
+      # stays in the Linux full suite. Match the first title's apostrophe with
+      # \x27 for the manifest parser.
+      - name: One-shot scheduled dispatch through the host Node executor (native)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^a scheduled group\x27s actual dispatch record consumes its one-shot entry; recurring entries never do$"
+          --test-name-pattern="^a pre-start failure never consumes the one-shot entry$"
+          --test-name-pattern="^a continuation of an already-started scheduled execution never re-consumes a manually re-armed entry$"
+          dist-test/tests/one-shot-scheduled-tasks.test.js
       - name: Session-host launch resolver (native)
         # Native drive/PATHEXT resolution through the session-host launch path.
         timeout-minutes: 8

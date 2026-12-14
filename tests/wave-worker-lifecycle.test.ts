@@ -854,12 +854,24 @@ test("lifecycle: mode-only candidate is reviewed", async () => {
     const artifactDir = join(capture.waveRoot, "artifacts", "task-mode");
     await mkdir(artifactDir, { recursive: true });
 
-    // Executor that changes file mode only.
+    // Executor that changes file mode only. Windows worktree stat carries no
+    // executable bit, so the worker's own Git stages the mode through the
+    // index (`update-index --chmod=+x`, checked status); POSIX keeps the real
+    // filesystem chmod, and both must yield the same real mode-only candidate.
     const command = join(root, "mode-executor.cjs");
     await writeFile(command, [
       "const fs = require('node:fs');",
       "const path = require('node:path');",
-      "fs.chmodSync(path.join(process.cwd(), 'app.js'), 0o755);",
+      "const { spawnSync } = require('node:child_process');",
+      "if (process.platform === 'win32') {",
+      "  const staged = spawnSync('git', ['update-index', '--chmod=+x', '--', 'app.js'], { cwd: process.cwd(), encoding: 'utf8' });",
+      "  if (staged.status !== 0) {",
+      "    console.error('git update-index --chmod=+x failed: status=' + staged.status + ' ' + (staged.stderr || String(staged.error)));",
+      "    process.exit(1);",
+      "  }",
+      "} else {",
+      "  fs.chmodSync(path.join(process.cwd(), 'app.js'), 0o755);",
+      "}",
       "console.log(JSON.stringify({ type: 'session', sessionId: 'mode-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'Made executable.' }));",
     ].join("\n"), "utf8");
@@ -880,6 +892,18 @@ test("lifecycle: mode-only candidate is reviewed", async () => {
     assert.equal(result.status, "accepted", `expected accepted, got ${result.status}`);
     assert.equal(result.reviewCycles.length, 1, "should have one review cycle");
     assert.equal(result.reviewCycles[0].verdict, "pass");
+
+    // The candidate is a real mode-only tree change: the base pins app.js at
+    // 100644, the accepted commit at 100755, over the identical blob — the
+    // file content never changed.
+    const baseEntry = await gitInRepo(["ls-tree", capture.baseCommit, "app.js"], capture.repositoryPath);
+    const baseMatch = /^100644 blob ([0-9a-f]{40})\tapp\.js$/.exec(baseEntry);
+    assert.ok(baseMatch, `base tree should pin app.js at 100644, got ${baseEntry}`);
+    assert.ok(result.acceptedCommitSha, "an accepted result carries its commit");
+    const acceptedEntry = await gitInRepo(["ls-tree", result.acceptedCommitSha, "app.js"], capture.repositoryPath);
+    const acceptedMatch = /^100755 blob ([0-9a-f]{40})\tapp\.js$/.exec(acceptedEntry);
+    assert.ok(acceptedMatch, `accepted tree should pin app.js at 100755, got ${acceptedEntry}`);
+    assert.equal(acceptedMatch![1], baseMatch![1], "the mode-only candidate must preserve the exact blob bytes");
 
     await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
   } finally {
@@ -1080,17 +1104,20 @@ test("lifecycle: no reviewers configured returns completed_unreviewed", async ()
 
 test("lifecycle: cancelled via abort signal", async () => {
   const root = await mkTmp("pi-wwl-cancel-");
+  let abortTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     const { capture } = await setupCapture(root);
     const worker = await createWorkerWorktree(capture, "task-cancel");
     const artifactDir = join(capture.waveRoot, "artifacts", "task-cancel");
     await mkdir(artifactDir, { recursive: true });
 
-    // Slow executor to give time for abort.
+    // Slow executor to give time for abort: the session line lands on real
+    // stdout immediately so the run-as-binary adapter reports executing
+    // progress, while the assistant turn stays pending far past the abort.
     const command = join(root, "cancel-executor.cjs");
     await writeFile(command, [
+      "console.log(JSON.stringify({ type: 'session', sessionId: 'cancel-session' }));",
       "setTimeout(() => {",
-      "  console.log(JSON.stringify({ type: 'session', sessionId: 'cancel-session' }));",
       "  console.log(JSON.stringify({ type: 'assistant', text: 'done' }));",
       "}, 60000);",
     ].join("\n"), "utf8");
@@ -1098,8 +1125,14 @@ test("lifecycle: cancelled via abort signal", async () => {
 
     const config = buildPassingReviewerConfig(command);
 
+    // Arm the abort exactly once, and only on the real run-as-binary stdout
+    // progress the adapter forwards through the lifecycle (phase executing,
+    // message "binary executor running"). A fixed timer started from the test
+    // body can fire during createWorkspaceSnapshot before the executor
+    // starts — the early-abort fail-closed path, not the cancellation of a
+    // running executor this case must prove.
     const controller = new AbortController();
-    setTimeout(() => controller.abort(), 100);
+    let executorReadinessObserved = false;
 
     const result = await runWaveWorkerLifecycle({
       sourceRoot: capture.discovery.captureRoot,
@@ -1110,12 +1143,23 @@ test("lifecycle: cancelled via abort signal", async () => {
       artifactDir,
       config,
       signal: controller.signal,
+      onUpdate: (update) => {
+        if (!executorReadinessObserved
+          && update.phase === "executing"
+          && update.message === "binary executor running") {
+          executorReadinessObserved = true;
+          abortTimer = setTimeout(() => controller.abort(), 100);
+        }
+      },
     });
 
     assert.equal(result.status, "cancelled", `expected cancelled, got ${result.status}`);
+    assert.ok(executorReadinessObserved,
+      "the abort must arm on forwarded run-as-binary stdout progress, not before the executor started");
 
     await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
   } finally {
+    if (abortTimer !== undefined) clearTimeout(abortTimer);
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -1770,7 +1814,10 @@ test("lifecycle: reviewer receives the executor's isolated path mapping", async 
 
     const { command } = await createFakeExecutor(root, "absolute-output.txt");
     const aliasRoot = sourceDir + "-lexical-alias";
-    const expectedWorkerPath = join(worker.worktreeRoot, "absolute-output.txt");
+    // rewriteSourcePaths replaces only the source-root prefix, so the task's
+    // mixed-slash spelling survives as the worker root plus the literal
+    // `/absolute-output.txt` remainder — never a re-normalized join.
+    const expectedWorkerPath = `${worker.worktreeRoot}/absolute-output.txt`;
     const baseConfig = buildConfig(command);
     const config: ReviewGateConfig = {
 ...baseConfig,
@@ -1828,6 +1875,8 @@ review: { activeReviewers: [
     });
 
     assert.equal(result.status, "accepted", `expected accepted, got ${result.status}`);
+    assert.equal(result.reviewCycles.length, 1, "should have one review cycle");
+    assert.equal(result.reviewCycles[0].verdict, "pass", "the isolation reviewer must return its exact pass verdict");
 
     await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
   } finally {

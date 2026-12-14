@@ -1359,11 +1359,12 @@ jobs:
       # doubled native separators inside the expected require path, and
       # the serialized restoration-frame case proves the exact UTF-8
       # restore-cap boundaries with the expected quoted --require prefix
-      # built independently by JSON.stringify. Exactly these nineteen
-      # titles are declared for this file in
-      # .github/windows-test-coverage.json; the file's independent POSIX
-      # chmod/symlink cases stay in the Linux suite. The scratch wrapper
-      # owns any artifact a fixture leaves behind.
+      # built independently by JSON.stringify. These nineteen titles are
+      # declared for this file in
+      # .github/windows-test-coverage.json beside the dedicated two-title
+      # step below; the file's independent POSIX chmod/symlink cases stay
+      # in the Linux suite. The scratch wrapper owns any artifact a
+      # fixture leaves behind.
       - name: Native Pi version probe fixtures (Node 24)
         timeout-minutes: 2
         run: >-
@@ -1387,6 +1388,27 @@ jobs:
           --test-name-pattern="^the startup options helper resolves only the own compiled package scripts \(no ancestor fallback\)$"
           --test-name-pattern="^prepareNativeLaunch stages the preload require with Node-parser-safe quoting and bounded, control-free values$"
           --test-name-pattern="^the restoration-frame bound covers the SERIALIZED sidecar in UTF-8 bytes, at exact boundaries$"
+          dist-test/tests/session-host-launch.test.js
+      # #833: two further launch fixtures run natively in this dedicated
+      # scratch-wrapped invocation. The unresponsive-wrapper probe builds its
+      # fake pi with the shared nodeEntryShebang Node-entry marker, calls it
+      # by explicit path, and joins /nonexistent onto PATH with the host
+      # delimiter, so Windows admits the JS entry and probes it through the
+      # running Node host: the wrapper keeps its real SIGTERM handler and
+      # interval, the probe reaches the real 10s bound, the bounded wait
+      # returns inside the existing pin, and no POSIX signal semantics are
+      # claimed on Windows. The caller-path case asserts this host's exact
+      # production refusal for a missing Pi
+      # executable: Windows the readable-file wording naming the fixture
+      # path, POSIX the unchanged executable-file diagnostic. This file's
+      # manifest entry declares exactly these two titles as a second
+      # invocation; the nineteen above keep their own.
+      - name: Native Pi probe timeout and caller-path refusals (Node 24)
+        timeout-minutes: 2
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^resolveNativePi ignores-SIGTERM wrappers fail within the bounded probe window \(SIGKILL terminate\)$"
+          --test-name-pattern="^prepareNativeLaunch validates caller paths even though the caller passes pre-validated values$"
           dist-test/tests/session-host-launch.test.js
       # #833: the four profile fixtures that alias a real agent root, workspace,
       # state root, or created workspace directory through an absolute real

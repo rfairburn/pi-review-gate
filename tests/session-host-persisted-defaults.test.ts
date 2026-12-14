@@ -27,6 +27,7 @@ import assert from "node:assert/strict";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -39,7 +40,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, posix, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 
 import { createStatusBroker, type StatusBroker } from "../src/session-host/broker";
@@ -72,9 +73,11 @@ test("a relative managed override resolves once against the startup directory in
   assert.deepEqual(result.relative, { original: "conf/review-gate.json", resolved: "/launch/dir/conf/review-gate.json" });
   assert.match(managedConfigOverrideWarning(result.relative!), /relative path.*"\/launch\/dir\/conf\/review-gate\.json"/);
 
+  // The darwin expectation is the POSIX resolution the product performs,
+  // spelled with posix.resolve so it holds identically on a Windows host.
   for (const value of ["./x.json", "../up/x.json", "~/literal-tilde.json"]) {
     assert.equal(resolveManagedConfigOverride({ [MANAGED_CONFIG_OVERRIDE_ENV]: value }, "/launch/dir", "darwin").env[MANAGED_CONFIG_OVERRIDE_ENV],
-      resolve("/launch/dir", value), "loadConfig never expands tilde, so it is resolved literally like any relative path");
+      posix.resolve("/launch/dir", value), "loadConfig never expands tilde, so it is resolved literally like any relative path");
   }
 });
 
@@ -122,7 +125,12 @@ test("Main hands every startup consumer the startup-resolved absolute override, 
   const callerEnv: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: "/synthetic-home", [MANAGED_CONFIG_OVERRIDE_ENV]: "relative/review-gate.json" };
   const callerEnvBefore = { ...callerEnv };
   const expected = resolve(process.cwd(), "relative/review-gate.json");
+  // Main resolves the relative override against this host's process.cwd(),
+  // so on a native Windows host the harness dependency carries the real
+  // win32 platform and Main's win32 resolver matches the host resolver.
+  // Off Windows the harness keeps its existing POSIX (linux) platform.
   const harness = createHarness({ env: callerEnv }, {
+    ...(process.platform === "win32" ? { platform: "win32" as const } : {}),
     resolvePi: ({ executable, env }) => {
       seen.resolvePi = env[MANAGED_CONFIG_OVERRIDE_ENV];
       return { file: executable ?? "/synthetic/pi", version: "1.0.4" };
@@ -226,7 +234,15 @@ function readJson<T>(path: string): T | undefined {
 function packageFixture(root: string): { packageRoot: string; piExecutable: string } {
   const packageRoot = join(root, "pkg");
   mkdirSync(join(packageRoot, "dist"), { recursive: true });
-  symlinkSync(COMPILED_SRC, join(packageRoot, "dist", "src"), "dir");
+  // The alias to this build's absolute compiled directory is a real link:
+  // an NTFS junction on Windows, where unprivileged directory symlink
+  // creation reproducibly fails, and the ordinary POSIX symlink elsewhere.
+  // lstat proves the entry itself is a link (never a copied tree), and the
+  // identity check proves it names exactly this build's compiled tree.
+  const compiledLink = join(packageRoot, "dist", "src");
+  symlinkSync(COMPILED_SRC, compiledLink, process.platform === "win32" ? "junction" : "dir");
+  assert.ok(lstatSync(compiledLink).isSymbolicLink(), "the synthetic package's dist/src is a real directory link, not a copy");
+  assert.equal(realpathSync(compiledLink), COMPILED_SRC, "the link names this build's compiled tree");
   const piExecutable = join(root, "bin", "pi");
   mkdirSync(dirname(piExecutable), { recursive: true });
   writeFileSync(piExecutable, `#!/usr/bin/env node\n"use strict";\nrequire(${JSON.stringify(CHILD_FIXTURE)});\n`, "utf8");
@@ -234,10 +250,23 @@ function packageFixture(root: string): { packageRoot: string; piExecutable: stri
   return { packageRoot, piExecutable };
 }
 
+// Windows OS prerequisite for the real children: a child Node process
+// cannot initialize without the SystemRoot the host supplies, so that
+// exact nonempty value is the only operator environment variable carried
+// through verbatim into the otherwise-hermetic child environment.
+function windowsSystemRoot(): string {
+  const systemRoot = process.env.SystemRoot;
+  assert.ok(systemRoot, "the Windows host supplies a nonempty SystemRoot for child processes");
+  return systemRoot;
+}
+
 async function startHost(
   t: TestContext,
   setup: { args?: readonly string[]; env?: (paths: { root: string; home: string; agentDir: string }) => NodeJS.ProcessEnv } = {},
 ): Promise<Host> {
+  // Resolve the Windows OS prerequisite first: if the nonempty
+  // assertion ever fails, it fails before any owned fixture exists.
+  const systemRoot = process.platform === "win32" ? windowsSystemRoot() : undefined;
   const root = realpathSync(mkdtempSync(join(tmpdir(), "prg-653-")));
   const home = join(root, "home");
   const agentDir = join(home, ".pi", "agent");
@@ -249,8 +278,16 @@ async function startHost(
   // An explicit minimal environment: nothing from the operator's real HOME,
   // configuration, role markers, or provider credentials reaches a child.
   const env: NodeJS.ProcessEnv = {
-    PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+    // On Windows PATH carries the host delimiter and names only the Node
+    // directory (no POSIX system dirs, no operator PATH entry). USERPROFILE
+    // accompanies HOME there because loadConfig's fallback discovery reads
+    // os.homedir(), which consults USERPROFILE on Windows; without it a
+    // child's fallback lookup would reach the operator's real profile.
+    // SystemRoot passes through verbatim as the Windows OS prerequisite
+    // a real child Node process needs to initialize at all, asserted nonempty.
+    PATH: [dirname(process.execPath), ...(process.platform === "win32" ? [] : ["/usr/bin", "/bin"])].join(delimiter),
     HOME: home,
+    ...(process.platform === "win32" ? { USERPROFILE: home, SystemRoot: systemRoot } : {}),
     PI_CODING_AGENT_DIR: agentDir,
     TERM: "xterm-256color",
     LANG: "C.UTF-8",

@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 import test from "node:test";
 import { captureReviewCheckpoint as rawCaptureReviewCheckpoint, compareReviewCheckpoints as rawCompareReviewCheckpoints, loadReviewCheckpoint, rawReviewCheckpointRecordPath, releaseReviewCheckpoint as rawReleaseReviewCheckpoint, type ReviewCheckpointDescriptor, type ReviewCheckpointScope } from "../src/review-checkpoint";
 import { checkpointRefForWindow, SCRATCH_SUBDIR } from "../src/checkpoint/record";
+import { plantDirectoryLinkSync } from "./helpers/directory-link";
 import { FixtureHandles } from "./helpers/fixture-handles";
 import { disposableFixtureBase, preserveRequested } from "./helpers/scratch-fixture-base";
 
@@ -1477,7 +1478,10 @@ test("a displaced arm directory stops staging before creating a temporary record
                 const moved = `${armPath}-moved`;
                 await fsRename(armPath, moved);
                 ownership!.moveTree(armPath, moved);
-                fsSymlinkSync(outside, armPath);
+                // A genuine directory link (junction on win32) verified
+                // through lstat and exact realpath; the unowned replacement
+                // is receipted synchronously right after planting.
+                plantDirectoryLinkSync(outside, armPath);
                 replacementReceipt = lstatSync(armPath, { bigint: true });
               },
             },

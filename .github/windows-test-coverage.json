@@ -287,6 +287,16 @@
         "after": [{ "id": "windows_lifecycle_chromium", "run": "npx playwright install chromium" }]
       }]
     },
+    "tests/bundle-initialization.test.ts": {
+      "triage": "a",
+      "reason": "The two symlink substitutions now plant their absolute real-directory targets with the shared directory-link helper - real junctions on win32, where unprivileged default directory symlink creation reproducibly fails EPERM, verified through lstat symlink identity and exact realpath - so the unsafe-ownership cleanup refusal beside an initialization failure and both rename-boundary quarantine substitutions need native proof through genuine directory links. The shared quarantine warning is matched as the exact JSON-encoded expected path inside the serialized warning, so the native backslash spelling cannot erase the refusal evidence. Only these three titles are scheduled; the file's other cases stay in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^symlink: cleanup refuses unsafe ownership without masking initialization failure$", "^directory substitution at the rename boundary is preserved in quarantine, never deleted$", "^symlink substitution at the rename boundary is preserved in quarantine, never deleted$"]
+        }
+      ]
+    },
     "tests/capture-rejection-recovery.test.ts": {
       "triage": "c",
       "reason": "ShellStart process-group readiness or a POSIX signal fixture; those cases skip on win32."
@@ -829,8 +839,20 @@
       ]
     },
     "tests/prepare-application.test.ts": {
-      "triage": "b",
-      "reason": "Windows resolution logic is driven with an injected \"win32\" argument or a redefined process.platform; real-process cases skip on win32."
+      "triage": "a",
+      "reason": "Windows resolution logic is driven with an injected \"win32\" argument or a redefined process.platform, and real-process cases skip on win32. Three owning-chain fixtures now plant their absolute real-directory aliases with the shared directory-link helper - a real junction on win32, where unprivileged default directory symlink creation reproducibly fails EPERM, verified through lstat symlink identity and exact realpath - so the unavailable-owning-coordination refusal, the mid-wait alias revalidation, and the symlinked managed-state-parent refusal need native proof through genuine directory links. The metadata-guards case is now scheduled natively too: its retargeted required-entry refusal plants the dist/src alias through the same directory-link helper - a real junction on win32, verified through lstat and exact realpath - and its chmod-only steps keep both real chmod calls: on win32 files carry no execute bits, so each attempt keeps the source at zero execute bits before and after, the staged file at zero execute bits, and the preparation current on the unchanged prepared root, while POSIX keeps its prepared transitions and exact execute-bit assertions. Only these four titles are scheduled; the file's other cases stay in the Linux full suite.",
+      "nativeCases": [
+        "a completed generation whose owning coordination is unavailable fails closed without installing",
+        "an owning path aliased while the consumer waits is revalidated before leasing",
+        "a symlinked managed state parent is refused instead of executing prepared code",
+        "same-size rewrites, permission changes, replaced roots, and retargeted entries are detected"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^a completed generation whose owning coordination is unavailable fails closed without installing$", "^an owning path aliased while the consumer waits is revalidated before leasing$", "^a symlinked managed state parent is refused instead of executing prepared code$", "^same-size rewrites, permission changes, replaced roots, and retargeted entries are detected$"]
+        }
+      ]
     },
     "tests/process-telemetry.test.ts": {
       "triage": "a",
@@ -934,9 +956,20 @@
       ]
     },
     "tests/review-checkpoint.test.ts": {
-      "triage": "b",
-      "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. No platform gate of its own; the cases are pure Git checkpoint and fixture logic.",
-      "via": "tests/helpers/scratch-fixture-base.ts"
+      "triage": "a",
+      "reason": "Selected through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. The displaced-arm case renames the owned arm aside and plants a genuine directory link at the arm path through the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — receipting the unowned replacement synchronously right after planting, so only the staging refusal before any temporary record, the empty outside target, and the ownership refusal with the replacement surviving cleanup in both preserve modes can pass natively. Only this title is scheduled; the file's other cases stay in the Linux full suite.",
+      "via": "tests/helpers/scratch-fixture-base.ts",
+      "nativeCases": [
+        "a displaced arm directory stops staging before creating a temporary record"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^a displaced arm directory stops staging before creating a temporary record$"
+          ]
+        }
+      ]
     },
     "tests/review-evidence-settlement-failure.test.ts": {
       "triage": "b",
@@ -2407,6 +2440,19 @@
     "tests/settings-workspace-editor.test.ts": {
       "triage": "b",
       "reason": "The only Windows branch sets USERPROFILE as the homedir source."
+    },
+    "tests/subtask-evidence.test.ts": {
+      "triage": "a",
+      "reason": "The artifact-root escape refusal now plants its outside tree with the shared directory-link helper - a real junction on win32, where unprivileged default directory symlink creation reproducibly fails EPERM, verified through lstat symlink identity and exact realpath - so the controller's refusal of an artifact root escaping its wave root before any context read is proven through a genuine directory link natively. The file's leaf file-symlink cases stay in the Linux full suite.",
+      "nativeCases": [
+        "controller: artifact root escaping the wave root is refused before any context read"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^controller: artifact root escaping the wave root is refused before any context read$"]
+        }
+      ]
     },
     "tests/temp-file-cleanup.test.ts": {
       "triage": "c",

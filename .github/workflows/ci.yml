@@ -1269,6 +1269,25 @@ jobs:
           --test-name-pattern="^#117 user-actor mark-clean keeps the completion wake and folds nothing in$"
           --test-name-pattern="^#117 a suppressed model mark-clean cancels the group\x27s armed watch instead of letting a stale checkpoint fire$"
           dist-test/tests/background-controller-notifications.test.js
+      - name: Nested Git parent checkpoint route Start and Add (native)
+        # #833: the guard-admitted Start and Add of each configured route run
+        # natively against recording fixtures the real adapters resolve: the
+        # Codex adapter launches the host Node executable with the stub ahead
+        # of its own app-server argv, the real Claude Agent SDK launches the
+        # `.js` stub via Node, the Pi adapter resolves the fixture pi.cmd
+        # through the trusted cmd.exe spec on a PATH with every directory
+        # carrying a pi.exe removed, and the binary route is unchanged.
+        # Exactly these four titles are declared for this file in
+        # .github/windows-test-coverage.json; the file's other cases stay in
+        # the Linux full suite.
+        timeout-minutes: 8
+        run: >-
+          node --test
+          --test-name-pattern="^nested Git parent checkpoint admits pi route Start and Add into worker capture and adapter launch$"
+          --test-name-pattern="^nested Git parent checkpoint admits codex route Start and Add into worker capture and adapter launch$"
+          --test-name-pattern="^nested Git parent checkpoint admits claude route Start and Add into worker capture and adapter launch$"
+          --test-name-pattern="^nested Git parent checkpoint admits binary route Start and Add into worker capture and adapter launch$"
+          dist-test/tests/background-controller-nested-parent-checkpoint.test.js
       - name: Salvage worker work through the host Node executor (native)
         # The shared salvage fixture launches its synthetic .cjs worker through
         # the host Node executable, so a real worker starts in the retained

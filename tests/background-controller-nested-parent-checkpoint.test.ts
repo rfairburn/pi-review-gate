@@ -10,17 +10,24 @@
 // Everything here is synthetic and model-free: the Pi, Codex, Claude and
 // arbitrary-binary routes are real configured route selections resolved by
 // the real adapter factory, but each launches a local stub executable instead
-// of a model CLI, so no credentials, network or installed agent is used. The
-// guard is route-independent controller code that runs before any adapter;
-// the stubs only prove each configured route got past it into worker capture
-// and adapter launch with the nested child cwd preserved.
+// of a model CLI, so no credentials, network or installed agent is used. On
+// Windows each CLI route launches the native fixture its real adapter or SDK
+// resolves and launches: host Node running the stub ahead of the Codex
+// `app-server` argv, a `.js` stub the real Claude Agent SDK launches via
+// Node, and a real `pi.cmd` shim running a sibling `pi.cjs` on a PATH scoped
+// away from any installed `pi.exe`, while POSIX keeps the shebang'd stub.
+// The guard is route-independent controller code that runs before any
+// adapter; the stubs only prove each configured route got past it into
+// worker capture and adapter launch with the nested child cwd preserved.
 import assert from "node:assert/strict";
+import { statSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, relative, sep } from "node:path";
 import test from "node:test";
 import { normalizeConfig, type ReviewGateConfig } from "../src/config";
 import { loadGitCheckpoint } from "../src/git-checkpoint";
+import { resolvePiChildSpawn } from "../src/pi-invocation";
 import { captureReviewCheckpoint, compareReviewCheckpoints, type ReviewCheckpointDescriptor } from "../src/review-checkpoint";
 import {
   BackgroundExecutionController,
@@ -118,23 +125,101 @@ function taskText(record: BackgroundInspection["tasks"][number]): string {
 type Route = "pi" | "codex" | "claude" | "binary";
 const ROUTES: readonly Route[] = ["pi", "codex", "claude", "binary"];
 
-/** A stub executable that records its launch (route and cwd) and exits. */
-async function writeRecordingStub(dir: string, name: string, route: Route, marker: string): Promise<string> {
-  const path = join(dir, name);
-  await writeFile(path, [
-    "#!/usr/bin/env node",
+/** The no-model recording body shared by every stub: it logs the route and
+ *  launch cwd to the marker, notes that no model exists, and exits nonzero
+ *  exactly like an unusable CLI would. */
+function recordingBody(route: Route, marker: string): string[] {
+  return [
     "const fs=require('node:fs');",
     `fs.appendFileSync(${JSON.stringify(marker)},JSON.stringify({route:${JSON.stringify(route)},cwd:process.cwd()})+'\\n');`,
     "process.stderr.write('synthetic stub executor: no model is available here\\n');",
     "process.exit(1);",
-  ].join("\n"), "utf8");
+  ];
+}
+
+/** A stub executable that records its launch (route and cwd) and exits. */
+async function writeRecordingStub(dir: string, name: string, route: Route, marker: string): Promise<string> {
+  const path = join(dir, name);
+  await writeFile(path, ["#!/usr/bin/env node", ...recordingBody(route, marker)].join("\n"), "utf8");
   await chmod(path, 0o755);
   return path;
 }
 
+/** The environment variable through which the Windows Pi shim resolves the
+ *  host Node executable; scoped to the Pi route case and restored in finally. */
+const PI_SHIM_NODE_ENV = "PI_REVIEW_NESTED_PI_NODE";
+
+/** The Windows recording fixture for one CLI route: the exact spelling its
+ *  real adapter or SDK resolves and launches natively through the host Node
+ *  executable (no installed agent, same marker, same nonzero no-model exit).
+ *  Codex gets a `.cjs` the adapter spawns as configured argv ahead of its own
+ *  `app-server` argument, Claude gets a `.js` so the real Claude Agent SDK
+ *  launches it via Node, and Pi gets a real `pi.cmd` shim beside its
+ *  `pi.cjs`. */
+async function writeWindowsRecordingStub(stubs: string, route: Route, marker: string): Promise<string> {
+  if (route === "pi") {
+    await writeFile(join(stubs, "pi.cjs"), recordingBody(route, marker).join("\n"), "utf8");
+    // cmd.exe parses this shim with normal batch semantics. Delayed expansion
+    // stays disabled so a `!` in forwarded arguments is never reinterpreted,
+    // the host Node executable arrives quoted through the test-scoped
+    // variable, and `%~dp0` pins the sibling script to the shim's directory.
+    await writeFile(join(stubs, "pi.cmd"), [
+      "@echo off",
+      "setlocal DisableDelayedExpansion",
+      `"%${PI_SHIM_NODE_ENV}%" "%~dp0pi.cjs" %*`,
+      "exit /b %ERRORLEVEL%",
+    ].join("\r\n"), "utf8");
+    return join(stubs, "pi.cmd");
+  }
+  const path = join(stubs, route === "claude" ? "claude-stub.js" : "codex-stub.cjs");
+  await writeFile(path, recordingBody(route, marker).join("\n"), "utf8");
+  return path;
+}
+
+/** The scoped PATH for the default `pi` launch on Windows. The real resolver
+ *  prefers a `pi.exe` anywhere on PATH over any later `pi.cmd`, so an
+ *  installed Pi would win the launch: every PATH directory carrying a
+ *  `pi.exe` is dropped and the fixture directory is prepended. Before
+ *  anything launches, the real resolver itself must select the exact fixture
+ *  shim through the trusted cmd.exe spawn spec. */
+function scopedWindowsPiPath(stubs: string, originalPath: string | undefined): string {
+  const kept = (originalPath ?? "").split(delimiter).filter((directory) => {
+    if (directory === "") return false;
+    try {
+      return !statSync(join(directory, "pi.exe")).isFile();
+    } catch {
+      return true;
+    }
+  });
+  const scoped = [stubs, ...kept].join(delimiter);
+  const resolved = resolvePiChildSpawn("pi", [], { ...process.env, PATH: scoped });
+  if (!resolved.ok) {
+    throw new Error(`the real Windows resolver must select the Pi fixture shim: ${JSON.stringify(resolved)}`);
+  }
+  // The fixture shim is a .cmd, so the trusted System32 cmd.exe spawn spec —
+  // never a direct executable — must carry the exact shim path.
+  assert.match(resolved.file, /\\cmd\.exe$/i, `the real resolver must launch the shim through the trusted cmd.exe, got ${resolved.file}`);
+  assert.ok(
+    resolved.args.at(-1)?.includes(join(stubs, "pi.cmd")),
+    `the real Windows resolver must select the fixture shim, got ${resolved.file} ${resolved.args.join(" ")}`,
+  );
+  return scoped;
+}
+
 function routeConfig(route: Route, stub: string): ReviewGateConfig {
+  // On Windows the Codex adapter spawns the host Node executable with the
+  // recording stub as configured argv ahead of the adapter's own
+  // `app-server` argument, so the stub records and exits before any protocol
+  // byte. This is the execute route only, so the read-only research argv
+  // guard never sees the stub spelling.
   const external = route === "codex"
-    ? { "route-stub": { adapter: "codex-cli" as const, command: stub, execution: { model: "stub-model" } } }
+    ? {
+        "route-stub": {
+          adapter: "codex-cli" as const,
+          ...(process.platform === "win32" ? { command: process.execPath, args: [stub] } : { command: stub }),
+          execution: { model: "stub-model" },
+        },
+      }
     : route === "claude"
       ? { "route-stub": { adapter: "claude-cli" as const, command: stub, execution: { model: "stub-model" } } }
       : route === "binary"
@@ -183,13 +268,30 @@ for (const route of ROUTES) {
     const { repo, nested } = await nestedRepository(`pi-review-nested-route-${route}-`);
     const stubs = await realpath(await mkdtemp(join(tmpdir(), `pi-review-nested-stub-${route}-`)));
     const marker = join(stubs, "launches.jsonl");
-    const stub = await writeRecordingStub(stubs, route === "pi" ? "pi" : `${route}-stub`, route, marker);
+    const windows = process.platform === "win32";
+    const stub = windows
+      ? await writeWindowsRecordingStub(stubs, route, marker)
+      : await writeRecordingStub(stubs, route === "pi" ? "pi" : `${route}-stub`, route, marker);
     const originalPath = process.env.PATH;
-    // The Pi adapter launches the default `pi` command; resolve it to the
-    // recording stub for this test only (no installed Pi or model is used).
-    if (route === "pi") process.env.PATH = `${stubs}${delimiter}${originalPath ?? ""}`;
+    const originalShimNode = process.env[PI_SHIM_NODE_ENV];
     let controller: BackgroundExecutionController | undefined;
     try {
+      // The Pi adapter launches the default `pi` command; resolve it to the
+      // recording stub for this test only (no installed Pi or model is used).
+      // On Windows the shim runs the sibling `pi.cjs` through the quoted host
+      // Node executable from this scoped variable, on a PATH that carries no
+      // `pi.exe` for the resolver to prefer over the fixture shim. Every
+      // scoped mutation sits inside the try so the finally restores the
+      // environment and removes the temporary trees even when the resolver
+      // confirmation itself refuses.
+      if (route === "pi") {
+        if (windows) {
+          process.env[PI_SHIM_NODE_ENV] = process.execPath;
+          process.env.PATH = scopedWindowsPiPath(stubs, originalPath);
+        } else {
+          process.env.PATH = `${stubs}${delimiter}${originalPath ?? ""}`;
+        }
+      }
       const state = parentState();
       const armed = await armCheckpoint(state, nested, `nested-route-${route}`);
       // Pre-existing parent edits inside and above the nested cwd.
@@ -229,6 +331,8 @@ for (const route of ROUTES) {
     } finally {
       if (originalPath === undefined) delete process.env.PATH;
       else process.env.PATH = originalPath;
+      if (originalShimNode === undefined) delete process.env[PI_SHIM_NODE_ENV];
+      else process.env[PI_SHIM_NODE_ENV] = originalShimNode;
       await controller?.shutdown().catch(() => undefined);
       await controller?.detach().catch(() => undefined);
       await rm(repo, { recursive: true, force: true });

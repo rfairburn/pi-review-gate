@@ -1179,8 +1179,7 @@ test("a failed comparison cleanup leaves its mkdtemp scratch receipted for teard
   if (preserve) {
     assert.equal(existsSync(rootPath), true, "preserve retains the comparison fixture");
     assert.equal(existsSync(compareDir), true, "preserve retains the receipted compare directory");
-    ownership!.cleanup();
-    assert.equal(existsSync(rootPath), false, "the test-owned preserved root is removable after the assertion");
+    ownership!.verify();
   } else {
     assert.equal(existsSync(rootPath), false, "default teardown removes the receipted compare directory with its fixture");
   }
@@ -1842,12 +1841,12 @@ test("review-checkpoint fixture cleanup handles failure after the first root all
   const preserve = fixturePreservationRequested();
   let rootPath = "";
   let ownership: FixtureOwnership | undefined;
-  t.after(() => ownership?.cleanup());
+  t.after(() => { if (preserve) ownership?.verify(); });
   const reports: string[] = [];
   const originalWrite = process.stderr.write;
   process.stderr.write = ((chunk: string | Uint8Array) => {
     reports.push(String(chunk));
-    return true;
+    return originalWrite.call(process.stderr, chunk);
   }) as typeof process.stderr.write;
   try {
     await assert.rejects(
@@ -1865,8 +1864,6 @@ test("review-checkpoint fixture cleanup handles failure after the first root all
     assert.ok(await lstatIfExists(rootPath), "explicit preservation retains the first root");
     assert.ok(reports.some((line) => line.includes(rootPath!) && line.includes("PI_TEST_SCRATCH_PRESERVE=1")),
       "the exact retained first-root path is reported");
-    ownership!.cleanup();
-    assert.equal(await lstatIfExists(rootPath), undefined, "the test-owned preserved root is removed after the assertion");
   } else {
     assert.equal(await lstatIfExists(rootPath), undefined, "default cleanup removes the first root after the injected failure");
   }
@@ -1877,12 +1874,12 @@ test("review-checkpoint entries left by a failed payload write are invocation-ow
   let rootPath = "";
   let partialPath = "";
   let ownership: FixtureOwnership | undefined;
-  t.after(() => ownership?.cleanup());
+  t.after(() => { if (preserve) ownership?.verify(); });
   const reports: string[] = [];
   const originalWrite = process.stderr.write;
   process.stderr.write = ((chunk: string | Uint8Array) => {
     reports.push(String(chunk));
-    return true;
+    return originalWrite.call(process.stderr, chunk);
   }) as typeof process.stderr.write;
   try {
     await fixture(async (root) => {
@@ -1931,8 +1928,6 @@ test("review-checkpoint entries left by a failed payload write are invocation-ow
     assert.notEqual(await lstatIfExists(partialPath), undefined, "explicit preservation retains the partial entry");
     assert.ok(reports.some((line) => line.includes(rootPath) && line.includes("PI_TEST_SCRATCH_PRESERVE=1")),
       "the exact retained partial-write location is reported");
-    ownership!.cleanup();
-    assert.equal(await lstatIfExists(rootPath), undefined, "the test-owned preserved root is removed after the assertion");
   } else {
     assert.equal(await lstatIfExists(partialPath), undefined, "default teardown removes the entry a failed payload write left");
     assert.equal(await lstatIfExists(rootPath), undefined, "default teardown removes the root");
@@ -2317,7 +2312,7 @@ test("review-checkpoint fixture cleanup keeps the original body failure and hono
   let rootPath = "";
   let agentPath = "";
   let ownership: FixtureOwnership | undefined;
-  t.after(() => ownership?.cleanup());
+  t.after(() => { if (preserve) ownership?.verify(); });
   await assert.rejects(
     fixture(async (root) => {
       rootPath = root;
@@ -2330,9 +2325,7 @@ test("review-checkpoint fixture cleanup keeps the original body failure and hono
   if (preserve) {
     assert.ok(await lstatIfExists(rootPath), "explicit preservation retains the failed body's worktree");
     assert.ok(await lstatIfExists(agentPath), "explicit preservation retains the failed body's agent directory");
-    ownership!.cleanup();
-    assert.equal(await lstatIfExists(rootPath), undefined, "the failed body's worktree is removed after the assertion");
-    assert.equal(await lstatIfExists(agentPath), undefined, "the failed body's agent directory is removed after the assertion");
+    assert.equal(await readFile(join(rootPath, "partial.txt"), "utf8"), "partial setup\n");
   } else {
     assert.equal(await lstatIfExists(rootPath), undefined, "the failed body's worktree is removed");
     assert.equal(await lstatIfExists(agentPath), undefined, "the failed body's agent directory is removed");

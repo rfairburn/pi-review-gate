@@ -214,6 +214,29 @@
         }
       ]
     },
+    "tests/background-shell-result-view.test.ts": {
+      "triage": "a",
+      "reason": "Five pinned cases drive real PowerShell through production ShellStart and the registered renderers. The ShellStart and ShellList cases prove the documented identity split natively: numeric pids in the returned snapshots and structured records on both platforms, with the process-group id and the expanded `  PID: ` rows POSIX-only. The three ShellLog cases run genuine Windows producers — [Console]::OpenStandardOutput().Write of base64 payload bytes generated from readable UTF-8 strings — byte-identical to the unchanged POSIX echo/printf producers (LF endings, the ten-line TAIL-D stream with tail and done required in one snapshot, 120 clock/check pairs plus 45 clocks, and the ESC/OSC/DCS-heavy line). POSIX commands are unchanged and the rest of the file stays in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^ShellStart: collapsed card is the structured summary, expanded card shows the full command and state$",
+            "^ShellList: collapsed rows are the structured summary and expansion renders every recorded command completely$",
+            "^ShellLog: collapsed previews the LAST returned lines; expansion shows the complete returned range \\(no fetch\\)$",
+            "^registered ShellLog keeps repeated \\u23F0/\\u2705 within width80 and survives narrow rows$",
+            "^registered ShellLog terminates on escape-heavy output and stays width-safe$"
+          ]
+        }
+      ],
+      "nativeCases": [
+        "ShellStart: collapsed card is the structured summary, expanded card shows the full command and state",
+        "ShellList: collapsed rows are the structured summary and expansion renders every recorded command completely",
+        "ShellLog: collapsed previews the LAST returned lines; expansion shows the complete returned range (no fetch)",
+        "registered ShellLog keeps repeated ⏰/✅ within width80 and survives narrow rows",
+        "registered ShellLog terminates on escape-heavy output and stays width-safe"
+      ]
+    },
     "tests/background-shell-signal-exit.test.ts": {
       "triage": "c",
       "reason": "POSIX signal semantics; those cases skip on win32."

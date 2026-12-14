@@ -9,6 +9,12 @@
  * bounded lifecycle variants (pending, error, empty, truncated,
  * restored-without-details) the real harness cannot easily produce.
  *
+ * #833: the real-process section also runs on Windows. POSIX commands stay
+ * byte-identical; the three ShellLog producers take genuine PowerShell raw
+ * stdout writes emitting the same bytes, and the ShellStart/ShellList
+ * identity checks take the documented platform split (numeric pid on both;
+ * process-group id and the expanded PID rows POSIX-only).
+ *
  * #93 canonical examples 1–5 plus the ShellLog collapsed-tail refinement:
  * collapsed cards are structured useful summaries WITHOUT any toggle hint
  * (the shared wrapper owns the configured-key hint centrally); expanded views
@@ -89,6 +95,37 @@ function measuredCells(line: string): number {
   return cells;
 }
 
+/** Windows only: a PowerShell producer whose stdout is byte-identical to the
+ *  POSIX producer in the same case. The readable UTF-8 `payload` becomes a
+ *  Buffer here and travels as base64 — no shell quoting can touch a byte —
+ *  and [Console]::OpenStandardOutput().Write writes exactly those bytes,
+ *  bypassing the PowerShell host's line-ending translation and console
+ *  encoding, so capture sees the payload itself with LF endings intact.
+ *  `exit 0` keeps the job's exit status truthful. */
+function windowsRawStdout(payload: string): string {
+  const bytes = Buffer.from(payload, "utf8");
+  return (
+    `[Console]::OpenStandardOutput().Write(` +
+    `[Convert]::FromBase64String('${bytes.toString("base64")}'),` +
+    `0,${bytes.byteLength});exit 0`
+  );
+}
+
+/** The tailview case's ten LF-terminated echo lines, ending at TAIL-D. */
+const TAIL_VIEW_OUTPUT = [
+  "HEAD-1", "HEAD-2", "HEAD-3", "HEAD-4", "HEAD-5", "HEAD-6",
+  "TAIL-A", "TAIL-B", "TAIL-C", "TAIL-D",
+].map((line) => `${line}\n`).join("");
+
+/** The emoji case's two lines: 120 "⏰✅" pairs, then 45 "⏰". */
+const EMOJI_OUTPUT = `${"⏰✅".repeat(120)}\n${"⏰".repeat(45)}\n`;
+
+/** The escape case's single line, byte-identical to the POSIX printf
+ *  output: a ESC b ESC (B c ESC ]0;titled ESC backslash e ESC Pdcsh ESC
+ *  backslash f LF. */
+const ESC = "\x1b";
+const ESCAPE_HEAVY_OUTPUT = `a${ESC}b${ESC}(Bc${ESC}]0;titled${ESC}\\e${ESC}Pdcsh${ESC}\\f\n`;
+
 // ── Real-process coverage: production results → production renderers ────
 
 interface Harness {
@@ -152,7 +189,11 @@ describe("real Shell results through the production registered renderers (#93 ca
     expect(details.state).toBe("running");
     expect(details.label).toBe("view");
     expect(typeof details.pid).toBe("number");
-    expect(details.processGroupId).toBe(details.pid);
+    // The snapshot carries the numeric child pid on every platform, but the
+    // process-group id is POSIX-only by design (index.ts sets it to
+    // undefined on win32); the Start view keeps its separate PID display.
+    if (process.platform === "win32") expect(details.processGroupId).toBeUndefined();
+    else expect(details.processGroupId).toBe(details.pid);
     expect(details.watching).toContain("exit");
     expect(details.watching).toContain("Traceback");
     expect(details.watching).toContain("silence 10m");
@@ -293,7 +334,15 @@ describe("real Shell results through the production registered renderers (#93 ca
     expect(joined).toContain("suite-5"); // every command line, beyond any cut
     expect(joined).toContain("  Command: sleep 60");
     expect(joined).toContain("  State: running");
-    expect(joined).toContain("  PID: ");
+    if (process.platform === "win32") {
+      // Expanded rows intentionally omit the `  PID: ` line on Windows
+      // (result-view.ts renders it only off win32); the returned
+      // structured records still carry the numeric PIDs.
+      expect(joined).not.toContain("  PID: ");
+      for (const job of listed.details.jobs) expect(typeof job.pid).toBe("number");
+    } else {
+      expect(joined).toContain("  PID: ");
+    }
     expect(joined).toContain("  Retained output: 0 line(s)");
     expect(joined).toContain("  Dropped output: 0 line(s)");
     expect(joined).toContain("  Wake rules: exit");
@@ -308,8 +357,9 @@ describe("real Shell results through the production registered renderers (#93 ca
   it("ShellLog: collapsed previews the LAST returned lines; expansion shows the complete returned range (no fetch)", async () => {
     const h = wire();
     await h.call("ShellStart", {
-      command:
-        "for i in 1 2 3 4 5 6; do echo HEAD-$i; done; echo TAIL-A; echo TAIL-B; echo TAIL-C; echo TAIL-D; exit 0",
+      command: process.platform === "win32"
+        ? windowsRawStdout(TAIL_VIEW_OUTPUT)
+        : "for i in 1 2 3 4 5 6; do echo HEAD-$i; done; echo TAIL-A; echo TAIL-B; echo TAIL-C; echo TAIL-D; exit 0",
       label: "tailview",
     });
     let logResult: any;
@@ -317,7 +367,11 @@ describe("real Shell results through the production registered renderers (#93 ca
       await until(async () => {
         const list = await h.call("ShellList", {});
         logResult = await h.call("ShellLog", { id: /job\d+/.exec(textOf(list))![0] });
-        return textOf(logResult).includes("TAIL-D");
+        // Real Windows pilots observed both pins reading the tail while the
+        // job was still "running", the exit settling only later: require the
+        // tail AND the done status in the SAME snapshot, so the exit-code
+        // assertions below read that same settled record. Same budget.
+        return textOf(logResult).includes("TAIL-D") && logResult.details.status === "done";
       }),
     ).toBe(true);
     const details = logResult.details;
@@ -380,7 +434,9 @@ describe("real Shell results through the production registered renderers (#93 ca
     // One 480-cell line (120 × "⏰✅") and one 90-cell line (45 × "⏰"): both
     // glyphs have default emoji presentation, so each occupies two cells.
     await h.call("ShellStart", {
-      command: `printf '⏰✅%.0s' $(seq 120); echo; printf '⏰%.0s' $(seq 45); echo`,
+      command: process.platform === "win32"
+        ? windowsRawStdout(EMOJI_OUTPUT)
+        : `printf '⏰✅%.0s' $(seq 120); echo; printf '⏰%.0s' $(seq 45); echo`,
       label: "emoji",
     });
     let logResult: any;
@@ -429,7 +485,9 @@ describe("real Shell results through the production registered renderers (#93 ca
     // terminated by ST (ESC backslash): none may stall the tokenizer — a
     // hang fails this test via its timeout instead of freezing the host.
     await h.call("ShellStart", {
-      command: `printf 'a\\033b\\033(Bc\\033]0;titled\\033\\\\e\\033Pdcsh\\033\\\\f\\n'`,
+      command: process.platform === "win32"
+        ? windowsRawStdout(ESCAPE_HEAVY_OUTPUT)
+        : `printf 'a\\033b\\033(Bc\\033]0;titled\\033\\\\e\\033Pdcsh\\033\\\\f\\n'`,
       label: "escapes",
     });
     let logResult: any;

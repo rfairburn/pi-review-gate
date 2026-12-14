@@ -8341,8 +8341,11 @@ export class InstanceManager {
 							preWriteGuard: () => claudeCurrent() && humanInput() === "none",
 						});
 						if (result.disposition === "refused") return "refused";
-						// `sent_unconfirmed` and `unknown` are both unacknowledged writes:
-						// the inbox socket never answers, so nothing here claims acceptance.
+						// #1078: `sent_unconfirmed` means the whole message was written
+						// to Claude's inbox. That reports inbox delivery only — the inbox
+						// socket never answers, so it is not proof the model read or
+						// acted on it. An indeterminate write (`unknown`) stays unknown.
+						if (result.disposition === "sent_unconfirmed") return "claude_inbox_delivered";
 						return "unknown";
 					},
 				});

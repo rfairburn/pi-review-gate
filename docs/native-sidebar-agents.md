@@ -1483,8 +1483,11 @@ not completion of the child's prompt.
 Managed top-level Claude Code and Codex sessions can use `SessionPeers` and
 `SessionSend` for [live messages between sessions](session-host-alpha.md#live-messages-between-sessions).
 Inbound delivery uses the current root conversation's native callback channel.
-The conversation shows the message, sender and reply address. Claude's inbox
-does not acknowledge receipt, so check the conversation before repeating a send.
+The conversation shows the message, sender and reply address. A completed
+write to Claude's inbox reports `claude_inbox_delivered`. Claude's inbox does
+not acknowledge receipt, so this does not show that Claude has read the
+message. After an `unknown` result, check the conversation before repeating a
+send.
 The host refuses delivery during an observed human wait. Claude's question
 hooks do not report every permission dialog. In those cases the host relies
 on Claude to queue inbox input behind the permission decision. A peer message

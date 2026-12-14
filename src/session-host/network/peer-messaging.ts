@@ -243,6 +243,8 @@ export function validatePeerMessagingResponse(
 				|| typeof value.available !== "boolean") return null;
 			return { type: "availability", sessionId: value.sessionId, available: value.available };
 		case "send":
+			// `claude_inbox_delivered` (#1078) passes through. A host build that
+			// predates it rejects the value here and reports `unknown` (fail-safe).
 			if (!hasExactKeys(value, ["type", "result"]) || !isSessionPeerResult(value.result)) return null;
 			return { type: "send", result: value.result };
 		case "resolve": {

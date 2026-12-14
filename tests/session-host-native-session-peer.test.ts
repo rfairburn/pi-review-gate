@@ -949,7 +949,7 @@ test("#1020 Claude first scope: at the spent-key bound peer calls fail closed wh
 
 /* -------------------------------------------------- native peer targets */
 
-test("#1020 Claude peer target: fresh delivery frames the peer prompt and reports the unacknowledged write as unknown", { skip: posix ? false : "the Claude inbox endpoint is proved on Linux only" }, async () => {
+test("#1020 Claude peer target: fresh delivery frames the peer prompt and reports the completed inbox write as claude_inbox_delivered (#1078)", { skip: posix ? false : "the Claude inbox endpoint is proved on Linux only" }, async () => {
 	await withLaneHarness("claude-peer-deliver", { inbox: true }, async (harness) => {
 		const id = await createClaude(harness);
 		proveClaude(harness, id);
@@ -968,8 +968,8 @@ test("#1020 Claude peer target: fresh delivery frames the peer prompt and report
 		assert.equal(observerFor(harness, id).context.emit({ busy: true, pendingInput: false, activeTasks: null, activeShells: null }).accepted, true);
 		const target = harness.manager.sessionPeerTarget(id);
 		assert.ok(target);
-		assert.equal(await target.deliver(envelope({ message: "hello peer\nsecond line" }), signal()), "unknown",
-			"an unacknowledged inbox write is never a claimed acceptance");
+		assert.equal(await target.deliver(envelope({ message: "hello peer\nsecond line" }), signal()), "claude_inbox_delivered",
+			"#1078: a completed inbox write reports inbox delivery, never a claimed acceptance");
 		// The client's finish lands before the server's data event; await the wire.
 		await until(() => harness.userFrames() === 1, "the user frame to reach the endpoint");
 		const wire = Buffer.concat(harness.socketWrites).toString("utf8").trim().split("\n")
@@ -985,7 +985,7 @@ test("#1020 Claude peer target: fresh delivery frames the peer prompt and report
 		assert.equal(await target.deliver(envelope({ message: "during question" }), signal()), "refused");
 		assert.equal(harness.userFrames(), 1, "the refused delivery wrote nothing");
 		assert.equal(observerFor(harness, id).context.emit({ busy: false, pendingInput: false, activeTasks: null, activeShells: null }).accepted, true);
-		assert.equal(await target.deliver(envelope({ message: "after question" }), signal()), "unknown", "the guard is re-read fresh on every delivery");
+		assert.equal(await target.deliver(envelope({ message: "after question" }), signal()), "claude_inbox_delivered", "the guard is re-read fresh on every delivery");
 		await until(() => harness.userFrames() === 2, "the second user frame to reach the endpoint");
 
 		// The conversation ends: the captured target falls and delivery is unavailable.
@@ -1008,7 +1008,7 @@ test("#1020 Claude peer target: an absent daemon projection never disables censu
 		// The daemon projection is still absent: the clear hook census governs,
 		// so a census-only row keeps receiving (the provider queues a frame
 		// behind an open human decision; live 2.1.345 evidence, 2026-12).
-		assert.equal(await target.deliver(envelope({ message: "census only" }), signal()), "unknown",
+		assert.equal(await target.deliver(envelope({ message: "census only" }), signal()), "claude_inbox_delivered",
 			"no daemon observation does not disable delivery on a clear census");
 		await until(() => harness.userFrames() === 1, "the frame to reach the endpoint");
 		// The daemon now positively reports the root stopped at an approval —
@@ -1041,7 +1041,7 @@ test("#1020 Claude peer target: an absent daemon projection never disables censu
 		harness.daemon.state = "idle";
 		let reopened = false;
 		for (let i = 0; i < 400; i += 1) {
-			if (await target.deliver(envelope({ message: `reopen probe ${i}` }), signal()) === "unknown") { reopened = true; break; }
+			if (await target.deliver(envelope({ message: `reopen probe ${i}` }), signal()) === "claude_inbox_delivered") { reopened = true; break; }
 			await new Promise((resolve) => setTimeout(resolve, 25));
 		}
 		assert.ok(reopened, "the daemon's own idle answer reopens receiving");
@@ -1080,7 +1080,7 @@ test("#1020 Claude peer delivery rechecks the guard immediately before the socke
 		const target = harness.manager.sessionPeerTarget(id)!;
 		// The census is already clear and no daemon is observed: the first
 		// probe must deliver. A checked delivery, never an unbounded loop.
-		assert.equal(await target.deliver(envelope({ message: "ready probe" }), signal()), "unknown",
+		assert.equal(await target.deliver(envelope({ message: "ready probe" }), signal()), "claude_inbox_delivered",
 			"the readiness probe delivers once the guard is clear");
 		await until(() => harness.userFrames() >= 1, "the probe frame to reach the endpoint");
 		let deferred: DeferredSocket | undefined;
@@ -1096,6 +1096,42 @@ test("#1020 Claude peer delivery rechecks the guard immediately before the socke
 			assert.equal(await attempt, "refused", "the guard re-read at the write edge refuses the in-flight attempt");
 			assert.equal(deferred!.writes.length, 0, "no byte reached the transport");
 			assert.equal(harness.userFrames(), framesBefore, "the endpoint received nothing");
+		} finally {
+			setClaudeInboxConnectorForTests(undefined);
+		}
+	});
+});
+
+test("#1078 Claude peer target: a completed inbox write is claude_inbox_delivered; an indeterminate write stays unknown", { skip: posix ? false : "the Claude inbox endpoint is proved on Linux only" }, async () => {
+	/** A connected inbox socket that takes the bytes but never finishes the write. */
+	class StalledSocket extends Duplex {
+		readonly writes: Buffer[] = [];
+		_read(): void { /* no reads: the inbox never answers */ }
+		_write(chunk: Buffer, _encoding: BufferEncoding, _callback: (error?: Error | null) => void): void {
+			this.writes.push(Buffer.from(chunk));
+		}
+	}
+	await withLaneHarness("claude-peer-inbox-outcome", { inbox: true }, async (harness) => {
+		const id = await createClaude(harness);
+		proveClaude(harness, id);
+		bindInbox(harness, id);
+		assert.equal(observerFor(harness, id).context.emit({ busy: false, pendingInput: false, activeTasks: null, activeShells: null }).accepted, true);
+		await until(() => harness.manager.sessionPeerTarget(id) !== undefined, "the target to mint");
+		const target = harness.manager.sessionPeerTarget(id)!;
+		assert.equal(await target.deliver(envelope({ message: "completed" }), signal()), "claude_inbox_delivered",
+			"the whole message reached the inbox socket");
+		await until(() => harness.userFrames() === 1, "the completed frame to reach the endpoint");
+
+		let stalled: StalledSocket | undefined;
+		setClaudeInboxConnectorForTests(() => stalled = new StalledSocket());
+		try {
+			const attempt = target.deliver(envelope({ message: "indeterminate" }), signal());
+			await until(() => stalled !== undefined, "the transport attempt to begin setup");
+			stalled!.emit("connect");
+			await until(() => stalled!.writes.length > 0, "the write to begin");
+			// The connection drops after bytes may have left: the outcome is indeterminate.
+			stalled!.destroy(new Error("reset"));
+			assert.equal(await attempt, "unknown", "an indeterminate inbox write is never reported as delivered");
 		} finally {
 			setClaudeInboxConnectorForTests(undefined);
 		}

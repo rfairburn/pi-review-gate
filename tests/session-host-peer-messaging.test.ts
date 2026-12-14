@@ -41,6 +41,7 @@ import {
   parsePeerListRequest,
   parsePeerListResult,
   parsePeerSendRequest,
+  parsePeerSendResult,
   parseSessionHostsSnapshot,
   parseSessionSpawnOutcome,
   parseSpawnAck,
@@ -161,6 +162,20 @@ describe("SessionPeers wire protocol", () => {
     for (const frame of [deliver, ack]) {
       assert.deepEqual(decodeFrame(encodeFrame(frame as SessionHostMessage)), frame, "round trip");
     }
+  });
+
+  it("#1078 carries claude_inbox_delivered through the managed send result and delivery ack", () => {
+    const sendResult = {
+      version: 1, type: "peer_send_result", ...ID, requestId: randomUUID(), result: "claude_inbox_delivered",
+    };
+    assert.deepEqual(parsePeerSendResult(sendResult), sendResult);
+    assert.deepEqual(decodeFrame(encodeFrame(sendResult as SessionHostMessage)), sendResult, "round trip");
+    assert.equal(parsePeerSendResult({ ...sendResult, result: "delivered" }), undefined, "the result set stays closed");
+    const ack = {
+      version: 1, type: "peer_deliver_result", instanceId: ID.instanceId, generation: ID.generation,
+      requestId: randomUUID(), expectedSessionId: "native-a", expectedSessionEpoch: 3, result: "claude_inbox_delivered",
+    };
+    assert.deepEqual(parsePeerDeliverResult(ack), ack);
   });
 
   it("fits a worst-case delivery under the shared frame bound", () => {

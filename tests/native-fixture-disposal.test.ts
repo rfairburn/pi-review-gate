@@ -32,7 +32,7 @@ import {
   type FixtureRootReceipt,
 } from "./helpers/scratch-fixture-base";
 import { ChangeSignal } from "./helpers/change-signal";
-import { OwnedPidExitWatcher, closeAcquiredWatchers, compileAndStageCandidate } from "./helpers/session-host-native-main-harness";
+import { OwnedPidExitWatcher, closeAcquiredWatchers, rollbackPtyStartup, type NativePtyHandle, compileAndStageCandidate } from "./helpers/session-host-native-main-harness";
 import {
   LegDeadline,
   POSIX_LAUNCHER_EXPECT_PI_VERSION,
@@ -65,7 +65,7 @@ const ROLE_MARKERS_PRESENT = Object.keys(process.env).some((name) => {
   return canonical === "PI_REVIEW_GATE_RUNTIME_ROLE" || canonical === "PI_REVIEW_GATE_EXECUTOR_TOOL_CATALOG";
 });
 
-function disposalTest(name: string, body: () => void): void {
+function disposalTest(name: string, body: () => void | Promise<void>): void {
   test(name, { skip: WINDOWS_SKIP }, body);
 }
 
@@ -85,6 +85,84 @@ function removeControlRoot(root: ControlRoot): void {
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
+
+disposalTest("partial native setup writes are receipted by descriptor and closed before teardown", () => {
+  const fs = require("node:fs") as typeof import("node:fs");
+  const write = fs.writeFileSync;
+  const fault = new Error("injected partial setup write");
+  for (const create of [createSetupFile, writeOwnedFile]) {
+    const root = createControlRoot();
+    const path = join(root.path, "settings.json");
+    let descriptor: number | undefined;
+    try {
+      fs.writeFileSync = (file) => {
+        assert.equal(typeof file, "number");
+        descriptor = file as number;
+        write(file, "partial");
+        throw fault;
+      };
+      try {
+        assert.throws(() => create(path, "settings"), (error) => error === fault);
+      } finally {
+        fs.writeFileSync = write;
+      }
+      assert.ok(descriptor !== undefined);
+      assert.throws(() => fs.fstatSync(descriptor!), { code: "EBADF" });
+      const inventory = captureSetupInventory(root.path, root.receipt);
+      const dispose = (preserve: boolean) => disposeFixtureRoot({
+        label: "partial write", root: root.path, receipt: root.receipt, inventory,
+        settled: true, preserve, report: () => undefined,
+      });
+      assert.equal(dispose(true).removed, false);
+      assert.equal(readFileSync(path, "utf8"), "partial");
+      assert.equal(dispose(false).removed, true);
+      assert.equal(existsSync(root.path), false);
+    } finally {
+      if (existsSync(root.path)) removeControlRoot(root);
+    }
+  }
+});
+
+disposalTest("a failed setup write never receipts a replacement or an unconfirmed close", () => {
+  const fs = require("node:fs") as typeof import("node:fs");
+  const write = fs.writeFileSync;
+  const close = fs.closeSync;
+  const fault = new Error("injected write failure");
+  for (const replace of [true, false]) {
+    const root = createControlRoot();
+    const path = join(root.path, "journal");
+    try {
+      fs.writeFileSync = (file) => {
+        write(file, "partial");
+        if (replace) {
+          renameSync(path, join(root.path, "original"));
+          write(path, "replacement", { flag: "wx" });
+        }
+        throw fault;
+      };
+      if (!replace) fs.closeSync = (fd) => {
+        close(fd);
+        throw new Error("injected close failure");
+      };
+      try {
+        assert.throws(() => createSetupFile(path, "payload"), (error) => {
+          assert.ok(error instanceof AggregateError);
+          assert.equal(error.cause, fault);
+          assert.match(error.errors[1].message, replace ? /changed identity/ : /close failure/);
+          return true;
+        });
+      } finally {
+        fs.writeFileSync = write;
+        fs.closeSync = close;
+      }
+      assert.equal(fixtureCreationReceipt(path), undefined);
+      assert.throws(() => captureSetupInventory(root.path, root.receipt), /did not positively create/);
+      assert.equal(readFileSync(path, "utf8"), replace ? "replacement" : "partial");
+    } finally {
+      removeControlRoot(root);
+    }
+  }
+});
 
 disposalTest("a settled receipted fixture is inventoried before removal and gone afterwards", () => {
   const root = createControlRoot();
@@ -386,7 +464,7 @@ test("a pre-spawn start failure removes both exact partial roots and preserves t
     const deadline = new LegDeadline(5_000);
     try {
       await assert.rejects(async () => {
-        PosixLauncherPtyDriver.start({
+        await PosixLauncherPtyDriver.start({
           runtime: undefined as unknown as PosixLauncherRuntimePin,
           layout,
           nonce: "pre-spawn-fault",
@@ -873,7 +951,33 @@ disposalTest("a swapped-in observer directory is refused before any journal is w
   }
 });
 
-disposalTest("a PTY spawn failure releases every watcher, reports a throwing close, and keeps the spawn error primary", () => {
+test("failed driver startup disposes every resource and bounds exact outer PTY settlement", async () => {
+  for (const exitOn of ["SIGTERM", "SIGKILL", undefined]) {
+    const events: string[] = [];
+    const faults: string[] = [];
+    let exit!: () => void;
+    const pty: Pick<NativePtyHandle, "onExit" | "kill"> = {
+      onExit(listener) {
+        exit = () => listener({ exitCode: 1 });
+        return { dispose: () => events.push("unsubscribe") };
+      },
+      kill(signal) {
+        events.push(signal!);
+        if (signal === exitOn) queueMicrotask(exit);
+      },
+    };
+    await rollbackPtyStartup(pty, [
+      { dispose: () => events.push("surface") },
+      { dispose() { throw new Error("injected disposal fault"); } },
+    ], (failure) => faults.push(failure), 20);
+    assert.deepEqual(events, ["surface", "SIGTERM", ...(exitOn === "SIGTERM" ? [] : ["SIGKILL"]), "unsubscribe"]);
+    assert.match(faults[0]!, /injected disposal fault/);
+    assert.equal(faults.length, exitOn ? 1 : 2);
+    if (!exitOn) assert.match(faults[1]!, /outer PTY exit unconfirmed/);
+  }
+});
+
+disposalTest("a PTY spawn failure releases every watcher, reports a throwing close, and keeps the spawn error primary", async () => {
   const previousRole = process.env.PI_REVIEW_GATE_RUNTIME_ROLE;
   const previousCatalog = process.env.PI_REVIEW_GATE_EXECUTOR_TOOL_CATALOG;
   delete process.env.PI_REVIEW_GATE_RUNTIME_ROLE;
@@ -921,7 +1025,7 @@ disposalTest("a PTY spawn failure releases every watcher, reports a throwing clo
     let spawnAttempted = false;
     let thrown: unknown;
     try {
-      PosixLauncherPtyDriver.start({
+      await PosixLauncherPtyDriver.start({
         runtime, layout, nonce: "spawn-failure-fault", deadline,
         onSpawnAttempt: () => { spawnAttempted = true; },
         onSetupSettlementFault: (detail) => faults.push(detail),
@@ -943,20 +1047,24 @@ disposalTest("a PTY spawn failure releases every watcher, reports a throwing clo
     assert.equal(faults.length, 1, "the close fault is reported separately to the finalizer");
     assert.match(faults[0] ?? "", /launcher spawn-failure watcher close failed.*synthetic watcher close fault/s);
 
-    // The same failed start still owns exactly what its creation ledger recorded,
-    // so its partial fixture is removable while the spawn fault stays primary.
+    // A failed close is never settlement evidence, even with a full inventory.
     assert.ok(layoutRoot !== undefined && layoutReceipt !== undefined);
-    const inventory = captureSetupInventory(layoutRoot!, layoutReceipt!, {
-      mutableDirectories: ["home", "tmp", "cache", "state", "fixture-state", "observer", "native-agent"],
-    });
-    const outcome = disposeFixtureRoot({
+    const inventory = captureSetupInventory(layoutRoot, layoutReceipt);
+    assert.throws(() => disposeFixtureRoot({
       label: "spawn-failure partial fixture",
       root: layoutRoot!,
       receipt: layoutReceipt!,
       inventory,
-      settled: true,
+      settled: false,
+      unsettledDetail: faults.join(", "),
       preserve: false,
-      report: () => undefined,
+      report: assert.fail,
+    }), /settlement is unconfirmed.*synthetic watcher close fault/);
+    assert.ok(existsSync(layoutRoot));
+    // Only this control knows the watchers and spawn were synthetic.
+    const outcome = disposeFixtureRoot({
+      label: "spawn-failure partial fixture", root: layoutRoot, receipt: layoutReceipt,
+      inventory, settled: true, preserve: false, report: () => undefined,
     });
     assert.equal(outcome.removed, true, "the known partial setup root is removed after the failed start");
   } finally {
@@ -965,7 +1073,7 @@ disposalTest("a PTY spawn failure releases every watcher, reports a throwing clo
     else process.env.PI_REVIEW_GATE_RUNTIME_ROLE = previousRole;
     if (previousCatalog === undefined) delete process.env.PI_REVIEW_GATE_EXECUTOR_TOOL_CATALOG;
     else process.env.PI_REVIEW_GATE_EXECUTOR_TOOL_CATALOG = previousCatalog;
-    if (layoutRoot !== undefined && existsSync(layoutRoot)) rmSync(layoutRoot, { recursive: true, force: false });
+    if (layoutRoot && layoutReceipt && existsSync(layoutRoot)) removeControlRoot({ path: layoutRoot, receipt: layoutReceipt });
   }
 });
 

@@ -203,7 +203,7 @@ test("real POSIX source launcher stages, builds, runs a native Pi child, and res
     const legDeadline = new LegDeadline(POSIX_LAUNCHER_BODY_DEADLINE_MS, testSignal);
     deadline = legDeadline;
 
-    const driver = PosixLauncherPtyDriver.start({
+    const driver = await PosixLauncherPtyDriver.start({
       runtime, layout, nonce, deadline: legDeadline,
       onPrepared: () => {
         inventoryCaptureStarted = true;

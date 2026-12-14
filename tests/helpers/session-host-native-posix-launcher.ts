@@ -50,6 +50,7 @@ import {
   KEYS,
   OUTER_ROWS,
   closeAcquiredWatchers,
+  rollbackPtyStartup,
   type NativePtyHandle,
   type NativePtyModule,
   type PtyExit,
@@ -754,6 +755,7 @@ export class PosixLauncherPtyDriver {
   private forced = false;
 
   private constructor(options: {
+    readonly acquired: { dispose(): void }[];
     pty: NativePtyHandle;
     root: string;
     observerFile: string;
@@ -788,21 +790,24 @@ export class PosixLauncherPtyDriver {
       },
       onChange: () => this.refreshFrame(),
     });
+    options.acquired.push(this.surface);
     this.initialModes = this.surface.inputModes();
     this.modeSnapshots.push(this.initialModes);
     this.refreshFrame();
     this.dataSubscription = this.pty.onData((data) => this.onData(data));
+    options.acquired.push(this.dataSubscription);
     this.exitSubscription = this.pty.onExit((event) => {
       this.exitEvent = event;
       this.exitSignal.notify();
       this.frameSignal.notify();
     });
+    options.acquired.push(this.exitSubscription);
     this.logWatcher.on("change", () => { this.journalSignal.notify(); this.frameSignal.notify(); });
     this.nativeWatcher.on("change", () => { this.journalSignal.notify(); this.frameSignal.notify(); });
     this.providerWatcher.on("change", () => { this.journalSignal.notify(); this.frameSignal.notify(); });
   }
 
-  static start(options: {
+  static async start(options: {
     readonly runtime: PosixLauncherRuntimePin;
     readonly layout: PosixLauncherLegLayout;
     readonly nonce: string;
@@ -813,7 +818,7 @@ export class PosixLauncherPtyDriver {
     readonly onSetupSettlementFault?: (detail: string) => void;
     /** Invoked immediately before the actual public node-pty spawn call. */
     readonly onSpawnAttempt?: () => void;
-  }): PosixLauncherPtyDriver {
+  }): Promise<PosixLauncherPtyDriver> {
     const { runtime, layout } = options;
     assertNoRoleOrCatalogMarkers(process.env);
     const observerFile = join(layout.observerDirectory, "native-main.jsonl");
@@ -956,8 +961,10 @@ export class PosixLauncherPtyDriver {
         { cause: error });
     }
     // Wire the exact returned handle immediately, including failure teardown.
+    const acquired: { dispose(): void }[] = [];
     try {
       return new PosixLauncherPtyDriver({
+        acquired,
         pty, root: layout.root, observerFile, providerJournal, ptyJournal, forceJournal,
         deadline: options.deadline, logWatcher, nativeWatcher, providerWatcher,
         runtime, confiningEnvironment,
@@ -970,9 +977,12 @@ export class PosixLauncherPtyDriver {
       } catch (journalError) {
         options.onSetupSettlementFault?.(`launcher failure-teardown journal write failed: ${String(journalError)}`);
       }
-      try { pty.kill("SIGTERM"); } catch { /* exact newly owned public outer PTY */ }
       closeAcquiredWatchers(createdWatchers,
         (detail) => options.onSetupSettlementFault?.(`launcher construction-failure watcher close failed: ${detail}`));
+      await rollbackPtyStartup(pty, acquired, (detail) => {
+        if (options.onSetupSettlementFault) options.onSetupSettlementFault(detail);
+        else process.stderr.write(`${detail}\n`);
+      });
       throw error;
     }
   }

@@ -44,6 +44,7 @@ import {
   OwnedPidExitWatcher,
   TEST_TIMEOUT_MS,
   closeAcquiredWatchers,
+  rollbackPtyStartup,
   compileAndStageCandidate,
   createEditorExecutable,
   createEditorLog,
@@ -514,6 +515,7 @@ export class SavedMainDriver {
   private controlReceipt: { readonly dev: bigint; readonly ino: bigint };
 
   private constructor(options: {
+    readonly acquired: { dispose(): void }[];
     readonly pty: NativePtyHandle;
     readonly stateRoot: string;
     readonly observerFile: string;
@@ -541,13 +543,16 @@ export class SavedMainDriver {
       },
       onChange: () => this.refreshFrame(),
     });
+    options.acquired.push(this.surface);
     this.refreshFrame();
     this.dataSubscription = this.pty.onData((data) => this.onData(data));
+    options.acquired.push(this.dataSubscription);
     this.exitSubscription = this.pty.onExit((event) => {
       this.exitEvent = event;
       this.exitSignal.notify();
       this.frameSignal.notify();
     });
+    options.acquired.push(this.exitSubscription);
     this.observerWatcher.on("change", (_event, filename) => {
       if (filename === null || filename.toString() === basename(this.observerFile)) this.journalSignal.notify();
     });
@@ -682,8 +687,10 @@ export class SavedMainDriver {
         (detail) => options.onSetupSettlementFault?.(`Saved Main spawn-failure watcher close failed: ${detail}`));
       throw new Error("the real public Saved Main runner could not start in its owned outer PTY", { cause: error });
     }
+    const acquired: { dispose(): void }[] = [];
     try {
       return new SavedMainDriver({
+        acquired,
         pty,
         stateRoot,
         observerFile: options.observerFile,
@@ -698,7 +705,10 @@ export class SavedMainDriver {
     } catch (error) {
       closeAcquiredWatchers(createdWatchers,
         (detail) => options.onSetupSettlementFault?.(`Saved Main construction-failure watcher close failed: ${detail}`));
-      try { pty.kill(); } catch { /* exact just-spawned owned outer PTY only */ }
+      await rollbackPtyStartup(pty, acquired, (detail) => {
+        if (options.onSetupSettlementFault) options.onSetupSettlementFault(detail);
+        else process.stderr.write(`${detail}\n`);
+      });
       throw error;
     }
   }

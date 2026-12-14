@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
@@ -105,12 +105,15 @@ function isUnderMutableDirectory(path: string, mutableDirectories: ReadonlySet<s
 const recordedCreations = new Map<string, FixtureEntryReceipt>();
 
 /** Record one entry this process just created, before any fallible step after it. */
-export function recordFixtureCreation(path: string): FixtureEntryReceipt {
+export function recordFixtureCreation(path: string, opened?: FixtureRootReceipt): FixtureEntryReceipt {
   // Inspect the exact path before any realpath resolution: a symlink at the
   // created location must be refused, never followed into its target.
   const entry = lstatSync(path, { bigint: true });
   if (entry.isSymbolicLink() || (!entry.isDirectory() && !entry.isFile())) {
     throw new Error(`fixture setup cannot positively own a non-regular entry: ${path}`);
+  }
+  if (opened && (!entry.isFile() || entry.dev !== opened.dev || entry.ino !== opened.ino)) {
+    throw new Error(`fixture file changed identity during creation: ${path}`);
   }
   const canonical = realpathSync(path);
   const receipt: FixtureEntryReceipt = { dev: entry.dev, ino: entry.ino, directory: entry.isDirectory() };
@@ -160,10 +163,32 @@ export function recordSetupDirectory(path: string): boolean {
   return created;
 }
 
-/** Create one file exclusively and record it immediately, before any later step. */
-export function createSetupFile(path: string, contents: string | Buffer, mode = 0o600): void {
-  writeFileSync(path, contents, { flag: "wx", mode });
-  recordFixtureCreation(path);
+/**
+ * A failed payload can leave a partial file. Take its identity from the
+ * exclusive descriptor and admit it for teardown only after close, provided
+ * the path still names that file. Never adopt a replacement on a failed write.
+ */
+export function createSetupFile(path: string, contents: string | Buffer, mode = 0o600): FixtureEntryReceipt {
+  const fd = openSync(path, "wx", mode);
+  const failures: unknown[] = [];
+  let opened: FixtureRootReceipt | undefined;
+  try {
+    opened = fstatSync(fd, { bigint: true });
+    writeFileSync(fd, contents);
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    closeSync(fd);
+    if (opened) {
+      const receipt = recordFixtureCreation(path, opened);
+      if (!failures.length) return receipt;
+    }
+  } catch (error) {
+    failures.push(error);
+  }
+  if (failures.length === 1) throw failures[0];
+  throw new AggregateError(failures, `fixture write and finalization failed: ${path}`, { cause: failures[0] });
 }
 
 /**

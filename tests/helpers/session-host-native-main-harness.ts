@@ -311,6 +311,47 @@ export function closeAcquiredWatchers(
   }
 }
 
+/**
+ * Called synchronously from a failed constructor, before yielding the spawned
+ * handle to the event loop. Join only the exact outer PTY. Even observed exit
+ * cannot establish child settlement without the driver's spawn ledger.
+ */
+export async function rollbackPtyStartup(
+  pty: Pick<NativePtyHandle, "onExit" | "kill">,
+  acquired: readonly Disposable[],
+  report: (detail: string) => void,
+  timeoutMs = CLEANUP_SIGNAL_TIMEOUT_MS,
+): Promise<void> {
+  const changed = new ChangeSignal();
+  let exited = false;
+  let subscription: Disposable | undefined;
+  try {
+    subscription = pty.onExit(() => { exited = true; changed.notify(); });
+  } catch (error) {
+    report(`outer exit subscription failed: ${String(error)}`);
+  }
+  for (const resource of [...acquired].reverse()) {
+    try { resource.dispose(); } catch (error) { report(`startup disposal failed: ${String(error)}`); }
+  }
+  try {
+    for (const signal of ["SIGTERM", "SIGKILL"]) {
+      if (exited) break;
+      try { pty.kill(signal); } catch (error) { report(`outer ${signal} failed: ${String(error)}`); }
+      // Without an exit subscription a delayed signal could hit a reused PID.
+      // Only the immediate termination attempt is justified in that case.
+      if (!subscription) break;
+      try {
+        await changed.waitFor(() => exited, timeoutMs, "outer PTY exit after failed startup");
+      } catch {
+        // The next step escalates on the same handle or reports uncertainty.
+      }
+    }
+    if (!exited) report("outer PTY exit unconfirmed after failed startup");
+  } finally {
+    try { subscription?.dispose(); } catch (error) { report(`outer exit disposal failed: ${String(error)}`); }
+  }
+}
+
 export class OwnedPidExitWatcher {
   readonly pid: number;
   private readonly child: ChildProcessWithoutNullStreams;

@@ -149,8 +149,12 @@ strict-policy scratch beside the
 invocation root, never inside it. The opt-in Windows Main, source-launcher,
 reader, network, and console-probe witnesses use `createWindowsHarnessRoot()`
 under checkout-local `node_modules/.winmain/`, which the wrapper does not clean.
-The Windows alpha matrix selects the first four, not the console probe. These
-native fixtures have their own settlement and failure-retention policies.
+The Windows alpha matrix runs all five, with a separate console-probe step.
+Main and both source-launcher legs retain their witness trees even on success.
+The reader, network, and console-probe teardown hooks remove their trees on
+success and report retained evidence on failure. Setup can fail before a hook
+is registered. A retained Main or launcher tree alone therefore does not
+indicate a settlement failure.
 The native external-editor witness keeps its
 edit fixture in its own private temporary root so an interrupted edit cannot
 leave its prompt in shared temp. Native Main's skipped shutdown cases allocate
@@ -160,10 +164,15 @@ synthetic background-counts path-contract case disposes of its own entries.
 The POSIX source-launcher and native Main row-lifecycle witnesses allocate
 short sibling roots. They remove their own trees after positive settlement and
 ownership checks, including on assertion failure. Explicit preservation names
-each retained root, and an unresolved cleanup refusal fails the run. The native
-background-shell steering witness, process-backed Pi child-teardown fixtures,
-POSIX and Windows native CLI PTY fixtures, and live evidence-settings sandbox
-also allocate in the sibling base and keep their individual settlement and
+each retained root, and an unresolved cleanup refusal fails the run. If writing
+a setup file fails, teardown can remove the partial file only after its
+descriptor closes and its identity still matches. If driver construction fails
+after spawn, teardown waits for the exact outer PTY under a deadline. Its exit
+alone cannot confirm descendant settlement, so the witness tree stays in place.
+
+The native background-shell steering witness, process-backed Pi child-teardown
+fixtures, POSIX and Windows native CLI PTY fixtures, and live evidence-settings
+sandbox also allocate in the sibling base and keep their individual settlement and
 retention policies. The #412 scenario fixtures and native
 network copy/trust/Saved-Main fixtures also allocate there; each keeps its own
 teardown and socket-budget behavior. The native human-actions fixture registers a

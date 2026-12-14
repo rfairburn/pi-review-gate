@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
@@ -125,8 +125,11 @@ test("fixture base validation precedes refusal registration", () => {
  * sandbox was really removed or verifiably preserved; a refused teardown keeps
  * the refusal pending, so the invocation cannot be cleaned up around an
  * occupant that local cleanup refused to touch. The scratch-root override is
- * restored even when setup fails, and a refused teardown is reported without
- * masking the probe's own diagnostic.
+ * restored even when setup fails. A refused teardown is reported and then
+ * rethrown, so an unexpected refusal fails the probe visibly; call sites
+ * register it through an independent `t.after` teardown that runs after the
+ * body's finally has restored any patched filesystem methods, which keeps a
+ * body failure primary while still surfacing the disposal refusal.
  */
 function makeDisplacementSandbox(prefix = ".displacement-probe-"): { root: string; cleanup: () => Promise<void> } {
   const sandbox = createOwnedFixtureRoot(`displacement sandbox ${prefix}`, prefix);
@@ -139,9 +142,11 @@ function makeDisplacementSandbox(prefix = ".displacement-probe-"): { root: strin
     try {
       await sandbox.dispose();
     } catch (error) {
-      // Fail closed without masking the probe's diagnostic: the wrapper-visible
-      // refusal stays pending, so the invocation is retained, not removed.
+      // Fail closed: report without masking the probe's diagnostic, then
+      // rethrow so an unexpected refusal fails the probe instead of passing
+      // silently; the wrapper-visible refusal stays pending either way.
       process.stderr.write(`refusing to remove changed probe sandbox: ${root}: ${error instanceof Error ? error.message : String(error)}\n`);
+      throw error;
     }
   };
   return { root, cleanup };
@@ -149,11 +154,12 @@ function makeDisplacementSandbox(prefix = ".displacement-probe-"): { root: strin
 
 test("fixture disposal revalidates identity before every transient removal retry", {
   skip: PRESERVE_FIXTURE_FILES ? "preserve mode intentionally skips removal" : false,
-}, async () => {
+}, async (t) => {
   const fs = require("node:fs") as typeof import("node:fs");
   let attempts = 0;
   const originalRm = fs.rmSync;
   const { cleanup } = makeDisplacementSandbox();
+  t.after(cleanup);
   try {
     const owned = createOwnedFixtureRoot("replacement-during-retry probe", ".replacement-retry-");
     const root = owned.root;
@@ -174,7 +180,6 @@ test("fixture disposal revalidates identity before every transient removal retry
     assert.ok(existsSync(displaced), "the displaced original remains independently identifiable");
   } finally {
     fs.rmSync = originalRm;
-    await cleanup();
   }
 });
 
@@ -422,6 +427,40 @@ function entrypointEnv(fixture: EntrypointFixture, envOverrides: NodeJS.ProcessE
       ...envOverrides,
   };
 }
+
+/** A normal nonzero exit can be an expected refusal. A timeout or a signal
+ * leaves the state of the launcher's helpers unknown on every platform. */
+function spawnFixtureLauncher(
+  fixture: Pick<EntrypointFixture, "reportUnconfirmedSettlement"> | undefined,
+  command: string,
+  args: string[],
+  options: SpawnSyncOptionsWithStringEncoding,
+) {
+  const result = spawnSync(command, args, options);
+  if (result.error || result.signal !== null || result.status === null) {
+    const error = result.error ? String(Reflect.get(result.error, "code") ?? result.error.message) : "none";
+    fixture?.reportUnconfirmedSettlement(
+      `launcher exited abnormally (status=${result.status ?? "none"}, signal=${result.signal ?? "none"}, error=${error})`
+      + "; descendant settlement is unconfirmed",
+    );
+  }
+  return result;
+}
+
+test("fixture launchers distinguish an expected refusal from unconfirmed helper settlement", () => {
+  const faults: string[] = [];
+  const owner = { reportUnconfirmedSettlement: (reason: string) => faults.push(reason) };
+  const refused = spawnFixtureLauncher(owner, process.execPath, ["-e", "process.exitCode = 1"], { encoding: "utf8" });
+  assert.equal(refused.status, 1);
+  assert.equal(faults.length, 0);
+  const timedOut = spawnFixtureLauncher(owner, process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
+    encoding: "utf8", timeout: 500,
+  });
+  assert.match(String(timedOut.error), /ETIMEDOUT/);
+  assert.equal(faults.length, 1);
+  assert.match(faults[0]!, /ETIMEDOUT.*descendant settlement is unconfirmed/);
+});
+
 function runSh(
   fixture: EntrypointFixture,
   args: string[],
@@ -440,24 +479,10 @@ function runSh(
   if (options.reuseCompletedRuntime !== true) {
     rmSync(join(nodeCache(fixture), "current-node.txt"), { force: true });
   }
-  const result = spawnSync("/bin/bash", [shPath, ...args], {
+  const result = spawnFixtureLauncher(fixture, "/bin/bash", [shPath, ...args], {
     cwd: process.cwd(), encoding: "utf8", timeout: 30_000,
     env: entrypointEnv(fixture, envOverrides),
   });
-  // A spawnSync timeout or a killing signal is not settlement: the launcher's
-  // own exit says nothing about the helpers it started, which can still be
-  // waiting inside the fixture. Keep the fixture's cleanup refusal pending and
-  // report the dropped signal/error instead of discarding them.
-  if (result.error !== undefined || result.signal !== null) {
-    const code = result.error instanceof Error
-      ? String(Reflect.get(result.error, "code") ?? result.error.message)
-      : "none";
-    fixture.reportUnconfirmedSettlement(
-      `runSh launcher exited abnormally (status=${result.status === null ? "none" : String(result.status)},`
-      + ` signal=${result.signal === null ? "none" : String(result.signal)}, error=${code})`
-      + "; descendant settlement is unconfirmed",
-    );
-  }
   return {
     status: result.status,
     signal: result.signal ?? null,
@@ -871,21 +896,11 @@ function runProducerHarness(f: EntrypointFixture, body: string, extraEnv: NodeJS
     body,
     "",
   ].join("\n"), "utf8");
-  const result = spawnSync("/bin/bash", [script], {
+  const result = spawnFixtureLauncher(f, "/bin/bash", [script], {
     encoding: "utf8",
     timeout: 180_000,
     env: { HOME: f.home, PATH: process.env.PATH ?? "", ...extraEnv },
   });
-  // The harness script can fork helpers of its own, so a timeout or a killing
-  // signal is never settlement: record it before returning, exactly as runSh does.
-  if (result.error !== undefined || result.signal !== null) {
-    f.reportUnconfirmedSettlement(
-      `producer harness exited abnormally (status=${result.status === null ? "none" : String(result.status)},`
-      + ` signal=${result.signal === null ? "none" : String(result.signal)},`
-      + ` error=${result.error instanceof Error ? result.error.message : "none"})`
-      + "; descendant settlement is unconfirmed",
-    );
-  }
   return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 
@@ -2264,11 +2279,12 @@ test("an early launcher failure before the signal closes the child before cleanu
 
 test("fixture disposal stops a removal retry when its owned root disappears", {
   skip: PRESERVE_FIXTURE_FILES ? "preserve mode intentionally skips removal" : false,
-}, async () => {
+}, async (t) => {
   const fs = require("node:fs") as typeof import("node:fs");
   let attempts = 0;
   const originalRm = fs.rmSync;
   const { cleanup } = makeDisplacementSandbox();
+  t.after(cleanup);
   try {
     const owned = createOwnedFixtureRoot("vanished-during-retry probe", ".vanished-retry-");
     const root = owned.root;
@@ -2292,11 +2308,10 @@ test("fixture disposal stops a removal retry when its owned root disappears", {
     assert.ok(existsSync(displaced), "the displaced tree is left untouched for inspection");
   } finally {
     fs.rmSync = originalRm;
-    await cleanup();
   }
 });
 
-test("fixture disposal answers one ownership inspection and never touches a later replacement", async () => {
+test("fixture disposal answers one ownership inspection and never touches a later replacement", async (t) => {
   // The gap-then-replacement transition: disposal must not read an absent path
   // and a later foreign occupant as two individually harmless observations. The
   // owned tree is displaced first so a foreign directory genuinely occupies its
@@ -2310,6 +2325,7 @@ test("fixture disposal answers one ownership inspection and never touches a late
   // test-local patch is observed by the code under test.
   const patchable = fs as unknown as { lstatSync: typeof fs.lstatSync; rmSync: typeof fs.rmSync };
   const { cleanup } = makeDisplacementSandbox();
+  t.after(cleanup);
   try {
     const owned = createOwnedFixtureRoot("absent-then-replacement probe", ".absent-replacement-");
     const root = owned.root;
@@ -2343,7 +2359,6 @@ test("fixture disposal answers one ownership inspection and never touches a late
   } finally {
     patchable.lstatSync = originalLstat;
     patchable.rmSync = originalRm;
-    await cleanup();
   }
 });
 
@@ -2378,13 +2393,20 @@ test("a replaced displacement sandbox is never removed and keeps its refusal pen
   fs.renameSync(created.root, displaced);
   fs.mkdirSync(created.root);
   fs.writeFileSync(join(created.root, "foreign.txt"), "foreign");
-  await created.cleanup();
+  // The refusal this probe deliberately provokes must be the expected one:
+  // disposal rejects with the identity refusal instead of accepting the
+  // replacement occupant, and cleanup rethrows it after the stderr report.
+  await assert.rejects(
+    created.cleanup(),
+    /fixture cleanup failed:[\s\S]*fixture root changed identity or canonical path; refusing removal/u,
+    "the replaced sandbox disposal refuses with the identity refusal",
+  );
   assert.deepEqual(readdirSync(created.root), ["foreign.txt"], "the replacement occupant is never removed");
   assert.ok(existsSync(displaced), "the displaced sandbox is left for inspection");
   assert.deepEqual(readdirSync(markerDir), markers, "the wrapper-visible refusal stays pending");
 });
 
-test("fixture allocation and disposal never mark a replaced allocation base", async () => {
+test("fixture allocation and disposal never mark a replaced allocation base", async (t) => {
   // The allocation parent is fenced by device/inode, not by its canonical path.
   // One exclusive outer sandbox, taken through the same validated helper the
   // other displacement probes use: the base is resolved with the checkout
@@ -2397,6 +2419,7 @@ test("fixture allocation and disposal never mark a replaced allocation base", as
   const originalMkdtemp = fs.mkdtempSync;
   const originalLstat = fs.lstatSync;
   const { root: sandbox, cleanup } = makeDisplacementSandbox(".base-swap-sandbox-");
+  t.after(cleanup);
   const refusalDir = ".pi-test-scratch-refusals";
   const markersIn = (directory: string): string[] =>
     existsSync(join(directory, refusalDir)) ? readdirSync(join(directory, refusalDir)) : [];
@@ -2489,7 +2512,6 @@ test("fixture allocation and disposal never mark a replaced allocation base", as
   } finally {
     patchable.mkdtempSync = originalMkdtemp;
     patchable.lstatSync = originalLstat;
-    await cleanup();
   }
 });
 
@@ -3194,7 +3216,7 @@ test("native Windows fallback bootstrap prunes legacy artifacts and never refuse
     const traceReady = resetWindowsPhaseTrace(trace);
     const launchEnv = { ...env, [WINDOWS_PHASE_TRACE_ENV]: trace };
     const startedAt = Date.now();
-    const result = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
+    const result = spawnFixtureLauncher(f, powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
       env: i === 0 ? { ...launchEnv, PI_CODING_AGENT_DIR: ".\\agent dir π" } : launchEnv,
       cwd: f.root, encoding: "utf8", timeout: i === 0 ? 120_000 : 10_000,
     });
@@ -3224,7 +3246,7 @@ test("native Windows fallback bootstrap prunes legacy artifacts and never refuse
   const refusalTrace = windowsLaunchTracePath(f.root, 7);
   const refusalTraceReady = resetWindowsPhaseTrace(refusalTrace);
   const refusedStartedAt = Date.now();
-  const refused = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper], {
+  const refused = spawnFixtureLauncher(f, powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper], {
     env: { ...env, [WINDOWS_PHASE_TRACE_ENV]: refusalTrace, PI_CODING_AGENT_DIR: aliasAgent }, encoding: "utf8", timeout: 10_000,
   });
   reportWindowsLaunch(t, "native fallback alias refusal 7/7", refused, Date.now() - refusedStartedAt, refusalTrace, refusalTraceReady);
@@ -3248,7 +3270,7 @@ test("native Windows cleanup failures warn and still create a fresh generation",
   writeFileSync(helper, windowsFixtureHelperSource([PS_DOWNLOAD_STUB, PS_INVENTORY_FAILURE_STUB]), "utf8");
   const powershell = join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const env = { ...process.env, PATH: f.bin, PI_CODING_AGENT_DIR: f.agentDir, DOWNLOAD_WITNESS: downloads, TEMP: f.root, TMP: f.root };
-  const result = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
+  const result = spawnFixtureLauncher(f, powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
     env, cwd: f.root, encoding: "utf8", timeout: 20_000,
   });
   assert.equal(result.status, 1, result.stderr);
@@ -3280,7 +3302,7 @@ test("native Windows reclaims a directory-shaped cache lock and prunes to five",
   writeFileSync(helper, windowsFixtureHelperSource([PS_DOWNLOAD_STUB]), "utf8");
   const powershell = join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const env = { ...process.env, PATH: f.bin, PI_CODING_AGENT_DIR: f.agentDir, DOWNLOAD_WITNESS: downloads, TEMP: f.root, TMP: f.root };
-  const result = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
+  const result = spawnFixtureLauncher(f, powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
     env, cwd: f.root, encoding: "utf8", timeout: 20_000,
   });
   assert.equal(result.status, 1, result.stderr);
@@ -3327,7 +3349,7 @@ test("native Windows settlement retries cleanup deferred by contention", { skip:
       TMP: f.root,
       FAKE_LOCK_HOLDER: String(holder.pid),
     };
-    const result = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
+    const result = spawnFixtureLauncher(f, powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
       env, cwd: f.root, encoding: "utf8", timeout: 60_000,
     });
     assert.equal(result.status, 1, result.stderr);
@@ -3386,7 +3408,7 @@ test("native Windows deletes a populated Node generation and recovers a reused-p
   const env = { ...process.env, PATH: f.bin, PI_CODING_AGENT_DIR: f.agentDir, DOWNLOAD_WITNESS: downloads, TEMP: f.root, TMP: f.root };
   let launches = 0;
   for (let launch = 0; launch < 4; launch += 1) {
-    const result = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
+    const result = spawnFixtureLauncher(f, powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
       env, cwd: f.root, encoding: "utf8", timeout: 60_000,
     });
     assert.equal(result.status, 1, result.stderr);
@@ -3438,7 +3460,7 @@ test("native Windows deletes directory-heavy generations progressively and conve
   const populated: string[] = [];
   for (let launch = 0; launch < 9; launch += 1) {
     const before = new Set(nodeRoots(f));
-    const result = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
+    const result = spawnFixtureLauncher(f, powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
       env, cwd: f.root, encoding: "utf8", timeout: 120_000,
     });
     assert.equal(result.status, 1, result.stderr);
@@ -3480,7 +3502,7 @@ test("native Windows skips pruning when a session host appears during admission-
   const ownership = join(f.agentDir, "session-host", "host-ownership.json");
   const lockWitness = join(f.root, "lock-witness");
   const { helper, downloads, powershell, env } = writeWindowsFixtureHelper(f, [PS_DOWNLOAD_STUB, PS_OWNERSHIP_RECORD_DURING_LOCK_RECOVERY, PS_LOCK_ACQUISITION_WITNESS]);
-  const result = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
+  const result = spawnFixtureLauncher(f, powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
     env: { ...env, FAKE_OWNERSHIP_RECORD: ownership, LOCK_WITNESS: lockWitness }, cwd: f.root, encoding: "utf8", timeout: 20_000,
   });
   assert.equal(result.status, 1, result.stderr);
@@ -3517,11 +3539,10 @@ test("native Windows skips pruning when a session host appears during admission-
 const CJS_GENERATIONS = resolve("scripts/managed-generations.cjs");
 const ROSTER_STORE = resolve("dist-test/src/session-host/roster-store.js");
 
-function runNode(script: string, args: string[], env: NodeJS.ProcessEnv = {}): { status: number | null; stdout: string; stderr: string } {
-  const result = spawnSync(process.execPath, ["-e", script, ...args], {
+function runNode(script: string, args: string[], fixture?: EntrypointFixture): { status: number | null; stdout: string; stderr: string } {
+  const result = spawnFixtureLauncher(fixture, process.execPath, ["-e", script, ...args], {
     encoding: "utf8",
     timeout: 60_000,
-    env: { ...process.env, ...env },
   });
   return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
@@ -3563,8 +3584,7 @@ test("native Windows identity queries use a parameterized script block for one k
     const foreign = runNode(foreignScript, [String(holder.pid)]).stdout.trim();
     assert.match(foreign, /^win32:\d{4}-\d{2}-\d{2}T/u, `a foreign live pid resolves: ${JSON.stringify(foreign)}`);
   } finally {
-    holder.kill("SIGKILL");
-    await waitForProcessClose(closed);
+    assert.ok(await killProcessAndWait(holder, closed), "the Windows identity probe holder closed");
   }
 });
 
@@ -3589,7 +3609,7 @@ test("native Windows stale recovery never reclaims a live replacement coordinati
     // The replacement appears exactly between the entry-identity capture and the
     // owner read: the window the ordering fix closes.
     const { helper, downloads, powershell, env } = writeWindowsFixtureHelper(f, [PS_DOWNLOAD_STUB, PS_COORDINATION_REPLACEMENT]);
-    const result = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
+    const result = spawnFixtureLauncher(f, powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
       env: { ...env, FAKE_COORDINATION_REPLACEMENT: String(holder.pid) }, cwd: f.root, encoding: "utf8", timeout: 30_000,
     });
     assert.equal(result.status, 1, result.stderr);
@@ -3624,7 +3644,7 @@ test("native Windows coordination records from the CJS producer carry a win32 bi
     `lease.release();`,
     ``,
   ].join("\n");
-  const result = runNode(script, [f.agentDir]);
+  const result = runNode(script, [f.agentDir], f);
   assert.equal(result.status, 0, result.stderr);
   const lines = result.stdout.trim().split(/\r?\n/u);
   assert.match(result.stdout, /^[1-9][0-9]*\r?\n/u, "the record's first line is the owning pid");
@@ -3648,7 +3668,7 @@ test("native Windows coordination records from the TypeScript host carry a win32
     `process.stdout.write(String(published) + "\\n" + (fs.existsSync(entry) ? fs.readFileSync(entry, "utf8") : ""));`,
     ``,
   ].join("\n");
-  const result = runNode(script, [stateDir]);
+  const result = runNode(script, [stateDir], f);
   assert.equal(result.status, 0, result.stderr);
   const [publishedLine, pidLine, identityLine] = result.stdout.trim().split(/\r?\n/u);
   assert.equal(publishedLine!.trim(), "true", "the host publishes the coordination record");
@@ -3683,11 +3703,11 @@ test("native Windows reused-pid coordination metadata never blocks startup", { s
       `process.stdout.write(generations.coordinationInternals.ownerStartIdentity(Number(process.argv[1])));`,
       ``,
     ].join("\n");
-    const identity = runNode(identityScript, [String(holder.pid)]).stdout.trim();
+    const identity = runNode(identityScript, [String(holder.pid)], f).stdout.trim();
     assert.match(identity, /^win32:\d{4}-\d{2}-\d{2}T/u,
       `the CJS query yields the live pid's real birth identity: ${JSON.stringify(identity)}`);
     writeFileSync(entry, `${holder.pid}\nwin32:1999-01-01T00:00:00.0000000Z\n`, "utf8");
-    const mismatched = runNode(script, [f.agentDir]);
+    const mismatched = runNode(script, [f.agentDir], f);
     assert.equal(mismatched.status, 0, mismatched.stderr);
     const mismatchedResult = JSON.parse(mismatched.stdout.trim()) as { status: string; elapsed: number };
     assert.equal(mismatchedResult.status, "opened", "a reused pid with a wrong birth identity never gates ownership");
@@ -3722,7 +3742,7 @@ test("native Windows reused-pid coordination metadata never blocks startup", { s
       `process.stdout.write(JSON.stringify({ warnings, created }) + "\\n");`,
       ``,
     ].join("\n");
-    const honored = runNode(admitScript, [f.agentDir]);
+    const honored = runNode(admitScript, [f.agentDir], f);
     assert.equal(honored.status, 0, honored.stderr);
     const honoredResult = JSON.parse(honored.stdout.trim()) as { warnings: string[]; created: string };
     assert.ok(honoredResult.warnings.some((warning) => warning.includes("host ownership coordination")),
@@ -3758,7 +3778,7 @@ test("native Windows stops reclamation at the boundary when a session host appea
   symlinkSync(outside, join(legacy[0]!, "junction"), "junction");
   const trigger = join(f.agentDir, "session-host", "host-ownership.json");
   const { helper, downloads, powershell, env } = writeWindowsFixtureHelper(f, [PS_DOWNLOAD_STUB, PS_OWNERSHIP_RECORD_AT_REMOVAL]);
-  const result = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
+  const result = spawnFixtureLauncher(f, powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
     env: { ...env, FAKE_OWNERSHIP_TRIGGER: trigger, FAKE_OWNERSHIP_NAME: "bootstrap.legacy-1" }, cwd: f.root, encoding: "utf8", timeout: 20_000,
   });
   assert.equal(result.status, 1, result.stderr);
@@ -3794,7 +3814,7 @@ test("native Windows fences outside junction markers, prunes malformed markers, 
   writeFileSync(helper, windowsFixtureHelperSource([PS_DOWNLOAD_STUB]), "utf8");
   const powershell = join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const env = { ...process.env, PATH: f.bin, PI_CODING_AGENT_DIR: f.agentDir, DOWNLOAD_WITNESS: downloads, TEMP: f.root, TMP: f.root };
-  const run = () => spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
+  const run = () => spawnFixtureLauncher(f, powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "--help"], {
     env, cwd: f.root, encoding: "utf8", timeout: 20_000,
   });
   for (let attempt = 0; attempt < 8 && (existsSync(link) || existsSync(dirMarker)); attempt++) {

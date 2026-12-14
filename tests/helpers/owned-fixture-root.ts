@@ -3,7 +3,7 @@ import { lstatSync, mkdtempSync, realpathSync, type BigIntStats } from "node:fs"
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import type { TestContext } from "node:test";
-import { disposableFixtureBase } from "./scratch-fixture-base";
+import { disposableFixtureBase, preserveRequested } from "./scratch-fixture-base";
 import { rmWithRetry } from "./temp-file-cleanup";
 
 const { signalCleanupRefusal } = createRequire(__filename)(
@@ -13,7 +13,7 @@ const { signalCleanupRefusal } = createRequire(__filename)(
 };
 
 /** Filesystem-only evidence retention exported by scripts/test-scratch.cjs --preserve. */
-export const PRESERVE_FIXTURE_FILES = process.env.PI_TEST_SCRATCH_PRESERVE === "1";
+export const PRESERVE_FIXTURE_FILES = preserveRequested();
 
 interface OwnedFixtureRecord {
   readonly root: string;

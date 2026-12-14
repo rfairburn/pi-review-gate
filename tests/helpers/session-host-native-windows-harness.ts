@@ -38,7 +38,7 @@ import {
   ChangeSignal,
   DURABLE_JOURNAL_RECHECK_INTERVAL_MS,
 } from "./change-signal";
-import { fixtureCreationReceipt, recordFixtureCreation } from "./scratch-fixture-base";
+import { createSetupFile, fixtureCreationReceipt, recordFixtureCreation } from "./scratch-fixture-base";
 import {
   frameHeader,
   frameHeaderMatches,
@@ -406,8 +406,7 @@ export function createOwnedDirectory(parent: string, name: string, onCreated?: (
 }
 
 export function writeOwnedFile(path: string, contents: string | Buffer, mode = 0o600): void {
-  writeFileSync(path, contents, { flag: "wx", mode });
-  const receipt = recordFixtureCreation(path);
+  const receipt = createSetupFile(path, contents, mode);
   if (receipt.directory || receipt.dev <= 0n || receipt.ino <= 0n) {
     throw new Error("owned fixture file has no positive BigInt regular-file identity");
   }

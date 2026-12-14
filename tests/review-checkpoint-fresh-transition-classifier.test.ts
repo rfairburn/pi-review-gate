@@ -23,7 +23,7 @@ import assert from "node:assert/strict";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import test from "node:test";
 
 import { decodeGitCheckpointDescriptor, encodeGitCheckpointDescriptor, loadGitCheckpoint } from "../src/git-checkpoint";
@@ -384,8 +384,8 @@ test("#875: the fresh raw guard refuses a branch target moved during its final o
     assert.equal(await readFile(headPath, "utf8"), headText, "HEAD itself was never rewritten");
     assert.deepEqual({ git: await stamp(join(root, ".git")), index: await stamp(join(root, ".git", "index")), dir: await stamp(root), head: await stamp(headPath) },
       stampsBefore, "nothing the file stamps observe moved: only the resolved commit did");
-    assert.equal(execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: root, encoding: "utf8" }).trim(), await realpath(root),
-      "Git still discovers the same top level");
+    assert.equal(execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: root, encoding: "utf8" }).trim(),
+      (await realpath(root)).split(sep).join("/"), "Git still discovers the same top level");
     assert.equal(execFileSync("git", ["rev-parse", "--verify", "HEAD^{commit}"], { cwd: root, encoding: "utf8" }).trim(), second,
       "HEAD now resolves to the commit no integrity probe ever verified");
     assert.equal(guard.kind, "refused", JSON.stringify(guard));
@@ -459,7 +459,7 @@ test("#875: the fresh raw guard refuses an index rewritten during its closing HE
       `the splice must land inside the closing metadata observations: hits=${hits}`);
     assert.equal(await readFile(headPath, "utf8"), headText, "HEAD was not touched");
     assert.equal(execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: root, encoding: "utf8" }).trim(),
-      await realpath(root), "Git still discovers the same top level");
+      (await realpath(root)).split(sep).join("/"), "Git still discovers the same top level");
     assert.equal(guard.kind, "refused", JSON.stringify(guard));
     assert.match(detailOf(guard), /changed during verification/);
     assert.equal((await loadReviewCheckpoint(root, descriptor, { scope })).status, "ok",
@@ -487,7 +487,7 @@ test("#875: the fresh raw guard refuses a Git index corrupted in place during it
     }, () => freshRawCheckpointGuard(root, descriptor, { scope }));
     assert.ok(corrupted && opens === 2, `the hook must fire on the guard's final owner reload: opens=${opens}`);
     assert.equal(execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: root, encoding: "utf8" }).trim(),
-      await realpath(root), "Git still discovers the same top level; only the index it reads is damaged");
+      (await realpath(root)).split(sep).join("/"), "Git still discovers the same top level; only the index it reads is damaged");
     assert.equal(guard.kind, "refused", JSON.stringify(guard));
     assert.match(detailOf(guard), /changed during verification/);
     assert.equal((await loadReviewCheckpoint(root, descriptor, { scope })).status, "ok",
@@ -516,7 +516,7 @@ test("#875: the fresh raw guard refuses a HEAD rewritten in place during its fin
     }, () => freshRawCheckpointGuard(root, descriptor, { scope }));
     assert.ok(rewritten && opens === 2, `the hook must fire on the guard's final owner reload: opens=${opens}`);
     assert.equal(execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: root, encoding: "utf8" }).trim(),
-      await realpath(root), "Git still discovers the same top level");
+      (await realpath(root)).split(sep).join("/"), "Git still discovers the same top level");
     assert.throws(() => execFileSync("git", ["rev-parse", "--verify", "HEAD^{commit}"], { cwd: root, stdio: "pipe" }),
       "HEAD no longer names a commit that exists");
     assert.equal(guard.kind, "refused", JSON.stringify(guard));

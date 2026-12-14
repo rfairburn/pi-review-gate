@@ -30,7 +30,7 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile
 import { symlink, unlink } from "node:fs/promises";
 import { readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import test from "node:test";
 import { normalizeConfig, type ReviewGateConfig } from "../src/config";
 import { captureReviewCheckpoint, loadReviewCheckpoint, locallyArmedGitWorkspace, rawReviewCheckpointRecordPath, type ReviewCheckpointDescriptor } from "../src/review-checkpoint";
@@ -804,7 +804,7 @@ test("#875 control: restoring the moved .git as final wave discovery runs refuse
     const record = await settled(controller, started, started.tasks[0]!.taskId);
     assert.ok(restored, "the fixture-owned .git must return as final wave discovery runs");
     assert.equal(execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: root, encoding: "utf8" }).trim(),
-      await realpath(root), "the mutation landed: the workspace is a repository again");
+      (await realpath(root)).split(sep).join("/"), "the mutation landed: the workspace is a repository again");
     assert.equal(record.state, "failed", taskText(record));
     assert.match(taskText(record), GUARD_REFUSAL);
     assert.match(taskText(record), /Git absence no longer holds at the verified workspace/);

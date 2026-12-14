@@ -24,7 +24,7 @@ import {
   listSavedSessions,
   SavedSessionAdmission,
 } from "../src/session-host/saved-sessions";
-import { disposableFixtureBase } from "./helpers/scratch-fixture-base";
+import { disposableFixtureBase, preserveRequested } from "./helpers/scratch-fixture-base";
 
 const requireCjs = createRequire(join(process.cwd(), "tests", "session-host-launch.test.ts"));
 const { signalCleanupRefusal, REFUSAL_DIR } = requireCjs("../scripts/test-scratch-refusal.cjs") as {
@@ -60,6 +60,7 @@ interface PiFixture {
  * plain `test:run` or direct compiled invocations.
  */
 const fixtureBase = disposableFixtureBase();
+const preserveFixtures = preserveRequested();
 
 /**
  * Positive Node-entry marker for the fake pi fixtures. On POSIX this is the
@@ -253,14 +254,6 @@ interface FixtureLease {
 
 const fixtureLeases: FixtureLease[] = [];
 
-/** Explicit preservation is 1, default removal is 0/unset, anything else is refused. */
-function fixturePreservationRequested(): boolean {
-  const value = process.env.PI_TEST_SCRATCH_PRESERVE;
-  if (value === undefined || value === "0") return false;
-  if (value === "1") return true;
-  throw new Error(`PI_TEST_SCRATCH_PRESERVE must be 1 or 0 when set; got ${JSON.stringify(value)}`);
-}
-
 function isWithin(root: string, candidate: string): boolean {
   const rel = relative(resolve(root), resolve(candidate));
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
@@ -298,10 +291,15 @@ function markFixtureUnsettled(path: string, reason: string): void {
 /**
  * Allocate one invocation-owned external fixture root. The refusal is reserved
  * before allocation, and the root and every later created entry receive a
- * receipt before fallible setup can fail.
+ * receipt before fallible setup can fail. A setup failure after mkdtemp
+ * returned is reported with the exact uncertain path and keeps that refusal
+ * pending, so the runner retains the path.
  */
-async function makeFixtureRoot(prefix: string, label = prefix): Promise<string> {
-  const resolveRefusal = signalCleanupRefusal(`${label} cleanup pending`);
+async function makeFixtureRoot(
+  prefix: string,
+  label = prefix,
+  resolveRefusal = signalCleanupRefusal(`${label} cleanup pending`),
+): Promise<string> {
   let root: string;
   try {
     root = await mkdtemp(join(fixtureBase, `.${prefix}-`));
@@ -309,15 +307,24 @@ async function makeFixtureRoot(prefix: string, label = prefix): Promise<string> 
     resolveRefusal(); // mkdtemp did not return a fixture
     throw error;
   }
-  const receipt = lstatSync(root, { bigint: true });
-  if (receipt.isSymbolicLink() || !receipt.isDirectory() || realpathSync(root) !== root) {
-    // The allocated path is not a canonical real directory: keep the refusal
-    // unresolved so the runner retains it instead of deleting uncertain content.
-    throw new Error(`allocated fixture root is not a canonical real directory: ${root}`);
+  try {
+    const receipt = lstatSync(root, { bigint: true });
+    if (receipt.isSymbolicLink() || !receipt.isDirectory() || realpathSync(root) !== root) {
+      // The allocated path is not a canonical real directory: keep the refusal
+      // unresolved so the runner retains it instead of deleting uncertain content.
+      throw new Error(`allocated fixture root is not a canonical real directory: ${root}`);
+    }
+    const ownership = new FixtureOwnership();
+    ownership.track(root, receipt); // the allocation's own receipt, never a later lookup
+    fixtureLeases.push({ root, receipt, label, ownership, resolveRefusal });
+  } catch (error) {
+    // Setup failed after mkdtemp returned: no lease was registered to report the
+    // path later, so name the exact uncertain path here. It stays untouched with
+    // the wrapped refusal marker pending, and the original error is rethrown.
+    const detail = (error instanceof Error ? error.message : String(error)).slice(0, 1_024);
+    reportFixtureNotice(undefined, `fixture root setup refused; retained ${root}: ${detail}`.slice(0, 2_048));
+    throw error;
   }
-  const ownership = new FixtureOwnership();
-  ownership.track(root, receipt); // the allocation's own receipt, never a later lookup
-  fixtureLeases.push({ root, receipt, label, ownership, resolveRefusal });
   return root;
 }
 
@@ -331,13 +338,9 @@ function cleanupFixtureLease(
     reportFixtureNotice(report, notice);
     throw new Error(notice);
   }
-  const current = lstatSync(lease.root, { bigint: true, throwIfNoEntry: false });
-  if (current === undefined) {
-    const notice = `fixture cleanup refused; root is missing without confirmed removal: ${lease.root}`.slice(0, 2_048);
-    reportFixtureNotice(report, notice);
-    throw new Error(notice);
-  }
   try {
+    const current = lstatSync(lease.root, { bigint: true, throwIfNoEntry: false });
+    if (!current) throw new Error(`root is missing without confirmed removal: ${lease.root}`);
     assert.ok(current.isDirectory() && !current.isSymbolicLink()
       && current.dev === lease.receipt.dev && current.ino === lease.receipt.ino,
     `fixture root changed identity: ${lease.root}`);
@@ -365,7 +368,7 @@ function finalizeOwnedFixture(ownership: FixtureOwnership, root: string, resolve
     assert.ok(current?.isDirectory() && ownership.matches(root, current) && realpathSync(root) === root,
       `fixture root is missing or not a canonical owned directory: ${root}`);
     ownership.verify(root);
-    if (fixturePreservationRequested()) {
+    if (preserveFixtures) {
       reportFixtureNotice(undefined, `preserved fixture (PI_TEST_SCRATCH_PRESERVE=1): ${root}`);
     } else {
       ownership.cleanup();
@@ -384,11 +387,10 @@ function finalizeOwnedFixture(ownership: FixtureOwnership, root: string, resolve
 function cleanupFixtureLeases(report: { diagnostic?(message: string): void }): void {
   const leases = fixtureLeases.splice(0).reverse();
   if (leases.length === 0) return;
-  const preserve = fixturePreservationRequested();
   const failures: unknown[] = [];
   for (const lease of leases) {
     try {
-      cleanupFixtureLease(lease, preserve, report);
+      cleanupFixtureLease(lease, preserveFixtures, report);
     } catch (error) {
       failures.push(error);
     }
@@ -1559,14 +1561,14 @@ test("a capture written by a pi child whose version resolution fails still settl
     "the child wrote into the capture that was receipted before the spawn");
   // The settled fixture finalizes through its real lease in both teardown modes.
   const lease = fixtureLeases.pop()!;
-  const preserve = fixturePreservationRequested();
-  cleanupFixtureLease(lease, preserve, t);
-  if (preserve) {
+  cleanupFixtureLease(lease, preserveFixtures, t);
+  if (preserveFixtures) {
     assert.equal(existsSync(fixture.root), true, "explicit preservation retains the settled fixture");
-    cleanupFixtureLease(lease, false, t);
+    assert.equal(await readFile(capture, "utf8"), "wrote-before-failing");
+  } else {
+    assert.equal(existsSync(fixture.root), false,
+      "teardown removes the fixture including the child's capture write");
   }
-  assert.equal(existsSync(fixture.root), false,
-    "teardown removes the fixture including the child's capture write");
 });
 
 test("resolveNativePi does not expose rejected spawn environment values", async (t) => {
@@ -1843,7 +1845,7 @@ for (const reached of [false, true]) test(`publication retains an unowned leaf a
   assert.equal(await readFile(injectedPath, "utf8"), "not receipted\n", "publication did not replace the injected bytes");
   const diagnostics: string[] = [];
   assert.throws(
-    () => cleanupFixtureLease(lease, fixturePreservationRequested(), { diagnostic: (message) => diagnostics.push(message) }),
+    () => cleanupFixtureLease(lease, preserveFixtures, { diagnostic: (message) => diagnostics.push(message) }),
     /fixture ownership verification failed/,
     "default and preserve teardown both refuse instead of adopting the unknown file",
   );
@@ -1914,7 +1916,7 @@ test("a displaced skill directory stops the staging create before any entry is w
   assert.deepEqual(readdirSync(outside), [], "no staging entry was created through the displaced parent");
   const diagnostics: string[] = [];
   assert.throws(
-    () => cleanupFixtureLease(lease, fixturePreservationRequested(), { diagnostic: (message) => diagnostics.push(message) }),
+    () => cleanupFixtureLease(lease, preserveFixtures, { diagnostic: (message) => diagnostics.push(message) }),
     /fixture ownership verification failed/,
     "default and preserve teardown both refuse instead of adopting the interloper",
   );
@@ -1938,14 +1940,6 @@ test("a publication failure whose staging cleanup also fails still leaves the st
     if (typeof path === "string" && basename(path).startsWith(".skill-publish.")) throw new Error("injected staging unlink failure");
     return originalUnlink(path);
   }) as unknown as typeof originalUnlink;
-  let detached: FixtureLease | undefined;
-  let rolledBack = false;
-  const rollback = () => {
-    if (detached === undefined || rolledBack) return;
-    cleanupFixtureLease(detached, false, t);
-    rolledBack = true;
-  };
-  t.after(rollback);
   try {
     assert.throws(() => prepareNativeLaunch(baseOptions(pkg)), /unexpected failure publishing the native skill file/);
   } finally {
@@ -1963,19 +1957,17 @@ test("a publication failure whose staging cleanup also fails still leaves the st
   scan(pkg.skillsRoot);
   assert.equal(staged.length, 1, "the failed publication left exactly one staging file behind");
   const staging = staged[0]!;
-  const lease = fixtureLeases.pop()!;
-  detached = lease;
+  const lease = fixtureLeases[fixtureLeases.length - 1]!;
   assert.ok(lease.ownership.has(staging), "the staged file is owned from its exclusive open, not from a later tree scan");
+  fixtureLeases.pop();
   const diagnostics: string[] = [];
-  cleanupFixtureLease(lease, fixturePreservationRequested(), { diagnostic: (message) => diagnostics.push(message) });
-  if (fixturePreservationRequested()) {
+  cleanupFixtureLease(lease, preserveFixtures, { diagnostic: (message) => diagnostics.push(message) });
+  if (preserveFixtures) {
     assert.equal(existsSync(staging), true, "explicit preservation retains the staged bytes");
     assert.ok(diagnostics.some((line) => line.includes(pkg.root) && line.includes("PI_TEST_SCRATCH_PRESERVE=1")),
       "the exact retained staging location is reported");
-    rollback();
-    assert.equal(existsSync(pkg.root), false, "the test-owned preserved root is removed after the assertion");
+    lease.ownership.verify(pkg.root);
   } else {
-    rolledBack = true; // the call above already removed the fixture; the after hook must not repeat it
     assert.equal(existsSync(pkg.root), false, "default teardown removes the fixture including its surviving staging file");
   }
 });
@@ -2122,7 +2114,7 @@ for (const failChmod of [false, true]) test(`a staging replacement is retained w
     "the replacement is not the exclusively created inode the receipt carries");
   const diagnostics: string[] = [];
   assert.throws(
-    () => cleanupFixtureLease(lease, fixturePreservationRequested(), { diagnostic: (message) => diagnostics.push(message) }),
+    () => cleanupFixtureLease(lease, preserveFixtures, { diagnostic: (message) => diagnostics.push(message) }),
     /fixture ownership verification failed/,
     "default and preserve teardown both refuse instead of adopting the replacement",
   );
@@ -2631,8 +2623,12 @@ test("prepareNativeLaunch rejects a nonempty inherited session-dir env override 
  */
 test("prepareNativeLaunch declines a hosted --agent-dir profile override before preparing the child", async (t) => {
   const pkg = await makePackageFixture();
-  t.after(() => rm(pkg.root, { recursive: true, force: true }));
   const profileB = join(pkg.root, "profile-B");
+  // The package lease owns teardown, including refusal and preservation.
+  if (preserveFixtures) t.after(async () => {
+    assert.equal(await readFile(join(profileB, "auth.json"), "utf8"), "other profile\n",
+      "explicit preservation keeps the hosted profile evidence after lease cleanup");
+  });
   await mkdir(profileB, { recursive: true });
   await writeFile(join(profileB, "auth.json"), "other profile\n", "utf8");
   for (const args of [
@@ -3103,6 +3099,79 @@ test("strict allocation distinguishes no path returned from a path without a val
   }
 });
 
+test("makeFixtureRoot reports and retains an allocation whose post-mkdtemp setup fails", async (t) => {
+  const fsModule = require("node:fs") as typeof import("node:fs");
+  const fsPromises = require("node:fs/promises") as typeof import("node:fs/promises");
+  const originalMkdtemp = fsPromises.mkdtemp;
+  const originalRealpath = fsModule.realpathSync;
+  const invocationRoot = process.env.PI_TEST_SCRATCH_ROOT;
+  for (const mode of ["lstat", "realpath", "receipt"] as const) {
+    const label = `native-host setup-refusal-${mode}`;
+    const reason = `${label} cleanup pending`;
+    const resolveRefusal = signalCleanupRefusal(reason);
+    const created = new FixtureOwnership();
+    const sentinel = new Error(`injected ${label} realpath rejection`);
+    const real = await originalMkdtemp(join(fixtureBase, ".pi-native-host-setup-refusal-"));
+    created.track(real);
+    let settled = false;
+    const rollback = () => {
+      if (settled) return;
+      created.cleanup();
+      assert.equal(existsSync(real), false, "the probe removed its own entries");
+      resolveRefusal();
+      settled = true;
+    };
+    t.after(rollback);
+    let returned = real;
+    if (mode === "lstat") {
+      fsRmdirSync(real); // gone before the first receipt
+    } else if (mode === "receipt") {
+      returned = join(real, "not-a-directory");
+      fsWriteFileSync(returned, "not the allocation directory", { flag: "wx" });
+      created.track(returned);
+    }
+    const stderr: string[] = [];
+    const originalWrite = process.stderr.write;
+    try {
+      fsPromises.mkdtemp = (async () => returned) as unknown as typeof originalMkdtemp;
+      if (mode === "realpath") {
+        fsModule.realpathSync = ((path: Parameters<typeof originalRealpath>[0]) => {
+          if (String(path) === real) throw sentinel;
+          return originalRealpath(path);
+        }) as typeof originalRealpath;
+      }
+      process.stderr.write = ((chunk: unknown) => { stderr.push(String(chunk)); return true; }) as typeof originalWrite;
+      await assert.rejects(makeFixtureRoot(label, label, resolveRefusal), (error: NodeJS.ErrnoException) => {
+        if (mode === "lstat") assert.equal(error.code, "ENOENT");
+        else if (mode === "realpath") assert.equal(error, sentinel);
+        else assert.match(error.message, /allocated fixture root is not a canonical real directory/);
+        assert.ok(stderr.some((chunk) => chunk.includes(`fixture root setup refused; retained ${returned}:`)
+          && chunk.includes(error.message)), "the exact uncertain path and original failure are reported");
+        return true;
+      });
+    } finally {
+      process.stderr.write = originalWrite;
+      fsPromises.mkdtemp = originalMkdtemp;
+      fsModule.realpathSync = originalRealpath;
+    }
+    assert.equal(fixtureLeaseForPath(returned), undefined, "no lease adopts the failed allocation");
+    if (mode !== "lstat") {
+      assert.ok(existsSync(returned), "the uncertain path remains untouched");
+      created.verify(real);
+    }
+    if (invocationRoot) assert.ok(await hasFixtureRefusal(invocationRoot, reason));
+    // Even a second reservation with identical text belongs to another caller.
+    const other = signalCleanupRefusal(reason);
+    try {
+      rollback();
+      if (invocationRoot) assert.ok(await hasFixtureRefusal(invocationRoot, reason));
+    } finally {
+      other();
+    }
+    if (invocationRoot) assert.equal(await hasFixtureRefusal(invocationRoot, reason), false);
+  }
+});
+
 test("owned fixture cleanup removes an owned symlink without touching its external target", async (t) => {
   const extRoot = await makeFixtureRoot("pi-native-host-ownext", "native-host external target fixture");
   const external = join(extRoot, "target.txt");
@@ -3260,17 +3329,6 @@ test("owned fixture cleanup refuses to rmdir through a renamed-and-symlinked anc
 
 test("entries created before a failed write or copy are invocation-owned in both teardown modes", async (t) => {
   const root = await makeFixtureRoot("pi-native-host-partial", "native-host partial write/copy fixture");
-  const preserve = fixturePreservationRequested();
-  let detached: FixtureLease | undefined;
-  t.after(() => {
-    if (detached === undefined) return;
-    if (lstatSync(detached.root, { bigint: true, throwIfNoEntry: false }) === undefined) return;
-    try {
-      cleanupFixtureLease(detached, false, t);
-    } catch {
-      // The test already failed; the refusal and its evidence stay in place.
-    }
-  });
   // A fresh file whose payload write fails after the entry itself exists.
   const partial = join(root, "partial.txt");
   const registered = fixtureLeases[fixtureLeases.length - 1]!;
@@ -3331,15 +3389,14 @@ test("entries created before a failed write or copy are invocation-owned in both
   // Detach only now: every entry above was created while the lease was registered, so each
   // received its receipt. The explicit teardown below is the behavior under test.
   const lease = fixtureLeases.pop()!;
-  detached = lease;
   const diagnostics: string[] = [];
-  if (preserve) {
+  if (preserveFixtures) {
     cleanupFixtureLease(lease, true, { diagnostic: (message) => diagnostics.push(message) });
     assert.equal(existsSync(root), true, "explicit preservation retains the partial artifacts");
     assert.ok(diagnostics.some((line) => line.includes(root) && line.includes("PI_TEST_SCRATCH_PRESERVE=1")),
       "the exact retained partial-artifact location is reported");
-    cleanupFixtureLease(lease, false, t);
-    assert.equal(existsSync(root), false, "the test-owned preserved root is removed after the assertion");
+    assert.ok(existsSync(partial), "the partial write is preserved");
+    assert.ok(existsSync(destination), "the partial copy is preserved too");
   } else {
     cleanupFixtureLease(lease, false, t);
     assert.equal(existsSync(root), false, "default teardown removes the entries a failed write and copy created");
@@ -3397,7 +3454,6 @@ test("a successful copy still refuses a sibling its own filter created, and rece
 });
 
 test("native fixture construction failures finalize through the real lease in both teardown modes", async (t) => {
-  const preserve = fixturePreservationRequested();
   const prefix = "pi-native-host-constructed";
   const refusalReason = `native package fixture ${prefix} cleanup pending`;
   let partialRoot = "";
@@ -3412,18 +3468,13 @@ test("native fixture construction failures finalize through the real lease in bo
   const leaseIndex = fixtureLeases.findIndex((lease) => lease.root === partialRoot);
   assert.ok(leaseIndex >= 0, "the failed constructor left its own lease registered");
   const lease = fixtureLeases.splice(leaseIndex, 1)[0]!;
-  t.after(() => {
-    if (!lstatSync(lease.root, { throwIfNoEntry: false })) return;
-    cleanupFixtureLease(lease, false, t);
-  });
   const diagnostics: string[] = [];
-  if (preserve) {
+  if (preserveFixtures) {
     cleanupFixtureLease(lease, true, { diagnostic: (message) => diagnostics.push(message) });
     assert.equal(existsSync(partialRoot), true, "explicit preservation retains the partial construction");
     assert.ok(diagnostics.some((line) => line.includes(partialRoot)),
       "the exact retained partial-construction location is reported");
-    cleanupFixtureLease(lease, false, t);
-    assert.equal(existsSync(partialRoot), false, "the test-owned preserved root is removed after the assertion");
+    assert.equal(await readFile(join(partialRoot, "partial.txt"), "utf8"), "partial setup\n");
   } else {
     cleanupFixtureLease(lease, false, t);
     assert.equal(existsSync(partialRoot), false, "default cleanup removes the partial construction");
@@ -3473,7 +3524,7 @@ test("native fixture leases refuse unexplained content and retain evidence", asy
   detached = lease;
   const diagnostics: string[] = [];
   assert.throws(
-    () => cleanupFixtureLease(lease, fixturePreservationRequested(), { diagnostic: (message) => diagnostics.push(message) }),
+    () => cleanupFixtureLease(lease, preserveFixtures, { diagnostic: (message) => diagnostics.push(message) }),
     /fixture ownership verification failed/,
   );
   assert.equal(existsSync(root), true, "the root with unexplained content is retained");

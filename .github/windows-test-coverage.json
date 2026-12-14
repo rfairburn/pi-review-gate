@@ -2468,7 +2468,7 @@
     },
     "tests/wave-landing.test.ts": {
       "triage": "a",
-      "reason": "Native Windows case at L118 (skip !== win32), handle-bound source identity; the existing --test-name-pattern=\"native Windows wave\" matches it. The mode change action case now stages its executable-bit delta through git update-index --chmod=+x on Windows and runs natively in a dedicated scratch-wrapped step that adds only that case's exact anchored title to the native-wave filter, declared as the second invocation. Three genuine directory-link refusal cases (the symlinked inner-ancestor conflict, the alias-to-a-different-root rejection, and the rename-and-symlink dev+ino source-root identity check) now plant their absolute real-directory targets with the shared directory-link helper, a real junction on win32 where unprivileged directory symlink creation reproducibly fails EPERM and verified through lstat and exact realpath, and run natively in a dedicated step declared as the third invocation.",
+      "reason": "Native Windows case at L118 (skip !== win32), handle-bound source identity; the existing --test-name-pattern=\"native Windows wave\" matches it. The mode change action case now stages its executable-bit delta through git update-index --chmod=+x on Windows and runs natively in a dedicated scratch-wrapped step that adds only that case's exact anchored title to the native-wave filter, declared as the second invocation. Three genuine directory-link refusal cases (the symlinked inner-ancestor conflict, the alias-to-a-different-root rejection, and the rename-and-symlink dev+ino source-root identity check) now plant their absolute real-directory targets with the shared directory-link helper, a real junction on win32 where unprivileged directory symlink creation reproducibly fails EPERM and verified through lstat and exact realpath, and run natively in a dedicated step declared as the third invocation. The nested parent-directory creation and rollback case now walks the dirname-derived native path with split(sep) so each missing parent is created one native segment at a time, pins core.autocrlf false in its disposable source repo for byte-exact landing on the runner, and runs natively in a dedicated scratch-wrapped step that adds only that case's exact anchored title to the native-wave filter, declared as the fourth invocation.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
@@ -2490,6 +2490,13 @@
             "^wave-landing \\u2014 repeated ancestor segment names with symlinked inner ancestor$",
             "^wave-landing \\u2014 symlink alias to different root is rejected$",
             "^wave-landing \\u2014 rejects source root replaced by symlink via dev\\+ino check$"
+          ]
+        },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "native Windows wave",
+            "^wave-landing execute \\u2014 parent directory creation and rollback$"
           ]
         }
       ],

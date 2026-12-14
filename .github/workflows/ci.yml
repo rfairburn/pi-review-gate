@@ -1028,6 +1028,23 @@ jobs:
           --test-name-pattern="^wave-landing \u2014 symlink alias to different root is rejected$"
           --test-name-pattern="^wave-landing \u2014 rejects source root replaced by symlink via dev\+ino check$"
           dist-test/tests/wave-landing.test.js
+      # #833: landing a nested addition now walks the dirname-derived native
+      # path with split(sep), so each missing parent is created one native
+      # segment at a time and the parent-directory creation and rollback
+      # case lands natively instead of rolling back ENOENT on
+      # `mkdir newdir\subdir`. Its disposable source repo pins
+      # core.autocrlf false so the landed bytes stay exact on the runner.
+      # This dedicated scratch-wrapped step selects exactly this title
+      # beside the shared native-wave smoke title, the fourth invocation
+      # declared for this file in .github/windows-test-coverage.json; the
+      # file's other cases stay in the Linux full suite.
+      - name: Windows wave-landing nested parent directory creation and rollback (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="native Windows wave"
+          --test-name-pattern="^wave-landing execute \u2014 parent directory creation and rollback$"
+          dist-test/tests/wave-landing.test.js
       # #971: a Pi RPC correction turn whose replacement settlement races the
       # adapter's own get_state probe. These are real-process adapter cases (the
       # fake Pi child runs through the host Node executable), so they run on the

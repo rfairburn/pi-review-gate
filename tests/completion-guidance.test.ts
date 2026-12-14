@@ -18,7 +18,7 @@ test("completion guidance resolves the launcher-installed skill before the packa
     await writeFile(packaged, "packaged skill\n", "utf8");
 
     assert.equal(resolveCompletionSkillPath(extension, home), installed);
-    assert.ok(buildCompletionGuidancePrompt(installed)?.includes(installed));
+    assert.ok(buildCompletionGuidancePrompt(installed)?.includes(JSON.stringify(installed)));
     assert.equal(resolveCompletionSkillPath(extension, join(root, "missing-home")), packaged);
     assert.equal(buildCompletionGuidancePrompt(undefined), undefined, "no automatic prompt is supplied when the skill cannot be resolved");
   } finally {

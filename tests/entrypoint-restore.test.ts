@@ -18,7 +18,6 @@ import {
   countingPassReviewer,
   countingPassReviewerWithPromptDump,
   createSessionRuntime,
-  escapeRegExp,
   indexTestConfig,
   releaseGatedCountingPassReviewer,
   runFirstReviewSession,
@@ -1032,7 +1031,7 @@ test("same-conversation/different-cwd session start quarantines the prior sideca
     const freshText = await readFile(statePath, "utf8");
     assert.doesNotMatch(freshText, /durable pending message for the prior cwd/);
     assert.doesNotMatch(freshText, /preserve this request/);
-    assert.match(freshText, new RegExp(`"cwd":"${escapeRegExp(dirB)}"`));
+    assert.ok(freshText.includes(`"cwd":${JSON.stringify(dirB)}`));
     const freshState = await targetStore.restore(dirB);
     assert.ok(freshState);
     assert.equal(freshState.state.pendingModelDeliveries.length, 0, "fresh state is isolated from prior pending records");
@@ -1049,7 +1048,7 @@ test("same-conversation/different-cwd session start quarantines the prior sideca
     assert.ok(contents.has(priorBytes), "first quarantine keeps the exact prior bytes");
     assert.ok(contents.has(secondBytes), "second quarantine holds the intermediate fresh state");
     const finalText = await readFile(statePath, "utf8");
-    assert.match(finalText, new RegExp(`"cwd":"${escapeRegExp(dirC)}"`));
+    assert.ok(finalText.includes(`"cwd":${JSON.stringify(dirC)}`));
   } finally {
     await rm(dirA, { recursive: true, force: true });
     await rm(dirB, { recursive: true, force: true });
@@ -1208,7 +1207,7 @@ test("a throwing notifier cannot disable persistence after a successful quaranti
     // Notification failure must not disable the store after quarantine
     // succeeded: the fresh save for the new cwd still proceeds.
     const freshText = await readFile(statePath, "utf8");
-    assert.match(freshText, new RegExp(`"cwd":"${escapeRegExp(dirB)}"`));
+    assert.ok(freshText.includes(`"cwd":${JSON.stringify(dirB)}`));
     await trigger(resumed.hooks, "input", { cwd: dirB, text: "later input persists", source: "user" }, resumed.ctx);
     const laterText = await readFile(statePath, "utf8");
     assert.notEqual(laterText, freshText, "persistence stays enabled after the notice failure");
@@ -1231,10 +1230,14 @@ test("malformed sidecar JSON never leaks content or unbounded paths into restore
     delete process.env.PI_REVIEW_GATE_DISABLED;
 
     // A deeply nested session directory pushes the sidecar path past the
-    // notice-path bound so truncation can be asserted.
+    // notice-path bound so truncation can be asserted. The padding is held
+    // at repeat(22) on every host: with the longer 50-character segments the
+    // test process was observed to abort in a native execution_async_id
+    // assertion on some hosts, and 22-character padding still leaves the
+    // sidecar path past 160 characters even on a short POSIX /tmp.
     let deep = dir;
     for (let i = 0; i < 3; i += 1) {
-      deep = join(deep, `segment-${i}-${"x".repeat(50)}`);
+      deep = join(deep, `segment-${i}-${"x".repeat(22)}`);
     }
     await mkdir(deep, { recursive: true });
     const sessionFile = join(deep, "conversation-a.jsonl");

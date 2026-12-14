@@ -1740,7 +1740,21 @@ test("a row closed reentrantly during exit-listener registration does not alloca
 });
 
 test("a synchronous output-queue failure stays an error and stops only its owner", async () => {
-  const harness = makeHarness("parse-failure");
+  // Windows has no PTY signal for a graceful owned stop: the failure path asks
+  // exactly the failed row's own registration for native shutdown, and the
+  // acknowledgement never substitutes for that child's real exit event — the
+  // test's explicit emitExit is the only thing that settles it. The healthy
+  // sibling settles at shutdown only on its own registration's request. POSIX
+  // keeps the SIGTERM ladder unchanged.
+  const gracefulRequests: RegistrarEntry[] = [];
+  const siblingSettlesOnOwnRequest = new Map<string, FakePty>();
+  const harness = makeHarness("parse-failure", process.platform === "win32" ? {
+    shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+      gracefulRequests.push(entry);
+      siblingSettlesOnOwnRequest.get(entry.instanceId)?.emitExit(0);
+      return { requestId: `synthetic-stop-${entry.instanceId}`, status: "requested" };
+    },
+  } : {});
   try {
     const spawned: FakePty[] = [];
     const factory: PtyFactory = (descriptor) => {
@@ -1764,13 +1778,21 @@ test("a synchronous output-queue failure stays an error and stops only its owner
 
     const failedId = await manager.create({ label: "parse-failed", workspace: harness.workspace });
     const healthyId = await manager.create({ label: "healthy", workspace: harness.workspace2 });
+    if (process.platform === "win32") siblingSettlesOnOwnRequest.set(healthyId, spawned[1]);
     const failed = viewFor(manager, failedId);
     assert.equal(failed.lifecycle, "error", "the synchronous parse failure is not overwritten with alive");
     assert.equal(failed.error, "session-host: instance output parsing failed");
     assert.equal(failed.hasLiveProcess, true, "an error row still reports its unconfirmed owned PTY");
     assert.equal(registrationEntryReleased(harness.registrar, failedId), false, "status registration remains until confirmed exit");
     assert.throws(() => registry.prepare({ workspace: harness.workspace, profile: failed.agentDir }), /already has an active admission/);
-    assert.deepEqual(spawned[0].killSignals, ["SIGTERM"], "the failed instance receives owned graceful cleanup");
+    if (process.platform === "win32") {
+      assert.deepEqual(spawned[0].killSignals, [], "no PTY signal is a graceful owned stop on Windows");
+      assert.deepEqual(spawned[0].killArgumentCounts, [], "and no owned-handle kill() happens before the real exit");
+      assert.strictEqual(gracefulRequests.length, 1, "exactly one native shutdown request for the failed owner, none for the sibling");
+      assert.strictEqual(gracefulRequests[0], harness.registrar.entryFor(failedId), "the request went to exactly the failed row's own registration");
+    } else {
+      assert.deepEqual(spawned[0].killSignals, ["SIGTERM"], "the failed instance receives owned graceful cleanup");
+    }
     assert.deepEqual(spawned[1].killSignals, [], "a parser failure never stops a sibling");
     assert.equal(viewFor(manager, healthyId).lifecycle, "alive");
     assert.equal(viewFor(manager, healthyId).hasLiveProcess, true);
@@ -1782,15 +1804,33 @@ test("a synchronous output-queue failure stays an error and stops only its owner
     const readmitted = registry.prepare({ workspace: harness.workspace, profile: failed.agentDir });
     readmitted.release();
     assert.equal(viewFor(manager, healthyId).hasLiveProcess, true, "a sibling remains independently live");
-    spawned[1].exitsOnSignal = "SIGTERM";
+    if (process.platform !== "win32") spawned[1].exitsOnSignal = "SIGTERM";
     await manager.shutdown({ graceMs: 20, killMs: 20 });
+    if (process.platform === "win32") {
+      assert.strictEqual(gracefulRequests.length, 2, "the sibling settled on its own registration's request");
+      assert.strictEqual(gracefulRequests[1], harness.registrar.entryFor(healthyId), "the healthy sibling's request went to its own registration, not the failed row's");
+      assert.deepEqual(spawned[1].killSignals, [], "the sibling's own exit event settles it: never a signal");
+    }
+    assert.equal(viewFor(manager, healthyId).lifecycle, "exited");
   } finally {
     cleanup(harness);
   }
 });
 
 test("PTY setup failure keeps process truth and admission until the owned child exits", async () => {
-  const harness = makeHarness("pty-setup-failure");
+  // Windows: the setup-failed row's own registration receives exactly one
+  // native shutdown request, no signal or kill touches the graceful path, and
+  // only the test's explicit exit event settles the child; the sibling settles
+  // at shutdown solely on its own request. POSIX keeps SIGTERM unchanged.
+  const gracefulRequests: RegistrarEntry[] = [];
+  const siblingSettlesOnOwnRequest = new Map<string, FakePty>();
+  const harness = makeHarness("pty-setup-failure", process.platform === "win32" ? {
+    shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+      gracefulRequests.push(entry);
+      siblingSettlesOnOwnRequest.get(entry.instanceId)?.emitExit(0);
+      return { requestId: `synthetic-stop-${entry.instanceId}`, status: "requested" };
+    },
+  } : {});
   try {
     const registry = new ProfileRegistry({ stateRoot: harness.stateRoot });
     const factory: PtyFactory = (descriptor) => {
@@ -1809,6 +1849,7 @@ test("PTY setup failure keeps process truth and admission until the owned child 
     });
     const failedId = await manager.create({ label: "setup-failed", workspace: harness.workspace });
     const siblingId = await manager.create({ label: "healthy", workspace: harness.workspace2 });
+    if (process.platform === "win32") siblingSettlesOnOwnRequest.set(siblingId, harness.spawned[1]);
     const failedPty = harness.spawned[0];
     const siblingPty = harness.spawned[1];
     const failed = viewFor(manager, failedId);
@@ -1816,7 +1857,14 @@ test("PTY setup failure keeps process truth and admission until the owned child 
     assert.equal(failed.error, "session-host: instance PTY setup failed");
     assert.equal(failed.hasLiveProcess, true, "the factory returned an owned PTY before setup failed");
     assert.equal(registrationEntryReleased(harness.registrar, failedId), false);
-    assert.deepEqual(failedPty.killSignals, ["SIGTERM"]);
+    if (process.platform === "win32") {
+      assert.deepEqual(failedPty.killSignals, [], "no PTY signal is a graceful owned stop on Windows");
+      assert.deepEqual(failedPty.killArgumentCounts, [], "and no owned-handle kill() happens before the real exit");
+      assert.strictEqual(gracefulRequests.length, 1, "exactly one native shutdown request for the failed owner, none for the sibling");
+      assert.strictEqual(gracefulRequests[0], harness.registrar.entryFor(failedId), "the request went to exactly the failed row's own registration");
+    } else {
+      assert.deepEqual(failedPty.killSignals, ["SIGTERM"]);
+    }
     assert.deepEqual(siblingPty.killSignals, [], "setup failure stops only its own child");
     assert.equal(viewFor(manager, siblingId).hasLiveProcess, true);
     assert.throws(
@@ -1830,15 +1878,34 @@ test("PTY setup failure keeps process truth and admission until the owned child 
     assert.equal(registrationEntryReleased(harness.registrar, failedId), true);
     const readmitted = registry.prepare({ workspace: harness.workspace, profile: failed.agentDir });
     readmitted.release();
-    siblingPty.exitsOnSignal = "SIGTERM";
+    if (process.platform !== "win32") siblingPty.exitsOnSignal = "SIGTERM";
     await manager.shutdown({ graceMs: 30, killMs: 30 });
+    if (process.platform === "win32") {
+      assert.strictEqual(gracefulRequests.length, 2, "the sibling settled on its own registration's request");
+      assert.strictEqual(gracefulRequests[1], harness.registrar.entryFor(siblingId), "the healthy sibling's request went to its own registration, not the failed row's");
+      assert.deepEqual(siblingPty.killSignals, [], "the sibling's own exit event settles it: never a signal");
+    }
+    assert.equal(viewFor(manager, siblingId).lifecycle, "exited");
   } finally {
     cleanup(harness);
   }
 });
 
 test("a native PTY read error is contained to its owner until that child confirms exit", async () => {
-  const harness = makeHarness("pty-read-error");
+  // Windows: the read-failed row's own registration receives exactly one
+  // native shutdown request; the bounded graceful path sends no signal and no
+  // kill, and the acknowledgement never replaces the child's real exit event.
+  // The sibling settles at shutdown solely on its own request. POSIX keeps
+  // the SIGTERM ladder and every original containment assertion unchanged.
+  const gracefulRequests: RegistrarEntry[] = [];
+  const siblingSettlesOnOwnRequest = new Map<string, FakePty>();
+  const harness = makeHarness("pty-read-error", process.platform === "win32" ? {
+    shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+      gracefulRequests.push(entry);
+      siblingSettlesOnOwnRequest.get(entry.instanceId)?.emitExit(0);
+      return { requestId: `synthetic-stop-${entry.instanceId}`, status: "requested" };
+    },
+  } : {});
   try {
     const registry = new ProfileRegistry({ stateRoot: harness.stateRoot });
     const manager = new InstanceManager({
@@ -1852,6 +1919,7 @@ test("a native PTY read error is contained to its owner until that child confirm
     });
     const failedId = await manager.create({ label: "read-failed", workspace: harness.workspace });
     const siblingId = await manager.create({ label: "healthy", workspace: harness.workspace2 });
+    if (process.platform === "win32") siblingSettlesOnOwnRequest.set(siblingId, harness.spawned[1]);
     const failedPty = harness.spawned[0];
     const siblingPty = harness.spawned[1];
     const secret = `private native read diagnostic ${"x".repeat(MAX_INSTANCE_ERROR_CHARS + 100)}`;
@@ -1862,7 +1930,14 @@ test("a native PTY read error is contained to its owner until that child confirm
     assert.equal(viewFor(manager, failedId).error, "session-host: instance PTY read failed");
     assert.equal(viewFor(manager, failedId).hasLiveProcess, true, "read failure does not claim the owned child exited");
     assert.equal(viewFor(manager, failedId).error?.includes(secret), false);
-    assert.deepEqual(failedPty.killSignals, ["SIGTERM"]);
+    if (process.platform === "win32") {
+      assert.deepEqual(failedPty.killSignals, [], "no PTY signal is a graceful owned stop on Windows");
+      assert.deepEqual(failedPty.killArgumentCounts, [], "and no owned-handle kill() happens before the real exit");
+      assert.strictEqual(gracefulRequests.length, 1, "exactly one native shutdown request for the failed owner, none for the sibling");
+      assert.strictEqual(gracefulRequests[0], harness.registrar.entryFor(failedId), "the request went to exactly the failed row's own registration");
+    } else {
+      assert.deepEqual(failedPty.killSignals, ["SIGTERM"]);
+    }
     assert.deepEqual(siblingPty.killSignals, [], "the read error cannot stop a sibling");
     assert.equal(manager.hasLiveProcesses(), true);
     assert.equal(registrationEntryReleased(harness.registrar, failedId), false);
@@ -1877,8 +1952,13 @@ test("a native PTY read error is contained to its owner until that child confirm
     assert.equal(registrationEntryReleased(harness.registrar, failedId), true);
     const readmitted = registry.prepare({ workspace: harness.workspace, profile: failedAgentDir });
     readmitted.release();
-    siblingPty.exitsOnSignal = "SIGTERM";
+    if (process.platform !== "win32") siblingPty.exitsOnSignal = "SIGTERM";
     await manager.shutdown({ graceMs: 30, killMs: 30 });
+    if (process.platform === "win32") {
+      assert.strictEqual(gracefulRequests.length, 2, "the sibling settled on its own registration's request");
+      assert.strictEqual(gracefulRequests[1], harness.registrar.entryFor(siblingId), "the healthy sibling's request went to its own registration, not the failed row's");
+      assert.deepEqual(siblingPty.killSignals, [], "the sibling's own exit event settles it: never a signal");
+    }
     assert.equal(viewFor(manager, siblingId).lifecycle, "exited");
   } finally {
     cleanup(harness);
@@ -2148,7 +2228,20 @@ test("backpressure pauses and resumes only the owned source, preserving query-re
 });
 
 test("a throwing resume after successful pause fails only its owner and retains admission until exit", async () => {
-  const harness = makeHarness("resume-failure");
+  // Windows: the resume-failed row's own registration receives exactly one
+  // native shutdown request; the graceful path sends no signal and no kill,
+  // and only the child's real exit event settles it — never the request
+  // acknowledgement. The sibling settles at shutdown solely on its own
+  // request. POSIX keeps the SIGTERM ladder unchanged.
+  const gracefulRequests: RegistrarEntry[] = [];
+  const siblingSettlesOnOwnRequest = new Map<string, FakePty>();
+  const harness = makeHarness("resume-failure", process.platform === "win32" ? {
+    shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+      gracefulRequests.push(entry);
+      siblingSettlesOnOwnRequest.get(entry.instanceId)?.emitExit(0);
+      return { requestId: `synthetic-stop-${entry.instanceId}`, status: "requested" };
+    },
+  } : {});
   try {
     const registry = new ProfileRegistry({ stateRoot: harness.stateRoot });
     const manager = new InstanceManager({
@@ -2162,6 +2255,7 @@ test("a throwing resume after successful pause fails only its owner and retains 
     });
     const failedId = await manager.create({ label: "resume-failed", workspace: harness.workspace });
     const siblingId = await manager.create({ label: "sibling", workspace: harness.workspace2 });
+    if (process.platform === "win32") siblingSettlesOnOwnRequest.set(siblingId, harness.spawned[1]);
     const failedPty = harness.spawned[0];
     const siblingPty = harness.spawned[1];
     failedPty.resumeError = new Error("upstream resume error contains private provider/config/token details");
@@ -2176,7 +2270,14 @@ test("a throwing resume after successful pause fails only its owner and retains 
     assert.equal(failedPty.pauseCount, 1);
     assert.equal(failedPty.resumeCount, 1, "resume was attempted");
     assert.equal(failedPty.paused, true, "a failed resume does not pretend the source was resumed");
-    assert.deepEqual(failedPty.killSignals, ["SIGTERM"], "the affected child gets owned cleanup");
+    if (process.platform === "win32") {
+      assert.deepEqual(failedPty.killSignals, [], "no PTY signal is a graceful owned stop on Windows");
+      assert.deepEqual(failedPty.killArgumentCounts, [], "and no owned-handle kill() happens before the real exit");
+      assert.strictEqual(gracefulRequests.length, 1, "exactly one native shutdown request for the failed owner, none for the sibling");
+      assert.strictEqual(gracefulRequests[0], harness.registrar.entryFor(failedId), "the request went to exactly the failed row's own registration");
+    } else {
+      assert.deepEqual(failedPty.killSignals, ["SIGTERM"], "the affected child gets owned cleanup");
+    }
     assert.deepEqual(siblingPty.killSignals, [], "resume failure does not stop a sibling");
     assert.equal(registrationEntryReleased(harness.registrar, failedId), false);
     assert.equal(manager.hasLiveProcesses(), true);
@@ -2190,8 +2291,13 @@ test("a throwing resume after successful pause fails only its owner and retains 
     assert.equal(registrationEntryReleased(harness.registrar, failedId), true);
     const readmitted = registry.prepare({ workspace: harness.workspace, profile: failedAgentDir });
     readmitted.release();
-    siblingPty.exitsOnSignal = "SIGTERM";
+    if (process.platform !== "win32") siblingPty.exitsOnSignal = "SIGTERM";
     await manager.shutdown({ graceMs: 30, killMs: 30 });
+    if (process.platform === "win32") {
+      assert.strictEqual(gracefulRequests.length, 2, "the sibling settled on its own registration's request");
+      assert.strictEqual(gracefulRequests[1], harness.registrar.entryFor(siblingId), "the healthy sibling's request went to its own registration, not the failed row's");
+      assert.deepEqual(siblingPty.killSignals, [], "the sibling's own exit event settles it: never a signal");
+    }
     assert.equal(viewFor(manager, siblingId).lifecycle, "exited");
   } finally {
     cleanup(harness);
@@ -2199,7 +2305,18 @@ test("a throwing resume after successful pause fails only its owner and retains 
 });
 
 test("a throwing pause is a fatal owned PTY I/O error", async () => {
-  const harness = makeHarness("pause-failure");
+  // Windows: the pause-failed row's own registration receives exactly one
+  // native shutdown request, the graceful path sends no signal and issues no
+  // owned-handle kill(), and the child stays live with its admission held
+  // until its real exit event — the acknowledgement is never an exit. POSIX
+  // keeps the SIGTERM assertion unchanged.
+  const gracefulRequests: RegistrarEntry[] = [];
+  const harness = makeHarness("pause-failure", process.platform === "win32" ? {
+    shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+      gracefulRequests.push(entry);
+      return { requestId: `synthetic-stop-${entry.instanceId}`, status: "requested" };
+    },
+  } : {});
   try {
     const registry = new ProfileRegistry({ stateRoot: harness.stateRoot });
     const manager = new InstanceManager({
@@ -2221,7 +2338,14 @@ test("a throwing pause is a fatal owned PTY I/O error", async () => {
     assert.equal(viewFor(manager, id).error, "session-host: instance PTY pause failed");
     assert.equal(pty.pauseCount, 1);
     assert.equal(pty.paused, false, "the failed pause is not represented as successful");
-    assert.deepEqual(pty.killSignals, ["SIGTERM"]);
+    if (process.platform === "win32") {
+      assert.deepEqual(pty.killSignals, [], "no PTY signal is a graceful owned stop on Windows");
+      assert.deepEqual(pty.killArgumentCounts, [], "and no owned-handle kill() happens before the real exit");
+      assert.strictEqual(gracefulRequests.length, 1, "exactly one native shutdown request for the failed owner");
+      assert.strictEqual(gracefulRequests[0], harness.registrar.entryFor(id), "the request went to exactly the failed row's own registration");
+    } else {
+      assert.deepEqual(pty.killSignals, ["SIGTERM"]);
+    }
     assert.equal(registrationEntryReleased(harness.registrar, id), false, "admission remains until confirmed exit");
     pty.emitExit(8);
     await sleep(0);
@@ -2233,7 +2357,17 @@ test("a throwing pause is a fatal owned PTY I/O error", async () => {
 });
 
 test("resize updates hidden and visible live children while containing per-instance failures", async () => {
-  const harness = makeHarness("resize");
+  // Windows: the resize-failed row's own registration receives exactly one
+  // native shutdown request; no signal or owned-handle kill touches either
+  // child, the failed row stays live with its registration held until its
+  // real exit event, and the sibling is never requested or stopped.
+  const gracefulRequests: RegistrarEntry[] = [];
+  const harness = makeHarness("resize", process.platform === "win32" ? {
+    shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+      gracefulRequests.push(entry);
+      return { requestId: `synthetic-stop-${entry.instanceId}`, status: "requested" };
+    },
+  } : {});
   try {
     const idA = await harness.manager.create({ label: "shown", workspace: harness.workspace });
     const idB = await harness.manager.create({ label: "hidden", workspace: harness.workspace2 });
@@ -2254,7 +2388,15 @@ test("resize updates hidden and visible live children while containing per-insta
     harness.manager.resize(60, 20);
     assert.deepEqual([ptyA.cols, ptyA.rows], [60, 20]);
     assert.deepEqual([ptyB.cols, ptyB.rows], [100, 30], "exited children are not resized");
-    assert.deepEqual(ptyB.killSignals, ["SIGTERM"], "only the failed instance is stopped");
+    if (process.platform === "win32") {
+      assert.deepEqual(ptyB.killSignals, [], "no PTY signal is a graceful owned stop on Windows");
+      assert.deepEqual(ptyB.killArgumentCounts, [], "and no owned-handle kill() happens before the real exit");
+      assert.strictEqual(gracefulRequests.length, 1, "exactly one native shutdown request for the failed owner, none for the sibling");
+      assert.strictEqual(gracefulRequests[0], harness.registrar.entryFor(idB), "the request went to exactly the failed row's own registration");
+      assert.deepEqual(ptyA.killSignals, [], "the sibling receives no signal and no kill");
+    } else {
+      assert.deepEqual(ptyB.killSignals, ["SIGTERM"], "only the failed instance is stopped");
+    }
     assert.equal(viewFor(harness.manager, idB).lifecycle, "error");
     assert.equal(viewFor(harness.manager, idB).hasLiveProcess, true);
     assert.equal(registrationEntryReleased(harness.registrar, idB), false);

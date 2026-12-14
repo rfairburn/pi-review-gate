@@ -1743,6 +1743,13 @@ jobs:
         # the ownership refusal and cleanup in both preserve modes.
         # Only this title is scheduled; the file's other cases stay in
         # the Linux full suite.
+        # Scope this step's tmpdir to the runner-provided external temp
+        # directory: the hosted default resolves through the short profile
+        # alias (C:\Users\RUNNER~1\...), which the canonical fixture-root
+        # check rejects before the staging refusal is exercised.
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         timeout-minutes: 3
         run: >-
           node --test

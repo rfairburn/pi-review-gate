@@ -156,6 +156,28 @@ async function writeSessionFile(
   return file;
 }
 
+/**
+ * Plant a real directory link at `link` pointing at the absolute `target`:
+ * a symlink on POSIX hosts, and on win32 a real junction with the same
+ * absolute target — the unprivileged reparse-point form there, where the
+ * default symlink creation used by the leaf fixtures in this file
+ * reproducibly fails EPERM. A junction carries the exact lstat and readdir
+ * symlink identity the catalog's skip and refusal paths observe, and
+ * unlinking the link entry never follows it into the target tree. The
+ * planted link is verified through lstat, so a swallowed setup failure can
+ * never masquerade as a passing skip or refusal.
+ */
+async function plantDirectoryLink(target: string, link: string): Promise<void> {
+  await symlink(target, link, process.platform === "win32" ? "junction" : "dir");
+  assert.ok(lstatSync(link).isSymbolicLink(), "the planted directory link is installed");
+}
+
+/** Sync twin of plantDirectoryLink for swaps planted inside listAll callbacks. */
+function plantDirectoryLinkSync(target: string, link: string): void {
+  symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+  assert.ok(lstatSync(link).isSymbolicLink(), "the planted directory link is installed");
+}
+
 interface InjectedListAllOptions {
   /** Records every explicit directory the catalog lists. */
   calls?: string[];
@@ -262,7 +284,7 @@ test("listSavedSessions uses the public explicit flat-directory listAll only and
   await writeSessionFile(projA, "s1.jsonl", "id-a1", fixture.workspace);
   await writeSessionFile(projB, "s2.jsonl", "id-b1", fixture.workspace);
   const outsideFile = await writeSessionFile(outside, "o1.jsonl", "id-out", fixture.workspace);
-  await symlink(outside, join(fixture.sessionsRoot, "link-proj"));
+  await plantDirectoryLink(outside, join(fixture.sessionsRoot, "link-proj"));
 
   const calls: string[] = [];
   const catalog = await listSavedSessions({ agentDir: fixture.agentDir, listAll: makeInjectedListAll({ calls }) });
@@ -308,7 +330,7 @@ test("listSavedSessions returns an honest empty catalog for a missing sessions r
   await writeSessionFile(realRoot, "s1.jsonl", "id-x", fixture.workspace);
   const linkedAgent = join(fixture.root, "linked-agent");
   await mkdir(linkedAgent, { recursive: true });
-  await symlink(realRoot, join(linkedAgent, "sessions"));
+  await plantDirectoryLink(realRoot, join(linkedAgent, "sessions"));
   const refused = await listSavedSessions({ agentDir: linkedAgent, listAll: makeInjectedListAll() });
   assert.deepEqual(refused.rows, []);
   assert.equal(refused.issueCount, 1);
@@ -785,7 +807,7 @@ test("listSavedSessions refuses a project directory swapped for a symlink before
         const other = dir === projA ? projB : projA;
         if (existsSync(other) && !lstatSync(other).isSymbolicLink()) {
           renameSync(other, moved);
-          symlinkSync(moved, other);
+          plantDirectoryLinkSync(moved, other);
         }
         return [];
       },
@@ -830,7 +852,7 @@ test("listSavedSessions refuses a sessions root swapped for a symlink between li
           // with a symlink to another tree (deterministic ordering: the swap
           // lands inside the first listAll call, before the second preflight).
           renameSync(fixture.sessionsRoot, join(fixture.root, "sessions-moved"));
-          symlinkSync(external, fixture.sessionsRoot);
+          plantDirectoryLinkSync(external, fixture.sessionsRoot);
         }
         return [];
       },
@@ -842,6 +864,17 @@ test("listSavedSessions refuses a sessions root swapped for a symlink between li
   const issue = catalog.issues.find((entry) => entry.projectDir === projB);
   assert.ok(issue, `the second project must be refused after the root swap: ${JSON.stringify(catalog.issues)}`);
   assert.match(issue.reason, /sessions root was replaced after discovery/);
+  // Setup outcome checked OUTSIDE the catalog's listAll catch: a failed
+  // in-callback plant would otherwise surface only as a 'session listing
+  // failed' issue on the first project while the root's dev/ino mismatch
+  // still gives projB the expected reason, so a swallowed setup error must
+  // stay distinguishable from a genuine planted link.
+  assert.ok(swapped, "the root swap ran inside the first listing");
+  assert.ok(lstatSync(fixture.sessionsRoot).isSymbolicLink(), "the planted root link is still installed");
+  assert.ok(
+    !catalog.issues.some((entry) => entry.reason === "session listing failed"),
+    `the in-callback swap setup must not fail: ${JSON.stringify(catalog.issues)}`,
+  );
 });
 
 test("listSavedSessions refuses a project directory replaced with another real directory", async (t) => {

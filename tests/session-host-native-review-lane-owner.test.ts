@@ -16,7 +16,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach } from "node:test";
@@ -32,9 +32,12 @@ import type { NativeHookBackgroundMember } from "../src/session-host/native-hook
 import type { NativeReviewRequest } from "../src/session-host/native-review-hook-protocol";
 import {
   NATIVE_REVIEW_CODEX_BACKGROUND_DETAIL,
+  NATIVE_REVIEW_MANAGED_TASK_DETAIL,
   NATIVE_REVIEW_NO_BACKGROUND_DETAIL,
   createNativeReviewLaneOwner,
   nativeReviewLaneBackgroundState,
+  nativeReviewLaneCombinedBackgroundState,
+  type NativeReviewManagedTaskCensus,
 } from "../src/session-host/native-review-lane-owner";
 import type { PersistedReviewGateSource } from "../src/session-host/persisted-review-gate-snapshot";
 
@@ -438,7 +441,8 @@ test("the lane's background seam is the mapping, applied to this backend", async
       detail: NATIVE_REVIEW_CODEX_BACKGROUND_DETAIL,
     }, "an arm without the manager's census reader stays unknown");
     let census = { tasks: 0 as number | null, shells: 1 as number | null };
-    lane.owner.create({ ...CODEX_ARM, backgroundCensus: () => census });
+    // #824: with no managed task active for the session, the provider census decides.
+    lane.owner.create({ ...CODEX_ARM, backgroundCensus: () => census, managedTaskCensus: async () => 0 });
     const deps = lane.arms[1]!.deps;
     assert.deepEqual(await deps.backgroundState(request([])), { state: "running", count: 1 },
       "the manager's census for this row is what the coordinator sees");
@@ -448,6 +452,260 @@ test("the lane's background seam is the mapping, applied to this backend", async
     await lane.dispose();
   }
 });
+
+// ---------------------------------------------------------------------------
+// #824: the session's managed tasks, combined with the provider's own state
+// ---------------------------------------------------------------------------
+
+const MANAGED_UNKNOWN = { state: "unknown", detail: NATIVE_REVIEW_MANAGED_TASK_DETAIL };
+
+test("#824 both backends add the session's managed count to the provider's own state", async () => {
+  const claudeIdle = request([]);
+  const claudeRunning = request([{ id: "task-a", kind: "shell" }]);
+  const codex: NativeReviewRequest = { ...request(), backend: "codex" };
+  const managed = (count: number | null): NativeReviewManagedTaskCensus => async () => count;
+
+  assert.deepEqual(await nativeReviewLaneCombinedBackgroundState("claude", claudeIdle, undefined, managed(0)), { state: "idle" });
+  assert.deepEqual(await nativeReviewLaneCombinedBackgroundState("claude", claudeIdle, undefined, managed(2)),
+    { state: "running", count: 2 }, "managed work alone defers a provider-idle Claude row");
+  assert.deepEqual(await nativeReviewLaneCombinedBackgroundState("claude", claudeRunning, undefined, managed(0)),
+    { state: "running", count: 1 }, "provider work still defers when no managed work is active");
+  assert.deepEqual(await nativeReviewLaneCombinedBackgroundState("claude", claudeRunning, undefined, managed(3)),
+    { state: "running", count: 4 }, "both sides are summed");
+
+  const codexCensus = (tasks: number, shells: number) => () => ({ tasks, shells });
+  assert.deepEqual(await nativeReviewLaneCombinedBackgroundState("codex", codex, codexCensus(0, 0), managed(0)), { state: "idle" });
+  assert.deepEqual(await nativeReviewLaneCombinedBackgroundState("codex", codex, codexCensus(0, 0), managed(1)),
+    { state: "running", count: 1 }, "managed work alone defers a provider-idle Codex row");
+  assert.deepEqual(await nativeReviewLaneCombinedBackgroundState("codex", codex, codexCensus(1, 1), managed(0)),
+    { state: "running", count: 2 }, "Codex provider work still defers");
+  assert.deepEqual(await nativeReviewLaneCombinedBackgroundState("codex", codex, codexCensus(1, 2), managed(4)),
+    { state: "running", count: 7 });
+});
+
+test("#824 a missing, invalid, throwing, or rejecting managed census is unknown for both backends", async () => {
+  const cases: [string, NativeReviewManagedTaskCensus | undefined][] = [
+    ["absent reader", undefined],
+    ["null", async () => null],
+    ["negative", async () => -1],
+    ["fractional", async () => 0.5],
+    ["NaN", async () => Number.NaN],
+    ["infinite", async () => Number.POSITIVE_INFINITY],
+    ["unsafe", async () => Number.MAX_SAFE_INTEGER + 1],
+    ["string", (async () => "0") as unknown as NativeReviewManagedTaskCensus],
+    ["undefined", (async () => undefined) as unknown as NativeReviewManagedTaskCensus],
+    ["synchronous number", (() => 0) as unknown as NativeReviewManagedTaskCensus],
+    ["throws", () => { throw new Error("census gone"); }],
+    ["rejects", async () => { throw new Error("census rejected"); }],
+  ];
+  for (const [label, reader] of cases) {
+    // A synchronous number is accepted by `await`; every other case must block.
+    const expected = label === "synchronous number" ? { state: "idle" } : MANAGED_UNKNOWN;
+    assert.deepEqual(await nativeReviewLaneCombinedBackgroundState("claude", request([]), undefined, reader), expected,
+      `claude: ${label}`);
+    assert.deepEqual(await nativeReviewLaneCombinedBackgroundState("codex", { ...request(), backend: "codex" },
+      () => ({ tasks: 0, shells: 0 }), reader), expected, `codex: ${label}`);
+  }
+  // A provider unknown keeps its own detail whatever the managed side answers.
+  assert.deepEqual(await nativeReviewLaneCombinedBackgroundState("claude", request(), undefined, async () => 0), {
+    state: "unknown", detail: NATIVE_REVIEW_NO_BACKGROUND_DETAIL,
+  });
+  assert.deepEqual(await nativeReviewLaneCombinedBackgroundState("codex", { ...request(), backend: "codex" },
+    () => ({ tasks: null, shells: 0 }), async () => 0), { state: "unknown", detail: NATIVE_REVIEW_CODEX_BACKGROUND_DETAIL });
+  // A provider count that would overflow with the managed side is never a guess.
+  assert.deepEqual(await nativeReviewLaneCombinedBackgroundState("codex", { ...request(), backend: "codex" },
+    () => ({ tasks: Number.MAX_SAFE_INTEGER, shells: 0 }), async () => 1), MANAGED_UNKNOWN);
+});
+
+test("#824 an armed lane asks the managed census for exactly the request's session, fresh at every Stop", async () => {
+  const lane = await createLaneHarness({ initial: settings(true, true) });
+  try {
+    const asked: string[] = [];
+    let count: number | null = 1;
+    const managedTaskCensus: NativeReviewManagedTaskCensus = async (sessionId) => {
+      asked.push(sessionId);
+      return count;
+    };
+    lane.owner.create({ ...CLAUDE_ARM, managedTaskCensus });
+    lane.owner.create({ ...CODEX_ARM, backgroundCensus: () => ({ tasks: 0, shells: 0 }), managedTaskCensus });
+    const [claude, codex] = [lane.arms[0]!.deps, lane.arms[1]!.deps];
+
+    assert.deepEqual(await claude.backgroundState({ ...request([]), sessionId: "claude-session-A" }), { state: "running", count: 1 });
+    assert.deepEqual(await codex.backgroundState({ ...request(), backend: "codex", sessionId: "codex-session-B" }),
+      { state: "running", count: 1 });
+    count = 0;
+    assert.deepEqual(await claude.backgroundState({ ...request([]), sessionId: "claude-session-A" }), { state: "idle" });
+    count = null;
+    assert.deepEqual(await codex.backgroundState({ ...request(), backend: "codex", sessionId: "codex-session-B" }), MANAGED_UNKNOWN);
+    assert.deepEqual(asked, ["claude-session-A", "codex-session-B", "claude-session-A", "codex-session-B"],
+      "each read names the exact session of the request it answers");
+
+    // An arm without the manager's managed census never certifies either backend.
+    lane.owner.create({ ...CLAUDE_ARM });
+    lane.owner.create({ ...CODEX_ARM, backgroundCensus: () => ({ tasks: 0, shells: 0 }) });
+    assert.deepEqual(await lane.arms[2]!.deps.backgroundState(request([])), MANAGED_UNKNOWN);
+    assert.deepEqual(await lane.arms[3]!.deps.backgroundState({ ...request(), backend: "codex" }), MANAGED_UNKNOWN);
+  } finally {
+    await lane.dispose();
+  }
+});
+
+/**
+ * A real owner and the REAL coordinator it constructs, reviewing through a fake
+ * external CLI reviewer that records every call and the review input it read.
+ */
+async function createLifecycleLane(backend: "claude" | "codex") {
+  const root = await mkdtemp(join(tmpdir(), "prg-native-review-lane-824-"));
+  ownedRoots.push(root);
+  const workspace = join(root, "workspace");
+  const checkpoint = join(root, "checkpoint");
+  const callsFile = join(root, "calls");
+  const inputsFile = join(root, "inputs");
+  await mkdir(workspace);
+  await mkdir(checkpoint);
+  await writeFile(join(workspace, "index.ts"), "before\n", "utf8");
+  const settingsPath = join(root, "review-gate.json");
+  const script = [
+    "const fs = require('fs');",
+    "let body = '';",
+    "process.stdin.on('data', (chunk) => { body += chunk; });",
+    "process.stdin.on('end', () => {",
+    `  fs.appendFileSync(${JSON.stringify(callsFile)}, 'call\\n');`,
+    `  fs.appendFileSync(${JSON.stringify(inputsFile)}, body + '\\n<<END>>\\n');`,
+    "  process.stdout.write(JSON.stringify({ verdict: 'pass', summary: 'looks fine', findings: [] }));",
+    "});",
+  ].join("");
+  await writeFile(settingsPath, JSON.stringify({
+    enabled: true,
+    reviewerTimeoutMs: 20_000,
+    externalAgents: {
+      fixture: { adapter: "generic-cli", command: process.execPath, review: { timeoutMs: 20_000, args: ["-e", script] } },
+    },
+    review: {
+      primaryClaudeCodeEnabled: true,
+      primaryCodexEnabled: true,
+      primaryReviewers: [{ source: "external", id: "fixture" }],
+    },
+  }), "utf8");
+  const home = join(root, "home");
+  const owner = createNativeReviewLaneOwner({
+    settings: { env: { PATH: process.env.PATH ?? "", PI_REVIEW_GATE_CONFIG: settingsPath, HOME: home }, agentDir: join(root, "agent"), resolvedHomeDir: home },
+    admittedPiCommand: PI_FILE,
+  });
+  const state = {
+    managed: 0 as number | null,
+    managedThrows: false,
+    provider: { tasks: 0, shells: 0 } as { tasks: number | null; shells: number | null },
+    asked: [] as string[],
+  };
+  const handle = owner.create({
+    rowId: `row-${backend}`,
+    backend,
+    workspace,
+    checkpointAgentDir: checkpoint,
+    backgroundCensus: () => state.provider,
+    managedTaskCensus: async (sessionId) => {
+      state.asked.push(sessionId);
+      if (state.managedThrows) throw new Error("managed census rejected");
+      return state.managed;
+    },
+  });
+  assert.ok(handle, "the backend's switch is On, so this row gets a real lane");
+  return {
+    workspace,
+    handle,
+    state,
+    async calls(): Promise<number> {
+      try {
+        return (await readFile(callsFile, "utf8")).split("\n").filter((line) => line.length > 0).length;
+      } catch {
+        return 0;
+      }
+    },
+    async inputs(): Promise<string[]> {
+      try {
+        return (await readFile(inputsFile, "utf8")).split("\n<<END>>\n").filter((entry) => entry.length > 0);
+      } catch {
+        return [];
+      }
+    },
+  };
+}
+
+for (const backend of ["claude", "codex"] as const) {
+  test(`#824 ${backend}: managed work defers real Stops without spending the window, then one settled Stop reviews everything once`, async () => {
+    const lane = await createLifecycleLane(backend);
+    const session = `${backend}-session-824`;
+    const signal = () => new AbortController().signal;
+    // The provider side is idle unless a step says otherwise: Claude reports an
+    // observed empty set on its own request, Codex through the row's census.
+    let providerTasks: readonly NativeHookBackgroundMember[] = [];
+    const ups = (): NativeReviewRequest => ({ backend, event: "UserPromptSubmit", sessionId: session, prompt: "add retries" });
+    const stop = (message: string): NativeReviewRequest => ({
+      backend, event: "Stop", sessionId: session, lastAssistantMessage: message,
+      ...(backend === "claude" ? { backgroundTasks: providerTasks } : {}),
+    });
+    const write = async (file: string, text: string): Promise<void> => {
+      await writeFile(join(lane.workspace, file), text, "utf8");
+      lane.handle.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    };
+    try {
+      await lane.handle.onReviewRequest(ups(), signal());
+      await write("first.ts", "FIRST-CHANGE-824\n");
+
+      // Active managed work: the review is deferred and no reviewer runs.
+      lane.state.managed = 1;
+      const deferred = await lane.handle.onReviewRequest(stop("first stop"), signal());
+      assert.equal(deferred.action, "allow");
+      assert.match(deferred.userMessage ?? "", /deferred while 1 background task\(s\) remain active/);
+      assert.equal(await lane.calls(), 0, "a deferred Stop launches no reviewer");
+
+      // More work lands while the managed task is still active; repeated Stops
+      // keep deferring, and the provider's own work adds to the count.
+      // A subtask landing has no new root tool call to re-arm review.
+      await writeFile(join(lane.workspace, "second.ts"), "SECOND-CHANGE-824\n", "utf8");
+      lane.state.managed = 2;
+      if (backend === "claude") providerTasks = [{ id: "bg-1", kind: "shell" }];
+      else lane.state.provider = { tasks: 1, shells: 0 };
+      const repeated = await lane.handle.onReviewRequest(stop("second stop"), signal());
+      assert.match(repeated.userMessage ?? "", /deferred while 3 background task\(s\) remain active/);
+
+      // Unknown managed state blocks the review, whether null or a rejection.
+      lane.state.managed = null;
+      const unknownNull = await lane.handle.onReviewRequest(stop("third stop"), signal());
+      assert.equal(unknownNull.action, "allow");
+      assert.match(unknownNull.userMessage ?? "", /automatic review blocked because background state could not be verified: this session's managed task census is not available/);
+      lane.state.managed = 0;
+      lane.state.managedThrows = true;
+      const unknownThrow = await lane.handle.onReviewRequest(stop("fourth stop"), signal());
+      assert.match(unknownThrow.userMessage ?? "", /background state could not be verified: this session's managed task census is not available/);
+      lane.state.managedThrows = false;
+
+      // Managed work is settled but provider work is still active: still deferred.
+      const providerOnly = await lane.handle.onReviewRequest(stop("fifth stop"), signal());
+      assert.match(providerOnly.userMessage ?? "", /deferred while 1 background task\(s\) remain active/);
+      assert.equal(await lane.calls(), 0, "neither deferral nor a block launched a reviewer");
+
+      // The first eligible settled Stop — with NO new activity since the
+      // deferrals — still reviews, because no deferral spent the window.
+      if (backend === "claude") providerTasks = [];
+      else lane.state.provider = { tasks: 0, shells: 0 };
+      await lane.handle.onReviewRequest(stop("settled stop"), signal());
+      assert.equal(await lane.calls(), 1, "the settled Stop reviewed exactly once");
+      const [input] = await lane.inputs();
+      assert.match(input ?? "", /FIRST-CHANGE-824/, "the baseline from the prompt survived every deferral");
+      assert.match(input ?? "", /SECOND-CHANGE-824/, "and the reviewed change accumulates both writes");
+
+      // Another settled Stop with nothing new reviews nothing a second time.
+      await lane.handle.onReviewRequest(stop("quiet stop"), signal());
+      assert.equal(await lane.calls(), 1, "no duplicate review of the same changes");
+      assert.ok(lane.state.asked.length >= 6);
+      assert.ok(lane.state.asked.every((sessionId) => sessionId === session), "every read named this exact session");
+    } finally {
+      await lane.handle.dispose();
+    }
+  });
+}
 
 test("createNativeReviewCoordinator is the production default the seam replaces", () => {
   // The seam is a seam, not a second path: the owner's default is the real

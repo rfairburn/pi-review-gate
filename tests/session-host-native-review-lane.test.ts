@@ -550,6 +550,26 @@ test("a Codex lane's background census is the row's observed active task and she
   });
 });
 
+test("#824 both native backends' lanes receive an exact managed task census; no managed lane is a known zero, a retired run unknown", async () => {
+  await withHarness("managed-census", async (harness) => {
+    await createClaude(harness);
+    await createCodex(harness);
+    assert.deepEqual(harness.creates.map((input) => input.backend), ["claude", "codex"]);
+    const censuses = harness.creates.map((input) =>
+      (input as unknown as { managedTaskCensus?: (sessionId: string) => Promise<number | null> }).managedTaskCensus);
+    for (const census of censuses) {
+      assert.equal(typeof census, "function", "every armed lane can read its run's managed census");
+      assert.equal(await census!("0f8fad5b-d9cb-469f-a165-70867728950e"), 0,
+        "a host without a managed lane can hold no Start/Add work");
+      assert.equal(await census!(""), null, "a missing conversation is unknown");
+    }
+    await harness.manager.dispose();
+    for (const census of censuses) {
+      assert.equal(await census!("0f8fad5b-d9cb-469f-a165-70867728950e"), null, "a retired run is unknown, never zero");
+    }
+  });
+});
+
 test("an owned Codex run's root tool activity reaches only its own review lane, classified by category", async () => {
   await withHarness("codex-activity", async (harness) => {
     const id = await createCodex(harness);

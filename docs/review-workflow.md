@@ -281,11 +281,14 @@ the host's answer. Then:
   [automatic review trigger](#automatic-review-trigger): the row must have made
   a qualifying tool call since the preceding review. For Claude Code that is any
   root tool outside the read-only set; for Codex it is any root tool item other
-  than a web search. Then it checks background work: while a background task or
-  shell the row owns is still running, review is deferred with a notice, and
-  when the background state cannot be verified the turn is not reviewed and a
-  notice says so. Otherwise the configured primary reviewers review the change
-  since the baseline. If snapshot evidence fails at settlement, On allows a
+  than a web search. The host checks the conversation's managed subtasks
+  alongside Claude Code's background tasks or Codex's background tasks and
+  shells. While any are active, a notice explains the deferral. No reviewer
+  runs, and the baseline and pending changes stay in the review window. If
+  the host cannot verify either count, it blocks review with a notice rather
+  than assuming the work is finished. At the first eligible `Stop` after all
+  that work settles, the configured primary reviewers review the accumulated
+  change since the baseline. If snapshot evidence fails at settlement, On allows a
   Tools-only fallback with explicit coverage limits; Off warns and does not
   run a substitute reviewer. Both Tools methods on a capture-capable route
   need a matching, complete reviewable tool observation in addition to the

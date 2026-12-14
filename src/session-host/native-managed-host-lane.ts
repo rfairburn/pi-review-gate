@@ -172,7 +172,11 @@
  * run's clean handoff is `none` (its work
  * was handed back to the durable store); a failed one stays `unknown`. A transition notifies with the exact run object,
  * so the manager redraws only the row whose current run it is. Nothing here
- * polls or changes Stop, ownership, or any handoff.
+ * polls or changes Stop, ownership, or any handoff. Its `readCurrent` (#824) is
+ * the review lane's Stop-time read: one fresh census read of exactly that run,
+ * taken now rather than the last published value. A never-held run is `none`,
+ * a clean handoff `none`, and a pending, settling, incomplete, failed,
+ * retiring, or mid-read-superseded read `unknown`.
  *
  * Out of scope: new settings, delivery retry or fallback, and any launch approval change.
  */
@@ -767,7 +771,7 @@ function trackRunActivity(
   hold: NativeManagedOwnerHold,
   changed: () => void,
   onPrepared: (result: NativeManagedOwnerCustodyPrepareResult) => void,
-): { contribution(): NativeMcpLaneActivityContribution } {
+): RunActivity {
   /** `ready` once the preparation settled ready, `not-ready` for any other outcome. */
   let preparation: "pending" | "ready" | "not-ready" = "pending";
   let handoff: NativeManagedOwnerHandoff | undefined;
@@ -867,7 +871,35 @@ function trackRunActivity(
     publish();
   });
 
-  return { contribution: () => current };
+  /**
+   * #824: one FRESH census read for this exact run, taken now. Only a ready,
+   * non-retiring hold with no handoff reads its census; a clean handoff is
+   * `none`, anything else unknown. The facts are re-proved after the await, so a
+   * handoff, retirement, revocation, or census change during the read is unknown.
+   * It neither publishes nor changes the displayed reading.
+   */
+  const read = async (): Promise<NativeMcpLaneActivityContribution> => {
+    if (preparation !== "ready") return CONTRIBUTION_UNKNOWN;
+    if (handoff === "clean") return CONTRIBUTION_NONE;
+    const source = census;
+    if (handoff !== undefined || retiring || run.signal.aborted || source === undefined) return CONTRIBUTION_UNKNOWN;
+    let result: HostActivityCensusRead;
+    try {
+      result = await source.read();
+    } catch {
+      return CONTRIBUTION_UNKNOWN;
+    }
+    if (handoff !== undefined || retiring || run.signal.aborted || census !== source) return CONTRIBUTION_UNKNOWN;
+    return contributionOfRead(result);
+  };
+
+  return { contribution: () => current, read };
+}
+
+/** One held run's managed contribution: its last published value and a fresh read (#824). */
+interface RunActivity {
+  contribution(): NativeMcpLaneActivityContribution;
+  read(): Promise<NativeMcpLaneActivityContribution>;
 }
 
 /**
@@ -940,7 +972,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
   const claudeInbox = bindClaudeInbox(input.claudeInbox);
   const codexCallback = bindCodexCallback(input.codexCallback);
   /** Each held run's managed contribution, keyed by the exact run object. */
-  const runActivity = new WeakMap<NativeMcpLaneRunScope, { contribution(): NativeMcpLaneActivityContribution }>();
+  const runActivity = new WeakMap<NativeMcpLaneRunScope, RunActivity>();
   const activityListeners = new Set<(run: NativeMcpLaneRunScope) => void>();
   const activityChanged = (run: NativeMcpLaneRunScope): void => {
     for (const listener of [...activityListeners]) {
@@ -954,6 +986,16 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
   const activity: NativeMcpLaneActivity = Object.freeze({
     contributionFor: (run: NativeMcpLaneRunScope): NativeMcpLaneActivityContribution =>
       runActivity.get(run)?.contribution() ?? CONTRIBUTION_NONE,
+    // #824: a run this lane never held has no managed work; a held run reads fresh.
+    readCurrent: async (run: NativeMcpLaneRunScope): Promise<NativeMcpLaneActivityContribution> => {
+      const tracked = runActivity.get(run);
+      if (tracked === undefined) return CONTRIBUTION_NONE;
+      try {
+        return await tracked.read();
+      } catch {
+        return CONTRIBUTION_UNKNOWN;
+      }
+    },
     subscribe: (listener: (run: NativeMcpLaneRunScope) => void): (() => void) => {
       if (typeof listener !== "function") throw new TypeError("session-host: a lane activity listener must be a function");
       const entry = (run: NativeMcpLaneRunScope): void => listener(run);

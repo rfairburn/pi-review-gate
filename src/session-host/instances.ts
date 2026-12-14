@@ -1566,6 +1566,25 @@ export interface NativeReviewLaneOwner {
 		 * run, both are `null`. It never refreshes anything and never throws.
 		 */
 		readonly backgroundCensus?: () => { readonly tasks: number | null; readonly shells: number | null };
+		/**
+		 * #824: a FRESH read of the managed task census (Subtasks Start/Add work) of
+		 * exactly this run's native MCP lane scope bound to `sessionId`, taken at call
+		 * time from the owning controller's canonical census — never the sidebar's last
+		 * published reading or the row's combined display count. It resolves to:
+		 *
+		 * - `0` when this run positively holds no managed work for that conversation:
+		 *   the host has no managed lane, this run armed none or never proved a lane
+		 *   call, the conversation is not the lane's bound one (another conversation's
+		 *   or another row's work never counts), or the run's hold handed off cleanly;
+		 * - the verified count of that exact hold's current managed work; or
+		 * - `null` when the count cannot be proved: the run is no longer the row's
+		 *   current run (retired), the owner exposes no fresh read, the census is
+		 *   pending, settling, incomplete, or failed, a handoff is unresolved, or the
+		 *   ownership facts changed while the read was in flight.
+		 *
+		 * It never rejects and never refreshes or changes anything.
+		 */
+		readonly managedTaskCensus?: (sessionId: string) => Promise<number | null>;
 	}): NativeReviewCoordinatorHandle | undefined;
 }
 
@@ -1760,6 +1779,13 @@ export interface NativeMcpLaneActivity {
 	 * contribution may have changed and re-reads it. Returns the unsubscribe.
 	 */
 	subscribe(listener: (run: NativeMcpLaneRunScope) => void): () => void;
+	/**
+	 * #824 OPTIONAL: one FRESH read of exactly this run object's contribution from the
+	 * owning controller's canonical census, taken now (not the last published value).
+	 * `none` only for a run positively holding no managed work; any pending, settling,
+	 * incomplete, failed, superseded, or retiring read is `unknown`. Never rejects.
+	 */
+	readCurrent?(run: NativeMcpLaneRunScope): Promise<NativeMcpLaneActivityContribution>;
 }
 
 /**
@@ -3757,6 +3783,25 @@ function readNativeMcpLaneContribution(
 	} catch {
 		return { status: "unknown" };
 	}
+	return validNativeMcpLaneContribution(value);
+}
+
+/**
+ * #824: one FRESH owner contribution read, validated. An owner without
+ * `readCurrent`, a throw, a rejection, or any malformed value is `unknown`.
+ */
+async function readNativeMcpLaneFreshContribution(
+	activity: NativeMcpLaneActivity,
+	run: NativeMcpLaneRunScope,
+): Promise<NativeMcpLaneActivityContribution> {
+	try {
+		return validNativeMcpLaneContribution(await activity.readCurrent?.(run));
+	} catch {
+		return { status: "unknown" };
+	}
+}
+
+function validNativeMcpLaneContribution(value: unknown): NativeMcpLaneActivityContribution {
 	if (typeof value !== "object" || value === null) return { status: "unknown" };
 	const { status, count } = value as { status?: unknown; count?: unknown };
 	if (status === "none") return { status: "none" };
@@ -8688,6 +8733,8 @@ export class InstanceManager {
 					// is always unknown for a Codex row.
 					return { tasks: record.activeTasks, shells: record.activeShells };
 				},
+				managedTaskCensus: (sessionId: string): Promise<number | null> =>
+					this.#nativeReviewManagedTaskCensus(record, run, sessionId),
 			});
 		} catch {
 			handle = undefined;
@@ -10681,6 +10728,51 @@ export class InstanceManager {
 		if (contribution.status !== "known" || native === null) return null;
 		const combined = native + contribution.count;
 		return Number.isSafeInteger(combined) ? combined : null;
+	}
+
+	/**
+	 * #824: the review lane's FRESH managed task census for exactly this run's lane
+	 * scope bound to `sessionId` (see `NativeReviewLaneOwner.create`). Only the run's
+	 * CURRENT lane scope is consulted, and only when it serves that conversation
+	 * (Claude: its owner scope id or current provider id): a predecessor scope,
+	 * another conversation, and every other row hold no work of this conversation.
+	 * After the asynchronous census read, the same record, run, lane, scope, run
+	 * object, and conversation are re-proved; any change is unknown. Never rejects.
+	 */
+	async #nativeReviewManagedTaskCensus(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		sessionId: unknown,
+	): Promise<number | null> {
+		try {
+			const owned = (): boolean => !this.#disposed && !run.retired && record.nativeStatusRun === run
+				&& this.#records.get(record.id) === record;
+			if (typeof sessionId !== "string" || sessionId.length === 0 || !owned()) return null;
+			// No managed lane on this host, or none armed on this run: no Start/Add can
+			// have reached this run at all.
+			if (this.#nativeMcpLane === undefined) return 0;
+			const lane = run.mcpLane;
+			if (lane === undefined) return 0;
+			const scope = lane.scope;
+			const serves = (): boolean => scope !== undefined && (scope.conversationId === sessionId
+				|| (lane.claudeContinuity?.providerId !== undefined && lane.claudeContinuity.providerId === sessionId));
+			// A lane with no scope, or one bound to another conversation, holds no work
+			// of this conversation on this run.
+			if (scope === undefined || !serves()) return 0;
+			const runScope = scope.runScope;
+			// Bound but never proved a call: no hold, so no managed work.
+			if (runScope === undefined) return 0;
+			const activity = this.#nativeMcpLaneActivity;
+			if (activity === undefined) return null;
+			const contribution = await readNativeMcpLaneFreshContribution(activity, runScope);
+			if (!owned() || run.mcpLane !== lane || lane.scope !== scope || scope.runScope !== runScope || !serves()) {
+				return null;
+			}
+			if (contribution.status === "none") return 0;
+			return contribution.status === "known" ? contribution.count : null;
+		} catch {
+			return null;
+		}
 	}
 
 	/** #682: redraw the one row whose current lane run is `run`; nothing else changes. */

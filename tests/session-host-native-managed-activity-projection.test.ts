@@ -22,7 +22,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import type { HostActivityCensus, HostActivityCensusRead } from "../src/execution/background-controller";
-import type { NativeMcpRegistration } from "../src/session-host/broker";
+import type { NativeMcpRegistration, NativeReviewRegistration } from "../src/session-host/broker";
 import {
   InstanceManager,
   type CreateInstanceOptions,
@@ -31,6 +31,7 @@ import {
   type InstanceSpawnDescriptor,
   type NativeCliLaunchDescriptor,
   type NativeInstanceView,
+  type NativeReviewLaneOwner,
   type NativeStatusObserverContext,
 } from "../src/session-host/instances";
 import type { ExecutionToolManager } from "../src/execution/tool";
@@ -42,6 +43,7 @@ import { createNativeManagedHostLane, type NativeManagedHostLaneInput } from "..
 import type { NativeMcpLaunchOutcome } from "../src/session-host/native-mcp-launch-prep";
 import type { NativeMcpToolEndpoint } from "../src/session-host/native-mcp-stdio";
 import { createSessionHostStateDirectory, sessionHostStateDir } from "../src/session-host/roster-store";
+import { initGitRepo } from "./helpers/background-controller-fixtures";
 import type { NativeCliBackend } from "../src/session-host/session-backend";
 
 const CONVERSATION_A = "0f8fad5b-d9cb-469f-a165-70867728950e";
@@ -296,10 +298,24 @@ interface Harness {
   row(id: string): NativeInstanceView;
   /** One proved lane call that acquires (or reuses) the run's hold; resolves when it settles. */
   call(id: string): Promise<unknown>;
+  /** One proved `tools/call` on the row's lane endpoint. */
+  callTool(id: string, name: string, args: Record<string, unknown>): Promise<unknown>;
   create(): Promise<string>;
+  /** #824: the review lane factory's inputs, one per armed run (with `{ review: true }`). */
+  reviewCreates: ReviewCreateInput[];
+  /** #824: the managed task census the review lane received for the row's current run. */
+  reviewCensus(id: string): (sessionId: string) => Promise<number | null>;
 }
 
-function harness(root: Root, laneOverrides: Partial<NativeManagedHostLaneInput>, onManager: (manager: InstanceManager) => void, onDrain: (drain: () => Promise<unknown>) => void): Harness {
+type ReviewCreateInput = Parameters<NativeReviewLaneOwner["create"]>[0];
+
+function harness(
+  root: Root,
+  laneOverrides: Partial<NativeManagedHostLaneInput>,
+  onManager: (manager: InstanceManager) => void,
+  onDrain: (drain: () => Promise<unknown>) => void,
+  extra: { readonly review?: boolean } = {},
+): Harness {
   const { hostBroker, endpoints } = endpointBroker();
   const armed = createNativeManagedHostLane({
     platform: "linux",
@@ -326,6 +342,21 @@ function harness(root: Root, laneOverrides: Partial<NativeManagedHostLaneInput>,
 
   const observers = new Map<string, NativeStatusObserverContext>();
   const changes: string[] = [];
+  const reviewCreates: ReviewCreateInput[] = [];
+  // #824: an opted-in review lane that only records its factory input; the inert
+  // handle reviews nothing.
+  const review = extra.review !== true ? {} : {
+    nativeReviewLane: {
+      create: (input: ReviewCreateInput) => {
+        reviewCreates.push(input);
+        return {
+          onReviewRequest: async () => { throw new Error("no review is requested in this test"); },
+          noteToolActivity: () => undefined,
+          dispose: async () => undefined,
+        };
+      },
+    } satisfies NativeReviewLaneOwner,
+  };
   const options: InstanceManagerOptions = {
     packageRoot,
     piExecutable,
@@ -355,7 +386,14 @@ function harness(root: Root, laneOverrides: Partial<NativeManagedHostLaneInput>,
         bootstrap: { version: 1, socketPath: `/synthetic/native/${instanceId}.sock`, generation: randomUUID(), instanceId, backend, token: randomBytes(32).toString("hex") },
         release: () => undefined,
       }),
+      ...(extra.review !== true ? {} : {
+        registerNativeReviewSource: (instanceId: string, backend: NativeCliBackend): NativeReviewRegistration => ({
+          bootstrap: { version: 1, socketPath: `/synthetic/native-review/${instanceId}.sock`, generation: randomUUID(), instanceId, backend, token: randomBytes(32).toString("hex") },
+          release: () => undefined,
+        }),
+      }),
     },
+    ...review,
     nativeStatusObserverFactory: (context) => {
       observers.set(context.rowId, context);
       return { acceptHook() {}, acceptFailure() {}, dispose() {} };
@@ -379,6 +417,18 @@ function harness(root: Root, laneOverrides: Partial<NativeManagedHostLaneInput>,
       const endpoint = endpoints.get(id);
       assert.ok(endpoint, "the row registered its MCP endpoint");
       return endpoint.listTools({ signal: new AbortController().signal });
+    },
+    callTool: (id, name, args) => {
+      const endpoint = endpoints.get(id);
+      assert.ok(endpoint, "the row registered its MCP endpoint");
+      return endpoint.callTool({ name, arguments: args, signal: new AbortController().signal });
+    },
+    reviewCreates,
+    reviewCensus: (id) => {
+      const inputs = reviewCreates.filter((input) => input.rowId === id);
+      const census = inputs.at(-1)?.managedTaskCensus;
+      assert.equal(typeof census, "function", `row ${id}'s review lane received a managed task census`);
+      return census!;
     },
     create: () => manager.create({ workspace: root.workspace, backend: "claude" } as CreateInstanceOptions),
   };
@@ -838,4 +888,191 @@ test("exact-run isolation on one durable slot and conversation: a successor neve
   for (let index = 0; index < 10; index += 1) await turn();
   assert.deepEqual([h.row(predecessor).activeTasks, h.row(successor).activeTasks], [2, 5],
     "a retired predecessor census never reaches either row");
+});
+
+/** Wait (bounded) until an asynchronous read satisfies the predicate. */
+async function untilAsync<T>(read: () => Promise<T>, predicate: (value: T) => boolean, what: string): Promise<T> {
+  let value = await read();
+  for (let attempt = 0; attempt < 400 && !predicate(value); attempt += 1) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    value = await read();
+  }
+  assert.ok(predicate(value), `${what}: last observed ${JSON.stringify(value)}`);
+  return value;
+}
+
+test("#824 the review lane's managed census is a fresh exact-run, exact-conversation read that fails closed", async (t) => {
+  let manager: InstanceManager | undefined;
+  let drain: (() => Promise<unknown>) | undefined;
+  const fakes = fakeOwners();
+  const root = ownedRoot(t, async () => {
+    await manager?.dispose();
+    fakes.releaseAll();
+    await drain?.();
+  });
+  const h = harness(root, { testHooks: { createOwner: fakes.createOwner } }, (value) => { manager = value; }, (value) => { drain = value; }, { review: true });
+
+  const first = await h.create();
+  const second = await h.create();
+  assert.equal(h.reviewCreates.length, 2, "each Claude run armed one review lane");
+  assert.equal(typeof h.reviewCreates[0]?.backgroundCensus, "function", "the provider background census is still supplied");
+  const censusFirst = h.reviewCensus(first);
+  const censusSecond = h.reviewCensus(second);
+  // An armed lane that never bound a conversation holds no managed work.
+  assert.equal(await censusFirst(CONVERSATION_A), 0);
+  for (const [id, conversation] of [[first, CONVERSATION_A], [second, CONVERSATION_B]] as const) {
+    const observer = h.observers.get(id);
+    assert.ok(observer);
+    assert.equal(observer.emit({ busy: false, pendingInput: false, activeTasks: 4, activeShells: 0, support: ALL_SUPPORTED }).accepted, true);
+    assert.equal(observer.emitConversationIdentity?.(conversation), true);
+  }
+  assert.equal(await censusFirst(CONVERSATION_A), 0, "a bound lane without a hold holds no managed work");
+
+  // The first proved call acquires the hold: a pending restore is unknown, never zero.
+  const listed = h.call(first);
+  await until(() => fakes.owners.length, (n) => n === 1, "first hold");
+  const [owner] = fakes.owners;
+  assert.equal(await censusFirst(CONVERSATION_A), null, "a pending preparation is unknown");
+  owner!.releasePrepare();
+  await listed;
+  assert.equal(await censusFirst(CONVERSATION_A), null, "an incomplete census is unknown");
+
+  owner!.census.set(2);
+  await until(() => h.row(first).activeTasks, (value) => value === 6, "the sidebar shows native 4 + managed 2");
+  assert.equal(await censusFirst(CONVERSATION_A), 2);
+  // Fresh, not the sidebar's last reading: change the census without a signal.
+  owner!.census.value = { status: "complete", count: 3, tokens: new Set(["a", "b", "c"]) };
+  const readsBefore = owner!.census.reads;
+  assert.equal(await censusFirst(CONVERSATION_A), 3, "the census is read at call time");
+  assert.equal(owner!.census.reads, readsBefore + 1, "exactly one canonical census read per call");
+  assert.equal(h.row(first).activeTasks, 6, "the review read never changes the sidebar projection");
+
+  // Foreign work never defers: another conversation, another row.
+  assert.equal(await censusFirst(CONVERSATION_B), 0, "work bound to A never counts for conversation B");
+  assert.equal(await censusSecond(CONVERSATION_A), 0, "another row's work never counts");
+  assert.equal(await censusSecond(CONVERSATION_B), 0, "a row without a hold holds no managed work");
+  assert.equal(await censusFirst(""), null, "a missing conversation is unknown");
+
+  // A settling census (a Start/Add admission or save in flight) carries no count.
+  owner!.census.value = { status: "settling" };
+  assert.equal(await censusFirst(CONVERSATION_A), null, "settling is unknown");
+  owner!.census.value = { status: "complete", count: 1, tokens: new Set(["a"]) };
+  assert.equal(await censusFirst(CONVERSATION_A), 1);
+
+  // Ownership is re-proved after the asynchronous read: revoking mid-read is unknown.
+  const release = owner!.census.holdReads();
+  const parkedFrom = owner!.census.reads;
+  const midRead = censusFirst(CONVERSATION_A);
+  await until(() => owner!.census.reads, (n) => n > parkedFrom, "the parked read started");
+  assert.equal(h.observers.get(first)?.emitConversationIdentity?.(CONVERSATION_C), true);
+  release();
+  assert.equal(await midRead, null, "a revocation during the read is unknown, never the read's count");
+
+  // The revoked run's handoff is unresolved: unknown until it settles cleanly.
+  await until(() => owner!.shutdowns, (n) => n === 1, "the handoff started");
+  assert.equal(await censusFirst(CONVERSATION_A), null, "an unresolved handoff is unknown");
+  owner!.releaseShutdown("ok");
+  await untilAsync(() => censusFirst(CONVERSATION_A), (value) => value === 0, "a clean handoff holds no managed work");
+
+  // A retired run (the manager disposed) is unknown.
+  await manager!.dispose();
+  assert.equal(await censusSecond(CONVERSATION_B), null, "a retired run is unknown");
+});
+
+test("#824 a failed handoff or a not-ready preparation stays unknown for the review lane", async (t) => {
+  let manager: InstanceManager | undefined;
+  let drain: (() => Promise<unknown>) | undefined;
+  const fakes = fakeOwners([READY, (manager) => ({ status: "failed", reason: "restore-incomplete", retainedManager: manager })]);
+  const root = ownedRoot(t, async () => {
+    await manager?.dispose();
+    fakes.releaseAll();
+    await drain?.();
+  });
+  const h = harness(root, { testHooks: { createOwner: fakes.createOwner } }, (value) => { manager = value; }, (value) => { drain = value; }, { review: true });
+  const failing = await h.create();
+  const notReady = await h.create();
+  for (const [id, conversation] of [[failing, CONVERSATION_A], [notReady, CONVERSATION_B]] as const) {
+    assert.equal(h.observers.get(id)?.emitConversationIdentity?.(conversation), true);
+  }
+  const failingCall = h.call(failing);
+  await until(() => fakes.owners.length, (n) => n === 1, "failing hold");
+  const notReadyCall = h.call(notReady);
+  await until(() => fakes.owners.length, (n) => n === 2, "not-ready hold");
+  const [failingOwner, notReadyOwner] = fakes.owners;
+  failingOwner!.releasePrepare();
+  notReadyOwner!.releasePrepare();
+  await Promise.all([failingCall, notReadyCall]);
+  notReadyOwner!.census.set(0);
+  failingOwner!.census.set(0);
+  assert.equal(await h.reviewCensus(failing)(CONVERSATION_A), 0, "a ready hold with a complete zero census is zero");
+  assert.equal(await h.reviewCensus(notReady)(CONVERSATION_B), null, "a not-ready preparation never proves zero");
+
+  assert.equal(h.observers.get(failing)?.emitConversationIdentity?.(CONVERSATION_C), true);
+  await until(() => failingOwner!.shutdowns, (n) => n === 1, "the handoff started");
+  failingOwner!.releaseShutdown("reject");
+  for (let index = 0; index < 10; index += 1) await turn();
+  assert.equal(await h.reviewCensus(failing)(CONVERSATION_A), null, "a failed handoff stays unknown, never zero");
+});
+
+test("#824 real owner: a review lane counts real Start and Add work fresh, then zero once it settles", async (t) => {
+  let manager: InstanceManager | undefined;
+  let drain: (() => Promise<unknown>) | undefined;
+  const managers: ExecutionToolManager[] = [];
+  const root = ownedRoot(t, async () => {
+    await manager?.dispose();
+    await drain?.();
+    for (const owned of managers) {
+      await owned.shutdown().catch(() => undefined);
+      await owned.detach().catch(() => undefined);
+    }
+  });
+  const createOwner = (options: NativeManagedConversationOwnerOptions) => {
+    const owner = createNativeManagedConversationOwner(options);
+    return Object.freeze({
+      delegate: owner.delegate,
+      prepare: async () => {
+        const result = await owner.prepare();
+        if (result.status === "ready") managers.push(result.manager);
+        return result;
+      },
+    });
+  };
+  const ceiling = {
+    loadSdk: () => ({
+      parseArgs: (argv: string[]) => (argv.includes("--offline") ? { offline: true } : {}),
+      createReadToolDefinition: () => ({ name: "read", description: "Read files." }),
+      createBashToolDefinition: () => ({ name: "bash", description: "Execute a command." }),
+    }),
+    nativePowerShellSupported: () => false,
+  };
+  // An execute task needs a repository workspace to stay active (its worktree base).
+  await initGitRepo(root.workspace);
+  const h = harness(root, { testHooks: { createOwner, ceiling } as NativeManagedHostLaneInput["testHooks"] },
+    (value) => { manager = value; }, (value) => { drain = value; }, { review: true });
+  const id = await h.create();
+  const census = h.reviewCensus(id);
+  assert.equal(h.observers.get(id)?.emitConversationIdentity?.(CONVERSATION_A), true);
+  await h.call(id);
+  assert.equal(managers.length, 1, "the real owner prepared one real manager");
+  assert.equal(await census(CONVERSATION_A), 0, "the real restore found no managed work");
+
+  const textOf = (result: unknown) => JSON.stringify(result);
+  const task = (title: string) => ({ title, instructions: `bounded instructions for ${title}`, acceptanceCriteria: [`${title} done`] });
+  const started = await h.callTool(id, "SubtasksStart", { tasks: [task("first")] }) as { isError?: boolean };
+  assert.equal(started?.isError, false, textOf(started));
+  await untilAsync(() => census(CONVERSATION_A), (value) => value === 1, "a real Start is active managed work");
+  assert.equal(await census(CONVERSATION_B), 0, "another conversation is never deferred by it");
+
+  const groups = (managers[0] as unknown as { controller: { groups: Map<string, { tasks: Array<{ taskId: string }> }> } }).controller.groups;
+  assert.equal(groups.size, 1);
+  const [[executionId, group]] = [...groups.entries()];
+  const added = await h.callTool(id, "SubtasksAdd", { executionId, tasks: [task("second")] }) as { isError?: boolean };
+  assert.equal(added?.isError, false, textOf(added));
+  await untilAsync(() => census(CONVERSATION_A), (value) => value === 2, "a real Add is counted too");
+
+  for (const { taskId } of [...group!.tasks]) {
+    const interrupted = await h.callTool(id, "SubtasksInterrupt", { executionId, taskId, interruptMode: "interrupt_as_failure" }) as { isError?: boolean };
+    assert.equal(interrupted?.isError, false, textOf(interrupted));
+  }
+  await untilAsync(() => census(CONVERSATION_A), (value) => value === 0, "settled work holds no managed work");
 });

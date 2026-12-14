@@ -74,7 +74,10 @@ export interface NativeReviewBackgroundCensus {
 }
 
 /**
- * The row's background state, from the ONE fact each provider actually reports.
+ * The row's PROVIDER background state, from the ONE fact each provider actually
+ * reports. This is one side of what a lane answers: the lane combines it with the
+ * session's managed-task census in
+ * {@linkcode nativeReviewLaneCombinedBackgroundState}.
  *
  * Claude: the `backgroundTasks` membership projection on its own hook request
  * (the same projection the observe-only lane derives from the same array).
@@ -115,6 +118,60 @@ export function nativeReviewLaneBackgroundState(
   if (tasks === undefined) return { state: "unknown", detail: NATIVE_REVIEW_NO_BACKGROUND_DETAIL };
   if (tasks.length === 0) return { state: "idle" };
   return { state: "running", count: tasks.length };
+}
+
+/**
+ * What the host's `backgroundState` answers when this session's managed-task
+ * census is not available: no census reader, a reader that throws or rejects,
+ * or an answer that is not a non-negative integer (including `null`, the
+ * reader's own "not known"). Never read as "no managed work is running".
+ */
+export const NATIVE_REVIEW_MANAGED_TASK_DETAIL
+  = "this session's managed task census is not available";
+
+/**
+ * #824: the manager's census of host-managed tasks this exact provider session
+ * still has active, read at call time for the session the request names. A
+ * non-negative integer is a positive count; `null` means not known.
+ */
+export type NativeReviewManagedTaskCensus = (sessionId: string) => Promise<number | null>;
+
+/**
+ * The row's full background state for one request: the provider's own state
+ * (see {@linkcode nativeReviewLaneBackgroundState}) combined with the count of
+ * host-managed tasks the request's EXACT session still has active, for either
+ * backend.
+ *
+ * - Either side `unknown` -> `unknown`. A provider `unknown` keeps its own
+ *   detail; a managed census that is absent, throws, rejects, or answers
+ *   anything but a non-negative safe integer is
+ *   {@linkcode NATIVE_REVIEW_MANAGED_TASK_DETAIL}. Never a guessed idle.
+ * - Both known -> `running` with the summed count when non-zero, else `idle`.
+ *
+ * The managed census is always asked with `request.sessionId` and nothing
+ * else, so one session's managed work never answers for another's.
+ */
+export async function nativeReviewLaneCombinedBackgroundState(
+  backend: NativeReviewCoordinatorBackend,
+  request: NativeReviewRequest,
+  census?: () => NativeReviewBackgroundCensus,
+  managedTaskCensus?: NativeReviewManagedTaskCensus,
+): Promise<NativeReviewBackgroundState> {
+  const provider = nativeReviewLaneBackgroundState(backend, request, census);
+  let managed: unknown;
+  try {
+    managed = typeof managedTaskCensus === "function" ? await managedTaskCensus(request.sessionId) : undefined;
+  } catch {
+    managed = undefined;
+  }
+  if (provider.state === "unknown") return provider;
+  if (typeof managed !== "number" || !Number.isSafeInteger(managed) || managed < 0) {
+    return { state: "unknown", detail: NATIVE_REVIEW_MANAGED_TASK_DETAIL };
+  }
+  const providerCount = provider.state === "running" ? provider.count : 0;
+  const total = providerCount + managed;
+  if (!Number.isSafeInteger(total)) return { state: "unknown", detail: NATIVE_REVIEW_MANAGED_TASK_DETAIL };
+  return total > 0 ? { state: "running", count: total } : { state: "idle" };
 }
 
 export interface NativeReviewLaneOwnerDependencies {
@@ -216,8 +273,11 @@ export function createNativeReviewLaneOwner(
           workspace: input.workspace,
           checkpointAgentDir: input.checkpointAgentDir,
           readConfig,
-          backgroundState: async (request: NativeReviewRequest): Promise<NativeReviewBackgroundState> =>
-            nativeReviewLaneBackgroundState(backend, request, input.backgroundCensus),
+          // The provider's own state and this exact session's managed tasks,
+          // re-read at every request; either side unknown blocks the review.
+          backgroundState: (request) =>
+            nativeReviewLaneCombinedBackgroundState(
+              backend, request, input.backgroundCensus, input.managedTaskCensus),
           admittedPiCommand,
           ...(scopedModels === undefined ? {} : { scopedModels }),
         });

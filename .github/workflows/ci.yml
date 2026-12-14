@@ -1333,7 +1333,7 @@ jobs:
           --test-name-pattern="a synthetic stream read error is never admitted as a successful build"
           --test-name-pattern="a readable Node CLI entry is probed through the admitted Node and rejected fail-closed otherwise"
           dist-test/tests/session-host-launcher.test.js
-      # #833: seventeen session-host launch fixtures run natively in this
+      # #833: nineteen session-host launch fixtures run natively in this
       # one filtered invocation. Ten resolveNativePi cases run their real
       # shell-free host-Node version probes: bare-name PATH resolution, an
       # explicit Node CLI entry, the fail-closed exit/garbage/oversize/
@@ -1352,10 +1352,18 @@ jobs:
       # account lacks) and keep the POSIX directory symlink elsewhere, so
       # the receipt adjacency, interloper timing, no-follow cleanup,
       # rollback, refusal, outside-bytes, identity, and policy checks run
-      # natively too. Exactly these seventeen titles are declared for
-      # this file in .github/windows-test-coverage.json; the file's
-      # independent POSIX chmod/symlink cases stay in the Linux suite. The
-      # scratch wrapper owns any artifact a fixture leaves behind.
+      # natively too. Two preload-quoting cases run here: the parser-safe
+      # --require staging uses a package directory with a double quote on
+      # POSIX and the real legal spaces-only directory on Windows (a
+      # double quote is illegal in a Windows filename), asserting the
+      # doubled native separators inside the expected require path, and
+      # the serialized restoration-frame case proves the exact UTF-8
+      # restore-cap boundaries with the expected quoted --require prefix
+      # built independently by JSON.stringify. Exactly these nineteen
+      # titles are declared for this file in
+      # .github/windows-test-coverage.json; the file's independent POSIX
+      # chmod/symlink cases stay in the Linux suite. The scratch wrapper
+      # owns any artifact a fixture leaves behind.
       - name: Native Pi version probe fixtures (Node 24)
         timeout-minutes: 2
         run: >-
@@ -1377,6 +1385,8 @@ jobs:
           --test-name-pattern="^saved selection is bound to its admitted workspace: mismatched and retargeted workspaces refuse before spawn$"
           --test-name-pattern="^launch revalidates the sessions path structure: a project directory swapped for a symlink refuses before spawn$"
           --test-name-pattern="^the startup options helper resolves only the own compiled package scripts \(no ancestor fallback\)$"
+          --test-name-pattern="^prepareNativeLaunch stages the preload require with Node-parser-safe quoting and bounded, control-free values$"
+          --test-name-pattern="^the restoration-frame bound covers the SERIALIZED sidecar in UTF-8 bytes, at exact boundaries$"
           dist-test/tests/session-host-launch.test.js
       # #833: the four profile fixtures that alias a real agent root, workspace,
       # state root, or created workspace directory through an absolute real

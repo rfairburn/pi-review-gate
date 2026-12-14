@@ -562,6 +562,18 @@ export function waveContinuationProgress(group: BackgroundExecutionGroup, task: 
   const previous = next ? transitionTaskState(task, next) : task.state;
   const warning = update.reviewEvidenceWarning;
   if (warning?.scope === "worktree" && warning.method === "tool-only-fallback") void deps.notify(warning.message);
+  // #1063: continuation progress reaches the same shared review-status
+  // projection as wave progress, scoped to the task's current generation, so
+  // a renewed review after Continue publishes its own reviewers instead of
+  // leaving the previous cycle's record in place.
+  applyReviewStatus(task, {
+    message: update.message,
+    reviewers: update.reviewers,
+    workerPhase: update.phase,
+    accepted: next === "accepted",
+    generation: task.generation,
+    reviewCycle: update.reviewCycle,
+  });
   deps.activity.add(task, update.phase, update.message);
   applyExecutorIdentity(task, update);
   // #93: dispatch captures flow through continuations identically.
@@ -617,6 +629,8 @@ function updateReviewStatus(
     workerPhase: update.subtask?.phase,
     statusPhase: taskStatus?.phase,
     accepted: next === "accepted",
+    generation: task.generation,
+    reviewCycle: update.subtask?.reviewCycle ?? taskStatus?.reviewCycle,
   });
 }
 

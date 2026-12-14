@@ -255,6 +255,16 @@ export interface BackgroundTaskRecord {
     reviewers: string[];
     activity: string[];
     updatedAt: string;
+    /**
+     * #1063: the task `generation` this record was written in. A review-
+     * activity write re-stamps it, so the live widget can tell whether the
+     * record describes the current cycle or an earlier one; optional so
+     * legacy persisted records still load (they fall back to the pre-#1063
+     * display behavior).
+     */
+    generation?: number;
+    /** #1063: the worker's review-cycle number when the update carried one. */
+    reviewCycle?: number;
   };
 }
 

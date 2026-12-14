@@ -215,6 +215,8 @@ export function inPlaceProgress(
     message: update.message,
     reviewers: update.reviewers,
     workerPhase: update.phase,
+    generation: task.generation,
+    reviewCycle: update.reviewCycle,
   });
   deps.activity.add(task, `inplace:${update.phase}`, update.message);
   applyExecutorIdentity(task, update as import("./types").SubtaskProgressUpdate);

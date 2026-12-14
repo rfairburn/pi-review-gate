@@ -31,7 +31,7 @@ import {
   type BackgroundTaskRecord,
 } from "../src/execution/task-state";
 import { SubtaskIndicator } from "../src/execution/subtask-indicator";
-import { renderSubtaskWidget, type SubtaskWidgetTaskSnapshot } from "../src/execution/subtask-widget";
+import { createSubtaskLiveView, renderSubtaskWidget, type SubtaskWidgetTaskSnapshot } from "../src/execution/subtask-widget";
 
 /** Exactly the issue's example task: the wave pipeline prefixes every update. */
 const EXAMPLE_TASK_ID = "task-12345678-1234-1234-1234-123456789abc";
@@ -59,6 +59,7 @@ function widgetTask(overrides: Partial<SubtaskWidgetTaskSnapshot> = {}): Subtask
     title: EXAMPLE_TITLE,
     state: "running",
     updatedAt: "2024-01-01T00:00:00.000Z",
+    createdAt: "2024-01-01T00:00:00.000Z",
     executorModel: "gpt-x",
     queuedExecutorAssigned: false,
     ...overrides,
@@ -71,7 +72,7 @@ function activityEvent(sequence: number, message: string, phase = "working"): Ba
 
 /** Render one expanded widget and return its lines. */
 function expandedLines(recent: Array<{ taskId: string; title: string; event: BackgroundActivityEvent }>, config: ReviewGateConfig, tasks: SubtaskWidgetTaskSnapshot[] = [widgetTask()]): string[] {
-  return renderSubtaskWidget({ expanded: true, tasks, recent }, config).component!().render(400);
+  return createSubtaskLiveView(renderSubtaskWidget({ expanded: true, tasks, recent }, config).lines).render(400);
 }
 
 function activityLines(lines: string[]): string[] {
@@ -170,13 +171,14 @@ test("#229 each activity line is judged against its own task, across mixed tasks
   ]);
 
   // Representative current state, executor/model identity, reviewer status,
-  // and the latest command stay rendered identically either way. Rows are
-  // ordered newest-first by the widget's own sort.
+  // and the latest command stay rendered identically either way. Fixed rows
+  // use the widget's stable order: createdAt ascending, tie-broken by taskId
+  // (#1064) — the newer `updatedAt` never reorders them.
   const off = expandedLines(recent, defaultConfig, tasks);
   const on = expandedLines(recent, showIdsConfig, tasks);
   for (const lines of [off, on]) {
-    assert.equal(lines[1], "  execute · Audit search exclusions [reviewing] · claude-external · reviewers reviewer-a (reviewing) · steer queued");
-    assert.equal(lines[2], "  execute · Diagnose full-suite hang [running] · gpt-x");
+    assert.equal(lines[1], "  execute · Diagnose full-suite hang [running] · gpt-x");
+    assert.equal(lines[2], "  execute · Audit search exclusions [reviewing] · claude-external · reviewers reviewer-a (reviewing) · steer queued");
   }
 });
 
@@ -208,7 +210,11 @@ test("#229 the live panel toggles against the live config while the durable reco
   // The live config object is what a settings Save or session-only apply
   // mutates; the indicator reads it at every render.
   const liveConfig = configWithUi(undefined);
-  const frames: string[][] = [];
+  // TUI-mode context (#1064 follow-up): the live panel mounts once and
+  // later renders update the mounted component in place, so each frame
+  // reads the currently mounted view.
+  let mounted: { render(width: number): string[] } | undefined;
+  const frame = (): string[] => (mounted ?? { render: () => [] as string[] }).render(400);
   const indicator = new SubtaskIndicator({
     config: () => liveConfig,
     activeTaskEntries: () => [{ group, task }],
@@ -216,18 +222,21 @@ test("#229 the live panel toggles against the live config while the durable reco
     conflictGatePaths: () => undefined,
     recentActivity: () => [{ taskId: task.taskId, title: task.definition.title, event }],
   }, true);
-  indicator.setContext({ ui: { setWidget: (_name: string, content: unknown) => {
-    if (typeof content === "function") frames.push((content as () => { render(width: number): string[] })().render(400));
-    else frames.push((content as string[] | undefined) ?? []);
+  indicator.setContext({ mode: "tui", ui: { setWidget: (_name: string, content: unknown) => {
+    if (typeof content === "function") {
+      mounted = (content as (tui: unknown) => { render(width: number): string[] })({ requestRender() {} });
+    } else {
+      mounted = undefined;
+    }
   } } });
 
-  const first = frames.at(-1)!;
+  const first = frame();
   liveConfig.ui = { ...liveConfig.ui, showSubtaskTaskIds: true };
   indicator.render();
-  const second = frames.at(-1)!;
+  const second = frame();
   liveConfig.ui = { ...liveConfig.ui, showSubtaskTaskIds: false };
   indicator.render();
-  const third = frames.at(-1)!;
+  const third = frame();
 
   assert.deepEqual(activityLines(first), [`    ${EXAMPLE_TITLE} · working · model turn completed`]);
   assert.deepEqual(activityLines(second), [`    ${EXAMPLE_TITLE} · working · ${recorded}`]);

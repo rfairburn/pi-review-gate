@@ -1235,12 +1235,43 @@ only active tasks (up to 16), while its combined newest-ten activity feed may
 temporarily retain events from tasks that have already landed.
 
 After `SubtasksContinue` resumes an `execute` task, its row shows `[running]`
-while the executor works and `[reviewing]` when a new review starts. The
-`continue delivered` segment reports command delivery separately. The row
-omits reviewer details retained from the earlier run; that history remains
-available through `SubtasksInspect`.
+while the executor works and `[reviewing]` when a new review starts, and the
+renewed review row shows that cycle's own reviewers. The `continue delivered`
+segment reports command delivery separately. Reviewer details retained from
+the earlier run are never republished as current; that history remains
+available through `SubtasksInspect` (see [Live status row
+meaning](#live-status-row-meaning)).
 
-Each activity line in that feed renders as `task title · phase · message`.
+### Live status row meaning
+
+Each expanded live-view row renders as
+`kind · title [state] · executor`, optionally followed by a reviewer segment
+and then a command-receipt segment. One rule governs both, for every kind and
+in every lifecycle position:
+
+- The reviewer segment `reviewers <labels> (<phase>)` appears only when the
+  task's review record belongs to the task's current generation **and** its
+  recorded phase is consistent with the live state. A generation bump — a
+  `SubtasksContinue` or a fresh retry — starts a new cycle whose reviewer
+  labels come only from that cycle's progress updates, so an earlier cycle's
+  reviewers are never shown as current, and a renewed review whose labels
+  have not arrived yet renders `reviewers none (reviewing)` rather than
+  invented names. Consistent pairings: `reviewing` state with the
+  `reviewing`/`confirming` phases, `running` with `correcting` (working a
+  reviewer's change request) or `confirming`, and `accepted`,
+  `waiting_to_land`, or `landing` with `accepted`. Any other pairing — most
+  commonly a retained `(reviewing)` phase while the executor works again —
+  renders no reviewer segment. Review records persisted before cycle
+  scoping existed carry no generation stamp; they still load and keep the
+  earlier fallback behavior for a delivered `continue`.
+- The command-receipt segment (`continue delivered`, `steer queued`, …)
+  reports only the latest subtask command's delivery state. It is separate
+  from the reviewer segment and is never evidence of who is working.
+- The compact indicator line stays title-and-state only; full reviewer and
+  command history remains available through `SubtasksInspect`.
+
+Each activity line in the expanded view's recent-activity feed renders as
+`task title · phase · message`.
 Because the recorded message already carries the owning task's `task-…` ID
 prefix, **Subtask task IDs** in `/review-settings` → **Subtasks** controls
 whether that redundant prefix is displayed: it defaults to **Hidden**, so the
@@ -1252,6 +1283,26 @@ every model-facing tool result, inspect output, evidence, and control
 parameter, and the notification a task delivers all keep the full identity,
 and only that exact leading prefix of the event's own task ever leaves the
 display.
+
+**Fixed row order and layout.** The fixed rows of the widget — the header,
+the active-task rows, and the compact summary line — use one deterministic
+order: tasks are listed oldest first by their creation time, and tasks
+created in the same instant are ordered by their task ID. Neither key
+changes while a task runs, so progress updates, command receipts, and phase
+changes never reorder a row, and when tasks enter or leave the list the
+surviving rows keep their relative order. The expanded view still shows at
+most 16 task rows followed by the omitted-row count, and the CRITICAL
+conflict line still renders directly under the header; the scrolling
+"Recent activity" feed keeps its own event order. The background shell's
+running-jobs line is likewise stable: its names follow job start order.
+Both widgets mount once as live components and update in place, so their
+equivalent lines share a column — each `⟳ …` status line starts at the
+left edge and the task rows under it are indented two columns — and
+alternating subtask and shell updates no longer swap the two widgets'
+vertical positions below the editor. A deliberate `/subtasks-view`
+expansion change remounts the panel and may reposition it in the stack.
+This in-place mounting and column alignment apply to the interactive TUI;
+RPC hosts keep receiving plain line widgets.
 
 Every model-facing `SubtasksStart`, `SubtasksAdd`, and `SubtasksInspect` result
 includes the stable task UUIDs, states, recent activity, and full artifact paths

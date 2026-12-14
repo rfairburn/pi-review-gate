@@ -425,8 +425,21 @@
       "reason": "POSIX /dev/null and assignment-syntax cases skip on win32."
     },
     "tests/evidence.test.ts": {
-      "triage": "c",
-      "reason": "POSIX /dev/null and assignment-syntax cases skip on win32."
+      "triage": "a",
+      "reason": "The two outside-worktree pre-capture cases run natively: the write case hands the host temp path to the write tool raw and compares the returned evidence path, unchanged, against the capture machinery's slash spelling of that same file, and the Bash case quotes its synthetic redirection target as a single-quoted literal so shell tokenization keeps the Windows backslashes while the POSIX command stays unquoted; the exact count, status, content omission, and outside_workspace reason are proven without normalizing any actual value. The remaining POSIX /dev/null and assignment-syntax cases still skip on win32.",
+      "nativeCases": [
+        "evidence pre-captures a missing outside-worktree file before creation",
+        "evidence pre-captures an existing outside-worktree file before modification"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^evidence pre-captures a missing outside-worktree file before creation$",
+            "^evidence pre-captures an existing outside-worktree file before modification$"
+          ]
+        }
+      ]
     },
     "tests/execution-restore-reconciliation.test.ts": {
       "triage": "c",

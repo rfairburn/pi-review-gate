@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import test from "node:test";
 import {
   resolveReviewers,
@@ -1286,6 +1286,16 @@ review: { activeReviewers: [
 test("runReview frames temp-like outside files as captured side effects, not submitted changes", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-side-effects-"));
   const outside = join(tmpdir(), `test_debug_${Date.now()}.js`);
+  // The captured side-effect summary labels an outside path with forward
+  // slashes on every host, so that is the reviewer-side expectation; the raw
+  // fixture write and cleanup keep the native spelling. On Windows the
+  // recorded Bash redirect names the target as a single-quoted slash path
+  // (embedded apostrophes escaped) so the shell token scan reads it instead
+  // of swallowing the backslash escapes; POSIX keeps the raw spelling.
+  const outsideLabel = outside.split(sep).join("/");
+  const bashRedirectTarget = process.platform === "win32"
+    ? `'${outside.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`
+    : outside;
   try {
     await writeFile(join(dir, "index.ts"), "before\n", "utf8");
     const before = await createWorkspaceSnapshot(dir, {
@@ -1297,7 +1307,7 @@ test("runReview frames temp-like outside files as captured side effects, not sub
       state: evidence,
       cwd: dir,
       toolName: "bash",
-      toolInput: { command: `cat > ${outside} <<EOF\nconsole.log('debug')\nEOF` },
+      toolInput: { command: `cat > ${bashRedirectTarget} <<EOF\nconsole.log('debug')\nEOF` },
       snapshotOptions: {
         maxFileBytes: baseConfig.maxFileBytes,
         maxSnapshotBytes: baseConfig.maxSnapshotBytes,
@@ -1325,7 +1335,7 @@ externalAgents: {
           "const side=(s.match(/<captured_side_effect_changes_json>\\n([\\s\\S]*?)\\n<\\/captured_side_effect_changes_json>/)||[])[1]||'';",
           "const submittedPatch=(s.match(/<submitted_patch_diff>\\n([\\s\\S]*?)\\n<\\/submitted_patch_diff>/)||[])[1]||'';",
           "const sidePatch=(s.match(/<captured_side_effect_patch_diff>\\n([\\s\\S]*?)\\n<\\/captured_side_effect_patch_diff>/)||[])[1]||'';",
-          `const outside=${JSON.stringify(outside)};`,
+          `const outside=${JSON.stringify(outsideLabel)};`,
           "const ok=submitted.includes('index.ts')",
           "&& !submitted.includes(outside)",
           "&& side.includes(outside)",

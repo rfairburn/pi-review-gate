@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { promisify } from "node:util";
 import test, { mock } from "node:test";
 import { captureReviewCheckpoint } from "../src/review-checkpoint";
@@ -42,14 +42,28 @@ for (const stage of ["acquisition", "revalidation", "cleanup"] as const) {
           return lstat(...args);
         });
       }
+      // The owned arm scratch lives under the native checkpoints<sep>stage-capture<sep>
+      // tree, so the injected cleanup fault matches the host separator spelling
+      // and keeps the trailing delimiter; the interception is recorded so the
+      // cleanup case can prove the fault actually fired.
+      const ownedScratchFragment = join("checkpoints", "stage-capture") + sep;
+      let cleanupIntercepted = false;
       if (stage === "cleanup") mock.method(fs, "rm", async (...args: Parameters<typeof remove>) => {
-        if (args[1]?.recursive === true && String(args[0]).includes("checkpoints/stage-capture/")) throw Object.assign(new Error("injected owned scratch cleanup failure"), { code: "EACCES" });
+        if (args[1]?.recursive === true && String(args[0]).includes(ownedScratchFragment)) {
+          cleanupIntercepted = true;
+          throw Object.assign(new Error("injected owned scratch cleanup failure"), { code: "EACCES" });
+        }
         return remove(...args);
       });
       const result = await captureReviewCheckpoint(cwd, "stage-capture");
       assert.equal(result.status, "failed");
       assert.equal(isEligibleReviewCaptureFailure(result), stage === "acquisition");
       assert.equal(result.reason, "untracked_unreadable");
+      // A cleanup-stage pin is only real when the injected fault actually
+      // intercepted this arm's owned scratch removal: an unmatched path
+      // fragment would let the case pass without exercising the
+      // unconfirmed-cleanup branch at all.
+      assert.equal(cleanupIntercepted, stage === "cleanup");
       // The fixture's Git child calls have settled before its positively owned
       // directory is removed. No worktree/source metadata is inspected or changed.
     } finally {

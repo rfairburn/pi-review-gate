@@ -312,33 +312,353 @@ function normalizedCwd(fields: SavedSessionSearchFields): string {
 }
 
 /**
- * The message-text views of ONE {@link matchSavedSessionFields} invocation.
+ * Code units processed per window by the bounded message-text matchers
+ * below (issue #749).
  *
- * The transformations and their order are exactly the ones the lifetime cache
- * used (`fields.messages.toLowerCase()`, then `normalizeSearchWhitespace` over
- * that lowered text), so matching, tiers, and scores are unchanged. The views
- * are computed lazily and at most once each per invocation, so a multi-token
- * query still lowers and normalizes one conversation's text once rather than
- * once per token, and both copies become collectable as soon as that
- * invocation returns instead of surviving for the catalog's lifetime.
+ * 64 KiB of UTF-16 is large enough that the per-window overheads (slice,
+ * `toLowerCase`, boundary probes, phrase tokenization) stay negligible
+ * while a corpus of megabyte transcripts is scanned, and small enough that
+ * the live derived text of one match is a handful of windows instead of a
+ * whole-text `toLowerCase()` copy (and, for phrases, a second whole-text
+ * whitespace-normalized copy) per row per keystroke. This is an internal
+ * chunking size, not a product limit: nothing caps text sizes, token or
+ * phrase lengths, counts, or results, and a match is never truncated at a
+ * window boundary.
  */
-interface SavedSessionMessageViews {
-  lowerMessages(): string;
-  normalizedMessages(): string;
+export const MESSAGE_TEXT_WINDOW_UNITS = 64 * 1024;
+
+/**
+ * End (exclusive) of the window starting at `start`, never splitting a
+ * UTF-16 surrogate pair: if the fixed cut would land between a high surrogate
+ * and its low surrogate, the whole pair moves to the next window. A window
+ * therefore always contains whole code points, so lowering it per code point
+ * yields exactly the corresponding segment of the whole-text lowered string.
+ * The window size is > 1, so backing off one code unit can never stall.
+ */
+function messageWindowEnd(text: string, start: number): number {
+  const end = Math.min(start + MESSAGE_TEXT_WINDOW_UNITS, text.length);
+  if (end > start + 1 && end < text.length) {
+    const before = text.charCodeAt(end - 1);
+    if (before >= 0xd800 && before <= 0xdbff) return end - 1;
+  }
+  return end;
 }
 
-function createMessageViews(fields: SavedSessionSearchFields): SavedSessionMessageViews {
+/**
+ * Lower one window: the window itself when lowercasing is provably the
+ * identity, its lowered copy otherwise. Every non-ASCII uppercase letter is
+ * at code point U+00C0 or above and the only ASCII case change under
+ * `toLowerCase()` is `A`-`Z`, so a window containing neither is already its
+ * own lowered text and needs no derived allocation at all. The check is
+ * deliberately conservative: any doubt falls through to the real lowering.
+ */
+function lowerWindow(window: string): string {
+  for (let unit = 0; unit < window.length; unit += 1) {
+    const code = window.charCodeAt(unit);
+    if ((code >= 0x41 && code <= 0x5a) || code >= 0xc0) return window.toLowerCase();
+  }
+  return window;
+}
+
+/**
+ * One bounded windowed pass answering every message-text probe of one
+ * invocation: equivalent to testing `text.toLowerCase().includes(needle)`
+ * for every literal needle and
+ * `normalizeSearchWhitespace(text.toLowerCase()).includes(phrase)` for
+ * every normalized phrase, allocating only fixed-size windows and small
+ * bounded state (issue #749). Found needles and phrases are added to the
+ * returned sets.
+ *
+ * The windows are contiguous (no overlap) and each is lowered at most
+ * once, so the pass derives one window-sized string per window and never a
+ * whole-text copy. Two streaming mechanisms share that single lowering:
+ *
+ * Literal needles (non-empty, shorter than half a window): a plain
+ * `includes` on the lowered window catches every match inside one window,
+ * and every match spanning the boundary with the previous window lies
+ * inside the small probe `tail + head`, where `tail` is the last
+ * `maxNeedleLength - 1` lowered code units of the stream so far and `head`
+ * is the window's first `maxNeedleLength - 1` code units — never a
+ * whole-window concatenation. The probe suffices because lowercasing never
+ * shortens UTF-16 length: a lowered match of length L comes from at most L
+ * source code units, and with L under half a window no match can reach
+ * across two boundaries. Needles at least half a window long (where the
+ * probe bound fails) get a separate carry-mode pass below.
+ *
+ * Phrases (non-empty, already whitespace-normalized): the lowered stream
+ * is tokenized into maximal non-whitespace runs (whitespace = `/\s+/`,
+ * exactly what {@link normalizeSearchWhitespace} collapses), with
+ * per-token state bounded by the longest phrase word — the token's length,
+ * its first `maxWordLength` code units, and its last `maxWordLength` code
+ * units. A whitespace run closes the current token; a window boundary
+ * merely continues it, so arbitrarily long whitespace runs and tokens
+ * crossing any number of boundaries behave exactly as in the whole-text
+ * form. The collapsed, trimmed whole-text string is exactly these tokens
+ * joined by single spaces, and a normalized phrase `w1 ... wk` with
+ * k >= 2 words is a substring of it if and only if some k consecutive
+ * tokens end with w1, equal w2 ... w(k-1) in the middle, and begin with
+ * wk: the phrase's internal spaces can only line up with collapsed
+ * whitespace runs, so the first word is a suffix of its token, every
+ * middle word is a whole token, and the last word is a prefix of its
+ * token. A single-word phrase has no internal space, can never span a
+ * token boundary, and is tested as a plain literal needle instead.
+ * Leading and trailing trim is irrelevant to all of this: a non-empty
+ * normalized phrase never starts or ends with whitespace, so it can never
+ * straddle the trimmed ends of the collapsed form.
+ *
+ * Windows concatenate to the whole lowered text (lowercasing is
+ * context-free per code point in the root locale V8/ICU uses, except Greek
+ * capital sigma U+03A3 — handled by the whole-text fallback in
+ * {@link createMessageViews}) and never split a surrogate pair, so every
+ * result is identical to the whole-text form.
+ */
+function scanMessageWindows(
+  text: string,
+  literalNeedles: readonly string[],
+  phrases: readonly string[],
+): { literals: Set<string>; phrases: Set<string> } {
+  const literalHits = new Set<string>();
+  const phraseHits = new Set<string>();
+  const smallNeedles = new Set<string>();
+  const longNeedles: string[] = [];
+  /** Multi-word phrases: the token sequence to match, and its verdict. */
+  const tokenShapes: Array<{ phrase: string; words: string[]; found: boolean }> = [];
+  /** Single-word phrases: matched through their word's literal verdict. */
+  const wordPhrases: Array<{ phrase: string; word: string }> = [];
+  for (const needle of literalNeedles) {
+    if (needle.length - 1 < MESSAGE_TEXT_WINDOW_UNITS / 2) smallNeedles.add(needle);
+    else longNeedles.push(needle);
+  }
+  for (const phrase of phrases) {
+    const words = phrase.split(" ");
+    if (words.length === 1) {
+      const word = words[0]!;
+      if (word.length - 1 < MESSAGE_TEXT_WINDOW_UNITS / 2) smallNeedles.add(word);
+      else longNeedles.push(word);
+      wordPhrases.push({ phrase, word });
+      continue;
+    }
+    tokenShapes.push({ phrase, words, found: false });
+  }
+
+  let maxTail = 0;
+  for (const needle of smallNeedles) maxTail = Math.max(maxTail, needle.length - 1);
+  let maxWord = 0;
+  let maxWords = 0;
+  for (const shape of tokenShapes) {
+    maxWords = Math.max(maxWords, shape.words.length);
+    for (const word of shape.words) maxWord = Math.max(maxWord, word.length);
+  }
+
+  /** Bounded facts about the token currently being streamed. */
+  let tokenLength = 0;
+  let tokenPrefix = "";
+  let tokenSuffix = "";
+  /** The most recently completed tokens, newest last, bounded by maxWords. */
+  const recent: Array<{ length: number; prefix: string; suffix: string }> = [];
+  const feedSegment = (segment: string): void => {
+    tokenLength += segment.length;
+    if (tokenPrefix.length < maxWord) tokenPrefix = (tokenPrefix + segment).slice(0, maxWord);
+    tokenSuffix = (tokenSuffix + segment).slice(-maxWord);
+  };
+  const shapeMatches = (words: readonly string[]): boolean => {
+    const count = words.length;
+    if (recent.length < count) return false;
+    const first = recent[recent.length - count]!;
+    if (!first.suffix.endsWith(words[0]!)) return false;
+    for (let index = 1; index < count - 1; index += 1) {
+      const token = recent[recent.length - count + index]!;
+      const word = words[index]!;
+      if (token.length !== word.length || token.prefix !== word) return false;
+    }
+    return recent[recent.length - 1]!.prefix.startsWith(words[count - 1]!);
+  };
+  const finishToken = (): void => {
+    recent.push({ length: tokenLength, prefix: tokenPrefix, suffix: tokenSuffix });
+    if (recent.length > maxWords) recent.shift();
+    tokenLength = 0;
+    tokenPrefix = "";
+    tokenSuffix = "";
+    for (const shape of tokenShapes) {
+      if (!shape.found && shapeMatches(shape.words)) {
+        shape.found = true;
+        phraseHits.add(shape.phrase);
+        pending -= 1;
+      }
+    }
+  };
+
+  let carry = "";
+  let pending = smallNeedles.size + tokenShapes.length;
+  const whitespaceRuns = /\s+/g;
+  for (let start = 0; start < text.length;) {
+    const end = messageWindowEnd(text, start);
+    const lowered = lowerWindow(text.slice(start, end));
+    for (const needle of smallNeedles) {
+      if (!literalHits.has(needle) && lowered.includes(needle)) {
+        literalHits.add(needle);
+        pending -= 1;
+      }
+    }
+    if (maxTail > 0 && carry.length > 0 && lowered.length > 0) {
+      const probe = carry + (lowered.length >= maxTail ? lowered.slice(0, maxTail) : lowered);
+      for (const needle of smallNeedles) {
+        if (!literalHits.has(needle) && probe.includes(needle)) {
+          literalHits.add(needle);
+          pending -= 1;
+        }
+      }
+    }
+    carry = maxTail === 0
+      ? ""
+      : lowered.length >= maxTail
+        ? lowered.slice(lowered.length - maxTail)
+        : (carry + lowered).slice(-maxTail);
+    if (maxWords >= 2) {
+      whitespaceRuns.lastIndex = 0;
+      let cursor = 0;
+      let run = whitespaceRuns.exec(lowered);
+      while (run !== null) {
+        if (run.index > cursor) feedSegment(lowered.slice(cursor, run.index));
+        if (tokenLength > 0) finishToken();
+        cursor = run.index + run[0].length;
+        run = whitespaceRuns.exec(lowered);
+      }
+      if (cursor < lowered.length) feedSegment(lowered.slice(cursor));
+    }
+    if (pending === 0) break;
+    start = end;
+  }
+  if (tokenLength > 0) finishToken();
+  for (const needle of longNeedles) {
+    if (!literalHits.has(needle) && loweredTextContainsCarry(text, needle)) literalHits.add(needle);
+  }
+  for (const entry of wordPhrases) {
+    if (literalHits.has(entry.word)) phraseHits.add(entry.phrase);
+  }
+  return { literals: literalHits, phrases: phraseHits };
+}
+
+/**
+ * Carry-mode pass for needles at least half a window long, where the
+ * bounded probe of {@link scanMessageWindows} would not cover a match
+ * reaching across two boundaries: windows partition the text and the last
+ * `needle.length - 1` lowered code units carry into the next window, so a
+ * spanning match is always contained in `carry + loweredWindow`. The carry
+ * is bounded by the needle length.
+ */
+function loweredTextContainsCarry(text: string, needle: string): boolean {
+  if (needle.length === 0) return true;
+  const carryLength = needle.length - 1;
+  let carry = "";
+  for (let start = 0; start < text.length;) {
+    const end = messageWindowEnd(text, start);
+    const lowered = lowerWindow(text.slice(start, end));
+    const haystack = carry.length === 0 ? lowered : carry + lowered;
+    if (haystack.includes(needle)) return true;
+    carry = haystack.slice(-carryLength);
+    start = end;
+  }
+  return false;
+}
+
+/** Standalone single-needle scan for values outside the precomputed batch. */
+function loweredTextContains(text: string, needle: string): boolean {
+  if (needle.length === 0) return true;
+  return scanMessageWindows(text, [needle], []).literals.has(needle);
+}
+
+/** Standalone single-phrase scan for values outside the precomputed batch. */
+function normalizedTextContains(text: string, phrase: string): boolean {
+  if (phrase.length === 0) return true;
+  return scanMessageWindows(text, [], [phrase]).phrases.has(phrase);
+}
+
+/**
+ * The message-text matching of ONE {@link matchSavedSessionFields}
+ * invocation, bounded instead of materialized (issue #749).
+ *
+ * The semantics are exactly the ones the whole-text views produced
+ * (`fields.messages.toLowerCase()`, then {@link normalizeSearchWhitespace}
+ * over that lowered text), so matching, tiers, and scores are unchanged —
+ * but a message-text test allocates only fixed-size windows plus small
+ * bounded state, never a whole-text derived copy of the conversation. Like
+ * the views they replace, both tests are evaluated lazily, only when a
+ * token actually falls through to message text, and nothing derived from
+ * message text is retained beyond the invocation (issue #609). The whole
+ * batch of literal needles is answered by one {@link scanMessageWindows}
+ * pass and the whole batch of phrases by another, so a multi-token query
+ * does not re-scan the conversation once per token (the whole-text views
+ * memoized one lowered copy across tokens; this keeps that work bounded
+ * instead). The two passes stay separate and lazy, exactly like the two
+ * views they replace: a token that fails on its literal never pays for a
+ * phrase scan, because the match loop stops at the first failing token.
+ *
+ * The one documented exception is the exactness fallback: lowercasing is
+ * context-free per code point in the root locale V8/ICU uses EXCEPT Greek
+ * capital sigma U+03A3 (the Final_Sigma context decides σ vs ς), so a text
+ * containing U+03A3 anywhere is matched through the old whole-text path for
+ * that invocation. Exactness wins over memory there.
+ */
+interface SavedSessionMessageViews {
+  containsLoweredText(needle: string): boolean;
+  containsNormalizedPhrase(phrase: string): boolean;
+}
+
+function createMessageViews(
+  fields: SavedSessionSearchFields,
+  literalNeedles: readonly string[],
+  phrases: readonly string[],
+): SavedSessionMessageViews {
+  const messages = fields.messages;
+  const uniqueLiterals = [...new Set(literalNeedles)].filter((needle) => needle.length > 0);
+  const uniquePhrases = [...new Set(phrases)].filter((phrase) => phrase.length > 0);
+  let sigmaChecked = false;
+  let wholeText = false;
   let lower: string | undefined;
   let normalized: string | undefined;
+  let literalScan: Set<string> | null = null;
+  let phraseScan: Set<string> | null = null;
+  const usesWholeText = (): boolean => {
+    if (!sigmaChecked) {
+      sigmaChecked = true;
+      wholeText = messages.includes("\u03A3");
+    }
+    return wholeText;
+  };
   const lowerMessages = (): string => {
-    lower ??= fields.messages.toLowerCase();
+    lower ??= messages.toLowerCase();
     return lower;
   };
   const normalizedMessages = (): string => {
     normalized ??= normalizeSearchWhitespace(lowerMessages());
     return normalized;
   };
-  return { lowerMessages, normalizedMessages };
+  const literalHits = (): Set<string> => {
+    literalScan ??= scanMessageWindows(messages, uniqueLiterals, []).literals;
+    return literalScan;
+  };
+  const phraseHits = (): Set<string> => {
+    phraseScan ??= scanMessageWindows(messages, [], uniquePhrases).phrases;
+    return phraseScan;
+  };
+  return {
+    containsLoweredText: (needle: string): boolean => {
+      if (needle.length === 0) return true;
+      if (usesWholeText()) return lowerMessages().includes(needle);
+      // A needle outside the precomputed batch (cannot happen through
+      // matchSavedSessionFields, which builds the batch from the very
+      // tokens that probe these views) still gets the exact answer.
+      return literalHits().has(needle)
+        || (!uniqueLiterals.includes(needle) && loweredTextContains(messages, needle));
+    },
+    containsNormalizedPhrase: (phrase: string): boolean => {
+      if (phrase.length === 0) return true;
+      if (usesWholeText()) return normalizedMessages().includes(phrase);
+      return phraseHits().has(phrase)
+        || (!uniquePhrases.includes(phrase) && normalizedTextContains(messages, phrase));
+    },
+  };
 }
 
 /**
@@ -354,7 +674,7 @@ function matchLiteralFieldToken(
   const name = lowerName(fields);
   if (name.includes(lowerValue)) return tierScore(TIER_NAME, fuzzyMatch(lowerValue, name).score);
   if (lowerId(fields).includes(lowerValue)) return tierScore(TIER_TEXT);
-  if (messages.lowerMessages().includes(lowerValue)) return tierScore(TIER_TEXT);
+  if (messages.containsLoweredText(lowerValue)) return tierScore(TIER_TEXT);
   if (lowerCwd(fields).includes(lowerValue)) return tierScore(TIER_TEXT);
   return undefined;
 }
@@ -384,7 +704,7 @@ function matchPhraseFieldToken(
   const name = normalizedName(fields);
   if (name.includes(phrase)) return tierScore(TIER_NAME, fuzzyMatch(phrase, name).score);
   if (lowerId(fields).includes(phrase)) return tierScore(TIER_TEXT);
-  if (messages.normalizedMessages().includes(phrase)) return tierScore(TIER_TEXT);
+  if (messages.containsNormalizedPhrase(phrase)) return tierScore(TIER_TEXT);
   if (normalizedCwd(fields).includes(phrase)) return tierScore(TIER_TEXT);
   return undefined;
 }
@@ -417,9 +737,20 @@ export function matchSavedSessionFields(
     return score === undefined ? { matches: false, score: 0 } : { matches: true, score };
   }
   // The message-text views are scoped to this one invocation: a multi-token
-  // query derives each view at most once, and neither derived copy outlives
-  // the match (issue #609).
-  const messages = createMessageViews(fields);
+  // query scans the message text at most once per kind of scan, and nothing
+  // derived from it outlives the match (issues #609 and #749). The batch is
+  // built from exactly the tokens that may probe the views below.
+  const literalNeedles: string[] = [];
+  const phraseBatch: string[] = [];
+  for (const token of parsed.tokens) {
+    if (token.kind === "phrase") {
+      const phrase = normalizeSearchWhitespace(token.value);
+      if (phrase) phraseBatch.push(phrase);
+    } else {
+      literalNeedles.push(token.value.toLowerCase());
+    }
+  }
+  const messages = createMessageViews(fields, literalNeedles, phraseBatch);
   let totalScore = 0;
   for (const token of parsed.tokens) {
     let score: number | undefined;

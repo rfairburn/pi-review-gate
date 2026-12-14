@@ -952,14 +952,14 @@ async function controllerFixture(options: ControllerFixtureOptions = {}) {
     externalAgents: {
       fake: {
         adapter: "run-as-binary",
-        command: executor,
-        execution: { protocol: "pi-review-executor-jsonl-v1" },
+        command: process.execPath,
+        execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] },
       },
       ...(options.extraExecuteResource ? {
         second: {
           adapter: "run-as-binary",
-          command: executor,
-          execution: { protocol: "pi-review-executor-jsonl-v1" },
+          command: process.execPath,
+          execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] },
         },
       } : {}),
       researcher: {

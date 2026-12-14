@@ -1174,6 +1174,7 @@ test("salvage — a salvaged landing survives restart without continuation eligi
   let restored: BackgroundExecutionController | undefined;
   try {
     await git(["init", "--quiet"], root);
+    await git(["config", "core.autocrlf", "false"], root);
     await writeFile(join(root, "base.txt"), "base\n", "utf8");
     await git(["add", "."], root);
     await git(["commit", "--quiet", "-m", "base"], root);
@@ -1202,8 +1203,8 @@ test("salvage — a salvaged landing survives restart without continuation eligi
       externalAgents: {
         "salvage": {
           adapter: "run-as-binary",
-          command: executor,
-          execution: { protocol: "pi-review-executor-jsonl-v1" },
+          command: process.execPath,
+          execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] },
         },
       },
       execution: {

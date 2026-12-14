@@ -1007,8 +1007,11 @@ jobs:
         # worktree on Windows and salvage runs natively: an attached-HEAD
         # checkpoint failure lands the dirty worker work, one explicit
         # force-merge materializes text conflicts while landing clean paths,
-        # and a live writer still refuses before any salvage. The titles' em
-        # dashes are matched with a single-character class so the step stays
+        # and a live writer still refuses before any salvage. The restart case
+        # launches its own worker through host Node the same way and pins its
+        # repository to LF, so a salvaged landing survives a controller
+        # restart without continuation eligibility. The titles' em dashes are
+        # matched with a single-character class or \u2014 so the step stays
         # ASCII; a filter that matched nothing would pass silently.
         timeout-minutes: 5
         run: >-
@@ -1016,7 +1019,23 @@ jobs:
           --test-name-pattern="^salvage . attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work$"
           --test-name-pattern="^salvage . one explicit force-merge materializes text conflicts and lands clean paths$"
           --test-name-pattern="^salvage . a live writer still blocks force-merge before any salvage$"
+          --test-name-pattern="^salvage \u2014 a salvaged landing survives restart without continuation eligibility$"
           dist-test/tests/salvage.test.js
+      - name: Scheduled controller starts through the host Node executor (native)
+        # The scheduled controller fixture launches its JSONL executors through
+        # the host Node executable, so scheduled starts persist identity and
+        # overrides, a worker pin still fails closed at creation, and pinned
+        # execute entries run and derive their role route natively. The
+        # runtime TZ switching case stays POSIX-only. Match the fourth title's
+        # apostrophe with \x27 for the manifest parser.
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^scheduled starts persist identity and overrides on the durable group$"
+          --test-name-pattern="^scheduled worker pins fail closed at creation$"
+          --test-name-pattern="^a pinned scheduled execute entry runs even when the global execute route is empty$"
+          --test-name-pattern="^a pinned group\x27s derived config carries only the pin in its role route$"
+          dist-test/tests/scheduled-runtime.test.js
       - name: Session-host launch resolver (native)
         # Native drive/PATHEXT resolution through the session-host launch path.
         timeout-minutes: 8

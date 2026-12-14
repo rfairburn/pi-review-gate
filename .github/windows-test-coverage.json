@@ -867,11 +867,12 @@
     },
     "tests/salvage.test.ts": {
       "triage": "a",
-      "reason": "The salvage controller fixture launches its synthetic .cjs worker through the host Node executable on native Windows, so a real worker starts in the retained worktree and the salvage paths run natively: an attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work with forced-salvage provenance, one explicit force-merge materializes text conflict markers while landing the clean path, and a live writer still blocks force-merge before any salvage.",
+      "reason": "The salvage controller fixture launches its synthetic .cjs worker through the host Node executable on native Windows, so a real worker starts in the retained worktree and the salvage paths run natively: an attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work with forced-salvage provenance, one explicit force-merge materializes text conflict markers while landing the clean path, and a live writer still blocks force-merge before any salvage. The restart case launches its own worker through the host Node executable the same way and pins only its synthetic repository to core.autocrlf=false, so the landed worker bytes stay LF and a salvaged landing survives a controller restart without continuation eligibility.",
       "nativeCases": [
         "salvage — attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work",
         "salvage — one explicit force-merge materializes text conflicts and lands clean paths",
-        "salvage — a live writer still blocks force-merge before any salvage"
+        "salvage — a live writer still blocks force-merge before any salvage",
+        "salvage — a salvaged landing survives restart without continuation eligibility"
       ],
       "invocations": [
         {
@@ -879,7 +880,8 @@
           "filter": [
             "^salvage . attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work$",
             "^salvage . one explicit force-merge materializes text conflicts and lands clean paths$",
-            "^salvage . a live writer still blocks force-merge before any salvage$"
+            "^salvage . a live writer still blocks force-merge before any salvage$",
+            "^salvage \\u2014 a salvaged landing survives restart without continuation eligibility$"
           ]
         }
       ]
@@ -905,8 +907,25 @@
       "reason": "ShellStart process-group readiness or a POSIX signal fixture; those cases skip on win32."
     },
     "tests/scheduled-runtime.test.ts": {
-      "triage": "c",
-      "reason": "TZ switching is not portable to Windows (L883)."
+      "triage": "a",
+      "reason": "The scheduled controller fixture launches its run-as-binary JSONL executors through the host Node executable on native Windows, so four controller cases run natively: scheduled starts persist identity and overrides, the worker-pin control still fails closed at creation, and pinned execute entries run and derive their role route. TZ switching is not portable to Windows (L883); that case still skips on win32.",
+      "nativeCases": [
+        "scheduled starts persist identity and overrides on the durable group",
+        "scheduled worker pins fail closed at creation",
+        "a pinned scheduled execute entry runs even when the global execute route is empty",
+        "a pinned group's derived config carries only the pin in its role route"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^scheduled starts persist identity and overrides on the durable group$",
+            "^scheduled worker pins fail closed at creation$",
+            "^a pinned scheduled execute entry runs even when the global execute route is empty$",
+            "^a pinned group\\x27s derived config carries only the pin in its role route$"
+          ]
+        }
+      ]
     },
     "tests/session-host-412-restore-recovery.test.ts": {
       "triage": "c",

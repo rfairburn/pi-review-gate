@@ -1486,16 +1486,30 @@ jobs:
           node --test
           --test-name-pattern="^the job fixture path contract refuses unsafe service directories before mutation$"
           dist-test/tests/session-host-native-background-counts.test.js
-      - name: Candidate copy linked source-ancestor and destination refusals (native)
+      - name: Candidate copy refusals, read-only preservation, and real destination replacement (native)
         # The copier's refusal of a linked intermediate source ancestor
         # above a real final directory, and of a linked destination root or
         # ancestor without following it, is proven through genuine Windows
         # directory links; nothing is staged through either refused link.
+        # The Unicode-permission and existing-leaf-collision cases observe
+        # the real read-only (0444) mode on the pre-copy source and the
+        # pre-existing destination on Windows and prove the copied and
+        # refused leaves carry exactly that observed mode and bytes; the
+        # POSIX 0751 and 0600 assertions are unchanged. The replaced-
+        # destination-ancestor case keeps its swap inside the write on
+        # POSIX; on Windows, where renaming a directory is refused while a
+        # file inside it has an open handle, the seam performs the real
+        # write, closes each real descriptor exactly once, and swaps only
+        # after the written destination descriptor's close succeeds — still
+        # inside tree staging, before the next ancestor verification.
         timeout-minutes: 3
         run: >-
           node --test
           --test-name-pattern="^candidate copy refuses a symlinked intermediate source ancestor above a real final directory$"
           --test-name-pattern="^candidate copy refuses a linked destination root or ancestor without following it$"
+          --test-name-pattern="^candidate copy preserves regular bytes, Unicode names, and permissions$"
+          --test-name-pattern="^candidate copy refuses to overwrite an existing destination leaf and preserves it$"
+          --test-name-pattern="^candidate copy detects a replaced destination ancestor mid-copy and retains partial output$"
           dist-test/tests/session-host-native-candidate-copy.test.js
       - name: removeOwnedScratch rejects a junctioned scratch root (native)
         # The scratch smoke's rejection of a symlinked owned-scratch root,

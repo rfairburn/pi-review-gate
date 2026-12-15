@@ -15,7 +15,7 @@ import {
   sendTriggeredFollowUp,
   type StatusTracker,
 } from "../pi";
-import { collectPausedReviewExchange, runReview, type PausedExchangeInput, type ReviewRunOutput } from "../review";
+import { collectPausedReviewExchange, runReview, type PausedExchangeInput, type PausedExchangeOutcome, type ReviewRunOutput } from "../review";
 import { captureReviewCheckpoint, releaseReviewCheckpoint } from "../review-checkpoint";
 import { type ReviewCancellationCoordinator } from "../review-cancellation";
 import { buildReviewAuthorizationMessage, type ReviewTransmissionAction } from "../transmission";
@@ -32,6 +32,7 @@ import {
   rememberUserRequest,
   setReviewWindowCheckpointBaseline,
   type ReviewGateState,
+  type ReviewWindow,
 } from "../state";
 import { combineTokenUsage, extractPiUsageFromMessages, formatTokenUsage, type TokenUsage } from "../usage";
 import { findTriggeringCustomMessage, type ScheduledOrchestratorTurnTracker } from "../scheduling/orchestrator-turn";
@@ -172,6 +173,18 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
    * path never inherits it.
    */
   let carriedSettlementUsage: { exchange: object; usage: TokenUsage } | undefined;
+  /** #1079: carry usage for an exchange that is still the window's live one. */
+  const carryUsageFor = (exchange: object | undefined, window: ReviewWindow, usage: TokenUsage | undefined): void => {
+    if (exchange === undefined || usage === undefined || window.activeExchange !== exchange) return;
+    const prior = carriedSettlementUsage?.exchange === exchange ? carriedSettlementUsage.usage : undefined;
+    carriedSettlementUsage = { exchange, usage: combineTokenUsage(prior, usage) ?? usage };
+  };
+  /** #1079: take usage carried for exactly this exchange; any other carry is stale. */
+  const takeCarriedUsageFor = (exchange: object | undefined): TokenUsage | undefined => {
+    const carried = carriedSettlementUsage;
+    carriedSettlementUsage = undefined;
+    return carried !== undefined && exchange !== undefined && carried.exchange === exchange ? carried.usage : undefined;
+  };
   let pendingSettlementAborted = false;
   let pendingSettlementPausedForQuestion = false;
   let reviewerQuestionPausePending = false;
@@ -541,23 +554,21 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
      * usage at its commit, and only when the exchange it commits is the one the
      * usage was carried for; stale carried usage is dropped there.
      */
-    const settlePausedExchange = async (input: Omit<PausedExchangeInput, "isActive" | "deferCompletion" | "takeCarriedUsage">): Promise<void> => {
+    const settlePausedExchange = async (input: Omit<PausedExchangeInput, "isActive" | "deferCompletion" | "takeCarriedUsage">): Promise<PausedExchangeOutcome> => {
+      // The exchange this turn worked in, bound before any wait: usage is only
+      // ever carried for it, never for a newer exchange armed meanwhile.
+      const entryExchange = input.window.activeExchange;
       const outcome = await collectPausedReviewExchange({
         ...input,
         isActive: isCurrentSession,
         deferCompletion: () => agentRunGeneration !== settlementRunGeneration,
         takeCarriedUsage: () => {
-          const carried = carriedSettlementUsage;
-          carriedSettlementUsage = undefined;
-          if (!isCurrentSession() || carried === undefined) return undefined;
-          return carried.exchange === input.window.activeExchange ? carried.usage : undefined;
+          const carried = takeCarriedUsageFor(input.window.activeExchange);
+          return isCurrentSession() ? carried : undefined;
         },
       });
-      const exchange = input.window.activeExchange;
-      if (outcome !== undefined && isCurrentSession() && exchange !== undefined && input.actingUsage !== undefined) {
-        const prior = carriedSettlementUsage?.exchange === exchange ? carriedSettlementUsage.usage : undefined;
-        carriedSettlementUsage = { exchange, usage: combineTokenUsage(prior, input.actingUsage) ?? input.actingUsage };
-      }
+      if (outcome !== undefined && isCurrentSession()) carryUsageFor(entryExchange, input.window, input.actingUsage);
+      return outcome;
     };
     const settlement = Symbol();
     const ownsReviewActivity = (): boolean => isCurrentSession() && ownedReviewToken !== undefined
@@ -627,7 +638,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           if (window?.baseline && !runAborted) {
             // #803: a pause settles the queued failure through the shared
             // typed path but never consumes it; the review settlement does.
-            await settlePausedExchange({
+            const outcome = await settlePausedExchange({
               queuedCheckpointFailure: reviewCheckpointFailureFor(window),
               notify: deps.warnEvidenceMethod,
               evidencePolicy: primaryEvidencePolicy(deps.config, deps.state),
@@ -638,6 +649,15 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
               actingUsage,
               window,
             });
+            if (outcome !== undefined && "deferredReason" in outcome) {
+              // #1079: a newer run took over this exchange before it was
+              // captured, so the workspace is not at a stable boundary. The
+              // question is refused, not asked against a moving workspace.
+              releaseReviewerQuestionPauseWaiters(new Error(
+                "review gate: a newer turn started before the reviewer consultation could capture the workspace; retry /ask-reviewer after it settles",
+              ));
+              return;
+            }
           }
           releaseReviewerQuestionPauseWaiters();
         } catch (error) {
@@ -851,6 +871,9 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       const boundExchange = window.activeExchange;
       const boundCount = window.exchanges.length;
       const boundNextSequence = window.nextExchangeSequence;
+      // #1079: usage an earlier paused settlement carried for this exchange is
+      // recorded by the review that completes it; restored below if it does not.
+      const carriedUsage = takeCarriedUsageFor(boundExchange);
       try {
         output = await runReview({
           evidencePolicy: reviewEvidencePolicy,
@@ -879,7 +902,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           config: reviewConfig,
           evidence: window.evidence,
           correctionAttemptCount: getCorrectionAttemptCount(window),
-          actingUsage,
+          actingUsage: combineTokenUsage(carriedUsage, actingUsage),
           window,
           signal: reviewAbort.signal,
           notify: (message) => isLocalReviewWarning(message) && deps.warnEvidenceMethod && deps.isSessionActive()
@@ -903,6 +926,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         await releaseInputIfOwned();
         throw error;
       } finally {
+        if (isCurrentSession()) carryUsageFor(boundExchange, window, carriedUsage);
         await statusTracker.clear({ immediate: reviewAbort.signal.aborted, signal: reviewAbort.signal });
         if (activeStatusTracker === statusTracker) {
           activeStatusTracker = undefined;

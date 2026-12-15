@@ -12,6 +12,10 @@
   - A turn that starts while the previous turn's paused settlement is still in
     flight shares that turn's exchange. The older settlement now defers instead
     of completing it early, so the later turn's settlement records one exchange
-    with both turns' evidence, requests, and acting usage.
+    with both turns' evidence, requests, and acting usage. Carried usage stays
+    bound to that exchange: an aborted turn does not drop it, and an automatic
+    review that completes the exchange records it.
+  - A reviewer question whose pause is overtaken this way is refused with a
+    retry notice instead of being asked against a changing workspace.
   - `/review-now` and `/ask-reviewer` still refuse a window that is in use, so
     they can be retried.

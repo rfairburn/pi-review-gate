@@ -3271,6 +3271,117 @@ test("usage carried by a deferred paused settlement survives an aborted newer ru
   await assert.rejects(f.calls(), { code: "ENOENT" }, "no reviewer ran while reviews were paused");
 });
 
+/** #1079: hold the next paused-settlement after-checkpoint capture until released. */
+function holdNextAfterCheckpoint(t: TestContext) {
+  let releaseHold!: () => void;
+  const hold = new Promise<void>((resolve) => { releaseHold = resolve; });
+  t.after(() => releaseHold());
+  const control = { armed: false, held: false, release: () => releaseHold() };
+  const realAfter = reviewCheckpoint.captureReviewAfterCheckpoint;
+  t.mock.method(reviewCheckpoint, "captureReviewAfterCheckpoint", async (...args: Parameters<typeof realAfter>) => {
+    if (control.armed) {
+      control.armed = false;
+      control.held = true;
+      await withinDeadline("the held paused settlement was never released", hold, 20000);
+    }
+    return await realAfter(...args);
+  });
+  return control;
+}
+
+/**
+ * #1079: usage a deferred paused settlement carried is bound to its exchange, so
+ * when reviews are unpaused and the newer run settles through an automatic
+ * review, the review that completes the shared exchange records it too.
+ */
+test("an automatic review that completes a deferred paused exchange records the carried usage", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, true, "pass");
+  let live: ReviewGateState | undefined;
+  const realBegin = gateState.beginAgentRun;
+  t.mock.method(gateState, "beginAgentRun", (...args: Parameters<typeof realBegin>) => {
+    live = args[0];
+    return realBegin(...args);
+  });
+  const hold = holdNextAfterCheckpoint(t);
+  await f.initGit(true);
+  await f.startSession();
+  await f.rt.commands.get("review-pause")?.("", f.rt.ctx);
+  await f.start("first paused request");
+  await f.edit("a-write", afterTransition);
+  const window = live?.reviewWindow;
+  const shared = window?.activeExchange;
+  assert.ok(window && shared, "run A armed an exchange");
+  const exchangesBefore = window.exchanges.length;
+
+  hold.armed = true;
+  const first = observeSettlement(triggerAgentEnd(f.rt.hooks, {
+    messages: [{ role: "assistant", content: "run A", usage: { input: 11, output: 7, totalTokens: 18 } }],
+  }, f.rt.ctx));
+  await withinDeadline("run A's paused settlement never reached its after-checkpoint",
+    waitForCondition(() => hold.held), 20000);
+  await f.start("second request during settlement");
+  await f.write("b-write", "b.txt", "written by run B\n");
+  hold.release();
+  await withinDeadline("run A's paused settlement never returned", first.promise, 20000);
+  assert.equal(first.error, undefined, `run A's settlement threw: ${String(first.error)}`);
+  assert.equal(window.activeExchange, shared, "run A deferred the shared exchange");
+
+  await f.rt.commands.get("review-unpause")?.("", f.rt.ctx);
+  await withinDeadline("run B's automatic review never settled", triggerAgentEnd(f.rt.hooks, {
+    messages: [{ role: "assistant", content: "run B", usage: { input: 5, output: 3, totalTokens: 8 } }],
+  }, f.rt.ctx), 30000);
+  assert.equal(await f.calls(), "1", "run B settled through an automatic review");
+  const completed = window.exchanges.slice(exchangesBefore).find((exchange) => exchange.sequence === shared.sequence);
+  assert.ok(completed, "the automatic review completed the shared exchange");
+  assert.equal(completed.actingUsage?.inputTokens, 16, "with run A's carried usage and run B's own");
+  assert.equal(completed.actingUsage?.outputTokens, 10);
+});
+
+/**
+ * #1079: /ask-reviewer pauses the running turn and asks once that turn's
+ * exchange is captured at a stable boundary. When a newer run takes over the
+ * exchange before the pause settlement captured it, the question is refused
+ * with a retry notice instead of being asked against a moving workspace.
+ */
+test("a reviewer question whose pause settlement is overtaken by a newer run is refused for retry", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, true, "pass");
+  let live: ReviewGateState | undefined;
+  const realBegin = gateState.beginAgentRun;
+  t.mock.method(gateState, "beginAgentRun", (...args: Parameters<typeof realBegin>) => {
+    live = args[0];
+    return realBegin(...args);
+  });
+  const hold = holdNextAfterCheckpoint(t);
+  await f.initGit(true);
+  await f.startSession();
+  await f.start("first request");
+  await f.edit("a-write", afterTransition);
+  const window = live?.reviewWindow;
+  const shared = window?.activeExchange;
+  assert.ok(window && shared, "run A armed an exchange");
+  const exchangesBefore = window.exchanges.length;
+
+  const question = observeSettlement(Promise.resolve(f.rt.commands.get("ask-reviewer")?.("is the story fine?", f.rt.ctx)));
+  await withinDeadline("the question never steered the running turn",
+    waitForCondition(() => f.rt.sent.some((entry) => /Pause implementation at this steering boundary/.test(entry.message))), 20000);
+  hold.armed = true;
+  const first = observeSettlement(triggerAgentEnd(f.rt.hooks, {
+    messages: [{ role: "assistant", content: "paused for the question" }],
+  }, f.rt.ctx));
+  await withinDeadline("run A's pause settlement never reached its after-checkpoint",
+    waitForCondition(() => hold.held), 20000);
+  await f.start("second request during settlement");
+  hold.release();
+  await withinDeadline("run A's pause settlement never returned", first.promise, 20000);
+  assert.equal(first.error, undefined, `run A's settlement threw out of agent_settled: ${String(first.error)}`);
+  await withinDeadline("the question never returned", question.promise, 20000);
+  assert.match(String(question.error), /newer turn started .*retry \/ask-reviewer/,
+    `the question is refused for retry: ${String(question.error)}`);
+  assert.equal(window.activeExchange, shared, "the shared exchange stays active for the newer run");
+  assert.equal(window.exchanges.length, exchangesBefore, "and nothing was completed");
+  await assert.rejects(f.calls(), { code: "ENOENT" }, "no reviewer was asked");
+});
+
 test("an automatic Git-loss verdict never relabels a newer exchange armed on its window", { timeout: 90000 }, async (t) => {
   const f = await fixture(t, true, "pass", { gated: true });
   await f.initGit(true);

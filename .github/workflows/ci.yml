@@ -1092,6 +1092,24 @@ jobs:
           --test-name-pattern="^discoverWaveSource \u2014 committed repo$"
           --test-name-pattern="^capture \u2014 executable mode is preserved$"
           dist-test/tests/wave-repository.test.js
+      # #833: the newline-in-filename case commits its newline-named path
+      # with real Git plumbing on Windows - shell-free `git hash-object -w
+      # --no-filters --stdin` of the exact content bytes and `git mktree -z`
+      # for the raw tree entry, then the fixture's own async git helper for
+      # `commit-tree` and `update-ref HEAD` - because a literal LF is no
+      # valid Win32 file name and the worktree write fails ENOENT; no
+      # invalid name ever touches disk. The case pins the committed name
+      # through `git ls-tree -r --name-only -z HEAD` before discovery, and
+      # POSIX keeps its real worktree file, index, and commit unchanged.
+      # This dedicated step selects exactly this title, the one invocation
+      # declared for this file in .github/windows-test-coverage.json; the
+      # file's other cases stay in the Linux full suite.
+      - name: Windows wave-enumeration newline-name tree commit (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^enumeration \u2014 handles filenames with newlines$"
+          dist-test/tests/wave-enumeration.test.js
       # #833: the symlinked inner-ancestor conflict, the alias-to-a-different-root
       # rejection, and the rename-and-symlink dev+ino source-root identity refusal
       # now plant their absolute real-directory targets with the shared

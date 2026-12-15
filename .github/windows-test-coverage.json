@@ -2730,6 +2730,21 @@
         }
       ]
     },
+    "tests/wave-enumeration.test.ts": {
+      "triage": "a",
+      "reason": "Native Windows case: the newline-in-filename case cannot materialize its LF-containing name on Windows, so it places the exact path in HEAD with real Git plumbing - shell-free bounded execFileSync git hash-object -w --no-filters --stdin of the exact content bytes and git mktree -z for the raw tree entry, then the fixture's own async git helper for commit-tree and update-ref HEAD - and pins the committed name through git ls-tree -r --name-only -z HEAD before discovery. The POSIX worktree/index/commit setup, discovery, enumeration, original assertion, and cleanup are unchanged; the file's other cases stay in the Linux full suite.",
+      "nativeCases": [
+        "enumeration — handles filenames with newlines"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^enumeration \\u2014 handles filenames with newlines$"
+          ]
+        }
+      ]
+    },
     "tests/wave-inventory-overflow.test.ts": {
       "triage": "b",
       "reason": "The Windows branch only leaves out POSIX symlink, mode or binary fixtures; the remaining assertions are platform-neutral."

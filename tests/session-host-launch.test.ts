@@ -1707,6 +1707,10 @@ test("prepareNativeLaunch rejects an oversized shipped skill source before any p
 });
 
 test("prepareNativeLaunch publication reads are bounded and never block on special files", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("requires a POSIX filesystem FIFO created by mkfifo");
+    return;
+  }
   const pkg = await makePackageFixture();
   await mkdir(join(pkg.skillsRoot, "pi-review-gate-execution"), { recursive: true });
   // A FIFO occupying a destination leaf rejects the whole preparation before
@@ -2474,22 +2478,29 @@ test("prepareNativeLaunch role rejection diagnostics never echo the role flag va
   );
 });
 
-test("prepareNativeLaunch validates the config through a bounded, non-blocking, secret-safe read", async (t) => {
+test("prepareNativeLaunch admits a regular-target config symlink", async (t) => {
   const pkg = await makePackageFixture();
 
   // A regular-target symlink is admitted (profile registry may stage it).
+  // This case runs on every host with real file-symlink creation as a hard
+  // requirement: no skip, no capability probe, and no error catch, so a
+  // local EPERM stays a genuine failure rather than a silent recovery.
   const linkedTarget = join(pkg.root, "real-config.json");
   await writeFile(linkedTarget, JSON.stringify({ enabled: true, review: { activeReviewers: [] } }), "utf8");
   rmSync(pkg.configPath);
   await symlink(linkedTarget, pkg.configPath);
   const descriptor = prepareNativeLaunch(baseOptions(pkg));
   assert.equal(descriptor.env.PI_REVIEW_GATE_CONFIG, pkg.configPath);
+});
+
+test("prepareNativeLaunch refuses malformed config without disclosing its contents", async (t) => {
+  const pkg = await makePackageFixture();
 
   // A malformed config containing a private API-key marker rejects with a
   // generic, path-only diagnostic: modern V8 JSON.parse errors embed input
-  // snippets, which must never be echoed.
+  // snippets, which must never be echoed. This case needs no symlink and no
+  // FIFO, so it runs on every host.
   const malformed = '{ "leaked": "sk-private-API-KEY-marker", invalid';
-  await rm(pkg.configPath);
   await writeFile(pkg.configPath, malformed, "utf8");
   try {
     prepareNativeLaunch(baseOptions(pkg));
@@ -2501,13 +2512,21 @@ test("prepareNativeLaunch validates the config through a bounded, non-blocking, 
     assert.doesNotMatch(message, /leaked/);
     assert.ok(!message.includes("Unexpected token"), "no parser error snippet survives");
   }
+});
 
-  // A FIFO at the config path is rejected without blocking, through a direct
-  // link or a symlink pointing at a FIFO.
-  await rm(pkg.configPath);
+test("prepareNativeLaunch refuses a FIFO-target config symlink without blocking", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("requires a POSIX filesystem FIFO created by mkfifo");
+    return;
+  }
+  const pkg = await makePackageFixture();
+
+  // A symlink pointing at a FIFO is rejected without blocking, and the
+  // FIFO target itself is never read through or consumed.
   const fifo = join(pkg.root, "config-fifo");
   execFileSync("mkfifo", [fifo]);
   trackFixtureCreatedPath(fifo);
+  await rm(pkg.configPath);
   await symlink(fifo, pkg.configPath);
   const started = Date.now();
   assert.throws(

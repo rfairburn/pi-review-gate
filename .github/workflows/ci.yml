@@ -2168,6 +2168,30 @@ jobs:
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^resolveNativePi rejects unreadable, unknown, and opaque non-Node entries before probing$"
           dist-test/tests/session-host-launch.test.js
+      # #833: the launch config validation case is now three independent
+      # cases. Only the portable malformed-config refusal is scheduled here:
+      # it needs no symlink and no FIFO, overwrites the fixture's regular
+      # config file, and asserts the generic not-valid-JSON refusal and that
+      # it never echoes the private API-key marker, the "leaked" field, or
+      # an "Unexpected token" parser message. This one exact anchored title
+      # is declared for this file as a fourth invocation in
+      # .github/windows-test-coverage.json. The regular-target config
+      # symlink case is deliberately NOT scheduled here: it keeps real
+      # file-symlink creation as a hard requirement on every host, with no
+      # skip, capability probe, or error catch, so a local EPERM stays a
+      # genuine failure — it still runs unsuppressed in the full suite, it
+      # is simply not claimed as native Windows coverage. The two FIFO
+      # cases (this file's publication-reads case and the FIFO-target
+      # config symlink case) skip on win32 with the reason "requires a
+      # POSIX filesystem FIFO created by mkfifo" and are never scheduled:
+      # Windows has no POSIX filesystem FIFO, the skip does not consult
+      # PATH for mkfifo, and no emulation stands in.
+      - name: Native launch malformed-config secret-safe refusal (Node 24)
+        timeout-minutes: 2
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^prepareNativeLaunch refuses malformed config without disclosing its contents$"
+          dist-test/tests/session-host-launch.test.js
 
   windows-session-host:
     # Read-only caller of the native Windows session-host alpha matrix, so the

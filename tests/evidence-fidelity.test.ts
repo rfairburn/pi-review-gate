@@ -374,9 +374,16 @@ test("production bundle refuses transformed/marker external addresses, retaining
     // filesystem that permits paths over 2048 bytes (macOS does not).
     const longPath = `${root}/${"./".repeat(1100)}long.txt`;
     const truncatedDecoy = join(root, "short\n[... truncated ...]");
+    // Windows file names cannot contain LF, so the materialized DECOY-TRUNCATED
+    // file there keeps only the exact bracketed marker without the separator.
+    // The observed files input retains the literal LF spelling on every
+    // platform, and the marker check refuses both spellings regardless of LF.
+    const markerDecoy = join(root, "short[... truncated ...]");
+    const truncatedSpellings = process.platform === "win32" ? [truncatedDecoy, markerDecoy] : [truncatedDecoy];
     for (const [path, content] of [
       [safe, "SAFE-EXTERNAL"], [privatePath, "ORIGINAL-PRIVATE"], [redactedDecoy, "DECOY-REDACTED"],
-      [join(root, "long.txt"), "ORIGINAL-PRIVATE"], [truncatedDecoy, "DECOY-TRUNCATED"],
+      [join(root, "long.txt"), "ORIGINAL-PRIVATE"],
+      [process.platform === "win32" ? markerDecoy : truncatedDecoy, "DECOY-TRUNCATED"],
     ]) {
       await writeFile(path!, content!);
     }
@@ -386,7 +393,7 @@ test("production bundle refuses transformed/marker external addresses, retaining
       ["write", { path: privatePath }],
       ["bash", { command: `printf data > '${privatePath}'` }],
       ["ApplyPatch", { patch: `*** Begin Patch\n*** Delete File: ${privatePath}\n*** End Patch` }],
-      ["write", { files: [longPath, redactedDecoy, truncatedDecoy, safe] }],
+      ["write", { files: [longPath, redactedDecoy, ...truncatedSpellings, safe] }],
       ["bash", { command: `printf '%s' 'token=unused' > '${safe}'` }],
     ] as Array<[string, Record<string, unknown>]>) {
       recordObservedToolEventEvidence({ state: evidence, cwd: workspace, selectedRoot: workspace, adapter: "pi-model", stage: "start", toolName, toolInput });

@@ -2847,6 +2847,9 @@ export class NativeClaudeAcquisitionController {
    *   confirmed member. A `PreToolUse` `run_in_background` intent, a failed
    *   launch, and a foreground agent produce no such projection at all, so they
    *   contribute nothing here either.
+   * - an exact successful `TaskStop` settles the one member it names, and only if
+   *   this ledger holds that member. Any other id changes nothing: it is neither
+   *   a settle nor a hole. An agent's end stays with its own lifetime evidence.
    * - a ROOT `Stop` carrying `background_members` is a complete census and
    *   resyncs the ledger exactly, including a real empty set.
    * - a ROOT `Stop` carrying only totals replaces the last-reported snapshot;
@@ -2882,6 +2885,16 @@ export class NativeClaudeAcquisitionController {
     }
 
     if (hookEventName === "PostToolUse") {
+      const stopped = event.background_stopped;
+      if (stopped !== undefined) {
+        const tracked = this.#ledger.snapshot().members.find((member) => member.id === stopped);
+        if (tracked === undefined || this.#agents.knowsAgent(stopped)
+          || this.#sessionId === null || readToken(event.session_id) !== this.#sessionId) return;
+        this.#ambiguousEvents.delete(stopped);
+        this.#ledger.observeSettled(this.#ledgerScope, stopped);
+        this.#invalidateSnapshotKinds([tracked.kind]);
+        return;
+      }
       const launch = readNativeClaudeBackgroundLaunch(event);
       if (launch === null) return;
       this.#ensureLedgerScope();

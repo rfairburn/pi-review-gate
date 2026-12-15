@@ -827,6 +827,9 @@ Genuine holes in the ledger withdraw exactly as described below.
   until a matching end or a complete census resolves it. Neither command output
   nor a timeout proves an exit. A persisted agent launch can race its hook;
   matching evidence repairs that identity, not an unrelated gap.
+- A successful root `TaskStop` for local work removes only the tracked ID
+  that matches both the request and the result. The count reflects Claude's
+  task list, not proof that the process or its descendants have exited.
 - When Claude is creating a workspace, the observer can wait for the project
   directory as well as the file. It reads complete records up to the existing
   1 MiB window, including large foreground tool results. Unread bytes are still

@@ -4843,6 +4843,65 @@ test("#720 an ambiguous Monitor event costs only task certainty until authoritat
   });
 });
 
+test("#720 an exact TaskStop settles only its own tracked local member before any census", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await launchedTaskAndShell(watches);
+  const launch = (tool_name: string, id: string, kind: "task" | "shell") => h.hook("PostToolUse", {
+    tool_name, tool_use_id: `launch-${id}`, prompt_id: "prompt-1", background_started: { id, kind },
+  });
+  const stop = (id: string, extra: Partial<NativeHookEvent> = {}) => h.hook("PostToolUse", {
+    tool_name: "TaskStop", tool_use_id: `stop-${id}`, prompt_id: "prompt-1", background_stopped: id, ...extra,
+  });
+  try {
+    launch("PowerShell", SHELL_2, "shell");
+    launch("Monitor", TASK_2, "task");
+    h.hook("SubagentStart", { agent_id: "agent-three" });
+    launch("Agent", "agent-three", "task");
+    assert.deepEqual(countsOf(h.latest()), { tasks: 3, shells: 2 });
+
+    stop("untracked");
+    stop("agent-three");
+    stop(SHELL_1, { agent_id: "agent-three" });
+    stop(SHELL_1, { session_id: OTHER_SESSION });
+    stop(SHELL_1, { session_id: undefined });
+    h.hook("PostToolUse", { tool_name: "TaskStop", tool_use_id: "unconfirmed", prompt_id: "prompt-1" });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 3, shells: 2 });
+
+    // The stored kind decides the category: a Monitor is a task.
+    stop(SHELL_1);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 3, shells: 1 });
+    const progress = (id: string) => queueOperationRow("enqueue", {
+      content: `<task-notification><task-id>${id}</task-id><event>output</event></task-notification>`,
+    });
+    await h.append(progress(TASK_1) + progress(TASK_2));
+    readNow(watches);
+    await waitFor(() => h.latest().activeTasks === null, "two ambiguous Monitor events");
+    stop(TASK_2);
+    assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 1 }, "the other member's ambiguity stands");
+    stop(TASK_1);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
+
+    // Neither a repeated stop nor a replayed launch moves a settled member.
+    stop(SHELL_1);
+    launch("Bash", SHELL_1, "shell");
+    launch("Monitor", TASK_2, "task");
+    stop(SHELL_2);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
+    assert.deepEqual(h.gaps, []);
+  } finally { h.controller.dispose(); }
+});
+
+test("#720 a TaskStop repairs no existing coverage gap", async () => {
+  const h = await launchedTaskAndShell([]);
+  try {
+    h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 1 },
+      background_unidentified_kinds: ["shell"] });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: null });
+    h.hook("PostToolUse", { tool_name: "TaskStop", tool_use_id: "stop", background_stopped: SHELL_1 });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: null });
+  } finally { h.controller.dispose(); }
+});
+
 test("#720 a committed Agent launch row reconciles by identity, not by unrelated activity", async () => {
   const h = await createHarness();
   try {

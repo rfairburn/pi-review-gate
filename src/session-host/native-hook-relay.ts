@@ -21,7 +21,8 @@
  * array is validated once and projected to `background_counts` plus, when every
  * active entry was identifiable, `background_members`; for PostToolUse only, a
  * result that actually launched background work projects one
- * `background_started` id and kind. The raw array, its
+ * `background_started` id and kind, and an exact successful root `TaskStop`
+ * projects its one `background_stopped` id. The raw array, its
  * descriptions/commands/IDs, and any `tool_response` body never cross the wire,
  * and an invalid or oversized snapshot becomes an explicit authenticated failure
  * rather than a partial/zero count.

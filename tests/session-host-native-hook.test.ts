@@ -2690,6 +2690,59 @@ test("a confirmed PowerShell launch is a shell and a confirmed Monitor launch is
   }
 });
 
+test("#720 only an exact successful root Claude TaskStop states a stopped id, on both sides of the wire", () => {
+  const id = "m4n6t8r2q";
+  const input = { task_id: id };
+  const response = { message: "SECRET", task_id: id, task_type: "local_bash", command: "SECRET" };
+  const post = {
+    hook_event_name: "PostToolUse", session_id: "session-root", tool_name: "TaskStop", tool_use_id: "toolu-1",
+    tool_input: input, tool_response: response,
+  };
+  const { tool_input: _input, tool_response: _response, ...base } = post;
+  assert.deepEqual(sanitizeNativeHookProviderInput(post), { ok: true, metadata: { ...base, background_stopped: id } });
+
+  const unusableIds = [undefined, 7, "", "bad\u0001id", "x".repeat(MAX_NATIVE_HOOK_MEMBER_ID_BYTES + 1)];
+  const unconfirmed: Record<string, unknown>[] = [
+    { ...post, hook_event_name: "PreToolUse" },
+    { ...post, hook_event_name: "PostToolUseFailure" },
+    { ...post, agent_id: "a1a2b3c4d" },
+    { ...post, tool_name: "KillShell" },
+    { ...post, tool_input: undefined },
+    { ...post, tool_input: { task_id: "b8k3n1p4q" } },
+    { ...post, tool_input: { shell_id: id } },
+    { ...post, tool_response: `SECRET Successfully stopped task: ${id}` },
+    ...[undefined, "local_agent", "remote_agent", "shell"].map((task_type) => ({
+      ...post, tool_response: { ...response, task_type },
+    })),
+    ...unusableIds.map((task_id) => ({ ...post, tool_input: { task_id }, tool_response: { ...response, task_id } })),
+    // A provider document cannot supply the derived field itself.
+    { ...base, background_stopped: id },
+  ];
+  for (const value of unconfirmed) {
+    const result = sanitizeNativeHookProviderInput(value);
+    assert.ok(result.ok && !("background_stopped" in result.metadata), JSON.stringify(value));
+  }
+  const codex = sanitizeNativeHookProviderInput(post, "codex");
+  assert.ok(codex.ok && !("background_stopped" in codex.metadata));
+
+  const frame = nativeEventFrame({
+    version: 1, socketPath: "/tmp/broker.sock", generation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    instanceId: INSTANCE_NATIVE, backend: "claude", token: "a".repeat(64),
+  }, { hook_event_name: "PostToolUse", tool_name: "TaskStop", background_stopped: id });
+  const decoded = decodeNativeHookFrame(encodeNativeHookFrame(frame));
+  assert.equal(decoded?.kind === "event" ? decoded.event.background_stopped : undefined, id);
+  for (const forged of [
+    { hook_event_name: "PostToolUseFailure" }, { hook_event_name: "Stop" }, { backend: "codex" },
+    { tool_name: "Bash" }, { tool_name: undefined }, { agent_id: "a1a2b3c4d" },
+    { background_stopped: { id, kind: "task" } }, { background_stopped: "" },
+    { background_stopped: "x".repeat(MAX_NATIVE_HOOK_MEMBER_ID_BYTES + 1) },
+    { tool_input: input }, { tool_response: response },
+  ]) {
+    assert.equal(decodeNativeHookFrame(encodeNativeHookFrame({ ...frame, ...forged } as NativeHookEventFrame)),
+      undefined, JSON.stringify(forged));
+  }
+});
+
 test("the wire family admits the closed membership and launch fields and refuses every forged combination", () => {
   const bootstrap: NativeHookBootstrap = {
     version: 1,
@@ -2958,11 +3011,11 @@ test("a genuine relay delivers PowerShell and Monitor launches that the root Sto
       tool_input: { command: "SECRET COMMAND", description: "SECRET DESCRIPTION" },
       tool_response: { taskId: "m4n6t8r2q", timeoutMs: 300_000, persistent: false },
     },
-    // Stopping a monitor is not a launch, and this projection settles nothing.
+    // Stopping a monitor is not a launch: only the stopped id is projected.
     {
       ...base, hook_event_name: "PostToolUse", tool_name: "TaskStop", tool_use_id: "toolu-stop",
       tool_input: { task_id: "m4n6t8r2q" },
-      tool_response: { message: "SECRET MESSAGE", task_id: "m4n6t8r2q", command: "SECRET COMMAND" },
+      tool_response: { message: "SECRET MESSAGE", task_id: "m4n6t8r2q", task_type: "local_bash", command: "SECRET COMMAND" },
     },
     {
       ...base, hook_event_name: "Stop",
@@ -2984,7 +3037,10 @@ test("a genuine relay delivers PowerShell and Monitor launches that the root Sto
       backend: "claude", ...base, hook_event_name: "PostToolUse", tool_name: "Monitor", tool_use_id: "toolu-monitor",
       background_started: { id: "m4n6t8r2q", kind: "task" },
     },
-    { backend: "claude", ...base, hook_event_name: "PostToolUse", tool_name: "TaskStop", tool_use_id: "toolu-stop" },
+    {
+      backend: "claude", ...base, hook_event_name: "PostToolUse", tool_name: "TaskStop", tool_use_id: "toolu-stop",
+      background_stopped: "m4n6t8r2q",
+    },
     {
       backend: "claude", ...base, hook_event_name: "Stop",
       background_counts: { tasks: 1, shells: 1 },

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, closeSync as fsCloseSync, constants as fsFlags, existsSync, fstatSync, lstatSync, mkdirSync as fsMkdirSync, openSync as fsOpenSync, readdirSync, realpathSync, rmSync as fsRmSync, rmdirSync as fsRmdirSync, symlinkSync as fsSymlinkSync, unlinkSync as fsUnlinkSync, writeFileSync as fsWriteFileSync } from "node:fs";
+import { chmodSync, closeSync as fsCloseSync, constants as fsFlags, existsSync, fstatSync, lstatSync, mkdirSync as fsMkdirSync, openSync as fsOpenSync, readdirSync, readFileSync, realpathSync, rmSync as fsRmSync, rmdirSync as fsRmdirSync, symlinkSync as fsSymlinkSync, unlinkSync as fsUnlinkSync, writeFileSync as fsWriteFileSync } from "node:fs";
 import { chmod, lstat, mkdir as fsMkdir, mkdtemp, open as fsOpen, readdir, readFile, realpath, rename as fsRename, rm as fsRm, stat, symlink as fsSymlink, writeFile as fsWriteFile } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
@@ -26,6 +26,7 @@ import {
 } from "../src/session-host/saved-sessions";
 import { FixtureHandles, withFixtureDescriptor } from "./helpers/fixture-handles";
 import { disposableFixtureBase, preserveRequested } from "./helpers/scratch-fixture-base";
+import { applyFileReadDeny, currentNumericSid, removeFileReadDeny } from "./helpers/windows-fixture-deny";
 
 const requireCjs = createRequire(join(process.cwd(), "tests", "session-host-launch.test.ts"));
 const { signalCleanupRefusal, REFUSAL_DIR } = requireCjs("../scripts/test-scratch-refusal.cjs") as {
@@ -2362,17 +2363,48 @@ test("resolveNativePi rejects noisy, pre-release, and multi-number --version out
 
 test("resolveNativePi rejects unreadable, unknown, and opaque non-Node entries before probing", async (t) => {
   const root = await makeFixtureRoot(`pi-native-host-head-${process.pid}-${Date.now()}`, "native-host entry fixture");
-  // An unreadable executable is rejected without probing.
+  // An unreadable executable is rejected without probing. POSIX strips all
+  // mode bits so X_OK fails at file validation. Windows keeps the same
+  // nonempty file and refuses it through a real non-inheriting deny-read
+  // (RD) ACE for the current user's numeric SID on this one owned fixture
+  // file: local Windows diagnostics on both Node pins showed accessSync
+  // (R_OK) still admitting the file while the real open fails EPERM, so
+  // file validation passes and the resolver's own bounded head read is
+  // what refuses. The canonical path is bound before the denial, a direct
+  // readFileSync proves the EPERM open at that exact path, and the finally
+  // always removes the deny ACE.
   const unreadableDir = join(root, "unreadable");
   mkdirSync(unreadableDir, { recursive: true });
   const unreadable = join(unreadableDir, "pi");
   writeFileSync(unreadable, "binary-ish\n", "utf8");
-  chmodSync(unreadable, 0o000);
-  assert.throws(
-    () => resolveNativePi({ executable: unreadable, env: { PATH: "/nonexistent" } }),
-    /not an executable regular file/,
-    "an X_OK-unreadable executable is rejected at file validation, before any probe",
-  );
+  if (process.platform === "win32") {
+    const canonical = realpathSync(unreadable);
+    const denySid = currentNumericSid();
+    applyFileReadDeny(unreadable, denySid);
+    try {
+      assert.throws(
+        () => readFileSync(canonical),
+        (error: unknown) => (error as NodeJS.ErrnoException).code === "EPERM"
+          && (error as NodeJS.ErrnoException).path === canonical,
+        "the denied fixture file really fails open with EPERM at its exact path",
+      );
+      assert.throws(
+        () => resolveNativePi({ executable: unreadable, env: { PATH: "/nonexistent" } }),
+        (error: unknown) => error instanceof Error && error.message ===
+          "pi-review-gate: the native pi executable is unreadable or empty; refusing to prepare a launch around it: " + canonical,
+        "the resolver refuses its bounded head read with the exact unreadable-or-empty diagnostic naming the canonical file",
+      );
+    } finally {
+      removeFileReadDeny(unreadable, denySid);
+    }
+  } else {
+    chmodSync(unreadable, 0o000);
+    assert.throws(
+      () => resolveNativePi({ executable: unreadable, env: { PATH: "/nonexistent" } }),
+      /not an executable regular file/,
+      "an X_OK-unreadable executable is rejected at file validation, before any probe",
+    );
+  }
   // A non-shebang unknown executable is rejected without executing it: the
   // fake would create a marker if any probe ran.
   const unknownDir = join(root, "unknown");

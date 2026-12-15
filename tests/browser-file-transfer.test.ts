@@ -6,6 +6,7 @@ import test from "node:test";
 import type { BrowserInteractionApproval, WebBrowserPermissions } from "../src/config";
 import { DEFAULT_BROWSER_PERMISSIONS, normalizeConfig } from "../src/config";
 import { FakePage, managerFixture } from "./browser-fakes";
+import { applyDirectoryWriteDeny, currentNumericSid, removeDirectoryWriteDeny } from "./helpers/windows-fixture-deny";
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -576,6 +577,34 @@ test("revoking model download saving during approval cancels the save and the re
 // cannot be exercised deterministically there.
 const isRunningAsRoot = typeof process.getuid === "function" && process.getuid() === 0;
 
+// On Windows the same honest-refusal fixture is a real discretionary ACL
+// rather than permission bits: a non-inheriting deny-write (WD) ACE for the
+// current user's numeric SID, applied to only the freshly created empty
+// destination directory and removed again in the case's finally through the
+// shared bounded, shell-free whoami/icacls operations in
+// ./helpers/windows-fixture-deny.
+const isWindowsHost = process.platform === "win32";
+
+// The native refusal binds to the whole unmodified EPERM message for the
+// same-directory temp file stageSaveArtifact opens. Local Windows diagnostics
+// on both Node pins showed the host reporting the failed open path in the
+// canonical directory's native backslash form, so the expected staged path
+// is built directly from that directory with path.join: no normalization
+// and no quote-based extraction (a Windows path may contain apostrophes).
+// The lowercase random UUID is the only unknown; every other byte of the
+// message is compared as exact text.
+function windowsStagingRefusal(readonlyDirReal: string): (error: Error) => boolean {
+  const prefix = "BrowserDownloadSave not_started: could not stage the download artifact: EPERM: operation not permitted, open '"
+    + path.join(readonlyDirReal, `denied.pdf.pi-download-${process.pid}-`);
+  return (error: Error): boolean => {
+    assert.ok(error.message.startsWith(prefix),
+      `staging refusal did not carry the exact expected prefix: ${JSON.stringify(error.message)}`);
+    assert.match(error.message.slice(prefix.length),
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp'\. Nothing was written to the destination\.$/);
+    return true;
+  };
+}
+
 test("outside-workspace destinations are eligible under the existing model write authority", async () => {
   const f = await fileTransferFixture({ permissions: { modelDownloadSaving: true }, approval: "automatically-accept" });
   const page = f.browser.context.page;
@@ -686,7 +715,12 @@ test("YOLO overrides a stored deny, but a host write refusal stays honest", {
     try {
       const readonlyDir = path.join(outsideDir, "readonly");
       await mkdir(readonlyDir);
-      await chmod(readonlyDir, 0o555);
+      // POSIX refuses the non-writable directory through mode bits; Windows
+      // refuses it through a real non-inheriting deny-write ACE for the
+      // current user's SID, on this one freshly created empty directory.
+      const denySid = isWindowsHost ? currentNumericSid() : undefined;
+      if (denySid === undefined) await chmod(readonlyDir, 0o555);
+      else applyDirectoryWriteDeny(readonlyDir, denySid);
       try {
         page.emit("download", makeFakeDownload({}, f.workspaceRoot) as never);
         await delay(20);
@@ -695,16 +729,24 @@ test("YOLO overrides a stored deny, but a host write refusal stays honest", {
         // YOLO turns the stored Automatically Deny into an automatic approval,
         // but the host filesystem still refuses the non-writable destination:
         // the refusal must surface with its OS error, not a generic failure.
+        // On Windows the refusal point is the native staging open of the
+        // same-directory temp file, reported as EPERM against its actual
+        // canonical directory-qualified spelling.
+        // Built before the save starts so no rejection can outrun its handler.
+        const expectRefusal = denySid === undefined
+          ? (error: Error) => /not_started/.test(error.message) && /(EACCES|permission denied)/.test(error.message)
+          : windowsStagingRefusal(await realpath(readonlyDir));
         await assert.rejects(
           f.manager.saveDownload(f.opened.session, f.opened.tab, handle, path.join(readonlyDir, "denied.pdf"),
             async () => { prompts += 1; return true; }),
-          (error: Error) => /not_started/.test(error.message) && /(EACCES|permission denied)/.test(error.message),
+          expectRefusal,
         );
         assert.equal(prompts, 0, "YOLO approval is automatic; the refusal comes from the host filesystem");
         assert.deepEqual(await readdir(readonlyDir), [], "nothing was written");
         assert.equal((await f.manager.listDownloads(f.opened.session, f.opened.tab)).downloads.length, 1, "the retained download survives a refused save");
       } finally {
-        await chmod(readonlyDir, 0o755);
+        if (denySid === undefined) await chmod(readonlyDir, 0o755);
+        else removeDirectoryWriteDeny(readonlyDir, denySid);
       }
     } finally {
       await rm(outsideDir, { recursive: true, force: true });

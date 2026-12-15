@@ -2067,6 +2067,48 @@ jobs:
           node --test
           --test-name-pattern="^a displaced arm directory stops staging before creating a temporary record$"
           dist-test/tests/review-checkpoint.test.js
+      # #833: the browser download-save honest-refusal case now refuses the
+      # host write through a real native Windows ACL: the freshly created
+      # empty destination directory carries a non-inheriting deny-write (WD)
+      # ACE for the current user's numeric SID (absolute shell-free whoami
+      # and icacls through bounded execFileSync), applied to that one
+      # directory only and removed again in the case's finally with
+      # /remove:d, so the genuine BrowserDownloadSave staging open of
+      # denied.pdf.pi-download-<pid>-<uuid>.tmp fails EPERM on the native
+      # filesystem instead of any simulated error. POSIX keeps the unchanged
+      # 0555/0755 chmod fixture, root skip, and EACCES binding. Exactly this
+      # one anchored title is declared for this file in
+      # .github/windows-test-coverage.json; the file's other cases stay in
+      # the Linux full suite.
+      - name: Windows browser save staging refusal through a native ACL (Node 24)
+        timeout-minutes: 3
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^YOLO overrides a stored deny, but a host write refusal stays honest$"
+          dist-test/tests/browser-file-transfer.test.js
+      # #833: the native pi resolver's unreadable-entry case now refuses its
+      # bounded head read through a real native Windows ACL: the freshly
+      # created owned fake pi file carries a non-inheriting deny-read (RD)
+      # ACE for the current user's numeric SID (absolute shell-free whoami
+      # and icacls through bounded execFileSync, shared with the browser
+      # staging case in tests/helpers/windows-fixture-deny.ts), applied to
+      # that one file only and removed again in the case's finally with
+      # /remove:d. Local Windows diagnostics on both Node pins showed
+      # accessSync(R_OK) still admitting the file while the real open fails
+      # EPERM, so file validation passes and the resolver's own bounded read
+      # refuses: the case proves a direct readFileSync fails EPERM at the
+      # exact canonical path and asserts the exact unreadable-or-empty
+      # refusal naming that path. POSIX keeps the unchanged chmod 000 X_OK
+      # rejection, and every unknown-format, opaque-shim, no-probe, and
+      # no-publication check is identical. Exactly this one anchored title
+      # is declared for this file as a third invocation beside the existing
+      # Pi probe selectors in .github/windows-test-coverage.json.
+      - name: Native Pi unreadable-entry refusal through a native read-deny ACL (Node 24)
+        timeout-minutes: 2
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^resolveNativePi rejects unreadable, unknown, and opaque non-Node entries before probing$"
+          dist-test/tests/session-host-launch.test.js
 
   windows-session-host:
     # Read-only caller of the native Windows session-host alpha matrix, so the

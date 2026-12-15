@@ -3249,3 +3249,74 @@ test("#1055 review: a created-but-unverified root or child is preserved and repo
     }
   }, 0o700, undefined);
 });
+
+test("#1055: the launcher awaits the startup catalog's async stager before it returns the descriptor and never calls the sync stager", async () => {
+  // Only the order is asserted here; the stager itself is the real lease's
+  // (covered above). The synthetic policy keeps the DACL out of the case.
+  const acl = syntheticWindowsPolicy("owned Codex startup catalog staging order");
+  await fixture(async (root, bin) => {
+    const codexCommand = await fakeExecutable(join(bin, "codex"));
+    const workspace = join(root, "workspace");
+    await mkdir(workspace);
+    const before = artifactRootCount();
+    const config = configWith({ op: { adapter: "codex-cli", command: codexCommand, args: [], review: {} } });
+    const calls: string[] = [];
+    let stagedTools: unknown;
+    let releaseStage!: () => void;
+    const stageGate = new Promise<void>((resolve) => { releaseStage = resolve; });
+    const launcher = createNativeCliLauncher(config, {
+      platform: PLATFORM,
+      ownedCodexBackend: true,
+      nativeMcpPreparation: async (request: NativeMcpLaunchPreparationInput) => {
+        const real = await prepareNativeMcpLaunch({
+          ...request,
+          ...(WINDOWS ? { artifactParent: windowsDefaultParent!, hostEnvironment: WINDOWS_HOST_ENVIRONMENT, permissions: acl } : {}),
+        });
+        if (real.mcp !== "prepared") return real;
+        return {
+          ...real,
+          lease: {
+            ...real.lease,
+            stageStartupCatalog: () => {
+              calls.push("sync");
+              return "staged" as const;
+            },
+            stageStartupCatalogAsync: async (tools) => {
+              calls.push("async-started");
+              stagedTools = tools;
+              await stageGate;
+              calls.push("async-settled");
+              return "staged" as const;
+            },
+          },
+        };
+      },
+    });
+    let resolved = false;
+    const pending = launcher("codex", {
+      workspace,
+      env: { PATH: bin },
+      targetId: "external:op",
+      nativeMcp: { bootstrap: codexContinuityBootstrap(), serverName: HOST_SERVER_NAME, startupCatalog: { baseline: STARTUP_TOOLS } },
+    }).then((descriptor) => {
+      resolved = true;
+      return descriptor;
+    });
+    for (let attempt = 0; attempt < 2000 && !calls.includes("async-started"); attempt += 1) {
+      await new Promise((resolve) => { setTimeout(resolve, 5); });
+    }
+    assert.deepEqual(calls, ["async-started"], "the launcher reached the awaited stager");
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    assert.equal(resolved, false, "the descriptor is not returned while the stager is pending");
+    releaseStage();
+    const descriptor = await pending;
+    const mcp = prepared(descriptor.nativeMcp);
+    try {
+      assert.deepEqual(calls, ["async-started", "async-settled"], "the sync stager is never called");
+      assert.deepEqual(stagedTools, STARTUP_TOOLS);
+    } finally {
+      await mcp.lease.cleanup();
+    }
+    assert.equal(artifactRootCount(), before);
+  }, 0o700, acl);
+});

@@ -4455,16 +4455,24 @@ export function createNativeCliLauncher(
       // a relay prepared on the owned backend that offers the stager (a Codex
       // continuity lease). Delivery metadata rides only on THIS launch's verified
       // receipt; a staging refusal or failure leaves the launch unchanged.
+      // #1055: the awaited stager is preferred, so a Windows host keeps its
+      // event loop running across the create and protect helper round trips.
+      // The descriptor is not returned, so nothing is spawned, until it has
+      // settled. The sync member stays only for a lease without it.
+      const stageCatalogAsync = preparedMcp?.lease.stageStartupCatalogAsync;
+      const stageCatalog = preparedMcp?.lease.stageStartupCatalog;
       if (mcpStartupCatalog !== undefined && preparedMcp !== undefined && preparedMcp.backend === "codex"
         && preparedMcp.placement === "codex-owned-backend" && ownedCodex !== undefined
-        && typeof preparedMcp.lease.stageStartupCatalog === "function") {
+        && (typeof stageCatalogAsync === "function" || typeof stageCatalog === "function")) {
         // The same floor-checked reader the owner applies to this receipt.
         const delivery = readCodexCallbackCompatibilityVersion({ codexCallbackCompatibility }) !== undefined
           ? mcpStartupCatalog.delivery : undefined;
+        const tools = delivery === undefined
+          ? mcpStartupCatalog.baseline
+          : [...mcpStartupCatalog.baseline, ...delivery];
         try {
-          preparedMcp.lease.stageStartupCatalog(delivery === undefined
-            ? mcpStartupCatalog.baseline
-            : [...mcpStartupCatalog.baseline, ...delivery]);
+          if (typeof stageCatalogAsync === "function") await stageCatalogAsync.call(preparedMcp.lease, tools);
+          else stageCatalog?.call(preparedMcp.lease, tools);
         } catch {
           // Optional metadata only: the launch proceeds without a startup catalog.
         }

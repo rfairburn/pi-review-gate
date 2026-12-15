@@ -1500,12 +1500,12 @@ class OwnedMcpArtifacts {
    * names the recorded regular file; otherwise it stays recorded, so cleanup
    * preserves and reports it. Returns true when the file is gone.
    *
-   * This stays the SYNC removal on purpose (#1055): its caller is the SYNC
-   * startup-catalog lane, whose lease contract is synchronous —
+   * This stays the SYNC removal on purpose (#1055): its callers are the
+   * synchronous members of the startup-catalog lease contract —
    * `withdrawStartupCatalog(): boolean` is called synchronously at lane
-   * revocation (./instances.ts), and `stageStartupCatalog` reports its
-   * one-shot status synchronously to the launch adapter, which must know the
-   * outcome before it can hand the spawn over. Where that contract requires a
+   * revocation (./instances.ts), and the sync `stageStartupCatalog` rolls back
+   * through it. The launch adapter itself awaits `stageStartupCatalogAsync`,
+   * which rolls back through the awaited discard. Where that contract requires a
    * synchronous answer, the policy's unchanged sync receipt members are the
    * lane; the awaited lane's cleanup never double-removes what this removed
    * first, because a started cleanup blocks this method (and vice versa).
@@ -2132,11 +2132,10 @@ export async function prepareNativeMcpLaunch(
  * #1055: the staging has two members that share the one-shot, encoding, path,
  * and root checks. `stageStartupCatalogAsync` runs the creation and both
  * proofs on the lease's awaited lane, so a Windows host keeps its event loop
- * running across the helper round trips; `stageStartupCatalog` keeps the sync
- * members for a caller that consumes the status synchronously — the current
- * launch adapter calls it WITHOUT awaiting inside its own async attempt
- * (./native-cli-launch), and switching that one call to the awaited member is
- * an integration step reported to the orchestrator. `withdrawStartupCatalog`
+ * running across the helper round trips, and is the member the launch adapter
+ * awaits before it returns the descriptor (./native-cli-launch);
+ * `stageStartupCatalog` keeps the sync members for a lease consumer that has
+ * no awaited form. `withdrawStartupCatalog`
  * stays synchronous because lane revocation (./instances.ts) calls it from a
  * synchronous path and needs its answer there.
  *

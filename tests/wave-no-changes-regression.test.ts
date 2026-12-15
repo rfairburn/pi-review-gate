@@ -823,6 +823,9 @@ test("regression: executor subprocess PWD matches actual cwd", async () => {
   try {
     // Initialize Git repo
     await git(["init", "--quiet"], sourceDir);
+    // The executor writes literal LF; pin this disposable repo locally so a
+    // host core.autocrlf=true cannot smudge the landed file to CRLF.
+    await git(["config", "--local", "core.autocrlf", "false"], sourceDir);
     await writeFile(join(sourceDir, "base.txt"), "base content\n", "utf8");
     await git(["add", "."], sourceDir);
     await git(["commit", "--quiet", "-m", "initial"], sourceDir);

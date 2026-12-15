@@ -760,7 +760,8 @@ test("CLI sign configuration gates publish exactly one closed-list annotation ea
 
 // Mock shell tools stand in for the pinned build-tools binaries: they always print output
 // that must never reach the CLI, and they fail or succeed on mock-only switches. Nothing
-// here is a real SDK, keystore, or APK.
+// here is a real SDK, keystore, or APK. On Windows the same behavior ships as a real
+// console executable compiled from tests/fixtures/android-fake-tool.cs; see below.
 const FAKE_TOOL_SCRIPT = `#!/bin/sh
 tool=$(basename "$0")
 echo "MOCK-$tool-STDOUT $ANDROID_SIGNING_PASSWORD $ANDROID_SIGNING_ALIAS $ANDROID_SIGNING_KEYSTORE_BASE64"
@@ -800,12 +801,48 @@ fi
 exit 0
 `;
 
+// Windows cannot spawn an extensionless shell fixture, so a Windows run of the
+// fake-tool CLI cases could only ever fail at TOOL_AAPT2. The unchanged
+// production CLI resolves each pinned build-tools binary by its extensionless
+// path, and that path spawns natively once a real console <name>.exe exists
+// there, because a native Windows process spawn resolves an extensionless
+// program name through its default .exe lookup.
+// The native mock is one portable console program (tests/fixtures/android-fake-tool.cs,
+// a byte-faithful mirror of FAKE_TOOL_SCRIPT: the deliberate mock echoes, the
+// failure switches and exit codes, the unsigned-input refusal, the v2/v3
+// verification records, and the APK copies) built by the inbox .NET Framework
+// compiler that ships with Windows, reached through its absolute SystemRoot
+// path with no PATH and no shell (the
+// tests/session-host-native-claude-windows-inbox-ownership-probe.test.ts
+// precedent), compiled inside this fixture's own owned temporary directory,
+// and copied under the three binary names. A missing SystemRoot, a missing
+// compiler, or a failed build fails the case closed; nothing skips, no
+// assertion weakens, and the POSIX shell fixture below stays exactly as is.
+const FAKE_TOOL_SOURCE = path.join(process.cwd(), "tests", "fixtures", "android-fake-tool.cs");
+function windowsSystemPath(...parts) {
+  const systemRoot = process.env.SystemRoot ?? process.env.WINDIR;
+  if (!systemRoot || !path.isAbsolute(systemRoot)) throw new Error("SystemRoot is not an absolute path");
+  return path.join(systemRoot, ...parts);
+}
+function installWindowsFakeTools(root, bin) {
+  const compiler = windowsSystemPath("Microsoft.NET", "Framework", "v4.0.30319", "csc.exe");
+  assert.ok(fs.existsSync(compiler), `the inbox .NET Framework compiler must exist at ${compiler}`);
+  const built = path.join(root, "android-fake-tool.exe");
+  const compilerEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:TEMP|TMP)$/i.test(key)));
+  const result = spawnSync(compiler, ["/nologo", "/noconfig", "/target:exe", `/out:${built}`, FAKE_TOOL_SOURCE],
+    { cwd: root, env: { ...compilerEnv, TEMP: root, TMP: root }, encoding: "utf8", windowsHide: true, timeout: 120000 });
+  assert.equal(result.status, 0, `the native Android CLI fixture compiler failed: ${result.error?.message ?? result.stderr ?? ""}`);
+  assert.ok(fs.existsSync(built), "the native Android CLI fixture compiler produced no executable");
+  for (const tool of ["aapt2", "zipalign", "apksigner"]) fs.copyFileSync(built, path.join(bin, `${tool}.exe`));
+}
+
 function fakeSigningWorkspace(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-review-gate-android-cli-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const bin = path.join(root, "sdk", "build-tools", android.TOOLCHAIN.buildTools);
   fs.mkdirSync(bin, { recursive: true });
-  for (const tool of ["aapt2", "zipalign", "apksigner"]) fs.writeFileSync(path.join(bin, tool), FAKE_TOOL_SCRIPT, { mode: 0o755 });
+  if (process.platform === "win32") installWindowsFakeTools(root, bin);
+  else for (const tool of ["aapt2", "zipalign", "apksigner"]) fs.writeFileSync(path.join(bin, tool), FAKE_TOOL_SCRIPT, { mode: 0o755 });
   const input = path.join(root, "unsigned");
   fs.mkdirSync(input, { recursive: true });
   const apk = Buffer.from("mock unsigned APK bytes; never a real APK");
@@ -829,7 +866,12 @@ function fakeSigningWorkspace(t) {
   };
 }
 
-test("CLI tool-stage failures publish their static stage code and never echo tool output", (t) => {
+// Both CLI cases are exported for the compiled release-android.test.ts wrapper,
+// which registers each one with its exact literal title; self-declaring on
+// every load would register these cases twice in the compiled suite. Running
+// this file directly keeps its standalone suite, so a direct run still
+// declares both cases itself with these same titles and callbacks.
+const cliToolStageFailures = (t) => {
   for (const [code, switchName] of [["TOOL_AAPT2", "FAKE_AAPT2_FAIL"], ["TOOL_ZIPALIGN", "FAKE_ZIPALIGN_FAIL"], ["TOOL_APKSIGNER_SIGN", "FAKE_APKSIGNER_SIGN_FAIL"]]) {
     const workspace = fakeSigningWorkspace(t);
     const result = runReleaseCli(["sign", workspace.input, workspace.out], { ...workspace.env, [switchName]: "1" });
@@ -838,9 +880,9 @@ test("CLI tool-stage failures publish their static stage code and never echo too
     assert.deepEqual(listFiles(workspace.out).filter((name) => name.startsWith("android-sign-")), [], "no temporary signing directory survives");
     assert.ok(!listFiles(workspace.root).some((name) => name.startsWith("android-sign-")), "the temporary key directory is removed");
   }
-});
+};
 
-test("CLI sign success publishes no annotation and still produces exactly the three public assets", (t) => {
+const cliSignSuccess = (t) => {
   const workspace = fakeSigningWorkspace(t);
   const result = runReleaseCli(["sign", workspace.input, workspace.out], workspace.env);
   assert.equal(result.status, 0, `${result.stderr}`);
@@ -851,7 +893,13 @@ test("CLI sign success publishes no annotation and still produces exactly the th
   const provenance = JSON.parse(fs.readFileSync(path.join(workspace.out, "android-provenance.json"), "utf8"));
   assert.equal(provenance.certificateSha256, cert);
   assert.ok(!JSON.stringify(provenance).includes("mock-alias"));
-});
+};
+
+if (require.main === module) {
+  test("CLI tool-stage failures publish their static stage code and never echo tool output", cliToolStageFailures);
+  test("CLI sign success publishes no annotation and still produces exactly the three public assets", cliSignSuccess);
+}
+module.exports = { cliToolStageFailures, cliSignSuccess };
 
 test("non-sign CLI modes keep their existing redaction and publish no annotation", () => {
   const unsigned = runReleaseCli(["unsigned", "absent.apk", path.join(env.RUNNER_TEMP, "absent-output")], { ...HOSTILE });

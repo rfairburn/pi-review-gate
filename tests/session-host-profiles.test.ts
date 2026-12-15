@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs, { chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, lstatSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { dirname, join, relative, resolve } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import {
   DEFAULT_REVIEW_GATE_CONFIG_JSON,
   MAX_PROFILE_CONFIG_BYTES,
@@ -717,7 +717,7 @@ test("supplied profile requires a local parseable JSON-object review-gate.json",
   }
 });
 
-test("active profiles reject shared mutable config files via symlinks and hardlinks", () => {
+test("active profiles reject shared mutable config files via hardlinks and directory aliases", () => {
   const root = makeTestRoot("aliases");
   try {
     const workspaceA = join(root, "workspace-a");
@@ -729,6 +729,96 @@ test("active profiles reject shared mutable config files via symlinks and hardli
 
     const registry = new ProfileRegistry({ stateRoot: join(root, "state") });
     const configA = writeConfig(profileA, JSON.stringify({ enabled: true, shared: "marker" }));
+    writeConfig(profileA, JSON.stringify({ theme: "shared" }), "settings.json");
+
+    const first = registry.prepare({ workspace: workspaceA, profile: profileA });
+    assert.equal(first.agentDir, resolve(profileA));
+
+    // Hardlink alias on the review-gate config itself.
+    const profileHardlink = join(root, "profile-hardlink");
+    mkdirSync(profileHardlink);
+    linkSync(configA, join(profileHardlink, "review-gate.json"));
+    writeConfig(profileHardlink, JSON.stringify({ theme: "own" }), "settings.json");
+    expectError(
+      () => registry.prepare({ workspace: workspaceB, profile: profileHardlink }),
+      "review-gate.json",
+      profileHardlink,
+      profileA,
+    );
+
+    // The same profile directory twice (via a directory alias) is rejected
+    // while active. The alias is a real link — a real NTFS junction on
+    // win32, where an unprivileged directory symlink needs a creation
+    // privilege the runner account lacks, and the real directory symlink on
+    // POSIX — verified through lstat and its exact realpath target before
+    // the admission observes it, so no swallowed setup failure can
+    // masquerade as a passing refusal.
+    const profileAliasLink = join(root, "profile-a-alias");
+    symlinkSync(profileA, profileAliasLink, directoryLinkType);
+    assert.ok(lstatSync(profileAliasLink).isSymbolicLink(), "the profile alias is a real directory link");
+    assert.equal(realpathSync(profileAliasLink), realpathSync(profileA));
+    expectError(
+      () => registry.prepare({ workspace: workspaceB, profile: profileAliasLink }),
+      "already has an active admission",
+      profileA,
+    );
+
+    first.release();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Windows file-symlink capability probe shared by the four file-symlink
+ * cases below: each case's real refusal runs only against a real file
+ * symlink, which an unprivileged Windows account cannot create. Inside the
+ * calling test's fresh owned fixture root, attempt one real regular-file
+ * link from a known valid target to an absent, unique link name. Only that
+ * creation being refused with EPERM skips the case: the probe calls t.skip
+ * and returns true so the test returns immediately; every other error
+ * rethrows, and a created probe link must verify as a real symbolic link
+ * through lstat with its exact realpath target before the probe is cleaned
+ * up. POSIX and a capable Windows host always run the real assertions
+ * below.
+ */
+function probeFileSymlinkCapability(t: TestContext, root: string): boolean {
+  if (process.platform !== "win32") {
+    return false;
+  }
+  const probeRoot = join(root, "file-symlink-probe");
+  mkdirSync(probeRoot);
+  const probeTarget = writeConfig(probeRoot, enabledConfig());
+  const probeLink = join(probeRoot, "probe-alias.json");
+  try {
+    symlinkSync(probeTarget, probeLink, "file");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EPERM") {
+      t.skip("the host account cannot create real file symlinks (EPERM)");
+      return true;
+    }
+    throw error;
+  }
+  assert.ok(lstatSync(probeLink).isSymbolicLink(), "the probe link is a real symbolic link");
+  assert.equal(realpathSync(probeLink), realpathSync(probeTarget));
+  rmSync(probeRoot, { recursive: true, force: true });
+  return false;
+}
+
+test("active profiles reject shared mutable config files via file symlinks and reuse the released profile", (t) => {
+  const root = makeTestRoot("aliases");
+  try {
+    if (probeFileSymlinkCapability(t, root)) return;
+
+    const workspaceA = join(root, "workspace-a");
+    const workspaceB = join(root, "workspace-b");
+    const profileA = join(root, "profile-a");
+    mkdirSync(workspaceA);
+    mkdirSync(workspaceB);
+    mkdirSync(profileA);
+
+    const registry = new ProfileRegistry({ stateRoot: join(root, "state") });
+    writeConfig(profileA, JSON.stringify({ enabled: true, shared: "marker" }));
     writeConfig(profileA, JSON.stringify({ theme: "shared" }), "settings.json");
 
     const first = registry.prepare({ workspace: workspaceA, profile: profileA });
@@ -746,28 +836,6 @@ test("active profiles reject shared mutable config files via symlinks and hardli
       profileA,
     );
 
-    // Hardlink alias on the review-gate config itself.
-    const profileHardlink = join(root, "profile-hardlink");
-    mkdirSync(profileHardlink);
-    linkSync(configA, join(profileHardlink, "review-gate.json"));
-    writeConfig(profileHardlink, JSON.stringify({ theme: "own" }), "settings.json");
-    expectError(
-      () => registry.prepare({ workspace: workspaceB, profile: profileHardlink }),
-      "review-gate.json",
-      profileHardlink,
-      profileA,
-    );
-
-    // The same profile directory twice (via a symlinked spelling) is rejected
-    // while active.
-    const profileAliasLink = join(root, "profile-a-alias");
-    symlinkSync(profileA, profileAliasLink, "dir");
-    expectError(
-      () => registry.prepare({ workspace: workspaceB, profile: profileAliasLink }),
-      "already has an active admission",
-      profileA,
-    );
-
     // After release, the same profile directory is reusable and no longer
     // aliases anything, so all previously rejected admissions now pass.
     first.release();
@@ -779,9 +847,11 @@ test("active profiles reject shared mutable config files via symlinks and hardli
   }
 });
 
-test("cross-filename aliases are rejected: candidate settings.json against active review-gate.json", () => {
+test("cross-filename aliases are rejected: candidate settings.json against active review-gate.json", (t) => {
   const root = makeTestRoot("cross-alias");
   try {
+    if (probeFileSymlinkCapability(t, root)) return;
+
     const workspaceA = join(root, "workspace-a");
     const workspaceB = join(root, "workspace-b");
     const profileA = join(root, "profile-a");
@@ -813,9 +883,11 @@ test("cross-filename aliases are rejected: candidate settings.json against activ
   }
 });
 
-test("identities are refreshed: a settings.json created in an active profile cannot be aliased", () => {
+test("identities are refreshed: a settings.json created in an active profile cannot be aliased", (t) => {
   const root = makeTestRoot("late-file");
   try {
+    if (probeFileSymlinkCapability(t, root)) return;
+
     const workspaceA = join(root, "workspace-a");
     const workspaceB = join(root, "workspace-b");
     const profileA = join(root, "profile-a");
@@ -850,9 +922,11 @@ test("identities are refreshed: a settings.json created in an active profile can
   }
 });
 
-test("identities are refreshed: an atomically replaced active config file cannot be aliased", () => {
+test("identities are refreshed: an atomically replaced active config file cannot be aliased", (t) => {
   const root = makeTestRoot("replace");
   try {
+    if (probeFileSymlinkCapability(t, root)) return;
+
     const workspaceA = join(root, "workspace-a");
     const workspaceB = join(root, "workspace-b");
     const profileA = join(root, "profile-a");

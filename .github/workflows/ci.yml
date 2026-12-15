@@ -1623,7 +1623,7 @@ jobs:
       # directory link run natively on win32 with a real NTFS junction (POSIX
       # keeps the directory symlink), so canonical resolution, containment,
       # and the untouched-root checks are proven on a real Windows host. These
-      # four exact anchored titles are the file's declared native cases.
+      # four exact anchored titles are the file's first declared invocation.
       - name: Session-host profile directory-link fixtures (native)
         timeout-minutes: 5
         run: >-
@@ -1632,6 +1632,29 @@ jobs:
           --test-name-pattern="^workspace acceptance: tilde expansion, relative paths, and canonical directories$"
           --test-name-pattern="^state roots are resolved through symlinks before anything is created$"
           --test-name-pattern="^resolveWorkspaceDirectory creation keeps the shared tilde, relative, and symlink meanings$"
+          dist-test/tests/session-host-profiles.test.js
+      # #833: the five profile alias-coverage fixtures run natively in this
+      # scratch-wrapped invocation. The hardlink and directory-alias case
+      # always runs: its directory alias is a real NTFS junction on win32
+      # (POSIX keeps the real directory symlink), verified through lstat and
+      # its exact realpath target, so the shared-config hardlink refusal and
+      # the active-admission refusal are proven on a real Windows host. The
+      # four file-symlink cases each probe real regular-file symlink
+      # creation inside their fresh owned fixture root: only a creation
+      # refused with EPERM by an unprivileged Windows account skips that one
+      # case through t.skip, while POSIX and a privileged Windows host run
+      # the original real file-symlink refusals and the post-release reuse
+      # unchanged. The coverage manifest declares exactly these five
+      # anchored titles as a second, disjoint invocation of this file.
+      - name: Session-host profile alias coverage (native)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^active profiles reject shared mutable config files via hardlinks and directory aliases$"
+          --test-name-pattern="^active profiles reject shared mutable config files via file symlinks and reuse the released profile$"
+          --test-name-pattern="^cross-filename aliases are rejected: candidate settings[.]json against active review-gate[.]json$"
+          --test-name-pattern="^identities are refreshed: a settings[.]json created in an active profile cannot be aliased$"
+          --test-name-pattern="^identities are refreshed: an atomically replaced active config file cannot be aliased$"
           dist-test/tests/session-host-profiles.test.js
       # #833: the persisted-defaults fixtures failed on native Windows in
       # six real-child cases because the synthetic package root aliased this

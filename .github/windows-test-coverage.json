@@ -2362,13 +2362,7 @@
     },
     "tests/session-host-profiles.test.ts": {
       "triage": "a",
-      "reason": "Four fixtures alias a real absolute directory — the nondefault native agent root, a symlinked workspace, the out-of-tree and in-workspace state roots, and a created-workspace link — now created as a real NTFS junction on win32 (a real directory symlink needs a creation privilege the runner account lacks) with the real POSIX directory symlink retained, so canonical resolution, workspace and state containment, and untouched-root checks are proven on a real Windows host. A dedicated step schedules exactly this file's four exact anchored titles as its declared native cases. The remaining cases stay in the Linux suite, and the backslash-name example (L922) still drops only the second spelling on win32.",
-      "nativeCases": [
-        "NativeAgentRegistry admits simultaneous children against one untouched native root",
-        "workspace acceptance: tilde expansion, relative paths, and canonical directories",
-        "state roots are resolved through symlinks before anything is created",
-        "resolveWorkspaceDirectory creation keeps the shared tilde, relative, and symlink meanings"
-      ],
+      "reason": "Four fixtures alias a real absolute directory — the nondefault native agent root, a symlinked workspace, the out-of-tree and in-workspace state roots, and a created-workspace link — now created as a real NTFS junction on win32 (a real directory symlink needs a creation privilege the runner account lacks) with the real POSIX directory symlink retained, so canonical resolution, workspace and state containment, and untouched-root checks are proven on a real Windows host. A dedicated step schedules exactly these four exact anchored titles. A second scratch-wrapped step schedules the five profile alias-coverage cases: the hardlink and directory-alias case always runs because its directory alias is a real junction on win32 verified through lstat and its exact realpath target, while the four file-symlink cases each probe real regular-file symlink creation inside their fresh owned fixture root — known valid target, absent unique link, lstat and realpath verified on success — and skip only when that creation is refused EPERM by an unprivileged Windows account, so POSIX and a privileged Windows host run the original real file-symlink refusals and the post-release reuse. The entry declares no nativeCases because the coverage contract binds every declared native case to every filtered invocation of a file, and these two steps select disjoint titles. The remaining cases stay in the Linux suite, and the backslash-name example still drops only the second spelling on win32.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
@@ -2377,6 +2371,16 @@
             "^workspace acceptance: tilde expansion, relative paths, and canonical directories$",
             "^state roots are resolved through symlinks before anything is created$",
             "^resolveWorkspaceDirectory creation keeps the shared tilde, relative, and symlink meanings$"
+          ]
+        },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^active profiles reject shared mutable config files via hardlinks and directory aliases$",
+            "^active profiles reject shared mutable config files via file symlinks and reuse the released profile$",
+            "^cross-filename aliases are rejected: candidate settings[.]json against active review-gate[.]json$",
+            "^identities are refreshed: a settings[.]json created in an active profile cannot be aliased$",
+            "^identities are refreshed: an atomically replaced active config file cannot be aliased$"
           ]
         }
       ]

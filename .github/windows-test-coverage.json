@@ -315,6 +315,32 @@
         }
       ]
     },
+    "tests/browser-human-input-live.test.ts": {
+      "triage": "a",
+      "via": "tests/helpers/browser-tls-fixture.ts",
+      "reason": "One real-browser case runs natively: trusted input renews the finite idle lease while page-script fabrication does not. The fixture origin serves genuine HTTPS, and this runner has no openssl (the spawn fails ENOENT), so - selected through the shared browser TLS helper - the Windows path mints the same fresh one-day self-signed RSA 2048 SHA-256 key and certificate in memory with Web Crypto plus the dynamically loaded reflect-metadata and @peculiar/x509 pair while POSIX keeps the exact original openssl command and files. Every original assertion, the real Chromium, the deadline behavior, and the teardown are unchanged; there is no skip, mock, trust-store change, or TLS-bypass change.",
+      "nativeCases": ["real browser: trusted human input renews the idle lease, page-script fabrication does not"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^real browser: trusted human input renews the idle lease, page-script fabrication does not$", "^real CONNECT browser stays live through idle, permission wait, Pi turns/reviews, then terminal reload$", "^ws and wss connect through the broker with end-to-end TLS and credential secrecy$"],
+          "after": [{ "id": "windows_lifecycle_chromium", "run": "npx playwright install chromium" }]
+        }
+      ]
+    },
+    "tests/browser-live-session.test.ts": {
+      "triage": "a",
+      "via": "tests/helpers/browser-tls-fixture.ts",
+      "reason": "One real CONNECT-browser case runs natively: the live session survives idle, a permission wait, Pi turns and reviews, and terminal reload against a genuine HTTPS fixture origin. This runner has no openssl (the spawn fails ENOENT), so - selected through the shared browser TLS helper - the Windows path mints the same fresh one-day self-signed RSA 2048 SHA-256 key and certificate in memory with Web Crypto plus the dynamically loaded reflect-metadata and @peculiar/x509 pair while POSIX keeps the exact original openssl command and files. Every original assertion, the real Chromium, the deadline behavior, and the teardown are unchanged; there is no skip, mock, trust-store change, or TLS-bypass change.",
+      "nativeCases": ["real CONNECT browser stays live through idle, permission wait, Pi turns/reviews, then terminal reload"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^real browser: trusted human input renews the idle lease, page-script fabrication does not$", "^real CONNECT browser stays live through idle, permission wait, Pi turns/reviews, then terminal reload$", "^ws and wss connect through the broker with end-to-end TLS and credential secrecy$"],
+          "after": [{ "id": "windows_lifecycle_chromium", "run": "npx playwright install chromium" }]
+        }
+      ]
+    },
     "tests/browser-owned-process.test.ts": {
       "triage": "a",
       "reason": "A real Chromium tree must disappear after the owned force-close path while the test owner remains alive.",
@@ -334,6 +360,19 @@
         "job": "ci.yml#windows-shell", "filter": "full",
         "after": [{ "id": "windows_lifecycle_chromium", "run": "npx playwright install chromium" }]
       }]
+    },
+    "tests/browser-websocket.test.ts": {
+      "triage": "a",
+      "via": "tests/helpers/browser-tls-fixture.ts",
+      "reason": "One real-browser case runs natively: ws and wss through the broker with end-to-end TLS and credential secrecy, where the wss origin's genuine certificate carries a DNS:wss.test subjectAltName. This runner has no openssl (the spawn fails ENOENT), so - selected through the shared browser TLS helper - the Windows path mints the same fresh one-day self-signed RSA 2048 SHA-256 key and certificate with that subjectAltName in memory using Web Crypto plus the dynamically loaded reflect-metadata and @peculiar/x509 pair while POSIX keeps the exact original openssl command including the -addext subjectAltName argument and files. The upgrade-inside-TLS, no-proxy-credential, ledger, and socket-settlement assertions, the real Chromium, the deadline behavior, and the teardown are unchanged; there is no skip, mock, trust-store change, or TLS-bypass change. Only this title is scheduled; the file's other cases stay in the Linux full suite.",
+      "nativeCases": ["ws and wss connect through the broker with end-to-end TLS and credential secrecy"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^real browser: trusted human input renews the idle lease, page-script fabrication does not$", "^real CONNECT browser stays live through idle, permission wait, Pi turns/reviews, then terminal reload$", "^ws and wss connect through the broker with end-to-end TLS and credential secrecy$"],
+          "after": [{ "id": "windows_lifecycle_chromium", "run": "npx playwright install chromium" }]
+        }
+      ]
     },
     "tests/bundle-initialization.test.ts": {
       "triage": "a",

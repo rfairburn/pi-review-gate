@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import * as http from "node:http";
 import * as net from "node:net";
 import * as tls from "node:tls";
@@ -15,6 +14,7 @@ import { loadConfig, normalizeConfig } from "../src/config";
 import { InteractiveBrowserManager } from "../src/web/interactive-browser";
 import { WebToolManager } from "../src/web/tools";
 import { testCheckpointActivation } from "./checkpoint-scope-helpers";
+import { createBrowserTlsFixture } from "./helpers/browser-tls-fixture";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const PUBLIC_ANSWER = "203.0.114.1";
@@ -435,11 +435,14 @@ test("ws and wss connect through the broker with end-to-end TLS and credential s
   const keyPath = join(root, "key.pem");
   const certPath = join(root, "cert.pem");
   // Test-only local certificate and trust seam; production TLS validation is unchanged.
-  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", keyPath, "-out", certPath, "-days", "1", "-subj", "/CN=wss.test", "-addext", "subjectAltName=DNS:wss.test"], { stdio: "ignore" });
+  // POSIX keeps the original openssl command; win32, which has no openssl, mints
+  // the same fresh one-day RSA 2048 SHA-256 key and certificate with the
+  // DNS:wss.test subjectAltName in memory.
+  const secureTls = await createBrowserTlsFixture({ commonName: "wss.test", subjectAltNameDns: "wss.test", keyPath, certPath });
   const plainOrigin = new WsOrigin((client, text) => client.sendText(`plain:${text}`));
   const secureOrigin = new WsOrigin((client, text) => client.sendText(`secure:${text}`), {
-    key: await readFile(keyPath),
-    cert: await readFile(certPath),
+    key: secureTls.key,
+    cert: secureTls.cert,
   });
   const plainPort = await plainOrigin.listen();
   const securePort = await secureOrigin.listen();

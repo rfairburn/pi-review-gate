@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:https";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
@@ -10,6 +9,7 @@ import test from "node:test";
 import { chromium, type Browser } from "playwright";
 import { normalizeConfig } from "../src/config";
 import { InteractiveBrowserManager } from "../src/web/interactive-browser";
+import { createBrowserTlsFixture } from "./helpers/browser-tls-fixture";
 
 async function eventually(body: () => void): Promise<void> {
   const deadline = Date.now() + 15_000;
@@ -26,8 +26,10 @@ test("real browser: trusted human input renews the idle lease, page-script fabri
   const key = join(root, "key.pem");
   const cert = join(root, "cert.pem");
   // Test-only local certificate and trust seam; production TLS validation is unchanged.
-  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=live.test"], { stdio: "ignore" });
-  const origin = createServer({ key: await readFile(key), cert: await readFile(cert) }, (_request, response) => {
+  // POSIX keeps the original openssl command; win32, which has no openssl, mints
+  // the same fresh one-day RSA 2048 SHA-256 key and certificate in memory.
+  const tls = await createBrowserTlsFixture({ commonName: "live.test", keyPath: key, certPath: cert });
+  const origin = createServer({ key: tls.key, cert: tls.cert }, (_request, response) => {
     response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" });
     response.end(`<!doctype html><title>Human input fixture</title><input id="field"><button id="go">Go</button>
       <script>setInterval(() => { const e = new Event("tick"); document.dispatchEvent(e); }, 25)</script>`);

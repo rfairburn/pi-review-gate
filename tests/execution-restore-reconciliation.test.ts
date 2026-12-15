@@ -33,6 +33,7 @@ import type { ReattachmentBundle } from "../src/execution/operation-record";
 import type { BackgroundTaskRecord } from "../src/execution/task-state";
 import type { ExecutionAssociationsSnapshot, PersistedConflictGate } from "../src/session-state";
 import { collidingTaskRecord } from "./helpers/background-controller-fixtures";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const EMPTY_NO_EVIDENCE: ExecutionRestoreEvidence = {
   groupOutcomes: new Map(),
@@ -101,21 +102,27 @@ async function withTemp<T>(run: (root: string) => Promise<T>): Promise<T> {
   }
 }
 
-test("a group root is reconciled only when the directory itself is positively absent", async () => await withTemp(async (root) => {
+test("a group root is reconciled only when the directory itself is positively absent", async (t) => await withTemp(async (root) => {
+  const canSymlink = canCreateTestSymlink(t, "file");
   const gone = join(root, "pi-review-execution-gone");
   const unreadable = await mkdtemp(join(root, "pi-review-execution-broken-"));
   await writeFile(join(unreadable, "execution.json"), "{ not a record", "utf8");
   const obscured = join(root, "pi-review-execution-symlink");
-  await symlink(join(root, "nowhere"), obscured);
+  if (canSymlink) await symlink(join(root, "nowhere"), obscured);
+  // Only the `obscured` root needs a symlink; the positively absent `gone` root
+  // and the unusable-manifest `unreadable` root carry the case without one.
+  const requiredRoots = canSymlink ? [unreadable, obscured] : [unreadable];
 
   const result = await reconcileExecutionRestore(
-    snapshot({ groupRoots: [gone, unreadable, obscured] }),
+    snapshot({ groupRoots: [gone, ...requiredRoots] }),
     snapshot(),
     {
       groupOutcomes: new Map<string, ExecutionRestoreGroupOutcome>([
         [gone, { state: "absent" }],
         [unreadable, { state: "unavailable", detail: "Unexpected token o in JSON" }],
-        [obscured, { state: "unavailable", detail: "Invalid background execution root." }],
+        ...(canSymlink
+          ? [[obscured, { state: "unavailable", detail: "Invalid background execution root." }] as [string, ExecutionRestoreGroupOutcome]]
+          : []),
       ]),
       groupSaveFailures: new Map(),
       bundleAdoptionFailures: new Map(),
@@ -128,24 +135,27 @@ test("a group root is reconciled only when the directory itself is positively ab
 
   assert.equal(result.recovery.complete, false);
   assert.equal(result.recovery.reconciled, 1, "only the positively absent directory is collected work");
-  assert.deepEqual(result.associations.groupRoots, [unreadable, obscured],
+  assert.deepEqual(result.associations.groupRoots, requiredRoots,
     "an existing directory with a missing or unusable manifest, and a symlinked root, stay required");
-  assert.deepEqual(result.recovery.reasons.map((reason) => reason.code), ["group-unavailable", "group-unavailable"]);
+  assert.deepEqual(result.recovery.reasons.map((reason) => reason.code), requiredRoots.map(() => "group-unavailable"));
   assert.match(result.recovery.reasons[0]!.detail, /Unexpected token/);
 }));
 
-test("an absent directory is never reported as a failed read", async () => await withTemp(async (root) => {
+test("an absent directory is never reported as a failed read", async (t) => await withTemp(async (root) => {
+  const canSymlink = canCreateTestSymlink(t, "file");
   const missing = join(root, "wave-nothing");
   const existing = await mkdtemp(join(root, "wave-existing-"));
   const dangling = join(root, "wave-dangling");
   const blocker = join(root, "a-file");
-  await symlink(join(root, "nowhere"), dangling);
+  if (canSymlink) await symlink(join(root, "nowhere"), dangling);
   const notADirectory = join(blocker, "wave-child");
   await writeFile(blocker, "not a directory", "utf8");
 
   assert.equal(await isExecutionPathPositivelyAbsent(missing), true);
   assert.equal(await isExecutionPathPositivelyAbsent(existing), false);
-  assert.equal(await isExecutionPathPositivelyAbsent(dangling), false, "a symlink leaf is an existing entry");
+  if (canSymlink) {
+    assert.equal(await isExecutionPathPositivelyAbsent(dangling), false, "a symlink leaf is an existing entry");
+  }
   assert.equal(await isExecutionPathPositivelyAbsent(notADirectory), false, "ENOTDIR is never evidence of absence");
   assert.equal(await isExecutionPathPositivelyAbsent(""), false);
   assert.equal(await isExecutionPathPositivelyAbsent(undefined), false);
@@ -494,13 +504,16 @@ test("a walk failure no reference can show still keeps the record closed", async
   assert.match(unproven.recovery.reasons[0]!.detail, /checkpoint is not verified/);
 }));
 
-test("an unresolved symlink ancestor is a path-obscured reference, while a reclaimed parent still reconciles", async () => await withTemp(async (root) => {
+test("an unresolved symlink ancestor is a path-obscured reference, while a reclaimed parent still reconciles", async (t) => await withTemp(async (root) => {
+  const canSymlink = canCreateTestSymlink(t, "file");
   // A recorded wave below a symlink whose target (an unavailable mount) is gone.
   const mountLink = join(root, "scratch-mount");
-  await symlink(join(root, "gone-mount"), mountLink);
   const obscured = join(mountLink, "wave-recorded");
-  assert.equal(await isExecutionPathPositivelyAbsent(obscured), false,
-    "a leaf ENOENT below a dangling symlink ancestor says nothing about collection");
+  if (canSymlink) {
+    await symlink(join(root, "gone-mount"), mountLink);
+    assert.equal(await isExecutionPathPositivelyAbsent(obscured), false,
+      "a leaf ENOENT below a dangling symlink ancestor says nothing about collection");
+  }
 
   // A genuinely reclaimed parent directory: the parent is gone, its parent is a
   // real directory, so the recorded child is positively absent.
@@ -511,15 +524,17 @@ test("an unresolved symlink ancestor is a path-obscured reference, while a recla
   assert.equal(await isExecutionPathPositivelyAbsent(reclaimedWave), true);
 
   // The same distinction reaches the classification.
-  const obscuredResult = await reconcileExecutionRestore(
-    snapshot({ waveRoots: [obscured] }),
-    snapshot(),
-    EMPTY_NO_EVIDENCE,
-    NO_LIVE,
-  );
-  assert.equal(obscuredResult.recovery.reconciled, 0);
-  assert.deepEqual(obscuredResult.recovery.reasons.map((reason) => reason.code), ["wave-unclaimed"]);
-  assert.deepEqual(obscuredResult.associations.waveRoots, [obscured]);
+  if (canSymlink) {
+    const obscuredResult = await reconcileExecutionRestore(
+      snapshot({ waveRoots: [obscured] }),
+      snapshot(),
+      EMPTY_NO_EVIDENCE,
+      NO_LIVE,
+    );
+    assert.equal(obscuredResult.recovery.reconciled, 0);
+    assert.deepEqual(obscuredResult.recovery.reasons.map((reason) => reason.code), ["wave-unclaimed"]);
+    assert.deepEqual(obscuredResult.associations.waveRoots, [obscured]);
+  }
 
   const reclaimedResult = await reconcileExecutionRestore(
     snapshot({ waveRoots: [reclaimedWave] }),
@@ -533,21 +548,23 @@ test("an unresolved symlink ancestor is a path-obscured reference, while a recla
   // A REAL nearest parent reached through a higher redirected symlink: the
   // recorded wave may still exist under the link's current target, so the leaf
   // ENOENT is not evidence that cleanup collected it.
-  const target = join(root, "replacement");
-  await mkdir(join(target, "nested"), { recursive: true });
-  const alias = join(root, "scratch-alias");
-  await symlink(target, alias);
-  const redirected = join(alias, "nested", "wave-recorded");
-  assert.equal(await isExecutionPathPositivelyAbsent(redirected), false,
-    "a real nearest parent above a redirected symlink is still a path-obscured reference");
-  const redirectedResult = await reconcileExecutionRestore(
-    snapshot({ waveRoots: [redirected] }),
-    snapshot(),
-    EMPTY_NO_EVIDENCE,
-    NO_LIVE,
-  );
-  assert.equal(redirectedResult.recovery.reconciled, 0);
-  assert.deepEqual(redirectedResult.associations.waveRoots, [redirected]);
+  if (canSymlink) {
+    const target = join(root, "replacement");
+    await mkdir(join(target, "nested"), { recursive: true });
+    const alias = join(root, "scratch-alias");
+    await symlink(target, alias);
+    const redirected = join(alias, "nested", "wave-recorded");
+    assert.equal(await isExecutionPathPositivelyAbsent(redirected), false,
+      "a real nearest parent above a redirected symlink is still a path-obscured reference");
+    const redirectedResult = await reconcileExecutionRestore(
+      snapshot({ waveRoots: [redirected] }),
+      snapshot(),
+      EMPTY_NO_EVIDENCE,
+      NO_LIVE,
+    );
+    assert.equal(redirectedResult.recovery.reconciled, 0);
+    assert.deepEqual(redirectedResult.associations.waveRoots, [redirected]);
+  }
 
   // Positive control: the same shape with a real directory chain reconciles.
   const realNested = join(root, "previous-temp", "nested");

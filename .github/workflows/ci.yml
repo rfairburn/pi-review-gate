@@ -1063,6 +1063,13 @@ jobs:
           --test-name-pattern="^listSavedSessions refuses a sessions root swapped for a symlink between listings$"
           --test-name-pattern="^resolveNativeSessionSdk refuses a public entry that escapes through an intermediate directory symlink$"
           --test-name-pattern="^scoped early-return catalogs remember their scope and never supersede the default domain$"
+          --test-name-pattern="^admitSavedSession refuses replaced, malformed-header, missing, symlinked, and outside-root rows$"
+          --test-name-pattern="^listSavedSessions refuses a project directory with an unsafe [.]jsonl entry before any SDK call and preserves its bytes$"
+          --test-name-pattern="^listSavedSessions retains at most MAX_CATALOG_ISSUES issues with an exact total for large faults$"
+          --test-name-pattern="^readSavedSessionHeader validates the bounded public SessionHeader and fails closed$"
+          --test-name-pattern="^resolveNativeSessionSdk stops at an invalid package boundary instead of crossing it$"
+          --test-name-pattern="^saved deletion validation requires current file identity but not workspace availability$"
+          --test-name-pattern="^fresh scoped catalogs keep every existing resume and deletion refusal$"
           dist-test/tests/session-host-saved-sessions.test.js
       # #833: the native hook lane's two admission-pressure cases run
       # natively on this Windows runner. Each holds eight one-shot
@@ -1249,6 +1256,8 @@ jobs:
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^wave-commits \u2014 mode changes are captured$"
           --test-name-pattern="^wave-commits \u2014 buildCandidateReviewPatch captures mode-only changes$"
+          --test-name-pattern="^wave-commits \u2014 symlink changes are captured$"
+          --test-name-pattern="^wave-commits \u2014 validates staged symlink blob, not worktree symlink$"
           dist-test/tests/wave-commits.test.js
       # #833: the source stages script.sh's executable bit with real
       # `git update-index --chmod=+x` after `git add` on Windows, and capture
@@ -1361,8 +1370,9 @@ jobs:
       - name: Windows canonical workspace directory-alias launch (Node 24)
         timeout-minutes: 3
         run: >-
-          node --test
+          node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^the workspace is absolute, existing, and canonical; a missing executable refuses with no substitution$"
+          --test-name-pattern="^a relative configured command resolves in the selected workspace, never the host process cwd$"
           dist-test/tests/session-host-native-cli-launch.test.js
       # #833: the absolute-source-path alias regression reaches its
       # disposable Git source through a workspace alias planted with the
@@ -1489,6 +1499,7 @@ jobs:
           --test-name-pattern="^ineligible requests are declined without running anything$"
           --test-name-pattern="^#682: ineligible macOS requests never run any probe$"
           --test-name-pattern="^#682: Darwin probe outcomes map to fixed declines; only exact supported evidence verifies$"
+          --test-name-pattern="^\x23682: a prepared macOS default Claude launch uses only the Darwin probe, on the exact resolved file and its own identity$"
           dist-test/tests/session-host-native-claude-version-probe.test.js
       # #833: the transformed/marker external-address refusal case runs
       # natively. The observed files input keeps the literal LF
@@ -1646,11 +1657,12 @@ jobs:
       - name: Controller force-merge persistence after landing (native)
         timeout-minutes: 5
         run: >-
-          node --test
+          node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^force-merge save failure after landing preserves the landed outcome$"
           --test-name-pattern="^force-merge publish and wake failures after landing are recorded durably$"
           --test-name-pattern="^settled tasks move to bounded archives and restore through stable task handles$"
           --test-name-pattern="^routine saves write only the manifest and changed archives, reusing settled archives$"
+          --test-name-pattern="^\x23780 wave-root cleanup treats only positive absence as settled, never an existing or unreadable entry$"
           dist-test/tests/background-controller-persistence.test.js
       - name: Fresh execute dispatch after cloning into the workspace (native)
         # Use real Git for Windows, whose top-level spelling differs from Node's.
@@ -1894,12 +1906,15 @@ jobs:
         # cases stay in the Linux suite, so the name filters are required.
         timeout-minutes: 8
         run: >-
-          node --test
+          node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="bounded setup subprocesses preserve exit outcomes and terminate expired groups"
           --test-name-pattern="bounded process diagnostics separate stdout from stderr under one shared capture ceiling"
           --test-name-pattern="an admitted stream read error settles as a bounded failure without inventing cleanup"
           --test-name-pattern="a synthetic stream read error is never admitted as a successful build"
           --test-name-pattern="a readable Node CLI entry is probed through the admitted Node and rejected fail-closed otherwise"
+          --test-name-pattern="^source staging rejects symlink aliases and retains its partial stage$"
+          --test-name-pattern="^an unsupported global install falls through to PATH discovery$"
+          --test-name-pattern="^an in-package bin symlink that resolves outside is never executed$"
           dist-test/tests/session-host-launcher.test.js
       # #833: nineteen session-host launch fixtures run natively in this
       # one filtered invocation. Ten resolveNativePi cases run their real
@@ -2199,7 +2214,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/test-scratch.cjs -- node --test --test-name-pattern="^wave-worker runs one executor turn and normalizes to candidate$" dist-test/tests/wave-worker.test.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node scripts/test-scratch.cjs -- node --test --test-name-pattern="^the durable exclusive publisher stages the complete record before the final release name exists$" dist-test/tests/session-host-native-resume-worker-release.test.js
+          node scripts/test-scratch.cjs -- node --test --test-name-pattern="^the durable exclusive publisher stages the complete record before the final release name exists$" --test-name-pattern="^release publication refuses a symlinked final name instead of following or adopting it$" dist-test/tests/session-host-native-resume-worker-release.test.js
       # #833: the three GitRead cases that assert committed pathnames a
       # native Windows worktree cannot create: the two inventory cases
       # with a literal tab in the pathname, and the search case whose
@@ -2251,6 +2266,8 @@ jobs:
           --test-name-pattern="^the source repository is never written, even with tracing and fsmonitor$"
           --test-name-pattern="^an attribute change between Git probes cannot authorize conversion$"
           --test-name-pattern="^closing during the first scratch initialization spawns nothing after$"
+          --test-name-pattern="^incomplete index and attribute evidence declines in every direction that needs it$"
+          --test-name-pattern="^an unreadable rule file outside the installed rule\x27s subtree stays out of it$"
           dist-test/tests/landing-eol-batch.test.js
       # #833: the worktree registration fixture compares the exact path fields
       # real Git for Windows records in the repository's shared worktree
@@ -2295,8 +2312,9 @@ jobs:
         # link case stay in the Linux full suite.
         timeout-minutes: 3
         run: >-
-          node --test
+          node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^symlinked roots and artifact directories grant no deletion authority$"
+          --test-name-pattern="^unverifiable sessions are refused with a reason and stay on disk$"
           dist-test/tests/native-session-refs.test.js
       - name: Background-count publication proofs and junctioned path contract (native)
         # Two native groups from one file. The path-contract case arms its
@@ -2317,11 +2335,13 @@ jobs:
         # the macOS job and its POSIX-only FIFO leg in the Linux full suite.
         timeout-minutes: 3
         run: >-
-          node --test
+          node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^the job fixture path contract refuses unsafe service directories before mutation$"
           --test-name-pattern="^the fixture publishes each lifecycle leaf only after its complete bytes land outside the record directory$"
           --test-name-pattern="^the preparation contract refuses every nested name inside the record directory, including \x27[.][.]\x27-prefixed names$"
           --test-name-pattern="^a throwing preparation seam removes only its own preparation and preserves its own error$"
+          --test-name-pattern="^publication refuses existing targets, keeps evidence intact, and only ever removes its own preparation$"
+          --test-name-pattern="^readiness leaf inspection fails closed on missing leaves, symlinks, growth, and malformed records$"
           dist-test/tests/session-host-native-background-counts.test.js
       - name: Review side-effect framing with a native temp-like path (native)
         # The side-effect framing case records a Bash redirect to a temp-like
@@ -2374,12 +2394,13 @@ jobs:
         # inside tree staging, before the next ancestor verification.
         timeout-minutes: 3
         run: >-
-          node --test
+          node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^candidate copy refuses a symlinked intermediate source ancestor above a real final directory$"
           --test-name-pattern="^candidate copy refuses a linked destination root or ancestor without following it$"
           --test-name-pattern="^candidate copy preserves regular bytes, Unicode names, and permissions$"
           --test-name-pattern="^candidate copy refuses to overwrite an existing destination leaf and preserves it$"
           --test-name-pattern="^candidate copy detects a replaced destination ancestor mid-copy and retains partial output$"
+          --test-name-pattern="^candidate copy refuses linked and special source entries and a linked source root$"
           dist-test/tests/session-host-native-candidate-copy.test.js
       # #833: two apply-patch cases are proven natively here. The mode
       # preservation case keeps its chmod(0600), pins the mode the host
@@ -2410,8 +2431,9 @@ jobs:
         # package and source smoke cases stay in the Linux full suite.
         timeout-minutes: 3
         run: >-
-          node --test
+          node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^removeOwnedScratch rejects non-directory and symlinked roots$"
+          --test-name-pattern="^removeOwnedScratch retains unknown, symlink, and FIFO descendants without traversal$"
           dist-test/tests/session-host-package.test.js
       # #833: four prepared-generation cases run natively. Three owning-chain
       # fixtures plant their aliases with the shared directory-link helper — a
@@ -2432,11 +2454,15 @@ jobs:
       - name: Windows prepared-generation owning-chain alias refusals (Node 24)
         timeout-minutes: 5
         run: >-
-          node --test
+          node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^a completed generation whose owning coordination is unavailable fails closed without installing$"
           --test-name-pattern="^an owning path aliased while the consumer waits is revalidated before leasing$"
           --test-name-pattern="^a symlinked managed state parent is refused instead of executing prepared code$"
           --test-name-pattern="^same-size rewrites, permission changes, replaced roots, and retargeted entries are detected$"
+          --test-name-pattern="^a source tree containing a symlink is refused instead of being fingerprinted$"
+          --test-name-pattern="^malformed, oversized, symlinked, or escaping markers are misses$"
+          --test-name-pattern="^DDGS readiness is marker-gated: validation runs only when the environment is missing or outdated$"
+          --test-name-pattern="^a real update installs and compiles in an isolated generation, never in the live checkout$"
           dist-test/tests/prepare-application.test.js
       # #833: the artifact-root escape refusal now plants its outside tree with
       # the shared directory-link helper — a real Windows junction here, where
@@ -2450,8 +2476,11 @@ jobs:
       - name: Windows subtask evidence artifact-root alias refusal (Node 24)
         timeout-minutes: 5
         run: >-
-          node --test
+          node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^controller: artifact root escaping the wave root is refused before any context read$"
+          --test-name-pattern="^confinement: symlinks and escaping artifact roots are refused$"
+          --test-name-pattern="^controller: operation[.]json context is confined, bounded, and ownership-validated$"
+          --test-name-pattern="^active correction: missing, invalid, foreign, or refused review records are explicit, never silent$"
           dist-test/tests/subtask-evidence.test.js
       # #833: three bundle-initialization cleanup fixtures run natively. The
       # two symlink substitutions now plant their absolute real-directory
@@ -2496,8 +2525,10 @@ jobs:
           TMP: ${{ runner.temp }}
         timeout-minutes: 3
         run: >-
-          node --test
+          node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^a displaced arm directory stops staging before creating a temporary record$"
+          --test-name-pattern="^Git tracked symlinks retain valid targets and reject lossy non-UTF-8 parent comparisons$"
+          --test-name-pattern="^raw frozen comparison selects changed files only; mode, symlink, missing and corrupt records fail closed$"
           dist-test/tests/review-checkpoint.test.js
       # #833: the browser download-save honest-refusal case now refuses the
       # host write through a real native Windows ACL: the freshly created
@@ -2545,6 +2576,7 @@ jobs:
         run: >-
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^scratch must be a marked real directory and evidence must stay inside it$"
+          --test-name-pattern="^evidence must be a new file directly under the scratch; an existing symlink is refused without touching its target$"
           dist-test/tests/managed-tool-mcp-smoke.test.js
       # #833: the native pi resolver's unreadable-entry case now refuses its
       # bounded head read through a real native Windows ACL: the freshly
@@ -2646,6 +2678,160 @@ jobs:
           --test-name-pattern="^CLI tool-stage failures publish their static stage code and never echo tool output$"
           --test-name-pattern="^CLI sign success publishes no annotation and still produces exactly the three public assets$"
           dist-test/tests/release-android.test.js
+      # #833: enforce the remaining real symlink cases natively on Windows
+      # through the scratch wrapper. Each selection repeats that file's required
+      # native-case patterns where the coverage contract needs them, preserving
+      # every old invocation and native case while the rest of each file stays
+      # in the Linux full suite.
+      - name: Windows application-command symlink parent anchoring (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^the base directory anchors Windows relative discovery without rewriting absolute spellings$"
+          --test-name-pattern="^anchoring keeps a \x27[.][.]\x27 that belongs to a symlinked directory for the filesystem$"
+          dist-test/tests/application-command.test.js
+      - name: Windows background-controller restore reconcile obscured leaf (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^an evicted modern archive with an obscured leaf keeps its wave and bundle references required$"
+          dist-test/tests/background-controller-restore-reconcile.test.js
+      - name: Windows execution restore reconciliation symlink cases (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^a group root is reconciled only when the directory itself is positively absent$"
+          --test-name-pattern="^an absent directory is never reported as a failed read$"
+          --test-name-pattern="^an unresolved symlink ancestor is a path-obscured reference, while a reclaimed parent still reconciles$"
+          dist-test/tests/execution-restore-reconciliation.test.js
+      - name: Windows Git checkpoint symlink capture and compare (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="native Windows Git checkpoint"
+          --test-name-pattern="^nested untracked capture refuses an outside parent before its first stat$"
+          --test-name-pattern="^nested untracked capture refuses a parent redirected outside after listing$"
+          --test-name-pattern="^nested untracked capture detects persistent parent swap even when leaf identity is unchanged$"
+          --test-name-pattern="^tracked and untracked symlink targets are captured exactly$"
+          --test-name-pattern="^clean nested untracked raw bytes and nested leaf symlinks still arm$"
+          --test-name-pattern="^compare exposes exact changed-untracked bytes, targets, and modes$"
+          --test-name-pattern="^compare exposes tracked mode-only changes and symlink retargets$"
+          --test-name-pattern="^compareGitCheckpoints preserves binary, mode, symlink, and trackedness transitions$"
+          --test-name-pattern="^symlink capture races fail closed and clean up the pin$"
+          --test-name-pattern="^load fails closed on missing, corrupted, mismatched, and foreign data without mutating anything$"
+          --test-name-pattern="^selective advancement replaces only selected paths and keeps unrelated changes reviewable$"
+          --test-name-pattern="^selective descriptor loads exact selected binary and symlink state after HEAD movement and GC$"
+          dist-test/tests/git-checkpoint.test.js
+      - name: Windows persistent launcher symlink refusals (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^persistent launcher uses the compatibility fallback config and forwards arguments$"
+          --test-name-pattern="^persistent launcher honors the PI_REVIEW_GATE_DISABLED kill switch$"
+          --test-name-pattern="^persistent launcher clears an inherited scheduler flag and honors --scheduler$"
+          --test-name-pattern="^persistent launcher exports the wrapper codemode default without rewriting tool arguments$"
+          --test-name-pattern="^persistent launcher management passthrough \(including native pi mcp\) skips setup and never sets the codemode flag$"
+          --test-name-pattern="^persistent launcher refreshes stale installed orchestrator and completion skills$"
+          --test-name-pattern="^persistent launcher preserves unrelated custom skills under ~/.agents/skills$"
+          --test-name-pattern="^persistent launcher migrates proven pre-#151 generic skill copies and preserves modified or unrelated files \(#151\)$"
+          --test-name-pattern="^persistent launcher preserves customized generic copies that normalize to shipped content and keeps recovery.md for a customized orchestrator \(#154\)$"
+          --test-name-pattern="^persistent launcher removes recovery.md together with a proven generic orchestrator SKILL.md \(#154\)$"
+          --test-name-pattern="^persistent launcher never deletes through a symlinked legacy skill path \(#151\)$"
+          --test-name-pattern="^persistent launcher first launch creates a private zero-model default config in the Pi agent directory$"
+          --test-name-pattern="^persistent launcher subsequent launch preserves an existing default config$"
+          --test-name-pattern="^persistent launcher keeps fallback discovery and does not initialize when a fallback exists$"
+          --test-name-pattern="^persistent launcher prefers the default config over the compatibility fallback$"
+          --test-name-pattern="^the removed ~/.config/pi/review-gate.json location is never discovered or initialized$"
+          --test-name-pattern="^persistent launcher honors PI_CODING_AGENT_DIR with native tilde semantics$"
+          --test-name-pattern="^persistent launcher never replaces a malformed existing config$"
+          --test-name-pattern="^first-launch default config validates under normalization with zero reviewers and workers$"
+          --test-name-pattern="^first-launch default config stays usable for settings persistence$"
+          --test-name-pattern="^persistent launcher fails closed when the agent directory is not writable$"
+          --test-name-pattern="^persistent launcher fails closed over an existing invalid path at the default location$"
+          --test-name-pattern="^config initialization preserves directories created by another process$"
+          --test-name-pattern="^a directory at a shipped-skill destination fails closed before pi starts$"
+          --test-name-pattern="^persistent launcher fails closed over an invalid default config even when the fallback is valid$"
+          --test-name-pattern="^persistent launcher fails closed over a dangling default config symlink even when the fallback is valid$"
+          --test-name-pattern="^persistent launcher fails closed over an invalid fallback and never initializes a competing default$"
+          dist-test/tests/launcher.test.js
+      - name: Windows session-host appearance settings symlink refusal (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^malformed, oversized, schema-invalid, and unsafe appearance files refuse without touching the file$"
+          dist-test/tests/session-host-appearance-settings.test.js
+      - name: Windows session-host launch symlink cases (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^prepareNativeLaunch follows the native symlink policy: leaf links replaced, external targets untouched$"
+          --test-name-pattern="^prepareNativeLaunch republishes a symlink leaf whose target is byte-identical to the shipped content$"
+          --test-name-pattern="^prepareNativeLaunch admits a regular-target config symlink$"
+          --test-name-pattern="^launch revalidates the saved file before spawn: replacement, deletion, and identity change refuse$"
+          --test-name-pattern="^owned fixture cleanup removes an owned symlink without touching its external target$"
+          dist-test/tests/session-host-launch.test.js
+      - name: Windows session-host Codex RPC workspace title (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^correlates responses, and drops late or unknown ids without adopting them$"
+          --test-name-pattern="^builds only the allowlisted read-only census requests$"
+          --test-name-pattern="^never answers a server request: zero reply bytes for approvals and questions$"
+          --test-name-pattern="^a server request cannot be laundered into the pending request map$"
+          --test-name-pattern="^reassembles a large fragmented response across TCP segments$"
+          --test-name-pattern="^caps an oversize message with a closed code and no retained content$"
+          --test-name-pattern="^times out a request that never answers and leaks nothing$"
+          --test-name-pattern="^an upgraded peer that never answers initialize is bounded and leaves no socket$"
+          --test-name-pattern="^an initialize rejection closes the socket instead of abandoning it$"
+          --test-name-pattern="^a refused request surfaces only a closed code, never the server\x27s text$"
+          --test-name-pattern="^malformed frames are one protocol anomaly, not a stream of failures$"
+          --test-name-pattern="^close\(\) rejects pending requests, stops callbacks, and is idempotent$"
+          --test-name-pattern="^an unexpected disconnect reports one closed code$"
+          --test-name-pattern="^the workspace comparison matches only the same existing directory and never scans$"
+          --test-name-pattern="^readThreadInWorkspace keeps the exact title on the same read-only thread/read$"
+          dist-test/tests/session-host-native-codex-rpc.test.js
+      - name: Windows session-host saved-provider display strings (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^a window carries the owner\x27s exact native Saved display strings and nothing else$"
+          dist-test/tests/session-host-network-native-saved-provider.test.js
+      - name: Windows session-host persisted review-gate snapshot links (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^kill switch and missing/unreadable configs fail closed without falling back$"
+          dist-test/tests/session-host-persisted-review-gate-snapshot.test.js
+      - name: Windows session-host profile unusable config symlinks (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^present-but-unusable optional config entries fail closed; truly absent stays fine$"
+          dist-test/tests/session-host-profiles.test.js
+      - name: Windows session-host review settings catalog symlink refusal (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^saved provider catalog: symlinked or oversized files are refused before any read; static choices stay$"
+          dist-test/tests/session-host-review-settings-catalog.test.js
+      - name: Windows session-host saved-main parent control links (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^an absent, empty, malformed, oversized, linked, or stale request is never treated as a release$"
+          dist-test/tests/session-host-saved-main-parent-control.test.js
+      - name: Windows wave-landing recovery symlink cases (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^wave-landing recovery \u2014 death after replacement install recovers all cases$"
+          --test-name-pattern="^wave-landing recovery \u2014 symlink recovery$"
+          dist-test/tests/wave-landing-recovery.test.js
+      - name: Windows wave-landing symlink cases (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="native Windows wave"
+          --test-name-pattern="^wave-landing \u2014 symlink action$"
+          --test-name-pattern="^wave-landing execute \u2014 escaping symlink is rejected at candidate normalization$"
+          --test-name-pattern="^wave-landing \u2014 symlinked ancestor directory causes conflict$"
+          --test-name-pattern="^wave-landing \u2014 external symlink file compared by raw target, not resolved path$"
+          --test-name-pattern="^wave-landing execute \u2014 symlink fidelity$"
+          dist-test/tests/wave-landing.test.js
+      - name: Windows wave-repository symlink capture cases (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="native Windows wave"
+          --test-name-pattern="^capture \u2014 the capture record keeps the plain-writeFile default mode under the process umask$"
+          --test-name-pattern="^discoverWaveSource \u2014 committed repo$"
+          --test-name-pattern="^capture \u2014 symlink mode and target are preserved$"
+          --test-name-pattern="^capture \u2014 safe in-root relative symlinks continue to work$"
+          dist-test/tests/wave-repository.test.js
   windows-session-host:
     # Read-only caller of the native Windows session-host alpha matrix, so the
     # nine real verification legs (three Verify floors, the full suite, the two

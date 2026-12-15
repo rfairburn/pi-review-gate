@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import test from "node:test";
 import { resolveApplicationCommand } from "../src/application-command";
 import { applicationCommandAvailable } from "../src/settings/validation";
+import { recordRealFilesystemSpellings } from "./helpers/real-fs-spelling-recorder";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 /**
  * The single shared application-command resolver (issue #277) behind both the
@@ -126,34 +128,116 @@ test("a supplied base directory anchors relative discovery to the run directory"
   });
 });
 
-test("anchoring keeps a '..' that belongs to a symlinked directory for the filesystem", async () => {
+test("anchoring keeps a '..' that belongs to a symlinked directory for the filesystem", async (t) => {
+  if (!canCreateTestSymlink(t, "dir")) return;
   await fixture(async (directory) => {
     // workspace/link -> other/subdir, and only `other/` carries a wrapper.
-    // `spawn("./link/../wrapper", { cwd: workspace })` therefore reads
-    // other/wrapper, because that `..` is subdir's parent, not workspace's.
+    // On POSIX, `spawn("./link/../wrapper", { cwd: workspace })` therefore
+    // reads other/wrapper, because that `..` is subdir's parent, not
+    // workspace's. Win32 instead collapses `link/..` lexically to the
+    // workspace before following any link (see the win32 branch below), so
+    // each host branch states that host's genuine traversal semantics.
     const other = join(directory, "other");
     await mkdir(join(other, "subdir"), { recursive: true });
     await executable(join(other, "wrapper"));
     const workspace = join(directory, "workspace");
     await mkdir(workspace);
-    await symlink(join(other, "subdir"), join(workspace, "link"));
-    assert.equal(await selected("./link/../wrapper", {}, "linux", workspace), join(other, "wrapper"),
-      "a lexical collapse would look for workspace/wrapper instead of the file the spawn runs");
-    // The same spelling resolves exactly as before with no base supplied.
-    assert.equal(await resolveApplicationCommand("./link/../wrapper", {}, "linux"), undefined);
-    // PATH construction preserves the symlink-dependent parent too. The decoy
-    // below would be selected if the relative PATH entry were joined (and its
-    // `..` collapsed) before the base was applied.
-    await executable(join(workspace, "wrapper"));
-    assert.equal(await selected("wrapper", { PATH: "link/.." }, "linux", workspace), join(other, "wrapper"));
-    // Without a base the historical joined construction stays in force.
-    assert.equal(await resolveApplicationCommand("wrapper", { PATH: "link/.." }, "linux"), undefined);
-    // A relative PATH entry is prefixed the same component-preserving way, and a
-    // base with a trailing separator still contributes exactly one separator.
-    await mkdir(join(workspace, "bin"));
-    await executable(join(workspace, "bin", "claude"));
-    assert.equal(await selected("claude", { PATH: "bin" }, "linux", workspace), join(workspace, "bin", "claude"));
-    assert.equal(await selected("claude", { PATH: "bin" }, "linux", `${workspace}/`), join(workspace, "bin", "claude"));
+    // The link target is an existing directory, so the link is created with
+    // the explicit real-symlink "dir" type (never a junction). Node ignores
+    // the type on POSIX. On Windows the type makes the link itself resolvable;
+    // the host-dependent branch below then asserts that host's genuine
+    // traversal semantics rather than one platform's claim on another.
+    await symlink(join(other, "subdir"), join(workspace, "link"), "dir");
+    // Real symlink identity, and resolution through the link to a unique
+    // target inside subdir: this exact file exists only in the link's target.
+    await writeFile(join(other, "subdir", "unique-target-inside-subdir"), "the one file inside the link's target directory\n");
+    assert.ok((await lstat(join(workspace, "link"))).isSymbolicLink(), "the planted entry is a real symbolic link");
+    assert.equal(await realpath(join(workspace, "link")), await realpath(join(other, "subdir")),
+      "the link resolves through itself to the exact target directory");
+    assert.equal(await readFile(join(workspace, "link", "unique-target-inside-subdir"), "utf8"),
+      "the one file inside the link's target directory\n",
+      "resolution through the link lands on the unique target inside subdir");
+    // Every candidate spelling handed to the real filesystem during the
+    // resolutions below is recorded by a call-through that forwards to the
+    // real fs.stat and fs.access unmodified and is restored in the finally.
+    const observed = recordRealFilesystemSpellings();
+    try {
+      if (process.platform === "win32") {
+        // Win32 path resolution collapses `link/..` lexically — to the link's
+        // own parent, the selected workspace — BEFORE it follows any link, so
+        // the uncleaned spelling below lands inside the workspace itself. A
+        // decoy with its own content waits exactly there; the same-named file
+        // that only link-following traversal would reach is a distinct file.
+        const decoy = join(workspace, "wrapper");
+        await writeFile(decoy, "workspace lexical-parent decoy\n");
+        await chmod(decoy, 0o755);
+        assert.notEqual(await readFile(join(other, "wrapper"), "utf8"), "workspace lexical-parent decoy\n",
+          "the decoy is a distinct file: content read through the spelling can name only one of them");
+        // prefixBase's exact joining: the workspace base, one host separator,
+        // and the command spelling preserved UNCLEANED.
+        const spell = `${workspace}\\./link/../wrapper`;
+        assert.equal(await resolveApplicationCommand("./link/../wrapper", {}, "win32", workspace), spell,
+          "the resolver hands the real fs the exact uncollapsed spelling, and that spelling genuinely resolves — via Win32's lexical parent of the link — to the selected workspace, never to other/wrapper");
+        assert.deepEqual(observed.statPaths.filter((path) => path === spell), [spell],
+          "the real fs.stat received exactly this UNCLEANED spelling once");
+        assert.deepEqual(observed.accessPaths.filter((path) => path === spell), [spell],
+          "the real fs X_OK check received exactly this UNCLEANED spelling once");
+        assert.equal(await readFile(spell, "utf8"), "workspace lexical-parent decoy\n",
+          "the file the real filesystem opens under that spelling is the workspace decoy, not the same-named file reached through the link");
+        // The same spelling with no base supplied stays a miss relative to the
+        // host process cwd on this host too.
+        assert.equal(await resolveApplicationCommand("./link/../wrapper", {}, "win32"), undefined,
+          "with no base the spelling resolves where the calling process is, and nothing is there");
+        // PATH construction keeps every component the same way on this host:
+        // the `link/..` entry is anchored to the workspace with its `..`
+        // intact, and the workspace decoy is what the search lands on.
+        await writeFile(join(workspace, "wrapper.cmd"), "workspace lexical-parent decoy for PATH\n");
+        await chmod(join(workspace, "wrapper.cmd"), 0o755);
+        await writeFile(join(other, "wrapper.cmd"), "reachable only by following the link\n");
+        await chmod(join(other, "wrapper.cmd"), 0o755);
+        const pathSpell = `${workspace}\\link/..\\wrapper.cmd`;
+        assert.equal(await resolveApplicationCommand("wrapper.cmd", { PATH: "link/..", PATHEXT: ".CMD" }, "win32", workspace), pathSpell,
+          "the anchored PATH candidate keeps link/.. uncollapsed and lands on the workspace decoy");
+        assert.deepEqual(observed.statPaths.filter((path) => path === pathSpell), [pathSpell],
+          "the real fs.stat received exactly this uncollapsed PATH spelling once");
+        assert.deepEqual(observed.accessPaths.filter((path) => path === pathSpell), [pathSpell],
+          "the real fs X_OK check received exactly this uncollapsed PATH spelling once");
+        assert.equal(await readFile(pathSpell, "utf8"), "workspace lexical-parent decoy for PATH\n",
+          "the PATH search genuinely read the workspace decoy, not the file beside the link target");
+      } else {
+        // POSIX: the filesystem follows the link before applying `..`, so the
+        // uncleaned spelling below reads other/wrapper.
+        const posixSpell = `${workspace}/./link/../wrapper`;
+        assert.equal(await selected("./link/../wrapper", {}, "linux", workspace), join(other, "wrapper"),
+          "a lexical collapse would look for workspace/wrapper instead of the file the spawn runs");
+        assert.deepEqual(observed.statPaths.filter((path) => path === posixSpell), [posixSpell],
+          "the real fs.stat received exactly this UNCLEANED spelling once");
+        assert.deepEqual(observed.accessPaths.filter((path) => path === posixSpell), [posixSpell],
+          "the real fs X_OK check received exactly this UNCLEANED spelling once");
+        // The same spelling resolves exactly as before with no base supplied.
+        assert.equal(await resolveApplicationCommand("./link/../wrapper", {}, "linux"), undefined);
+        // PATH construction preserves the symlink-dependent parent too. The decoy
+        // below would be selected if the relative PATH entry were joined (and its
+        // `..` collapsed) before the base was applied.
+        await executable(join(workspace, "wrapper"));
+        const posixPathSpell = `${workspace}/link/../wrapper`;
+        assert.equal(await selected("wrapper", { PATH: "link/.." }, "linux", workspace), join(other, "wrapper"));
+        assert.deepEqual(observed.statPaths.filter((path) => path === posixPathSpell), [posixPathSpell],
+          "the real fs.stat received exactly this uncollapsed PATH spelling once");
+        assert.deepEqual(observed.accessPaths.filter((path) => path === posixPathSpell), [posixPathSpell],
+          "the real fs X_OK check received exactly this uncollapsed PATH spelling once");
+      }
+      // Without a base the historical joined construction stays in force.
+      assert.equal(await resolveApplicationCommand("wrapper", { PATH: "link/.." }, "linux"), undefined);
+      // A relative PATH entry is prefixed the same component-preserving way, and a
+      // base with a trailing separator still contributes exactly one separator.
+      await mkdir(join(workspace, "bin"));
+      await executable(join(workspace, "bin", "claude"));
+      assert.equal(await selected("claude", { PATH: "bin" }, "linux", workspace), join(workspace, "bin", "claude"));
+      assert.equal(await selected("claude", { PATH: "bin" }, "linux", `${workspace}/`), join(workspace, "bin", "claude"));
+    } finally {
+      observed.restore();
+    }
   });
 });
 

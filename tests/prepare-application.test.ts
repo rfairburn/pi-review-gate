@@ -28,6 +28,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { PRESERVE_FIXTURE_FILES, createOwnedFixtureRoot, disposeOwnedFixtures, waitForProcessClose, type OwnedFixtureRoot } from "./helpers/owned-fixture-root";
 import { plantDirectoryLinkSync } from "./helpers/directory-link";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 import {
   chmodSync,
   cpSync,
@@ -716,7 +717,8 @@ test("touch-only and irrelevant changes never force preparation", async () => {
   assert.equal(identity.directories.some((directory) => directory.path.includes("infra")), false);
 });
 
-test("a source tree containing a symlink is refused instead of being fingerprinted", () => {
+test("a source tree containing a symlink is refused instead of being fingerprinted", (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const fixture = makeSourcePackage("dev-symlink");
   symlinkSync(join(fixture.root, "src", "index.ts"), join(fixture.root, "src", "alias.ts"));
   assert.throws(() => prepare.computeInputIdentity(fixture.root), /symlink/u);
@@ -752,7 +754,7 @@ test("packaged installs compare the full exact prerelease version and never comp
   assert.equal((await run()).mode, "current");
 });
 
-test("malformed, oversized, symlinked, or escaping markers are misses", async () => {
+test("malformed, oversized, symlinked, or escaping markers are misses", async (t) => {
   const fixture = makeSourcePackage("marker-shapes");
   const first = await prepareWith(fixture);
   const stateRoot = prepare.applicationStateRoot(fixture.agentDir);
@@ -795,6 +797,7 @@ test("malformed, oversized, symlinked, or escaping markers are misses", async ()
   assert.equal(prepare.applicationStatus({ packageRoot: fixture.root, agentDir: fixture.agentDir }).current, false, "a missing compiled output must be a miss");
 
   // A symlinked marker is never followed.
+  if (!canCreateTestSymlink(t, "file")) return;
   rmSync(marker);
   const target = join(stateRoot, "marker-target.json");
   writeFileSync(target, JSON.stringify(valid), "utf8");
@@ -899,7 +902,7 @@ test("a live consumer's lease protects its prepared generation from update clean
   assert.equal(existsSync(leasedRoot), false, "an unleased generation is reclaimed by the next preparation");
 });
 
-test("DDGS readiness is marker-gated: validation runs only when the environment is missing or outdated", async () => {
+test("DDGS readiness is marker-gated: validation runs only when the environment is missing or outdated", async (t) => {
   const root = makeFixture("ddgs-marker");
   const agentDir = join(root, "agent");
   const homeDir = join(root, "home");
@@ -952,6 +955,7 @@ test("DDGS readiness is marker-gated: validation runs only when the environment 
   assert.equal(provisions, 4);
 
   // A provisioned interpreter may legitimately be a virtual-environment symlink.
+  if (!canCreateTestSymlink(t, "file")) return;
   const linkVenv = join(root, "link-venv");
   mkdirSync(join(linkVenv, "bin"), { recursive: true });
   const base = join(root, "base-python");
@@ -1064,7 +1068,9 @@ test("the shared CLI reports prepared state, then current state, with zero child
   assert.equal(existsSync(npmRecord), false, "a current start must not invoke npm");
 });
 
-test("a real update installs and compiles in an isolated generation, never in the live checkout", () => {
+test("a real update installs and compiles in an isolated generation, never in the live checkout", (t) => {
+  // The fake npm installation exposes its CLI through a real file symlink.
+  if (!canCreateTestSymlink(t, "file")) return;
   const owned = makeOwnedFixture("cli-source-update");
   const root = owned.root;
   const homeDir = join(root, "home");

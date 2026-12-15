@@ -12,6 +12,7 @@ import {
   type SubtaskEvidenceEntryView,
 } from "../src/execution/subtask-evidence";
 import { plantDirectoryLink } from "./helpers/directory-link";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 let root: string;
 
@@ -578,22 +579,24 @@ test("deep read: bounded chunks with honest continuation for large records", asy
   assert.ok((found.matchSummary?.totalMatches ?? 0) >= 1);
 });
 
-test("confinement: symlinks and escaping artifact roots are refused", async () => {
-  const outside = join(root, "outside-secret");
-  await mkdir(outside, { recursive: true });
-  await writeFile(join(outside, "leak.jsonl"), jsonlLines({ type: "session", version: 3, id: "evil", timestamp: "2025-06-01T10:00:00.000Z", cwd: "/tmp/x" }));
-
+test("confinement: symlinks and escaping artifact roots are refused", async (t) => {
   const { waveRoot, artifactDir } = await makeTaskArtifacts("pi-symlink");
-  // A recorded reference that resolves to a symlink is refused without being read.
-  const sessionPath = nativeSessionFile("pi-symlink", "evil");
-  await recordPiSession(artifactDir, sessionPath, SESSION_ID);
-  await symlink(join(outside, "leak.jsonl"), sessionPath);
-  const bundle = await buildSubtaskEvidence({ taskId: "task-1", waveRoot, artifactDir });
-  assert.equal(bundle.snapshot.sources.filter((source) => source.sourceId.startsWith("session:")).length, 0, "symlinked session files must not be read");
-  assert.ok(
-    bundle.snapshot.unavailable.some((item) => item.reason === "non_regular_file" || item.reason === "path_escape"),
-    "the refusal must be explicit",
-  );
+  if (canCreateTestSymlink(t, "file")) {
+    const outside = join(root, "outside-secret");
+    await mkdir(outside, { recursive: true });
+    await writeFile(join(outside, "leak.jsonl"), jsonlLines({ type: "session", version: 3, id: "evil", timestamp: "2025-06-01T10:00:00.000Z", cwd: "/tmp/x" }));
+
+    // A recorded reference that resolves to a symlink is refused without being read.
+    const sessionPath = nativeSessionFile("pi-symlink", "evil");
+    await recordPiSession(artifactDir, sessionPath, SESSION_ID);
+    await symlink(join(outside, "leak.jsonl"), sessionPath);
+    const bundle = await buildSubtaskEvidence({ taskId: "task-1", waveRoot, artifactDir });
+    assert.equal(bundle.snapshot.sources.filter((source) => source.sourceId.startsWith("session:")).length, 0, "symlinked session files must not be read");
+    assert.ok(
+      bundle.snapshot.unavailable.some((item) => item.reason === "non_regular_file" || item.reason === "path_escape"),
+      "the refusal must be explicit",
+    );
+  }
 
   // An artifact directory outside the wave root fails closed.
   const rogue = join(root, "rogue-artifacts");
@@ -1159,7 +1162,8 @@ test("shared raw retention budget is enforced across multiple sources before ass
   );
 });
 
-test("controller: operation.json context is confined, bounded, and ownership-validated", async () => {
+test("controller: operation.json context is confined, bounded, and ownership-validated", async (t) => {
+  const canCreateFileSymlink = canCreateTestSymlink(t, "file");
   const base = join(root, "opctx");
   const sourceRoot = join(base, "source");
   await mkdir(sourceRoot, { recursive: true });
@@ -1188,9 +1192,11 @@ test("controller: operation.json context is confined, bounded, and ownership-val
   // t-ok: a valid, owned operation record.
   await writeFile(join(artifactDirs.get("t-ok")!, "operation.json"), JSON.stringify(validRecord("t-ok", artifactDirs.get("t-ok")!)));
   // t-sym: operation.json is a symlink to a record outside the artifact dir.
-  const outside = join(base, "outside-operation.json");
-  await writeFile(outside, JSON.stringify(validRecord("t-sym", artifactDirs.get("t-sym")!)));
-  await symlink(outside, join(artifactDirs.get("t-sym")!, "operation.json"));
+  if (canCreateFileSymlink) {
+    const outside = join(base, "outside-operation.json");
+    await writeFile(outside, JSON.stringify(validRecord("t-sym", artifactDirs.get("t-sym")!)));
+    await symlink(outside, join(artifactDirs.get("t-sym")!, "operation.json"));
+  }
   // t-big: a structurally valid record far beyond the bounded context size.
   const big = validRecord("t-big", artifactDirs.get("t-big")!);
   (big as { instructions: unknown[] }).instructions = [{ instructionId: "pad", sequence: 1, action: "steer" as const, text: "x".repeat(1_600_000), status: "acknowledged" as const, createdAt: now }];
@@ -1242,11 +1248,13 @@ workerResources: { "default": { selection: { source: "pi", model: "model-x" }, m
     assert.equal(ok.context?.assignment?.history.length, 1, "valid operation record must inform the context");
 
     // Symlinked record is refused and reported; never used.
-    const sym = await inspectEvidence("t-sym");
-    const symNote = sym.snapshot.unavailable.find((item) => item.source === "operation.json");
-    assert.ok(symNote, "symlinked operation.json must produce an explicit unavailable note");
-    assert.ok(["non_regular_file", "path_escape"].includes(symNote!.reason), `unexpected refusal reason: ${symNote?.reason}`);
-    assert.equal(sym.context?.assignment, undefined, "refused record must not inform the context");
+    if (canCreateFileSymlink) {
+      const sym = await inspectEvidence("t-sym");
+      const symNote = sym.snapshot.unavailable.find((item) => item.source === "operation.json");
+      assert.ok(symNote, "symlinked operation.json must produce an explicit unavailable note");
+      assert.ok(["non_regular_file", "path_escape"].includes(symNote!.reason), `unexpected refusal reason: ${symNote?.reason}`);
+      assert.equal(sym.context?.assignment, undefined, "refused record must not inform the context");
+    }
 
     // Oversized record is bounded and reported; never parsed unbounded.
     const bigRead = await inspectEvidence("t-big");
@@ -1717,7 +1725,7 @@ summary: "gate: 1 pass",
   assert.ok(!bundle.snapshot.unavailable.some((item) => item.reason === "review_unavailable"));
 });
 
-test("active correction: missing, invalid, foreign, or refused review records are explicit, never silent", async () => {
+test("active correction: missing, invalid, foreign, or refused review records are explicit, never silent", async (t) => {
   // (a) No completed review evidence at all: an explicit review-specific note.
   const none = await makeTaskArtifacts("review-none");
   const bundleNone = await buildSubtaskEvidence({ taskId: "task-1", waveRoot: none.waveRoot, artifactDir: none.artifactDir });
@@ -1746,16 +1754,18 @@ test("active correction: missing, invalid, foreign, or refused review records ar
   assert.match(noteInvalid!.detail, /not valid JSON/);
 
   // (d) A symlinked record is refused by confinement and reported.
-  const symlinked = await makeTaskArtifacts("review-symlink");
-  const outside = join(root, "outside-review-record.json");
-  await writeFile(outside, `${JSON.stringify(reviewCycleFixture(), null, 2)}\n`, "utf8");
-  await mkdir(join(symlinked.artifactDir, "reviews", "wave-1"), { recursive: true });
-  await symlink(outside, join(symlinked.artifactDir, "reviews", "wave-1", "cycle-000001.json"));
-  const bundleSymlink = await buildSubtaskEvidence({ taskId: "task-1", waveRoot: symlinked.waveRoot, artifactDir: symlinked.artifactDir });
-  assert.equal(bundleSymlink.snapshot.entries.filter((entry) => entry.kind === "review").length, 0);
-  const noteSymlink = bundleSymlink.snapshot.unavailable.find((item) => item.source?.includes("cycle-000001"));
-  assert.ok(noteSymlink, "symlinked record must produce an explicit unavailable note");
-  assert.match(String(noteSymlink!.reason), /non_regular_file|path_escape/);
+  if (canCreateTestSymlink(t, "file")) {
+    const symlinked = await makeTaskArtifacts("review-symlink");
+    const outside = join(root, "outside-review-record.json");
+    await writeFile(outside, `${JSON.stringify(reviewCycleFixture(), null, 2)}\n`, "utf8");
+    await mkdir(join(symlinked.artifactDir, "reviews", "wave-1"), { recursive: true });
+    await symlink(outside, join(symlinked.artifactDir, "reviews", "wave-1", "cycle-000001.json"));
+    const bundleSymlink = await buildSubtaskEvidence({ taskId: "task-1", waveRoot: symlinked.waveRoot, artifactDir: symlinked.artifactDir });
+    assert.equal(bundleSymlink.snapshot.entries.filter((entry) => entry.kind === "review").length, 0);
+    const noteSymlink = bundleSymlink.snapshot.unavailable.find((item) => item.source?.includes("cycle-000001"));
+    assert.ok(noteSymlink, "symlinked record must produce an explicit unavailable note");
+    assert.match(String(noteSymlink!.reason), /non_regular_file|path_escape/);
+  }
 
   // (e) An unusable durable file must not suppress the settled-result fallback.
   const fallback = await makeTaskArtifacts("review-fallback");

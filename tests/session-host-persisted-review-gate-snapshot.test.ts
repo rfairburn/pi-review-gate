@@ -21,6 +21,7 @@ import {
   type PersistedReviewGateSource,
 } from "../src/session-host/persisted-review-gate-snapshot";
 import { updateReviewGateConfig } from "../src/settings/persistence";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const SECRET = "sk-native-snapshot-secret-0123456789";
 
@@ -195,9 +196,11 @@ test("kill switch and missing/unreadable configs fail closed without falling bac
   );
 
   // A dangling primary keeps precedence; the fallback is not consulted.
-  rmSync(f.primary);
-  symlinkSync(join(f.root, "nowhere.json"), f.primary);
-  assertUnavailable(readPersistedReviewGateSnapshot(f.source), "missing", f.primary);
+  if (canCreateTestSymlink(t, "file")) {
+    rmSync(f.primary);
+    symlinkSync(join(f.root, "nowhere.json"), f.primary);
+    assertUnavailable(readPersistedReviewGateSnapshot(f.source), "missing", f.primary);
+  }
 
   rmSync(f.primary);
   mkdirSync(f.primary);

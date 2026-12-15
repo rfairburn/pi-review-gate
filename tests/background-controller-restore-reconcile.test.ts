@@ -35,6 +35,7 @@ import { createState } from "../src/state";
 import type { BackgroundTaskRecord } from "../src/execution/task-state";
 import type { ExecutionAssociationsSnapshot } from "../src/session-state";
 import { boundedScalingConfig, collidingTaskRecord, controllerInternals, initGitRepo, settleOldestUnsettled } from "./helpers/background-controller-fixtures";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 /** One private temporary root per case, with `os.tmpdir()` pointed at it. */
 async function privateTempRoot(t: TestContext): Promise<string> {
@@ -713,6 +714,7 @@ test("a salvage-retaining task evicted from the inline window still protects its
 // the archive leaf is obscured rather than verified absent, the lookup is not
 // evidence that the archive released its references.
 test("an evicted modern archive with an obscured leaf keeps its wave and bundle references required", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const temporaryRoot = await privateTempRoot(t);
   const workspaceRoot = await mkdtemp(join(temporaryRoot, "workspace-"));
   await initGitRepo(workspaceRoot);

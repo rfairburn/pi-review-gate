@@ -43,6 +43,7 @@ import {
   type SavedSessionDeletionRefusalReason,
   type SavedSessionRow,
 } from "../src/session-host/saved-sessions";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const RUN = "run-1";
 const allow: OwnerSavedAuthorizationGuard = () => true;
@@ -411,43 +412,51 @@ test("a window carries the owner's exact native Saved display strings and nothin
     name: `Long caption ${"word ".repeat(30)}`,
     modified: "2025-02-01T00:00:00.000Z",
   });
+  const assertExactWindow = async (expectedIssueCount: number): Promise<void> => {
+    const host = new FakeHost();
+    const view = makeView(host, fixture);
+    const window = await listWindow(view);
+    const reference = await referenceCatalog(fixture);
+
+    assert.deepEqual(Object.keys(window).sort(),
+      ["catalogId", "entries", "hostRunId", "issueCount", "kind", "offset", "resultId", "total"]);
+    assert.equal(window.hostRunId, RUN);
+    assert.equal(window.total, 4);
+    assert.equal(window.offset, 0);
+    assert.equal(window.issueCount, reference.issueCount);
+    assert.equal(window.issueCount, expectedIssueCount);
+    assert.deepEqual(window.entries.map((entry) => entry.sessionId), reference.rows.map((row) => row.id));
+    for (const [index, entry] of window.entries.entries()) {
+      const row = reference.rows[index]!;
+      assert.deepEqual(Object.keys(entry), [...OWNER_SAVED_ENTRY_KEYS], "exactly the closed entry key set");
+      assert.deepEqual(entry, {
+        entryId: entry.entryId,
+        sessionId: row.id,
+        file: row.file,
+        caption: row.caption,
+        cwd: row.cwd,
+      }, "the same native row values as the owner's local Saved row, unchanged");
+      assert.ok(isOwnerSavedIdentifier(entry.entryId));
+      assert.ok(!entry.entryId.includes(row.id) && !row.file.includes(entry.entryId), "ids are not file- or row-derived");
+    }
+    assert.equal(entryOf(window, "id-long").cwd, longCwd, "the full cwd crosses unclipped");
+    assert.equal(entryOf(window, "id-a").file, join(fixture.projectDir, "id-a.jsonl"), "the full owner file path crosses");
+    assert.equal(new Set(window.entries.map((entry) => entry.entryId)).size, 4);
+    for (const id of [window.catalogId, window.resultId]) assert.ok(isOwnerSavedIdentifier(id));
+    assert.equal(host.starts.length, 0);
+    assert.deepEqual(host.rows, [], "a rowless owner lists Saved conversations without any row or focus");
+  };
+
+  // Every display-string assertion holds without the unsafe entry, so it runs
+  // before a host without the symlink privilege skips the linked scenario.
+  await assertExactWindow(0);
+
   // One unsafe entry in another project: a bounded issue, counted as a scalar.
+  if (!canCreateTestSymlink(t, "file")) return;
   const unsafeProject = join(fixture.agentDir, "sessions", "project-unsafe");
   await mkdir(unsafeProject, { recursive: true });
   await symlink(join(fixture.projectDir, "id-a.jsonl"), join(unsafeProject, "linked.jsonl"));
-
-  const host = new FakeHost();
-  const view = makeView(host, fixture);
-  const window = await listWindow(view);
-  const reference = await referenceCatalog(fixture);
-
-  assert.deepEqual(Object.keys(window).sort(),
-    ["catalogId", "entries", "hostRunId", "issueCount", "kind", "offset", "resultId", "total"]);
-  assert.equal(window.hostRunId, RUN);
-  assert.equal(window.total, 4);
-  assert.equal(window.offset, 0);
-  assert.equal(window.issueCount, reference.issueCount);
-  assert.equal(window.issueCount, 1);
-  assert.deepEqual(window.entries.map((entry) => entry.sessionId), reference.rows.map((row) => row.id));
-  for (const [index, entry] of window.entries.entries()) {
-    const row = reference.rows[index]!;
-    assert.deepEqual(Object.keys(entry), [...OWNER_SAVED_ENTRY_KEYS], "exactly the closed entry key set");
-    assert.deepEqual(entry, {
-      entryId: entry.entryId,
-      sessionId: row.id,
-      file: row.file,
-      caption: row.caption,
-      cwd: row.cwd,
-    }, "the same native row values as the owner's local Saved row, unchanged");
-    assert.ok(isOwnerSavedIdentifier(entry.entryId));
-    assert.ok(!entry.entryId.includes(row.id) && !row.file.includes(entry.entryId), "ids are not file- or row-derived");
-  }
-  assert.equal(entryOf(window, "id-long").cwd, longCwd, "the full cwd crosses unclipped");
-  assert.equal(entryOf(window, "id-a").file, join(fixture.projectDir, "id-a.jsonl"), "the full owner file path crosses");
-  assert.equal(new Set(window.entries.map((entry) => entry.entryId)).size, 4);
-  for (const id of [window.catalogId, window.resultId]) assert.ok(isOwnerSavedIdentifier(id));
-  assert.equal(host.starts.length, 0);
-  assert.deepEqual(host.rows, [], "a rowless owner lists Saved conversations without any row or focus");
+  await assertExactWindow(1);
 });
 
 test("a full result larger than 4096 rows is browsed in honest contiguous windows with stable ids", async (t) => {

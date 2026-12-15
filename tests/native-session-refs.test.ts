@@ -15,6 +15,7 @@ import { removeOwnedExecutionRoot, removeOwnedWaveRoot } from "../src/execution/
 import { deleteRecordedNativeSession, deleteRecordedNativeSessions } from "../src/execution/native-session-refs";
 import { MAX_SESSION_HEADER_BYTES } from "../src/session-host/saved-sessions";
 import { plantDirectoryLink } from "./helpers/directory-link";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 function headerLine(id: string): string {
   return JSON.stringify({ type: "session", version: 3, id, timestamp: new Date("2026-01-01T00:00:00.000Z").toISOString(), cwd: "/work" });
@@ -115,23 +116,32 @@ test("a root the ownership guard refuses deletes no sessions outside itself", as
   }
 });
 
-test("unverifiable sessions are refused with a reason and stay on disk", async () => {
+test("unverifiable sessions are refused with a reason and stay on disk", async (t) => {
   const store = await mkdtemp(join(tmpdir(), "pi-native-store-"));
   const root = await mkdtemp(join(tmpdir(), "wave-refs-"));
   const taskDir = join(root, "artifacts", "task-0");
   const mismatched = await nativeSession(store, "recorded-id");
   await writeFile(mismatched, `${headerLine("a-different-session")}\n`, "utf8");
-  const real = await nativeSession(store, "linked-target-session");
-  const symlinked = join(store, "symlinked-session.jsonl");
-  await symlink(real, symlinked);
   await writeJson(join(taskDir, "executor", "0001", "process-result.json"), { sessionId: "recorded-id", sessionFile: mismatched });
-  await writeJson(join(taskDir, "executor", "0002", "process-result.json"), { sessionId: "linked-target-session", sessionFile: symlinked });
   // An already-deleted session is already cleaned, not a refusal.
   await writeJson(join(taskDir, "executor", "0003", "process-result.json"), {
     sessionId: "gone-session",
     sessionFile: join(store, "gone-session.jsonl"),
   });
   try {
+    // The non-link refusal stands on its own, before the link capability probe:
+    // a skip marks the whole test, so nothing independent may follow it.
+    const unlinked = await deleteRecordedNativeSessions(root);
+    assert.equal(unlinked.deleted, 1, "only the already-absent session counts as cleaned");
+    assert.equal(unlinked.refused.length, 1);
+    assert.match(unlinked.refused.join("\n"), /records a different session id/);
+    assert.equal(existsSync(mismatched), true);
+
+    if (!canCreateTestSymlink(t, "file")) return;
+    const real = await nativeSession(store, "linked-target-session");
+    const symlinked = join(store, "symlinked-session.jsonl");
+    await symlink(real, symlinked);
+    await writeJson(join(taskDir, "executor", "0002", "process-result.json"), { sessionId: "linked-target-session", sessionFile: symlinked });
     const cleanup = await deleteRecordedNativeSessions(root);
     assert.equal(cleanup.deleted, 1, "only the already-absent session counts as cleaned");
     assert.equal(cleanup.refused.length, 2);

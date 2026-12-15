@@ -21,6 +21,7 @@ import {
   collectGitDiffBounded,
   CandidateCommit,
 } from "../src/execution/wave-commits";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const execFileAsync = promisify(execFile);
 
@@ -212,7 +213,8 @@ test("wave-commits — mode changes are captured", async () => {
 
 // ── Test: symlink changes ────────────────────────────────────────────────────
 
-test("wave-commits — symlink changes are captured", async () => {
+test("wave-commits — symlink changes are captured", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const artifactDir = await mkTmp("pi-wc-symlink-");
   try {
     const { capture } = await setupCapture(artifactDir);
@@ -962,7 +964,8 @@ test("wave-commits — buildCandidateReviewPatch truncates multi-byte UTF-8 safe
 
 // ── Security: staged symlink blob validation (not worktree) ─────────────────
 
-test("wave-commits — validates staged symlink blob, not worktree symlink", async () => {
+test("wave-commits — validates staged symlink blob, not worktree symlink", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const artifactDir = await mkTmp("pi-wc-sym-blob-");
   const outsideDir = await mkTmp("pi-wc-sym-blob-outside-");
   try {

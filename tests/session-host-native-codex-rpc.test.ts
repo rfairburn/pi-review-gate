@@ -37,6 +37,7 @@ import {
   type FakeCodexServerOptions,
 } from "./session-host-native-codex-rpc-fixture";
 import { plantDirectoryLinkSync } from "./helpers/directory-link";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const ROOT = "11111111-1111-4111-8111-111111111111";
 
@@ -975,17 +976,18 @@ test("the root read carries ONLY the provider's own title field, and refuses rat
   }, "a descendant census row still decodes to identity, parent, and status alone");
 });
 
-test("readThreadInWorkspace keeps the exact title on the same read-only thread/read", async () => {
+test("readThreadInWorkspace keeps the exact title on the same read-only thread/read", async (t) => {
+  if (!canCreateTestSymlink(t, "dir")) return;
   const title = `${"x".repeat(1020)}🦀`;
   await withWorkspaceDirs(async ({ real, alias, other }) => {
-    await withUnixTransport({
+    await withNeutralWireTransport({
       threads: [
         { id: ROOT, parentThreadId: null, status: { type: "idle" }, sourceKind: "cli", cwd: alias, name: title },
         { id: "child-1", parentThreadId: ROOT, status: { type: "idle" }, sourceKind: "subAgentThreadSpawn", cwd: other, name: null },
       ],
       loadedIds: ["child-1"],
-    }, async (server, socketPath) => {
-      const transport = new NativeCodexRpcTransport({ endpoint: { kind: "unix", socketPath } });
+    }, async (server, endpoint) => {
+      const transport = new NativeCodexRpcTransport({ endpoint });
       await transport.connect();
 
       const matched = await transport.readThreadInWorkspace(ROOT, real);

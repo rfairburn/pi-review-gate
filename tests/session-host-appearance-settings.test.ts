@@ -40,6 +40,7 @@ import {
   plain,
   ready,
 } from "./helpers/session-host-main-harness";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const DOWN = "\x1b[B";
 const SGR = /\x1b\[([0-9;]*)m/g;
@@ -192,7 +193,7 @@ test("a saved appearance round-trips through the host-owned file and reloads cle
   }
 });
 
-test("malformed, oversized, schema-invalid, and unsafe appearance files refuse without touching the file", () => {
+test("malformed, oversized, schema-invalid, and unsafe appearance files refuse without touching the file", (t) => {
   const cases: readonly { readonly name: string; readonly body: string }[] = [
     { name: "malformed JSON", body: "{ version: 1," },
     { name: "wrong version", body: '{"version":2,"theme":"light"}\n' },
@@ -235,6 +236,7 @@ test("malformed, oversized, schema-invalid, and unsafe appearance files refuse w
     assert.equal(readAppearanceConfig(unsafeDir).status, "absent");
     const target = join(unsafeDir, "someone-elses-file");
     writeFileSync(target, "do not touch", "utf8");
+    if (!canCreateTestSymlink(t, "file")) return; // the finally below still removes the fixture
     symlinkSync(target, appearancePath(unsafeDir));
     const read = readAppearanceConfig(unsafeDir);
     assert.equal(read.status, "unavailable");

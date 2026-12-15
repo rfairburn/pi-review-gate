@@ -25,6 +25,7 @@ import {
   type RecoveryManifest,
   type RecoveryPathEntry,
 } from "../src/execution/wave-landing";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 /** Generate the artifact key for a path (same as controller). */
 function artifactKey(path: string): string {
@@ -322,7 +323,8 @@ test("wave-landing recovery — planned phase with backup present restores from 
 
 // ── Test: simulated death after replacement install recovers modification/addition/deletion/symlink ──
 
-test("wave-landing recovery — death after replacement install recovers all cases", async () => {
+test("wave-landing recovery — death after replacement install recovers all cases", async (t) => {
+  const canCreateFileSymlink = canCreateTestSymlink(t, "file");
   const artifactDir = await mkTmp("pi-wl-rec-replace-");
   try {
     const sourceDir = await mkTmp("pi-wl-rec-replace-src-");
@@ -345,7 +347,9 @@ test("wave-landing recovery — death after replacement install recovers all cas
     await writeFile(join(worker.worktreeRoot, "to-add.txt"), "new file\n", "utf8");
     await rm(join(worker.worktreeRoot, "to-delete.txt"));
     await writeFile(join(worker.worktreeRoot, "target.txt"), "target content\n", "utf8");
-    await symlink("target.txt", join(worker.worktreeRoot, "link.txt"));
+    if (canCreateFileSymlink) {
+      await symlink("target.txt", join(worker.worktreeRoot, "link.txt"));
+    }
     const candidate = await normalizeCandidate(capture, worker.worktreeRoot, "task-all", "All changes");
     await pinCommit(capture, candidate.commitSha, { type: "worker", taskId: "task-all" });
 
@@ -378,7 +382,9 @@ test("wave-landing recovery — death after replacement install recovers all cas
     await writeFile(join(sourceDir, "to-add.txt"), "new file\n", "utf8");
     // to-delete.txt: crash AFTER backup but BEFORE deletion — destination still exists.
     // link.txt was created as a symlink.
-    await symlink("target.txt", join(sourceDir, "link.txt"));
+    if (canCreateFileSymlink) {
+      await symlink("target.txt", join(sourceDir, "link.txt"));
+    }
     await writeFile(join(sourceDir, "target.txt"), "target content\n", "utf8");
 
     const manifestData = {
@@ -423,17 +429,21 @@ test("wave-landing recovery — death after replacement install recovers all cas
           blobId: "",
           baseBlobId: planPaths.get("to-delete.txt")?.base?.blobId ?? null,
         },
-        {
-          path: "link.txt",
-          destination: join(sourceDir, "link.txt"),
-          temp: "",
-          backup: null,
-          phase: "replacement_installed" as const,
-          originalState: "absent" as const,
-          mode: "120000",
-          blobId: planPaths.get("link.txt")?.result?.blobId ?? "",
-          baseBlobId: null,
-        },
+        ...(canCreateFileSymlink
+          ? [
+              {
+                path: "link.txt",
+                destination: join(sourceDir, "link.txt"),
+                temp: "",
+                backup: null,
+                phase: "replacement_installed" as const,
+                originalState: "absent" as const,
+                mode: "120000",
+                blobId: planPaths.get("link.txt")?.result?.blobId ?? "",
+                baseBlobId: null,
+              },
+            ]
+          : []),
         {
           path: "target.txt",
           destination: join(sourceDir, "target.txt"),
@@ -471,12 +481,14 @@ test("wave-landing recovery — death after replacement install recovers all cas
     const deleteContent = await readFile(join(sourceDir, "to-delete.txt"), "utf8");
     assert.equal(deleteContent, "to be deleted\n", "to-delete.txt should still have original content");
 
-    // link.txt should be removed (it was an addition).
-    await assert.rejects(
-      lstat(join(sourceDir, "link.txt")),
-      { code: "ENOENT" },
-      "link.txt should be removed",
-    );
+    if (canCreateFileSymlink) {
+      // link.txt should be removed (it was an addition).
+      await assert.rejects(
+        lstat(join(sourceDir, "link.txt")),
+        { code: "ENOENT" },
+        "link.txt should be removed",
+      );
+    }
 
     // target.txt should be removed (it was an addition).
     await assert.rejects(
@@ -1281,7 +1293,8 @@ test("wave-landing recovery — binary file recovery preserves exact content", a
 
 // ── Test: symlink recovery ──
 
-test("wave-landing recovery — symlink recovery", async () => {
+test("wave-landing recovery — symlink recovery", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const artifactDir = await mkTmp("pi-wl-rec-symlink-");
   try {
     const sourceDir = await mkTmp("pi-wl-rec-symlink-src-");

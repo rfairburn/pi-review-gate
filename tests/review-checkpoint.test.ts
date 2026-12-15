@@ -12,6 +12,7 @@ import test from "node:test";
 import { captureReviewCheckpoint as rawCaptureReviewCheckpoint, compareReviewCheckpoints as rawCompareReviewCheckpoints, loadReviewCheckpoint, rawReviewCheckpointRecordPath, releaseReviewCheckpoint as rawReleaseReviewCheckpoint, type ReviewCheckpointDescriptor, type ReviewCheckpointScope } from "../src/review-checkpoint";
 import { checkpointRefForWindow, SCRATCH_SUBDIR } from "../src/checkpoint/record";
 import { plantDirectoryLinkSync } from "./helpers/directory-link";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 import { FixtureHandles } from "./helpers/fixture-handles";
 import { disposableFixtureBase, preserveRequested } from "./helpers/scratch-fixture-base";
 
@@ -1005,7 +1006,7 @@ test("Git tracked/untracked transitions with identical worktree content are not 
   for (const checkpoint of [tracked, untracked, trackedAgain]) assert.equal((await releaseReviewCheckpoint(root, checkpoint, opts())).status, "ok");
 }));
 
-test("Git tracked symlinks retain valid targets and reject lossy non-UTF-8 parent comparisons", async () => fixture(async (root) => {
+test("Git tracked symlinks retain valid targets and reject lossy non-UTF-8 parent comparisons", async (t) => canCreateTestSymlink(t, "file") ? fixture(async (root) => {
   await git(root, "init", "-q");
   await symlink("original", join(root, "link"));
   await git(root, "add", "link");
@@ -1022,15 +1023,44 @@ test("Git tracked symlinks retain valid targets and reject lossy non-UTF-8 paren
     assert.equal(validComparison.value.changes[0]?.new?.target, "updated");
   }
 
-  // Install raw blob bytes through Git's index and checkout; no text decoding
-  // by Node or the shell is involved in creating either actual symlink.
+  // Install the raw blob bytes through Git's index and checkout; no text
+  // decoding by Node or the shell is involved, and the valid symlinks above
+  // stay real filesystem links. A Windows symlink cannot carry raw
+  // invalid-UTF-8 target bytes at all, so ONLY this malformed portion runs
+  // with repo-local core.symlinks=false, where Git checks the 120000 blob out
+  // as its native on-disk byte representation: a regular file holding the
+  // exact blob bytes. POSIX keeps its genuine symlink checkout unchanged.
+  if (process.platform === "win32") {
+    await git(root, "config", "core.symlinks", "false");
+    // The successful rewrite replaced the receipted .git/config inode; re-receipt
+    // exactly this intentionally replaced entry, as checkout-index does for link.
+    checkpointOutput(join(root, ".git", "config"), true);
+    assert.equal((await gitOutput(root, ["config", "--get", "core.symlinks"])).trim(), "false");
+  }
   const installTarget = async (byte: number): Promise<void> => {
     const blobPath = join(root, ".git", "target-bytes");
     await writeFile(blobPath, Buffer.from([byte]));
     const { stdout } = await git(root, "hash-object", "-w", blobPath);
-    await git(root, "update-index", "--add", "--cacheinfo", `120000,${stdout.trim()},link`);
+    const oid = stdout.trim();
+    await git(root, "update-index", "--add", "--cacheinfo", `120000,${oid},link`);
     await git(root, "checkout-index", "-f", "--", "link");
-    assert.deepEqual(await readlink(join(root, "link"), { encoding: "buffer" }), Buffer.from([byte]));
+    // The refusal under test must come from genuine 120000 object content, so
+    // verify the exact stage-0 index record and the raw blob bytes themselves.
+    assert.equal((await gitOutput(root, ["ls-files", "-s", "--", "link"])).trim(), `120000 ${oid} 0\tlink`);
+    const blob = await queryGit("git", root, ["cat-file", "blob", oid], { timeoutMs: 10_000, maxBytes: 1024 * 1024 });
+    assert.equal(blob.code, 0, blob.stderr);
+    assert.deepEqual(blob.stdout, Buffer.from([byte]));
+    const disk = join(root, "link");
+    if (process.platform === "win32") {
+      // Git's Windows representation for these bytes is a regular file, never a
+      // filesystem symlink: assert the exact checked-out bytes of that file and
+      // never claim an invalid-byte link exists on the Windows filesystem.
+      const onDisk = await lstat(disk);
+      assert.ok(onDisk.isFile() && !onDisk.isSymbolicLink(), `Git checked the 120000 blob out as a plain file: ${disk}`);
+      assert.deepEqual(await readFile(disk), Buffer.from([byte]));
+    } else {
+      assert.deepEqual(await readlink(disk, { encoding: "buffer" }), Buffer.from([byte]));
+    }
   };
   await installTarget(0xff);
   const invalidFirst = await capture(root, "invalid-first");
@@ -1044,7 +1074,7 @@ test("Git tracked symlinks retain valid targets and reject lossy non-UTF-8 paren
   }
   for (const checkpoint of [original, valid, invalidFirst, invalidSecond])
     assert.equal((await releaseReviewCheckpoint(root, checkpoint, opts())).status, "ok");
-}));
+}) : undefined);
 
 test("raw global excludes only with any project .gitignore; nested patterns stay local", async () => fixture(async (root) => {
   const template = join(root, "custom-template");
@@ -1094,27 +1124,87 @@ test("raw global excludes only with any project .gitignore; nested patterns stay
   }
 }));
 
-test("raw frozen comparison selects changed files only; mode, symlink, missing and corrupt records fail closed", async () => fixture(async (root) => {
-  await writeFile(join(root, "same"), "unchanged");
-  await writeFile(join(root, "changed"), Buffer.from([0, 255]));
-  await writeFile(join(root, "mode"), "same bytes");
-  await symlink("same", join(root, "link"));
-  const before = await capture(root, "before");
-  await writeFile(join(root, "changed"), "after");
-  await chmod(join(root, "mode"), 0o755);
-  await rm(join(root, "link"));
-  await symlink("changed", join(root, "link"));
-  const after = await capture(root, "after");
-  await writeFile(join(root, "changed"), "live must not be compared");
-  const result = await compareReviewCheckpoints(root, before, after, opts());
-  assert.equal(result.status, "ok", JSON.stringify(result));
-  if (result.status === "ok") {
-    assert.deepEqual(result.value.changes.map((c) => c.path), ["changed", "link", "mode"]);
-    assert.deepEqual(result.value.changes[0]?.old?.bytes, Buffer.from([0, 255]));
-    assert.equal(result.value.changes[0]?.new?.bytes?.toString(), "after");
-    assert.equal(result.value.changes[1]?.old?.target, "same");
-    assert.equal(result.value.changes[1]?.new?.target, "changed");
-  }
+test("raw frozen comparison selects changed files only; mode, symlink, missing and corrupt records fail closed", async (t) => {
+  // The changed-only selection and the corrupt/missing record refusals need no
+  // link. They run in their own fixture before the capability probe: a skip
+  // marks the whole test, so nothing independent may follow it.
+  await fixture(async (root) => {
+    await writeFile(join(root, "same"), "unchanged");
+    await writeFile(join(root, "changed"), Buffer.from([0, 255]));
+    const before = await capture(root, "before");
+    await writeFile(join(root, "changed"), "after");
+    const after = await capture(root, "after");
+    await writeFile(join(root, "changed"), "live must not be compared");
+    const result = await compareReviewCheckpoints(root, before, after, opts());
+    assert.equal(result.status, "ok", JSON.stringify(result));
+    if (result.status === "ok") {
+      assert.deepEqual(result.value.changes.map((c) => c.path), ["changed"]);
+      assert.deepEqual(result.value.changes[0]?.old?.bytes, Buffer.from([0, 255]));
+      assert.equal(result.value.changes[0]?.new?.bytes?.toString(), "after");
+    }
+    await assertBrokenRecordFailsClosed(root, before, after);
+  });
+
+  if (!canCreateTestSymlink(t, "file")) return;
+  await fixture(async (root) => {
+    await writeFile(join(root, "same"), "unchanged");
+    await writeFile(join(root, "changed"), Buffer.from([0, 255]));
+    await writeFile(join(root, "mode"), "same bytes");
+    await symlink("same", join(root, "link"));
+    const before = await capture(root, "before");
+    try {
+      await writeFile(join(root, "changed"), "after");
+      if (process.platform === "win32") {
+        // Windows has no owner-executable bit, so chmod 0o755 is invisible to
+        // lstat there. Make a genuine writable→read-only transition instead,
+        // with the file's bytes unchanged, so the capture records a real mode
+        // change rather than an assertion that could not exist on this host.
+        assert.notEqual(lstatSync(join(root, "mode")).mode & 0o200, 0, "the mode file starts owner-writable");
+        await chmod(join(root, "mode"), 0o444);
+      } else {
+        await chmod(join(root, "mode"), 0o755);
+      }
+      await rm(join(root, "link"));
+      await symlink("changed", join(root, "link"));
+      const after = await capture(root, "after");
+      await writeFile(join(root, "changed"), "live must not be compared");
+      const result = await compareReviewCheckpoints(root, before, after, opts());
+      assert.equal(result.status, "ok", JSON.stringify(result));
+      if (result.status === "ok") {
+        assert.deepEqual(result.value.changes.map((c) => c.path), ["changed", "link", "mode"]);
+        assert.deepEqual(result.value.changes[0]?.old?.bytes, Buffer.from([0, 255]));
+        assert.equal(result.value.changes[0]?.new?.bytes?.toString(), "after");
+        assert.equal(result.value.changes[1]?.old?.target, "same");
+        assert.equal(result.value.changes[1]?.new?.target, "changed");
+        const modeChange = result.value.changes[2];
+        assert.notEqual(modeChange?.old?.mode, modeChange?.new?.mode, "the mode transition is recorded exactly");
+        assert.equal(modeChange?.old?.bytes?.toString(), "same bytes", "the frozen before side kept the mode file's bytes");
+        assert.equal(modeChange?.new?.bytes?.toString(), "same bytes", "the frozen after side kept the mode file's bytes");
+        if (process.platform === "win32") {
+          assert.notEqual(Number(modeChange?.old?.mode) & 0o200, 0, "the frozen before side was genuinely writable");
+          assert.equal(Number(modeChange?.new?.mode) & 0o200, 0, "the frozen after side is genuinely read-only");
+        } else {
+          assert.equal(Number(modeChange?.old?.mode) & 0o111, 0, "the frozen before side was not executable");
+          assert.notEqual(Number(modeChange?.new?.mode) & 0o111, 0, "the frozen after side gained the executable bits");
+        }
+      }
+      await assertBrokenRecordFailsClosed(root, before, after);
+    } finally {
+      // Fixture cleanup unlinks receipted entries directly, and a Windows
+      // read-only file would make that teardown fail. Restore writability of
+      // this fixture's own mode file before teardown, whatever happened above.
+      if (process.platform === "win32") {
+        const modePath = join(root, "mode");
+        if (existsSync(modePath)) await chmod(modePath, 0o666);
+      }
+    }
+  });
+});
+
+/** Corrupt, then remove, `before`'s raw record: every later use fails closed. */
+async function assertBrokenRecordFailsClosed(
+  root: string, before: ReviewCheckpointDescriptor, after: ReviewCheckpointDescriptor,
+): Promise<void> {
   assert.equal(before.kind, "raw");
   if (before.kind !== "raw") return;
   const record = rawReviewCheckpointRecordPath(scope!, await realpath(root), before);
@@ -1125,7 +1215,7 @@ test("raw frozen comparison selects changed files only; mode, symlink, missing a
   await rm(record);
   assert.equal((await compareReviewCheckpoints(root, before, after, opts())).status, "failed");
   assert.equal((await releaseReviewCheckpoint(root, after, opts())).status, "ok");
-}));
+}
 
 test("a failed comparison cleanup leaves its mkdtemp scratch receipted for teardown", async () => {
   const preserve = preserveRequested();

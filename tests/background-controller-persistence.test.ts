@@ -27,6 +27,7 @@ import {
   writePersistedExecutionGroup,
   writePersistedExecutionGroupTasks,
 } from "./helpers/background-controller-fixtures";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 
 test("settled tasks move to bounded archives and restore through stable task handles", async () => {
@@ -1842,6 +1843,7 @@ test("#780 shutdown refuses a wave path whose parent segment hides a symlink tra
 });
 
 test("#780 wave-root cleanup treats only positive absence as settled, never an existing or unreadable entry", async (t) => {
+  const canSymlink = canCreateTestSymlink(t, "file");
   const temporaryRoot = await privateIssue780TempRoot(t);
 
   // A base inside the private root that is NOT the current temp root, standing
@@ -1864,8 +1866,10 @@ test("#780 wave-root cleanup treats only positive absence as settled, never an e
     await writeFile(join(existingInForeign, "nested", "keep.txt"), "foreign bytes", "utf8");
     await mkdir(symlinkTarget, { recursive: true });
     await writeFile(join(symlinkTarget, "keep.txt"), "foreign bytes", "utf8");
-    await symlink(absentTarget, danglingInForeign);
-    await symlink(symlinkTarget, symlinkInForeign);
+    if (canSymlink) {
+      await symlink(absentTarget, danglingInForeign);
+      await symlink(symlinkTarget, symlinkInForeign);
+    }
     await mkdir(unreadableBase, { recursive: true });
     await chmod(unreadableBase, 0o000);
 
@@ -1876,11 +1880,13 @@ test("#780 wave-root cleanup treats only positive absence as settled, never an e
     await assert.rejects(() => lstat(absentInTemp));
     assert.deepEqual(await removeOwnedWaveRoot(absentInTemp), { deleted: 0, refused: [] });
     await assert.rejects(() => lstat(absentInTemp));
-    // A symlink leaf is an EXISTING entry, never an absence: the guard runs and
-    // removes only the link (even when its target is gone).
-    await symlink(absentTarget, danglingInTemp);
-    assert.deepEqual(await removeOwnedWaveRoot(danglingInTemp), { deleted: 0, refused: [] });
-    await assert.rejects(() => lstat(danglingInTemp));
+    if (canSymlink) {
+      // A symlink leaf is an EXISTING entry, never an absence: the guard runs and
+      // removes only the link (even when its target is gone).
+      await symlink(absentTarget, danglingInTemp);
+      assert.deepEqual(await removeOwnedWaveRoot(danglingInTemp), { deleted: 0, refused: [] });
+      await assert.rejects(() => lstat(danglingInTemp));
+    }
     // A missing root under a foreign base is likewise a no-op, not a refusal.
     assert.deepEqual(await removeOwnedWaveRoot(missingInForeign), { deleted: 0, refused: [] });
     await assert.rejects(() => lstat(missingInForeign));
@@ -1890,9 +1896,7 @@ test("#780 wave-root cleanup treats only positive absence as settled, never an e
     // non-directory ancestor, none of which is evidence of absence.
     for (const refused of [
       existingInForeign,
-      danglingInForeign,
-      symlinkInForeign,
-      join(danglingInForeign, "wave-child"),
+      ...(canSymlink ? [danglingInForeign, symlinkInForeign, join(danglingInForeign, "wave-child")] : []),
       join(existingInForeign, "nested", "keep.txt", "wave-child"),
     ]) {
       await assert.rejects(() => removeOwnedWaveRoot(refused), /Refusing to remove unrecognized wave root/);
@@ -1918,8 +1922,10 @@ test("#780 wave-root cleanup treats only positive absence as settled, never an e
     assert.equal(await readFile(join(existingInForeign, "nested", "keep.txt"), "utf8"), "foreign bytes");
     assert.equal(await readFile(join(symlinkTarget, "keep.txt"), "utf8"), "foreign bytes");
     await lstat(existingInForeign);
-    await lstat(danglingInForeign);
-    await lstat(symlinkInForeign);
+    if (canSymlink) {
+      await lstat(danglingInForeign);
+      await lstat(symlinkInForeign);
+    }
   } finally {
     await chmod(unreadableBase, 0o755).catch(() => undefined);
   }

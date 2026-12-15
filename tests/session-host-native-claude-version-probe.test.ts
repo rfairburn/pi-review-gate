@@ -32,6 +32,7 @@ import {
   type DarwinClaudeVersionProbeRequest,
   type DarwinClaudeVersionRefusal,
 } from "../src/session-host/native-darwin-claude-version-probe";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 /**
  * #682: explicitly requested Claude inbox compatibility evidence.
@@ -674,8 +675,30 @@ async function darwinLayout(root: string, bin: string): Promise<string> {
   return exact;
 }
 
-test("#682: a prepared macOS default Claude launch uses only the Darwin probe, on the exact resolved file and its own identity", async () => {
+test("#682: a prepared macOS default Claude launch uses only the Darwin probe, on the exact resolved file and its own identity", async (t) => {
   await fixture(async (root, bin, workspace) => {
+    // Linux keeps its runner and never touches the Darwin probe.
+    const linuxKeepsItsRunner = async (runner: NativeVersionCommandRunner, probe: DarwinClaudeVersionProbe): Promise<void> => {
+      await fakeExecutable(join(bin, "claude"));
+      const linux = await launcherFor(runner, { darwinClaudeVersionProbe: probe })("claude", {
+        workspace, env: { PATH: bin }, nativeHook: { bootstrap: bootstrapFor("claude") }, claudeInboxCompatibility: true,
+      });
+      try {
+        assert.deepEqual(linux.claudeInboxCompatibility, { compatibility: "verified", version: SUPPORTED });
+      } finally {
+        await releaseHook(linux.nativeHook);
+      }
+    };
+    // This control needs no link, so it runs before the capability check: a
+    // host without the symlink privilege still proves it before skipping.
+    const linuxOnly = syntheticRunner(completed(`${SUPPORTED} (Claude Code)\n`));
+    const darwinUnused = syntheticDarwinProbe(darwinVerified());
+    await linuxKeepsItsRunner(linuxOnly.runner, darwinUnused.probe);
+    assert.equal(linuxOnly.calls.length, 1);
+    assert.equal(darwinUnused.calls.length, 0, "a Linux launch never runs the Darwin probe");
+    await rm(join(bin, "claude"));
+
+    if (!canCreateTestSymlink(t, "file")) return;
     const exact = await darwinLayout(root, bin);
     const { runner, calls: linuxCalls } = syntheticRunner(completed(`${SUPPORTED} (Claude Code)\n`));
     const { probe, calls } = syntheticDarwinProbe(darwinVerified());
@@ -715,17 +738,9 @@ test("#682: a prepared macOS default Claude launch uses only the Darwin probe, o
       await releaseHook(baseline.nativeHook);
     }
 
-    // Linux keeps its runner and never touches the Darwin probe.
+    // The same Linux control after the macOS launch, over the shared recorders.
     await rm(join(bin, "claude"));
-    await fakeExecutable(join(bin, "claude"));
-    const linux = await launcherFor(runner, { darwinClaudeVersionProbe: probe })("claude", {
-      workspace, env: { PATH: bin }, nativeHook: { bootstrap: bootstrapFor("claude") }, claudeInboxCompatibility: true,
-    });
-    try {
-      assert.deepEqual(linux.claudeInboxCompatibility, { compatibility: "verified", version: SUPPORTED });
-    } finally {
-      await releaseHook(linux.nativeHook);
-    }
+    await linuxKeepsItsRunner(runner, probe);
     assert.equal(linuxCalls.length, 1);
     assert.equal(calls.length, 1, "the Darwin probe ran only for the macOS launch");
   });

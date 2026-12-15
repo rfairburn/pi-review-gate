@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +26,20 @@ async function git(args: string[], cwd: string): Promise<string> {
     env: { ...process.env, ...GIT_ENV },
   });
   return stdout;
+}
+
+// Windows-only setup for the newline-name case: a shell-free, bounded
+// execFileSync Git child, because the stdin below carries literal LF and
+// NUL bytes that no shell could pass faithfully.
+function gitWithInput(args: string[], cwd: string, input: string): string {
+  const stdout = execFileSync("git", args, {
+    cwd,
+    env: { ...process.env, ...GIT_ENV },
+    input,
+    timeout: 15_000,
+    maxBuffer: 1024 * 1024,
+  });
+  return stdout.toString("utf8");
 }
 
 async function mkTmp(prefix: string): Promise<string> {
@@ -377,9 +391,32 @@ test("enumeration — handles filenames with newlines", async () => {
   try {
     await git(["init", "--quiet"], dir);
     const weirdName = "line1\nline2.txt";
-    await writeFile(join(dir, weirdName), "content\n", "utf8");
-    await git(["add", "."], dir);
-    await git(["commit", "--quiet", "-m", "init"], dir);
+    if (process.platform === "win32") {
+      // A literal LF is not a valid Win32 file name, so the worktree write
+      // and index path below fail ENOENT here. Place the exact path in HEAD
+      // with real Git plumbing instead: hash the exact content bytes, build
+      // a tree whose entry carries the raw newline name, commit that tree,
+      // and point HEAD at the commit — no invalid name ever touches disk.
+      const blob = gitWithInput(
+        ["hash-object", "-w", "--no-filters", "--stdin"],
+        dir,
+        "content\n",
+      ).trim();
+      const tree = gitWithInput(
+        ["mktree", "-z"],
+        dir,
+        `100644 blob ${blob}\t${weirdName}\u0000`,
+      ).trim();
+      const commit = (await git(["commit-tree", tree, "-m", "init"], dir)).trim();
+      await git(["update-ref", "HEAD", commit], dir);
+      // Pin the committed name before discovery and enumeration see it.
+      const listed = await git(["ls-tree", "-r", "--name-only", "-z", "HEAD"], dir);
+      assert.equal(listed, `${weirdName}\u0000`, "HEAD must hold exactly the newline-named path");
+    } else {
+      await writeFile(join(dir, weirdName), "content\n", "utf8");
+      await git(["add", "."], dir);
+      await git(["commit", "--quiet", "-m", "init"], dir);
+    }
 
     const discovery = await discoverWaveSource(dir);
     const paths = await enumerateWaveSourcePaths(discovery);

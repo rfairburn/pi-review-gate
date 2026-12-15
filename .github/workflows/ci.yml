@@ -829,6 +829,65 @@ jobs:
           --test-name-pattern="^manager disposal releases a prepared lease through that child\x27s exit, not through retirement$"
           --test-name-pattern="^the owner states the launch baseline once the capture is live and no hook has arrived$"
           dist-test/tests/session-host-native-status-owner.test.js
+      # #833: the native conversation-identity staleness case runs natively
+      # on this Windows runner's real stop ladder. The confirmed Stop of the
+      # exact row retires its callbacks, the full grace window passes with no
+      # PTY signal at all, and the forced step is exactly one zero-argument
+      # kill() on that row's OWN PTY - the fake records each call's real
+      # argument list, so [] is distinguished from [undefined] and a Windows
+      # run can never claim a POSIX SIGTERM it did not send - and that call's
+      # own exit event settles the stop as exited while the sibling row's PTY
+      # receives no kill of any arity; every stale, retired-generation,
+      # cross-row, exited, and stopped-callback assertion and the kept last
+      # id are unchanged. POSIX keeps its unchanged SIGTERM grace signal and
+      # exit code. The filter selects exactly the one title declared for this
+      # file in .github/windows-test-coverage.json; the rest of the file
+      # stays in the Linux full suite.
+      - name: Windows native conversation-identity staleness stop ladder (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^stale, retired-generation, cross-row, exited, and stopped callbacks cannot write; retirement keeps the last id$"
+          dist-test/tests/session-host-native-conversation-identity.test.js
+      # #833: the native conversation-title staleness case runs natively on
+      # this Windows runner's real stop ladder: the confirmed Stop of the
+      # exact row retires its callbacks, the full grace window passes with no
+      # PTY signal at all, and the forced step is exactly one zero-argument
+      # kill() on that row's OWN PTY - the fake records each call's real
+      # argument list, so [] is distinguished from [undefined] - and that
+      # call's own exit event settles the stop as exited while the still-live
+      # row's PTY receives no kill of any arity; every retired-generation,
+      # stopped-run, and exited-row title assertion is unchanged. POSIX keeps
+      # its unchanged SIGTERM grace signal and exit code. The filter selects
+      # exactly the one title declared for this file in
+      # .github/windows-test-coverage.json; the rest of the file stays in the
+      # Linux full suite.
+      - name: Windows native conversation-title staleness stop ladder (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^staleness: a retired generation, a stopped run, or an exited row cannot write or clear a title$"
+          dist-test/tests/session-host-native-conversation-title.test.js
+      # #833: the native status pipeline's run-retirement case runs natively
+      # on this Windows runner's real stop ladder with every child still a
+      # fake PTY (no ConPTY, no real provider binary): the confirmed Stop
+      # retires the registration and invalidates the capture, the full grace
+      # window passes with no PTY signal, and the forced step is exactly one
+      # zero-argument kill() on the row's OWN PTY - the fake records each
+      # call's real argument list, so [] is distinguished from [undefined]
+      # and a Windows run can never claim a POSIX SIGTERM it did not send.
+      # That call's own exit event is what settles the row, releases the
+      # staged lease exactly once, and keeps a late file or hook from
+      # reviving the retired capture; POSIX keeps its unchanged SIGTERM grace
+      # signal and exit code. The filter selects exactly the one title
+      # declared for this file in .github/windows-test-coverage.json; the
+      # rest of the file stays in the Linux full suite.
+      - name: Windows native status run retirement and owned PTY force (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^retiring the run releases the registration, invalidates the capture, and a late file or hook restores nothing$"
+          dist-test/tests/session-host-native-status-integration.test.js
       # #833: the error-row manager's owned-unexited-child refusal case runs
       # natively on this Windows runner. A throwing data-subscription wiring on
       # the already-spawned fake child leaves the row in error while it still

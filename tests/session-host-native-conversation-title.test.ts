@@ -47,6 +47,21 @@ class SpyPty implements InstancePty {
   cols: number;
   rows: number;
   exited = false;
+  /**
+   * The exact argument list of every kill() call, never a synthesized
+   * signal name: [] is the zero-argument Windows owned-handle force,
+   * [undefined] an explicit undefined argument, and POSIX records the
+   * signal string the manager actually passed.
+   */
+  readonly killArguments: (string | undefined)[][] = [];
+  /**
+   * Opt-in per PTY, disabled by default. Only the exact stopped row of a
+   * Windows staleness case enables this just before its stop, so that the
+   * forced step's zero-argument kill() settles this fixture the way the
+   * real node-pty owned-handle force settles its child. Every other PTY
+   * keeps the original SIGTERM-only behavior on every platform.
+   */
+  exitOnZeroArgumentKill = false;
   readonly #exitListeners: ((event: { exitCode: number; signal?: number }) => void)[] = [];
 
   constructor(descriptor: InstanceSpawnDescriptor) {
@@ -66,8 +81,17 @@ class SpyPty implements InstancePty {
   resize(_cols: number, _rows: number): void { /* unused */ }
   pause(): void { /* unused */ }
   resume(): void { /* unused */ }
-  kill(signal?: string): void {
-    if (!this.exited && (signal ?? "SIGHUP") === "SIGTERM") this.emitExit(15);
+  kill(...args: (string | undefined)[]): void {
+    this.killArguments.push([...args]);
+    if (this.exited) return;
+    // POSIX grace settles the child on SIGTERM. The Windows forced
+    // owned-handle operation is kill() with no argument, but this fixture
+    // settles on it only where the case opted this exact PTY in just
+    // before the stop; every other PTY ignores a zero-argument kill
+    // exactly as it always did.
+    if (args.length === 0) {
+      if (this.exitOnZeroArgumentKill) this.emitExit(1);
+    } else if (args[0] === "SIGTERM") this.emitExit(15);
   }
   emitExit(exitCode: number): void {
     if (this.exited) return;
@@ -353,8 +377,24 @@ test("staleness: a retired generation, a stopped run, or an exited row cannot wr
     const stoppedObserver = lastObserver(harness);
     adopt(stoppedObserver);
     assert.equal(labelOf(harness, stopped), TITLE);
+    // Only the exact stopped row's own PTY opts into the Windows forced
+    // zero-argument kill exit, and only just before this stop; the live
+    // row's PTY keeps the original SIGTERM-only behavior.
+    if (process.platform === "win32") harness.spawned[1]!.exitOnZeroArgumentKill = true;
     const result = await harness.manager.stop(stopped, { confirmed: true });
     assert.equal(result.status, "exited");
+    // The stop's real ladder settled this row's OWN PTY. On Windows the
+    // grace window passes with no PTY signal at all and the forced step
+    // is exactly one zero-argument kill() - the recorded list is [] and
+    // never [undefined] - whose own exit event settles the stop. On
+    // POSIX the unchanged grace fallback is SIGTERM alone. The still-live
+    // row's PTY received no kill of any arity.
+    if (process.platform === "win32") {
+      assert.deepEqual(harness.spawned[1]!.killArguments, [[]], "Windows forced the exact owned PTY with exactly one zero-argument kill() and no signal argument");
+    } else {
+      assert.deepEqual(harness.spawned[1]!.killArguments, [["SIGTERM"]], "POSIX settled the exact owned PTY with its SIGTERM grace signal alone");
+    }
+    assert.deepEqual(harness.spawned[0]!.killArguments, [], "the live row's PTY received no kill of any arity");
     assert.equal(stoppedObserver.title(UUID_B, "After the stop"), false);
     assert.equal(stoppedObserver.title(UUID_B, null), false);
 

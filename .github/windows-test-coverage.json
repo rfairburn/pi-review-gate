@@ -1849,6 +1849,36 @@
       "triage": "b",
       "reason": "Injected platform, filesystem, runner and PowerShell resolver; the header states no live Windows claim."
     },
+    "tests/session-host-native-conversation-identity.test.ts": {
+      "triage": "a",
+      "reason": "#833: the staleness case proves the real Windows stop ladder natively: the confirmed Stop of the exact row retires its callbacks, the full grace window passes with no PTY signal at all, and the forced step is exactly one zero-argument kill() on that row's OWN PTY - the synthetic PTY records every call's real argument list, so [] is distinguished from [undefined] and a Windows run cannot claim a POSIX SIGTERM it did not send - and that call's own exit event settles the stop as exited while the sibling row's PTY receives no kill of any arity. Every stale, retired-generation, cross-row, exited, and stopped-callback assertion and the kept last id are unchanged; POSIX keeps its unchanged SIGTERM grace signal and exit code. Only this title is scheduled; the rest of the file stays in the Linux full suite.",
+      "nativeCases": [
+        "stale, retired-generation, cross-row, exited, and stopped callbacks cannot write; retirement keeps the last id"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^stale, retired-generation, cross-row, exited, and stopped callbacks cannot write; retirement keeps the last id$"
+          ]
+        }
+      ]
+    },
+    "tests/session-host-native-conversation-title.test.ts": {
+      "triage": "a",
+      "reason": "#833: the staleness case proves the real Windows stop ladder natively: the confirmed Stop of the exact row retires its callbacks, the full grace window passes with no PTY signal at all, and the forced step is exactly one zero-argument kill() on that row's OWN PTY - the synthetic PTY records every call's real argument list, so [] is distinguished from [undefined] and a Windows run cannot claim a POSIX SIGTERM it did not send - and that call's own exit event settles the stop as exited while the still-live row's PTY receives no kill of any arity. Every retired-generation, stopped-run, and exited-row title assertion is unchanged; POSIX keeps its unchanged SIGTERM grace signal and exit code. Only this title is scheduled; the rest of the file stays in the Linux full suite.",
+      "nativeCases": [
+        "staleness: a retired generation, a stopped run, or an exited row cannot write or clear a title"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^staleness: a retired generation, a stopped run, or an exited row cannot write or clear a title$"
+          ]
+        }
+      ]
+    },
     "tests/session-host-native-external-editor.test.ts": {
       "triage": "c",
       "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. Its real native cases are gated by resolveRuntimePin, which admits Darwin only, so they skip on Windows (and on Linux); any portable controls it declares stay in the existing lanes.",
@@ -2164,6 +2194,21 @@
       "triage": "b",
       "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. No platform gate of its own; the cases test a synthetic shared compile.",
       "via": "tests/helpers/scratch-fixture-base.ts"
+    },
+    "tests/session-host-native-status-integration.test.ts": {
+      "triage": "a",
+      "reason": "#833: the run-retirement case proves the real Windows stop ladder natively with every child still a fake PTY (no ConPTY, no real provider binary): the confirmed Stop retires the registration and invalidates the capture, the full grace window passes with no PTY signal, and the forced step is exactly one zero-argument kill() on the row's OWN PTY - the synthetic PTY records every call's real argument list, so [] is distinguished from [undefined] and a Windows run cannot claim a POSIX SIGTERM it did not send - and that call's own exit event is what settles the row, releases the staged lease exactly once, and keeps a late file or hook from reviving the retired capture. POSIX keeps its unchanged SIGTERM grace signal and exit code. Only this title is scheduled; the rest of the file stays in the Linux full suite.",
+      "nativeCases": [
+        "retiring the run releases the registration, invalidates the capture, and a late file or hook restores nothing"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^retiring the run releases the registration, invalidates the capture, and a late file or hook restores nothing$"
+          ]
+        }
+      ]
     },
     "tests/session-host-native-status-owner.test.ts": {
       "triage": "a",

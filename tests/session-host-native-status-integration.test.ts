@@ -17,9 +17,11 @@
  * carries only this run's own bootstrap. No real Claude or Codex binary, no
  * provider authentication, configuration, model, or permission state, no real
  * `Main`, no role-environment clearing, and no Windows ConPTY path. Live
- * provider delivery, runtime clipboard, and Windows CI acceptance are therefore
- * NOT claimed here; what is claimed is that the landed pieces behave as one
- * pipeline when the owner arms them.
+ * provider delivery and runtime clipboard are therefore NOT claimed here.
+ * One retirement case is additionally scheduled natively on the Windows CI
+ * stop ladder (#833) with every child still a fake PTY: no ConPTY and no
+ * real provider binary there either. What is claimed is that the landed
+ * pieces behave as one pipeline when the owner arms them.
  */
 
 import assert from "node:assert/strict";
@@ -131,14 +133,33 @@ function makePackageFixture(root: string): { packageRoot: string; piExecutable: 
   return { packageRoot, piExecutable, home, agentDir };
 }
 
-/** A fake PTY that records what its owner does and settles on SIGTERM. */
+/**
+ * A fake PTY that records the real argument list of every kill() call and
+ * settles on its actual owner's operation: the SIGTERM grace fallback on
+ * POSIX, and - only where the case opted this exact PTY in just before its
+ * stop - the zero-argument owned-handle force on Windows.
+ */
 class FakePty implements InstancePty {
   static #nextPid = 780_000;
   readonly pid: number;
   cols: number;
   rows: number;
   readonly spawnDescriptor: InstanceSpawnDescriptor;
-  readonly killSignals: string[] = [];
+  /**
+   * The exact argument list of every kill() call, never a synthesized
+   * signal name: [] is the zero-argument Windows owned-handle force,
+   * [undefined] an explicit undefined argument, and POSIX records the
+   * signal string the manager actually passed.
+   */
+  readonly killArguments: (string | undefined)[][] = [];
+  /**
+   * Opt-in per PTY, disabled by default. Only the exact stopped row of the
+   * Windows retirement case enables this just before its stop, so that the
+   * forced step's zero-argument kill() settles this fixture the way the
+   * real node-pty owned-handle force settles its child. Every other PTY
+   * keeps the original SIGTERM-only behavior on every platform.
+   */
+  exitOnZeroArgumentKill = false;
   exited = false;
   readonly #exitListeners: ((event: { exitCode: number; signal?: number }) => void)[] = [];
 
@@ -163,10 +184,17 @@ class FakePty implements InstancePty {
   pause(): void { /* not exercised */ }
   resume(): void { /* not exercised */ }
 
-  kill(signal?: string): void {
-    const name = signal ?? "SIGHUP";
-    this.killSignals.push(name);
-    if (!this.exited && name === "SIGTERM") this.emitExit(143);
+  kill(...args: (string | undefined)[]): void {
+    this.killArguments.push([...args]);
+    if (this.exited) return;
+    // POSIX grace settles the child on SIGTERM. The Windows forced
+    // owned-handle operation is kill() with no argument, but this fixture
+    // settles on it only where the case opted this exact PTY in just
+    // before the stop; every other PTY ignores a zero-argument kill
+    // exactly as it always did.
+    if (args.length === 0) {
+      if (this.exitOnZeroArgumentKill) this.emitExit(1);
+    } else if (args[0] === "SIGTERM") this.emitExit(143);
   }
 
   emitExit(exitCode: number): void {
@@ -1310,7 +1338,12 @@ test("retiring the run releases the registration, invalidates the capture, and a
     await harness.relay(bootstrap, claudeHook(transcript, "sess-a", "UserPromptSubmit", { prompt_id: "p-1" }));
     await harness.waitView(id, (view) => view.busy === true, "the running root turn");
 
-    await harness.manager.stop(id, { confirmed: true });
+    // Only this exact row's own PTY opts into the Windows forced
+    // zero-argument kill exit, and only just before this stop; every other
+    // PTY in this file keeps the original SIGTERM-only behavior.
+    if (process.platform === "win32") harness.spawned[0]!.exitOnZeroArgumentKill = true;
+    const retired = await harness.manager.stop(id, { confirmed: true });
+    assert.equal(retired.status, "exited", "the forced exit of the row's own PTY settles the stop as exited");
     // The stop retired the callbacks immediately: this run's own token is now
     // refused by the broker, and nothing is queued or retried for it.
     const late = await harness.relay(bootstrap, claudeHook(transcript, "sess-a", "Stop", { prompt_id: "p-1" }));
@@ -1318,7 +1351,16 @@ test("retiring the run releases the registration, invalidates the capture, and a
 
     // The child's real exit is what releases the staged files - not the stop call.
     const pty = harness.spawned[0]!;
-    assert.ok(pty.killSignals.includes("SIGTERM"));
+    // The stop's real ladder settled this row's OWN PTY. On Windows the
+    // grace window passes with no PTY signal at all and the forced step is
+    // exactly one zero-argument kill() - the recorded list is [] and never
+    // [undefined] - whose own exit event settles the row. On POSIX the
+    // unchanged grace fallback is SIGTERM alone.
+    if (process.platform === "win32") {
+      assert.deepEqual(pty.killArguments, [[]], "Windows forced the exact owned PTY with exactly one zero-argument kill() and no signal argument");
+    } else {
+      assert.deepEqual(pty.killArguments, [["SIGTERM"]], "POSIX settled the exact owned PTY with its SIGTERM grace signal alone");
+    }
     await harness.waitView(id, (view) => view.lifecycle === "exited", "the row's own settlement");
     assert.equal(harness.leases[0]!.cleanupCount, 1, "the settled child's staged files are released once");
 

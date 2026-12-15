@@ -6,6 +6,7 @@ import test from "node:test";
 import type { BrowserInteractionApproval, WebBrowserPermissions } from "../src/config";
 import { DEFAULT_BROWSER_PERMISSIONS, normalizeConfig } from "../src/config";
 import { FakePage, managerFixture } from "./browser-fakes";
+import { plantDirectoryLink } from "./helpers/directory-link";
 import { applyDirectoryWriteDeny, currentNumericSid, removeDirectoryWriteDeny } from "./helpers/windows-fixture-deny";
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -761,7 +762,7 @@ test("a symlinked destination is approved and saved at its real location", async
     const outsideDir = await mkdtemp(path.join(os.tmpdir(), "browser-file-transfer-symlink-"));
     try {
       const link = path.join(f.workspaceRoot, "friendly-link");
-      await symlink(outsideDir, link);
+      await plantDirectoryLink(outsideDir, link);
       page.emit("download", makeFakeDownload({}, f.workspaceRoot) as never);
       await delay(20);
       const handle = (await f.manager.listDownloads(f.opened.session, f.opened.tab)).downloads[0]!.handle;

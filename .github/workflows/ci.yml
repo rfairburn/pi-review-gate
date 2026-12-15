@@ -2385,16 +2385,44 @@ jobs:
       # /remove:d, so the genuine BrowserDownloadSave staging open of
       # denied.pdf.pi-download-<pid>-<uuid>.tmp fails EPERM on the native
       # filesystem instead of any simulated error. POSIX keeps the unchanged
-      # 0555/0755 chmod fixture, root skip, and EACCES binding. Exactly this
-      # one anchored title is declared for this file in
-      # .github/windows-test-coverage.json; the file's other cases stay in
-      # the Linux full suite.
-      - name: Windows browser save staging refusal through a native ACL (Node 24)
+      # 0555/0755 chmod fixture, root skip, and EACCES binding. The same
+      # command also selects the symlinked-destination alias case, which now
+      # plants its absolute real-directory target with the shared
+      # directory-link helper — a real Windows junction, where unprivileged
+      # directory symlink creation reproducibly fails EPERM, verified
+      # through lstat symlink identity and exact realpath — so the approval
+      # binds the canonical real location behind the alias natively while
+      # POSIX keeps the ordinary directory symlink; every assertion and
+      # cleanup is unchanged. Exactly these two anchored titles are declared
+      # for this file in .github/windows-test-coverage.json; the file's
+      # other cases stay in the Linux full suite.
+      - name: Windows browser save staging refusal and symlinked-destination alias (Node 24)
         timeout-minutes: 3
         run: >-
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^YOLO overrides a stored deny, but a host write refusal stays honest$"
+          --test-name-pattern="^a symlinked destination is approved and saved at its real location$"
           dist-test/tests/browser-file-transfer.test.js
+      # #833: the smoke owner's scratch-validation case now runs natively.
+      # The directory link it plants beside the scratch is planted with the
+      # shared directory-link helper — a real Windows junction, where
+      # unprivileged directory symlink creation reproducibly fails EPERM,
+      # verified through lstat symlink identity and exact realpath — so the
+      # runner-owned scratch marker, the refusal of a scratch reached
+      # through a real directory link, and the requirement that evidence
+      # stays directly inside the scratch all run through a genuine Windows
+      # directory link, with every original assertion and cleanup unchanged.
+      # The runner CLI process cases keep skipping on win32 by design.
+      # Exactly this one anchored title is declared for this file in
+      # .github/windows-test-coverage.json; the file's other cases stay in
+      # the Linux full suite. The scratch wrapper owns the run's temporary
+      # roots.
+      - name: Windows smoke scratch real-directory validation (Node 24)
+        timeout-minutes: 2
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^scratch must be a marked real directory and evidence must stay inside it$"
+          dist-test/tests/managed-tool-mcp-smoke.test.js
       # #833: the native pi resolver's unreadable-entry case now refuses its
       # bounded head read through a real native Windows ACL: the freshly
       # created owned fake pi file carries a non-inheriting deny-read (RD)

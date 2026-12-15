@@ -77,7 +77,7 @@ import { registerSafeMarkdownDisplayTransformer } from "./markdown-safety";
 import { getSessionHostSpawnCapability } from "./session-host/spawn-capability";
 import { registerSessionSpawnTool } from "./session-host/spawn-tool";
 import { registerSessionHostsTool } from "./session-host/hosts-tool";
-import { registerSessionPeerTools, sessionPeerNestedCallRefusal } from "./session-host/session-peer-tools";
+import { registerSessionPeerTools, SESSION_PEERS_TOOL_NAME, sessionPeerNestedCallRefusal } from "./session-host/session-peer-tools";
 import { consumeSessionHostStartupRequest } from "./session-host/startup-request";
 import {
   beginSessionHostRestore,
@@ -1208,9 +1208,19 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     }
     const name = extractToolName(args);
     const nested = hasNestedToolCallParent(args);
-    // #1020: SessionPeers/SessionSend run only as the top-level session's own
-    // root calls; a nested (scripted) call is refused before any other rule.
-    const peerRefusal = sessionPeerNestedCallRefusal(name, nested);
+    // #1020: SessionSend runs only as the top-level session's own root call;
+    // any nested (scripted) call is refused before any other rule. #1044: a
+    // nested SessionPeers listing is admitted only when the ordinary preflight
+    // proves its direct parent is this session's own admitted, still-live
+    // codemode call in the current assistant batch; it then runs under the
+    // same live authorization as a direct call. Every other scripted parent,
+    // unknown/untrusted/stale correlation, and unauthorized caller keeps the
+    // peer-messaging refusal.
+    const peerRefusal = sessionPeerNestedCallRefusal(
+      name,
+      nested,
+      nested && name === SESSION_PEERS_TOOL_NAME && nativeToolPreflight.hasLiveCodemodeParent(args),
+    );
     const decision = peerRefusal !== undefined
       ? { block: true as const, reason: peerRefusal }
       : deferredTools.toolCallAllowed(name, nested)

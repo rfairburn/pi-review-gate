@@ -415,6 +415,17 @@
       "nativeCases": ["#823 atomicWrite retries only Windows replacement contention with the same staged file"],
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^#823 "] }]
     },
+    "tests/entrypoint-uncertain-transmission.test.ts": {
+      "triage": "a",
+      "reason": "The failing uncertain-state persist case runs natively because Windows chmod semantics are what the case now exercises: a directory chmod never blocks the save on win32, so the case makes the existing sidecar itself read-only (chmod 0444) and the uncertain transition's atomic rename of its owned statePath.tmp.* temp onto the read-only sidecar genuinely fails EPERM at the commit point. The case asserts the exact code, syscall, destination, and owned temp source, restores the writable flag before fixture removal, and keeps the POSIX directory chmod with its EACCES assertion, the real transport throw, the rejection, the absence of the uncertainty notice, and the durable dispatching record unchanged. Exactly this title is scheduled; the rest of the file stays in the Linux full suite.",
+      "nativeCases": ["a failing uncertain-state persist rejects agent_settled without emitting the uncertainty notice"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^a failing uncertain-state persist rejects agent_settled without emitting the uncertainty notice$"]
+        }
+      ]
+    },
     "tests/entrypoint-checkpoint-transition.test.ts": {
       "triage": "a",
       "reason": "The two manual-review cases that defer a proven Git-loss adoption while tracked background work runs, and adopt on retry, launch their tracked writer as one detached, shell-free host-Node child (process.execPath; a native Windows host has no sleep binary) and hand the ShellStart event the pid that launch actually reported, so Windows answers through the documented legacy readiness route — the actual child pid rather than a detached POSIX process group. The deferral is a live-child decision and the retry depends on that same child's exit and handle release being observed through its own handle, so only a real Windows runner proves them. The canonical-path candidate case now runs natively too: its fixture plants the workspace's alias ancestor with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so a Git-loss candidate named by its canonical path stays in-workspace through a genuine aliased ancestor. Only those three cases are scheduled; the rest of the file stays in the Linux full suite. Retention is wrapper-scoped and is not claimed for this lane: when the suite runs through scripts/test-scratch.cjs an unresolved cleanup refusal makes that wrapper retain its invocation root and any artifacts still present, while the direct Windows step runs node --test with no PI_TEST_SCRATCH_ROOT, so the fixture's refusal hook is inert there and the fixture's teardown still attempts to remove its own case root. Selected through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32.",

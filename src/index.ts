@@ -1208,9 +1208,19 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     }
     const name = extractToolName(args);
     const nested = hasNestedToolCallParent(args);
-    // #1020: SessionPeers/SessionSend run only as the top-level session's own
-    // root calls; a nested (scripted) call is refused before any other rule.
-    const peerRefusal = sessionPeerNestedCallRefusal(name, nested);
+    // #1020: SessionSend runs only as the top-level session's own root call;
+    // any nested (scripted) call is refused before any other rule. #1044: a
+    // nested SessionPeers listing is admitted only when the ordinary preflight
+    // proves its direct parent is this session's own admitted, still-live
+    // codemode call in the current assistant batch; it then runs under the
+    // same live authorization as a direct call. Every other scripted parent,
+    // unknown/untrusted/stale correlation, and unauthorized caller keeps the
+    // peer-messaging refusal.
+    const peerRefusal = sessionPeerNestedCallRefusal(
+      name,
+      nested,
+      nested && nativeToolPreflight.hasLiveCodemodeParent(args),
+    );
     const decision = peerRefusal !== undefined
       ? { block: true as const, reason: peerRefusal }
       : deferredTools.toolCallAllowed(name, nested)

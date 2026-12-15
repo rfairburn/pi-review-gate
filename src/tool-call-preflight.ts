@@ -252,6 +252,32 @@ export class NativeToolCallPreflight {
   }
 
   /**
+   * #1044: true only when the event is a nested tool call whose DIRECT parent
+   * is a model-issued codemode call that this guard admitted in the current
+   * assistant batch and that is still live (admitted, started, result not yet
+   * settled). This is the narrow proof of the top-level session's OWN codemode
+   * script that the SessionPeers admission seam consumes: the parent must be
+   * direct, so a wrapper the script itself called proves nothing, and a parent
+   * that is unknown, unrecorded, blocked, settled, or not a codemode-shaped
+   * call returns false so the caller keeps its refusal. This query never
+   * admits or records anything: the ordinary nested preflight still
+   * re-validates the correlation and applies the duplicate and liveness
+   * policy to every call this check lets through.
+   */
+  hasLiveCodemodeParent(args: unknown[]): boolean {
+    const parentToolCallId = readToolCallEvent(args).parentToolCallId;
+    if (!parentToolCallId) return false;
+    const group = this.currentGroup;
+    if (!group) return false;
+    const parent = group.members.find((member) => member.id === parentToolCallId);
+    if (!parent || !isCodemodeScriptCall(parent)) return false;
+    return parent.admission === "allowed"
+      && parent.started
+      && parent.outcome !== "success"
+      && parent.outcome !== "error";
+  }
+
+  /**
    * Correlate one nested tool call (issued by a running tool such as a
    * codemode script) with a live admitted codemode parent rooted in the
    * current assistant batch, then apply the same duplicate, retry, and

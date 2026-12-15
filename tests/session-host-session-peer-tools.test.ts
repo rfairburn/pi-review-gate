@@ -396,13 +396,34 @@ describe("SessionSend handler", () => {
   });
 
   it("refuses nested (scripted) peer calls at Pi admission and admits root calls", () => {
+    // Without the own-codemode-script proof (and by default), both tools keep
+    // the nested refusal; root calls are never refused here.
     for (const name of SESSION_PEER_TOOL_NAMES) {
       assert.match(sessionPeerNestedCallRefusal(name, true) ?? "", /only be called directly by the top-level session/);
+      assert.match(sessionPeerNestedCallRefusal(name, true, false) ?? "", /only be called directly by the top-level session/);
       assert.equal(sessionPeerNestedCallRefusal(name, false), undefined);
+      assert.equal(sessionPeerNestedCallRefusal(name, false, true), undefined);
     }
     for (const name of ["SessionSpawn", "read", "mcp__x__SessionSend", undefined]) {
       assert.equal(sessionPeerNestedCallRefusal(name, true), undefined, String(name));
     }
+  });
+
+  it("#1044: admits a nested SessionPeers only on the own-codemode-script proof, never SessionSend", () => {
+    // The proof comes from the caller's own live preflight correlation; the
+    // SessionPeers listing then runs under the same policy as a direct call.
+    assert.equal(sessionPeerNestedCallRefusal(SESSION_PEERS_TOOL_NAME, true, true), undefined);
+    // SessionSend stays root-only whatever the scripted parent proves.
+    for (const proof of [true, false]) {
+      assert.match(
+        sessionPeerNestedCallRefusal(SESSION_SEND_TOOL_NAME, true, proof) ?? "",
+        /only be called directly by the top-level session/,
+      );
+    }
+    // An MCP lane or unrelated name is never this seam's subject, and a root
+    // call is never refused here.
+    assert.equal(sessionPeerNestedCallRefusal("mcp__x__SessionPeers", true, true), undefined);
+    assert.equal(sessionPeerNestedCallRefusal(SESSION_PEERS_TOOL_NAME, false, true), undefined);
   });
 });
 

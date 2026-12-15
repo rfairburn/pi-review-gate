@@ -1436,6 +1436,18 @@ Read the [relay trust boundary](security-model.md#session-messaging) before enab
    peers. Standalone sessions, reviewers, subagents and subtask workers cannot
    participate. Independently launched `SessionSpawn` children can.
 
+   An authorized top-level Pi session can also call `SessionPeers` in its
+   own `codemode` to filter the same listing before returning it to the
+   model. For example, to count available peers without returning their
+   labels, keep the outcome so a partial count is clear:
+
+   ```js
+   const { outcome, peers } = await tools.SessionPeers({});
+   return { outcome, count: peers.filter(peer => peer.available).length };
+   ```
+
+   Call `SessionSend` directly, not through `codemode`.
+
    For local and paired peers, `model` is the current model ID when the
    owning host can verify it. Claude Code supplies `statusLine.model.id` for
    the current conversation visit. Codex supplies the selected thread's

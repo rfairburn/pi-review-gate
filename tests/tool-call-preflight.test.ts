@@ -66,6 +66,10 @@ function nativePiHarness(options: {
     observeReturnedError(toolCallId: string, toolName: string): void {
       preflight.observeReturnedError(toolCallId, toolName);
     },
+    /** The #1044 admission query over the same composed event shape. */
+    hasLiveCodemodeParent(args: unknown[]): boolean {
+      return preflight.hasLiveCodemodeParent(args);
+    },
     /**
      * The composed entrypoint seam: the tool-protection authority refuses a call
      * this guard already admitted, before its callback could run. `auditTimeout`
@@ -1727,4 +1731,52 @@ test("a nested audit timeout inside a retry chain still blocks after two actual 
     result.childDecisions[3]?.reason,
     "Duplicate bash blocked after repeated failures: nested call 4 (bash) in this codemode script follows two identical executions that failed; this call did not run. Review any existing command result and the current workspace state.",
   );
+});
+
+test("#1044: hasLiveCodemodeParent proves only a live admitted direct codemode-script parent", async () => {
+  const runtime = nativePiHarness();
+  const nestedEvent = (parentToolCallId: string, id: string): unknown[] => [{
+    toolCallId: id, toolName: "SessionPeers", input: {}, parentToolCallId,
+  }];
+
+  // No assistant batch at all: an unknown correlation proves nothing.
+  assert.equal(runtime.hasLiveCodemodeParent(nestedEvent("code-1", "code-1/1")), false);
+
+  await runtime.emit("message_end", {
+    message: {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "code-1", name: "codemode", arguments: { code: "await tools.SessionPeers({})" } },
+        { type: "toolCall", id: "read-1", name: "read", arguments: { path: "a.txt" } },
+        { type: "toolCall", id: "code-shape", name: "codemode", arguments: { other: true } },
+      ],
+    },
+  });
+  const admit = async (id: string, name: string, input: Record<string, unknown>): Promise<void> => {
+    await runtime.emit("tool_execution_start", { toolCallId: id, toolName: name, args: input });
+    await runtime.emit("tool_call", { toolCallId: id, toolName: name, input });
+  };
+  await admit("code-1", "codemode", { code: "await tools.SessionPeers({})" });
+  assert.equal(runtime.hasLiveCodemodeParent(nestedEvent("code-1", "code-1/1")), true,
+    "the admitted, live, codemode-shaped direct parent is the own script");
+
+  // A live admitted non-codemode parent is not a script.
+  await admit("read-1", "read", { path: "a.txt" });
+  assert.equal(runtime.hasLiveCodemodeParent(nestedEvent("read-1", "read-1/1")), false);
+  // A codemode-named call without the validated { code } script input is not one either.
+  await admit("code-shape", "codemode", { other: true });
+  assert.equal(runtime.hasLiveCodemodeParent(nestedEvent("code-shape", "code-shape/1")), false);
+  // A wrapper the script itself called is not the top-level's own codemode.
+  await runtime.emitNestedCall("code-1", call("code-1/2", "bash", { command: "wrap" }));
+  assert.equal(runtime.hasLiveCodemodeParent(nestedEvent("code-1/2", "code-1/2/1")), false);
+  // A parent that was never preflighted is unknown, even with a rooted id.
+  assert.equal(runtime.hasLiveCodemodeParent(nestedEvent("code-never", "code-never/1")), false);
+  // A non-nested event has no scripted parent to prove.
+  assert.equal(runtime.hasLiveCodemodeParent([{ toolCallId: "code-1", toolName: "SessionPeers", input: {} }]), false);
+
+  // Settled parents are stale correlations; a session reset forgets the batch.
+  await runtime.emitToolResult({ toolCallId: "code-1", toolName: "codemode", isError: false, content: [] });
+  assert.equal(runtime.hasLiveCodemodeParent(nestedEvent("code-1", "code-1/3")), false);
+  await runtime.emit("session_tree");
+  assert.equal(runtime.hasLiveCodemodeParent(nestedEvent("read-1", "read-1/2")), false);
 });

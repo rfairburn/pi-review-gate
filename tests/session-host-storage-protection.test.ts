@@ -296,9 +296,16 @@ test("earliest creator (async): the compiled async wrapper reaches the shared cr
 	assert.deepEqual(await createSessionHostStateDirectoryAsync(existing.stateDir), { outcome: "existing" });
 	assert.equal(modeOf(existing.stateDir), 0o755, "the asynchronous creator never modifies an existing object either");
 
+	// A missing parent is the same refusal from both creators (mkdir's ENOENT
+	// maps to unsafe-object), and neither creates anything.
 	const missing = agentFixture(t);
-	assert.deepEqual(await createSessionHostStateDirectoryAsync(path.join(missing.agentDir, "missing", "session-host")), { outcome: "failed", reason: "unreadable" });
+	const missingTarget = path.join(missing.agentDir, "missing", "session-host");
+	const missingAsync = await createSessionHostStateDirectoryAsync(missingTarget);
+	assert.deepEqual(missingAsync, { outcome: "failed", reason: "unsafe-object" });
+	assert.deepEqual(missingAsync, createSessionHostStateDirectory(missingTarget));
+	assert.throws(() => lstatSync(path.join(missing.agentDir, "missing")));
 	assert.deepEqual(await createSessionHostStateDirectoryAsync("relative/session-host"), { outcome: "failed", reason: "unsafe-object" });
+	assert.deepEqual(createSessionHostStateDirectory("relative/session-host"), { outcome: "failed", reason: "unsafe-object" });
 });
 
 // --------------------------------------------- async creator parity (Refs #1055)

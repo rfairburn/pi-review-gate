@@ -83,7 +83,7 @@ function rosterLines(harness: Harness, cols = 40, rows = 30): string[] {
 }
 
 function cardLines(texts: readonly string[], title: string): string[] {
-  const start = texts.findIndex((line) => line.includes(title));
+  const start = texts.findIndex((line) => line.trimEnd() === title);
   assert.ok(start >= 0, `no drawn card titled ${JSON.stringify(title)}: ${JSON.stringify(texts)}`);
   return texts.slice(start, start + 4).map((line) => line.trimEnd());
 }

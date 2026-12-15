@@ -2398,11 +2398,11 @@ test("every path treats an unverifiable birth as a possible live holder, never a
 test("no native walker defers deletion behind a collection pass or past its budget", () => {
   const read = (file: string) => readFileSync(join(process.cwd(), file), "utf8");
   const cjs = read("scripts/managed-generations.cjs");
-  assert.match(cjs, /fs\.rmdirSync\(frame\.file\);\n\s+progress\(\);/u,
+  assert.match(cjs, /fs\.rmdirSync\(frame\.file\);\r?\n\s+progress\(\);/u,
     "the CJS walker removes a directory as soon as its own entries are exhausted");
   assert.match(cjs, /const state = pass && typeof pass === "object" \? pass : \{ removed: 0 \};/u,
     "CJS deletion progress is tracked at pass scope, not per remove() call");
-  assert.match(cjs, /if \(pass\.removed > 0 && performance\.now\(\) >= pass\.deadline\) \{\n\s+\/\/ The pass already deleted something/u,
+  assert.match(cjs, /if \(pass\.removed > 0 && performance\.now\(\) >= pass\.deadline\) \{\r?\n\s+\/\/ The pass already deleted something/u,
     "CJS stops before starting another candidate once the pass budget is spent");
 
   const posix = read("scripts/node-generations.sh");
@@ -2433,7 +2433,7 @@ test("no native walker defers deletion behind a collection pass or past its budg
     "PowerShell removes each directory as soon as its subtree is empty");
   assert.match(powershell, /function Test-NodeCleanupAllowsWork/u,
     "PowerShell grants the same pass-scope progress allowance");
-  assert.match(powershell, /\$candidateTarget = \$Target\n\s+if \(-not \[string\]::IsNullOrEmpty\(\$Keep\)\) \{ \$candidateTarget-- \}/u,
+  assert.match(powershell, /\$candidateTarget = \$Target\r?\n\s+if \(-not \[string\]::IsNullOrEmpty\(\$Keep\)\) \{ \$candidateTarget-- \}/u,
     "PowerShell subtracts the kept generation from the removable-candidate target");
   assert.match(powershell, /if \(\$count -le \$candidateTarget\) \{ break \}/u,
     "PowerShell uses an inclusive stopping condition so creation still lands at five");

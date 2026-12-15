@@ -1729,6 +1729,12 @@
         "native Windows: a target that never becomes ready still settles through its job"
       ]
     },
+    "tests/session-host-native-cli-launch.test.ts": {
+      "triage": "a",
+      "reason": "The absolute/existing/canonical workspace case plants its workspace alias with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so the linked-workspace canonicalization, the explicit configured-command launch (supplied in the POSIX spelling the simulated linux launch reads as an explicit path; identity on POSIX, where a raw backslash spelling would be a rejected shell string) and the exact missing-executable refusals are proven natively, with the asserted descriptor file staying the exact native realpath.",
+      "nativeCases": ["the workspace is absolute, existing, and canonical; a missing executable refuses with no substitution"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^the workspace is absolute, existing, and canonical; a missing executable refuses with no substitution$"] }]
+    },
     "tests/session-host-native-cli-main-pty.test.ts": {
       "triage": "c",
       "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. Its real native cases are gated by resolveRuntimePin, which admits Darwin only, so they skip on Windows (and on Linux); any portable controls it declares stay in the existing lanes.",
@@ -2771,6 +2777,12 @@
       "nativeCases": [
         "native Windows wave landing applies a worker edit with handle-bound source identity"
       ]
+    },
+    "tests/wave-no-changes-regression.test.ts": {
+      "triage": "a",
+      "reason": "The absolute-source-path alias regression reaches its disposable Git source through a workspace alias planted with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so the absolute alias rewrite, the guarded landing into the real source, and the byte-exact unchanged source HEAD and index comparisons run natively. The disposable source repo pins core.autocrlf false immediately after init so the exact LF comparisons hold on a runner whose Git default would translate line endings.",
+      "nativeCases": ["regression: absolute source path aliases are rewritten to worker paths"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^regression: absolute source path aliases are rewritten to worker paths$"] }]
     },
     "tests/wave-repository.test.ts": {
       "triage": "a",

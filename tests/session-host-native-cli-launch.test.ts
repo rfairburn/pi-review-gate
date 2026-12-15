@@ -36,6 +36,7 @@ import {
   SESSION_HOST_BOOTSTRAP_ENV,
 } from "../src/session-host/launch";
 import { SESSION_HOST_STARTUP_REQUEST_ENV, SESSION_HOST_TITLE_COLUMNS_ENV } from "../src/session-host/startup-request";
+import { plantDirectoryLink } from "./helpers/directory-link";
 
 /**
  * Native interactive CLI launch descriptors (issue #277, launch-adapter slice).
@@ -844,7 +845,11 @@ test("the workspace is absolute, existing, and canonical; a missing executable r
     const workspace = join(root, "workspace");
     await mkdir(workspace);
     const linked = join(root, "workspace-link");
-    await symlink(workspace, linked);
+    // The workspace alias is a genuine directory link planted through the
+    // shared helper: a real junction on win32, where unprivileged directory
+    // symlink creation reproducibly fails EPERM, verified through lstat and
+    // exact realpath, and the unchanged directory symlink on POSIX.
+    await plantDirectoryLink(workspace, linked);
     const launcher = createNativeCliLauncher(configWith({}), { platform: "linux" });
 
     await assert.rejects(launcher("codex", { workspace: "relative/workspace", env: { PATH: bin } }), /must be an absolute path/);
@@ -857,7 +862,7 @@ test("the workspace is absolute, existing, and canonical; a missing executable r
     // An explicit configured path is honored exactly as given: PATH is never
     // consulted for it, so a bogus PATH still launches the configured file.
     const configured = createNativeCliLauncher(configWith({
-      worker: { adapter: "codex-cli", command: join(bin, "codex"), review: {} },
+      worker: { adapter: "codex-cli", command: posixCommand(bin, "codex"), review: {} },
     }), { platform: "linux" });
     assert.equal((await configured("codex", { workspace, env: { PATH: join(root, "nowhere") }, targetId: "external:worker" })).file, join(bin, "codex"));
     // A bare configured name that is absent refuses without dumping the

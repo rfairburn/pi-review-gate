@@ -14,13 +14,14 @@
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 import type { ReviewGateConfig } from "../src/config";
 import { executeWave } from "../src/execution/wave-controller";
+import { plantDirectoryLink } from "./helpers/directory-link";
 
 const execFileAsync = promisify(execFile);
 
@@ -613,9 +614,17 @@ test("regression: absolute source path aliases are rewritten to worker paths", a
   const sourceAlias = join(aliasDir, "workspace");
 
   try {
-    await symlink(sourceDir, sourceAlias, "dir");
+    // The source alias is a genuine directory link planted through the shared
+    // helper: a real junction on win32, where unprivileged directory symlink
+    // creation reproducibly fails EPERM, verified through lstat and exact
+    // realpath, and the unchanged directory symlink on POSIX.
+    await plantDirectoryLink(sourceDir, sourceAlias);
     // Initialize Git repo
     await git(["init", "--quiet"], sourceDir);
+    // Pin this disposable source repo to exact LF immediately after init, so
+    // the byte-exact index and landed-content comparisons hold on a runner
+    // whose Git default would translate line endings.
+    await git(["config", "--local", "core.autocrlf", "false"], sourceDir);
     await writeFile(join(sourceDir, "base.txt"), "base content\n", "utf8");
     await git(["add", "."], sourceDir);
     await git(["commit", "--quiet", "-m", "initial"], sourceDir);

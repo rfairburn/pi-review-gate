@@ -82,27 +82,51 @@ async function rawRecordNames(scope: Parameters<typeof rawReviewCheckpointRecord
 }
 test("raw parent checkpoint reviews changed binary and mode without a workspace snapshot", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-gate-raw-parent-"));
+  let readOnlyLeaf = false;
   try {
     await writeFile(join(root, "clean.txt"), "unchanged\n");
     await writeFile(join(root, "binary.bin"), Buffer.from([0, 255, 1]));
     await writeFile(join(root, "mode.txt"), "same text\n");
+    if (process.platform === "win32") {
+      // #833: chmod 0755 leaves a Windows file's mode unchanged, so the
+      // mode-only delta here is the real read-only attribute: the frozen
+      // before record must carry an actual writable 0666 leaf.
+      assert.equal((await stat(join(root, "mode.txt"))).mode & 0o777, 0o666);
+    }
     const captured = await captureReviewCheckpoint(root, "raw-parent", { scope: checkpointScope });
     assert.equal(captured.status, "ok", JSON.stringify(captured));
     if (captured.status !== "ok") return;
     assert.equal(captured.value.kind, "raw");
     const before: ReviewBaseline = { kind: "checkpoint", descriptor: captured.value, cwd: root, capturedAt: new Date().toISOString() };
     await writeFile(join(root, "binary.bin"), Buffer.from([0, 254, 1]));
-    await chmod(join(root, "mode.txt"), 0o755);
+    if (process.platform === "win32") {
+      await chmod(join(root, "mode.txt"), 0o444);
+      readOnlyLeaf = true;
+      assert.equal((await stat(join(root, "mode.txt"))).mode & 0o777, 0o444);
+    } else {
+      await chmod(join(root, "mode.txt"), 0o755);
+    }
     const output = await runReview({ cwd: root, request: "change binary and mode", before, config, checkpointScope });
     assert.equal(output.result?.verdict, "needs_changes");
     assert.equal(output.reviewedBaseline?.kind, "checkpoint");
     assert.deepEqual(output.changes.map((change) => change.path).sort(), ["binary.bin", "mode.txt"]);
     assert.equal(output.changes.find((change) => change.path === "binary.bin")?.binary, true);
-    assert.equal(output.changes.find((change) => change.path === "mode.txt")?.newGitMode, "100755");
+    const modeChange = output.changes.find((change) => change.path === "mode.txt");
+    if (process.platform === "win32") {
+      assert.equal(modeChange?.oldGitMode, "100666");
+      assert.equal(modeChange?.newGitMode, "100444");
+      assert.equal(modeChange?.oldContent, "same text\n");
+      assert.equal(modeChange?.newContent, "same text\n");
+    } else {
+      assert.equal(modeChange?.newGitMode, "100755");
+    }
     if (output.reviewedBaseline?.kind === "checkpoint") {
       assert.equal((await loadReviewCheckpoint(root, output.reviewedBaseline.descriptor, { scope: checkpointScope })).status, "ok");
     }
-  } finally { await rm(root, { recursive: true, force: true }); }
+  } finally {
+    if (readOnlyLeaf) await chmod(join(root, "mode.txt"), 0o666);
+    await rm(root, { recursive: true, force: true });
+  }
 });
 test("Git-ignored in-root evidence remains reviewable using its pre-checkpoint frozen value", async () => {
   const repo = await initRepo();

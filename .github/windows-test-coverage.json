@@ -718,8 +718,67 @@
       ]
     },
     "tests/launcher.test.ts": {
-      "triage": "c",
-      "reason": "npm creates POSIX bin symlinks only on macOS/Linux (POSIX_BIN_ONLY, L1451); launcher-cmd covers Windows."
+      "triage": "a",
+      "reason": "Twenty-five persistent launcher contracts run natively (isWindows, L39): the real production helper scripts/pi-review-gate-launcher.cjs launches through process.execPath with shell-free spawning, a real fixture pi.cmd invokes a sibling Node recorder writing the exact original child environment values and LF-terminated argv bytes, one lazily shared real temporary DDGS venv is provisioned by the product on the first normal launch (nothing installed machine-wide), and the legacy skill alias is a genuine absolute directory junction with lstat-symlink and exact realpath target proof (L767). The first-launch private-config, PI_CODING_AGENT_DIR native-tilde, settings-persistence, and existing-directory-preservation cases run their original flow, launch diagnostics, and content assertions natively and pin the actual host-reported 0666 win32 mode for freshly created paths and before/after host-bit comparisons for existing paths (host behavior, explicitly not Windows ACL privacy evidence), with the launcher's real 0700 mkdir, exclusive 0600 temp create, 0600 chmod, and settings 0600 fallback requests kept as narrowly scoped source-contract evidence because win32 ACLs ignore POSIX mode arguments; the not-writable case keeps the identical exit-2, temporary-file-diagnostic, and no-litter assertions by applying one non-inheriting icacls deny-write ACE (shared tests/helpers/windows-fixture-deny.ts currentNumericSid and applyDirectoryWriteDeny, always removed in finally) to exactly its one freshly created owned empty agent directory, where POSIX keeps the unchanged 0500 chmod and every original 0600/0700/0755 assertion. The npm POSIX bin cases still skip on win32 (POSIX_BIN_ONLY, L1699); the ensure-ddgs bash, umask, and genuine dangling-symlink cases stay in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-launcher",
+          "filter": [
+            "^persistent launcher uses the compatibility fallback config and forwards arguments$",
+            "^persistent launcher honors the PI_REVIEW_GATE_DISABLED kill switch$",
+            "^persistent launcher clears an inherited scheduler flag and honors --scheduler$",
+            "^persistent launcher exports the wrapper codemode default without rewriting tool arguments$",
+            "^persistent launcher management passthrough \\(including native pi mcp\\) skips setup and never sets the codemode flag$",
+            "^persistent launcher refreshes stale installed orchestrator and completion skills$",
+            "^persistent launcher preserves unrelated custom skills under ~/.agents/skills$",
+            "^persistent launcher migrates proven pre-#151 generic skill copies and preserves modified or unrelated files \\(#151\\)$",
+            "^persistent launcher preserves customized generic copies that normalize to shipped content and keeps recovery.md for a customized orchestrator \\(#154\\)$",
+            "^persistent launcher removes recovery.md together with a proven generic orchestrator SKILL.md \\(#154\\)$",
+            "^persistent launcher never deletes through a symlinked legacy skill path \\(#151\\)$",
+            "^persistent launcher first launch creates a private zero-model default config in the Pi agent directory$",
+            "^persistent launcher subsequent launch preserves an existing default config$",
+            "^persistent launcher keeps fallback discovery and does not initialize when a fallback exists$",
+            "^persistent launcher prefers the default config over the compatibility fallback$",
+            "^the removed ~/.config/pi/review-gate.json location is never discovered or initialized$",
+            "^persistent launcher honors PI_CODING_AGENT_DIR with native tilde semantics$",
+            "^persistent launcher never replaces a malformed existing config$",
+            "^first-launch default config validates under normalization with zero reviewers and workers$",
+            "^first-launch default config stays usable for settings persistence$",
+            "^persistent launcher fails closed when the agent directory is not writable$",
+            "^persistent launcher fails closed over an existing invalid path at the default location$",
+            "^config initialization preserves directories created by another process$",
+            "^a directory at a shipped-skill destination fails closed before pi starts$",
+            "^persistent launcher fails closed over an invalid default config even when the fallback is valid$"
+          ]
+        }
+      ],
+      "nativeCases": [
+        "persistent launcher uses the compatibility fallback config and forwards arguments",
+        "persistent launcher honors the PI_REVIEW_GATE_DISABLED kill switch",
+        "persistent launcher clears an inherited scheduler flag and honors --scheduler",
+        "persistent launcher exports the wrapper codemode default without rewriting tool arguments",
+        "persistent launcher management passthrough (including native pi mcp) skips setup and never sets the codemode flag",
+        "persistent launcher refreshes stale installed orchestrator and completion skills",
+        "persistent launcher preserves unrelated custom skills under ~/.agents/skills",
+        "persistent launcher migrates proven pre-#151 generic skill copies and preserves modified or unrelated files (#151)",
+        "persistent launcher preserves customized generic copies that normalize to shipped content and keeps recovery.md for a customized orchestrator (#154)",
+        "persistent launcher removes recovery.md together with a proven generic orchestrator SKILL.md (#154)",
+        "persistent launcher never deletes through a symlinked legacy skill path (#151)",
+        "persistent launcher first launch creates a private zero-model default config in the Pi agent directory",
+        "persistent launcher subsequent launch preserves an existing default config",
+        "persistent launcher keeps fallback discovery and does not initialize when a fallback exists",
+        "persistent launcher prefers the default config over the compatibility fallback",
+        "the removed ~/.config/pi/review-gate.json location is never discovered or initialized",
+        "persistent launcher honors PI_CODING_AGENT_DIR with native tilde semantics",
+        "persistent launcher never replaces a malformed existing config",
+        "first-launch default config validates under normalization with zero reviewers and workers",
+        "first-launch default config stays usable for settings persistence",
+        "persistent launcher fails closed when the agent directory is not writable",
+        "persistent launcher fails closed over an existing invalid path at the default location",
+        "config initialization preserves directories created by another process",
+        "a directory at a shipped-skill destination fails closed before pi starts",
+        "persistent launcher fails closed over an invalid default config even when the fallback is valid"
+      ]
     },
     "tests/managed-generations.test.ts": {
       "triage": "b",

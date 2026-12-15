@@ -42,6 +42,9 @@ interface FixtureRun {
   succeeded: boolean;
 }
 
+type TestBody = (t: TestContext) => unknown;
+type TestSkip = { skip: string | false };
+
 const fixtureRunStorage = new AsyncLocalStorage<FixtureRun>();
 const fixtureOwners = new Map<string, { run: FixtureRun; dev: bigint; ino: bigint }>();
 
@@ -50,8 +53,13 @@ const fixtureOwners = new Map<string, { run: FixtureRun; dev: bigint; ino: bigin
  * hooks (t.after) run after failed tests too, so cleanup consults this state:
  * a failed body preserves its fixtures as witnesses instead of deleting them.
  */
-function test(name: string, body: (t: TestContext) => unknown): Promise<void> {
-  return nodeTest(name, async (t) => {
+function test(name: string, body: TestBody): Promise<void>;
+function test(name: string, options: TestSkip, body: TestBody): Promise<void>;
+function test(name: string, optionsOrBody: TestSkip | TestBody, maybeBody?: TestBody): Promise<void> {
+  const options = typeof optionsOrBody === "function" ? {} : optionsOrBody;
+  const body = typeof optionsOrBody === "function" ? optionsOrBody : maybeBody;
+  if (!body) throw new Error("test body is required");
+  return nodeTest(name, options, async (t) => {
     const run: FixtureRun = { succeeded: false };
     await fixtureRunStorage.run(run, () => body(t));
     run.succeeded = true;
@@ -763,7 +771,9 @@ test("listSavedSessions refuses a project directory with an unsafe .jsonl entry 
   assert.match(await readFile(outsideTarget, "utf8"), /id-link/, "the symlink target is preserved untouched");
 });
 
-test("listSavedSessions refuses FIFO and special .jsonl entries before any SDK call", async (t) => {
+test("listSavedSessions refuses FIFO and special .jsonl entries before any SDK call", {
+  skip: process.platform === "win32" ? "requires a POSIX filesystem FIFO created by mkfifo" : false,
+}, async (t) => {
   const fixture = await makeCatalogFixture();
   t.after(() => removeFixtureTree(fixture.root));
   const projFifo = join(fixture.sessionsRoot, "proj-fifo");
@@ -784,6 +794,21 @@ test("listSavedSessions refuses FIFO and special .jsonl entries before any SDK c
   // The FIFO was never opened (lstat only) and both entries are preserved.
   assert.ok(lstatSync(join(projFifo, "s.jsonl")).isFIFO(), "the FIFO entry is preserved");
   assert.ok(lstatSync(join(projSpecial, "s.jsonl")).isDirectory(), "the special entry is preserved");
+});
+
+test("listSavedSessions refuses a directory named s.jsonl before any SDK call", async (t) => {
+  const fixture = await makeCatalogFixture();
+  t.after(() => removeFixtureTree(fixture.root));
+  const entryPath = join(fixture.sessionsRoot, "proj-special", "s.jsonl");
+  await mkdir(entryPath, { recursive: true });
+
+  const calls: string[] = [];
+  const catalog = await listSavedSessions({ agentDir: fixture.agentDir, listAll: makeInjectedListAll({ calls }) });
+  assert.deepEqual(calls, [], "the project with the directory entry is never passed to the SDK");
+  assert.equal(catalog.issueCount, 1);
+  assert.equal(catalog.issues.length, 1, "the one issue is retained");
+  assert.match(catalog.issues[0].reason, /session entry is not a regular file/);
+  assert.ok(lstatSync(entryPath).isDirectory(), "the directory entry is preserved");
 });
 
 test("listSavedSessions refuses a project directory swapped for a symlink before the SDK call", async (t) => {

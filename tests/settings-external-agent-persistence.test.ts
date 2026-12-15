@@ -47,6 +47,14 @@ test("rename/repeated edits and deletion round-trip atomically with resource ide
     draft = changeExternalAgent(draft, "X").config;
     stageExternalAgentOperation(operations, opening, "X");
     await latest(path, (raw) => { raw.externalAgents.other.model = "newest-other"; raw.scheduledTasks.foreign = { malformed: "preserve verbatim" }; });
+    // Windows chmod is advisory: a writable regular file reports 0666 no
+    // matter which owner-writable bits are requested. Pin the mode the host
+    // actually reports before the save — 0666 on Windows, 0600 on
+    // POSIX. This observes the host's mode bits only; the writable bits of
+    // a Windows regular file are not evidence of ACL privacy, and no ACL or
+    // Unix-privacy semantics are claimed here.
+    const observedMode = (await stat(path)).mode & 0o777;
+    assert.equal(observedMode, process.platform === "win32" ? 0o666 : 0o600);
     const result = await persistReviewSettings(path, selection(draft, opening, operations));
     const raw = JSON.parse(await readFile(path, "utf8"));
     assert.equal(raw.externalAgents.other.model, "newest-other");
@@ -62,7 +70,7 @@ test("rename/repeated edits and deletion round-trip atomically with resource ide
     assert.deepEqual(raw.scheduledTasks.t.review, { mode: "selected", reviewers: [{ source: "external", id: "__proto__" }] });
     assert.equal(raw.scheduledTasks.t.instructions, "keep A X");
     assert.deepEqual(raw.scheduledTasks.foreign, { malformed: "preserve verbatim" });
-    assert.deepEqual(raw.future, { preserve: true }); assert.equal((await stat(path)).mode & 0o777, 0o600);
+    assert.deepEqual(raw.future, { preserve: true }); assert.equal((await stat(path)).mode & 0o777, observedMode);
     delete raw.scheduledTasks.foreign;
     assert.deepEqual(normalizeConfig(raw), result);
   });

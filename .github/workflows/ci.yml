@@ -1425,6 +1425,25 @@ jobs:
           --test-name-pattern="^#117 user-actor mark-clean keeps the completion wake and folds nothing in$"
           --test-name-pattern="^#117 a suppressed model mark-clean cancels the group\x27s armed watch instead of letting a stale checkpoint fire$"
           dist-test/tests/background-controller-notifications.test.js
+      # #833: the external-agent catalog rename/edit/delete round-trip runs
+      # natively on this Windows runner. The fixture keeps its chmod(0600)
+      # setup, and because Windows chmod is advisory for a writable regular
+      # file, the case pins the mode the host actually reports before the
+      # save (0666 on Windows, 0600 on POSIX) and requires that same
+      # observed mode to survive the atomic replacement unchanged. This
+      # observes host mode bits only; the writable bits of a Windows
+      # regular file are not evidence of ACL privacy, and no ACL or
+      # Unix-privacy semantics are claimed here. Every data, identity,
+      # latest-unrelated-definition, and legacy-role assertion is
+      # unchanged. Exactly this title is declared for this file in
+      # .github/windows-test-coverage.json; the file's other cases stay in
+      # the Linux full suite.
+      - name: External-agent settings replacement keeps the host-reported config mode (Node 24)
+        timeout-minutes: 3
+        run: >-
+          node --test
+          --test-name-pattern="^rename/repeated edits and deletion round-trip atomically with resource identities, latest unrelated definitions, legacy roles and private perms$"
+          dist-test/tests/settings-external-agent-persistence.test.js
       - name: Nested Git parent checkpoint route Start and Add (native)
         # #833: the guard-admitted Start and Add of each configured route run
         # natively against recording fixtures the real adapters resolve: the

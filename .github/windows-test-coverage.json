@@ -2654,6 +2654,21 @@
       "triage": "c",
       "reason": "Claude's executable fixture is POSIX-only. The Codex menu-to-adapter cases use a Node stdio stand-in; they do not require the Codex binary or native Windows semantics."
     },
+    "tests/settings-external-agent-persistence.test.ts": {
+      "triage": "a",
+      "reason": "Only the rename/edit/delete round-trip case is scheduled natively: the fixture keeps its chmod(0600) setup, and the case pins the mode the host actually reports before the save (0666 on Windows, where chmod is advisory for a writable regular file; 0600 on POSIX) and requires that same observed mode to survive the atomic replacement unchanged, with no ACL or Unix-privacy claim on Windows. Every data, identity, latest-unrelated-definition, legacy-role, and rejection assertion is unchanged, and the remaining cases stay in the Linux full suite.",
+      "nativeCases": [
+        "rename/repeated edits and deletion round-trip atomically with resource identities, latest unrelated definitions, legacy roles and private perms"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^rename/repeated edits and deletion round-trip atomically with resource identities, latest unrelated definitions, legacy roles and private perms$"
+          ]
+        }
+      ]
+    },
     "tests/settings-menu.test.ts": {
       "triage": "b",
       "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. No platform gate of its own; the cases test the settings menu; its optional Pi TUI checks depend on availability, not on the platform.",

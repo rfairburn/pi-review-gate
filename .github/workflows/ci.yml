@@ -986,17 +986,22 @@ jobs:
       # public entry escaping through an intermediate directory junction
       # before any external module is evaluated, and the scoped
       # early-return case keeps its bounded symlinked-root issue and
-      # scoped-revision accounting on the junction. The filter selects
-      # exactly the six titles declared for this file in
+      # scoped-revision accounting on the junction. The seventh case needs
+      # no link: a real directory named s.jsonl is refused as a non-regular
+      # entry before any SDK call and preserved. The filter selects exactly
+      # the seven titles declared for this file in
       # .github/windows-test-coverage.json; the file's leaf file-symlink
-      # cases stay in the Linux full suite. The scratch wrapper owns the
+      # cases stay in the Linux full suite, as does the combined FIFO case,
+      # which requires a POSIX filesystem FIFO created by mkfifo and skips
+      # on this host. The scratch wrapper owns the
       # invocation's temporary root and removes only that; the fixture's own
       # dev/ino-guarded teardown owns its tree under node_modules.
-      - name: Windows saved-session catalog directory-link cases (Node 24)
+      - name: Windows saved-session catalog directory cases (Node 24)
         run: >-
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^listSavedSessions uses the public explicit flat-directory listAll only and skips directory symlinks$"
           --test-name-pattern="^listSavedSessions returns an honest empty catalog for a missing sessions root and refuses a symlinked root$"
+          --test-name-pattern="^listSavedSessions refuses a directory named s[.]jsonl before any SDK call$"
           --test-name-pattern="^listSavedSessions refuses a project directory swapped for a symlink before the SDK call$"
           --test-name-pattern="^listSavedSessions refuses a sessions root swapped for a symlink between listings$"
           --test-name-pattern="^resolveNativeSessionSdk refuses a public entry that escapes through an intermediate directory symlink$"

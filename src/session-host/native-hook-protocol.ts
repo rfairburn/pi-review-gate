@@ -20,7 +20,8 @@
  *   closed projections of that same validated snapshot and of an actual
  *   successful background launch: `background_members` (opaque member id +
  *   `task`/`shell` kind) and `background_started` (one confirmed launch id +
- *   kind, from a real `PostToolUse` result only). Question text,
+ *   kind, from a real `PostToolUse` result only), and `background_stopped`
+ *   (the one id an exact successful root Claude `TaskStop` named). Question text,
  *   answers, prompt text, tool arguments, tool results/response bodies,
  *   transcript lines, terminal output, task descriptions/commands/IDs, and
  *   arbitrary provider fields are never selected, stored, logged, or relayed.
@@ -183,17 +184,19 @@ export const MAX_NATIVE_HOOK_MEMBERS_ID_BYTES = 1024;
 export const NATIVE_HOOK_BACKGROUND_KINDS = Object.freeze(["task", "shell"] as const);
 
 /**
- * The only tool whose verified result can report a backgrounded SHELL: the
- * provider's Bash tool (name constant `Re = "Bash"` ~281330375; result schema
- * `$No` ~294172813; result key set `PIt` ~294083573; and the provider's own
- * result validator `vhi` ~294177345 accepts `backgroundTaskId` only when
- * `Y1("local_bash", id)` holds). No other tool's result field is treated as
- * shell-lifecycle evidence, even if it carries the same field name.
+ * The only tools whose own result can report a backgrounded SHELL: the
+ * provider's Bash tool and its PowerShell sibling, which states the launch in
+ * the same `backgroundTaskId` result field. The binary reading behind Bash: name
+ * constant `Re = "Bash"` ~281330375; result schema `$No` ~294172813; result key
+ * set `PIt` ~294083573; and the provider's own result validator `vhi` ~294177345
+ * accepts `backgroundTaskId` only when `Y1("local_bash", id)` holds. No other
+ * tool's result field is treated as shell-lifecycle evidence, even if it carries
+ * the same field name.
  */
-export const NATIVE_HOOK_SHELL_LAUNCH_TOOL = "Bash";
+export const NATIVE_HOOK_SHELL_LAUNCH_TOOLS = Object.freeze(["Bash", "PowerShell"] as const);
 
 /**
- * The only tools whose verified result can report a backgrounded TASK: the
+ * The only tools whose verified result can report a backgrounded AGENT task: the
  * provider's subagent tool (name constant `ou = "Task"` ~282970790, and the
  * provider's own name dispatch at ~282417100 accepts both `"Task"` and
  * `"Agent"` for it), whose async result schema `vo` ~298108731 states
@@ -201,12 +204,24 @@ export const NATIVE_HOOK_SHELL_LAUNCH_TOOL = "Bash";
  */
 export const NATIVE_HOOK_TASK_LAUNCH_TOOLS = Object.freeze(["Task", "Agent"] as const);
 
-/** True only for the verified shell-launch tool name. */
+/**
+ * The provider's Monitor tool. Its successful result names the monitor it
+ * started in `taskId`. A monitor is a TASK, never a shell, even though it runs a
+ * command: the provider's own Stop snapshot labels it `monitor`, which the
+ * snapshot classification counts as a task.
+ */
+export const NATIVE_HOOK_MONITOR_LAUNCH_TOOL = "Monitor";
+
+/** The only tool whose successful result can state a stopped background member. */
+export const NATIVE_HOOK_STOP_TOOL = "TaskStop";
+
+/** True only for a shell-launch tool name. */
 export function isNativeHookShellLaunchTool(value: unknown): boolean {
-  return value === NATIVE_HOOK_SHELL_LAUNCH_TOOL;
+  return typeof value === "string"
+    && (NATIVE_HOOK_SHELL_LAUNCH_TOOLS as readonly string[]).includes(value);
 }
 
-/** True only for a verified task-launch tool name. */
+/** True only for a verified agent-launch tool name; Monitor has its own result shape. */
 export function isNativeHookTaskLaunchTool(value: unknown): boolean {
   return typeof value === "string"
     && (NATIVE_HOOK_TASK_LAUNCH_TOOLS as readonly string[]).includes(value);
@@ -408,6 +423,11 @@ export interface NativeHookEventMetadata {
   background_unidentified_kinds?: readonly NativeHookBackgroundKind[];
   /** Present only for a `PostToolUse` whose actual result launched background work. */
   background_started?: NativeHookBackgroundStarted;
+  /**
+   * Claude root `TaskStop` success only: the id of the local member it stopped.
+   * Display evidence, never proof that an OS process exited.
+   */
+  background_stopped?: string;
 }
 
 /** Sanitized event delivered to a bound native source callback (no token/auth fields). */
@@ -650,6 +670,7 @@ const METADATA_TEXT_LIMITS: Readonly<
       | "background_members"
       | "background_unidentified_kinds"
       | "background_started"
+      | "background_stopped"
     >,
     number
   >
@@ -675,6 +696,7 @@ const METADATA_KEYS: ReadonlySet<string> = new Set([
   "background_members",
   "background_unidentified_kinds",
   "background_started",
+  "background_stopped",
 ]);
 const BACKGROUND_COUNT_KEYS: ReadonlySet<string> = new Set(["tasks", "shells"]);
 const BACKGROUND_MEMBER_KEYS: ReadonlySet<string> = new Set(["id", "kind"]);
@@ -975,10 +997,13 @@ export function deriveNativeHookBackgroundCounts(value: unknown): NativeHookBack
  * Selects the closed positive-launch projection from one already-parsed
  * provider value. Only the verified tool for that kind, on an actual
  * successful result of its own, can produce one:
- * - `tool_name === "Bash"` with a result carrying `backgroundTaskId` is a
- *   `shell`;
+ * - `tool_name` in `{"Bash","PowerShell"}` with a result carrying
+ *   `backgroundTaskId` is a `shell`;
  * - `tool_name` in `{"Task","Agent"}` with a result whose own `status` is
- *   exactly `"async_launched"` and which carries `agentId` is a `task`.
+ *   exactly `"async_launched"` and which carries `agentId` is a `task`;
+ * - `tool_name === "Monitor"` with a result carrying `taskId` is a `task`,
+ *   unless that result also carries another tool's launch id field: which id
+ *   names the monitor would then be a guess.
  * An unrelated tool that happens to carry either field is not lifecycle
  * evidence and selects nothing, and a tool whose result belongs to the other
  * kind is not accepted either.
@@ -1007,7 +1032,30 @@ function selectNativeHookBackgroundStarted(value: Record<string, unknown>): Nati
       return { id: agentId, kind: "task" };
     }
   }
+  if (toolName === NATIVE_HOOK_MONITOR_LAUNCH_TOOL) {
+    const taskId = response.taskId;
+    if (response.backgroundTaskId === undefined
+      && response.agentId === undefined
+      && typeof taskId === "string"
+      && isBoundedText(taskId, MAX_NATIVE_HOOK_MEMBER_ID_BYTES)) {
+      return { id: taskId, kind: "task" };
+    }
+  }
   return undefined;
+}
+
+/**
+ * Selects the id of one exact successful `TaskStop`: the request and the result
+ * must name the same bounded id, and the result must call it `local_bash`. The
+ * provider uses that type for Bash, PowerShell, and Monitor alike, so it only
+ * excludes agents and foreign classes and never states a count kind.
+ */
+function selectNativeHookBackgroundStopped(value: Record<string, unknown>): string | undefined {
+  const { tool_name: toolName, tool_input: input, tool_response: response } = value;
+  if (toolName !== NATIVE_HOOK_STOP_TOOL || !isRecord(input) || !isRecord(response)) return undefined;
+  const id = response.task_id;
+  return response.task_type === "local_bash" && input.task_id === id
+    && isBoundedText(id, MAX_NATIVE_HOOK_MEMBER_ID_BYTES) ? id : undefined;
 }
 
 /**
@@ -1042,7 +1090,8 @@ function projectRejectedSnapshotBoundary(
  * `background_members` form — or, when an active entry could not be keyed, the
  * closed `background_unidentified_kinds` categories instead of it — and
  * `background_started` is derived only from a `PostToolUse` result that actually
- * launched background work.
+ * launched background work. `background_stopped` is derived only from a root
+ * Claude `TaskStop` success.
  */
 export function sanitizeNativeHookProviderInput(
   value: unknown,
@@ -1123,6 +1172,10 @@ export function sanitizeNativeHookProviderInput(
   if (name === "PostToolUse") {
     const started = selectNativeHookBackgroundStarted(value);
     if (started !== undefined) metadata.background_started = started;
+    if (backend === "claude" && metadata.agent_id === undefined) {
+      const stopped = selectNativeHookBackgroundStopped(value);
+      if (stopped !== undefined) metadata.background_stopped = stopped;
+    }
   }
   return { ok: true, metadata };
 }
@@ -1190,9 +1243,9 @@ function parseNativeHookBackgroundUnidentifiedKinds(
 /**
  * Strictly rebuilds one projected launch id/kind pair from wire bytes, and
  * re-checks the pairing the selection is built on: a `shell` launch is only
- * credible from the shell-launch tool and a `task` launch only from a
- * task-launch tool. A frame that names no tool, or pairs a kind with the wrong
- * tool, is refused rather than trusted.
+ * credible from a shell-launch tool and a `task` launch only from an
+ * agent-launch tool or Monitor. A frame that names no tool, or pairs a kind with
+ * the wrong tool, is refused rather than trusted.
  */
 function parseNativeHookBackgroundStarted(
   value: unknown,
@@ -1204,7 +1257,9 @@ function parseNativeHookBackgroundStarted(
   if (!isBoundedText(id, MAX_NATIVE_HOOK_MEMBER_ID_BYTES)) return undefined;
   if (!isNativeHookBackgroundKind(kind)) return undefined;
   if (kind === "shell" && !isNativeHookShellLaunchTool(toolName)) return undefined;
-  if (kind === "task" && !isNativeHookTaskLaunchTool(toolName)) return undefined;
+  if (kind === "task"
+    && !isNativeHookTaskLaunchTool(toolName)
+    && toolName !== NATIVE_HOOK_MONITOR_LAUNCH_TOOL) return undefined;
   return { id, kind };
 }
 
@@ -1359,6 +1414,13 @@ function parseEventFrame(value: Record<string, unknown>): NativeHookEventFrame |
     backgroundStarted = parseNativeHookBackgroundStarted(value.background_started, value.tool_name);
     if (!backgroundStarted) return undefined;
   }
+  let backgroundStopped: string | undefined;
+  if (Object.prototype.hasOwnProperty.call(value, "background_stopped")) {
+    if (value.hook_event_name !== "PostToolUse" || backend !== "claude"
+      || value.tool_name !== NATIVE_HOOK_STOP_TOOL || metadata.agent_id !== undefined
+      || !isBoundedText(value.background_stopped, MAX_NATIVE_HOOK_MEMBER_ID_BYTES)) return undefined;
+    backgroundStopped = value.background_stopped;
+  }
   return {
     version: 1,
     type: "native_hook_event",
@@ -1373,6 +1435,7 @@ function parseEventFrame(value: Record<string, unknown>): NativeHookEventFrame |
       ? {}
       : { background_unidentified_kinds: backgroundUnidentifiedKinds }),
     ...(backgroundStarted === undefined ? {} : { background_started: backgroundStarted }),
+    ...(backgroundStopped === undefined ? {} : { background_stopped: backgroundStopped }),
     ...(relayStartedAtMs === undefined ? {} : { relayStartedAtMs }),
   };
 }
@@ -1472,6 +1535,7 @@ export function decodeNativeHookFrame(line: string): DecodedNativeHookFrame | un
       background_members,
       background_unidentified_kinds,
       background_started,
+      background_stopped,
       relayStartedAtMs,
     } = frame;
     const event: NativeHookEvent = {
@@ -1494,6 +1558,7 @@ export function decodeNativeHookFrame(line: string): DecodedNativeHookFrame | un
       ...(background_members === undefined ? {} : { background_members }),
       ...(background_unidentified_kinds === undefined ? {} : { background_unidentified_kinds }),
       ...(background_started === undefined ? {} : { background_started }),
+      ...(background_stopped === undefined ? {} : { background_stopped }),
       ...(relayStartedAtMs === undefined ? {} : { relayStartedAtMs }),
     };
     const decoded: DecodedNativeHookFrame = { kind: "event", frame, event };

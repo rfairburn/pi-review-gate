@@ -368,6 +368,7 @@ import {
 } from "./native-claude-agent-lifetime";
 import {
   NativeClaudeBackgroundLedger,
+  MAX_NATIVE_CLAUDE_BACKGROUND_MEMBERS,
   NATIVE_CLAUDE_BACKGROUND_KINDS,
   isValidNativeClaudeBackgroundMemberId,
   isNativeClaudeBackgroundKind,
@@ -384,6 +385,7 @@ import {
   type NativeClaudeTerminalRecord,
 } from "./native-claude-status";
 import {
+  MAX_NATIVE_CLAUDE_JSONL_LINE_BYTES,
   readNativeJsonlTail,
   type NativeJsonlFileIdentity,
   type NativeJsonlTailFailureReason,
@@ -546,6 +548,7 @@ export type NativeClaudeWatchFactory = (path: string, handlers: NativeClaudeWatc
 
 /** One armed terminal read: the barrier, the file identity, and the turn it belongs to. */
 interface ArmedRead {
+  readonly hasCensus: boolean;
   readonly generation: number;
   readonly byteOffset: number;
   readonly identity: NativeJsonlFileIdentity;
@@ -630,6 +633,8 @@ interface WindowScan {
    * window actually prove.
    */
   readonly unresolvedKinds: readonly NativeClaudeBackgroundKind[];
+  readonly pendingLaunches: ReadonlySet<string>;
+  readonly ambiguousEvents: ReadonlySet<string>;
   /**
    * Member ids a task-origin delivery in this window restates from a settlement
    * EARLIER in the same window. The scan has not applied that settlement yet, so
@@ -1172,6 +1177,7 @@ export class NativeClaudeAcquisitionController {
   #autoCompaction: AutoCompaction | null = null;
   /** Compact-start size on the bound file, independent of the foreground match. */
   #compactStartOffset: number | null = null;
+  #continuousMembership = false;
   /** A prompt scanned without its hook prevents a later carry of the old foreground. */
   #compactionPromptSeen = false;
   /** One pending fresh-start corroboration read, or null. */
@@ -1200,6 +1206,10 @@ export class NativeClaudeAcquisitionController {
    * the next edge of that kind. The other category keeps its number.
    */
   #snapshotCounts: NativeClaudeBackgroundCoverage | null = null;
+  // Reversible uncertainty is separate from lost coverage. Corroborating
+  // one identity never repairs an unread window or another member's gap.
+  readonly #pendingLaunches = new Set<string>();
+  readonly #ambiguousEvents = new Set<string>();
 
   #watcher: ActiveWatch | null = null;
   /**
@@ -1236,7 +1246,7 @@ export class NativeClaudeAcquisitionController {
     this.#onSnapshot = options.onSnapshot;
     this.#onSourceGap = options.onSourceGap;
     this.#maxTailBytes = options.maxTailBytes;
-    this.#maxLineBytes = options.maxLineBytes;
+    this.#maxLineBytes = options.maxLineBytes ?? MAX_NATIVE_CLAUDE_JSONL_LINE_BYTES;
     this.#watchFile = typeof options.watchFile === "function" ? options.watchFile : defaultWatchFile;
     this.#ledgerScope = `native-claude-run-${++ledgerScopeSequence}`;
     this.#workspace = typeof options.workspace === "string" && options.workspace !== "" ? options.workspace : null;
@@ -1690,7 +1700,8 @@ export class NativeClaudeAcquisitionController {
     }
 
     if (admitted && sameScope && isRoot && hookEventName === "Stop") {
-      this.#armTerminalRead(readToken((event as { prompt_id?: unknown }).prompt_id));
+      this.#armTerminalRead(readToken(event.prompt_id),
+        readNativeClaudeBackgroundMembers(event) !== null || readBackgroundCounts(event) !== null);
     } else if (admitted && sameScope && isRoot && (hookEventName === "StopFailure" || hookEventName === "SessionEnd")) {
       // Neither path can produce a terminal witness for this pass.
       this.#armed = null;
@@ -2701,6 +2712,13 @@ export class NativeClaudeAcquisitionController {
       ? null
       : { stage: "boundary", preOffset: compaction.preOffset, size: compaction.startOffset };
     this.#compactStartOffset = compaction?.startOffset ?? null;
+    // A verified automatic compaction keeps the same conversation, file
+    // identity and cursor. Continue reading membership from that cursor,
+    // including unread ends below the new question/foreground cutoff.
+    this.#continuousMembership = compaction !== undefined
+      && (this.#ledger.snapshot().members.length > 0 || this.#agents.liveIds().length > 0
+        || this.#pendingLaunches.size > 0);
+    if (this.#continuousMembership) return;
     this.#snapshotCounts = null;
     const coverage = this.#ledger.coverage();
     // The LIVE-AGENT overlay is part of this run's census exactly as a ledger
@@ -2717,7 +2735,9 @@ export class NativeClaudeAcquisitionController {
       && !this.#agents.identityCoverageIsUncertain()
       && coverage.tasks !== null
       && coverage.shells !== null;
-    if (!exactlyEmptyCensus) this.#ledger.noteCoverageGap(this.#ledgerScope);
+    if (!exactlyEmptyCensus || this.#pendingLaunches.size > 0) this.#ledger.noteCoverageGap(this.#ledgerScope);
+    this.#pendingLaunches.clear();
+    this.#ambiguousEvents.clear();
     // An agent whose lifetime this projection was still tracking belongs to the
     // conversation this boundary replaces, not to the one after it. Carrying it
     // over would keep a live-agent count published across a boundary this
@@ -2785,6 +2805,7 @@ export class NativeClaudeAcquisitionController {
     if (boundary === "scope") {
       this.#compactionPromptSeen = false;
       this.#compactStartOffset = null;
+      this.#continuousMembership = false;
       this.#cursor = null;
       this.#identity = null;
       this.#foregroundFloor = 0;
@@ -2826,6 +2847,9 @@ export class NativeClaudeAcquisitionController {
    *   confirmed member. A `PreToolUse` `run_in_background` intent, a failed
    *   launch, and a foreground agent produce no such projection at all, so they
    *   contribute nothing here either.
+   * - an exact successful `TaskStop` settles the one member it names, and only if
+   *   this ledger holds that member. Any other id changes nothing: it is neither
+   *   a settle nor a hole. An agent's end stays with its own lifetime evidence.
    * - a ROOT `Stop` carrying `background_members` is a complete census and
    *   resyncs the ledger exactly, including a real empty set.
    * - a ROOT `Stop` carrying only totals replaces the last-reported snapshot;
@@ -2861,10 +2885,23 @@ export class NativeClaudeAcquisitionController {
     }
 
     if (hookEventName === "PostToolUse") {
+      const stopped = event.background_stopped;
+      if (stopped !== undefined) {
+        const tracked = this.#ledger.snapshot().members.find((member) => member.id === stopped);
+        if (tracked === undefined || this.#agents.knowsAgent(stopped)
+          || this.#sessionId === null || readToken(event.session_id) !== this.#sessionId) return;
+        this.#ambiguousEvents.delete(stopped);
+        this.#ledger.observeSettled(this.#ledgerScope, stopped);
+        this.#invalidateSnapshotKinds([tracked.kind]);
+        return;
+      }
       const launch = readNativeClaudeBackgroundLaunch(event);
       if (launch === null) return;
       this.#ensureLedgerScope();
       const observation = this.#ledger.observeStarted(this.#ledgerScope, launch);
+      if (launch.kind === "task" && observation.reason === "launch-observed") {
+        this.#pendingLaunches.delete(launch.id);
+      }
       // A launch this ledger ACTUALLY records is membership change the last totals
       // snapshot cannot account for, and it names its own category: the ledger
       // carries that category from here, while the other category's last-reported
@@ -2895,6 +2932,8 @@ export class NativeClaudeAcquisitionController {
     if (members !== null) {
       this.#ensureLedgerScope();
       this.#ledger.replaceFullRootMembers(this.#ledgerScope, members);
+      this.#pendingLaunches.clear();
+      this.#ambiguousEvents.clear();
       this.#snapshotCounts = null;
       return;
     }
@@ -2909,6 +2948,13 @@ export class NativeClaudeAcquisitionController {
         shells: kindGaps.includes("shell") ? null : totals.shells,
       };
     const holes = new Set<NativeClaudeBackgroundKind>(kindGaps);
+    if (totals !== null && (this.#pendingLaunches.size > 0 || this.#ambiguousEvents.size > 0)) {
+      // A fresh aggregate can stand as last-reported but cannot repair
+      // identities. Future edges must not resurrect the old exact set.
+      holes.add("task");
+      this.#pendingLaunches.clear();
+      this.#ambiguousEvents.clear();
+    }
     if (totals !== null) {
       const coverage = this.#ledger.coverage();
       if (coverage.tasks !== null && coverage.tasks !== totals.tasks) holes.add("task");
@@ -2972,7 +3018,12 @@ export class NativeClaudeAcquisitionController {
     const mark = this.#markNow();
 
     if (hookEventName === "SubagentStart") {
-      this.#agents.observeAgentStart(this.#ledgerScope, agentId, mark);
+      const started = this.#agents.observeAgentStart(this.#ledgerScope, agentId, mark);
+      if (started.liveIds.includes(agentId) && this.#pendingLaunches.delete(agentId)) {
+        this.#ensureLedgerScope();
+        const launch = this.#ledger.observeStarted(this.#ledgerScope, { id: agentId, kind: "task" });
+        if (launch.outcome !== "ignored") this.#invalidateSnapshotKinds(["task"]);
+      }
       return;
     }
     if (hookEventName === "PreToolUse") {
@@ -3218,19 +3269,19 @@ export class NativeClaudeAcquisitionController {
         // states nothing about the rest of the census and must not open a hole there.
         const tracked = this.#ledger.snapshot().members.find((member) => member.id === routed);
         if (tracked !== undefined) {
+          this.#ambiguousEvents.delete(routed);
           const settled = this.#ledger.observeSettled(this.#ledgerScope, routed);
           if (settled.reason !== "duplicate-settle") this.#invalidateSnapshotKinds([tracked.kind]);
         }
-        if (applied.changed) this.#emit();
+        if (applied.changed || tracked !== undefined) this.#emit();
       }
     } finally {
-      // A request made while this read was in flight is drained now that it has
-      // committed. The lane must still be the one this agent owns under the same
-      // generation: a discarded, rebound, or gapped lane is not resurrected, and the
-      // pending bit dies with it.
+      // A stale generation never commits. A new request for the very same
+      // retained lane (including across automatic compaction) starts a fresh
+      // read with the current generation; retired or rebound lanes cannot.
       const drain = lane.readAgain;
       lane.readAgain = false;
-      if (drain && !this.#disposed && generation === this.#generation && this.#childLanes.get(agentId) === lane) {
+      if (drain && !this.#disposed && this.#childLanes.get(agentId) === lane) {
         void this.#readChildLane(agentId);
       }
     }
@@ -3395,7 +3446,8 @@ export class NativeClaudeAcquisitionController {
     // without the live-agent overlay, and whether or not any tracked agent is
     // currently unresolved — describes this run's agents. It ends only at a boundary
     // that positively starts the run's agent census over.
-    if (this.#agents.identityCoverageIsUncertain()) return { tasks: null, shells };
+    if (this.#agents.identityCoverageIsUncertain() || this.#pendingLaunches.size > 0
+      || this.#ambiguousEvents.size > 0) return { tasks: null, shells };
     if (this.#agents.hasUnresolvedCounted()) {
       if (coverage.tasks === null) return { tasks: null, shells };
       const trusted = new Set(this.#agents.liveIds());
@@ -3490,6 +3542,10 @@ export class NativeClaudeAcquisitionController {
     return this.#armed !== null
       || this.#activeCompaction() !== null
       || this.#hasPublishedCounts()
+      // Keep an established read lane alive for ends that would otherwise
+      // be stranded by a withdrawal. Never replay an unbound prior history.
+      || (this.#cursor !== null && (this.#ledger.snapshot().members.length > 0
+        || this.#agents.liveIds().length > 0 || this.#agents.hasUnresolvedCounted()))
       || this.#idlePublished()
       || this.#reducer.openQuestionRequestIds().length > 0
       || this.#childHoleIsResolvableFromTranscript();
@@ -3539,7 +3595,7 @@ export class NativeClaudeAcquisitionController {
    * appends the summary only after the whole Stop pass has answered, so this
    * offset is strictly earlier than that turn's summary row.
    */
-  #armTerminalRead(promptId: string | null): void {
+  #armTerminalRead(promptId: string | null, hasCensus: boolean): void {
     this.#terminalVerdict = null;
     const compaction = this.#activeCompaction();
     const stat = compaction === null
@@ -3554,7 +3610,18 @@ export class NativeClaudeAcquisitionController {
       return;
     }
     const identity: NativeJsonlFileIdentity = { dev: stat.stats.dev, ino: stat.stats.ino };
+    if (this.#continuousMembership && (this.#identity?.dev !== identity.dev || this.#identity.ino !== identity.ino)) {
+      // An ordinary Stop following a retired compact match may bind a new
+      // file. The old cursor and any unseen lifetime ends cannot cross it.
+      this.#continuousMembership = false;
+      this.#agents.noteCoverageGap(this.#ledgerScope, "completion-source");
+      if (!hasCensus) {
+        this.#ledger.noteCoverageGap(this.#ledgerScope);
+        this.#snapshotCounts = null;
+      }
+    }
     this.#armed = {
+      hasCensus,
       generation: this.#generation,
       byteOffset: stat.stats.size,
       identity,
@@ -3900,15 +3967,26 @@ export class NativeClaudeAcquisitionController {
     this.#awaitedTranscriptPath = path;
     const generation = this.#generation;
     try {
-      const handle = this.#watchFile(dirname(path), {
-        onChange: () => {
-          if (this.#disposed || generation !== this.#generation || this.#pendingFileWatch?.handle !== handle) return;
-          this.#syncWatcher();
-          // A file that just appeared may already hold this run's rows: read it
-          // now rather than waiting for an append that may never come. A file that
-          // still does not exist reports nothing at all.
-          void this.#readTail();
-        },
+      // A new workspace may not even have its project directory yet.
+      // Watch at most two missing levels (projects and workspace), then
+      // move inward. Never enumerate siblings or consume directory data.
+      const parent = dirname(path);
+      let directory = parent;
+      let childDirectory = path;
+      for (let depth = 0; depth < 2 && !lstatSync(directory, { throwIfNoEntry: false }); depth++) {
+        const outer = dirname(directory);
+        if (outer === dirname(outer)) break;
+        childDirectory = directory;
+        directory = outer;
+      }
+      const changed = (): void => {
+        if (this.#disposed || generation !== this.#generation || this.#pendingFileWatch?.handle !== handle) return;
+        this.#closeMaterializationWatch();
+        this.#syncWatcher();
+        void this.#readTail();
+      };
+      const handle = this.#watchFile(directory, {
+        onChange: changed,
         onError: () => {
           if (this.#disposed || generation !== this.#generation || this.#pendingFileWatch?.handle !== handle) return;
           this.#closeMaterializationWatch();
@@ -3921,7 +3999,10 @@ export class NativeClaudeAcquisitionController {
         },
       });
       this.#pendingFileWatch = { generation, handle };
+      // Close the stat-to-watch race, including creation with a first row.
+      if (lstatSync(childDirectory, { throwIfNoEntry: false })) changed();
     } catch {
+      this.#closeMaterializationWatch();
       // Same fact, reached synchronously: the only mechanism that could learn this
       // file was created cannot be built, so exact membership cannot be defended.
       this.#transcriptFailure("watch-unavailable");
@@ -4063,9 +4144,6 @@ export class NativeClaudeAcquisitionController {
     // During compaction the ordinary Stop barrier is still the witness floor,
     // not the scan floor: a real missed prompt or the compaction records may
     // already be sitting unread below it.
-    const from = compactionFor === null
-      ? Math.max(armedFor?.byteOffset ?? 0, this.#cursor ?? 0)
-      : this.#cursor ?? 0;
     // A compact Stop is armed only after its stat agrees with the scan identity.
     const expectIdentity = armedFor?.identity ?? boundIdentity ?? undefined;
     const readsBoundFile = boundIdentity !== null && expectIdentity !== undefined
@@ -4073,6 +4151,10 @@ export class NativeClaudeAcquisitionController {
     // An ordinary Stop may arm on a different file behind the same path; it
     // must not inherit this byte offset from the old file.
     const compactStartOffset = readsBoundFile ? this.#compactStartOffset ?? 0 : 0;
+    const carried = this.#continuousMembership && readsBoundFile;
+    const from = compactionFor === null && !carried
+      ? Math.max(armedFor?.byteOffset ?? 0, this.#cursor ?? 0)
+      : this.#cursor ?? 0;
     // Loss of the same binding is relevant even when this read's rows or
     // terminal verdict have been superseded.
     const noteBoundLoss = (loss: NativeClaudeAcquisitionGapReason): void => {
@@ -4116,6 +4198,7 @@ export class NativeClaudeAcquisitionController {
     const windowCoverageGap = (window: NativeJsonlTailSuccess): NativeClaudeAcquisitionGapReason | null => {
       if (window.skippedBefore) return "skipped-window";
       if (window.oversizedLines > 0) return "oversized";
+      if (carried && window.fileSize < compactStartOffset) return "truncated";
       if (compactionFor !== null && window.fileSize < compactionMinSize) return "truncated";
       if (compactionFor !== null && !window.boundaryAtWindowStart) return "skipped-window";
       return null;
@@ -4293,9 +4376,51 @@ export class NativeClaudeAcquisitionController {
           // round; nothing here reconstructs a count or fabricates a zero.
           const touched: NativeClaudeBackgroundKind[] = [...scan.unresolvedKinds];
           const trackedMembers = this.#ledger.snapshot().members;
+          for (const id of scan.pendingLaunches) {
+            // The lifetime overlay already counts this id once. Record its
+            // corroborated launch too, so an end before PostToolUse leaves
+            // a ledger tombstone that rejects the delayed launch.
+            if (this.#agents.liveIds().includes(id)) {
+              this.#ensureLedgerScope();
+              const launch = this.#ledger.observeStarted(this.#ledgerScope, { id, kind: "task" });
+              if (launch.outcome !== "ignored") noteUnresolvedKind(touched, "task");
+              continue;
+            }
+            if (this.#pendingLaunches.size < MAX_NATIVE_CLAUDE_BACKGROUND_MEMBERS) {
+              this.#pendingLaunches.add(id);
+            } else {
+              this.#ledger.noteCoverageGap(this.#ledgerScope, ["task"]);
+            }
+            noteUnresolvedKind(touched, "task");
+          }
+          for (const id of scan.ambiguousEvents) {
+            if (this.#ledger.hasSettled(this.#ledgerScope, id)) continue;
+            // Monitor progress and expiry have the same envelope. Neither is
+            // terminal proof. Only an identified active task narrows this gap.
+            if (trackedMembers.some((member) => member.id === id && member.kind === "task")) {
+              this.#ambiguousEvents.add(id);
+              noteUnresolvedKind(touched, "task");
+            } else {
+              this.#ledger.noteCoverageGap(this.#ledgerScope);
+              noteUnresolvedKind(touched, null);
+            }
+          }
           for (const entry of scan.settlements) {
             const settledId = entry.id;
-            const tracked = trackedMembers.find((member) => member.id === settledId);
+            if (carried && armedFor?.hasCensus && entry.offset < armedFor.byteOffset) {
+              this.#noteAgentEnds(this.#agents.observeSettled(
+                this.#ledgerScope, settledId, this.#markAt(readIdentity, entry.offset),
+              ));
+              continue;
+            }
+            this.#ambiguousEvents.delete(settledId);
+            // The launch row came before the end. Correlate that pair
+            // without publishing a speculative start, and retain the end
+            // tombstone so the delayed Post cannot resurrect this task.
+            if (this.#pendingLaunches.delete(settledId)) {
+              this.#ledger.observeStarted(this.#ledgerScope, { id: settledId, kind: "task" });
+            }
+            const tracked = this.#ledger.snapshot().members.find((member) => member.id === settledId);
             if (tracked === undefined && this.#agents.knowsAgent(settledId)) {
               // The id that ended is an AGENT of this run whose lifetime this
               // projection holds, not a census member whose launch edge went
@@ -4413,6 +4538,7 @@ export class NativeClaudeAcquisitionController {
           // Later scans cannot see a record start below the committed cursor.
           if (this.#compactStartOffset !== null && (!readsBoundFile || scannedTo >= this.#compactStartOffset)) {
             this.#compactStartOffset = null;
+            this.#continuousMembership = false;
           }
           if (compactionFor !== null && scan.compaction !== null) {
             this.#autoCompaction = { ...compactionFor, stage: scan.compaction, size: observedSize };
@@ -4538,6 +4664,8 @@ export class NativeClaudeAcquisitionController {
     let transition = false;
     let unresolvedTransition = false;
     const unresolvedKinds: NativeClaudeBackgroundKind[] = [];
+    const pendingLaunches = new Set<string>();
+    const ambiguousEvents = new Set<string>();
     const settlements: { id: string; offset: number }[] = [];
     // A delivery that follows its own settlement in one window is the same fact a
     // later window would see as already settled. Only an id settled by an EARLIER
@@ -4594,12 +4722,22 @@ export class NativeClaudeAcquisitionController {
           candidates.push(candidate);
         }
       }
-      const membership = recordStart < censusFloor
+      const membership = recordStart < (this.#continuousMembership ? 0 : censusFloor)
         ? null
         : readMembershipTransition(parsed, activeMemberIds, sessionId, knownOrSettledEarlier);
-      if (membership !== null) {
+      // A newer Stop census supersedes ledger edges but says nothing
+      // about a parked agent's execution lifetime. Its own earlier end is
+      // still required and is fenced by the recorded position at commit.
+      const lifetimeOnly = this.#continuousMembership && this.#armed?.hasCensus === true
+        && recordStart < (witnessFloor ?? 0);
+      if (membership !== null && (!lifetimeOnly || membership.settle !== null)) {
         transition = true;
-        if (membership.settle === null) {
+        if (membership.launch !== undefined && !settledEarlier.has(membership.launch)
+          && pendingLaunches.size < MAX_NATIVE_CLAUDE_BACKGROUND_MEMBERS) {
+          pendingLaunches.add(membership.launch);
+        } else if (membership.event !== undefined && ambiguousEvents.size < MAX_NATIVE_CLAUDE_BACKGROUND_MEMBERS) {
+          ambiguousEvents.add(membership.event);
+        } else if (membership.settle === null) {
           noteUnresolvedKind(unresolvedKinds, membership.kind);
           unresolvedTransition = true;
         } else if (settlements.length >= MAX_SETTLEMENTS_PER_WINDOW) {
@@ -4614,7 +4752,7 @@ export class NativeClaudeAcquisitionController {
           // the evidence that ends it. Keeping both is safe because settling a
           // member is monotone — the second application is a no-op.
           settlements.push({ id: membership.settle, offset: recordStart });
-          settledEarlier.add(membership.settle);
+          if (!lifetimeOnly) settledEarlier.add(membership.settle);
         }
       }
       // The provider's own title fields, from the SAME root fence every other
@@ -4712,6 +4850,8 @@ export class NativeClaudeAcquisitionController {
       settlements,
       unresolvedTransition,
       unresolvedKinds,
+      pendingLaunches,
+      ambiguousEvents,
       restatedSettlements: [...restatedSettlements],
       foregroundWork,
       newRootPromptWork,
@@ -5259,7 +5399,7 @@ function readMembershipTransition(
   activeMemberIds: ReadonlySet<string>,
   boundSessionId: string | null,
   knownSettledId: (id: string) => boolean,
-): { readonly settle: string | null; readonly kind: NativeClaudeBackgroundKind | null } | null {
+): MembershipTransition | null {
   // No child, agent-scoped, or foreign-conversation row reaches the census at all,
   // whichever membership source it would otherwise have been read from.
   if (!isRootMembershipRow(parsed, boundSessionId)) return null;
@@ -5289,6 +5429,8 @@ function readMembershipTransition(
       // unknown id, one it still counts ACTIVE, one a later census reactivated, or a
       // payload it cannot read cleanly — keeps the unattributable change, because a
       // forgotten or unproven id is not knowledge.
+      const event = readTaskEventId(attachment.prompt);
+      if (event !== null) return { settle: null, kind: null, event };
       const delivered = readQueuedDeliveryTaskId(attachment);
       return delivered !== null && knownSettledId(delivered)
         ? null
@@ -5298,8 +5440,9 @@ function readMembershipTransition(
   }
   if (isRecord(parsed.toolUseResult) && parsed.toolUseResult.status === "async_launched") {
     const agentId = readToken(parsed.toolUseResult.agentId);
-    return agentId !== null && activeMemberIds.has(agentId)
-      ? null
+    if (agentId !== null && activeMemberIds.has(agentId)) return null;
+    return isValidNativeClaudeBackgroundMemberId(agentId)
+      ? { settle: null, kind: "task", launch: agentId }
       : { settle: null, kind: "task" };
   }
   return null;
@@ -5321,7 +5464,7 @@ function readMembershipTransition(
 function readQueuedTaskCompletion(
   parsed: Record<string, unknown>,
   boundSessionId: string | null,
-): { readonly settle: string | null; readonly kind: NativeClaudeBackgroundKind | null } | null {
+): MembershipTransition | null {
   if (parsed.operation !== NATIVE_QUEUE_ENQUEUE) return null;
   // Only this run's own bound root session: the queue row names the conversation
   // it belongs to, and a foreign or unreadable one is not this run's fact.
@@ -5330,12 +5473,12 @@ function readQueuedTaskCompletion(
   if (typeof content !== "string" || Buffer.byteLength(content, "utf8") > MAX_TASK_NOTIFICATION_BYTES) {
     return null;
   }
-  const start = content.indexOf(TASK_NOTIFICATION_OPEN);
-  if (start < 0) return null;
-  const end = content.indexOf(TASK_NOTIFICATION_CLOSE, start);
-  if (end < 0) return { settle: null, kind: null };
-  const envelope = content.slice(start, end + TASK_NOTIFICATION_CLOSE.length);
-  const status = readEnvelopeTag(envelope, TASK_NOTIFICATION_STATUS_TAG);
+  const event = readTaskEventId(content);
+  if (event !== null) return { settle: null, kind: null, event };
+  if (!content.includes(TASK_NOTIFICATION_OPEN)) return null;
+  const envelope = singleTaskEnvelope(content);
+  if (envelope === null) return { settle: null, kind: null };
+  const status = readTaskStatus(envelope);
   if (status === null) return { settle: null, kind: null };
   // A status this lane does not recognize as ended is a membership change it
   // cannot classify, so it withdraws the census rather than leaving a count that
@@ -5373,7 +5516,43 @@ function readQueuedTaskCompletion(
  * caller keeps its existing unattributable change.
  */
 function readQueuedDeliveryTaskId(attachment: Record<string, unknown>): string | null {
-  const prompt = attachment.prompt;
+  const envelope = singleTaskEnvelope(attachment.prompt);
+  if (envelope === null) return null;
+  const status = readTaskStatus(envelope);
+  if (status === null || !SETTLED_TASK_STATUSES.has(status)) return null;
+  const taskId = readEnvelopeTag(envelope, TASK_NOTIFICATION_ID_TAG);
+  return isValidNativeClaudeBackgroundMemberId(taskId) ? taskId : null;
+}
+
+interface MembershipTransition {
+  readonly settle: string | null;
+  readonly kind: NativeClaudeBackgroundKind | null;
+  readonly launch?: string;
+  readonly event?: string;
+}
+
+// Claude places terminal status before the summary. Neither a summary
+// nor Monitor output can supply a missing machine tag. Keep rejecting
+// duplicate status fields even if one appears in an opaque body.
+function readTaskStatus(envelope: string): string | null {
+  const status = readEnvelopeTag(envelope, TASK_NOTIFICATION_STATUS_TAG);
+  const body = envelope.search(/<(?:event|summary)>/);
+  if (body >= 0 && envelope.indexOf("</status>") >= body) return null;
+  return status;
+}
+
+// The event body is untrusted command output, not terminal evidence.
+function readTaskEventId(content: unknown): string | null {
+  const envelope = singleTaskEnvelope(content);
+  if (envelope === null) return null;
+  const event = envelope.indexOf("<event>");
+  if (event < 0 || envelope.indexOf("</event>", event) < 0 || readTaskStatus(envelope) !== null) return null;
+  const id = readEnvelopeTag(envelope, TASK_NOTIFICATION_ID_TAG);
+  return isValidNativeClaudeBackgroundMemberId(id)
+    && readEnvelopeTag(envelope.slice(0, event), TASK_NOTIFICATION_ID_TAG) === id ? id : null;
+}
+
+function singleTaskEnvelope(prompt: unknown): string | null {
   if (typeof prompt !== "string" || Buffer.byteLength(prompt, "utf8") > MAX_TASK_NOTIFICATION_BYTES) {
     return null;
   }
@@ -5387,12 +5566,7 @@ function readQueuedDeliveryTaskId(attachment: Record<string, unknown>): string |
   const firstClose = prompt.indexOf(TASK_NOTIFICATION_CLOSE);
   if (firstClose < start) return null;
   if (prompt.indexOf(TASK_NOTIFICATION_CLOSE, end + TASK_NOTIFICATION_CLOSE.length) !== -1) return null;
-  const envelope = prompt.slice(start, end + TASK_NOTIFICATION_CLOSE.length);
-  const status = readEnvelopeTag(envelope, TASK_NOTIFICATION_STATUS_TAG);
-  if (status === null || !SETTLED_TASK_STATUSES.has(status)) return null;
-  const taskId = readEnvelopeTag(envelope, TASK_NOTIFICATION_ID_TAG);
-  if (taskId === null || !isValidNativeClaudeBackgroundMemberId(taskId)) return null;
-  return taskId;
+  return prompt.slice(start, end + TASK_NOTIFICATION_CLOSE.length);
 }
 
 /**
@@ -5451,15 +5625,7 @@ function readRoutedTaskCompletion(
   if (content === undefined || Buffer.byteLength(content, "utf8") > MAX_TASK_NOTIFICATION_BYTES) {
     return null;
   }
-  const start = content.indexOf(TASK_NOTIFICATION_OPEN);
-  const end = content.indexOf(TASK_NOTIFICATION_CLOSE, start);
-  if (end < 0) return null;
-  const envelope = content.slice(start, end + TASK_NOTIFICATION_CLOSE.length);
-  const status = readEnvelopeTag(envelope, TASK_NOTIFICATION_STATUS_TAG);
-  if (status === null || !SETTLED_TASK_STATUSES.has(status)) return null;
-  const taskId = readEnvelopeTag(envelope, TASK_NOTIFICATION_ID_TAG);
-  if (taskId === null || !isValidNativeClaudeBackgroundMemberId(taskId)) return null;
-  return taskId;
+  return readQueuedDeliveryTaskId({ prompt: content });
 }
 
 /**

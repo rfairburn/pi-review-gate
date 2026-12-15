@@ -287,10 +287,23 @@ function nativeFailureFrame(
   };
 }
 
-async function connect(address: string, options: { allowHalfOpen?: boolean } = {}): Promise<net.Socket> {
+/**
+ * `holdAckRead` opts a socket into the Windows-only bounded ACK hold used by
+ * delivery holders: a per-holder one-byte `onread` read whose callback never
+ * continues. On win32 named pipes a full ACK read can drain the held
+ * delivery slots during the probes, so each holder reads one ACK byte and
+ * leaves the rest pending. The flag is inert on every other platform and on
+ * every socket that does not request it.
+ */
+async function connect(
+  address: string,
+  options: { allowHalfOpen?: boolean; holdAckRead?: boolean } = {},
+): Promise<net.Socket> {
+  const holdAckRead = options.holdAckRead === true && process.platform === "win32";
   const socket = trackSocket(net.connect({
     path: address,
     allowHalfOpen: options.allowHalfOpen === true,
+    onread: holdAckRead ? { buffer: Buffer.alloc(1), callback: () => false } : undefined,
   }));
   await new Promise<void>((resolve, reject) => {
     let settled = false;
@@ -433,7 +446,10 @@ async function holdNativeDeliveries(
 ): Promise<net.Socket[]> {
   const holders: net.Socket[] = [];
   for (let index = 0; index < count; index += 1) {
-    const holder = await connect(broker.socketPath, { allowHalfOpen: true });
+    // holdAckRead makes each holder read one ACK byte and leave the rest
+    // pending on win32 named pipes, so the lane stays saturated through
+    // the probes below.
+    const holder = await connect(broker.socketPath, { allowHalfOpen: true, holdAckRead: true });
     holder.resume();
     holder.write(encodeNativeHookFrame(nativeEventFrame(bootstrap, {
       hook_event_name: "PreToolUse",

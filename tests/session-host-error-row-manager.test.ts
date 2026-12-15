@@ -15,6 +15,7 @@ import {
   type PtyFactory,
   type StatusRegistrar,
 } from "../src/session-host/instances";
+import type { StatusShutdownResult } from "../src/session-host/broker";
 import type { PreparedProfile, PrepareProfileOptions, ProfilePreparer } from "../src/session-host/profiles";
 import { createOwnedFixtureRoot, disposeOwnedFixtures } from "./helpers/owned-fixture-root";
 
@@ -211,6 +212,12 @@ class FakeRegistrar implements StatusRegistrar {
   readonly entries: RegistrarEntry[] = [];
   /** When set, the next release attempt records then throws (a failed cleanup). */
   throwNextRelease = false;
+  /**
+   * The row's own authenticated native shutdown control. Only a case running
+   * where a graceful owned stop actually has that seam binds it; an unbound
+   * registration carries no shutdown member at all, exactly as before.
+   */
+  shutdownHandler?: (entry: RegistrarEntry, options?: { readonly requireIdle?: boolean }) => Promise<StatusShutdownResult>;
   readonly #releaseCounts = new Map<string, number>();
 
   register(instanceId: string, handlers: RegistrarEntry["handlers"]): InstanceStatusRegistration {
@@ -227,7 +234,7 @@ class FakeRegistrar implements StatusRegistrar {
       },
     };
     this.entries.push(entry);
-    return {
+    const registration: InstanceStatusRegistration = {
       bootstrap: entry.bootstrap,
       release: () => {
         entry.released = true;
@@ -238,6 +245,10 @@ class FakeRegistrar implements StatusRegistrar {
         }
       },
     };
+    if (this.shutdownHandler) {
+      registration.shutdown = (options) => this.shutdownHandler!(entry, options);
+    }
+    return registration;
   }
 
   entryFor(instanceId: string): RegistrarEntry {
@@ -318,9 +329,15 @@ interface Harness {
   readonly manager: InstanceManager;
 }
 
+interface HarnessOptions {
+  /** Native shutdown control for each row's own registration; see FakeRegistrar. */
+  readonly shutdownHandler?: (entry: RegistrarEntry, options?: { readonly requireIdle?: boolean }) => Promise<StatusShutdownResult>;
+}
+
 function makeHarness(
   label: string,
   onChange?: (instanceId: string, manager: InstanceManager) => void,
+  options: HarnessOptions = {},
 ): Harness {
   const root = fixtureRoot(label);
   const packageRoot = makePackageFixture(root);
@@ -331,6 +348,7 @@ function makeHarness(
   mkdirSync(workspace, { recursive: true });
   mkdirSync(workspace2, { recursive: true });
   const registrar = new FakeRegistrar();
+  registrar.shutdownHandler = options.shutdownHandler;
   const preparer = new FakePreparer(profilesRoot);
   const spawned: FakePty[] = [];
   const control = { failNextSpawn: false, failNextDataSubscription: false };
@@ -562,14 +580,32 @@ test("safe error-row cleanup neither blocks on nor stops a live or starting sibl
 });
 
 test("an errored row with an owned, unexited original child refuses until its exact exit", async () => {
-  const harness = makeHarness("owned-error");
+  // Windows has no PTY signal for a graceful owned stop: the failed launch
+  // asks exactly this row's own registration for native shutdown, and that
+  // acknowledgement never substitutes for the child's real exit event. The
+  // owned fake PTY records every kill() call, so the Windows run proves the
+  // no-signal boundary it actually observed. POSIX keeps its unchanged
+  // synchronous SIGTERM sequence and binds no shutdown control at all.
+  const gracefulRequests: RegistrarEntry[] = [];
+  const harness = makeHarness("owned-error", undefined, process.platform === "win32" ? {
+    shutdownHandler: async (entry: RegistrarEntry): Promise<StatusShutdownResult> => {
+      gracefulRequests.push(entry);
+      return { requestId: `synthetic-stop-${entry.instanceId}`, status: "requested" };
+    },
+  } : {});
   try {
     harness.control.failNextDataSubscription = true;
     const errorId = await harness.manager.create({ label: "wired-failed", workspace: harness.workspace });
     const errorPty = harness.spawned[0];
     assert.equal(viewFor(harness.manager, errorId).lifecycle, "error");
     assert.equal(viewFor(harness.manager, errorId).hasLiveProcess, true, "the original owned child is still held");
-    assert.deepEqual(errorPty.killSignals, ["SIGTERM"], "the failed launch already initiated an owned graceful stop");
+    if (process.platform === "win32") {
+      assert.deepEqual(errorPty.killSignals, [], "no PTY signal is a graceful owned stop on Windows");
+      assert.strictEqual(gracefulRequests.length, 1, "the failed launch already initiated native shutdown through the owned row's control");
+      assert.strictEqual(gracefulRequests[0], harness.registrar.entryFor(errorId), "the request went to exactly the errored row's own registration");
+    } else {
+      assert.deepEqual(errorPty.killSignals, ["SIGTERM"], "the failed launch already initiated an owned graceful stop");
+    }
     assert.equal(harness.registrar.releaseCount(errorId), 0, "registration stays owned until the child confirms exit");
     assert.equal(harness.preparer.admissions[0].releaseCount, 0, "the profile admission stays owned until exit");
 
@@ -578,12 +614,27 @@ test("an errored row with an owned, unexited original child refuses until its ex
       busy: false, pendingInput: false, inputSurface: false, activity: [], backgroundTasks: 0, backgroundShells: 0,
     });
     assert.equal(viewFor(harness.manager, errorId).busy, false);
+    if (process.platform === "win32") {
+      assert.deepEqual(errorPty.killSignals, [], "still no kill() of any arity inside the Windows grace window");
+    } else {
+      assert.deepEqual(errorPty.killSignals, ["SIGTERM"], "still exactly the one POSIX SIGTERM before the refusals");
+    }
     assert.equal(harness.manager.closeError(errorId), false, "busy=false and zero counts are never evidence of exit");
     assert.equal(harness.manager.closeError(errorId), false, "the refusal is stable while the child is unexited");
-    assert.deepEqual(errorPty.killSignals, ["SIGTERM"], "refusals never re-signal the owned child");
+    if (process.platform === "win32") {
+      assert.deepEqual(errorPty.killSignals, [], "refusals never signal the owned child");
+      assert.strictEqual(gracefulRequests.length, 1, "refusals never re-request the native shutdown");
+    } else {
+      assert.deepEqual(errorPty.killSignals, ["SIGTERM"], "refusals never re-signal the owned child");
+    }
     assert.equal(errorPty.exited, false);
 
     errorPty.emitExit(11);
+    if (process.platform === "win32") {
+      assert.deepEqual(errorPty.killSignals, [], "the exact exit settles the child: the grace window never escalates to a kill()");
+    } else {
+      assert.deepEqual(errorPty.killSignals, ["SIGTERM"], "the exact exit settles the child: the grace window never escalates past SIGTERM");
+    }
     assert.equal(viewFor(harness.manager, errorId).lifecycle, "error", "the operation failure stays visible after exit");
     assert.equal(viewFor(harness.manager, errorId).hasLiveProcess, false);
     assert.equal(viewFor(harness.manager, errorId).exitCode, 11, "the exit code comes only from the owned exit event");
@@ -595,7 +646,11 @@ test("an errored row with an owned, unexited original child refuses until its ex
     assert.equal(harness.manager.closeError(errorId), false, "a repeated close after exit is a harmless refusal");
     assert.equal(harness.registrar.releaseCount(errorId), 1, "no duplicate release callback after removal");
     assert.equal(harness.preparer.admissions[0].releaseCount, 1, "no duplicate profile release callback after removal");
-    assert.deepEqual(errorPty.killSignals, ["SIGTERM"], "removal never signals the already-exited child again");
+    if (process.platform === "win32") {
+      assert.deepEqual(errorPty.killSignals, [], "removal never signals the already-exited child: nothing was ever signaled");
+    } else {
+      assert.deepEqual(errorPty.killSignals, ["SIGTERM"], "removal never signals the already-exited child again");
+    }
 
     // Late data/exit from the removed original cannot resurrect or retarget it.
     errorPty.emitData("late-frame-must-not-return");

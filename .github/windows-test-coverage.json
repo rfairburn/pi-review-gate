@@ -1177,9 +1177,20 @@
       ]
     },
     "tests/session-host-error-row-manager.test.ts": {
-      "triage": "b",
-      "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. No platform gate of its own; the cases test error-row state management.",
-      "via": "tests/helpers/scratch-fixture-base.ts"
+      "triage": "a",
+      "reason": "One real case runs natively: the errored row whose original child is owned and unexited. On win32 the failed launch (a throwing data-subscription wiring on the already-spawned fake child) drives the real graceful-stop path, where the errored row's own registration receives exactly one native shutdown request while the owned fake PTY records no kill() of any arity — before the two closeError refusals, across them, and after the child's own exit event — so the acknowledgement never substitutes for that exit: the stale busy=false/zero-count status still cannot authorize removal, the registration and profile admission stay held until that exit lands and are each released exactly once, and only that exact exit makes closeError remove the row. POSIX keeps its unchanged synchronous SIGTERM sequence, binds no shutdown control, and keeps every original ownership, admission, release, and stale-status assertion unchanged. The file's other cases are error-row state management with no platform gate of their own, reached only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. Only this one title is scheduled; the rest of the file stays in the Linux full suite.",
+      "via": "tests/helpers/scratch-fixture-base.ts",
+      "nativeCases": [
+        "an errored row with an owned, unexited original child refuses until its exact exit"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^an errored row with an owned, unexited original child refuses until its exact exit$"
+          ]
+        }
+      ]
     },
     "tests/session-host-field-editor.test.ts": {
       "triage": "a",

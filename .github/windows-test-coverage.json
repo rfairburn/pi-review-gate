@@ -2423,9 +2423,19 @@
       "via": "tests/session-host-network-peer-state-fixtures.ts"
     },
     "tests/session-host-network-peer-coordinator-review-settings.test.ts": {
-      "triage": "c",
-      "reason": "Selected only through the shared peer state fixtures, whose native Windows recording policy this file does not use. Its cases inject the POSIX test policy, which refuses without a POSIX owner, so they stay in the Linux full suite and prove nothing about Windows protection.",
-      "via": "tests/session-host-network-peer-state-fixtures.ts"
+      "triage": "a",
+      "reason": "One bounded case (#833) runs on the coordinator's production default protection policy, so the genuine native Windows ACL policy protects both sides' settings and trust stores instead of the POSIX fixture policy, which refuses everything off its own platform and would refuse the pair before the case began. It is native proof because the deadline it asserts measures how fast one real channel loss is noticed: the owner's listener stop returns in milliseconds there while the unrelated synchronous protected preference save behind it alone takes about three seconds and outlasts the case's own 2s bound, so on win32 the case loses the exact withheld attempt channel it is riding (required to be exactly one, proven open immediately before the loss and genuinely closed immediately after, with `closed` observed as a Promise rather than awaited) while the owner keeps listening, and the next automatic attempt reconnects on its own with no second re-enable. The identical endpoint, pin, and owner run across the two attempts, the original race and 2s bound, the not-sent/target-unavailable settlement, the never-became-owner-work proof, the next deliberate save, TLS, both human consents, and the POSIX listener-stop loss are unchanged, and no case skips. Exactly this one anchored title is scheduled; the rest of this file stays in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^a wait is bound to its own Auto attempt and is never adopted by the next schedule$"
+          ]
+        }
+      ],
+      "nativeCases": [
+        "a wait is bound to its own Auto attempt and is never adopted by the next schedule"
+      ]
     },
     "tests/session-host-network-peer-coordinator-saved.test.ts": {
       "triage": "c",

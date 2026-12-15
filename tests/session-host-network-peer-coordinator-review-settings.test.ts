@@ -23,6 +23,7 @@ import {
 	type PeerCoordinatorOptions,
 	type PeerCoordinatorTestHooks,
 } from "../src/session-host/network/peer-coordinator";
+import type { PeerByteChannel } from "../src/session-host/network/channel";
 import { decodeRosterBridgeFrame } from "../src/session-host/network/roster-bridge-protocol";
 import type { RosterBridgeFrame } from "../src/session-host/network/roster-bridge-protocol";
 import {
@@ -180,6 +181,14 @@ async function reviewPair(
 	options: {
 		readonly provider?: OwnerReviewSettingsHandler;
 		readonly ownerPreferencesPolicy?: PeerStateTestPolicy;
+		/**
+		 * Opt ONE case out of the injected POSIX fixture protection policies on
+		 * Windows only: with the flag set and no policy supplied, both injected
+		 * policies are omitted there so the coordinator runs its production default
+		 * policy, which enforces genuine native ACLs. POSIX is unchanged, every other
+		 * hook is preserved, and a policy a caller actually supplies is never bypassed.
+		 */
+		readonly nativePermissionsOnWindows?: boolean;
 		readonly wrapRequesterChannel?: PeerCoordinatorTestHooks["wrapClientChannel"];
 		/**
 		 * Hold one requester frame inside `channel.send`, AFTER the coordinator's
@@ -196,10 +205,16 @@ async function reviewPair(
 ): Promise<ReviewPair> {
 	const ownerFixture = createOwnedAgentDir(t);
 	const requesterFixture = createOwnedAgentDir(t);
+	// The POSIX fixture policy is not a Windows policy: it refuses everything off its
+	// own platform. Only this opt-in, only on Windows, and only where the caller
+	// supplied no policy of its own, so the real platform policy protects both sides.
+	const productionPolicy = options.nativePermissionsOnWindows === true && process.platform === "win32";
 	const owner = await startSide(t, {
 		agentDir: ownerFixture.agentDir,
 		inventory: createFakeInventory([]),
-		testHooks: hooks(options.ownerPreferencesPolicy),
+		testHooks: productionPolicy && options.ownerPreferencesPolicy === undefined
+			? undefined
+			: hooks(options.ownerPreferencesPolicy),
 		...(options.provider === undefined ? {} : { reviewSettingsProvider: options.provider }),
 	});
 	await owner.coordinator.perform({
@@ -217,16 +232,18 @@ async function reviewPair(
 		: (inner) => withSendGate(gate)(
 			options.wrapRequesterChannel === undefined ? inner : options.wrapRequesterChannel(inner),
 		);
+	// Only the two protection policies are ever omitted; the requester's own wrapper
+	// and its retry clock are handed over exactly as before.
+	const requesterHooks: PeerCoordinatorTestHooks = {
+		...(requesterWrapper === undefined ? {} : { wrapClientChannel: requesterWrapper }),
+		...(options.autoReconnectDelaysMs === undefined ? {} : { autoReconnectDelaysMs: options.autoReconnectDelaysMs }),
+	};
 	const requester = await startSide(t, {
 		agentDir: requesterFixture.agentDir,
 		inventory: createFakeInventory(),
-		testHooks: hooks(
-			createPosixTestPolicy(),
-			{
-				...(requesterWrapper === undefined ? {} : { wrapClientChannel: requesterWrapper }),
-				...(options.autoReconnectDelaysMs === undefined ? {} : { autoReconnectDelaysMs: options.autoReconnectDelaysMs }),
-			},
-		),
+		testHooks: productionPolicy
+			? requesterHooks
+			: hooks(createPosixTestPolicy(), requesterHooks),
 	});
 	await requester.coordinator.perform({ type: "peer-add", label: "Owner host", host: "127.0.0.1", port: String(port) });
 	const hostId = requester.coordinator.read().hosts?.[0]?.id;
@@ -277,6 +294,19 @@ function waitReview(side: Side, enabled: boolean | null, message: string): Promi
 		(snapshot) => reviewOf(snapshot)?.supported === true && reviewOf(snapshot)?.enabled === enabled,
 		message,
 	);
+}
+
+/**
+ * Whether a channel's OWN `closed` promise has already settled. A channel exposes no
+ * boolean close flag, and awaiting it would wait for a closure that has not happened,
+ * so both branches take exactly one microtask hop and the `closed` branch registers
+ * first: a settled promise wins the race and an open one loses it immediately. This
+ * proves either side of the close without waiting on anything unbounded.
+ */
+async function channelAlreadyClosed(channel: PeerByteChannel): Promise<boolean> {
+	const settled = channel.closed.then(() => true as const);
+	const open = Promise.resolve(false as const).then(() => false as const);
+	return Promise.race([settled, open]);
 }
 
 const PROVEN = Object.freeze({ stillCurrent: (): boolean => true });
@@ -819,11 +849,20 @@ test("a wait is bound to its own Auto attempt and is never adopted by the next s
 	const port = await reserveLoopbackPort(t);
 	const provider = reviewProvider();
 	let withholdPolicy = false;
+	// The REAL channel object of every attempt whose policy publication is withheld.
+	// Only on Windows the measured loss closes that exact channel instead of stopping
+	// the owner's listener, so the wrapper hands the channel it wrapped to the case.
+	const withheldChannels: PeerByteChannel[] = [];
 	const pair = await reviewPair(t, {
 		provider: provider.handler,
 		port,
 		autoReconnect: true,
 		autoReconnectDelaysMs: [400, 400, 400],
+		// This one case runs on the coordinator's production default protection policy
+		// natively, because its bound depends on how fast one real loss is noticed and
+		// not on how fast a protected preference save finishes; every other case in
+		// this file keeps the injected POSIX fixture policy.
+		nativePermissionsOnWindows: true,
 		// Withholding is fixed per channel when the attempt opens it: the waited-for
 		// attempt's channel never delivers a policy for its whole life, however late
 		// the owner publishes one, while channels of later attempts deliver normally.
@@ -831,6 +870,7 @@ test("a wait is bound to its own Auto attempt and is never adopted by the next s
 		// channel is being lost reach it after the flag is cleared below.
 		wrapRequesterChannel: (channel) => {
 			const withheld = withholdPolicy;
+			if (withheld) withheldChannels.push(channel);
 			return {
 				get peerKey() { return channel.peerKey; },
 				get lane() { return channel.lane; },
@@ -864,6 +904,12 @@ test("a wait is bound to its own Auto attempt and is never adopted by the next s
 		{ ...target, payload: VIEWER_ENVELOPE },
 		{ stillCurrent: () => true, waitForReconnectMs: PEER_REMOTE_REVIEW_SETTINGS_WAIT_MAX_MS },
 	);
+	// The Windows branch below ends this request by closing its own attempt's channel,
+	// so it must first prove the request was still waiting on THAT attempt when the
+	// close happened — otherwise "settled" would only repeat an earlier, unrelated end.
+	// Recording settlement waits on nothing, and POSIX never registers it.
+	let savingSettled = false;
+	if (process.platform === "win32") void saving.then(() => { savingSettled = true; });
 	await pair.requester.log.waitFor(
 		(snapshot) => snapshot.hosts?.[0]?.state === "connected" && snapshot.hosts[0].roster.state === "current",
 		"the waited-for attempt restored with its roster current",
@@ -876,7 +922,24 @@ test("a wait is bound to its own Auto attempt and is never adopted by the next s
 	// attempt identity can keep the old save from riding it.
 	withholdPolicy = false;
 	const lost = Date.now();
-	await pair.owner.coordinator.perform({ type: "peer-listener", enabled: false, host: "127.0.0.1", port: String(port) });
+	if (process.platform === "win32") {
+		// Stopping the owner's listener is itself fast, but it also runs an unrelated
+		// synchronous protected preference save that alone outlasts the 2s bound below
+		// on a real Windows runner. The loss this request must react to is its OWN
+		// channel, so the case loses exactly that channel here — the same one the
+		// coordinator is riding, proven open just before and genuinely closed just
+		// after — while the owner keeps listening. The observed outcome is identical;
+		// only the trigger differs, and it is the trigger that was never bounded.
+		assert.equal(withheldChannels.length, 1, "exactly the waited-for attempt's channel was withheld");
+		const [attempt] = withheldChannels;
+		assert.ok(attempt, "the withheld attempt's channel was captured");
+		assert.equal(await channelAlreadyClosed(attempt), false, "the withheld channel is still open at the loss");
+		assert.equal(savingSettled, false, "the request is still waiting on its own attempt at the loss");
+		await attempt.close();
+		assert.equal(await channelAlreadyClosed(attempt), true, "the withheld channel is genuinely closed");
+	} else {
+		await pair.owner.coordinator.perform({ type: "peer-listener", enabled: false, host: "127.0.0.1", port: String(port) });
+	}
 	// The request ends with the attempt it was admitted against. Sitting open to its
 	// own deadline (or landing later) would mean it survived into the next schedule.
 	const settled = await Promise.race([
@@ -890,7 +953,12 @@ test("a wait is bound to its own Auto attempt and is never adopted by the next s
 	assert.deepEqual(provider.calls, [], "the save never became owner work");
 
 	// The next schedule reconnects on its own; a NEW deliberate save succeeds.
-	await pair.owner.coordinator.perform({ type: "peer-listener", enabled: true, host: "127.0.0.1", port: String(port) });
+	if (process.platform !== "win32") {
+		// POSIX stopped the listener to lose the channel above, so it re-binds the same
+		// address. Windows never stopped it: the next automatic attempt reconnects to
+		// the owner that is still listening, with no second re-enable anywhere.
+		await pair.owner.coordinator.perform({ type: "peer-listener", enabled: true, host: "127.0.0.1", port: String(port) });
+	}
 	await waitReview(pair.requester, true, "the next attempt's policy description");
 	assert.deepEqual(await pair.requester.coordinator.saveRemoteReviewSettings(
 		{ ...target, payload: VIEWER_ENVELOPE }, PROVEN,

@@ -2448,6 +2448,28 @@ jobs:
           --test-name-pattern="^prepareNativeLaunch refuses malformed config without disclosing its contents$"
           dist-test/tests/session-host-launch.test.js
 
+      # #833: this Review-settings case proves that a bounded wait dies with the
+      # automatic attempt it was admitted against, and the bound it asserts is a
+      # real-time one. Natively, the way the attempt was lost was never the thing
+      # under test: the owner's listener stop returns in milliseconds, but the
+      # unrelated synchronous protected preference save behind it alone takes about
+      # three seconds on a Windows runner, which outlasts the case's own 2s bound.
+      # The case now loses the exact channel that attempt is riding (required to be
+      # exactly one, proven open before the loss and genuinely closed after) while
+      # the owner keeps listening, so the next automatic attempt reconnects on its
+      # own with no second re-enable, and it omits both injected POSIX fixture
+      # protection policies so the genuine native Windows ACL policy protects both
+      # sides' settings and trust stores. The endpoint, pin, owner run, TLS, both
+      # human consents, every original assertion, and the POSIX listener-stop loss
+      # are unchanged. The step reuses the existing peer-coordinator native flags and
+      # cap, and anchors keep the one scheduled title exact; the rest of this file
+      # stays in the Linux full suite.
+      - name: Windows Auto reconnect wait bound to its own attempt (Node 24)
+        timeout-minutes: 8
+        run: >-
+          node --test --test-concurrency=1 --test-timeout=120000
+          --test-name-pattern="^a wait is bound to its own Auto attempt and is never adopted by the next schedule$"
+          dist-test/tests/session-host-network-peer-coordinator-review-settings.test.js
   windows-session-host:
     # Read-only caller of the native Windows session-host alpha matrix, so the
     # nine real verification legs (three Verify floors, the full suite, the two

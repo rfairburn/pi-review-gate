@@ -649,10 +649,12 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
               actingUsage,
               window,
             });
-            if (outcome !== undefined && ("deferredReason" in outcome || agentRunGeneration !== settlementRunGeneration)) {
-              // #1079: a newer run took over this exchange before it was
-              // captured, so the workspace is not at a stable boundary. The
-              // question is refused, not asked against a moving workspace.
+            if (agentRunGeneration !== settlementRunGeneration || (outcome !== undefined && "deferredReason" in outcome)) {
+              // #1079: a newer run started before this pause settled, so the
+              // workspace is not at a stable boundary. The question is refused,
+              // not asked against a moving workspace, whatever the settlement
+              // returned: another owner may have completed the exchange and
+              // left it nothing to settle (#1138).
               releaseReviewerQuestionPauseWaiters(new ReviewerQuestionSupersededError());
               return;
             }
@@ -870,13 +872,19 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       const boundCount = window.exchanges.length;
       const boundNextSequence = window.nextExchangeSequence;
       // #1079: usage an earlier paused settlement carried for this exchange is
-      // recorded by the review that completes it. When the review leaves the
-      // exchange uncompleted, the carried usage and this turn's own are carried
+      // recorded by the review that completes it. It is taken at that
+      // completion, because a paused settlement this review waits for carries
+      // its usage only once it defers (#1138). When the review leaves the
+      // exchange uncompleted, any usage it took and this turn's own are carried
       // on, as soon as the review settles: before any later await, so a paused
       // settlement woken by the review's claim release cannot commit first.
-      const carriedUsage = takeCarriedUsageFor(boundExchange);
+      let takenUsage: TokenUsage | undefined;
+      const takeCarriedUsage = (): TokenUsage | undefined => {
+        if (isCurrentSession()) takenUsage = combineTokenUsage(takenUsage, takeCarriedUsageFor(boundExchange));
+        return takenUsage;
+      };
       const carryUncompletedUsage = (): void => {
-        if (isCurrentSession()) carryUsageFor(boundExchange, window, combineTokenUsage(carriedUsage, actingUsage));
+        if (isCurrentSession()) carryUsageFor(boundExchange, window, combineTokenUsage(takenUsage, actingUsage));
       };
       try {
         output = await runReview({
@@ -887,6 +895,13 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           // native lane, never adopt a replacement basis: for them a proven loss
           // stays the ordinary #803 typed evidence outcome.
           allowGitBaselineReplacement: true,
+          // #1138: a collision here would escape agent_settled as an uncaught
+          // extension error, so this review waits for the window's owner. A run
+          // that starts during the wait shares the exchange and reviews it.
+          waitForWindowOwner: {
+            isActive: isCurrentSession,
+            deferAfterWait: () => agentRunGeneration !== settlementRunGeneration,
+          },
           ownsReviewWindow: () => isCurrentSession() && deps.state.reviewWindow === window,
           // #758: a replacement basis is only sound once this turn's tracked
           // writers stopped, and readiness is a LIVE fact — a group or subtask can
@@ -906,7 +921,8 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           config: reviewConfig,
           evidence: window.evidence,
           correctionAttemptCount: getCorrectionAttemptCount(window),
-          actingUsage: combineTokenUsage(carriedUsage, actingUsage),
+          actingUsage,
+          takeCarriedUsage,
           window,
           signal: reviewAbort.signal,
           notify: (message) => isLocalReviewWarning(message) && deps.warnEvidenceMethod && deps.isSessionActive()
@@ -1080,6 +1096,22 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
             isCurrentSession,
           );
         }
+        return;
+      }
+
+      if (output.noReviewReason === "superseded_by_newer_run" || output.noReviewReason === "window_changed_while_waiting") {
+        // #1138: this review waited for the window's owner and then had no
+        // exchange of its own to review. No verdict was recorded and the window
+        // stays open. A newer run's settlement reviews the shared exchange;
+        // without one nothing else is scheduled to, so the user is told.
+        if (output.noReviewReason === "window_changed_while_waiting" && deps.state.reviewWindow === window) {
+          await sendNoticeWhileSessionActive(
+            noticeTarget,
+            "review gate: automatic review skipped because the review window changed while it waited for another review or settlement to finish; no verdict was recorded for this turn and the window stays open. Use /review-now to review the current workspace.",
+            () => deps.isSessionActive(),
+          );
+        }
+        await releaseInputIfOwned();
         return;
       }
 

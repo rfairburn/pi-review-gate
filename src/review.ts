@@ -53,6 +53,14 @@ export interface ReviewRunInput {
   config: ReviewGateConfig;
   evidence?: EvidenceState;
   actingUsage?: TokenUsage;
+  /**
+   * #1138: acting usage that earlier uncompleted settlements of this window's
+   * exchange left behind, recorded together with `actingUsage`. Read when the
+   * exchange is completed, not at entry, because an older settlement can defer
+   * while this review is already waiting for its claim. A staged completion can
+   * be undone or recorded twice, so each call returns the full total so far.
+   */
+  takeCarriedUsage?: () => TokenUsage | undefined;
   correctionAttemptCount?: number;
   changeIdentity?: ChangeIdentity;
   /** Exact Git-derived change data for a normalized candidate. Only valid together with changeIdentity. */
@@ -92,6 +100,20 @@ export interface ReviewRunInput {
    * assessing the interval with Tools only and fallback Off running no reviewer.
    */
   allowGitBaselineReplacement?: boolean;
+  /**
+   * #1138: automatic Primary settlement only. It runs from `agent_settled`,
+   * where a refusal is an uncaught extension error, so a run that finds its
+   * window owned waits for the owner instead of throwing. Honoured only together
+   * with `allowGitBaselineReplacement` and `window`, the path that takes the
+   * claim; explicit reviews omit it and stay refused.
+   */
+  waitForWindowOwner?: {
+    /** Whether the settling session is still current; false ends the wait. */
+    isActive: () => boolean;
+    /** Consulted once the claim is taken after a wait: true when a newer agent
+     * run started meanwhile, whose own settlement reviews the shared exchange. */
+    deferAfterWait?: () => boolean;
+  };
   /** Automatic Primary settlement only: require a qualifying call initially
    * and fresh captured reviewable activity within a passing review's response
    * loop. Explicit reviews and other callers never set it. */
@@ -201,8 +223,15 @@ export interface ReviewRunOutput {
   /** `snapshot_evidence_unavailable` (#803): fallback Off and review evidence
    * could not be settled. No reviewer ran and no result exists; `changed`
    * stays true because no change state was established, and the window, its
-   * obligation and its history are left untouched. */
-  noReviewReason?: "no_initial_changes" | "unchanged_review_response" | "unchanged_deferred_response" | "no_new_tool_activity" | "no_new_reviewable_activity" | "snapshot_evidence_unavailable" | "git_loss_gap_without_review" | "git_loss_adoption_deferred";
+   * obligation and its history are left untouched.
+   *
+   * `superseded_by_newer_run` and `window_changed_while_waiting` (#1138): the run
+   * waited for its window's owner, and by the time it took the claim either a
+   * newer agent run had started, or the owner had completed the exchange, moved
+   * its basis, or the session had stopped reviewing the window. No reviewer ran,
+   * nothing was completed or written, and `changed` stays true because no change
+   * state was established. */
+  noReviewReason?: "no_initial_changes" | "unchanged_review_response" | "unchanged_deferred_response" | "no_new_tool_activity" | "no_new_reviewable_activity" | "snapshot_evidence_unavailable" | "git_loss_gap_without_review" | "git_loss_adoption_deferred" | "superseded_by_newer_run" | "window_changed_while_waiting";
   /** The typed evidence failure behind a fallback or unreviewed outcome (#803). */
   evidenceFailure?: ReviewEvidenceFailure;
   /** This settlement handled the supplied `queuedCheckpointFailure` (#803). */
@@ -330,6 +359,8 @@ export interface AskReviewerOutput {
  * than a retryable command, and Pi can deliver one while an earlier settlement,
  * review, or question still owns the window. It waits for the owner to release
  * and then takes the claim itself; see {@linkcode collectPausedReviewExchange}.
+ * The automatic review runs from `agent_settled` too and waits the same way
+ * (#1138); see {@linkcode ReviewRunInput.waitForWindowOwner}.
  *
  * Only Pi's own paths are serialized — the transition-enabled review caller that
  * owns the window's comparison boundary, the reviewer question, and the paused
@@ -338,10 +369,10 @@ export interface AskReviewerOutput {
  */
 const ownedPiReviewWindows = new WeakMap<ReviewWindow, Set<string>>();
 const ownedPiReviewBundles = new Set<string>();
-/** #1079: paused settlements waiting for a claim release, in arrival order. */
+/** #1079, #1138: settlements waiting for a claim release, in arrival order. */
 const piReviewWindowReleaseWaiters = new Set<() => void>();
-/** How often a waiting paused settlement rechecks that its session is current. */
-const PAUSED_SETTLEMENT_LIVENESS_POLL_MS = 250;
+/** How often a waiting settlement rechecks that its session is current. */
+const SETTLEMENT_LIVENESS_POLL_MS = 250;
 
 function claimPiReviewWindow(window: ReviewWindow): (() => void) | undefined {
   const key = window.bundleDir === undefined ? undefined : resolve(window.bundleDir);
@@ -388,7 +419,7 @@ function waitForPiReviewWindowRelease(isActive: (() => boolean) | undefined, sig
     piReviewWindowReleaseWaiters.add(onRelease);
     signal?.addEventListener("abort", onAbort, { once: true });
     if (isActive) {
-      poll = setInterval(() => { if (!isActive()) finish(false); }, PAUSED_SETTLEMENT_LIVENESS_POLL_MS);
+      poll = setInterval(() => { if (!isActive()) finish(false); }, SETTLEMENT_LIVENESS_POLL_MS);
       poll.unref?.();
     }
   });
@@ -397,12 +428,38 @@ function waitForPiReviewWindowRelease(isActive: (() => boolean) | undefined, sig
 export async function runReview(input: ReviewRunInput): Promise<ReviewRunOutput> {
   const ownedWindow = input.allowGitBaselineReplacement === true ? input.window : undefined;
   if (!ownedWindow) return runReviewCore(input);
-  const release = claimPiReviewWindow(ownedWindow);
+  const entryExchange = ownedWindow.activeExchange;
+  const entryBaseline = ownedWindow.baseline;
+  let waited = false;
+  let release = claimPiReviewWindow(ownedWindow);
   if (!release) {
     if (input.signal?.aborted) return cancelledReviewOutput();
-    throw new Error("review gate: this review window already has a review in progress; retry after it settles");
+    const wait = input.waitForWindowOwner;
+    if (!wait) throw new Error("review gate: this review window already has a review in progress; retry after it settles");
+    waited = true;
+    input.onUpdate?.("waiting for the review window to be released");
+    while (!release) {
+      const released = await waitForPiReviewWindowRelease(wait.isActive, input.signal);
+      // An ended session settles as a cancellation: no claim and no verdict.
+      if (!released || input.signal?.aborted || !wait.isActive()) return cancelledReviewOutput();
+      release = claimPiReviewWindow(ownedWindow);
+    }
   }
   try {
+    if (waited) {
+      // This run's inputs were bound before the wait. A newer run's settlement
+      // reviews the shared exchange itself. Otherwise an owner that completed the
+      // exchange records its verdict only after releasing the claim, so reviewing
+      // the window here would race that recording with inputs it made stale.
+      if (input.waitForWindowOwner?.deferAfterWait?.()) {
+        return { changed: true, changes: [], noReviewReason: "superseded_by_newer_run" };
+      }
+      if (!ownedWindow.activeExchange || ownedWindow.activeExchange !== entryExchange
+        || ownedWindow.baseline !== entryBaseline || input.ownsReviewWindow?.() === false) {
+        return { changed: true, changes: [], noReviewReason: "window_changed_while_waiting" };
+      }
+      input.onUpdate?.("reviewing changes");
+    }
     return await runReviewCore(input);
   } finally {
     release();
@@ -642,7 +699,7 @@ async function runReviewSettled(
       // An unmeasured delta is not an empty workspace patch.
       workspacePatch: unassessedWorkspacePatch ?? exchangeWorkspacePatch,
       sideEffectPatch: exchangeSideEffectPatch,
-      actingUsage: input.actingUsage,
+      actingUsage: combineTokenUsage(input.takeCarriedUsage?.(), input.actingUsage),
   };
   // A staged Git-loss settlement can still be cancelled after the pre-commit
   // artifact await, and that await yields to session persistence. Its exchange
@@ -950,7 +1007,7 @@ async function runReviewSettled(
         settled.evidenceRoot ? { selectedCwd: input.cwd, workspaceRoot: settled.evidenceRoot } : undefined,
       )
       : undefined,
-    actingUsage: input.actingUsage,
+    actingUsage: exchangeInput.actingUsage,
     guidanceEscalation,
     changeIdentity: input.changeIdentity,
     metadata: {
@@ -2654,7 +2711,7 @@ async function settleReviewEvidence(
           // Snapshot coverage begins after this exchange; its tool calls keep
           // their ordinary eligibility since the last actual review.
           activityCutoff: true,
-          actingUsage: input.actingUsage,
+          actingUsage: combineTokenUsage(input.takeCarriedUsage?.(), input.actingUsage),
         });
         retainGapPassActivity(exchange);
       };

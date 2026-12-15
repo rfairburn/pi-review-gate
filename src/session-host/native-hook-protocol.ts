@@ -92,6 +92,7 @@
 
 import { isAbsolute, posix as posixPath } from "node:path";
 import { isRecord } from "../record-guard";
+import { nativePeerModel } from "./native-peer-model";
 import { isNativeConversationId } from "./native-conversation";
 import { isNativeProviderTitle } from "./protocol";
 import { isNativeCliBackend, type NativeCliBackend } from "./session-backend";
@@ -548,11 +549,19 @@ export interface NativeHookWindowsClaudeDaemonAnnouncedEventFrame extends Native
   claude_windows_daemon_announcement: NativeHookWindowsClaudeDaemonAttachment;
 }
 
-/** Display-only Claude statusLine metadata. Neither field attests root identity. */
+/** Display-only Claude statusLine metadata. No field attests root identity. */
 export interface ClaudeStatusLineMetadata {
   readonly session_id: string;
   /** Exact provider title when present, not its projected display label. */
   readonly session_name?: string;
+  /** A present but unusable name must never masquerade as an explicit clear. */
+  readonly title_unusable?: true;
+  /**
+   * The bounded identifier Claude documents as `model.id` for the current
+   * sample, when that identifier is valid. Never the raw `model` object and
+   * never its display name; an absent or invalid identifier is simply omitted.
+   */
+  readonly model_id?: string;
 }
 
 export interface ClaudeStatusLineObservation extends ClaudeStatusLineMetadata {
@@ -699,18 +708,38 @@ const FAILURE_FRAME_KEYS: ReadonlySet<string> = new Set([
 ]);
 const CLAUDE_STATUS_LINE_FRAME_KEYS: ReadonlySet<string> = new Set([
   "version", "type", "instanceId", "generation", "backend", "token",
-  "session_id", "session_name", "relayStartedAtMs",
+  "session_id", "session_name", "title_unusable", "model_id", "relayStartedAtMs",
 ]);
 
-/** Select only the root UI callback's two documented fields, without coercion. */
-export function selectClaudeStatusLineMetadata(value: unknown): ClaudeStatusLineMetadata | undefined {
+/** The session and title selection shared by the provider document and the closed frame. */
+function selectClaudeStatusLineTitleMetadata(value: unknown, source: "provider" | "frame"): ClaudeStatusLineMetadata | undefined {
   if (!isRecord(value) || !isNativeConversationId(value.session_id)
     || Object.hasOwn(value, "agent_id") || Object.hasOwn(value, "agent_transcript_path")
     || Object.hasOwn(value, "hook_event_name")) return undefined;
-  if (!Object.hasOwn(value, "session_name")) return { session_id: value.session_id };
+  const hasName = Object.hasOwn(value, "session_name");
+  if (source === "frame" && Object.hasOwn(value, "title_unusable")) {
+    return !hasName && value.title_unusable === true ? { session_id: value.session_id, title_unusable: true } : undefined;
+  }
+  if (!hasName) return { session_id: value.session_id };
   const name = value.session_name;
-  if (!isNativeProviderTitle(name)) return undefined;
-  return { session_id: value.session_id, session_name: name };
+  if (isNativeProviderTitle(name)) return { session_id: value.session_id, session_name: name };
+  // Never forward a malformed title. Its presence must not suppress model changes.
+  return source === "provider" ? { session_id: value.session_id, title_unusable: true } : undefined;
+}
+
+/**
+ * Select only the root UI callback's documented `session_id`, `session_name`,
+ * and `model.id` fields, without coercion. The model identifier is optional
+ * evidence: a missing, non-object, or invalid `model`/`model.id` omits
+ * `model_id` (the sample then states no model) without refusing the sample's
+ * title metadata. A top-level `model_id` in the provider document is ignored.
+ */
+export function selectClaudeStatusLineMetadata(value: unknown): ClaudeStatusLineMetadata | undefined {
+  const metadata = selectClaudeStatusLineTitleMetadata(value, "provider");
+  if (metadata === undefined || !isRecord(value)) return undefined;
+  const model = Object.hasOwn(value, "model") ? value.model : undefined;
+  const modelId = nativePeerModel(isRecord(model) && Object.hasOwn(model, "id") ? model.id : undefined);
+  return modelId === undefined ? metadata : { ...metadata, model_id: modelId };
 }
 
 /** The closed field set of one rejected-snapshot boundary: kind plus bindings. */
@@ -1411,8 +1440,13 @@ export function decodeNativeHookFrame(line: string): DecodedNativeHookFrame | un
       || !isValidNativeHookInstanceId(instanceId) || !isValidGeneration(generation) || !isValidToken(token)
       || typeof relayStartedAtMs !== "number" || !Number.isSafeInteger(relayStartedAtMs)
       || relayStartedAtMs < 0) return undefined;
-    const metadata = selectClaudeStatusLineMetadata(parsed);
-    if (metadata === undefined) return undefined;
+    const titleMetadata = selectClaudeStatusLineTitleMetadata(parsed, "frame");
+    if (titleMetadata === undefined) return undefined;
+    // The closed frame carries only the already-projected identifier; one that
+    // is present must itself be valid, or the whole frame is refused.
+    const modelId = nativePeerModel(parsed.model_id);
+    if (Object.hasOwn(parsed, "model_id") && modelId === undefined) return undefined;
+    const metadata = modelId === undefined ? titleMetadata : { ...titleMetadata, model_id: modelId };
     const observation = { ...metadata, relayStartedAtMs };
     return { kind: "claude-status-line", frame: { version, type, backend, instanceId, generation, token, ...observation }, observation };
   }

@@ -645,13 +645,16 @@ There is no `HOME` or history scan, no session-directory search, no global
 clipboard watch, no raw recording, no extra service, and no replacement
 conversation; the hook lane itself adds no listener and no port.
 
-**Claude's name is a separate, display-only observation.** The per-launch
+**Claude's name and model are display-only observations.** The per-launch
 [`statusLine` command](https://code.claude.com/docs/en/statusline) relays only the
-callback's `session_id` and optional `session_name` as provider data over the same
+callback's `session_id` and optional `session_name` and `model.id` over the same
 local authenticated broker. The launch and root lifecycle proof bind a sample to
 that exact row, process, and conversation visit; the sample cannot prove a
 conversation, alter activity, or grant input authority. A matching callback
-without `session_name` clears the live observed name; malformed, stale, or foreign
+without `session_name` clears the live observed name. An unusable name leaves
+an already displayed title unchanged and still lets the model update or clear.
+Before the host proves the conversation, it retains only the newest sample,
+so an unusable name can replace an earlier pending name. Stale or foreign
 samples do not supply a name. With no live name, the owner's card and an
 authorized paired viewer's card show the saved slot's last verified display
 label only once the row proves that same conversation, if one was recorded,
@@ -672,7 +675,8 @@ application-layer byte ever, so it never subscribes, starts, resumes, forks, ret
 answers, or approves anything, and a second concurrent client is refused. Its tap
 emits only a closed set of metadata projections — opaque ids, closed enums,
 booleans, and counts — never a prompt, command, output, question, option, answer,
-path, model text, or error message. The row's five sidebar categories then come from
+path, model text, or error message. It separately keeps the selected thread's
+model ID for authorized peer discovery. The row's five sidebar categories come from
 one read-only connection to that same backend, which reads status and the provider's
 own censuses and never replies to a provider request; a pending approval or question
 stays in the provider's own UI. The backend child inherits the same native

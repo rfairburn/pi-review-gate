@@ -153,11 +153,12 @@ a malformed or foreign-field observation is refused whole rather than partially
 applied. This lane is observation only: it never authorizes, denies, or blocks a
 provider operation, and it carries no Pi conversation identity, bootstrap, or
 attestation. The managed Claude `statusLine` command has a separate display-only
-sample type: only the exact session ID and optional bounded name are forwarded
-from its payload, and a sample cannot establish conversation identity or activity.
-Only a matching current root proved by the live run can use that name. This is
-launch-scoped metadata, not an attestation against another process with access to
-the same launch environment.
+sample type. The relay forwards the exact session ID and, when present and
+valid, the bounded name and model ID. A fixed flag replaces an unusable name
+so the host can process the model without clearing the title. Only a matching
+current root proved by the live run can use these labels. A sample cannot establish conversation
+identity or activity. Another process with access to the same launch
+environment could supply display metadata.
 
 **What the observer may and may not carry.** Only a closed allowlist of provider
 event metadata — event name plus bounded, control-free identifier, label, and
@@ -226,7 +227,10 @@ application-layer message of its own, never subscribes, starts, resumes, forks,
 retries, answers, or approves anything, and refuses a second concurrent client; its
 read-only tap emits only closed metadata projections (opaque ids, closed enums,
 booleans, counts) and never prompt, command, output, question, option, answer, path,
-model text, or error text. The row's status then comes from one read-only connection
+model text, or error text. For authorized peer discovery the tap separately
+keeps one bounded model ID for the selected thread on the live connection.
+It contributes no activity, identity or delivery proof.
+The row's status then comes from one read-only connection
 to that same backend, which never replies to a provider request, so a live approval or
 question prompt can never be resolved by this host. Those two loopback listeners belong
 to that row alone and are closed with it; no routable address is bound, no port is
@@ -692,7 +696,9 @@ unknown outcome stays so. See
 **Allow inter-session communication** defaults to Off. It applies to all eligible
 independent sessions on the host. Enabling it shares host and session names,
 workspace paths, harness and available model and activity metadata with authorized
-peers. An unnamed Pi session uses a shortened first message as its title.
+peers. Native model IDs are shared as reported and may include cloud account
+or deployment identifiers, for example in a Bedrock inference profile ARN.
+An unnamed Pi session uses a shortened first message as its title.
 Discovery and sender labels can expose up to 35 columns of that message
 to authorized peers and relays. Rename the session to replace this preview.
 Discovery excludes transcripts, tool arguments and private provider

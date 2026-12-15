@@ -2036,7 +2036,7 @@ net.Socket.prototype.connect = function (...args) {
   return file;
 }
 
-test("Claude statusLine sends only bounded title metadata; refusal never reports a hook failure", async () => {
+test("Claude statusLine sends only bounded title and model metadata; refusal never reports a hook failure", async () => {
   const broker = await makeBroker();
   const recorded = recordingNative();
   const titles: ClaudeStatusLineObservation[] = [];
@@ -2061,16 +2061,27 @@ test("Claude statusLine sends only bounded title metadata; refusal never reports
   assert.deepEqual(metadata, input);
   assert.ok(relayStartedAtMs >= before && relayStartedAtMs <= nativeHookMonotonicMs());
 
-  // No name is meaningful; malformed, oversized and child/hook payloads are not.
+  // A missing name is an explicit clear. An unusable one is withheld independently.
   assert.equal((await relayJson({ session_id: INSTANCE_NATIVE })).status, "accepted");
   assert.equal(Object.hasOwn(titles[1]!, "session_name"), false);
+  // #1065: only the documented bounded `model.id` travels; an invalid one is omitted, never refused.
+  assert.equal((await relayJson({ ...input, model: { id: "claude-opus-4-1[1m]", display_name: "PRIVATE-MODEL" } })).status, "accepted");
+  assert.deepEqual(Object.keys(titles[2]!).sort(), ["model_id", "relayStartedAtMs", "session_id", "session_name"]);
+  assert.equal(titles[2]!.model_id, "claude-opus-4-1[1m]");
+  assert.equal((await relayJson({ ...input, model: { id: "PRIVATE MODEL PROSE", display_name: "PRIVATE-MODEL" } })).status, "accepted");
+  assert.equal(Object.hasOwn(titles[3]!, "model_id"), false);
+  assert.equal(titles[3]!.session_name, input.session_name);
   const badNames = ["", "   ", "x\u001b[31m", " padded ", "\ud800", null, false,
     "x".repeat(1025), "🦀".repeat(257)];
   for (const data of [
     { ...input, agent_id: "child" }, { ...input, agent_transcript_path: "/private" },
     { ...input, hook_event_name: "Stop" }, { ...input, session_id: "not-a-uuid" },
-    ...badNames.map((session_name) => ({ ...input, session_name })),
   ]) assert.equal((await relayJson(data)).status, "error");
+  for (const session_name of badNames) {
+    assert.equal((await relayJson({ ...input, session_name, model: { id: "claude-opus-4-1" } })).status, "accepted");
+    const { relayStartedAtMs: _stamp, ...selected } = titles.at(-1)!;
+    assert.deepEqual(selected, { session_id: INSTANCE_NATIVE, title_unusable: true, model_id: "claude-opus-4-1" });
+  }
   assert.equal((await relay(Buffer.from("{broken"))).status, "error");
   assert.equal((await relay(Buffer.from([0xff]))).status, "error");
   assert.equal((await relayJson({ ...input, arbitrary: "x".repeat(MAX_CLAUDE_STATUS_LINE_STDIN_BYTES) })).status, "error");
@@ -2090,7 +2101,7 @@ test("Claude statusLine sends only bounded title metadata; refusal never reports
   assert.notEqual((await relayJson(input, { ...bootstrap, token: "a".repeat(64) })).status, "accepted");
   registration.release();
   assert.notEqual((await relayJson(input)).status, "accepted");
-  assert.equal(titles.length, 2);
+  assert.equal(titles.length, 4 + badNames.length);
   assert.deepEqual(recorded.events, []);
   assert.deepEqual(recorded.failures, []);
 });
@@ -2127,10 +2138,15 @@ test("Claude statusLine has bounded admission separate from lifecycle and requir
   brokerTest.setNativeHookDeliveryLimitForTests(1);
   const holders = [await holdTitle(first), await holdTitle(first)];
   await waitFor(() => titleCount === 2, "per-source title budget held open");
+  const beforeDrop = nativeHookMonotonicMs();
+  assert.equal(first.statusLineLossAt, undefined);
   assert.notEqual((await probeTitle(first)).status, "accepted");
+  assert.ok((first.statusLineLossAt ?? -1) >= beforeDrop);
+  assert.equal(registrations[1]!.statusLineLossAt, undefined, "loss is private to the affected registration");
   for (const registration of registrations.slice(1, 4)) holders.push(await holdTitle(registration), await holdTitle(registration));
   await waitFor(() => titleCount === 8, "broker-wide title budget held open");
   assert.notEqual((await probeTitle(registrations[4]!)).status, "accepted");
+  assert.ok((registrations[4]!.statusLineLossAt ?? -1) >= beforeDrop, "global pressure also fences the model");
   assert.deepEqual(nativeLaneCounts(broker), { refused: 0, deliveries: 0, activeConnections: 8 });
   assert.equal((await runRelay(first.bootstrap, { hook_event_name: "SessionStart", source: "startup" })).status, "accepted");
   assert.equal(recorded.events.length, 1, "lifecycle still delivers for the same source with both title limits full");

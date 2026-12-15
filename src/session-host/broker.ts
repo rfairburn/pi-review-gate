@@ -275,6 +275,7 @@ import {
 import {
   decodeNativeHookFrame,
   encodeNativeHookFrame,
+  nativeHookMonotonicMs,
   isValidNativeHookInstanceId,
   readNativeHookClaudeInboxAttachment,
   readNativeHookWindowsClaudeDaemonAttachment,
@@ -567,6 +568,8 @@ export interface NativeHookSourceHandlers {
 export interface NativeHookRegistration {
   /** Separate native-family bootstrap, never a Pi reporter bootstrap. */
   readonly bootstrap: NativeHookBootstrap;
+  /** Owner-only cutoff for model samples after a known display admission loss. */
+  readonly statusLineLossAt?: number;
   /** Idempotent invalidation: later deliveries get no callback and no queue/retry. */
   release: () => void;
 }
@@ -1049,6 +1052,7 @@ interface NativeHookSourceRecord {
   /** Active one-shot deliveries counted until their acknowledgement closes. */
   activeDeliveries: number;
   activeStatusLineDeliveries: number;
+  statusLineLossAt?: number;
 }
 
 /** A single native MCP source's broker-side state; separate from every Pi and hook record. */
@@ -1924,6 +1928,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
         backend,
         token: record.token,
       },
+      get statusLineLossAt() { return record.statusLineLossAt; },
       release: () => this.#releaseNativeHookSource(record),
     };
   }
@@ -3099,6 +3104,10 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       const deliverTitle = record.claudeStatusLineOwner;
       if (deliverTitle === undefined || this.#claudeStatusLineDeliveries >= MAX_CLAUDE_STATUS_LINE_DELIVERIES
         || record.activeStatusLineDeliveries >= MAX_CLAUDE_STATUS_LINE_DELIVERIES_PER_SOURCE) {
+        // Keep a single cutoff on this authenticated source. No callback
+        // runs over budget, and an older sample in flight cannot restore a
+        // model after the broker missed a possible change.
+        if (deliverTitle !== undefined) record.statusLineLossAt = nativeHookMonotonicMs();
         // No owner or no display capacity: close without taking a lifecycle
         // delivery or refusal slot and without an onFailure notification.
         this.#destroyConnection(conn);

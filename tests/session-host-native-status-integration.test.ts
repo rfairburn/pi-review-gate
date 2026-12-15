@@ -508,7 +508,9 @@ test("managed Claude uses only the statusLine name for the proved restored visit
     assert.equal(harness.view(id).label, "Restored title delivered late");
     assert.deepEqual(harness.manager.readNativeConversationIdentity(id), { targetId: "claude", conversationId: a });
     const beforeBadCallback = harness.view(id);
-    assert.equal((await statusLine(a, "Invalid\nname")).status, "error");
+    await advanceClock();
+    assert.equal((await statusLine(a, "Invalid\nname")).status, "accepted", "the relay withholds the title but delivers the model observation");
+    assert.equal(harness.view(id).label, "Restored title delivered late");
     assert.deepEqual(harness.view(id), beforeBadCallback, "invalid statusLine metadata neither withdraws identity nor makes a status gap");
 
     const earlierA = holdRelay(true);

@@ -82,6 +82,59 @@ test("same host lists live top-level registrations only and supplies the actual 
   assert.equal(delivered.length, 2);
 });
 
+test("local and paired listings read current native models without affecting addresses or delivery", async () => {
+  const owner = setup();
+  const viewer = setup();
+  const remoteId = sessionPeerHostId("remote");
+  owner.switchTo({ ...owner.local, hostId: remoteId, hosts: () => [viewer.local.hostId] });
+  viewer.switchTo({
+    ...viewer.local, hosts: () => [remoteId],
+    message: async (hostId, request, signal) => {
+      assert.equal(hostId, remoteId);
+      const reply = await owner.directory.receive(viewer.local.hostId, request, signal);
+      assert.equal(reply.type, "list");
+      const decoded = decodePeerMessagingFrame(encodePeerMessagingResponse(1, reply));
+      assert.ok(decoded && decoded.type === "response");
+      const result = validatePeerMessagingResponse(request.type, decoded.body, hostId);
+      assert.ok(result);
+      return result;
+    },
+  });
+  const models = new Map([["claude", "claude-sonnet-5-5"], ["codex", "gpt-5.4"]]);
+  for (const [id, harness] of [["1", "claude"], ["2", "codex"]] as const) {
+    const conversationId = "private-" + harness;
+    const target = createNativeSessionPeerTarget({
+      conversationId, harness, current: () => true, humanInput: () => harness === "claude" ? "pending" : "none",
+      readModel: () => {
+        if (!models.has(harness)) throw new Error("observation lost");
+        return models.get(harness);
+      },
+      readSender: () => ({ conversationId, isCurrent: () => true, deliver: async () => "accepted" }),
+    });
+    assert.ok(target);
+    owner.targets.set(id, target);
+  }
+  const peer = (side: ReturnType<typeof setup>) => side.directory.client("0", () => true);
+  const list = async () => {
+    const local = await peer(owner).peers();
+    const paired = await peer(viewer).peers();
+    const remote = paired.peers.filter(p => p.hostId === remoteId && p.harness !== "pi");
+    assert.deepEqual(remote, local.peers);
+    assert.deepEqual(local.peers.map(p => p.available), [false, true]);
+    return local.peers;
+  };
+  const initial = await list();
+  assert.deepEqual(initial.map(p => p.model), ["claude-sonnet-5-5", "gpt-5.4"]);
+  models.set("claude", "claude-opus-5-5").set("codex", "gpt-5.5");
+  const updated = await list();
+  assert.deepEqual(updated.map(p => p.model), ["claude-opus-5-5", "gpt-5.5"]);
+  assert.deepEqual(updated.map(address), initial.map(address));
+  assert.equal(await peer(owner).send({ ...address(initial[1]), message: "still available" }), "accepted");
+  models.delete("claude");
+  models.set("codex", "bad label");
+  assert.deepEqual((await list()).map(p => p.model), [null, null]);
+});
+
 test("a discovery-only Codex identity cannot list, originate or accept messages", async () => {
   const { directory, targets, delivered } = setup();
   targets.set("2", { ...targets.get("2")!, discoveryOnly: true, available: false });

@@ -297,7 +297,7 @@ async function startAppServer(scratch: Scratch): Promise<AppServer> {
           platformFamily: "unix",
         } };
       case "thread/start":
-        return { result: { thread: { id: THREAD_A } } };
+        return { result: { thread: { id: THREAD_A }, model: "gpt-5.4" } };
       case "turn/start":
         return { result: { turn: { id: TURN_BUSY, status: "inProgress" } } };
       case "thread/resume":
@@ -1424,6 +1424,12 @@ test("peer startup requires positive provider idle even when no approval reached
   await rpc(2, "thread/start", {});
   await waitFor(() => h.manager.hasProvedNativeConversation(row.id), 8000);
   assert.equal(ready.tuiRootCallbackFacts!.peerStartupFacts?.()?.activity.state, "initial");
+  const target = h.manager.sessionPeerTarget(row.id);
+  assert.equal(target?.available, false);
+  assert.equal(target?.discoveryOnly, true);
+  assert.equal(target?.model, "gpt-5.4");
+  h.app.notifyTui("thread/settings/updated", { threadId: THREAD_A, threadSettings: { model: "gpt-5.5" } });
+  await waitFor(() => target.model === "gpt-5.5", 4000);
   assert.equal(h.manager.sessionPeerTarget(row.id)?.available, false);
   assert.deepEqual(h.app.methods(), ["initialize", "thread/start"]);
 });
@@ -1443,6 +1449,7 @@ test("a pending first human turn blocks a startup peer at the queue write with a
   await rpc(2, "thread/start", {});
   await waitFor(() => h.manager.sessionPeerTarget(row.id)?.available === true, 8000);
   const target = h.manager.sessionPeerTarget(row.id)!;
+  assert.equal(target.model, "gpt-5.4");
   const handshake = gate();
   h.app.initializeGate = handshake.promise;
   const delivery = target.deliver({

@@ -389,6 +389,7 @@ import {
   type NativeJsonlTailFailureReason,
   type NativeJsonlTailSuccess,
 } from "./native-jsonl-tail";
+import { nativePeerModel } from "./native-peer-model";
 import { nativeHookMonotonicMs, type ClaudeStatusLineObservation, type NativeHookBackgroundCounts,
   type NativeHookEvent, type NativeHookFailure } from "./native-hook-protocol";
 import { isValidNativeDisplayName } from "./protocol";
@@ -916,8 +917,18 @@ export class NativeClaudeAcquisitionController {
   readonly #onStatusLineTitle: NativeClaudeAcquisitionOptions["onStatusLineTitle"];
   #statusLineBoundaryAt = -1;
   #lastStatusLineAt = -1;
+  // A changed transcript can reuse the same session ID. Its model still
+  // requires a newer sample, even if title handling treats it as compaction.
+  #modelTranscriptBoundaryAt = -1;
   #statusLineSawRootStart = false;
   #pendingStatusLine: ClaudeStatusLineObservation | undefined;
+  /**
+   * The model identifier the newest PUBLISHED statusLine sample stated for its
+   * exact conversation, stamped with that sample's relay start. Display-only
+   * evidence: it never moves identity, titles, delivery, or status, and it is
+   * withdrawn by the same visit fences, gaps, ends, and disposal as titles.
+   */
+  #statusLineModel: { readonly conversationId: string; readonly modelId: string; readonly at: number } | undefined;
   readonly #onRootToolRequest: ((conversationId: string, toolUseId: string, toolName: string) => void) | undefined;
   readonly #onRootTranscriptRebound: ((conversationId: string) => void) | undefined;
   /** True for a run launched to resume one exact conversation. Never changes. */
@@ -1534,6 +1545,10 @@ export class NativeClaudeAcquisitionController {
           || (!this.#restoring && !this.#statusLineSawRootStart && event.source === "startup"));
         const sameVisitCompaction = event.source === "compact" && previousLiveIdentity !== null
           && previousLiveIdentity === this.#boundIdentity;
+        if (sameVisitCompaction && compactSession === null) {
+          this.#modelTranscriptBoundaryAt = Math.max(this.#modelTranscriptBoundaryAt, event.relayStartedAtMs ?? nativeHookMonotonicMs());
+          this.#statusLineModel = undefined;
+        }
         this.#statusLineSawRootStart = true;
         // First proof establishes identity, not when a callback could start.
         // Keep any earlier gap cutoff. Compaction of the live UUID is not a visit.
@@ -1541,6 +1556,9 @@ export class NativeClaudeAcquisitionController {
           const stamp = event.relayStartedAtMs ?? nativeHookMonotonicMs();
           const advances = stamp > this.#statusLineBoundaryAt;
           if (advances) this.#statusLineBoundaryAt = stamp;
+          // A new visit carries no model: only a sample started after it can state one.
+          if (this.#statusLineModel !== undefined && (this.#statusLineModel.at <= stamp
+            || this.#statusLineModel.conversationId !== this.#boundIdentity)) this.#statusLineModel = undefined;
           if (advances && stamp > this.#lastStatusLineAt && this.#boundIdentity !== null
             && this.#boundIdentity === this.#reportedIdentity) {
             this.#reportStatusLineTitle(this.#boundIdentity, null);
@@ -1566,9 +1584,12 @@ export class NativeClaudeAcquisitionController {
       this.#boundIdentity = null;
       this.#identitySuspended = false;
       this.#conversationEnded = false;
+      this.#statusLineModel = undefined;
       this.#syncIdentity();
     }
     if (pathRebound) {
+      this.#modelTranscriptBoundaryAt = Math.max(this.#modelTranscriptBoundaryAt, event.relayStartedAtMs ?? nativeHookMonotonicMs());
+      this.#statusLineModel = undefined;
       // #682: the owner discards evidence of the reset scope before this boundary
       // hook is reduced again and before it can report any fresh tool work.
       const rebound = this.#sessionId;
@@ -1989,6 +2010,7 @@ export class NativeClaudeAcquisitionController {
     this.#identityOfferPending = false;
     this.#resumeRelayStartedAtMs = undefined;
     this.#pendingStatusLine = undefined;
+    this.#statusLineModel = undefined;
     this.#startupVouched = false;
     this.#baselineRetired = true;
     this.#retire();
@@ -2018,7 +2040,7 @@ export class NativeClaudeAcquisitionController {
 
   // --- conversation identity -----------------------------------------------
 
-  /** A statusLine frame is only a title sample, never a lifecycle observation. */
+  /** A statusLine frame is only a display sample, never a lifecycle observation. */
   acceptClaudeStatusLine(observation: ClaudeStatusLineObservation): void {
     if (this.#disposed || this.#onStatusLineTitle === undefined) return;
     const stamp = observation.relayStartedAtMs;
@@ -2047,8 +2069,29 @@ export class NativeClaudeAcquisitionController {
     // Set before calling out: an older callback can never undo a newer name,
     // including when the newest sample omitted the name or a caption masks it.
     this.#lastStatusLineAt = observation.relayStartedAtMs;
-    this.#reportStatusLineTitle(id, observation.session_name ?? null);
+    // The newest sample alone states the model: one without a valid identifier
+    // withdraws it. The title report below is unchanged either way.
+    const modelId = nativePeerModel(observation.model_id);
+    this.#statusLineModel = modelId !== undefined && observation.relayStartedAtMs > this.#modelTranscriptBoundaryAt
+      ? { conversationId: id, modelId, at: observation.relayStartedAtMs } : undefined;
+    if (!observation.title_unusable) this.#reportStatusLineTitle(id, observation.session_name ?? null);
     return true;
+  }
+
+  /**
+   * The model identifier the newest published statusLine sample stated for
+   * `conversationId`, only while that exact conversation is this run's live,
+   * proved, owner-accepted root identity and no visit fence, gap, end, or
+   * disposal has intervened. Otherwise `undefined`. Read-only: it reports
+   * nothing and changes no state.
+   */
+  currentPeerModel(conversationId: string, lossAt = -1): string | undefined {
+    const model = this.#statusLineModel;
+    if (this.#disposed || model === undefined || model.at <= lossAt || this.#onStatusLineTitle === undefined
+      || typeof conversationId !== "string" || conversationId !== model.conversationId
+      || this.#identitySuspended || this.#conversationEnded || conversationId !== this.#sessionId
+      || conversationId !== this.#boundIdentity || conversationId !== this.#reportedIdentity) return undefined;
+    return model.modelId;
   }
 
   #reportStatusLineTitle(id: string, title: string | null): void {
@@ -2070,6 +2113,12 @@ export class NativeClaudeAcquisitionController {
     this.#pendingStatusLine = stamp !== undefined && pending !== undefined
       && pending.session_id !== endedSessionId && pending.relayStartedAtMs > this.#statusLineBoundaryAt
       ? pending : undefined;
+    // The published model follows the same rule: an unstamped end or loss holds
+    // nothing, and a stamped end keeps only another conversation's later sample.
+    const model = this.#statusLineModel;
+    this.#statusLineModel = stamp !== undefined && model !== undefined
+      && model.conversationId !== endedSessionId && model.at > this.#statusLineBoundaryAt
+      ? model : undefined;
   }
 
   /**

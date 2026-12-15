@@ -335,6 +335,7 @@ test("#1020 Pi: a malformed broker target answer is no target, and a row without
 /* ------------------------------------------------- native lane harness */
 
 class SpyObserver implements NativeStatusObserver {
+	currentPeerModel?: NativeStatusObserver["currentPeerModel"];
 	onHook: ((event: NativeHookEvent) => void) | undefined;
 	constructor(readonly context: NativeStatusObserverContext) {}
 	acceptHook(event: NativeHookEvent): void {
@@ -408,6 +409,7 @@ interface FakeCodexFacts {
 	asyncInput: "none" | "pending" | "unknown" | undefined;
 	serverInput: "none" | "pending";
 	userStop: "none" | "stopped";
+	model?: string;
 }
 
 class FakeBackendLease {
@@ -440,6 +442,8 @@ class FakeBackendLease {
 				...(this.facts.asyncInput === undefined ? {} : { asyncInput: this.facts.asyncInput }),
 			}),
 			watch: () => () => undefined,
+			peerModel: (connectionId, threadId) =>
+				connectionId === "run-1" && threadId === UUID_B ? this.facts.model : undefined,
 		} satisfies NativeCodexTuiRootFactsSource;
 		this.#resolveReady({
 			endpoint: "ws://127.0.0.1:1",
@@ -516,6 +520,7 @@ interface LaneHarness {
 }
 
 interface LaneOverrides {
+	statusLineLossAt?: () => number | undefined;
 	inbox?: boolean;
 	owned?: boolean;
 	continuity?: boolean;
@@ -611,6 +616,7 @@ async function withLaneHarness(
 			nativeCliLaunch: (backend, request) => provider(backend, request),
 			nativeHookRegistrar: {
 				registerNativeHookSource: (instanceId, backend, handlers) => (hookHandlers.set(instanceId, handlers), {
+					get statusLineLossAt() { return overrides.statusLineLossAt?.(); },
 					bootstrap: {
 						version: 1,
 						socketPath: `/synthetic/native/${instanceId}.sock`,
@@ -950,7 +956,8 @@ test("#1020 Claude first scope: at the spent-key bound peer calls fail closed wh
 /* -------------------------------------------------- native peer targets */
 
 test("#1020 Claude peer target: fresh delivery frames the peer prompt and reports the completed inbox write as claude_inbox_delivered (#1078)", { skip: posix ? false : "the Claude inbox endpoint is proved on Linux only" }, async () => {
-	await withLaneHarness("claude-peer-deliver", { inbox: true }, async (harness) => {
+	let lossAt: number | undefined;
+	await withLaneHarness("claude-peer-deliver", { inbox: true, statusLineLossAt: () => lossAt }, async (harness) => {
 		const id = await createClaude(harness);
 		proveClaude(harness, id);
 		bindInbox(harness, id);
@@ -961,6 +968,12 @@ test("#1020 Claude peer target: fresh delivery frames the peer prompt and report
 		assert.ok(guarded, "the target mints with a current sender and a proved root scope");
 		assert.equal(guarded.conversationId, UUID_B);
 		assert.equal(guarded.harness, "claude");
+		assert.equal(guarded.model, null);
+		observerFor(harness, id).currentPeerModel = (root, cutoff) =>
+			root === UUID_B && (cutoff === undefined || cutoff < 100) ? "claude-sonnet-5-5" : undefined;
+		assert.equal(guarded.model, "claude-sonnet-5-5");
+		lossAt = 100;
+		assert.equal(guarded.model, null, "the same target reads the live broker loss cutoff on every lookup");
 		assert.equal(await guarded.deliver(envelope({ message: "too early" }), signal()), "refused", "an unknown human-question guard fails closed");
 		assert.equal(harness.userFrames(), 0, "nothing was written");
 
@@ -1279,6 +1292,9 @@ test("#1020 Codex peer target: eligibility, the async-question guard before and 
 		assert.ok(target, "receipt + bound lane + ready owned backend + clear server input mint the target");
 		assert.equal(target.conversationId, UUID_B);
 		assert.equal(target.harness, "codex");
+		assert.equal(target.model, null);
+		lease.facts.model = "gpt-5.4";
+		assert.equal(target.model, "gpt-5.4");
 		// The async question queue (#1015) is positively pending: refuse.
 		lease.facts.asyncInput = "pending";
 		assert.equal(target.available, false);
@@ -1298,6 +1314,7 @@ test("#1020 Codex peer target: eligibility, the async-question guard before and 
 		// A pending server operator input (approval) falls the sender itself.
 		lease.facts.serverInput = "pending";
 		assert.equal(target.current(), false, "the sender's own approval fence falls the target");
+		assert.equal(target.model, null);
 		assert.equal(target.available, false);
 		assert.equal(await target.deliver(envelope(), signal()), "unavailable");
 		lease.facts.serverInput = "none";

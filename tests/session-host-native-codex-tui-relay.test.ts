@@ -2927,6 +2927,67 @@ async function genuineAnswered(ctx: CloseScenarioContext): Promise<void> {
   await backendSends(ctx, jsonFrame({ jsonrpc: "2.0", id: "init-c", result: { userAgent: "codex-tui/0.171.0 (Linux; x86_64)" } }));
 }
 
+test("peer model follows only the selected thread's server confirmations on this TUI connection", async () => {
+  const harness = await startHarness();
+  try {
+    const { tui } = await connectTui(harness, 0);
+    const ctx = { harness, tui, upstream: harness.upstream };
+    await genuineAnswered(ctx);
+    const connection = harness.events[0].connectionId;
+    const read = (thread = "root") => harness.lease.peerModel?.(connection, thread);
+    const settings = (threadId: string, model: unknown) => backendSends(ctx, jsonFrame({
+      method: "thread/settings/updated", params: { threadId, threadSettings: { model, prompt: PROMPT_SENTINEL } },
+    }));
+    const select = async (id: string, method: string, threadId: string, model?: string) => {
+      await clientSends(ctx, { id, method, params: { threadId, model: "requested-only" } });
+      await backendSends(ctx, jsonFrame({ id, result: { thread: { id: threadId }, model } }));
+    };
+    await select("1", "thread/start", "root", "gpt-5.4");
+    assert.equal(read(), "gpt-5.4");
+    assert.equal(harness.lease.peerModel?.("other", "root"), undefined);
+    await select("temporary-structured-4", "thread/start", "helper", "helper-model");
+    await settings("child", "child-model");
+    assert.equal(read(), "gpt-5.4");
+    assert.equal(read("child"), undefined);
+    await clientSends(ctx, { id: "change", method: "thread/settings/update",
+      params: { threadId: "root", model: "unconfirmed" } });
+    assert.equal(read(), undefined, "do not guess either side of an unconfirmed change");
+    const before = harness.events.length;
+    await settings("root", "gpt-5.5");
+    assert.equal(read(), "gpt-5.5");
+    for (const invalid of [undefined, null, {}, "bad label", "bad\\n", "x".repeat(257)]) {
+      await settings("root", invalid);
+      assert.equal(read(), undefined);
+      await settings("root", "gpt-5.4-mini");
+      assert.equal(read(), "gpt-5.4-mini");
+    }
+    assert.equal(harness.events.length, before, "settings cannot advance the delivery event sequence");
+    await clientSends(ctx, { id: "conflicting", method: "turn/start", params: {
+      threadId: "root", model: "gpt-5.4-mini", collaborationMode: { settings: { model: "different" } },
+    } });
+    assert.equal(read(), undefined, "a conflicting collaboration mode invalidates the matching direct model");
+    await settings("root", "gpt-5.4-mini");
+    assert.equal(read(), "gpt-5.4-mini");
+    await select("2", "thread/resume", "root");
+    assert.equal(read(), undefined, "same-id resume cannot inherit an old model or use the request");
+    await settings("root", "gpt-5.5");
+    await select("3", "thread/fork", "fork", "fork-model");
+    assert.equal(read(), undefined);
+    assert.equal(read("fork"), "fork-model");
+    await backendSends(ctx, jsonFrame({ method: "thread/closed", params: { threadId: "fork" } }));
+    await settings("fork", "late");
+    assert.equal(read("fork"), undefined);
+    await select("4", "thread/resume", "fork", "restored");
+    assert.equal(read("fork"), "restored");
+    assertNoSentinels(JSON.stringify(harness.events));
+    harness.lease.detachMetadataTap();
+    assert.equal(read("fork"), undefined);
+    tui.destroy();
+  } finally {
+    await harness.teardown();
+  }
+});
+
 async function closeScenario(
   setup: (ctx: CloseScenarioContext) => Promise<void>,
   close: (ctx: CloseScenarioContext) => Promise<void> | void,

@@ -358,6 +358,7 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
       });
     this.#factsSource = Object.freeze({
       current: (): NativeCodexTuiRootFactsSnapshot => this.#facts.current(),
+      peerModel: (connectionId: string, threadId: string) => this.#relay?.peerModel?.(connectionId, threadId),
       watch: (listener: (snapshot: NativeCodexTuiRootFactsSnapshot) => void): (() => void) => this.#facts.watch(listener),
     });
     this.#callbackFactsReader = Object.freeze({

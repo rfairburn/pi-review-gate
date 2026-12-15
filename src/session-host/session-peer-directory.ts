@@ -78,7 +78,7 @@ export class SessionPeerDirectory {
     this.#options = options;
   }
 
-  #entries(network: SessionPeerNetwork): Entry[] {
+  #entries(network: SessionPeerNetwork, listing = false): Entry[] {
     const entries = new Map<string, Entry | null>();
     for (const row of this.#options.rows()) {
       if (!row.hasLiveProcess || row.lifecycle !== "alive") continue;
@@ -89,6 +89,8 @@ export class SessionPeerDirectory {
       const identity = [network.hostId, target.harness, target.conversationId];
       if (target.harness === "claude" && target.transcriptKey) identity.push(target.transcriptKey);
       const sessionId = "s_" + createHash("sha256").update(JSON.stringify(identity)).digest("base64url");
+      // Native models are discovery metadata only. Leave sender attribution unchanged.
+      const model = listing || target.harness === "pi" ? target.model : undefined;
       const peer: SessionPeer = {
         hostId: network.hostId, sessionId, hostName: display(network.hostName),
         // Pi's unsaved title can be the opening prompt. Share only a single
@@ -97,7 +99,7 @@ export class SessionPeerDirectory {
           ? display(target.sessionName || stripVTControlCharacters(truncateToWidth(display(row.label), SIDEBAR_WIDTH, "...")))
           : display(row.label),
         harness: target.harness, workspace: display(row.workspace, 1024),
-        model: target.model ? display(target.model) : null,
+        model: model ? display(model) : null,
         activity: row.busy === null ? "unknown" : row.busy ? "busy" : "idle",
         available: target.available,
       };
@@ -125,7 +127,7 @@ export class SessionPeerDirectory {
           const remote = await Promise.all(network.hosts().map(hostId => this.#remotePeers(network, hostId, collection)));
           if (!current() || !source.target.current() || !this.#current(network)) return refused;
           if (limit.aborted) return unavailable;
-          const peers = this.#entries(network).filter(entry => entry.rowId !== rowId).map(entry => entry.peer);
+          const peers = this.#entries(network, true).filter(entry => entry.rowId !== rowId).map(entry => entry.peer);
           let partial = false;
           const connected = new Set(network.hosts());
           for (const result of remote) {
@@ -194,7 +196,7 @@ export class SessionPeerDirectory {
     if (!network || network.signal.aborted || signal.aborted || !network.hosts().includes(fromHostId)) return denied;
     const limit = deadline(network, signal);
     switch (request.type) {
-      case "list": return { type: "list", listing: this.#listing(this.#entries(network).map(entry => entry.peer)) };
+      case "list": return { type: "list", listing: this.#listing(this.#entries(network, true).map(entry => entry.peer)) };
       case "availability": {
         const { sessionId } = request;
         const available = this.#entries(network).some(entry => entry.peer.sessionId === sessionId && entry.peer.available);

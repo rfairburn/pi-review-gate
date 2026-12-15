@@ -642,6 +642,8 @@ export interface NativeCodexTuiRootFactsSnapshot {
  */
 export interface NativeCodexTuiRootFactsSource {
   current(): NativeCodexTuiRootFactsSnapshot;
+  /** Private relay lookup, separate from the published status and callback proofs. */
+  peerModel?(connectionId: string, threadId: string): string | undefined;
   watch(listener: (snapshot: NativeCodexTuiRootFactsSnapshot) => void): () => void;
 }
 

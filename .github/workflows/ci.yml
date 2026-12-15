@@ -1981,9 +1981,20 @@ jobs:
       # refused with EPERM by an unprivileged Windows account skips that one
       # case through t.skip, while POSIX and a privileged Windows host run
       # the original real file-symlink refusals and the post-release reuse
-      # unchanged. The coverage manifest declares exactly these five
-      # anchored titles as a second, disjoint invocation of this file.
-      - name: Session-host profile alias coverage (native)
+      # unchanged. The three config-file creation-mode cases keep their
+      # exact 0o600 stat assertions on POSIX; because win32 stat reports
+      # 0o666 for any writable regular file, on Windows they instead prove
+      # the genuine exclusive wx create and 0600 mode requests production
+      # actually makes (with the fchmod 0600 the native publish path applies
+      # to its open descriptor) through scoped call-through observations of
+      # the real fs, bind each recorded descriptor to the resulting regular
+      # file by nonzero bigint device and inode — even the retained empty
+      # zero-write config — and check the real host writable mode, exact
+      # bytes, original failure diagnostics, and lifecycle, claiming no
+      # Windows ACL privacy from a mode request. The coverage manifest
+      # declares exactly these eight anchored titles as a second, disjoint
+      # invocation of this file.
+      - name: Session-host profile alias coverage and config mode requests (native)
         timeout-minutes: 5
         run: >-
           node scripts/test-scratch.cjs -- node --test
@@ -1992,6 +2003,9 @@ jobs:
           --test-name-pattern="^cross-filename aliases are rejected: candidate settings[.]json against active review-gate[.]json$"
           --test-name-pattern="^identities are refreshed: a settings[.]json created in an active profile cannot be aliased$"
           --test-name-pattern="^identities are refreshed: an atomically replaced active config file cannot be aliased$"
+          --test-name-pattern="^NativeAgentRegistry preserves native config fallback and initializes only an absent default$"
+          --test-name-pattern="^initializeProfileDirectory refuses overwrite and preserves unknown files on failure$"
+          --test-name-pattern="^initialization write returning zero bytes fails closed without spinning$"
           dist-test/tests/session-host-profiles.test.js
       # #833: the persisted-defaults fixtures failed on native Windows in
       # six real-child cases because the synthetic package root aliased this

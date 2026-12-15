@@ -1426,6 +1426,7 @@ test("peer startup requires positive provider idle even when no approval reached
   assert.equal(ready.tuiRootCallbackFacts!.peerStartupFacts?.()?.activity.state, "initial");
   const target = h.manager.sessionPeerTarget(row.id);
   assert.equal(target?.available, false);
+  assert.equal(target?.discoveryOnly, true);
   assert.equal(target?.model, "gpt-5.4");
   h.app.notifyTui("thread/settings/updated", { threadId: THREAD_A, threadSettings: { model: "gpt-5.5" } });
   await waitFor(() => target.model === "gpt-5.5", 4000);
@@ -1448,6 +1449,7 @@ test("a pending first human turn blocks a startup peer at the queue write with a
   await rpc(2, "thread/start", {});
   await waitFor(() => h.manager.sessionPeerTarget(row.id)?.available === true, 8000);
   const target = h.manager.sessionPeerTarget(row.id)!;
+  assert.equal(target.model, "gpt-5.4");
   const handshake = gate();
   h.app.initializeGate = handshake.promise;
   const delivery = target.deliver({

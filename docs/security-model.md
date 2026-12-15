@@ -154,8 +154,9 @@ applied. This lane is observation only: it never authorizes, denies, or blocks a
 provider operation, and it carries no Pi conversation identity, bootstrap, or
 attestation. The managed Claude `statusLine` command has a separate display-only
 sample type. The relay forwards the exact session ID and, when present and
-valid, the bounded name and model ID. Only a matching current root proved by
-the live run can use these labels. A sample cannot establish conversation
+valid, the bounded name and model ID. A fixed flag replaces an unusable name
+so the host can process the model without clearing the title. Only a matching
+current root proved by the live run can use these labels. A sample cannot establish conversation
 identity or activity. Another process with access to the same launch
 environment could supply display metadata.
 

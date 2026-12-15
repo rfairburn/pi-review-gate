@@ -2074,7 +2074,7 @@ export class NativeClaudeAcquisitionController {
     const modelId = nativePeerModel(observation.model_id);
     this.#statusLineModel = modelId !== undefined && observation.relayStartedAtMs > this.#modelTranscriptBoundaryAt
       ? { conversationId: id, modelId, at: observation.relayStartedAtMs } : undefined;
-    this.#reportStatusLineTitle(id, observation.session_name ?? null);
+    if (!observation.title_unusable) this.#reportStatusLineTitle(id, observation.session_name ?? null);
     return true;
   }
 

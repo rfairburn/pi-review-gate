@@ -2061,7 +2061,7 @@ test("Claude statusLine sends only bounded title and model metadata; refusal nev
   assert.deepEqual(metadata, input);
   assert.ok(relayStartedAtMs >= before && relayStartedAtMs <= nativeHookMonotonicMs());
 
-  // No name is meaningful; malformed, oversized and child/hook payloads are not.
+  // A missing name is an explicit clear. An unusable one is withheld independently.
   assert.equal((await relayJson({ session_id: INSTANCE_NATIVE })).status, "accepted");
   assert.equal(Object.hasOwn(titles[1]!, "session_name"), false);
   // #1065: only the documented bounded `model.id` travels; an invalid one is omitted, never refused.
@@ -2076,8 +2076,12 @@ test("Claude statusLine sends only bounded title and model metadata; refusal nev
   for (const data of [
     { ...input, agent_id: "child" }, { ...input, agent_transcript_path: "/private" },
     { ...input, hook_event_name: "Stop" }, { ...input, session_id: "not-a-uuid" },
-    ...badNames.map((session_name) => ({ ...input, session_name })),
   ]) assert.equal((await relayJson(data)).status, "error");
+  for (const session_name of badNames) {
+    assert.equal((await relayJson({ ...input, session_name, model: { id: "claude-opus-4-1" } })).status, "accepted");
+    const { relayStartedAtMs: _stamp, ...selected } = titles.at(-1)!;
+    assert.deepEqual(selected, { session_id: INSTANCE_NATIVE, title_unusable: true, model_id: "claude-opus-4-1" });
+  }
   assert.equal((await relay(Buffer.from("{broken"))).status, "error");
   assert.equal((await relay(Buffer.from([0xff]))).status, "error");
   assert.equal((await relayJson({ ...input, arbitrary: "x".repeat(MAX_CLAUDE_STATUS_LINE_STDIN_BYTES) })).status, "error");
@@ -2097,7 +2101,7 @@ test("Claude statusLine sends only bounded title and model metadata; refusal nev
   assert.notEqual((await relayJson(input, { ...bootstrap, token: "a".repeat(64) })).status, "accepted");
   registration.release();
   assert.notEqual((await relayJson(input)).status, "accepted");
-  assert.equal(titles.length, 4);
+  assert.equal(titles.length, 4 + badNames.length);
   assert.deepEqual(recorded.events, []);
   assert.deepEqual(recorded.failures, []);
 });

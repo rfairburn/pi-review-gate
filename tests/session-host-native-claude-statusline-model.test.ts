@@ -149,8 +149,8 @@ test("statusLine selection projects only model.id, and a missing or invalid id n
   }
   assert.deepEqual(selectClaudeStatusLineMetadata({ ...base, model_id: OPUS }), base,
     "a top-level model_id in the provider document is not the documented field");
-  // The existing refusals are unchanged by a valid model.
-  for (const refused of [{ agent_id: "child" }, { hook_event_name: "Stop" }, { session_name: "bad\nname" },
+  assert.deepEqual(selectClaudeStatusLineMetadata({ ...base, title_unusable: true }), base, "only the relay can mark a title unusable");
+  for (const refused of [{ agent_id: "child" }, { hook_event_name: "Stop" },
     { session_id: "not-a-uuid" }]) {
     assert.equal(selectClaudeStatusLineMetadata({ ...base, model: { id: OPUS }, ...refused }), undefined);
   }
@@ -171,7 +171,9 @@ test("the closed statusLine frame carries an optional validated model_id and not
   assert.deepEqual(withModel.observation, { session_id: SESSION, session_name: "Provider title", model_id: SONNET_1M, relayStartedAtMs: 7 });
   assert.equal(withModel.frame.model_id, SONNET_1M);
 
-  for (const bad of [{ model_id: "" }, { model_id: "Claude Opus" }, { model_id: null }, { model_id: 1 },
+  const { session_name: _name, ...withoutName } = frame;
+  assert.equal(decodeNativeHookFrame(JSON.stringify({ ...withoutName, title_unusable: false })), undefined);
+  for (const bad of [{ title_unusable: true }, { model_id: "" }, { model_id: "Claude Opus" }, { model_id: null }, { model_id: 1 },
     { model_id: { id: OPUS } }, { model_id: "x".repeat(257) }, { model: { id: OPUS } }, { model_display_name: "Opus" }]) {
     assert.equal(decodeNativeHookFrame(JSON.stringify({ ...frame, ...bad })), undefined, JSON.stringify(bad));
   }
@@ -216,6 +218,21 @@ test("statusLine model follows ordered samples of the exact live conversation an
   assert.equal(run.controller.currentPeerModel(OTHER_SESSION), undefined);
 
   assert.deepEqual(run.titles, Array.from({ length: 6 }, () => [SESSION, "Title"]), "every published sample reported exactly its title");
+});
+
+test("an unusable Claude title neither freezes the model nor clears the last good title", async () => {
+  const run = await createRun();
+  run.controller.observeOwnedStartup();
+  run.hook("SessionStart", { source: "startup", relayStartedAtMs: await tick() });
+  run.sample(SESSION, await tick(), { session_name: "Title", model_id: OPUS });
+  const sample = { session_id: SESSION, session_name: "bad\nname" };
+  const changed = selectClaudeStatusLineMetadata({ ...sample, model: { id: SONNET_1M } });
+  assert.deepEqual(changed, { session_id: SESSION, title_unusable: true, model_id: SONNET_1M });
+  run.sample(SESSION, await tick(), changed);
+  assert.equal(run.controller.currentPeerModel(SESSION), SONNET_1M);
+  run.sample(SESSION, await tick(), selectClaudeStatusLineMetadata(sample));
+  assert.equal(run.controller.currentPeerModel(SESSION), undefined);
+  assert.deepEqual(run.titles, [[SESSION, "Title"]]);
 });
 
 test("model samples change no title, identity, or status compared with the same samples without ids", async () => {

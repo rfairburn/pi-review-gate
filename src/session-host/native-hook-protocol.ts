@@ -554,6 +554,8 @@ export interface ClaudeStatusLineMetadata {
   readonly session_id: string;
   /** Exact provider title when present, not its projected display label. */
   readonly session_name?: string;
+  /** A present but unusable name must never masquerade as an explicit clear. */
+  readonly title_unusable?: true;
   /**
    * The bounded identifier Claude documents as `model.id` for the current
    * sample, when that identifier is valid. Never the raw `model` object and
@@ -706,18 +708,23 @@ const FAILURE_FRAME_KEYS: ReadonlySet<string> = new Set([
 ]);
 const CLAUDE_STATUS_LINE_FRAME_KEYS: ReadonlySet<string> = new Set([
   "version", "type", "instanceId", "generation", "backend", "token",
-  "session_id", "session_name", "model_id", "relayStartedAtMs",
+  "session_id", "session_name", "title_unusable", "model_id", "relayStartedAtMs",
 ]);
 
 /** The session and title selection shared by the provider document and the closed frame. */
-function selectClaudeStatusLineTitleMetadata(value: unknown): ClaudeStatusLineMetadata | undefined {
+function selectClaudeStatusLineTitleMetadata(value: unknown, source: "provider" | "frame"): ClaudeStatusLineMetadata | undefined {
   if (!isRecord(value) || !isNativeConversationId(value.session_id)
     || Object.hasOwn(value, "agent_id") || Object.hasOwn(value, "agent_transcript_path")
     || Object.hasOwn(value, "hook_event_name")) return undefined;
-  if (!Object.hasOwn(value, "session_name")) return { session_id: value.session_id };
+  const hasName = Object.hasOwn(value, "session_name");
+  if (source === "frame" && Object.hasOwn(value, "title_unusable")) {
+    return !hasName && value.title_unusable === true ? { session_id: value.session_id, title_unusable: true } : undefined;
+  }
+  if (!hasName) return { session_id: value.session_id };
   const name = value.session_name;
-  if (!isNativeProviderTitle(name)) return undefined;
-  return { session_id: value.session_id, session_name: name };
+  if (isNativeProviderTitle(name)) return { session_id: value.session_id, session_name: name };
+  // Never forward a malformed title. Its presence must not suppress model changes.
+  return source === "provider" ? { session_id: value.session_id, title_unusable: true } : undefined;
 }
 
 /**
@@ -728,7 +735,7 @@ function selectClaudeStatusLineTitleMetadata(value: unknown): ClaudeStatusLineMe
  * title metadata. A top-level `model_id` in the provider document is ignored.
  */
 export function selectClaudeStatusLineMetadata(value: unknown): ClaudeStatusLineMetadata | undefined {
-  const metadata = selectClaudeStatusLineTitleMetadata(value);
+  const metadata = selectClaudeStatusLineTitleMetadata(value, "provider");
   if (metadata === undefined || !isRecord(value)) return undefined;
   const model = Object.hasOwn(value, "model") ? value.model : undefined;
   const modelId = nativePeerModel(isRecord(model) && Object.hasOwn(model, "id") ? model.id : undefined);
@@ -1433,7 +1440,7 @@ export function decodeNativeHookFrame(line: string): DecodedNativeHookFrame | un
       || !isValidNativeHookInstanceId(instanceId) || !isValidGeneration(generation) || !isValidToken(token)
       || typeof relayStartedAtMs !== "number" || !Number.isSafeInteger(relayStartedAtMs)
       || relayStartedAtMs < 0) return undefined;
-    const titleMetadata = selectClaudeStatusLineTitleMetadata(parsed);
+    const titleMetadata = selectClaudeStatusLineTitleMetadata(parsed, "frame");
     if (titleMetadata === undefined) return undefined;
     // The closed frame carries only the already-projected identifier; one that
     // is present must itself be valid, or the whole frame is refused.

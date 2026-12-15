@@ -916,6 +916,19 @@ jobs:
           --test-name-pattern="^resolveNativeSessionSdk refuses a public entry that escapes through an intermediate directory symlink$"
           --test-name-pattern="^scoped early-return catalogs remember their scope and never supersede the default domain$"
           dist-test/tests/session-host-saved-sessions.test.js
+      # #833: the raw parent checkpoint's mode-only delta is proven natively
+      # here. chmod 0755 leaves a Windows file's mode unchanged, so the case
+      # switches to the real read-only attribute on this host: the frozen
+      # before record carries an actual 0666 leaf, a real chmod makes the
+      # identical bytes 0444, and the delta must report the exact
+      # 100666 -> 100444 mode change beside the binary delta. The POSIX
+      # branch keeps its exact 0755 assertion. The scratch wrapper owns the
+      # invocation's temporary roots and removes only those.
+      - name: Windows raw review mode-only delta with read-only attribute (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^raw parent checkpoint reviews changed binary and mode without a workspace snapshot$"
+          dist-test/tests/review-git-baseline.test.js
       - name: Windows raw checkpoint regressions (Node 24)
         run: node --test dist-test/tests/review-checkpoint-windows.test.js dist-test/tests/review-checkpoint-session-storage.test.js
       # #833: the genuine no-review artifact-sync failure plants a regular file

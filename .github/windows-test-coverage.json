@@ -1103,8 +1103,19 @@
       "reason": "Shared settlement outcomes use synthetic checkpoint failures; POSIX permissions, raw-byte filenames and symlink targets, and FIFO fixtures skip on Windows."
     },
     "tests/review-git-baseline.test.ts": {
-      "triage": "b",
-      "reason": "The Windows branch only leaves out POSIX symlink, mode or binary fixtures; the remaining assertions are platform-neutral."
+      "triage": "a",
+      "reason": "One raw parent checkpoint case runs natively: Windows chmod 0755 leaves a file's mode unchanged, so the mode-only delta there is the real read-only attribute — the frozen before record carries an actual 0666 leaf, a real chmod makes the identical bytes 0444, and the delta reports the exact 100666 -> 100444 mode change beside the binary change. The Git-delta case's Windows branch still leaves out only the POSIX symlink, mode and binary fixtures, and the remaining assertions are platform-neutral.",
+      "nativeCases": [
+        "raw parent checkpoint reviews changed binary and mode without a workspace snapshot"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^raw parent checkpoint reviews changed binary and mode without a workspace snapshot$"
+          ]
+        }
+      ]
     },
     "tests/review.test.ts": {
       "triage": "a",

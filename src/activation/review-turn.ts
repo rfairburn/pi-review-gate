@@ -166,9 +166,10 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
   // so closing or reviewing the window there would race the real outcome.
   let pendingSettlementUsage: TokenUsage | undefined;
   /**
-   * #1079: acting usage of paused settlements that left their exchange
-   * uncompleted, bound to that exchange. Kept apart from the per-run
-   * accumulator so only the settlement that commits the same exchange takes it:
+   * #1079: acting usage of paused settlements, and of automatic reviews, that
+   * left their exchange uncompleted, bound to that exchange. Kept apart from
+   * the per-run accumulator so only the settlement that commits the same
+   * exchange takes it:
    * an aborted run's early return, a later window, or a completion by another
    * path never inherits it.
    */
@@ -552,7 +553,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
      * that commits it. That settlement may already be waiting for this one's
      * claim, past the point where it consumed its own usage, so it takes carried
      * usage at its commit, and only when the exchange it commits is the one the
-     * usage was carried for; stale carried usage is dropped there.
+     * usage was carried for; usage carried for any other exchange is never taken.
      */
     const settlePausedExchange = async (input: Omit<PausedExchangeInput, "isActive" | "deferCompletion" | "takeCarriedUsage">): Promise<PausedExchangeOutcome> => {
       // The exchange this turn worked in, bound before any wait: usage is only
@@ -869,8 +870,14 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       const boundCount = window.exchanges.length;
       const boundNextSequence = window.nextExchangeSequence;
       // #1079: usage an earlier paused settlement carried for this exchange is
-      // recorded by the review that completes it; restored below if it does not.
+      // recorded by the review that completes it. When the review leaves the
+      // exchange uncompleted, the carried usage and this turn's own are carried
+      // on, as soon as the review settles: before any later await, so a paused
+      // settlement woken by the review's claim release cannot commit first.
       const carriedUsage = takeCarriedUsageFor(boundExchange);
+      const carryUncompletedUsage = (): void => {
+        if (isCurrentSession()) carryUsageFor(boundExchange, window, combineTokenUsage(carriedUsage, actingUsage));
+      };
       try {
         output = await runReview({
           evidencePolicy: reviewEvidencePolicy,
@@ -915,7 +922,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           // shared core consults it solely for this run's typed first-assessment
           // fallback; session-latched, pass and correction loops keep their gates.
           allowInitialContextOnlyFallback: true,
-        });
+        }).finally(carryUncompletedUsage);
       } catch (error) {
         if (!isCurrentSession()) {
           return;
@@ -923,7 +930,6 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         await releaseInputIfOwned();
         throw error;
       } finally {
-        if (isCurrentSession()) carryUsageFor(boundExchange, window, combineTokenUsage(carriedUsage, actingUsage));
         await statusTracker.clear({ immediate: reviewAbort.signal.aborted, signal: reviewAbort.signal });
         if (activeStatusTracker === statusTracker) {
           activeStatusTracker = undefined;

@@ -5,7 +5,8 @@
 
   The names have their own colors: violet for Pi, cyan/teal for Codex, and
   orange for Claude. State words keep their existing colors, and cards keep
-  their existing rows and dimensions.
+  their existing rows and dimensions. The one-line session summaries under
+  Network activity use the same names, as plain text.
 
   A row from a paired host whose connection does not report the harness keeps
   the generic `agent` label, and the label does not change when that host's

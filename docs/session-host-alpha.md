@@ -320,9 +320,11 @@ generic terminal palette colour is substituted. The agent/lifecycle status value
 uses Pi's success green for a running agent (bold), Pi's muted grey for a
 positively idle agent and for an empty `none` input value, Pi's warning colour
 (bold) for waiting and pending input, Pi's dim colour for an unknown or exited
-agent, and Pi's error colour (bold) for a failed state. The `agent` and `input`
-label words and the `|` separator stay in the pane's normal text colour, so the
-colour always carries the state word rather than replacing it. Each number on a
+agent, and Pi's error colour (bold) for a failed state. The harness name before
+the state (`Pi`, `Codex`, or `Claude`) has its own unbolded colour. The `input`
+label word, the generic `agent` label, and the `|` separator stay in the pane's
+normal text colour, so a status colour always carries the state word rather than
+replacing it. Each number on a
 card's background row is coloured on its own: 0 in Pi's muted grey, 1-2 in Pi's
 success green (bold), 3-6 in Pi's warning colour (bold), and 7 or more in Pi's
 error red (bold), uncapped, so a session with more intended work reads hotter.
@@ -2530,8 +2532,10 @@ or retries, and a row whose native conversation moved is refused rather than
 renamed elsewhere.
 
 **Session cards.** A compact card title is one line and width-ellipsized; the
-full title stays available in details and accessibility text. Cards show the
-delivered owner activity: a tool name, `Working`, or `Ready`, not full shell
+full title stays available in details and accessibility text. A live card's agent
+chip names its harness (`Pi`, `Codex`, or `Claude`) in the same colours as the
+terminal sidebar, and says `Agent` only when the owner's connection could not
+report which harness its rows use. Cards show the delivered owner activity: a tool name, `Working`, or `Ready`, not full shell
 command text. Native noninteractive activity-intent counts appear as
 `activeTasks` and `activeShells` bubbles: an explicit `0` stays zero, a missing
 count stays unknown, and the ownership counts are never substituted. There are

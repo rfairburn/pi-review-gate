@@ -85,7 +85,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { createSessionHostStateDirectory } from "./roster-store";
+import { createSessionHostStateDirectory, createSessionHostStateDirectoryAsync } from "./roster-store";
 import {
   rejectAndStripInheritedHostCapabilities,
   snapshotNativeEnvironment,
@@ -598,6 +598,32 @@ export class OwnedArtifactNamespace {
     const namespace = new OwnedArtifactNamespace(root);
     namespace.#record(root, "directory");
     return namespace;
+  }
+
+  /**
+   * The nonblocking twin of {@link OwnedArtifactNamespace.create} for the
+   * asynchronous review-hook preparation (#1055): on Windows with
+   * `preferPrivate`, the protected-directory creator runs as a spawned child
+   * awaited here instead of a synchronous helper run that would block the
+   * host's event loop. The semantics are the synchronous factory's verbatim:
+   * an `existing` root is the same refusal, a `failed` protected creation
+   * falls back to the same exclusive ordinary `mkdir`, and every other route
+   * (any platform without `preferPrivate`) is the unchanged synchronous
+   * `mkdtemp` path, which blocks nothing worth moving.
+   */
+  static async createAsync(prefix = "prg-native-hook-", preferPrivate = false, artifactParent = tmpdir()): Promise<OwnedArtifactNamespace> {
+    if (preferPrivate && process.platform === "win32") {
+      const root = join(tmpdir(), `${prefix}${randomUUID()}`);
+      const { outcome } = await createSessionHostStateDirectoryAsync(root);
+      if (outcome === "existing") throw new Error("native hook artifact root already exists");
+      // `failed` means the protected creator made nothing; an ordinary directory
+      // stands in, created exclusively so nothing pre-existing is ever adopted.
+      if (outcome === "failed") mkdirSync(root);
+      const namespace = new OwnedArtifactNamespace(root);
+      namespace.#record(root, "directory");
+      return namespace;
+    }
+    return OwnedArtifactNamespace.create(prefix, preferPrivate, artifactParent);
   }
 
   #record(path: string, kind: "file" | "directory"): void {

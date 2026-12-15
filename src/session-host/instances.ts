@@ -134,7 +134,7 @@ import type {
 	NativeReviewHookLaunchOutcome,
 } from "./native-review-hook-launch-prep";
 import { isClaudeReadOnlyTool, isCodexReadOnlyItemCategory } from "./native-review-tool-classifier";
-import { createSessionHostStateDirectory, ensureHostStateDir, sessionHostStateDir } from "./roster-store";
+import { createSessionHostStateDirectoryAsync, ensureHostStateDir, sessionHostStateDir } from "./roster-store";
 import {
 	NATIVE_CLI_DEFAULT_TARGET_IDS,
 	NATIVE_CODEX_OWNED_PROFILE_UNSUPPORTED_CODE,
@@ -2895,6 +2895,29 @@ interface OwnedNativeReviewDirectory {
 	readonly chain: readonly OwnedNativeReviewDirectoryIdentity[];
 	readonly sentinel: OwnedNativeReviewDirectoryIdentity;
 }
+
+/**
+ * One launch's review checkpoint directory — and, for a Codex launch, its
+ * stable hook directory — prepared ASYNCHRONOUSLY by the launch path before
+ * the unchanged synchronous arming (#1055), and carried into it so the arming
+ * uses it instead of creating a directory synchronously. The records are the
+ * same ownership records the synchronous creation produced; nothing about
+ * their content, identity rules, or removal changes.
+ */
+type PreparedNativeReviewCheckpoint = {
+	readonly checkpoint: OwnedNativeReviewDirectory;
+	readonly codexHookDirectory?: OwnedNativeReviewDirectoryIdentity;
+	/**
+	 * Set by the synchronous arming when it took responsibility for this
+	 * checkpoint — by arming the lane with it, by a contained decline that
+	 * removes it, or by a retirement whose removal is tracked — so the launch
+	 * path never removes it a second time or earlier than that removal. It
+	 * lives on the prepared object rather than on the run because the arming
+	 * can consume the checkpoint and still return no run (a throwing observer
+	 * factory retires the run, and with it the lane, through the tracked path).
+	 */
+	consumed: boolean;
+};
 
 /**
  * The manager's record of one run's native MCP lane (#682). The lane's object
@@ -6812,6 +6835,7 @@ export class InstanceManager {
 	#armNativeStatusRun(
 		record: ManagedInstance,
 		backend: NativeCliBackend,
+		preparedReview?: PreparedNativeReviewCheckpoint,
 	): OwnedNativeStatusRun | undefined {
 		const registrar = this.#nativeHookRegistrar;
 		const observerFactory = this.#nativeStatusObserverFactory;
@@ -6895,7 +6919,14 @@ export class InstanceManager {
 		// no factory answer, no registration, and no launch preparation can retire this
 		// run's status source or fail this launch — the worst case is a row with no
 		// automatic review, which is exactly the row it was before this feature.
-		this.#armNativeReviewLane(record, run, backend);
+		// The lane's checkpoint directory was prepared ASYNCHRONOUSLY by the launch
+		// path before this arming (#1055) and is used here unchanged. Consumption
+		// is recorded on the prepared object, not on this run, because this method
+		// can still answer `no run` after the lane consumed the checkpoint.
+		const reviewCheckpointConsumed = this.#armNativeReviewLane(record, run, backend, preparedReview);
+		if (preparedReview !== undefined) {
+			preparedReview.consumed = reviewCheckpointConsumed;
+		}
 		let created: NativeStatusObserver | Promise<NativeStatusObserver>;
 		try {
 			created = observerFactory({
@@ -8683,7 +8714,10 @@ export class InstanceManager {
 
 	/**
 	 * Arm this run's automatic review lane BEFORE its provider child exists, in the
-	 * same pre-spawn stretch as its status source. Returns nothing: what the launch
+	 * same pre-spawn stretch as its status source. The return value reports only
+	 * whether this arming took responsibility for the launch's prepared review
+	 * checkpoint (see {@linkcode PreparedNativeReviewCheckpoint.consumed});
+	 * what the launch
 	 * request carries is read back from `run.reviewLane`, so a lane that failed
 	 * halfway simply is not there.
 	 *
@@ -8709,11 +8743,12 @@ export class InstanceManager {
 		record: ManagedInstance,
 		run: OwnedNativeStatusRun,
 		backend: NativeCliBackend,
-	): void {
+		preparedReview?: PreparedNativeReviewCheckpoint,
+	): boolean {
 		const owner = this.#nativeReviewLane;
 		if (owner === undefined || run.retired || record.nativeStatusRun !== run
 			|| run.reviewLane !== undefined || run.registration === undefined) {
-			return;
+			return false;
 		}
 		// Claude and Codex both arm here. Whether a Codex launch can actually carry the
 		// hooks (only on the host-owned app-server backend, and only without an operator
@@ -8721,16 +8756,23 @@ export class InstanceManager {
 		// otherwise — and that outcome retires this review lane alone, never the row's
 		// status run.
 		if (backend !== "claude" && backend !== "codex") {
-			return;
+			return false;
 		}
 		const registrar = this.#nativeHookRegistrar;
 		const register = registrar?.registerNativeReviewSource;
 		if (registrar === undefined || typeof register !== "function") {
-			return;
+			return false;
 		}
-		const checkpoint = this.#createNativeReviewDirectory(record);
+		// The checkpoint directory is prepared ASYNCHRONOUSLY by the launch path
+		// before this arming (#1055), so the Windows protected-directory creator never
+		// blocks this host's event loop. The launch path gates that preparation on the
+		// same three preconditions checked above, so reaching this point without a
+		// prepared checkpoint means the preparation was attempted and failed — which
+		// is answered exactly the way a failed synchronous creation always was: no
+		// lane, and this launch unchanged.
+		const checkpoint = preparedReview?.checkpoint;
 		if (checkpoint === undefined) {
-			return;
+			return false;
 		}
 		let handle: NativeReviewCoordinatorHandle | undefined;
 		try {
@@ -8759,7 +8801,7 @@ export class InstanceManager {
 			// No lane (the host's opt-in is off): there is nothing to dispose, so the
 			// directory this call created simply goes back with it.
 			this.#removeNativeReviewDirectory(checkpoint);
-			return;
+			return true;
 		}
 		const lane: OwnedNativeReviewLane = {
 			handle,
@@ -8769,15 +8811,14 @@ export class InstanceManager {
 		if (backend === "codex") {
 			// The feature root is the checkpoint chain's third level, recorded by this same
 			// arming. The stable hook directory is created private as a best effort and
-			// used as it is when it exists. Without a usable directory at all the Codex
-			// lane has nowhere to keep the shim its trusted hook names: no lane.
-			const root = checkpoint.chain[2]?.path;
-			const hookDirectory = root === undefined
-				? undefined
-				: this.#ensureNativeReviewDirectory(join(root, NATIVE_REVIEW_CODEX_HOOK_DIR_NAME), false);
+			// used as it is when it exists — and, like the checkpoint itself, it was
+			// prepared ASYNCHRONOUSLY by the launch path before this arming (#1055).
+			// Without a usable directory at all the Codex lane has nowhere to keep the
+			// shim its trusted hook names: no lane.
+			const hookDirectory = preparedReview?.codexHookDirectory;
 			if (hookDirectory === undefined) {
 				this.#retireNativeReviewLane(lane);
-				return;
+				return true;
 			}
 			lane.codexHookDirectory = hookDirectory.path;
 		}
@@ -8798,7 +8839,7 @@ export class InstanceManager {
 		}
 		if (!usable) {
 			this.#retireNativeReviewLane(lane);
-			return;
+			return true;
 		}
 		run.reviewLane = lane;
 		let codexSelectionObserved = false;
@@ -8922,7 +8963,7 @@ export class InstanceManager {
 			// lane with no broker registration behind it.
 			run.reviewLane = undefined;
 			this.#retireNativeReviewLane(lane);
-			return;
+			return true;
 		}
 		// The registration is a foreign object, so EVERY fact read from it — including
 		// reading them at all — happens inside this contained block. A null registration,
@@ -8953,10 +8994,11 @@ export class InstanceManager {
 				// The broker owns its own refusal to release.
 			}
 			this.#retireNativeReviewLane(lane);
-			return;
+			return true;
 		}
 		lane.registration = registration;
 		lane.bootstrap = trusted;
+		return true;
 	}
 
 /**
@@ -8994,8 +9036,14 @@ export class InstanceManager {
  * that, a sentinel file only this manager could have created is recorded inside the
  * leaf, because a filesystem reuses a just-freed inode and an inode match alone cannot
  * tell "still ours" from "deleted and recreated under the same name".
+ *
+ * This creation is ASYNCHRONOUS (#1055): the launch path awaits it before the
+ * unchanged synchronous arming, so the Windows protected-directory creator runs
+ * as a spawned child off the event loop. The chain recording, identity checks,
+ * exclusive leaf, sentinel, and rollback rules are exactly the ones the
+ * synchronous creation always had.
  */
-#createNativeReviewDirectory(record: ManagedInstance): OwnedNativeReviewDirectory | undefined {
+async #createNativeReviewDirectoryAsync(record: ManagedInstance): Promise<OwnedNativeReviewDirectory | undefined> {
 	const agentDir = typeof record.agentDir === "string" ? record.agentDir : "";
 	if (agentDir.length === 0 || !isAbsolute(agentDir)) {
 		return undefined;
@@ -9024,12 +9072,12 @@ export class InstanceManager {
 		// Level 3. This feature's own root: created private when absent, used as it is
 		// when it already exists.
 		const root = join(stateDir, NATIVE_REVIEW_DIR_NAME);
-		const rootIdentity = this.#ensureNativeReviewDirectory(root, false);
+		const rootIdentity = await this.#ensureNativeReviewDirectoryAsync(root, false);
 		if (rootIdentity === undefined) return undefined;
 		chain.push(rootIdentity);
 		// Level 4. The leaf, created exclusively and never adopted: an existing entry
 		// there is by definition not one this call made.
-		const leafIdentity = this.#ensureNativeReviewDirectory(join(root, leaf), true);
+		const leafIdentity = await this.#ensureNativeReviewDirectoryAsync(join(root, leaf), true);
 		if (leafIdentity === undefined) return undefined;
 		chain.push(leafIdentity);
 		// The ownership sentinel: exclusive, unguessable, and never touched again. Its
@@ -9050,6 +9098,70 @@ export class InstanceManager {
 		// call may have touched is treated as ours.
 		return undefined;
 	}
+}
+
+/**
+ * Whether this launch would arm a review lane at all: the same three
+ * preconditions {@link #armNativeReviewLane} checks before it touches the
+ * filesystem (a lane owner, a registrar that supports the review family, and a
+ * backend this host arms review hooks for). The launch path prepares the lane's
+ * checkpoint directory asynchronously only when this answers true, so a
+ * manager or a backend that never arms a lane gains no new await on the
+ * launch path.
+ */
+#nativeReviewLaneWouldArm(backend: NativeCliBackend): boolean {
+	if (this.#nativeReviewLane === undefined) {
+		return false;
+	}
+	const registrar = this.#nativeHookRegistrar;
+	if (registrar === undefined || typeof registrar.registerNativeReviewSource !== "function") {
+		return false;
+	}
+	return backend === "claude" || backend === "codex";
+}
+
+/**
+ * Prepare one launch's review checkpoint — and, for a Codex launch, its stable
+ * hook directory — ASYNCHRONOUSLY, before the unchanged synchronous arming
+ * (#1055): on Windows the protected-directory creator runs as a spawned child
+ * awaited here instead of blocking the arming stretch. The rules are the
+ * synchronous creation's rules verbatim — same chain, identity checks,
+ * exclusive leaf, sentinel, and rollback — and the result is the ownership
+ * record the synchronous arming would have made itself.
+ *
+ * `undefined` means no lane for this launch: the preparation failed, which is
+ * the contained "no automatic review" answer a failed creation has always
+ * produced, with the launch itself unchanged. A checkpoint this method made but
+ * cannot hand over (a failed Codex hook directory) goes back through the same
+ * identity-checked removal before returning; a prepared directory is never
+ * leaked here.
+ */
+async #prepareNativeReviewCheckpoint(
+	record: ManagedInstance,
+	backend: NativeCliBackend,
+): Promise<PreparedNativeReviewCheckpoint | undefined> {
+	const checkpoint = await this.#createNativeReviewDirectoryAsync(record);
+	if (checkpoint === undefined) {
+		return undefined;
+	}
+	if (backend !== "codex") {
+		return { checkpoint, consumed: false };
+	}
+	// The stable hook directory is the one other directory a Codex launch creates
+	// per launch on first use; it is prepared here for the same reason and by the
+	// same rules as the checkpoint's own root. It is shared by every Codex row
+	// and outlives every lane, so a preparation that fails after it exists
+	// leaves it in place — it is never this preparation's to remove — and only
+	// the checkpoint goes back through the ownership check.
+	const root = checkpoint.chain[2]?.path;
+	const codexHookDirectory = root === undefined
+		? undefined
+		: await this.#ensureNativeReviewDirectoryAsync(join(root, NATIVE_REVIEW_CODEX_HOOK_DIR_NAME), false);
+	if (codexHookDirectory === undefined) {
+		this.#removeNativeReviewDirectory(checkpoint);
+		return undefined;
+	}
+	return { checkpoint, codexHookDirectory, consumed: false };
 }
 
 /**
@@ -9079,7 +9191,7 @@ export class InstanceManager {
  * of this chain can be a link standing where a real directory was recorded.
  *
  * This is identity, not permission: who owns the directory and what its mode or ACL
- * grants is deliberately never asked (see {@link #createNativeReviewDirectory}).
+ * grants is deliberately never asked (see {@link #createNativeReviewDirectoryAsync}).
  */
 #recordNativeReviewIdentity(path: string): OwnedNativeReviewDirectoryIdentity | undefined {
 	let stats: BigIntStats;
@@ -9098,32 +9210,31 @@ export class InstanceManager {
 }
 
 /**
- * Create one directory of this lane, private as a best effort, and record its identity.
- *
- * `exclusive` is the leaf's rule: an existing entry there is refused, because it is by
- * definition not one this call made. For this feature's shared root, an existing
- * directory is ordinary and is used as it is — never chmod'd, re-ACL'd, or inspected for
- * ownership — as long as it is a real directory rather than a link.
+ * The asynchronous twin of this lane's per-level creation: identical rules —
+ * the protected-directory creator is attempted first and an ordinary
+ * `mkdir(0700)` stands in when it cannot claim protection; an existing entry
+ * is ordinary for the shared root and a refusal for the exclusive leaf;
+ * identity is recorded from `lstat` alone — with only the creator awaited
+ * instead of blocking the event loop.
  *
  * On Windows the creation is first attempted through the host's protected-directory
  * creator, which sets a private DACL at creation; when that creator is unavailable or
  * cannot verify its result, an ordinary directory is what this lane gets, and that is
- * not a refusal. On POSIX the directory is created `0700`, which the umask can only
- * narrow; an existing directory's mode is never changed.
+ * not a refusal. On POSIX the awaited creator performs the same exclusive `0700`
+ * creation the plain `mkdir` performed, so every outcome and filesystem effect is
+ * the same on every platform; an existing directory's mode is never changed.
  */
-#ensureNativeReviewDirectory(
+async #ensureNativeReviewDirectoryAsync(
 	path: string,
 	exclusive: boolean,
-): OwnedNativeReviewDirectoryIdentity | undefined {
+): Promise<OwnedNativeReviewDirectoryIdentity | undefined> {
 	let created = false;
-	if (process.platform === "win32") {
-		const { outcome } = createSessionHostStateDirectory(path);
-		if (outcome === "existing") {
-			if (exclusive) return undefined;
-			return this.#recordNativeReviewIdentity(path);
-		}
-		created = outcome === "created-protected" || outcome === "created-unverified";
+	const { outcome } = await createSessionHostStateDirectoryAsync(path);
+	if (outcome === "existing") {
+		if (exclusive) return undefined;
+		return this.#recordNativeReviewIdentity(path);
 	}
+	created = outcome === "created-protected" || outcome === "created-unverified";
 	if (!created) {
 		// `0700` at creation: the umask can only narrow it, so no follow-up `chmod`
 		// (which would follow a link swapped in after `mkdir`) is needed.
@@ -13814,8 +13925,49 @@ export class InstanceManager {
 			// launch's own and can be handed to the provider. A manager without the
 			// optional pair returns undefined and this request is exactly the request it
 			// always sent.
-			checkClone?.();
-			statusRun = this.#armNativeStatusRun(record, options.backend);
+			// #1055: this launch's review checkpoint directory — the one directory the
+			// review-lane arming creates per launch, always new for the row's own leaf —
+			// is prepared HERE, asynchronously, and only when this row would arm a
+			// review lane at all (the same preconditions the arming itself checks). On
+			// Windows that keeps the fixed PowerShell creator off the host's event loop:
+			// it runs as a spawned child awaited here, and the arming below stays the
+			// unchanged synchronous stretch it always was, now using this prepared
+			// directory instead of creating one. No child of this launch can exist
+			// before the arming: the provider still runs only after it.
+			const reviewWouldArm = this.#nativeReviewLaneWouldArm(options.backend);
+			const preparedReview = reviewWouldArm
+				? await this.#prepareNativeReviewCheckpoint(record, options.backend)
+				: undefined;
+			try {
+				if (reviewWouldArm) {
+					// The preparation ran across an await: re-prove this launch's
+					// fences exactly as this path does elsewhere — whatever the
+					// preparation answered, because the await happened either way. A
+					// shutdown, a confirmed row Stop, or a replacement that landed
+					// during the preparation takes this launch before its provider is
+					// ever consulted, and never arms a stopped row's status source.
+					if (this.#stopping || this.#disposed) {
+						throw new Error("shutting down; native CLI launch aborted before any child existed");
+					}
+					if (record.stopAdmissionClosed || this.#records.get(record.id) !== record) {
+						throw new Error("session-host: the row was stopped before its native CLI child existed");
+					}
+				}
+				checkClone?.();
+				statusRun = this.#armNativeStatusRun(record, options.backend, preparedReview);
+			} finally {
+				// A prepared checkpoint is never leaked: whatever ended this stretch
+				// before the arming consumed it — a fence, a revoked clone authority
+				// in checkClone, or an arming that never reached the checkpoint — the
+				// directory goes back through the same identity-checked removal a
+				// retired lane uses. An arming that consumed it owns the removal: the
+				// armed lane retires it, a contained decline removes it, and a tracked
+				// retirement removes it only when disposal settles — never a second
+				// removal, and never earlier than that removal.
+				if (preparedReview !== undefined && preparedReview.consumed === false) {
+					this.#removeNativeReviewDirectory(preparedReview.checkpoint);
+				}
+			}
 			const nativeHook = statusRun?.bootstrap === undefined
 				? undefined
 				: {

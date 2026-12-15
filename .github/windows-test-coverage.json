@@ -2109,6 +2109,10 @@
         "a real Windows named-pipe broker holds and answers one review request"
       ]
     },
+    "tests/session-host-native-review-lane-async-prep.test.ts": {
+      "triage": "b",
+      "reason": "The Windows per-launch checkpoint route is exercised through an injected asynchronous state-directory creator (no PowerShell); the Windows-only namespace fallback assertions run inside win32 runtime branches, and the file is not invoked by a Windows job."
+    },
     "tests/session-host-native-review-lane-owner.test.ts": {
       "triage": "b",
       "reason": "Pure lane-owner tests bundled with the alpha native review lane step. Keep in A.",

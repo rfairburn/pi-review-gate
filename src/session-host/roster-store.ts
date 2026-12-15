@@ -468,8 +468,10 @@ export type SessionHostStateDirectoryCreation =
   | { readonly outcome: "failed"; readonly reason: string };
 
 type StateDirectoryCreator = (stateDir: string) => unknown;
+type StateDirectoryAsyncCreator = (stateDir: string) => Promise<unknown>;
 
 let stateDirectoryCreator: StateDirectoryCreator | null | undefined;
+let stateDirectoryAsyncCreator: StateDirectoryAsyncCreator | null | undefined;
 
 /**
  * Lazily load the shared dependency-free creator. Both shipped layouts keep
@@ -494,6 +496,44 @@ function loadStateDirectoryCreator(): StateDirectoryCreator | null {
 }
 
 /**
+ * Lazily load the nonblocking twin of the shared creator from the same module
+ * and with the same rules as {@link loadStateDirectoryCreator}: a missing or
+ * malformed module (or a module without the async export) is `null`, and
+ * callers then report `failed`/`protection-unsupported` exactly as the
+ * synchronous wrapper does for a missing creator.
+ */
+function loadStateDirectoryAsyncCreator(): StateDirectoryAsyncCreator | null {
+  if (stateDirectoryAsyncCreator !== undefined) return stateDirectoryAsyncCreator;
+  let loaded: unknown;
+  try {
+    loaded = require(resolve(__dirname, "../../../scripts/session-host-state-directory.cjs"));
+  } catch {
+    loaded = undefined;
+  }
+  const candidate = typeof loaded === "object" && loaded !== null
+    ? (loaded as Record<string, unknown>).createPrivateStateDirectoryAsync
+    : undefined;
+  stateDirectoryAsyncCreator = typeof candidate === "function" ? (candidate as StateDirectoryAsyncCreator) : null;
+  return stateDirectoryAsyncCreator;
+}
+
+/** The one fixed outcome normalization, shared by the sync and async wrappers. */
+function normalizeStateDirectoryCreation(raw: unknown): SessionHostStateDirectoryCreation {
+  const record = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+  const reason = typeof record.reason === "string" ? record.reason : "protection-unsupported";
+  switch (record.outcome) {
+    case "existing":
+      return { outcome: "existing" };
+    case "created-protected":
+      return { outcome: "created-protected" };
+    case "created-unverified":
+      return { outcome: "created-unverified", reason };
+    default:
+      return { outcome: "failed", reason };
+  }
+}
+
+/**
  * Exclusively create `<agentDir>/session-host` with private protection when it
  * is absent (POSIX `0700` with no extended ACL; Windows a protected DACL for this
  * account, LocalSystem, and built-in Administrators set at creation).
@@ -514,18 +554,26 @@ export function createSessionHostStateDirectory(stateDir: string): SessionHostSt
   } catch {
     raw = undefined;
   }
-  const record = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
-  const reason = typeof record.reason === "string" ? record.reason : "protection-unsupported";
-  switch (record.outcome) {
-    case "existing":
-      return { outcome: "existing" };
-    case "created-protected":
-      return { outcome: "created-protected" };
-    case "created-unverified":
-      return { outcome: "created-unverified", reason };
-    default:
-      return { outcome: "failed", reason };
+  return normalizeStateDirectoryCreation(raw);
+}
+
+/**
+ * The nonblocking twin of {@link createSessionHostStateDirectory}: the same
+ * shared creator module, the same lazy load rules, and the same fixed outcome
+ * normalization, with the Windows helper child spawned asynchronously so a
+ * per-launch creation never blocks the host's event loop. Every outcome,
+ * reason, and filesystem effect equals the synchronous wrapper's.
+ */
+export async function createSessionHostStateDirectoryAsync(stateDir: string): Promise<SessionHostStateDirectoryCreation> {
+  const creator = loadStateDirectoryAsyncCreator();
+  if (creator === null) return { outcome: "failed", reason: "protection-unsupported" };
+  let raw: unknown;
+  try {
+    raw = await creator(stateDir);
+  } catch {
+    raw = undefined;
   }
+  return normalizeStateDirectoryCreation(raw);
 }
 
 /**

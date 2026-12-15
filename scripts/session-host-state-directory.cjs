@@ -45,7 +45,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 
 const PRIVATE_DIRECTORY_MODE = 0o700;
 const MAX_PATH_LENGTH = 2000;
@@ -217,26 +217,34 @@ function pathIsPresent(target) {
   }
 }
 
-function createWindows(target, probe) {
-  const executable = (probe.resolvePowerShell || resolveSystemPowerShell)();
-  if (typeof executable !== "string" || executable.length === 0) return result(OUTCOME.failed, "protection-unsupported");
-  const spawn = probe.spawn || productionSpawn;
-  let child;
-  try {
-    child = spawn(
-      executable,
-      ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", WINDOWS_CREATE_ENCODED],
-      {
-        input: encodeRequest({ v: HELPER_PROTOCOL, path: target }),
-        timeoutMs: HELPER_TIMEOUT_MS,
-        maxBufferBytes: HELPER_MAX_OUTPUT_BYTES,
-        cwd: path.win32.dirname(executable),
-        env: { ...process.env, POWERSHELL_TELEMETRY_OPTOUT: "1" },
-      },
-    );
-  } catch {
-    child = null;
-  }
+/**
+ * The one fixed Windows helper spawn plan: the exact executable, argv, cwd,
+ * env, stdin request, timeout, and output bound. The synchronous run and the
+ * asynchronous run build their child from this single plan, so the two can
+ * never drift apart.
+ */
+function windowsSpawnPlan(target, executable) {
+  return {
+    file: executable,
+    args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", WINDOWS_CREATE_ENCODED],
+    options: {
+      input: encodeRequest({ v: HELPER_PROTOCOL, path: target }),
+      timeoutMs: HELPER_TIMEOUT_MS,
+      maxBufferBytes: HELPER_MAX_OUTPUT_BYTES,
+      cwd: path.win32.dirname(executable),
+      env: { ...process.env, POWERSHELL_TELEMETRY_OPTOUT: "1" },
+    },
+  };
+}
+
+/**
+ * The one interpretation of a finished helper run (`{ status, stdout }` or
+ * `null` for a run that produced no answer). A run that was abandoned on its
+ * timeout or output bound arrives as a non-zero/null status with no usable
+ * stdout, exactly like the synchronous `spawnSync` of a killed child, so the
+ * two runs share this single parsing path.
+ */
+function interpretHelperChild(child, target) {
   let parsed = null;
   if (child && child.status === 0 && typeof child.stdout === "string" && child.stdout.length <= HELPER_MAX_OUTPUT_BYTES) {
     try {
@@ -255,6 +263,110 @@ function createWindows(target, probe) {
   // is left untouched and no protection is claimed for it.
   if (pathIsPresent(target)) return result(OUTCOME.unverified, "protection-unsupported");
   return result(OUTCOME.failed, "protection-unsupported");
+}
+
+function createWindows(target, probe) {
+  const executable = (probe.resolvePowerShell || resolveSystemPowerShell)();
+  if (typeof executable !== "string" || executable.length === 0) return result(OUTCOME.failed, "protection-unsupported");
+  const spawnHelper = probe.spawn || productionSpawn;
+  const plan = windowsSpawnPlan(target, executable);
+  let child;
+  try {
+    child = spawnHelper(plan.file, plan.args, plan.options);
+  } catch {
+    child = null;
+  }
+  return interpretHelperChild(child, target);
+}
+
+/**
+ * The same fixed helper run as `productionSpawn`, but nonblocking: the child
+ * is spawned with the same `windowsHide` and stdio shape, the request travels
+ * on stdin, and the run is abandoned — the child is killed and the run counts
+ * as a failure — when the same `HELPER_TIMEOUT_MS` elapses or stdout exceeds
+ * the same bound. stderr is ignored. The promise settles exactly once, after
+ * 'close' (or after a spawn or stream failure), and always resolves to the
+ * `{ status, stdout }` shape the shared interpreter reads; an abandoned or
+ * failed run reads exactly like the synchronous path's killed `spawnSync`.
+ */
+function spawnHelperAsync(file, args, options) {
+  return new Promise((resolve) => {
+    let child = null;
+    try {
+      child = spawn(file, args, {
+        cwd: options.cwd,
+        env: options.env,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+    } catch {
+      resolve({ status: null, stdout: "" });
+      return;
+    }
+    let settled = false;
+    let stdout = "";
+    let lastStatus = null;
+    // True once the run is abandoned on its timeout or output bound: the run
+    // is a failure whatever the child reports afterwards.
+    let abandoned = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(abandoned ? { status: null, stdout: "" } : { status: lastStatus, stdout });
+    };
+    const timer = setTimeout(() => {
+      abandoned = true;
+      try {
+        child.kill();
+      } catch {
+        // The child may already be gone; 'close' settles the run.
+      }
+    }, options.timeoutMs);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      if (abandoned || settled) return;
+      stdout += chunk;
+      if (Buffer.byteLength(stdout, "utf8") > options.maxBufferBytes) {
+        abandoned = true;
+        try {
+          child.kill();
+        } catch {
+          // The child may already be gone; 'close' settles the run.
+        }
+      }
+    });
+    // A child that exited before the request landed surfaces through
+    // 'close'/'error'; a stdin write failure is never its own failure.
+    child.stdin.on("error", () => undefined);
+    child.on("error", () => {
+      abandoned = true;
+      finish();
+    });
+    child.on("close", (code) => {
+      if (!abandoned) lastStatus = typeof code === "number" ? code : null;
+      finish();
+    });
+    try {
+      child.stdin.end(options.input);
+    } catch {
+      // Settled by the 'close'/'error' handlers above.
+    }
+  });
+}
+
+async function createWindowsAsync(target, probe) {
+  const executable = (probe.resolvePowerShell || resolveSystemPowerShell)();
+  if (typeof executable !== "string" || executable.length === 0) return result(OUTCOME.failed, "protection-unsupported");
+  const spawnHelper = probe.spawnAsync || spawnHelperAsync;
+  const plan = windowsSpawnPlan(target, executable);
+  let child;
+  try {
+    child = await spawnHelper(plan.file, plan.args, plan.options);
+  } catch {
+    child = null;
+  }
+  return interpretHelperChild(child, target);
 }
 
 function resolveAclTool() {
@@ -296,13 +408,98 @@ function darwinHasNoAcl(target, probe) {
     return false;
   }
   if (!child || child.status !== 0 || typeof child.stdout !== "string") return false;
-  const lines = child.stdout.split("\n").filter((line) => line.trim().length > 0);
+  return classifyAclListing(child.stdout);
+}
+
+/** The one fixed classification of a `ls -lde` listing, shared by both runs. */
+function classifyAclListing(stdout) {
+  const lines = stdout.split("\n").filter((line) => line.trim().length > 0);
   if (lines.length !== 1) return false;
   const mode = lines[0].trim().split(/\s+/u)[0] || "";
   return /^d[rwxsStT-]{9}@?$/u.test(mode);
 }
 
-function createPosix(target, platform, probe) {
+/**
+ * The same fixed `ls -lde` run as `productionAclList`, but nonblocking: same
+ * tool, arguments, environment, timeout, and output bound; the child is
+ * killed and the listing counts as unreadable on timeout or oversized output.
+ * The promise settles exactly once, after 'close' (or a failure), resolving
+ * `null` for any run that produced no answer.
+ */
+function aclListAsync(tool, target) {
+  return new Promise((resolve) => {
+    let child = null;
+    try {
+      child = spawn(tool, ["-lde", target], {
+        env: { ...process.env, LC_ALL: "C", LANG: "C" },
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      resolve(null);
+      return;
+    }
+    let settled = false;
+    let stdout = "";
+    let lastStatus = null;
+    let abandoned = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(abandoned ? null : { status: lastStatus, stdout });
+    };
+    const timer = setTimeout(() => {
+      abandoned = true;
+      try {
+        child.kill();
+      } catch {
+        // The child may already be gone; 'close' settles the run.
+      }
+    }, ACL_TIMEOUT_MS);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      if (abandoned || settled) return;
+      stdout += chunk;
+      if (Buffer.byteLength(stdout, "utf8") > ACL_MAX_OUTPUT_BYTES) {
+        abandoned = true;
+        try {
+          child.kill();
+        } catch {
+          // The child may already be gone; 'close' settles the run.
+        }
+      }
+    });
+    child.on("error", () => {
+      abandoned = true;
+      finish();
+    });
+    child.on("close", (code) => {
+      if (!abandoned) lastStatus = typeof code === "number" ? code : null;
+      finish();
+    });
+  });
+}
+
+async function darwinHasNoAclAsync(target, probe) {
+  const tool = (probe.resolveAclTool || resolveAclTool)();
+  if (typeof tool !== "string" || tool.length === 0) return false;
+  let child;
+  try {
+    child = await (probe.aclListAsync || aclListAsync)(tool, target);
+  } catch {
+    return false;
+  }
+  if (!child || child.status !== 0 || typeof child.stdout !== "string") return false;
+  return classifyAclListing(child.stdout);
+}
+
+/**
+ * The shared POSIX create-and-verify path. Returns a final result for every
+ * answer except a freshly created directory on macOS — where the extended-ACL
+ * listing decides and the synchronous and asynchronous runs differ only in how
+ * they run that one `ls` — reported as `null`.
+ */
+function createPosixCore(target, platform, probe) {
   try {
     fs.mkdirSync(target, { mode: PRIVATE_DIRECTORY_MODE });
   } catch (error) {
@@ -345,14 +542,57 @@ function createPosix(target, platform, probe) {
     }
   }
   if (platform === "darwin") {
-    if (!darwinHasNoAcl(target, probe)) return result(OUTCOME.unverified, "extended-acl");
-  } else if (platform !== "linux") {
+    // The extended-ACL listing decides; the caller runs it synchronously or
+    // asynchronously — it is the only child this path spawns.
+    return null;
+  }
+  if (platform !== "linux") {
     // Linux POSIX ACL effective rights are capped by the mode's group (mask)
     // bits, so an exact 0700 is owner-only. Other systems' ACL dialects are not
     // verified here and protection is not claimed.
     return result(OUTCOME.unverified, "protection-unsupported");
   }
   return result(OUTCOME.protected);
+}
+
+function finishDarwinAcl(hasNoAcl) {
+  return hasNoAcl ? result(OUTCOME.protected) : result(OUTCOME.unverified, "extended-acl");
+}
+
+function createPosix(target, platform, probe) {
+  const early = createPosixCore(target, platform, probe);
+  if (early !== null) return early;
+  return finishDarwinAcl(darwinHasNoAcl(target, probe));
+}
+
+/**
+ * The asynchronous POSIX run: the same create-and-verify path, with only the
+ * macOS ACL listing (the one child this path spawns) running nonblocking.
+ */
+async function createPosixAsync(target, platform, probe) {
+  const early = createPosixCore(target, platform, probe);
+  if (early !== null) return early;
+  return finishDarwinAcl(await darwinHasNoAclAsync(target, probe));
+}
+
+/** The fixed target validation shared by the synchronous and asynchronous runs. */
+function stateDirectoryTargetProblem(stateDir, platform) {
+  const isAbsolute = platform === "win32" ? path.win32.isAbsolute : path.posix.isAbsolute;
+  if (typeof stateDir !== "string" || stateDir.length === 0 || stateDir.length > MAX_PATH_LENGTH || !isAbsolute(stateDir)) {
+    return result(OUTCOME.failed, "unsafe-object");
+  }
+  return null;
+}
+
+/** The fixed no-follow first observation shared by both runs. */
+function observeExistingStateDirectory(stateDir) {
+  try {
+    fs.lstatSync(stateDir);
+    return result(OUTCOME.existing);
+  } catch (error) {
+    if (!error || error.code !== "ENOENT") return result(OUTCOME.failed, "unreadable");
+  }
+  return null;
 }
 
 /**
@@ -365,22 +605,50 @@ function createPosix(target, platform, probe) {
  */
 function createPrivateStateDirectory(stateDir, probe = {}) {
   const platform = probe.platform || process.platform;
-  const isAbsolute = platform === "win32" ? path.win32.isAbsolute : path.posix.isAbsolute;
-  if (typeof stateDir !== "string" || stateDir.length === 0 || stateDir.length > MAX_PATH_LENGTH || !isAbsolute(stateDir)) {
-    return result(OUTCOME.failed, "unsafe-object");
-  }
-  try {
-    fs.lstatSync(stateDir);
-    return result(OUTCOME.existing);
-  } catch (error) {
-    if (!error || error.code !== "ENOENT") return result(OUTCOME.failed, "unreadable");
-  }
+  const problem = stateDirectoryTargetProblem(stateDir, platform);
+  if (problem !== null) return problem;
+  const present = observeExistingStateDirectory(stateDir);
+  if (present !== null) return present;
   if (platform === "win32") return createWindows(stateDir, probe);
   return createPosix(stateDir, platform, probe);
 }
 
+/**
+ * The nonblocking twin of {@link createPrivateStateDirectory}: the same fixed
+ * script, argv, cwd, env, stdin request, timeout, output bound, outcome
+ * vocabulary, and verification as the synchronous creator — every one of them
+ * produced by the same shared code — with the Windows helper child (and the
+ * macOS ACL listing) spawned without blocking the event loop. Every outcome,
+ * reason, and filesystem effect is identical to the synchronous creator.
+ *
+ * @param {string} stateDir absolute path of `<agentDir>/session-host`
+ * @param {object} [probe] test seams only: `platform`, `spawnAsync`,
+ *   `resolvePowerShell`, `resolveAclTool`, `aclListAsync`. Production passes nothing.
+ * @returns {Promise<{ outcome: "existing" | "created-protected" | "created-unverified" | "failed", reason?: string }>}
+ */
+async function createPrivateStateDirectoryAsync(stateDir, probe = {}) {
+  const platform = probe.platform || process.platform;
+  const problem = stateDirectoryTargetProblem(stateDir, platform);
+  if (problem !== null) return problem;
+  const present = observeExistingStateDirectory(stateDir);
+  if (present !== null) return present;
+  if (platform === "win32") return createWindowsAsync(stateDir, probe);
+  return createPosixAsync(stateDir, platform, probe);
+}
+
 module.exports = {
   createPrivateStateDirectory,
+  createPrivateStateDirectoryAsync,
   STATE_DIRECTORY_OUTCOME: OUTCOME,
-  stateDirectoryInternals: { WINDOWS_CREATE_SCRIPT, WINDOWS_CREATE_ENCODED, darwinHasNoAcl },
+  stateDirectoryInternals: {
+    WINDOWS_CREATE_SCRIPT,
+    WINDOWS_CREATE_ENCODED,
+    darwinHasNoAcl,
+    darwinHasNoAclAsync,
+    spawnHelperAsync,
+    aclListAsync,
+    interpretHelperChild,
+    windowsSpawnPlan,
+    classifyAclListing,
+  },
 };

@@ -3383,6 +3383,414 @@ test("a reviewer question whose pause settlement is overtaken by a newer run is 
   await assert.rejects(f.calls(), { code: "ENOENT" }, "no reviewer was asked");
 });
 
+/** Capture the live gate state from the arming hook. */
+function observeLiveState(t: TestContext) {
+  const observed: { state?: ReviewGateState } = {};
+  const realBegin = gateState.beginAgentRun;
+  t.mock.method(gateState, "beginAgentRun", (...args: Parameters<typeof realBegin>) => {
+    observed.state = args[0];
+    return realBegin(...args);
+  });
+  return observed;
+}
+
+/** Settle one run with its own acting usage; `input`/`output` are token counts. */
+function settleWithUsage(f: Awaited<ReturnType<typeof fixture>>, content: string, input: number, output: number) {
+  return observeSettlement(triggerAgentEnd(f.rt.hooks, {
+    messages: [{ role: "assistant", content, usage: { input, output, totalTokens: input + output } }],
+  }, f.rt.ctx));
+}
+
+/**
+ * #1138: the automatic settlement runs from agent_settled too, so meeting an
+ * older paused settlement that still owns the window must not throw. It waits;
+ * the older settlement defers, and the review completes the exchange with both
+ * runs' usage although the older usage is carried only after the wait began.
+ */
+test("an automatic settlement waits for a paused settlement that owns its window and then reviews", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, true, "pass");
+  const live = observeLiveState(t);
+  const hold = holdNextAfterCheckpoint(t);
+  await f.initGit(true);
+  await f.startSession();
+  await f.rt.commands.get("review-pause")?.("", f.rt.ctx);
+  await f.start("first paused request");
+  await f.edit("a-write", afterTransition);
+  const window = live.state?.reviewWindow;
+  const shared = window?.activeExchange;
+  assert.ok(window && shared, "run A armed an exchange");
+  hold.armed = true;
+  const first = settleWithUsage(f, "run A", 11, 7);
+  await withinDeadline("run A's paused settlement never reached its after-checkpoint", waitForCondition(() => hold.held), 20000);
+
+  await f.start("second request during settlement");
+  await f.write("b-write", "b.txt", "written by run B\n");
+  await f.rt.commands.get("review-unpause")?.("", f.rt.ctx);
+  const second = settleWithUsage(f, "run B", 5, 3);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(second.error, undefined, `the automatic settlement threw out of agent_settled: ${String(second.error)}`);
+  assert.equal(second.done, false, "the automatic settlement waits while the paused settlement owns the window");
+  assert.equal(window.activeExchange, shared, "and completes nothing meanwhile");
+  await assert.rejects(f.calls(), { code: "ENOENT" }, "and launches no reviewer");
+
+  hold.release();
+  await withinDeadline("run A's paused settlement never returned", first.promise, 20000);
+  await withinDeadline("run B's automatic review never settled", second.promise, 30000);
+  assert.equal(first.error, undefined, `run A's settlement threw: ${String(first.error)}`);
+  assert.equal(second.error, undefined, `run B's settlement threw: ${String(second.error)}`);
+  assert.equal(await f.calls(), "1", "run B's automatic review ran once the owner left");
+  assert.equal(window.reviewHistory.at(-1)?.verdict, "pass");
+  const completed = window.exchanges.filter((exchange) => exchange.sequence === shared.sequence);
+  assert.equal(completed.length, 1, "the shared exchange completed exactly once");
+  assert.equal(completed[0]!.actingUsage?.inputTokens, 16, "with both runs' acting usage");
+  assert.equal(completed[0]!.actingUsage?.outputTokens, 10);
+});
+
+/**
+ * #1138: a newer run that starts while the automatic settlement waits shares its
+ * exchange. Reviewing then would judge a moving workspace, so the settlement
+ * defers without a verdict and the newer run's settlement reviews for both.
+ */
+test("an automatic settlement overtaken while it waits for a reviewer question defers to the newer run", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, true, "pass", { gated: true });
+  // Opened even when an assertion fails; the fixture root may already be gone.
+  t.after(async () => { await writeFile(f.release, "").catch(() => undefined); });
+  const live = observeLiveState(t);
+  await f.initGit(true);
+  await f.startSession();
+  await f.start("edit the story");
+  await f.edit("story-write", afterTransition);
+  await writeFile(f.release, "");
+  await withinDeadline("the first automatic review never settled", f.settle(), 30000);
+  await rm(f.release, { force: true });
+  await rm(f.started, { force: true });
+
+  // The session is idle, so the question claims the window right away.
+  const question = observeSettlement(Promise.resolve(f.rt.commands.get("ask-reviewer")?.("is the story fine?", f.rt.ctx)));
+  await withinDeadline("the question's reviewer never started", waitForFile(f.started), 30000);
+  await f.start("second request");
+  await f.edit("second-write", `${afterTransition} again\n`);
+  const window = live.state?.reviewWindow;
+  const shared = window?.activeExchange;
+  assert.ok(window && shared, "the second run has a live exchange");
+  const exchangesBefore = window.exchanges.length;
+  const historyBefore = window.reviewHistory.length;
+  const callsBefore = await f.calls();
+  const waiting = settleWithUsage(f, "second run", 11, 7);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(waiting.error, undefined, `the automatic settlement threw out of agent_settled: ${String(waiting.error)}`);
+  assert.equal(waiting.done, false, "the automatic settlement waits while the question owns the window");
+  // Input typed meanwhile is held for the waiting review, as for a running one.
+  await trigger(f.rt.hooks, "input", { cwd: f.cwd, source: "user", text: "queued while waiting" }, f.rt.ctx);
+  assert.equal(live.state?.queuedUserInputsDuringReview.length, 1);
+
+  // A run Pi starts by itself (no user input) overtakes the waiting settlement.
+  await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+  assert.equal(window.activeExchange, shared, "the newer run shares the live exchange");
+  const noticesBefore = f.rt.notices.length;
+  await writeFile(f.release, "");
+  await withinDeadline("the question never returned", question.promise, 30000);
+  await withinDeadline("the overtaken settlement never returned", waiting.promise, 30000);
+  assert.equal(question.error, undefined, `the question failed: ${String(question.error)}`);
+  assert.equal(waiting.error, undefined, `the overtaken settlement threw: ${String(waiting.error)}`);
+  assert.equal(window.activeExchange, shared, "the exchange stays active for the newer run");
+  assert.equal(window.exchanges.length, exchangesBefore, "nothing was completed");
+  assert.equal(window.reviewHistory.length, historyBefore, "no verdict was recorded");
+  assert.equal(await f.calls(), callsBefore, "no reviewer ran for the overtaken settlement");
+  assert.doesNotMatch(f.rt.notices.slice(noticesBefore).join("\n"), /review gate: passed|reviewer failed|no changes/,
+    "and it is never reported as a result");
+  assert.equal(live.state?.queuedUserInputsDuringReview.length, 0, "queued input is released, not stranded");
+  assert.ok(f.rt.sent.some((entry) => entry.message.includes("queued while waiting")), "and delivered to the model");
+
+  await f.write("newer-write", "b.txt", "written by the newer run\n");
+  const newer = settleWithUsage(f, "newer run", 5, 3);
+  await withinDeadline("the newer run's review never settled", newer.promise, 30000);
+  assert.equal(newer.error, undefined, `the newer run's settlement threw: ${String(newer.error)}`);
+  assert.equal(window.reviewHistory.length, historyBefore + 1, "the newer run's review recorded one verdict");
+  const completed = window.exchanges.slice(exchangesBefore);
+  assert.equal(completed.length, 1, "for one shared exchange");
+  assert.equal(completed[0]!.sequence, shared.sequence);
+  assert.equal(completed[0]!.actingUsage?.inputTokens, 16, "with both runs' acting usage");
+  assert.equal(completed[0]!.actingUsage?.outputTokens, 10);
+});
+
+/**
+ * #1138: an automatic settlement that waits belongs to its session and to the
+ * review cancellation controls: cancelling or ending the session ends the wait.
+ */
+for (const ending of ["review-cancel", "session shutdown"] as const) test(`an automatic settlement waiting for its window ends without a verdict on ${ending}`, { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, true, "pass");
+  const live = observeLiveState(t);
+  const hold = holdNextAfterCheckpoint(t);
+  await f.initGit(true);
+  await f.startSession();
+  await f.rt.commands.get("review-pause")?.("", f.rt.ctx);
+  await f.start("first paused request");
+  await f.edit("a-write", afterTransition);
+  const window = live.state?.reviewWindow;
+  const shared = window?.activeExchange;
+  assert.ok(window && shared, "run A armed an exchange");
+  hold.armed = true;
+  const first = settleWithUsage(f, "run A", 11, 7);
+  await withinDeadline("run A's paused settlement never reached its after-checkpoint", waitForCondition(() => hold.held), 20000);
+  await f.start("second request during settlement");
+  await f.rt.commands.get("review-unpause")?.("", f.rt.ctx);
+  const second = settleWithUsage(f, "run B", 5, 3);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(second.error, undefined, `the automatic settlement threw out of agent_settled: ${String(second.error)}`);
+  assert.equal(second.done, false, "the automatic settlement waits for the owner");
+
+  const end = observeSettlement(Promise.resolve(ending === "review-cancel"
+    ? f.rt.commands.get("review-cancel")?.("", f.rt.ctx)
+    : trigger(f.rt.hooks, "session_shutdown", { type: "session_shutdown", reason: "quit" }, f.rt.ctx)).then(() => undefined));
+  await withinDeadline("the waiting settlement did not end", second.promise, 10000);
+  assert.equal(second.error, undefined, `the ended settlement threw: ${String(second.error)}`);
+  assert.equal(first.done, false, "although the owner still holds the window");
+  assert.equal(window.activeExchange, shared, "the exchange stays active");
+  assert.equal(window.reviewHistory.length, 0, "and no verdict is recorded");
+  hold.release();
+  await withinDeadline("run A's paused settlement never returned", first.promise, 20000);
+  await withinDeadline("the ending never finished", end.promise, 20000);
+  assert.equal(end.error, undefined, String(end.error));
+  await assert.rejects(f.calls(), { code: "ENOENT" }, "no reviewer ran");
+});
+
+/**
+ * #1138: when the owner is a manual review that completes this turn's exchange,
+ * the waiting settlement has nothing of its own to review. It must not race the
+ * owner's verdict recording, throw, or close the window: it says so and leaves.
+ */
+test("an automatic settlement whose exchange a manual review completed while it waited reviews nothing and says so", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, true, "pass");
+  const live = observeLiveState(t);
+  const hold = holdNextAfterCheckpoint(t);
+  await f.initGit(true);
+  await f.startSession();
+  await f.start("first request");
+  await f.edit("a-write", afterTransition);
+  const window = live.state?.reviewWindow;
+  const shared = window?.activeExchange;
+  assert.ok(window && shared, "the run armed an exchange");
+  hold.armed = true;
+  const manual = observeSettlement(Promise.resolve(f.rt.commands.get("review-now")?.("", f.rt.ctx)));
+  await withinDeadline("/review-now never reached its after-checkpoint", waitForCondition(() => hold.held), 20000);
+  const automatic = settleWithUsage(f, "run A", 11, 7);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(automatic.error, undefined, `the automatic settlement threw out of agent_settled: ${String(automatic.error)}`);
+  assert.equal(automatic.done, false, "the automatic settlement waits for the manual review");
+
+  hold.release();
+  await withinDeadline("/review-now never returned", manual.promise, 30000);
+  await withinDeadline("the automatic settlement never returned", automatic.promise, 30000);
+  assert.equal(manual.error, undefined, `/review-now failed: ${String(manual.error)}`);
+  assert.equal(automatic.error, undefined, `the automatic settlement threw: ${String(automatic.error)}`);
+  assert.equal(await f.calls(), "1", "only the manual review's reviewer ran");
+  assert.equal(window.reviewHistory.length, 1, "and only its verdict was recorded");
+  assert.equal(window.exchanges.filter((exchange) => exchange.sequence === shared.sequence).length, 1);
+  assert.equal(live.state?.reviewWindow, window, "the window stays open");
+  assert.equal(live.state?.reviewInProgress, false, "and no review is left marked in progress");
+  assert.match(f.rt.notices.join("\n"), /automatic review skipped because the review window changed while it waited/);
+});
+
+/**
+ * #1138: two prompts back to back, both reviewed automatically. Run B settles
+ * while run A's reviewer is still running, so B waits for A, then reviews the
+ * window itself. A's verdict never covers B's work, and only one reviewer runs
+ * at a time.
+ */
+test("an automatic settlement waits for an earlier automatic review and then reviews its own run", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, true, "pass", { gated: true });
+  const live = observeLiveState(t);
+  // Opened even when an assertion fails; the fixture root may already be gone.
+  t.after(async () => { await writeFile(f.release, "").catch(() => undefined); });
+  await f.initGit(true);
+  await f.startSession();
+  await f.start("first request");
+  await f.edit("a-write", afterTransition);
+  const first = observeSettlement(f.settle());
+  await withinDeadline("run A's reviewer never started", waitForFile(f.started), 30000);
+
+  await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+  const window = live.state?.reviewWindow;
+  const second = window?.activeExchange;
+  assert.ok(window && second, "run B armed its own exchange while A's reviewer runs");
+  await f.edit("b-write", "run B's later edit\n");
+  const overlapping = settleWithUsage(f, "run B", 11, 7);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(overlapping.error, undefined, `run B's settlement threw out of agent_settled: ${String(overlapping.error)}`);
+  assert.equal(overlapping.done, false, "run B's settlement waits while A's review owns the window");
+  assert.equal(first.done, false, "run A's review is still held at its reviewer");
+  assert.equal(window.activeExchange, second, "run B's exchange is untouched while it waits");
+  assert.equal(await f.calls(), "1", "no second reviewer runs beside the first");
+
+  await writeFile(f.release, "");
+  await withinDeadline("run A's review never settled", first.promise, 30000);
+  await withinDeadline("run B's review never settled", overlapping.promise, 30000);
+  assert.equal(first.error, undefined, `run A's settlement failed: ${String(first.error)}`);
+  assert.equal(overlapping.error, undefined, `run B's settlement failed: ${String(overlapping.error)}`);
+  assert.equal(await f.calls(), "2", "run B's work got its own review");
+  const completed = window.exchanges.find((exchange) => exchange.sequence === second.sequence);
+  assert.equal(completed?.actingUsage?.outputTokens, 7, "run B's review completed run B's exchange with its usage");
+  assert.equal(window.reviewHistory.length, 1, "only run B's verdict is recorded");
+  assert.match(f.rt.notices.join("\n"), /automatic review result was not recorded because its exchange changed/,
+    "and run A's superseded verdict is disclosed, not recorded");
+  assert.match(await f.patch(window.reviewHistory[0]!.sequence), /^\+run B's later edit$/m, "the recorded review saw run B's edit");
+  assert.equal(live.state?.reviewInProgress, false);
+  assert.equal(live.state?.reviewActivityToken, undefined);
+});
+
+/**
+ * #1138: a /review-now that leaves the exchange in place lets the waiting
+ * automatic review go on to review it. The command's queued-input release must
+ * not end that review's activity: it stays in progress, so Escape can still
+ * cancel it, until it settles and releases queued input itself.
+ */
+test("a /review-now that an automatic settlement waited for leaves that review's activity in progress", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, false, "pass");
+  const live = observeLiveState(t);
+  const releases: Array<() => void> = [];
+  t.after(() => { for (const release of releases) release(); });
+  const holds = { manual: false, automatic: false };
+  let captures = 0;
+  const realAfter = reviewCheckpoint.captureReviewAfterCheckpoint;
+  t.mock.method(reviewCheckpoint, "captureReviewAfterCheckpoint", async (...args: Parameters<typeof realAfter>) => {
+    const capture = ++captures;
+    if (capture > 2) return await realAfter(...args);
+    const held = new Promise<void>((resolve) => { releases.push(resolve); });
+    if (capture === 1) holds.manual = true; else holds.automatic = true;
+    await withinDeadline(`after-checkpoint capture ${capture} was never released`, held, 30000);
+    if (capture === 1) {
+      return { status: "failed", reason: "raw_checkpoint_failed", detail: "held manual capture failed", evidenceCaptureFailure: true } as const;
+    }
+    return await realAfter(...args);
+  });
+  await f.initGit(true);
+  await f.startSession();
+  await f.start("first request");
+  await f.edit("a-write", afterTransition);
+  const window = live.state?.reviewWindow;
+  const shared = window?.activeExchange;
+  assert.ok(window && shared, "the run armed an exchange");
+
+  const manual = observeSettlement(Promise.resolve(f.rt.commands.get("review-now")?.("", f.rt.ctx)));
+  await withinDeadline("/review-now never reached its after-checkpoint", waitForCondition(() => holds.manual), 20000);
+  const automatic = settleWithUsage(f, "run A", 11, 7);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(automatic.done, false, "the automatic settlement waits for the manual review");
+  assert.equal(live.state?.reviewInProgress, true, "the waiting automatic review owns the review activity");
+
+  releases[0]!();
+  await withinDeadline("/review-now never returned", manual.promise, 30000);
+  assert.equal(manual.error, undefined, `/review-now failed: ${String(manual.error)}`);
+  assert.equal(window.activeExchange, shared, "the manual review left the exchange in place");
+  await withinDeadline("the automatic review never reached its after-checkpoint", waitForCondition(() => holds.automatic), 20000);
+  assert.equal(live.state?.reviewInProgress, true, "the manual review's queued-input release did not end the automatic review's activity");
+  assert.notEqual(live.state?.reviewActivityToken, undefined, "and the automatic review still owns its activity token");
+
+  releases[1]!();
+  await withinDeadline("the automatic settlement never returned", automatic.promise, 30000);
+  assert.equal(automatic.error, undefined, `the automatic settlement threw: ${String(automatic.error)}`);
+  assert.equal(await f.calls(), "1", "the automatic review's reviewer ran");
+  assert.equal(live.state?.reviewInProgress, false, "the automatic review ended its own activity when it settled");
+  assert.equal(live.state?.reviewActivityToken, undefined);
+});
+
+/**
+ * #1138: a pause can find nothing left to settle because the window's owner
+ * completed the exchange while it waited. A newer run that started meanwhile
+ * still makes the workspace unstable, so the question is refused all the same.
+ */
+test("a reviewer question is refused when a newer run started although its pause had nothing left to settle", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, true, "pass");
+  const live = observeLiveState(t);
+  const hold = holdNextAfterCheckpoint(t);
+  await f.initGit(true);
+  await f.startSession();
+  await f.start("first request");
+  await f.edit("a-write", afterTransition);
+  const window = live.state?.reviewWindow;
+  const shared = window?.activeExchange;
+  assert.ok(window && shared, "run A armed an exchange");
+
+  // A manual review owns the window and will complete run A's exchange.
+  hold.armed = true;
+  const manual = observeSettlement(Promise.resolve(f.rt.commands.get("review-now")?.("", f.rt.ctx)));
+  await withinDeadline("/review-now never reached its after-checkpoint", waitForCondition(() => hold.held), 20000);
+  const question = observeSettlement(Promise.resolve(f.rt.commands.get("ask-reviewer")?.("is the story fine?", f.rt.ctx)));
+  await withinDeadline("the question never steered the running turn",
+    waitForCondition(() => f.rt.sent.some((entry) => /Pause implementation at this steering boundary/.test(entry.message))), 20000);
+  const paused = settleWithUsage(f, "paused for the question", 11, 7);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(paused.done, false, "the pause waits for the manual review");
+  await f.start("second request during settlement");
+  assert.equal(window.activeExchange, shared, "the newer run shares the live exchange");
+
+  hold.release();
+  await withinDeadline("/review-now never returned", manual.promise, 30000);
+  await withinDeadline("the pause settlement never returned", paused.promise, 20000);
+  await withinDeadline("the question never returned", question.promise, 30000);
+  for (const [name, settled] of Object.entries({ manual, paused, question })) {
+    assert.equal(settled.error, undefined, `${name} failed: ${String(settled.error)}`);
+  }
+  assert.ok(window.exchanges.some((exchange) => exchange.sequence === shared.sequence), "the manual review completed the exchange");
+  assert.match(f.rt.notices.join("\n"), /newer turn started .*; retry \/ask-reviewer after it settles/,
+    `the question is refused with a retry notice: ${JSON.stringify(f.rt.notices.slice(-4))}`);
+  assert.equal(await f.calls(), "1", "only the manual review's reviewer ran");
+});
+
+/**
+ * #1079/#1138: an automatic review that ends without completing its exchange
+ * carries its turn's usage to whichever settlement completes it. Two cancelled
+ * reviews in a row re-carry the first turn's usage, which must not double it.
+ */
+test("usage of cancelled automatic reviews is counted once in the later paused commit", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, true, "pass");
+  const live = observeLiveState(t);
+  let holdReview = false;
+  const realAfter = reviewCheckpoint.captureReviewAfterCheckpoint;
+  t.mock.method(reviewCheckpoint, "captureReviewAfterCheckpoint", async (...args: Parameters<typeof realAfter>) => {
+    if (holdReview) {
+      // Cancel from inside the review's own capture, before it can complete.
+      holdReview = false;
+      cancelled = observeSettlement(Promise.resolve(f.rt.commands.get("review-cancel")?.("", f.rt.ctx)));
+    }
+    return await realAfter(...args);
+  });
+  let cancelled: ReturnType<typeof observeSettlement> | undefined;
+  await f.initGit(true);
+  await f.startSession();
+  await f.start("first request");
+  await f.edit("a-write", afterTransition);
+  const window = live.state?.reviewWindow;
+  const shared = window?.activeExchange;
+  assert.ok(window && shared, "run A armed an exchange");
+  const exchangesBefore = window.exchanges.length;
+  for (const [content, input, output] of [["run A", 11, 7], ["run B", 5, 3]] as const) {
+    if (content === "run B") await f.start("second request");
+    holdReview = true;
+    cancelled = undefined;
+    const review = settleWithUsage(f, content, input, output);
+    await withinDeadline(`${content}'s automatic review never settled`, review.promise, 30000);
+    assert.equal(review.error, undefined, `${content}'s settlement threw: ${String(review.error)}`);
+    assert.ok(cancelled, `${content}'s automatic review was cancelled while it settled`);
+    await withinDeadline("/review-cancel never returned", (cancelled as ReturnType<typeof observeSettlement>).promise, 20000);
+    assert.equal(window.activeExchange, shared, `${content}'s cancelled review left the exchange active`);
+    assert.equal(window.exchanges.length, exchangesBefore, "and completed nothing");
+  }
+
+  await f.rt.commands.get("review-pause")?.("", f.rt.ctx);
+  await f.start("third request");
+  const third = settleWithUsage(f, "run C", 2, 1);
+  await withinDeadline("run C's paused settlement never returned", third.promise, 20000);
+  assert.equal(third.error, undefined, `run C's settlement threw: ${String(third.error)}`);
+  const completed = window.exchanges.slice(exchangesBefore);
+  assert.equal(completed.length, 1, "exactly one exchange was completed");
+  assert.equal(completed[0]!.sequence, shared.sequence);
+  assert.equal(completed[0]!.actingUsage?.inputTokens, 18, "with each run's acting usage exactly once");
+  assert.equal(completed[0]!.actingUsage?.outputTokens, 11);
+  await assert.rejects(f.calls(), { code: "ENOENT" }, "no reviewer ran");
+});
+
 test("an automatic Git-loss verdict never relabels a newer exchange armed on its window", { timeout: 90000 }, async (t) => {
   const f = await fixture(t, true, "pass", { gated: true });
   await f.initGit(true);

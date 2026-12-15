@@ -1364,7 +1364,15 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     sessionSignal: sessionAbortController.signal,
     cancellation: reviewCancellation,
     onStateChanged: () => sessionPersistence.persist(),
-    releaseQueuedUserInputs: () => releaseQueuedUserInputs(pi, state, () => sessionActive, () => sessionPersistence.persist()),
+    // #1138: an automatic settlement can wait for a /review-now that owns its
+    // window, holding the review activity and the input hold meanwhile. Only
+    // that live automatic review sets the activity token, and it releases
+    // queued input itself when it settles, so the command leaves the release,
+    // and the activity it would clear, to it.
+    releaseQueuedUserInputs: async () => {
+      if (state.reviewActivityToken !== undefined) return;
+      await releaseQueuedUserInputs(pi, state, () => sessionActive, () => sessionPersistence.persist());
+    },
     // The coordinator question-pause preparation (verbatim move): it holds
     // the settlement input hold, steers the model to pause, and waits for
     // the agent_settled boundary that collects the paused exchange.

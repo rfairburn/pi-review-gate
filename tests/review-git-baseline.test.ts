@@ -5,7 +5,7 @@ import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, st
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { createWorkspaceSnapshot } from "../src/capture";
 import { registerCommands } from "../src/commands";
 import { captureReviewCheckpoint, loadReviewCheckpoint, rawReviewCheckpointRecordPath, releaseReviewCheckpoint } from "../src/review-checkpoint";
@@ -13,7 +13,7 @@ import * as checkpointModule from "../src/review-checkpoint";
 import { reviewCheckpointFailureFor } from "../src/review-checkpoint-failure";
 import { createEvidenceState, recordToolCallEvidence, recordToolResultEvidence } from "../src/evidence";
 import { armGitCheckpoint, type GitCheckpointDescriptor } from "../src/git-checkpoint";
-import { collectPausedReviewExchange, runAskReviewer, runReview } from "../src/review";
+import { collectPausedReviewExchange, runAskReviewer, runReview, type ReviewRunInput } from "../src/review";
 import { beginAgentRun, createState, recordReviewerFeedback, recordReviewerFeedbackAndArmExchange, armReviewResponseExchange, type ReviewBaseline } from "../src/state";
 import { hasCapturedPrimaryActivity, hasObservedOutsideCandidate } from "../src/review-evidence";
 import { fakeNeedsChangesConfig } from "./helpers";
@@ -1033,6 +1033,115 @@ test("a paused settlement deferred to a newer run completes nothing and releases
     await rm(repo, { recursive: true, force: true });
   }
 });
+/** #1138: a live window whose claim is held by a paused settlement until `release`. */
+async function heldReviewWindow(t: TestContext, name: string, ownerCompletes = false) {
+  const repo = await initRepo();
+  const captured = await captureReviewCheckpoint(repo, name, { scope: checkpointScope });
+  assert.equal(captured.status, "ok", JSON.stringify(captured));
+  if (captured.status !== "ok") throw new Error("unreachable");
+  const before: ReviewBaseline = { kind: "checkpoint", descriptor: captured.value, cwd: repo, capturedAt: new Date().toISOString() };
+  const state = Object.assign(createState(), { checkpointScope });
+  beginAgentRun(state);
+  const window = state.reviewWindow!;
+  window.baseline = before;
+  const active = window.activeExchange!;
+  active.baseline = before;
+  await writeFile(join(repo, "index.ts"), "after\n");
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let enter!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  let hold = true;
+  const realAfter = checkpointModule.captureReviewAfterCheckpoint;
+  t.mock.method(checkpointModule, "captureReviewAfterCheckpoint", async (...args: Parameters<typeof realAfter>) => {
+    if (hold) { hold = false; enter(); await gate; }
+    return await realAfter(...args);
+  });
+  let checks = 0;
+  const owner = collectPausedReviewExchange({
+    cwd: repo, config, window, checkpointScope, deferCompletion: () => !ownerCompletes && ++checks > 1,
+  });
+  // Reviews still waiting when a test fails are settled before the repository
+  // they review is removed.
+  const reviews: Promise<unknown>[] = [];
+  t.after(async () => {
+    release();
+    await owner.catch(() => undefined);
+    await Promise.allSettled(reviews);
+    await rm(repo, { recursive: true, force: true });
+  });
+  await entered;
+  const updates: string[] = [];
+  const review = (waitForWindowOwner?: ReviewRunInput["waitForWindowOwner"], signal?: AbortSignal) => {
+    const pending = runReview({
+      cwd: repo, request: "change index", before, config, window, checkpointScope, signal,
+      allowGitBaselineReplacement: true, waitForWindowOwner, onUpdate: (message) => { updates.push(message); },
+    });
+    reviews.push(pending);
+    return pending;
+  };
+  return { window, active, owner, release, review, updates };
+}
+
+/** Whether a promise is still pending after a short real delay. */
+async function staysPending(promise: Promise<unknown>): Promise<boolean> {
+  return await Promise.race([promise.then(() => false, () => false), new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 100))]);
+}
+
+test("runReview waits for its window's owner only when asked to, then reviews exclusively (#1138)", async (t) => {
+  const f = await heldReviewWindow(t, "wait-review");
+  await assert.rejects(f.review(), /already has a review in progress/, "an explicit review is still refused");
+  let deferChecks = 0;
+  const review = f.review({ isActive: () => true, deferAfterWait: () => { deferChecks += 1; return false; } });
+  assert.equal(await staysPending(review), true, "the opted-in review waits");
+  assert.equal(deferChecks, 0, "and is not asked to defer before it holds the claim");
+  assert.deepEqual(f.updates, ["waiting for the review window to be released"]);
+  f.release();
+  assert.deepEqual(await f.owner, { deferredReason: "newer_run" });
+  const output = await review;
+  assert.equal(deferChecks, 1);
+  assert.equal(output.result?.verdict, "needs_changes", "the reviewer ran after the owner released");
+  assert.equal(output.settledExchange?.sequence, f.active.sequence);
+  assert.equal(f.updates[1], "reviewing changes");
+  // Without a wait the option changes nothing, including the deferral.
+  const unwaited = await f.review({ isActive: () => true, deferAfterWait: () => { deferChecks += 1; return true; } });
+  assert.equal(deferChecks, 1, "deferral is consulted only after a wait");
+  assert.ok(unwaited.result);
+});
+
+for (const ending of ["abort", "inactive session"] as const) test(`runReview stops waiting for its window's owner on ${ending} (#1138)`, async (t) => {
+  const f = await heldReviewWindow(t, `wait-${ending === "abort" ? "abort" : "inactive"}`);
+  const controller = new AbortController();
+  let active = true;
+  const review = f.review({ isActive: () => active }, controller.signal);
+  assert.equal(await staysPending(review), true);
+  if (ending === "abort") controller.abort("manual");
+  else active = false;
+  const output = await review;
+  assert.equal(output.result?.error, "aborted", "a wait that ended is a cancellation, never a verdict");
+  assert.equal(output.settledExchange, undefined);
+  assert.equal(f.window.activeExchange, f.active, "the exchange stays active");
+  await assert.rejects(f.review(), /already has a review in progress/, "and the owner still holds its claim");
+});
+
+for (const overtaken of [true, false]) test(`runReview reviews nothing after a wait when ${overtaken ? "a newer run started" : "the owner completed its exchange"} (#1138)`, async (t) => {
+  const f = await heldReviewWindow(t, overtaken ? "wait-defer" : "wait-completed", !overtaken);
+  const review = f.review({ isActive: () => true, deferAfterWait: () => overtaken });
+  assert.equal(await staysPending(review), true);
+  f.release();
+  await f.owner;
+  assert.deepEqual(await review, {
+    changed: true, changes: [], noReviewReason: overtaken ? "superseded_by_newer_run" : "window_changed_while_waiting",
+  }, "no verdict, no artifact, and no claim of an unchanged workspace");
+  assert.equal(f.window.bundleDir, undefined, "no bundle was written");
+  assert.equal(f.window.activeExchange, overtaken ? f.active : undefined);
+  assert.equal(f.window.exchanges.length, overtaken ? 0 : 1, "only the owner can have completed the exchange");
+  if (overtaken) {
+    // The claim was released with it, so the newer run's settlement is not refused.
+    assert.equal((await f.review()).settledExchange?.sequence, f.active.sequence);
+  }
+});
+
 test("runAskReviewer settles a Git baseline and releases its ephemeral pin", async () => {
   const repo = await initRepo();
   try {

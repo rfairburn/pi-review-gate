@@ -674,9 +674,17 @@ export function nativeClaudeAttachWindowsPreSpawnRollbackSupport(): {
  * file index, and the helper performs Get/SetAccessControl through its own
  * no-follow handle. There is no pathname-only fallback, and no legacy method
  * stands in for these three.
+ *
+ * #1055: the optional awaited members are the identical proofs and the
+ * identical protection step with only the helper round trip awaited. Where a
+ * policy offers them the store's awaited write and read paths use them; where
+ * it does not, those same paths call the sync member inside the promise. The
+ * opt-in requirement itself is unchanged: the three sync members must exist.
  */
 type AttachArtifactPolicy = Required<Pick<PeerStatePermissionPolicy,
-  "assertPrivateArtifactDirectory" | "assertPrivateArtifactFile" | "protectCreatedArtifactFile">>;
+  "assertPrivateArtifactDirectory" | "assertPrivateArtifactFile" | "protectCreatedArtifactFile">>
+  & Pick<PeerStatePermissionPolicy,
+    "assertPrivateArtifactDirectoryAsync" | "assertPrivateArtifactFileAsync" | "protectCreatedArtifactFileAsync">;
 
 /** Structural check of a supplied policy: every method this store calls must exist. */
 function isPermissionPolicy(value: unknown): value is AttachArtifactPolicy {
@@ -778,16 +786,30 @@ export async function createNativeClaudeAttachSeed(
 ): Promise<NativeClaudeAttachSeedCreateResult> {
   const win = selectBackend(storage);
   if (win === "unsupported") return { status: "refused", reason: "unsupported-platform" };
-  const rootIdentity = verifiedStateRootIdentity(stateRoot, win);
+  const rootIdentity = await verifiedStateRootIdentityAsync(stateRoot, win);
   if (rootIdentity === undefined) return { status: "refused", reason: "invalid-state-root" };
   if (!sameDirectoryNow(stateRoot, rootIdentity, win)) return { status: "refused", reason: "unsafe-path" };
   const directory = join(stateRoot, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME);
   const made = makeStoreDirectory(directory, win);
   if (made !== "ok") return made === "failed" ? { status: "failed", reason: "publication-failed" } : { status: "refused", reason: "unsafe-path" };
-  const directoryIdentity = verifiedDirectoryIdentity(directory, win);
+  const directoryIdentity = await verifiedDirectoryIdentityAsync(directory, win);
   if (directoryIdentity === undefined) return { status: "refused", reason: "unsafe-path" };
   const inOriginalDirectories = (): boolean => sameDirectoryNow(stateRoot, rootIdentity, win)
     && sameDirectoryNow(directory, directoryIdentity, win);
+  // #1055: the awaited twin of `inOriginalDirectories`, for fences that run
+  // AFTER this call's own directory mutation (create, link, or unlink), which
+  // advances the directory's change time and so misses the proof cache.
+  // Running the proof awaited absorbs that miss instead of blocking the host
+  // event loop on a helper round trip; the sync fence then follows as a
+  // cache-hit double-check. The root pin keeps this call's own verified root:
+  // the awaited proof re-proves the root path, and the sync check — now a
+  // cache hit — compares it against the identity this call started from.
+  const directoriesProven = async (): Promise<boolean> => {
+    if (win === undefined) return true;
+    const current = await verifiedDirectoryIdentityAsync(directory, win);
+    return current !== undefined && current.dev === directoryIdentity.dev && current.ino === directoryIdentity.ino
+      && sameDirectoryNow(stateRoot, rootIdentity, win);
+  };
   const seed: NativeClaudeAttachSeed = {
     version: NATIVE_CLAUDE_ATTACH_ROUTE_VERSION,
     launchId: randomBytes(NATIVE_CLAUDE_ATTACH_LAUNCH_ID_BYTES).toString("hex"),
@@ -800,7 +822,7 @@ export async function createNativeClaudeAttachSeed(
   }
   const path = nativeClaudeAttachSeedPath(stateRoot, seed.launchId);
   if (path === undefined) return { status: "refused", reason: "invalid-launch-id" };
-  const staged = await stage(body, path, inOriginalDirectories, hooks, win);
+  const staged = await stage(body, path, inOriginalDirectories, directoriesProven, hooks, win);
   if (staged === undefined) return { status: "refused", reason: "unsafe-path" };
   if (staged === "failed") return { status: "failed", reason: "publication-failed" };
   try {
@@ -822,7 +844,12 @@ export async function createNativeClaudeAttachSeed(
     // The published seed must keep a single link: the staging name is this call's
     // own file, and a seed still reachable under two names is refused by every
     // reader, so it is never reported as a usable rendezvous.
-    if (!staged.discard() || !inOriginalDirectories()) {
+    // The link and the unlink each advance the store directory's change
+    // time, so the proof before the unlink and the proof after it each
+    // absorb a cache miss awaited instead of blocking the host; the sync
+    // fences that follow them hit the cache.
+    if (!await directoriesProven() || !staged.discard()
+      || !await directoriesProven() || !inOriginalDirectories()) {
       return { status: "failed", reason: "publication-failed" };
     }
     const uid = win === undefined ? effectiveUid() : undefined;
@@ -892,7 +919,7 @@ export async function readNativeClaudeAttachSeed(
   const win = selectBackend(storage);
   if (win === "unsupported") return { status: "unavailable", reason: "unsupported-platform" };
   if (!isNativeClaudeAttachLaunchId(launchId)) return { status: "unavailable", reason: "invalid-launch-id" };
-  const rootIdentity = verifiedStateRootIdentity(stateRoot, win);
+  const rootIdentity = await verifiedStateRootIdentityAsync(stateRoot, win);
   if (rootIdentity === undefined) return { status: "unavailable", reason: "invalid-state-root" };
   const path = nativeClaudeAttachSeedPath(stateRoot, launchId);
   if (path === undefined) return { status: "unavailable", reason: "invalid-launch-id" };
@@ -901,7 +928,7 @@ export async function readNativeClaudeAttachSeed(
   // pathname and directory check, so a loosening that lands during that await is
   // otherwise never observed.
   const directory = dirname(path);
-  const directoryIdentity = verifiedDirectoryIdentity(directory, win);
+  const directoryIdentity = await verifiedDirectoryIdentityAsync(directory, win);
   if (directoryIdentity === undefined) {
     // The same early distinction the route read makes, BEFORE the seed is opened:
     // a store directory that genuinely does not exist under an unchanged state
@@ -1034,13 +1061,13 @@ export async function readNativeClaudeAttachRouteForLaunch(
   const win = selectBackend(storage);
   if (win === "unsupported") return { status: "unavailable", reason: "unsupported-platform" };
   if (!isNativeClaudeAttachLaunchId(launchId)) return { status: "unavailable", reason: "invalid-launch-id" };
-  const rootIdentity = verifiedStateRootIdentity(stateRoot, win);
+  const rootIdentity = await verifiedStateRootIdentityAsync(stateRoot, win);
   if (rootIdentity === undefined) return { status: "unavailable", reason: "invalid-state-root" };
   const path = nativeClaudeAttachRoutePath(stateRoot, launchId);
   const seedPath = nativeClaudeAttachSeedPath(stateRoot, launchId);
   if (path === undefined || seedPath === undefined) return { status: "unavailable", reason: "invalid-launch-id" };
   const directory = dirname(path);
-  const directoryIdentity = verifiedDirectoryIdentity(directory, win);
+  const directoryIdentity = await verifiedDirectoryIdentityAsync(directory, win);
   if (directoryIdentity === undefined) {
     // The store directory genuinely does not exist under a still-verified state
     // root: that is ordinary absence, not a refusal.
@@ -1240,7 +1267,7 @@ async function writeSerialized(
   trace: PublicationTrace,
 ): Promise<SerializedWriteResult> {
   trace.step = "state-root";
-  const rootIdentity = verifiedStateRootIdentity(stateRoot, win);
+  const rootIdentity = await verifiedStateRootIdentityAsync(stateRoot, win);
   if (rootIdentity === undefined) return { status: "refused", reason: "invalid-state-root" };
   trace.step = "launch-id";
   const path = nativeClaudeAttachRoutePath(stateRoot, seed.launchId);
@@ -1255,10 +1282,20 @@ async function writeSerialized(
   const directory = join(stateRoot, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME);
   const made = makeStoreDirectory(directory, win);
   if (made !== "ok") return made === "failed" ? { status: "failed", reason: "publication-failed" } : { status: "refused", reason: "unsafe-path" };
-  const directoryIdentity = verifiedDirectoryIdentity(directory, win);
+  const directoryIdentity = await verifiedDirectoryIdentityAsync(directory, win);
   if (directoryIdentity === undefined) return { status: "refused", reason: "unsafe-path" };
   const inOriginalDirectories = (): boolean => sameDirectoryNow(stateRoot, rootIdentity, win)
     && sameDirectoryNow(directory, directoryIdentity, win);
+  // #1055: awaited twin of `inOriginalDirectories` for fences that run after
+  // this call's own directory mutation (the staging create), which advances
+  // the directory's change time and so misses the proof cache; see the seed
+  // publisher for the full reasoning.
+  const directoriesProven = async (): Promise<boolean> => {
+    if (win === undefined) return true;
+    const current = await verifiedDirectoryIdentityAsync(directory, win);
+    return current !== undefined && current.dev === directoryIdentity.dev && current.ino === directoryIdentity.ino
+      && sameDirectoryNow(stateRoot, rootIdentity, win);
+  };
   // The durable seed is the publishing authority: it must exist and be exactly
   // this seed, so a route is never published from unproved input.
   trace.step = "seed-read";
@@ -1308,7 +1345,7 @@ async function writeSerialized(
   if (Buffer.byteLength(body, "utf8") > MAX_NATIVE_CLAUDE_ATTACH_ROUTE_BYTES) {
     return { status: "refused", reason: "oversized" };
   }
-  const staged = await stage(body, path, inOriginalDirectories, hooks, win, trace);
+  const staged = await stage(body, path, inOriginalDirectories, directoriesProven, hooks, win, trace);
   // `stage` records its own stopping step.
   if (staged === undefined) return { status: "refused", reason: "unsafe-path" };
   if (staged === "failed") return { status: "failed", reason: "publication-failed" };
@@ -1362,6 +1399,7 @@ async function stage(
   body: string,
   path: string,
   inOriginalDirectories: () => boolean,
+  directoriesProven: () => Promise<boolean>,
   hooks: NativeClaudeAttachPublicationHooks,
   win: StorageBackend,
   trace: PublicationTrace = { step: "queued" },
@@ -1415,8 +1453,12 @@ async function stage(
         // that exact object is proven private and still this descriptor's own.
         trace.step = "staging-protection";
         const created = stamp;
-        if (created === undefined || !inOriginalDirectories()
-          || !win.protectCreatedFile(temporary, fstatSync(file, { bigint: true }))) {
+        // The exclusive create above added an entry to the store directory and
+        // advanced its change time, so the recheck before the protect is the
+        // awaited form: it absorbs the cache miss off the event loop, and the
+        // sync fence then follows as a cache-hit double-check.
+        if (created === undefined || !await directoriesProven() || !inOriginalDirectories()
+          || !await win.protectCreatedFileAsync(temporary, fstatSync(file, { bigint: true }))) {
           throw new Error("staging protection refused");
         }
         const protectedStamp = win.descriptorStamp(temporary, file);
@@ -1431,9 +1473,10 @@ async function stage(
         // the stamp must still be that one, all before any secret byte is written.
         trace.step = "staging-private-proof";
         const observed = lstatSync(temporary, { bigint: true });
-        if (!sameStamp(fileStamp(observed), protectedStamp)
-          || !win.privateFile(temporary, observed, fstatSync(file, { bigint: true }))
-          || !inOriginalDirectories()) {
+        const privatelyProven = sameStamp(fileStamp(observed), protectedStamp)
+          ? await win.privateFileAsync(temporary, observed, fstatSync(file, { bigint: true }))
+          : false;
+        if (!privatelyProven || !inOriginalDirectories()) {
           throw new Error("staging is not provably private");
         }
         const settled = win.descriptorStamp(temporary, file);
@@ -1643,6 +1686,21 @@ function verifiedStateRootIdentity(path: unknown, win: StorageBackend): FileIden
 }
 
 /**
+ * #1055: the awaited form of {@link verifiedDirectoryIdentity}. On Windows the
+ * backend's policy proof is awaited when the policy offers the async member
+ * (and the sync member runs inside the promise when it does not); the POSIX
+ * proof, which consults no such policy, is unchanged.
+ */
+async function verifiedDirectoryIdentityAsync(path: unknown, win: StorageBackend = undefined): Promise<FileIdentity | undefined> {
+  return win === undefined ? verifiedDirectoryIdentity(path) : win.directoryIdentityAsync(path);
+}
+
+/** #1055: the awaited form of {@link verifiedStateRootIdentity}; POSIX unchanged. */
+async function verifiedStateRootIdentityAsync(path: unknown, win: StorageBackend): Promise<FileIdentity | undefined> {
+  return win === undefined ? verifiedStateRootIdentity(path, win) : win.stateRootIdentityAsync(path);
+}
+
+/**
  * #1045: the POSIX state-root proof alone (owner-private, canonical, real
  * directory), without creating or reading a route. It checks only this
  * product-owned directory, never its operator-managed ancestors.
@@ -1768,7 +1826,7 @@ async function readPrivateFile(
   } catch (error) {
     return errorCode(error) === "ENOENT" ? { status: "absent" } : { status: "unavailable", reason: "unreadable" };
   }
-  const directoryIdentity = verifiedDirectoryIdentity(directory, win);
+  const directoryIdentity = await verifiedDirectoryIdentityAsync(directory, win);
   if (directoryIdentity === undefined) return { status: "unavailable", reason: "unsafe-path" };
   let pre: BigIntStats;
   try {
@@ -1802,8 +1860,13 @@ async function readPrivateFile(
   }
   try {
     const opened = await handle.stat({ bigint: true });
-    if (!authority(opened) || opened.ctimeNs !== pre.ctimeNs
-      || (win === undefined ? !sameObject(pre, opened) : !win.privateFile(path, pre, opened))) {
+    if (!authority(opened) || opened.ctimeNs !== pre.ctimeNs) {
+      return { status: "unavailable", reason: "unsafe-path" };
+    }
+    // #1055: this proof is awaited with the read's own descriptor still open
+    // (the handle closes only in the finally below) and names the identity
+    // that descriptor reported; the post-read fences still follow it.
+    if (win === undefined ? !sameObject(pre, opened) : !await win.privateFileAsync(path, pre, opened)) {
       return { status: "unavailable", reason: "unsafe-path" };
     }
     if (opened.size > BigInt(maxBytes)) return { status: "unavailable", reason: "oversized" };
@@ -1929,6 +1992,40 @@ function loadStateDirectoryCreator(): ((target: string) => unknown) | undefined 
  */
 type DirectoryProof = { readonly identity: FileIdentity; readonly ctimeNs: bigint };
 
+/**
+ * The result of one directory observation: an accepted proof, undefined for
+ * every outright refusal, or `entry-churn` for the one case that is not a
+ * refusal — the same directory object whose change time moved while it was
+ * being observed (an entry added or removed, such as the host's own roster
+ * write or another launch, or a DACL edit). It is never accepted as-is: the
+ * whole fence is proven again against the new change time, so a loosened
+ * DACL is inspected by the repeated proof and refused there.
+ */
+type DirectoryObservation = DirectoryProof | "entry-churn" | undefined;
+
+/** Bounded: a directory that keeps changing is refused after the last attempt. */
+const MAX_DIRECTORY_FENCE_ATTEMPTS = 3;
+
+/**
+ * The proof-cache key of one accepted private-directory proof: the pathname,
+ * the complete handle identity, and the change time it was bound to. Shared
+ * by the sync and awaited proofs so both remember and recheck under exactly
+ * the same key.
+ */
+function directoryProofKey(path: string, proof: DirectoryProof): string {
+  return `d|${path}|${proof.identity.dev}:${proof.identity.ino}:${proof.ctimeNs}`;
+}
+
+/**
+ * The proof-cache key of one accepted private-file proof: the pathname, the
+ * complete handle identity, and the content stamps it was bound to. Shared by
+ * the sync and awaited proofs so both remember and recheck under exactly the
+ * same key.
+ */
+function fileProofKey(path: string, identity: FileIdentity, stamp: BigIntStats): string {
+  return `f|${path}|${identity.dev}:${identity.ino}:${stamp.size}:${stamp.mtimeNs}:${stamp.ctimeNs}`;
+}
+
 class WindowsAttachStorage {
   readonly #policy: AttachArtifactPolicy;
   readonly #proofs = new Set<string>();
@@ -1979,6 +2076,22 @@ class WindowsAttachStorage {
   }
 
   /**
+   * #1055: the awaited form of {@link stateRootIdentity}: the identical checks
+   * in the identical order, with only the policy round trip awaited (the
+   * policy's async member when it offers one, its sync member otherwise).
+   */
+  async stateRootIdentityAsync(path: unknown): Promise<FileIdentity | undefined> {
+    if (!this.canonical(path)) return undefined;
+    if (this.#stateRoot !== undefined && this.#stateRoot !== path) return undefined;
+    const identity = await this.#fencedIdentityAsync(path, path);
+    if (identity !== undefined && this.#stateRootPin === undefined) {
+      this.#stateRoot = path;
+      this.#stateRootPin = identity;
+    }
+    return identity;
+  }
+
+  /**
    * A private directory, behind the fence this call's state root requires: the
    * state root's own private-directory proof and the target's private-directory
    * proof (the callers name the state root itself or its store directory). Every
@@ -1990,6 +2103,13 @@ class WindowsAttachStorage {
     const root = this.#stateRoot;
     if (root === undefined || !this.canonical(path)) return undefined;
     return this.#fencedIdentity(root, path);
+  }
+
+  /** #1055: the awaited form of {@link directoryIdentity}; identical checks, identical order. */
+  async directoryIdentityAsync(path: unknown): Promise<FileIdentity | undefined> {
+    const root = this.#stateRoot;
+    if (root === undefined || !this.canonical(path)) return undefined;
+    return this.#fencedIdentityAsync(root, path);
   }
 
 /**
@@ -2005,10 +2125,24 @@ class WindowsAttachStorage {
  * call is refused, not adopted. No directory above the state root is read or
  * classified. The caller's write, publication, or cleanup can thus only act on
  * proofs that were all still current when the fence ended.
+   * The one case that repeats the whole fence (up to the bound) instead of
+   * refusing is churn: a directory object that did not change but whose change
+   * time did — an unrelated entry written into it by other work in this host,
+   * which an awaited proof can no longer hide. The repeated fence proves the
+   * directory again against the new change time; a replaced object, a refused
+   * proof, or a pin mismatch is still refused immediately.
    */
   #fencedIdentity(root: string, path: string): FileIdentity | undefined {
+    for (let attempt = 0; attempt < MAX_DIRECTORY_FENCE_ATTEMPTS; attempt += 1) {
+      const identity = this.#fenceOnce(root, path);
+      if (identity !== "entry-churn") return identity;
+    }
+    return undefined;
+  }
+
+  #fenceOnce(root: string, path: string): FileIdentity | "entry-churn" | undefined {
     const rootProof = this.#privateDirectoryProof(root);
-    if (rootProof === undefined) return undefined;
+    if (rootProof === undefined || rootProof === "entry-churn") return rootProof;
     // Once pinned, the state root is that one object for the rest of the
     // call: another private directory now at the same pathname is never this
     // call's state root, whatever directory it contains. Not churn: refused.
@@ -2016,15 +2150,44 @@ class WindowsAttachStorage {
     if (pinned !== undefined && (rootProof.identity.dev !== pinned.dev || rootProof.identity.ino !== pinned.ino)) {
       return undefined;
     }
-    if (path === root) return this.#stillProven(root, rootProof) ? rootProof.identity : undefined;
+    if (path === root) return this.#closeFence([[root, rootProof]], rootProof.identity);
     const targetProof = this.#privateDirectoryProof(path);
-    if (targetProof === undefined) return undefined;
+    if (targetProof === undefined || targetProof === "entry-churn") return targetProof;
     // Neither app-owned directory may have been replaced or loosened — a DACL
     // edit advances the change time — while the other was proven: the fence
     // returns only what both proofs are still bound to.
-    return this.#stillProven(root, rootProof) && this.#stillProven(path, targetProof)
-      ? targetProof.identity
-      : undefined;
+    return this.#closeFence([[root, rootProof], [path, targetProof]], targetProof.identity);
+  }
+
+  /**
+   * #1055: the awaited form of {@link #fencedIdentity}. The only awaits are
+   * the two directory proofs; the pin check and the closing `#stillProven`
+   * rechecks are pure observations that never re-run the policy, so the fence
+   * still returns only what both proofs are bound to at the moment it ends.
+   * The same bounded churn repeat as the sync form applies here, so sync and
+   * awaited fences see identical sequences and outcomes: what repeats
+   * synchronously repeats awaited, and a directory that churns on every
+   * attempt is refused by both.
+   */
+  async #fencedIdentityAsync(root: string, path: string): Promise<FileIdentity | undefined> {
+    for (let attempt = 0; attempt < MAX_DIRECTORY_FENCE_ATTEMPTS; attempt += 1) {
+      const identity = await this.#fenceOnceAsync(root, path);
+      if (identity !== "entry-churn") return identity;
+    }
+    return undefined;
+  }
+
+  async #fenceOnceAsync(root: string, path: string): Promise<FileIdentity | "entry-churn" | undefined> {
+    const rootProof = await this.#privateDirectoryProofAsync(root);
+    if (rootProof === undefined || rootProof === "entry-churn") return rootProof;
+    const pinned = this.#stateRootPin;
+    if (pinned !== undefined && (rootProof.identity.dev !== pinned.dev || rootProof.identity.ino !== pinned.ino)) {
+      return undefined;
+    }
+    if (path === root) return this.#closeFence([[root, rootProof]], rootProof.identity);
+    const targetProof = await this.#privateDirectoryProofAsync(path);
+    if (targetProof === undefined || targetProof === "entry-churn") return targetProof;
+    return this.#closeFence([[root, rootProof], [path, targetProof]], targetProof.identity);
   }
 
   /**
@@ -2034,29 +2197,62 @@ class WindowsAttachStorage {
    * the same object with the same change time after that proof. Returns the
    * complete observation the accepted proof is bound to — the handle's volume
    * serial and file index with that change time — so the fence can recheck it
-   * after its remaining proofs.
+   * after its remaining proofs, or `entry-churn` when the object held but its
+   * change time moved (never cached: the repeat must re-prove under the new
+   * change time).
    */
-  #privateDirectoryProof(path: string): DirectoryProof | undefined {
-    const key = ({ identity, ctimeNs }: DirectoryProof): string => `d|${path}|${identity.dev}:${identity.ino}:${ctimeNs}`;
+  #privateDirectoryProof(path: string): DirectoryObservation {
     // The proof runs while this observation's own directory handle is still open,
     // and the policy names the identity that handle reported: the helper inspects
     // the DACL of that object, never of whatever the pathname names later.
-    const observed = this.#observeDirectory(path, (proof) => this.#proofs.has(key(proof))
+    const observed = this.#observeDirectory(path, (proof) => this.#proofs.has(directoryProofKey(path, proof))
       || this.#accepts(() => this.#policy.assertPrivateArtifactDirectory(path, proof.identity)));
-    if (observed !== undefined) this.#proofs.add(key(observed));
+    if (observed !== undefined && observed !== "entry-churn") this.#proofs.add(directoryProofKey(path, observed));
     return observed;
   }
 
   /**
-   * The directory still matches the exact observation an accepted private proof
-   * was bound to: the same object and the same change time, so a replacement or a
-   * DACL broadening (which advances the change time) that landed after that proof
-   * is observed here instead of accepted. Never re-runs the policy.
+   * #1055: the awaited form of {@link #privateDirectoryProof}. Identical proof
+   * caching under the identical key; the policy's async member is awaited
+   * when it offers one and its sync member runs inside the promise otherwise.
    */
-  #stillProven(path: string, proved: DirectoryProof): boolean {
-    const observed = this.#observeDirectory(path);
-    return observed !== undefined && observed.identity.dev === proved.identity.dev
-      && observed.identity.ino === proved.identity.ino && observed.ctimeNs === proved.ctimeNs;
+  async #privateDirectoryProofAsync(path: string): Promise<DirectoryObservation> {
+    const observed = await this.#observeDirectoryAsync(path, async (proof) => this.#proofs.has(directoryProofKey(path, proof))
+      || this.#acceptsAsync(async () => {
+        const policy = this.#policy;
+        const proofAsync = policy.assertPrivateArtifactDirectoryAsync;
+        if (typeof proofAsync === "function") await proofAsync.call(policy, path, proof.identity);
+        else policy.assertPrivateArtifactDirectory(path, proof.identity);
+      }));
+    if (observed !== undefined && observed !== "entry-churn") this.#proofs.add(directoryProofKey(path, observed));
+    return observed;
+  }
+
+  /**
+   * The closing recheck of a complete fence: every proved directory still
+   * matches the exact observation its accepted proof was bound to — the same
+   * object and the same change time — so a replacement that landed after that
+   * proof is refused here instead of accepted. A change-time move on an
+   * otherwise unchanged object is not a refusal: it is churn, reported so the
+   * whole fence repeats and re-proves under the new change time (a DACL
+   * broadening advances it and is caught by that repeated proof). Never
+   * re-runs the policy.
+   */
+  #closeFence(
+    proofs: ReadonlyArray<readonly [string, DirectoryProof]>, identity: FileIdentity,
+  ): FileIdentity | "entry-churn" | undefined {
+    let churned = false;
+    for (const [path, proved] of proofs) {
+      const observed = this.#observeDirectory(path);
+      if (observed === undefined) return undefined;
+      if (observed === "entry-churn") {
+        churned = true;
+        continue;
+      }
+      if (observed.identity.dev !== proved.identity.dev || observed.identity.ino !== proved.identity.ino) return undefined;
+      if (observed.ctimeNs !== proved.ctimeNs) churned = true;
+    }
+    return churned ? "entry-churn" : identity;
   }
 
   /**
@@ -2125,9 +2321,34 @@ class WindowsAttachStorage {
       || pre.mtimeNs !== opened.mtimeNs || pre.ctimeNs !== opened.ctimeNs) return false;
     const identity = this.boundIdentity(path, pre, opened);
     if (identity === undefined) return false;
-    const key = `f|${path}|${identity.dev}:${identity.ino}:${pre.size}:${pre.mtimeNs}:${pre.ctimeNs}`;
+    const key = fileProofKey(path, identity, pre);
     if (this.#proofs.has(key)) return true;
     if (!this.#accepts(() => this.#policy.assertPrivateArtifactFile(path, identity))) return false;
+    let after: BigIntStats;
+    try {
+      after = lstatSync(path, { bigint: true });
+    } catch {
+      return false;
+    }
+    if (!windowsFileAuthority(after) || !sameStamp(fileStamp(after), fileStamp(pre))) return false;
+    this.#proofs.add(key);
+    return true;
+  }
+
+  /** #1055: the awaited form of {@link privateFile}; identical checks, identical order. */
+  async privateFileAsync(path: string, pre: BigIntStats, opened: BigIntStats): Promise<boolean> {
+    if (!windowsFileAuthority(pre) || !windowsFileAuthority(opened) || pre.size !== opened.size
+      || pre.mtimeNs !== opened.mtimeNs || pre.ctimeNs !== opened.ctimeNs) return false;
+    const identity = this.boundIdentity(path, pre, opened);
+    if (identity === undefined) return false;
+    const key = fileProofKey(path, identity, pre);
+    if (this.#proofs.has(key)) return true;
+    if (!await this.#acceptsAsync(async () => {
+      const policy = this.#policy;
+      const proofAsync = policy.assertPrivateArtifactFileAsync;
+      if (typeof proofAsync === "function") await proofAsync.call(policy, path, identity);
+      else policy.assertPrivateArtifactFile(path, identity);
+    })) return false;
     let after: BigIntStats;
     try {
       after = lstatSync(path, { bigint: true });
@@ -2147,6 +2368,22 @@ class WindowsAttachStorage {
     const { dev, ino, size } = opened;
     return windowsFileAuthority(opened) && size === 0n && dev > 0n && ino > 0n
       && this.#accepts(() => this.#policy.protectCreatedArtifactFile(path, { dev, ino }));
+  }
+
+  /**
+   * #1055: the awaited form of {@link protectCreatedFile}; identical checks,
+   * identical order. The caller keeps its creation descriptor open across
+   * this await, so the protection still names only this call's own object.
+   */
+  async protectCreatedFileAsync(path: string, opened: BigIntStats): Promise<boolean> {
+    const { dev, ino, size } = opened;
+    if (!windowsFileAuthority(opened) || size !== 0n || dev <= 0n || ino <= 0n) return false;
+    return this.#acceptsAsync(async () => {
+      const policy = this.#policy;
+      const proofAsync = policy.protectCreatedArtifactFileAsync;
+      if (typeof proofAsync === "function") await proofAsync.call(policy, path, { dev, ino });
+      else policy.protectCreatedArtifactFile(path, { dev, ino });
+    });
   }
 
   /**
@@ -2174,7 +2411,7 @@ class WindowsAttachStorage {
     return outcome === "failed" ? "failed" : "refused";
   }
 
-  #observeDirectory(path: string, prove?: (proof: DirectoryProof) => boolean): DirectoryProof | undefined {
+  #observeDirectory(path: string, prove?: (proof: DirectoryProof) => boolean): DirectoryObservation {
     let named: BigIntStats;
     try {
       named = lstatSync(path, { bigint: true });
@@ -2211,16 +2448,71 @@ class WindowsAttachStorage {
     } catch {
       return undefined;
     }
-    if (!after.isDirectory() || after.isSymbolicLink() || after.dev !== named.dev || after.ino !== named.ino
-      || after.ctimeNs !== named.ctimeNs) {
+    if (!after.isDirectory() || after.isSymbolicLink() || after.dev !== named.dev || after.ino !== named.ino) return undefined;
+    if (after.ctimeNs !== named.ctimeNs) return "entry-churn";
+    return { identity, ctimeNs: named.ctimeNs };
+  }
+
+  /**
+   * #1055: the awaited form of {@link #observeDirectory}. The proof runs on
+   * this descriptor and awaits with the handle STILL open: the identity it
+   * names is the identity of the object whose handle is open, and the
+   * `finally` closes that handle on every path — accepted proof, refused
+   * proof, and rejected proof alike. The post-proof re-observation still
+   * follows the proof, exactly as in the sync form.
+   */
+  async #observeDirectoryAsync(path: string, prove?: (proof: DirectoryProof) => Promise<boolean>): Promise<DirectoryObservation> {
+    let named: BigIntStats;
+    try {
+      named = lstatSync(path, { bigint: true });
+    } catch {
       return undefined;
     }
+    // Node reports junctions and directory symlinks as symbolic links.
+    if (!named.isDirectory() || named.isSymbolicLink()) return undefined;
+    let identity: FileIdentity | undefined;
+    let fd: number | undefined;
+    try {
+      fd = openSync(path, fsConstants.O_RDONLY);
+      const opened = fstatSync(fd, { bigint: true });
+      identity = opened.isDirectory() ? this.boundIdentity(path, named, opened) : undefined;
+      if (identity === undefined || (prove !== undefined && !await prove({ identity, ctimeNs: named.ctimeNs }))) return undefined;
+    } catch {
+      return undefined;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // The descriptor was only an identity fence.
+        }
+      }
+    }
+    if (identity === undefined) return undefined;
+    let after: BigIntStats;
+    try {
+      after = lstatSync(path, { bigint: true });
+    } catch {
+      return undefined;
+    }
+    if (!after.isDirectory() || after.isSymbolicLink() || after.dev !== named.dev || after.ino !== named.ino) return undefined;
+    if (after.ctimeNs !== named.ctimeNs) return "entry-churn";
     return { identity, ctimeNs: named.ctimeNs };
   }
 
   #accepts(check: () => void): boolean {
     try {
       check();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** #1055: the awaited form of {@link #accepts}: a throw or a rejection is a refusal. */
+  async #acceptsAsync(check: () => void | Promise<void>): Promise<boolean> {
+    try {
+      await check();
       return true;
     } catch {
       return false;

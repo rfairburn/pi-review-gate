@@ -176,8 +176,10 @@ test("import and construction are inert: no filesystem or process work happens",
 	assert.equal(result.status, 0, `inert construction failed: ${result.stderr}`);
 	const posix = ["assertOwnerControlledDirectory", "assertPrivateDirectory", "assertPrivateFile", "protectCreatedDirectory", "protectCreatedFile"];
 	const windowsOnly = [
-		"assertPrivateArtifactDirectory", "assertPrivateArtifactFile", "assertProtectedExecutable", "assertReplacementProtectedAncestor",
-		"consumePrivateArtifactFile", "createPrivateArtifactDirectory", "protectCreatedArtifactDirectory", "protectCreatedArtifactFile",
+		"assertPrivateArtifactDirectory", "assertPrivateArtifactDirectoryAsync", "assertPrivateArtifactFile", "assertPrivateArtifactFileAsync",
+		"assertProtectedExecutable", "assertProtectedExecutableAsync", "assertReplacementProtectedAncestor",
+		"consumePrivateArtifactFile", "createPrivateArtifactDirectory", "createPrivateArtifactDirectoryAsync",
+		"protectCreatedArtifactDirectory", "protectCreatedArtifactDirectoryAsync", "protectCreatedArtifactFile", "protectCreatedArtifactFileAsync",
 	];
 	const expected = [posix, [...posix, ...windowsOnly]].map((names) => names.sort().map((name) => [name, "function"]));
 	assert.deepEqual(JSON.parse(result.stdout), expected);

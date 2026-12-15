@@ -164,9 +164,20 @@ class SpyMcpLease {
   }
   readonly root = "/synthetic/mcp-root";
   readonly bootstrapFile = "/synthetic/mcp-root/bootstrap.json";
+  /** #1055: when set, cleanup settles only after this gate, like an awaited Windows removal. */
+  cleanupGate: Promise<void> | undefined;
+  cleanupSettled = false;
   cleanup(): Promise<NativeMcpArtifactCleanup> {
     this.cleanupCount += 1;
-    return Promise.resolve({ removed: true } as unknown as NativeMcpArtifactCleanup);
+    const result = { removed: true } as unknown as NativeMcpArtifactCleanup;
+    if (this.cleanupGate === undefined) {
+      this.cleanupSettled = true;
+      return Promise.resolve(result);
+    }
+    return this.cleanupGate.then(() => {
+      this.cleanupSettled = true;
+      return result;
+    });
   }
 }
 
@@ -1184,6 +1195,27 @@ test("the child's exit releases the registration, then the owned MCP artifact le
     await harness.manager.dispose();
     assert.equal(source.releaseCount, 1);
     assert.equal(harness.leases[0]!.cleanupCount, 1, "disposal never releases twice");
+  });
+});
+
+test("#1055: disposal waits for an owned MCP lease cleanup that is still removing artifacts", async () => {
+  await withHarness("dispose-awaits-cleanup", async (harness) => {
+    await createClaude(harness);
+    const lease = harness.leases[0]!;
+    let release!: () => void;
+    lease.cleanupGate = new Promise<void>((resolve) => { release = resolve; });
+    harness.spawned[0]!.emitExit(0);
+    await settle();
+    assert.equal(lease.cleanupCount, 1, "the exit started the lease cleanup");
+    let disposed = false;
+    const disposal = harness.manager.dispose().then(() => { disposed = true; });
+    await settle();
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+    assert.equal(disposed, false, "disposal does not report done while the cleanup is pending");
+    release();
+    await disposal;
+    assert.equal(lease.cleanupSettled, true, "the cleanup settled before disposal resolved");
+    assert.equal(lease.cleanupCount, 1, "disposal never starts a second cleanup");
   });
 });
 

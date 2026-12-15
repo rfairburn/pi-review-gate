@@ -416,6 +416,19 @@ export interface NativeMcpArtifactLease {
    */
   readonly stageStartupCatalog?: (tools: readonly NativeMcpToolDescriptor[]) => NativeMcpStartupCatalogStaging;
   /**
+   * #911/#1055: present exactly where {@link stageStartupCatalog} is. The
+   * awaited variant for a caller that awaits before the spawn (the launch
+   * preparation itself): the identical one-shot, encoding, path, and root
+   * checks, then the same record created and proven through the lease's
+   * awaited lane, so a Windows host keeps its event loop running across the
+   * helper round trips. A cleanup or withdrawal that overlaps a pending stage
+   * prevents a `staged` result: the record is rolled back at once or taken
+   * over by that cleanup, and the returned status says so. Prefer this member
+   * wherever the caller can await; the sync member stays for callers that
+   * consume the status synchronously. Never rejects.
+   */
+  readonly stageStartupCatalogAsync?: (tools: readonly NativeMcpToolDescriptor[]) => Promise<NativeMcpStartupCatalogStaging>;
+  /**
    * #911: present exactly where `stageStartupCatalog` is. The owner calls it
    * when it revokes the launch's MCP lane: nothing may be staged afterwards,
    * and a staged catalog is removed at once (identity-checked, like cleanup),
@@ -424,6 +437,12 @@ export interface NativeMcpArtifactLease {
    * descriptor the lease holds on that exact inode (POSIX), so it fails the
    * relay's non-empty rule. Returns true when no catalog file of this lease
    * remains (one that could not be removed stays for cleanup to report).
+   * #1055 review: once the lease's cleanup has finished, the answer is exactly
+   * whether that pass left no catalog; while a cleanup is still in flight it
+   * returns false, because the in-flight pass — not this call — owns the
+   * file's removal and nothing may be claimed about it twice. During a pending
+   * `stageStartupCatalogAsync` it returns true because nothing is staged yet;
+   * the file may exist until that stage rolls it back and reports "failed".
    * Never throws.
    */
   readonly withdrawStartupCatalog?: () => boolean;
@@ -882,6 +901,19 @@ interface WindowsArtifactProofs {
   protectCreatedArtifactDirectory?: (path: string, expected: NativeMcpObjectIdentity) => void;
   /** Establishes and verifies a private DACL on exactly the empty, newly created file `expected` denotes. */
   protectCreatedArtifactFile?: (path: string, expected: NativeMcpObjectIdentity) => void;
+  /**
+   * #1055: the awaited variants of the three members above. Each performs the
+   * identical checks, in the identical order, and rejects with the identical
+   * fixed error as its sync counterpart; only the helper round trip is awaited.
+   * A policy that offers all three lets this lane stage and clean up without
+   * stalling the host event loop; one that offers none (or not all) is used
+   * through the unchanged sync members.
+   */
+  createPrivateArtifactDirectoryAsync?: (prefix: string) => Promise<WindowsArtifactAsyncRootReceipt>;
+  /** Awaited variant of {@link protectCreatedArtifactDirectory}. */
+  protectCreatedArtifactDirectoryAsync?: (path: string, expected: NativeMcpObjectIdentity) => Promise<void>;
+  /** Awaited variant of {@link protectCreatedArtifactFile}. */
+  protectCreatedArtifactFileAsync?: (path: string, expected: NativeMcpObjectIdentity) => Promise<void>;
 }
 
 /**
@@ -910,6 +942,43 @@ interface WindowsArtifactRootReceipt extends NativeMcpObjectIdentity {
 }
 
 /**
+ * The receipt of an async root creation: the same receipt with awaitable forms
+ * of the child creation and the removals (#1055). Each async member performs
+ * the identical checks, in the identical order, as its sync counterpart. They
+ * are declared optional here because a policy that exposes the async creation
+ * member but hands back a receipt without them has broken its own contract:
+ * such a receipt then fails this lane's closed receipt check, exactly as one
+ * without `createPrivateFile` does today, and nothing is ever protected or
+ * removed through a half-capable lane.
+ */
+interface WindowsArtifactAsyncRootReceipt extends WindowsArtifactRootReceipt {
+  /** Awaited variant of {@link WindowsArtifactRootReceipt.createPrivateFile}. */
+  createPrivateFileAsync?: (name: string) => Promise<number>;
+  /** Awaited variant of {@link WindowsArtifactRootReceipt.removeFile}. */
+  removeFileAsync?: (name: string, expected: NativeMcpObjectIdentity) => Promise<void>;
+  /** Awaited variant of {@link WindowsArtifactRootReceipt.removeEmpty}. */
+  removeEmptyAsync?: () => Promise<void>;
+}
+
+/** The identity-bound artifact proofs a Windows launch needs. */
+interface WindowsArtifactProtectionBundle {
+  readonly createRoot: (prefix: string) => WindowsArtifactRootReceipt;
+  readonly directory: (path: string, expected: NativeMcpObjectIdentity) => void;
+  readonly file: (path: string, expected: NativeMcpObjectIdentity) => void;
+  /**
+   * #1055: present exactly when the policy offers ALL THREE awaited artifact
+   * members. One lease then runs its whole awaited staging and cleanup on them
+   * and never takes a sync proof; a policy without them (or with only some) is
+   * used through the unchanged sync members above.
+   */
+  readonly async?: {
+    readonly createRoot: (prefix: string) => Promise<WindowsArtifactAsyncRootReceipt>;
+    readonly directory: (path: string, expected: NativeMcpObjectIdentity) => Promise<void>;
+    readonly file: (path: string, expected: NativeMcpObjectIdentity) => Promise<void>;
+  };
+}
+
+/**
  * The identity-bound artifact proofs of `permissions`, or `undefined` when that
  * policy has either one missing — including one whose member lookup itself
  * fails, which is the same closed "no proof" answer rather than an escaped
@@ -917,29 +986,52 @@ interface WindowsArtifactRootReceipt extends NativeMcpObjectIdentity {
  */
 function windowsArtifactProtection(
   permissions: PeerStatePermissionPolicy,
-): {
-  readonly createRoot: (prefix: string) => WindowsArtifactRootReceipt;
-  readonly directory: (path: string, expected: NativeMcpObjectIdentity) => void;
-  readonly file: (path: string, expected: NativeMcpObjectIdentity) => void;
-} | undefined {
+): WindowsArtifactProtectionBundle | undefined {
   try {
     const policy = permissions as WindowsArtifactProofs;
     const createRoot = policy.createPrivateArtifactDirectory;
     const directory = policy.protectCreatedArtifactDirectory;
     const file = policy.protectCreatedArtifactFile;
     if (typeof createRoot !== "function" || typeof directory !== "function" || typeof file !== "function") return undefined;
-    return {
+    const protection: {
+      createRoot: (prefix: string) => WindowsArtifactRootReceipt;
+      directory: (path: string, expected: NativeMcpObjectIdentity) => void;
+      file: (path: string, expected: NativeMcpObjectIdentity) => void;
+      async?: {
+        createRoot: (prefix: string) => Promise<WindowsArtifactAsyncRootReceipt>;
+        directory: (path: string, expected: NativeMcpObjectIdentity) => Promise<void>;
+        file: (path: string, expected: NativeMcpObjectIdentity) => Promise<void>;
+      };
+    } = {
       createRoot: (prefix): WindowsArtifactRootReceipt => createRoot.call(permissions, prefix),
       directory: (path, expected): void => directory.call(permissions, path, expected),
       file: (path, expected): void => file.call(permissions, path, expected),
     };
+    // The awaited trio is a whole: an async lane needs every one of them, and a
+    // member lookup that itself fails is the same closed "no async proof"
+    // answer as an absent member — the unchanged sync lane stays available.
+    try {
+      const createRootAsync = policy.createPrivateArtifactDirectoryAsync;
+      const directoryAsync = policy.protectCreatedArtifactDirectoryAsync;
+      const fileAsync = policy.protectCreatedArtifactFileAsync;
+      if (typeof createRootAsync === "function" && typeof directoryAsync === "function" && typeof fileAsync === "function") {
+        protection.async = {
+          createRoot: (prefix): Promise<WindowsArtifactAsyncRootReceipt> => createRootAsync.call(permissions, prefix),
+          directory: (path, expected): Promise<void> => directoryAsync.call(permissions, path, expected),
+          file: (path, expected): Promise<void> => fileAsync.call(permissions, path, expected),
+        };
+      }
+    } catch {
+      // No async lane; the sync lane above is unchanged.
+    }
+    return protection;
   } catch {
     return undefined;
   }
 }
 
 /** The identity-bound artifact proofs a Windows launch needs. */
-type WindowsArtifactProtection = NonNullable<ReturnType<typeof windowsArtifactProtection>>;
+type WindowsArtifactProtection = WindowsArtifactProtectionBundle;
 
 /**
  * The path the policy names when it created an object, could not verify it, and
@@ -959,15 +1051,37 @@ class OwnedMcpArtifacts {
   readonly #unverifiedFiles: string[] = [];
   /** Owned files already rolled back individually ({@link discardFile}); reported as removed at cleanup. */
   readonly #discarded: string[] = [];
+  /**
+   * #1055 review: the awaited writes and discards still in flight. The cleanup
+   * pass waits for these to settle before it snapshots the recorded entries,
+   * so a stage overlapping a started cleanup can never leave an unrecorded or
+   * double-removed child. Always empty on POSIX and the sync lane.
+   */
+  readonly #inFlight = new Set<Promise<void>>();
   /** The Windows protection proof; `undefined` on POSIX. */
   readonly #windows: PeerStatePermissionPolicy | undefined;
   /** The identity-bound proofs of the objects this lease creates. */
   readonly #protection: WindowsArtifactProtection | undefined;
   /** Removes the root this lease created: identity-bound on Windows, `rmdir` on POSIX. */
   readonly #removeRoot: () => void;
+  /**
+   * #1055: the awaited removal of the root this lease created, present exactly
+   * when this lease runs on the awaited lane (its receipt's async members were
+   * proven present at creation).
+   */
+  readonly #removeRootAsync: (() => Promise<void>) | undefined;
+  /**
+   * True when this lease runs its awaited staging and cleanup on the policy's
+   * async artifact members (#1055). Chosen once, at creation, and never mixed
+   * with a sync proof inside one lease.
+   */
+  readonly #async: boolean;
   /** The Windows root receipt whose handle every child creation is bound to; `undefined` on POSIX. */
-  readonly #windowsRoot: WindowsArtifactRootReceipt | undefined;
+  readonly #windowsRoot: WindowsArtifactAsyncRootReceipt | undefined;
+  /** The completed cleanup result, set once the removal pass finished. */
   #result: NativeMcpArtifactCleanup | undefined;
+  /** The in-flight or completed cleanup; every caller shares this one promise (#1055). */
+  #cleanup: Promise<NativeMcpArtifactCleanup> | undefined;
 
   private constructor(
     root: string,
@@ -975,13 +1089,17 @@ class OwnedMcpArtifacts {
     windows: PeerStatePermissionPolicy | undefined,
     protection: WindowsArtifactProtection | undefined,
     removeRoot: () => void,
-    windowsRoot: WindowsArtifactRootReceipt | undefined,
+    removeRootAsync: (() => Promise<void>) | undefined,
+    asyncLane: boolean,
+    windowsRoot: WindowsArtifactAsyncRootReceipt | undefined,
   ) {
     this.root = root;
     this.#rootEntry = rootEntry;
     this.#windows = windows;
     this.#protection = protection;
     this.#removeRoot = removeRoot;
+    this.#removeRootAsync = removeRootAsync;
+    this.#async = asyncLane;
     this.#windowsRoot = windowsRoot;
   }
 
@@ -1000,25 +1118,34 @@ class OwnedMcpArtifacts {
    * user's real directory is removed only when it is still the directory this
    * call created.
    */
-  static create(
+  static async create(
     canonicalParent: string,
     probe: (stage: NativeMcpStagingStage) => void,
     windows: PeerStatePermissionPolicy | undefined,
     /** Required whenever `windows` is: the identity-bound artifact proofs. */
     protection?: WindowsArtifactProtection,
-  ): OwnedMcpArtifacts {
+  ): Promise<OwnedMcpArtifacts> {
     const prefix = join(canonicalParent, NATIVE_MCP_ARTIFACT_ROOT_PREFIX);
     if (windows !== undefined && protection === undefined) {
       throw new Error("the Windows policy supplies no identity-bound artifact proofs");
     }
+    // #1055: when the policy offers the awaited artifact members, this lease
+    // runs its whole creation, staging, and cleanup on them and never takes a
+    // sync proof; otherwise it runs the unchanged sync members. The lane is
+    // chosen once here, before anything is created.
+    const asyncLane = protection?.async !== undefined;
     // Windows: the policy creates the root exclusively and privately and reports
     // the identity it captured from the creation handle, together with the
     // identity-bound removal of that exact object. POSIX keeps `mkdtempSync` and
     // the unchanged post-pin proof.
-    let receipt: WindowsArtifactRootReceipt | undefined;
+    let receipt: WindowsArtifactAsyncRootReceipt | undefined;
     let created: string | undefined;
     try {
-      receipt = protection === undefined ? undefined : protection.createRoot(prefix);
+      if (asyncLane && protection !== undefined) {
+        receipt = await protection.async!.createRoot(prefix);
+      } else {
+        receipt = protection === undefined ? undefined : protection.createRoot(prefix);
+      }
       created = receipt === undefined ? mkdtempSync(prefix) : receipt.path;
     } catch (error) {
       // The policy names the object it created and kept when it could not verify
@@ -1030,6 +1157,11 @@ class OwnedMcpArtifacts {
       throw new StagingRollbackError({ removed: [], absent: [], preserved: [kept] }, error);
     }
     const removeRoot = (): void => (receipt === undefined ? rmdirSync(created!) : receipt.removeEmpty());
+    // #1055: the awaited removal of exactly this root, present exactly when the
+    // async lane was chosen AND the receipt's async members proved present below.
+    const removeRootAsync = asyncLane && receipt !== undefined && typeof receipt.removeEmptyAsync === "function"
+      ? async (): Promise<void> => { await receipt!.removeEmptyAsync!(); }
+      : undefined;
     const uid = typeof process.getuid === "function" ? BigInt(process.getuid()) : undefined;
     // Windows has no numeric owner: ownership is part of the policy's DACL
     // proof below, never inferred from `stats.uid`.
@@ -1044,6 +1176,13 @@ class OwnedMcpArtifacts {
     let rootRollback: NativeMcpArtifactCleanup | undefined;
     try {
       if (windows !== undefined && typeof receipt?.createPrivateFile !== "function") {
+        throw new Error("the Windows receipt cannot create an identity-bound private child");
+      }
+      // #1055: an async-lane receipt must also supply every awaited member this
+      // lease will need; a half-capable receipt is the same closed refusal as
+      // one without the sync child creation, before anything is written.
+      if (asyncLane && (typeof receipt?.createPrivateFileAsync !== "function"
+        || typeof receipt?.removeFileAsync !== "function" || typeof receipt?.removeEmptyAsync !== "function")) {
         throw new Error("the Windows receipt cannot create an identity-bound private child");
       }
       createdStats = lstatSync(created, { bigint: true });
@@ -1063,6 +1202,8 @@ class OwnedMcpArtifacts {
         windows,
         protection,
         removeRoot,
+        removeRootAsync,
+        asyncLane,
         receipt,
       );
       pinned = true;
@@ -1082,13 +1223,19 @@ class OwnedMcpArtifacts {
           // descriptor stages the same way, and a name that no longer denotes
           // this object protects nothing (#921 review F1).
           if (protection === undefined) throw new Error("the Windows policy supplies no identity-bound artifact proofs");
-          protection.directory(created, nativeMcpObjectIdentity(stats));
+          if (asyncLane) {
+            // #1055: the awaited proof; the root-intact re-check below still
+            // runs immediately after the round trip resolves.
+            await protection.async!.directory(created, nativeMcpObjectIdentity(stats));
+          } else {
+            protection.directory(created, nativeMcpObjectIdentity(stats));
+          }
           if (!artifacts.#rootIntact()) throw new Error("artifact root changed during protection");
         }
         // The parent was canonical, so the created path must already be.
         if (realpathSync(created) !== created) throw new Error("root is not canonical");
       } catch (error) {
-        throw new StagingRollbackError(artifacts.cleanup(), error);
+        throw new StagingRollbackError(await artifacts.cleanup(), error);
       }
       return artifacts;
     } catch (error) {
@@ -1106,7 +1253,12 @@ class OwnedMcpArtifacts {
           if (mayRemove) {
             closeQuietly(fd);
             fd = undefined;
-            removeRoot();
+            // #1055: on the async lane the rollback removal is awaited too, and
+            // the receipt's awaited removal is the only one it uses; the sync
+            // removal stands in exactly when that member is the one this
+            // receipt lacks — the closed case the check above just refused.
+            if (removeRootAsync !== undefined) await removeRootAsync();
+            else removeRoot();
             rootRollback = { removed: [created], absent: [], preserved: [] };
           }
         } catch {
@@ -1126,6 +1278,10 @@ class OwnedMcpArtifacts {
    * protection, and only then writes it fully. On Windows the descriptor is
    * closed once the file is complete (see the module notes), except for the
    * non-consuming startup catalog (#911), which keeps it for withdrawal.
+   *
+   * This is the SYNC member: it is the whole staging path of a lease that is
+   * not on the awaited lane, and the path of the sync `stageStartupCatalog`
+   * member. `stageStartupCatalogAsync` uses {@link writeFileAsync}.
    */
   writeFile(
     name: string,
@@ -1133,6 +1289,7 @@ class OwnedMcpArtifacts {
     probe: (stage: NativeMcpStagingStage) => void,
     stages: readonly [NativeMcpStagingStage, NativeMcpStagingStage, NativeMcpStagingStage],
   ): string {
+    if (this.#cleanup !== undefined) throw new Error("the lease's cleanup has already started");
     const path = join(this.root, name);
     // Windows creates every child through the root receipt's own handle, bound to
     // the identity of the directory that was just proven: a name that no longer
@@ -1185,6 +1342,93 @@ class OwnedMcpArtifacts {
   }
 
   /**
+   * The awaited counterpart of {@link writeFile} (#1055): the identical
+   * exclusive creation, recording, proof, identity re-check, probe stages, and
+   * full write, with every helper round trip awaited instead of stalling the
+   * host event loop. A lease that is not on the awaited lane (POSIX, or a
+   * policy without the async artifact members) runs the unchanged sync method
+   * inside this async wrapper, so its behavior is identical to today's.
+   */
+  async writeFileAsync(
+    name: string,
+    contents: string,
+    probe: (stage: NativeMcpStagingStage) => void,
+    stages: readonly [NativeMcpStagingStage, NativeMcpStagingStage, NativeMcpStagingStage],
+  ): Promise<string> {
+    if (this.#cleanup !== undefined) throw new Error("the lease's cleanup has already started");
+    if (!this.#async) return this.writeFile(name, contents, probe, stages);
+    // #1055 review: a cleanup that starts while a round trip is pending waits
+    // for this write to settle before it snapshots the recorded entries, so a
+    // child created during the overlap is recorded there and removed exactly
+    // once.
+    let settle!: () => void;
+    const pending = new Promise<void>((resolve) => { settle = resolve; });
+    this.#inFlight.add(pending);
+    try {
+      return await this.#writeFileAsyncBody(name, contents, probe, stages);
+    } finally {
+      this.#inFlight.delete(pending);
+      settle();
+    }
+  }
+
+  async #writeFileAsyncBody(
+    name: string,
+    contents: string,
+    probe: (stage: NativeMcpStagingStage) => void,
+    stages: readonly [NativeMcpStagingStage, NativeMcpStagingStage, NativeMcpStagingStage],
+  ): Promise<string> {
+    const path = join(this.root, name);
+    // The async lane creates every child through the root receipt's own
+    // awaited operation, bound to the identity of the directory that was just
+    // proven; the checks are the sync method's, and the awaited lane is
+    // Windows-only (#921 review pass 4 F1).
+    let fd: number;
+    try {
+      fd = await this.#windowsRoot!.createPrivateFileAsync!(name);
+    } catch (error) {
+      const kept = createdButUnverifiedPath(error);
+      if (kept !== undefined) this.#unverifiedFiles.push(kept);
+      throw error;
+    }
+    let stats: BigIntStats;
+    try {
+      stats = fstatSync(fd, { bigint: true });
+    } catch (error) {
+      // No credential byte was written yet. Without the descriptor's identity
+      // the path may already name a replacement, so it is never removed: it is
+      // recorded as unverified and always reported as preserved.
+      this.#unverifiedFiles.push(path);
+      closeQuietly(fd);
+      throw error;
+    }
+    const entry: OwnedEntry = { path, kind: "file", dev: stats.dev, ino: stats.ino, fd };
+    this.#files.push(entry);
+    // #1055 review: cleanup may have started while the creation round trip was
+    // pending. The entry is now recorded and this write is registered in
+    // flight, so the waiting cleanup pass will remove this exact child; stop
+    // here, before any proof or byte, and let the caller report the failure.
+    if (this.#cleanup !== undefined) throw new Error("the lease's cleanup has already started");
+    probe(stages[0]);
+    await this.#proveFileProtectedAsync(entry);
+    // The same re-check after the proof round trip: nothing is written into a
+    // file whose cleanup has begun.
+    if (this.#cleanup !== undefined) throw new Error("the lease's cleanup has already started");
+    probe(stages[1]);
+    const bytes = Buffer.from(contents, "utf8");
+    let offset = 0;
+    while (offset < bytes.length) offset += writeSync(fd, bytes, offset, bytes.length - offset);
+    // The awaited lane is Windows-only: a held handle would defer the relay's
+    // consumption into a pending delete; the identity stays recorded for cleanup.
+    if (name !== STARTUP_CATALOG_FILE_NAME) {
+      entry.fd = undefined;
+      closeSync(fd);
+    }
+    probe(stages[2]);
+    return path;
+  }
+
+  /**
    * Establishes and PROVES protection on one empty, just-created file before
    * any byte is written; throws (and so rolls back) otherwise.
    */
@@ -1213,14 +1457,41 @@ class OwnedMcpArtifacts {
     }
   }
 
+  /**
+   * The awaited counterpart of {@link #proveFileProtected} for the awaited
+   * lane (#1055): the identical proof on the identical recorded identity, and
+   * the identical post-proof re-check that the path still names that exact
+   * empty regular file — which still runs AFTER the round trip resolves.
+   * Only the async lane reaches it, so no sync proof is ever taken here.
+   */
+  async #proveFileProtectedAsync(entry: OwnedEntry): Promise<void> {
+    const protection = this.#protection;
+    if (protection?.async === undefined) throw new Error("the Windows policy supplies no identity-bound artifact proof");
+    await protection.async.file(entry.path, nativeMcpObjectIdentity(entry));
+    const after = lstatSync(entry.path, { bigint: true });
+    if (after.isSymbolicLink() || !after.isFile() || !sameIdentity(entry, after) || after.size !== 0n) {
+      throw new Error("artifact file changed during protection");
+    }
+  }
+
   /** True while the root path still names the pinned directory this lease created (#911). */
   get hasOwnedRoot(): boolean {
     return this.#rootIntact();
   }
 
-  /** True once cleanup ran; nothing may be staged afterwards. */
+  /** True once cleanup has started; nothing may be staged or removed afterwards. */
   get cleanedUp(): boolean {
+    return this.#cleanup !== undefined;
+  }
+
+  /** True once the cleanup pass has finished and its result is settled. */
+  get cleanupCompleted(): boolean {
     return this.#result !== undefined;
+  }
+
+  /** The settled cleanup result once cleanup has finished; undefined before. */
+  get cleanupResult(): NativeMcpArtifactCleanup | undefined {
+    return this.#result;
   }
 
   /**
@@ -1228,10 +1499,20 @@ class OwnedMcpArtifacts {
    * it only while the root is still the pinned directory and the path still
    * names the recorded regular file; otherwise it stays recorded, so cleanup
    * preserves and reports it. Returns true when the file is gone.
+   *
+   * This stays the SYNC removal on purpose (#1055): its callers are the
+   * synchronous members of the startup-catalog lease contract —
+   * `withdrawStartupCatalog(): boolean` is called synchronously at lane
+   * revocation (./instances.ts), and the sync `stageStartupCatalog` rolls back
+   * through it. The launch adapter itself awaits `stageStartupCatalogAsync`,
+   * which rolls back through the awaited discard. Where that contract requires a
+   * synchronous answer, the policy's unchanged sync receipt members are the
+   * lane; the awaited lane's cleanup never double-removes what this removed
+   * first, because a started cleanup blocks this method (and vice versa).
    */
   discardFile(path: string): boolean {
     const index = this.#files.findIndex((entry) => entry.path === path);
-    if (index === -1 || this.#result !== undefined) return false;
+    if (index === -1 || this.#cleanup !== undefined) return false;
     const entry = this.#files[index]!;
     if (this.#windows !== undefined) {
       // Windows defers deleting a file with an open handle.
@@ -1242,7 +1523,7 @@ class OwnedMcpArtifacts {
       if (!this.#rootIntact()) return false;
       const stats = lstatSync(path, { bigint: true });
       if (!stats.isFile() || stats.isSymbolicLink() || !sameIdentity(entry, stats)) return false;
-      if (!this.#removeChild({ path, dev: entry.dev, ino: entry.ino })) return false;
+      if (!this.#removeChildSync({ path, dev: entry.dev, ino: entry.ino })) return false;
     } catch {
       return false;
     }
@@ -1251,6 +1532,43 @@ class OwnedMcpArtifacts {
     this.#files.splice(index, 1);
     this.#discarded.push(path);
     return true;
+  }
+
+  /**
+   * The awaited counterpart of {@link discardFile} for the awaited lane
+   * (#1055 review): the identical identity-bound removal, awaited, with the
+   * identical bookkeeping (the entry leaves the record and is reported as
+   * removed by cleanup). Registered in flight, so a cleanup that starts
+   * during the round trip waits for it before snapshotting, and the same
+   * object is never removed twice. Refuses (false) once cleanup has started.
+   */
+  async discardFileAsync(path: string): Promise<boolean> {
+    if (this.#cleanup !== undefined) return false;
+    let settle!: () => void;
+    const pending = new Promise<void>((resolve) => { settle = resolve; });
+    this.#inFlight.add(pending);
+    try {
+      const index = this.#files.findIndex((entry) => entry.path === path);
+      if (index === -1) return false;
+      const entry = this.#files[index]!;
+      // Windows defers deleting a file with an open handle.
+      closeQuietly(entry.fd);
+      entry.fd = undefined;
+      if (!this.#rootIntact()) return false;
+      const stats = lstatSync(path, { bigint: true });
+      if (!stats.isFile() || stats.isSymbolicLink() || !sameIdentity(entry, stats)) return false;
+      if (!await this.#removeChild({ path, dev: entry.dev, ino: entry.ino })) return false;
+      closeQuietly(entry.fd);
+      entry.fd = undefined;
+      this.#files.splice(index, 1);
+      this.#discarded.push(path);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      this.#inFlight.delete(pending);
+      settle();
+    }
   }
 
   /**
@@ -1263,7 +1581,7 @@ class OwnedMcpArtifacts {
   invalidateRecordedFile(path: string): boolean {
     const entry = this.#files.find((file) => file.path === path);
     const fd = entry?.fd;
-    if (entry === undefined || fd === undefined || this.#result !== undefined) return false;
+    if (entry === undefined || fd === undefined || this.#cleanup !== undefined) return false;
     try {
       const stats = fstatSync(fd, { bigint: true });
       if (!stats.isFile() || !sameIdentity(entry, stats)) return false;
@@ -1274,8 +1592,32 @@ class OwnedMcpArtifacts {
     }
   }
 
-  cleanup(): NativeMcpArtifactCleanup {
-    if (this.#result !== undefined) return this.#result;
+  /**
+   * Removes exactly the recorded entries through the still-pinned root and
+   * reports what it did. Idempotent and concurrency-safe (#1055): the first
+   * call owns the one removal pass, and every later or concurrent caller
+   * receives the same in-flight or completed result, so no object is ever
+   * removed twice and no second pass runs while the first is awaited.
+   * On POSIX the pass spawns nothing and completes synchronously inside the
+   * returned (already-settled) promise; on the Windows awaited lane every
+   * helper round trip is awaited instead of stalling the host event loop.
+   */
+  cleanup(): Promise<NativeMcpArtifactCleanup> {
+    if (this.#cleanup !== undefined) return this.#cleanup;
+    const inFlight = this.#cleanupBody();
+    this.#cleanup = inFlight;
+    return inFlight;
+  }
+
+  async #cleanupBody(): Promise<NativeMcpArtifactCleanup> {
+    // #1055 review: an awaited catalog stage or discard whose helper round
+    // trip is still pending must settle before the snapshot below, so a child
+    // created during the overlap is recorded here and removed exactly once.
+    // Nothing new can start afterwards: every creation and removal entry
+    // point refuses once cleanup has started, so this drain terminates.
+    // On POSIX and the sync lane the set is always empty, the loop never
+    // awaits, and the pass stays synchronous.
+    while (this.#inFlight.size > 0) await Promise.allSettled([...this.#inFlight]);
     const removed: string[] = [...this.#discarded];
     const absent: string[] = [];
     const preserved: string[] = [...this.#unverifiedFiles];
@@ -1297,7 +1639,9 @@ class OwnedMcpArtifacts {
           if (stats !== undefined) {
             if (!stats.isFile() || stats.isSymbolicLink() || !sameIdentity(bootstrap, stats)) {
               preserved.push(claim);
-            } else if (this.#removeChild({ path: claim, dev: stats.dev, ino: stats.ino })) {
+            } else if (this.#async
+              ? await this.#removeChild({ path: claim, dev: stats.dev, ino: stats.ino })
+              : this.#removeChildSync({ path: claim, dev: stats.dev, ino: stats.ino })) {
               removed.push(claim);
             } else {
               preserved.push(claim);
@@ -1341,7 +1685,11 @@ class OwnedMcpArtifacts {
               closeQuietly(entry.fd);
               entry.fd = undefined;
             }
-            if (this.#removeChild(entry)) {
+            // #1055 review: the await is taken only on the async lane, so the
+            // sync lane's whole removal pass still completes without a single
+            // await point.
+            const gone = this.#async ? await this.#removeChild(entry) : this.#removeChildSync(entry);
+            if (gone) {
               removed.push(entry.path);
             } else {
               preserved.push(entry.path);
@@ -1370,7 +1718,10 @@ class OwnedMcpArtifacts {
             if (!this.#rootIntact()) throw new Error("artifact root changed before removal");
           }
           // Non-recursive: a root that now holds a foreign entry survives.
-          this.#removeRoot();
+          // #1055: on the awaited lane the removal itself is awaited; POSIX and
+          // the sync lane take the unchanged sync removal with no await point.
+          if (this.#removeRootAsync !== undefined) await this.#removeRootAsync();
+          else this.#removeRoot();
           removed.push(this.root);
         } catch {
           preserved.push(this.root);
@@ -1411,8 +1762,28 @@ class OwnedMcpArtifacts {
    * after the descriptor was closed could delete whatever that name denotes by
    * then. POSIX keeps its unchanged identity-checked pathname unlink. Nothing
    * here reaches outside the artifact this lease created.
+   *
+   * #1055: awaited from the cleanup pass and the awaited discard, this uses
+   * the receipt's awaited removal exactly when the lease is on the async lane;
+   * the sync startup-catalog withdrawal lane ({@link discardFile}) and the
+   * sync cleanup pass call {@link #removeChildSync} directly, with no await
+   * point at all.
    */
-  #removeChild(entry: { readonly path: string; readonly dev: bigint; readonly ino: bigint }): boolean {
+  async #removeChild(entry: { readonly path: string; readonly dev: bigint; readonly ino: bigint }): Promise<boolean> {
+    if (!this.#async) return this.#removeChildSync(entry);
+    const root = this.#windowsRoot;
+    const removeFileAsync = root?.removeFileAsync;
+    if (root === undefined || typeof removeFileAsync !== "function") return false;
+    try {
+      await removeFileAsync.call(root, basename(entry.path), { dev: entry.dev, ino: entry.ino });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The unchanged sync removal, taken on POSIX and on the sync Windows lane. */
+  #removeChildSync(entry: { readonly path: string; readonly dev: bigint; readonly ino: bigint }): boolean {
     if (this.#windows === undefined) {
       unlinkSync(entry.path);
       return true;
@@ -1677,7 +2048,7 @@ export async function prepareNativeMcpLaunch(
   const routeOnlySeedPath = carrier.carrier === "ready" ? carrier.seedPath : undefined;
   let artifacts: OwnedMcpArtifacts | undefined;
   try {
-    artifacts = OwnedMcpArtifacts.create(parent, probe, windows, protection);
+    artifacts = await OwnedMcpArtifacts.create(parent, probe, windows, protection);
     let bootstrapFile: string | undefined;
     if (routeOnlySeedPath === undefined) {
       bootstrapFile = join(artifacts.root, BOOTSTRAP_FILE_NAME);
@@ -1686,9 +2057,9 @@ export async function prepareNativeMcpLaunch(
       // file's own protection is proven inside writeFile before any byte.
       if (containsControlCharacter(bootstrapFile)
         || (windows === undefined ? !relayWouldAcceptBootstrapPath(bootstrapFile) : !isCanonicalLocalNativeMcpPath(bootstrapFile))) {
-        return withRollback(unavailable(backend, "artifact-path-unprotected"), artifacts.cleanup());
+        return withRollback(unavailable(backend, "artifact-path-unprotected"), await artifacts.cleanup());
       }
-      artifacts.writeFile(BOOTSTRAP_FILE_NAME, encodedBootstrap, probe, ["bootstrap-opened", "bootstrap-protected", "bootstrap-written"]);
+      await artifacts.writeFileAsync(BOOTSTRAP_FILE_NAME, encodedBootstrap, probe, ["bootstrap-opened", "bootstrap-protected", "bootstrap-written"]);
     }
     // The relay's own argv: the bootstrap-file pair only when this launch has a
     // bootstrap file, then the closed route locator when it has a route.
@@ -1702,7 +2073,7 @@ export async function prepareNativeMcpLaunch(
       // Exactly one stdio server under the host name: no tool settings, no
       // approval or loading hints, so the operator's permission prompts apply,
       // and no env except the one trusted Windows `PSModulePath`.
-      const configFile = artifacts.writeFile(
+      const configFile = await artifacts.writeFileAsync(
         CLAUDE_CONFIG_FILE_NAME,
         claudeMcpConfigText(serverName, entrypoints, serverArgs, relayEnvironment),
         probe,
@@ -1735,7 +2106,9 @@ export async function prepareNativeMcpLaunch(
         root: staged.root,
         // Absent on a route-only launch: there is no credential record to report.
         ...(bootstrapFile === undefined ? {} : { bootstrapFile }),
-        cleanup: async () => staged.cleanup(),
+        // #1055: the lease's own idempotent cleanup promise, shared with every
+        // (possibly concurrent) caller.
+        cleanup: () => staged.cleanup(),
         ...(backend === "codex" && isNativeMcpCodexContinuityBootstrap(bootstrap)
           ? startupCatalogStager(staged, bootstrap, windows, probe)
           : {}),
@@ -1744,7 +2117,7 @@ export async function prepareNativeMcpLaunch(
   } catch (error) {
     // A rollback that already ran (inside root creation) is reported as is;
     // otherwise the recorded artifacts are rolled back here.
-    const rollback = error instanceof StagingRollbackError ? error.rollback : artifacts?.cleanup();
+    const rollback = error instanceof StagingRollbackError ? error.rollback : await artifacts?.cleanup();
     return withRollback(unavailable(backend, "artifact-staging-failed"), rollback);
   }
 }
@@ -1755,15 +2128,33 @@ export async function prepareNativeMcpLaunch(
  * filesystem effect; the file path is re-proved the way the bootstrap's was;
  * the file is then written through the same owned-root writer as the
  * bootstrap. A failure after creation rolls back exactly that file.
+ *
+ * #1055: the staging has two members that share the one-shot, encoding, path,
+ * and root checks. `stageStartupCatalogAsync` runs the creation and both
+ * proofs on the lease's awaited lane, so a Windows host keeps its event loop
+ * running across the helper round trips, and is the member the launch adapter
+ * awaits before it returns the descriptor (./native-cli-launch);
+ * `stageStartupCatalog` keeps the sync members for a lease consumer that has
+ * no awaited form. `withdrawStartupCatalog`
+ * stays synchronous because lane revocation (./instances.ts) calls it from a
+ * synchronous path and needs its answer there.
+ *
+ * Overlap rules (#1055 review): the one-shot flag is shared; a cleanup that
+ * starts while an awaited stage is pending takes the recorded file over (the
+ * stage then reports "failed", never "staged", and the cleanup removes the
+ * recorded child exactly once); a withdrawal during a pending stage prevents
+ * a "staged" result by rolling the file back through the awaited discard.
  */
 function startupCatalogStager(
   artifacts: OwnedMcpArtifacts,
   bootstrap: NativeMcpBootstrap,
   windows: PeerStatePermissionPolicy | undefined,
   probe: (stage: NativeMcpStagingStage) => void,
-): Required<Pick<NativeMcpArtifactLease, "stageStartupCatalog" | "withdrawStartupCatalog">> {
+): Required<Pick<NativeMcpArtifactLease, "stageStartupCatalog" | "stageStartupCatalogAsync" | "withdrawStartupCatalog">> {
   let attempted = false;
   let staged = false;
+  let pendingStage = false;
+  let withdrawnDuringStage = false;
   const path = join(artifacts.root, STARTUP_CATALOG_FILE_NAME);
   // Removes the recorded catalog; if its name cannot be removed, the exact staged
   // inode is emptied through the lease's descriptor instead. Windows empties it
@@ -1774,20 +2165,17 @@ function startupCatalogStager(
     if (windows === undefined) artifacts.invalidateRecordedFile(path);
     return false;
   };
-  const withdrawStartupCatalog = (): boolean => {
-    attempted = true;
-    if (!staged) return true;
-    // A name that cannot be removed (for example, a launch directory that is no
-    // longer writable) leaves an emptied inode the relay's re-verification
-    // refuses; the name stays for cleanup to report.
-    if (artifacts.cleanedUp || discardCatalog()) {
-      staged = false;
-      return true;
-    }
+  // The awaited counterpart for the awaited lane's failure and withdrawal
+  // paths: the same Windows-first invalidation, then the awaited discard.
+  const discardCatalogAsync = async (): Promise<boolean> => {
+    if (windows !== undefined) artifacts.invalidateRecordedFile(path);
+    if (await artifacts.discardFileAsync(path)) return true;
+    if (windows === undefined) artifacts.invalidateRecordedFile(path);
     return false;
   };
-  const stageStartupCatalog = (tools: readonly NativeMcpToolDescriptor[]): NativeMcpStartupCatalogStaging => {
-    if (attempted || artifacts.cleanedUp) return "refused";
+  /** The shared one-shot, encoding, path, and root checks; `undefined` refuses. */
+  const encodeStage = (tools: readonly NativeMcpToolDescriptor[]): string | undefined => {
+    if (attempted || artifacts.cleanedUp) return undefined;
     attempted = true;
     let encoded: string;
     try {
@@ -1800,15 +2188,56 @@ function startupCatalogStager(
         tools: tools as NativeMcpToolDescriptor[],
       });
     } catch {
-      return "refused";
+      return undefined;
     }
     // A protected path is not proof that it still names THIS lease's root: the
     // pinned directory must still be there, unreplaced, right before creation.
     if (containsControlCharacter(path)
       || (windows === undefined ? !relayWouldAcceptBootstrapPath(path) : !isCanonicalLocalNativeMcpPath(path))
       || !artifacts.hasOwnedRoot) {
-      return "refused";
+      return undefined;
     }
+    return encoded;
+  };
+  /** A file that could not be rolled back still counts as present, so a later withdrawal reports it. */
+  const accountRollback = (rolledBack: boolean): void => {
+    if (rolledBack) return;
+    try {
+      staged = lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+    } catch {
+      staged = true;
+    }
+  };
+  const withdrawStartupCatalog = (): boolean => {
+    attempted = true;
+    // #1055 review: a withdrawal during a pending awaited stage must prevent a
+    // "staged" result once that stage resolves.
+    if (pendingStage) withdrawnDuringStage = true;
+    if (!staged) return true;
+    // A name that cannot be removed (for example, a launch directory that is no
+    // longer writable) leaves an emptied inode the relay's re-verification
+    // refuses; the name stays for cleanup to report.
+    if (artifacts.cleanupCompleted) {
+      // The cleanup pass already owned and reported this file's fate; the
+      // answer here is exactly whether it left no catalog of this lease.
+      staged = false;
+      return !artifacts.cleanupResult?.preserved.includes(path);
+    }
+    if (artifacts.cleanedUp) {
+      // A cleanup is still in flight and may be removing this very file:
+      // nothing may be claimed about it here, and a second removal of the
+      // same object is exactly what must not happen.
+      return false;
+    }
+    if (discardCatalog()) {
+      staged = false;
+      return true;
+    }
+    return false;
+  };
+  const stageStartupCatalog = (tools: readonly NativeMcpToolDescriptor[]): NativeMcpStartupCatalogStaging => {
+    const encoded = encodeStage(tools);
+    if (encoded === undefined) return "refused";
     try {
       artifacts.writeFile(STARTUP_CATALOG_FILE_NAME, encoded, probe, ["catalog-opened", "catalog-protected", "catalog-written"]);
       staged = true;
@@ -1816,17 +2245,30 @@ function startupCatalogStager(
     } catch {
       // A file that could not be rolled back still counts as present, so a later
       // withdrawal reports it rather than claiming nothing remains.
-      if (!discardCatalog()) {
-        try {
-          staged = lstatSync(path, { throwIfNoEntry: false }) !== undefined;
-        } catch {
-          staged = true;
-        }
-      }
+      accountRollback(discardCatalog());
       return "failed";
     }
   };
-  return { stageStartupCatalog, withdrawStartupCatalog };
+  const stageStartupCatalogAsync = async (tools: readonly NativeMcpToolDescriptor[]): Promise<NativeMcpStartupCatalogStaging> => {
+    const encoded = encodeStage(tools);
+    if (encoded === undefined) return "refused";
+    pendingStage = true;
+    try {
+      await artifacts.writeFileAsync(STARTUP_CATALOG_FILE_NAME, encoded, probe, ["catalog-opened", "catalog-protected", "catalog-written"]);
+      // #1055 review: a withdrawal during the pending round trips revoked this
+      // launch's MCP lane, so the catalog must not survive as "staged"; roll
+      // it back through the awaited discard and report the failure.
+      if (withdrawnDuringStage) throw new Error("the startup catalog was withdrawn while it was being staged");
+      staged = true;
+      return "staged";
+    } catch {
+      accountRollback(await discardCatalogAsync());
+      return "failed";
+    } finally {
+      pendingStage = false;
+    }
+  };
+  return { stageStartupCatalog, stageStartupCatalogAsync, withdrawStartupCatalog };
 }
 
 /** Attach a rollback result only when it left something the caller must know about. */

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
+import { constants as fsConstants, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep, win32 } from "node:path";
@@ -219,6 +219,14 @@ type PolicyMethod = keyof PeerStatePermissionPolicy
 type ArtifactIdentity = { readonly dev: bigint; readonly ino: bigint };
 
 /**
+ * #1055: one proof/creation step a synthetic policy refuses, so the same
+ * scenario can run on the sync lane (the member throws) and on the async lane
+ * (the awaited member rejects) and the outcomes compared.
+ */
+type ArtifactRefusalPoint = "root-create" | "root-protect" | "file-create" | "file-protect"
+  | "root-create-unverified" | "file-create-unverified";
+
+/**
  * The one substitution the cases below make on Windows: a recording stand-in for
  * the trusted DACL helper, passed through the `permissions` seam
  * `prepareNativeMcpLaunch` already exposes (test seam only — production passes
@@ -246,9 +254,17 @@ type ArtifactIdentity = { readonly dev: bigint; readonly ino: bigint };
 class SyntheticWindowsPolicy implements PeerStatePermissionPolicy {
   readonly #label: string;
   readonly #calls: { readonly method: PolicyMethod; readonly path: string }[] = [];
+  /** #1055: the one step this instance refuses, or `undefined` for none. */
+  readonly #refuseAt: ArtifactRefusalPoint | undefined;
 
-  constructor(label: string) {
+  constructor(label: string, refuseAt: ArtifactRefusalPoint | undefined = undefined) {
     this.#label = label;
+    this.#refuseAt = refuseAt;
+  }
+
+  /** The shared refusal text for one injected refusal point. */
+  protected injectedRefusal(point: ArtifactRefusalPoint): Error {
+    return new Error(`synthetic Windows policy (${this.#label}) refused the ${point} step by injection`);
   }
 
   /** `[method, path]` for every recorded call naming `directory` or anything below it. */
@@ -285,7 +301,11 @@ class SyntheticWindowsPolicy implements PeerStatePermissionPolicy {
     readonly path: string; readonly dev: bigint; readonly ino: bigint; removeEmpty(): void; createPrivateFile(name: string): number;
     removeFile(name: string, expected: ArtifactIdentity): void;
   } {
+    if (this.#refuseAt === "root-create") throw this.injectedRefusal("root-create");
     const path = mkdtempSync(prefix);
+    // #1055 review: a root the policy created but could not verify — it is
+    // named and kept, never removed (#921 pass 1 F2).
+    if (this.#refuseAt === "root-create-unverified") throw new WindowsArtifactCreatedButUnverifiedError(path);
     // The policy names the object it created when it cannot verify it (#921 pass 1
     // F2), so this stand-in carries the same fact: the created path, nothing else.
     let identity: ReturnType<typeof lstatSync>;
@@ -314,11 +334,18 @@ class SyntheticWindowsPolicy implements PeerStatePermissionPolicy {
       // #921 review pass 4 F1: children are created against this exact root, so
       // a root replaced at its name can never receive one.
       createPrivateFile: (name: string): number => {
+        if (this.#refuseAt === "file-create") throw this.injectedRefusal("file-create");
         const current = lstatSync(path, { bigint: true });
         if (current.dev !== receipt.dev || current.ino !== receipt.ino) {
           throw this.#refusal("createPrivateArtifactDirectory", path, "the name no longer denotes the created directory");
         }
         const child = join(path, name);
+        // #1055 review: a child the policy created but could not hand back.
+        if (this.#refuseAt === "file-create-unverified") {
+          const created = openSync(child, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+          closeSync(created);
+          throw new WindowsArtifactCreatedButUnverifiedError(child);
+        }
         try {
           return openSync(child, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
         } catch (error) {
@@ -353,11 +380,13 @@ class SyntheticWindowsPolicy implements PeerStatePermissionPolicy {
    * like the real ones, they read no directory above it.
    */
   protectCreatedArtifactDirectory(path: string, expected: ArtifactIdentity): void {
+    if (this.#refuseAt === "root-protect") throw this.injectedRefusal("root-protect");
     this.#boundTo("protectCreatedArtifactDirectory", path, expected);
     this.#observe("protectCreatedArtifactDirectory", path, "dir", { owned: true, empty: true });
   }
 
   protectCreatedArtifactFile(path: string, expected: ArtifactIdentity): void {
+    if (this.#refuseAt === "file-protect") throw this.injectedRefusal("file-protect");
     this.#boundTo("protectCreatedArtifactFile", path, expected);
     this.#observe("protectCreatedArtifactFile", path, "file", { owned: true, empty: true });
   }
@@ -2609,4 +2638,685 @@ test("#911: late staging refuses a launch root that no longer names the lease's 
     const cleanup = await outcome.lease.cleanup();
     assert.deepEqual(cleanup.preserved, [], "the restored root cleans up fully");
   }
+});
+
+/* ------------------------------------------------------------------------- *
+ * #1055: the awaited Windows artifact lane (async policy members)            *
+ * ------------------------------------------------------------------------- */
+
+/**
+ * The Windows artifact policy seam is never consulted on POSIX, so the async
+ * lane and its proofs run only where the seam is real. The file still
+ * compiles and runs on POSIX with these cases skipped.
+ */
+const WINDOWS_ASYNC_SKIP = WINDOWS ? false : "the Windows artifact policy seam is never consulted on POSIX";
+
+/**
+ * #1055: the recording synthetic policy plus the AWAITED artifact members.
+ * Every awaited member delays its round trip by `delayMs` first (so an event
+ * loop starved by a synchronous staging would be observable), performs the
+ * identical checks its sync counterpart performs, records under its async
+ * name, and refuses at the same injected point. It deliberately does NOT
+ * route through the sync members: any call to a sync policy member would land
+ * in the base class's record, and any call to a sync receipt method lands in
+ * {@link AsyncSyntheticWindowsPolicy.syncLaneCalls} — both of which the tests
+ * assert stay empty on the awaited lane.
+ */
+class AsyncSyntheticWindowsPolicy extends SyntheticWindowsPolicy {
+  /** `[async member, path]` for every awaited call that completed, in order. */
+  readonly asyncSteps: Array<[string, string]> = [];
+  /** The name of every awaited removal actually performed, in order. */
+  readonly removals: string[] = [];
+  /** Receipt-level SYNC member calls; must stay empty on the awaited lane. */
+  readonly syncLaneCalls: string[] = [];
+  readonly #delayMs: number;
+  readonly #refuseAt: ArtifactRefusalPoint | undefined;
+  /** #1055 review: refuse the Nth completed call of one async member instead. */
+  readonly #refuseOn: { readonly method: string; readonly nth: number } | undefined;
+  readonly #callCounts = new Map<string, number>();
+
+  constructor(
+    label: string,
+    delayMs: number,
+    refuseAt: ArtifactRefusalPoint | undefined = undefined,
+    refuseOn: { readonly method: string; readonly nth: number } | undefined = undefined,
+  ) {
+    super(label);
+    this.#delayMs = delayMs;
+    this.#refuseAt = refuseAt;
+    this.#refuseOn = refuseOn;
+  }
+
+  /** True exactly on the Nth call of one async member, counting every call. */
+  #refusedNth(method: string): boolean {
+    const count = (this.#callCounts.get(method) ?? 0) + 1;
+    this.#callCounts.set(method, count);
+    return this.#refuseOn !== undefined && this.#refuseOn.method === method && count === this.#refuseOn.nth;
+  }
+
+  #delay(): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, this.#delayMs));
+  }
+
+  #refusal(point: ArtifactRefusalPoint): never {
+    throw this.injectedRefusal(point);
+  }
+
+  /** The same closed observation the sync proofs make, recorded under the async name. */
+  #observeAsync(method: string, path: string, kind: "dir" | "file", expected: ArtifactIdentity | undefined, requireEmpty: boolean): void {
+    let stats: ReturnType<typeof lstatSync>;
+    try {
+      stats = lstatSync(path, { bigint: true });
+    } catch {
+      throw new Error(`synthetic async policy refused ${method} on ${path}: not observable`);
+    }
+    if (stats.isSymbolicLink() || (kind === "dir" ? !stats.isDirectory() : !stats.isFile())) {
+      throw new Error(`synthetic async policy refused ${method} on ${path}: not a real ${kind}`);
+    }
+    if (expected !== undefined && (stats.dev !== expected.dev || stats.ino !== expected.ino)) {
+      throw new Error(`synthetic async policy refused ${method} on ${path}: it no longer denotes the created object`);
+    }
+    if (requireEmpty && (kind === "dir" ? readdirSync(path).length !== 0 : stats.size !== 0n)) {
+      throw new Error(`synthetic async policy refused ${method} on ${path}: not the empty created object`);
+    }
+    const tree = windowsTree;
+    if (tree === undefined || !(path === tree.path || path.startsWith(`${tree.path}${sep}`))) {
+      throw new Error(`synthetic async policy refused ${method} on ${path}: outside the owned fixture tree`);
+    }
+    this.asyncSteps.push([method, path]);
+  }
+
+  async createPrivateArtifactDirectoryAsync(prefix: string): Promise<{
+    readonly path: string; readonly dev: bigint; readonly ino: bigint;
+    removeEmpty(): void; createPrivateFile(name: string): number; removeFile(name: string, expected: ArtifactIdentity): void;
+    removeEmptyAsync(): Promise<void>; createPrivateFileAsync(name: string): Promise<number>; removeFileAsync(name: string, expected: ArtifactIdentity): Promise<void>;
+  }> {
+    await this.#delay();
+    if (this.#refuseAt === "root-create") this.#refusal("root-create");
+    const path = mkdtempSync(prefix);
+    // #1055 review: a root the awaited policy created but could not verify.
+    if (this.#refuseAt === "root-create-unverified") throw new WindowsArtifactCreatedButUnverifiedError(path);
+    let identity: ReturnType<typeof lstatSync>;
+    try {
+      identity = lstatSync(path, { bigint: true });
+    } catch {
+      throw new WindowsArtifactCreatedButUnverifiedError(path);
+    }
+    this.asyncSteps.push(["createPrivateArtifactDirectoryAsync", path]);
+    const root = { path, dev: identity.dev, ino: identity.ino };
+    const createChild = (name: string): number => {
+      const current = lstatSync(path, { bigint: true });
+      if (current.dev !== root.dev || current.ino !== root.ino) {
+        throw new Error("synthetic async policy refused child creation: the root was replaced");
+      }
+      const child = join(path, name);
+      try {
+        return openSync(child, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+      } catch (error) {
+        if (existsSync(child)) throw new WindowsArtifactCreatedButUnverifiedError(child);
+        throw error;
+      }
+    };
+    const removeChild = (name: string, expected: ArtifactIdentity): void => {
+      const currentRoot = lstatSync(path, { bigint: true });
+      if (currentRoot.dev !== root.dev || currentRoot.ino !== root.ino) {
+        throw new Error("synthetic async policy refused child removal: the root was replaced");
+      }
+      const child = join(path, name);
+      const current = lstatSync(child, { bigint: true });
+      if (current.dev !== expected.dev || current.ino !== expected.ino) {
+        throw new Error("synthetic async policy refused child removal: the file was replaced");
+      }
+      unlinkSync(child);
+    };
+    const removeEmpty = (): void => {
+      const current = lstatSync(path, { bigint: true });
+      if (current.dev !== root.dev || current.ino !== root.ino) {
+        throw new Error("synthetic async policy refused root removal: the root was replaced");
+      }
+      if (readdirSync(path).length !== 0) throw new Error("synthetic async policy refused root removal: not empty");
+      rmdirSync(path);
+    };
+    return {
+      path,
+      dev: identity.dev,
+      ino: identity.ino,
+      // The sync receipt members exist (the lane's receipt check requires them)
+      // but must never be called on the awaited lane; a call is recorded.
+      createPrivateFile: (name: string): number => {
+        this.syncLaneCalls.push(`createPrivateFile:${name}`);
+        return createChild(name);
+      },
+      removeFile: (name: string, expected: ArtifactIdentity): void => {
+        this.syncLaneCalls.push(`removeFile:${name}`);
+        removeChild(name, expected);
+      },
+      removeEmpty: (): void => {
+        this.syncLaneCalls.push("removeEmpty");
+        removeEmpty();
+      },
+      createPrivateFileAsync: async (name: string): Promise<number> => {
+        await this.#delay();
+        if (this.#refuseAt === "file-create" || this.#refusedNth("createPrivateFileAsync")) this.#refusal("file-create");
+        const fd = createChild(name);
+        // #1055 review: a child the awaited policy created but could not hand
+        // back: it is named and kept, never removed.
+        if (this.#refuseAt === "file-create-unverified") {
+          closeSync(fd);
+          throw new WindowsArtifactCreatedButUnverifiedError(join(path, name));
+        }
+        this.asyncSteps.push(["createPrivateFileAsync", join(path, name)]);
+        return fd;
+      },
+      removeFileAsync: async (name: string, expected: ArtifactIdentity): Promise<void> => {
+        await this.#delay();
+        removeChild(name, expected);
+        this.removals.push(name);
+        this.asyncSteps.push(["removeFileAsync", join(path, name)]);
+      },
+      removeEmptyAsync: async (): Promise<void> => {
+        await this.#delay();
+        removeEmpty();
+        this.removals.push("<root>");
+        this.asyncSteps.push(["removeEmptyAsync", path]);
+      },
+    };
+  }
+
+  async protectCreatedArtifactDirectoryAsync(path: string, expected: ArtifactIdentity): Promise<void> {
+    await this.#delay();
+    if (this.#refuseAt === "root-protect") this.#refusal("root-protect");
+    this.#observeAsync("protectCreatedArtifactDirectoryAsync", path, "dir", expected, true);
+  }
+
+  async protectCreatedArtifactFileAsync(path: string, expected: ArtifactIdentity): Promise<void> {
+    await this.#delay();
+    if (this.#refuseAt === "file-protect" || this.#refusedNth("protectCreatedArtifactFileAsync")) this.#refusal("file-protect");
+    this.#observeAsync("protectCreatedArtifactFileAsync", path, "file", expected, true);
+  }
+}
+
+/**
+ * Wrap one SYNC synthetic policy so every artifact-lane call — the three
+ * policy members and the receipt's three methods — lands in `log`, in call
+ * order, under its sync name. The awaited policy records the same sequence
+ * itself, so the two lanes can be compared step for step.
+ */
+function recordSyncArtifactSteps(policy: SyntheticWindowsPolicy, log: Array<[string, string]>): void {
+  type Receipt = ReturnType<SyntheticWindowsPolicy["createPrivateArtifactDirectory"]>;
+  const create = policy.createPrivateArtifactDirectory.bind(policy);
+  policy.createPrivateArtifactDirectory = ((prefix: string): Receipt => {
+    const receipt = create(prefix);
+    log.push(["createPrivateArtifactDirectory", receipt.path]);
+    const createFile = receipt.createPrivateFile.bind(receipt);
+    receipt.createPrivateFile = ((name: string): number => {
+      const fd = createFile(name);
+      log.push(["createPrivateFile", join(receipt.path, name)]);
+      return fd;
+    }) as Receipt["createPrivateFile"];
+    const removeFile = receipt.removeFile.bind(receipt);
+    receipt.removeFile = ((name: string, expected: ArtifactIdentity): void => {
+      removeFile(name, expected);
+      log.push(["removeFile", join(receipt.path, name)]);
+    }) as Receipt["removeFile"];
+    const removeEmpty = receipt.removeEmpty.bind(receipt);
+    receipt.removeEmpty = ((): void => {
+      removeEmpty();
+      log.push(["removeEmpty", receipt.path]);
+    }) as Receipt["removeEmpty"];
+    return receipt;
+  }) as SyntheticWindowsPolicy["createPrivateArtifactDirectory"];
+  const protectDirectory = policy.protectCreatedArtifactDirectory.bind(policy);
+  policy.protectCreatedArtifactDirectory = ((path: string, expected: ArtifactIdentity): void => {
+    protectDirectory(path, expected);
+    log.push(["protectCreatedArtifactDirectory", path]);
+  }) as SyntheticWindowsPolicy["protectCreatedArtifactDirectory"];
+  const protectFile = policy.protectCreatedArtifactFile.bind(policy);
+  policy.protectCreatedArtifactFile = ((path: string, expected: ArtifactIdentity): void => {
+    protectFile(path, expected);
+    log.push(["protectCreatedArtifactFile", path]);
+  }) as SyntheticWindowsPolicy["protectCreatedArtifactFile"];
+}
+
+/** One recorded step, normalized: async names lose their suffix, and the staged root becomes `<root>`. */
+function normalizeArtifactStep(step: readonly [string, string], root: string): string {
+  const method = step[0].replace(/Async$/u, "");
+  const path = step[1];
+  const where = path === root ? "<root>"
+    : path.startsWith(`${root}${sep}`) ? `<root>${path.slice(root.length).split(sep).join("/")}` : path;
+  return `${method} ${where}`;
+}
+
+/** One cleanup result with the staged root replaced by `<root>` (separator-neutral) and each list sorted. */
+function normalizeCleanup(
+  cleanup: NativeMcpArtifactCleanupLike,
+  root: string,
+): { removed: string[]; absent: string[]; preserved: string[] } {
+  const norm = (paths: readonly string[]): string[] => paths
+    .map((path) => path === root ? "<root>"
+      : path.startsWith(`${root}${sep}`) ? `<root>${path.slice(root.length).split(sep).join("/")}` : path)
+    .sort();
+  return { removed: norm(cleanup.removed), absent: norm(cleanup.absent), preserved: norm(cleanup.preserved) };
+}
+
+/** The comparable facts of one prepared outcome, with the staged root replaced by `<root>`. */
+function comparablePreparedOutcome(
+  outcome: ReturnType<typeof prepared>,
+  root: string,
+): unknown {
+  return {
+    mcp: "prepared",
+    route: outcome.route,
+    placement: outcome.placement,
+    serverName: outcome.serverName,
+    args: outcome.args.map((arg) => arg.split(root).join("<root>")),
+  };
+}
+
+type NativeMcpArtifactCleanupLike = { readonly removed: readonly string[]; readonly absent: readonly string[]; readonly preserved: readonly string[] };
+
+test("#1055: the awaited lane keeps the host event loop running while Claude and Codex staging and cleanup await the policy", { skip: WINDOWS_ASYNC_SKIP }, async () => {
+  const delayMs = 200;
+  await fixture(async (root) => {
+    for (const backend of ["claude", "codex"] as const) {
+      const acl = new AsyncSyntheticWindowsPolicy(`event loop ${backend}`, delayMs);
+      const seen: NativeMcpStagingStage[] = [];
+      let ticks = 0;
+      const timer = setInterval(() => { ticks += 1; }, 10);
+      let unrelatedSettled = false;
+      const unrelated = new Promise<void>((resolve) => setTimeout(() => { unrelatedSettled = true; resolve(); }, 40));
+      const outcome = prepared(await prepareNativeMcpLaunch(seamedInput(backend, [], acl, {
+        artifactParent: root,
+        stagingProbe: (stage) => { seen.push(stage); },
+      })));
+      clearInterval(timer);
+      const stagedCalls = backend === "claude" ? 6 : 4;
+      assert.ok(ticks >= 5, `${backend} staging: the 10 ms ticker kept firing during ${stagedCalls} delayed round trips (${ticks} ticks)`);
+      assert.equal(unrelatedSettled, true, `${backend} staging: an unrelated timer settled during staging`);
+      await unrelated;
+      try {
+        const expectedStages: NativeMcpStagingStage[] = backend === "claude"
+          ? ["root-before-open", "root-created", "bootstrap-opened", "bootstrap-protected", "bootstrap-written", "config-opened", "config-protected", "config-written"]
+          : ["root-before-open", "root-created", "bootstrap-opened", "bootstrap-protected", "bootstrap-written"];
+        assert.deepEqual(seen, expectedStages, `${backend}: the probe stages are unchanged and in order`);
+        const expectedSteps = backend === "claude"
+          ? ["createPrivateArtifactDirectory <root>", "protectCreatedArtifactDirectory <root>",
+            "createPrivateFile <root>/native-mcp-bootstrap.json", "protectCreatedArtifactFile <root>/native-mcp-bootstrap.json",
+            "createPrivateFile <root>/claude-mcp-config.json", "protectCreatedArtifactFile <root>/claude-mcp-config.json"]
+          : ["createPrivateArtifactDirectory <root>", "protectCreatedArtifactDirectory <root>",
+            "createPrivateFile <root>/native-mcp-bootstrap.json", "protectCreatedArtifactFile <root>/native-mcp-bootstrap.json"];
+        assert.deepEqual(
+          acl.asyncSteps.map((step) => normalizeArtifactStep(step, outcome.lease.root)),
+          expectedSteps,
+          `${backend}: the awaited members ran in exactly the sync order`,
+        );
+        // The sync members were never consulted on the awaited lane.
+        assert.deepEqual(acl.stepsUnder(root), [], `${backend}: no sync policy member ran`);
+        assert.deepEqual(acl.syncLaneCalls, [], `${backend}: no sync receipt member ran`);
+
+        let cleanupTicks = 0;
+        const cleanupTimer = setInterval(() => { cleanupTicks += 1; }, 10);
+        const cleanup = await outcome.lease.cleanup();
+        clearInterval(cleanupTimer);
+        assert.ok(cleanupTicks >= 3, `${backend} cleanup: the 10 ms ticker kept firing during the delayed removals (${cleanupTicks} ticks)`);
+        const expectedRemoved = backend === "claude"
+          ? ["<root>", "<root>/claude-mcp-config.json", "<root>/native-mcp-bootstrap.json"]
+          : ["<root>", "<root>/native-mcp-bootstrap.json"];
+        assert.deepEqual(normalizeCleanup(cleanup, outcome.lease.root), { removed: expectedRemoved.sort(), absent: [], preserved: [] });
+        assert.equal(existsSync(outcome.lease.root), false, `${backend}: the root is gone`);
+      } finally {
+        await outcome.lease.cleanup();
+      }
+    }
+    assert.deepEqual(readdirSync(root).filter((name) => name.startsWith(NATIVE_MCP_ARTIFACT_ROOT_PREFIX)), [], "every awaited-lane lease cleaned up fully");
+  }, 0o700, new AsyncSyntheticWindowsPolicy("event loop fixture", 0));
+});
+
+test("#1055: the async request/proof sequence and the outcome equal the sync lane's for the same scenario", { skip: WINDOWS_ASYNC_SKIP }, async () => {
+  await fixture(async (root) => {
+    const syncAcl = syntheticWindowsPolicy("sync/async parity (sync lane)");
+    const syncLog: Array<[string, string]> = [];
+    recordSyncArtifactSteps(syncAcl, syncLog);
+    const sync = prepared(await prepareNativeMcpLaunch(seamedInput("claude", [], syncAcl, { artifactParent: root })));
+    const syncOutcome = comparablePreparedOutcome(sync, sync.lease.root);
+    const syncCleanup = normalizeCleanup(await sync.lease.cleanup(), sync.lease.root);
+    const syncSteps = syncLog.map((step) => normalizeArtifactStep(step, sync.lease.root));
+
+    const asyncAcl = new AsyncSyntheticWindowsPolicy("sync/async parity (awaited lane)", 150);
+    const async = prepared(await prepareNativeMcpLaunch(seamedInput("claude", [], asyncAcl, { artifactParent: root })));
+    const asyncOutcome = comparablePreparedOutcome(async, async.lease.root);
+    const asyncCleanup = normalizeCleanup(await async.lease.cleanup(), async.lease.root);
+    const asyncSteps = asyncAcl.asyncSteps.map((step) => normalizeArtifactStep(step, async.lease.root));
+
+    assert.deepEqual(asyncSteps, syncSteps, "the awaited lane drives the identical member sequence, including cleanup");
+    assert.deepEqual(asyncOutcome, syncOutcome, "the prepared outcome (args, route, placement, server name) is identical");
+    assert.deepEqual(asyncCleanup, syncCleanup, "the cleanup result (removed/absent/preserved) is identical");
+  }, 0o700, undefined);
+});
+
+test("#1055: a refusal at each async step yields the same unavailable outcome and rollback as the sync lane, and never a prepared lease", { skip: WINDOWS_ASYNC_SKIP }, async () => {
+  const points: ArtifactRefusalPoint[] = ["root-create", "root-protect", "file-create", "file-protect"];
+  await fixture(async (root) => {
+    for (const point of points) {
+      const syncAcl = new SyntheticWindowsPolicy(`refusal parity ${point} (sync)`, point);
+      const sync = await prepareNativeMcpLaunch(seamedInput("claude", [], syncAcl, { artifactParent: root }));
+      const syncLeft = readdirSync(root).filter((name) => name.startsWith(NATIVE_MCP_ARTIFACT_ROOT_PREFIX));
+      const asyncAcl = new AsyncSyntheticWindowsPolicy(`refusal parity ${point} (async)`, 150, point);
+      const async = await prepareNativeMcpLaunch(seamedInput("claude", [], asyncAcl, { artifactParent: root }));
+      const asyncLeft = readdirSync(root).filter((name) => name.startsWith(NATIVE_MCP_ARTIFACT_ROOT_PREFIX));
+      unavailable(sync, "artifact-staging-failed");
+      unavailable(async, "artifact-staging-failed");
+      if (sync.mcp !== "unavailable" || async.mcp !== "unavailable") throw new Error(`${point}: unreachable`);
+      // The outcomes carry no path here: every refusal either created nothing
+      // or rolled back completely, so no rollback list survives on either lane.
+      assert.equal(sync.rollback, undefined, `${point}: the sync lane reports no surviving rollback`);
+      assert.equal(async.rollback, undefined, `${point}: the awaited lane reports no surviving rollback`);
+      assert.deepEqual({ ...async, rollback: undefined }, { ...sync, rollback: undefined }, `${point}: the outcome is identical`);
+      assert.deepEqual(asyncLeft, syncLeft, `${point}: the same leftovers on disk`);
+      assert.deepEqual(asyncLeft, [], `${point}: nothing survives on either lane`);
+    }
+  }, 0o700, undefined);
+});
+
+test("#1055: double and concurrent cleanup share one in-flight result and remove each object exactly once", { skip: WINDOWS_ASYNC_SKIP }, async () => {
+  await fixture(async (root) => {
+    const acl = new AsyncSyntheticWindowsPolicy("concurrent cleanup", 150);
+    const outcome = prepared(await prepareNativeMcpLaunch(seamedInput("codex", [], acl, {
+      artifactParent: root,
+      bootstrap: codexContinuityBootstrap(),
+    })));
+    const bootstrapFile = bootstrapFileOf(outcome.lease);
+    const first = outcome.lease.cleanup();
+    const second = outcome.lease.cleanup();
+    // Nothing may be staged after cleanup has started, even before it finished.
+    assert.equal(outcome.lease.stageStartupCatalog!(STARTUP_TOOLS), "refused", "cleanup has already started");
+    const [a, b] = await Promise.all([first, second]);
+    const c = await outcome.lease.cleanup();
+    assert.equal(a, b, "concurrent callers receive the same in-flight result");
+    assert.equal(c, a, "a later caller receives the same completed result");
+    assert.deepEqual(acl.removals, [basename(bootstrapFile), "<root>"], "each object was removed exactly once");
+    assert.deepEqual(normalizeCleanup(a, outcome.lease.root), {
+      removed: ["<root>", "<root>/native-mcp-bootstrap.json"].sort(), absent: [], preserved: [],
+    });
+    assert.equal(existsSync(outcome.lease.root), false);
+  }, 0o700, undefined);
+});
+
+test("#1055: a policy without the async artifact members still stages and cleans up on the unchanged sync members", { skip: WINDOWS_ASYNC_SKIP }, async () => {
+  await fixture(async (root) => {
+    const acl = syntheticWindowsPolicy("sync fallback");
+    assert.equal((acl as Partial<PeerStatePermissionPolicy>).createPrivateArtifactDirectoryAsync, undefined, "the policy offers no async member");
+    const outcome = prepared(await prepareNativeMcpLaunch(seamedInput("claude", [], acl, { artifactParent: root })));
+    assert.deepEqual(acl.stepsUnder(outcome.lease.root), [
+      ["protectCreatedArtifactDirectory", outcome.lease.root],
+      ["protectCreatedArtifactFile", join(outcome.lease.root, "native-mcp-bootstrap.json")],
+      ["protectCreatedArtifactFile", join(outcome.lease.root, "claude-mcp-config.json")],
+    ], "the sync proof sequence is unchanged");
+    const cleanup = await outcome.lease.cleanup();
+    assert.deepEqual(normalizeCleanup(cleanup, outcome.lease.root), {
+      removed: ["<root>", "<root>/claude-mcp-config.json", "<root>/native-mcp-bootstrap.json"].sort(), absent: [], preserved: [],
+    });
+    assert.equal(existsSync(outcome.lease.root), false);
+  }, 0o700, undefined);
+});
+
+/**
+ * #1055 review: make one SYNC synthetic policy refuse the Nth call of one
+ * artifact member (the startup catalog is the second file of a Codex
+ * continuity staging), so the awaited lane's Nth-call refusal can be compared
+ * against the unchanged sync lane.
+ */
+function refuseNthArtifactCall(
+  policy: SyntheticWindowsPolicy,
+  method: "createPrivateFile" | "protectCreatedArtifactFile",
+  nth: number,
+): void {
+  let count = 0;
+  const refuse = (): never => {
+    throw new Error(`synthetic Windows policy refused the ${nth}th ${method} call by injection`);
+  };
+  if (method === "createPrivateFile") {
+    const create = policy.createPrivateArtifactDirectory.bind(policy);
+    policy.createPrivateArtifactDirectory = ((prefix: string) => {
+      const receipt = create(prefix);
+      const createFile = receipt.createPrivateFile.bind(receipt);
+      receipt.createPrivateFile = ((name: string): number => {
+        count += 1;
+        if (count === nth) refuse();
+        return createFile(name);
+      }) as typeof receipt.createPrivateFile;
+      return receipt;
+    }) as typeof policy.createPrivateArtifactDirectory;
+  } else {
+    const protect = policy.protectCreatedArtifactFile.bind(policy);
+    policy.protectCreatedArtifactFile = ((path: string, expected: ArtifactIdentity): void => {
+      count += 1;
+      if (count === nth) refuse();
+      protect(path, expected);
+    }) as typeof policy.protectCreatedArtifactFile;
+  }
+}
+
+test("#1055 review: stageStartupCatalogAsync stages through the awaited lane, keeps the loop running, and matches the sync step sequence", { skip: WINDOWS_ASYNC_SKIP }, async () => {
+  const catalogName = "native-mcp-startup-catalog.json";
+  await fixture(async (root) => {
+    // The sync lane reference: same scenario, sync-only policy.
+    const syncAcl = syntheticWindowsPolicy("catalog parity (sync)");
+    const syncLog: Array<[string, string]> = [];
+    recordSyncArtifactSteps(syncAcl, syncLog);
+    const sync = prepared(await prepareNativeMcpLaunch(seamedInput("codex", [], syncAcl, {
+      artifactParent: root,
+      bootstrap: codexContinuityBootstrap(),
+    })));
+    assert.equal(sync.lease.stageStartupCatalog!(STARTUP_TOOLS), "staged");
+    const syncSteps = syncLog.map((step) => normalizeArtifactStep(step, sync.lease.root));
+    await sync.lease.cleanup();
+
+    // The awaited lane: the catalog must run through the ASYNC members.
+    const asyncAcl = new AsyncSyntheticWindowsPolicy("catalog async lane", 200);
+    const async = prepared(await prepareNativeMcpLaunch(seamedInput("codex", [], asyncAcl, {
+      artifactParent: root,
+      bootstrap: codexContinuityBootstrap(),
+    })));
+    let ticks = 0;
+    const timer = setInterval(() => { ticks += 1; }, 10);
+    const status = await async.lease.stageStartupCatalogAsync!(STARTUP_TOOLS);
+    clearInterval(timer);
+    assert.equal(status, "staged");
+    assert.ok(ticks >= 5, `the 10 ms ticker kept firing during the two delayed catalog round trips (${ticks} ticks)`);
+    const catalogSteps = asyncAcl.asyncSteps.slice(4).map((step) => normalizeArtifactStep(step, async.lease.root));
+    assert.deepEqual(catalogSteps, [
+      `createPrivateFile <root>/${catalogName}`,
+      `protectCreatedArtifactFile <root>/${catalogName}`,
+    ], "the catalog's creation and proof ran through the awaited receipt members");
+    assert.deepEqual(asyncAcl.syncLaneCalls, [], "no sync receipt member ran for the catalog");
+    assert.deepEqual(
+      asyncAcl.asyncSteps.map((step) => normalizeArtifactStep(step, async.lease.root)),
+      syncSteps,
+      "the full staging sequence (bootstrap + catalog) is identical to the sync lane",
+    );
+    const cleanup = await async.lease.cleanup();
+    assert.ok(cleanup.removed.includes(join(async.lease.root, catalogName)), "cleanup removes the awaited-staged catalog");
+    assert.deepEqual(cleanup.preserved, []);
+  }, 0o700, undefined);
+});
+
+test("#1055 review: an async catalog staging refused at file create or file protect rolls back exactly the catalog, like the sync lane", { skip: WINDOWS_ASYNC_SKIP }, async () => {
+  await fixture(async (root) => {
+    for (const method of ["createPrivateFile", "protectCreatedArtifactFile"] as const) {
+      // The startup catalog is the second file of the Codex continuity staging.
+      const syncAcl = syntheticWindowsPolicy(`catalog refusal ${method} (sync)`);
+      refuseNthArtifactCall(syncAcl, method, 2);
+      const sync = prepared(await prepareNativeMcpLaunch(seamedInput("codex", [], syncAcl, {
+        artifactParent: root,
+        bootstrap: codexContinuityBootstrap(),
+      })));
+      const syncStatus = sync.lease.stageStartupCatalog!(STARTUP_TOOLS);
+      const syncEntries = readdirSync(sync.lease.root);
+      const syncCleanup = normalizeCleanup(await sync.lease.cleanup(), sync.lease.root);
+
+      const asyncAcl = new AsyncSyntheticWindowsPolicy(`catalog refusal ${method} (async)`, 150, undefined, { method: `${method}Async`, nth: 2 });
+      const async = prepared(await prepareNativeMcpLaunch(seamedInput("codex", [], asyncAcl, {
+        artifactParent: root,
+        bootstrap: codexContinuityBootstrap(),
+      })));
+      const asyncStatus = await async.lease.stageStartupCatalogAsync!(STARTUP_TOOLS);
+      const asyncEntries = readdirSync(async.lease.root);
+      const asyncCleanup = normalizeCleanup(await async.lease.cleanup(), async.lease.root);
+
+      assert.equal(asyncStatus, "failed", `${method}: the refused catalog stage reports failure on the awaited lane`);
+      assert.equal(syncStatus, asyncStatus, `${method}: both lanes report the same status`);
+      assert.deepEqual(asyncEntries, ["native-mcp-bootstrap.json"], `${method}: only the bootstrap survives`);
+      assert.deepEqual(asyncEntries, syncEntries, `${method}: the same leftovers on both lanes`);
+      assert.deepEqual(asyncCleanup, syncCleanup, `${method}: identical cleanup accounting`);
+    }
+  }, 0o700, undefined);
+});
+
+test("#1055 review: cleanup started during a pending async catalog stage takes the recorded catalog over, removing it exactly once", { skip: WINDOWS_ASYNC_SKIP }, async () => {
+  await fixture(async (root) => {
+    const acl = new AsyncSyntheticWindowsPolicy("catalog/cleanup overlap", 150);
+    const outcome = prepared(await prepareNativeMcpLaunch(seamedInput("codex", [], acl, {
+      artifactParent: root,
+      bootstrap: codexContinuityBootstrap(),
+    })));
+    const catalogPath = join(outcome.lease.root, "native-mcp-startup-catalog.json");
+    const stage = outcome.lease.stageStartupCatalogAsync!(STARTUP_TOOLS);
+    const cleanupPromise = outcome.lease.cleanup();
+    const status = await stage;
+    const cleanup = await cleanupPromise;
+    assert.equal(status, "failed", "a cleanup that started mid-stage prevents a staged result");
+    assert.deepEqual(acl.removals, ["native-mcp-startup-catalog.json", "native-mcp-bootstrap.json", "<root>"],
+      "each object was removed exactly once, the overlapped catalog included");
+    assert.ok(cleanup.removed.includes(catalogPath), "cleanup removed the recorded overlapped catalog");
+    assert.deepEqual(cleanup.preserved, []);
+    assert.equal(existsSync(outcome.lease.root), false);
+  }, 0o700, undefined);
+});
+
+test("#1055 review: a withdrawal during a pending async catalog stage prevents a staged result and rolls the catalog back once", { skip: WINDOWS_ASYNC_SKIP }, async () => {
+  await fixture(async (root) => {
+    const acl = new AsyncSyntheticWindowsPolicy("catalog/withdrawal overlap", 150);
+    const outcome = prepared(await prepareNativeMcpLaunch(seamedInput("codex", [], acl, {
+      artifactParent: root,
+      bootstrap: codexContinuityBootstrap(),
+    })));
+    const catalogPath = join(outcome.lease.root, "native-mcp-startup-catalog.json");
+    const stage = outcome.lease.stageStartupCatalogAsync!(STARTUP_TOOLS);
+    const withdrawn = outcome.lease.withdrawStartupCatalog!();
+    const status = await stage;
+    assert.equal(withdrawn, true, "nothing was staged yet when the lane was revoked");
+    assert.equal(status, "failed", "the withdrawal prevented a staged result");
+    assert.equal(existsSync(catalogPath), false, "the pending catalog was rolled back through the awaited discard");
+    assert.deepEqual(acl.removals, ["native-mcp-startup-catalog.json"], "the awaited discard removed it exactly once");
+    const cleanup = await outcome.lease.cleanup();
+    assert.ok(cleanup.removed.includes(catalogPath), "the rollback is reported as removed by cleanup");
+    assert.deepEqual(cleanup.preserved, []);
+    assert.equal(outcome.lease.withdrawStartupCatalog!(), true, "a later withdrawal is idempotent");
+  }, 0o700, undefined);
+});
+
+test("#1055 review: a created-but-unverified root or child is preserved and reported identically on both lanes", { skip: WINDOWS_ASYNC_SKIP }, async () => {
+  await fixture(async (root) => {
+    for (const point of ["root-create-unverified", "file-create-unverified"] as const) {
+      const expected = point === "root-create-unverified"
+        ? ["<root>"]
+        : ["<root>", "<root>/native-mcp-bootstrap.json"];
+      const preserved: string[][] = [];
+      for (const lane of ["sync", "async"] as const) {
+        const before = new Set(readdirSync(root));
+        const acl = lane === "sync"
+          ? new SyntheticWindowsPolicy(`unverified ${point} (sync)`, point)
+          : new AsyncSyntheticWindowsPolicy(`unverified ${point} (async)`, 150, point);
+        const outcome = await prepareNativeMcpLaunch(seamedInput("claude", [], acl, { artifactParent: root }));
+        const added = readdirSync(root).filter((name) => name.startsWith(NATIVE_MCP_ARTIFACT_ROOT_PREFIX) && !before.has(name));
+        unavailable(outcome, "artifact-staging-failed");
+        if (outcome.mcp !== "unavailable") throw new Error("unreachable");
+        assert.ok(outcome.rollback !== undefined, `${point} ${lane}: the created object is reported, not hidden`);
+        assert.equal(added.length, 1, `${point} ${lane}: the created root is kept on disk`);
+        const stagedRoot = join(root, added[0]!);
+        const preservedNow = normalizeCleanup(outcome.rollback, stagedRoot);
+        assert.deepEqual([...preservedNow.preserved], expected,
+          `${point} ${lane}: the created object is reported as preserved`);
+        assert.equal(existsSync(stagedRoot), true, `${point} ${lane}: nothing was removed by pathname`);
+        if (point === "file-create-unverified") {
+          assert.equal(readFileSync(join(stagedRoot, "native-mcp-bootstrap.json"), "utf8"), "", `${point} ${lane}: the child is left exactly as created`);
+        }
+        preserved.push([...preservedNow.preserved]);
+        // The kept tree lives under this case's root and goes with its teardown.
+      }
+      assert.deepEqual(preserved[1], preserved[0], `${point}: both lanes report the identical rollback`);
+    }
+  }, 0o700, undefined);
+});
+
+test("#1055: the launcher awaits the startup catalog's async stager before it returns the descriptor and never calls the sync stager", async () => {
+  // Only the order is asserted here; the stager itself is the real lease's
+  // (covered above). The synthetic policy keeps the DACL out of the case.
+  const acl = syntheticWindowsPolicy("owned Codex startup catalog staging order");
+  await fixture(async (root, bin) => {
+    const codexCommand = await fakeExecutable(join(bin, "codex"));
+    const workspace = join(root, "workspace");
+    await mkdir(workspace);
+    const before = artifactRootCount();
+    const config = configWith({ op: { adapter: "codex-cli", command: codexCommand, args: [], review: {} } });
+    const calls: string[] = [];
+    let stagedTools: unknown;
+    let releaseStage!: () => void;
+    const stageGate = new Promise<void>((resolve) => { releaseStage = resolve; });
+    const launcher = createNativeCliLauncher(config, {
+      platform: PLATFORM,
+      ownedCodexBackend: true,
+      nativeMcpPreparation: async (request: NativeMcpLaunchPreparationInput) => {
+        const real = await prepareNativeMcpLaunch({
+          ...request,
+          ...(WINDOWS ? { artifactParent: windowsDefaultParent!, hostEnvironment: WINDOWS_HOST_ENVIRONMENT, permissions: acl } : {}),
+        });
+        if (real.mcp !== "prepared") return real;
+        return {
+          ...real,
+          lease: {
+            ...real.lease,
+            stageStartupCatalog: () => {
+              calls.push("sync");
+              return "staged" as const;
+            },
+            stageStartupCatalogAsync: async (tools) => {
+              calls.push("async-started");
+              stagedTools = tools;
+              await stageGate;
+              calls.push("async-settled");
+              return "staged" as const;
+            },
+          },
+        };
+      },
+    });
+    let resolved = false;
+    const pending = launcher("codex", {
+      workspace,
+      env: { PATH: bin },
+      targetId: "external:op",
+      nativeMcp: { bootstrap: codexContinuityBootstrap(), serverName: HOST_SERVER_NAME, startupCatalog: { baseline: STARTUP_TOOLS } },
+    }).then((descriptor) => {
+      resolved = true;
+      return descriptor;
+    });
+    for (let attempt = 0; attempt < 2000 && !calls.includes("async-started"); attempt += 1) {
+      await new Promise((resolve) => { setTimeout(resolve, 5); });
+    }
+    assert.deepEqual(calls, ["async-started"], "the launcher reached the awaited stager");
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    assert.equal(resolved, false, "the descriptor is not returned while the stager is pending");
+    releaseStage();
+    const descriptor = await pending;
+    const mcp = prepared(descriptor.nativeMcp);
+    try {
+      assert.deepEqual(calls, ["async-started", "async-settled"], "the sync stager is never called");
+      assert.deepEqual(stagedTools, STARTUP_TOOLS);
+    } finally {
+      await mcp.lease.cleanup();
+    }
+    assert.equal(artifactRootCount(), before);
+  }, 0o700, acl);
 });

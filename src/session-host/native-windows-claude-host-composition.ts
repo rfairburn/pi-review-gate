@@ -30,9 +30,12 @@
  *   with it blank). No provider, credential, hook, bootstrap, or route marker
  *   value reaches it; a host environment carrying the native hook bootstrap
  *   marker, or a missing or malformed value, yields no environment.
- * - **Target trust.** {@linkcode proveWindowsClaudeTargetTrust} is the caller's
- *   prior verification the version probe relies on (it re-proves no ownership
- *   or ACL itself): with the existing trusted DACL helper policy only, the exact
+ * - **Target trust.** {@linkcode proveWindowsClaudeTargetTrust} (and its
+ *   awaited form {@linkcode proveWindowsClaudeTargetTrustAsync}, Refs #1055,
+ *   which runs the identical checks with only the helper round trip awaited)
+ *   is the caller's prior verification the version probe relies on (it
+ *   re-proves no ownership or ACL itself): with the existing trusted DACL
+ *   helper policy only, the exact
  *   canonical `claude.exe` must be a real regular file (never a link or
  *   junction) that no untrusted principal can modify, replace, or re-permission,
  *   and must still be that same object afterwards. Admission no longer walks the
@@ -183,6 +186,48 @@ export function proveWindowsClaudeTargetTrust(
     const before = observe(file);
     if (before.isSymbolicLink() || !before.isFile()) return false;
     fileProof.call(permissions, file);
+    const after = observe(file);
+    if (after.isSymbolicLink() || !after.isFile() || !sameObject(before, after)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * #1055: the awaited form of {@linkcode proveWindowsClaudeTargetTrust} for
+ * launch preparation that must keep the host event loop running while the
+ * DACL helper works. It runs the SAME pathname admission, the same before and
+ * after same-object observations, and the same fixed refusals as the sync
+ * proof; only the helper round trip differs: `assertProtectedExecutableAsync`
+ * is awaited when the policy offers it, and the sync member is called when it
+ * does not. A policy with neither member proves nothing, exactly as the sync
+ * proof's missing-member refusal. Never throws and the returned promise never
+ * rejects: admission, shape, a refused or rejected proof, a changed object,
+ * or a missing member all resolve to `false`, and no diagnostic ever leaves
+ * this function.
+ */
+export async function proveWindowsClaudeTargetTrustAsync(
+  file: string,
+  options: {
+    readonly permissions?: PeerStatePermissionPolicy;
+    readonly lstat?: WindowsClaudeTrustLstat;
+  } = {},
+): Promise<boolean> {
+  try {
+    // Pathname admission only, exactly as the sync proof: a normalized
+    // drive-absolute direct `.exe`. This reads no directory and proves
+    // nothing about one.
+    if (windowsClaudeTargetAncestors(file) === null) return false;
+    const permissions = options.permissions ?? createPeerStatePermissionPolicy({ platform: "win32" });
+    const observe = options.lstat ?? ((path: string): BigIntStats => lstatSync(path, { bigint: true }));
+    const asyncFileProof = permissions.assertProtectedExecutableAsync;
+    const syncFileProof = permissions.assertProtectedExecutable;
+    if (typeof asyncFileProof !== "function" && typeof syncFileProof !== "function") return false;
+    const before = observe(file);
+    if (before.isSymbolicLink() || !before.isFile()) return false;
+    if (typeof asyncFileProof === "function") await asyncFileProof.call(permissions, file);
+    else (syncFileProof as (path: string) => void).call(permissions, file);
     const after = observe(file);
     if (after.isSymbolicLink() || !after.isFile() || !sameObject(before, after)) return false;
     return true;

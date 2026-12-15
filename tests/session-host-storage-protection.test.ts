@@ -50,11 +50,21 @@ import {
 	repairPeerStorageProtection,
 	type PeerStorageRepairReport,
 } from "../src/session-host/network/peer-storage-remediation";
-import { createSessionHostStateDirectory, ensureHostStateDir } from "../src/session-host/roster-store";
+import { createSessionHostStateDirectory, createSessionHostStateDirectoryAsync, ensureHostStateDir } from "../src/session-host/roster-store";
 
 const creator = require(path.join(process.cwd(), "scripts", "session-host-state-directory.cjs")) as {
 	createPrivateStateDirectory: (target: string, probe?: Record<string, unknown>) => { outcome: string; reason?: string };
-	stateDirectoryInternals: { WINDOWS_CREATE_SCRIPT: string };
+	createPrivateStateDirectoryAsync: (target: string, probe?: Record<string, unknown>) => Promise<{ outcome: string; reason?: string }>;
+	stateDirectoryInternals: {
+		WINDOWS_CREATE_SCRIPT: string;
+		spawnHelperAsync: (file: string, args: readonly string[], options: {
+			input: string;
+			timeoutMs: number;
+			maxBufferBytes: number;
+			cwd: string;
+			env: NodeJS.ProcessEnv;
+		}) => Promise<{ status: number | null; stdout: string }>;
+	};
 };
 const generations = require(path.join(process.cwd(), "scripts", "managed-generations.cjs")) as {
 	holdAgentDirectory: (agentDir: string) => { release(): void } | undefined;
@@ -271,6 +281,146 @@ test("earliest creators: roster, shortcut, and launcher coordination create priv
 	again?.release();
 	assert.equal(modeOf(existing.stateDir), 0o755, "pre-existing storage is never altered automatically");
 	assert.deepEqual(createSessionHostStateDirectory(existing.stateDir), { outcome: "existing" });
+});
+
+test("earliest creator (async): the compiled async wrapper reaches the shared creator with the same outcomes", { skip: POSIX_SKIP }, async (t) => {
+	const loaded = agentFixture(t);
+	assert.deepEqual(await createSessionHostStateDirectoryAsync(loaded.stateDir), { outcome: "created-protected" });
+	assert.equal(modeOf(loaded.stateDir), 0o700);
+	// The synchronous creator agrees with what the asynchronous one made.
+	assert.deepEqual(createSessionHostStateDirectory(loaded.stateDir), { outcome: "existing" });
+
+	const existing = agentFixture(t);
+	mkdirSync(existing.stateDir);
+	chmodSync(existing.stateDir, 0o755);
+	assert.deepEqual(await createSessionHostStateDirectoryAsync(existing.stateDir), { outcome: "existing" });
+	assert.equal(modeOf(existing.stateDir), 0o755, "the asynchronous creator never modifies an existing object either");
+
+	// A missing parent is the same refusal from both creators (mkdir's ENOENT
+	// maps to unsafe-object), and neither creates anything.
+	const missing = agentFixture(t);
+	const missingTarget = path.join(missing.agentDir, "missing", "session-host");
+	const missingAsync = await createSessionHostStateDirectoryAsync(missingTarget);
+	assert.deepEqual(missingAsync, { outcome: "failed", reason: "unsafe-object" });
+	assert.deepEqual(missingAsync, createSessionHostStateDirectory(missingTarget));
+	assert.throws(() => lstatSync(path.join(missing.agentDir, "missing")));
+	assert.deepEqual(await createSessionHostStateDirectoryAsync("relative/session-host"), { outcome: "failed", reason: "unsafe-object" });
+	assert.deepEqual(createSessionHostStateDirectory("relative/session-host"), { outcome: "failed", reason: "unsafe-object" });
+});
+
+// --------------------------------------------- async creator parity (Refs #1055)
+
+/** One recorded helper run: the exact spawn the creator issued, sync or async. */
+interface RecordedRun {
+	readonly file: string;
+	readonly args: readonly string[];
+	readonly options: Record<string, unknown>;
+}
+
+function winFixtures(t: { after: (fn: () => void) => void }) {
+	const powershell = () => "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+	const record = (file: string, args: readonly string[], options: Record<string, unknown>): RecordedRun =>
+		({ file, args, options });
+	return { win: "C:\\Users\\someone\\.pi\\agent\\session-host", base: root(t), powershell, record };
+}
+
+test("async creator (Windows fixtures): every helper answer maps exactly like the synchronous creator", async (t) => {
+	const { win, base, powershell, record } = winFixtures(t);
+	const cases: { name: string; answer: { status: number | null; stdout: string }; expected: { outcome: string; reason?: string } }[] = [
+		{ name: "created-protected", answer: { status: 0, stdout: "{\"v\":1,\"outcome\":\"created-protected\"}" }, expected: { outcome: "created-protected" } },
+		{ name: "existing", answer: { status: 0, stdout: "{\"v\":1,\"outcome\":\"existing\"}" }, expected: { outcome: "existing" } },
+		{ name: "created-unverified", answer: { status: 0, stdout: "{\"v\":1,\"outcome\":\"created-unverified\"}" }, expected: { outcome: "created-unverified", reason: "unsafe-permissions" } },
+		{ name: "helper exit 3", answer: { status: 3, stdout: "" }, expected: { outcome: "failed", reason: "protection-unsupported" } },
+		{ name: "foreign protocol version", answer: { status: 0, stdout: "{\"v\":2,\"outcome\":\"created-protected\"}" }, expected: { outcome: "failed", reason: "protection-unsupported" } },
+		{ name: "unparsable stdout", answer: { status: 0, stdout: "not json" }, expected: { outcome: "failed", reason: "protection-unsupported" } },
+		{ name: "timeout (killed child)", answer: { status: null, stdout: "" }, expected: { outcome: "failed", reason: "protection-unsupported" } },
+		{ name: "oversized stdout", answer: { status: 0, stdout: "x".repeat(16 * 1024 + 1) }, expected: { outcome: "failed", reason: "protection-unsupported" } },
+	];
+	for (const entry of cases) {
+		const syncRuns: RecordedRun[] = [];
+		const asyncRuns: RecordedRun[] = [];
+		const sync = creator.createPrivateStateDirectory(win, {
+			platform: "win32",
+			resolvePowerShell: powershell,
+			spawn: (file: string, args: readonly string[], options: Record<string, unknown>) => {
+				syncRuns.push(record(file, args, options));
+				return entry.answer;
+			},
+		});
+		const asyncRun = await creator.createPrivateStateDirectoryAsync(win, {
+			platform: "win32",
+			resolvePowerShell: powershell,
+			spawnAsync: async (file: string, args: readonly string[], options: Record<string, unknown>) => {
+				asyncRuns.push(record(file, args, options));
+				return entry.answer;
+			},
+		});
+		assert.deepEqual(asyncRun, sync, `${entry.name}: the asynchronous outcome equals the synchronous one`);
+		assert.deepEqual(asyncRun, entry.expected, entry.name);
+		assert.equal(syncRuns.length, 1, entry.name);
+		assert.equal(asyncRuns.length, 1, entry.name);
+		const [one, two] = [syncRuns[0]!, asyncRuns[0]!];
+		assert.equal(one.file, two.file, `${entry.name}: same fixed executable`);
+		assert.deepEqual(one.args, two.args, `${entry.name}: same fixed script and argv`);
+		assert.deepEqual(one.options, two.options, `${entry.name}: same stdin request, cwd, env, timeout, and output bound`);
+		assert.equal(two.options.timeoutMs, 15000, "the same 15 s helper timeout");
+		assert.equal(two.options.maxBufferBytes, 16 * 1024, "the same 16 KiB stdout bound");
+		assert.ok(/^[\x20-\x7e]*$/u.test(String(two.options.input)), "stdin is pure ASCII JSON");
+		assert.ok(!one.args.join(" ").includes("session-host"), "the path never reaches argv");
+	}
+	// No PowerShell, no executable, both creators: identical refusal.
+	assert.deepEqual(creator.createPrivateStateDirectory(win, { platform: "win32", resolvePowerShell: () => null }),
+		await creator.createPrivateStateDirectoryAsync(win, { platform: "win32", resolvePowerShell: () => null }));
+	// A helper that reports nothing while an object appeared at the target: both
+	// creators report the same unverified answer and claim no protection.
+	const syncTarget = path.join(base, "appeared-mid-run-sync");
+	const asyncTarget = path.join(base, "appeared-mid-run-async");
+	const silentAppear = (target: string) => (file: string, args: readonly string[], options: Record<string, unknown>) => {
+		record(file, args, options);
+		mkdirSync(target, { mode: 0o700 });
+		return { status: null, stdout: "" };
+	};
+	const syncSilent = creator.createPrivateStateDirectory(syncTarget, { platform: "win32", resolvePowerShell: powershell, spawn: silentAppear(syncTarget) });
+	const asyncSilent = await creator.createPrivateStateDirectoryAsync(asyncTarget, {
+		platform: "win32",
+		resolvePowerShell: powershell,
+		spawnAsync: async (file: string, args: readonly string[], options: Record<string, unknown>) => silentAppear(asyncTarget)(file, args, options),
+	});
+	assert.deepEqual(asyncSilent, syncSilent);
+	assert.deepEqual(asyncSilent, { outcome: "created-unverified", reason: "protection-unsupported" });
+	assert.deepEqual(await creator.createPrivateStateDirectoryAsync(asyncTarget, { platform: "win32", resolvePowerShell: powershell, spawnAsync: async () => { throw new Error("must not run"); } }),
+		{ outcome: "existing" }, "the object the abandoned run left behind is `existing` to a later call, never adopted");
+});
+
+test("async creator (Windows fixtures): the real async run kills a timed-out child, bounds oversized output, and settles once", async () => {
+	const run = creator.stateDirectoryInternals.spawnHelperAsync;
+	const node = process.execPath;
+	const baseOptions = { input: "{}", cwd: process.cwd(), env: { ...process.env } };
+	const within = <T>(run: Promise<T>, what: string): Promise<T> => new Promise<T>((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error(`the ${what} did not kill the child`)), 10_000);
+		timer.unref();
+		run.then(resolve, reject).finally(() => clearTimeout(timer));
+	});
+	// A child that answers and exits: the run reports its status and stdout.
+	const answered = await run(node, ["-e", "process.stdout.write('hi')"], { ...baseOptions, timeoutMs: 10_000, maxBufferBytes: 16 * 1024 });
+	assert.deepEqual(answered, { status: 0, stdout: "hi" });
+	// A child that ignores its stdin and never exits: only the timeout can end
+	// this run, and ending it means the child was killed and the run failed.
+	const timedOut = await within(
+		run(node, ["-e", "setTimeout(() => {}, 300_000)"], { ...baseOptions, timeoutMs: 100, maxBufferBytes: 16 * 1024 }),
+		"timeout",
+	);
+	assert.deepEqual(timedOut, { status: null, stdout: "" });
+	// A child that overruns the stdout bound and then lives forever: only the
+	// bound can end this run, and ending it means the child was killed.
+	const flooded = await within(
+		run(node, ["-e", "process.stdout.write(Buffer.alloc(16 * 1024 + 64, 104)); setTimeout(() => {}, 300_000)"], { ...baseOptions, timeoutMs: 10_000, maxBufferBytes: 16 * 1024 }),
+		"output bound",
+	);
+	assert.deepEqual(flooded, { status: null, stdout: "" });
+	// A child the OS refuses to start settles as a failure, not a hang.
+	const missing = await run(process.execPath + "-definitely-not-here", [], { ...baseOptions, timeoutMs: 5_000, maxBufferBytes: 16 * 1024 });
+	assert.deepEqual(missing, { status: null, stdout: "" });
 });
 
 test("Network base creation is private at creation even under a broadly writable agent directory", { skip: POSIX_SKIP }, (t) => {

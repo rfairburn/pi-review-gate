@@ -19,7 +19,7 @@ import {
   readNativeClaudeAttachSeed,
   writeNativeClaudeAttachRoute,
 } from "../src/session-host/native-claude-attach-routing-store";
-import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
+import type { PeerStatePermissionPolicy, WindowsPrivateArtifactIdentity } from "../src/session-host/network/peer-state-permission-policy";
 import { inspectPeerStateAcl, verifyPrivateAclEvidence } from "../src/session-host/network/peer-state-windows-permissions";
 import {
   native,
@@ -47,18 +47,22 @@ test("real Windows: a seed whose final name loses its private DACL is never retu
   // staging name) is broadened immediately before its first private proof.
   let finalChecks = 0;
   let finalPath: string | undefined;
+  const observeFinalFile = (path: string, expected: WindowsPrivateArtifactIdentity): void => {
+    if (path.endsWith(".seed.json")) {
+      finalChecks += 1;
+      if (finalPath === undefined) {
+        finalPath = path;
+        broaden(path, "(R)");
+      }
+    }
+    real.assertPrivateArtifactFile!(path, expected);
+  };
+  // #1055: the store awaits the async member when the policy offers it, so
+  // this observer covers both forms and fires on whichever the store uses.
   const policy: PeerStatePermissionPolicy = {
     ...real,
-    assertPrivateArtifactFile: (path, expected) => {
-      if (path.endsWith(".seed.json")) {
-        finalChecks += 1;
-        if (finalPath === undefined) {
-          finalPath = path;
-          broaden(path, "(R)");
-        }
-      }
-      real.assertPrivateArtifactFile!(path, expected);
-    },
+    assertPrivateArtifactFile: observeFinalFile,
+    assertPrivateArtifactFileAsync: async (path, expected) => { observeFinalFile(path, expected); },
   };
   const created = await createNativeClaudeAttachSeed(stateRoot, {}, storage(policy));
   assert.deepEqual(created, { status: "failed", reason: "publication-failed" }, "no seed is returned");
@@ -93,15 +97,19 @@ test("real Windows: a store directory loosened across its private proof stops th
   // publication must stop before any staging entry is created under a directory
   // another principal can now write into.
   let broadened = false;
+  const observeDirectory = (path: string, expected: WindowsPrivateArtifactIdentity): void => {
+    real.assertPrivateArtifactDirectory!(path, expected);
+    if (path === directory && !broadened) {
+      broaden(directory, "(OI)(CI)(R)");
+      broadened = true;
+    }
+  };
+  // #1055: both forms carry the observer; the store's awaited directory proof
+  // is the one that runs first, and its verdict may not be accepted.
   const policy: PeerStatePermissionPolicy = {
     ...real,
-    assertPrivateArtifactDirectory: (path, expected) => {
-      real.assertPrivateArtifactDirectory!(path, expected);
-      if (path === directory && !broadened) {
-        broaden(directory, "(OI)(CI)(R)");
-        broadened = true;
-      }
-    },
+    assertPrivateArtifactDirectory: observeDirectory,
+    assertPrivateArtifactDirectoryAsync: async (path, expected) => { observeDirectory(path, expected); },
   };
   let stagingAttempted = false;
   const refused = await writeNativeClaudeAttachRoute(stateRoot, seed, nextGeneration(), {

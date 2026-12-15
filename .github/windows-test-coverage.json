@@ -1583,6 +1583,20 @@
       "reason": "Portable injected relay tests verify Windows-marked admission, shared deadline, no inline fallback, and caller cancellation without live providers.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
+    "tests/session-host-native-claude-attach-routing-store-async-proofs-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "Native NTFS route-store shard: the seed and route paths await the real Windows permission policy's artifact proofs with the same outcomes, proof sequence, and fixed refusals as the sync members, keep the host event loop running, and hold the directory handle open across each awaited proof without a live provider. A missing verified fixture parent fails instead of skipping.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "real Windows: awaited artifact proofs publish, read, and rearm with the sync form's outcomes and proof sequence",
+        "real Windows: the awaited proofs keep the host event loop running during the helper round trips",
+        "real Windows: the store's own directory handle is open across the awaited proof and closed after success and after refusal",
+        "real Windows: one unrelated entry change during an awaited directory proof is proven again, not refused",
+        "real Windows: the awaited directory proof names the identity its open handle reported",
+        "real Windows: a refusal or a mid-proof change during an awaited proof refuses exactly as with the sync member",
+        "real Windows: records published through sync members read back through awaited members unchanged"
+      ]
+    },
     "tests/session-host-native-claude-attach-routing-store-dacl-fences-windows-native.test.ts": {
       "triage": "a",
       "reason": "Native NTFS route-store shard: final-name, store-directory, and post-publication DACL, representation, and junction fences fail closed under the real Windows permission policy without a live provider. A missing verified fixture parent fails instead of skipping.",
@@ -2157,6 +2171,10 @@
       "nativeCases": [
         "a real Windows named-pipe broker holds and answers one review request"
       ]
+    },
+    "tests/session-host-native-review-lane-async-prep.test.ts": {
+      "triage": "b",
+      "reason": "The Windows per-launch checkpoint route is exercised through an injected asynchronous state-directory creator (no PowerShell); the Windows-only namespace fallback assertions run inside win32 runtime branches, and the file is not invoked by a Windows job."
     },
     "tests/session-host-native-review-lane-owner.test.ts": {
       "triage": "b",

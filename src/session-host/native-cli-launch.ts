@@ -57,7 +57,7 @@ import {
 import {
   WINDOWS_CLAUDE_CALLBACK_PLATFORM,
   createWindowsClaudeVersionRunnerForHost,
-  proveWindowsClaudeTargetTrust,
+  proveWindowsClaudeTargetTrustAsync,
 } from "./native-windows-claude-host-composition";
 import {
   probeWindowsClaudeInboxCompatibility,
@@ -835,10 +835,12 @@ export interface NativeCliLauncherOptions {
   /**
    * Test seam for the Windows Claude target trust proof, consulted only for an
    * otherwise eligible Windows probe; production callers pass nothing and get
-   * {@linkcode proveWindowsClaudeTargetTrust} over the existing trusted DACL
-   * helper policy. `false` (or a throw) declines callbacks before any runner.
+   * {@linkcode proveWindowsClaudeTargetTrustAsync} over the existing trusted
+   * DACL helper policy, awaited so the helper round trip does not stall the
+   * host event loop. Sync proof functions stay accepted; `false`, a rejected
+   * promise, or a throw declines callbacks before any runner, exactly alike.
    */
-  windowsClaudeTargetTrust?: (file: string) => boolean;
+  windowsClaudeTargetTrust?: (file: string) => boolean | Promise<boolean>;
   /**
    * Test seams for the owner-supplied hook and MCP relay preparation, so a test
    * can hand this launcher controlled prepared leases on a host whose real
@@ -1123,7 +1125,8 @@ function carriedWindowsClaudeAttachSeedPath(
  * spawning it directly — is declined before anything runs; the file and every
  * ancestor must pass `targetTrust` (the caller's prior verification the probe
  * relies on: production proves them replacement-protected against untrusted
- * principals with the existing DACL helper); and the probe's own admission
+ * principals with the existing DACL helper, awaiting the helper round trip
+ * when the policy offers the async proof); and the probe's own admission
  * refuses anything but a drive-absolute direct `.exe` before its runner. A
  * `verified` result carries only the version. The runner comes from `runnerFactory` (production: the reviewed
  * exact-image runner over the trusted System32 PowerShell; a factory that
@@ -1138,7 +1141,7 @@ export async function composeWindowsClaudeInboxCompatibility(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly runnerFactory: () => WindowsExactImageVersionRunner | undefined;
   /** The caller's prior target verification (production: the DACL trust proof). */
-  readonly targetTrust: (file: string) => boolean;
+  readonly targetTrust: (file: string) => boolean | Promise<boolean>;
   readonly probe?: WindowsClaudeVersionProbe;
   /** Test seam only: the file's verification-time fingerprint reader. */
   readonly identity?: WindowsExecutableIdentityReader;
@@ -1151,7 +1154,7 @@ export async function composeWindowsClaudeInboxCompatibility(input: {
   // principal. An unprovable target is declined before any runner exists.
   let trusted = false;
   try {
-    trusted = input.targetTrust(input.file) === true;
+    trusted = (await input.targetTrust(input.file)) === true;
   } catch {
     trusted = false;
   }
@@ -2871,7 +2874,8 @@ export function createNativeCliLauncher(
   if (options.windowsClaudeTargetTrust !== undefined && typeof options.windowsClaudeTargetTrust !== "function") {
     throw refuse("the Windows Claude target trust launcher option must be a function or absent");
   }
-  const windowsClaudeTargetTrust = options.windowsClaudeTargetTrust ?? ((file: string): boolean => proveWindowsClaudeTargetTrust(file));
+  const windowsClaudeTargetTrust = options.windowsClaudeTargetTrust
+    ?? ((file: string): Promise<boolean> => proveWindowsClaudeTargetTrustAsync(file));
   if (options.nativeHookPreparation !== undefined && typeof options.nativeHookPreparation !== "function") {
     throw refuse("the native hook preparation launcher option must be a function or absent");
   }
@@ -4451,16 +4455,24 @@ export function createNativeCliLauncher(
       // a relay prepared on the owned backend that offers the stager (a Codex
       // continuity lease). Delivery metadata rides only on THIS launch's verified
       // receipt; a staging refusal or failure leaves the launch unchanged.
+      // #1055: the awaited stager is preferred, so a Windows host keeps its
+      // event loop running across the create and protect helper round trips.
+      // The descriptor is not returned, so nothing is spawned, until it has
+      // settled. The sync member stays only for a lease without it.
+      const stageCatalogAsync = preparedMcp?.lease.stageStartupCatalogAsync;
+      const stageCatalog = preparedMcp?.lease.stageStartupCatalog;
       if (mcpStartupCatalog !== undefined && preparedMcp !== undefined && preparedMcp.backend === "codex"
         && preparedMcp.placement === "codex-owned-backend" && ownedCodex !== undefined
-        && typeof preparedMcp.lease.stageStartupCatalog === "function") {
+        && (typeof stageCatalogAsync === "function" || typeof stageCatalog === "function")) {
         // The same floor-checked reader the owner applies to this receipt.
         const delivery = readCodexCallbackCompatibilityVersion({ codexCallbackCompatibility }) !== undefined
           ? mcpStartupCatalog.delivery : undefined;
+        const tools = delivery === undefined
+          ? mcpStartupCatalog.baseline
+          : [...mcpStartupCatalog.baseline, ...delivery];
         try {
-          preparedMcp.lease.stageStartupCatalog(delivery === undefined
-            ? mcpStartupCatalog.baseline
-            : [...mcpStartupCatalog.baseline, ...delivery]);
+          if (typeof stageCatalogAsync === "function") await stageCatalogAsync.call(preparedMcp.lease, tools);
+          else stageCatalog?.call(preparedMcp.lease, tools);
         } catch {
           // Optional metadata only: the launch proceeds without a startup catalog.
         }

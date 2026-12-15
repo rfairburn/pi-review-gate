@@ -437,6 +437,15 @@ export function renameFixtureDirectory(from: string, to: string): void {
   verifyFixtureDirectory(from, receipt);
   assertFixtureAbsent(to);
   renameSync(from, to);
+  finishFixtureDirectoryMove(from, to, owner, receipt);
+}
+
+function finishFixtureDirectoryMove(
+  from: string,
+  to: string,
+  owner: LiveOwnedRoot,
+  receipt: FixtureDirectoryIdentity,
+): void {
   verifyFixtureDirectory(to, receipt);
   for (const [path, identity] of [...owner.directories]) {
     if (path === from || path.startsWith(from + sep)) {
@@ -449,12 +458,55 @@ export function renameFixtureDirectory(from: string, to: string): void {
 }
 
 /**
+ * #1055 variant for swaps that race a pending route-store read. Because the
+ * read now awaits its directory proofs and holds the exact handle open across
+ * them, a rename of an ancestor can briefly find the path busy (EPERM) while
+ * a proof handle is still open. This retries only the rename itself, yielding
+ * to the event loop between attempts so the read can close its handles; every
+ * ownership verification and the receipt transfer are exactly those of
+ * {@link renameFixtureDirectory}, so a swap that never lands still leaves the
+ * root and its refusal retained.
+ */
+export async function renameFixtureDirectoryWhenMovable(
+  from: string,
+  to: string,
+  attempts = 1000,
+  delayMs = 2,
+): Promise<void> {
+  fixturePathsRequiringPreservation.add(from);
+  fixturePathsRequiringPreservation.add(to);
+  const owner = liveOwnerOf(from);
+  const receipt = owner?.directories.get(from);
+  assert.ok(owner !== undefined && receipt !== undefined && liveOwnerOf(to) === owner,
+    `${from} is not a receipted fixture directory movable to ${to} in the same owned root`);
+  verifyFixtureDirectory(from, receipt);
+  assertFixtureAbsent(to);
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameSync(from, to);
+      break;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "EPERM" || attempt >= attempts) throw error;
+      await new Promise((resolve) => { setTimeout(resolve, delayMs); });
+    }
+  }
+  finishFixtureDirectoryMove(from, to, owner, receipt);
+}
+
+/**
  * The production policy with exactly one staging-protection seam replaced (an
  * observer or a refusal) on the handle-bound artifact method; every other method,
- * including the other two artifact methods, stays the production verdict.
+ * including the other two artifact methods, stays the production verdict. #1055:
+ * the store awaits `protectCreatedArtifactFileAsync` when the policy offers it,
+ * so the seam covers both forms and takes effect whichever form the store
+ * exercises.
  */
 export function stagingSeamPolicy(protectCreatedArtifactFile: (path: string, expected: WindowsPrivateArtifactIdentity) => void): PeerStatePermissionPolicy {
-  return { ...production(), protectCreatedArtifactFile };
+  return {
+    ...production(),
+    protectCreatedArtifactFile,
+    protectCreatedArtifactFileAsync: async (path, expected) => { protectCreatedArtifactFile(path, expected); },
+  };
 }
 
 export function storage(policy: PeerStatePermissionPolicy): NativeClaudeAttachStorageOptions {

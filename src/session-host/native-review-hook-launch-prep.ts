@@ -555,10 +555,12 @@ export async function prepareNativeReviewHookLaunch(
   let namespace: OwnedArtifactNamespace | undefined;
   try {
     // The root is created private where the platform allows (best effort, never a
-    // permission proof); the observer lane keeps its own staging untouched. Only a
-    // real creation failure throws, before any plugin file exists, and the catch
+    // permission proof); the observer lane keeps its own staging untouched. On
+    // Windows the protected creation is awaited asynchronously (#1055) so this
+    // per-launch preparation never blocks the host's event loop. Only a real
+    // creation failure throws, before any plugin file exists, and the catch
     // below answers `unavailable`.
-    namespace = OwnedArtifactNamespace.create("prg-native-review-", true,
+    namespace = await OwnedArtifactNamespace.createAsync("prg-native-review-", true,
       input.backend === "claude" && input.platform !== "win32" ? input.claudeArtifactParent : undefined);
     const args = stageReviewPluginArtifacts(namespace, entrypoints, routeArgv);
     const staged = namespace;

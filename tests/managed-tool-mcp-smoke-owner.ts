@@ -130,6 +130,20 @@ function openEvidence(scratch: string, evidencePath: string): number {
   }
   const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
   try {
+    if (process.platform === "win32") {
+      // On Windows the exclusive open can follow a preexisting dangling link
+      // and create its target instead of refusing the link, so it cannot be
+      // the only refusal there. lstat does not follow links, so any entry
+      // already present at the target — a dangling symlink included — is
+      // refused here. This pre-check covers preexisting entries only; it is
+      // not atomic against concurrent changes, and the exclusive open below
+      // still guards the fresh-name path on every platform.
+      if (lstatSync(target, { throwIfNoEntry: false }) !== undefined) {
+        const existing = new Error("preexisting evidence entry") as NodeJS.ErrnoException;
+        existing.code = "EEXIST";
+        throw existing;
+      }
+    }
     return openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow, 0o600);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;

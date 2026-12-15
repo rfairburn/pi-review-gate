@@ -1413,6 +1413,36 @@ jobs:
           --test-name-pattern="^#875: the fresh raw guard refuses an ancestor retargeted during its final Git observations$"
           --test-name-pattern="^#875: the fresh raw guard refuses a \x60\x2egit\x60 file retargeted to other metadata during its final owner reload$"
           dist-test/tests/review-checkpoint-fresh-transition-classifier.test.js
+      # #833: the Claude reviewer stream case runs natively. A direct .mjs
+      # spawn fails there with EFTYPE, so the configured command is a real
+      # sibling .cmd shim that starts the host Node through a scoped
+      # environment variable, finds its script through %~dp0, and forwards
+      # the adapter's full prepended argv with %* over genuine stdin and
+      # stdout. The real adapter call still streams native activity, parses
+      # the usage, and keeps the final JSON and private tool output out of
+      # the activity. Exactly this title is declared for this file in
+      # .github/windows-test-coverage.json.
+      - name: Windows Claude reviewer stream through a real .cmd shim (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^Claude reviewer streams native activity without exposing its final JSON$"
+          dist-test/tests/claude-reviewer-stream.test.js
+      # #833: the run-as-binary auditor case runs natively. The .mjs
+      # auditor fixture cannot be exec'd as a binary on Windows, so the
+      # configured command is the host Node executable with the script
+      # path as the first shared argument before --shared; the auditor
+      # still appends --execution, the child receives the envelope on
+      # genuine stdin, and its own argv stays exactly the two flags with
+      # no prompt. Exactly this title is declared for this file in
+      # .github/windows-test-coverage.json; the file's other cases stay
+      # in the Linux full suite.
+      - name: Windows run-as-binary auditor envelope child through host Node (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^real fake external binary receives the envelope on stdin and no prompt in argv$"
+          dist-test/tests/tool-protection-runner.test.js
       - name: Controller conflicted mark-clean notification dedup (native)
         # The shared conflict fixture launches the host Node executor natively,
         # so a real capture, conflict materialization, mark-clean, and wake

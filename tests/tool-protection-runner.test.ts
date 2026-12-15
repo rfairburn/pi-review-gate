@@ -502,12 +502,18 @@ test("real fake external binary receives the envelope on stdin and no prompt in 
       "  process.stdout.write('{\"decision\":\"FAIL\",\"reason\":\"synthetic\"}\\n');",
       "});",
     ].join("\n"), "utf8");
-    await chmod(scriptPath, 0o755);
+    if (process.platform !== "win32") await chmod(scriptPath, 0o755);
+    // Windows cannot exec the .mjs as a binary (spawn EFTYPE), so the
+    // configured command is the host Node executable and the script path
+    // rides as the first shared argument before --shared; the auditor
+    // still appends the execution-role args, so the child's own argv
+    // stays exactly ["--shared", "--execution"].
+    const throughNode = process.platform === "win32";
     const config = configWith({
       binary: {
         adapter: "run-as-binary",
-        command: scriptPath,
-        args: ["--shared"],
+        command: throughNode ? process.execPath : scriptPath,
+        args: throughNode ? [scriptPath, "--shared"] : ["--shared"],
         execution: { protocol: "pi-review-executor-jsonl-v1", args: ["--execution"] },
       },
     });

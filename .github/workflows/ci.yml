@@ -469,6 +469,63 @@ jobs:
           dist-test/tests/session-host-network-peer-preferences-store.test.js
       - name: Launcher tests (helper pipeline + native .cmd cases)
         run: node --test dist-test/tests/launcher-cmd.test.js
+      # #833: the twenty-five persistent launcher contracts run natively
+      # through the genuine Windows launcher path. The compiled file executes
+      # the production Node helper exactly as the .cmd entry point hands it
+      # off (process.execPath plus scripts/pi-review-gate-launcher.cjs,
+      # shell-free) against a real fixture pi.cmd invoking a sibling Node
+      # recorder that records the exact original child environment values and
+      # LF-terminated argv bytes, one lazily shared real temporary DDGS venv
+      # that product provisioning creates on the first normal launch (nothing
+      # installed machine-wide), and a real absolute directory junction where
+      # the POSIX case plants its symlinked legacy skill alias. The four
+      # mode-pinning cases (first-launch private config, native tilde
+      # semantics, settings persistence, and existing-directory
+      # preservation) pin the actual win32 host-reported 0666 and compare
+      # existing paths before and after — host behavior,
+      # never claimed as Windows ACL privacy — while the launcher's real
+      # 0700 mkdir, exclusive 0600 temp/chmod, and the settings 0600 fallback
+      # stay proven by narrow source-contract checks; the fifth case, the
+      # not-writable refusal, makes no mode assertion and instead
+      # applies one non-inheriting icacls deny-write ACE to exactly its one
+      # freshly created owned empty agent directory through
+      # tests/helpers/windows-fixture-deny.ts and always removes it, where
+      # POSIX keeps the unchanged 0500 chmod, identical exit, diagnostic, and
+      # no-litter assertions on both platforms. The anchored filters select
+      # exactly these twenty-five titles and match this file's entry in
+      # .github/windows-test-coverage.json; the file's ensure-ddgs bash,
+      # umask, and genuine dangling-symlink cases keep their POSIX-only
+      # behavior and stay in the Linux full suite.
+      - name: Windows persistent launcher native contracts (twenty-five exact cases)
+        timeout-minutes: 10
+        run: >-
+          node --test
+          --test-name-pattern="^persistent launcher uses the compatibility fallback config and forwards arguments$"
+          --test-name-pattern="^persistent launcher honors the PI_REVIEW_GATE_DISABLED kill switch$"
+          --test-name-pattern="^persistent launcher clears an inherited scheduler flag and honors --scheduler$"
+          --test-name-pattern="^persistent launcher exports the wrapper codemode default without rewriting tool arguments$"
+          --test-name-pattern="^persistent launcher management passthrough \(including native pi mcp\) skips setup and never sets the codemode flag$"
+          --test-name-pattern="^persistent launcher refreshes stale installed orchestrator and completion skills$"
+          --test-name-pattern="^persistent launcher preserves unrelated custom skills under ~/.agents/skills$"
+          --test-name-pattern="^persistent launcher migrates proven pre-#151 generic skill copies and preserves modified or unrelated files \(#151\)$"
+          --test-name-pattern="^persistent launcher preserves customized generic copies that normalize to shipped content and keeps recovery.md for a customized orchestrator \(#154\)$"
+          --test-name-pattern="^persistent launcher removes recovery.md together with a proven generic orchestrator SKILL.md \(#154\)$"
+          --test-name-pattern="^persistent launcher never deletes through a symlinked legacy skill path \(#151\)$"
+          --test-name-pattern="^persistent launcher first launch creates a private zero-model default config in the Pi agent directory$"
+          --test-name-pattern="^persistent launcher subsequent launch preserves an existing default config$"
+          --test-name-pattern="^persistent launcher keeps fallback discovery and does not initialize when a fallback exists$"
+          --test-name-pattern="^persistent launcher prefers the default config over the compatibility fallback$"
+          --test-name-pattern="^the removed ~/.config/pi/review-gate.json location is never discovered or initialized$"
+          --test-name-pattern="^persistent launcher honors PI_CODING_AGENT_DIR with native tilde semantics$"
+          --test-name-pattern="^persistent launcher never replaces a malformed existing config$"
+          --test-name-pattern="^first-launch default config validates under normalization with zero reviewers and workers$"
+          --test-name-pattern="^first-launch default config stays usable for settings persistence$"
+          --test-name-pattern="^persistent launcher fails closed when the agent directory is not writable$"
+          --test-name-pattern="^persistent launcher fails closed over an existing invalid path at the default location$"
+          --test-name-pattern="^config initialization preserves directories created by another process$"
+          --test-name-pattern="^a directory at a shipped-skill destination fails closed before pi starts$"
+          --test-name-pattern="^persistent launcher fails closed over an invalid default config even when the fallback is valid$"
+          dist-test/tests/launcher.test.js
       - name: Bounded cleanup-lock ownership regressions (native Windows)
         # Separate sequential step: preserve the original eight-racer command,
         # its cold-launch ordering, concurrency, assertions, and deadlines.

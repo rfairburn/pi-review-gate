@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
+import { mkdtempSync } from "node:fs";
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import test from "node:test";
+import { after, test } from "node:test";
 import {
   automaticReviewEnabled,
   externalAgentCatalog,
@@ -17,8 +18,136 @@ import {
 import { persistSubtasksViewPreference } from "../src/settings/persistence";
 import { piAgentConfigPath, reviewGateConfigCandidates } from "../src/config-path";
 import { extensionFromArgs, isCompiledExtension, writeFakeNpm } from "./launcher-prepare-fixtures";
+import { applyDirectoryWriteDeny, currentNumericSid, removeDirectoryWriteDeny } from "./helpers/windows-fixture-deny";
 
 const execFileAsync = promisify(execFile);
+
+// ---------------------------------------------------------------------------
+// Native Windows launcher tier (issue 833). The persistent launcher contracts
+// below launch the genuine production Windows implementation: the Node helper
+// that `scripts/pi-review-gate.cmd` hands every launch to, executed as
+// `process.execPath scripts/pi-review-gate-launcher.cjs` with shell-free
+// spawning exactly like the pipeline tier in tests/launcher-cmd.test.ts. On
+// win32 the recording child is a real fixture `pi.cmd` invoking a sibling
+// Node script that records the exact original child environment values and
+// LF-terminated argv bytes — never synthesized values — into the same capture
+// files the bash mock writes, so every original assertion reads identical
+// bytes on both platforms. POSIX keeps the actual bash mocks, the
+// `scripts/pi-review-gate.sh` invocation, and every original assertion
+// unchanged.
+// ---------------------------------------------------------------------------
+const isWindows = process.platform === "win32";
+const launcherHelperPath = resolve("scripts/pi-review-gate-launcher.cjs");
+
+/**
+ * The native Windows fake pi: an npm-style `pi.cmd` shim invoking a sibling
+ * Node recorder. For every variable any case's bash mock records (or the
+ * `unset` sentinel bash's `${VAR:-unset}` would write for an absent one) the
+ * recorder writes the exact `process.env` value the child received, and argv
+ * as LF-terminated bytes, into the same capture files.
+ */
+async function writeWindowsFakePi(bin: string): Promise<void> {
+  await writeFile(join(bin, "pi-capture.cjs"), [
+    "const fs = require(\"node:fs\");",
+    "const path = require(\"node:path\");",
+    "const capture = process.env.CAPTURE_DIR;",
+    "const envOrUnset = (name) => process.env[name] ?? \"unset\";",
+    "for (const [file, name] of [",
+    "  [\"config-env\", \"PI_REVIEW_GATE_CONFIG\"],",
+    "  [\"disabled-env\", \"PI_REVIEW_GATE_DISABLED\"],",
+    "  [\"scheduler-env\", \"PI_REVIEW_GATE_SCHEDULER\"],",
+    "  [\"codemode-env\", \"PI_REVIEW_GATE_CODEMODE_DEFAULT\"],",
+    "  [\"agentdir-env\", \"PI_CODING_AGENT_DIR\"],",
+    "]) {",
+    "  fs.writeFileSync(path.join(capture, file), envOrUnset(name));",
+    "}",
+    "fs.writeFileSync(",
+    "  path.join(capture, \"args\"),",
+    "  process.argv.slice(2).map((arg) => `${arg}\\n`).join(\"\"),",
+    ");",
+  ].join("\n"), "utf8");
+  await writeFile(join(bin, "pi.cmd"), "@ECHO off\r\nnode \"%~dp0pi-capture.cjs\" %*\r\n", "utf8");
+}
+
+let windowsDdgsBase: string | undefined;
+let windowsDdgsVenvPath: string | undefined;
+
+/**
+ * The one lazily shared, genuinely provisioned temporary DDGS venv every
+ * native Windows launch targets. Its directory does not exist before the
+ * first normal launch, so the product's own provisioning creates the venv
+ * and installs exactly the pinned wheel there once; every later launch
+ * revalidates that same real environment through the product path. Nothing
+ * is installed machine-wide, and the owned base directory is removed in
+ * `after()`.
+ */
+function sharedWindowsDdgsVenv(): string {
+  if (windowsDdgsVenvPath === undefined) {
+    windowsDdgsBase = mkdtempSync(join(tmpdir(), "pi-review-launcher-native-ddgs-"));
+    windowsDdgsVenvPath = join(windowsDdgsBase, "ddgs");
+  }
+  return windowsDdgsVenvPath;
+}
+
+after(async () => {
+  if (windowsDdgsBase !== undefined) {
+    await rm(windowsDdgsBase, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Native Windows mode evidence (issue 833). win32 stat mode bits mirror only
+ * the read-only attribute: every writable path reports 0o666 no matter which
+ * POSIX mode the creator requested, because the launcher's POSIX permission
+ * modes are requested for parity and are no-ops under Windows ACLs
+ * (docs/development.md, launcher section). This assertion pins that actual
+ * host-reported value verbatim — no skip, no normalized POSIX expectation —
+ * and it is host behavior only, explicitly not evidence of Windows ACL
+ * privacy. Pre-existing paths use before/after comparisons of the same
+ * host-reported bits. Every original POSIX 0600/0700/0755 assertion stays
+ * exactly as written for POSIX.
+ */
+async function assertWindowsHostMode(path: string, label: string): Promise<void> {
+  assert.equal(
+    (await stat(path)).mode & 0o777,
+    0o666,
+    `${label}: win32 actually reports 0666 for a writable path (host bits only, not evidence of Windows ACL privacy)`,
+  );
+}
+
+/**
+ * The privacy contract is the mode the production launcher requests, and
+ * Windows executes the identical create/chmod calls with the identical
+ * arguments; only the ACL layer ignores the bits. This narrowly scoped
+ * source-contract check preserves that real request evidence beside the
+ * win32 host-mode pins: 0700 on each created directory level, an exclusive
+ * 0600 temporary creation, and an explicit 0600 chmod before publication.
+ * Single-line matches tolerate LF or CRLF checkouts.
+ */
+async function assertLauncherRequestsPrivateModes(): Promise<void> {
+  const source = await readFile(launcherHelperPath, "utf8");
+  assert.match(source, /fs\.mkdirSync\(level, \{ mode: 0o700 \}\);/,
+    "the launcher must request mode 0700 when creating each missing agent-directory level");
+  assert.match(source, /fs\.openSync\(tmp, "wx", 0o600\);/,
+    "the launcher must create the temporary config exclusively with mode 0600");
+  assert.match(source, /fs\.chmodSync\(tmp, 0o600\);/,
+    "the launcher must chmod the temporary config to mode 0600 before publishing it");
+}
+
+/**
+ * The settings-persistence half of the same request evidence: the atomic
+ * rewrite derives its target mode from the existing file and falls back to
+ * 0600 whenever that mode is group/world-accessible — which every
+ * 0666-reporting win32 file is — then requests it on the exclusive
+ * temporary. Narrowly scoped single-line source-contract matches.
+ */
+async function assertSettingsPersistenceRequestsPrivateMode(): Promise<void> {
+  const source = await readFile(resolve("src/settings/persistence.ts"), "utf8");
+  assert.match(source, /const targetMode = mode !== 0 && \(mode & 0o077\) === 0 \? mode : 0o600;/,
+    "settings persistence must fall back to a 0600 target mode for a group/world-accessible existing file");
+  assert.match(source, /await handle\.chmod\(targetMode\);/,
+    "settings persistence must request the target mode on the exclusive temporary before publishing");
+}
 
 /** The exact zero-model default the launcher writes on first launch (issue 32). */
 const zeroModelDefaultConfig = {
@@ -61,16 +190,29 @@ async function makeLauncherFixture(prefix: string): Promise<LauncherFixture> {
   ]);
   const piPath = join(bin, "pi");
   const ddgsPythonPath = join(ddgsVenv, "bin", "python");
-  await writeFile(ddgsPythonPath, "#!/usr/bin/env bash\nexit 0\n", "utf8");
-  await writeFile(piPath, [
-    "#!/usr/bin/env bash",
-    "printf '%s' \"${PI_REVIEW_GATE_CONFIG:-unset}\" > \"$CAPTURE_DIR/config-env\"",
-    "printf '%s\\n' \"$@\" > \"$CAPTURE_DIR/args\"",
-  ].join("\n"), "utf8");
+  if (isWindows) {
+    // A real pi.cmd invoking a sibling Node recorder replaces the bash mock;
+    // the shared venv seam below replaces the stub interpreter.
+    await writeWindowsFakePi(bin);
+  } else {
+    await writeFile(ddgsPythonPath, "#!/usr/bin/env bash\nexit 0\n", "utf8");
+    await writeFile(piPath, [
+      "#!/usr/bin/env bash",
+      "printf '%s' \"${PI_REVIEW_GATE_CONFIG:-unset}\" > \"$CAPTURE_DIR/config-env\"",
+      "printf '%s\\n' \"$@\" > \"$CAPTURE_DIR/args\"",
+    ].join("\n"), "utf8");
+  }
   // The shared preparation engine resolves PATH's npm through its public JS
   // entry; this synthetic installation behaves like a real locked install.
   await writeFakeNpm(bin);
-  await Promise.all([chmod(piPath, 0o755), chmod(ddgsPythonPath, 0o755)]);
+  if (isWindows) {
+    // The Windows resolver looks for the npm PATH entry (npm.cmd) first and
+    // then validates and directly runs the sibling npm package CLI that
+    // writeFakeNpm staged beside it.
+    await writeFile(join(bin, "npm.cmd"), "@ECHO off\r\nrem resolved through the sibling npm package CLI\r\n", "utf8");
+  } else {
+    await Promise.all([chmod(piPath, 0o755), chmod(ddgsPythonPath, 0o755)]);
+  }
   return {
     root,
     home,
@@ -98,14 +240,23 @@ function launcherEnv(fixture: LauncherFixture, overrides: NodeJS.ProcessEnv = {}
   return {
     ...env,
     HOME: fixture.home,
-    PATH: `${fixture.bin}:${process.env.PATH ?? ""}`,
+    // On win32, os.homedir() consults USERPROFILE, so the fixture home must
+    // be native-recognized; PATH uses the native delimiter and the DDGS venv
+    // is the one lazily shared real temporary venv instead of a bash stub.
+    ...(isWindows ? { USERPROFILE: fixture.home } : {}),
+    PATH: `${fixture.bin}${isWindows ? ";" : ":"}${process.env.PATH ?? ""}`,
     CAPTURE_DIR: fixture.capture,
-    PI_REVIEW_GATE_DDGS_VENV: fixture.ddgsVenv,
+    PI_REVIEW_GATE_DDGS_VENV: isWindows ? sharedWindowsDdgsVenv() : fixture.ddgsVenv,
     ...overrides,
   };
 }
 
 async function runLauncher(args: string[], env: NodeJS.ProcessEnv, cwd?: string): Promise<{ stdout: string; stderr: string }> {
+  if (isWindows) {
+    // The production Windows helper exactly as the .cmd entry point invokes
+    // it, with shell-free spawning.
+    return execFileAsync(process.execPath, [launcherHelperPath, ...args], { env, ...(cwd ? { cwd } : {}) });
+  }
   return execFileAsync(resolve("scripts/pi-review-gate.sh"), args, { env, ...(cwd ? { cwd } : {}) });
 }
 
@@ -157,14 +308,18 @@ test("persistent launcher uses the compatibility fallback config and forwards ar
   const prior = '{"enabled":true,"marker":"fallback"}\n';
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, prior, "utf8");
-  const piPath = join(fixture.bin, "pi");
-  await writeFile(piPath, [
-    "#!/usr/bin/env bash",
-    "printf '%s' \"${PI_REVIEW_GATE_CONFIG:-unset}\" > \"$CAPTURE_DIR/config-env\"",
-    "printf '%s' \"${PI_REVIEW_GATE_DISABLED:-unset}\" > \"$CAPTURE_DIR/disabled-env\"",
-    "printf '%s\\n' \"$@\" > \"$CAPTURE_DIR/args\"",
-  ].join("\n"), "utf8");
-  await chmod(piPath, 0o755);
+  // On win32 the fixture's pi.cmd recorder already captures config-env,
+  // disabled-env, and argv with identical bytes; POSIX keeps the bash mock.
+  if (!isWindows) {
+    const piPath = join(fixture.bin, "pi");
+    await writeFile(piPath, [
+      "#!/usr/bin/env bash",
+      "printf '%s' \"${PI_REVIEW_GATE_CONFIG:-unset}\" > \"$CAPTURE_DIR/config-env\"",
+      "printf '%s' \"${PI_REVIEW_GATE_DISABLED:-unset}\" > \"$CAPTURE_DIR/disabled-env\"",
+      "printf '%s\\n' \"$@\" > \"$CAPTURE_DIR/args\"",
+    ].join("\n"), "utf8");
+    await chmod(piPath, 0o755);
+  }
 
   const result = await runLauncher(["--model", "example", "--tools", "read,bash"], launcherEnv(fixture, {
     // Inherited from a parent session: sanitization must still override it.
@@ -199,13 +354,15 @@ test("persistent launcher honors the PI_REVIEW_GATE_DISABLED kill switch", async
   const fixture = await makeLauncherFixture("pi-review-launcher-disabled-");
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
-  const piPath = join(fixture.bin, "pi");
-  await writeFile(piPath, [
-    "#!/usr/bin/env bash",
-    "printf '%s' \"${PI_REVIEW_GATE_CONFIG:-unset}\" > \"$CAPTURE_DIR/config-env\"",
-    "printf '%s' \"${PI_REVIEW_GATE_DISABLED:-unset}\" > \"$CAPTURE_DIR/disabled-env\"",
-  ].join("\n"), "utf8");
-  await chmod(piPath, 0o755);
+  if (!isWindows) {
+    const piPath = join(fixture.bin, "pi");
+    await writeFile(piPath, [
+      "#!/usr/bin/env bash",
+      "printf '%s' \"${PI_REVIEW_GATE_CONFIG:-unset}\" > \"$CAPTURE_DIR/config-env\"",
+      "printf '%s' \"${PI_REVIEW_GATE_DISABLED:-unset}\" > \"$CAPTURE_DIR/disabled-env\"",
+    ].join("\n"), "utf8");
+    await chmod(piPath, 0o755);
+  }
 
   const result = await runLauncher(["--model", "example"], launcherEnv(fixture, {
     // Inherited from a parent session: sanitization must still override it
@@ -227,13 +384,15 @@ test("persistent launcher clears an inherited scheduler flag and honors --schedu
   const fixture = await makeLauncherFixture("pi-review-launcher-scheduler-");
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
-  const piPath = join(fixture.bin, "pi");
-  await writeFile(piPath, [
-    "#!/usr/bin/env bash",
-    "printf '%s' \"${PI_REVIEW_GATE_SCHEDULER:-unset}\" > \"$CAPTURE_DIR/scheduler-env\"",
-    "printf '%s\\n' \"$@\" > \"$CAPTURE_DIR/args\"",
-  ].join("\n"), "utf8");
-  await chmod(piPath, 0o755);
+  if (!isWindows) {
+    const piPath = join(fixture.bin, "pi");
+    await writeFile(piPath, [
+      "#!/usr/bin/env bash",
+      "printf '%s' \"${PI_REVIEW_GATE_SCHEDULER:-unset}\" > \"$CAPTURE_DIR/scheduler-env\"",
+      "printf '%s\\n' \"$@\" > \"$CAPTURE_DIR/args\"",
+    ].join("\n"), "utf8");
+    await chmod(piPath, 0o755);
+  }
 
   // Hermetic base: the host environment never contributes the flag.
   const envFor = (overrides: NodeJS.ProcessEnv = {}) => {
@@ -279,13 +438,15 @@ test("persistent launcher exports the wrapper codemode default without rewriting
   const fixture = await makeLauncherFixture("pi-review-launcher-codemode-");
   await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });
   await writeFile(fixture.fallbackConfigPath, "{}\n", "utf8");
-  const piPath = join(fixture.bin, "pi");
-  await writeFile(piPath, [
-    "#!/usr/bin/env bash",
-    "printf '%s' \"${PI_REVIEW_GATE_CODEMODE_DEFAULT:-unset}\" > \"$CAPTURE_DIR/codemode-env\"",
-    "printf '%s\\n' \"$@\" > \"$CAPTURE_DIR/args\"",
-  ].join("\n"), "utf8");
-  await chmod(piPath, 0o755);
+  if (!isWindows) {
+    const piPath = join(fixture.bin, "pi");
+    await writeFile(piPath, [
+      "#!/usr/bin/env bash",
+      "printf '%s' \"${PI_REVIEW_GATE_CODEMODE_DEFAULT:-unset}\" > \"$CAPTURE_DIR/codemode-env\"",
+      "printf '%s\\n' \"$@\" > \"$CAPTURE_DIR/args\"",
+    ].join("\n"), "utf8");
+    await chmod(piPath, 0o755);
+  }
 
   const result = await runLauncher(
     ["--model", "example", "--tools", "read,bash", "--exclude-tools", "bash", "--no-extensions"],
@@ -322,13 +483,15 @@ test("persistent launcher management passthrough (including native pi mcp) skips
   ];
   for (const args of forms) {
     const fixture = await makeLauncherFixture(`pi-review-launcher-mgmt-${args[0]}-`);
-    const piPath = join(fixture.bin, "pi");
-    await writeFile(piPath, [
-      "#!/usr/bin/env bash",
-      "printf '%s' \"${PI_REVIEW_GATE_CODEMODE_DEFAULT:-unset}\" > \"$CAPTURE_DIR/codemode-env\"",
-      "printf '%s\\n' \"$@\" > \"$CAPTURE_DIR/args\"",
-    ].join("\n"), "utf8");
-    await chmod(piPath, 0o755);
+    if (!isWindows) {
+      const piPath = join(fixture.bin, "pi");
+      await writeFile(piPath, [
+        "#!/usr/bin/env bash",
+        "printf '%s' \"${PI_REVIEW_GATE_CODEMODE_DEFAULT:-unset}\" > \"$CAPTURE_DIR/codemode-env\"",
+        "printf '%s\\n' \"$@\" > \"$CAPTURE_DIR/args\"",
+      ].join("\n"), "utf8");
+      await chmod(piPath, 0o755);
+    }
 
     // exec pi parity for the environment: an inherited value reaches pi
     // untouched (the passthrough never rewrites it, never exports the
@@ -359,13 +522,15 @@ test("persistent launcher management passthrough (including native pi mcp) skips
   // With no inherited value the passthrough exports nothing: the launcher
   // itself never sets the flag for a management invocation.
   const fixture = await makeLauncherFixture("pi-review-launcher-mgmt-clean-");
-  const piPath = join(fixture.bin, "pi");
-  await writeFile(piPath, [
-    "#!/usr/bin/env bash",
-    "printf '%s' \"${PI_REVIEW_GATE_CODEMODE_DEFAULT:-unset}\" > \"$CAPTURE_DIR/codemode-env\"",
-    "printf '%s\\n' \"$@\" > \"$CAPTURE_DIR/args\"",
-  ].join("\n"), "utf8");
-  await chmod(piPath, 0o755);
+  if (!isWindows) {
+    const piPath = join(fixture.bin, "pi");
+    await writeFile(piPath, [
+      "#!/usr/bin/env bash",
+      "printf '%s' \"${PI_REVIEW_GATE_CODEMODE_DEFAULT:-unset}\" > \"$CAPTURE_DIR/codemode-env\"",
+      "printf '%s\\n' \"$@\" > \"$CAPTURE_DIR/args\"",
+    ].join("\n"), "utf8");
+    await chmod(piPath, 0o755);
+  }
   await runLauncher(["list"], launcherEnv(fixture));
   assert.equal(
     await readFile(join(fixture.capture, "codemode-env"), "utf8"),
@@ -594,7 +759,12 @@ test("persistent launcher never deletes through a symlinked legacy skill path (#
   // one (a natural way to keep the old discoverable name working). The
   // publish loop then writes the namespaced files the alias resolves to.
   await mkdir(skillsDir, { recursive: true });
-  await symlink(join(skillsDir, "pi-review-gate-orchestrator"), join(skillsDir, "orchestrator"), "dir");
+  // On win32, plant the junction over a genuine existing target directory
+  // (POSIX leaves the alias dangling until the publish, as before):
+  // lstat reports the junction as a symlink (asserted below) and realpath
+  // below must return exactly the namespaced skill directory.
+  if (isWindows) await mkdir(join(skillsDir, "pi-review-gate-orchestrator"));
+  await symlink(join(skillsDir, "pi-review-gate-orchestrator"), join(skillsDir, "orchestrator"), isWindows ? "junction" : "dir");
 
   const result = await runLauncher([], launcherEnv(fixture));
 
@@ -612,6 +782,13 @@ test("persistent launcher never deletes through a symlinked legacy skill path (#
   );
   // The alias itself is user-owned indirection: preserved untouched.
   assert.equal((await lstat(join(skillsDir, "orchestrator"))).isSymbolicLink(), true, "the user's alias symlink must be preserved");
+  if (isWindows) {
+    assert.equal(
+      await realpath(join(skillsDir, "orchestrator")),
+      await realpath(join(skillsDir, "pi-review-gate-orchestrator")),
+      "the junction must resolve to exactly the namespaced skill directory",
+    );
+  }
   // No migration may claim a removal in this state.
   assert.doesNotMatch(result.stderr, /removed the unmodified prior copy/);
 });
@@ -794,12 +971,23 @@ test("persistent launcher first launch creates a private zero-model default conf
 
   const fileStat = await stat(fixture.defaultConfigPath);
   assert.ok(fileStat.isFile(), "default config must be a regular file");
-  assert.equal(fileStat.mode & 0o777, 0o600, "new config file must be private (0600)");
   const agentDirStat = await stat(fixture.agentDir);
   assert.ok(agentDirStat.isDirectory());
-  assert.equal(agentDirStat.mode & 0o777, 0o700, "new agent directory must be private (0700)");
+  if (isWindows) {
+    // Pin the actual host-reported 0666 for both freshly created paths and
+    // keep the real request evidence (0700 mkdir, exclusive 0600 temp,
+    // 0600 chmod) that the ACL layer ignores but the code still executes.
+    await assertWindowsHostMode(fixture.defaultConfigPath, "new config file");
+    await assertWindowsHostMode(fixture.agentDir, "new agent directory");
+    await assertLauncherRequestsPrivateModes();
+  } else {
+    assert.equal(fileStat.mode & 0o777, 0o600, "new config file must be private (0600)");
+    assert.equal(agentDirStat.mode & 0o777, 0o700, "new agent directory must be private (0700)");
+  }
   // A pre-existing .pi (Pi's own directory) keeps its mode: initialization
-  // only creates missing levels and never re-chmods existing ones.
+  // only creates missing levels and never re-chmods existing ones. This
+  // before/after comparison of the same host-reported bits holds natively
+  // on both platforms.
   assert.equal((await stat(join(fixture.home, ".pi"))).mode & 0o777, preExistingPiMode);
   // Unrelated Pi contents must be preserved untouched.
   assert.equal(await readFile(piSettings, "utf8"), '{"pi":"owns this"}\n');
@@ -883,13 +1071,17 @@ test("persistent launcher honors PI_CODING_AGENT_DIR with native tilde semantics
   const agentDir = join(fixture.home, "custom agent dir");
   const overrideConfigPath = join(agentDir, "review-gate.json");
 
-  const piPath = join(fixture.bin, "pi");
-  await writeFile(piPath, [
-    "#!/usr/bin/env bash",
-    "printf '%s' \"${PI_REVIEW_GATE_CONFIG:-unset}\" > \"$CAPTURE_DIR/config-env\"",
-    "printf '%s' \"${PI_CODING_AGENT_DIR:-unset}\" > \"$CAPTURE_DIR/agentdir-env\"",
-  ].join("\n"), "utf8");
-  await chmod(piPath, 0o755);
+  // On win32 the fixture's pi.cmd recorder already captures agentdir-env
+  // with identical bytes; POSIX keeps the bash mock.
+  if (!isWindows) {
+    const piPath = join(fixture.bin, "pi");
+    await writeFile(piPath, [
+      "#!/usr/bin/env bash",
+      "printf '%s' \"${PI_REVIEW_GATE_CONFIG:-unset}\" > \"$CAPTURE_DIR/config-env\"",
+      "printf '%s' \"${PI_CODING_AGENT_DIR:-unset}\" > \"$CAPTURE_DIR/agentdir-env\"",
+    ].join("\n"), "utf8");
+    await chmod(piPath, 0o755);
+  }
 
   const result = await runLauncher([], launcherEnv(fixture, { PI_CODING_AGENT_DIR: "~/custom agent dir" }));
 
@@ -897,8 +1089,18 @@ test("persistent launcher honors PI_CODING_AGENT_DIR with native tilde semantics
     "PI_CODING_AGENT_DIR must pass through to pi untouched");
   assert.equal(await capturedConfigPath(fixture), overrideConfigPath);
   assert.match(result.stdout, new RegExp(escapeRegExp(overrideConfigPath)));
-  assert.equal((await stat(agentDir)).mode & 0o777, 0o700);
-  assert.equal((await stat(overrideConfigPath)).mode & 0o777, 0o600);
+  if (isWindows) {
+    // The tilde expansion, initialization, and capture above all ran the
+    // genuine production path; pin the actual host-reported 0666 for the
+    // freshly created override paths and keep the real 0700/0600 request
+    // evidence (host bits only, not ACL privacy).
+    await assertWindowsHostMode(agentDir, "created PI_CODING_AGENT_DIR override directory");
+    await assertWindowsHostMode(overrideConfigPath, "override config file");
+    await assertLauncherRequestsPrivateModes();
+  } else {
+    assert.equal((await stat(agentDir)).mode & 0o777, 0o700);
+    assert.equal((await stat(overrideConfigPath)).mode & 0o777, 0o600);
+  }
   assert.deepEqual(JSON.parse(await readFile(overrideConfigPath, "utf8")), zeroModelDefaultConfig);
   // The default location under $HOME must stay untouched.
   assert.equal(await pathExists(join(fixture.home, ".pi")), false);
@@ -958,14 +1160,38 @@ test("first-launch default config stays usable for settings persistence", async 
 
   const updated = JSON.parse(await readFile(fixture.defaultConfigPath, "utf8")) as Record<string, unknown>;
   assert.deepEqual(updated.review, { activeReviewers: [] });
-  assert.equal((await stat(fixture.defaultConfigPath)).mode & 0o777, 0o600,
-    "settings persistence must keep the private file mode");
+  if (isWindows) {
+    // The in-process atomic rewrite ran unchanged; pin the actual
+    // host-reported 0666 (host bits only, not ACL privacy) and keep the
+    // real request evidence: persistence derives its target mode from the
+    // existing file and falls back to 0600 for a group/world-accessible
+    // mode, which every 0666-reporting win32 file is.
+    await assertWindowsHostMode(fixture.defaultConfigPath, "settings-rewritten config");
+    await assertSettingsPersistenceRequestsPrivateMode();
+  } else {
+    assert.equal((await stat(fixture.defaultConfigPath)).mode & 0o777, 0o600,
+      "settings persistence must keep the private file mode");
+  }
 });
 
 test("persistent launcher fails closed when the agent directory is not writable", async () => {
   const fixture = await makeLauncherFixture("pi-review-launcher-perm-");
   await mkdir(fixture.agentDir, { recursive: true });
-  await chmod(fixture.agentDir, 0o500);
+  // POSIX denies writes with the original 0500 chmod. On win32 chmod
+  // carries no write semantics (a 0500 directory stays writable), so the
+  // refusal is kept genuine the same way the two existing honest-refusal
+  // cases prove theirs: one non-inheriting deny-write (WD) ACE for the
+  // current numeric SID on exactly this one freshly created, owned, empty
+  // agent directory, applied and always removed through the shared
+  // tests/helpers/windows-fixture-deny.ts operations. No grant, no machine
+  // change, no widened denial; both platforms must produce the identical
+  // exit, temporary-file diagnostic, and no-litter outcome.
+  const denySid = isWindows ? currentNumericSid() : undefined;
+  if (denySid !== undefined) {
+    applyDirectoryWriteDeny(fixture.agentDir, denySid);
+  } else {
+    await chmod(fixture.agentDir, 0o500);
+  }
 
   try {
     await assert.rejects(
@@ -981,7 +1207,11 @@ test("persistent launcher fails closed when the agent directory is not writable"
       .filter((name) => name !== ".pi-review-gate" && name !== "session-host");
     assert.deepEqual(entries, [], "no partial config or temp file may be left behind");
   } finally {
-    await chmod(fixture.agentDir, 0o755);
+    if (denySid !== undefined) {
+      removeDirectoryWriteDeny(fixture.agentDir, denySid);
+    } else {
+      await chmod(fixture.agentDir, 0o755);
+    }
   }
 });
 
@@ -1040,14 +1270,32 @@ test("config initialization preserves directories created by another process", a
   await mkdir(fixture.agentDir, { recursive: true });
   await chmod(join(fixture.home, ".pi"), 0o755);
   await chmod(fixture.agentDir, 0o755);
+  const piModeBefore = (await stat(join(fixture.home, ".pi"))).mode & 0o777;
+  const agentModeBefore = (await stat(fixture.agentDir)).mode & 0o777;
 
   await runLauncher([], launcherEnv(fixture));
 
-  assert.equal((await stat(join(fixture.home, ".pi"))).mode & 0o777, 0o755,
-    "a .pi directory created by another process (as Pi would have) must keep its permissions");
-  assert.equal((await stat(fixture.agentDir)).mode & 0o777, 0o755,
-    "an agent directory created by another process must not be chmodded by initialization");
-  assert.equal((await stat(fixture.defaultConfigPath)).mode & 0o777, 0o600);
+  if (isWindows) {
+    // The 0755 chmods above are win32 no-ops (ACLs ignore POSIX mode bits),
+    // so the portable invariant is the before/after comparison of the same
+    // host-reported bits on these existing paths, plus the actual
+    // host-reported writable mode 0666 and the launcher's real
+    // 0700/0600/0600 creation requests. Host behavior, not ACL privacy.
+    assert.equal(piModeBefore, 0o666, "win32 reports 0666 for a freshly created writable directory");
+    assert.equal(agentModeBefore, 0o666, "win32 reports 0666 for a freshly created writable directory");
+    assert.equal((await stat(join(fixture.home, ".pi"))).mode & 0o777, piModeBefore,
+      "a .pi directory created by another process must keep its host-reported mode");
+    assert.equal((await stat(fixture.agentDir)).mode & 0o777, agentModeBefore,
+      "an agent directory created by another process must not be chmodded by initialization");
+    await assertWindowsHostMode(fixture.defaultConfigPath, "new config file");
+    await assertLauncherRequestsPrivateModes();
+  } else {
+    assert.equal((await stat(join(fixture.home, ".pi"))).mode & 0o777, 0o755,
+      "a .pi directory created by another process (as Pi would have) must keep its permissions");
+    assert.equal((await stat(fixture.agentDir)).mode & 0o777, 0o755,
+      "an agent directory created by another process must not be chmodded by initialization");
+    assert.equal((await stat(fixture.defaultConfigPath)).mode & 0o777, 0o600);
+  }
   assert.deepEqual(JSON.parse(await readFile(fixture.defaultConfigPath, "utf8")), zeroModelDefaultConfig);
 });
 

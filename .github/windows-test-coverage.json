@@ -303,14 +303,15 @@
     },
     "tests/browser-file-transfer.test.ts": {
       "triage": "a",
-      "reason": "The YOLO-over-stored-deny honest-refusal case refuses the host write natively on Windows: the freshly created empty destination directory carries a real non-inheriting deny-write (WD) ACE for the current user's numeric SID, applied and removed by absolute shell-free whoami/icacls through bounded execFileSync on that one directory only (deny removed in the case's finally with /remove:d), so the genuine BrowserDownloadSave staging open of denied.pdf.pi-download-<pid>-<uuid>.tmp fails EPERM against the actual canonical temp spelling, with nothing written, zero prompts, and the retained download intact. POSIX keeps the unchanged 0555/0755 chmod fixture, root skip, EACCES binding, and every original assertion; no simulated error, production change, retry, new skip, or deadline change. Only this one title is scheduled; the file's other cases stay in the Linux full suite.",
+      "reason": "The YOLO-over-stored-deny honest-refusal case refuses the host write natively on Windows: the freshly created empty destination directory carries a real non-inheriting deny-write (WD) ACE for the current user's numeric SID, applied and removed by absolute shell-free whoami/icacls through bounded execFileSync on that one directory only (deny removed in the case's finally with /remove:d), so the genuine BrowserDownloadSave staging open of denied.pdf.pi-download-<pid>-<uuid>.tmp fails EPERM against the actual canonical temp spelling, with nothing written, zero prompts, and the retained download intact. POSIX keeps the unchanged 0555/0755 chmod fixture, root skip, EACCES binding, and every original assertion; no simulated error, production change, retry, new skip, or deadline change. The symlinked-destination alias case beside it now plants its absolute real-directory target with the shared directory-link helper - a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat symlink identity and exact realpath - so the approval binding to the real location behind the link, the never-reveals-the-raw-link check, and the saved-file accounting are proven through a genuine Windows directory link, with POSIX keeping the ordinary directory symlink. Exactly these two titles are scheduled in one invocation; the file's other cases stay in the Linux full suite.",
       "nativeCases": [
-        "YOLO overrides a stored deny, but a host write refusal stays honest"
+        "YOLO overrides a stored deny, but a host write refusal stays honest",
+        "a symlinked destination is approved and saved at its real location"
       ],
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
-          "filter": ["^YOLO overrides a stored deny, but a host write refusal stays honest$"]
+          "filter": ["^YOLO overrides a stored deny, but a host write refusal stays honest$", "^a symlinked destination is approved and saved at its real location$"]
         }
       ]
     },
@@ -747,8 +748,14 @@
       "reason": "The only Windows branch picks the temp variable (TEMP/TMP vs TMPDIR) for fixture isolation; symlink cases skip on win32."
     },
     "tests/managed-tool-mcp-smoke.test.ts": {
-      "triage": "c",
-      "reason": "The runner preflight refuses on win32 by design (L622-697; managedPolicyBlockers is POSIX-only)."
+      "triage": "a",
+      "reason": "The runner CLI process cases skip on win32 by design (the runner preflight refuses; managedPolicyBlockers is POSIX-only), so only the scratch-validation case is scheduled natively: the link it plants beside the scratch is planted with the shared directory-link helper - a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat symlink identity and exact realpath - so the runner-owned scratch marker requirement, the refusal of a scratch reached through a real directory link, and the evidence-stays-directly-inside-the-scratch containment all run through a genuine Windows directory link. Every original assertion and cleanup is unchanged. Only this one title is scheduled; the file's other cases stay in the Linux full suite.",
+      "nativeCases": [
+        "scratch must be a marked real directory and evidence must stay inside it"
+      ],
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": ["^scratch must be a marked real directory and evidence must stay inside it$"] }
+      ]
     },
     "tests/native-fixture-disposal.test.ts": {
       "triage": "a",

@@ -39,6 +39,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
+import { plantDirectoryLink } from "./helpers/directory-link";
 import { assertEnvelopeParity, managedToolFixture } from "./managed-tool-fixtures";
 import {
   SMOKE_AUTHORITY_FLAG,
@@ -291,7 +292,7 @@ test("scratch must be a marked real directory and evidence must stay inside it",
   try {
     assert.throws(() => validateSmokeScratch(unmarked), /not marked as runner-owned/);
     assert.throws(() => validateSmokeScratch(join(unmarked, "missing")), /ENOENT/);
-    await symlink(scratch, link);
+    await plantDirectoryLink(scratch, link);
     assert.throws(() => validateSmokeScratch(link), /real directory/);
     await rm(join(scratch, SMOKE_SCRATCH_MARKER));
     await mkdir(join(scratch, SMOKE_SCRATCH_MARKER));

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
@@ -14,6 +13,7 @@ import { InteractiveBrowserManager } from "../src/web/interactive-browser";
 import { WebToolManager } from "../src/web/tools";
 import { awaitPiSettlementReceipt, createPiSettlementBootstrap, piSettlementEnvironment } from "../src/execution/pi-settlement-receipt";
 import { testCheckpointActivation } from "./checkpoint-scope-helpers";
+import { createBrowserTlsFixture } from "./helpers/browser-tls-fixture";
 
 function host() {
   const hooks = new Map<string, Array<(...args: any[]) => any>>();
@@ -60,8 +60,10 @@ test("real CONNECT browser stays live through idle, permission wait, Pi turns/re
   const key = join(root, "key.pem");
   const cert = join(root, "cert.pem");
   // Test-only local certificate and trust seam; production TLS validation is unchanged.
-  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=live.test"], { stdio: "ignore" });
-  const origin = createServer({ key: await readFile(key), cert: await readFile(cert) }, (_request, response) => {
+  // POSIX keeps the original openssl command; win32, which has no openssl, mints
+  // the same fresh one-day RSA 2048 SHA-256 key and certificate in memory.
+  const tls = await createBrowserTlsFixture({ commonName: "live.test", keyPath: key, certPath: cert });
+  const origin = createServer({ key: tls.key, cert: tls.cert }, (_request, response) => {
     response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" });
     response.end(`<!doctype html><title>Live fixture</title><main><p id="tick">Tick 0</p>
       <button onclick="this.textContent='Applied'">Apply</button></main>

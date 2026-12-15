@@ -1055,7 +1055,7 @@ test("raw global excludes only with any project .gitignore; nested patterns stay
   const config = join(root, "global-config");
   const excludes = join(root, "global-excludes");
   await writeFile(excludes, "global.txt\n");
-  await writeFile(config, `[core]\n excludesFile = ${excludes}\n`);
+  await writeFile(config, `[core]\n excludesFile = ${JSON.stringify(excludes)}\n`);
   const previous = process.env.GIT_CONFIG_GLOBAL;
   process.env.GIT_CONFIG_GLOBAL = config;
   try {

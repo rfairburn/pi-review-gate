@@ -764,7 +764,7 @@ function rosterText(harness: Harness, cols = 32, rows = 24): string {
 test("a native row is titled by its provider and stays honestly unknown", () => {
   const harness = rosterWith([NATIVE_ITEM]);
   const text = rosterText(harness, 40);
-  assert.ok(text.includes("Claude"), `the provider names the card: ${JSON.stringify(text)}`);
+  assert.ok(text.split("\n").some((line) => line.trimEnd() === "Claude"), `the provider names the card: ${JSON.stringify(text)}`);
   assert.ok(text.includes("Claude unknown | input unknown"),
     "missing telemetry is never rendered as idle or none");
   assert.ok(text.includes("bg tasks unknown | shells unknown"),
@@ -797,7 +797,7 @@ test("a native row shows its automatic provider title, and an unavailable row st
   ]);
   const text = rosterText(harness, 48, 40);
   assert.ok(text.includes("Investigate the flaky census"), text);
-  assert.ok(text.includes("Codex"), "a row with no title still shows its provider");
+  assert.ok(text.split("\n").some((line) => line.trimEnd() === "Codex"), "a row with no title still shows its provider");
   assert.ok(text.includes("Captioned row (unavailable)"), text);
   // A long provider title stays inside the card's own existing width handling: the
   // frame still renders, the title is drawn from its start, and the row never gains a

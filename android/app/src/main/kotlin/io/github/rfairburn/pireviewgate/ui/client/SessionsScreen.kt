@@ -900,7 +900,8 @@ internal fun sessionStatusSpanStyle(style: SessionStatusStyle): SpanStyle = Span
  *
  * With [noWiderThan], a wider [text] takes the difference out of the chip's own
  * horizontal padding, so the chip occupies the width it would have with that text and
- * never wraps a row that text would have fitted.
+ * never wraps a row that text would have fitted. The padding is all it can give back,
+ * which is ample for a harness name at the system's font scales.
  */
 @Composable
 private fun StatusValueChip(text: AnnotatedString, noWiderThan: AnnotatedString? = null) {
@@ -952,8 +953,8 @@ private fun lifecycleChipText(lifecycle: RosterLifecycle, exitCode: Double?, sty
 
 /**
  * The agent chip: the [harness] name in its own color, or a neutral "Agent" when the
- * harness is unknown, then the painted observed value. A harness name never makes the
- * chip wider than the same chip reading "Agent".
+ * harness is unknown, then the painted observed value. A longer harness name takes its
+ * extra width from the chip's padding.
  */
 @Composable
 private fun AgentChip(

@@ -291,7 +291,7 @@ test("the native card title is the operator's caption, or the stable provider la
   };
 
   const unnamed = titles([nativeItem()]);
-  assert.ok(unnamed.includes("Claude"), unnamed);
+  assert.ok(unnamed.split("\n").some((line) => line.trimEnd() === "Claude"), unnamed);
   assert.equal(unnamed.includes("Fleet work"), false);
 
   const named = titles([nativeItem({ label: "Fleet work" })]);

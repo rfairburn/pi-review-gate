@@ -2535,11 +2535,11 @@ renamed elsewhere.
 full title stays available in details and accessibility text. A live card's agent
 chip names its harness (`Pi`, `Codex`, or `Claude`) in the same colours as the
 terminal sidebar, and says `Agent` only when the owner's connection could not
-report which harness its rows use. Cards show the delivered owner activity: a tool name, `Working`, or `Ready`, not full shell
-command text. Native noninteractive activity-intent counts appear as
-`activeTasks` and `activeShells` bubbles: an explicit `0` stays zero, a missing
-count stays unknown, and the ownership counts are never substituted. There are
-no job lists or count popups.
+report which harness its rows use. Cards show the delivered owner activity: a
+tool name, `Working`, or `Ready`, not full shell command text. Native
+noninteractive activity-intent counts appear as `activeTasks` and `activeShells`
+bubbles: an explicit `0` stays zero, a missing count stays unknown, and the
+ownership counts are never substituted. There are no job lists or count popups.
 
 **Empty hosts on the Sessions list.** A host with no session rows gets a
 placeholder only while its lack of rows needs explaining. A host that has never

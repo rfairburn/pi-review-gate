@@ -96,6 +96,18 @@ function powerShellLiteral(value: string): string {
   return `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`;
 }
 
+/** Windows process-tree fixture shared by the ShellStop and reapAll cases:
+ *  the PowerShell shell launches a real host-Node grandchild carrying a
+ *  300000ms timer through Start-Process -NoNewWindow -PassThru, reports its
+ *  actual PID, and waits on it, so stopping only the shell would leave the
+ *  timer running exactly like the POSIX `sleep 300 &` grandchild. */
+function windowsTreeCommand(): string {
+  const node = powerShellLiteral(process.execPath);
+  return "$child = Start-Process -FilePath " + node +
+    " -ArgumentList '-e','setTimeout(()=>{},300000)' -NoNewWindow -PassThru; " +
+    'Write-Output "GRANDCHILD=$($child.Id)"; Wait-Process -Id $child.Id';
+}
+
 function pidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -523,7 +535,9 @@ describe("bg-shell against real processes", () => {
   it("ShellStop kills the whole process tree, not just the shell", async () => {
     const { call } = wire();
     const id = textOf(await call("ShellStart", {
-      command: "sleep 300 & echo GRANDCHILD=$!; wait",
+      command: process.platform === "win32"
+        ? windowsTreeCommand()
+        : "sleep 300 & echo GRANDCHILD=$!; wait",
       label: "tree",
     })).match(/as (job\d+)/)![1];
 
@@ -568,7 +582,9 @@ describe("bg-shell against real processes", () => {
   it("reapAll leaves nothing running", async () => {
     const { call } = wire();
     const id = textOf(await call("ShellStart", {
-      command: "sleep 300 & echo GRANDCHILD=$!; wait",
+      command: process.platform === "win32"
+        ? windowsTreeCommand()
+        : "sleep 300 & echo GRANDCHILD=$!; wait",
       label: "leak",
     })).match(/as (job\d+)/)![1];
     expect(await until(async () => textOf(await call("ShellLog", { id })).includes("GRANDCHILD="))).toBe(true);
@@ -1030,7 +1046,16 @@ describe("finding 4: bounded output and linear-time matching", () => {
     const { sent, call } = wire();
     const id = textOf(await call("ShellStart", {
       // 8 MB with no newline, then a final newline and a normal line.
-      command: "head -c 8000000 /dev/zero | tr '\\0' a; echo; echo tail-line; exit 0",
+      // Windows writes the 8,000,000 unbroken 'a' bytes straight to the
+      // console output stream — raw ASCII, no PowerShell line conversion —
+      // then an LF-delimited tail line, a flush, and a clean exit.
+      command: process.platform === "win32"
+        ? "$out = [Console]::OpenStandardOutput(); " +
+          "$chunk = [Text.Encoding]::ASCII.GetBytes(('a' * 80000)); " +
+          "for ($i = 0; $i -lt 100; $i++) { $out.Write($chunk, 0, $chunk.Length) }; " +
+          '$tail = [Text.Encoding]::ASCII.GetBytes("`ntail-line`n"); ' +
+          "$out.Write($tail, 0, $tail.Length); $out.Flush(); exit 0"
+        : "head -c 8000000 /dev/zero | tr '\\0' a; echo; echo tail-line; exit 0",
       label: "firehose",
     })).match(/as (job\d+)/)![1];
 

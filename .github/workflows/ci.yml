@@ -1667,8 +1667,9 @@ jobs:
           dist-test/tests/codex-utf8-stream.test.js
           dist-test/tests/session-host-payload-transport.test.js
       - name: ShellStart liveness through real PowerShell (native)
-        # Keep the liveness and wake pins; add the native log and stdin cases.
-        # Match the stdin title's apostrophe with \x27 for the manifest parser.
+        # Keep the liveness and wake pins; add the native log, stdin, whole
+        # process-tree, and raw-byte firehose cases. Match the stdin title's
+        # apostrophe with \x27 for the manifest parser.
         timeout-minutes: 5
         run: >-
           node --test
@@ -1678,6 +1679,9 @@ jobs:
           --test-name-pattern="^reads back a slice of the log on demand$"
           --test-name-pattern="^writes to a running job\x27s stdin$"
           --test-name-pattern="^ShellSend returns a controlled error when the child exits mid-write$"
+          --test-name-pattern="^ShellStop kills the whole process tree, not just the shell$"
+          --test-name-pattern="^reapAll leaves nothing running$"
+          --test-name-pattern="^bounds a no-newline multi-MB firehose in log and wake payloads$"
           dist-test/tests/background-shell-integration.test.js
       - name: Test scratch wrapper junction cleanup and ancestor replacement (native)
         # Only these two cases build real NTFS directory junctions: owned-root

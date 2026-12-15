@@ -219,7 +219,7 @@
     },
     "tests/background-shell-integration.test.ts": {
       "triage": "a",
-      "reason": "The pinned cases use real PowerShell through production ShellStart to check liveness through stop and settlement, urgent crash wakes, immediate routine-match wakes while the agent is busy, log tail slicing, and stdin delivery. The mid-write case waits for a nonreading child's standalone ready line, issues the real 4 MiB write, then releases the child through a test-owned file so its exit fails that write with a controlled error, one stdin note, and a refused retry.",
+      "reason": "The pinned cases use real PowerShell through production ShellStart to check liveness through stop and settlement, urgent crash wakes, immediate routine-match wakes while the agent is busy, log tail slicing, and stdin delivery. The mid-write case waits for a nonreading child's standalone ready line, issues the real 4 MiB write, then releases the child through a test-owned file so its exit fails that write with a controlled error, one stdin note, and a refused retry. The two process-tree cases now run natively: the PowerShell shell launches a real host-Node grandchild carrying a 300000ms timer through Start-Process -NoNewWindow -PassThru, reports its actual GRANDCHILD pid, and waits on it, so ShellStop and reapAll must kill the whole tree rather than only the shell they spawned (POSIX keeps its sleep 300 grandchild). The firehose case now writes 8,000,000 unbroken 'a' bytes as raw ASCII straight to the console output stream — no PowerShell line conversion — then an LF-delimited tail line, a flush, and a clean exit 0, so the bounded log and wake truncation and paging semantics are proven against a genuine unbroken multi-megabyte line. These three titles join the six in the single invocation above rather than a separate step, so its filter carries all nine name patterns and every declared native case stays bound to that one filtered invocation.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
@@ -229,7 +229,10 @@
             "^delivers the first routine match immediately while the agent is busy \\(no settlement hold\\)$",
             "^reads back a slice of the log on demand$",
             "^writes to a running job\\x27s stdin$",
-            "^ShellSend returns a controlled error when the child exits mid-write$"
+            "^ShellSend returns a controlled error when the child exits mid-write$",
+            "^ShellStop kills the whole process tree, not just the shell$",
+            "^reapAll leaves nothing running$",
+            "^bounds a no-newline multi-MB firehose in log and wake payloads$"
           ]
         }
       ],
@@ -239,7 +242,10 @@
         "delivers the first routine match immediately while the agent is busy (no settlement hold)",
         "reads back a slice of the log on demand",
         "writes to a running job's stdin",
-        "ShellSend returns a controlled error when the child exits mid-write"
+        "ShellSend returns a controlled error when the child exits mid-write",
+        "ShellStop kills the whole process tree, not just the shell",
+        "reapAll leaves nothing running",
+        "bounds a no-newline multi-MB firehose in log and wake payloads"
       ]
     },
     "tests/background-shell-jobs.test.ts": {

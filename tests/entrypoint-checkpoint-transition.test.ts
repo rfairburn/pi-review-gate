@@ -3593,6 +3593,53 @@ test("an automatic settlement whose exchange a manual review completed while it 
 });
 
 /**
+ * #1138: two prompts back to back, both reviewed automatically. Run B settles
+ * while run A's reviewer is still running, so B waits for A, then reviews the
+ * window itself. A's verdict never covers B's work, and only one reviewer runs
+ * at a time.
+ */
+test("an automatic settlement waits for an earlier automatic review and then reviews its own run", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, true, "pass", { gated: true });
+  const live = observeLiveState(t);
+  // Opened even when an assertion fails; the fixture root may already be gone.
+  t.after(async () => { await writeFile(f.release, "").catch(() => undefined); });
+  await f.initGit(true);
+  await f.startSession();
+  await f.start("first request");
+  await f.edit("a-write", afterTransition);
+  const first = observeSettlement(f.settle());
+  await withinDeadline("run A's reviewer never started", waitForFile(f.started), 30000);
+
+  await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+  const window = live.state?.reviewWindow;
+  const second = window?.activeExchange;
+  assert.ok(window && second, "run B armed its own exchange while A's reviewer runs");
+  await f.edit("b-write", "run B's later edit\n");
+  const overlapping = settleWithUsage(f, "run B", 11, 7);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(overlapping.error, undefined, `run B's settlement threw out of agent_settled: ${String(overlapping.error)}`);
+  assert.equal(overlapping.done, false, "run B's settlement waits while A's review owns the window");
+  assert.equal(first.done, false, "run A's review is still held at its reviewer");
+  assert.equal(window.activeExchange, second, "run B's exchange is untouched while it waits");
+  assert.equal(await f.calls(), "1", "no second reviewer runs beside the first");
+
+  await writeFile(f.release, "");
+  await withinDeadline("run A's review never settled", first.promise, 30000);
+  await withinDeadline("run B's review never settled", overlapping.promise, 30000);
+  assert.equal(first.error, undefined, `run A's settlement failed: ${String(first.error)}`);
+  assert.equal(overlapping.error, undefined, `run B's settlement failed: ${String(overlapping.error)}`);
+  assert.equal(await f.calls(), "2", "run B's work got its own review");
+  const completed = window.exchanges.find((exchange) => exchange.sequence === second.sequence);
+  assert.equal(completed?.actingUsage?.outputTokens, 7, "run B's review completed run B's exchange with its usage");
+  assert.equal(window.reviewHistory.length, 1, "only run B's verdict is recorded");
+  assert.match(f.rt.notices.join("\n"), /automatic review result was not recorded because its exchange changed/,
+    "and run A's superseded verdict is disclosed, not recorded");
+  assert.match(await f.patch(window.reviewHistory[0]!.sequence), /^\+run B's later edit$/m, "the recorded review saw run B's edit");
+  assert.equal(live.state?.reviewInProgress, false);
+  assert.equal(live.state?.reviewActivityToken, undefined);
+});
+
+/**
  * #1138: a /review-now that leaves the exchange in place lets the waiting
  * automatic review go on to review it. The command's queued-input release must
  * not end that review's activity: it stays in progress, so Escape can still

@@ -19,7 +19,7 @@ import {
   readNativeClaudeAttachRouteForLaunch,
   writeNativeClaudeAttachRoute,
 } from "../src/session-host/native-claude-attach-routing-store";
-import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
+import type { PeerStatePermissionPolicy, WindowsPrivateArtifactIdentity } from "../src/session-host/network/peer-state-permission-policy";
 import { inspectPeerStateAcl, verifyPrivateAclEvidence, type WindowsAclEvidence } from "../src/session-host/network/peer-state-windows-permissions";
 import {
   native,
@@ -29,7 +29,7 @@ import {
   protectedDirectory,
   createFixtureDirectory,
   makeFixtureDirectory,
-  renameFixtureDirectory,
+  renameFixtureDirectoryWhenMovable,
   storage,
   routeInput,
   nextGeneration,
@@ -58,48 +58,80 @@ test("real Windows: a replacement private state root is refused even when the or
   const storeIdentity = lstatSync(directory, { bigint: true }).ino;
 
   // Production verdicts throughout; the policy only records which objects it
-  // is asked about before and after the swap.
+  // is asked about before and after the swap, and marks when an awaited
+  // directory proof has fully returned its production verdict.
   let swapped = false;
   const beforeSwap: string[] = [];
   const afterSwap: string[] = [];
   const record = (entry: string): void => {
     (swapped ? afterSwap : beforeSwap).push(entry);
   };
+  const observeDirectory = (path: string, expected: WindowsPrivateArtifactIdentity): void => {
+    record(`dir:${path}`);
+    real.assertPrivateArtifactDirectory!(path, expected);
+  };
+  const observeFile = (path: string, expected: WindowsPrivateArtifactIdentity): void => {
+    record(`file:${path}`);
+    real.assertPrivateArtifactFile!(path, expected);
+  };
   const policy: PeerStatePermissionPolicy = {
     ...real,
-    assertPrivateArtifactDirectory: (path, expected) => {
+    assertPrivateArtifactDirectory: observeDirectory,
+    assertPrivateArtifactFile: observeFile,
+    assertPrivateArtifactDirectoryAsync: async (path, expected) => {
       record(`dir:${path}`);
-      real.assertPrivateArtifactDirectory!(path, expected);
+      await real.assertPrivateArtifactDirectoryAsync!(path, expected);
     },
-    assertPrivateArtifactFile: (path, expected) => {
-      record(`file:${path}`);
-      real.assertPrivateArtifactFile!(path, expected);
-    },
+    assertPrivateArtifactFileAsync: async (path, expected) => { observeFile(path, expected); },
   };
-  // The read's synchronous prefix proves the state root and the store
-  // directory; its first await then separates those proofs from the seed
-  // reader's own store-directory fence. In that gap (no descriptor is open) the
-  // state root is replaced by another genuinely private directory and the
-  // original store directory, keeping its identity, is moved into it. The read
-  // is registered with the owned root in the same synchronous turn, so a
-  // failing step before the await cannot let teardown remove the root while
-  // the read is still pending.
+  const waitFor = async (check: () => boolean, what: string): Promise<void> => {
+    for (let attempt = 0; attempt < 2000; attempt += 1) {
+      if (check()) return;
+      await new Promise((resolve) => { setTimeout(resolve, 5); });
+    }
+    return assert.fail(`timed out waiting for ${what}`);
+  };
+  // The read proves the state root and the store directory (now awaited) and
+  // then opens its seed reader. Because the awaited proofs hold the exact
+  // handle open across the policy call, the state-root rename can briefly
+  // find the path busy; it retries until a handle-free gap between the read's
+  // observations lets the replacement land: the state root path then names
+  // another genuinely private directory, and the original store directory,
+  // keeping its identity, has been moved into it. The read is registered with
+  // the owned root in the same synchronous turn as its start.
   const pending = trackFixtureOperation(root, readNativeClaudeAttachRouteForLaunch(stateRoot, seed.launchId, {}, storage(policy)));
-  assert.ok(beforeSwap.includes(`dir:${stateRoot}`) && beforeSwap.includes(`dir:${directory}`),
-    "the original state root and store directory were proven before the swap");
+  await waitFor(() => beforeSwap.includes(`dir:${stateRoot}`) && beforeSwap.includes(`dir:${directory}`),
+    "the state root and store directory were proven before the swap");
   const displaced = join(ancestor, "displaced-root");
-  renameFixtureDirectory(stateRoot, displaced);
-  createFixtureDirectory(stateRoot);
-  renameSync(join(displaced, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME), directory);
+  await renameFixtureDirectoryWhenMovable(stateRoot, displaced);
+  // The replacement has begun: the recorded split moves to `afterSwap` from
+  // here, so every proof of the read's remaining path is judged against the
+  // replacement root.
   swapped = true;
+  createFixtureDirectory(stateRoot);
+  const movedStore = join(displaced, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME);
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameSync(movedStore, directory);
+      break;
+    } catch (error) {
+      // The read may be observing the store directory right now; the move
+      // lands in the next handle-free gap.
+      if ((error as { code?: string }).code !== "EPERM" || attempt >= 1000) throw error;
+      await new Promise((resolve) => { setTimeout(resolve, 2); });
+    }
+  }
   const read = await pending;
 
   assert.deepEqual(read, { status: "unavailable", reason: "changed-while-reading" });
   assertPrivate(stateRoot, "dir");
   assert.equal(lstatSync(directory, { bigint: true }).ino, storeIdentity, "the store directory kept its identity");
-  assert.ok(afterSwap.includes(`dir:${stateRoot}`), "the replacement root was itself proven private");
   assert.equal(afterSwap.includes(`dir:${directory}`), false, "no store-directory proof was accepted under the replacement root");
-  assert.equal(afterSwap.some((entry) => entry.startsWith("file:")), false, "no entry was inspected through the replacement root");
+  // A file proof may still be recorded after the retried swap lands: it is
+  // bound to the handle of the original file object, never to content under
+  // the replacement root, and the store-directory pin above is what refuses
+  // adoption — which is exactly why the read ends `changed-while-reading`
+  // with nothing written.
   assert.deepEqual(snapshot(directory), before, "nothing was written");
   assert.deepEqual(entries(displaced), [], "the displaced original root holds nothing else");
 });

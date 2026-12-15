@@ -429,6 +429,7 @@ jobs:
         timeout-minutes: 20
         run: >-
           node --test --test-concurrency=4 --test-timeout=900000
+          dist-test/tests/session-host-native-claude-attach-routing-store-async-proofs-windows-native.test.js
           dist-test/tests/session-host-native-claude-attach-routing-store-dacl-fences-windows-native.test.js
           dist-test/tests/session-host-native-claude-attach-routing-store-daemon-inbox-exact-windows-native.test.js
           dist-test/tests/session-host-native-claude-attach-routing-store-daemon-inbox-preserving-rearm-windows-native.test.js

@@ -859,7 +859,7 @@ test("alpha compiles tests directly and runs only explicit focused test files", 
   // is never selected again.
   const testFiles = readdirSync(join(projectRoot, "tests")).sort();
   for (const { name, prefix, count, timeout, portable } of [
-    { name: "Native Windows Claude private route storage", prefix: "session-host-native-claude-attach-routing-store", count: 7, timeout: 900000, portable: false },
+    { name: "Native Windows Claude private route storage", prefix: "session-host-native-claude-attach-routing-store", count: 8, timeout: 900000, portable: false },
     { name: "Windows Claude relays read exact protected routes", prefix: "session-host-native-claude-attach-route-windows-relay", count: 5, timeout: 300000, portable: true },
   ]) {
     const step = stepOf(job, name);

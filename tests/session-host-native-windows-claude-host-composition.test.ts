@@ -45,6 +45,7 @@ import {
   buildWindowsClaudePowerShellHelperEnvironment,
   createWindowsClaudeVersionRunnerForHost,
   proveWindowsClaudeTargetTrust,
+  proveWindowsClaudeTargetTrustAsync,
   resolveWindowsClaudePowerShell,
 } from "../src/session-host/native-windows-claude-host-composition";
 import { validatePowerShellPath } from "../src/session-host/native-windows-claude-powershell-path";
@@ -441,6 +442,121 @@ test("the exact executable's own proof still refuses links, replacements, shims,
   refused("a relative path", (t) => ({ lstat: t.lstat, permissions: t.permissions }), "claude.exe");
 });
 
+/* ------------------------------------------- #1055 awaited target trust */
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+/**
+ * #1055: the recording trust fixture with the executable proof placed on the
+ * sync member, the async member, both, or neither; the optional delay stands
+ * in for the real helper's round trip. Every form records the identical call
+ * label at the identical point and observes the identical paths, so a run
+ * through the sync member and a run through the awaited member must produce
+ * identical evidence and identical verdicts.
+ */
+function trustHarness1055(
+  members: "sync" | "async" | "both" | "neither",
+  behavior: "accept" | "refuse" | "replace" = "accept",
+  delayMs = 0,
+): ReturnType<typeof trustHarness> {
+  const h = trustHarness();
+  const verdict = (): void => {
+    if (behavior === "refuse") throw new Error("synthetic refusal");
+    if (behavior === "replace") h.stats.set(FILE, { kind: "file", ino: 77n });
+  };
+  const permissions: PeerStatePermissionPolicy = {
+    ...h.permissions,
+    assertProtectedExecutable: undefined,
+    assertProtectedExecutableAsync: undefined,
+  };
+  if (members === "sync" || members === "both") {
+    permissions.assertProtectedExecutable = (path: string): void => {
+      h.calls.push(`file ${path}`);
+      verdict();
+    };
+  }
+  if (members === "async" || members === "both") {
+    permissions.assertProtectedExecutableAsync = async (path: string): Promise<void> => {
+      h.calls.push(`file ${path}`);
+      if (delayMs > 0) await sleep(delayMs);
+      verdict();
+    };
+  }
+  return { ...h, permissions };
+}
+
+test("#1055 the awaited trust proof matches the sync proof's outcomes, calls, and observations", async () => {
+  // [label, members, behavior, sync-proof expectation, awaited-proof expectation].
+  // An async-only policy is the sync proof's existing missing-member refusal
+  // (the sync proof has no async fallback); every other shape must answer
+  // identically through both members, with identical recorded evidence.
+  const cases: ReadonlyArray<readonly [string, "sync" | "async" | "both" | "neither", "accept" | "refuse" | "replace", boolean, boolean]> = [
+    ["an accepted proof", "sync", "accept", true, true],
+    ["an accepted proof through the async member", "async", "accept", false, true],
+    ["an accepted proof with both members", "both", "accept", true, true],
+    ["a refused proof", "sync", "refuse", false, false],
+    ["a rejected awaited proof", "async", "refuse", false, false],
+    ["a refusal with both members", "both", "refuse", false, false],
+    ["an object replaced during the sync proof", "sync", "replace", false, false],
+    ["an object replaced during the awaited proof", "async", "replace", false, false],
+    ["a policy with neither member proves nothing", "neither", "accept", false, false],
+  ];
+  for (const [label, members, behavior, syncExpected, asyncExpected] of cases) {
+    const s = trustHarness1055(members, behavior);
+    const a = trustHarness1055(members, behavior, 180);
+    assert.equal(proveWindowsClaudeTargetTrust(FILE, { permissions: s.permissions, lstat: s.lstat }), syncExpected, `${label}: sync`);
+    assert.equal(await proveWindowsClaudeTargetTrustAsync(FILE, { permissions: a.permissions, lstat: a.lstat }), asyncExpected, `${label}: awaited`);
+    if (members === "async") {
+      assert.deepEqual(s.calls, [], `${label}: the sync proof consults no async-only policy`);
+      assert.deepEqual(s.observed, [], `${label}: the sync proof observes nothing for an async-only policy`);
+      assert.deepEqual(a.calls, [`file ${FILE}`], `${label}: the awaited proof ran exactly once`);
+      assert.deepEqual(a.observed, behavior === "refuse" ? [FILE] : [FILE, FILE],
+        `${label}: the awaited proof observes before the proof, and after it only when the proof did not fail`);
+    } else {
+      assert.deepEqual(a.calls, s.calls, `${label}: identical policy calls`);
+      assert.deepEqual(a.observed, s.observed, `${label}: identical before/after observations`);
+    }
+  }
+  // With both members present the awaited one is used: the sync member here
+  // is a trap that would record a second call and throw.
+  const trap = trustHarness1055("both", "accept", 180);
+  trap.permissions.assertProtectedExecutable = (): never => { throw new Error("the sync member must not run when the async one exists"); };
+  assert.equal(await proveWindowsClaudeTargetTrustAsync(FILE, { permissions: trap.permissions, lstat: trap.lstat }), true,
+    "a policy offering both members proves through the awaited member");
+  assert.deepEqual(trap.calls, [`file ${FILE}`], "exactly the one awaited proof ran");
+});
+
+test("#1055 the awaited trust proof keeps the sync admission refusals and never rejects", async () => {
+  const h = trustHarness1055("async", "accept");
+  for (const [label, file] of [["a shim", `${DIR}\\claude.cmd`], ["a relative path", "claude.exe"]] as const) {
+    assert.equal(await proveWindowsClaudeTargetTrustAsync(file, { permissions: h.permissions, lstat: h.lstat }), false, label);
+  }
+  assert.deepEqual(h.calls, [], "an unadmitted path consults no policy");
+  assert.deepEqual(h.observed, [], "an unadmitted path is never observed");
+  // A rejecting member and a missing member both resolve to false; neither
+  // rejects, and no diagnostic escapes.
+  const rejected = trustHarness1055("async", "refuse");
+  assert.equal(await proveWindowsClaudeTargetTrustAsync(FILE, { permissions: rejected.permissions, lstat: rejected.lstat }), false);
+  const none = trustHarness1055("neither");
+  assert.equal(await proveWindowsClaudeTargetTrustAsync(FILE, { permissions: none.permissions, lstat: none.lstat }), false);
+});
+
+test("#1055 the awaited trust proof keeps the host event loop running during the helper round trip", async () => {
+  const h = trustHarness1055("async", "accept", 250);
+  let ticks = 0;
+  const ticker = setInterval(() => { ticks += 1; }, 10);
+  let unrelatedFired = 0;
+  const unrelated = new Promise<void>((resolve) => { setTimeout(() => { unrelatedFired += 1; resolve(); }, 30); });
+  const started = Date.now();
+  const trusted = await proveWindowsClaudeTargetTrustAsync(FILE, { permissions: h.permissions, lstat: h.lstat });
+  clearInterval(ticker);
+  await unrelated;
+  assert.equal(trusted, true);
+  assert.ok(Date.now() - started >= 240, "the proof really awaited the delayed helper round trip");
+  assert.ok(ticks >= 10, `the 10 ms ticker fired ${ticks} times during the delayed proof`);
+  assert.equal(unrelatedFired, 1, "an unrelated timer settles while the proof is awaited");
+});
+
 /* -------------------------------------------------------- launcher step */
 
 test("the launcher's Windows step declines a shim or an untrusted target before any runner and passes only the factory's exact-image runner", async () => {
@@ -486,6 +602,48 @@ test("the launcher's Windows step declines a shim or an untrusted target before 
       { compatibility: "declined", reason: "version-unavailable" },
     );
   }
+});
+
+test("#1055 the Windows step awaits an async targetTrust, refuses a false or rejected answer, and keeps the sync seam", async () => {
+  let factoryCalls = 0;
+  const factory = (): WindowsExactImageVersionRunner => { factoryCalls += 1; return RUNNER; };
+  const { probe, calls } = recordingProbe(evidence(SUPPORTED));
+  const trusted: string[] = [];
+  const trust = async (file: string): Promise<boolean> => {
+    trusted.push(file);
+    await sleep(250);
+    return true;
+  };
+  let ticks = 0;
+  const ticker = setInterval(() => { ticks += 1; }, 10);
+  const verified = await composeWindowsClaudeInboxCompatibility({
+    file: FILE, rowId: ROW, env: HOST_ENV, runnerFactory: factory, targetTrust: trust, probe, identity: async () => IDENTITY,
+  });
+  clearInterval(ticker);
+  assert.deepEqual(verified, { compatibility: "verified", version: SUPPORTED }, "an awaited trusted answer proceeds to the one runner");
+  assert.ok(ticks >= 10, `the host event loop kept servicing timers during the awaited proof (${ticks} ticks)`);
+  assert.deepEqual(trusted, [FILE]);
+  assert.equal(factoryCalls, 1);
+  assert.equal(calls.length, 1);
+  for (const untrusted of [async () => false, async () => { throw new Error("synthetic rejection"); }]) {
+    assert.deepEqual(
+      await composeWindowsClaudeInboxCompatibility({
+        file: FILE, rowId: ROW, env: HOST_ENV, runnerFactory: factory, targetTrust: untrusted, probe, identity: async () => IDENTITY,
+      }),
+      { compatibility: "declined", reason: "version-unavailable" },
+      "a false or rejected awaited answer is untrusted exactly as a sync one",
+    );
+  }
+  // The option seam keeps accepting plain sync proof functions unchanged.
+  const syncTrusted: string[] = [];
+  assert.deepEqual(
+    await composeWindowsClaudeInboxCompatibility({
+      file: FILE, rowId: ROW, env: HOST_ENV, runnerFactory: factory,
+      targetTrust: (file) => { syncTrusted.push(file); return true; }, probe, identity: async () => IDENTITY,
+    }),
+    { compatibility: "verified", version: SUPPORTED },
+  );
+  assert.deepEqual(syncTrusted, [FILE]);
 });
 
 /* ------------------------------------------------------ launcher (win32) */

@@ -15,7 +15,7 @@ import {
   sendTriggeredFollowUp,
   type StatusTracker,
 } from "../pi";
-import { collectPausedReviewExchange, runReview, type PausedExchangeInput, type PausedExchangeOutcome, type ReviewRunOutput } from "../review";
+import { collectPausedReviewExchange, ReviewerQuestionSupersededError, runReview, type PausedExchangeInput, type PausedExchangeOutcome, type ReviewRunOutput } from "../review";
 import { captureReviewCheckpoint, releaseReviewCheckpoint } from "../review-checkpoint";
 import { type ReviewCancellationCoordinator } from "../review-cancellation";
 import { buildReviewAuthorizationMessage, type ReviewTransmissionAction } from "../transmission";
@@ -172,18 +172,18 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
    * an aborted run's early return, a later window, or a completion by another
    * path never inherits it.
    */
-  let carriedSettlementUsage: { exchange: object; usage: TokenUsage } | undefined;
+  let carriedSettlementUsage = new WeakMap<object, TokenUsage>();
   /** #1079: carry usage for an exchange that is still the window's live one. */
   const carryUsageFor = (exchange: object | undefined, window: ReviewWindow, usage: TokenUsage | undefined): void => {
     if (exchange === undefined || usage === undefined || window.activeExchange !== exchange) return;
-    const prior = carriedSettlementUsage?.exchange === exchange ? carriedSettlementUsage.usage : undefined;
-    carriedSettlementUsage = { exchange, usage: combineTokenUsage(prior, usage) ?? usage };
+    carriedSettlementUsage.set(exchange, combineTokenUsage(carriedSettlementUsage.get(exchange), usage) ?? usage);
   };
-  /** #1079: take usage carried for exactly this exchange; any other carry is stale. */
+  /** #1079: take usage carried for exactly this exchange; carries for others are untouched. */
   const takeCarriedUsageFor = (exchange: object | undefined): TokenUsage | undefined => {
-    const carried = carriedSettlementUsage;
-    carriedSettlementUsage = undefined;
-    return carried !== undefined && exchange !== undefined && carried.exchange === exchange ? carried.usage : undefined;
+    if (exchange === undefined) return undefined;
+    const carried = carriedSettlementUsage.get(exchange);
+    carriedSettlementUsage.delete(exchange);
+    return carried;
   };
   let pendingSettlementAborted = false;
   let pendingSettlementPausedForQuestion = false;
@@ -563,8 +563,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         isActive: isCurrentSession,
         deferCompletion: () => agentRunGeneration !== settlementRunGeneration,
         takeCarriedUsage: () => {
-          const carried = takeCarriedUsageFor(input.window.activeExchange);
-          return isCurrentSession() ? carried : undefined;
+          return isCurrentSession() ? takeCarriedUsageFor(input.window.activeExchange) : undefined;
         },
       });
       if (outcome !== undefined && isCurrentSession()) carryUsageFor(entryExchange, input.window, input.actingUsage);
@@ -649,13 +648,11 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
               actingUsage,
               window,
             });
-            if (outcome !== undefined && "deferredReason" in outcome) {
+            if (outcome !== undefined && ("deferredReason" in outcome || agentRunGeneration !== settlementRunGeneration)) {
               // #1079: a newer run took over this exchange before it was
               // captured, so the workspace is not at a stable boundary. The
               // question is refused, not asked against a moving workspace.
-              releaseReviewerQuestionPauseWaiters(new Error(
-                "review gate: a newer turn started before the reviewer consultation could capture the workspace; retry /ask-reviewer after it settles",
-              ));
+              releaseReviewerQuestionPauseWaiters(new ReviewerQuestionSupersededError());
               return;
             }
           }
@@ -926,7 +923,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         await releaseInputIfOwned();
         throw error;
       } finally {
-        if (isCurrentSession()) carryUsageFor(boundExchange, window, carriedUsage);
+        if (isCurrentSession()) carryUsageFor(boundExchange, window, combineTokenUsage(carriedUsage, actingUsage));
         await statusTracker.clear({ immediate: reviewAbort.signal.aborted, signal: reviewAbort.signal });
         if (activeStatusTracker === statusTracker) {
           activeStatusTracker = undefined;
@@ -1328,7 +1325,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
     },
     resetForSessionStart() {
       agentSettlementInputHold = undefined;
-      carriedSettlementUsage = undefined;
+      carriedSettlementUsage = new WeakMap();
       reviewDisabledWindow = undefined;
       backgroundMonitorGeneration += 1;
       backgroundCompletionMonitor = undefined;
@@ -1362,7 +1359,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
     },
     resetForShutdown() {
       reviewDisabledWindow = undefined;
-      carriedSettlementUsage = undefined;
+      carriedSettlementUsage = new WeakMap();
       agentRunActive = false;
       reviewerQuestionPausePending = false;
       backgroundMonitorGeneration += 1;

@@ -14,7 +14,8 @@
     of completing it early, so the later turn's settlement records one exchange
     with both turns' evidence, requests, and acting usage. Carried usage stays
     bound to that exchange: an aborted turn does not drop it, and an automatic
-    review that completes the exchange records it.
+    review that completes the exchange records it. A manual `/review-now`
+    still records no acting usage, as before.
   - A reviewer question whose pause is overtaken this way is refused with a
     retry notice instead of being asked against a changing workspace.
   - `/review-now` and `/ask-reviewer` still refuse a window that is in use, so

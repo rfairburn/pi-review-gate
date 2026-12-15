@@ -3375,8 +3375,9 @@ test("a reviewer question whose pause settlement is overtaken by a newer run is 
   await withinDeadline("run A's pause settlement never returned", first.promise, 20000);
   assert.equal(first.error, undefined, `run A's settlement threw out of agent_settled: ${String(first.error)}`);
   await withinDeadline("the question never returned", question.promise, 20000);
-  assert.match(String(question.error), /newer turn started .*retry \/ask-reviewer/,
-    `the question is refused for retry: ${String(question.error)}`);
+  assert.equal(question.error, undefined, `the refusal is a notice, not a command error: ${String(question.error)}`);
+  assert.match(f.rt.notices.join("\n"), /newer turn started .*; retry \/ask-reviewer after it settles/,
+    `the question is refused with a retry notice: ${JSON.stringify(f.rt.notices.slice(-4))}`);
   assert.equal(window.activeExchange, shared, "the shared exchange stays active for the newer run");
   assert.equal(window.exchanges.length, exchangesBefore, "and nothing was completed");
   await assert.rejects(f.calls(), { code: "ENOENT" }, "no reviewer was asked");

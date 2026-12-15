@@ -1082,6 +1082,18 @@ export interface PausedExchangeEvidenceUnavailable {
   evidenceFailure: ReviewEvidenceFailure;
 }
 
+/**
+ * #1079: a reviewer question's pause settlement was overtaken by a newer run
+ * before it captured the exchange, so the workspace is not at a stable
+ * boundary. The question command reports this as a retry notice.
+ */
+export class ReviewerQuestionSupersededError extends Error {
+  constructor() {
+    super("review gate: a newer turn started before the reviewer consultation could capture the workspace");
+    this.name = "ReviewerQuestionSupersededError";
+  }
+}
+
 /** #1079: a newer run started before this settlement committed. Nothing was
  * completed or written, any ephemeral after pin was released, and the active
  * exchange stays live for the newer run's own settlement. */

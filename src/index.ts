@@ -77,7 +77,7 @@ import { registerSafeMarkdownDisplayTransformer } from "./markdown-safety";
 import { getSessionHostSpawnCapability } from "./session-host/spawn-capability";
 import { registerSessionSpawnTool } from "./session-host/spawn-tool";
 import { registerSessionHostsTool } from "./session-host/hosts-tool";
-import { registerSessionPeerTools, sessionPeerNestedCallRefusal } from "./session-host/session-peer-tools";
+import { registerSessionPeerTools, SESSION_PEERS_TOOL_NAME, sessionPeerNestedCallRefusal } from "./session-host/session-peer-tools";
 import { consumeSessionHostStartupRequest } from "./session-host/startup-request";
 import {
   beginSessionHostRestore,
@@ -1219,7 +1219,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     const peerRefusal = sessionPeerNestedCallRefusal(
       name,
       nested,
-      nested && nativeToolPreflight.hasLiveCodemodeParent(args),
+      nested && name === SESSION_PEERS_TOOL_NAME && nativeToolPreflight.hasLiveCodemodeParent(args),
     );
     const decision = peerRefusal !== undefined
       ? { block: true as const, reason: peerRefusal }

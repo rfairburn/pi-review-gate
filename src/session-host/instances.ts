@@ -178,6 +178,7 @@ import { isStableCliVersionAtLeast } from "./native-cli-version-floor";
 import type { NativeSessionToolScope } from "./native-session-tool-delegate";
 import {
 	createNativeSessionPeerTarget,
+	readNativePeerModel,
 	METADATA_ONLY_SESSION_PEER_CLIENT,
 	SESSION_PEER_MCP_TOOL_NAMES,
 	type NativeSessionPeerHumanInput,
@@ -1824,6 +1825,8 @@ export interface NativeStatusObserver {
 	acceptFailure(failure: NativeHookFailure): void;
 	/** Display-only Claude metadata using this observer's independently proved root. */
 	acceptClaudeStatusLine?(observation: ClaudeStatusLineObservation): void;
+	/** Current Claude statusLine model for this exact proved provider visit. */
+	currentPeerModel?(conversationId: string): string | undefined;
 	/**
 	 * Optional: retire THIS observer's own internal callbacks and generations. It is
 	 * called before {@linkcode NativeStatusObserver.dispose} when present. The
@@ -8357,6 +8360,7 @@ export class InstanceManager {
 			return createNativeSessionPeerTarget({
 				conversationId: providerId, harness: "claude", readSender, current: claudeCurrent, humanInput,
 				transcriptKey: transcript?.key,
+				readModel: () => run.observer?.currentPeerModel?.(providerId),
 			});
 		}
 		// Codex: the owned callback sender's own currentness already fences the
@@ -8409,7 +8413,15 @@ export class InstanceManager {
 				return "unknown";
 			}
 		};
-		const target = createNativeSessionPeerTarget({ conversationId, harness: "codex", readSender, current, humanInput });
+		const readModel = (): string | undefined => {
+			const facts = lane.ownedBackend?.observationSource?.tuiRootFacts;
+			const snapshot = facts?.current();
+			if (!snapshot?.connectionId) return undefined;
+			const selected = snapshot.phase === "bound" ? snapshot.rootThreadId
+				: snapshot.phase === "candidate" ? snapshot.candidateThreadId : undefined;
+			return selected === conversationId ? facts?.peerModel?.(snapshot.connectionId, conversationId) : undefined;
+		};
+		const target = createNativeSessionPeerTarget({ conversationId, harness: "codex", readSender, current, humanInput, readModel });
 		if (target !== undefined) return target;
 
 		// The workspace-validated TUI selection can precede the first turn.
@@ -8422,6 +8434,7 @@ export class InstanceManager {
 		if (!visible()) return undefined;
 		return Object.freeze({
 			conversationId, harness: "codex" as const, discoveryOnly: true as const,
+			get model() { return readNativePeerModel(visible, readModel); },
 			current: visible, available: false, deliver: async () => "unavailable" as const,
 		});
 	}

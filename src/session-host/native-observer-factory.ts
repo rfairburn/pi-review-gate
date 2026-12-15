@@ -86,6 +86,9 @@ export function createNativeStatusObserver(context: NativeObserverFactoryContext
         controller.acceptHook(event, reconfirmRootStartIdentity),
       acceptFailure: (failure: NativeHookFailure): void => controller.acceptFailure(failure),
       ...(claudeStatusLine ? { acceptClaudeStatusLine: controller.acceptClaudeStatusLine.bind(controller) } : {}),
+      // Read-only statusLine model for the exact live conversation; undefined
+      // whenever no current published sample of that conversation stated one.
+      currentPeerModel: (conversationId: string): string | undefined => controller.currentPeerModel(conversationId),
       invalidate: (): void => controller.invalidate(),
       // The one baseline the host may state from its own spawn. Only the Claude
       // route can vouch for a launch-time empty baseline today, so the hook is

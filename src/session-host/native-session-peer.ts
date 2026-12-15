@@ -40,6 +40,7 @@
  * The target itself never travels to a tool; tools receive only the scoped
  * {@linkcode SessionPeerClient} the host supplies.
  */
+import { nativePeerModel } from "./native-peer-model";
 import {
 	formatSessionPeerMessage,
 	isSessionPeerEnvelope,
@@ -107,6 +108,7 @@ export interface NativeSessionPeerTargetOptions {
 	readonly conversationId: string;
 	readonly harness: "claude" | "codex";
 	readonly transcriptKey?: string;
+	readonly readModel?: () => string | undefined;
 	/** Fresh read of the row's current sender; `undefined` means none right now. */
 	readonly readSender: () => NativeSessionPeerSender | undefined;
 	/**
@@ -128,6 +130,15 @@ function safeCurrent(fn: () => boolean): boolean {
 		return fn() === true;
 	} catch {
 		return false;
+	}
+}
+
+/** Discovery can lose a label without losing the peer or changing its authority. */
+export function readNativePeerModel(current: () => boolean, read?: () => string | undefined): string | null {
+	try {
+		return read && current() ? nativePeerModel(read()) ?? null : null;
+	} catch {
+		return null;
 	}
 }
 
@@ -206,6 +217,7 @@ export function createNativeSessionPeerTarget(
 		conversationId: options.conversationId,
 		harness: options.harness,
 		...(options.transcriptKey === undefined ? {} : { transcriptKey: options.transcriptKey }),
+		get model() { return readNativePeerModel(current, options.readModel); },
 		// Keep blocked sessions discoverable, but withhold the message body at
 		// the source. Delivery checks again in case a wait began in transit.
 		get available(): boolean {

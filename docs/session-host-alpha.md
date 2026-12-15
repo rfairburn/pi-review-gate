@@ -1435,6 +1435,20 @@ Read the [relay trust boundary](security-model.md#session-messaging) before enab
    with duplicate names have distinct addresses. A partial listing may omit
    peers. Standalone sessions, reviewers, subagents and subtask workers cannot
    participate. Independently launched `SessionSpawn` children can.
+
+   For local and paired peers, `model` is the current model ID when the
+   owning host can verify it. Claude Code supplies `statusLine.model.id` for
+   the current conversation visit. Codex supplies the selected thread's
+   model in a successful start, resume or fork response and reports changes
+   through `thread/settings/updated` on the same live TUI connection.
+   Refresh the listing after a change. The label describes the session
+   selection and cannot tell you which model served a particular request.
+
+   Expect `null` without current evidence, including Claude launches without
+   the managed status line and Codex selections without a confirmed model.
+   The host never fills gaps from launch defaults or previous turns.
+   Model changes leave the address and delivery permissions unchanged.
+
 2. Call `SessionSend` with the two exact IDs and one message. For example,
    replace the placeholders below with the values returned by `SessionPeers`.
 

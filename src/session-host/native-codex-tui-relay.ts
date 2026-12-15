@@ -235,6 +235,7 @@ import { isUtf8 } from "node:buffer";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import net from "node:net";
 import { isRecord } from "../record-guard";
+import { nativePeerModel } from "./native-peer-model";
 import { redactSessionSpawnToolInput, SESSION_SPAWN_WITHHELD_CLONE } from "./spawn-evidence";
 import type { OwnedCodexBackendReady, OwnedCodexTuiConnection } from "./native-codex-backend";
 
@@ -996,6 +997,8 @@ export interface NativeCodexTuiRelayLease {
   detachMetadataTap(): void;
   /** Owner-only, payload-free check against this generation's live TUI requests. */
   peerTurnStartClear?(connectionId: string, threadId: string): boolean;
+  /** Display only. The caller independently proves the selected thread and generation. */
+  peerModel?(connectionId: string, threadId: string): string | undefined;
 }
 
 /** Sanitized relay failure; no provider text, header, or secret is captured. */
@@ -2510,6 +2513,11 @@ class MetadataTap {
   /** The private capture edge, or null when this relay was started without one. */
   readonly #rootEdge: ((notice: NativeCodexTuiRelayRootEdgeNotice) => void) | null;
   readonly #pendingTuiRequests = new Map<string, PendingTuiRequest>();
+  // One selection on this genuine TUI connection. Keep model metadata outside
+  // the event stream so a settings change cannot affect callback sequencing.
+  #peerThreadId: string | undefined;
+  #peerModel: string | undefined;
+
   /**
    * The latest successful exact, non-helper `thread/resume` of this generation
    * whose response carried a readable `turnsBackwardsCursor`: the thread and a
@@ -2625,6 +2633,10 @@ class MetadataTap {
       && this.#inFlightClientRequests.size === 0 && this.#inFlightServerRequests.size === 0;
   }
 
+  peerModel(threadId: string): string | undefined {
+    return !this.#inFlightUnbounded && this.#peerThreadId === threadId ? this.#peerModel : undefined;
+  }
+
   // This ledger is populated even when automatic review is off. Check every
   // outstanding start, since a reply to one need not resolve a second one.
   peerTurnStartClear(threadId: string): boolean {
@@ -2666,6 +2678,7 @@ class MetadataTap {
     }
     const method = message.method;
     if (typeof method === "string") {
+      this.#observePeerModel(method, message, isWellFormedText);
       // The private capture edge classifies BEFORE the legacy request/notification
       // split. Behind that split, a backend frame that carries an `id` is routed
       // down the request path and never reaches a private envelope check at all —
@@ -2791,6 +2804,18 @@ class MetadataTap {
     if (parentThreadId !== null) event.parentThreadId = parentThreadId;
     const ephemeral = nestedValue(message.result, ["thread", "ephemeral"]);
     if (typeof ephemeral === "boolean") event.ephemeral = ephemeral;
+    if (!isHelperRequestId(pending.idText) && parentThreadId === null && ephemeral !== true) {
+      // Replace even for a new visit to the same id. Only the app-server's
+      // successful start/resume/fork response can seed that visit.
+      this.#peerThreadId = undefined;
+      this.#peerModel = undefined;
+      if (message.method === undefined && (message.jsonrpc === undefined || message.jsonrpc === "2.0")
+        && isWellFormedText() && nestedValue(message.result, ["thread", "id"]) === threadId
+        && (pending.origin !== "thread-resume" || pending.threadId === threadId)) {
+        this.#peerThreadId = threadId;
+        this.#peerModel = nativePeerModel(nestedValue(message.result, ["model"]));
+      }
+    }
     if (pending.origin === "thread-resume") {
       const status = nestedValue(message.result, ["thread", "status", "type"]);
       if (typeof status === "string" && THREAD_STATUSES.has(status)) event.threadStatus = status;
@@ -2807,6 +2832,25 @@ class MetadataTap {
       this.#resumeAnchor = digest === null ? null : { threadId, cursorDigest: digest };
     }
     this.#emit(event);
+  }
+
+  #observePeerModel(method: string, message: Record<string, unknown>, isWellFormedText: () => boolean): void {
+    if (this.#peerThreadId === undefined) return;
+    const params = isRecord(message.params) ? message.params : undefined;
+    if (method === "thread/settings/updated") {
+      // The subscribed TUI sees effective settings even between turns.
+      const threadId = providerNotificationId(params?.threadId);
+      if (threadId !== null && threadId !== this.#peerThreadId) return;
+      this.#peerModel = threadId !== null && message.id === undefined
+        && (message.jsonrpc === undefined || message.jsonrpc === "2.0")
+        && message.error === undefined && message.result === undefined && isWellFormedText()
+        ? nativePeerModel(nestedValue(params, ["threadSettings", "model"])) : undefined;
+    } else if (params?.threadId === this.#peerThreadId && (method === "thread/closed"
+      || method === "thread/deleted" || method === "thread/archived"
+      || (method === "thread/status/changed" && nestedValue(params, ["status", "type"]) === "notLoaded"))) {
+      this.#peerThreadId = undefined;
+      this.#peerModel = undefined;
+    }
   }
 
   #handleInitialize(message: Record<string, unknown>, isWellFormedText: () => boolean): void {
@@ -2859,6 +2903,13 @@ class MetadataTap {
     message: Record<string, unknown>,
     isWellFormedText: () => boolean,
   ): void {
+    if (this.#peerThreadId !== undefined && (method === "turn/start" || method === "thread/settings/update"
+      || method === "turn/settings/update") && isRecord(message.params) && message.params.threadId === this.#peerThreadId) {
+      // A differing override makes the previous label unsafe on backends
+      // without settings notifications. Client intent never supplies a label.
+      const requested = message.params.model ?? nestedValue(message.params, ["collaborationMode", "settings", "model"]);
+      if (requested != null && requested !== this.#peerModel) this.#peerModel = undefined;
+    }
     if (MODEL_INPUT_TUI_REQUEST_METHODS.has(method)) this.#handleModelInputRequest(message, isWellFormedText);
     // Captured after this request's own input projection only: an accepted
     // start may clear the uncertainty its own submission projected, but any
@@ -3613,6 +3664,10 @@ class NativeCodexTuiRelayLeaseImpl implements NativeCodexTuiRelayLease {
     this.#maybeSettle();
   }
 
+  peerModel(connectionId: string, threadId: string): string | undefined {
+    return this.#active?.peerModel(connectionId, threadId);
+  }
+
   peerTurnStartClear(connectionId: string, threadId: string): boolean {
     return this.#active?.peerTurnStartClear(connectionId, threadId) === true;
   }
@@ -4293,6 +4348,12 @@ class RelayConnection {
     if (this.#timer === undefined) return;
     clearTimeout(this.#timer);
     this.#timer = undefined;
+  }
+
+  peerModel(connectionId: string, threadId: string): string | undefined {
+    if (this.#connectionId !== connectionId || this.#phase !== "forwarding"
+      || this.#socketError || !this.#tapEnabled || this.#metadataRetired || this.#metadataLoss) return undefined;
+    return this.#tap?.peerModel(threadId);
   }
 
   peerTurnStartClear(connectionId: string, threadId: string): boolean {

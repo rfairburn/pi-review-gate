@@ -191,19 +191,32 @@ test("a failing uncertain-state persist rejects agent_settled without emitting t
   const sessionFile = join(dir, "uncertain-persist-conversation.jsonl");
   await writeFile(sessionFile, "", "utf8");
   const statePath = `${sessionFile}.pi-review-gate-state.json`;
+  // On win32 a chmod on the state directory does not prevent file creation
+  // or rename-over, so the same fail-closed persist is provoked on the
+  // existing sidecar itself: making it read-only (chmod 0444) makes the
+  // uncertain-state save's atomic rename of its owned temp onto the sidecar
+  // genuinely fail EPERM.
+  const windows = process.platform === "win32";
+  let sidecarReadOnly = false;
 
   try {
     // The transport throws AND the persist of the uncertain transition itself
     // fails: the follow-up channel first makes the state directory read-only
-    // so the uncertain-state save cannot become durable. The exception must
-    // keep propagating (agent_settled rejects) and no uncertainty notice may
-    // be emitted, because no durable uncertain transition was established.
+    // (POSIX) or the existing sidecar read-only (Windows) so the
+    // uncertain-state save cannot become durable. The exception must keep
+    // propagating (agent_settled rejects) and no uncertainty notice may be
+    // emitted, because no durable uncertain transition was established.
     const { mkRuntime } = await createUncertainTransmissionHarness({
       dir,
       sessionFile,
       diagnostic: "transport unavailable: the follow-up channel rejected the review transmission",
       beforeThrow: async () => {
-        await chmod(dir, 0o555);
+        if (windows) {
+          await chmod(statePath, 0o444);
+          sidecarReadOnly = true;
+        } else {
+          await chmod(dir, 0o555);
+        }
       },
     });
 
@@ -215,11 +228,33 @@ test("a failing uncertain-state persist rejects agent_settled without emitting t
     await trigger(runtime.hooks, "tool_call", { cwd: dir, toolName: "write", input: { path: join(dir, "index.ts") } }, runtime.ctx);
     await writeFile(join(dir, "index.ts"), "after\n", "utf8");
     await trigger(runtime.hooks, "agent_end", { cwd: dir }, runtime.ctx);
-    await assert.rejects(
-      trigger(runtime.hooks, "agent_settled", { cwd: dir }, runtime.ctx),
-      /EACCES|permission denied/,
-      "agent_settled must reject when the uncertain transition never became durable",
-    );
+    const agentSettled = trigger(runtime.hooks, "agent_settled", { cwd: dir }, runtime.ctx);
+    if (windows) {
+      await assert.rejects(
+        agentSettled,
+        (error: unknown) => {
+          // The failed atomic replacement surfaces as the real rename
+          // errno: EPERM at the rename commit point, dest exactly the
+          // sidecar, and source this save's owned temp file.
+          const failure = error as NodeJS.ErrnoException & { dest?: string };
+          assert.equal(failure.code, "EPERM", "the read-only sidecar refused the rename");
+          assert.equal(failure.syscall, "rename", "the failure is the rename commit point");
+          assert.equal(failure.dest, statePath, "the refused rename destination is exactly the sidecar");
+          assert.ok(
+            (failure.path ?? "").startsWith(`${statePath}.tmp.`),
+            "the refused rename source is this save's owned temp file",
+          );
+          return true;
+        },
+        "agent_settled must reject when the uncertain transition never became durable",
+      );
+    } else {
+      await assert.rejects(
+        agentSettled,
+        /EACCES|permission denied/,
+        "agent_settled must reject when the uncertain transition never became durable",
+      );
+    }
 
     assert.equal(
       runtime.notices.filter((notice) => notice.includes("is uncertain")).length,
@@ -236,6 +271,9 @@ test("a failing uncertain-state persist rejects agent_settled without emitting t
     assert.ok(record, "the queued review transmission has a durable delivery record");
     assert.equal(record.status, "dispatching");
   } finally {
+    // Restore the sidecar's writable flag before fixture removal so the
+    // recursive rm can unlink it; a failed restore must not be swallowed.
+    if (sidecarReadOnly) await chmod(statePath, 0o666);
     await chmod(dir, 0o755).catch(() => {});
     await rm(dir, { recursive: true, force: true });
   }

@@ -1564,6 +1564,25 @@ jobs:
         # Other controls are POSIX-only or exercise portable logic in Linux CI.
         timeout-minutes: 5
         run: node --test --test-name-pattern="a timed-out body registers teardown before allocation and retains its reported root" dist-test/tests/native-fixture-disposal.test.js
+      - name: Uncertain-state persist refuses a read-only sidecar (Node 24)
+        # #833: on Windows a chmod on the state directory does not prevent
+        # file creation or rename-over, so this case provokes the failing
+        # uncertain-state persist on the existing sidecar itself: chmod 0444
+        # makes the uncertain transition's atomic rename of its owned
+        # statePath.tmp.* temp onto the read-only sidecar genuinely fail
+        # EPERM at the commit point. The case asserts the exact code,
+        # syscall, destination, and owned temp source, restores the writable
+        # flag before fixture removal, and keeps the POSIX directory chmod,
+        # the real transport throw, the rejection, the absence of the
+        # uncertainty notice, and the durable dispatching record unchanged.
+        # Exactly this title is declared for this file in
+        # .github/windows-test-coverage.json; the rest of the file stays in
+        # the Linux full suite.
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^a failing uncertain-state persist rejects agent_settled without emitting the uncertainty notice$"
+          dist-test/tests/entrypoint-uncertain-transmission.test.js
       - name: Git-loss deferral with a tracked background writer (native)
         # The two manual-review cases that defer a proven Git-loss adoption
         # while a tracked background writer is running, and adopt on retry. The

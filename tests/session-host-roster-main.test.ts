@@ -4044,7 +4044,7 @@ test("#982 a paired sidebar shows an exact restored Claude title without selecti
   assert.equal(owner.manager.proveNativeConversation("row-2", LATER_UUID), true);
   assert.deepEqual(coordinator.read().hosts?.map((host) => host.roster.rows?.map((row) => row.label)),
     [["Claude", "Claude"], ["Claude"]], "unproved restore and proved conversations without a remembered title use the default");
-  assert.ok(drawnRoster(sidebar).some((line) => line.includes("Claude")));
+  assert.ok(drawnRoster(sidebar).some((line) => line.trimEnd() === "Claude"));
   assert.ok(!drawnRoster(sidebar).some((line) => line.includes(title)));
 
   assert.equal(owner.manager.proveNativeConversation("row-1", CLAUDE_UUID), true);

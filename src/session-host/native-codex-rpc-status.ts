@@ -313,8 +313,8 @@ export function isActiveNativeCodexDescendantStatus(status: NativeCodexThreadSta
  *
  * A root whose native `activeFlags` name a real operator prompt is GENUINELY
  * BLOCKED, and the canonical rendering of that state in this repository is
- * `agent waiting | input pending` — the same shape Pi uses for its own blocking
- * question. Reporting `busy: true` there would render `agent running` while the
+ * `Codex waiting | input pending` — the same shape Pi uses for its own blocking
+ * question. Reporting `busy: true` there would render `Codex running` while the
  * row is actually waiting on a person, so the projection normalizes it:
  *
  * - `pendingInput: true`, `busy: false` while blocked;
@@ -1414,7 +1414,7 @@ export class NativeCodexRpcStatusObserver {
       // The activity line keeps reporting the UNDERLYING foreground: a blocked
       // root's turn is still open, and `Working` (or the caller's tool type) is
       // what is really happening. The waiting fact lives on the agent/input
-      // axes, where the shared row model renders it as `agent waiting`.
+      // axes, where the shared row model renders it as `Codex waiting`.
       const line = status.kind === "active"
         ? (this.#toolLabel ?? NATIVE_CODEX_RPC_ACTIVITY_WORKING)
         : status.kind === "idle" ? NATIVE_CODEX_RPC_ACTIVITY_READY : null;

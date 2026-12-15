@@ -10,7 +10,7 @@
  *    an arbitrary RGB triple, the absence of any bare ANSI/bright foreground
  *    parameter, terminal-default backgrounds only, and the semantic
  *    distinctness contract (an idle agent reads differently from the ordinary
- *    `agent` word and from a running one).
+ *    label text and from a running one).
  * 2. Native parity tier (the required Pi-host run): reads Pi's REAL built-in
  *    `dark.json`/`light.json` from the pinned installed
  *    `@earendil-works/pi-coding-agent` package (`PI_REVIEW_GATE_INSTALLED_AGENT`,
@@ -95,6 +95,9 @@ const GOLDEN_PALETTE: Readonly<Record<SidebarThemeId, Readonly<Record<keyof Side
     statusExited: "38;2;126;136;142",
     statusError: "1;38;2;234;127;129",
     inputPending: "1;38;2;205;154;34",
+    harnessPi: "38;2;167;152;215",
+    harnessCodex: "38;2;93;179;186",
+    harnessClaude: "38;2;222;141;90",
     hint: "38;2;157;165;169",
     notice: "38;2;205;154;34",
     error: "1;38;2;234;127;129",
@@ -118,6 +121,9 @@ const GOLDEN_PALETTE: Readonly<Record<SidebarThemeId, Readonly<Record<keyof Side
     statusExited: "38;2;135;144;149",
     statusError: "1;38;2;200;37;61",
     inputPending: "1;38;2;143;104;2",
+    harnessPi: "38;2;116;89;180",
+    harnessCodex: "38;2;40;122;129",
+    harnessClaude: "38;2;164;84;23",
     hint: "38;2;103;113;118",
     notice: "38;2;143;104;2",
     error: "1;38;2;200;37;61",
@@ -190,10 +196,10 @@ test("no sidebar role falls back to a generic ANSI, bright, or 256-color foregro
   }
 });
 
-test("idle, the ordinary agent word, and a running agent stay three different colours", () => {
+test("idle, the ordinary label text, and a running agent stay three different colours", () => {
   for (const theme of SIDEBAR_THEME_IDS) {
     const palette = paletteEntries(theme);
-    // The `agent ` / `input ` label words and the separator carry the canvas
+    // The `input ` label word and the separator carry the canvas
     // foreground (Pi's body text) with no emphasis of their own, on the
     // terminal's default ground; the `none` VALUE takes the idle role instead.
     assert.equal(palette.canvas.endsWith(";49"), true, `${theme}: canvas keeps the default background`);
@@ -201,7 +207,7 @@ test("idle, the ordinary agent word, and a running agent stay three different co
     // idle: muted and unbolded, and different from BOTH the ordinary word and
     // running — never a bold same-hue variant of running.
     assert.notDeepEqual(rgbOf(palette.statusIdle), rgbOf(palette.canvas),
-      `${theme}: idle differs from the ordinary agent word`);
+      `${theme}: idle differs from the ordinary label text`);
     assert.notDeepEqual(rgbOf(palette.statusIdle), rgbOf(palette.statusRunning), `${theme}: idle differs from running`);
     assert.equal(/^1;/.test(palette.statusIdle), false, `${theme}: idle is muted, not emphasized`);
     assert.equal(/^1;/.test(palette.statusRunning), true, `${theme}: running keeps its bold`);
@@ -228,17 +234,29 @@ test("idle, the ordinary agent word, and a running agent stay three different co
       assert.notDeepEqual(rgbOf(palette.remoteHost), rgbOf(palette[other]),
         `${theme}: the host name reads differently from ${other}`);
     }
+    // The three harness names are unbolded, differ from one another, and never
+    // borrow the look of a status value, the idle grey, or the ordinary text.
+    const harnesses = ["harnessPi", "harnessCodex", "harnessClaude"] as const;
+    assert.equal(new Set(harnesses.map((role) => palette[role])).size, 3, `${theme}: three harness colours`);
+    for (const role of harnesses) {
+      assert.equal(/^1;/.test(palette[role]), false, `${theme}: ${role} is never bold`);
+      for (const other of ["canvas", "statusStarting", "statusRunning", "statusWaiting", "statusIdle",
+        "statusUnknown", "statusError", "inputPending"] as const) {
+        assert.notDeepEqual(rgbOf(palette[role]), rgbOf(palette[other]),
+          `${theme}: ${role} reads differently from ${other}`);
+      }
+    }
   }
 });
 
-test("the copied token set is exactly the eleven Pi colours the sidebar borrows", () => {
-  // A twelfth copied token, or a rename away from a real Pi colour key, has to
+test("the copied token set is exactly the twelve Pi colours the sidebar borrows", () => {
+  // A thirteenth copied token, or a rename away from a real Pi colour key, has to
   // show up here as well as in the real-Pi parity tier below.
   assert.deepEqual([...PI_SIDEBAR_COLOR_TOKENS], [
     "text", "muted", "dim", "accent", "success", "error", "warning", "mdLink",
-    "syntaxVariable", "scrollbarTrack", "scrollbarThumb",
+    "syntaxVariable", "syntaxString", "scrollbarTrack", "scrollbarThumb",
   ]);
-  assert.equal(PI_SIDEBAR_COLOR_TOKENS.length, 11);
+  assert.equal(PI_SIDEBAR_COLOR_TOKENS.length, 12);
   for (const theme of SIDEBAR_THEME_IDS) {
     assert.deepEqual(Object.keys(PI_BUILTIN_FOREGROUND_COLORS[theme]).sort(),
       [...PI_SIDEBAR_COLOR_TOKENS].sort(),
@@ -286,6 +304,9 @@ const EXPECTED_ROLE_STYLES: Readonly<Record<SidebarThemeId, Readonly<Record<Side
     statusExited: { token: "dim", bold: false },
     statusError: { token: "error", bold: true },
     inputPending: { token: "warning", bold: true },
+    harnessPi: { token: "accent", bold: false },
+    harnessCodex: { token: "syntaxVariable", bold: false },
+    harnessClaude: { token: "syntaxString", bold: false },
     hint: { token: "muted", bold: false },
     notice: { token: "warning", bold: false },
     error: { token: "error", bold: true },
@@ -308,6 +329,9 @@ const EXPECTED_ROLE_STYLES: Readonly<Record<SidebarThemeId, Readonly<Record<Side
     statusExited: { token: "dim", bold: false },
     statusError: { token: "error", bold: true },
     inputPending: { token: "warning", bold: true },
+    harnessPi: { token: "accent", bold: false },
+    harnessCodex: { token: "syntaxVariable", bold: false },
+    harnessClaude: { token: "syntaxString", bold: false },
     hint: { token: "muted", bold: false },
     notice: { token: "warning", bold: false },
     error: { token: "error", bold: true },

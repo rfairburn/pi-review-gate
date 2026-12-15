@@ -6,6 +6,7 @@ import io.github.rfairburn.pireviewgate.core.hosts.HostCatalog
 import io.github.rfairburn.pireviewgate.core.hosts.HostId
 import io.github.rfairburn.pireviewgate.core.hosts.HostLabel
 import io.github.rfairburn.pireviewgate.core.hosts.NetworkSettings
+import io.github.rfairburn.pireviewgate.core.protocol.native.SessionBackend
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteNativePersistence
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteNativeSession
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteSessionMetadata
@@ -84,6 +85,8 @@ internal object ClientUiFixtures {
         revision: Long = 7L,
         workspace: String = "/home/owner/project",
         selectProof: UiActionProof? = null,
+        backend: SessionBackend? = null,
+        backendReported: Boolean = true,
     ): SessionUiState = SessionUiState(
         hostId = HostId.parse(hostId),
         hostLabel = "host-$hostId",
@@ -91,7 +94,9 @@ internal object ClientUiFixtures {
         stale = stale,
         rosterRevision = revision,
         selectProof = selectProof,
+        backendReported = backendReported,
         metadata = RemoteSessionMetadata(
+            backend = backend,
             id = rowId,
             label = label,
             workspace = workspace,

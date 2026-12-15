@@ -1,5 +1,6 @@
 package io.github.rfairburn.pireviewgate.core.client.ui
 
+import io.github.rfairburn.pireviewgate.core.protocol.native.SessionBackend
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterLifecycle
 
 /*
@@ -14,9 +15,10 @@ import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterLifecycle
  * The painted role of one observed session-card status value.
  *
  * This is the desktop card's status palette: it paints only the observed VALUE,
- * never a label or a separator, and the text itself always states the value, so
- * color is never the only signal. The roles add no classification of their own:
- * they read [RosterLifecycle], [AgentActivity], and [InputObservation] unchanged.
+ * never a label or a separator (a harness name has its own [nameStyle]), and the
+ * text itself always states the value, so color is never the only signal. The roles
+ * add no classification of their own: they read [RosterLifecycle], [AgentActivity],
+ * and [InputObservation] unchanged.
  *
  * The count seam [sessionCountStatusRole] reuses these same roles for the desktop
  * card's count bands, where [ERROR] is only the highest observed activity
@@ -72,7 +74,10 @@ public data class SessionStatusStyle(
     public val bold: Boolean,
 )
 
-/** The six Pi theme tokens the card palette uses, resolved to sRGB per variant. */
+/**
+ * The nine Pi theme tokens the card palette uses, resolved to sRGB per variant: six
+ * paint status values, and the last three paint only a harness name.
+ */
 private enum class PiThemeToken(val dark: Int, val light: Int) {
     MUTED(0x9DA5A9, 0x677176),
     DIM(0x7E888E, 0x879095),
@@ -80,6 +85,9 @@ private enum class PiThemeToken(val dark: Int, val light: Int) {
     ERROR(0xEA7F81, 0xC8253D),
     WARNING(0xCD9A22, 0x8F6802),
     MD_LINK(0x69ADD0, 0x2F7899),
+    ACCENT(0xA798D7, 0x7459B4),
+    SYNTAX_VARIABLE(0x5DB3BA, 0x287A81),
+    SYNTAX_STRING(0xDE8D5A, 0xA45417),
     ;
 
     fun rgb(theme: SessionStatusTheme): Int = when (theme) {
@@ -108,6 +116,16 @@ public fun SessionStatusRole.style(theme: SessionStatusTheme): SessionStatusStyl
         SessionStatusRole.IDLE, SessionStatusRole.UNKNOWN, SessionStatusRole.EXITED -> false
     }
     return SessionStatusStyle(token.rgb(theme), bold)
+}
+
+/** The color of this harness's name in [theme]; a name is never bold. */
+public fun SessionBackend.nameStyle(theme: SessionStatusTheme): SessionStatusStyle {
+    val token = when (this) {
+        SessionBackend.PI -> PiThemeToken.ACCENT
+        SessionBackend.CODEX -> PiThemeToken.SYNTAX_VARIABLE
+        SessionBackend.CLAUDE -> PiThemeToken.SYNTAX_STRING
+    }
+    return SessionStatusStyle(token.rgb(theme), bold = false)
 }
 
 /**

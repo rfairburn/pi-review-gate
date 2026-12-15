@@ -581,9 +581,9 @@ function inactiveDeletionFrames() {
       : `${(sidebarRows[index] ?? "").padEnd(SIDEBAR_COLUMNS)}│${native}`))].join("\n");
   };
   const beforeRows = [" Sessions (2) ", titleA, "> exited (code 0)", background,
-    titleB, "  agent idle | input none", background,
+    titleB, "  Pi idle | input none", background,
     "  Saved conversations", "  New session", "  Quit host"];
-  const afterRows = [" Sessions (1) ", titleB, "  agent idle | input none", background,
+  const afterRows = [" Sessions (1) ", titleB, "  Pi idle | input none", background,
     "  Saved conversations", "> New session", "  Quit host"];
   return {
     titleA, titleB, draftB,

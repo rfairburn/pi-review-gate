@@ -847,6 +847,13 @@ interface RosterObservation {
 	 * nothing, and the owner re-proves the exact descriptor on every request.
 	 */
 	readonly nativeCliTargets: readonly RemoteNativeCliTarget[] | null;
+	/**
+	 * Whether the channel of the last complete observation negotiated the native
+	 * lane, and so could carry a row's typed backend. It belongs to the observed
+	 * rows, so a stale observation keeps it; absent only when nothing was observed.
+	 * Display only.
+	 */
+	readonly backendReported?: boolean;
 }
 
 /**
@@ -3963,7 +3970,7 @@ class OwnedPeerCoordinator implements
 						? [ROSTER_BRIDGE_CREATE_CAPABILITY, ROSTER_BRIDGE_SAVED_CAPABILITY, ROSTER_BRIDGE_SESSION_SPAWN_CAPABILITY]
 						: [ROSTER_BRIDGE_CREATE_CAPABILITY, ROSTER_BRIDGE_SESSION_SPAWN_CAPABILITY]),
 				],
-				onProjection: (projection) => this.#onProjection(runtime, epoch, projection),
+				onProjection: (projection) => this.#onProjection(runtime, epoch, projection, boundViewer),
 				...(this.#savedViewer
 					? { onSavedPolicy: (): void => this.#onSavedPolicy(runtime, epoch, boundViewer) }
 					: {}),
@@ -3991,7 +3998,7 @@ class OwnedPeerCoordinator implements
 			if (runtime.epoch !== epoch || this.#closed) return;
 			const projection = await viewer.subscribe();
 			if (runtime.epoch !== epoch || this.#closed) return;
-			this.#onProjection(runtime, epoch, projection);
+			this.#onProjection(runtime, epoch, projection, viewer);
 		} catch {
 			if (runtime.epoch !== epoch || this.#closed) return;
 			// The authenticated connection still exists; only its metadata view is
@@ -4001,7 +4008,12 @@ class OwnedPeerCoordinator implements
 		}
 	}
 
-	#onProjection(runtime: DestinationRuntime, epoch: number, projection: RosterBridgeProjection): void {
+	#onProjection(
+		runtime: DestinationRuntime,
+		epoch: number,
+		projection: RosterBridgeProjection,
+		viewer: RosterBridgeViewer | null,
+	): void {
 		if (runtime.epoch !== epoch || this.#closed) return;
 		// A stale projection without a completed observation (a refused or timed
 		// out handshake, a failed transfer before any snapshot) carries rows=[] and
@@ -4027,6 +4039,9 @@ class OwnedPeerCoordinator implements
 				// and it is never usable: only a `current` observation is offered or
 				// addressed. Nothing is invented, cached across runs, or defaulted.
 				nativeCliTargets: copyNativeTargets(projection.nativeCliTargets),
+				// Negotiated once per channel, so it commits with the rows this exact
+				// viewer observed and stays true of them after they go stale.
+				backendReported: viewer?.supportsNative === true,
 			};
 		}
 		this.#emit();
@@ -6517,6 +6532,7 @@ class OwnedPeerCoordinator implements
 				rows: runtime.roster.rows,
 				hostRunId: runtime.roster.hostRunId,
 				nativeCliTargets: null,
+				backendReported: runtime.roster.backendReported,
 			};
 	}
 
@@ -7518,7 +7534,8 @@ class OwnedPeerCoordinator implements
 		if (message === null && destination.previouslyConnected && pin === null) {
 			message = HOST_MESSAGE.savedKeyMissing;
 		}
-		const roster = runtime?.roster ?? { state: "never" as const, rows: null, hostRunId: null, nativeCliTargets: null };
+		const roster: RosterObservation = runtime?.roster
+			?? { state: "never", rows: null, hostRunId: null, nativeCliTargets: null };
 		return Object.freeze({
 			id: destination.id,
 			label: destination.label,
@@ -7533,6 +7550,7 @@ class OwnedPeerCoordinator implements
 				state: roster.state,
 				rows: copyRoster(roster.rows),
 				hostRunId: roster.hostRunId,
+				...(roster.backendReported === undefined ? {} : { backendReported: roster.backendReported }),
 			}),
 			// Only with the explicit requester opt-in; otherwise the DTO is exactly the
 			// legacy one and the Saved picker never offers this destination.

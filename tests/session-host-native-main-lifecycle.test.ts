@@ -203,10 +203,10 @@ function rowHasInputBadge(text: string, label: string): boolean {
 function rowBadgeState(text: string, label: string): "running" | "waiting" | "idle" | "unknown" | undefined {
   const status = cardFor(text, label)?.status;
   if (status === undefined) return undefined;
-  if (status.startsWith("agent running")) return "running";
-  if (status.startsWith("agent waiting")) return "waiting";
-  if (status.startsWith("agent idle")) return "idle";
-  if (status.startsWith("agent unknown")) return "unknown";
+  if (status.startsWith("Pi running")) return "running";
+  if (status.startsWith("Pi waiting")) return "waiting";
+  if (status.startsWith("Pi idle")) return "idle";
+  if (status.startsWith("Pi unknown")) return "unknown";
   return undefined;
 }
 

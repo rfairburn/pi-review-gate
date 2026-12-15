@@ -140,8 +140,8 @@ function pane(sidebar: readonly string[]): string {
   return compose(sidebar).split("\n").slice(1).join("\n");
 }
 
-const IDLE_STATUS = "  agent idle | input none";
-const SELECTED_IDLE_STATUS = "> agent idle | input none";
+const IDLE_STATUS = "  Pi idle | input none";
+const SELECTED_IDLE_STATUS = "> Pi idle | input none";
 /**
  * The exact both-unknown count row the shared formatter draws at the witness
  * width. Both labeled cells are always present and fit whole at the fixed
@@ -159,7 +159,7 @@ function collapsedCard(title: string, status = IDLE_STATUS): string[] {
 test("the parser reads a complete expanded default card as title/status/background/activity", () => {
   const frame = compose([
     HEADER(1),
-    ...expandedCard("Canonical title", "> agent running | input pending", ["    compiling", "    waiting"]),
+    ...expandedCard("Canonical title", "> Pi running | input pending", ["    compiling", "    waiting"]),
     ...ACTIONS,
   ]);
   const parsed = parseRosterFrame(frame);
@@ -170,14 +170,14 @@ test("the parser reads a complete expanded default card as title/status/backgrou
   assert.equal(card.title, "Canonical title");
   assert.equal(card.rows, 5);
   assert.equal(card.selected, true);
-  assert.equal(card.status, "agent running | input pending");
+  assert.equal(card.status, "Pi running | input pending");
   assert.equal(card.background, BACKGROUND.slice(2));
   assert.deepEqual(card.activity, ["compiling", "waiting"]);
   assert.equal(card.position, 0);
   assert.deepEqual(parsed.actions.map((entry) => entry.label), [...ROSTER_ACTIONS]);
   assert.deepEqual(parsed.actions.map((entry) => entry.position), [1, 2, 3]);
   // The title row never carries a marker, badge, or status text.
-  assert.ok(!/[>[\]|]|agent|input|background|exited/.test(card.title), card.title);
+  assert.ok(!/[>[\]|]|agent|Pi |Codex|Claude|input|background|exited/.test(card.title), card.title);
 });
 
 test("the parser reads a collapsed card as exactly three rows and keeps the next card's extent", () => {
@@ -370,7 +370,7 @@ test("clipped canonical titles match only their own canonical title", () => {
 test("incomplete rosters and duplicate highlights never authorize a selection or card", () => {
   const missingAction = compose([
     HEADER(1),
-    ...expandedCard("Card", "> agent idle | input none"),
+    ...expandedCard("Card", "> Pi idle | input none"),
     "  Saved conversations",
     "  New session",
   ]);
@@ -378,15 +378,15 @@ test("incomplete rosters and duplicate highlights never authorize a selection or
   assert.equal(selectedRosterEntry(missingAction), undefined);
   assert.deepEqual(rosterCards(missingAction), []);
 
-  const partial = compose([HEADER(2), ...expandedCard("Only one", "> agent idle | input none"), ...ACTIONS]);
+  const partial = compose([HEADER(2), ...expandedCard("Only one", "> Pi idle | input none"), ...ACTIONS]);
   assert.equal(parseRosterFrame(partial).complete, false);
   assert.equal(selectedRosterEntry(partial), undefined);
   assert.deepEqual(rosterCards(partial), []);
 
   const duplicate = compose([
     HEADER(2),
-    ...expandedCard("First", "> agent idle | input none"),
-    ...expandedCard("Second", "> agent idle | input none"),
+    ...expandedCard("First", "> Pi idle | input none"),
+    ...expandedCard("Second", "> Pi idle | input none"),
     ...ACTIONS,
   ]);
   assert.equal(parseRosterFrame(duplicate).complete, true);
@@ -1085,6 +1085,13 @@ function drawnRow(value: string): string {
   return row;
 }
 
+/** Restate each generic-label form under every label the renderer can draw. */
+function underEveryHarnessLabel(statuses: readonly string[]): string[] {
+  return statuses.flatMap((status) => status.startsWith("agent ")
+    ? ["agent", "Pi", "Codex", "Claude"].map((label) => status.replace("agent", label))
+    : [status]);
+}
+
 /** A pane-only frame whose every row is exactly `width` cells, clipped like the renderer. */
 function paneFrame(width: number, rows: readonly string[]): string {
   return rows.map((row) => truncateToWidth(row, width, "...", true).replace(DRAWN_SGR, "")).join("\n");
@@ -1122,10 +1129,10 @@ test("the shared witness reads the production renderer's not-applicable card val
   assert.equal(parsed.complete, true, "an armed native row is not a partial roster");
   assert.equal(parsed.count, 4);
   assert.deepEqual(parsed.cards.map((card) => [card.title, card.status, card.background]), [
-    ["Pi conversation", "agent unknown | input unknown", BACKGROUND.slice(2)],
-    ["Claude", "agent unknown | input unknown", BACKGROUND.slice(2)],
-    ["Codex", `agent unknown | input ${NA}`, `bg tasks ${NA} | shells ${NA}`],
-    ["Mixed", `agent ${NA} | input ${NA}`, `bg tasks ${NA} | shells 2`],
+    ["Pi conversation", "Pi unknown | input unknown", BACKGROUND.slice(2)],
+    ["Claude", "Claude unknown | input unknown", BACKGROUND.slice(2)],
+    ["Codex", `Codex unknown | input ${NA}`, `bg tasks ${NA} | shells ${NA}`],
+    ["Mixed", `Codex ${NA} | input ${NA}`, `bg tasks ${NA} | shells 2`],
   ], "each card keeps its own drawn status and count cells, with an unknown never rewritten");
 
   // The exact witness `MainPtyDriver.ensureSidebarFocus()` asserts on this frame.
@@ -1143,13 +1150,16 @@ test("the shared witness reads the production renderer's not-applicable card val
 });
 
 test("the shared status and count grammars admit the exact not-applicable forms", () => {
-  for (const status of [
+  for (const status of [...underEveryHarnessLabel([
     `starting | input ${NA}`,
     `agent ${NA} | input ${NA}`,
     `agent unknown | input ${NA}`,
     `agent idle | input ${NA}`,
     `agent ${NA} | input none`,
     "agent running | input pending",
+  ]),
+    // The one reclaimed separator cell of a `Claude` row in a too-narrow pane.
+    "Claude running| input pending",
   ]) {
     const frame = compose([HEADER(1), "Card", `  ${status}`, BACKGROUND, ...ACTIONS]);
     const parsed = parseRosterFrame(frame);
@@ -1186,8 +1196,8 @@ test("the shared status and count grammars admit the exact not-applicable forms"
   const mixed = compose([
     HEADER(4),
     "Pi row", IDLE_STATUS, BACKGROUND,
-    "Observed zeros", "  agent idle | input none", "  bg tasks 0 | shells 0",
-    "Not applicable", `  agent ${NA} | input ${NA}`, `  bg tasks ${NA} | shells ${NA}`,
+    "Observed zeros", "  Pi idle | input none", "  bg tasks 0 | shells 0",
+    "Not applicable", `  Codex ${NA} | input ${NA}`, `  bg tasks ${NA} | shells ${NA}`,
     "Half known", IDLE_STATUS, `  bg tasks unknown | shells ${NA}`,
     ...ACTIONS,
   ]);
@@ -1200,10 +1210,10 @@ test("the shared status and count grammars admit the exact not-applicable forms"
     `bg tasks unknown | shells ${NA}`,
   ], "one roster can carry every honest count shape at once");
   assert.deepEqual(parsedMixed.cards.map((card) => card.status), [
-    "agent idle | input none",
-    "agent idle | input none",
-    `agent ${NA} | input ${NA}`,
-    "agent idle | input none",
+    "Pi idle | input none",
+    "Pi idle | input none",
+    `Codex ${NA} | input ${NA}`,
+    "Pi idle | input none",
   ]);
   assert.equal(selectedRosterCard(mixed), undefined, "no card is highlighted in this frame");
 });
@@ -1242,7 +1252,7 @@ test("not-applicable count cells survive the renderer's clipped forms", () => {
 
 test("not-applicable lookalikes, half-painted cells, and partial cards stay no parse", () => {
   // The closed word set: only the production spelling, never an annotation or case variant.
-  for (const status of [
+  for (const status of [...underEveryHarnessLabel([
     "agent unknown | input n/a",
     "agent unknown | input NA",
     "agent unknown | input N/A (unreportable)",
@@ -1252,6 +1262,13 @@ test("not-applicable lookalikes, half-painted cells, and partial cards stay no p
     `agent N/ | input ${NA}`,
     `agent ${NA}`,
     `input ${NA}`,
+  ]),
+    // The label set is closed, and only `Claude` ever reclaims a separator cell.
+    "Gemini idle | input none",
+    "claude idle | input none",
+    "agent running| input pending",
+    "Pi running| input pending",
+    "Codex running| input pending",
   ]) {
     const frame = compose([HEADER(1), "Card", drawnRow(status), BACKGROUND, "", "", ...ACTIONS]);
     assert.equal(parseRosterFrame(frame).complete, false, `rejects the status ${JSON.stringify(status)}`);
@@ -1280,18 +1297,18 @@ test("not-applicable lookalikes, half-painted cells, and partial cards stay no p
 
   // A half-painted not-applicable cell is not a clipped one: the renderer's ellipsis
   // is the only accepted evidence of clipping, and a status row is never clipped.
-  for (const partial of [
+  for (const partial of underEveryHarnessLabel([
     "agent unknown | input N/",
     "agent unknown | input N",
     `agent ${NA} | input N/`,
     `bg tasks ${NA} | shells N/`,
     `bg tasks ${NA} | shells`,
-  ]) {
+  ])) {
     const frame = compose([HEADER(1), "Card", drawnRow(partial), BACKGROUND, "", "", ...ACTIONS]);
     assert.equal(parseRosterFrame(frame).complete, false, `rejects the half-painted ${JSON.stringify(partial)}`);
   }
   const statusTooWideForItsPane = paneFrame(20, [
-    HEADER(1), "Codex", `  agent unknown | input ${NA}`, drawnBackground("bg tasks 0 | shells 0", 20),
+    HEADER(1), "Codex", `  Codex unknown | input ${NA}`, drawnBackground("bg tasks 0 | shells 0", 20),
     "  Saved conversations", "  New session", "  Quit host",
   ]);
   assert.equal(parseRosterFrame(statusTooWideForItsPane, 20).complete, false,
@@ -1299,20 +1316,20 @@ test("not-applicable lookalikes, half-painted cells, and partial cards stay no p
 
   // A not-applicable card missing its count row, or missing its second activity row.
   assert.equal(parseRosterFrame(compose([
-    HEADER(1), "Codex", `  agent unknown | input ${NA}`, ...ACTIONS,
+    HEADER(1), "Codex", `  Codex unknown | input ${NA}`, ...ACTIONS,
   ])).complete, false, "a card without its third row is not complete");
   assert.equal(parseRosterFrame(compose([
-    HEADER(1), "Codex", `  agent unknown | input ${NA}`, `  bg tasks ${NA} | shells ${NA}`, "    one activity",
+    HEADER(1), "Codex", `  Codex unknown | input ${NA}`, `  bg tasks ${NA} | shells ${NA}`, "    one activity",
     ...ACTIONS,
   ])).complete, false, "a half-drawn expanded card is not complete");
 });
 
 test("a stale not-applicable row is never witnessed as a hidden sidebar", () => {
   for (const remnant of [
-    `> agent unknown | input ${NA}`,
+    `> Codex unknown | input ${NA}`,
     `  bg tasks ${NA} | shells ${NA}`,
     `  ${fakeClippedCounts(`bg tasks ${NA} | shells 12345678`)}`,
-    `> agent ${NA} | input ${NA}`,
+    `> Codex ${NA} | input ${NA}`,
   ]) {
     assert.equal(sidebarRosterHidden(remnant), false, `${JSON.stringify(remnant)} is still drawn`);
   }

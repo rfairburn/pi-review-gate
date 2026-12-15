@@ -764,8 +764,8 @@ function rosterText(harness: Harness, cols = 32, rows = 24): string {
 test("a native row is titled by its provider and stays honestly unknown", () => {
   const harness = rosterWith([NATIVE_ITEM]);
   const text = rosterText(harness, 40);
-  assert.ok(text.includes("Claude"), `the provider names the card: ${JSON.stringify(text)}`);
-  assert.ok(text.includes("agent unknown | input unknown"),
+  assert.ok(text.split("\n").some((line) => line.trimEnd() === "Claude"), `the provider names the card: ${JSON.stringify(text)}`);
+  assert.ok(text.includes("Claude unknown | input unknown"),
     "missing telemetry is never rendered as idle or none");
   assert.ok(text.includes("bg tasks unknown | shells unknown"),
     "both missing counts keep their own labeled cells and are never rendered as zero");
@@ -774,7 +774,7 @@ test("a native row is titled by its provider and stays honestly unknown", () => 
   const pi = rosterWith([{ ...NATIVE_ITEM, backend: undefined, busy: false, pendingInput: false,
     backgroundTasks: 0, backgroundShells: 0, activeTasks: 0, activeShells: 0 }]);
   const piText = rosterText(pi, 40);
-  assert.ok(piText.includes("agent idle | input none"), piText);
+  assert.ok(piText.includes("Pi idle | input none"), piText);
   assert.ok(piText.includes("bg tasks 0 | shells 0"), piText);
 });
 
@@ -797,7 +797,7 @@ test("a native row shows its automatic provider title, and an unavailable row st
   ]);
   const text = rosterText(harness, 48, 40);
   assert.ok(text.includes("Investigate the flaky census"), text);
-  assert.ok(text.includes("Codex"), "a row with no title still shows its provider");
+  assert.ok(text.split("\n").some((line) => line.trimEnd() === "Codex"), "a row with no title still shows its provider");
   assert.ok(text.includes("Captioned row (unavailable)"), text);
   // A long provider title stays inside the card's own existing width handling: the
   // frame still renders, the title is drawn from its start, and the row never gains a
@@ -832,10 +832,10 @@ test("known idle Claude and Codex rows keep Ready beside truthful background cou
       activeTasks: null, activeShells: null, activity: ["Ready"], statusSupport: CODEX_SUPPORT },
   ]);
   const lines = rosterText(harness, 48, 40).split("\n").map((line) => line.trimEnd());
-  assert.ok(lines.includes("  agent idle | input none"), JSON.stringify(lines));
+  assert.ok(lines.includes("  Claude idle | input none"), JSON.stringify(lines));
   assert.ok(lines.includes("  bg tasks 1 | shells 1"),
     "the observed counts stay truthful and are never zeroed");
-  assert.ok(lines.includes("  agent idle | input N/A"), JSON.stringify(lines));
+  assert.ok(lines.includes("  Codex idle | input N/A"), JSON.stringify(lines));
   assert.ok(lines.includes("  bg tasks N/A | shells N/A"), JSON.stringify(lines));
   assert.equal(lines.filter((line) => line === "    Ready").length, 2,
     "both known-idle native rows keep the existing Ready activity line");

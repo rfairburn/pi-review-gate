@@ -11,7 +11,7 @@
  *    and the number is never capped (128 and larger safe integers render whole).
  * 2. ONLY the VALUE is painted. The `bg tasks ` / `shells ` labels and the ` | `
  *    separator stay ordinary pane text; an observed number takes its activity band,
- *    an `unknown` value the shared dim `statusUnknown` role the `agent unknown` /
+ *    an `unknown` value the shared dim `statusUnknown` role an unknown agent state /
  *    `input unknown` values already use (#662), and a declared-unreportable category
  *    keeps its not-applicable word on the ordinary canvas.
  * 3. The plaintext is byte-identical to the pre-colour row for every input,
@@ -360,7 +360,7 @@ test("a red count band is activity only: the card's status stays truthful", () =
     const status = rowBelow(lines, "Hot", 1);
     const counts = rowBelow(lines, "Hot", 2);
     // The status row is untouched by the count colours: still a running agent.
-    assert.equal(plainText(status), "  agent running | input none");
+    assert.equal(plainText(status), "  Pi running | input none");
     assert.ok(status.includes(`\x1b[${palette.statusRunning}mrunning\x1b[0m`),
       "the agent status keeps the running role, not the count's red");
     // The error-family sequence appears ONLY around the two numbers.
@@ -405,7 +405,7 @@ test("the remote card's counts use the same bands as the local card", () => {
     // The row above is the owner row, and the row above that is the title: the
     // card keeps its exact existing 6-row expanded grammar.
     assert.equal(plainText(rowBelow(lines, "Remote build", 1)), "  host studio");
-    assert.equal(plainText(rowBelow(lines, "Remote build", 2)), "  agent running | input none",
+    assert.equal(plainText(rowBelow(lines, "Remote build", 2)), "  Pi running | input none",
       "the activity counts keep the remote card honestly running, exactly as before");
   }
 });
@@ -431,7 +431,7 @@ test("the Network activity summary stays plain text: no palette role reaches it,
     // With exactly those removed, the row IS the unchanged plain text: exact
     // equality also means no non-SGR escape byte survives anywhere on it.
     assert.equal(summary.replace(SGR_PATTERN, "").trimEnd(),
-      "  - studio: Remote build | agent unknown | input none | bg tasks unknown | shells unknown | /remote/ws/r1",
+      "  - studio: Remote build | Pi unknown | input none | bg tasks unknown | shells unknown | /remote/ws/r1",
       `${theme}: the plain summary text is unchanged:\n${summary}`);
   }
 });
@@ -670,6 +670,7 @@ test("the terminal's effective cells band each activity count and dim only the u
       const hotPainted = hotRuns.filter((run) => run.fg?.value !== canvasRgb);
       assert.deepEqual(hotPainted.map((run) => ({ text: run.text, fg: run.fg?.value, bold: run.bold === true })),
         [
+          { text: "Pi", fg: paletteForegroundRgb(palette.harnessPi), bold: false },
           { text: "running", fg: paletteForegroundRgb(palette.statusRunning), bold: true },
           { text: "none", fg: paletteForegroundRgb(palette.statusIdle), bold: false },
         ],

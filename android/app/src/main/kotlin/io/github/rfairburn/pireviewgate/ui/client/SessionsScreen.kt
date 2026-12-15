@@ -61,6 +61,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -95,6 +96,7 @@ import io.github.rfairburn.pireviewgate.core.client.ui.SessionStatusStyle
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionStatusTheme
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionUiState
 import io.github.rfairburn.pireviewgate.core.client.ui.UiCoverage
+import io.github.rfairburn.pireviewgate.core.client.ui.nameStyle
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionCardAccessibleMoves
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionCardActivityLine
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionCardBackground
@@ -104,6 +106,7 @@ import io.github.rfairburn.pireviewgate.core.client.ui.sessionCountStatusRole
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionDragEdgeScroll
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionDragHover
 import io.github.rfairburn.pireviewgate.core.client.ui.style
+import io.github.rfairburn.pireviewgate.core.protocol.native.SessionBackend
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDeliveryState
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteNativePersistence
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterLifecycle
@@ -819,7 +822,7 @@ private fun SessionCard(
                 StatusValueChip(
                     lifecycleChipText(row.metadata.lifecycle, row.metadata.exitCode, roles.lifecycle?.style(theme)),
                 )
-                StatusValueChip(agentChipText(row.agentActivity, roles.agent?.style(theme)))
+                AgentChip(row.agentActivity, row.harness, roles.agent?.style(theme), theme)
                 // Like the desktop card, input status is shown only for a starting or
                 // alive row; the observation itself stays in the expanded details.
                 if (row.metadata.lifecycle == RosterLifecycle.STARTING || row.metadata.lifecycle == RosterLifecycle.ALIVE) {
@@ -868,11 +871,12 @@ private fun SessionCard(
  * [value], with only the value carrying the desktop status color and weight.
  *
  * The label (for example "Agent" or "Input state") keeps the chip's ordinary content
- * color and weight; a `null` [style] leaves the value neutral too. The whole phrase
- * stays readable text, so color is never the only signal and accessibility services
- * read the same words a sighted reader sees.
+ * color and weight unless it brings its own spans (a harness name); a `null` [style]
+ * leaves the value neutral too. The whole phrase stays readable text, so color is
+ * never the only signal and accessibility services read the same words a sighted
+ * reader sees.
  */
-internal fun sessionStatusChipText(label: String?, value: String, style: SessionStatusStyle?): AnnotatedString =
+internal fun sessionStatusChipText(label: CharSequence?, value: String, style: SessionStatusStyle?): AnnotatedString =
     buildAnnotatedString {
         if (label != null) {
             append(label)
@@ -891,9 +895,31 @@ internal fun sessionStatusSpanStyle(style: SessionStatusStyle): SpanStyle = Span
     fontWeight = if (style.bold) FontWeight.Bold else FontWeight.Normal,
 )
 
-/** One non-interactive status chip with a neutral container. */
+/**
+ * One non-interactive status chip with a neutral container.
+ *
+ * With [noWiderThan], a wider [text] takes the difference out of the chip's own
+ * horizontal padding, so the chip occupies the width it would have with that text and
+ * never wraps a row that text would have fitted. The padding is all it can give back,
+ * which is ample for a harness name at the system's font scales.
+ */
 @Composable
-private fun StatusValueChip(text: AnnotatedString) {
+private fun StatusValueChip(text: AnnotatedString, noWiderThan: AnnotatedString? = null) {
+    val textStyle = MaterialTheme.typography.labelLarge
+    var start = CHIP_HORIZONTAL_PADDING
+    var end = CHIP_HORIZONTAL_PADDING
+    if (noWiderThan != null) {
+        val measurer = rememberTextMeasurer()
+        val excess = measurer.measure(text, textStyle).size.width - measurer.measure(noWiderThan, textStyle).size.width
+        if (excess > 0) {
+            // Whole pixels, so rounding two halves can never add one back.
+            with(LocalDensity.current) {
+                val remaining = (2 * CHIP_HORIZONTAL_PADDING.roundToPx() - excess).coerceAtLeast(0)
+                start = (remaining / 2).toDp()
+                end = (remaining - remaining / 2).toDp()
+            }
+        }
+    }
     Surface(
         shape = MaterialTheme.shapes.small,
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -902,11 +928,13 @@ private fun StatusValueChip(text: AnnotatedString) {
     ) {
         Text(
             text = text,
-            style = MaterialTheme.typography.labelLarge,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            style = textStyle,
+            modifier = Modifier.padding(start = start, end = end, top = 4.dp, bottom = 4.dp),
         )
     }
 }
+
+private val CHIP_HORIZONTAL_PADDING = 10.dp
 
 /** Opaque alpha for a `0xRRGGBB` palette value. */
 private const val OPAQUE: Int = -0x1000000
@@ -923,16 +951,36 @@ private fun lifecycleChipText(lifecycle: RosterLifecycle, exitCode: Double?, sty
     return sessionStatusChipText(null, if (exitCode != null) "$base ${exitCode.toInt()}" else base, style)
 }
 
-/** Agent: neutral "Agent"/"Agent state" label, painted observed value. */
+/**
+ * The agent chip: the [harness] name in its own color, or a neutral "Agent" when the
+ * harness is unknown, then the painted observed value. A longer harness name takes its
+ * extra width from the chip's padding.
+ */
 @Composable
-private fun agentChipText(activity: AgentActivity?, style: SessionStatusStyle?): AnnotatedString {
-    val agent = stringResource(R.string.session_card_agent_label)
+private fun AgentChip(
+    activity: AgentActivity?,
+    harness: SessionBackend?,
+    style: SessionStatusStyle?,
+    theme: SessionStatusTheme,
+) {
+    val neutral = agentChipText(stringResource(R.string.session_card_agent_label), activity, style)
+    if (harness == null || activity == null) {
+        StatusValueChip(neutral)
+    } else {
+        val name = AnnotatedString(harness.displayLabel, sessionStatusSpanStyle(harness.nameStyle(theme)))
+        StatusValueChip(agentChipText(name, activity, style), noWiderThan = neutral)
+    }
+}
+
+/** [agent], with a neutral "state" when the activity is unknown, then the painted value. */
+@Composable
+private fun agentChipText(agent: CharSequence, activity: AgentActivity?, style: SessionStatusStyle?): AnnotatedString {
     return when (activity) {
         AgentActivity.RUNNING -> sessionStatusChipText(agent, stringResource(R.string.session_card_value_running), style)
         AgentActivity.WAITING -> sessionStatusChipText(agent, stringResource(R.string.session_card_value_waiting), style)
         AgentActivity.IDLE -> sessionStatusChipText(agent, stringResource(R.string.session_card_value_idle), style)
         AgentActivity.UNKNOWN -> sessionStatusChipText(
-            stringResource(R.string.session_card_agent_state_label),
+            sessionStatusChipText(agent, stringResource(R.string.session_card_state_label), null),
             stringResource(R.string.session_card_value_unknown),
             style,
         )

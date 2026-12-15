@@ -203,7 +203,7 @@ function actionRows(labels: readonly string[]): string[] {
  * both labels are named and both values fit whole at the fixed production width.
  */
 function tailCard(title: string): string[] {
-  return [title, "  agent idle | input none", "  bg tasks unknown | shells unknown", "    idle activity", "    idle activity"];
+  return [title, "  Pi idle | input none", "  bg tasks unknown | shells unknown", "    idle activity", "    idle activity"];
 }
 
 /** A pane-only roster (header on line 0) of two cards followed by the drawn rows. */
@@ -1120,7 +1120,7 @@ test("real public Main proves current-binding exited-restart and isolated d-stop
   assert.ok(a3Card?.kind === "native", "the exact fresh fallback row is highlighted before d");
   // Honest observation of the actually rendered idle evidence; the parser already
   // validated the nullable status/background grammar. No branch assumes zero.
-  const a3PositiveIdle = a3Card!.status === "agent idle | input none" && a3Card!.background === "bg tasks 0 | shells 0";
+  const a3PositiveIdle = a3Card!.status === "Pi idle | input none" && a3Card!.background === "bg tasks 0 | shells 0";
 
   const dBefore = driver.snapshot();
   driver.pty.write("d");
@@ -1163,7 +1163,7 @@ test("real public Main proves current-binding exited-restart and isolated d-stop
     // re-observe the exact row's current idle evidence, then press d again.
     const reCard = rosterEntries(driver.currentText()).find((entry) => entry.position === processA3.rosterPosition);
     assert.ok(reCard?.kind === "native", "the exact row is still present during the revalidation race");
-    const rePositiveIdle = reCard!.status === "agent idle | input none" && reCard!.background === "bg tasks 0 | shells 0";
+    const rePositiveIdle = reCard!.status === "Pi idle | input none" && reCard!.background === "bg tasks 0 | shells 0";
     const repressBefore = driver.snapshot();
     driver.pty.write("d");
     await driver.waitFrame((text) => isStopRemoveConfirmationFrame(text) || nativeCardCount(text) === 1,

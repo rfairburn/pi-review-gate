@@ -778,7 +778,7 @@ Genuine holes in the ledger withdraw exactly as described below.
   positively reports a block without a failed hook (including an automatic review
   that sent a verdict back to the model) confirms continuation, not completion:
   the observed foreground and input stay known. The next clean, bound Stop can
-  show `Ready`, and the card shows `agent idle` and `input none` once input is
+  show `Ready`, and the card shows `Claude idle` and `input none` once input is
   definitively clear. A failed or inconclusive root summary withdraws only the
   root facts it calls into question. A non-root summary makes no claim about the
   root. Trailing assistant and tool-result rows before a terminal summary belong

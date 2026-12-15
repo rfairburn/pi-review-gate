@@ -364,7 +364,7 @@ test("the lane reserves its column: list rows are clipped one column narrower, h
     .filter((row) => row >= 0);
   assert.ok(titleRows.length > 0, "the drawn window shows local cards");
   for (const row of titleRows) {
-    assert.match((texts[row + 1] ?? "").trim(), /^(?:> )?agent /, `"${texts[row]}" keeps its status row below it`);
+    assert.match((texts[row + 1] ?? "").trim(), /^(?:> )?Pi /, `"${texts[row]}" keeps its status row below it`);
     assert.match((texts[row + 2] ?? "").trim(), /^(?:> )?bg tasks /, `"${texts[row]}" keeps its background row`);
   }
 });
@@ -1041,7 +1041,7 @@ test("the remote owner's title cell follows the same navigation precedence as a 
   }
 });
 
-test("status labels stay on the neutral canvas while the observed VALUES carry their colours and emphasis", async () => {
+test("the harness label keeps its identity colour while the observed VALUES carry their colours and emphasis", async () => {
   // The exact contract rows: running+pending, idle+none, unknown+unknown, a
   // running agent with no input, and a waiting agent with pending input.
   const cases: readonly {
@@ -1049,11 +1049,11 @@ test("status labels stay on the neutral canvas while the observed VALUES carry t
     facts: Partial<SidebarItem>;
     text: string;
   }[] = [
-    { id: "l1", facts: { busy: true, pendingInput: true }, text: "agent running | input pending" },
-    { id: "l2", facts: { busy: false, pendingInput: false, activeTasks: 0, activeShells: 0 }, text: "agent idle | input none" },
-    { id: "l3", facts: { busy: null, pendingInput: null }, text: "agent unknown | input unknown" },
-    { id: "l4", facts: { busy: true, pendingInput: false }, text: "agent running | input none" },
-    { id: "l5", facts: { busy: false, pendingInput: true }, text: "agent waiting | input pending" },
+    { id: "l1", facts: { busy: true, pendingInput: true }, text: "Pi running | input pending" },
+    { id: "l2", facts: { busy: false, pendingInput: false, activeTasks: 0, activeShells: 0 }, text: "Pi idle | input none" },
+    { id: "l3", facts: { busy: null, pendingInput: null }, text: "Pi unknown | input unknown" },
+    { id: "l4", facts: { busy: true, pendingInput: false }, text: "Pi running | input none" },
+    { id: "l5", facts: { busy: false, pendingInput: true }, text: "Pi waiting | input pending" },
   ];
   for (const theme of ["dark", "light"] as const) {
     const harness = makeHarness({ locals: 3, controllerOptions: { settingsAvailable: true } });
@@ -1066,7 +1066,7 @@ test("status labels stay on the neutral canvas while the observed VALUES carry t
     // The agreed roles for BOTH appearances, pinned to Pi's own converted
     // foregrounds: running keeps its bold on Pi's success colour, idle is Pi's
     // muted colour with NO bold (so it can never read as a bold variant of
-    // running, and never shares the ordinary `agent` word's colour), and waiting
+    // running, and never shares the ordinary label text's colour), and waiting
     // and pending BOTH keep the one warning hue with its bold. The parity suite
     // proves these literals are the built-in Pi 1.5.0 Dark/Light values.
     const statusGoldens = theme === "dark"
@@ -1089,20 +1089,22 @@ test("status labels stay on the neutral canvas while the observed VALUES carry t
       const titleRow = view.texts.findIndex((line) => line.trim() === `local-${testCase.id}`);
       assert.ok(titleRow >= 0, `${theme}: the ${testCase.id} card draws its title row`);
       assert.equal((view.texts[titleRow + 1] ?? "").trim(), testCase.text,
-        `${theme}: the status plaintext is exactly unchanged`);
+        `${theme}: the status plaintext is exact`);
     }
     const surface = new TerminalSurface(cols, rows);
     try {
       await drawPane(surface, harness.controller.renderRoster(cols, rows).lines);
       const canvasRgb = paletteForegroundRgb(palette.canvas);
-      // The label words are ordinary canvas cells in both appearances.
-      for (const label of ["agent", "input"]) {
+      // The harness label takes its identity colour; `input` is an ordinary canvas cell.
+      for (const [label, expectedRgb] of [
+        ["Pi", paletteForegroundRgb(palette.harnessPi)], ["input", canvasRgb],
+      ] as const) {
         for (const testCase of cases) {
           const [run] = statusRuns(surface, `local-${testCase.id}`, label);
           assert.ok(run, `${theme}: the ${label} label is drawn on the ${testCase.id} status row`);
           assert.equal(run.fg?.mode, "rgb", `${theme}: the ${label} label keeps an explicit 24-bit foreground`);
-          assert.equal(run.fg?.value, canvasRgb,
-            `${theme}: the ${label} label stays on the ${theme} canvas foreground, not a status colour`);
+          assert.equal(run.fg?.value, expectedRgb,
+            `${theme}: the ${label} label keeps its own ${theme} foreground, not a status colour`);
           assert.notEqual(run.bold, true, `${theme}: the ${label} label is not bold`);
           assert.equal(run.bg, undefined, `${theme}: the ${label} label keeps the terminal-default background`);
         }
@@ -1136,11 +1138,13 @@ test("status labels stay on the neutral canvas while the observed VALUES carry t
       assert.equal(noneRuns[0]?.fg?.value, idle[0]?.fg?.value,
         `${theme}: the none and idle VALUES read in the exact same muted colour`);
       // The three states the operator has to tell apart on one row: the ordinary
-      // `agent` word, an idle agent, and a running agent.
-      const [agentLabel] = statusRuns(surface, "local-l2", "agent");
-      assert.ok(agentLabel, `${theme}: the agent label is drawn on the idle card's status row`);
-      assert.notEqual(idle[0]?.fg?.value, agentLabel?.fg?.value,
-        `${theme}: an idle VALUE does not blend into the ordinary agent word`);
+      // label text, an idle agent, and a running agent.
+      const [harnessLabel] = statusRuns(surface, "local-l2", "Pi");
+      assert.ok(harnessLabel, `${theme}: the harness label is drawn on the idle card's status row`);
+      assert.notEqual(idle[0]?.fg?.value, harnessLabel?.fg?.value,
+        `${theme}: an idle VALUE does not blend into the harness label`);
+      assert.notEqual(idle[0]?.fg?.value, canvasRgb,
+        `${theme}: an idle VALUE does not blend into the ordinary label text`);
       assert.notEqual(idle[0]?.fg?.value, running[0]?.fg?.value,
         `${theme}: an idle VALUE is not a recoloured running VALUE`);
       const unknown = statusRuns(surface, "local-l3", "unknown").filter((run) => run.text.trim() === "unknown");

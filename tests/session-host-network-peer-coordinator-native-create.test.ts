@@ -382,6 +382,89 @@ test("a legacy owner with no native pair is described unsupported and offers no 
 	), { kind: "owner-result", facts: { kind: "started", hostRunId: p.hostRunId, rowId: "pi-row-1" } });
 });
 
+test("the roster says whether its channel could report a backend, and keeps saying it when stale", async (t) => {
+	for (const native of [true, false]) {
+		const p = await pair(t, [rowView("pi-row")], { native });
+		const current = hostOf(p.requester.coordinator.read(), p.hostId);
+		assert.equal(Object.hasOwn(current.roster.rows?.[0] ?? {}, "backend"), false,
+			"the row itself never says which case it is");
+		assert.equal(current.roster.backendReported, native);
+		// Nothing was observed before the connection, so nothing was claimed then.
+		const before = p.requester.log.snapshots.find((snapshot) => snapshot.hosts?.[0]?.roster.state === "never");
+		assert.ok(before);
+		assert.equal(Object.hasOwn(hostOf(before, p.hostId).roster, "backendReported"), false);
+
+		await p.requester.coordinator.perform({ type: "peer-disconnect", hostId: p.hostId });
+		const stale = hostOf(await p.requester.log.waitFor(
+			(snapshot) => hostOf(snapshot, p.hostId).roster.state === "stale",
+			"the disconnected destination's stale observation",
+		), p.hostId);
+		assert.deepEqual(stale.roster, { ...current.roster, state: "stale" });
+		for (const snapshot of p.requester.log.snapshots) {
+			const roster = snapshot.hosts?.[0]?.roster;
+			if (roster !== undefined && roster.rows !== null) assert.equal(roster.backendReported, native);
+		}
+	}
+});
+
+test("a relayed roster keeps its own answer about backends across a lost and replaced hub route", async (t) => {
+	for (const native of [true, false]) {
+		const nativePair = {
+			nativeCliTargets: () => [CLAUDE_TARGET],
+			nativeCreateOwnedSession: async (request: OwnerNativeCreateRequest): Promise<OwnerCreateFacts> =>
+				({ kind: "started", hostRunId: request.hostRunId, rowId: "unused" }),
+		};
+		const listen = async (side: Started): Promise<number> => {
+			await side.coordinator.perform({ type: "peer-listener", enabled: true, host: "127.0.0.1", port: "0" });
+			return side.coordinator.read().listener.port as number;
+		};
+		const owner = await start(t, {
+			agentDir: createOwnedAgentDir(t).agentDir,
+			inventory: createFakeInventory([rowView("relayed-row")]),
+			...(native ? nativePair : {}),
+		});
+		// The hub's own answer is the opposite one, so neither can stand in for the other.
+		const hub = await start(t, {
+			agentDir: createOwnedAgentDir(t).agentDir,
+			inventory: createFakeInventory([rowView("hub-row")]),
+			...(native ? {} : nativePair),
+		});
+		const requester = await start(t, { agentDir: createOwnedAgentDir(t).agentDir, inventory: createFakeInventory() });
+		const ownerPort = await listen(owner);
+		await connectWithApprovals(hub, owner, await addDestination(hub, "Owner", ownerPort));
+		await hub.coordinator.perform({ type: "peer-relay-hosts", enabled: true });
+		await owner.coordinator.perform({ type: "peer-allow-host-relay", enabled: true });
+		// A saved destination whose direct link is off is reached through the hub, and
+		// unlike an unsaved relayed host it stays listed while the route is gone.
+		const direct = await addDestination(requester, "Owner", ownerPort);
+		await connectWithApprovals(requester, owner, direct);
+		await requester.coordinator.perform({ type: "peer-disconnect", hostId: direct });
+		const hubId = await addDestination(requester, "Hub", await listen(hub));
+		await connectWithApprovals(requester, hub, hubId);
+		const observed = (snapshot: PeerUiSnapshot): PeerUiHost | undefined =>
+			snapshot.hosts?.find((host) => host.roster.rows?.some((row) => row.id === "relayed-row"));
+		const relayed = (state: "current" | "stale") => (snapshot: PeerUiSnapshot): boolean =>
+			observed(snapshot)?.relayLabel === "Hub" && observed(snapshot)?.roster.state === state;
+		await requester.log.waitFor(relayed("current"), "the relayed roster");
+
+		const lostFrom = requester.log.snapshots.length;
+		await requester.coordinator.perform({ type: "peer-disconnect", hostId: hubId });
+		await requester.log.waitFor(() => requester.log.snapshots.slice(lostFrom)
+			.some((snapshot) => observed(snapshot)?.roster.state === "stale"), "the lost route's stale roster");
+		const replacedFrom = requester.log.snapshots.length;
+		await requester.coordinator.perform({ type: "peer-connect", hostId: hubId });
+		await requester.log.waitFor(() => requester.log.snapshots.slice(replacedFrom).some(relayed("current")),
+			"the relayed roster over the replacement route");
+
+		for (const snapshot of requester.log.snapshots) {
+			const roster = observed(snapshot)?.roster;
+			if (roster !== undefined) assert.equal(roster.backendReported, native, `owner ${roster.state}`);
+			const hubRoster = snapshot.hosts?.find((host) => host.id === hubId)?.roster;
+			if (hubRoster?.rows) assert.equal(hubRoster.backendReported, !native, `hub ${hubRoster.state}`);
+		}
+	}
+});
+
 test("a native create invokes the injected provider once with the exact fields and final re-proof", async (t) => {
 	const p = await pair(t, [], { native: true });
 	const before = p.requester.coordinator.read();

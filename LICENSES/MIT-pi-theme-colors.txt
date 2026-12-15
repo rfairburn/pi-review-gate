@@ -32,19 +32,23 @@ are derived from the dark and light themes of Pi Coding Agent v1.5.0:
   https://github.com/earendil-works/pi/blob/v1.5.0/packages/coding-agent/src/modes/interactive/theme/light.json
   Copyright (c) 2025 Mario Zechner
 
-The muted, dim, success, error, warning, and mdLink theme tokens were resolved
-to the 24-bit sRGB foreground colors Pi v1.5.0 renders for them in truecolor
-mode:
+The muted, dim, success, error, warning, mdLink, accent, syntaxVariable, and
+syntaxString theme tokens were resolved to the 24-bit sRGB foreground colors Pi
+v1.5.0 renders for them in truecolor mode:
 
-  token     dark      light
-  muted     #9da5a9   #677176
-  dim       #7e888e   #879095
-  success   #68b78d   #337e58
-  error     #ea7f81   #c8253d
-  warning   #cd9a22   #8f6802
-  mdLink    #69add0   #2f7899
+  token            dark      light
+  muted            #9da5a9   #677176
+  dim              #7e888e   #879095
+  success          #68b78d   #337e58
+  error            #ea7f81   #c8253d
+  warning          #cd9a22   #8f6802
+  mdLink           #69add0   #2f7899
+  accent           #a798d7   #7459b4
+  syntaxVariable   #5db3ba   #287a81
+  syntaxString     #de8d5a   #a45417
 
-The assignment of these tokens to card status values follows the public
+The last three paint only a session's harness name (Pi, Codex, and Claude). The
+assignment of the other tokens to card status values follows the public
 pi-review-gate desktop sidebar at commit
 bd6f48c5a6099a01585e63151577757c9931a125 (src/session-host/sidebar-theme.ts
 and src/session-host/sidebar-theme-colors.ts at that commit). Only these color
@@ -60,11 +64,11 @@ src/session-host/sidebar-theme-colors.ts (used by
 src/session-host/sidebar-theme.ts for the session-host sidebar palettes):
 
 - v1.5.0 dark.json (the `text`, `muted`, `dim`, `accent`, `success`, `error`,
-  `warning`, `mdLink`, `syntaxVariable`, `scrollbarTrack`, and `scrollbarThumb`
-  foreground values, each recorded here as the value its shared `vars` entry
-  resolves to):
+  `warning`, `mdLink`, `syntaxVariable`, `syntaxString`, `scrollbarTrack`, and
+  `scrollbarThumb` foreground values, each recorded here as the value its
+  shared `vars` entry resolves to):
   https://github.com/earendil-works/pi/blob/v1.5.0/packages/coding-agent/src/modes/interactive/theme/dark.json
-- v1.5.0 light.json (the same eleven foreground values for the built-in light
+- v1.5.0 light.json (the same twelve foreground values for the built-in light
   appearance):
   https://github.com/earendil-works/pi/blob/v1.5.0/packages/coding-agent/src/modes/interactive/theme/light.json
 

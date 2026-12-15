@@ -291,10 +291,10 @@ test("the left roster projects remote cards alongside locals with honest facts a
   assert.ok(joined.includes("laptop") && joined.includes("[stale]"), "stale observations are marked");
 
   // Unknown stays unknown: no fabricated idle, zero, agent dir, or current file.
-  assert.ok(joined.includes("agent unknown"));
+  assert.ok(joined.includes("Pi unknown"));
   assert.ok(joined.includes("input unknown"));
   assert.ok(joined.includes("bg tasks unknown | shells unknown"));
-  assert.ok(!joined.includes("agent idle"));
+  assert.ok(!/\b(?:agent|Pi|Codex|Claude) idle\b/u.test(joined));
   assert.ok(!joined.includes("bg tasks 0"));
   assert.ok(!joined.includes("/agents/"), "no private owner fields are projected");
   assert.equal(joined.includes("/owner/work/build"), false,
@@ -348,7 +348,7 @@ test("the production 35-column layout keeps every local, native, and remote coun
       "  bg tasks 2 | shells unknown",
       "  bg tasks 2 | shells 2",
     ]) assert.ok(left.includes(row), `the actual ${cols}-column layout keeps ${JSON.stringify(row)} whole: ${JSON.stringify(left.filter((line) => line.includes("bg tasks")))}`);
-    assert.ok(left.some((line) => line.endsWith("agent running | input pending")),
+    assert.ok(left.some((line) => line === "  Claude running | input pending"),
       `the actual ${cols}-column layout keeps the full agent/input status row`);
     assert.equal(left.some((line) => line.includes("...")), false,
       `no count or status row is ellipsized in the actual ${cols}-column layout`);
@@ -425,7 +425,7 @@ test("a 32-column remote card is the local card plus exactly one clipped host li
 
   assert.deepEqual(localText, [
     title,
-    "  agent idle | input none",
+    "  Pi idle | input none",
     "  bg tasks 0 | shells 0",
     "    Ready",
     "",
@@ -433,7 +433,7 @@ test("a 32-column remote card is the local card plus exactly one clipped host li
   assert.deepEqual(remoteText, [
     title,
     `  host ${hostLabel}`,
-    "  agent idle | input none",
+    "  Pi idle | input none",
     "  bg tasks 0 | shells 0",
     "    Ready",
     "",
@@ -458,7 +458,7 @@ test("a 32-column remote card is the local card plus exactly one clipped host li
   assert.ok(selectedHostRow > 0);
   assert.equal(written.text[selectedHostRow]?.trimEnd(), `  host ${hostLabel}`,
     "the host line itself is ordinary and indented, never the selection marker");
-  assert.equal(written.text[selectedHostRow + 1]?.trimEnd(), "> agent idle | input none",
+  assert.equal(written.text[selectedHostRow + 1]?.trimEnd(), "> Pi idle | input none",
     "the one selection marker stays on the status line like a local card");
 
   let captured = harness.controller.captureMousePresentation();
@@ -476,7 +476,7 @@ test("a 32-column remote card is the local card plus exactly one clipped host li
   assert.deepEqual(trim(written.text.slice(collapsedHostRow - 1, collapsedHostRow + 3)), [
     title,
     `  host ${hostLabel}`,
-    "> agent idle | input none",
+    "> Pi idle | input none",
     "  bg tasks 0 | shells 0",
   ], "the collapsed remote card is the local collapsed card plus the host line");
   assert.equal(written.text.slice(collapsedHostRow - 1, collapsedHostRow + 3).join("\n").includes("Ready"), false,

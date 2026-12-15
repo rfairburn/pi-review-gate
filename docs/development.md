@@ -2399,7 +2399,7 @@ both tool families (Subtasks* and Shell*) in collapsed and expanded states:
   the v1.5.0 tiered matcher while the deny pickers keep matching one searched
   text (the tool name).
 - The session-host sidebar palettes copy Pi Coding Agent v1.5.0's built-in Dark
-  and Light theme foreground values (eleven authored colour tokens per
+  and Light theme foreground values (twelve authored colour tokens per
   appearance) into the host-owned table
   `src/session-host/sidebar-theme-colors.ts`, used under the MIT License. See
   [NOTICE](../NOTICE) and

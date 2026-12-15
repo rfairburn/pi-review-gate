@@ -842,9 +842,11 @@ test("composed: a verified record yields version evidence; a before-resume refus
 test("composition: the runner states its trust boundary, accepted limitation, and its real Windows observation", () => {
   const text = readFileSync(RUNNER_SOURCE_PATH, "utf8");
   assert.ok(text.includes("## Trust boundary (approved) and accepted limitation"));
-  assert.ok(text.includes("does NOT\n * independently verify the child's working directory"));
+  // The two multiline trust-boundary phrases must match across an LF or
+  // CRLF line boundary so a CRLF working-tree checkout passes (#833).
+  assert.match(text, /does NOT\r?\n \* independently verify the child's working directory/);
   assert.ok(text.includes("NOT sandbox or defend against an attacker running as the same user"));
-  assert.ok(text.includes("This exact script was observed on real Windows (stock\n * PowerShell 5.1, helper-only `USERPROFILE`) before wiring"));
+  assert.match(text, /This exact script was observed on real Windows \(stock\r?\n \* PowerShell 5\.1, helper-only `USERPROFILE`\) before wiring/);
   assert.doesNotMatch(text, /INACTIVE|no product path/u);
   assert.doesNotMatch(text, /bound-to-expected/u);
 });

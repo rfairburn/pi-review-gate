@@ -122,13 +122,13 @@ async function createRun(options: { statusLine?: boolean; acceptIdentity?: () =>
 // --- protocol -------------------------------------------------------------
 
 test("model identifier validation accepts only bounded ASCII identifiers, never prose", () => {
-  for (const good of [OPUS, SONNET_1M, BEDROCK, "a", "9", "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+  for (const good of [OPUS, SONNET_1M, BEDROCK, "claude-haiku-4-5@20251001", "a", "9", "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
     "x".repeat(256)]) {
     assert.equal(nativePeerModel(good), good, good);
   }
   for (const bad of ["", "-leading-dash", ".leading", "[1m]", "Claude Opus 4.1", "opus\n", "opus\t4", " opus",
     "opus ", "opüs", "opus\u0000", "opus\u001b[31m", "opus,4", "opus;rm", "opus\"", "opus'", "opus\\x",
-    "x".repeat(256 + 1), 1, null, undefined, {}, ["opus"]]) {
+    "name@example.org", "x".repeat(248) + "@20251001", "x".repeat(256 + 1), 1, null, undefined, {}, ["opus"]]) {
     assert.equal(nativePeerModel(bad), undefined, JSON.stringify(bad) ?? String(bad));
   }
 });

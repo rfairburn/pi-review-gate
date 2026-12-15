@@ -652,7 +652,9 @@ local authenticated broker. The launch and root lifecycle proof bind a sample to
 that exact row, process, and conversation visit; the sample cannot prove a
 conversation, alter activity, or grant input authority. A matching callback
 without `session_name` clears the live observed name. An unusable name leaves
-the title unchanged and still lets the model update or clear. Stale or foreign
+an already displayed title unchanged and still lets the model update or clear.
+Before the host proves the conversation, it retains only the newest sample,
+so an unusable name can replace an earlier pending name. Stale or foreign
 samples do not supply a name. With no live name, the owner's card and an
 authorized paired viewer's card show the saved slot's last verified display
 label only once the row proves that same conversation, if one was recorded,

@@ -2962,6 +2962,12 @@ test("peer model follows only the selected thread's server confirmations on this
       assert.equal(read(), "gpt-5.4-mini");
     }
     assert.equal(harness.events.length, before, "settings cannot advance the delivery event sequence");
+    await clientSends(ctx, { id: "conflicting", method: "turn/start", params: {
+      threadId: "root", model: "gpt-5.4-mini", collaborationMode: { settings: { model: "different" } },
+    } });
+    assert.equal(read(), undefined, "a conflicting collaboration mode invalidates the matching direct model");
+    await settings("root", "gpt-5.4-mini");
+    assert.equal(read(), "gpt-5.4-mini");
     await select("2", "thread/resume", "root");
     assert.equal(read(), undefined, "same-id resume cannot inherit an old model or use the request");
     await settings("root", "gpt-5.5");

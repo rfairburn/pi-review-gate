@@ -2907,8 +2907,11 @@ class MetadataTap {
       || method === "turn/settings/update") && isRecord(message.params) && message.params.threadId === this.#peerThreadId) {
       // A differing override makes the previous label unsafe on backends
       // without settings notifications. Client intent never supplies a label.
-      const requested = message.params.model ?? nestedValue(message.params, ["collaborationMode", "settings", "model"]);
-      if (requested != null && requested !== this.#peerModel) this.#peerModel = undefined;
+      const direct = message.params.model;
+      const collaboration = nestedValue(message.params, ["collaborationMode", "settings", "model"]);
+      if ((direct != null && direct !== this.#peerModel) || (collaboration != null && collaboration !== this.#peerModel)) {
+        this.#peerModel = undefined;
+      }
     }
     if (MODEL_INPUT_TUI_REQUEST_METHODS.has(method)) this.#handleModelInputRequest(message, isWellFormedText);
     // Captured after this request's own input projection only: an accepted

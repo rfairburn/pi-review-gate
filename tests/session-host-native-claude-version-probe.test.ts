@@ -22,7 +22,11 @@ import {
 } from "../src/session-host/native-cli-launch";
 import { NATIVE_HOOK_BOOTSTRAP_ENV, type NativeHookBootstrap } from "../src/session-host/native-hook-protocol";
 import { type NativeHookLaunchOutcome } from "../src/session-host/native-hook-launch-prep";
-import type { NativeMcpLaunchOutcome } from "../src/session-host/native-mcp-launch-prep";
+import {
+  prepareNativeMcpLaunch,
+  type NativeMcpLaunchOutcome,
+  type NativeMcpLaunchPreparationInput,
+} from "../src/session-host/native-mcp-launch-prep";
 import type { NativeMcpBootstrap } from "../src/session-host/native-mcp-protocol";
 import { NATIVE_MCP_SERVER_NAME_PREFIX } from "../src/session-host/native-mcp-server-name";
 import {
@@ -702,7 +706,23 @@ test("#682: a prepared macOS default Claude launch uses only the Darwin probe, o
     const exact = await darwinLayout(root, bin);
     const { runner, calls: linuxCalls } = syntheticRunner(completed(`${SUPPORTED} (Claude Code)\n`));
     const { probe, calls } = syntheticDarwinProbe(darwinVerified());
-    const launcher = launcherFor(runner, { platform: "darwin", darwinClaudeVersionProbe: probe });
+    // This launch stages real relay artifacts, and the platform handed to that
+    // staging decides which protection proof runs: the POSIX walk a simulated
+    // Darwin preparation selects needs private mode bits and a numeric uid a
+    // Windows host does not have, so there it can only decline the lane
+    // (`artifact-path-unprotected`), and no eligible launch below ever probes.
+    // Only that one staging call goes to the genuine production preparation on
+    // this host's own `win32` platform, through the existing seam: the real
+    // trusted DACL policy, this host's own default artifact parent, and the real
+    // entry points, with no substituted policy and no weakened or simulated ACL.
+    // The launch keeps simulating Darwin, so the Darwin probe it selects, the
+    // exact linked file, the bootstrap marker, and every identity, environment,
+    // and cleanup assertion below are unchanged. A POSIX host passes nothing and
+    // stages exactly as before.
+    const windowsRelayStaging = process.platform === "win32"
+      ? { nativeMcpPreparation: (request: NativeMcpLaunchPreparationInput) => prepareNativeMcpLaunch({ ...request, platform: "win32" }) }
+      : {};
+    const launcher = launcherFor(runner, { platform: "darwin", darwinClaudeVersionProbe: probe, ...windowsRelayStaging });
     const env = { PATH: bin, HOME: "/Users/operator" };
     const baseline = await launcher("claude", { workspace, env, nativeHook: { bootstrap: bootstrapFor("claude") } });
     try {

@@ -1402,6 +1402,26 @@ jobs:
           --test-name-pattern="^#682: ineligible macOS requests never run any probe$"
           --test-name-pattern="^#682: Darwin probe outcomes map to fixed declines; only exact supported evidence verifies$"
           dist-test/tests/session-host-native-claude-version-probe.test.js
+      # #833: the transformed/marker external-address refusal case runs
+      # natively. The observed files input keeps the literal LF
+      # "short\n[... truncated ...]" decoy spelling on every platform, and
+      # because Windows file names cannot contain LF, the Windows fixture
+      # materializes the real DECOY-TRUNCATED bytes at the separator-free
+      # bracketed marker spelling and adds that path to the same files input
+      # immediately after the LF spelling. The production marker check
+      # refuses both spellings regardless of LF, so the single safe external
+      # candidate, its retained after-content, and the unavailable-address
+      # diagnostic are proven on a real Windows host with no decoy or
+      # private bytes durable. The filter selects exactly the one title
+      # declared for this file in .github/windows-test-coverage.json; the
+      # file's POSIX /dev/null and assignment-syntax cases keep their win32
+      # skips, and the rest of the file stays in the Linux full suite.
+      - name: Windows transformed/marker external address refusals (Node 24)
+        timeout-minutes: 3
+        run: >-
+          node --test
+          --test-name-pattern="^production bundle refuses transformed/marker external addresses, retaining safe external after-content$"
+          dist-test/tests/evidence-fidelity.test.js
       # #405: PowerShell discovery follows Pi's chain (PATH plus the standard
       # install locations) with one retry when `where` times out, and this
       # job's runner image provides PowerShell 7 — so an absence here is a

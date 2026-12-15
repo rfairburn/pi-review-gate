@@ -511,8 +511,10 @@
       ]
     },
     "tests/evidence-fidelity.test.ts": {
-      "triage": "c",
-      "reason": "POSIX /dev/null and assignment-syntax cases skip on win32."
+      "triage": "a",
+      "reason": "The transformed/marker external-address refusal case runs natively: the observed files input keeps the literal LF decoy spelling on every platform, and because Windows file names cannot contain LF, the Windows fixture materializes the real DECOY-TRUNCATED bytes at the separator-free bracketed marker spelling and adds that path to the same files input immediately after the LF spelling, so the production marker check refuses both spellings regardless of LF and only the safe external file remains a readable candidate with no decoy or private bytes durable. The remaining POSIX /dev/null and assignment-syntax cases still skip on win32.",
+      "nativeCases": ["production bundle refuses transformed/marker external addresses, retaining safe external after-content"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^production bundle refuses transformed/marker external addresses, retaining safe external after-content$"] }]
     },
     "tests/evidence.test.ts": {
       "triage": "a",

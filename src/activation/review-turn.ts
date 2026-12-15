@@ -15,7 +15,7 @@ import {
   sendTriggeredFollowUp,
   type StatusTracker,
 } from "../pi";
-import { collectPausedReviewExchange, runReview, type ReviewRunOutput } from "../review";
+import { collectPausedReviewExchange, runReview, type PausedExchangeInput, type ReviewRunOutput } from "../review";
 import { captureReviewCheckpoint, releaseReviewCheckpoint } from "../review-checkpoint";
 import { type ReviewCancellationCoordinator } from "../review-cancellation";
 import { buildReviewAuthorizationMessage, type ReviewTransmissionAction } from "../transmission";
@@ -151,6 +151,12 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
   let activeReviewSettled: Promise<void> | undefined;
   let activeStatusTracker: StatusTracker | undefined;
   let agentRunActive = false;
+  /**
+   * #1079: advanced each time an agent run arms. A settlement captures it at
+   * entry; a later value means a newer run started and now shares the window's
+   * active exchange, so a paused settlement defers its completion to that run.
+   */
+  let agentRunGeneration = 0;
   let agentSettlementInputHold: symbol | undefined;
   // Records accumulated from each low-level run's agent_end until Pi confirms
   // via agent_settled that no automatic retry, compaction retry, or queued
@@ -158,6 +164,14 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
   // still mutate the workspace after it (e.g. a retried provider overload),
   // so closing or reviewing the window there would race the real outcome.
   let pendingSettlementUsage: TokenUsage | undefined;
+  /**
+   * #1079: acting usage of paused settlements that left their exchange
+   * uncompleted, bound to that exchange. Kept apart from the per-run
+   * accumulator so only the settlement that commits the same exchange takes it:
+   * an aborted run's early return, a later window, or a completion by another
+   * path never inherits it.
+   */
+  let carriedSettlementUsage: { exchange: object; usage: TokenUsage } | undefined;
   let pendingSettlementAborted = false;
   let pendingSettlementPausedForQuestion = false;
   let reviewerQuestionPausePending = false;
@@ -308,6 +322,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
     deps.reapplyDeferredTools();
     if (deps.checkpointRestartBlocked()) return "blocked";
     agentRunActive = true;
+    agentRunGeneration += 1;
     deps.observeCwd(args);
     deps.syncExecutionContext(args);
     await deps.applyPendingEvidenceSettings?.();
@@ -511,8 +526,39 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
   };
 
   const onAgentSettled = async (args: unknown[], isCurrentSession = deps.isSessionActive): Promise<void> => {
+    // #1079: captured before any await, so a run armed after this point is newer.
+    const settlementRunGeneration = agentRunGeneration;
     // Ownership belongs to this actual run, not replaceable session metadata.
     let ownedReviewToken: string | undefined;
+    /**
+     * #1079: every paused settlement waits for another owner of its window
+     * while this session is current, and defers to a newer run that shares its
+     * exchange. When the exchange is left uncompleted (deferred, evidence
+     * unavailable, or a wait abandoned) and the session is still current, this
+     * turn's acting usage is carried, bound to that exchange, to the settlement
+     * that commits it. That settlement may already be waiting for this one's
+     * claim, past the point where it consumed its own usage, so it takes carried
+     * usage at its commit, and only when the exchange it commits is the one the
+     * usage was carried for; stale carried usage is dropped there.
+     */
+    const settlePausedExchange = async (input: Omit<PausedExchangeInput, "isActive" | "deferCompletion" | "takeCarriedUsage">): Promise<void> => {
+      const outcome = await collectPausedReviewExchange({
+        ...input,
+        isActive: isCurrentSession,
+        deferCompletion: () => agentRunGeneration !== settlementRunGeneration,
+        takeCarriedUsage: () => {
+          const carried = carriedSettlementUsage;
+          carriedSettlementUsage = undefined;
+          if (!isCurrentSession() || carried === undefined) return undefined;
+          return carried.exchange === input.window.activeExchange ? carried.usage : undefined;
+        },
+      });
+      const exchange = input.window.activeExchange;
+      if (outcome !== undefined && isCurrentSession() && exchange !== undefined && input.actingUsage !== undefined) {
+        const prior = carriedSettlementUsage?.exchange === exchange ? carriedSettlementUsage.usage : undefined;
+        carriedSettlementUsage = { exchange, usage: combineTokenUsage(prior, input.actingUsage) ?? input.actingUsage };
+      }
+    };
     const settlement = Symbol();
     const ownsReviewActivity = (): boolean => isCurrentSession() && ownedReviewToken !== undefined
       && deps.state.reviewActivityToken === ownedReviewToken;
@@ -581,7 +627,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           if (window?.baseline && !runAborted) {
             // #803: a pause settles the queued failure through the shared
             // typed path but never consumes it; the review settlement does.
-            await collectPausedReviewExchange({
+            await settlePausedExchange({
               queuedCheckpointFailure: reviewCheckpointFailureFor(window),
               notify: deps.warnEvidenceMethod,
               evidencePolicy: primaryEvidencePolicy(deps.config, deps.state),
@@ -646,7 +692,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           deps.state.queuedUserInputsDuringReview = [];
           return;
         }
-        await collectPausedReviewExchange({
+        await settlePausedExchange({
           queuedCheckpointFailure: reviewCheckpointFailureFor(window),
           notify: deps.warnEvidenceMethod,
           evidencePolicy: primaryEvidencePolicy(deps.config, deps.state),
@@ -726,7 +772,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         return;
       }
       if (deps.state.reviewsPaused) {
-        await collectPausedReviewExchange({
+        await settlePausedExchange({
           queuedCheckpointFailure: reviewCheckpointFailureFor(window),
           notify: deps.warnEvidenceMethod,
           evidencePolicy: primaryEvidencePolicy(deps.config, deps.state),
@@ -1258,6 +1304,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
     },
     resetForSessionStart() {
       agentSettlementInputHold = undefined;
+      carriedSettlementUsage = undefined;
       reviewDisabledWindow = undefined;
       backgroundMonitorGeneration += 1;
       backgroundCompletionMonitor = undefined;
@@ -1291,6 +1338,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
     },
     resetForShutdown() {
       reviewDisabledWindow = undefined;
+      carriedSettlementUsage = undefined;
       agentRunActive = false;
       reviewerQuestionPausePending = false;
       backgroundMonitorGeneration += 1;

@@ -26,7 +26,7 @@ import { ClaudeCliAdapter } from "./adapters/claude-cli";
 import { PiModelAdapter } from "./adapters/pi-model";
 import { admittedPiCommandOrUndefined, DEFAULT_PI_COMMAND } from "./pi-invocation";
 import type { ModelAdapter, ReviewerSession } from "./adapters/types";
-import type { TokenUsage } from "./usage";
+import { combineTokenUsage, type TokenUsage } from "./usage";
 import { completeActiveExchange, hasUnresolvedReview, isReviewBaseline, keepsForwardOnlyRawBasis, prepareActiveExchangeCompletion, type GitCheckpointBaseline, type UnifiedReviewBaseline, type ReviewBaseline, type ReviewExchangeContext, type ReviewWindow } from "./state";
 import { aggregateReviewDisposition } from "./review-report";
 import { describeReviewCheckpointFailure } from "./review-checkpoint-failure";
@@ -242,6 +242,29 @@ export interface PausedExchangeInput {
   evidence?: EvidenceState;
   actingUsage?: TokenUsage;
   window: ReviewWindow;
+  /**
+   * #1079: whether the settling session is still current. A settlement that
+   * finds its window owned waits for the owner, and stops waiting — without
+   * settling — once this reads false.
+   */
+  isActive?: () => boolean;
+  /** #1079: abandons a wait for the window's owner without settling. */
+  signal?: AbortSignal;
+  /**
+   * #1079: true once a newer agent run has started since this settlement began.
+   * That run shares the window's active exchange (arming never replaces a live
+   * exchange), so completing it here would slice the newer run's evidence into
+   * this settlement and orphan the rest. Consulted after the claim is taken and
+   * again immediately before the exchange is committed.
+   */
+  deferCompletion?: () => boolean;
+  /**
+   * #1079: takes the acting usage older settlements of this same exchange left
+   * behind when they did not complete it. Read synchronously at the commit, not
+   * at entry, because an older settlement can defer while this one is already
+   * waiting for its claim.
+   */
+  takeCarriedUsage?: () => TokenUsage | undefined;
 }
 
 export interface AskReviewerInput {
@@ -302,12 +325,23 @@ export interface AskReviewerOutput {
  * honor one claim: whichever arrives second is refused before it reads the
  * sequence or writes a shared artifact, and can be retried after the owner exits.
  *
+ * A paused settlement honors the same claim but is not refused (#1079): it runs
+ * from `agent_settled`, where a refusal is an uncaught extension error rather
+ * than a retryable command, and Pi can deliver one while an earlier settlement,
+ * review, or question still owns the window. It waits for the owner to release
+ * and then takes the claim itself; see {@linkcode collectPausedReviewExchange}.
+ *
  * Only Pi's own paths are serialized — the transition-enabled review caller that
- * owns the window's comparison boundary, and the reviewer question. Native rows,
- * delegated callers, and every other Primary flow pass through unchanged.
+ * owns the window's comparison boundary, the reviewer question, and the paused
+ * settlement. Native rows, delegated callers, and every other Primary flow pass
+ * through unchanged.
  */
 const ownedPiReviewWindows = new WeakMap<ReviewWindow, Set<string>>();
 const ownedPiReviewBundles = new Set<string>();
+/** #1079: paused settlements waiting for a claim release, in arrival order. */
+const piReviewWindowReleaseWaiters = new Set<() => void>();
+/** How often a waiting paused settlement rechecks that its session is current. */
+const PAUSED_SETTLEMENT_LIVENESS_POLL_MS = 250;
 
 function claimPiReviewWindow(window: ReviewWindow): (() => void) | undefined {
   const key = window.bundleDir === undefined ? undefined : resolve(window.bundleDir);
@@ -318,10 +352,46 @@ function claimPiReviewWindow(window: ReviewWindow): (() => void) | undefined {
     ownedPiReviewBundles.add(key);
   }
   ownedPiReviewWindows.set(window, keys);
+  let released = false;
   return () => {
+    if (released) return;
+    released = true;
     ownedPiReviewWindows.delete(window);
     for (const bundleKey of keys) ownedPiReviewBundles.delete(bundleKey);
+    // Wake every waiter in arrival order; each retries the claim, and any that
+    // loses to an earlier waiter or a new owner waits again.
+    const waiters = [...piReviewWindowReleaseWaiters];
+    piReviewWindowReleaseWaiters.clear();
+    for (const wake of waiters) wake();
   };
+}
+
+/**
+ * #1079: resolves true at the next Pi claim release, or false once the waiter's
+ * session is no longer current or its signal aborts. Liveness is rechecked on an
+ * unreferenced timer, because an owner that is not tied to the session (a
+ * restored window over the same bundle, for example) may never release while
+ * the session that is waiting ends.
+ */
+function waitForPiReviewWindowRelease(isActive: (() => boolean) | undefined, signal: AbortSignal | undefined): Promise<boolean> {
+  if (signal?.aborted || isActive?.() === false) return Promise.resolve(false);
+  return new Promise<boolean>((resolvePromise) => {
+    let poll: ReturnType<typeof setInterval> | undefined;
+    const finish = (released: boolean): void => {
+      piReviewWindowReleaseWaiters.delete(onRelease);
+      signal?.removeEventListener("abort", onAbort);
+      if (poll !== undefined) clearInterval(poll);
+      resolvePromise(released);
+    };
+    const onRelease = (): void => finish(true);
+    const onAbort = (): void => finish(false);
+    piReviewWindowReleaseWaiters.add(onRelease);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (isActive) {
+      poll = setInterval(() => { if (!isActive()) finish(false); }, PAUSED_SETTLEMENT_LIVENESS_POLL_MS);
+      poll.unref?.();
+    }
+  });
 }
 
 export async function runReview(input: ReviewRunInput): Promise<ReviewRunOutput> {
@@ -1004,36 +1074,77 @@ function hasNewQualifyingToolCall(window: ReviewWindow | undefined): boolean {
 
 /** Paused-exchange outcome when its review evidence is unavailable with the
  * snapshot-failure fallback Off (#803): the exchange stays active and nothing
- * is recorded as unchanged. Every other outcome returns undefined. */
+ * is recorded as unchanged. A completed exchange, or no active exchange to
+ * settle, returns undefined. */
 export interface PausedExchangeEvidenceUnavailable {
   noReviewReason: "snapshot_evidence_unavailable";
   evidenceCoverageNotice: string;
   evidenceFailure: ReviewEvidenceFailure;
 }
 
+/** #1079: a newer run started before this settlement committed. Nothing was
+ * completed or written, any ephemeral after pin was released, and the active
+ * exchange stays live for the newer run's own settlement. */
+export interface PausedExchangeDeferred {
+  deferredReason: "newer_run";
+}
+
+/** #1079: the settlement stopped waiting for the window's owner because its
+ * session ended or its signal aborted. Nothing was claimed, completed, or
+ * written; the active exchange stays live for a later settlement. */
+export interface PausedExchangeAbandoned {
+  abandonedReason: "session_inactive" | "aborted";
+}
+
+export type PausedExchangeOutcome = PausedExchangeEvidenceUnavailable | PausedExchangeDeferred | PausedExchangeAbandoned | undefined;
+
+const pausedExchangeDeferred = (): PausedExchangeDeferred => ({ deferredReason: "newer_run" });
+
 /**
  * #758: a paused settlement publishes into the same shared bundle files a review
  * or reviewer question is directing its reviewer to read — it completes an
  * exchange and rewrites `REVIEW.md` and the manifest. It therefore takes the same
- * per-window claim, acquired before its first await and held through artifact
- * synchronization and cleanup. A collision is refused before anything is
- * completed, so the window's active exchange is left intact for a retry.
+ * per-window claim, acquired before its first await on the claim path and held
+ * through artifact synchronization and cleanup.
+ *
+ * #1079: it runs from `agent_settled`, so a collision is never thrown. While
+ * another Pi owner holds the window (or a restored window over the same bundle)
+ * the settlement completes nothing and writes nothing; it waits for a release,
+ * then retries the same exclusive claim with the same inputs, waiting again if
+ * another claimant wins first. When the session is no longer current (or the
+ * signal aborts) it stops waiting and returns an abandoned outcome without
+ * settling, leaving the window's active exchange intact for a later settlement.
+ * An exchange completed by someone else meanwhile leaves nothing to settle.
+ *
+ * Once it holds the claim, a newer agent run that started since the settlement
+ * began defers it (see {@linkcode PausedExchangeInput.deferCompletion}): it
+ * completes nothing, writes no artifact, releases any ephemeral after pin, and
+ * leaves the shared exchange for the newer run's settlement to complete with
+ * both runs' evidence.
  */
-export async function collectPausedReviewExchange(input: PausedExchangeInput): Promise<PausedExchangeEvidenceUnavailable | undefined> {
+export async function collectPausedReviewExchange(input: PausedExchangeInput): Promise<PausedExchangeOutcome> {
   const window = input.window;
   if (!window.activeExchange) return undefined;
-  const release = claimPiReviewWindow(window);
-  if (!release) {
-    throw new Error("review gate: this review window already has a review in progress; retry paused settlement after it settles");
+  const abandoned = (): PausedExchangeAbandoned | undefined => input.signal?.aborted ? { abandonedReason: "aborted" }
+    : input.isActive?.() === false ? { abandonedReason: "session_inactive" } : undefined;
+  let release = claimPiReviewWindow(window);
+  while (!release) {
+    const released = await waitForPiReviewWindowRelease(input.isActive, input.signal);
+    const stopped = abandoned();
+    if (stopped) return stopped;
+    if (!released) return { abandonedReason: "session_inactive" };
+    if (!window.activeExchange) return undefined;
+    release = claimPiReviewWindow(window);
   }
   try {
+    if (input.deferCompletion?.()) return pausedExchangeDeferred();
     return await collectPausedReviewExchangeCore(input);
   } finally {
     release();
   }
 }
 
-async function collectPausedReviewExchangeCore(input: PausedExchangeInput): Promise<PausedExchangeEvidenceUnavailable | undefined> {
+async function collectPausedReviewExchangeCore(input: PausedExchangeInput): Promise<PausedExchangeOutcome> {
   const active = input.window.activeExchange;
   if (!active) {
     return undefined;
@@ -1047,6 +1158,7 @@ async function collectPausedReviewExchangeCore(input: PausedExchangeInput): Prom
     if (isUnavailableEvidence(settled)) {
       return { noReviewReason: "snapshot_evidence_unavailable", evidenceCoverageNotice: settled.evidenceCoverageNotice, evidenceFailure: settled.evidenceUnavailable };
     }
+    let deferred = false;
     try {
       const evidenceChanges = settled.evidenceMethod !== "snapshot"
         ? retainedToolChanges(input.evidence, active.sequence)
@@ -1054,30 +1166,35 @@ async function collectPausedReviewExchangeCore(input: PausedExchangeInput): Prom
           ? await collectSettledEvidence(input.evidence, input.cwd, input.config, settled.workspaceChanges, active.sequence, true, settled.frozenCandidateAfter, settled.evidenceRoots ?? settled.evidenceRoot)
           : [];
       const split = splitReviewChanges(settled.workspaceChanges, evidenceChanges);
-      // A paused settlement completes the window's active exchange too, so it
-      // consults the same bound-exchange guard the shared settlement does: a
-      // window re-armed while this settlement was settling is never finished
-      // with the older exchange's evidence.
-      settled.checkGapExchangeBeforeCompletion?.();
-      completeActiveExchange(input.window, {
-        workspaceChanges: settled.workspaceChanges,
-        sideEffectChanges: split.sideEffectChanges,
-        workspacePatch: settled.evidenceMethod === "tool-only-fallback" ? WORKSPACE_CHANGES_NOT_ASSESSED
-          : settled.windowPatch?.patch ?? (settled.workspaceChanges.length > 0
-            ? buildUnifiedPatch(settled.workspaceChanges, input.config.maxPatchBytes).patch : ""),
-        sideEffectPatch: split.sideEffectChanges.length > 0
-          ? buildUnifiedPatch(split.sideEffectChanges, input.config.maxPatchBytes).patch
-          : "",
-        actingUsage: input.actingUsage,
-      });
-      if (input.window.bundleDir) {
-        await syncReviewWindowArtifacts({
-          dir: input.window.bundleDir,
-          cwd: input.cwd,
-          workspaceRoot: settled.evidenceRoot,
-          currentReviewSequence: Math.max(1, input.window.nextReviewSequence - 1),
-          exchanges: input.window.exchanges,
+      // #1079: a newer run sharing this exchange defers it first: nothing is
+      // committed or published, and the pin is released below as usual.
+      deferred = input.deferCompletion?.() === true;
+      if (!deferred) {
+        // A paused settlement completes the window's active exchange too, so it
+        // consults the same bound-exchange guard the shared settlement does: a
+        // window re-armed while this settlement was settling is never finished
+        // with the older exchange's evidence.
+        settled.checkGapExchangeBeforeCompletion?.();
+        completeActiveExchange(input.window, {
+          workspaceChanges: settled.workspaceChanges,
+          sideEffectChanges: split.sideEffectChanges,
+          workspacePatch: settled.evidenceMethod === "tool-only-fallback" ? WORKSPACE_CHANGES_NOT_ASSESSED
+            : settled.windowPatch?.patch ?? (settled.workspaceChanges.length > 0
+              ? buildUnifiedPatch(settled.workspaceChanges, input.config.maxPatchBytes).patch : ""),
+          sideEffectPatch: split.sideEffectChanges.length > 0
+            ? buildUnifiedPatch(split.sideEffectChanges, input.config.maxPatchBytes).patch
+            : "",
+          actingUsage: combineTokenUsage(input.takeCarriedUsage?.(), input.actingUsage),
         });
+        if (input.window.bundleDir) {
+          await syncReviewWindowArtifacts({
+            dir: input.window.bundleDir,
+            cwd: input.cwd,
+            workspaceRoot: settled.evidenceRoot,
+            currentReviewSequence: Math.max(1, input.window.nextReviewSequence - 1),
+            exchanges: input.window.exchanges,
+          });
+        }
       }
     } catch (error) {
       // A failure after settling must not orphan the ephemeral pin either: the
@@ -1087,9 +1204,10 @@ async function collectPausedReviewExchangeCore(input: PausedExchangeInput): Prom
     }
     // Release the ephemeral after pin only after the exchange artifacts exist.
     // The completed exchange stands on its own: a failed release is a warning
-    // beside it, never a failure of the paused settlement.
+    // beside it, never a failure of the paused settlement. A deferred
+    // settlement releases its pin the same way, with no artifacts written.
     await settled.releaseOrphan?.();
-    return undefined;
+    return deferred ? pausedExchangeDeferred() : undefined;
   }
 
   // Without a pre-work basis, only the exchange's retained evidence can contribute.
@@ -1101,6 +1219,7 @@ async function collectPausedReviewExchangeCore(input: PausedExchangeInput): Prom
     }, active.sequence)
     : [];
   const split = splitReviewChanges(workspaceChanges, evidenceChanges);
+  if (input.deferCompletion?.()) return pausedExchangeDeferred();
   completeActiveExchange(input.window, {
     workspaceChanges,
     sideEffectChanges: split.sideEffectChanges,
@@ -1108,7 +1227,7 @@ async function collectPausedReviewExchangeCore(input: PausedExchangeInput): Prom
     sideEffectPatch: split.sideEffectChanges.length > 0
       ? buildUnifiedPatch(split.sideEffectChanges, input.config.maxPatchBytes).patch
       : "",
-    actingUsage: input.actingUsage,
+    actingUsage: combineTokenUsage(input.takeCarriedUsage?.(), input.actingUsage),
   });
   if (input.window.bundleDir) {
     await syncReviewWindowArtifacts({

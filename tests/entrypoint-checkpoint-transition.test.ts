@@ -2883,7 +2883,8 @@ test("an overlapping /review-now never publishes into the bundle an automatic re
       "and published no question of its own");
 
     // A paused turn settles through the same bundle: it completes an exchange and
-    // rewrites the index the in-flight reviewer follows.
+    // rewrites the index the in-flight reviewer follows. It runs from
+    // agent_settled, so instead of being refused (#1079) it waits for the owner.
     await f.rt.commands.get("review-pause")?.("", f.rt.ctx);
     // A live exchange for the paused settlement to complete, armed while the
     // review still owns the bundle.
@@ -2891,18 +2892,19 @@ test("an overlapping /review-now never publishes into the bundle an automatic re
     const activeBefore = live?.reviewWindow?.activeExchange?.sequence;
     const exchangesBefore = live?.reviewWindow?.exchanges.length;
     assert.ok(activeBefore !== undefined, "the paused settlement has a live exchange to complete");
-    await assert.rejects(
-      withDeadline("the paused settlement never returned", f.settle(), 20000),
-      /already has a review in progress/,
-      "the paused settlement is refused before it completes an exchange or rewrites the index",
-    );
+    let pausedDone = false;
+    let pausedError: unknown;
+    const pausedSettle = f.settle().then(() => { pausedDone = true; }, (error: unknown) => { pausedDone = true; pausedError = error; });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    assert.equal(pausedError, undefined, `the paused settlement threw out of agent_settled: ${String(pausedError)}`);
+    assert.equal(pausedDone, false, "the paused settlement waits while the automatic review owns the window");
     await f.rt.commands.get("review-unpause")?.("", f.rt.ctx);
     assert.equal(live?.reviewWindow?.activeExchange?.sequence, activeBefore,
-      "the window's active exchange is left intact for a retry");
+      "the window's active exchange is left intact while it waits");
     assert.equal(live?.reviewWindow?.exchanges.length, exchangesBefore,
       "and no exchange was completed against the owner's bundle");
     assert.equal(await readFile(join(bundleDir, "REVIEW.md"), "utf8"), currentBefore,
-      "the refused paused settlement left the review's entrypoint untouched");
+      "the waiting paused settlement left the review's entrypoint untouched");
     assert.equal(await readFile(join(bundleDir, "manifest.json"), "utf8"), manifestBefore,
       "and its manifest");
     assert.deepEqual((await readdir(currentDir)).sort(), currentBeforeEntries,
@@ -2913,6 +2915,11 @@ test("an overlapping /review-now never publishes into the bundle an automatic re
     const during = (await readdir(reviewsDir)).sort();
     assert.ok(during.length > before.length,
       `the automatic owner published its own invocation: ${JSON.stringify(during)}`);
+    await withDeadline("the paused settlement never settled after the owner released", pausedSettle, 20000);
+    assert.equal(pausedError, undefined, `the paused settlement failed after the owner released: ${String(pausedError)}`);
+    assert.ok(live?.reviewWindow?.exchanges.some((exchange) => exchange.sequence === activeBefore),
+      "once the owner released, the paused settlement completed its exchange");
+    assert.notEqual(live?.reviewWindow?.activeExchange?.sequence, activeBefore, "which is no longer active");
 
     // Retried after the owner settled, the same manual review gets its own invocation.
     await f.edit("story-write", `${afterTransition} again\nand again\n`);
@@ -2934,6 +2941,334 @@ test("an overlapping /review-now never publishes into the bundle an automatic re
   } finally {
     await openGates();
   }
+});
+
+/** Bounded wait for a fixture promise, so a missing guard fails instead of hanging. */
+async function withinDeadline<T>(label: string, promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} exceeded ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** Observe a settlement without awaiting it: whether it finished, and how. */
+function observeSettlement(promise: Promise<void>) {
+  const observed: { done: boolean; error?: unknown; promise: Promise<void> } = { done: false, promise: Promise.resolve() };
+  observed.promise = promise.then(
+    () => { observed.done = true; },
+    (error: unknown) => { observed.done = true; observed.error = error; },
+  );
+  return observed;
+}
+
+/**
+ * #1079: Pi checks its settlement-emission guard only at prompt entry, so a run
+ * that started while the previous run's `agent_settled` handler was still
+ * awaiting can reach its own `agent_settled` while that handler — here an
+ * automatic review held at its reviewer — still owns the review window. A paused
+ * settlement there used to throw the window collision out of `agent_settled` as
+ * an uncaught extension error. It now waits for the owner and then settles the
+ * same exchange exclusively.
+ */
+test("a paused settlement waits for an automatic review that owns its window instead of throwing out of agent_settled", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, true, "pass", { gated: true });
+  let live: ReviewGateState | undefined;
+  const realBegin = gateState.beginAgentRun;
+  t.mock.method(gateState, "beginAgentRun", (...args: Parameters<typeof realBegin>) => {
+    live = args[0];
+    return realBegin(...args);
+  });
+  // Opened even when an assertion fails; the fixture root may already be gone.
+  t.after(async () => { await writeFile(f.release, "").catch(() => undefined); });
+  await f.initGit(true);
+  await f.startSession();
+  await f.start("edit the story");
+  await f.edit("story-write", afterTransition);
+
+  // Run A settles with automatic review on; its reviewer is held in flight, so
+  // A's agent_settled handler owns the window.
+  const first = observeSettlement(f.settle());
+  await withinDeadline("the automatic reviewer never started", waitForFile(f.started), 30000);
+  const bundleDir = live?.reviewWindow?.bundleDir;
+  assert.ok(bundleDir, "the automatic review created the window's bundle before its reviewer launched");
+  const reviewBefore = await readFile(join(bundleDir, "REVIEW.md"), "utf8");
+  const manifestBefore = await readFile(join(bundleDir, "manifest.json"), "utf8");
+
+  // Run B started before A's handler finished, under /review-pause.
+  await f.rt.commands.get("review-pause")?.("", f.rt.ctx);
+  await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+  const window = live?.reviewWindow;
+  const active = window?.activeExchange;
+  assert.ok(window && active, "run B armed a live exchange for its paused settlement to complete");
+  const exchangesBefore = window.exchanges.length;
+  const paused = observeSettlement(triggerAgentEnd(f.rt.hooks, {
+    messages: [{ role: "assistant", content: "paused turn", usage: { input: 11, output: 7, totalTokens: 18 } }],
+  }, f.rt.ctx));
+
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(paused.error, undefined, `the paused settlement threw out of agent_settled: ${String(paused.error)}`);
+  assert.equal(paused.done, false, "the paused settlement waits while the automatic review owns the window");
+  assert.equal(first.done, false, "the automatic review is still held at its reviewer");
+  assert.equal(window.activeExchange, active, "the window's active exchange is left intact while it waits");
+  assert.equal(window.exchanges.length, exchangesBefore, "and nothing is completed against the owner's bundle");
+  assert.equal(await readFile(join(bundleDir, "REVIEW.md"), "utf8"), reviewBefore, "the owner's entrypoint is untouched");
+  assert.equal(await readFile(join(bundleDir, "manifest.json"), "utf8"), manifestBefore, "and its manifest");
+
+  await writeFile(f.release, "");
+  await withinDeadline("the automatic review never settled", first.promise, 30000);
+  await withinDeadline("the paused settlement never settled after the owner released", paused.promise, 30000);
+  assert.equal(first.error, undefined, `the automatic review settlement failed: ${String(first.error)}`);
+  assert.equal(paused.error, undefined, `the paused settlement failed: ${String(paused.error)}`);
+  const completed = window.exchanges.find((exchange) => exchange.sequence === active.sequence);
+  assert.ok(completed, "after the owner released, the paused settlement completed run B's exchange");
+  assert.notEqual(window.activeExchange?.sequence, active.sequence, "which is no longer active");
+  assert.equal(completed.actingUsage?.outputTokens, 7, "with run B's own acting usage");
+  const manifest = JSON.parse(await readFile(join(bundleDir, "manifest.json"), "utf8")) as { exchangeSequences?: number[] };
+  assert.ok(manifest.exchangeSequences?.includes(active.sequence), "and published it into the bundle only after the owner left");
+  assert.doesNotMatch(f.rt.notices.join("\n"), /already has a review in progress/, "no collision is surfaced");
+  assert.equal(await f.calls(), "1", "the paused settlement launched no reviewer of its own");
+});
+
+/**
+ * #1079: a paused settlement waiting on another owner must not outlive its
+ * session. The owner here is a review of a restored window object that shares
+ * the live window's bundle and is not tied to the session, so session shutdown
+ * never releases it: the waiter has to notice the session ended by itself.
+ */
+test("a paused settlement waiting on a window owner returns without settling when its session ends", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, true, "pass", { gated: true });
+  let live: ReviewGateState | undefined;
+  const realBegin = gateState.beginAgentRun;
+  t.mock.method(gateState, "beginAgentRun", (...args: Parameters<typeof realBegin>) => {
+    live = args[0];
+    return realBegin(...args);
+  });
+  // Opened even when an assertion fails; the fixture root may already be gone.
+  t.after(async () => { await writeFile(f.release, "").catch(() => undefined); });
+  await f.initGit(true);
+  await f.startSession();
+  await f.start("edit the story");
+  await f.edit("story-write", afterTransition);
+  await writeFile(f.release, "");
+  await withinDeadline("the first automatic review never settled", f.settle(), 30000);
+
+  await f.start("edit the story again");
+  await f.edit("story-write", `${afterTransition} again\n`);
+  const window = live?.reviewWindow;
+  const active = window?.activeExchange;
+  assert.ok(window?.bundleDir && active, "the live window has a bundle and a run exchange");
+  const bundleDir = window.bundleDir;
+  const restoredWindow = (await f.restore())?.reviewWindow;
+  assert.ok(restoredWindow?.baseline && restoredWindow.bundleDir === window.bundleDir && window.reviewConfig);
+  assert.notEqual(restoredWindow, window, "restoring creates a different window object over the same bundle");
+  await rm(f.release, { force: true });
+  await rm(f.started, { force: true });
+  const owner = observeSettlement(runReview({
+    cwd: f.cwd, request: "review the restored window", before: restoredWindow.baseline,
+    window: restoredWindow, config: window.reviewConfig, allowGitBaselineReplacement: true,
+  }).then(() => undefined));
+  await withinDeadline("the restored-window reviewer never started", waitForFile(f.started), 30000);
+  const reviewBefore = await readFile(join(bundleDir, "REVIEW.md"), "utf8");
+  const manifestBefore = await readFile(join(bundleDir, "manifest.json"), "utf8");
+  const exchangesBefore = window.exchanges.length;
+
+  await f.rt.commands.get("review-pause")?.("", f.rt.ctx);
+  const paused = observeSettlement(f.settle());
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(paused.error, undefined, `the paused settlement threw out of agent_settled: ${String(paused.error)}`);
+  assert.equal(paused.done, false, "the paused settlement waits while the restored-window review owns the bundle");
+  assert.equal(window.activeExchange, active, "the waiting settlement leaves the active exchange intact");
+  assert.equal(window.exchanges.length, exchangesBefore, "and completes nothing");
+  assert.equal(await readFile(join(bundleDir, "REVIEW.md"), "utf8"), reviewBefore, "the owner's entrypoint is untouched");
+  assert.equal(await readFile(join(bundleDir, "manifest.json"), "utf8"), manifestBefore, "and its manifest");
+
+  // Shutdown retires the session's bundle and never reaches the restored
+  // owner, which keeps its claim: only the waiter's own liveness check can end it.
+  await trigger(f.rt.hooks, "session_shutdown", { type: "session_shutdown", reason: "quit" }, f.rt.ctx);
+  await withinDeadline("the paused settlement outlived its session", paused.promise, 10000);
+  assert.equal(paused.error, undefined, `the abandoned paused settlement threw: ${String(paused.error)}`);
+  assert.equal(owner.done, false, "the owner was still holding the bundle when the waiter returned");
+  assert.equal(window.activeExchange, active, "the abandoned settlement leaves the active exchange intact");
+  assert.equal(window.exchanges.length, exchangesBefore, "and completes nothing");
+  for (const [file, content] of [["REVIEW.md", reviewBefore], ["manifest.json", manifestBefore]] as const) {
+    const now = await readFile(join(bundleDir, file), "utf8").catch(() => undefined);
+    assert.ok(now === undefined || now === content, `the abandoned settlement published no ${file}`);
+  }
+
+  await writeFile(f.release, "");
+  await withinDeadline("the restored-window review never settled", owner.promise, 30000);
+  assert.equal(window.activeExchange, active, "the exchange is still active for a later settlement");
+  assert.equal(window.exchanges.length, exchangesBefore, "and the abandoned settlement never resumed");
+});
+
+/**
+ * #1079: a run that starts while the previous run's paused settlement is still
+ * in flight shares that run's active exchange (arming never replaces a live
+ * one). Completing it from the older settlement would slice the newer run's
+ * partial evidence into it, orphan the rest, and lose the newer run's usage, so
+ * the older settlement defers: the newer run's settlement completes one
+ * exchange with both runs' evidence, requests, and acting usage.
+ */
+for (const newerAlreadySettling of [false, true]) test(`a paused settlement overtaken by a newer run defers its shared exchange to that run's settlement${newerAlreadySettling ? ", which is already waiting for it" : ""}`, { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, true, "pass");
+  let live: ReviewGateState | undefined;
+  const realBegin = gateState.beginAgentRun;
+  t.mock.method(gateState, "beginAgentRun", (...args: Parameters<typeof realBegin>) => {
+    live = args[0];
+    return realBegin(...args);
+  });
+  let releaseHold!: () => void;
+  const hold = new Promise<void>((resolve) => { releaseHold = resolve; });
+  t.after(() => releaseHold());
+  let holdNext = false;
+  let held = false;
+  const realAfter = reviewCheckpoint.captureReviewAfterCheckpoint;
+  t.mock.method(reviewCheckpoint, "captureReviewAfterCheckpoint", async (...args: Parameters<typeof realAfter>) => {
+    if (holdNext) {
+      holdNext = false;
+      held = true;
+      await withinDeadline("the held paused settlement was never released", hold, 20000);
+    }
+    return await realAfter(...args);
+  });
+  await f.initGit(true);
+  await f.startSession();
+  await f.rt.commands.get("review-pause")?.("", f.rt.ctx);
+  await f.start("first paused request");
+  await f.edit("a-write", afterTransition);
+  const window = live?.reviewWindow;
+  const shared = window?.activeExchange;
+  assert.ok(window && shared, "run A armed an exchange");
+  const exchangesBefore = window.exchanges.length;
+
+  holdNext = true;
+  const first = observeSettlement(triggerAgentEnd(f.rt.hooks, {
+    messages: [{ role: "assistant", content: "run A", usage: { input: 11, output: 7, totalTokens: 18 } }],
+  }, f.rt.ctx));
+  await withinDeadline("run A's paused settlement never reached its after-checkpoint",
+    waitForCondition(() => held), 20000);
+
+  // Run B starts while A's settlement is mid-flight and records its own work.
+  await f.start("second request during settlement");
+  assert.equal(window.activeExchange, shared, "run B shares run A's still-active exchange");
+  await f.write("b-write", "b.txt", "written by run B\n");
+  const settleSecond = () => observeSettlement(triggerAgentEnd(f.rt.hooks, {
+    messages: [{ role: "assistant", content: "run B", usage: { input: 5, output: 3, totalTokens: 8 } }],
+  }, f.rt.ctx));
+  // The exact #1079 overlap: run B has already consumed its own usage and waits
+  // for run A's claim when run A defers, so run A's usage must still reach it.
+  let second = newerAlreadySettling ? settleSecond() : undefined;
+  if (second) {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(second.done, false, `run B waits for run A's claim: ${String(second.error)}`);
+    assert.equal(window.activeExchange, shared, "and completes nothing meanwhile");
+  }
+  releaseHold();
+  await withinDeadline("run A's paused settlement never returned", first.promise, 20000);
+  assert.equal(first.error, undefined, `run A's settlement threw: ${String(first.error)}`);
+  if (!second) {
+    assert.equal(window.activeExchange, shared, "run A deferred: the shared exchange stays active for run B");
+    assert.equal(window.exchanges.length, exchangesBefore, "and run A completed nothing");
+    second = settleSecond();
+  }
+  await withinDeadline("run B's paused settlement never returned", second.promise, 20000);
+  assert.equal(second.error, undefined, `run B's settlement threw: ${String(second.error)}`);
+  const completed = window.exchanges.slice(exchangesBefore);
+  assert.equal(completed.length, 1, "exactly one exchange was completed for both runs");
+  const exchange = completed[0]!;
+  assert.equal(exchange.sequence, shared.sequence);
+  assert.equal(window.activeExchange, undefined, "and nothing is left active");
+  const paths = exchange.evidenceEvents.filter((event) => event.phase === "tool_call").flatMap((event) => event.candidatePaths);
+  assert.ok(paths.some((path) => path.endsWith("story.txt")), `run A's tool evidence is in it: ${JSON.stringify(paths)}`);
+  assert.ok(paths.some((path) => path.endsWith("b.txt")), `and run B's: ${JSON.stringify(paths)}`);
+  const requests = exchange.userRequests.map((request) => request.text);
+  assert.ok(requests.includes("first paused request") && requests.includes("second request during settlement"),
+    `with both runs' requests: ${JSON.stringify(requests)}`);
+  assert.equal(exchange.actingUsage?.inputTokens, 16, "and both runs' acting usage");
+  assert.equal(exchange.actingUsage?.outputTokens, 10);
+  await assert.rejects(f.calls(), { code: "ENOENT" }, "no reviewer ran while reviews were paused");
+});
+
+/**
+ * #1079: usage a deferred paused settlement carries is bound to its exchange and
+ * taken only by the settlement that commits that exchange. An aborted newer run
+ * returns before settling anything, so it must not consume the carried usage;
+ * the turn that finally commits the shared exchange records it.
+ */
+test("usage carried by a deferred paused settlement survives an aborted newer run and reaches the commit", { timeout: 90000 }, async (t) => {
+  const f = await fixture(t, true, "pass");
+  let live: ReviewGateState | undefined;
+  const realBegin = gateState.beginAgentRun;
+  t.mock.method(gateState, "beginAgentRun", (...args: Parameters<typeof realBegin>) => {
+    live = args[0];
+    return realBegin(...args);
+  });
+  let releaseHold!: () => void;
+  const hold = new Promise<void>((resolve) => { releaseHold = resolve; });
+  t.after(() => releaseHold());
+  let holdNext = false;
+  let held = false;
+  const realAfter = reviewCheckpoint.captureReviewAfterCheckpoint;
+  t.mock.method(reviewCheckpoint, "captureReviewAfterCheckpoint", async (...args: Parameters<typeof realAfter>) => {
+    if (holdNext) {
+      holdNext = false;
+      held = true;
+      await withinDeadline("the held paused settlement was never released", hold, 20000);
+    }
+    return await realAfter(...args);
+  });
+  await f.initGit(true);
+  await f.startSession();
+  await f.rt.commands.get("review-pause")?.("", f.rt.ctx);
+  await f.start("first paused request");
+  await f.edit("a-write", afterTransition);
+  const window = live?.reviewWindow;
+  const shared = window?.activeExchange;
+  assert.ok(window && shared, "run A armed an exchange");
+  const exchangesBefore = window.exchanges.length;
+
+  holdNext = true;
+  const first = observeSettlement(triggerAgentEnd(f.rt.hooks, {
+    messages: [{ role: "assistant", content: "run A", usage: { input: 11, output: 7, totalTokens: 18 } }],
+  }, f.rt.ctx));
+  await withinDeadline("run A's paused settlement never reached its after-checkpoint",
+    waitForCondition(() => held), 20000);
+  await f.start("second request during settlement");
+  assert.equal(window.activeExchange, shared, "run B shares run A's still-active exchange");
+  releaseHold();
+  await withinDeadline("run A's paused settlement never returned", first.promise, 20000);
+  assert.equal(first.error, undefined, `run A's settlement threw: ${String(first.error)}`);
+  assert.equal(window.activeExchange, shared, "run A deferred the shared exchange");
+
+  // Run B is aborted: its settlement returns before settling anything.
+  const controller = new AbortController();
+  controller.abort();
+  await withinDeadline("run B's aborted settlement never returned", triggerAgentEnd(f.rt.hooks, {
+    messages: [{ role: "assistant", content: "run B", usage: { input: 5, output: 3, totalTokens: 8 } }],
+    signal: controller.signal,
+  }, f.rt.ctx), 20000);
+  assert.equal(window.activeExchange, shared, "the aborted run left the shared exchange active");
+  assert.equal(window.exchanges.length, exchangesBefore, "and completed nothing");
+
+  // Run C continues the same exchange and settles it.
+  await f.start("third request");
+  assert.equal(window.activeExchange, shared, "run C continues the shared exchange");
+  await withinDeadline("run C's paused settlement never returned", triggerAgentEnd(f.rt.hooks, {
+    messages: [{ role: "assistant", content: "run C", usage: { input: 2, output: 1, totalTokens: 3 } }],
+  }, f.rt.ctx), 20000);
+  const completed = window.exchanges.slice(exchangesBefore);
+  assert.equal(completed.length, 1, "exactly one exchange was completed");
+  assert.equal(completed[0]!.sequence, shared.sequence);
+  assert.equal(completed[0]!.actingUsage?.inputTokens, 13, "with run A's carried usage and run C's own");
+  assert.equal(completed[0]!.actingUsage?.outputTokens, 8);
+  await assert.rejects(f.calls(), { code: "ENOENT" }, "no reviewer ran while reviews were paused");
 });
 
 test("an automatic Git-loss verdict never relabels a newer exchange armed on its window", { timeout: 90000 }, async (t) => {

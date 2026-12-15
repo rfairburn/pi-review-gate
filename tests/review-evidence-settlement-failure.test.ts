@@ -436,7 +436,7 @@ for (const fallback of [true, false]) {
         assert.equal(window.baseline, baseline, "the cumulative basis is not replaced");
         assert.equal(window.exchanges.at(-1)?.workspacePatch, "(workspace changes not assessed; snapshot evidence unavailable)");
       } else {
-        assert.deepEqual(paused?.evidenceFailure, { operation: "settlement_capture", reason: "snapshot_acquisition_failed" });
+        assert.deepEqual(paused && "evidenceFailure" in paused ? paused.evidenceFailure : paused, { operation: "settlement_capture", reason: "snapshot_acquisition_failed" });
         assert.equal(window.activeExchange, exchange, "Off leaves the exchange active");
         assert.equal(window.baseline, baseline);
       }
@@ -573,7 +573,7 @@ for (const fallback of [true, false]) {
         assert.equal(window.activeExchange, undefined, "On completes the exchange under Tools only");
         assert.equal(window.baseline, baseline, "a paused fallback never moves the cumulative window boundary");
       } else {
-        assert.deepEqual(paused?.evidenceFailure, { operation: "baseline_verification", reason: "raw_checkpoint_failed" });
+        assert.deepEqual(paused && "evidenceFailure" in paused ? paused.evidenceFailure : paused, { operation: "baseline_verification", reason: "raw_checkpoint_failed" });
         assert.equal(window.activeExchange, exchange, "Off records no unchanged exchange");
       }
       // A reviewer question over its own window with the same damaged basis.

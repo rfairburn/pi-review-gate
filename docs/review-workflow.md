@@ -948,7 +948,10 @@ cancel.
   responds without changing the reviewed state.
 - `/review-pause` suppresses automatic and explicitly requested reviewer runs
   without stopping evidence collection. Each primary-model turn is still
-  captured as a separate exchange. `/review-unpause` resumes reviewer execution;
+  captured as a separate exchange, except that a turn starting while the
+  previous turn's paused settlement is still finishing joins that turn's
+  exchange, which then completes with both turns' evidence when the later turn
+  settles. `/review-unpause` resumes reviewer execution;
   the next eligible turn reviews the accumulated changes and evidence.
   `/review-now` and `/ask-reviewer*` remain unavailable while reviews are
   paused.

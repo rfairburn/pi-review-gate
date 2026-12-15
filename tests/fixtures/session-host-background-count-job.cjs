@@ -61,7 +61,10 @@
  * .publishRecordExclusive expose the exact record grammar, the path-safety and
  * private-preparation contract, and the atomic exclusive publication itself, so
  * the test can exercise the actual producer without a runtime. Requiring this
- * file never starts the service; only direct execution does.
+ * file never starts the service; only direct execution does. `publishRecordExclusive`
+ * additionally accepts the narrow, test-only `windowsPrivateProof` seam documented
+ * at assertWindowsPrivateProof: Windows-only, refused when incomplete, never used
+ * by the live service, and it changes nothing for any caller that omits it.
  */
 const fs = require('node:fs');
 const net = require('node:net');
@@ -228,9 +231,11 @@ function discardOwnPrepLeaf(prepPath, prepared) {
  * truncation, mode loosening, or content rewrite is refused BEFORE the final
  * pathname can appear, so no foreign or incomplete record is ever exposed.
  * Point-in-time only — no atomic claim against a swap after this check; the
- * post-commit identity check stays as defense in depth.
+ * post-commit identity check stays as defense in depth. A Windows publication
+ * proof replaces only the two owner-only mode checks (see
+ * assertWindowsPrivateProof); every other check here is unchanged.
  */
-function revalidatePrepLeaf(prepPath, prepared, recordBytes) {
+function revalidatePrepLeaf(prepPath, prepared, recordBytes, proof) {
 	const now = fs.lstatSync(prepPath, { bigint: true });
 	if (!now.isFile() || now.isSymbolicLink()) {
 		throw new Error('the preparation leaf pathname no longer identifies a regular nonsymlink file; retain uncertain outputs');
@@ -238,7 +243,8 @@ function revalidatePrepLeaf(prepPath, prepared, recordBytes) {
 	if (now.dev !== prepared.dev || now.ino !== prepared.ino) {
 		throw new Error('the preparation leaf pathname no longer identifies the prepared inode; retain uncertain outputs');
 	}
-	if (Number(now.mode & 0o777n) !== 0o600) throw new Error('the preparation leaf is no longer owner-only');
+	if (proof) proof.assertPreparationPrivate(prepPath, prepared);
+	else if (Number(now.mode & 0o777n) !== 0o600) throw new Error('the preparation leaf is no longer owner-only');
 	if (now.size !== prepared.size) throw new Error('the preparation leaf no longer carries the complete record');
 	let fd = -1;
 	try {
@@ -247,7 +253,8 @@ function revalidatePrepLeaf(prepPath, prepared, recordBytes) {
 		if (!opened.isFile() || opened.isSymbolicLink() || opened.dev !== prepared.dev || opened.ino !== prepared.ino) {
 			throw new Error('the preparation descriptor no longer identifies the prepared inode; retain uncertain outputs');
 		}
-		if (Number(opened.mode & 0o777n) !== 0o600) throw new Error('the preparation descriptor is no longer owner-only');
+		if (proof) proof.assertPreparationPrivate(prepPath, prepared);
+		else if (Number(opened.mode & 0o777n) !== 0o600) throw new Error('the preparation descriptor is no longer owner-only');
 		if (opened.size !== prepared.size) throw new Error('the preparation descriptor does not carry the complete record');
 		const back = Buffer.alloc(Number(opened.size));
 		let read = 0;
@@ -261,6 +268,42 @@ function revalidatePrepLeaf(prepPath, prepared, recordBytes) {
 		if (fd >= 0) fs.closeSync(fd);
 	}
 	return true;
+}
+
+/**
+ * Test-only Windows proof seam for one publication. POSIX mode bits prove
+ * nothing on Windows, so a Windows publication fixture may inject the real,
+ * unmodified Windows artifact policy at exactly the three points where a
+ * mode-bit owner-only check would run, and only there:
+ *
+ * - `protectPreparation(prepPath, opened)` runs on the still-empty
+ *   exclusively created leaf before its first byte, bound to the exact
+ *   bigint dev/ino of the `opened` fstat; the publisher writes nothing
+ *   until it returns.
+ * - `assertPreparationPrivate(prepPath, prepared)` replaces each pre-commit
+ *   owner-only mode check, bound to the original saved `prepared` identity.
+ * - `assertCommittedPrivate(leafPath, prepared, recordBytes)` replaces the
+ *   committed owner-only mode check while the preparation and final names
+ *   still link the one inode.
+ *
+ * The seam is refused off Windows and when incomplete; a seam that throws
+ * propagates unchanged through the same fail-closed cleanup as any other
+ * failure at its point. The live service never passes one, and every caller
+ * that omits it keeps the unchanged mode-bit checks.
+ */
+function assertWindowsPrivateProof(seam) {
+	if (process.platform !== 'win32') {
+		throw new Error('the Windows private proof seam is accepted only on Windows');
+	}
+	if (seam === null || typeof seam !== 'object') {
+		throw new Error('the Windows private proof seam must be the injected proof object');
+	}
+	for (const name of ['protectPreparation', 'assertPreparationPrivate', 'assertCommittedPrivate']) {
+		if (typeof seam[name] !== 'function') {
+			throw new Error(`the Windows private proof seam is missing ${name}`);
+		}
+	}
+	return seam;
 }
 
 /**
@@ -295,9 +338,19 @@ function revalidatePrepLeaf(prepPath, prepared, recordBytes) {
  * throws leaves the final pathname absent, gives back only the preparation leaf
  * this publisher still positively owns (any unknown data it substituted at that
  * pathname is retained), and propagates the seam's own error unchanged.
+ *
+ * `windowsPrivateProof` is the optional Windows-only proof seam documented at
+ * assertWindowsPrivateProof above: validated before any inspection or
+ * creation, consulted only in place of the three owner-only mode-bit checks,
+ * and never a fallback — a refused or throwing proof fails the publication
+ * exactly like a loosened mode does on POSIX.
  */
 function publishRecordExclusive(options) {
-	const { serviceDir, prepDir, leafName, text, afterPrepare } = options || {};
+	const { serviceDir, prepDir, leafName, text, afterPrepare, windowsPrivateProof } = options || {};
+	// The seam is validated before anything is inspected or created: an
+	// incomplete seam, or a seam handed to a non-Windows publisher, is refused
+	// outright, and every caller that omits it keeps the mode-bit checks.
+	const proof = windowsPrivateProof === undefined ? undefined : assertWindowsPrivateProof(windowsPrivateProof);
 	if (leafName !== READINESS_LEAF_NAME && leafName !== COMPLETION_LEAF_NAME) {
 		throw new Error('an admitted lifecycle leaf name is required');
 	}
@@ -338,7 +391,8 @@ function publishRecordExclusive(options) {
 			fd = fs.openSync(prepPath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
 			const opened = fs.fstatSync(fd, { bigint: true });
 			if (!opened.isFile() || opened.isSymbolicLink()) throw new Error('the preparation leaf is not a regular nonsymlink file');
-			if (Number(opened.mode & 0o777n) !== 0o600) throw new Error('the preparation leaf is not owner-only');
+			if (proof) proof.protectPreparation(prepPath, opened);
+			else if (Number(opened.mode & 0o777n) !== 0o600) throw new Error('the preparation leaf is not owner-only');
 			prepared = { dev: opened.dev, ino: opened.ino, size: 0n };
 			if (fs.writeSync(fd, recordBytes) !== recordBytes.length) {
 				throw new Error('the preparation leaf did not accept the complete record');
@@ -389,7 +443,7 @@ function publishRecordExclusive(options) {
 				throw new Error('publication directory ancestor changed; retain uncertain outputs');
 			}
 		}
-		revalidatePrepLeaf(prepPath, prepared, recordBytes);
+		revalidatePrepLeaf(prepPath, prepared, recordBytes, proof);
 	} catch (error) {
 		discardOwnPrepLeaf(prepPath, prepared);
 		throw error;
@@ -412,7 +466,8 @@ function publishRecordExclusive(options) {
 		if (committed.dev !== prepared.dev || committed.ino !== prepared.ino) {
 			throw new Error('the published lifecycle leaf is not the prepared inode');
 		}
-		if (Number(committed.mode & 0o777n) !== 0o600) throw new Error('the published lifecycle leaf is not owner-only');
+		if (proof) proof.assertCommittedPrivate(leafPath, prepared, BigInt(recordBytes.length));
+		else if (Number(committed.mode & 0o777n) !== 0o600) throw new Error('the published lifecycle leaf is not owner-only');
 		if (committed.size !== BigInt(recordBytes.length)) throw new Error('the published lifecycle leaf is not the complete record');
 	} catch (error) {
 		// Nothing was committed: give back only a preparation leaf this publisher

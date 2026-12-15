@@ -155,6 +155,11 @@ import {
   resolveRuntimePin,
 } from "./helpers/session-host-native-main-harness";
 import { TerminalSurface, stripGeneratedSgr } from "../src/session-host/terminal-surface";
+import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
+import {
+  inspectPeerStateAcl,
+  verifyPrivateAclEvidence,
+} from "../src/session-host/network/peer-state-windows-permissions";
 import { waitForDurableReadyLeaf } from "./helpers/change-signal";
 import { plantDirectoryLinkSync } from "./helpers/directory-link";
 import { hasFullWidthNativeEditorRule } from "./helpers/session-host-native-saved-main-harness";
@@ -239,6 +244,29 @@ interface PublishOptions {
   readonly text: string;
   /** Deterministic mid-publication witness; the live service never passes one. */
   readonly afterPrepare?: (observed: { readonly prepPath: string; readonly leafPath: string }) => void;
+  /** Windows-only real-descriptor proof seam; never passed on other hosts. */
+  readonly windowsPrivateProof?: WindowsPublicationProofCallbacks;
+}
+
+/**
+ * The narrow proof contract the job fixture accepts in place of its POSIX
+ * owner-only mode-bit checks (see the fixture's assertWindowsPrivateProof).
+ * Every method must consult the object's real security descriptor through
+ * the fixed trusted helper; a thrown refusal fails the publication unchanged.
+ */
+interface WindowsPublicationProofCallbacks {
+  protectPreparation(prepPath: string, opened: BigIntStats): void;
+  assertPreparationPrivate(prepPath: string, prepared: { readonly dev: bigint; readonly ino: bigint }): void;
+  assertCommittedPrivate(
+    leafPath: string,
+    prepared: { readonly dev: bigint; readonly ino: bigint },
+    recordBytes: bigint,
+  ): void;
+}
+
+/** The publisher-facing callbacks plus the test-side retained-leaf proof. */
+interface WindowsPublicationProof extends WindowsPublicationProofCallbacks {
+  assertPublishedPrivate(leafPath: string, published: PublishedRecord): void;
 }
 
 interface JobFixtureModule {
@@ -1027,6 +1055,91 @@ function assertOriginalEnvironmentAdmissible(env: NodeJS.ProcessEnv): void {
   }
 }
 
+/**
+ * The real, unmodified Windows artifact policy bound into the narrow
+ * publication proof the job fixture seam accepts. Nothing here fabricates or
+ * approximates evidence: each call reads or installs the object's actual
+ * security descriptor through the fixed trusted helper, and any refusal
+ * throws straight out of the publication. Only Windows builds this; POSIX
+ * keeps every mode-bit assertion and the raw mkdtemp scratch root unchanged.
+ */
+function createWindowsPublicationProof(): WindowsPublicationProof {
+  const policy = createPeerStatePermissionPolicy();
+  const { protectCreatedArtifactFile, assertPrivateArtifactFile } = policy;
+  if (typeof protectCreatedArtifactFile !== "function"
+    || typeof assertPrivateArtifactFile !== "function") {
+    throw new Error("the Windows publication proof requires the real Windows artifact policy");
+  }
+  return {
+    // The exclusively created leaf is still empty here: protection lands on
+    // the exact created identity before the publisher writes its first byte,
+    // and the post-protection proof is what lets the write happen at all.
+    protectPreparation(prepPath, opened) {
+      const identity = { dev: opened.dev, ino: opened.ino };
+      protectCreatedArtifactFile(prepPath, identity);
+      assertPrivateArtifactFile(prepPath, identity);
+    },
+    // Each pre-commit owner-only check re-proves the exact original prepared
+    // identity from the real descriptor instead of trusting a mode bit.
+    assertPreparationPrivate(prepPath, prepared) {
+      assertPrivateArtifactFile(prepPath, { dev: prepared.dev, ino: prepared.ino });
+    },
+    // Both names still link the one committed inode here, so the proof is the
+    // real descriptor read of the leaf itself, bracketed by exact lstat
+    // type, identity, two-link, and complete-size witnesses on both sides.
+    assertCommittedPrivate(leafPath, prepared, recordBytes) {
+      const exactTwoLinkLeaf = (stage: string): void => {
+        const now = lstatSync(leafPath, { bigint: true });
+        assert.ok(now.isFile() && !now.isSymbolicLink(), `the committed leaf is a regular nonsymlink file ${stage}`);
+        assert.equal(now.dev, prepared.dev, `the committed leaf stays on the prepared device ${stage}`);
+        assert.equal(now.ino, prepared.ino, `the committed leaf stays the prepared inode ${stage}`);
+        assert.equal(now.nlink, 2n, `the committed leaf still carries both names ${stage}`);
+        assert.equal(now.size, recordBytes, `the committed leaf carries the complete record ${stage}`);
+      };
+      exactTwoLinkLeaf("before the real descriptor proof");
+      const observed = inspectPeerStateAcl(leafPath);
+      assert.ok(observed !== null, "the committed leaf yields real security-descriptor evidence");
+      assert.equal(verifyPrivateAclEvidence(observed.evidence, observed.currentSid, "file"), true,
+        "the committed leaf carries a genuine private DACL read from its own security descriptor");
+      exactTwoLinkLeaf("after the real descriptor proof");
+    },
+    // Once the publisher has removed its preparation name, the retained leaf
+    // carries exactly one name again and is proven as that exact published
+    // artifact — the Windows stand-in for the retained 0600 mode witness.
+    assertPublishedPrivate(leafPath, published) {
+      const now = lstatSync(leafPath, { bigint: true });
+      assert.ok(now.isFile() && !now.isSymbolicLink(), "the retained published leaf is a regular nonsymlink file");
+      assert.equal(now.dev, published.dev, "the retained published leaf stays on the published device");
+      assert.equal(now.ino, published.ino, "the retained published leaf stays the published inode");
+      assert.equal(now.nlink, 1n, "the preparation name is gone: the retained leaf carries exactly one name");
+      assert.equal(now.size, published.size, "the retained published leaf carries the complete record");
+      assertPrivateArtifactFile(leafPath, { dev: published.dev, ino: published.ino });
+    },
+  };
+}
+
+/**
+ * The publication fixtures' scratch root. POSIX keeps the raw mkdtemp root
+ * unchanged; Windows establishes the root through the real artifact policy so
+ * the fixture's service and preparation directories inherit a proven private
+ * DACL rather than whatever the shared temp directory grants. The root's
+ * lifecycle is otherwise exactly the existing one: created here, retained
+ * after the case either way.
+ */
+function createPublicationScratchRoot(prefix: string): string {
+  const tmpParent = realpathSync(tmpdir()); // canonical parent (macOS /var is a symlink)
+  jobFixtureModule.validateAncestors(tmpParent);
+  if (process.platform === "win32") {
+    const policy = createPeerStatePermissionPolicy();
+    const createPrivateArtifactDirectory = policy.createPrivateArtifactDirectory;
+    if (typeof createPrivateArtifactDirectory !== "function") {
+      throw new Error("the Windows publication root requires the real Windows artifact policy");
+    }
+    return createPrivateArtifactDirectory(join(tmpParent, prefix)).path;
+  }
+  return mkdtempSync(join(tmpParent, prefix));
+}
+
 test("native background counts refuses original role/catalog aliases without fixture mutation", () => {
   assert.doesNotThrow(() => assertOriginalEnvironmentAdmissible({ NODE_OPTIONS: "--trace-warnings" }));
   for (const name of [
@@ -1612,9 +1725,8 @@ test("a created-before-written lifecycle leaf is refused by the strict reader, p
 
 test("the fixture publishes each lifecycle leaf only after its complete bytes land outside the record directory", () => {
   assertOriginalEnvironmentAdmissible(process.env); // guard before any fixture mutation
-  const tmpParent = realpathSync(tmpdir()); // canonical parent (macOS /var is a symlink)
-  jobFixtureModule.validateAncestors(tmpParent);
-  const root = mkdtempSync(join(tmpParent, "prg-bgc-pb-"));
+  const root = createPublicationScratchRoot("prg-bgc-pb-");
+  const windowsProof = process.platform === "win32" ? createWindowsPublicationProof() : undefined;
   const serviceDir = join(root, "bg-service");
   const prepDir = join(root, "bg-service-prep");
   mkdirSync(serviceDir, { mode: 0o700 });
@@ -1631,6 +1743,7 @@ test("the fixture publishes each lifecycle leaf only after its complete bytes la
     prepDir,
     leafName: jobFixtureModule.readinessLeafName,
     text,
+    windowsPrivateProof: windowsProof,
     afterPrepare: () => {
       mid = {
         leafVisible: existsSync(readyPath),
@@ -1656,7 +1769,11 @@ test("the fixture publishes each lifecycle leaf only after its complete bytes la
   assert.equal(inspected.ino, published.ino, "the final leaf is the prepared inode, never a copy");
   assert.equal(inspected.dev, published.dev, "the final leaf stays on the prepared device");
   const committed = lstatSync(readyPath, { bigint: true });
-  assert.equal(Number(committed.mode & 0o777n), 0o600, "the published leaf keeps its owner-only mode");
+  // On Windows the retained leaf is proven as the exact published artifact
+  // through its real security descriptor, after the preparation removal that
+  // leaves it with exactly one name; POSIX keeps the unchanged 0600 witness.
+  if (windowsProof) windowsProof.assertPublishedPrivate(readyPath, published);
+  else assert.equal(Number(committed.mode & 0o777n), 0o600, "the published leaf keeps its owner-only mode");
   assert.equal(committed.size, BigInt(Buffer.byteLength(text, "utf8")), "the published leaf is the complete record");
   assert.equal(published.prepRemoved, true, "the publisher removes only its own positively owned preparation leaf");
   assert.equal(published.prepRetainedReason, undefined, "a positively owned preparation leaf needs no retention reason");
@@ -1672,11 +1789,13 @@ test("the fixture publishes each lifecycle leaf only after its complete bytes la
     prepDir,
     leafName: jobFixtureModule.completionLeafName,
     text: closedText,
+    windowsPrivateProof: windowsProof,
   });
   const completed = inspectReadinessLeaf(join(serviceDir, jobFixtureModule.completionLeafName), "closed");
   assert.deepEqual(completed.record, { pid: 4242, port: 31337, status: "closed" });
   assert.equal(closedPublished.prepRemoved, true, "completion preparation is also cleaned up by its owner");
-  assert.equal(Number(lstatSync(join(serviceDir, jobFixtureModule.completionLeafName), { bigint: true }).mode & 0o777n), 0o600,
+  if (windowsProof) windowsProof.assertPublishedPrivate(join(serviceDir, jobFixtureModule.completionLeafName), closedPublished);
+  else assert.equal(Number(lstatSync(join(serviceDir, jobFixtureModule.completionLeafName), { bigint: true }).mode & 0o777n), 0o600,
     "the completion leaf is owner-only too");
   assertNoPrepLeaves(prepDir);
   inspectServiceDir(serviceDir, [jobFixtureModule.readinessLeafName, jobFixtureModule.completionLeafName]);
@@ -1789,11 +1908,10 @@ test("publication refuses existing targets, keeps evidence intact, and only ever
 
 test("the preparation contract refuses every nested name inside the record directory, including '..'-prefixed names", () => {
   assertOriginalEnvironmentAdmissible(process.env); // guard before any fixture mutation
-  const tmpParent = realpathSync(tmpdir()); // canonical parent (macOS /var is a symlink)
-  jobFixtureModule.validateAncestors(tmpParent);
   // Deliberately short witness names: each path below stays inside the fixture's
   // own 120-byte bound, so every case exercises containment rather than the bound.
-  const root = mkdtempSync(join(tmpParent, "prg-bgc-cf-"));
+  const root = createPublicationScratchRoot("prg-bgc-cf-");
+  const windowsProof = process.platform === "win32" ? createWindowsPublicationProof() : undefined;
   const serviceDir = join(root, "svc");
   mkdirSync(serviceDir, { mode: 0o700 });
   const outsidePrep = join(root, "..prep-outside");
@@ -1834,6 +1952,7 @@ test("the preparation contract refuses every nested name inside the record direc
   // preparation directory and cleans up only its own leaf there.
   const published = jobFixtureModule.publishRecordExclusive({
     serviceDir, prepDir: outsidePrep, leafName: jobFixtureModule.readinessLeafName, text,
+    windowsPrivateProof: windowsProof,
   });
   assert.equal(published.prepRemoved, true, "publication through an outside '..'-prefixed preparation directory removes its own leaf");
   assert.equal(readFileSync(join(serviceDir, jobFixtureModule.readinessLeafName), "utf8"), text,
@@ -2008,9 +2127,8 @@ test("pre-commit preparation revalidation refuses publication without exposing a
 
 test("a throwing preparation seam removes only its own preparation and preserves its own error", () => {
   assertOriginalEnvironmentAdmissible(process.env); // guard before any fixture mutation
-  const tmpParent = realpathSync(tmpdir()); // canonical parent (macOS /var is a symlink)
-  jobFixtureModule.validateAncestors(tmpParent);
-  const root = mkdtempSync(join(tmpParent, "prg-bgc-ht-"));
+  const root = createPublicationScratchRoot("prg-bgc-ht-");
+  const windowsProof = process.platform === "win32" ? createWindowsPublicationProof() : undefined;
   const text = jobFixtureModule.buildReadinessRecord(4242, 31337);
   const pair = (name: string): { serviceDir: string; prepDir: string } => {
     const serviceDir = join(root, `svc-${name}`);
@@ -2030,6 +2148,7 @@ test("a throwing preparation seam removes only its own preparation and preserves
     prepDir: ownThrow.prepDir,
     leafName: jobFixtureModule.readinessLeafName,
     text,
+    windowsPrivateProof: windowsProof,
     afterPrepare: ({ prepPath, leafPath }) => {
       assert.equal(existsSync(leafPath), false, "the final pathname is still absent while the seam runs");
       assert.equal(readFileSync(prepPath, "utf8"), text, "the seam sees the publisher's own complete preparation leaf");
@@ -2053,6 +2172,7 @@ test("a throwing preparation seam removes only its own preparation and preserves
     prepDir: unknownThrow.prepDir,
     leafName: jobFixtureModule.readinessLeafName,
     text,
+    windowsPrivateProof: windowsProof,
     afterPrepare: ({ prepPath }) => {
       renameSync(prepPath, join(unknownThrow.prepDir, "moved-away-prep"));
       writeFileSync(prepPath, "not-mine\n", { flag: "wx", mode: 0o600 });

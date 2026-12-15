@@ -1937,18 +1937,30 @@ jobs:
           node --test
           --test-name-pattern="^symlinked roots and artifact directories grant no deletion authority$"
           dist-test/tests/native-session-refs.test.js
-      - name: Job fixture path contract with a junctioned service directory (native)
-        # The path-contract case arms its linked service directory through
-        # the shared helper while its fixture keeps exclusive creation,
-        # pinned receipts, the recorded link text, and identity-checked
-        # disposal, so the refusal of a symlinked service directory before
-        # any mutation is proven natively. The file's real native PTY family
-        # stays in the macOS job and its POSIX-only FIFO leg in the Linux
-        # full suite.
+      - name: Background-count publication proofs and junctioned path contract (native)
+        # Two native groups from one file. The path-contract case arms its
+        # linked service directory through the shared helper while its
+        # fixture keeps exclusive creation, pinned receipts, the recorded
+        # link text, and identity-checked disposal, so the refusal of a
+        # symlinked service directory before any mutation is proven natively.
+        # The three publication cases run the real Windows artifact policy
+        # through the fixture's narrow proof seam: the scratch root is created
+        # privately so the service and preparation directories inherit a
+        # proven private DACL, the exclusively created empty preparation leaf
+        # is protected and proven on its exact created identity before its
+        # first byte, both pre-commit checks re-prove that identity, and the
+        # committed leaf is proven from its own security descriptor while the
+        # preparation and final names still link it, then again as the single
+        # retained leaf after preparation removal. POSIX keeps every 0600
+        # mode witness unchanged. The file's real native PTY family stays in
+        # the macOS job and its POSIX-only FIFO leg in the Linux full suite.
         timeout-minutes: 3
         run: >-
           node --test
           --test-name-pattern="^the job fixture path contract refuses unsafe service directories before mutation$"
+          --test-name-pattern="^the fixture publishes each lifecycle leaf only after its complete bytes land outside the record directory$"
+          --test-name-pattern="^the preparation contract refuses every nested name inside the record directory, including \x27[.][.]\x27-prefixed names$"
+          --test-name-pattern="^a throwing preparation seam removes only its own preparation and preserves its own error$"
           dist-test/tests/session-host-native-background-counts.test.js
       - name: Review side-effect framing with a native temp-like path (native)
         # The side-effect framing case records a Bash redirect to a temp-like

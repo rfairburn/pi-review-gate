@@ -1456,12 +1456,20 @@
     },
     "tests/session-host-native-background-counts.test.ts": {
       "triage": "a",
-      "reason": "The path-contract case arms its linked service directory through the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — while the fixture keeps its exclusive creation, pinned receipts, recorded link text, and identity-checked disposal, so the refusal of a symlinked service directory before any mutation is proven natively. Only that title is scheduled; the file's real native PTY family stays in the macOS job and its POSIX-only FIFO leg (L2170) in the Linux full suite.",
+      "reason": "The path-contract case arms its linked service directory through the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — while the fixture keeps its exclusive creation, pinned receipts, recorded link text, and identity-checked disposal, so the refusal of a symlinked service directory before any mutation is proven natively. The three publication cases run the real, unmodified Windows artifact policy through the fixture's narrow proof seam in place of the POSIX mode bits: the scratch root is created through createPrivateArtifactDirectory so the service and preparation directories inherit a proven private DACL, the exclusively created empty preparation leaf is protected and proven on its exact created identity before its first byte, both pre-commit owner-only checks re-prove that exact prepared identity, and the committed leaf is proven from its own security descriptor while the preparation and final names still link it (nlink 2, bracketed by exact lstat type, identity, and complete-size witnesses) and again as the single retained leaf after preparation removal; POSIX keeps every 0600 mode witness unchanged. Only these four titles are scheduled; the file's real native PTY family stays in the macOS job and its POSIX-only FIFO leg (L2291) in the Linux full suite.",
       "nativeCases": [
-        "the job fixture path contract refuses unsafe service directories before mutation"
+        "the job fixture path contract refuses unsafe service directories before mutation",
+        "the fixture publishes each lifecycle leaf only after its complete bytes land outside the record directory",
+        "the preparation contract refuses every nested name inside the record directory, including '..'-prefixed names",
+        "a throwing preparation seam removes only its own preparation and preserves its own error"
       ],
       "invocations": [
-        { "job": "ci.yml#windows-shell", "filter": ["^the job fixture path contract refuses unsafe service directories before mutation$"] }
+        { "job": "ci.yml#windows-shell", "filter": [
+          "^the job fixture path contract refuses unsafe service directories before mutation$",
+          "^the fixture publishes each lifecycle leaf only after its complete bytes land outside the record directory$",
+          "^the preparation contract refuses every nested name inside the record directory, including \\x27[.][.]\\x27-prefixed names$",
+          "^a throwing preparation seam removes only its own preparation and preserves its own error$"
+        ] }
       ]
     },
     "tests/session-host-native-candidate-copy.test.ts": {

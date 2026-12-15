@@ -17,7 +17,7 @@ import {
   type ReviewGateState,
   type ReviewBaseline,
 } from "./state";
-import { runAskReviewer, runReview } from "./review";
+import { ReviewerQuestionSupersededError, runAskReviewer, runReview } from "./review";
 import { primaryEvidencePolicy, evidenceMethodNotice, latchPrimarySnapshotFallback, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, TOOLS_ONLY_LABEL } from "./review-evidence";
 import { clearReviewCheckpointFailure, describeReviewCheckpointFailure, isLocalReviewWarning, rememberReviewCheckpointFailure, reviewCheckpointFailureFor, snapshotFallbackWarning } from "./review-checkpoint-failure";
 import { sendPrimaryEvidenceWarning } from "./activation/primary-evidence";
@@ -648,7 +648,16 @@ export function registerCommands(input: RegisterCommandsInput): void {
       }
 
       await sendCommandNotice(ctx, `review gate: asking reviewer\n\nQuestion: ${question}`);
-      const disabledWindow = await input.prepareReviewerQuestion?.(commandName, ctx);
+      let disabledWindow: Awaited<ReturnType<NonNullable<typeof input.prepareReviewerQuestion>>>;
+      try {
+        disabledWindow = await input.prepareReviewerQuestion?.(commandName, ctx);
+      } catch (error) {
+        // #1079: a newer turn overtook the pause before its exchange was
+        // captured; the question is not asked and can simply be retried.
+        if (!(error instanceof ReviewerQuestionSupersededError)) throw error;
+        if (isSessionActive()) await sendCommandNotice(ctx, `${error.message}; retry /${commandName} after it settles`);
+        return;
+      }
       if (!isSessionActive()) {
         return;
       }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -980,6 +980,55 @@ test("collectPausedReviewExchange settles a Git exchange baseline and releases i
     assert.deepEqual(exchange.workspaceChanges.map((c) => c.path), ["file.txt"]);
     // Ephemeral after pin released after the artifacts were written.
     assert.deepEqual(await checkpointRefs(repo), ["refs/pi-review-gate/checkpoints/w-paused/base"]);
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+test("a paused settlement deferred to a newer run completes nothing and releases its after pin (#1079)", async () => {
+  const repo = await initRepo();
+  try {
+    const before = await armAt(repo, "w-paused-defer");
+    const state = Object.assign(createState(), { checkpointScope });
+    beginAgentRun(state);
+    const window = state.reviewWindow!;
+    window.baseline = baselineOf(before, repo);
+    const active = window.activeExchange;
+    assert.ok(active);
+    active.baseline = baselineOf(before, repo);
+    window.bundleDir = join(repo, ".paused-bundle");
+    await writeFile(join(repo, "file.txt"), "changed after pause\n");
+
+    // The newer run "starts" once the settlement holds its ephemeral after pin,
+    // read synchronously, so the deferral provably lands with a pin to release.
+    const pinsNow = (): string[] => execFileSync("git", ["for-each-ref", "--format=%(refname)", "refs/pi-review-gate/checkpoints/"],
+      { cwd: repo, env: GIT_ENV, encoding: "utf8" }).trim().split("\n").filter(Boolean);
+    const checks: Array<{ newer: boolean; pins: number }> = [];
+    const outcome = await collectPausedReviewExchange({
+      cwd: repo, config, window,
+      deferCompletion: () => {
+        const pins = pinsNow().length;
+        const newer = pins > 1;
+        checks.push({ newer, pins });
+        return newer;
+      },
+    });
+
+    assert.deepEqual(outcome, { deferredReason: "newer_run" }, "the typed deferred outcome is returned");
+    assert.deepEqual(checks, [{ newer: false, pins: 1 }, { newer: true, pins: 2 }],
+      "consulted at the claim, and again immediately before commit while the after pin was held");
+    assert.equal(window.activeExchange, active, "the exchange stays active for the newer run");
+    assert.equal(window.exchanges.length, 0, "nothing is completed");
+    await assert.rejects(readdir(window.bundleDir), { code: "ENOENT" }, "no artifacts are written");
+    assert.deepEqual(await checkpointRefs(repo), ["refs/pi-review-gate/checkpoints/w-paused-defer/base"],
+      "the ephemeral after pin is released through the ordinary release path");
+
+    // The newer run's settlement then completes the same exchange normally
+    // (without the never-created bundle, which only proved no write above).
+    delete window.bundleDir;
+    assert.equal(await collectPausedReviewExchange({ cwd: repo, config, window, deferCompletion: () => false }), undefined);
+    assert.equal(window.exchanges.at(-1)?.sequence, active.sequence);
+    assert.deepEqual(window.exchanges.at(-1)?.workspaceChanges.map((c) => c.path), ["file.txt"]);
+    assert.deepEqual(await checkpointRefs(repo), ["refs/pi-review-gate/checkpoints/w-paused-defer/base"]);
   } finally {
     await rm(repo, { recursive: true, force: true });
   }

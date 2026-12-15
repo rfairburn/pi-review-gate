@@ -948,7 +948,10 @@ cancel.
   responds without changing the reviewed state.
 - `/review-pause` suppresses automatic and explicitly requested reviewer runs
   without stopping evidence collection. Each primary-model turn is still
-  captured as a separate exchange. `/review-unpause` resumes reviewer execution;
+  captured as a separate exchange, except that a turn starting while the
+  previous turn's paused settlement is still finishing joins that turn's
+  exchange, which then completes with both turns' evidence when the later turn
+  settles. `/review-unpause` resumes reviewer execution;
   the next eligible turn reviews the accumulated changes and evidence.
   `/review-now` and `/ask-reviewer*` remain unavailable while reviews are
   paused.
@@ -984,7 +987,9 @@ It first steers a hold instruction that tells the model not to call more tools o
 more files. Any tool calls already issued in the current assistant batch may finish
 before steering is delivered. Once that turn ends and its exchange is captured, the gate
 asks the reviewer against the stable workspace and steers the resulting note into the
-next model step. Escape remains available when an immediate hard stop is required.
+next model step. If another turn starts before that exchange is captured, the question
+is refused with a retry notice instead of being asked against a changing workspace.
+Escape remains available when an immediate hard stop is required.
 
 Submitting either command accepts the question and the exact submitted reviewer
 note into structured session evidence. Later automatic reviews, `/review-now`,

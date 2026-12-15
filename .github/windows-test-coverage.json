@@ -2295,6 +2295,26 @@
       "triage": "c",
       "reason": "Real host, executor or paired-TLS acceptance on POSIX; skips on win32."
     },
+    "tests/session-host-network-peer-coordinator-native-create.test.ts": {
+      "triage": "c",
+      "reason": "Selected only through the shared peer state fixtures, whose native Windows recording policy this file does not use. Its cases inject the POSIX test policy, which refuses without a POSIX owner, so they stay in the Linux full suite and prove nothing about Windows protection.",
+      "via": "tests/session-host-network-peer-state-fixtures.ts"
+    },
+    "tests/session-host-network-peer-coordinator-rename.test.ts": {
+      "triage": "c",
+      "reason": "Selected only through the shared peer state fixtures, whose native Windows recording policy this file does not use. Its cases inject the POSIX test policy, which refuses without a POSIX owner, so they stay in the Linux full suite and prove nothing about Windows protection.",
+      "via": "tests/session-host-network-peer-state-fixtures.ts"
+    },
+    "tests/session-host-network-peer-coordinator-review-settings.test.ts": {
+      "triage": "c",
+      "reason": "Selected only through the shared peer state fixtures, whose native Windows recording policy this file does not use. Its cases inject the POSIX test policy, which refuses without a POSIX owner, so they stay in the Linux full suite and prove nothing about Windows protection.",
+      "via": "tests/session-host-network-peer-state-fixtures.ts"
+    },
+    "tests/session-host-network-peer-coordinator-saved.test.ts": {
+      "triage": "c",
+      "reason": "Selected only through the shared peer state fixtures, whose native Windows recording policy this file does not use. Its cases inject the POSIX test policy, which refuses without a POSIX owner, so they stay in the Linux full suite and prove nothing about Windows protection.",
+      "via": "tests/session-host-network-peer-state-fixtures.ts"
+    },
     "tests/session-host-network-peer-coordinator.test.ts": {
       "triage": "a",
       "reason": "Windows coordinator fixtures delegate the five mandatory protection operations to the genuine createPeerStatePermissionPolicy() through a recording wrapper (issue 833); real native ACL checks run on Windows. Bounded anchored representative cases run natively, including the two shared-parent refusals (one non-inheriting NULL SID write-data grant through the fixed system icacls, removed and proven restored afterwards) and the two late state-directory receipt refusals (only on Windows the parent swap runs immediately after the store closes its protected temporary, because Windows refuses a directory rename while a file inside it has an open handle; POSIX keeps the original replacement timing inside the protection callback); the rest of this slow full-loopback file stays in the Linux full suite.",
@@ -2322,6 +2342,49 @@
         "a late state-directory receipt refusal closes the remote review opt-in without publishing"
       ]
     },
+    "tests/session-host-network-peer-preferences-store.test.ts": {
+      "triage": "a",
+      "reason": "Fifteen preference store cases inject the shared recording policy, which on Windows runs the genuine createPeerStatePermissionPolicy() for all five mandatory protection operations before it records a call or injects a refusal (issue 833). The first-byte case also proves the saved file and its directory private from their real security descriptors, in place of POSIX mode bits. Only those fifteen titles are scheduled; the rest of the file is unchanged and stays in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-launcher",
+          "filter": [
+            "^an absent document reads as null and creates no directory, file, key, or socket$",
+            "^a saved document is protected before the first byte and survives a fresh handle$",
+            "^saving settings is independent of identity and the key/trust directory$",
+            "^a failed first write leaves no document and no protected temporary$",
+            "^a failed replacement keeps the committed document and the handle usable$",
+            "^caller-built values are validated and bounded before any publication$",
+            "^an otherwise valid legacy document without the optional flags reads them as their defaults, untouched$",
+            "^an explicit Off for each flag is written, independent, and survives a fresh handle$",
+            "^an explicitly written true flag is also valid and on$",
+            "^the remote review opt-in is Off when absent, writes only an explicit On, and returns to sparse form$",
+            "^a failed replacement never claims an unsaved flag change in memory$",
+            "^caller-built values must carry every flag as a real boolean$",
+            "^the Network opt-ins default Off and are absent from defaults-only documents \\(#788\\)$",
+            "^each Network opt-in round trips independently as a sparse explicit On \\(#788\\)$",
+            "^all three Network opt-ins On round trip together \\(#788\\)$"
+          ]
+        }
+      ],
+      "nativeCases": [
+        "an absent document reads as null and creates no directory, file, key, or socket",
+        "a saved document is protected before the first byte and survives a fresh handle",
+        "saving settings is independent of identity and the key/trust directory",
+        "a failed first write leaves no document and no protected temporary",
+        "a failed replacement keeps the committed document and the handle usable",
+        "caller-built values are validated and bounded before any publication",
+        "an otherwise valid legacy document without the optional flags reads them as their defaults, untouched",
+        "an explicit Off for each flag is written, independent, and survives a fresh handle",
+        "an explicitly written true flag is also valid and on",
+        "the remote review opt-in is Off when absent, writes only an explicit On, and returns to sparse form",
+        "a failed replacement never claims an unsaved flag change in memory",
+        "caller-built values must carry every flag as a real boolean",
+        "the Network opt-ins default Off and are absent from defaults-only documents (#788)",
+        "each Network opt-in round trips independently as a sparse explicit On (#788)",
+        "all three Network opt-ins On round trip together (#788)"
+      ]
+    },
     "tests/session-host-network-peer-state-default.test.ts": {
       "triage": "a",
       "reason": "\"Real-policy integration; Windows execution proves ACL/storage, not native UI.\" Real ACL on Windows. Keep in L.",
@@ -2335,6 +2398,11 @@
     "tests/session-host-network-peer-state-store.test.ts": {
       "triage": "c",
       "reason": "\"POSIX policy ... proves nothing on Windows\"; real owner/mode fixtures skip on win32. The Windows counterparts are the *-windows-native files."
+    },
+    "tests/session-host-network-selected-content-coordinator.test.ts": {
+      "triage": "c",
+      "reason": "Selected only through the shared peer state fixtures, whose native Windows recording policy this file does not use. Its cases inject the POSIX test policy, which refuses without a POSIX owner, so they stay in the Linux full suite and prove nothing about Windows protection.",
+      "via": "tests/session-host-network-peer-state-fixtures.ts"
     },
     "tests/session-host-network-storage-repair.test.ts": {
       "triage": "c",
@@ -2366,6 +2434,11 @@
       "nativeCases": [
         "rejects unsafe namespaces and non-regular replacements before reading"
       ]
+    },
+    "tests/session-host-peer-routing.test.ts": {
+      "triage": "c",
+      "reason": "Selected only through the shared peer state fixtures, whose native Windows recording policy this file does not use. Its cases inject the POSIX test policy, which refuses without a POSIX owner, so they stay in the Linux full suite and prove nothing about Windows protection.",
+      "via": "tests/session-host-network-peer-state-fixtures.ts"
     },
     "tests/session-host-peer-state-permissions-windows-native.test.ts": {
       "triage": "a",

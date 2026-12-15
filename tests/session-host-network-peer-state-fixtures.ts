@@ -1,11 +1,13 @@
 /**
  * Focused fixtures for the protected peer state store tests (issue #480).
  *
- * The POSIX policy below is a REAL, test-only implementation of the shared
+ * `createPosixTestPolicy()` below is a REAL, test-only implementation of the shared
  * `PeerStatePermissionPolicy` seam: it inspects the actual file type, owner UID
  * and permission bits of the synthetic fixtures created by each test. It is NOT
  * the product platform policy and proves nothing about Windows ACL enforcement;
- * those cases belong to the platform/permissions task and its native fixture.
+ * those cases belong to the platform/permissions task and its native fixture, or
+ * opt in to `createPeerProtectionTestPolicy()`, which delegates to the genuine
+ * platform policy on Windows and is this same POSIX policy everywhere else.
  */
 
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, type Stats } from "node:fs";
@@ -14,6 +16,7 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 
 import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
+import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
 
 export type PeerStatePolicyOperation =
 	| "assertOwnerControlledDirectory"
@@ -111,6 +114,69 @@ export function createPosixTestPolicy(options: { ownerUid?: number } = {}): Peer
 	}
 
 	return policy;
+}
+
+/**
+ * Shared recording policy for the injected protection seam (issue #833).
+ *
+ * POSIX keeps the existing real `createPosixTestPolicy()` unchanged. On
+ * Windows the store under test receives the genuine
+ * `createPeerStatePermissionPolicy()`: every one of the five mandatory
+ * operations performs its real native check or protection FIRST, and only
+ * then records the call with the same `.calls`/`.fail` contract and injects
+ * the test's refusal as the exact same error the POSIX fixture throws. The
+ * recorded `protectCreatedFile` size is the file's before-protection size,
+ * and `assertPrivateFile` records the real size of the verified private
+ * file, so pre-write protection stays provable natively. A native refusal
+ * records nothing, exactly like a POSIX refusal. Every other native policy
+ * capability is forwarded unchanged with the native policy as the method
+ * receiver.
+ */
+export function createPeerProtectionTestPolicy(): PeerStateTestPolicy {
+	if (process.platform !== "win32") return createPosixTestPolicy();
+	const native = createPeerStatePermissionPolicy();
+	const calls: RecordedPolicyCall[] = [];
+	const wrapper: PeerStateTestPolicy = {
+		calls,
+		fail: null,
+		assertOwnerControlledDirectory(path) {
+			native.assertOwnerControlledDirectory(path);
+			record({ operation: "assertOwnerControlledDirectory", path, size: undefined });
+		},
+		assertPrivateDirectory(path) {
+			native.assertPrivateDirectory(path);
+			record({ operation: "assertPrivateDirectory", path, size: undefined });
+		},
+		protectCreatedDirectory(path) {
+			native.protectCreatedDirectory(path);
+			record({ operation: "protectCreatedDirectory", path, size: undefined });
+		},
+		assertPrivateFile(path) {
+			native.assertPrivateFile(path);
+			// The native ACL proof passed; record the real protected size.
+			record({ operation: "assertPrivateFile", path, size: lstatSync(path).size });
+		},
+		protectCreatedFile(path) {
+			// Before-protection size: the store writes no secret byte until
+			// this call returns, so a recorded size of zero proves the real
+			// native protection ran against the still-empty temporary.
+			const beforeSize = lstatSync(path).size;
+			native.protectCreatedFile(path);
+			record({ operation: "protectCreatedFile", path, size: beforeSize });
+		},
+	};
+	function record(call: RecordedPolicyCall): void {
+		calls.push(call);
+		if (wrapper.fail !== null && wrapper.fail(call)) throw new Error("peer state protection refused");
+	}
+	for (const key of Object.keys(native)) {
+		if (key in wrapper) continue;
+		const method = (native as unknown as Record<string, unknown>)[key];
+		if (typeof method !== "function") continue;
+		(wrapper as unknown as Record<string, unknown>)[key] = (...args: unknown[]): unknown =>
+			(method as (...rest: unknown[]) => unknown).call(native, ...args);
+	}
+	return wrapper;
 }
 
 export interface AgentDirFixture {

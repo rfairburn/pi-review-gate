@@ -9,7 +9,7 @@
  * session outside the test process is touched.
  *
  * The injected protection policies are the real POSIX test policy on POSIX
- * and, on Windows, the genuine platform policy behind a coordinator-local
+ * and, on Windows, the genuine platform policy behind the shared
  * recording wrapper (issue #833). The shared-parent refusal fixtures keep
  * the original POSIX chmod refusal on POSIX and produce the same refusal on
  * Windows with one non-inheriting NULL SID write-data grant applied through
@@ -29,7 +29,6 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
 import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
-import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
 import {
 	classifyOwnerControlledAclEvidence,
 	inspectPeerStateAcl,
@@ -89,11 +88,7 @@ import { generatePeerIdentity, type PeerKey } from "../src/session-host/network/
 import { openPeerStateStoreWithPermissions } from "../src/session-host/network/peer-state-store";
 import type { PeerCoordinator } from "../src/session-host/peer-ui-protocol";
 import { assertRefused } from "./session-host-network-helpers";
-import {
-	createPosixTestPolicy,
-	type PeerStateTestPolicy,
-	type RecordedPolicyCall,
-} from "./session-host-network-peer-state-fixtures";
+import { createPeerProtectionTestPolicy } from "./session-host-network-peer-state-fixtures";
 import {
 	SECRET_WORKSPACE,
 	consentsOf,
@@ -113,69 +108,6 @@ import {
 } from "./session-host-network-peer-coordinator-helpers";
 
 const APPROVE_BOTH = Object.freeze({ approveServerKey: true, decideIncoming: "approve" as const });
-
-/**
- * Coordinator-local recording policy for the injected protection seam.
- *
- * POSIX keeps the existing real `createPosixTestPolicy()` unchanged. On
- * Windows the coordinator receives the genuine
- * `createPeerStatePermissionPolicy()`: every one of the five mandatory
- * operations performs its real native check or protection FIRST, and only
- * then records the call with the same `.calls`/`.fail` contract and injects
- * the test's refusal as the exact same error the POSIX fixture throws. The
- * recorded `protectCreatedFile` size is the file's before-protection size,
- * and `assertPrivateFile` records the real size of the verified private
- * file, so pre-write protection stays provable natively. A native refusal
- * records nothing, exactly like a POSIX refusal. Every other native policy
- * capability is forwarded unchanged with the native policy as the method
- * receiver.
- */
-function createPeerProtectionTestPolicy(): PeerStateTestPolicy {
-	if (process.platform !== "win32") return createPosixTestPolicy();
-	const native = createPeerStatePermissionPolicy();
-	const calls: RecordedPolicyCall[] = [];
-	const wrapper: PeerStateTestPolicy = {
-		calls,
-		fail: null,
-		assertOwnerControlledDirectory(path) {
-			native.assertOwnerControlledDirectory(path);
-			record({ operation: "assertOwnerControlledDirectory", path, size: undefined });
-		},
-		assertPrivateDirectory(path) {
-			native.assertPrivateDirectory(path);
-			record({ operation: "assertPrivateDirectory", path, size: undefined });
-		},
-		protectCreatedDirectory(path) {
-			native.protectCreatedDirectory(path);
-			record({ operation: "protectCreatedDirectory", path, size: undefined });
-		},
-		assertPrivateFile(path) {
-			native.assertPrivateFile(path);
-			// The native ACL proof passed; record the real protected size.
-			record({ operation: "assertPrivateFile", path, size: lstatSync(path).size });
-		},
-		protectCreatedFile(path) {
-			// Before-protection size: the store writes no secret byte until
-			// this call returns, so a recorded size of zero proves the real
-			// native protection ran against the still-empty temporary.
-			const beforeSize = lstatSync(path).size;
-			native.protectCreatedFile(path);
-			record({ operation: "protectCreatedFile", path, size: beforeSize });
-		},
-	};
-	function record(call: RecordedPolicyCall): void {
-		calls.push(call);
-		if (wrapper.fail !== null && wrapper.fail(call)) throw new Error("peer state protection refused");
-	}
-	for (const key of Object.keys(native)) {
-		if (key in wrapper) continue;
-		const method = (native as unknown as Record<string, unknown>)[key];
-		if (typeof method !== "function") continue;
-		(wrapper as unknown as Record<string, unknown>)[key] = (...args: unknown[]): unknown =>
-			(method as (...rest: unknown[]) => unknown).call(native, ...args);
-	}
-	return wrapper;
-}
 
 function policies(): {
 	preferencesPermissions: PeerStatePermissionPolicy;

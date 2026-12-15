@@ -1,10 +1,12 @@
 /**
  * Focused coverage for the protected sidebar preferences document (#482).
  *
- * The permission policy is the real POSIX test-only implementation shared with
- * the peer state tests: it inspects actual file types, owner and mode bits of the
- * synthetic fixture, and can inject a refusal. It proves nothing about native
- * Windows ACL enforcement; that remains CI/platform evidence elsewhere.
+ * The default permission policy is the real POSIX test-only implementation shared
+ * with the peer state tests: it inspects actual file types, owner and mode bits of
+ * the synthetic fixture, and can inject a refusal. It proves nothing about native
+ * Windows ACL enforcement. The fifteen cases that pass
+ * `createPeerProtectionTestPolicy()` (issue #833) run that same policy on POSIX
+ * and the genuine platform policy, with real ACL checks, on Windows.
  */
 
 import assert from "node:assert/strict";
@@ -23,7 +25,13 @@ import {
 	type PeerPreferences,
 	type PeerPreferencesStore,
 } from "../src/session-host/network/peer-preferences-store";
-import { createAgentDirFixture, createPosixTestPolicy, type AgentDirFixture } from "./session-host-network-peer-state-fixtures";
+import { inspectPeerStateAcl, verifyPrivateAclEvidence } from "../src/session-host/network/peer-state-windows-permissions";
+import {
+	createAgentDirFixture,
+	createPeerProtectionTestPolicy,
+	createPosixTestPolicy,
+	type AgentDirFixture,
+} from "./session-host-network-peer-state-fixtures";
 
 function preferencesDir(fixture: AgentDirFixture): string {
 	return join(fixture.sessionHostDir, "peer-preferences");
@@ -39,6 +47,14 @@ function openStore(fixture: AgentDirFixture, storePolicy = createPosixTestPolicy
 		permissions: storePolicy,
 	});
 	return store;
+}
+
+/** Windows only: the object's real security descriptor is private to this account. */
+function assertNativePrivate(target: string, kind: "dir" | "file"): void {
+	const observed = inspectPeerStateAcl(target);
+	assert.ok(observed !== null, "the native helper observes this test's own fixture");
+	assert.equal(verifyPrivateAclEvidence(observed.evidence, observed.currentSid, kind), true,
+		`the saved ${kind} has a genuinely private security descriptor`);
 }
 
 function destination(id: string, overrides: Partial<PeerDestination> = {}): PeerDestination {
@@ -93,7 +109,7 @@ function unavailableRefusal(error: unknown): boolean {
 
 test("an absent document reads as null and creates no directory, file, key, or socket", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const store = openStore(fixture);
+	const store = openStore(fixture, createPeerProtectionTestPolicy());
 	assert.equal(store.read(), null);
 	assert.equal(existsSync(preferencesDir(fixture)), false);
 	assert.equal(existsSync(fixture.sessionHostDir), false);
@@ -118,7 +134,7 @@ test("defaults are frozen: hosting and Auto off; bell, remote input/copy, and hi
 
 test("a saved document is protected before the first byte and survives a fresh handle", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const policy = createPosixTestPolicy();
+	const policy = createPeerProtectionTestPolicy();
 	const store = openStore(fixture, policy);
 	store.write(samplePreferences());
 
@@ -126,9 +142,15 @@ test("a saved document is protected before the first byte and survives a fresh h
 	assert.ok(protection.length > 0);
 	assert.equal(protection[0]?.size, 0, "protection is established on the still-empty temporary");
 	const fileStats = lstatSync(preferencesPath(fixture));
-	assert.equal(fileStats.mode & 0o777, 0o600);
-	const dirStats = lstatSync(preferencesDir(fixture));
-	assert.equal(dirStats.mode & 0o777, 0o700);
+	if (process.platform === "win32") {
+		// Host mode bits say nothing about Windows privacy: prove both real descriptors.
+		assertNativePrivate(preferencesPath(fixture), "file");
+		assertNativePrivate(preferencesDir(fixture), "dir");
+	} else {
+		assert.equal(fileStats.mode & 0o777, 0o600);
+		const dirStats = lstatSync(preferencesDir(fixture));
+		assert.equal(dirStats.mode & 0o777, 0o700);
+	}
 	assert.equal(fileStats.nlink, 1, "the first publication retires its owned temporary link");
 	assert.deepEqual(readdirSync(preferencesDir(fixture)), ["preferences.json"]);
 
@@ -157,14 +179,14 @@ test("a saved document is protected before the first byte and survives a fresh h
 	}, TypeError);
 
 	store.close();
-	const reopened = openStore(fixture);
+	const reopened = openStore(fixture, createPeerProtectionTestPolicy());
 	assert.deepEqual(reopened.read(), read);
 	reopened.close();
 });
 
 test("saving settings is independent of identity and the key/trust directory", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const store = openStore(fixture);
+	const store = openStore(fixture, createPeerProtectionTestPolicy());
 	store.write({
 		...DEFAULT_PEER_PREFERENCES,
 		bellEnabled: false,
@@ -303,7 +325,7 @@ test("a symlinked document is refused rather than followed", (t) => {
 
 test("a failed first write leaves no document and no protected temporary", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const policy = createPosixTestPolicy();
+	const policy = createPeerProtectionTestPolicy();
 	policy.fail = (call) => call.operation === "protectCreatedFile";
 	const store = openStore(fixture, policy);
 	assert.throws(() => store.write(samplePreferences()), (error) => (
@@ -317,7 +339,7 @@ test("a failed first write leaves no document and no protected temporary", (t) =
 
 test("a failed replacement keeps the committed document and the handle usable", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const policy = createPosixTestPolicy();
+	const policy = createPeerProtectionTestPolicy();
 	const store = openStore(fixture, policy);
 	store.write(samplePreferences());
 	const committed = readFileSync(preferencesPath(fixture));
@@ -336,7 +358,7 @@ test("a failed replacement keeps the committed document and the handle usable", 
 
 test("caller-built values are validated and bounded before any publication", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const store = openStore(fixture);
+	const store = openStore(fixture, createPeerProtectionTestPolicy());
 	assert.throws(() => validatePeerPreferences(null), TypeError);
 	assert.throws(() => validatePeerPreferences({ ...samplePreferences(), bellEnabled: "yes" }), TypeError);
 	assert.throws(() => validatePeerPreferences({
@@ -371,8 +393,12 @@ test("caller-built values are validated and bounded before any publication", (t)
  * Publish a protected document through the real store first, then replace only its
  * bytes in place (same inode and protection), exactly as an older build left it.
  */
-function writeProtectedDocumentBytes(fixture: AgentDirFixture, text: string): string {
-	const seed = openStore(fixture);
+function writeProtectedDocumentBytes(
+	fixture: AgentDirFixture,
+	text: string,
+	storePolicy = createPosixTestPolicy(),
+): string {
+	const seed = openStore(fixture, storePolicy);
 	seed.write(samplePreferences());
 	seed.close();
 	const path = preferencesPath(fixture);
@@ -382,9 +408,9 @@ function writeProtectedDocumentBytes(fixture: AgentDirFixture, text: string): st
 
 test("an otherwise valid legacy document without the optional flags reads them as their defaults, untouched", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const path = writeProtectedDocumentBytes(fixture, legacyDocumentText());
+	const path = writeProtectedDocumentBytes(fixture, legacyDocumentText(), createPeerProtectionTestPolicy());
 	const before = readFileSync(path);
-	const store = openStore(fixture);
+	const store = openStore(fixture, createPeerProtectionTestPolicy());
 	const read = store.read();
 	assert.ok(read);
 	assert.equal(read.viewerNativeInputEnabled, true, "absent viewer input/copy is the default-on value");
@@ -410,7 +436,7 @@ test("an otherwise valid legacy document without the optional flags reads them a
 
 test("an explicit Off for each flag is written, independent, and survives a fresh handle", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const store = openStore(fixture);
+	const store = openStore(fixture, createPeerProtectionTestPolicy());
 	store.write({ ...samplePreferences(), viewerNativeInputEnabled: false });
 	let raw = JSON.parse(readFileSync(preferencesPath(fixture), "utf8")) as Record<string, unknown>;
 	assert.equal(raw.viewerNativeInputEnabled, false, "only an explicit Off is persisted");
@@ -418,7 +444,7 @@ test("an explicit Off for each flag is written, independent, and survives a fres
 		"the independent owner policy stays at its absent default-on shape");
 	store.close();
 
-	const reopened = openStore(fixture);
+	const reopened = openStore(fixture, createPeerProtectionTestPolicy());
 	const restarted = reopened.read();
 	assert.equal(restarted?.viewerNativeInputEnabled, false, "explicit viewer Off is remembered across restarts");
 	assert.equal(restarted?.remoteHistoryDeleteEnabled, true);
@@ -429,7 +455,7 @@ test("an explicit Off for each flag is written, independent, and survives a fres
 	assert.equal(raw.remoteHistoryDeleteEnabled, false);
 	reopened.close();
 
-	const third = openStore(fixture);
+	const third = openStore(fixture, createPeerProtectionTestPolicy());
 	assert.equal(third.read()?.viewerNativeInputEnabled, false);
 	assert.equal(third.read()?.remoteHistoryDeleteEnabled, false, "explicit owner Off is remembered across restarts");
 	// Turning both back on returns to the sparse shape, still a valid document.
@@ -450,8 +476,8 @@ test("an explicitly written true flag is also valid and on", (t) => {
 		viewerNativeInputEnabled: true,
 		remoteHistoryDeleteEnabled: true,
 		remoteReviewSettingsEnabled: true,
-	}));
-	const store = openStore(fixture);
+	}), createPeerProtectionTestPolicy());
+	const store = openStore(fixture, createPeerProtectionTestPolicy());
 	assert.equal(store.read()?.viewerNativeInputEnabled, true);
 	assert.equal(store.read()?.remoteHistoryDeleteEnabled, true);
 	assert.equal(store.read()?.remoteReviewSettingsEnabled, true);
@@ -460,7 +486,7 @@ test("an explicitly written true flag is also valid and on", (t) => {
 
 test("the remote review opt-in is Off when absent, writes only an explicit On, and returns to sparse form", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const store = openStore(fixture);
+	const store = openStore(fixture, createPeerProtectionTestPolicy());
 	store.write(samplePreferences());
 	let raw = JSON.parse(readFileSync(preferencesPath(fixture), "utf8")) as Record<string, unknown>;
 	assert.equal(Object.prototype.hasOwnProperty.call(raw, "remoteReviewSettingsEnabled"), false,
@@ -477,7 +503,7 @@ test("the remote review opt-in is Off when absent, writes only an explicit On, a
 	assert.equal(store.read()?.remoteReviewSettingsEnabled, true);
 	store.close();
 
-	const reopened = openStore(fixture);
+	const reopened = openStore(fixture, createPeerProtectionTestPolicy());
 	assert.equal(reopened.read()?.remoteReviewSettingsEnabled, true, "the explicit On survives a fresh handle");
 	const restarted = reopened.read();
 	assert.ok(restarted);
@@ -491,7 +517,7 @@ test("the remote review opt-in is Off when absent, writes only an explicit On, a
 
 test("a failed replacement never claims an unsaved flag change in memory", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const policy = createPosixTestPolicy();
+	const policy = createPeerProtectionTestPolicy();
 	const store = openStore(fixture, policy);
 	store.write(samplePreferences());
 	const committed = readFileSync(preferencesPath(fixture));
@@ -508,7 +534,7 @@ test("a failed replacement never claims an unsaved flag change in memory", (t) =
 
 test("caller-built values must carry every flag as a real boolean", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const store = openStore(fixture);
+	const store = openStore(fixture, createPeerProtectionTestPolicy());
 	const withoutViewer: Record<string, unknown> = { ...samplePreferences() };
 	delete withoutViewer.viewerNativeInputEnabled;
 	const withoutHistory: Record<string, unknown> = { ...samplePreferences() };
@@ -537,9 +563,9 @@ const NETWORK_OPT_INS = [
 test("the Network opt-ins default Off and are absent from defaults-only documents (#788)", (t) => {
 	for (const key of NETWORK_OPT_INS) assert.equal(DEFAULT_PEER_PREFERENCES[key], false, key);
 	const fixture = createAgentDirFixture(t);
-	const path = writeProtectedDocumentBytes(fixture, legacyDocumentText());
+	const path = writeProtectedDocumentBytes(fixture, legacyDocumentText(), createPeerProtectionTestPolicy());
 	const before = readFileSync(path);
-	const store = openStore(fixture);
+	const store = openStore(fixture, createPeerProtectionTestPolicy());
 	const read = store.read();
 	assert.ok(read);
 	for (const key of NETWORK_OPT_INS) assert.equal(read[key], false, `absent ${key} reads Off`);
@@ -553,7 +579,7 @@ test("the Network opt-ins default Off and are absent from defaults-only document
 
 test("each Network opt-in round trips independently as a sparse explicit On (#788)", (t) => {
 	const fixture = createAgentDirFixture(t);
-	let store = openStore(fixture);
+	let store = openStore(fixture, createPeerProtectionTestPolicy());
 	store.write(samplePreferences());
 	const baseline = readFileSync(preferencesPath(fixture));
 	for (const key of NETWORK_OPT_INS) {
@@ -567,7 +593,7 @@ test("each Network opt-in round trips independently as a sparse explicit On (#78
 		}
 		assert.equal(Object.prototype.hasOwnProperty.call(raw, "remoteReviewSettingsEnabled"), false);
 		store.close();
-		const reopened = openStore(fixture);
+		const reopened = openStore(fixture, createPeerProtectionTestPolicy());
 		const restarted = reopened.read();
 		assert.ok(restarted);
 		assert.equal(restarted[key], true, `${key} On survives a fresh handle`);
@@ -577,17 +603,17 @@ test("each Network opt-in round trips independently as a sparse explicit On (#78
 		assert.equal(Object.prototype.hasOwnProperty.call(raw, key), false, `${key} Off returns to the sparse shape`);
 		assert.deepEqual(readFileSync(preferencesPath(fixture)), baseline, "all Off is byte-identical to before");
 		reopened.close();
-		store = openStore(fixture);
+		store = openStore(fixture, createPeerProtectionTestPolicy());
 	}
 	store.close();
 });
 
 test("all three Network opt-ins On round trip together (#788)", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const store = openStore(fixture);
+	const store = openStore(fixture, createPeerProtectionTestPolicy());
 	store.write({ ...samplePreferences(), bidirectionalSyncEnabled: true, relayHostsEnabled: true, allowHostRelay: true });
 	store.close();
-	const reopened = openStore(fixture);
+	const reopened = openStore(fixture, createPeerProtectionTestPolicy());
 	const read = reopened.read();
 	assert.ok(read);
 	assert.deepEqual([read.bidirectionalSyncEnabled, read.relayHostsEnabled, read.allowHostRelay], [true, true, true]);

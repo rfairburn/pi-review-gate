@@ -440,6 +440,33 @@ jobs:
           --test-name-pattern="^a trust-side late state-directory receipt refusal closes the remote review opt-in before publishing$"
           --test-name-pattern="^a late state-directory receipt refusal closes the remote review opt-in without publishing$"
           dist-test/tests/session-host-network-peer-coordinator.test.js
+      # Issue #833: these fifteen preference store cases inject the same shared
+      # recording policy, so every protection operation runs the genuine Windows
+      # platform policy, and the first-byte case also proves the saved file and
+      # directory from their real security descriptors. Anchors keep each title
+      # exact and \( \) escapes the literal parentheses. The list matches this
+      # file's entry in .github/windows-test-coverage.json; its other cases keep
+      # the POSIX test policy and stay in the Linux full suite.
+      - name: Peer preference store native protection policy (fifteen exact cases)
+        timeout-minutes: 8
+        run: >-
+          node scripts/test-scratch.cjs -- node --test --test-concurrency=1 --test-timeout=120000
+          --test-name-pattern="^an absent document reads as null and creates no directory, file, key, or socket$"
+          --test-name-pattern="^a saved document is protected before the first byte and survives a fresh handle$"
+          --test-name-pattern="^saving settings is independent of identity and the key/trust directory$"
+          --test-name-pattern="^a failed first write leaves no document and no protected temporary$"
+          --test-name-pattern="^a failed replacement keeps the committed document and the handle usable$"
+          --test-name-pattern="^caller-built values are validated and bounded before any publication$"
+          --test-name-pattern="^an otherwise valid legacy document without the optional flags reads them as their defaults, untouched$"
+          --test-name-pattern="^an explicit Off for each flag is written, independent, and survives a fresh handle$"
+          --test-name-pattern="^an explicitly written true flag is also valid and on$"
+          --test-name-pattern="^the remote review opt-in is Off when absent, writes only an explicit On, and returns to sparse form$"
+          --test-name-pattern="^a failed replacement never claims an unsaved flag change in memory$"
+          --test-name-pattern="^caller-built values must carry every flag as a real boolean$"
+          --test-name-pattern="^the Network opt-ins default Off and are absent from defaults-only documents \(#788\)$"
+          --test-name-pattern="^each Network opt-in round trips independently as a sparse explicit On \(#788\)$"
+          --test-name-pattern="^all three Network opt-ins On round trip together \(#788\)$"
+          dist-test/tests/session-host-network-peer-preferences-store.test.js
       - name: Launcher tests (helper pipeline + native .cmd cases)
         run: node --test dist-test/tests/launcher-cmd.test.js
       - name: Bounded cleanup-lock ownership regressions (native Windows)

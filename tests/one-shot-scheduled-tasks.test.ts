@@ -347,11 +347,21 @@ async function observerFixture(): Promise<{ root: string; controller: Background
     "});",
   ].join("\n"), "utf8");
   await chmod(executor, 0o755);
+  // Windows cannot launch a `.cjs` script as a binary, so the same real
+  // stdin JSONL child runs as host Node with the script as its direct
+  // argument; POSIX keeps launching the shebang script itself.
+  const windows = process.platform === "win32";
   const config = normalizeConfig({
     enabled: true,
     review: { activeReviewers: [] },
     externalAgents: {
-      fake: { adapter: "run-as-binary", command: executor, execution: { protocol: "pi-review-executor-jsonl-v1" } },
+      fake: {
+        adapter: "run-as-binary",
+        command: windows ? process.execPath : executor,
+        execution: windows
+          ? { protocol: "pi-review-executor-jsonl-v1", args: [executor] }
+          : { protocol: "pi-review-executor-jsonl-v1" },
+      },
     },
     execution: {
       maxWorkers: 2,
@@ -408,7 +418,9 @@ test("a scheduled group's actual dispatch record consumes its one-shot entry; re
     assert.deepEqual(fx.observed, ["t-once", "t-again"]);
     assert.equal(fx.config.scheduledTasks!["t-again"].alreadyRun, undefined, "recurring entries are never auto-updated");
   } finally {
-    fx.controller.shutdown().catch(() => undefined);
+    // The real child has to be gone before its fixture root is removed, and
+    // an unsettled shutdown fails here rather than deleting underneath it.
+    await awaitBounded(fx.controller.shutdown(), 30_000, "controller shutdown");
     await rm(fx.root, { recursive: true, force: true });
   }
 });
@@ -429,7 +441,7 @@ test("a pre-start failure never consumes the one-shot entry", async () => {
     assert.deepEqual(fx.observed, [], "no dispatch record, no consumption");
     assert.equal(fx.config.scheduledTasks!["t-once"].alreadyRun, undefined);
   } finally {
-    fx.controller.shutdown().catch(() => undefined);
+    await awaitBounded(fx.controller.shutdown(), 30_000, "controller shutdown");
     await rm(fx.root, { recursive: true, force: true });
   }
 });
@@ -449,11 +461,21 @@ async function continuationFixture(): Promise<{ root: string; controller: Backgr
     "process.stdin.resume();process.stdin.on('end',()=>{process.exit(1);});",
   ].join("\n"), "utf8");
   await chmod(executor, 0o755);
+  // The same host-Node launch as the observer fixture: Windows cannot run the
+  // `.cjs` file as a binary, so the failing stdin child runs as
+  // `node executor.cjs` there while POSIX keeps the direct shebang.
+  const windows = process.platform === "win32";
   const config = normalizeConfig({
     enabled: true,
     review: { activeReviewers: [] },
     externalAgents: {
-      fake: { adapter: "run-as-binary", command: executor, execution: { protocol: "pi-review-executor-jsonl-v1" } },
+      fake: {
+        adapter: "run-as-binary",
+        command: windows ? process.execPath : executor,
+        execution: windows
+          ? { protocol: "pi-review-executor-jsonl-v1", args: [executor] }
+          : { protocol: "pi-review-executor-jsonl-v1" },
+      },
     },
     execution: {
       maxWorkers: 2,
@@ -534,7 +556,7 @@ test("a continuation of an already-started scheduled execution never re-consumes
       "adding work to the old execution must not consume the next scheduled occurrence");
     assert.deepEqual(fx.observed, ["t-once"]);
   } finally {
-    fx.controller.shutdown().catch(() => undefined);
+    await awaitBounded(fx.controller.shutdown(), 30_000, "controller shutdown");
     await rm(fx.root, { recursive: true, force: true });
   }
 });

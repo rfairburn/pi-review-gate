@@ -682,6 +682,23 @@
       "triage": "b",
       "reason": "Windows resolution logic is driven with an injected \"win32\" argument or a redefined process.platform; real-process cases skip on win32."
     },
+    "tests/managed-native-event-sink.test.ts": {
+      "triage": "a",
+      "reason": "The landing fixture launches its run-as-binary JSONL child through the host Node executable with the script as its only argument on native Windows, where a shebang'd script is not executable, while POSIX keeps the unchanged direct shebang exec. Two completion cases therefore need a real Windows runner: a real child genuinely lands in the worker checkout, so the landed completion reaches the native owner sink exactly once with its execution, task, state, delivery, and content identity and never the generic notify, and a throwing or rejecting sink leaves the genuine landing landed with exactly one delivery attempt and one diagnostic.",
+      "nativeCases": [
+        "a real landed completion reaches the native sink once, with identity, and never the generic notify",
+        "a throwing or rejecting sink leaves the landed outcome landed, is not retried, and reports one diagnostic"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^a real landed completion reaches the native sink once, with identity, and never the generic notify$",
+            "^a throwing or rejecting sink leaves the landed outcome landed, is not retried, and reports one diagnostic$"
+          ]
+        }
+      ]
+    },
     "tests/managed-tool-effect-guard.test.ts": {
       "triage": "b",
       "reason": "The only Windows branch picks the temp variable (TEMP/TMP vs TMPDIR) for fixture isolation; symlink cases skip on win32."
@@ -765,6 +782,25 @@
     "tests/notification-steering.test.ts": {
       "triage": "c",
       "reason": "ShellStart process-group readiness or a POSIX signal fixture; those cases skip on win32."
+    },
+    "tests/one-shot-scheduled-tasks.test.ts": {
+      "triage": "a",
+      "reason": "The controller fixtures launch their run-as-binary JSONL executors through the host Node executable with the script as its direct argument, because Windows cannot run a `.cjs` file as a binary, so a scheduled start reaches a real stdin child natively: the dispatch record fires at that actual delivery and consumes the one-shot entry, a recurring sibling never does, an unknown worker pin still refuses before any delivery, and a continuation and an added task never re-consume a manually re-armed entry. Each case awaits the controller shutdown that settles the real child before its fixture root is removed. POSIX keeps the direct shebang launch and the failing child's non-zero exit. The rest of the file is pure config, runtime, tracker, dispatcher, and persistence logic covered on Linux.",
+      "nativeCases": [
+        "a scheduled group's actual dispatch record consumes its one-shot entry; recurring entries never do",
+        "a pre-start failure never consumes the one-shot entry",
+        "a continuation of an already-started scheduled execution never re-consumes a manually re-armed entry"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^a scheduled group\\x27s actual dispatch record consumes its one-shot entry; recurring entries never do$",
+            "^a pre-start failure never consumes the one-shot entry$",
+            "^a continuation of an already-started scheduled execution never re-consumes a manually re-armed entry$"
+          ]
+        }
+      ]
     },
     "tests/operation-actions.test.ts": {
       "triage": "a",

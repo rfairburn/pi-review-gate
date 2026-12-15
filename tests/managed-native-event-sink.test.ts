@@ -42,6 +42,7 @@ async function landingScenario(sink: ManagedNativeEventSink): Promise<{
   let controller: BackgroundExecutionController | undefined;
   try {
     await initGitRepo(root);
+    const windows = process.platform === "win32";
     const executor = join(root, "executor.cjs");
     await writeFile(executor, [
       "#!/usr/bin/env node",
@@ -51,11 +52,22 @@ async function landingScenario(sink: ManagedNativeEventSink): Promise<{
       "console.log(JSON.stringify({type:'assistant',text:'completed requested edit'}));",
       "});",
     ].join("\n"), "utf8");
-    await chmod(executor, 0o755);
+    // POSIX execs the shebang'd file directly. Windows has no shebang, so the
+    // same JSONL child runs through the host Node executable with the script as
+    // its only argument; the child, its protocol, and its landing are identical.
+    if (!windows) await chmod(executor, 0o755);
     const config = normalizeConfig({
       enabled: true,
       review: { activeReviewers: [] },
-      externalAgents: { fake: { adapter: "run-as-binary", command: executor, execution: { protocol: "pi-review-executor-jsonl-v1" } } },
+      externalAgents: {
+        fake: {
+          adapter: "run-as-binary",
+          command: windows ? process.execPath : executor,
+          execution: windows
+            ? { protocol: "pi-review-executor-jsonl-v1", args: [executor] }
+            : { protocol: "pi-review-executor-jsonl-v1" },
+        },
+      },
       execution: {
         maxWorkers: 1,
         workerResources: { default: { selection: { source: "external", id: "fake" }, maxConcurrent: 1 } },

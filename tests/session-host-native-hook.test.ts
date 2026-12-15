@@ -2134,10 +2134,15 @@ test("Claude statusLine has bounded admission separate from lifecycle and requir
   brokerTest.setNativeHookDeliveryLimitForTests(1);
   const holders = [await holdTitle(first), await holdTitle(first)];
   await waitFor(() => titleCount === 2, "per-source title budget held open");
+  const beforeDrop = nativeHookMonotonicMs();
+  assert.equal(first.statusLineLossAt, undefined);
   assert.notEqual((await probeTitle(first)).status, "accepted");
+  assert.ok((first.statusLineLossAt ?? -1) >= beforeDrop);
+  assert.equal(registrations[1]!.statusLineLossAt, undefined, "loss is private to the affected registration");
   for (const registration of registrations.slice(1, 4)) holders.push(await holdTitle(registration), await holdTitle(registration));
   await waitFor(() => titleCount === 8, "broker-wide title budget held open");
   assert.notEqual((await probeTitle(registrations[4]!)).status, "accepted");
+  assert.ok((registrations[4]!.statusLineLossAt ?? -1) >= beforeDrop, "global pressure also fences the model");
   assert.deepEqual(nativeLaneCounts(broker), { refused: 0, deliveries: 0, activeConnections: 8 });
   assert.equal((await runRelay(first.bootstrap, { hook_event_name: "SessionStart", source: "startup" })).status, "accepted");
   assert.equal(recorded.events.length, 1, "lifecycle still delivers for the same source with both title limits full");

@@ -303,6 +303,20 @@ test("statusLine model is not carried across visits, gaps, ends, invalidation, o
   assert.equal(run.controller.currentPeerModel(OTHER_SESSION), undefined, "nothing is accepted after disposal");
 });
 
+test("broker admission loss hides the current and in-flight models until a newer sample arrives", async () => {
+  const run = await createRun();
+  run.hook("SessionStart", { source: "startup" });
+  run.sample(SESSION, await tick(), { model_id: OPUS });
+  assert.equal(run.controller.currentPeerModel(SESSION), OPUS);
+  const inFlight = await tick();
+  const lossAt = await tick();
+  assert.equal(run.controller.currentPeerModel(SESSION, lossAt), undefined);
+  run.sample(SESSION, inFlight, { model_id: OPUS });
+  assert.equal(run.controller.currentPeerModel(SESSION, lossAt), undefined);
+  run.sample(SESSION, await tick(), { model_id: SONNET_1M });
+  assert.equal(run.controller.currentPeerModel(SESSION, lossAt), SONNET_1M);
+});
+
 test("a changed transcript under the same session id requires a fresh model sample", async () => {
   const run = await createRun();
   run.controller.observeOwnedStartup();

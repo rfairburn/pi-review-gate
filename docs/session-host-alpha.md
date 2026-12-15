@@ -1447,6 +1447,9 @@ Read the [relay trust boundary](security-model.md#session-messaging) before enab
    Expect `null` without current evidence, including Claude launches without
    the managed status line and Codex selections without a confirmed model.
    The host never fills gaps from launch defaults or previous turns.
+   If the broker drops an authenticated Claude sample at capacity, the
+   model stays unknown until a newer sample arrives. Changes that never
+   reach the host can only appear on the next provider update.
    Model changes leave the address and delivery permissions unchanged.
 
 2. Call `SessionSend` with the two exact IDs and one message. For example,

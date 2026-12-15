@@ -695,7 +695,9 @@ unknown outcome stays so. See
 **Allow inter-session communication** defaults to Off. It applies to all eligible
 independent sessions on the host. Enabling it shares host and session names,
 workspace paths, harness and available model and activity metadata with authorized
-peers. An unnamed Pi session uses a shortened first message as its title.
+peers. Native model IDs are shared as reported and may include cloud account
+or deployment identifiers, for example in a Bedrock inference profile ARN.
+An unnamed Pi session uses a shortened first message as its title.
 Discovery and sender labels can expose up to 35 columns of that message
 to authorized peers and relays. Rename the session to replace this preview.
 Discovery excludes transcripts, tool arguments and private provider

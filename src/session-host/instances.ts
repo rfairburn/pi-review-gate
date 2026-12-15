@@ -1826,7 +1826,7 @@ export interface NativeStatusObserver {
 	/** Display-only Claude metadata using this observer's independently proved root. */
 	acceptClaudeStatusLine?(observation: ClaudeStatusLineObservation): void;
 	/** Current Claude statusLine model for this exact proved provider visit. */
-	currentPeerModel?(conversationId: string): string | undefined;
+	currentPeerModel?(conversationId: string, lossAt?: number): string | undefined;
 	/**
 	 * Optional: retire THIS observer's own internal callbacks and generations. It is
 	 * called before {@linkcode NativeStatusObserver.dispose} when present. The
@@ -8360,7 +8360,7 @@ export class InstanceManager {
 			return createNativeSessionPeerTarget({
 				conversationId: providerId, harness: "claude", readSender, current: claudeCurrent, humanInput,
 				transcriptKey: transcript?.key,
-				readModel: () => run.observer?.currentPeerModel?.(providerId),
+				readModel: () => run.observer?.currentPeerModel?.(providerId, run.registration?.statusLineLossAt),
 			});
 		}
 		// Codex: the owned callback sender's own currentness already fences the

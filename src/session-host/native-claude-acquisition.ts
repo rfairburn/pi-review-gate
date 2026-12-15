@@ -2085,9 +2085,9 @@ export class NativeClaudeAcquisitionController {
    * disposal has intervened. Otherwise `undefined`. Read-only: it reports
    * nothing and changes no state.
    */
-  currentPeerModel(conversationId: string): string | undefined {
+  currentPeerModel(conversationId: string, lossAt = -1): string | undefined {
     const model = this.#statusLineModel;
-    if (this.#disposed || model === undefined || this.#onStatusLineTitle === undefined
+    if (this.#disposed || model === undefined || model.at <= lossAt || this.#onStatusLineTitle === undefined
       || typeof conversationId !== "string" || conversationId !== model.conversationId
       || this.#identitySuspended || this.#conversationEnded || conversationId !== this.#sessionId
       || conversationId !== this.#boundIdentity || conversationId !== this.#reportedIdentity) return undefined;

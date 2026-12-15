@@ -708,11 +708,19 @@ workerResources: { "default": { selection: { source: "external", id: "predispatc
   routes: { execute: [{ resourceId: "default" }], research: [] },
       },
     });
+    // The fixture must stay queued until detach: a dispatched original run
+    // can hold the fixture root open and make teardown fail.
+    config.execution!.maxWorkers = 0;
     const original = new BackgroundExecutionController({ pi: {}, config, state: createState(), cwd: () => root });
     const started = await original.start([{ title: "pre-dispatch continuation", instructions: "original work", acceptanceCriteria: ["done"] }]);
     executionRoot = started.root;
     const associations = original.associations();
+    assert.equal(original.inspect(started.executionId).tasks[0]!.state, "queued", "the fixture task is really queued before detach");
+    assert.equal((original as unknown as { runtimes: Map<string, unknown> }).runtimes.size, 0, "no original runtime is registered before detach");
     await original.detach();
+
+    // The restored controller is fully enabled from construction onward.
+    config.execution!.maxWorkers = 1;
 
     // A task already queued by the prior run that names a durable recovery
     // bundle with no wave ownership anchor. Its pending instruction stays for
@@ -746,7 +754,6 @@ workerResources: { "default": { selection: { source: "external", id: "predispatc
 
     // The dispatcher is fully enabled: an unverified task must not be picked up,
     // must register no runtime, and must never launch its executor.
-    config.execution!.maxWorkers = 1;
     await internals.pump();
     await waitFor(() => true);
     assert.equal(internals.runtimes.size, 0, "no continuation runtime is registered");

@@ -1188,6 +1188,42 @@ jobs:
           --test-name-pattern="native Windows wave"
           --test-name-pattern="^wave-landing execute \u2014 parent directory creation and rollback$"
           dist-test/tests/wave-landing.test.js
+      # #833: the absolute/existing/canonical workspace case reaches its
+      # linked workspace through a directory alias planted with the shared
+      # directory-link helper — here a real Windows directory junction,
+      # because unprivileged directory symlink creation reproducibly fails
+      # EPERM — verified through lstat and exact realpath, so the linked
+      # workspace canonicalization, the explicit configured-command launch,
+      # and the exact missing-executable refusals run natively. The
+      # configured-command row supplies the host file in the POSIX spelling
+      # the simulated linux launch reads as an explicit path (identity on a
+      # POSIX host), and the asserted descriptor file stays the exact native
+      # realpath. Exactly this title is declared for this file in
+      # .github/windows-test-coverage.json; the rest of the file stays in
+      # the Linux full suite.
+      - name: Windows canonical workspace directory-alias launch (Node 24)
+        timeout-minutes: 3
+        run: >-
+          node --test
+          --test-name-pattern="^the workspace is absolute, existing, and canonical; a missing executable refuses with no substitution$"
+          dist-test/tests/session-host-native-cli-launch.test.js
+      # #833: the absolute-source-path alias regression reaches its
+      # disposable Git source through a workspace alias planted with the
+      # shared directory-link helper — a real Windows directory junction
+      # here, where unprivileged directory symlink creation reproducibly
+      # fails EPERM — so the absolute alias rewrite, the guarded landing
+      # into the real source, and the byte-exact unchanged source HEAD and
+      # index comparisons run natively. The disposable source repo pins
+      # core.autocrlf false immediately after init so the exact LF
+      # comparisons hold on the runner. Exactly this title is declared for
+      # this file in .github/windows-test-coverage.json; the rest of the
+      # file stays in the Linux full suite.
+      - name: Windows wave absolute source-path alias rewrite regression (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^regression: absolute source path aliases are rewritten to worker paths$"
+          dist-test/tests/wave-no-changes-regression.test.js
       # #971: a Pi RPC correction turn whose replacement settlement races the
       # adapter's own get_state probe. These are real-process adapter cases (the
       # fake Pi child runs through the host Node executable), so they run on the

@@ -243,7 +243,7 @@ function drawnCardTitles(harness: Harness): string[] {
   for (let row = 0; row < rows.length; row += 1) {
     const title = rows[row].trimEnd();
     if (!/^Session \d+$/u.test(title)) continue;
-    assert.match(rows[row + 1]?.trimEnd() ?? "", /^(?:> |  )agent /u, `"${title}" is drawn with its status row`);
+    assert.match(rows[row + 1]?.trimEnd() ?? "", /^(?:> |  )Pi /u, `"${title}" is drawn with its status row`);
     assertDrawnCountRow(harness, rows[row + 2] ?? "", rawRows[row + 2] ?? "", title);
     for (const activityRow of [rows[row + 3] ?? "", rows[row + 4] ?? ""]) {
       assert.ok(activityRow.trimEnd() === "" || /^ {4}/u.test(activityRow.trimEnd()),
@@ -268,7 +268,7 @@ function highlightedEntry(harness: Harness): string | undefined {
   const row = rows.findIndex((line) => line.startsWith("> "));
   if (row < 0) return undefined;
   const text = rows[row].slice(2).trimEnd();
-  return /^agent /u.test(text) ? rows[row - 1]?.trimEnd() : text;
+  return /^Pi /u.test(text) ? rows[row - 1]?.trimEnd() : text;
 }
 
 /** Absolute frame row of a drawn roster entry whose text contains `text`, or -1. */
@@ -842,7 +842,7 @@ test("a keyboard move step re-follows its source after a wheel scroll moved it o
   const markedRows = rosterRows(harness);
   const markedRow = markedRows.findIndex((line) => line.startsWith(">>"));
   assertDrawnCountRow(harness, markedRows[markedRow + 1] ?? "", rawRosterRows(harness)[markedRow + 1] ?? "", "Session 1");
-  assert.ok(markedRows.some((line) => /^(?:\^ |v )agent /u.test(line)),
+  assert.ok(markedRows.some((line) => /^(?:\^ |v )Pi /u.test(line)),
     "the destination card and its insertion marker came back with it");
   assert.equal(harness.sidebar?.selectedId, selected, "the wheel and the step moved no highlight");
   assert.deepEqual(harness.sidebar?.activeMainOwnerKey, owner, "neither gesture changed Main's content owner");

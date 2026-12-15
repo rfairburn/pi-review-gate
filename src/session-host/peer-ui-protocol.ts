@@ -109,6 +109,14 @@ export interface PeerUiHost {
 		 * an older coordinator's DTO stays representable.
 		 */
 		readonly hostRunId?: string | null;
+		/**
+		 * Whether the channel these rows were observed on negotiated typed backend
+		 * identity. `false` means a row without a `backend` has an UNKNOWN harness;
+		 * otherwise (absent included, for an older coordinator) such a row is Pi. A
+		 * stale roster keeps the value it was observed with. This is a display fact
+		 * only: it grants nothing and authorizes nothing.
+		 */
+		readonly backendReported?: boolean;
 	};
 	/**
 	 * Optional Saved-history capability and live owner delete-exposure description.

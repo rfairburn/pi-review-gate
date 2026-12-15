@@ -40,8 +40,9 @@ class NativeScreensComponentTest {
         val fixture = NativeUiFixture(NativeUiFixtures.sessions(proofA = proof))
         compose.setContent { fixture.Content() }
         compose.onNodeWithText("Conversation A").assertIsDisplayed()
-        compose.onAllNodesWithText("Agent state unknown").onFirst().assertIsDisplayed()
-        compose.onAllNodesWithText("Agent idle").assertCountEquals(0)
+        compose.onAllNodesWithText("Pi state unknown").onFirst().assertIsDisplayed()
+        compose.onAllNodesWithText("Pi idle").assertCountEquals(0)
+        compose.onAllNodesWithText("Agent", substring = true).assertCountEquals(0)
         captureSyntheticScreen("sessions")
 
         compose.onAllNodesWithText("Actions").onFirst().performClick()

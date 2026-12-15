@@ -155,12 +155,12 @@ test("a declared-unreportable category renders N/A while an observed zero render
   assert.ok(na.includes("input N/A"), na);
   assert.ok(na.includes("bg tasks N/A | shells N/A"), na);
   assert.ok(!na.includes("bg tasks 0"), na);
-  assert.ok(!na.includes("agent idle"), "nothing observed is never rendered as rest");
+  assert.ok(!na.includes("Claude idle"), "nothing observed is never rendered as rest");
   assert.ok(!na.includes("shells unknown"), "a positive declaration replaces the unknown wording");
 
   // Observed zeros: the ordinary numbers, painted through the same banding.
   const zeros = cardLines(texts, "Codex").join("\n");
-  assert.ok(zeros.includes("agent idle | input none"), zeros);
+  assert.ok(zeros.includes("Codex idle | input none"), zeros);
   assert.ok(zeros.includes("bg tasks 0 | shells 0"), zeros);
 
   // One unreportable category and one observed count, side by side.
@@ -184,7 +184,7 @@ test("an observer failure after good values renders unknown, never a stale Ready
     }),
   ]);
   const card = cardLines(rosterLines(harness), "After failure").join("\n");
-  assert.ok(card.includes("agent unknown | input N/A"), card);
+  assert.ok(card.includes("Claude unknown | input N/A"), card);
   assert.ok(card.includes("bg tasks unknown | shells N/A"), card);
   assert.ok(!card.includes("idle"), card);
   // A supported category is never re-labelled N/A because its value went missing.
@@ -213,11 +213,11 @@ test("a positively observed foreground turn end displays without inventing backg
   ]);
   const texts = rosterLines(harness);
   const ready = cardLines(texts, "Ready native").join("\n");
-  assert.ok(ready.includes("agent idle"), ready);
+  assert.ok(ready.includes("Claude idle"), ready);
   assert.ok(ready.includes("Ready"), "the observed activity line is the Ready statement");
   assert.ok(ready.includes("bg tasks N/A | shells N/A"), ready);
   const working = cardLines(texts, "Working native").join("\n");
-  assert.ok(working.includes("agent running"), working);
+  assert.ok(working.includes("Codex running"), working);
   assert.ok(working.includes("bash · npm test"), working);
 });
 
@@ -281,16 +281,16 @@ test("a known idle native foreground keeps Ready beside genuine background count
   ]);
   const texts = rosterLines(harness, 48, 40);
   const known = cardLines(texts, "Claude bg").join("\n");
-  assert.ok(known.includes("agent idle | input none"), known);
+  assert.ok(known.includes("Claude idle | input none"), known);
   assert.ok(known.includes("bg tasks 1 | shells 1"), `the observed counts stay truthful:\n${known}`);
   assert.ok(known.includes("Ready"), `the existing activity line is the Ready statement:\n${known}`);
   const lost = cardLines(texts, "Claude lost").join("\n");
-  assert.ok(lost.includes("agent idle | input none"), lost);
+  assert.ok(lost.includes("Claude idle | input none"), lost);
   assert.ok(lost.includes("bg tasks unknown | shells unknown"),
     `a lost count source keeps both unknown cells and is never zeroed:\n${lost}`);
   assert.ok(lost.includes("Ready"), lost);
   const codex = cardLines(texts, "Codex idle").join("\n");
-  assert.ok(codex.includes("agent idle | input N/A"), codex);
+  assert.ok(codex.includes("Codex idle | input N/A"), codex);
   assert.ok(codex.includes("bg tasks N/A | shells N/A"), codex);
   assert.ok(codex.includes("Ready"), codex);
 });
@@ -372,30 +372,30 @@ test("genuine busy, pending input, and unknown foreground facts are never promot
   ]);
   const texts = rosterLines(harness, 48, 52);
   const busy = cardLines(texts, "Native busy").join("\n");
-  assert.ok(busy.includes("agent running | input none"), busy);
-  assert.ok(!busy.includes("agent idle"), busy);
+  assert.ok(busy.includes("Claude running | input none"), busy);
+  assert.ok(!busy.includes("Claude idle"), busy);
   const pending = cardLines(texts, "Native pending").join("\n");
-  assert.ok(pending.includes("agent waiting | input pending"), pending);
-  assert.ok(!pending.includes("agent idle"), pending);
+  assert.ok(pending.includes("Claude waiting | input pending"), pending);
+  assert.ok(!pending.includes("Claude idle"), pending);
   // Unknown foreground facts are never promoted to Ready, and their existing
   // count-based reading is untouched.
   const unknownBusy = cardLines(texts, "Unknown busy").join("\n");
-  assert.ok(unknownBusy.includes("agent running | input none"), unknownBusy);
-  assert.ok(!unknownBusy.includes("agent idle"), unknownBusy);
+  assert.ok(unknownBusy.includes("Claude running | input none"), unknownBusy);
+  assert.ok(!unknownBusy.includes("Claude idle"), unknownBusy);
   assert.ok(unknownBusy.includes("bg tasks 1 | shells 1"),
     "a background count keeps its existing display reading here");
   const unknownBusyZero = cardLines(texts, "Unknown busy zero").join("\n");
-  assert.ok(unknownBusyZero.includes("agent unknown | input none"), unknownBusyZero);
-  assert.ok(!unknownBusyZero.includes("agent idle"), unknownBusyZero);
+  assert.ok(unknownBusyZero.includes("Claude unknown | input none"), unknownBusyZero);
+  assert.ok(!unknownBusyZero.includes("Claude idle"), unknownBusyZero);
   const unknownInput = cardLines(texts, "Unknown input").join("\n");
-  assert.ok(unknownInput.includes("agent running | input unknown"), unknownInput);
-  assert.ok(!unknownInput.includes("agent idle"), unknownInput);
+  assert.ok(unknownInput.includes("Claude running | input unknown"), unknownInput);
+  assert.ok(!unknownInput.includes("Claude idle"), unknownInput);
   const unknownInputZero = cardLines(texts, "Unknown input zero").join("\n");
-  assert.ok(unknownInputZero.includes("agent unknown | input unknown"), unknownInputZero);
-  assert.ok(!unknownInputZero.includes("agent idle"), unknownInputZero);
+  assert.ok(unknownInputZero.includes("Claude unknown | input unknown"), unknownInputZero);
+  assert.ok(!unknownInputZero.includes("Claude idle"), unknownInputZero);
   const codexUnknown = cardLines(texts, "Codex unknown").join("\n");
-  assert.ok(codexUnknown.includes("agent unknown | input N/A"), codexUnknown);
-  assert.ok(!codexUnknown.includes("agent idle"), codexUnknown);
+  assert.ok(codexUnknown.includes("Codex unknown | input N/A"), codexUnknown);
+  assert.ok(!codexUnknown.includes("Codex idle"), codexUnknown);
 });
 
 test("the same row's recovered facts re-render in place, with distinct count namespaces and an independent surface", () => {
@@ -430,17 +430,17 @@ test("the same row's recovered facts re-render in place, with distinct count nam
     assert.equal(harness.controller.focus, focus, "an update never moves focus");
     const texts = rosterLines(harness, 48, 40);
     const sibling = cardLines(texts, "Surface open").join("\n");
-    assert.ok(sibling.includes("agent waiting | input pending"), `the open surface stays independent:\n${sibling}`);
+    assert.ok(sibling.includes("Claude waiting | input pending"), `the open surface stays independent:\n${sibling}`);
     return { card: cardLines(texts, "Recovered").join("\n"), sibling };
   };
 
   // Positively running with input clear.
   const running = step({ busy: true, pendingInput: false, activeTasks: 0, activeShells: 0 });
-  assert.ok(running.card.includes("agent running | input none"), running.card);
+  assert.ok(running.card.includes("Claude running | input none"), running.card);
 
   // Input locally unknown while the foreground is known idle: never rest.
   const unknown = step({ busy: false, pendingInput: null, activeTasks: null, activeShells: null });
-  assert.ok(unknown.card.includes("agent unknown | input unknown"), unknown.card);
+  assert.ok(unknown.card.includes("Claude unknown | input unknown"), unknown.card);
   assert.ok(!unknown.card.includes("idle"), unknown.card);
   assert.ok(unknown.card.includes("bg tasks unknown | shells unknown"), unknown.card);
 
@@ -456,7 +456,7 @@ test("the same row's recovered facts re-render in place, with distinct count nam
     backgroundTasks: 0,
     backgroundShells: 0,
   });
-  assert.ok(rest.card.includes("agent idle | input none"), rest.card);
+  assert.ok(rest.card.includes("Claude idle | input none"), rest.card);
   assert.ok(rest.card.includes("bg tasks unknown | shells 2"), rest.card);
   assert.ok(!rest.card.includes("bg tasks 0"), `an ownership zero is never the displayed task count:\n${rest.card}`);
 
@@ -470,7 +470,7 @@ test("the same row's recovered facts re-render in place, with distinct count nam
     backgroundTasks: 0,
     backgroundShells: 0,
   });
-  assert.ok(fresh.card.includes("agent idle | input none"), fresh.card);
+  assert.ok(fresh.card.includes("Claude idle | input none"), fresh.card);
   assert.ok(fresh.card.includes("bg tasks 1 | shells 2"), fresh.card);
 });
 
@@ -489,11 +489,11 @@ test("Pi's nonzero and unknown count readings are unchanged and a native rest li
   ]);
   const texts = rosterLines(piHarness, 44, 30);
   const bg = cardLines(texts, "Pi bg").join("\n");
-  assert.ok(bg.includes("agent running | input none"),
+  assert.ok(bg.includes("Pi running | input none"),
     `a Pi row keeps its unchanged nonzero-count reading:\n${bg}`);
   assert.ok(bg.includes("bg tasks 1 | shells 1"), bg);
   const lost = cardLines(texts, "Pi lost").join("\n");
-  assert.ok(lost.includes("agent unknown | input none"),
+  assert.ok(lost.includes("Pi unknown | input none"),
     `a Pi row's lost count source still blocks rest:\n${lost}`);
   assert.ok(lost.includes("bg tasks unknown | shells unknown"), lost);
 
@@ -543,13 +543,13 @@ test("a Pi row and a row with no declaration render exactly as before", () => {
   ]);
   const texts = rosterLines(harness);
   const idle = cardLines(texts, "Pi idle").join("\n");
-  assert.ok(idle.includes("agent idle | input none"), idle);
+  assert.ok(idle.includes("Pi idle | input none"), idle);
   assert.ok(idle.includes("bg tasks 0 | shells 0"), idle);
   const unknown = cardLines(texts, "Pi unknown").join("\n");
-  assert.ok(unknown.includes("agent unknown | input unknown"), unknown);
+  assert.ok(unknown.includes("Pi unknown | input unknown"), unknown);
   assert.ok(unknown.includes("bg tasks unknown | shells unknown"), unknown);
   const undeclared = cardLines(texts, "Undeclared native").join("\n");
-  assert.ok(undeclared.includes("agent unknown | input unknown"), undeclared);
+  assert.ok(undeclared.includes("Claude unknown | input unknown"), undeclared);
   assert.ok(undeclared.includes("bg tasks unknown | shells unknown"), undeclared);
   assert.ok(!texts.join("\n").includes("N/A"), "no row gains a not-applicable claim on its own");
 });
@@ -667,13 +667,13 @@ test("a paired-owner row renders the same N/A, zero, and unknown facts as a loca
   ]);
   const texts = rosterLines(harness, 44, 40);
   const na = cardLines(texts, "owner native").join("\n");
-  assert.ok(na.includes("agent idle | input N/A"), na);
+  assert.ok(na.includes("Pi idle | input N/A"), na);
   assert.ok(na.includes("bg tasks N/A | shells N/A"), na);
   const zeros = cardLines(texts, "owner zeros").join("\n");
-  assert.ok(zeros.includes("agent idle | input none"), zeros);
+  assert.ok(zeros.includes("Pi idle | input none"), zeros);
   assert.ok(zeros.includes("bg tasks 0 | shells 0"), zeros);
   const legacy = cardLines(texts, "owner legacy").join("\n");
-  assert.ok(legacy.includes("agent unknown | input unknown"), legacy);
+  assert.ok(legacy.includes("Pi unknown | input unknown"), legacy);
   assert.ok(legacy.includes("bg tasks unknown | shells unknown"), legacy);
 });
 
@@ -700,6 +700,6 @@ test("the Network pane's plain activity summary uses the same applicability word
   const summary = lines.filter((line) => line.includes("plain summary")).join("\n");
   // The observed shell is a background DISPLAY fact: the foreground is at rest,
   // and the unreportable categories say so in the same plain line.
-  assert.ok(summary.includes("agent idle | input N/A"), summary);
+  assert.ok(summary.includes("Pi idle | input N/A"), summary);
   assert.ok(summary.includes("bg tasks N/A | shells 1"), summary);
 });

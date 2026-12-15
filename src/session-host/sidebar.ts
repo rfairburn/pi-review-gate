@@ -431,6 +431,12 @@ export interface SidebarRemoteEntry {
    * only: never identity, a route choice, or authority.
    */
   readonly relayLabel?: string;
+  /**
+   * Copied from `PeerUiHost.roster.backendReported`, only when `false`: a row
+   * without a `backend` then has an unknown harness instead of being Pi. Display
+   * only: never identity or authority.
+   */
+  readonly backendReported?: boolean;
 }
 
 /**
@@ -2298,6 +2304,7 @@ type PeerPaneRow =
       readonly rosterState: "current" | "stale";
       readonly row: PeerRosterRow;
       readonly relayLabel?: string;
+      readonly backendReported?: boolean;
     };
 
 /**
@@ -3623,23 +3630,50 @@ interface SessionStatusFacts {
    * activity summary — and keeps the existing status classification unchanged.
    */
   readonly restoreWaiting?: true;
-  /** The row's own backend, for the waiting rule's fail-closed guard. */
+  /**
+   * The row's own typed backend, for the harness label and the waiting rule's
+   * fail-closed guard. Absence means Pi unless `backendReported` is `false`.
+   */
   readonly backend?: SessionBackend;
+  /** `false` only for a remote row whose channel could not report a backend. */
+  readonly backendReported?: boolean;
   /** True only while the host still owns the instance's native process handle. */
   readonly hasLiveProcess?: boolean;
 }
 
 /**
  * One independently paintable part of the truthful status row. `label` is the
- * neutral wording the palette never paints (`agent ` or `input `), `value` is
- * the status word a role MAY paint, and `role` chooses that foreground (`null`
- * keeps the value on the neutral canvas too). `label + value` is the exact
- * existing plaintext.
+ * wording before the state: the row's harness name, whose `labelRole` paints it,
+ * or a neutral word the palette never paints (`input `, and `agent ` when the
+ * harness was not reported). `value` is the status word a role MAY paint, and
+ * `role` chooses that foreground (`null` keeps the value on the neutral canvas
+ * too). `label + value` is the exact plaintext.
  */
 interface CardStatusSegment {
   readonly label: string;
+  readonly labelRole?: SidebarThemeRole;
   readonly value: string;
   readonly role: SidebarThemeRole | null;
+}
+
+/** The generic label of a row whose harness was never reported. */
+const GENERIC_AGENT_LABEL = "agent ";
+
+const HARNESS_LABEL_ROLES: Readonly<Record<SessionBackend, SidebarThemeRole>> = Object.freeze({
+  pi: "harnessPi",
+  codex: "harnessCodex",
+  claude: "harnessClaude",
+});
+
+/**
+ * #1132: the live row's agent label is its harness name, from the typed backend
+ * only. Absence means Pi, except on a remote row whose channel could not report
+ * a backend: that harness is unknown, so the label stays generic and unpainted.
+ */
+function harnessLabel(item: SessionStatusFacts): Pick<CardStatusSegment, "label" | "labelRole"> {
+  if (item.backend === undefined && item.backendReported === false) return { label: GENERIC_AGENT_LABEL };
+  const backend = item.backend ?? "pi";
+  return { label: `${sessionBackendDisplayLabel(backend)} `, labelRole: HARNESS_LABEL_ROLES[backend] };
 }
 
 /**
@@ -3719,9 +3753,9 @@ function foregroundAtRest(item: SessionStatusFacts): boolean {
 /**
  * The status row's exact text and semantic roles. Classification stays here and
  * nowhere else: the agent/lifecycle part and the input part are produced
- * independently, so `agent running | input pending` can color both facts
- * without either one overriding the other. The words are unchanged, and the
- * label words never take a status colour: only the observed VALUE is painted.
+ * independently, so `Pi running | input pending` can color both facts
+ * without either one overriding the other. A label word never takes a status
+ * colour: only the observed VALUE does, and the harness name has its own role.
  *
  * A category the row's observer declared unreportable renders the shared
  * not-applicable word on the neutral canvas instead of a status word: it is a
@@ -3741,19 +3775,21 @@ function cardStatusSegments(item: SessionStatusFacts): CardStatusSegment[] {
     case "starting":
       parts.push({ label: "", value: "starting", role: "statusStarting" });
       break;
-    case "alive":
+    case "alive": {
+      const harness = harnessLabel(item);
       parts.push(
         isNativeCategoryUnsupported(item.statusSupport, "agent")
-          ? { label: "agent ", value: NATIVE_STATUS_NOT_APPLICABLE_TEXT, role: null }
+          ? { ...harness, value: NATIVE_STATUS_NOT_APPLICABLE_TEXT, role: null }
           : foregroundRunning(item)
-            ? { label: "agent ", value: "running", role: "statusRunning" }
+            ? { ...harness, value: "running", role: "statusRunning" }
             : item.pendingInput === true || item.inputSurface === true
-              ? { label: "agent ", value: "waiting", role: "statusWaiting" }
+              ? { ...harness, value: "waiting", role: "statusWaiting" }
               : foregroundAtRest(item)
-                ? { label: "agent ", value: "idle", role: "statusIdle" }
-                : { label: "agent ", value: "unknown", role: "statusUnknown" },
+                ? { ...harness, value: "idle", role: "statusIdle" }
+                : { ...harness, value: "unknown", role: "statusUnknown" },
       );
       break;
+    }
     case "exited":
       parts.push(
         typeof item.exitCode === "number"
@@ -3826,7 +3862,7 @@ function countEmphasisRole(count: number): SidebarThemeRole {
  * The count row's exact text and semantic roles, classified once for every
  * renderer. A missing/invalid count stays `unknown` in its existing exact
  * plaintext and takes the shared dim `statusUnknown` role, the same one
- * `agent unknown` and `input unknown` use; only an OBSERVED NUMBER takes an
+ * an unknown agent state and `input unknown` use; only an OBSERVED NUMBER takes an
  * activity band, and each of the two counts is banded independently. A category
  * the row's observer declared unreportable renders the shared not-applicable word
  * instead, also ordinary pane text and never a zero. Both labeled cells are always
@@ -3903,7 +3939,10 @@ function copyStatusSupportFields(value: unknown): { statusSupport?: NativeStatus
  * lifecycle/input/activity/unknown facts, no fabricated `SidebarItem` fields
  * (no agent dir, current file, ownership, or exit authority).
  */
-function remoteSessionStatusFacts(row: SidebarRemoteRosterRow): SessionStatusFacts {
+function remoteSessionStatusFacts(
+  row: SidebarRemoteRosterRow,
+  backendReported: boolean | undefined,
+): SessionStatusFacts {
   return {
     lifecycle: row.lifecycle,
     busy: row.busy,
@@ -3914,6 +3953,8 @@ function remoteSessionStatusFacts(row: SidebarRemoteRosterRow): SessionStatusFac
     // The owner's own declaration, carried unchanged when the owner sent one.
     ...(row.statusSupport === undefined ? {} : { statusSupport: row.statusSupport }),
     ...(row.exitCode === undefined ? {} : { exitCode: row.exitCode }),
+    ...(row.backend === undefined ? {} : { backend: row.backend }),
+    ...(backendReported === undefined ? {} : { backendReported }),
   };
 }
 
@@ -4366,6 +4407,7 @@ function copyPeerHost(value: unknown): SidebarPeerHost | null {
   const renameSupported = displayBoolean(source.renameSupported);
   const rosterValue = displayObject(source.roster);
   const rosterState = displayText(rosterValue?.state);
+  const backendReported = displayBoolean(rosterValue?.backendReported);
   const rowsValue = rosterValue?.rows;
   const rosterRun = displayOptionalText(rosterValue?.hostRunId);
   // Optional Saved description: kept only when both facts are well formed. A
@@ -4441,6 +4483,8 @@ function copyPeerHost(value: unknown): SidebarPeerHost | null {
       rows,
       // Preserved only when the coordinator actually reports a nonempty run id.
       ...(typeof rosterRun === "string" && rosterRun.length > 0 ? { hostRunId: rosterRun } : {}),
+      // Display only; absent or malformed stays absent, which means reported.
+      ...(backendReported === undefined ? {} : { backendReported }),
     },
     ...(saved === undefined ? {} : { saved }),
     ...(renameSupported === undefined ? {} : { renameSupported }),
@@ -12889,18 +12933,32 @@ export class SidebarController {
   }
 
   /**
-   * The truthful status text with each semantic VALUE painted independently.
-   * The `agent ` / `input ` label words and the separator are emitted with no
+   * The truthful status text with the harness name and each semantic VALUE
+   * painted independently. The `input ` label word, the generic `agent ` label,
+   * the space after a harness name, and the separator are emitted with no
    * generated sequence of their own, so they read in the pane canvas foreground
-   * the row wrapper restores after every generated reset. The plaintext is
-   * exactly `cardStatusText`; only finite palette roles add colour.
+   * the row wrapper restores after every generated reset. Only finite palette
+   * roles add colour.
+   *
+   * The plaintext is `cardStatusText`, with one exception (#1132): when the row,
+   * two-cell marker included, would not fit `cols` and its label is longer than
+   * the generic one, the separator gives up its leading space. A `Claude` row's
+   * text after the label then starts at the same cell as an `agent` row's.
    */
-  private cardStatusRuns(item: SessionStatusFacts): string {
-    return cardStatusSegments(item)
-      .map((segment) => segment.role === null
-        ? `${segment.label}${segment.value}`
-        : `${segment.label}${this.paint(segment.role)}${segment.value}\x1b[0m`)
-      .join(" | ");
+  private cardStatusRuns(item: SessionStatusFacts, cols: number): string {
+    const segments = cardStatusSegments(item);
+    const reclaim = (segments[0]?.label.length ?? 0) > GENERIC_AGENT_LABEL.length
+      && 2 + visibleWidth(cardStatusText(item)) > cols;
+    return segments
+      .map((segment) => {
+        const label = segment.labelRole === undefined
+          ? segment.label
+          : `${this.paint(segment.labelRole)}${segment.label.trimEnd()}\x1b[0m `;
+        return segment.role === null
+          ? `${label}${segment.value}`
+          : `${label}${this.paint(segment.role)}${segment.value}\x1b[0m`;
+      })
+      .join(reclaim ? "| " : " | ");
   }
 
   /**
@@ -16560,6 +16618,7 @@ export class SidebarController {
           rosterState,
           row,
           ...(host.relayLabel === undefined ? {} : { relayLabel: host.relayLabel }),
+          ...(host.roster.backendReported === false ? { backendReported: false } : {}),
         });
       }
     };
@@ -16785,16 +16844,7 @@ export class SidebarController {
         return `! ${sanitizeBounded(row.consent.label, PEER_LABEL_MAX_CODEPOINTS)} — from ${endpoint} — ${this.peerConsentWindowText(row.consent)} (enter to review)`;
       }
       case "remote": {
-        const facts: SessionStatusFacts = {
-          lifecycle: row.row.lifecycle,
-          busy: row.row.busy,
-          pendingInput: row.row.pendingInput,
-          inputSurface: row.row.inputSurface,
-          activeTasks: row.row.activeTasks,
-          activeShells: row.row.activeShells,
-          ...(row.row.statusSupport === undefined ? {} : { statusSupport: row.row.statusSupport }),
-          ...(row.row.exitCode === undefined ? {} : { exitCode: row.row.exitCode }),
-        };
+        const facts = remoteSessionStatusFacts(row.row, row.backendReported);
         const stale = row.rosterState === "stale" ? " [stale]" : "";
         const error = row.row.error === undefined
           ? ""
@@ -18082,6 +18132,7 @@ export class SidebarController {
             rosterState,
             row,
             ...(host.relayLabel === undefined ? {} : { relayLabel: host.relayLabel }),
+            ...(host.roster.backendReported === false ? { backendReported: false } : {}),
           },
         });
       }
@@ -18610,7 +18661,7 @@ export class SidebarController {
       }
       const lines = [
         wrapRow(cardTitle(item), cols, titleSgr),
-        wrapRow(`${insertionMarker ?? marker}${this.cardStatusRuns(item)}`, cols),
+        wrapRow(`${insertionMarker ?? marker}${this.cardStatusRuns(item, cols)}`, cols),
       ];
       // #953: the waiting row's fixed explanation is its own row, directly under
       // the status line and drawn collapsed or expanded, so the reason is never
@@ -18704,7 +18755,7 @@ export class SidebarController {
     const marker = moving ? ">>" : selected ? "> " : "  ";
     const insertionMarker = insertion === undefined ? undefined
       : insertion === "before" ? INSERTION_MARKER_BEFORE : INSERTION_MARKER_AFTER;
-    const facts = remoteSessionStatusFacts(remote.row);
+    const facts = remoteSessionStatusFacts(remote.row, remote.backendReported);
     // Same owner/navigation split as local cards, with the same precedence: the
     // navigation highlight wins while it sits on the owner card under sidebar
     // focus, and the actual remote content owner reclaims its brighter owner
@@ -18742,7 +18793,7 @@ export class SidebarController {
     const lines = [
       wrapRow(cardTitle(remote.row), cols, titleSgr),
       wrapRow(`${prefix}${relayMarker}${paintedHostLabel}${relayFits ? via : ""}`, cols),
-      wrapRow(`${insertionMarker ?? marker}${this.cardStatusRuns(facts)}`, cols),
+      wrapRow(`${insertionMarker ?? marker}${this.cardStatusRuns(facts, cols)}`, cols),
       wrapRow(this.cardBackgroundLine(facts, cols), cols),
     ];
     const callback = this.cardCallbackLine(remote.row.callbackDelivery, cols);

@@ -1820,12 +1820,15 @@ or widening the card, and the honest stale marker leads it so a long label
 cannot hide the observation. Only the host's friendly name is painted, in Pi's
 own cyan variable colour and at the same unbolded weight as before; the
 indentation, the `host` word, and the `[stale]` marker stay in the pane's normal
-text colour. The leading selection marker is omitted in this example:
+text colour. The status line names the row's harness exactly like a local card; it
+says the generic `agent` only when the owner's connection could not report which
+harness its rows use (an older owner, for example), and a row keeps the same label
+after its roster goes stale. The leading selection marker is omitted in this example:
 
 ```
 Build runner
   host studio-mac
-  agent idle | input none
+  Pi idle | input none
   bg tasks 0 | shells 0
     Ready
 ```
@@ -3017,14 +3020,22 @@ retain their last terminal frame until explicitly removed. There is no heartbeat
 timeout that declares a quiet session dead, so a valid idle state may remain for
 hours.
 
+A live card's status line starts with the name of the harness the row runs: `Pi`,
+`Codex`, or `Claude`, as in `Claude running | input none`. The name comes from the row's
+own typed backend, never from its title, model, or activity, and is drawn unbolded in one
+of Pi's own built-in colours: accent violet for Pi, the cyan variable colour for Codex,
+and the orange string colour for Claude. The name adds no row and no width: in a pane too
+narrow for the whole line, a `Claude` row draws its separator as `| ` to take back
+the one cell its name is longer than `agent`.
+
 Agent states have distinct theme colors, and pending input is emphasized independently:
-`agent running | input pending` keeps both distinctions visible. The colors are Pi's own
+`Pi running | input pending` keeps both distinctions visible. The state colors are Pi's own
 built-in foregrounds for the chosen appearance (Pi's success green for a running agent,
 Pi's muted grey for a positively idle one and for an empty `none` input value, Pi's
 warning colour and bold for waiting and pending input, Pi's dim colour for unknown or
-exited), and the `agent`/`input` label words and the separator stay in the pane's normal
-text colour. The words and the observed/unknown classification remain unchanged; color
-never substitutes for status text. The two background
+exited), and the `input` label word, the separator, and a remote row's generic `agent`
+label stay in the pane's normal text colour. The state words and the observed/unknown
+classification remain unchanged; color never substitutes for status text. The two background
 activity numbers are coloured
 independently by how much work each reports (0 muted, 1-2 success, 3-6 warning, 7 or
 more error red, uncapped), while their labels and the separator stay ordinary text

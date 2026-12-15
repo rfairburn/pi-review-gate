@@ -7,6 +7,7 @@ import io.github.rfairburn.pireviewgate.core.client.runtime.*
 import io.github.rfairburn.pireviewgate.core.client.ui.*
 import io.github.rfairburn.pireviewgate.core.client.runtime.TerminalTarget
 import io.github.rfairburn.pireviewgate.core.hosts.*
+import io.github.rfairburn.pireviewgate.core.protocol.native.SessionBackend
 import io.github.rfairburn.pireviewgate.core.protocol.roster.*
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -101,11 +102,15 @@ class ApplicationCompositionContractTest {
         listOf(HostConnectionSnapshot(host, Endpoint("192.0.2.1", 8443), "Owner", HostConnectionPhase.CONNECTED,
             HostConnectionReason.NONE, generation, true, false, false, null)), emptyList(), null)
 
-    private fun roster(generation: Long, projection: RosterProjection): HostRuntimeState {
+    private fun roster(
+        generation: Long,
+        projection: RosterProjection,
+        capabilities: List<String> = listOf(RosterWire.CLOSE_CAPABILITY),
+    ): HostRuntimeState {
         val empty = RosterClientEndpoint(host.value, generation, clock = { 0 }, idFactory = { "id" }).state()
         return HostRuntimeState(host, generation, HostLanePhase.ATTACHED,
             empty.copy(phase = RosterClientPhase.SUBSCRIBED, projection = projection,
-                capabilities = listOf(RosterWire.CLOSE_CAPABILITY)))
+                capabilities = capabilities))
     }
     private fun runtime(vararg hosts: HostRuntimeState) = ClientRuntimeState(hosts.toList(), null, null, null, false,
         VisibilitySnapshot(true, false), null, ContentInputPolicy(true, 0), false, false)
@@ -232,6 +237,41 @@ class ApplicationCompositionContractTest {
         val knownEmpty = projection.hosts(registry(2), runtime(roster(2, complete(emptyList())))).single()
         assertEquals(RosterFreshness.CURRENT, knownEmpty.roster?.freshness)
         assertTrue(knownEmpty.rows.isEmpty())
+    }
+
+    @Test fun harnessIdentityStaysWithTheObservationAcrossStaleAndDisconnect() {
+        val native = listOf(RosterWire.NATIVE_CAPABILITY)
+        val legacy = listOf(RosterWire.CLOSE_CAPABILITY)
+        val rows = listOf(
+            ClientUiFixtures.row("opaque-host", rowId = "absent").metadata,
+            ClientUiFixtures.row("opaque-host", rowId = "claude", backend = SessionBackend.CLAUDE).metadata,
+        )
+        for ((observed, other, absentHarness) in listOf(
+            Triple(native, legacy, SessionBackend.PI),
+            Triple(legacy, native, null),
+        )) {
+            val projection = ClientProjection()
+            fun check(step: String, stale: Boolean, state: List<HostUiState>) {
+                val drawn = state.single().rows
+                assertEquals(listOf(stale, stale), drawn.map { it.stale }, "$observed $step")
+                assertEquals(listOf(absentHarness, SessionBackend.CLAUDE), drawn.map { it.harness }, "$observed $step")
+            }
+            val current = complete(rows)
+            check("current", false, projection.hosts(registry(), runtime(roster(1, current, observed))))
+            check("stale on its channel", true, projection.hosts(registry(), runtime(
+                roster(1, current.copy(state = RosterProjectionState.STALE), observed))))
+            check("no channel", true, projection.hosts(registry(), runtime()))
+            // A replacement that negotiated otherwise has observed nothing yet, so it
+            // cannot relabel the retained rows.
+            check("replacement", true, projection.hosts(registry(2), runtime(
+                roster(2, RosterProjection.EMPTY, other))))
+            // Its own complete observation does.
+            val replaced = projection.hosts(registry(2), runtime(roster(2, current, other))).single().rows
+            assertEquals(
+                listOf(if (absentHarness == null) SessionBackend.PI else null, SessionBackend.CLAUDE),
+                replaced.map { it.harness },
+            )
+        }
     }
 
     @Test fun oldGenerationProjectionCannotBePresentedAsReplacementCurrent() {

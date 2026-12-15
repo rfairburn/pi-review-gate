@@ -76,8 +76,9 @@ export type SidebarThemeRole =
    * semantic roles because one status row can carry two independent facts:
    * an idle agent waiting for input is not the same as a running agent that
    * happens to have no pending input. A role paints only the value word
-   * (`running`, `idle`, `none`, `unknown`); the `agent ` / `input ` label words
-   * and the separator stay on the neutral pane canvas.
+   * (`running`, `idle`, `none`, `unknown`); the harness label has its own roles
+   * below, and the `input ` label word, the generic `agent ` label, and the
+   * separator stay on the neutral pane canvas.
    */
   | "statusStarting"
   | "statusRunning"
@@ -91,6 +92,14 @@ export type SidebarThemeRole =
    * `pending` value word only, never its `input ` label.
    */
   | "inputPending"
+  /**
+   * The harness NAME that labels the agent state on a card's status row (#1132):
+   * `Pi`, `Codex`, or `Claude`, from the row's typed backend only. Identity
+   * colours and nothing else: never bold, and never a state, owner, or action.
+   */
+  | "harnessPi"
+  | "harnessCodex"
+  | "harnessClaude"
   /** Footer hint rows the pane draws for its own keys. */
   | "hint"
   /** A bounded host notice ("! ..."). */
@@ -182,13 +191,14 @@ interface SidebarRoleColour {
 type SidebarRoleOverrides = Readonly<Partial<Record<SidebarThemeRole, SidebarRoleColour>>>;
 
 /**
- * The role map, shared by both appearances. Status VALUES are painted, never
- * the `agent ` / `input ` label words or the separator, which stay on the pane
- * canvas.
+ * The role map, shared by both appearances. On a status row the harness label
+ * takes its unbolded identity colour and each status VALUE its own role; the
+ * `input ` label word, the generic `agent ` label of an unreported harness, and
+ * the separator stay on the pane canvas.
  *
  * A positively idle agent is Pi's muted colour, NOT a variant of the running
- * colour: idle, the ordinary `agent` word on the same row, and a running agent
- * then all read differently (muted, canvas text, and bold success). The plain
+ * colour: idle, the row's ordinary words, and a running agent then all read
+ * differently (muted, canvas text, and bold success). The plain
  * `input none` VALUE shares the idle role, so an empty input reads like an idle
  * agent. Running is Pi's success, and waiting and pending input both carry Pi's
  * warning hue WITH the same bold, so the two independent facts on one status
@@ -211,6 +221,9 @@ const SHARED_ROLE_COLOURS: Readonly<Record<SidebarThemeRole, SidebarRoleColour>>
   statusExited: { token: "dim", bold: false },
   statusError: { token: "error", bold: true },
   inputPending: { token: "warning", bold: true },
+  harnessPi: { token: "accent", bold: false },
+  harnessCodex: { token: "syntaxVariable", bold: false },
+  harnessClaude: { token: "syntaxString", bold: false },
   hint: { token: "muted", bold: false },
   notice: { token: "warning", bold: false },
   error: { token: "error", bold: true },

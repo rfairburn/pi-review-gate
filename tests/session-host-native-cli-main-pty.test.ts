@@ -1599,7 +1599,7 @@ test("real public Main hosts a real Pi row, a synthetic native CLI fixture, and 
   // fixture's own `QUESTION` line above is terminal text this file wrote — it is
   // pane content, never native pending-input metadata, and it leaves the input
   // cell `none` because no provider question was ever observed.
-  assert.equal(claudeCard.status, "agent idle | input none",
+  assert.equal(claudeCard.status, "Claude idle | input none",
     "the claude-backed card draws the host-owned fresh-start baseline — idle with nothing pending — rather than an unknown that only a provider hook could retire");
   assert.equal(claudeCard.background, "bg tasks 0 | shells 0",
     "the same baseline states this freshly launched run's empty background set as observed zeros, never the unknown-count aggregate and never a provider's own job count");
@@ -1639,7 +1639,7 @@ test("real public Main hosts a real Pi row, a synthetic native CLI fixture, and 
   // root was ever bound. The card must therefore state unknown everywhere:
   // never the legacy N/A declaration, never a fabricated Ready, and never a
   // guessed zero.
-  assert.equal(codexCard.status, "agent unknown | input unknown",
+  assert.equal(codexCard.status, "Codex unknown | input unknown",
     "the owned Codex card declares every category supported and stays unknown until its own genuine source binds a root; the old legacy not-applicable input claim is gone");
   assert.equal(codexCard.background, "bg tasks unknown | shells unknown",
     "both background categories are supported-but-unobserved unknowns, never not-applicable and never guessed zeros");

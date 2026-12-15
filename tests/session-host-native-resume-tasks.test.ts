@@ -903,7 +903,7 @@ test("real native Main restores a saved conversation with known-zero current act
     const parsed = parseRosterFrame(text, SIDEBAR_COLUMNS);
     const counts = activityCounts(text, resumedCaption);
     return parsed.complete && parsed.count === 1 && counts !== undefined
-      && /^agent (?:idle|unknown) \|/u.test(counts.status)
+      && /^Pi (?:idle|unknown) \|/u.test(counts.status)
       && frameHeader(text) === resumedCaption;
   }, "automatic Main startup restores the exact saved row and exposes its idle or unknown aggregate activity observation before the first task");
   const beforeCounts = activityCounts(afterDriver.currentText(), resumedCaption);
@@ -988,7 +988,7 @@ test("real native Main restores a saved conversation with known-zero current act
   await afterDriver.waitFrame((text) => {
     const counts = activityCounts(text, resumedCaption);
     return counts !== undefined && (counts.tasks === 1 || counts.tasks === null)
-      && /^agent (?:running|unknown) \|/u.test(counts.status);
+      && /^Pi (?:running|unknown) \|/u.test(counts.status);
   }, "the actual resumed owner exposes a live-task or explicit unknown observation after foreground settlement");
   const liveCounts = activityCounts(afterDriver.currentText(), resumedCaption);
   assert.ok(liveCounts,
@@ -1033,7 +1033,7 @@ test("real native Main restores a saved conversation with known-zero current act
   await afterDriver.waitFrame((text) => {
     const counts = activityCounts(text, resumedCaption);
     return counts !== undefined && (counts.tasks === 0 || counts.tasks === null)
-      && /^agent (?:idle|unknown) \|/u.test(counts.status);
+      && /^Pi (?:idle|unknown) \|/u.test(counts.status);
   }, "the controller settles the released worker and the exact resumed row exposes its settled or unknown activity observation");
   const afterCounts = activityCounts(afterDriver.currentText(), resumedCaption);
   assert.ok(afterCounts,
@@ -1230,14 +1230,14 @@ test("real native Main restores a saved conversation with known-zero current act
     const parsed = parseRosterFrame(text, SIDEBAR_COLUMNS);
     const counts = activityCounts(text, sessionName);
     return parsed.complete && parsed.count === 1 && counts?.tasks === 0
-      && /^agent idle \|/u.test(counts.status)
+      && /^Pi idle \|/u.test(counts.status)
       && frameHeader(text) === sessionName;
   }, "the fresh owning runtime's restored row reports known idle/zero current activity before any input while the stopped group and operation records are held unreadable");
   const preInputCounts = activityCounts(recoveryDriver.currentText(), sessionName);
   assert.ok(preInputCounts);
   assert.equal(preInputCounts!.tasks, 0,
     "the held pure-historical records are not current activity: the fresh runtime reports its own known zero before any input instead of an inherited unknown");
-  assert.match(preInputCounts!.status, /^agent idle \|/u,
+  assert.match(preInputCounts!.status, /^Pi idle \|/u,
     "the fresh runtime observes actual idle readiness rather than replaying its former runtime's busy or unknown state");
   // Both fault-held historical files are still exactly where the owned fixture
   // moved them, byte- and inode-identical, when the current zero is observed.
@@ -1374,7 +1374,7 @@ test("real native Main restores a saved conversation with known-zero current act
     "the recovery worker remains held after its real SubtasksStart dispatch")).ready, true);
   await recoveryDriver.waitFrame((text) => {
     const counts = activityCounts(text, sessionName);
-    return counts?.tasks === 1 && /^agent (?:running|unknown) \|/u.test(counts.status);
+    return counts?.tasks === 1 && /^Pi (?:running|unknown) \|/u.test(counts.status);
   }, "the authenticated current-source census reports one truthful live task while its native worker is held");
   const recoveryLiveCounts = activityCounts(recoveryDriver.currentText(), sessionName);
   assert.ok(recoveryLiveCounts);
@@ -1412,7 +1412,7 @@ test("real native Main restores a saved conversation with known-zero current act
   assert.equal(readFileSync(recoveryProof, "utf8"), "controlled native resume task completed\n");
   await recoveryDriver.waitFrame((text) => {
     const counts = activityCounts(text, sessionName);
-    return counts?.tasks === 0 && /^agent idle \|/u.test(counts.status);
+    return counts?.tasks === 0 && /^Pi idle \|/u.test(counts.status);
   }, "settlement returns activity to zero while the authenticated inactive recoverable root remains in the census");
   const recoverySettledCounts = activityCounts(recoveryDriver.currentText(), sessionName);
   assert.ok(recoverySettledCounts);

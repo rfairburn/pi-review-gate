@@ -2821,32 +2821,32 @@ test("truthful card status: observed/unknown agent and input state below the tit
   // 10 expanded cards (50 rows) + 3 action rows fit at 80x60.
   const texts = rosterView(harness.controller, 80, 60).texts;
   const statusFor = (id: string): string => texts[cardIndex(texts, `label-${id}`) + 1]?.trimEnd() ?? "";
-  assert.equal(statusFor("run"), "  agent running | input none");
+  assert.equal(statusFor("run"), "  Pi running | input none");
   // Idle requires every ACTIVITY-INTENT category and modal input positively
   // known; the conservative ownership channel is not what this line displays.
-  assert.equal(statusFor("idle"), "  agent idle | input none");
-  assert.equal(statusFor("unsure"), "  agent unknown | input none");
-  assert.equal(statusFor("typed"), "  agent waiting | input pending");
-  assert.equal(statusFor("surface"), "  agent waiting | input pending");
-  assert.equal(statusFor("quiet"), "  agent idle | input none");
+  assert.equal(statusFor("idle"), "  Pi idle | input none");
+  assert.equal(statusFor("unsure"), "  Pi unknown | input none");
+  assert.equal(statusFor("typed"), "  Pi waiting | input pending");
+  assert.equal(statusFor("surface"), "  Pi waiting | input pending");
+  assert.equal(statusFor("quiet"), "  Pi idle | input none");
   // Unobserved input (and omitted background counts) is unknown, never idle.
-  assert.equal(statusFor("unobserved"), "  agent unknown | input unknown");
+  assert.equal(statusFor("unobserved"), "  Pi unknown | input unknown");
   // No conflation: exited/error rows never claim agent or input state.
   assert.equal(statusFor("gone"), "  exited (code 3)");
   assert.equal(statusFor("err"), "  error (code 1)");
   assert.equal(statusFor("warm"), "  starting | input none");
 
-  // Agent and input facts stay independently painted, and only the observed
-  // VALUE carries colour: the `agent ` / `input ` label words and the separator
-  // stay on the neutral pane canvas, while the running agent and the muted empty
-  // input keep two different treatments on the SAME row.
+  // Agent and input facts stay independently painted: the harness label takes
+  // its own identity colour and each observed VALUE its status colour, while the
+  // `input ` label word and the separators stay on the neutral pane canvas.
   const dark = sidebarPaletteFor("dark");
   const ground = `\x1b[0m\x1b[${dark.canvas}m`;
   const rawStatusFor = (id: string): string =>
     harness.controller.render(80, 60).lines[cardIndex(texts, `label-${id}`) + 1] ?? "";
   const runStatus = rawStatusFor("run");
-  assert.ok(runStatus.startsWith(`${ground}  agent `),
-    "the marker and the agent label word stay on the neutral pane canvas");
+  const piLabel = `\x1b[${dark.harnessPi}mPi${ground} `;
+  assert.ok(runStatus.startsWith(`${ground}  ${piLabel}`),
+    "the marker stays on the neutral pane canvas and only the harness name is painted");
   assert.ok(runStatus.includes(`\x1b[${dark.statusRunning}mrunning\x1b[0m`),
     "the running status VALUE uses the running status role");
   assert.ok(runStatus.includes(`${ground} | input `)
@@ -2860,12 +2860,12 @@ test("truthful card status: observed/unknown agent and input state below the tit
   assert.ok(typedStatus.indexOf(`\x1b[${dark.statusWaiting}mwaiting`)
     < typedStatus.indexOf(`\x1b[${dark.inputPending}mpending`),
     "both distinctions survive on one exact status row");
-  assert.ok(!typedStatus.includes(`\x1b[${dark.statusWaiting}magent`)
+  assert.ok(!typedStatus.includes(`\x1b[${dark.statusWaiting}mPi`)
     && !typedStatus.includes(`\x1b[${dark.inputPending}minput`),
     "neither label word borrows a status colour");
   const unknownStatus = rawStatusFor("unobserved");
-  assert.ok(unknownStatus.includes(`${ground}  agent `) && unknownStatus.includes(`${ground} | input `),
-    "an unknown row still labels itself in the neutral canvas foreground");
+  assert.ok(unknownStatus.startsWith(`${ground}  ${piLabel}`) && unknownStatus.includes(`${ground} | input `),
+    "an unknown row keeps its harness label and its neutral input label");
   assert.ok(unknownStatus.includes(`\x1b[${dark.statusUnknown}munknown\x1b[0m`),
     "the unknown VALUES keep the muted unknown role");
   // The lifecycle words keep their existing roles: this follow-up repaints only
@@ -2903,7 +2903,7 @@ test("card title line carries only the sanitized canonical title", () => {
   const darkPalette = sidebarPaletteFor("dark");
   const ground = `\x1b[0m\x1b[${darkPalette.canvas}m`;
   assert.ok(lines[1]?.startsWith(`${ground}\x1b[${darkPalette.selected}mCanonical title`), JSON.stringify(lines[1]));
-  assert.equal(texts[2]?.trimEnd(), "> agent running | input pending", "the selection marker lives on the status row");
+  assert.equal(texts[2]?.trimEnd(), "> Pi running | input pending", "the selection marker lives on the status row");
   assert.ok(!texts.join("\n").includes("stale label"));
   // Unselected title: sanitized label only, bold in the palette's muted title
   // colour, no inverse, no marker.
@@ -2912,7 +2912,7 @@ test("card title line carries only the sanitized canonical title", () => {
   assert.equal(texts[plain + 1]?.trimEnd(), "  exited (code 0)");
   assert.ok(texts.every((line) => !line.includes("evil")));
   for (const title of [texts[1], texts[plain]]) {
-    assert.ok(!/>|\[|agent|input|exited|bg tasks|background/.test(title ?? ""), JSON.stringify(title));
+    assert.ok(!/>|\[|agent|Pi |Codex|Claude|input|exited|bg tasks|background/.test(title ?? ""), JSON.stringify(title));
   }
 });
 
@@ -2937,14 +2937,14 @@ test("activity-intent counts are honest: observed integers shown, anything else 
   const texts = rosterView(harness.controller, 40, 40).texts;
   const known = cardIndex(texts, "Known");
   // Observed activity intent keeps the row running, never idle.
-  assert.equal(texts[known + 1]?.trimEnd(), "> agent running | input none");
+  assert.equal(texts[known + 1]?.trimEnd(), "> Pi running | input none");
   assert.equal(texts[known + 2]?.trimEnd(), "  bg tasks 2 | shells 0", "an observed zero is shown as zero");
   assert.equal(texts[known + 3]?.trimEnd(), "    compiling");
   assert.equal(texts[known + 4]?.trimEnd(), "    tests");
   // Retained ownership with zero activity is displayed as an idle row with no
   // background number: the card is activity intent, never a cleanup obligation.
   const settling = cardIndex(texts, "Settling");
-  assert.equal(texts[settling + 1]?.trimEnd(), "  agent idle | input none");
+  assert.equal(texts[settling + 1]?.trimEnd(), "  Pi idle | input none");
   assert.equal(texts[settling + 2]?.trimEnd(), "  bg tasks 0 | shells 0");
   assert.equal(texts[cardIndex(texts, "Mixed") + 2]?.trimEnd(), "  bg tasks unknown | shells 3");
   assert.equal(texts[cardIndex(texts, "Bogus") + 2]?.trimEnd(), "  bg tasks unknown | shells unknown");
@@ -2977,7 +2977,7 @@ test("CJK width cards stay bounded and intact; configured F8 shows in the help",
   harness.controller.select("jp");
   const texts = rosterView(harness.controller, 40, 10).texts;
   assert.equal(texts[1]?.trimEnd(), "セッション");
-  assert.equal(texts[2]?.trimEnd(), "> agent running | input none");
+  assert.equal(texts[2]?.trimEnd(), "> Pi running | input none");
   assert.ok(texts.some((line) => line.includes("F8 toggle")));
 });
 
@@ -2994,16 +2994,16 @@ test("32-column cards bound long titles while the status row stays intact", () =
   const view = rosterView(harness.controller, 32, 40);
   assert.ok(view.texts[1]?.startsWith("AAA"));
   assert.ok(!view.texts[1]?.includes("A".repeat(32)));
-  assert.equal(view.texts[2]?.trimEnd(), "  agent running | input pending");
+  assert.equal(view.texts[2]?.trimEnd(), "  Pi running | input pending");
   assert.ok(view.texts[6]?.startsWith("セ"));
   assert.ok(!view.texts[6]?.includes("セッション".repeat(4)));
-  assert.equal(view.texts[7]?.trimEnd(), "  agent waiting | input pending");
+  assert.equal(view.texts[7]?.trimEnd(), "  Pi waiting | input pending");
   assert.ok(view.texts[11]?.startsWith("EEE"));
   assert.equal(view.texts[12]?.trimEnd(), "  exited (code 3)");
   assert.ok(view.texts[16]?.startsWith("障"));
   assert.equal(view.texts[17]?.trimEnd(), "  error (code 1)");
   for (const titleRow of [1, 6, 11, 16]) {
-    assert.ok(!/agent|input|exited|error|>/.test(view.texts[titleRow] ?? ""), JSON.stringify(view.texts[titleRow]));
+    assert.ok(!/agent|Pi |Codex|Claude|input|exited|error|>/.test(view.texts[titleRow] ?? ""), JSON.stringify(view.texts[titleRow]));
   }
   assert.ok(view.texts.every((line) => visibleWidth(line) <= 32));
   assert.equal(view.lines.length, 40);
@@ -3072,7 +3072,7 @@ test("expanded card activity is generic, sanitized, and bounded to two rows", ()
   harness.send(" ");
   const collapsed = rosterView(harness.controller, 40, 12).texts;
   assert.equal(collapsed[1]?.trimEnd(), "label-a");
-  assert.ok(collapsed[2]?.startsWith("> agent"), JSON.stringify(collapsed));
+  assert.ok(collapsed[2]?.startsWith("> Pi"), JSON.stringify(collapsed));
   assert.equal(collapsed[3]?.trimEnd(), "  bg tasks unknown | shells unknown");
   assert.equal(collapsed[4]?.trimEnd(), "  Saved conversations", "the collapsed card is exactly 3 rows, dropping both activity rows");
 });

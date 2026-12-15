@@ -382,6 +382,31 @@ test("a legacy owner with no native pair is described unsupported and offers no 
 	), { kind: "owner-result", facts: { kind: "started", hostRunId: p.hostRunId, rowId: "pi-row-1" } });
 });
 
+test("the roster says whether its channel could report a backend, and keeps saying it when stale", async (t) => {
+	for (const native of [true, false]) {
+		const p = await pair(t, [rowView("pi-row")], { native });
+		const current = hostOf(p.requester.coordinator.read(), p.hostId);
+		assert.equal(Object.hasOwn(current.roster.rows?.[0] ?? {}, "backend"), false,
+			"the row itself never says which case it is");
+		assert.equal(current.roster.backendReported, native);
+		// Nothing was observed before the connection, so nothing was claimed then.
+		const before = p.requester.log.snapshots.find((snapshot) => snapshot.hosts?.[0]?.roster.state === "never");
+		assert.ok(before);
+		assert.equal(Object.hasOwn(hostOf(before, p.hostId).roster, "backendReported"), false);
+
+		await p.requester.coordinator.perform({ type: "peer-disconnect", hostId: p.hostId });
+		const stale = hostOf(await p.requester.log.waitFor(
+			(snapshot) => hostOf(snapshot, p.hostId).roster.state === "stale",
+			"the disconnected destination's stale observation",
+		), p.hostId);
+		assert.deepEqual(stale.roster, { ...current.roster, state: "stale" });
+		for (const snapshot of p.requester.log.snapshots) {
+			const roster = snapshot.hosts?.[0]?.roster;
+			if (roster !== undefined && roster.rows !== null) assert.equal(roster.backendReported, native);
+		}
+	}
+});
+
 test("a native create invokes the injected provider once with the exact fields and final re-proof", async (t) => {
 	const p = await pair(t, [], { native: true });
 	const before = p.requester.coordinator.read();

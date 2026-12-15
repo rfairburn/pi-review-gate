@@ -2314,7 +2314,7 @@ test("readiness leaf inspection fails closed on missing leaves, symlinks, growth
 test("scenario frame witnesses reject partial and mixed footers", () => {
   const card = [
     "BGT",
-    "> agent idle | input none",
+    "> Pi idle | input none",
     "  bg tasks 0 | shells 0",
     "",
     "",
@@ -2353,7 +2353,7 @@ test("scenario frame witnesses reject partial and mixed footers", () => {
 
 /** Synthetic #697 controls: the exact original assertion message and comparison. */
 const SHELL_SAMPLE_MESSAGE = "the row's known zero shell count is unchanged after the corroborating ShellList";
-const SHELL_SAMPLE_CARD = ["BGT", "> agent idle | input none", "  bg tasks 0 | shells 0", "", ""] as const;
+const SHELL_SAMPLE_CARD = ["BGT", "> Pi idle | input none", "  bg tasks 0 | shells 0", "", ""] as const;
 const SHELL_SAMPLE_ACTIONS = ["  Saved conversations", "  New session", "  Quit host"] as const;
 const SHELL_SAMPLE_FOOTER = ["F8 toggle | enter open | esc hide", "q quit"] as const;
 
@@ -2462,7 +2462,7 @@ test("#697 single-sample shell diagnostics keep the strict assertion and classif
   assert.match(missing, /outcome=missing bgRow=none shells=undefined roster=complete headerValid=true count=1 entryEnd=8 cards=1 titleMatches=0 /u);
 
   // Duplicate title: two complete cards both match the owned label.
-  const duplicateCard = [...SHELL_SAMPLE_CARD, "BGT", "  agent idle | input none", "  bg tasks 0 | shells 0", "", ""];
+  const duplicateCard = [...SHELL_SAMPLE_CARD, "BGT", "  Pi idle | input none", "  bg tasks 0 | shells 0", "", ""];
   const duplicateSample = shellSampleFrame(shellSampleRows(duplicateCard, 2));
   assert.equal(parseRosterFrame(duplicateSample, SIDEBAR_COLUMNS).complete, true, "the duplicate control is a complete two-card roster");
   const duplicate = instrumentedShellFailure(duplicateSample);
@@ -2494,7 +2494,7 @@ test("#697 shell diagnostics stay bounded, private, and never replace the origin
   const privateNative = "PRIVATE-SENTINEL /Users/someone/.secret sess-0123 TOKEN=abc";
   // A complete nonzero roster whose native pane, outer header, activity rows,
   // and footer/notice rows all carry sentinels: only shapes and facts escape.
-  const privateCard = [SHELL_SAMPLE_CARD[0], "> agent idle | input none", "  bg tasks 0 | shells 4",
+  const privateCard = [SHELL_SAMPLE_CARD[0], "> Pi idle | input none", "  bg tasks 0 | shells 4",
     "    PRIVATE-SENTINEL activity", "    sess-0123"];
   const completeRows = shellSampleRows(privateCard, 1, ["PRIVATE-SENTINEL footer /Users/x", "/Users/someone/private"])
     .map((row) => (row === "q quit" ? "q quit PRIVATE-SENTINEL" : row));
@@ -2784,7 +2784,7 @@ test("#697 post-list fence: an incomplete response-bearing repaint recovers to t
 });
 
 test("#697 post-list fence: complete incorrect owned states reach the strict assertion and a later zero cannot cure them", async () => {
-  const duplicateCard = [...SHELL_SAMPLE_CARD, "BGT", "  agent idle | input none", "  bg tasks 0 | shells 0", "", ""];
+  const duplicateCard = [...SHELL_SAMPLE_CARD, "BGT", "  Pi idle | input none", "  bg tasks 0 | shells 0", "", ""];
   const cases: ReadonlyArray<{ name: string; frame: string; outcome: RegExp }> = [
     { name: "nonzero", frame: markedShellFrame(shellSampleRows(withShellRow("  bg tasks 0 | shells 3"))),
       outcome: /^\[#697 single-sample diagnostic\] outcome=nonzero bgRow=none shells=3 roster=complete /u },

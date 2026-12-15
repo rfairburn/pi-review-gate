@@ -211,7 +211,7 @@ function assertFirstLoaded(
   assert.equal(view.pendingInput, false, `${what}: manager row has no pending input`);
   assert.match(plainRow(summary.rendered), new RegExp(`bg tasks ${expected.activeTasks ?? "unknown"} \\| shells 0`, "u"),
     `${what}: rendered row shows the actual activity counts\n${summary.rendered}`);
-  assert.match(plainRow(summary.rendered), expected.activeTasks === 0 ? /agent idle/u : /agent running/u,
+  assert.match(plainRow(summary.rendered), expected.activeTasks === 0 ? /Pi idle/u : /Pi running/u,
     `${what}: rendered row shows the actual agent state\n${summary.rendered}`);
   assert.match(summary.rendered, /Ready/u, `${what}: rendered row shows the real Ready activity\n${summary.rendered}`);
 }
@@ -387,7 +387,7 @@ test("real prompt, shell, task and review work publish actual nonzero then settl
 
   const promptBusy = step("prompt-busy");
   assert.equal(promptBusy.view?.busy, true, "prompt work marks the row busy");
-  assert.match(plainRow(promptBusy.rendered), /agent running/u);
+  assert.match(plainRow(promptBusy.rendered), /Pi running/u);
   assert.equal(promptBusy.view?.activeTasks, 0, "prompt work alone is not background activity");
   const promptSettled = step("prompt-settled");
   assert.equal(promptSettled.view?.busy, false);
@@ -398,7 +398,7 @@ test("real prompt, shell, task and review work publish actual nonzero then settl
     assert.equal(running.view?.activeShells, 1, `shell ${cycle} publishes running intent`);
     assert.equal(running.view?.backgroundShells, 1, `shell ${cycle} is independently owned until its actual exit`);
     assert.match(plainRow(running.rendered), /bg tasks 0 \| shells 1/u, `rendered row shows running shells ${cycle}\n${running.rendered}`);
-    assert.match(plainRow(running.rendered), /agent running/u);
+    assert.match(plainRow(running.rendered), /Pi running/u);
     const settled = step(`shell-${cycle}-settled`);
     assert.equal(settled.view?.activeShells, 0);
     assert.equal(settled.view?.backgroundShells, 0);

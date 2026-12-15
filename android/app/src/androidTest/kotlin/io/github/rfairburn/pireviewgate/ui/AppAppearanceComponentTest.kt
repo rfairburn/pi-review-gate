@@ -33,7 +33,6 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.core.view.WindowCompat
@@ -123,15 +122,24 @@ class AppAppearanceComponentTest {
         )),
     )
 
-    /** The painted span of one drawn status value, and only that span. */
-    private fun paintedValue(text: String, value: String): AnnotatedString.Range<SpanStyle> {
+    /** The painted harness name and status value of one drawn chip, and only those spans. */
+    private fun paintedSpans(text: String, name: String, value: String): List<SpanStyle> {
         val chip = compose.onAllNodesWithText(text).fetchSemanticsNodes().first()
             .config[SemanticsProperties.Text].single { it.text == text }
-        val span = chip.spanStyles.single()
-        assertEquals(text.length - value.length, span.start)
-        assertEquals(text.length, span.end)
-        assertEquals(value, chip.text.substring(span.start, span.end))
-        return span
+        assertEquals(
+            listOf(0 to name.length, text.length - value.length to text.length),
+            chip.spanStyles.map { it.start to it.end },
+        )
+        assertEquals(listOf(name, value), chip.spanStyles.map { chip.text.substring(it.start, it.end) })
+        return chip.spanStyles.map { it.item }
+    }
+
+    private fun assertRunningCardPaints(nameRgb: Int, valueRgb: Int) {
+        val (name, value) = paintedSpans("Pi running", "Pi", "running")
+        assertEquals(rgb(nameRgb), name.color)
+        assertEquals(FontWeight.Normal, name.fontWeight)
+        assertEquals(rgb(valueRgb), value.color)
+        assertEquals(FontWeight.Bold, value.fontWeight)
     }
 
     private fun rgb(value: Int) = Color(0xFF000000.toInt() or value)
@@ -210,20 +218,18 @@ class AppAppearanceComponentTest {
 
         // Nothing saved: the app's light surfaces, and the light status palette
         // those surfaces pick — the same values the light app always painted.
-        assertEquals(rgb(0x337E58), paintedValue("Agent running", "running").item.color)
-        assertEquals(FontWeight.Bold, paintedValue("Agent running", "running").item.fontWeight)
+        assertRunningCardPaints(nameRgb = 0x7459B4, valueRgb = 0x337E58)
 
         // A saved dark choice repaints the same card through the dark palette, so the
         // status distinctions stay distinct on the dark surface rather than dimming out.
         compose.runOnIdle { state = state.copy(settings = state.settings.withAppearance(AppAppearance.DARK)) }
         compose.waitForIdle()
-        assertEquals(rgb(0x68B78D), paintedValue("Agent running", "running").item.color)
-        assertEquals(FontWeight.Bold, paintedValue("Agent running", "running").item.fontWeight)
+        assertRunningCardPaints(nameRgb = 0xA798D7, valueRgb = 0x68B78D)
 
         // Back to light, the same values return.
         compose.runOnIdle { state = state.copy(settings = state.settings.withAppearance(AppAppearance.LIGHT)) }
         compose.waitForIdle()
-        assertEquals(rgb(0x337E58), paintedValue("Agent running", "running").item.color)
+        assertRunningCardPaints(nameRgb = 0x7459B4, valueRgb = 0x337E58)
     }
 
     @Test

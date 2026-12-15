@@ -1,16 +1,22 @@
 package io.github.rfairburn.pireviewgate.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyAncestor
@@ -27,6 +33,9 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.rfairburn.pireviewgate.core.client.ui.ClientUiState
 import io.github.rfairburn.pireviewgate.core.client.ui.HostCapabilities
@@ -40,6 +49,7 @@ import io.github.rfairburn.pireviewgate.core.hosts.ConfiguredHost
 import io.github.rfairburn.pireviewgate.core.hosts.Endpoint
 import io.github.rfairburn.pireviewgate.core.hosts.HostId
 import io.github.rfairburn.pireviewgate.core.hosts.HostLabel
+import io.github.rfairburn.pireviewgate.core.protocol.native.SessionBackend
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDelivery
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDeliveryState
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteSessionMetadata
@@ -61,7 +71,8 @@ import org.junit.runner.RunWith
  *
  * Only the observed value carries the status color and weight; the "Agent"/"Input"
  * labels stay neutral, the words stay readable, and exited/error cards show no input
- * status. Each count value carries the desktop card's band of its own number — 0
+ * status. A known harness's name replaces "Agent" in its own color and normal weight
+ * without ever widening the chip or growing the card. Each count value carries the desktop card's band of its own number — 0
  * muted, 1-2 success, 3-6 warning, 7 or more the red highest-intensity band, which is
  * never an error status — while the count chips' surface, label, wording, and
  * non-interactivity stay neutral. A degraded callback-delivery row (#822) adds one
@@ -88,15 +99,19 @@ class SessionCardStatusComponentTest {
         exitCode: Double? = null,
         activity: List<String> = emptyList(),
         callbackDelivery: RemoteCallbackDelivery? = null,
+        backend: SessionBackend? = null,
+        backendReported: Boolean = true,
+        stale: Boolean = false,
     ) = SessionUiState(
-        hostId = host, hostLabel = "Status owner", hostRunId = run, stale = false, rosterRevision = 1,
+        hostId = host, hostLabel = "Status owner", hostRunId = run, stale = stale, rosterRevision = 1,
+        backendReported = backendReported,
         metadata = RemoteSessionMetadata(
             id = id, label = "Status $id", workspace = "/synthetic/status/$id",
             lifecycle = lifecycle, hasLiveProcess = lifecycle == RosterLifecycle.ALIVE, inputSurface = false,
             rosterSlotId = "slot-$id", busy = busy, pendingInput = pendingInput,
             activeTasks = activeTasks, activeShells = activeShells,
             backgroundTasks = backgroundTasks, backgroundShells = backgroundShells,
-            exitCode = exitCode, activity = activity, callbackDelivery = callbackDelivery,
+            exitCode = exitCode, activity = activity, callbackDelivery = callbackDelivery, backend = backend,
         ),
     )
 
@@ -153,6 +168,10 @@ class SessionCardStatusComponentTest {
     /** The rows the one composition draws; a test may replace them after [show]. */
     private var shown by mutableStateOf<List<SessionUiState>>(emptyList())
 
+    /** Width and extra font scale of the one composition; the defaults change nothing. */
+    private var width by mutableStateOf(Dp.Unspecified)
+    private var fontScale by mutableStateOf(1f)
+
     private fun show(cards: List<SessionUiState> = rows) {
         shown = cards
         compose.setContent {
@@ -162,9 +181,14 @@ class SessionCardStatusComponentTest {
                 roster = RosterSnapshot(RosterFreshness.CURRENT, run, 1, shown),
                 capabilities = HostCapabilities.UNKNOWN,
             )))
-            MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
-                UiCommitScope {
-                    SessionsScreen(state = state, onIntent = {}, listState = rememberLazyListState())
+            val base = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(base.density, base.fontScale * fontScale)) {
+                MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+                    UiCommitScope {
+                        Box(Modifier.width(width)) {
+                            SessionsScreen(state = state, onIntent = {}, listState = rememberLazyListState())
+                        }
+                    }
                 }
             }
         }
@@ -198,6 +222,140 @@ class SessionCardStatusComponentTest {
         assertEquals(if (bold) FontWeight.Bold else FontWeight.Normal, span.item.fontWeight)
     }
 
+    /**
+     * Exactly two painted spans on the one agent chip text of [title]: [name] first in
+     * normal weight, then [value]; everything between them is neutral.
+     */
+    private fun assertHarnessChip(
+        title: String,
+        text: String,
+        name: String,
+        nameColor: Int,
+        value: String,
+        valueColor: Int,
+        valueBold: Boolean,
+    ) {
+        val chip = compose.onNode(hasText(text) and hasAnyAncestor(card(title))).fetchSemanticsNode()
+            .config[SemanticsProperties.Text].single()
+        assertEquals(text, chip.text)
+        assertEquals(
+            listOf(0 to name.length, text.length - value.length to text.length),
+            chip.spanStyles.map { it.start to it.end },
+        )
+        assertEquals(listOf(name, value), chip.spanStyles.map { chip.text.substring(it.start, it.end) })
+        assertEquals(listOf(rgb(nameColor), rgb(valueColor)), chip.spanStyles.map { it.item.color })
+        assertEquals(
+            listOf(FontWeight.Normal, if (valueBold) FontWeight.Bold else FontWeight.Normal),
+            chip.spanStyles.map { it.item.fontWeight },
+        )
+    }
+
+    @Test fun everyHarnessIsNamedInItsOwnColorInBothThemes() {
+        fun busyRow(id: String, backend: SessionBackend?) = row(id, busy = true, backend = backend)
+        val cards = listOf(
+            busyRow("pi-absent", null), row("pi-unknown"),
+            busyRow("pi-reported", SessionBackend.PI),
+            busyRow("codex", SessionBackend.CODEX), row("codex-unknown", backend = SessionBackend.CODEX),
+            busyRow("claude", SessionBackend.CLAUDE), row("claude-unknown", backend = SessionBackend.CLAUDE),
+            row("claude-exited", lifecycle = RosterLifecycle.EXITED, backend = SessionBackend.CLAUDE),
+        )
+        show(cards)
+        for (variant in listOf(true, false)) {
+            compose.runOnIdle { dark = variant }
+            compose.waitForIdle()
+            val pi = if (variant) 0xA798D7 else 0x7459B4
+            val codex = if (variant) 0x5DB3BA else 0x287A81
+            val claude = if (variant) 0xDE8D5A else 0xA45417
+            val running = if (variant) 0x68B78D else 0x337E58
+            val unknown = if (variant) 0x7E888E else 0x879095
+            for ((id, name, color) in listOf(
+                Triple("pi-absent", "Pi", pi),
+                Triple("pi-reported", "Pi", pi),
+                Triple("codex", "Codex", codex),
+                Triple("claude", "Claude", claude),
+            )) {
+                reveal("Status $id")
+                assertHarnessChip("Status $id", "$name running", name, color, "running", running, valueBold = true)
+            }
+            for ((id, name, color) in listOf(
+                Triple("pi-unknown", "Pi", pi),
+                Triple("codex-unknown", "Codex", codex),
+                Triple("claude-unknown", "Claude", claude),
+            )) {
+                reveal("Status $id")
+                assertHarnessChip("Status $id", "$name state unknown", name, color, "unknown", unknown, valueBold = false)
+            }
+            // A non-alive row still has no agent to name.
+            reveal("Status claude-exited")
+            val noAgent = compose.onNode(hasText("No agent") and hasAnyAncestor(card("Status claude-exited")))
+                .fetchSemanticsNode().config[SemanticsProperties.Text].single()
+            assertTrue(noAgent.spanStyles.isEmpty())
+        }
+    }
+
+    @Test fun anUnreportedHarnessKeepsTheNeutralAgentLabelIncludingWhenStale() {
+        show(
+            listOf(
+                row("legacy-running", busy = true, backendReported = false),
+                row("legacy-unknown", backendReported = false),
+                row("legacy-stale", busy = true, backendReported = false, stale = true),
+            ),
+        )
+        for (id in listOf("legacy-running", "legacy-stale")) {
+            reveal("Status $id")
+            compose.onNode(hasText("Agent running") and hasAnyAncestor(card("Status $id"))).assertExists()
+            assertPaintedValue("Agent running", "running", 0x68B78D, bold = true)
+        }
+        reveal("Status legacy-unknown")
+        assertPaintedValue("Agent state unknown", "unknown", 0x7E888E, bold = false)
+        for (name in listOf("Pi ", "Codex ", "Claude ")) {
+            compose.onAllNodesWithText(name, substring = true).assertCountEquals(0)
+        }
+    }
+
+    /**
+     * The same row reported as Claude and unreported, at every width across the range
+     * where the chips wrap and at a large font scale: the Claude chip is never wider
+     * than the Agent chip and the card is never taller.
+     */
+    @Test fun theClaudeChipNeverOutgrowsTheAgentChip() {
+        val id = "narrow"
+        fun variant(activity: Boolean?, backend: SessionBackend?) =
+            row(id, busy = activity, backend = backend, backendReported = backend != null)
+
+        /** Card height and agent chip width; the chip is its text plus its own padding. */
+        fun measure(shownRow: SessionUiState, text: String): Pair<Float, Float> {
+            compose.runOnIdle { shown = listOf(shownRow) }
+            compose.waitForIdle()
+            reveal("Status $id")
+            val height = compose.onNode(card("Status $id")).fetchSemanticsNode().size.height
+            val chip = requireNotNull(
+                compose.onNode(hasText(text) and hasAnyAncestor(card("Status $id"))).fetchSemanticsNode()
+                    .layoutInfo.parentInfo,
+            ) { "the chip surface lays out its text" }
+            return height.toFloat() to chip.width.toFloat()
+        }
+
+        show(listOf(variant(true, null)))
+        for (scale in listOf(1f, 1.5f, 2f)) {
+            // The list is as tall as the window; only its width is constrained.
+            for (widthDp in 240..420 step 12) {
+                compose.runOnIdle {
+                    fontScale = scale
+                    width = widthDp.dp
+                }
+                for ((activity, rest) in listOf(true to "running", null to "state unknown")) {
+                    val (agentHeight, agentWidth) = measure(variant(activity, null), "Agent $rest")
+                    val (claudeHeight, claudeWidth) =
+                        measure(variant(activity, SessionBackend.CLAUDE), "Claude $rest")
+                    val at = "$rest at ${widthDp}dp, font scale $scale"
+                    assertTrue("chip $claudeWidth > $agentWidth, $at", claudeWidth <= agentWidth)
+                    assertTrue("card $claudeHeight > $agentHeight, $at", claudeHeight <= agentHeight)
+                }
+            }
+        }
+    }
+
     @Test fun builderLeavesTheLabelNeutralAndPaintsOnlyTheValue() {
         val style = SessionStatusStyle(0x68B78D, bold = true)
         val text = sessionStatusChipText("Agent", "running", style)
@@ -218,12 +376,12 @@ class SessionCardStatusComponentTest {
     @Test fun darkSurfacePaintsDarkValuesWithNeutralLabels() {
         dark = true
         show()
-        assertPaintedValue("Agent running", "running", 0x68B78D, bold = true)
+        assertHarnessChip("Status running", "Pi running", "Pi", 0xA798D7, "running", 0x68B78D, valueBold = true)
         // Running is not overridden by pending input; input is painted independently.
         assertPaintedValue("Input pending", "pending", 0xCD9A22, bold = true)
-        assertPaintedValue("Agent state unknown", "unknown", 0x7E888E, bold = false)
+        assertHarnessChip("Status unknown", "Pi state unknown", "Pi", 0xA798D7, "unknown", 0x7E888E, valueBold = false)
         assertPaintedValue("Input state unknown", "unknown", 0x7E888E, bold = false)
-        compose.onAllNodesWithText("Agent idle").let { assertEquals(0, it.fetchSemanticsNodes().size) }
+        compose.onAllNodesWithText("Pi idle").let { assertEquals(0, it.fetchSemanticsNodes().size) }
         reveal("Status starting")
         assertPaintedValue("Starting", "Starting", 0x69ADD0, bold = true)
         reveal("Status error")
@@ -234,9 +392,9 @@ class SessionCardStatusComponentTest {
     @Test fun lightSurfacePaintsLightValues() {
         dark = false
         show()
-        assertPaintedValue("Agent running", "running", 0x337E58, bold = true)
+        assertHarnessChip("Status running", "Pi running", "Pi", 0x7459B4, "running", 0x337E58, valueBold = true)
         assertPaintedValue("Input pending", "pending", 0x8F6802, bold = true)
-        assertPaintedValue("Agent state unknown", "unknown", 0x879095, bold = false)
+        assertHarnessChip("Status unknown", "Pi state unknown", "Pi", 0x7459B4, "unknown", 0x879095, valueBold = false)
         reveal("Status starting")
         // Starting is bold on dark only.
         assertPaintedValue("Starting", "Starting", 0x2F7899, bold = false)
@@ -344,7 +502,7 @@ class SessionCardStatusComponentTest {
             // Painting a count never changes what the card classifies: the red 7 is an
             // ordinary Running row, with no Error status on that card.
             reveal("Status band-seven")
-            compose.onNode(hasText("Agent running") and hasAnyAncestor(card("Status band-seven")))
+            compose.onNode(hasText("Pi running") and hasAnyAncestor(card("Status band-seven")))
                 .performScrollTo().assertIsDisplayed()
             assertEquals(0, compose.onAllNodes(
                 hasText("Error", substring = true) and hasAnyAncestor(card("Status band-seven")),
@@ -356,7 +514,7 @@ class SessionCardStatusComponentTest {
         compose.runOnIdle { dark = true }
         compose.waitForIdle()
         reveal("Status background-positive")
-        compose.onNode(hasText("Agent running") and hasAnyAncestor(card("Status background-positive")))
+        compose.onNode(hasText("Pi running") and hasAnyAncestor(card("Status background-positive")))
             .performScrollTo().assertIsDisplayed()
         compose.onNode(hasText("Input state unknown") and hasAnyAncestor(card("Status background-positive")))
             .performScrollTo().assertIsDisplayed()

@@ -171,7 +171,7 @@ test("the New form's provider choice reaches the owned create as backend plus ta
   await nextTurn();
   const roster = plain(harness.writer.frames.at(-1)?.frame);
   assert.match(roster, /Claude/, "the roster card names the provider honestly");
-  assert.match(roster, /agent unknown \| input unknown/, "and its telemetry stays unknown, never idle");
+  assert.match(roster, /Claude unknown \| input unknown/, "and its telemetry stays unknown, never idle");
   assert.ok(calls.length > 0 && calls.every((call) => call.workspace === process.cwd()),
     "the synthetic manager owns the row; the host's launcher saw only pure probes at the startup cwd");
 });

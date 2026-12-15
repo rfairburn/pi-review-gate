@@ -10,9 +10,12 @@
     <!--
       Status chips: a neutral label followed by the observed value. Only the value
       is painted with the desktop status color, so each label stays its own string.
+      A known harness's name (Pi, Codex, Claude) replaces "Agent" in its own color;
+      "Agent" remains for a channel that cannot report the harness.
     -->
     <string name="session_card_agent_label">Agent</string>
-    <string name="session_card_agent_state_label">Agent state</string>
+    <!-- Follows the harness name or "Agent" when the activity is unknown. -->
+    <string name="session_card_state_label">state</string>
     <string name="session_card_input_label">Input</string>
     <string name="session_card_input_state_label">Input state</string>
     <string name="session_card_value_running">running</string>

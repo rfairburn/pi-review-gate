@@ -1,5 +1,6 @@
 package io.github.rfairburn.pireviewgate.core.client.ui
 
+import io.github.rfairburn.pireviewgate.core.protocol.native.SessionBackend
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterLifecycle
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -62,6 +63,48 @@ class SessionCardStatusStyleTest {
         assertEquals(dark, SessionStatusTheme.forSurfaceLuminance(0.12f))
         assertEquals(light, SessionStatusTheme.forSurfaceLuminance(0.5f))
         assertEquals(light, SessionStatusTheme.forSurfaceLuminance(0.93f))
+    }
+
+    // -- harness identity and its name color ------------------------------------------
+
+    @Test
+    fun `a reported backend is the harness whatever the channel negotiated`() {
+        for (backend in SessionBackend.entries) {
+            for (reported in listOf(true, false)) {
+                val row = ClientUiFixtures.row("a", backend = backend, backendReported = reported)
+                assertEquals(backend, row.harness, "$backend reported=$reported")
+            }
+        }
+    }
+
+    @Test
+    fun `an absent backend is Pi only where the channel could report one`() {
+        assertEquals(SessionBackend.PI, ClientUiFixtures.row("a", backendReported = true).harness)
+        assertNull(ClientUiFixtures.row("a", backendReported = false).harness)
+    }
+
+    @Test
+    fun `no other row text or activity names a harness`() {
+        val row = ClientUiFixtures.row(
+            "a", label = "Claude", busy = true, activity = listOf("Codex"),
+            nativeSession = ClientUiFixtures.nativeSession(name = "Claude"), backendReported = false,
+        )
+        assertNull(row.harness)
+        assertEquals(SessionBackend.PI, row.copy(backendReported = true).harness)
+    }
+
+    @Test
+    fun `every harness name has its exact color and normal weight in both variants`() {
+        val expected = mapOf(
+            SessionBackend.PI to (0xA798D7 to 0x7459B4), // accent
+            SessionBackend.CODEX to (0x5DB3BA to 0x287A81), // syntaxVariable
+            SessionBackend.CLAUDE to (0xDE8D5A to 0xA45417), // syntaxString
+        )
+        assertEquals(SessionBackend.entries.toSet(), expected.keys)
+        expected.forEach { (harness, rgb) ->
+            assertEquals(SessionStatusStyle(rgb.first, bold = false), harness.nameStyle(dark), "dark $harness")
+            assertEquals(SessionStatusStyle(rgb.second, bold = false), harness.nameStyle(light), "light $harness")
+        }
     }
 
     // -- roles read the existing classification unchanged ----------------------------

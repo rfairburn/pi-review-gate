@@ -61,10 +61,16 @@ export type PiSidebarColorToken =
   /**
    * Pi's own syntax-highlighting colour for a variable reference — the cyan
    * family Pi uses when it names a value in code. The sidebar borrows it for
-   * one thing only: the friendly hostname in a projected remote card's owner
-   * row (#613 follow-up).
+   * the friendly hostname in a projected remote card's owner row (#613
+   * follow-up) and for the `Codex` harness label on a card's status row (#1132).
    */
   | "syntaxVariable"
+  /**
+   * Pi's own syntax-highlighting colour for a string literal — the orange family.
+   * The sidebar borrows it for one thing only: the `Claude` harness label on a
+   * card's status row (#1132).
+   */
+  | "syntaxString"
   /** Pi's own scrollbar track colour. */
   | "scrollbarTrack"
   /** Pi's own scrollbar thumb colour. */
@@ -81,6 +87,7 @@ export const PI_SIDEBAR_COLOR_TOKENS: readonly PiSidebarColorToken[] = Object.fr
   "warning",
   "mdLink",
   "syntaxVariable",
+  "syntaxString",
   "scrollbarTrack",
   "scrollbarThumb",
 ]);
@@ -105,6 +112,7 @@ export const PI_BUILTIN_FOREGROUND_COLORS: Readonly<
     warning: "okhsl(83 88% 67%)",
     mdLink: "okhsl(232 54% 67%)",
     syntaxVariable: "okhsl(202 58% 67%)",
+    syntaxString: "okhsl(52 67% 67%)",
     scrollbarTrack: "okhsl(237 7% 33%)",
     scrollbarThumb: "okhsl(232 7% 65%)",
   }),
@@ -119,6 +127,7 @@ export const PI_BUILTIN_FOREGROUND_COLORS: Readonly<
     warning: "okhsl(83 99% 47%)",
     mdLink: "okhsl(231 68% 47%)",
     syntaxVariable: "okhsl(203 73% 46%)",
+    syntaxString: "okhsl(52 84% 46%)",
     scrollbarTrack: "okhsl(248 3% 90%)",
     scrollbarThumb: "okhsl(226 7% 65%)",
   }),

@@ -9,7 +9,10 @@ import io.github.rfairburn.pireviewgate.core.presentation.RemotePresentationObse
 
 /** Retains the last COMPLETE observation across channel replacement, not partial transfers. */
 class ClientProjection {
-    private val retained = mutableMapOf<HostId, RosterProjection>()
+    private val retained = mutableMapOf<HostId, Observation>()
+
+    /** One complete projection with whether ITS channel could report a row's backend. */
+    private class Observation(val projection: RosterProjection, val backendReported: Boolean)
 
     /**
      * [hosts], split by ownership: saved aliases of an origin another saved alias
@@ -31,18 +34,23 @@ class ClientProjection {
             }
             val roster = lane?.roster
             val received = roster?.projection?.takeIf { it.state != RosterProjectionState.EMPTY }
-            if (received != null) retained[connection.hostId] = received
-            val complete = received ?: retained[connection.hostId]
+            if (roster != null && received != null) {
+                retained[connection.hostId] = Observation(received, roster.supportsNative)
+            }
+            val observation = retained[connection.hostId]
+            val complete = observation?.projection
             val current = received?.state == RosterProjectionState.CURRENT &&
                 lane?.lane == HostLanePhase.ATTACHED && connection.phase == HostConnectionPhase.CONNECTED
-            val snapshot = complete?.let { projection ->
+            val snapshot = observation?.let { observed ->
+                val projection = observed.projection
                 val run = projection.hostRunId ?: return@let null
                 val revision = projection.revision ?: return@let null
                 RosterSnapshot(
                     if (current) RosterFreshness.CURRENT else RosterFreshness.STALE,
                     run, revision,
                     projection.rows.map { metadata ->
-                        SessionUiState(connection.hostId, connection.label, run, !current, revision, metadata)
+                        SessionUiState(connection.hostId, connection.label, run, !current, revision, metadata,
+                            backendReported = observed.backendReported)
                     },
                 )
             }

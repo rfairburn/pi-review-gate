@@ -867,7 +867,7 @@ test("a keyboard move step re-follows its source after a wheel notch moved it of
   assert.notEqual(titleRow(view, "label-a"), -1,
     "the step brought the moving card back into the drawn window");
   assert.ok(view.some((line) => line.startsWith(">>")), "the returned card is still marked as the one being moved");
-  assert.ok(view.some((line) => /(?:\^ |v )agent /u.test(line)),
+  assert.ok(view.some((line) => /(?:\^ |v )Pi /u.test(line)),
     "the destination card and its insertion marker came back with it");
   assert.deepEqual(harness.focusedActions(), [], "the wheel and the step emitted no action");
   assert.equal(harness.controller.selectedId, "a", "the wheel and the step moved no highlight");
@@ -893,7 +893,7 @@ test("a keyboard move down across the BOTTOM edge keeps the complete moving card
   assert.ok(marked >= 1, "the moving card is marked");
   assert.ok(/^ {2}bg tasks (?:unknown|\d+|N\/A) \| shells (?:unknown|\d+|N\/A)$/u.test(view[marked + 1]?.trimEnd() ?? ""),
     "the moving card keeps both labeled count cells and stays COMPLETE rather than clipped at the window edge");
-  assert.ok(view.some((line) => /(?:\^ |v )agent /u.test(line)), "the destination shows its insertion marker");
+  assert.ok(view.some((line) => /(?:\^ |v )Pi /u.test(line)), "the destination shows its insertion marker");
   assert.deepEqual(harness.focusedActions(), [], "a preview emits nothing at all");
   assert.equal(harness.controller.selectedId, "c", "the highlight stayed on the moving card");
 });
@@ -957,7 +957,7 @@ test("further wheel notches during a move preview keep scrolling; a step back re
     "the step back re-followed the card returning to its original index");
   const marked = view.findIndex((line) => line.trim().startsWith(">>"));
   assert.ok(marked >= 1, "the returning card is marked as the one being moved");
-  assert.ok(view.some((line) => /(?:\^ |v )agent /u.test(line)), "with its destination marker beside it");
+  assert.ok(view.some((line) => /(?:\^ |v )Pi /u.test(line)), "with its destination marker beside it");
   assert.deepEqual(harness.focusedActions(), [], "no notch or step emitted an action");
   assert.equal(harness.controller.selectedId, "a", "no gesture moved the highlight");
 });
@@ -1230,7 +1230,7 @@ test("the default roster footer advertises m move without costing the list a row
   const roomier = tight.view(40, 10);
   assert.ok(footerRows(roomier).join(" ").includes("m move"), "the affordance returns when the pane absorbs the row");
   assert.ok(titleRow(roomier, "label-a") >= 0, "with the card still drawn completely");
-  assert.ok(roomier.some((line) => line.includes("agent unknown")), "and the whole card still rendered");
+  assert.ok(roomier.some((line) => line.includes("Pi unknown")), "and the whole card still rendered");
 
   // Nothing to move, nothing advertised: an empty roster and a Main-focused
   // roster (where the key does not act) keep the shorter footer.

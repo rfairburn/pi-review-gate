@@ -3,6 +3,7 @@ package io.github.rfairburn.pireviewgate.core.client.ui
 import io.github.rfairburn.pireviewgate.core.hosts.HostId
 import io.github.rfairburn.pireviewgate.core.presentation.RemotePresentationIdentity
 import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliBackend
+import io.github.rfairburn.pireviewgate.core.protocol.native.SessionBackend
 import io.github.rfairburn.pireviewgate.core.protocol.native.nativeDisplayCaption
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteSessionMetadata
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterLifecycle
@@ -79,6 +80,13 @@ public data class SessionUiState(
      * happens to be. Withholding it simply disables the action.
      */
     public val selectProof: UiActionProof? = null,
+    /**
+     * Whether this row was observed on a channel that negotiated the native lane, the
+     * only lane that reports a row's backend. False means an absent backend is
+     * unreported rather than Pi. It belongs to the observation, so a retained stale
+     * row keeps the value it was observed with.
+     */
+    public val backendReported: Boolean = true,
 ) {
     /** The owner's row id. Never a path, and never unique across hosts on its own. */
     public val rowId: String get() = metadata.id
@@ -89,6 +97,16 @@ public data class SessionUiState(
      * from a label, caption, status, native conversation, or missing Pi telemetry.
      */
     public val nativeBackend: NativeCliBackend? get() = metadata.backend?.nativeCliOrNull()
+
+    /**
+     * The harness running this row, or `null` when it is genuinely unknown.
+     *
+     * A reported backend always wins. An absent one means Pi, but only where the
+     * channel could have reported another ([backendReported]). Never inferred from a
+     * title, label, model, or activity.
+     */
+    public val harness: SessionBackend?
+        get() = metadata.backend ?: SessionBackend.PI.takeIf { backendReported }
 
     /** The owner's reported provider label (including Pi), or `null` when unreported. */
     public val providerLabel: String? get() = metadata.backend?.displayLabel

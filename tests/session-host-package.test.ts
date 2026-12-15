@@ -427,12 +427,19 @@ test("removeOwnedScratch retains unknown, symlink, and FIFO descendants without 
   mkdirSync(join(root, "links"), { recursive: true });
   symlinkSync(join(root, "symlink-target"), symlinkPath, "dir");
   // Synthetic FIFO: cleanup must not need to classify or remove special files.
-  execFileSync("mkfifo", [fifoPath], { cwd: root, stdio: "ignore" });
+  // Native Windows has no POSIX filesystem FIFOs — mkfifo there is a no-op or
+  // missing, and no Node-visible FIFO ever exists — so the FIFO fixture and its
+  // assertion are POSIX-only; the symlink case above still runs on Windows.
+  if (process.platform !== "win32") {
+    execFileSync("mkfifo", [fifoPath], { cwd: root, stdio: "ignore" });
+  }
 
   assertRetainedWithoutTraversal();
   assert.equal(lstatSync(symlinkPath).isSymbolicLink(), true, "the symlink itself is retained");
   assert.equal(readFileSync(symlinkTargetMarker, "utf8"), "synthetic symlink target\n");
-  assert.equal(lstatSync(fifoPath).isFIFO(), true, "the FIFO is retained");
+  if (process.platform !== "win32") {
+    assert.equal(lstatSync(fifoPath).isFIFO(), true, "the FIFO is retained");
+  }
 });
 
 test("removeOwnedScratch rejects non-directory and symlinked roots", (t) => {

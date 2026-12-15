@@ -33,6 +33,7 @@ import {
   type NativeClaudeExecutableIdentity,
   type NativeClaudeObjectState,
 } from "../src/session-host/native-claude-daemon-attach";
+import { plantDirectoryLink } from "./helpers/directory-link";
 import { preserveRequested, retainedFixtureBase } from "./helpers/scratch-fixture-base";
 
 /**
@@ -680,6 +681,52 @@ type RereadCase = {
   /** Settled configuration observations: the initial read, then pre-spawn and final per read. */
   readonly observations: number;
 };
+
+// #833: the watched-directory authority changes in the four mode cases and the
+// startup "authority" case are real host-directory changes at their original
+// sync/async seams. POSIX keeps its original chmod 0750 unchanged. Windows
+// reports no mode change for 0750 — its write bits leave the host attribute
+// alone — which would let the guarded reread run to its five-read bound
+// instead of refusing at two, so the same seam on Windows moves the same real
+// directory to the read-only host mode 0444 and proves the reported host mode
+// actually moved 0666 to 0444. That is a host mode-bit observation, not an
+// ACL proof. Only directories actually changed this way are recorded, and the
+// owning test's finally restores exactly those to writable before fixture
+// cleanup; replacements and link targets are never chmod'd.
+const WINDOWS_READ_ONLY_MODE = 0o444;
+const windowsAuthorityReadOnly = new Set<string>();
+
+function restoreWindowsAuthorityWritable(): void {
+  for (const dir of windowsAuthorityReadOnly) chmodSync(dir, 0o666);
+  windowsAuthorityReadOnly.clear();
+}
+
+/** The sync authority seam as `between` uses it: POSIX chmod 0750 unchanged. */
+function changeAuthoritySync(dir: string): void {
+  if (process.platform !== "win32") {
+    chmodSync(dir, 0o750);
+    return;
+  }
+  assert.equal(lstatSync(dir).mode & 0o777, 0o666, `host authority fixture is writable before the change: ${dir}`);
+  chmodSync(dir, WINDOWS_READ_ONLY_MODE);
+  windowsAuthorityReadOnly.add(dir);
+  assert.equal(lstatSync(dir).mode & 0o777, WINDOWS_READ_ONLY_MODE,
+    `host authority fixture reports the read-only host mode after the change: ${dir}`);
+}
+
+/** The async authority seam as `during` and the startup runner use it: POSIX chmod 0750 unchanged. */
+async function changeAuthorityAsync(dir: string): Promise<void> {
+  if (process.platform !== "win32") {
+    await chmod(dir, 0o750);
+    return;
+  }
+  assert.equal((await lstat(dir)).mode & 0o777, 0o666, `host authority fixture is writable before the change: ${dir}`);
+  await chmod(dir, WINDOWS_READ_ONLY_MODE);
+  windowsAuthorityReadOnly.add(dir);
+  assert.equal((await lstat(dir)).mode & 0o777, WINDOWS_READ_ONLY_MODE,
+    `host authority fixture reports the read-only host mode after the change: ${dir}`);
+}
+
 const REREAD_CASES: readonly RereadCase[] = [
   { name: "gap-write", between: (d) => { appendFileSync(join(d, ".claude.json"), "  "); },
     outcome: "exact-live-job", inventories: 2, observations: 5 },
@@ -692,89 +739,106 @@ const REREAD_CASES: readonly RereadCase[] = [
     during: async (d, read) => { if (read === 2) await appendFile(join(d, ".claude.json"), " "); },
     outcome: "config-mutated", inventories: 2, observations: 5 },
   { name: "removed", between: (d) => { rmSync(join(d, ".claude.json")); }, outcome: "config-mutated", inventories: 1, observations: 4 },
-  { name: "profile-mode-changed", between: (d) => { chmodSync(d, 0o750); }, outcome: "config-mutated", inventories: 1, observations: 4 },
+  { name: "profile-mode-changed", between: (d) => { changeAuthoritySync(d); }, outcome: "config-mutated", inventories: 1, observations: 4 },
   // Only the config file may be refreshed: another watched object cannot be.
-  { name: "backups-mode-changed", between: (d) => { chmodSync(join(d, "backups"), 0o750); }, outcome: "config-mutated",
+  { name: "backups-mode-changed", between: (d) => { changeAuthoritySync(join(d, "backups")); }, outcome: "config-mutated",
     inventories: 1, observations: 4 },
   { name: "profile-replaced", between: (d, r) => { renameSync(d, `${d}-original`); renameSync(r, d); }, outcome: "config-mutated",
     inventories: 1, observations: 4 },
   // HOME's own authority is watched whatever stands in for the second profile
   // directory: a real .claude, or a link to one, which disables the refresh.
-  { name: "home-mode", layout: "HOME", setup: (h) => mkdir(join(h, ".claude")), during: (h) => chmod(h, 0o750),
+  { name: "home-mode", layout: "HOME", setup: (h) => mkdir(join(h, ".claude")), during: (h) => changeAuthorityAsync(h),
     outcome: "config-mutated", inventories: 1, observations: 3 },
-  { name: "home-mode-linked-profile", layout: "HOME", during: (h) => chmod(h, 0o750), outcome: "config-mutated",
+  { name: "home-mode-linked-profile", layout: "HOME", during: (h) => changeAuthorityAsync(h), outcome: "config-mutated",
     inventories: 1, observations: 3,
-    setup: async (h) => symlink(await freshConfig("home-linked-profile-target", null), join(h, ".claude"), "dir") },
+    setup: async (h) => {
+      const target = await freshConfig("home-linked-profile-target", null);
+      await plantDirectoryLink(target, join(h, ".claude"));
+    } },
 ];
 test("#953 the controlled reread latches a same-profile gap write and refuses every other change", async () => {
   for (const c of REREAD_CASES) {
     const dir = await freshConfig(`cfg-reread-${c.name}`);
-    await c.setup?.(dir);
-    await chmod(dir, 0o700); await mkdir(join(dir, "backups"), { mode: 0o700 }); await chmod(join(dir, "backups"), 0o700); // mkdir's mode is masked by the umask
-    const replacement = await freshConfig(`cfg-reread-replacement-${c.name}`);
-    const runs: RecordedRun[] = [];
-    const observations: number[] = [];
-    const answer = await resolveNativeClaudeDaemonAttach(request({
-      env: c.layout === undefined ? { CLAUDE_CONFIG_DIR: dir } : { HOME: dir },
-      onConfigObserved: (observation) => {
-        observations.push(observation);
-        // The gap between the first read's final observation and the reread's own
-        // pre-spawn check is where a write with no read in flight lands.
-        if (observation === 3) c.between?.(dir, replacement);
-      },
-      runner: async (file, args, options) => {
-        runs.push({ file, args, options });
-        if (args[0] === "--version") return completed(`${VERIFIED} (Claude Code)\n`);
-        const read = runs.filter((r) => r.args[0] !== "--version").length;
-        if (c.layout === undefined && read === 1) await appendFile(join(dir, ".claude.json"), " ");
-        await c.during?.(dir, read);
-        return completed(inventory(liveJob()));
-      },
-    }));
-    const seen = answer.outcome === "exact-live-job" ? answer.outcome : "reason" in answer ? answer.reason : answer.outcome;
-    assert.equal(seen, c.outcome, c.name);
-    assert.equal(buildNativeClaudeAttachInvocation(answer).status, c.outcome === "exact-live-job" ? "ready" : "refused", c.name);
-    assert.deepEqual(runs.map((r) => r.args), [CLAUDE_VERSION_ARGS, ...Array.from({ length: c.inventories }, () => CLAUDE_AGENTS_INVENTORY_ARGS)], c.name);
-    assert.equal(new Set(runs.map((r) => r.options.deadline)).size, 1, `${c.name}: one whole-resolution deadline`);
-    assert.deepEqual(observations, Array.from({ length: c.observations }, (_, index) => index + 1),
-      `${c.name}: no configuration observation beyond the guard's own`);
+    try {
+      await c.setup?.(dir);
+      await chmod(dir, 0o700); await mkdir(join(dir, "backups"), { mode: 0o700 }); await chmod(join(dir, "backups"), 0o700); // mkdir's mode is masked by the umask
+      const replacement = await freshConfig(`cfg-reread-replacement-${c.name}`);
+      const runs: RecordedRun[] = [];
+      const observations: number[] = [];
+      const answer = await resolveNativeClaudeDaemonAttach(request({
+        // Only the resolver-facing handoff changes spelling: the same real
+        // directory in the POSIX-normalized-absolute form the resolver
+        // admits. Every mutation above and below keeps the native path.
+        env: c.layout === undefined ? { CLAUDE_CONFIG_DIR: posixResolverSpelling(dir) } : { HOME: posixResolverSpelling(dir) },
+        onConfigObserved: (observation) => {
+          observations.push(observation);
+          // The gap between the first read's final observation and the reread's own
+          // pre-spawn check is where a write with no read in flight lands.
+          if (observation === 3) c.between?.(dir, replacement);
+        },
+        runner: async (file, args, options) => {
+          runs.push({ file, args, options });
+          if (args[0] === "--version") return completed(`${VERIFIED} (Claude Code)\n`);
+          const read = runs.filter((r) => r.args[0] !== "--version").length;
+          if (c.layout === undefined && read === 1) await appendFile(join(dir, ".claude.json"), " ");
+          await c.during?.(dir, read);
+          return completed(inventory(liveJob()));
+        },
+      }));
+      const seen = answer.outcome === "exact-live-job" ? answer.outcome : "reason" in answer ? answer.reason : answer.outcome;
+      assert.equal(seen, c.outcome, c.name);
+      assert.equal(buildNativeClaudeAttachInvocation(answer).status, c.outcome === "exact-live-job" ? "ready" : "refused", c.name);
+      assert.deepEqual(runs.map((r) => r.args), [CLAUDE_VERSION_ARGS, ...Array.from({ length: c.inventories }, () => CLAUDE_AGENTS_INVENTORY_ARGS)], c.name);
+      assert.equal(new Set(runs.map((r) => r.options.deadline)).size, 1, `${c.name}: one whole-resolution deadline`);
+      assert.deepEqual(observations, Array.from({ length: c.observations }, (_, index) => index + 1),
+        `${c.name}: no configuration observation beyond the guard's own`);
+    } finally {
+      restoreWindowsAuthorityWritable();
+    }
   }
 });
 
 test("#953 startup config backoff is bounded, discard-only, and cancellable", async () => {
   for (const scenario of ["stable-third", "continuous", "abort", "deadline", "authority", "unsettled"] as const) {
     const dir = await freshConfig(`cfg-startup-${scenario}`);
-    const cfg = join(dir, ".claude.json");
-    const controller = new AbortController();
-    const runs: RecordedRun[] = [];
-    const times: number[] = [];
-    let notices = 0;
-    const answer = await resolveNativeClaudeDaemonAttach(request({
-      env: { CLAUDE_CONFIG_DIR: dir }, signal: controller.signal, timeoutMs: scenario === "deadline" ? 400 : 10_000,
-      onConfigBackoff: () => {
-        notices++;
-        if (scenario === "abort") setTimeout(() => controller.abort(), 20);
-      },
-      runner: async (file, args, options) => {
-        runs.push({ file, args, options });
-        if (args[0] === "--version") return completed(`${VERIFIED} (Claude Code)\n`);
-        const read = times.push(performance.now());
-        if (read === 2 && scenario === "unsettled") return { kind: "cleanup-unconfirmed" };
-        if (read === 2 && scenario === "authority") await chmod(dir, 0o750);
-        if (read === 3 && scenario === "stable-third") return completed(inventory(liveJob()));
-        await appendFile(cfg, " ");
-        return completed("[]"); // even recognizable absence from a dirty read is not evidence
-      },
-    }));
-    const reason = { "stable-third": undefined, continuous: "config-mutated", abort: "aborted", deadline: "inventory-timeout",
-      authority: "config-mutated", unsettled: "inventory-cleanup-unconfirmed" }[scenario];
-    assert.equal(answer.outcome === "exact-live-job" ? undefined : "reason" in answer ? answer.reason : answer.outcome, reason, scenario);
-    assert.equal(times.length, scenario === "stable-third" ? 3 : scenario === "continuous" ? 5 : 2, scenario);
-    assert.equal(notices, ["stable-third", "continuous", "abort"].includes(scenario) ? 1 : 0, scenario);
-    assert.equal(new Set(runs.map(({ options }) => options.deadline)).size, 1, scenario);
-    assert.deepEqual(runs.map(({ args }) => args), [CLAUDE_VERSION_ARGS, ...times.map(() => CLAUDE_AGENTS_INVENTORY_ARGS)], scenario);
-    for (const [i, delay] of [500, 1_000, 2_000].entries()) {
-      if (times.length > i + 2) assert.ok(times[i + 2]! - times[i + 1]! >= delay - 5, `${scenario}: ${delay} ms backoff`);
+    try {
+      const cfg = join(dir, ".claude.json");
+      const controller = new AbortController();
+      const runs: RecordedRun[] = [];
+      const times: number[] = [];
+      let notices = 0;
+      const answer = await resolveNativeClaudeDaemonAttach(request({
+        // The resolver-facing handoff spells the same real directory in the
+        // only form the POSIX-only resolver admits; fixture setup, mutations,
+        // and cleanup keep the native spelling.
+        env: { CLAUDE_CONFIG_DIR: posixResolverSpelling(dir) }, signal: controller.signal, timeoutMs: scenario === "deadline" ? 400 : 10_000,
+        onConfigBackoff: () => {
+          notices++;
+          if (scenario === "abort") setTimeout(() => controller.abort(), 20);
+        },
+        runner: async (file, args, options) => {
+          runs.push({ file, args, options });
+          if (args[0] === "--version") return completed(`${VERIFIED} (Claude Code)\n`);
+          const read = times.push(performance.now());
+          if (read === 2 && scenario === "unsettled") return { kind: "cleanup-unconfirmed" };
+          if (read === 2 && scenario === "authority") await changeAuthorityAsync(dir);
+          if (read === 3 && scenario === "stable-third") return completed(inventory(liveJob()));
+          await appendFile(cfg, " ");
+          return completed("[]"); // even recognizable absence from a dirty read is not evidence
+        },
+      }));
+      const reason = { "stable-third": undefined, continuous: "config-mutated", abort: "aborted", deadline: "inventory-timeout",
+        authority: "config-mutated", unsettled: "inventory-cleanup-unconfirmed" }[scenario];
+      assert.equal(answer.outcome === "exact-live-job" ? undefined : "reason" in answer ? answer.reason : answer.outcome, reason, scenario);
+      assert.equal(times.length, scenario === "stable-third" ? 3 : scenario === "continuous" ? 5 : 2, scenario);
+      assert.equal(notices, ["stable-third", "continuous", "abort"].includes(scenario) ? 1 : 0, scenario);
+      assert.equal(new Set(runs.map(({ options }) => options.deadline)).size, 1, scenario);
+      assert.deepEqual(runs.map(({ args }) => args), [CLAUDE_VERSION_ARGS, ...times.map(() => CLAUDE_AGENTS_INVENTORY_ARGS)], scenario);
+      for (const [i, delay] of [500, 1_000, 2_000].entries()) {
+        if (times.length > i + 2) assert.ok(times[i + 2]! - times[i + 1]! >= delay - 5, `${scenario}: ${delay} ms backoff`);
+      }
+    } finally {
+      restoreWindowsAuthorityWritable();
     }
   }
 });

@@ -1327,16 +1327,19 @@ jobs:
       # path.resolve equality plus one nonzero bigint device/inode pair on
       # no-follow stats, and refused otherwise (never a wrong-drive read). The
       # ten synthetic-runner resolver cases that use the shared fixture
-      # directory, the four that build their own real configuration
+      # directory, the six that build their own real configuration
       # directories, and the injected-platform unsupported-platform control
       # therefore observe real Windows fixture paths; every mutation, read,
       # deadline, and expected outcome is unchanged, and cleanup keeps the
-      # native spelling. This step selects exactly these fifteen titles
+      # native spelling. Where the reread/backoff cases chmod a directory 0750
+      # on POSIX, Windows proves a real 0666 to 0444 host mode change instead
+      # (not an ACL proof) and restores it in finally; the linked profile is
+      # a real junction there. This step selects exactly these seventeen titles
       # declared for this file in .github/windows-test-coverage.json (the
       # literal backticks and apostrophe use regex escapes so PowerShell and
-      # the manifest parser see them intact); the real-spawn, symlink, and
-      # mode-bit cases stay in the Linux full suite, and the resolver itself
-      # remains POSIX-only.
+      # the manifest parser see them intact); the file's other real-spawn,
+      # symlink, and mode-bit cases stay in the Linux full suite, and the
+      # resolver itself remains POSIX-only.
       - name: Windows Claude daemon-attach resolver fixture paths (Node 24)
         run: >-
           node scripts/test-scratch.cjs -- node --test
@@ -1353,6 +1356,8 @@ jobs:
           --test-name-pattern="^#953 a one-time config write discards the first inventory and uses only a stable fresh answer$"
           --test-name-pattern="^a replaced Claude profile refuses before issuing a fresh inventory read$"
           --test-name-pattern="^#953 a same-profile config change before inventory needs no extra command$"
+          --test-name-pattern="^#953 the controlled reread latches a same-profile gap write and refuses every other change$"
+          --test-name-pattern="^#953 startup config backoff is bounded, discard-only, and cancellable$"
           --test-name-pattern="^a configuration removed during the build check is rechecked before the inventory, which never runs$"
           --test-name-pattern="^Windows and other non-POSIX hosts are unsupported-platform and spawn nothing$"
           dist-test/tests/session-host-native-claude-daemon-attach.test.js

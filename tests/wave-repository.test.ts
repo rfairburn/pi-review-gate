@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, execSync } from "node:child_process";
-import { access, chmod, mkdir, readdir, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, readdir, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, join, sep } from "node:path";
 import { promisify } from "node:util";
@@ -684,7 +684,10 @@ test("capture — untracked size-limit failure rejects explicitly", async () => 
 
 // ── Capture: unsupported entries fail ───────────────────────────────────────
 
-test("capture — unsupported entry type fails explicitly", async () => {
+test("capture — unsupported entry type fails explicitly", {
+  // The real mkfifo FIFO fixture cannot exist on native Windows filesystems.
+  skip: process.platform === "win32" ? "native Windows filesystems have no FIFOs for mkfifo" : false,
+}, async () => {
   const dir = await mkTmp("pi-cb-unsupported-");
   try {
     await git(["init", "--quiet"], dir);
@@ -714,6 +717,52 @@ test("capture — unsupported entry type fails explicitly", async () => {
         waveId: "test-unsupported",
       }),
       /Unsupported entry type/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("capture — unsupported entry type fails explicitly for a real directory at an index blob path", async () => {
+  // Portable on every platform: no FIFO, no win32 branch. A real empty
+  // directory sits where a stage-zero index entry names a blob, so capture
+  // must classify that exact path as unsupported entry type "directory".
+  const dir = await mkTmp("pi-cb-unsupported-dir-");
+  try {
+    await git(["init", "--quiet"], dir);
+    await writeFile(join(dir, "file.txt"), "content\n", "utf8");
+    await git(["add", "."], dir);
+    await git(["commit", "--quiet", "-m", "init"], dir);
+
+    // Reuse the committed blob so the indexed path carries a real blob SHA.
+    const { stdout: blobSha } = await execFileAsync("git", ["hash-object", "--", "file.txt"], {
+      cwd: dir,
+      env: { ...process.env, ...GIT_ENV },
+    });
+
+    // Stage the path in the index at stage zero without any worktree write.
+    await git(["update-index", "--add", "--cacheinfo", "100644", blobSha.trim(), "indexdir"], dir);
+
+    // Put a real empty directory where the indexed blob path lives.
+    await mkdir(join(dir, "indexdir"));
+
+    // Assert the actual stage-zero index entry before capture.
+    const staged = await git(["ls-files", "--stage", "indexdir"], dir);
+    const [mode, sha, stage] = staged.split(/\s+/);
+    assert.equal(mode, "100644", "indexed blob mode should be 100644");
+    assert.equal(sha, blobSha.trim(), "indexed blob SHA should be the hashed blob");
+    assert.equal(stage, "0", "the index entry must be at stage zero");
+
+    // Assert the path is a real directory on disk.
+    assert.ok((await lstat(join(dir, "indexdir"))).isDirectory(), "the indexed path must be a real directory on disk");
+
+    await assert.rejects(
+      captureWaveBase({
+        cwd: dir,
+        maxSnapshotBytes: 1_000_000,
+        waveId: "test-unsupported-dir",
+      }),
+      /Unsupported entry type at "indexdir": directory\. Only regular files and symlinks are supported\./,
     );
   } finally {
     await rm(dir, { recursive: true, force: true });

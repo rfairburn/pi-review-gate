@@ -1255,6 +1255,8 @@ jobs:
       # keeps 100755 over the identical staged blob. This step repeats this
       # file's three native case patterns beside the new exact title, the third
       # invocation declared for this file in .github/windows-test-coverage.json.
+      # The indexed-directory unsupported-entry rejection runs on every
+      # platform including Windows; the real mkfifo FIFO case runs on POSIX.
       - name: Windows wave-repository Git executable-mode capture (Node 24)
         timeout-minutes: 5
         run: >-
@@ -1263,6 +1265,7 @@ jobs:
           --test-name-pattern="^capture \u2014 the capture record keeps the plain-writeFile default mode under the process umask$"
           --test-name-pattern="^discoverWaveSource \u2014 committed repo$"
           --test-name-pattern="^capture \u2014 executable mode is preserved$"
+          --test-name-pattern="^capture \u2014 unsupported entry type fails explicitly for a real directory at an index blob path$"
           dist-test/tests/wave-repository.test.js
       # #833: the newline-in-filename case commits its newline-named path
       # with real Git plumbing on Windows - shell-free `git hash-object -w

@@ -1073,6 +1073,23 @@
         }
       ]
     },
+    "tests/release-android.test.ts": {
+      "triage": "a",
+      "reason": "The two mock build-tools CLI cases need a real Windows runner: the unchanged production CLI spawns each pinned binary by its extensionless path, and no extensionless shell fixture can execute there, so the fixture compiles tests/fixtures/android-fake-tool.cs with the inbox .NET Framework csc.exe through its absolute SystemRoot path (no PATH, no shell) inside the fixture's owned temporary directory and copies one real console executable per binary (aapt2.exe, zipalign.exe, apksigner.exe), which the unchanged extensionless request reaches through the default .exe lookup a native process spawn performs. Each emits the exact POSIX shell fixture behavior — deliberate mock stdout/stderr echoes of the planted hostile values, mock-only failure switches with exit codes 3/4/5, the unsigned-input refusal, the v2/v3 verification records, and the aligned/signed APK copies, with explicit LF endings — so the closed-list annotation, no-secret-echo, three-asset, and cleanup assertions are unchanged, and a missing or failing inbox compiler fails the case closed instead of skipping. This wrapper declares exactly these two literal titles and passes the case module's exported callbacks, which the module declares itself only when run directly. The file's other cases stay in the Linux full suite.",
+      "nativeCases": [
+        "CLI tool-stage failures publish their static stage code and never echo tool output",
+        "CLI sign success publishes no annotation and still produces exactly the three public assets"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^CLI tool-stage failures publish their static stage code and never echo tool output$",
+            "^CLI sign success publishes no annotation and still produces exactly the three public assets$"
+          ]
+        }
+      ]
+    },
     "tests/review-cancellation-settlement.test.ts": {
       "triage": "a",
       "reason": "Real reviewer cancellation through production registrations; Windows-specific settlement expectation (L61, L76).",

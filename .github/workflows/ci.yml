@@ -2555,6 +2555,36 @@ jobs:
           node --test --test-concurrency=1 --test-timeout=120000
           --test-name-pattern="^a wait is bound to its own Auto attempt and is never adopted by the next schedule$"
           dist-test/tests/session-host-network-peer-coordinator-review-settings.test.js
+      # #833: the two Android release CLI cases that drive the mock build-tools
+      # binaries now run natively on this Windows runner. The unchanged
+      # production CLI spawns each pinned binary by its extensionless path,
+      # and an extensionless POSIX shell fixture can never execute there, so
+      # every Windows run of these cases failed at TOOL_AAPT2. The fixture now
+      # compiles tests/fixtures/android-fake-tool.cs with the inbox .NET
+      # Framework csc.exe through its absolute SystemRoot path (no PATH, no
+      # shell) inside the fixture's owned temporary directory and copies one
+      # real console executable per binary as aapt2.exe, zipalign.exe, and
+      # apksigner.exe, which the unchanged extensionless request reaches
+      # through the default .exe lookup a native process spawn performs. Each
+      # executable reproduces the shell fixture exactly: the deliberate mock
+      # stdout/stderr echoes of the planted hostile values, the mock-only
+      # failure switches and their exit codes, the unsigned-input refusal, the
+      # v2/v3 verification records, and the aligned/signed APK copies, with
+      # explicit LF endings so the emitted bytes match the POSIX output. The
+      # closed-list annotation, no-secret-echo, three-asset, and teardown
+      # assertions, the POSIX shell fixture, and the production CLI are
+      # unchanged; a missing compiler or a failed build fails the case closed
+      # instead of skipping. The compiled wrapper declares exactly these two
+      # literal titles, and .github/windows-test-coverage.json binds these two
+      # anchored filters to them; the file's other cases stay in the Linux full
+      # suite. The scratch wrapper owns the run's temporary roots.
+      - name: Windows Android release CLI native mock build-tools (Node 24)
+        timeout-minutes: 3
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^CLI tool-stage failures publish their static stage code and never echo tool output$"
+          --test-name-pattern="^CLI sign success publishes no annotation and still produces exactly the three public assets$"
+          dist-test/tests/release-android.test.js
   windows-session-host:
     # Read-only caller of the native Windows session-host alpha matrix, so the
     # nine real verification legs (three Verify floors, the full suite, the two

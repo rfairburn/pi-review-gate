@@ -1679,9 +1679,15 @@ default. When enabled, it recovers only previously connected destinations after
 host start or an unexpected loss, and only when a pin is currently remembered,
 no explicit suppression applies, and no terminal authorization failure has
 occurred. It never prompts for an unknown key, never pairs automatically, and
-never replaces a changed pin. The bounded retry schedule is owned by the
-coordinator and is cancelled on Disconnect, Remove, turning Auto off, or host
-close. A healthy connected destination is not stopped by turning Auto off.
+never replaces a changed pin.
+
+The viewer waits 1, 2, 4, 8, 15, then 30 seconds between attempts. While the
+destination remains eligible, the sidebar keeps showing **retrying** and the
+viewer waits 30 seconds after each further transient failure, even after hours
+offline. Attempts never overlap for a destination, and waking from sleep does
+not trigger catch-up attempts. An authenticated connection resets the delay.
+Disconnect, Remove, turning Auto off, or closing the viewer cancels retries.
+Turning Auto off leaves healthy connections alone.
 Disconnect keeps the association but persists suppression until an explicit
 Connect, including across host restarts.
 

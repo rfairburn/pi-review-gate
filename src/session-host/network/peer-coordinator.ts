@@ -389,7 +389,7 @@ export const PEER_UI_PAIRING_RESPONSE_OVERHEAD_MS = 30_000;
 export const PEER_UI_PAIRING_RESPONSE_TIMEOUT_MS =
 	PEER_UI_CONSENT_WINDOW_MS + PEER_UI_PAIRING_RESPONSE_OVERHEAD_MS;
 
-/** Bounded automatic reconnect schedule; the last value repeats. */
+/** Automatic reconnect delays; the last value repeats until recovery or cancellation. */
 export const DEFAULT_AUTO_RECONNECT_DELAYS_MS: readonly number[] = Object.freeze([
 	1_000, 2_000, 4_000, 8_000, 15_000, 30_000,
 ]);
@@ -591,7 +591,6 @@ const HOST_MESSAGE = Object.freeze({
 	connecting: "Connecting.",
 	pairing: "Waiting for local and remote approval.",
 	reconnecting: "Reconnecting automatically.",
-	autoStopped: "Automatic reconnect stopped; connect manually.",
 	connectionLost: "The connection was lost.",
 	notConnected: "Not connected.",
 	keyChanged: "The saved host key changed; connect explicitly to review it.",
@@ -608,6 +607,8 @@ const HOST_MESSAGE = Object.freeze({
 export interface PeerCoordinatorTestHooks {
 	/** Bounded positive automatic reconnect delays (fixture speed only). */
 	readonly autoReconnectDelaysMs?: readonly number[];
+	/** Replace only the retry clock, keeping real transport and authentication. */
+	readonly autoRetryScheduler?: (operation: () => void, delayMs: number) => AutoRetryTimer;
 	/** Bounded human consent window override (fixture speed only). */
 	readonly consentWindowMs?: number;
 	/** Injected protection policy for synthetic preferences fixtures. */
@@ -937,13 +938,22 @@ type ViewerClient = PeerClient | {
 	dispose(): void;
 };
 
+interface AutoRetryTimer {
+	cancel(): void;
+}
+
+function scheduleAutoRetry(operation: () => void, delayMs: number): AutoRetryTimer {
+	const timer = ownedTimer(operation, delayMs);
+	return { cancel: () => clearTimeout(timer) };
+}
+
 interface DestinationRuntime {
 	readonly id: string;
 	state: DestinationState;
 	message: string | null;
 	roster: RosterObservation;
 	autoAttempts: number;
-	retryTimer: NodeJS.Timeout | null;
+	retryTimer: AutoRetryTimer | null;
 	mode: "explicit" | "auto" | null;
 	abort: AbortController | null;
 	client: ViewerClient | null;
@@ -1782,6 +1792,7 @@ class OwnedPeerCoordinator implements
 	readonly #storageRepair: (options: PeerStorageRemediationOptions) => PeerStorageRepairReport;
 	readonly #consentWindowMs: number;
 	readonly #autoReconnectDelaysMs: readonly number[];
+	readonly #autoRetryScheduler: typeof scheduleAutoRetry;
 	readonly #preferencesPermissions: PeerStatePermissionPolicy;
 	readonly #peerStatePermissions: PeerStatePermissionPolicy | undefined;
 	readonly #hostBounds: Partial<PeerTransportBounds>;
@@ -1980,6 +1991,7 @@ class OwnedPeerCoordinator implements
 		const hooks = options.testHooks ?? {};
 		this.#consentWindowMs = hooks.consentWindowMs ?? PEER_UI_CONSENT_WINDOW_MS;
 		this.#autoReconnectDelaysMs = hooks.autoReconnectDelaysMs ?? DEFAULT_AUTO_RECONNECT_DELAYS_MS;
+		this.#autoRetryScheduler = hooks.autoRetryScheduler ?? scheduleAutoRetry;
 		this.#preferencesPermissions = hooks.preferencesPermissions ?? createPeerStatePermissionPolicy();
 		this.#peerStatePermissions = hooks.peerStatePermissions;
 		this.#hostBounds = hooks.hostBounds ?? {};
@@ -2437,7 +2449,7 @@ class OwnedPeerCoordinator implements
 		for (const runtime of this.#runtime.values()) {
 			runtime.epoch += 1;
 			if (runtime.retryTimer !== null) {
-				clearTimeout(runtime.retryTimer);
+				runtime.retryTimer.cancel();
 				runtime.retryTimer = null;
 			}
 			const abort = runtime.abort;
@@ -3511,7 +3523,8 @@ class OwnedPeerCoordinator implements
 			// background; only an explicit Connect may try it again.
 			if (runtime.state === "connected" || runtime.state === "error") return false;
 			if (runtime.retryTimer !== null) return false;
-			if (runtime.mode !== null && runtime.mode === "explicit") return false;
+			// Re-enabling Auto must not queue a timer alongside an in-flight attempt.
+			if (runtime.mode !== null) return false;
 		}
 		const store = this.#trustStore;
 		if (store === null) return false;
@@ -3539,17 +3552,12 @@ class OwnedPeerCoordinator implements
 		if (runtime.retryTimer !== null) return;
 		if (!this.#autoEligible(id)) return;
 		const delays = this.#autoReconnectDelaysMs;
-		if (runtime.autoAttempts >= delays.length) {
-			runtime.state = "disconnected";
-			runtime.message = HOST_MESSAGE.autoStopped;
-			this.#emit();
-			return;
-		}
-		const delay = delays[Math.min(runtime.autoAttempts, delays.length - 1)] as number;
-		runtime.autoAttempts += 1;
+		const delay = delays[runtime.autoAttempts] as number;
+		// Saturate the index, not the number of retries.
+		runtime.autoAttempts = Math.min(runtime.autoAttempts + 1, delays.length - 1);
 		runtime.state = "retrying";
 		runtime.message = HOST_MESSAGE.reconnecting;
-		runtime.retryTimer = ownedTimer(() => {
+		runtime.retryTimer = this.#autoRetryScheduler(() => {
 			runtime.retryTimer = null;
 			void this.#runAutoAttempt(id).catch(() => undefined);
 		}, delay);
@@ -3574,7 +3582,7 @@ class OwnedPeerCoordinator implements
 	#cancelAutomaticAttempts(): void {
 		for (const runtime of this.#runtime.values()) {
 			if (runtime.retryTimer !== null) {
-				clearTimeout(runtime.retryTimer);
+				runtime.retryTimer.cancel();
 				runtime.retryTimer = null;
 			}
 			if (runtime.mode === "auto" && runtime.state !== "connected") {
@@ -3602,7 +3610,7 @@ class OwnedPeerCoordinator implements
 		if (runtime === undefined) return;
 		runtime.epoch += 1;
 		if (runtime.retryTimer !== null) {
-			clearTimeout(runtime.retryTimer);
+			runtime.retryTimer.cancel();
 			runtime.retryTimer = null;
 		}
 		const abort = runtime.abort;
@@ -3866,7 +3874,7 @@ class OwnedPeerCoordinator implements
 		if (runtime.epoch !== epoch || this.#closed) return;
 		runtime.epoch += 1;
 		if (runtime.retryTimer !== null) {
-			clearTimeout(runtime.retryTimer);
+			runtime.retryTimer.cancel();
 			runtime.retryTimer = null;
 		}
 		runtime.abort = null;
@@ -5397,7 +5405,7 @@ class OwnedPeerCoordinator implements
 	#reviewSettingsWaitStillOwned(
 		runtime: DestinationRuntime,
 		destinationEpoch: number,
-		retryTimer: NodeJS.Timeout | null,
+		retryTimer: AutoRetryTimer | null,
 	): boolean {
 		if (this.#closed || this.#tearingDown || this.#storageRestart !== null) return false;
 		const preferences = this.#preferences;
@@ -5446,7 +5454,7 @@ class OwnedPeerCoordinator implements
 		aborted: () => boolean,
 		signal: AbortSignal | undefined,
 		destinationEpoch: number,
-		retryTimer: NodeJS.Timeout | null,
+		retryTimer: AutoRetryTimer | null,
 	): Promise<PeerReviewSettingsNotSentReason | null> {
 		// Capture the endpoint, pin, and observed run of the attempt being waited for.
 		const admissionPin = this.#ownerKey(runtime);
@@ -6825,7 +6833,7 @@ class OwnedPeerCoordinator implements
 		}
 		const runtime = this.#runtimeFor(destination);
 		if (runtime.retryTimer !== null) {
-			clearTimeout(runtime.retryTimer);
+			runtime.retryTimer.cancel();
 			runtime.retryTimer = null;
 		}
 		// An explicit Connect overrides an automatic attempt that is still in
@@ -7298,7 +7306,7 @@ class OwnedPeerCoordinator implements
 		this.#consents.clear();
 		for (const runtime of this.#runtime.values()) {
 			if (runtime.retryTimer !== null) {
-				clearTimeout(runtime.retryTimer);
+				runtime.retryTimer.cancel();
 				runtime.retryTimer = null;
 			}
 			runtime.epoch += 1;
@@ -8041,6 +8049,9 @@ function assertOptions(options: unknown): PeerCoordinatorOptions {
 			) {
 				throw new TypeError("peer coordinator test delays are invalid");
 			}
+		}
+		if (hooks.autoRetryScheduler !== undefined && typeof hooks.autoRetryScheduler !== "function") {
+			throw new TypeError("peer coordinator automatic retry scheduler fixture seam is invalid");
 		}
 		if (hooks.wrapClientChannel !== undefined && typeof hooks.wrapClientChannel !== "function") {
 			throw new TypeError("peer coordinator channel fixture seam is invalid");

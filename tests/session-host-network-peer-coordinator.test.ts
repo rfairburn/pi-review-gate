@@ -908,25 +908,142 @@ test("Auto recovers a previously connected trusted host after loss, and Auto off
 	assert.equal(restarted.coordinator.read().hosts?.[0]?.state, "disconnected", "Auto off never retries");
 });
 
-test("bounded automatic attempts stop instead of retrying hot", async (t) => {
-	const aFixture = createOwnedAgentDir(t);
-	const bFixture = createOwnedAgentDir(t);
+// Virtualize only the retry timer. Dials, trust checks and authentication stay real.
+function createVirtualRetryClock() {
+	let now = 0;
+	let pending: { due: number; operation: () => void } | null = null;
+	const delays: number[] = [];
+	return {
+		delays,
+		get pending() { return pending !== null; },
+		schedule(operation: () => void, delayMs: number) {
+			delays.push(delayMs);
+			assert.equal(pending, null, "only one retry timer per destination");
+			const entry = { due: now + delayMs, operation };
+			pending = entry;
+			return { cancel() { if (pending === entry) pending = null; } };
+		},
+		advance(ms: number) {
+			now += ms;
+			while (pending !== null && pending.due <= now) {
+				const entry = pending;
+				pending = null;
+				entry.operation();
+			}
+		},
+	};
+}
+
+async function offlineAutoPeer(t: TestContext) {
 	const port = await reserveLoopbackPort(t);
-	const b = await bindHost(t, bFixture.agentDir, port);
+	const b = await bindHost(t, createOwnedAgentDir(t).agentDir, port);
+	const clock = createVirtualRetryClock();
 	const a = await startCoordinator(t, {
-		agentDir: aFixture.agentDir,
-		testHooks: hooks({ autoReconnectDelaysMs: [40, 40] }),
+		agentDir: createOwnedAgentDir(t).agentDir,
+		testHooks: hooks({ autoRetryScheduler: clock.schedule }),
 	});
 	const hostId = await addDestination(a, "B laptop", port);
 	await connectWithApprovals(a, b, hostId);
-	await waitConnected(a, "the initial connection");
+	const connected = await waitConnected(a, "the initial connection");
+	const fingerprint = connected.hosts?.[0]?.fingerprint;
+	assert.ok(fingerprint);
 	await a.coordinator.perform({ type: "peer-auto-reconnect", enabled: true });
-	await b.coordinator.close();
-	await a.log.waitFor(
-		(snapshot) => (snapshot.hosts?.[0]?.message ?? "").includes("Automatic reconnect stopped"),
-		"the bounded automatic schedule to exhaust itself",
-	);
-	assert.equal(a.coordinator.read().hosts?.[0]?.state, "disconnected");
+
+	async function takeOffline() {
+		await b.coordinator.perform({ type: "peer-listener", enabled: false, host: "", port: "" });
+		await a.log.waitFor((snapshot) => snapshot.hosts?.[0]?.state === "retrying", "retry after loss");
+		assert.equal(clock.delays.at(-1), 1_000, "authenticated success resets backoff");
+	}
+	await takeOffline();
+
+	async function failRetry(ms: number) {
+		const before = clock.delays.length;
+		assert.equal(clock.delays.at(-1), ms);
+		clock.advance(ms);
+		assert.equal(clock.pending, false, "no timer during the dial");
+		await a.log.waitFor((snapshot) => snapshot.hosts?.[0]?.state === "retrying", "retry after refused dial");
+		assert.equal(clock.delays.length, before + 1);
+	}
+	for (const ms of [1_000, 2_000, 4_000, 8_000, 15_000]) await failRetry(ms);
+	assert.equal(clock.delays.at(-1), 30_000);
+	assert.ok(clock.pending);
+	return { a, b, port, hostId, fingerprint, clock, takeOffline, failRetry };
+}
+
+test("Auto reconnect survives hours at the cap, wakes without a burst and resets after authenticated recovery", async (t) => {
+	const { a, b, port, fingerprint, clock, takeOffline, failRetry } = await offlineAutoPeer(t);
+	for (let i = 0; i < 240; i++) await failRetry(30_000);
+	assert.equal(a.coordinator.read().hosts?.[0]?.state, "retrying");
+	assert.equal(clock.delays.at(-1), 30_000);
+
+	// Wake three hours late with the endpoint still down. Only one dial is due.
+	const mark = a.log.snapshots.length;
+	const before = clock.delays.length;
+	clock.advance(3 * 60 * 60 * 1_000);
+	await a.log.waitFor((snapshot) => snapshot.hosts?.[0]?.state === "retrying", "retry after wake");
+	assert.equal(clock.delays.length, before + 1);
+	assert.equal(clock.delays.at(-1), 30_000);
+	assert.ok(a.log.snapshots.slice(mark).some((snapshot) => snapshot.hosts?.[0]?.state === "connecting"));
+	clock.advance(29_999);
+	assert.ok(clock.pending);
+
+	await b.coordinator.perform({ type: "peer-listener", enabled: true, host: "127.0.0.1", port: String(port) });
+	clock.advance(1);
+	const recovered = await waitConnected(a, "automatic recovery with no input");
+	assert.equal(recovered.hosts?.[0]?.fingerprint, fingerprint);
+	assert.equal(clock.pending, false);
+	expectNoConsentRecorded(a, mark);
+	await takeOffline();
+
+	// Re-evaluating eligibility during a dial must not arm a competing timer.
+	clock.advance(1_000);
+	assert.equal(a.coordinator.read().hosts?.[0]?.state, "connecting");
+	await a.coordinator.perform({ type: "peer-auto-reconnect", enabled: true });
+	assert.equal(clock.pending, false);
+	await a.log.waitFor((snapshot) => snapshot.hosts?.[0]?.state === "retrying", "retry after in-flight Auto enable");
+	assert.ok(clock.pending);
+});
+
+for (const stop of ["Disconnect", "Auto off", "Remove", "close"] as const) {
+	test(`${stop} cancels a capped automatic retry`, async (t) => {
+		const { a, clock, hostId } = await offlineAutoPeer(t);
+		const before = clock.delays.length;
+		switch (stop) {
+			case "Disconnect":
+				await a.coordinator.perform({ type: "peer-disconnect", hostId });
+				assert.equal(a.coordinator.read().hosts?.[0]?.reconnectSuppressed, true);
+				break;
+			case "Auto off":
+				await a.coordinator.perform({ type: "peer-auto-reconnect", enabled: false });
+				assert.equal(a.coordinator.read().hosts?.[0]?.state, "disconnected");
+				break;
+			case "Remove":
+				await a.coordinator.perform({ type: "peer-remove", hostId });
+				assert.deepEqual(a.coordinator.read().hosts, []);
+				break;
+			case "close":
+				await a.coordinator.close();
+				break;
+		}
+		assert.equal(clock.pending, false);
+		clock.advance(3_600_000);
+		assert.equal(clock.delays.length, before);
+	});
+}
+
+test("Auto reconnect stops at a changed host key without prompting or replacing the pin", async (t) => {
+	const { a, port, fingerprint, clock } = await offlineAutoPeer(t);
+	const replacement = await bindHost(t, createOwnedAgentDir(t).agentDir, port);
+	const mark = a.log.snapshots.length;
+	clock.advance(30_000);
+	const failed = await a.log.waitFor((snapshot) => snapshot.hosts?.[0]?.state === "error", "terminal key refusal");
+	assert.match(failed.hosts?.[0]?.message ?? "", /key changed/);
+	assert.equal(failed.hosts?.[0]?.fingerprint, fingerprint);
+	expectNoConsentRecorded(a, mark);
+	assert.equal(replacement.log.arrivals.length, 0);
+	assert.equal(clock.pending, false);
+	clock.advance(3_600_000);
+	assert.equal(a.coordinator.read().hosts?.[0]?.state, "error");
 });
 
 test("Remove forgets only this side's endpoint and key; the other host's grant and work stay", async (t) => {

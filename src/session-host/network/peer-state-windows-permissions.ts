@@ -10,6 +10,17 @@
  * Failure is always the caller's fixed error: no raw native output, exit code,
  * path, SID, or interpreter diagnostic is ever propagated.
  *
+ * Every helper round trip also has an awaited variant for callers that must
+ * not block their event loop: the `executeAsync` probe seam, the production
+ * `productionWindowsAclExecutorAsync` (`child_process.spawn`, never a shell),
+ * and the optional `*Async` native-artifact policy members. The async round
+ * trip has exactly the same bounds as the sync one — the same trusted
+ * interpreter resolution, fixed argv, cwd, env, stdin request,
+ * `ACL_HELPER_TIMEOUT_MS` wall clock, and `ACL_HELPER_MAX_OUTPUT_BYTES` stdout
+ * bound — and it settles only once the child has exited and its stdio closed:
+ * a timeout kill, an over-bound response, or any spawn or IO failure resolves
+ * the same killed-child status the sync path maps to the same fixed refusal.
+ *
  * Rights are real `ACCESS_MASK` values: the helper normalizes each ACE mask to
  * an unsigned 32-bit integer (the .NET `FileSystemRights` enum is `Int32`, so
  * `GENERIC_READ` arrives as a negative `int64` unless it is re-masked), and
@@ -65,13 +76,13 @@
  *   protection; the residual exposure is deletion through another name's
  *   containing directory, which is availability, not disclosure.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, fstatSync, lstatSync, openSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, win32 } from "node:path";
 import { deflateRawSync } from "node:zlib";
 import { peerError } from "./protocol";
-import { WindowsArtifactCreatedButUnverifiedError, type PeerStatePermissionPolicy, type WindowsPrivateArtifactIdentity } from "./peer-state-permission-policy";
+import { WindowsArtifactCreatedButUnverifiedError, type PeerStatePermissionPolicy, type WindowsPrivateArtifactDirectoryAsyncReceipt, type WindowsPrivateArtifactIdentity } from "./peer-state-permission-policy";
 import { WINDOWS_NATIVE_ARTIFACT_ACL_SCRIPT } from "./windows-native-artifact-acl-script";
 import {
 	withPeerStorageDiagnostic,
@@ -322,9 +333,25 @@ export type WindowsAclExecutor = (
 	options: WindowsAclSpawnOptions,
 ) => WindowsAclChildResult;
 
+/**
+ * Awaited variant of {@link WindowsAclExecutor}: the same file, argv, cwd, env,
+ * stdin input, wall-clock bound, and stdout bound, but the caller awaits the
+ * round trip instead of blocking. It must resolve, never reject with a raw
+ * diagnostic: a spawn failure, a stdin write failure, a timeout kill, or an
+ * over-bound stdout all resolve `status: null`, the same killed-child status
+ * the sync path maps to the same fixed refusal.
+ */
+export type WindowsAclAsyncExecutor = (
+	file: string,
+	args: readonly string[],
+	options: WindowsAclSpawnOptions,
+) => Promise<WindowsAclChildResult>;
+
 export interface WindowsPeerStatePermissionProbe {
 	/** Test seam: substitute the bounded helper child (production: `spawnSync`). */
 	execute?: WindowsAclExecutor;
+	/** Test seam: substitute the awaited bounded helper child (production: `spawn`). */
+	executeAsync?: WindowsAclAsyncExecutor;
 	/** Test seam: substitute trusted system-binary resolution (production: system root lookup). */
 	resolveExecutable?: () => string | null;
 }
@@ -538,6 +565,112 @@ export const productionWindowsAclExecutor: WindowsAclExecutor = (file, args, opt
 	});
 	return { status: result.status, stdout: typeof result.stdout === "string" ? result.stdout : "" };
 };
+
+/**
+ * The awaited production bounded helper child: the same trusted file, argv,
+ * cwd, env, stdin input, wall-clock bound, and stdout bound as
+ * {@link productionWindowsAclExecutor}, through `child_process.spawn` (never a
+ * shell) so the caller's event loop keeps running while the child works. It
+ * settles exactly once, only after the child has exited and its stdio closed,
+ * with the timer and listeners cleared. A timeout kill, an over-bound stdout,
+ * a spawn failure, or a stdin write failure resolves `status: null` — the same
+ * status `spawnSync` reports for a killed child, which the caller maps to its
+ * fixed refusal — and never rejects with a raw diagnostic. stderr is drained
+ * and discarded.
+ */
+export const productionWindowsAclExecutorAsync: WindowsAclAsyncExecutor = (file, args, options) =>
+	new Promise<WindowsAclChildResult>((resolve) => {
+		let child: ChildProcess;
+		try {
+			child = spawn(file, [...args], {
+				cwd: options.cwd,
+				env: options.env,
+				windowsHide: true,
+				shell: false,
+				stdio: ["pipe", "pipe", "pipe"],
+			});
+		} catch {
+			// No spawn at all: the same fixed refusal status a killed child yields.
+			resolve({ status: null, stdout: "" });
+			return;
+		}
+		let settled = false;
+		let forcedNull = false;
+		let exitCode: number | null = null;
+		let stdoutBytes = 0;
+		const chunks: Buffer[] = [];
+		const settle = (): void => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			// Only the data listeners go. The no-op error listeners stay attached for
+			// the streams' remaining lifetime: a late EPIPE or destroy error after a
+			// spawn failure or kill must never become an uncaught exception in the
+			// host process.
+			child.stdout?.removeAllListeners("data");
+			child.stderr?.removeAllListeners("data");
+			resolve({
+				status: forcedNull || exitCode === null ? null : exitCode,
+				stdout: Buffer.concat(chunks).toString("utf8"),
+			});
+		};
+		const kill = (): void => {
+			try {
+				child.kill();
+			} catch {
+				// Already dead with no close to wait for.
+				settle();
+				return;
+			}
+			// A killed child may leave inherited stdio handles in another process;
+			// destroying this side's ends guarantees `close` follows the child's
+			// exit, so settlement cannot stay pending past the bound.
+			child.stdin?.destroy();
+			child.stdout?.destroy();
+			child.stderr?.destroy();
+		};
+		// The same fixed wall-clock bound as the sync `timeout` option: on expiry
+		// kill the child and resolve the killed-child status.
+		const timer = setTimeout(() => {
+			forcedNull = true;
+			kill();
+		}, options.timeoutMs);
+		child.stdout?.on("data", (chunk: Buffer) => {
+			const remaining = options.maxBufferBytes - stdoutBytes;
+			if (chunk.length > remaining) {
+				// The same bound as the sync `maxBuffer`: `spawnSync` returns the
+				// output captured up to that bound along with the killed status,
+				// and `finishAclHelperChild` depends on that captured prefix to
+				// detect the created-object marker. Keep the bounded prefix, drop
+				// only the excess, and kill the child for the fixed refusal.
+				if (remaining > 0) chunks.push(chunk.subarray(0, remaining));
+				stdoutBytes = options.maxBufferBytes;
+				forcedNull = true;
+				kill();
+				return;
+			}
+			stdoutBytes += chunk.length;
+			chunks.push(chunk);
+		});
+		child.stdout?.on("error", () => { forcedNull = true; });
+		child.stderr?.on("data", () => { /* Drained and discarded, never surfaced. */ });
+		child.stderr?.on("error", () => { forcedNull = true; });
+		child.stdin?.on("error", () => { forcedNull = true; });
+		try {
+			child.stdin?.end(options.input);
+		} catch {
+			forcedNull = true;
+		}
+		child.on("error", () => {
+			forcedNull = true;
+			// A spawn failure has no child to wait for: settle now.
+			if (child.pid === undefined) settle();
+		});
+		child.on("close", (code) => {
+			exitCode = code;
+			settle();
+		});
+	});
 
 /**
  * Resolve the interpreter from the inherited host process system root, at fixed
@@ -1100,10 +1233,36 @@ function runAclHelperDetailed(
 	return parsed === null ? { ok: false, reason: "protection-unsupported", created: child.created } : { ok: true, ...parsed };
 }
 
-function runAclHelperChild(request: AclHelperRequest, probe: WindowsPeerStatePermissionProbe):
-	| { readonly ok: true; readonly stdout: string; readonly created?: true }
-	| AclHelperFailure {
-	const unsupported = { ok: false, reason: "protection-unsupported" } as const;
+/** The awaited variant of {@link runAclHelperDetailed}: identical plan, identical parsing. */
+async function runAclHelperDetailedAsync(
+	request: AclHelperRequest,
+	probe: WindowsPeerStatePermissionProbe,
+): Promise<AclHelperOutcome> {
+	const child = await runAclHelperChildAsync(request, probe);
+	if (!child.ok) return child;
+	const parsed = parseHelperResponse(child.stdout);
+	return parsed === null ? { ok: false, reason: "protection-unsupported", created: child.created } : { ok: true, ...parsed };
+}
+
+/** The fixed launch plan both round trips share: executable, argv, and bounded options. */
+type AclHelperChildPlan = {
+	readonly executable: string;
+	readonly args: readonly string[];
+	readonly options: WindowsAclSpawnOptions;
+};
+
+/**
+ * Everything about a helper round trip except the child itself, so the sync
+ * and async paths cannot drift: request validation, trusted executable
+ * resolution, pure-ASCII request encoding, fixed script selection, and the
+ * fixed bounds. No child is launched here; the only IO is the trusted
+ * interpreter lookup.
+ */
+function planAclHelperChild(
+	request: AclHelperRequest,
+	probe: WindowsPeerStatePermissionProbe,
+): { readonly ok: true; readonly plan: AclHelperChildPlan } | AclHelperFailure {
+	const unsupported: AclHelperFailure = { ok: false, reason: "protection-unsupported" };
 	if (typeof request.path !== "string" || request.path.length === 0) return { ok: false, reason: "unsafe-object" };
 	if (request.path.length > ACL_HELPER_MAX_PATH_LENGTH || !isWindowsAbsolutePath(request.path)) {
 		return { ok: false, reason: "unsafe-object" };
@@ -1112,12 +1271,13 @@ function runAclHelperChild(request: AclHelperRequest, probe: WindowsPeerStatePer
 	if (typeof executable !== "string" || executable.length === 0 || !isAbsolute(executable)) return unsupported;
 	const input = encodeWindowsHelperRequest({ v: ACL_HELPER_PROTOCOL, ...request });
 	if (input === null || input.length > 8192) return unsupported;
-	try {
-		const child = (probe.execute ?? productionWindowsAclExecutor)(
+	return {
+		ok: true,
+		plan: {
 			executable,
-			["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
+			args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
 				request.artifact === undefined && request.op !== "create" ? ACL_HELPER_ENCODED_COMMAND : NATIVE_ARTIFACT_ACL_ENCODED_COMMAND],
-			{
+			options: {
 				input,
 				timeoutMs: ACL_HELPER_TIMEOUT_MS,
 				maxBufferBytes: ACL_HELPER_MAX_OUTPUT_BYTES,
@@ -1126,16 +1286,63 @@ function runAclHelperChild(request: AclHelperRequest, probe: WindowsPeerStatePer
 				cwd: dirname(executable),
 				env: { ...process.env, POWERSHELL_TELEMETRY_OPTOUT: "1" },
 			},
+		},
+	};
+}
+
+/**
+ * The fixed post-child mapping both round trips share: created-prefix
+ * detection, exit-class refusal mapping, and created-prefix stripping. A
+ * missing or malformed child result is the same fixed refusal either way.
+ */
+function finishAclHelperChild(request: AclHelperRequest, child: WindowsAclChildResult | null | undefined):
+	| { readonly ok: true; readonly stdout: string; readonly created?: true }
+	| AclHelperFailure {
+	const unsupported: AclHelperFailure = { ok: false, reason: "protection-unsupported" };
+	if (child === null || typeof child !== "object") return unsupported;
+	const created = (request.op === "create" || request.op === "create-child")
+		&& typeof child.stdout === "string" && child.stdout.startsWith(ARTIFACT_CREATED_PREFIX)
+		? true as const : undefined;
+	if (child.status !== 0) return { ok: false, reason: refusalForHelperStatus(child.status), created };
+	return { ok: true, stdout: created ? child.stdout.slice(ARTIFACT_CREATED_PREFIX.length) : child.stdout, created };
+}
+
+function runAclHelperChild(request: AclHelperRequest, probe: WindowsPeerStatePermissionProbe):
+	| { readonly ok: true; readonly stdout: string; readonly created?: true }
+	| AclHelperFailure {
+	const planned = planAclHelperChild(request, probe);
+	if (!planned.ok) return planned;
+	try {
+		const child = (probe.execute ?? productionWindowsAclExecutor)(
+			planned.plan.executable,
+			planned.plan.args,
+			planned.plan.options,
 		);
-		if (child === null || typeof child !== "object") return unsupported;
-		const created = (request.op === "create" || request.op === "create-child")
-			&& typeof child.stdout === "string" && child.stdout.startsWith(ARTIFACT_CREATED_PREFIX)
-			? true as const : undefined;
-		if (child.status !== 0) return { ok: false, reason: refusalForHelperStatus(child.status), created };
-		return { ok: true, stdout: created ? child.stdout.slice(ARTIFACT_CREATED_PREFIX.length) : child.stdout, created };
+		return finishAclHelperChild(request, child);
 	} catch {
 		// No spawn, no output, or an interpreter error: fixed refusal only.
-		return unsupported;
+		return { ok: false, reason: "protection-unsupported" };
+	}
+}
+
+/**
+ * The awaited variant of {@link runAclHelperChild}: the identical plan and the
+ * identical mapping, with only the child round trip awaited. A rejecting seam
+ * is still the same fixed refusal; no raw diagnostic escapes.
+ */
+async function runAclHelperChildAsync(request: AclHelperRequest, probe: WindowsPeerStatePermissionProbe):
+	Promise<{ readonly ok: true; readonly stdout: string; readonly created?: true } | AclHelperFailure> {
+	const planned = planAclHelperChild(request, probe);
+	if (!planned.ok) return planned;
+	try {
+		const child = await (probe.executeAsync ?? productionWindowsAclExecutorAsync)(
+			planned.plan.executable,
+			planned.plan.args,
+			planned.plan.options,
+		);
+		return finishAclHelperChild(request, child);
+	} catch {
+		return { ok: false, reason: "protection-unsupported" };
 	}
 }
 
@@ -1207,6 +1414,146 @@ export function createWindowsPeerStatePermissions(
 		if (cleanup !== undefined && runAclHelperChild(cleanup, probe).ok) refuseWindows(reason);
 		throw new WindowsArtifactCreatedButUnverifiedError(path);
 	};
+	/** The awaited variant of {@link refuseCreated}: identical cleanup attempt, identical error. */
+	const refuseCreatedAsync = async (path: string, cleanup: AclHelperRequest | undefined, reason: PeerStorageReason): Promise<never> => {
+		if (cleanup !== undefined && (await runAclHelperChildAsync(cleanup, probe)).ok) refuseWindows(reason);
+		throw new WindowsArtifactCreatedButUnverifiedError(path);
+	};
+	const inspectAsync = (path: string): Promise<AclHelperOutcome> => runAclHelperDetailedAsync({ op: "inspect", path }, probe);
+	const assertFromEvidenceAsync = async (
+		path: string,
+		classify: (evidence: WindowsAclEvidence, currentSid: string) => PeerStorageReason | null,
+		scope: PeerStorageScope = "target",
+	): Promise<void> => {
+		const observed = await inspectAsync(path);
+		if (!observed.ok) refuseWindows(observed.reason, scope);
+		const reason = classify(observed.evidence, observed.currentSid);
+		if (reason !== null) refuseWindows(reason, scope);
+	};
+	const exactArtifactAsync = async (op: "inspect" | "protect", path: string, kind: "dir" | "file", expected: WindowsPrivateArtifactIdentity): Promise<void> => {
+		const observed = await runAclHelperDetailedAsync({ op, path, kind, artifact: encodeArtifactIdentity(expected) }, probe);
+		if (!observed.ok) refuseWindows(observed.reason);
+		const reason = classifyPrivateDescriptorEvidence(observed.evidence, observed.currentSid, kind);
+		if (reason !== null) refuseWindows(reason);
+		if (op === "protect" && !verifyCreatedObjectEligibility(observed.evidence, kind)) refuseWindows("changed");
+	};
+	/** The created-directory cleanup request, only when the helper reported a usable native identity. */
+	const directoryCleanupRequest = (path: string, identity: unknown): AclHelperRequest | undefined => {
+		const cleanupIdentity = nativeArtifactCleanupIdentity(identity);
+		return cleanupIdentity === undefined ? undefined
+			: { op: "remove", path, kind: "dir", artifact: cleanupIdentity };
+	};
+	/** The created-directory receipt, only when lstat still proves this exact account-created directory. */
+	const createdDirectoryReceipt = (path: string, identity: unknown): WindowsPrivateArtifactIdentity | undefined => {
+		try {
+			const stat = lstatSync(path, { bigint: true });
+			if (stat.isDirectory() && !stat.isSymbolicLink() && matchesNativeArtifactIdentity(identity, stat)) {
+				return { dev: stat.dev, ino: stat.ino };
+			}
+		} catch { /* Never mutate an unverified replacement. */ }
+		return undefined;
+	};
+	/**
+	 * Open the just-created child file only after the native creation receipt
+	 * still matches: lstat must show a regular file with one link and no bytes
+	 * matching the helper identity, then the file is reopened for Node without
+	 * create, truncate, or a write and re-proven by fstat. `attemptCleanup`
+	 * reports whether the caller's child-cleanup request may still be issued:
+	 * only a failed descriptor close refuses it.
+	 */
+	const openVerifiedChildFile = (childPath: string, createdIdentity: unknown):
+		| { readonly ok: true; readonly fd: number }
+		| { readonly ok: false; readonly attemptCleanup: boolean } => {
+		let fd: number | undefined;
+		try {
+			const entry = lstatSync(childPath, { bigint: true });
+			if (!entry.isFile() || entry.nlink !== 1n || entry.size !== 0n || !matchesNativeArtifactIdentity(createdIdentity, entry)) {
+				refuseWindows("changed");
+			}
+			// Reopen for Node without create, truncate, or a write. The caller
+			// gets the descriptor only after matching the native creation receipt.
+			fd = openSync(childPath, "r+");
+			const stat = fstatSync(fd, { bigint: true });
+			if (!stat.isFile() || stat.nlink !== 1n || stat.size !== 0n || stat.dev !== entry.dev || stat.ino !== entry.ino) {
+				refuseWindows("changed");
+			}
+			const opened = fd;
+			fd = undefined;
+			return { ok: true, fd: opened };
+		} catch {
+			if (fd !== undefined) {
+				try { closeSync(fd); } catch { return { ok: false, attemptCleanup: false }; }
+			}
+			return { ok: false, attemptCleanup: true };
+		}
+	};
+	/**
+	 * The frozen receipt for a verified created artifact directory. Every method
+	 * exists in sync and awaited form; each pair performs the identical checks
+	 * in the identical order and differs only in awaiting the helper round trip.
+	 */
+	const buildArtifactReceipt = (path: string, receipt: WindowsPrivateArtifactIdentity): WindowsPrivateArtifactDirectoryAsyncReceipt => {
+		const artifact = encodeArtifactIdentity(receipt);
+		const childCleanupRequest = (name: string, identity: unknown): AclHelperRequest | undefined => {
+			const childIdentity = nativeArtifactCleanupIdentity(identity);
+			return childIdentity === undefined ? undefined
+				: { op: "remove-file", path, kind: "dir", artifact, name, file: childIdentity };
+		};
+		const createPrivateFile = (name: string): number => {
+			if (!/^[a-z][a-z0-9-]{0,79}\.json$/u.test(name) || !name.endsWith(".json")) refuseWindows("unsafe-object");
+			const created = runAclHelperDetailed({ op: "create-child", path, kind: "dir", artifact, name }, probe);
+			const childPath = win32.join(path, name);
+			if (!created.ok) {
+				if (created.created) return refuseCreated(childPath, undefined, created.reason);
+				refuseWindows(created.reason);
+			}
+			const childCleanup = childCleanupRequest(name, created.identity);
+			const refusal = classifyPrivateDescriptorEvidence(created.evidence, created.currentSid, "file");
+			if (refusal !== null) return refuseCreated(childPath, childCleanup, refusal);
+			const opened = openVerifiedChildFile(childPath, created.identity);
+			if (!opened.ok) return opened.attemptCleanup ? refuseCreated(childPath, childCleanup, "changed") : refuseCreated(childPath, undefined, "changed");
+			return opened.fd;
+		};
+		const createPrivateFileAsync = async (name: string): Promise<number> => {
+			if (!/^[a-z][a-z0-9-]{0,79}\.json$/u.test(name) || !name.endsWith(".json")) refuseWindows("unsafe-object");
+			const created = await runAclHelperDetailedAsync({ op: "create-child", path, kind: "dir", artifact, name }, probe);
+			const childPath = win32.join(path, name);
+			if (!created.ok) {
+				if (created.created) return refuseCreatedAsync(childPath, undefined, created.reason);
+				refuseWindows(created.reason);
+			}
+			const childCleanup = childCleanupRequest(name, created.identity);
+			const refusal = classifyPrivateDescriptorEvidence(created.evidence, created.currentSid, "file");
+			if (refusal !== null) return refuseCreatedAsync(childPath, childCleanup, refusal);
+			const opened = openVerifiedChildFile(childPath, created.identity);
+			if (!opened.ok) return opened.attemptCleanup ? refuseCreatedAsync(childPath, childCleanup, "changed") : refuseCreatedAsync(childPath, undefined, "changed");
+			return opened.fd;
+		};
+		return Object.freeze({
+			path,
+			...receipt,
+			createPrivateFile,
+			createPrivateFileAsync,
+			removeFile(name: string, expected: WindowsPrivateArtifactIdentity): void {
+				if (!isArtifactLeaf(name)) refuseWindows("unsafe-object");
+				const removed = runAclHelperChild({ op: "remove-file", path, kind: "dir", artifact, name, file: encodeArtifactIdentity(expected) }, probe);
+				if (!removed.ok) refuseWindows(removed.reason);
+			},
+			async removeFileAsync(name: string, expected: WindowsPrivateArtifactIdentity): Promise<void> {
+				if (!isArtifactLeaf(name)) refuseWindows("unsafe-object");
+				const removed = await runAclHelperChildAsync({ op: "remove-file", path, kind: "dir", artifact, name, file: encodeArtifactIdentity(expected) }, probe);
+				if (!removed.ok) refuseWindows(removed.reason);
+			},
+			removeEmpty(): void {
+				const removed = runAclHelperChild({ op: "remove", path, kind: "dir", artifact }, probe);
+				if (!removed.ok) refuseWindows(removed.reason);
+			},
+			async removeEmptyAsync(): Promise<void> {
+				const removed = await runAclHelperChildAsync({ op: "remove", path, kind: "dir", artifact }, probe);
+				if (!removed.ok) refuseWindows(removed.reason);
+			},
+		});
+	};
 
 	return {
 		createPrivateArtifactDirectory(prefix) {
@@ -1216,63 +1563,26 @@ export function createWindowsPeerStatePermissions(
 				if (observed.created) return refuseCreated(path, undefined, observed.reason);
 				refuseWindows(observed.reason);
 			}
-			const cleanupIdentity = nativeArtifactCleanupIdentity(observed.identity);
-			const cleanup: AclHelperRequest | undefined = cleanupIdentity === undefined ? undefined
-				: { op: "remove", path, kind: "dir", artifact: cleanupIdentity };
+			const cleanup = directoryCleanupRequest(path, observed.identity);
 			const reason = classifyPrivateDescriptorEvidence(observed.evidence, observed.currentSid, "dir");
 			if (reason !== null) return refuseCreated(path, cleanup, reason);
-			let receipt: WindowsPrivateArtifactIdentity | undefined;
-			try {
-				const stat = lstatSync(path, { bigint: true });
-				if (stat.isDirectory() && !stat.isSymbolicLink() && matchesNativeArtifactIdentity(observed.identity, stat)) {
-					receipt = { dev: stat.dev, ino: stat.ino };
-				}
-			} catch { /* Never mutate an unverified replacement. */ }
+			const receipt = createdDirectoryReceipt(path, observed.identity);
 			if (receipt === undefined) return refuseCreated(path, cleanup, "changed");
-			const artifact = encodeArtifactIdentity(receipt);
-			return Object.freeze({ path, ...receipt, createPrivateFile(name: string) {
-				if (!/^[a-z][a-z0-9-]{0,79}\.json$/u.test(name) || !name.endsWith(".json")) refuseWindows("unsafe-object");
-				const created = runAclHelperDetailed({ op: "create-child", path, kind: "dir", artifact, name }, probe);
-				const childPath = win32.join(path, name);
-				if (!created.ok) {
-					if (created.created) return refuseCreated(childPath, undefined, created.reason);
-					refuseWindows(created.reason);
-				}
-				const childIdentity = nativeArtifactCleanupIdentity(created.identity);
-				const childCleanup: AclHelperRequest | undefined = childIdentity === undefined ? undefined
-					: { op: "remove-file", path, kind: "dir", artifact, name, file: childIdentity };
-				const refusal = classifyPrivateDescriptorEvidence(created.evidence, created.currentSid, "file");
-				if (refusal !== null) return refuseCreated(childPath, childCleanup, refusal);
-				let fd: number | undefined;
-				try {
-					const entry = lstatSync(childPath, { bigint: true });
-					if (!entry.isFile() || entry.nlink !== 1n || entry.size !== 0n || !matchesNativeArtifactIdentity(created.identity, entry)) {
-						refuseWindows("changed");
-					}
-					// Reopen for Node without create, truncate, or a write. The caller
-					// gets the descriptor only after matching the native creation receipt.
-					fd = openSync(childPath, "r+");
-					const stat = fstatSync(fd, { bigint: true });
-					if (!stat.isFile() || stat.nlink !== 1n || stat.size !== 0n || stat.dev !== entry.dev || stat.ino !== entry.ino) {
-						refuseWindows("changed");
-					}
-					const opened = fd;
-					fd = undefined;
-					return opened;
-				} catch {
-					if (fd !== undefined) {
-						try { closeSync(fd); } catch { return refuseCreated(childPath, undefined, "changed"); }
-					}
-					return refuseCreated(childPath, childCleanup, "changed");
-				}
-			}, removeFile(name: string, expected: WindowsPrivateArtifactIdentity) {
-				if (!isArtifactLeaf(name)) refuseWindows("unsafe-object");
-				const removed = runAclHelperChild({ op: "remove-file", path, kind: "dir", artifact, name, file: encodeArtifactIdentity(expected) }, probe);
-				if (!removed.ok) refuseWindows(removed.reason);
-			}, removeEmpty() {
-				const removed = runAclHelperChild({ op: "remove", path, kind: "dir", artifact }, probe);
-				if (!removed.ok) refuseWindows(removed.reason);
-			} });
+			return buildArtifactReceipt(path, receipt);
+		},
+		createPrivateArtifactDirectoryAsync: async (prefix: string) => {
+			const path = `${prefix}${randomUUID()}`;
+			const observed = await runAclHelperDetailedAsync({ op: "create", path, kind: "dir" }, probe);
+			if (!observed.ok) {
+				if (observed.created) return refuseCreatedAsync(path, undefined, observed.reason);
+				refuseWindows(observed.reason);
+			}
+			const cleanup = directoryCleanupRequest(path, observed.identity);
+			const reason = classifyPrivateDescriptorEvidence(observed.evidence, observed.currentSid, "dir");
+			if (reason !== null) return refuseCreatedAsync(path, cleanup, reason);
+			const receipt = createdDirectoryReceipt(path, observed.identity);
+			if (receipt === undefined) return refuseCreatedAsync(path, cleanup, "changed");
+			return buildArtifactReceipt(path, receipt);
 		},
 		assertOwnerControlledDirectory(path) {
 			assertFromEvidence(path, classifyOwnerControlledAclEvidence);
@@ -1309,6 +1619,21 @@ export function createWindowsPeerStatePermissions(
 		},
 		assertPrivateArtifactFile(path, expected) {
 			exactArtifact("inspect", path, "file", expected);
+		},
+		protectCreatedArtifactDirectoryAsync(path, expected) {
+			return exactArtifactAsync("protect", path, "dir", expected);
+		},
+		protectCreatedArtifactFileAsync(path, expected) {
+			return exactArtifactAsync("protect", path, "file", expected);
+		},
+		assertPrivateArtifactDirectoryAsync(path, expected) {
+			return exactArtifactAsync("inspect", path, "dir", expected);
+		},
+		assertPrivateArtifactFileAsync(path, expected) {
+			return exactArtifactAsync("inspect", path, "file", expected);
+		},
+		assertProtectedExecutableAsync(path) {
+			return assertFromEvidenceAsync(path, classifyProtectedExecutableAclEvidence);
 		},
 		consumePrivateArtifactFile(path, root, file) {
 			const name = win32.basename(path);

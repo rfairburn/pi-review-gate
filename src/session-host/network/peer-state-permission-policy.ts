@@ -20,6 +20,20 @@ export interface WindowsPrivateArtifactDirectoryReceipt extends WindowsPrivateAr
 	removeEmpty(): void;
 }
 
+/**
+ * The same creation receipt with awaitable forms of every method, for callers
+ * that must not block their event loop on a helper round trip (Refs #1055).
+ * Each async method performs the identical checks, in the identical order, as
+ * its sync counterpart and rejects with the identical fixed error; only the
+ * helper round trip is awaited. The sync methods stay so one receipt can be
+ * used either way.
+ */
+export interface WindowsPrivateArtifactDirectoryAsyncReceipt extends WindowsPrivateArtifactDirectoryReceipt {
+	createPrivateFileAsync(name: string): Promise<number>;
+	removeFileAsync(name: string, expected: WindowsPrivateArtifactIdentity): Promise<void>;
+	removeEmptyAsync(): Promise<void>;
+}
+
 export interface PeerStatePermissionPolicy {
 	/** Real owner-controlled parent directory; public read access is permissible. */
 	assertOwnerControlledDirectory(path: string): void;
@@ -56,6 +70,20 @@ export interface PeerStatePermissionPolicy {
 	assertPrivateArtifactDirectory?(path: string, expected: WindowsPrivateArtifactIdentity): void;
 	assertPrivateArtifactFile?(path: string, expected: WindowsPrivateArtifactIdentity): void;
 	consumePrivateArtifactFile?(path: string, root: WindowsPrivateArtifactIdentity, file: WindowsPrivateArtifactIdentity): boolean;
+	/**
+	 * Optional awaited variants (Refs #1055) of the native-artifact members
+	 * above, for launch preparation that must keep the host event loop running
+	 * while a helper child works. Each performs the identical checks, in the
+	 * identical order, with the identical fixed refusals as its sync
+	 * counterpart; the returned promise rejects with the same error the sync
+	 * member throws. A policy without them offers no async proof.
+	 */
+	createPrivateArtifactDirectoryAsync?(prefix: string): Promise<WindowsPrivateArtifactDirectoryAsyncReceipt>;
+	protectCreatedArtifactDirectoryAsync?(path: string, expected: WindowsPrivateArtifactIdentity): Promise<void>;
+	protectCreatedArtifactFileAsync?(path: string, expected: WindowsPrivateArtifactIdentity): Promise<void>;
+	assertPrivateArtifactDirectoryAsync?(path: string, expected: WindowsPrivateArtifactIdentity): Promise<void>;
+	assertPrivateArtifactFileAsync?(path: string, expected: WindowsPrivateArtifactIdentity): Promise<void>;
+	assertProtectedExecutableAsync?(path: string): Promise<void>;
 	/** Real private regular file, never a symlink/reparse or unsafe-permission file. */
 	assertPrivateFile(path: string): void;
 	/** Establish and verify privacy on a positively owned empty new file. */

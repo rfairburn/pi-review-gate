@@ -4,9 +4,9 @@ import type { ChildProcessByStdio } from "node:child_process";
 import { EventEmitter } from "node:events";
 import type { Readable, Writable } from "node:stream";
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
 import { captureWaveBase, WaveCaptureResult } from "../src/execution/wave-repository";
@@ -1886,11 +1886,29 @@ test("wave-landing execute — already-applied no-op", async () => {
 
 // ── Test: mode fidelity (executable bit) ─────────────────────────────────────
 
+// #833: POSIX keeps its real worker `chmod` and its real landed executable-bit
+// assertion below, unchanged. Native Windows can set no filesystem executable
+// bit at all, so there the worker stages the identical `100644` -> `100755`
+// delta with a genuine `git update-index --chmod=+x` in its disposable index
+// (as the sibling "mode change action" case does), and the executable-bit
+// claim is replaced by strictly stronger real observations rather than
+// diluted: the plan carries exactly the `script.sh` apply over the identical
+// blob, and a scoped call-through wrapper of the real `fs.promises.chmod`
+// proves the real landing requested mode `0755` on the exact staged temp
+// file — the recorded request's dev+ino from a real stat tie to the landed
+// file's real stat, both nonzero — while the landed bytes and the native
+// writable mode are asserted separately. The wrapper records the original
+// arguments, hands every call to the original `chmod` unchanged (its effects
+// and rejections stay production's), and is restored in `finally`. No mock
+// substitutes a result; Windows never claims a filesystem executable bit.
 test("wave-landing execute — mode fidelity (executable bit)", async () => {
   const artifactDir = await mkTmp("pi-wl-exec-mode-");
   try {
     const sourceDir = await mkTmp("pi-wl-exec-mode-src-");
     await git(["init", "--quiet"], sourceDir);
+    // The landed bytes asserted below are the blob's exact LF bytes, so the
+    // runner's default `core.autocrlf` must not render CRLF into the landing.
+    await git(["config", "--local", "core.autocrlf", "false"], sourceDir);
     await writeFile(join(sourceDir, "script.sh"), "#!/bin/sh\necho hi\n", "utf8");
     await git(["add", "."], sourceDir);
     await git(["commit", "--quiet", "-m", "init"], sourceDir);
@@ -1903,7 +1921,11 @@ test("wave-landing execute — mode fidelity (executable bit)", async () => {
     });
 
     const worker = await createWorkerWorktree(capture, "task-mode");
-    await chmod(join(worker.worktreeRoot, "script.sh"), 0o755);
+    if (process.platform === "win32") {
+      await git(["update-index", "--chmod=+x", "--", "script.sh"], worker.worktreeRoot);
+    } else {
+      await chmod(join(worker.worktreeRoot, "script.sh"), 0o755);
+    }
     const candidate = await normalizeCandidate(capture, worker.worktreeRoot, "task-mode", "Make executable");
     await pinCommit(capture, candidate.commitSha, { type: "worker", taskId: "task-mode" });
 
@@ -1914,13 +1936,65 @@ test("wave-landing execute — mode fidelity (executable bit)", async () => {
     const integration = result as WaveIntegrationSuccess;
 
     const plan = await planWaveLanding(capture, integration.finalCommitSha, sourceDir);
-    const execResult = await waveLanding.executeWaveLanding(plan, capture);
 
-    assert.equal(execResult.status, "landed");
+    const observedChmods: Array<{ path: string; mode: string | number; dev: number; ino: number }> = [];
+    const fsp = require("node:fs/promises") as typeof import("node:fs/promises");
+    const originalChmod = fsp.chmod;
+    if (process.platform === "win32") {
+      // Exactly one planned path: the mode-only transition over the same blob.
+      assert.equal(plan.paths.length, 1);
+      const modePath = plan.paths[0] as LandingPath;
+      assert.equal(modePath.path, "script.sh");
+      assert.equal(modePath.action, "apply");
+      assert.equal(modePath.base!.mode, "100644");
+      assert.equal(modePath.result!.mode, "100755");
+      assert.equal(modePath.result!.blobId, modePath.base!.blobId);
 
-    // Verify executable bit.
-    const stat = await import("node:fs/promises").then(m => m.stat(join(sourceDir, "script.sh")));
-    assert.ok((stat.mode & 0o111) !== 0, "script.sh should be executable");
+      // Record the identity of the file the real request targets, before the
+      // real request runs; the original chmod still performs the whole effect.
+      fsp.chmod = async (path: import("node:fs").PathLike, mode: import("node:fs").Mode) => {
+        if (typeof path === "string") {
+          const staged = await lstat(path);
+          observedChmods.push({ path, mode, dev: staged.dev, ino: staged.ino });
+        }
+        return originalChmod(path, mode);
+      };
+    }
+
+    try {
+      const execResult = await waveLanding.executeWaveLanding(plan, capture);
+
+      assert.equal(execResult.status, "landed");
+
+      if (process.platform === "win32") {
+        assert.ok(execResult.appliedPaths.includes("script.sh"),
+          `the real landing must report script.sh applied, got ${JSON.stringify(execResult)}`);
+        const landed = await stat(join(sourceDir, "script.sh"));
+        assert.ok(landed.isFile());
+        assert.notEqual(landed.ino, 0, "the landed file must carry a real nonzero file identity");
+        assert.notEqual(landed.dev, 0, "the landed file must sit on a real nonzero device");
+        const modeRequests = observedChmods.filter((entry) => entry.dev === landed.dev && entry.ino === landed.ino);
+        assert.equal(modeRequests.length, 1,
+          `the landed file must carry exactly one recorded mode request, saw ${JSON.stringify(observedChmods)}`);
+        const request = modeRequests[0]!;
+        assert.equal(request.mode, 0o755, "landing requested exactly mode 0755 on the landed file");
+        assert.ok(basename(request.path).startsWith(".pi-landing-tmp-"),
+          "the request targeted the landing's staged temp file");
+        assert.equal(dirname(request.path), sourceDir,
+          "the staged request file sat in the destination directory");
+
+        // Landed bytes and the native writable mode, each proved separately.
+        assert.equal(await readFile(join(sourceDir, "script.sh"), "utf8"), "#!/bin/sh\necho hi\n");
+        assert.ok((landed.mode & 0o200) !== 0,
+          "the landed file is writable in its native Windows host mode (not an executable-bit claim)");
+      } else {
+        // Verify executable bit.
+        const stat = await import("node:fs/promises").then(m => m.stat(join(sourceDir, "script.sh")));
+        assert.ok((stat.mode & 0o111) !== 0, "script.sh should be executable");
+      }
+    } finally {
+      fsp.chmod = originalChmod;
+    }
   } finally {
     await rm(artifactDir, { recursive: true, force: true });
   }

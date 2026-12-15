@@ -1322,6 +1322,29 @@ jobs:
           --test-name-pattern="native Windows wave"
           --test-name-pattern="^wave-landing execute \u2014 parent directory creation and rollback$"
           dist-test/tests/wave-landing.test.js
+      # #833: the mode-fidelity execute case now stages its executable-bit
+      # delta with real `git update-index --chmod=+x` in the worker's
+      # disposable index on Windows, where no filesystem chmod can set an
+      # executable bit (POSIX keeps the real chmod and the unchanged
+      # executable-bit assertion). Natively the case proves the mode request
+      # instead: the plan carries exactly the script.sh apply with 100644 ->
+      # 100755 over the identical blob, and a scoped call-through wrapper of
+      # the real fs.promises.chmod records the exact staged temp file's real
+      # dev+ino at the requested 0755, tied to the landed file's real stat.
+      # Landed bytes and the native writable mode are asserted separately;
+      # no Windows filesystem executable bit is claimed. This dedicated
+      # scratch-wrapped step selects exactly this title beside the shared
+      # native-wave smoke title, the fifth invocation declared for this file
+      # in .github/windows-test-coverage.json; every existing native case
+      # keeps its own declared invocation, and the file's other cases stay
+      # in the Linux full suite.
+      - name: Windows wave-landing executable-mode request (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="native Windows wave"
+          --test-name-pattern="^wave-landing execute \u2014 mode fidelity \(executable bit\)$"
+          dist-test/tests/wave-landing.test.js
       # #833: the absolute/existing/canonical workspace case reaches its
       # linked workspace through a directory alias planted with the shared
       # directory-link helper — here a real Windows directory junction,

@@ -18,6 +18,7 @@ import * as path from "node:path";
 import test, { afterEach } from "node:test";
 
 import {
+  MAX_NATIVE_CLAUDE_JSONL_LINE_BYTES,
   MAX_NATIVE_JSONL_LINE_BYTES,
   MAX_NATIVE_JSONL_WINDOW_BYTES,
   readNativeJsonlTail,
@@ -45,6 +46,10 @@ test("defaults are bounded", () => {
   assert.ok(MAX_NATIVE_JSONL_WINDOW_BYTES > 0);
   assert.ok(MAX_NATIVE_JSONL_LINE_BYTES > 0);
   assert.ok(MAX_NATIVE_JSONL_LINE_BYTES <= MAX_NATIVE_JSONL_WINDOW_BYTES);
+  // The Claude cap is opt-in: it never moves the default other providers use.
+  assert.equal(MAX_NATIVE_JSONL_LINE_BYTES, 256 * 1024);
+  assert.ok(MAX_NATIVE_CLAUDE_JSONL_LINE_BYTES > MAX_NATIVE_JSONL_LINE_BYTES);
+  assert.ok(MAX_NATIVE_CLAUDE_JSONL_LINE_BYTES <= MAX_NATIVE_JSONL_WINDOW_BYTES);
 });
 
 test("returns only complete records and reports the scanned offset", async () => {
@@ -248,4 +253,106 @@ test("multibyte content survives a record-boundary window", async () => {
   assert.equal(read.ok, true);
   if (!read.ok) return;
   assert.deepEqual(read.records, [JSON.stringify({ type: "system" })]);
+});
+
+/** A synthetic successful `Read` result row of exactly `bytes` bytes, newline excluded. */
+function claudeReadRow(bytes: number): string {
+  const row = (text: string): string => JSON.stringify({
+    type: "user",
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: text }] },
+    toolUseResult: { type: "text", file: { filePath: "/synthetic/large.txt" } },
+  });
+  const text = row("x".repeat(bytes - Buffer.byteLength(row(""))));
+  assert.equal(Buffer.byteLength(text), bytes);
+  return text;
+}
+
+const BEFORE = JSON.stringify({ type: "assistant" });
+const AFTER = JSON.stringify({ type: "system" });
+
+for (const bytes of [250_840, 288_840]) {
+  test(`a complete ${bytes}-byte Claude Read row is readable under the Claude cap`, async () => {
+    const row = claudeReadRow(bytes);
+    const body = `${BEFORE}\n${row}\n${AFTER}\n`;
+    const file = await tempFile(body);
+    const read = await readNativeJsonlTail({ path: file, from: 0, maxLineBytes: MAX_NATIVE_CLAUDE_JSONL_LINE_BYTES });
+    assert.equal(read.ok, true);
+    if (!read.ok) return;
+    assert.ok(read.records.length === 3 && read.records[1] === row, "the whole row comes back unchanged");
+    assert.equal(read.oversizedLines, 0);
+    assert.equal(read.skippedBefore, false);
+    assert.equal(read.scannedTo, Buffer.byteLength(body));
+
+    // The default cap is unchanged for every caller that does not opt in.
+    const byDefault = await readNativeJsonlTail({ path: file, from: 0 });
+    assert.equal(byDefault.ok, true);
+    if (!byDefault.ok) return;
+    const fitsDefault = bytes <= MAX_NATIVE_JSONL_LINE_BYTES;
+    assert.equal(byDefault.oversizedLines, fitsDefault ? 0 : 1);
+    assert.equal(byDefault.records.length, fitsDefault ? 3 : 2);
+  });
+}
+
+test("a half-appended large Claude row stays unread until it is complete", async () => {
+  const row = claudeReadRow(288_840);
+  const file = await tempFile(`${BEFORE}\n${row.slice(0, 270_000)}`);
+  const options = { path: file, maxLineBytes: MAX_NATIVE_CLAUDE_JSONL_LINE_BYTES };
+  const partial = await readNativeJsonlTail({ ...options, from: 0 });
+  assert.equal(partial.ok, true);
+  if (!partial.ok) return;
+  assert.deepEqual(partial.records, [BEFORE]);
+  assert.equal(partial.trailingPartial, true);
+  assert.equal(partial.scannedTo, Buffer.byteLength(BEFORE) + 1);
+
+  await fs.appendFile(file, `${row.slice(270_000)}\n`, "utf8");
+  const complete = await readNativeJsonlTail({ ...options, from: partial.scannedTo });
+  assert.equal(complete.ok, true);
+  if (!complete.ok) return;
+  assert.ok(complete.records.length === 1 && complete.records[0] === row, "the row is read once, whole");
+  assert.equal(complete.trailingPartial, false);
+});
+
+test("a malformed large Claude row is never repaired or hidden", async () => {
+  // Framing does not parse JSON: the caller gets the exact text and rejects it.
+  const broken = claudeReadRow(288_840).slice(0, -1);
+  const file = await tempFile(`${broken}\n${AFTER}\n`);
+  const options = { path: file, from: 0, maxLineBytes: MAX_NATIVE_CLAUDE_JSONL_LINE_BYTES };
+  const read = await readNativeJsonlTail(options);
+  assert.equal(read.ok, true);
+  if (!read.ok) return;
+  assert.ok(read.records.length === 2 && read.records[0] === broken);
+  assert.throws(() => JSON.parse(read.records[0]), SyntaxError);
+
+  const corrupt = Buffer.from(`${claudeReadRow(288_840)}\n`);
+  corrupt[200_000] = 0xff;
+  await fs.writeFile(file, corrupt);
+  assert.deepEqual(await readNativeJsonlTail(options), { ok: false, reason: "unreadable" });
+});
+
+test("the Claude cap still ends at the window, and an explicit cap still wins", async () => {
+  // With its separator, this row fills the window exactly.
+  const largest = claudeReadRow(MAX_NATIVE_JSONL_WINDOW_BYTES - 1);
+  const file = await tempFile(`${largest}\n`);
+  const options = { path: file, from: 0, maxLineBytes: MAX_NATIVE_CLAUDE_JSONL_LINE_BYTES };
+  const fits = await readNativeJsonlTail(options);
+  assert.equal(fits.ok, true);
+  if (!fits.ok) return;
+  assert.ok(fits.records.length === 1 && fits.records[0] === largest);
+  assert.equal(fits.skippedBefore, false);
+
+  // One byte more cannot be covered: the loss is reported, the row is not returned.
+  await fs.writeFile(file, `${claudeReadRow(MAX_NATIVE_JSONL_WINDOW_BYTES)}\n${AFTER}\n`, "utf8");
+  const over = await readNativeJsonlTail(options);
+  assert.equal(over.ok, true);
+  if (!over.ok) return;
+  assert.equal(over.skippedBefore, true);
+  assert.equal(over.droppedLeadingPartial, true);
+  assert.deepEqual(over.records, [AFTER]);
+
+  await fs.writeFile(file, `${claudeReadRow(288_840)}\n${AFTER}\n`, "utf8");
+  const explicit = await readNativeJsonlTail({ ...options, maxLineBytes: 288_839 });
+  assert.equal(explicit.ok, true);
+  if (!explicit.ok) return;
+  assert.equal(explicit.oversizedLines, 1);
+  assert.deepEqual(explicit.records, [AFTER]);
 });

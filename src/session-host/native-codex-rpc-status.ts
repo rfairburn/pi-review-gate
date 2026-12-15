@@ -134,7 +134,14 @@
  * provider-scoped refresh that re-arms only while work is actually known to be
  * in flight, so a background terminal or child finishing while the root status
  * stays unchanged still reaches a live `0` without a global poller and without a
- * new user-facing setting. One census runs at a time; requests that arrive
+ * new user-facing setting. A census that could not complete its counts also
+ * schedules its own retry, even on an idle root where no work was ever seen: the
+ * first retry waits one active-refresh interval and each further one doubles, up
+ * to {@link NativeCodexRpcStatusLimits.recoveryMaxBackoffMs}. Recovery needs the
+ * same proven root scope a count needs, and it stops at the first complete
+ * census, so a row known to be idle still has no timer at all. A root the
+ * provider positively reports `notLoaded` is an answer, not a failed read, and is
+ * not retried for its shell axis. One census runs at a time; requests that arrive
  * during one coalesce into at most one trailing refresh, so a broadcast burst
  * cannot become a poll storm, and a census that needs several slices still runs
  * as that one census rather than as a poller. A refresh never blanks a known
@@ -235,6 +242,12 @@ export interface NativeCodexRpcStatusLimits {
   readonly refreshCooldownMs: number;
   /** Re-arm interval while work is known to be in flight. */
   readonly activeRefreshIntervalMs: number;
+  /**
+   * Largest delay between automatic retries of an incomplete census on a row
+   * with no known work. The delay starts at `activeRefreshIntervalMs` and doubles
+   * up to this; a value below that interval is raised to it.
+   */
+  readonly recoveryMaxBackoffMs: number;
   /** First reconnect delay. */
   readonly reconnectBackoffMs: number;
   /** Largest reconnect delay the backoff doubles to. */
@@ -251,6 +264,7 @@ export const NATIVE_CODEX_RPC_STATUS_DEFAULT_LIMITS: NativeCodexRpcStatusLimits 
   maxShellCensusThreads: 16,
   refreshCooldownMs: 250,
   activeRefreshIntervalMs: 2_000,
+  recoveryMaxBackoffMs: 30_000,
   reconnectBackoffMs: 250,
   reconnectMaxBackoffMs: 5_000,
   requestTimeoutMs: 5_000,
@@ -707,6 +721,17 @@ export class NativeCodexRpcStatusObserver {
    * and leave `activeShells` unknown forever.
    */
   #workWitness = false;
+  /**
+   * True while the last committed census, with its root scope proven, left a
+   * count unknown because a provider read failed. It is the only reason a row
+   * with no known work schedules a refresh, and it never affects a published
+   * value. A complete census or the loss of that scope clears it.
+   */
+  #censusIncomplete = false;
+  /** Delay before the next recovery census; doubles per retry, reset on completion. */
+  #recoveryDelayMs: number;
+  /** Whether `#activeHandle` holds a recovery retry rather than an active refresh. */
+  #activeHandleIsRecovery = false;
   /** Tool type from the caller's hook/rollout lane; only while the root is active. */
   #toolLabel: string | null = null;
   /** Async question queue state from the caller's source; unknown until stated. */
@@ -815,6 +840,7 @@ export class NativeCodexRpcStatusObserver {
     this.#onObservation = options.onObservation;
     this.#onDiagnostic = options.onDiagnostic;
     this.#reconnectDelayMs = this.#limits.reconnectBackoffMs;
+    this.#recoveryDelayMs = this.#limits.activeRefreshIntervalMs;
     if (isAsyncInput(options.asyncInput)) this.#asyncInput = options.asyncInput;
   }
 
@@ -1089,6 +1115,7 @@ export class NativeCodexRpcStatusObserver {
     this.#tasks = null;
     this.#shells = null;
     this.#workWitness = false;
+    this.#setCensusIncomplete(false);
     this.#departureRestarts = 0;
     this.#rootDeleted = false;
     this.#toolLabel = null;
@@ -1210,6 +1237,7 @@ export class NativeCodexRpcStatusObserver {
     this.#tasks = null;
     this.#shells = null;
     this.#workWitness = false;
+    this.#setCensusIncomplete(false);
     this.#departureRestarts = 0;
     this.#toolLabel = null;
     this.#descendants.clear();
@@ -1327,6 +1355,7 @@ export class NativeCodexRpcStatusObserver {
             this.#rootValidated = false;
             this.#tasks = null;
             this.#shells = null;
+            this.#setCensusIncomplete(false);
             this.#invalidateWalk();
             this.#censusRootHold = null;
             this.#publish("withdrawal");
@@ -1478,6 +1507,7 @@ export class NativeCodexRpcStatusObserver {
     this.#tasks = null;
     this.#shells = null;
     this.#workWitness = false;
+    this.#setCensusIncomplete(false);
     this.#departureRestarts = 0;
     this.#toolLabel = null;
     this.#descendants.clear();
@@ -1549,31 +1579,48 @@ export class NativeCodexRpcStatusObserver {
   }
 
   /**
-   * Re-arm only while the provider positively reports work: an active root, a
-   * live owned sub-agent, or a live background terminal. When everything is
-   * known-idle the chain stops, so an idle row generates no polling at all.
+   * Re-arm only while the provider positively reports work (an active root, a
+   * live owned sub-agent, or a live background terminal) or while the last
+   * census could not complete. When everything is known-idle the chain stops, so
+   * an idle row generates no polling at all.
+   *
+   * Both reasons share one timer. Known work keeps the ordinary interval; an
+   * incomplete census with no known work backs off instead.
    */
   #rearmActiveRefresh(): void {
     if (this.#disposed || !this.#connected) return;
+    // A census has just finished, so a retry scheduled before it is obsolete: it
+    // must not delay an active refresh or outlive a complete census.
+    if (this.#activeHandleIsRecovery) this.#clearTimer("#activeHandle");
     if (this.#activeHandle !== null) return;
     const active = this.#rootStatus?.kind === "active"
       || (this.#tasks ?? 0) > 0
       || (this.#shells ?? 0) > 0
       || this.#workWitness;
-    if (!active) return;
+    if (!active && !this.#censusIncomplete) return;
+    const recovery = !active;
+    this.#activeHandleIsRecovery = recovery;
     this.#activeHandle = this.#scheduler.setTimer(() => {
       this.#activeHandle = null;
+      this.#activeHandleIsRecovery = false;
       if (this.#disposed || !this.#connected) return;
-      if (this.#inFlight) {
-        this.#queued = true;
+      if (this.#inFlight || this.#cooldownHandle !== null) {
+        // A census already running or already scheduled is the retry, and it
+        // re-arms when it finishes; only an active refresh needs a trailing one.
+        if (!recovery) this.#queued = true;
         return;
       }
-      if (this.#cooldownHandle !== null) {
-        this.#queued = true;
-        return;
+      if (recovery) {
+        this.#recoveryDelayMs = Math.min(this.#recoveryDelayMs * 2, this.#limits.recoveryMaxBackoffMs);
       }
       this.#startCensus();
-    }, this.#limits.activeRefreshIntervalMs);
+    }, recovery ? this.#recoveryDelayMs : this.#limits.activeRefreshIntervalMs);
+  }
+
+  /** Records whether a recovery is owed; a row that owes none starts over at the first delay. */
+  #setCensusIncomplete(incomplete: boolean): void {
+    this.#censusIncomplete = incomplete;
+    if (!incomplete) this.#recoveryDelayMs = this.#limits.activeRefreshIntervalMs;
   }
 
   /**
@@ -1623,6 +1670,8 @@ export class NativeCodexRpcStatusObserver {
       // True once THIS census's own root read applied a known status: the only
       // census evidence that may clear the first-turn fence at commit.
       let rootKnownByOwnRead = false;
+      // True once this census's own root read positively answered `notLoaded`.
+      let rootReportedNotLoaded = false;
       const nameReadback = this.#nameReadback;
       let verifiedLiveTitle: string | null | undefined;
       const withdrawUnreadRoot = (): void => {
@@ -1712,6 +1761,7 @@ export class NativeCodexRpcStatusObserver {
           // it explicitly reports `notLoaded`, and only such a thread can own a
           // running background terminal.
           walk.rootLive = rootRow.status.kind !== "notLoaded";
+          rootReportedNotLoaded = !walk.rootLive;
           if (stale()) return;
           if (workspaceVerdict === "match" && walk.rootLive && applyStatus) {
             this.#proveLiveNameScope();
@@ -1849,6 +1899,11 @@ export class NativeCodexRpcStatusObserver {
         && (this.#expectedWorkspace === undefined || this.#rootValidated);
       this.#tasks = scopeProven ? nextTasks : null;
       this.#shells = scopeProven ? nextShells : null;
+      // Without a proven scope there is nothing to recover: a retry could not
+      // commit a count either. A `notLoaded` root explains its own unknown
+      // shells, and the provider raises an edge when that changes.
+      this.#setCensusIncomplete(scopeProven
+        && (nextTasks === null || (nextShells === null && !rootReportedNotLoaded)));
 
       // Positive evidence on ANY axis keeps the witness, independently of whether
       // another axis failed: a live owned sub-agent is work even while the shell
@@ -2476,8 +2531,10 @@ export class NativeCodexRpcStatusObserver {
       // A timer that cannot be cleared is still unreachable: every path checks.
     }
     if (field === "#cooldownHandle") this.#cooldownHandle = null;
-    else if (field === "#activeHandle") this.#activeHandle = null;
-    else this.#reconnectHandle = null;
+    else if (field === "#activeHandle") {
+      this.#activeHandle = null;
+      this.#activeHandleIsRecovery = false;
+    } else this.#reconnectHandle = null;
   }
 
   #diagnostic(code: NativeCodexRpcStatusDiagnosticCode): void {
@@ -2571,6 +2628,7 @@ function normalizeLimits(limits: Partial<NativeCodexRpcStatusLimits> | undefined
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) return fallback;
     return Math.min(value, max);
   };
+  const activeRefreshIntervalMs = positive(limits?.activeRefreshIntervalMs, base.activeRefreshIntervalMs, 600_000);
   return Object.freeze({
     censusPageLimit: positive(limits?.censusPageLimit, base.censusPageLimit, NATIVE_CODEX_RPC_MAX_PAGE_LIMIT),
     maxCensusPages: positive(limits?.maxCensusPages, base.maxCensusPages, 64),
@@ -2578,7 +2636,11 @@ function normalizeLimits(limits: Partial<NativeCodexRpcStatusLimits> | undefined
     maxUnrelatedIds: positive(limits?.maxUnrelatedIds, base.maxUnrelatedIds, 4_096),
     maxShellCensusThreads: positive(limits?.maxShellCensusThreads, base.maxShellCensusThreads, 64),
     refreshCooldownMs: int(limits?.refreshCooldownMs, base.refreshCooldownMs, 60_000),
-    activeRefreshIntervalMs: positive(limits?.activeRefreshIntervalMs, base.activeRefreshIntervalMs, 600_000),
+    activeRefreshIntervalMs,
+    recoveryMaxBackoffMs: Math.max(
+      activeRefreshIntervalMs,
+      positive(limits?.recoveryMaxBackoffMs, base.recoveryMaxBackoffMs, 600_000),
+    ),
     reconnectBackoffMs: positive(limits?.reconnectBackoffMs, base.reconnectBackoffMs, 60_000),
     reconnectMaxBackoffMs: positive(limits?.reconnectMaxBackoffMs, base.reconnectMaxBackoffMs, 600_000),
     requestTimeoutMs: positive(limits?.requestTimeoutMs, base.requestTimeoutMs, 60_000),

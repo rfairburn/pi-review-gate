@@ -41,8 +41,18 @@ import { TextDecoder } from "node:util";
 /** Maximum window this module will read from one file in a single call. */
 export const MAX_NATIVE_JSONL_WINDOW_BYTES = 1024 * 1024;
 
-/** Maximum size of one record admitted from that window. */
+/** Default maximum size of one record admitted from that window. */
 export const MAX_NATIVE_JSONL_LINE_BYTES = 256 * 1024;
+
+/**
+ * Per-record cap for Claude transcripts, passed explicitly as `maxLineBytes`.
+ * One successful foreground `Read` persists its file text inside a single row,
+ * so a healthy row can exceed the default cap (288,840 bytes observed from
+ * Claude 2.1.347). The cap is the window itself: it allocates nothing the window
+ * did not already allow, and a row the window cannot hold still reports
+ * `skippedBefore` instead of being returned.
+ */
+export const MAX_NATIVE_CLAUDE_JSONL_LINE_BYTES = MAX_NATIVE_JSONL_WINDOW_BYTES;
 
 /** Stable file identity for one open: a replacement changes at least one field. */
 export interface NativeJsonlFileIdentity {
@@ -71,7 +81,10 @@ export interface NativeJsonlTailOptions {
   readonly from: number;
   /** Read window cap at the end of the file; defaults to {@link MAX_NATIVE_JSONL_WINDOW_BYTES}. */
   readonly maxBytes?: number;
-  /** Per-record cap; oversized records are counted, never returned. */
+  /**
+   * Per-record cap; oversized records are counted, never returned. Defaults to
+   * {@link MAX_NATIVE_JSONL_LINE_BYTES}.
+   */
   readonly maxLineBytes?: number;
   /** When supplied, a mismatch on the opened file's identity fails the read. */
   readonly expectIdentity?: NativeJsonlFileIdentity;

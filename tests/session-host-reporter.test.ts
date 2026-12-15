@@ -3683,6 +3683,173 @@ describe("session-host reporter status frames", () => {
     }
   });
 
+  // ------------------------------------------------------------------
+  // Inactive /reload: real reporter code from session_shutdown through the gate
+  // restore boundary, with no agent_start/agent_settled in any incarnation.
+  // ------------------------------------------------------------------
+
+  type ReloadInventory = ReadonlySet<string> | "unreadable";
+  interface ReloadIncarnation {
+    readonly tasks: ReloadInventory;
+    readonly shells: ReloadInventory;
+  }
+
+  /**
+   * Publish one startup, then one full /reload per further entry, and return the
+   * first restored status of each. Every incarnation registers its own sources,
+   * which cannot prove their inventory until its gate restore settles, so a
+   * status published early is observably wrong rather than accidentally right.
+   */
+  async function firstStatusPerReload(incarnations: readonly ReloadIncarnation[]): Promise<SessionHostStatus[]> {
+    const server = await startTestServer();
+    const bootstrap = makeBootstrap(server.socketPath);
+    process.env[HOST_BOOTSTRAP_ENV] = JSON.stringify(bootstrap);
+    const sessionId = "inactive-reload-session";
+    const countFrames = (type: string): number =>
+      server.frames.filter((frame) => frame.message.type === type).length;
+    const published: SessionHostStatus[] = [];
+
+    for (const [index, inventory] of incarnations.entries()) {
+      const label = index === 0 ? "startup" : `reload ${index}`;
+      const testPi = createPi();
+      await activate(testPi.pi, { reconnectDelayMs: 20 }); // Reloads recover the consumed bootstrap from sticky state.
+
+      let phase: "restoring" | "restored" | "settled" = "restoring";
+      const registerSource = (
+        category: "backgroundTasks" | "backgroundShells",
+        source: string,
+        actual: ReloadInventory,
+      ): { restore(): void; settle(): void } => {
+        const handle = registerOwnedActivitySource(category, source, {
+          uncertain: true,
+          intentUncertain: true,
+          refreshActivity: () => {
+            if (phase === "settled") return { status: "complete", intentTokens: new Set<string>() };
+            if (phase === "restoring" || actual === "unreadable") return { status: "incomplete" };
+            return { status: "complete", intentTokens: new Set(actual) };
+          },
+        });
+        return {
+          restore: () => {
+            if (actual === "unreadable") return;
+            for (const token of actual) handle.acquire(token);
+            handle.resolveUncertainty();
+          },
+          settle: () => {
+            if (actual !== "unreadable") for (const token of actual) handle.release(token);
+            handle.resolveUncertainty();
+          },
+        };
+      };
+      reviewActivityTest.resetReviewActivityForTests(); // A reload evaluates a fresh module copy.
+      registerReviewActivitySource();
+      const sources = [
+        registerSource("backgroundTasks", "execution", inventory.tasks),
+        registerSource("backgroundShells", "background-shell", inventory.shells),
+      ];
+
+      let restoreBegan!: () => void;
+      const began = new Promise<void>((resolve) => { restoreBegan = resolve; });
+      let releaseRestore!: () => void;
+      const held = new Promise<void>((resolve) => { releaseRestore = resolve; });
+      const gate = testPi.pi as { on(name: string, handler: (...args: unknown[]) => unknown): void };
+      gate.on("session_start", async () => {
+        const completion = beginSessionHostRestore(sessionId);
+        restoreBegan();
+        await held;
+        phase = "restored";
+        for (const source of sources) source.restore();
+        completeSessionHostRestore(completion);
+      });
+      gate.on("session_shutdown", () => {
+        phase = "settled";
+        for (const source of sources) source.settle();
+      });
+
+      const ctx = makeCtx(makeUi().ui, "tui", () => true);
+      ctx.sessionManager = { getSessionId: () => sessionId, getSessionName: () => "Inactive", getEntries: () => [] };
+      const started = testPi.trigger(
+        "session_start", { type: "session_start", reason: index === 0 ? "startup" : "reload" }, ctx);
+      try {
+        await began;
+        // Transport recovery alone is not a publication: the incarnation is
+        // authenticated again while its restore is still held.
+        const helloDeadline = Date.now() + 3_000;
+        while (countFrames("hello") < index + 1 && Date.now() < helloDeadline) await sleep(5);
+        assert.equal(countFrames("hello"), index + 1, `${label}: the incarnation authenticated once`);
+        assert.equal(server.liveClients(), 1, `${label}: the reporter is connected before the restore settles`);
+        await sleep(40);
+        assert.equal(countFrames("status"), index,
+          `${label}: a connected reporter publishes nothing before its own restore boundary`);
+      } finally {
+        releaseRestore();
+      }
+      const boundary = server.frames.length - 1;
+      await started;
+      const first = await server.waitForFrame((frame) => frame.message.type === "status", 3_000, boundary);
+      await sleep(40);
+      assert.equal(countFrames("status"), index + 1,
+        `${label}: the first restored status is already final, with no later correction`);
+      published.push(first.message as unknown as SessionHostStatus);
+
+      await testPi.trigger("session_shutdown", { type: "session_shutdown", reason: "reload" }, ctx);
+      const closeDeadline = Date.now() + 3_000;
+      while (server.liveClients() > 0 && Date.now() < closeDeadline) await sleep(5);
+      assert.equal(server.liveClients(), 0, `${label}: the retired reporter disconnected`);
+      assert.equal(countFrames("status"), index + 1,
+        `${label}: the disconnect itself publishes no idle, zero, or unknown status`);
+    }
+
+    assert.equal(server.connections, incarnations.length, "each incarnation used exactly one connection");
+    for (const [index, status] of published.entries()) {
+      assert.equal(status.instanceId, bootstrap.instanceId);
+      assert.equal(status.nativeSession?.sessionId, sessionId, "the same conversation is republished");
+      if (index === 0) continue;
+      const previous = published[index - 1]!;
+      assert.ok(status.sequence > previous.sequence, "each reload publishes a newer sequence, never a replay");
+      assert.ok(status.nativeSession!.epoch > previous.nativeSession!.epoch, "each reload publishes its own epoch");
+    }
+    return published;
+  }
+
+  it("inactive /reload twice: the disconnect stays silent, then the first restored status is true idle with known zero work", async () => {
+    const idle: ReloadIncarnation = { tasks: new Set(), shells: new Set() };
+    try {
+      const published = await firstStatusPerReload([idle, idle, idle]);
+      for (const status of published) {
+        assert.equal(status.busy, false);
+        assert.deepEqual(status.activity, ["Ready"]);
+        assert.equal(status.activeTasks, 0);
+        assert.equal(status.activeShells, 0);
+        assert.equal(status.backgroundTasks, 0);
+        assert.equal(status.backgroundShells, 0);
+      }
+    } finally {
+      reviewActivityTest.resetReviewActivityForTests();
+    }
+  });
+
+  it("inactive /reload twice: live work stays nonzero and unreadable sources stay unknown without latching into the next reload", async () => {
+    try {
+      const published = await firstStatusPerReload([
+        { tasks: new Set(), shells: new Set() },
+        { tasks: new Set(["live-task"]), shells: "unreadable" },
+        { tasks: "unreadable", shells: new Set(["live-shell-1", "live-shell-2"]) },
+      ]);
+      const counts = published.map((status) => [
+        status.activeTasks, status.activeShells, status.backgroundTasks, status.backgroundShells,
+      ]);
+      assert.deepEqual(counts, [
+        [0, 0, 0, 0],
+        [1, null, 1, null],
+        [null, 2, null, 2],
+      ]);
+      for (const status of published) assert.equal(status.busy, false, "the conversation itself is idle throughout");
+    } finally {
+      reviewActivityTest.resetReviewActivityForTests();
+    }
+  });
+
   it("answers a request from the actual current readiness and source state, not lastSnapshot", async () => {
     const server = await startTestServer();
     ownedActivityTest.resetOwnedActivityForTests();

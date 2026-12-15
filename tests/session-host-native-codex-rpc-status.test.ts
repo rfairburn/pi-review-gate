@@ -1552,6 +1552,302 @@ test("one transient shell-read failure cannot strand the shell axis unknown", as
   }
 });
 
+/* ------------------------------ recovering an incomplete census on a quiet row */
+
+const QUIET_ROOT: FakeThread = {
+  id: ROOT, parentThreadId: null, status: idleStatus, sourceKind: "cli", cwd: "/owned/worktree",
+};
+const LIVE_CHILD: FakeThread = {
+  id: CHILD_ACTIVE, parentThreadId: ROOT, status: activeStatus(), sourceKind: "subAgentThreadSpawn",
+};
+const TERMINALS = "thread/backgroundTerminals/list";
+
+/** An idle root with nothing running: no axis can supply a work witness. */
+function quietRow(overrides: Partial<FakeCodexServerOptions> = {}): Partial<FakeCodexServerOptions> {
+  return { threads: [QUIET_ROOT], loadedIds: [ROOT], ...overrides };
+}
+
+/** Advance virtual time, then let the census it may have started land. */
+async function advanceQuiet(h: Harness, ms: number): Promise<void> {
+  await h.scheduler.advance(ms);
+  await h.quiet();
+}
+
+async function assertNoFurtherTraffic(h: Harness): Promise<void> {
+  assert.equal(h.scheduler.pendingTimerCount, 0, "a complete quiet row keeps no timer");
+  const frames = h.server.rawInboundFrames.length;
+  await advanceQuiet(h, 120_000);
+  assert.equal(h.server.rawInboundFrames.length, frames, "a complete quiet row is never polled");
+}
+
+for (const expected of [0, 1]) {
+  test(`a first one-off terminal list rejection on a quiet root recovers exactly ${expected} with no event`, async () => {
+    const h = await startHarness(quietRow({
+      failCalls: { [TERMINALS]: 1 },
+      backgroundTerminals: { [ROOT]: expected === 0 ? [] : [{ processId: "p-live" }] },
+    }));
+    try {
+      const ready = { busy: false, pendingInput: false, activity: [NATIVE_CODEX_RPC_ACTIVITY_READY], activeTasks: 0 };
+      assert.deepEqual(axes(h.latest()), { ...ready, activeShells: null }, "only the shell axis is withdrawn");
+      assert.equal(h.scheduler.pendingTimerCount, 1, "one recovery is scheduled");
+
+      await advanceQuiet(h, 1_999);
+      assert.equal(h.requests(TERMINALS), 1, "the retry waits for its delay");
+      await advanceQuiet(h, 1);
+      assert.deepEqual(axes(h.latest()), { ...ready, activeShells: expected });
+      assert.equal(h.observations.length, 2, "one withdrawal, one recovery, nothing in between");
+
+      if (expected === 1) {
+        // Live work keeps its ordinary refresh until the terminal exits.
+        h.server.setBackgroundTerminals(ROOT, []);
+        await advanceQuiet(h, 2_000);
+        assert.equal(h.latest().activeShells, 0);
+      }
+      await assertNoFurtherTraffic(h);
+    } finally {
+      await h.close();
+    }
+  });
+}
+
+for (const method of ["thread/list", "thread/loaded/list"]) {
+  for (const expected of [0, 1]) {
+    test(`a first one-off ${method} rejection on a quiet root recovers exactly ${expected} tasks with no event`, async () => {
+      const h = await startHarness(quietRow({
+        threads: expected === 0 ? [QUIET_ROOT] : [QUIET_ROOT, LIVE_CHILD],
+        loadedIds: expected === 0 ? [ROOT] : [ROOT, CHILD_ACTIVE],
+        failCalls: { [method]: 1 },
+      }));
+      try {
+        const ready = { busy: false, pendingInput: false, activity: [NATIVE_CODEX_RPC_ACTIVITY_READY] };
+        // Shells are scoped by the membership this listing failed to prove.
+        assert.deepEqual(axes(h.latest()), { ...ready, activeTasks: null, activeShells: null });
+        await advanceQuiet(h, 2_000);
+        assert.deepEqual(axes(h.latest()), { ...ready, activeTasks: expected, activeShells: 0 });
+        assert.equal(h.observations.length, 2);
+        if (expected === 1) {
+          h.server.setStatus(CHILD_ACTIVE, idleStatus);
+          await advanceQuiet(h, 2_000);
+          assert.equal(h.latest().activeTasks, 0);
+        }
+        await assertNoFurtherTraffic(h);
+      } finally {
+        await h.close();
+      }
+    });
+  }
+}
+
+test("a persistent failure is retried at a capped backoff, never guessed, and recovery resets the delay", async () => {
+  const h = await startHarness(quietRow({ failCalls: { [TERMINALS]: 1_000 } }), {
+    limits: { recoveryMaxBackoffMs: 8_000 },
+  });
+  try {
+    let attempts = 1;
+    for (const delay of [2_000, 4_000, 8_000, 8_000, 8_000]) {
+      await advanceQuiet(h, delay - 1);
+      assert.equal(h.requests(TERMINALS), attempts, `no retry before ${delay}ms`);
+      await advanceQuiet(h, 1);
+      attempts += 1;
+      assert.equal(h.requests(TERMINALS), attempts, `exactly one retry at ${delay}ms`);
+      assert.equal(h.scheduler.pendingTimerCount, 1, "never more than one scheduled retry");
+    }
+    assert.equal(h.observations.length, 1, "a repeated failure publishes nothing new");
+    assert.equal(h.latest().activeShells, null);
+
+    h.server.failMethod(TERMINALS, 0);
+    await advanceQuiet(h, 8_000);
+    assert.equal(h.latest().activeShells, 0);
+    assert.equal(h.scheduler.pendingTimerCount, 0);
+
+    // A later, unrelated failure starts over at the first delay.
+    h.server.failMethod(TERMINALS, 1);
+    h.observer.refresh();
+    await h.quiet();
+    assert.equal(h.latest().activeShells, null);
+    await advanceQuiet(h, 2_000);
+    assert.equal(h.latest().activeShells, 0);
+    await assertNoFurtherTraffic(h);
+  } finally {
+    await h.close();
+  }
+});
+
+test("a scheduled recovery coalesces with ordinary refreshes instead of adding a census", async () => {
+  const h = await startHarness(quietRow({ failCalls: { [TERMINALS]: 2 } }));
+  try {
+    // An ordinary refresh that fails too replaces the pending retry.
+    await advanceQuiet(h, 1_500);
+    h.observer.refresh();
+    await h.quiet();
+    assert.equal(h.requests(TERMINALS), 2);
+    assert.equal(h.scheduler.pendingTimerCount, 1);
+    await advanceQuiet(h, 1_999);
+    assert.equal(h.requests(TERMINALS), 2, "the delay restarts from the latest attempt");
+
+    // The retry falls due while an ordinary census is running: that census is it.
+    let release: (() => void) | undefined;
+    h.server.onRequest = (method, _params, reply) => {
+      if (method !== TERMINALS) return undefined;
+      release = () => reply({ data: [], nextCursor: null });
+      return "ignore";
+    };
+    h.observer.refresh();
+    for (let waited = 0; release === undefined && waited < 2_000; waited += 5) await settle(5);
+    assert.ok(release !== undefined, "the census reached its terminal listing");
+    await h.scheduler.advance(1);
+    assert.equal(h.observer.censusInFlight, true);
+    h.server.onRequest = null;
+    release();
+    await h.quiet();
+    assert.equal(h.latest().activeShells, 0);
+    assert.equal(h.requests(TERMINALS), 3, "no trailing census for a retry already under way");
+    await assertNoFurtherTraffic(h);
+  } finally {
+    await h.close();
+  }
+});
+
+test("a complete ordinary refresh cancels the scheduled recovery", async () => {
+  const h = await startHarness(quietRow({ failCalls: { [TERMINALS]: 1 } }));
+  try {
+    assert.equal(h.scheduler.pendingTimerCount, 1);
+    h.observer.refresh();
+    await h.quiet();
+    assert.equal(h.latest().activeShells, 0);
+    await assertNoFurtherTraffic(h);
+  } finally {
+    await h.close();
+  }
+});
+
+test("a backed-off recovery never delays the active refresh once work starts", async () => {
+  const h = await startHarness(quietRow({ failCalls: { [TERMINALS]: 4 } }));
+  try {
+    for (const delay of [2_000, 4_000, 8_000]) await advanceQuiet(h, delay);
+    assert.equal(h.requests(TERMINALS), 4, "the next retry is 16s away");
+
+    h.server.setStatus(ROOT, activeStatus());
+    h.server.broadcast("thread/status/changed", { threadId: ROOT, status: { type: "active", activeFlags: [] } });
+    await settle(25);
+    await h.quiet();
+    assert.equal(h.latest().busy, true);
+    assert.equal(h.latest().activeShells, 0);
+    h.server.setBackgroundTerminals(ROOT, [{ processId: "p-new" }]);
+    await advanceQuiet(h, 2_000);
+    assert.equal(h.latest().activeShells, 1, "known work refreshes at its ordinary interval");
+  } finally {
+    await h.close();
+  }
+});
+
+test("disposal and disconnection cancel a scheduled recovery", async () => {
+  const disposed = await startHarness(quietRow({ failCalls: { [TERMINALS]: 1 } }));
+  try {
+    assert.equal(disposed.scheduler.pendingTimerCount, 1);
+    disposed.observer.dispose();
+    const published = disposed.observations.length;
+    await assertNoFurtherTraffic(disposed);
+    assert.equal(disposed.observations.length, published);
+  } finally {
+    await disposed.close();
+  }
+
+  const dropped = await startHarness(quietRow({ failCalls: { [TERMINALS]: 1 } }));
+  try {
+    dropped.server.dropClientConnections();
+    for (let waited = 0; dropped.observer.connected && waited < 2_000; waited += 5) await settle(5);
+    assert.deepEqual(axes(dropped.latest()), UNKNOWN_CARD);
+    assert.equal(dropped.scheduler.pendingTimerCount, 1, "only the reconnect remains scheduled");
+    await dropped.scheduler.advance(250);
+    for (let waited = 0; dropped.latest().activeShells !== 0 && waited < 2_000; waited += 5) await settle(5);
+    assert.equal(dropped.latest().activeShells, 0);
+    assert.equal(dropped.requests(TERMINALS), 2);
+    await assertNoFurtherTraffic(dropped);
+  } finally {
+    await dropped.close();
+  }
+});
+
+test("a rebinding retires the old root's recovery and starts its own from the first delay", async () => {
+  const h = await startHarness(quietRow({
+    threads: [QUIET_ROOT, { ...QUIET_ROOT, id: UNRELATED_ROOT }],
+    loadedIds: [ROOT, UNRELATED_ROOT],
+    failCalls: { [TERMINALS]: 4 },
+  }));
+  try {
+    for (const delay of [2_000, 4_000]) await advanceQuiet(h, delay);
+    const before = h.server.requests.length;
+    await h.observer.rebind({ rootThreadId: UNRELATED_ROOT, generation: "gen-2" });
+    assert.equal(h.latest().activeShells, null, "the new root's own first listing failed");
+    assert.equal(h.scheduler.pendingTimerCount, 1, "the old root's retry is gone");
+    await advanceQuiet(h, 2_000);
+    assert.equal(h.latest().activeShells, 0, "the backoff did not carry over");
+    // The old root is still loaded, so membership may read it to exclude it; no
+    // census is scoped to it any more.
+    const scopes = h.server.requests.slice(before)
+      .filter((request) => request.method === TERMINALS || request.method === "thread/list")
+      .map((request) => request.params.threadId ?? request.params.ancestorThreadId);
+    assert.deepEqual(scopes, Array(4).fill(UNRELATED_ROOT), "two censuses, both scoped to the new root");
+    await assertNoFurtherTraffic(h);
+  } finally {
+    await h.close();
+  }
+});
+
+test("recovery needs a proven root scope and a failed read: no retry for a foreign, deleted, or unloaded root", async () => {
+  const foreign = await startHarness(quietRow({ failCalls: { [TERMINALS]: 1 } }), {
+    expectedWorkspace: "/owned/elsewhere",
+  });
+  try {
+    assert.deepEqual(axes(foreign.latest()), UNKNOWN_CARD);
+    await assertNoFurtherTraffic(foreign);
+  } finally {
+    await foreign.close();
+  }
+
+  const deleted = await startHarness(quietRow({ failCalls: { [TERMINALS]: 1 } }));
+  try {
+    deleted.server.removeThread(ROOT);
+    deleted.server.broadcast("thread/deleted", { threadId: ROOT });
+    await settle(25);
+    await deleted.quiet();
+    assert.deepEqual(axes(deleted.latest()), UNKNOWN_CARD);
+    await assertNoFurtherTraffic(deleted);
+  } finally {
+    await deleted.close();
+  }
+
+  const unloaded = await startHarness(quietRow({ loadedIds: [] }));
+  try {
+    assert.equal(unloaded.latest().busy, null);
+    assert.equal(unloaded.latest().activeTasks, 0);
+    assert.equal(unloaded.latest().activeShells, null, "an unloaded root's shells are unknown, never zero");
+    await assertNoFurtherTraffic(unloaded);
+  } finally {
+    await unloaded.close();
+  }
+});
+
+test("a validated root whose later read fails recovers its foreground and shells with no event", async () => {
+  const h = await startHarness(quietRow(), { expectedWorkspace: "/owned/worktree" });
+  try {
+    assert.equal(h.latest().activeShells, 0);
+    h.server.failMethod("thread/read", 1);
+    h.observer.refresh();
+    await h.quiet();
+    assert.equal(h.latest().busy, null);
+    assert.equal(h.latest().activeTasks, 0, "the task axis was not affected");
+    assert.equal(h.latest().activeShells, null);
+    await advanceQuiet(h, 2_000);
+    assert.equal(h.latest().busy, false);
+    assert.equal(h.latest().activeShells, 0);
+    await assertNoFurtherTraffic(h);
+  } finally {
+    await h.close();
+  }
+});
+
 function h_requests(server: FakeCodexAppServer, method: string): number {
   return server.requests.filter((request) => request.method === method).length;
 }

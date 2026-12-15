@@ -820,6 +820,19 @@ Genuine holes in the ledger withdraw exactly as described below.
   totals cannot account for a member nobody saw; that fallback also stands only while
   this run holds no live agent to reconcile it against, since a total says nothing about
   whether it already counts one.
+- A successful Bash or PowerShell result with a background ID starts a shell.
+  A Monitor result with its task ID starts **one task**, not another shell.
+  Monitor output and expiry can arrive in identical event envelopes. An event
+  naming a tracked task leaves shells alone but makes the task count unknown
+  until a matching end or a complete census resolves it. Neither command output
+  nor a timeout proves an exit. A persisted agent launch can race its hook;
+  matching evidence repairs that identity, not an unrelated gap.
+- When Claude is creating a workspace, the observer can wait for the project
+  directory as well as the file. It reads complete records up to the existing
+  1 MiB window, including large foreground tool results. Unread bytes are still
+  a gap. A matched automatic compaction on the same file keeps nonempty
+  membership under observation from the last scanned position; it does not
+  carry old question answers into the new scope.
 - The published task figure is the **distinct union** of that run's non-shell
   in-flight members and its **live agent identities**. An agent counts from the
   provider's own agent-start edge and stops counting only on a positively
@@ -1115,6 +1128,11 @@ a genuine coverage hole (category by category when attributable), a scope change
 hook-lane loss. On an owned Codex row a count is the provider's own census, re-read on
 its own edges and withdrawn to `unknown` whenever a census
 cannot be finished. Missing observations are never turned into fabricated zeros.
+If a read fails on a proven root with no known work, the observer retries after
+2 seconds, doubling the delay up to 30 seconds. A complete idle census stops
+those retries. A listed terminal counts even if the command is still in the
+foreground: Codex can list it without identifying whether it has yielded.
+A result awaiting collection does not by itself count as a running terminal.
 
 An owned Linux PTY check with Codex CLI 0.177.3 and a scripted loopback model
 confirmed that two overlapping unified-exec commands counted as two in `/ps`,

@@ -183,17 +183,19 @@ export const MAX_NATIVE_HOOK_MEMBERS_ID_BYTES = 1024;
 export const NATIVE_HOOK_BACKGROUND_KINDS = Object.freeze(["task", "shell"] as const);
 
 /**
- * The only tool whose verified result can report a backgrounded SHELL: the
- * provider's Bash tool (name constant `Re = "Bash"` ~281330375; result schema
- * `$No` ~294172813; result key set `PIt` ~294083573; and the provider's own
- * result validator `vhi` ~294177345 accepts `backgroundTaskId` only when
- * `Y1("local_bash", id)` holds). No other tool's result field is treated as
- * shell-lifecycle evidence, even if it carries the same field name.
+ * The only tools whose own result can report a backgrounded SHELL: the
+ * provider's Bash tool and its PowerShell sibling, which states the launch in
+ * the same `backgroundTaskId` result field. The binary reading behind Bash: name
+ * constant `Re = "Bash"` ~281330375; result schema `$No` ~294172813; result key
+ * set `PIt` ~294083573; and the provider's own result validator `vhi` ~294177345
+ * accepts `backgroundTaskId` only when `Y1("local_bash", id)` holds. No other
+ * tool's result field is treated as shell-lifecycle evidence, even if it carries
+ * the same field name.
  */
-export const NATIVE_HOOK_SHELL_LAUNCH_TOOL = "Bash";
+export const NATIVE_HOOK_SHELL_LAUNCH_TOOLS = Object.freeze(["Bash", "PowerShell"] as const);
 
 /**
- * The only tools whose verified result can report a backgrounded TASK: the
+ * The only tools whose verified result can report a backgrounded AGENT task: the
  * provider's subagent tool (name constant `ou = "Task"` ~282970790, and the
  * provider's own name dispatch at ~282417100 accepts both `"Task"` and
  * `"Agent"` for it), whose async result schema `vo` ~298108731 states
@@ -201,12 +203,21 @@ export const NATIVE_HOOK_SHELL_LAUNCH_TOOL = "Bash";
  */
 export const NATIVE_HOOK_TASK_LAUNCH_TOOLS = Object.freeze(["Task", "Agent"] as const);
 
-/** True only for the verified shell-launch tool name. */
+/**
+ * The provider's Monitor tool. Its successful result names the monitor it
+ * started in `taskId`. A monitor is a TASK, never a shell, even though it runs a
+ * command: the provider's own Stop snapshot labels it `monitor`, which the
+ * snapshot classification counts as a task.
+ */
+export const NATIVE_HOOK_MONITOR_LAUNCH_TOOL = "Monitor";
+
+/** True only for a shell-launch tool name. */
 export function isNativeHookShellLaunchTool(value: unknown): boolean {
-  return value === NATIVE_HOOK_SHELL_LAUNCH_TOOL;
+  return typeof value === "string"
+    && (NATIVE_HOOK_SHELL_LAUNCH_TOOLS as readonly string[]).includes(value);
 }
 
-/** True only for a verified task-launch tool name. */
+/** True only for a verified agent-launch tool name; Monitor has its own result shape. */
 export function isNativeHookTaskLaunchTool(value: unknown): boolean {
   return typeof value === "string"
     && (NATIVE_HOOK_TASK_LAUNCH_TOOLS as readonly string[]).includes(value);
@@ -975,10 +986,13 @@ export function deriveNativeHookBackgroundCounts(value: unknown): NativeHookBack
  * Selects the closed positive-launch projection from one already-parsed
  * provider value. Only the verified tool for that kind, on an actual
  * successful result of its own, can produce one:
- * - `tool_name === "Bash"` with a result carrying `backgroundTaskId` is a
- *   `shell`;
+ * - `tool_name` in `{"Bash","PowerShell"}` with a result carrying
+ *   `backgroundTaskId` is a `shell`;
  * - `tool_name` in `{"Task","Agent"}` with a result whose own `status` is
- *   exactly `"async_launched"` and which carries `agentId` is a `task`.
+ *   exactly `"async_launched"` and which carries `agentId` is a `task`;
+ * - `tool_name === "Monitor"` with a result carrying `taskId` is a `task`,
+ *   unless that result also carries another tool's launch id field: which id
+ *   names the monitor would then be a guess.
  * An unrelated tool that happens to carry either field is not lifecycle
  * evidence and selects nothing, and a tool whose result belongs to the other
  * kind is not accepted either.
@@ -1005,6 +1019,15 @@ function selectNativeHookBackgroundStarted(value: Record<string, unknown>): Nati
       && typeof agentId === "string"
       && isBoundedText(agentId, MAX_NATIVE_HOOK_MEMBER_ID_BYTES)) {
       return { id: agentId, kind: "task" };
+    }
+  }
+  if (toolName === NATIVE_HOOK_MONITOR_LAUNCH_TOOL) {
+    const taskId = response.taskId;
+    if (response.backgroundTaskId === undefined
+      && response.agentId === undefined
+      && typeof taskId === "string"
+      && isBoundedText(taskId, MAX_NATIVE_HOOK_MEMBER_ID_BYTES)) {
+      return { id: taskId, kind: "task" };
     }
   }
   return undefined;
@@ -1190,9 +1213,9 @@ function parseNativeHookBackgroundUnidentifiedKinds(
 /**
  * Strictly rebuilds one projected launch id/kind pair from wire bytes, and
  * re-checks the pairing the selection is built on: a `shell` launch is only
- * credible from the shell-launch tool and a `task` launch only from a
- * task-launch tool. A frame that names no tool, or pairs a kind with the wrong
- * tool, is refused rather than trusted.
+ * credible from a shell-launch tool and a `task` launch only from an
+ * agent-launch tool or Monitor. A frame that names no tool, or pairs a kind with
+ * the wrong tool, is refused rather than trusted.
  */
 function parseNativeHookBackgroundStarted(
   value: unknown,
@@ -1204,7 +1227,9 @@ function parseNativeHookBackgroundStarted(
   if (!isBoundedText(id, MAX_NATIVE_HOOK_MEMBER_ID_BYTES)) return undefined;
   if (!isNativeHookBackgroundKind(kind)) return undefined;
   if (kind === "shell" && !isNativeHookShellLaunchTool(toolName)) return undefined;
-  if (kind === "task" && !isNativeHookTaskLaunchTool(toolName)) return undefined;
+  if (kind === "task"
+    && !isNativeHookTaskLaunchTool(toolName)
+    && toolName !== NATIVE_HOOK_MONITOR_LAUNCH_TOOL) return undefined;
   return { id, kind };
 }
 

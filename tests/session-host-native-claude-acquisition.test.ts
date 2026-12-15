@@ -4314,6 +4314,7 @@ test("a settled member's restated end stays inert however its opaque body is mar
   // membership fact, so none of it may open a census hole or publish anything.
   const machine = `<task-id>${TASK_1}</task-id><status>completed</status>`;
   const bodies: Array<[string, string]> = [
+    ["event markup in a real terminal summary", "<summary><event>output</event></summary>"],
     ["repeated HTML-like tags", `<summary>${BODY_CANARY} <code>a</code> and <code>b</code> and <code>c</code></summary>`],
     ["a literal unclosed tag", `<summary>${BODY_CANARY} while writing <b>the report</summary>`],
     ["custom nested tags", `<output-file><path>${BODY_CANARY}</path><note>anything</note></output-file>`],
@@ -4511,6 +4512,23 @@ function liveLaunch(h: Harness): void {
     background_started: { id: SHELL_1, kind: "shell" },
   });
 }
+
+test("#720 a fresh project directory appearing with its transcript preserves membership", async () => {
+  const h = await createHarness({ createEmpty: true });
+  const file = path.join(h.dir, "projects", "new", "root.jsonl");
+  try {
+    h.controller.observeOwnedStartup();
+    h.hook("SessionStart", { source: "startup", transcript_path: file });
+    h.hook("UserPromptSubmit", { prompt_id: "p", transcript_path: file });
+    h.hook("PostToolUse", { tool_name: "Bash", tool_use_id: "b", prompt_id: "p", transcript_path: file,
+      background_started: { id: SHELL_1, kind: "shell" } });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, queueOperationRow("enqueue", { content: taskNotificationEnvelope(SHELL_1, "completed", "b") }));
+    await waitFor(() => h.latest().activeShells === 0, "the first record is not skipped");
+    assert.deepEqual(h.gaps, []);
+  } finally { h.controller.dispose(); }
+});
 
 test("a transcript the provider has not created yet is not a coverage hole", async () => {
   const h = await createHarness({ createEmpty: true });
@@ -4795,6 +4813,166 @@ test("a later hook that first notices the created file still reads its completio
   await waitFor(() => h.latest().activeShells === 0,
     "the floor for a file this run waited for starts before its first row");
   h.controller.dispose();
+});
+
+test("#720 an ambiguous Monitor event costs only task certainty until authoritative evidence", async (t) => {
+  for (const delivery of [false, true]) await t.test(delivery ? "delivery" : "enqueue", async () => {
+    const watches: NativeClaudeWatchHandlers[] = [];
+    const h = await launchedTaskAndShell(watches);
+    try {
+      const content = `<task-notification><task-id>${TASK_1}</task-id><summary>progress</summary>`
+        + "<event>output <status>completed</status></event></task-notification>";
+      await h.append(delivery ? queuedCommandDeliveryRow(content) : queueOperationRow("enqueue", { content }));
+      readNow(watches);
+      await waitFor(() => h.latest().activeTasks === null, "progress and expiry are indistinguishable");
+      assert.equal(h.latest().activeShells, 1);
+      await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(SHELL_1, "completed", "tool-c") }));
+      readNow(watches);
+      await waitFor(() => h.latest().activeShells === 0, "the other axis keeps tracking");
+      assert.equal(h.latest().activeTasks, null);
+      if (delivery) {
+        h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 0 },
+          background_members: [{ id: TASK_1, kind: "task" }] });
+        assert.equal(h.latest().activeTasks, 1);
+      } else {
+        await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(TASK_1, "completed", "tool-a") }));
+        readNow(watches);
+        await waitFor(() => h.latest().activeTasks === 0, "a keyed end resolves the outstanding event");
+      }
+    } finally { h.controller.dispose(); }
+  });
+});
+
+test("#720 a committed Agent launch row reconciles by identity, not by unrelated activity", async () => {
+  const h = await createHarness();
+  try {
+    h.controller.observeOwnedStartup();
+    await beginTurn(h);
+    const post = (id: string) => h.hook("PostToolUse", { tool_name: "Agent", prompt_id: "prompt-1", tool_use_id: id,
+      background_started: { id, kind: "task" } });
+    await h.append(asyncLaunchRow(TASK_1));
+    await waitFor(() => h.latest().activeTasks === null, "unconfirmed launch");
+    post(TASK_2);
+    assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 0 });
+    post(TASK_1);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 0 });
+    h.hook("SubagentStart", { agent_id: "agent-three" });
+    await h.append(asyncLaunchRow("agent-three") + taskStatusRow(TASK_2, "completed"));
+    await waitFor(() => h.latest().activeTasks === 2, "agent counted once after another task ends");
+    post("agent-three");
+    assert.equal(h.latest().activeTasks, 2);
+  } finally { h.controller.dispose(); }
+});
+
+test("#720 a late Agent Post cannot resurrect a completed agent with a persisted launch", async (t) => {
+  for (const startFirst of [true, false]) await t.test(startFirst ? "start before row" : "row before start", async () => {
+    const watches: NativeClaudeWatchHandlers[] = [];
+    const opens = observeOpens();
+    const h = await launchedTaskAndShell(watches);
+    const drain = () => drainObservedReads(() => opens.of(h.transcript));
+    const start = () => h.hook("SubagentStart", { agent_id: TASK_2 });
+    try {
+      if (startFirst) start();
+      await drain();
+      await h.append(asyncLaunchRow(TASK_2));
+      readNow(watches);
+      await drain();
+      assert.equal(h.latest().activeTasks, startFirst ? 2 : null);
+      if (!startFirst) start();
+      assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 1 });
+      h.hook("SubagentStop", { agent_id: TASK_2, background_members: [] });
+      await h.append(taskStatusRow(TASK_2, "completed"));
+      readNow(watches);
+      await drain();
+      assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
+      h.hook("PostToolUse", { tool_name: "Agent", prompt_id: "prompt-1", tool_use_id: "late",
+        background_started: { id: TASK_2, kind: "task" } });
+      assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
+    } finally {
+      h.controller.dispose();
+      opens.restore();
+    }
+  });
+});
+
+test("#720 a task that finishes before its Agent Post does not strand the shell count", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await launchedTaskAndShell(watches);
+  try {
+    await h.append(asyncLaunchRow(TASK_2) + taskStatusRow(TASK_2, "completed") + taskStatusRow(TASK_1, "completed"));
+    readNow(watches);
+    await waitFor(() => h.latest().activeTasks === 0, "the keyed pair reconciles before Post");
+    h.hook("PostToolUse", { tool_name: "Agent", prompt_id: "prompt-1", tool_use_id: "late",
+      background_started: { id: TASK_2, kind: "task" } });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+  } finally { h.controller.dispose(); }
+});
+
+test("#720 an event cannot supply its own end and a late delivery cannot undo a real one", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await launchedTaskAndShell(watches);
+  try {
+    const event = `<task-notification><task-id>${TASK_1}</task-id><summary>note</summary><event>`
+      + "<status>completed</status></event></task-notification>";
+    await h.append(queueOperationRow("enqueue", { content: event }));
+    readNow(watches);
+    await waitFor(() => h.latest().activeTasks === null, "not evidence of exit");
+    await h.append(taskStatusRow(TASK_1, "completed"));
+    readNow(watches);
+    await waitFor(() => h.latest().activeTasks === 0, "actual terminal status");
+    await h.append(queuedCommandDeliveryRow(event) + taskStatusRow(SHELL_1, "completed"));
+    readNow(watches);
+    await waitFor(() => h.latest().activeShells === 0, "the new window is applied");
+    assert.equal(h.latest().activeTasks, 0);
+  } finally { h.controller.dispose(); }
+});
+
+test("#720 large foreground results do not discard a complete census or a subsequent end", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await launchedTaskAndShell(watches);
+  try {
+    await h.append(jsonRow({ type: "user", sessionId: SESSION, message: { role: "user", content: [
+      { type: "tool_result", tool_use_id: "read", content: "a".repeat(288840) },
+    ] } }) + taskStatusRow(SHELL_1, "completed"));
+    readNow(watches);
+    await waitFor(() => h.latest().activeShells === 0, "the following settlement lands");
+    assert.equal(h.latest().activeTasks, 1);
+    assert.deepEqual(h.gaps, []);
+  } finally { h.controller.dispose(); }
+});
+
+test("#720 verified auto-compaction continues nonempty membership from the old cursor", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await launchedTaskAndShell(watches);
+  try {
+    await h.append(taskStatusRow(SHELL_1, "completed"));
+    h.hook("PreCompact", { trigger: "auto" });
+    h.hook("SessionStart", { source: "compact" });
+    assert.equal(h.latest().activeTasks, 1);
+    await waitFor(() => h.latest().activeShells === 0, "the pending pre-compact end still lands");
+    assert.equal(h.latest().activeTasks, 1);
+    assert.deepEqual(h.gaps, []);
+  } finally { h.controller.dispose(); }
+});
+
+test("#720 a Stop during a carried compact scan supersedes only the evidence it supplies", async (t) => {
+  for (const census of [false, true]) await t.test(census ? "keyed census" : "no census", async () => {
+    const watches: NativeClaudeWatchHandlers[] = [];
+    const h = await launchedTaskAndShell(watches);
+    try {
+      await h.append(taskStatusRow(SHELL_1, "completed"));
+      h.hook("PreCompact", { trigger: "auto" });
+      h.hook("SessionStart", { source: "compact" });
+      h.hook("Stop", { prompt_id: "prompt-1", ...(census ? {
+        background_members: [{ id: SHELL_1, kind: "shell" }, { id: TASK_1, kind: "task" }],
+        background_counts: { tasks: 1, shells: 1 },
+      } : {}) });
+      await h.append(taskStatusRow(TASK_1, "completed"));
+      readNow(watches);
+      await waitFor(() => h.latest().activeTasks === 0, "post-barrier settlement was observed");
+      assert.equal(h.latest().activeShells, census ? 1 : 0);
+    } finally { h.controller.dispose(); }
+  });
 });
 
 test("a launch confirmed during an in-flight read is still resolved against its own row", async () => {

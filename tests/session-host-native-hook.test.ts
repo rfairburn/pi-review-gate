@@ -2339,7 +2339,8 @@ test("a relay the provider terminates before delivery reports nothing: an aborte
 // already pre-filtered by the provider to running/pending backgrounded work, and
 // a background launch is a `PostToolUse` `tool_response` carrying either
 // `backgroundTaskId` (Bash) or `status:"async_launched"` plus `agentId`
-// (Task/Agent). Ids are the provider's own task-registry keys, so a launch id
+// (Task/Agent). The PowerShell (`backgroundTaskId`) and Monitor (`taskId`)
+// launch fixtures are sanitized shapes from issue #720, not a binary reading. Ids are the provider's own task-registry keys, so a launch id
 // and a later snapshot member id are the same namespace.
 
 const REAL_STOP_SNAPSHOT = [
@@ -2603,6 +2604,92 @@ test("only an actual successful launch result projects background_started", () =
   }
 });
 
+test("a confirmed PowerShell launch is a shell and a confirmed Monitor launch is a task", () => {
+  const launches = [
+    {
+      tool_name: "PowerShell",
+      tool_input: { command: "SECRET COMMAND", description: "SECRET DESCRIPTION", run_in_background: true },
+      tool_response: {
+        stdout: "SECRET OUTPUT",
+        stderr: "SECRET ERROR",
+        interrupted: false,
+        backgroundTaskId: "b7p2w5s8h",
+      },
+      expected: { id: "b7p2w5s8h", kind: "shell" },
+    },
+    {
+      tool_name: "Monitor",
+      tool_input: { command: "SECRET COMMAND", description: "SECRET DESCRIPTION", persistent: false },
+      tool_response: { taskId: "m4n6t8r2q", timeoutMs: 300_000, persistent: false, output: "SECRET OUTPUT" },
+      expected: { id: "m4n6t8r2q", kind: "task" },
+    },
+  ];
+  for (const { expected, ...launch } of launches) {
+    // The exact metadata: nothing of the command, description, or output.
+    assert.deepEqual(sanitizeNativeHookProviderInput({
+      hook_event_name: "PostToolUse",
+      session_id: "session-root",
+      tool_use_id: "toolu-1",
+      ...launch,
+    }), {
+      ok: true,
+      metadata: {
+        hook_event_name: "PostToolUse",
+        session_id: "session-root",
+        tool_name: launch.tool_name,
+        tool_use_id: "toolu-1",
+        background_started: expected,
+      },
+    });
+  }
+
+  const post = (tool_name: string, tool_response?: unknown) => ({
+    hook_event_name: "PostToolUse", tool_name, tool_use_id: "toolu-2", tool_response,
+  });
+  const usable = { PowerShell: { backgroundTaskId: "b7p2w5s8h" }, Monitor: { taskId: "m4n6t8r2q" } };
+  const unusableIds = [7, null, "", ["m4n6t8r2q"], { id: "m4n6t8r2q" }, "bad\u0001id",
+    "x".repeat(MAX_NATIVE_HOOK_MEMBER_ID_BYTES + 1)];
+  const notLaunched: unknown[] = [
+    // An intent, or a failed call, is never a launch even beside a usable id.
+    ...Object.entries(usable).flatMap(([tool_name, tool_response]) =>
+      ["PreToolUse", "PostToolUseFailure"].map((hook_event_name) => ({
+        hook_event_name, tool_name, tool_use_id: "toolu-3",
+        tool_input: { command: "SECRET", run_in_background: true }, tool_response,
+      }))),
+    // Foreground, absent, non-object, and prose results name no launch.
+    post("PowerShell", { stdout: "SECRET Command running in background with ID: b7p2w5s8h", interrupted: false }),
+    post("Monitor", { timeoutMs: 300_000, persistent: true }),
+    ...Object.keys(usable).flatMap((tool) => [
+      post(tool), post(tool, null), post(tool, [usable.PowerShell, usable.Monitor]),
+      post(tool, "SECRET Monitor started (task m4n6t8r2q, timeout 300000ms)"),
+    ]),
+    ...unusableIds.flatMap((id) => [
+      post("PowerShell", { backgroundTaskId: id }), post("Monitor", { taskId: id }),
+    ]),
+    // Each field belongs to its own tool.
+    post("PowerShell", usable.Monitor),
+    post("PowerShell", { status: "async_launched", agentId: "a1a2b3c4d" }),
+    post("Monitor", usable.PowerShell),
+    post("Monitor", { status: "async_launched", agentId: "a1a2b3c4d" }),
+    post("Bash", usable.Monitor),
+    post("Agent", usable.Monitor),
+    // Two launch ids: which one names the monitor would be a guess.
+    post("Monitor", { ...usable.Monitor, ...usable.PowerShell }),
+    post("Monitor", { ...usable.Monitor, agentId: "a1a2b3c4d" }),
+    // Tool names match exactly, and no other tool's `taskId` is a launch.
+    ...["powershell", "pwsh", "PowerShell "].map((tool) => post(tool, usable.PowerShell)),
+    ...["monitor", "mcp__x__Monitor", "TaskStop", "TaskOutput", "TaskUpdate"].map((tool) => post(tool, usable.Monitor)),
+  ];
+  for (const input of notLaunched) {
+    const label = JSON.stringify(input).slice(0, 160);
+    const result = sanitizeNativeHookProviderInput(input);
+    assert.equal(result.ok, true, `the event itself stays admissible: ${label}`);
+    if (!result.ok) assert.fail("expected the event to be admitted");
+    assert.ok(!("background_started" in result.metadata), `no launch is claimed: ${label}`);
+    assert.ok(!JSON.stringify(result.metadata).includes("SECRET"), "no provider content is projected");
+  }
+});
+
 test("the wire family admits the closed membership and launch fields and refuses every forged combination", () => {
   const bootstrap: NativeHookBootstrap = {
     version: 1,
@@ -2680,6 +2767,8 @@ test("the wire family admits the closed membership and launch fields and refuses
     nativeEventFrame(bootstrap, { hook_event_name: "PostToolUse", tool_name: "Read", background_started: { id: "b8k3n1p4q", kind: "shell" } }),
     nativeEventFrame(bootstrap, { hook_event_name: "PostToolUse", tool_name: "Task", background_started: { id: "b8k3n1p4q", kind: "shell" } }),
     nativeEventFrame(bootstrap, { hook_event_name: "PostToolUse", tool_name: "Bash", background_started: { id: "a1a2b3c4d", kind: "task" } }),
+    nativeEventFrame(bootstrap, { hook_event_name: "PostToolUse", tool_name: "PowerShell", background_started: { id: "b7p2w5s8h", kind: "task" } }),
+    nativeEventFrame(bootstrap, { hook_event_name: "PostToolUse", tool_name: "Monitor", background_started: { id: "m4n6t8r2q", kind: "shell" } }),
     // The raw provider payload fields are still refused outright.
     { ...stop, background_tasks: REAL_STOP_SNAPSHOT },
     { ...nativeEventFrame(bootstrap, { hook_event_name: "PostToolUse", tool_name: "Bash" }), tool_response: { backgroundTaskId: "b8k3n1p4q" } },
@@ -2851,6 +2940,74 @@ test("a genuine broker delivery carries membership and launch metadata to the re
   ]);
   assert.equal(ledger.counts() === null, false);
   assert.equal(ledger.snapshot().membershipKnown, true);
+});
+
+test("a genuine relay delivers PowerShell and Monitor launches that the root Stop snapshot confirms", async () => {
+  const broker = await makeBroker();
+  const recorded = recordingNative();
+  const registration = broker.registerNativeHookSource(INSTANCE_NATIVE, "claude", recorded.handlers);
+  const base = { session_id: "session-root" };
+  const inputs = [
+    {
+      ...base, hook_event_name: "PostToolUse", tool_name: "PowerShell", tool_use_id: "toolu-ps",
+      tool_input: { command: "SECRET COMMAND", run_in_background: true },
+      tool_response: { stdout: "SECRET OUTPUT", interrupted: false, backgroundTaskId: "b7p2w5s8h" },
+    },
+    {
+      ...base, hook_event_name: "PostToolUse", tool_name: "Monitor", tool_use_id: "toolu-monitor",
+      tool_input: { command: "SECRET COMMAND", description: "SECRET DESCRIPTION" },
+      tool_response: { taskId: "m4n6t8r2q", timeoutMs: 300_000, persistent: false },
+    },
+    // Stopping a monitor is not a launch, and this projection settles nothing.
+    {
+      ...base, hook_event_name: "PostToolUse", tool_name: "TaskStop", tool_use_id: "toolu-stop",
+      tool_input: { task_id: "m4n6t8r2q" },
+      tool_response: { message: "SECRET MESSAGE", task_id: "m4n6t8r2q", command: "SECRET COMMAND" },
+    },
+    {
+      ...base, hook_event_name: "Stop",
+      background_tasks: [
+        { id: "b7p2w5s8h", type: "shell", status: "running", description: "SECRET", command: "SECRET COMMAND" },
+        { id: "m4n6t8r2q", type: "monitor", status: "running", description: "SECRET" },
+      ],
+    },
+  ];
+  for (const input of inputs) assert.equal((await runRelay(registration.bootstrap, input)).status, "accepted");
+
+  assert.deepEqual(recorded.failures, []);
+  assert.deepEqual(recorded.events, [
+    {
+      backend: "claude", ...base, hook_event_name: "PostToolUse", tool_name: "PowerShell", tool_use_id: "toolu-ps",
+      background_started: { id: "b7p2w5s8h", kind: "shell" },
+    },
+    {
+      backend: "claude", ...base, hook_event_name: "PostToolUse", tool_name: "Monitor", tool_use_id: "toolu-monitor",
+      background_started: { id: "m4n6t8r2q", kind: "task" },
+    },
+    { backend: "claude", ...base, hook_event_name: "PostToolUse", tool_name: "TaskStop", tool_use_id: "toolu-stop" },
+    {
+      backend: "claude", ...base, hook_event_name: "Stop",
+      background_counts: { tasks: 1, shells: 1 },
+      background_members: [{ id: "b7p2w5s8h", kind: "shell" }, { id: "m4n6t8r2q", kind: "task" }],
+    },
+  ]);
+  assert.ok(!JSON.stringify(recorded.events).includes("SECRET"), "no command, description, or output is delivered");
+
+  // Launch edges and the snapshot key the same members, so the snapshot
+  // confirms the count instead of adding to it or moving a kind.
+  const ledger = new NativeClaudeBackgroundLedger();
+  ledger.initializeFreshOwnedRun("owned-run-1");
+  const progression = recorded.events.map((event) => {
+    if (event.background_started !== undefined) ledger.observeStarted("owned-run-1", event.background_started);
+    if (event.background_members !== undefined) ledger.replaceFullRootMembers("owned-run-1", event.background_members);
+    return ledger.counts();
+  });
+  assert.deepEqual(progression, [
+    { tasks: 0, shells: 1 },
+    { tasks: 1, shells: 1 },
+    { tasks: 1, shells: 1 },
+    { tasks: 1, shells: 1 },
+  ]);
 });
 
 test("the membership and launch projections do not change the Codex projection", async () => {

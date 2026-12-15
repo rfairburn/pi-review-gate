@@ -254,6 +254,48 @@ const ENTRY_POINT_CHILD_SCRIPT = [
   'process.stdout.write(process.argv[2] + "\\n");',
 ].join("\n");
 
+// Resolve how one npm argv set is spawned. POSIX keeps the exact bare `npm`
+// command and the exact argv. Windows never looks up a bare `npm`/`npm.cmd`
+// executable and never runs a shell, a batch shim, or a `.bin` shim: the same
+// validated resolver the launcher preparation engine uses resolves the PATH's
+// ordinary npm command to its real npm JavaScript CLI (canonicalized, proven
+// to be the `npm` package's own declared bin entry, opaque shims refused),
+// which then runs through this exact Node process with every argument kept as
+// its own argv boundary. Only drive-qualified or UNC-rooted PATH directories
+// are consulted, so no PATH entry can resolve through the current working
+// directory; `npm_execpath` and any other caller-supplied npm path are never
+// consulted. A Windows host with no validated entry fails closed — neither
+// the pack nor the install smoke falls back to an executable, a shim, or a
+// shell.
+function npmInvocation(args) {
+  if (process.platform !== "win32") return { command: "npm", args };
+  // Required only for the Windows path so the POSIX publisher never loads the
+  // preparation engine's module graph.
+  const { findNpmCli } = require("../application-build.cjs");
+  // On Windows a drive-less rooted entry such as a lone `\tools` is
+  // path.isAbsolute-true yet resolves against the current drive — that is, the
+  // working directory's drive — so it is not a fixed location, and a
+  // separator-only or over-separated UNC prefix (`\\`, `\\\tools`) collapses
+  // through path.join to that same drive-rooted form. Require an explicit
+  // drive, or two separators followed by a host character, so no PATH entry
+  // can reach the working directory's drive at all.
+  const rootedPath = String(process.env.PATH ?? "")
+    .split(path.delimiter)
+    .filter((entry) => entry.trim() !== "" && path.isAbsolute(entry) && /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(entry))
+    .join(path.delimiter);
+  // findNpmCli consults only PATH; it is handed PATH directly rather than a
+  // spread of process.env because a spread keeps the host's original key
+  // casing (Windows reports it as `Path`) and findNpmCli reads `env.PATH`.
+  const npmCli = findNpmCli({ PATH: rootedPath });
+  if (typeof npmCli !== "string" || npmCli === "") {
+    throw new ReleaseError(
+      "no validated npm CLI JavaScript entry in a drive-qualified or UNC PATH " +
+        "directory; failing closed rather than running a bare npm executable, a batch shim, or a shell",
+    );
+  }
+  return { command: process.execPath, args: [npmCli, ...args] };
+}
+
 // Install the ACTUAL generated tarball into a bounded scratch consumer and
 // verify its identity before anything may be published: exact package name and
 // version, a compiled entry point that loads in a bounded token-stripped child
@@ -282,12 +324,13 @@ function verifyInstalledTarball({ tarballPath, scratchRoot, projectRoot, package
     // consumer for the checks below while changing a location the smoke does
     // not own. The explicit flags override inherited npm configuration.
     fs.writeFileSync(path.join(consumer, "package.json"), '{"private":true}\n');
+    const npm = npmInvocation([
+      "install", "--prefix", consumer, "--global=false", "--location=project",
+      "--workspaces=false", "--ignore-scripts", "--no-audit", "--no-fund", tarballPath,
+    ]);
     execFileSync(
-      "npm",
-      [
-        "install", "--prefix", consumer, "--global=false", "--location=project",
-        "--workspaces=false", "--ignore-scripts", "--no-audit", "--no-fund", tarballPath,
-      ],
+      npm.command,
+      npm.args,
       {
         cwd: consumer,
         env: { ...installSmokeChildEnv(process.env), npm_config_cache: path.join(scratchRoot, "npm-cache") },
@@ -401,9 +444,10 @@ function verifyInstalledTarball({ tarballPath, scratchRoot, projectRoot, package
 }
 
 function packStage({ stage, packDestination }) {
+  const npm = npmInvocation(["pack", "--silent", "--ignore-scripts", "--pack-destination", packDestination]);
   const reported = execFileSync(
-    "npm",
-    ["pack", "--silent", "--ignore-scripts", "--pack-destination", packDestination],
+    npm.command,
+    npm.args,
     { cwd: stage, stdio: "pipe", encoding: "utf8" },
   ).trim().split(/\r?\n/).at(-1);
   if (!reported) throw new ReleaseError("npm pack did not report a tarball");

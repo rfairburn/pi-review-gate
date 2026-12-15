@@ -656,8 +656,40 @@ function smokeInstalledToolAuditorTester(installed) {
   }
 }
 
+/**
+ * Resolve the npm entry point for the package smoke's pack and install.
+ * POSIX keeps the bare `npm` command unchanged. A bare `npm` spawn on
+ * Windows throws `spawnSync npm ENOENT` before packing, so there the real
+ * npm JS CLI is resolved through the launcher's existing `findNpmCli` and
+ * run directly by this host Node process. The resolver PATH is built only
+ * from fully qualified absolute entries of `process.env.PATH` (relative and
+ * current-drive-rooted entries are dropped), and resolution fails closed
+ * when no validated CLI is present. Never use `npm_execpath`, a shell, or
+ * batch execution. `application-build.cjs` is required lazily so POSIX
+ * never loads it for this purpose.
+ */
+function resolveNpmInvocation() {
+  if (process.platform !== "win32") return { command: "npm", prefix: [] };
+  const isFullyQualified = (entry) =>
+    Boolean(entry)
+    && path.isAbsolute(entry)
+    && (/^[A-Za-z]:[\\/]/u.test(entry) || /^\\\\[^\\/]+[\\/]+[^\\/]/u.test(entry));
+  const qualifiedPath = `${process.env.PATH ?? ""}`
+    .split(path.delimiter)
+    .filter(isFullyQualified)
+    .join(path.delimiter);
+  const { findNpmCli } = require("./application-build.cjs");
+  const npmCli = findNpmCli({ PATH: qualifiedPath });
+  assert.ok(
+    npmCli,
+    "Windows package smoke needs a validated npm JS CLI on a fully qualified absolute PATH entry",
+  );
+  return { command: process.execPath, prefix: [npmCli] };
+}
+
 function runPackageSmoke(scratch) {
   const cache = path.join(scratch, "npm-cache");
+  const npm = resolveNpmInvocation();
   // Stage the packaged inputs in scratch so the smoke never depends on (or
   // touches) the checkout's ignored live dist. CI runs test:fast before
   // test:package, which produces only dist-test; there is no production dist to
@@ -701,8 +733,8 @@ function runPackageSmoke(scratch) {
   // --ignore-scripts disables the prepack lifecycle script so packing cannot
   // clean or rebuild the live dist; the staged production output is already present.
   const packedName = execFileSync(
-    "npm",
-    ["pack", "--silent", "--ignore-scripts", "--pack-destination", scratch],
+    npm.command,
+    [...npm.prefix, "pack", "--silent", "--ignore-scripts", "--pack-destination", scratch],
     {
       cwd: stage,
       env: { ...process.env, npm_config_cache: cache },
@@ -714,7 +746,7 @@ function runPackageSmoke(scratch) {
   const consumer = path.join(scratch, "consumer");
   fs.mkdirSync(consumer);
   fs.writeFileSync(path.join(consumer, "package.json"), '{"private":true}\n');
-  execFileSync("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", tarball], {
+  execFileSync(npm.command, [...npm.prefix, "install", "--ignore-scripts", "--no-audit", "--no-fund", tarball], {
     cwd: consumer,
     env: { ...process.env, npm_config_cache: cache },
     stdio: "pipe",

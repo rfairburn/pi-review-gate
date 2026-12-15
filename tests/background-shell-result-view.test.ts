@@ -363,17 +363,30 @@ describe("real Shell results through the production registered renderers (#93 ca
       label: "tailview",
     });
     let logResult: any;
-    expect(
-      await until(async () => {
+    const settled = await until(
+      async () => {
         const list = await h.call("ShellList", {});
         logResult = await h.call("ShellLog", { id: /job\d+/.exec(textOf(list))![0] });
         // Real Windows pilots observed both pins reading the tail while the
         // job was still "running", the exit settling only later: require the
         // tail AND the done status in the SAME snapshot, so the exit-code
-        // assertions below read that same settled record. Same budget.
+        // assertions below read that same settled record.
         return textOf(logResult).includes("TAIL-D") && logResult.details.status === "done";
-      }),
-    ).toBe(true);
+      },
+      // Windows-only bound: native Windows runs have timed out at this
+      // tail+done snapshot near the 8000ms default; POSIX keeps that
+      // default. No retries — one bounded wait with the same polling.
+      process.platform === "win32" ? 20_000 : undefined,
+    );
+    if (!settled) {
+      // Diagnose the timeout from the final snapshot's shape only — status
+      // and TAIL-D presence, never the raw captured output.
+      throw new Error(
+        `ShellLog tail snapshot never settled: final status=` +
+          `${logResult.details.status}, TAIL-D present=` +
+          `${textOf(logResult).includes("TAIL-D")}`,
+      );
+    }
     const details = logResult.details;
     expect(details.tool).toBe("ShellLog");
     expect(details.status).toBe("done");

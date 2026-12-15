@@ -393,7 +393,9 @@ test("question-authoring guidance and user docs preserve schema, privacy, delive
   assert.doesNotMatch(guidance, /unlimited|no length cap/i);
 
   const docs = await readFile(path.join(repoRoot, "docs", "user-questions.md"), "utf8");
-  const section = docs.match(/### Self-contained question authoring\n([\s\S]*?)(?=\n### |$)/);
+  // Accept LF or CRLF heading boundaries so a CRLF working-tree checkout
+  // still finds the section (#833).
+  const section = docs.match(/### Self-contained question authoring\r?\n([\s\S]*?)(?=\r?\n### |$)/);
   assert.ok(section, "user docs must describe authoring guidance separately from UI behavior");
   const authoring = normalize(section[1]);
   for (const phrase of [
@@ -684,7 +686,9 @@ test("the pre-#151 migration has one canonical shipped implementation (#154)", a
 
   const cjsPlan = sharedSource.match(/const SKILL_MIGRATION_PLAN = \[([\s\S]*?)\n\];/);
   assert.ok(cjsPlan, "prepare-application.cjs must declare SKILL_MIGRATION_PLAN");
-  const entryBlocks = cjsPlan[1].split("  {\n").slice(1);
+  // Split on the exact two-space entry opener with an LF or CRLF boundary
+  // so the manifest parses in a CRLF working-tree checkout too (#833).
+  const entryBlocks = cjsPlan[1].split(/ {2}\{\r?\n/).slice(1);
   const cjsEntries = entryBlocks.map((block) => ({
     installed: block.match(/installed: \[([^\]]+)\]/)![1]
       .split(",").map((part) => part.trim().replace(/^"|"$/g, "")).join("/"),

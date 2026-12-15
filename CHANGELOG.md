@@ -15,6 +15,154 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.396]
+
+- Prove the two Android release CLI fake-tool cases natively: the unchanged
+  CLI spawns pinned build-tools binaries by extensionless path, where a POSIX
+  shell fixture could only fail at `TOOL_AAPT2`, so the fixture compiles
+  `tests/fixtures/android-fake-tool.cs` with the inbox `csc.exe` into real
+  console executables. POSIX, argv, echoes, switches, assertions unchanged.
+
+- Run the twenty-five persistent launcher contracts in
+  `tests/launcher.test.ts` natively on Windows. These cases launch the
+  genuine production Windows implementation: the Node helper that
+  `scripts/pi-review-gate.cmd` hands every launch to, executed as
+  `process.execPath scripts/pi-review-gate-launcher.cjs` with shell-free
+  spawning, mirroring the pipeline tier in `launcher-cmd.test.ts`. On
+  win32 the recording child is a real fixture `pi.cmd` invoking a sibling
+  Node script that writes the exact original child environment values (or
+  the `unset` sentinel the bash mock would have written) and LF-terminated
+  argv bytes into the same capture files, so every original assertion and
+  title is unchanged; there is no skip. The npm PATH entry is the Windows
+  `npm.cmd` sibling lookup against the shared fake npm package CLI. One
+  lazily shared real temporary DDGS venv replaces the bash stub
+  interpreter: its directory does not exist until the first normal launch,
+  so the product's own provisioning creates the venv and installs exactly
+  the pinned wheel there once, every later launch revalidates that same
+  environment, nothing is installed machine-wide, and the owned base is
+  removed afterward. The management-passthrough case keeps its exact
+  no-setup, no-export, and untouched-environment assertions natively. The
+  legacy skill alias case plants a genuine existing absolute directory
+  junction on win32 — reported by `lstat` as a symlink, proven by an exact
+  `realpath` target check, and preserved untouched — where POSIX keeps its
+  directory symlink. The five added mode-related contracts keep their
+  full original flow, launch diagnostics, captured values, generated
+  content, and no-litter checks on both platforms; only the observed POSIX
+  mode bits differ, because win32 mode bits mirror just the read-only
+  attribute and POSIX permission modes are requested there for parity and
+  are no-ops under Windows ACLs. For freshly created paths win32 pins the
+  actual host-reported writable mode 0666 for files and directories
+  alike, existing paths are compared by their host-reported bits before
+  and after initialization, and these pins are stated as host behavior,
+  never as Windows ACL privacy evidence; the launcher's real requests —
+  0700 per-level `mkdir`, exclusive `"wx"` 0600 temporary creation, the
+  explicit 0600 `chmod` before publication, and the settings-persistence
+  0600 fallback with its requested temporary mode — stay proven by
+  narrowly scoped single-line source-contract checks against the
+  production files, with no fabricated modes and no production change.
+  The agent-directory-not-writable refusal stays genuine rather than
+  simulated: POSIX keeps the unchanged 0500 chmod and win32 applies one
+  non-inheriting `icacls` deny-write ACE for the current numeric SID to
+  exactly that case's one freshly created, owned, empty agent directory
+  through the shared `tests/helpers/windows-fixture-deny.ts` operations,
+  always removed in `finally`, with the identical exit status, temporary
+  file diagnostic, and no-leftover assertions on both platforms. POSIX
+  keeps the actual bash mocks, the `scripts/pi-review-gate.sh` invocation,
+  and every original assertion and chmod/mode unchanged. The twenty-five
+  titles are anchored in the Windows launcher job and declared in
+  `.github/windows-test-coverage.json`; the file's ensure-ddgs bash,
+  umask, and genuine dangling-symlink cases remain Linux-suite only.
+
+- Prove the three portable profile-config creation cases' 0600 file-mode
+  requests on a real Windows runner. win32 stat reports 0666 for any writable
+  regular file, so POSIX keeps every exact 0o600 assertion while Windows
+  proves the genuine exclusive `wx` create and `0600` requests (with the
+  publish-path `fchmodSync`) via scoped call-through observations.
+
+- Prove the wave-landing executable-mode request natively on Windows: the
+  case stages `100644` -> `100755` with real `git update-index --chmod=+x`
+  (POSIX keeps `chmod` and its executable-bit check), a scoped call-through
+  of the real `fs.promises.chmod` ties the landed `0755` request by real
+  `dev`+`ino`, with landed bytes and native writable mode proved separately.
+
+- Test wave capture rejection with a real directory at an indexed blob path
+  on every platform. Keep the separate `mkfifo` test on POSIX because native
+  Windows cannot create a filesystem FIFO.
+
+- Run three live-browser TLS cases natively on Windows. Each serves its
+  local origin over genuine HTTPS/WSS with a certificate generated by
+  spawning openssl, which fails `spawnSync openssl ENOENT` on the Windows
+  runner, so they could never run natively. A shared test fixture now owns
+  the mint: POSIX keeps the exact original openssl command writing into
+  the case's own temporary root, and on Windows only the same fresh
+  one-day self-signed RSA 2048 SHA-256 key and certificate are generated
+  in memory with Web Crypto and the dynamically loaded reflect-metadata
+  and @peculiar/x509 pair — CN=live.test for the two live cases, CN=wss.test
+  with a DNS:wss.test subjectAltName for the WebSocket case. The key never
+  touches disk there, no trust store or TLS seam changes, and every
+  original assertion, real browser, deadline, and teardown stays, with no
+  skip, mock, or PATH change.
+- The Windows shell job now runs exactly the trusted-input lease, live
+  CONNECT session, and ws/wss end-to-end TLS cases after the existing
+  Chromium install, serialized to one browser at a time, with those exact
+  titles declared in the coverage manifest.
+
+- Prove the symlinked browser download-save destination natively on
+  Windows, beside the existing ACL staging-refusal case. The
+  symlinked-destination case now plants its real-directory alias with the
+  shared directory-link helper — a real junction on Windows, where
+  unprivileged directory symlink creation reproducibly fails EPERM, verified
+  through lstat and exact realpath — so the approval prompt's binding to the
+  real location behind the link runs on the Windows runner in the same step
+  as the ACL staging-refusal case, which keeps its own selector; every
+  assertion, cleanup, and POSIX behavior is unchanged.
+- Validate the smoke scratch natively through a genuine directory link. The
+  scratch case plants its link the same way, so the runner-owned marker, the
+  real-directory refusal, and the evidence-stays-inside-the-scratch
+  containment run on Windows in a new exact step, while the runner CLI cases
+  keep skipping there by design.
+
+- Run the package smoke's `npm pack` and `npm install` on Windows through
+  the host Node process. There a bare `npm` spawn throws
+  `spawnSync npm ENOENT` before anything packs, so the smoke now resolves
+  the real npm JS CLI with the launcher's existing `findNpmCli`, consulting
+  a resolver PATH built only from fully qualified absolute `PATH` entries
+  (relative and current-drive-rooted entries are dropped), and it fails
+  closed when no validated CLI is found. `process.execPath` runs that CLI
+  directly: no `npm_execpath`, no shell, and no batch execution. POSIX
+  keeps the bare `npm` command, and pack and install arguments, working
+  directories, npm cache, lifecycle guards, and every packaged-file
+  assertion are unchanged.
+
+- Run the release pack and the installed-tarball smoke through the real npm
+  CLI on Windows. Both `npm pack` and the tarball install now resolve the
+  PATH's ordinary npm command to its validated npm JavaScript entry with the
+  launcher preparation engine's existing resolver and run it through the
+  running Node process (`process.execPath`), so no bare `npm`/`npm.cmd`
+  executable, batch shim, `.bin` shim, or shell is spawned and every npm
+  argument keeps its own argv boundary. Only drive-qualified or UNC-rooted
+  PATH directories are consulted, so no PATH entry can resolve through the
+  current working directory, `npm_execpath` is never consulted, and a
+  Windows host with no validated entry fails closed instead of falling back.
+  POSIX keeps the exact `npm` command and argv, and staging, the install
+  location flags, the token-stripped child environments, every assertion,
+  timeout, and cleanup step are unchanged.
+
+- Prove the Review-settings Auto reconnect wait bound on a real Windows runner.
+  The case lost its waited-for attempt by stopping the owner's listener, and on
+  Windows that perform's unrelated synchronous protected preference save alone
+  outlasted the case's own 2s bound, so the win32 path now closes the exact
+  withheld attempt channel instead. It requires exactly one such channel, proves
+  it open before the loss and genuinely closed after (`closed` is a Promise, so
+  it is raced, never awaited), and leaves the owner listening, so the next
+  automatic attempt reconnects with no second re-enable. That one case also
+  omits both injected POSIX fixture protection policies, so the genuine native
+  ACL policy protects both sides' settings and trust stores. POSIX keeps the
+  unchanged listener-stop loss and every assertion, TLS, consent, endpoint, pin,
+  owner run, non-replay, and next-save check is unchanged. Windows CI schedules
+  exactly this title declared in `.github/windows-test-coverage.json`; the rest
+  of the file stays in the Linux full suite.
+
 ## [0.1.0-dev.395]
 
 - Let authorized top-level Pi sessions use `SessionPeers` in their own

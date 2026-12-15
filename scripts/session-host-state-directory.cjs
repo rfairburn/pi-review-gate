@@ -289,6 +289,29 @@ function createWindows(target, probe) {
  * `{ status, stdout }` shape the shared interpreter reads; an abandoned or
  * failed run reads exactly like the synchronous path's killed `spawnSync`.
  */
+/**
+ * #1055 review: abandon one async helper run on its timeout or output bound.
+ * Kills the child and destroys this side's pipes, so settlement follows the
+ * child's exit rather than waiting for every inherited pipe handle to close.
+ * Each stream keeps a no-op error listener, so a late EPIPE stays contained.
+ */
+function abandon(child) {
+  try {
+    child.kill();
+  } catch {
+    // The child may already be gone; 'exit' or 'close' settles the run.
+  }
+  for (const stream of [child.stdin, child.stdout]) {
+    if (!stream) continue;
+    stream.on("error", () => undefined);
+    try {
+      stream.destroy();
+    } catch {
+      // Already closed.
+    }
+  }
+}
+
 function spawnHelperAsync(file, args, options) {
   return new Promise((resolve) => {
     let child = null;
@@ -317,11 +340,7 @@ function spawnHelperAsync(file, args, options) {
     };
     const timer = setTimeout(() => {
       abandoned = true;
-      try {
-        child.kill();
-      } catch {
-        // The child may already be gone; 'close' settles the run.
-      }
+      abandon(child);
     }, options.timeoutMs);
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
@@ -329,11 +348,7 @@ function spawnHelperAsync(file, args, options) {
       stdout += chunk;
       if (Buffer.byteLength(stdout, "utf8") > options.maxBufferBytes) {
         abandoned = true;
-        try {
-          child.kill();
-        } catch {
-          // The child may already be gone; 'close' settles the run.
-        }
+        abandon(child);
       }
     });
     // A child that exited before the request landed surfaces through
@@ -346,6 +361,11 @@ function spawnHelperAsync(file, args, options) {
     child.on("close", (code) => {
       if (!abandoned) lastStatus = typeof code === "number" ? code : null;
       finish();
+    });
+    // #1055 review: an abandoned run settles on the child's exit as well, so a
+    // pipe held open elsewhere cannot keep it pending past its bound.
+    child.on("exit", () => {
+      if (abandoned) finish();
     });
     try {
       child.stdin.end(options.input);
@@ -450,11 +470,7 @@ function aclListAsync(tool, target) {
     };
     const timer = setTimeout(() => {
       abandoned = true;
-      try {
-        child.kill();
-      } catch {
-        // The child may already be gone; 'close' settles the run.
-      }
+      abandon(child);
     }, ACL_TIMEOUT_MS);
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
@@ -462,11 +478,7 @@ function aclListAsync(tool, target) {
       stdout += chunk;
       if (Buffer.byteLength(stdout, "utf8") > ACL_MAX_OUTPUT_BYTES) {
         abandoned = true;
-        try {
-          child.kill();
-        } catch {
-          // The child may already be gone; 'close' settles the run.
-        }
+        abandon(child);
       }
     });
     child.on("error", () => {
@@ -476,6 +488,11 @@ function aclListAsync(tool, target) {
     child.on("close", (code) => {
       if (!abandoned) lastStatus = typeof code === "number" ? code : null;
       finish();
+    });
+    // #1055 review: an abandoned run settles on the child's exit as well, so a
+    // pipe held open elsewhere cannot keep it pending past its bound.
+    child.on("exit", () => {
+      if (abandoned) finish();
     });
   });
 }

@@ -4794,6 +4794,13 @@ export class InstanceManager {
 	 * directory removal each one schedules — before disposal reports done.
 	 */
 	readonly #nativeReviewLaneDisposals = new Set<Promise<void>>();
+	/**
+	 * #1055: every native status lease cleanup (hook, MCP, review) this manager started
+	 * and has not seen settle. On Windows an MCP lease's cleanup continues across awaited
+	 * helper runs, so {@linkcode InstanceManager.dispose} waits for these too before
+	 * disposal reports done.
+	 */
+	readonly #nativeStatusLeaseCleanups = new Set<Promise<void>>();
 	/** #682: the binding of each in-flight proved lane call, keyed by the exact context issued. */
 	readonly #nativeMcpLaneCalls = new WeakMap<NativeMcpLaneContext, NativeMcpLaneCallBinding>();
 	/** #682: the trusted host's explicit native Claude inbox opt-in; requires the status pair. */
@@ -12275,10 +12282,29 @@ async #ensureNativeReviewDirectoryAsync(
 
 	/** The one call that actually removes this run's own staged files. */
 	#cleanupNativeStatusLease(lease: NativeHookArtifactLease | NativeMcpArtifactLease): void {
+		let cleanup: Promise<unknown>;
 		try {
-			void Promise.resolve(lease.cleanup()).catch(() => undefined);
+			cleanup = Promise.resolve(lease.cleanup());
 		} catch {
 			// The lease reports its own refusals; a cleanup failure is never a row failure.
+			return;
+		}
+		const tracked: Promise<void> = cleanup.then(() => undefined, () => undefined).then(() => {
+			this.#nativeStatusLeaseCleanups.delete(tracked);
+		});
+		this.#nativeStatusLeaseCleanups.add(tracked);
+	}
+
+	/**
+	 * #1055: wait for every native status lease cleanup this manager started. Idempotent
+	 * like the review-lane disposal wait: a round drops what it already awaited, so a
+	 * cleanup that never settles its own handler cannot make this spin.
+	 */
+	async #awaitNativeStatusLeaseCleanups(): Promise<void> {
+		while (this.#nativeStatusLeaseCleanups.size > 0) {
+			const outstanding = [...this.#nativeStatusLeaseCleanups];
+			await Promise.allSettled(outstanding);
+			for (const settled of outstanding) this.#nativeStatusLeaseCleanups.delete(settled);
 		}
 	}
 
@@ -13581,6 +13607,10 @@ async #ensureNativeReviewDirectoryAsync(
 		// disposal is contained: a lane's own failure never becomes a cleanup failure this
 		// host reports as anything but what it is.
 		await this.#awaitNativeReviewLaneDisposals();
+		// #1055: every staged native status lease's cleanup this manager started settles
+		// before disposal reports done. A lease cleanup reports its own refusals, so a
+		// rejected one is contained here exactly as a review-lane disposal is.
+		await this.#awaitNativeStatusLeaseCleanups();
 		// #666: finally, every owned Windows ConPTY reader whose handle exited must
 		// have positively settled. An unconfirmed release rejects disposal, which the
 		// host reports as a cleanup failure.

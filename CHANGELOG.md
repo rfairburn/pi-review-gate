@@ -15,6 +15,315 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.395]
+
+- Let authorized top-level Pi sessions use `SessionPeers` in their own
+  `codemode` to filter the same listing they get directly. `SessionSend`
+  still requires a direct call.
+
+- Keep the Windows session host responsive while it prepares a Claude Code or
+  Codex launch. The fixed Windows permission helpers now run as awaited child
+  processes instead of synchronous ones, so terminal input, roster updates,
+  and cancellation keep being handled while a helper works.
+
+  Measured on a Windows host, native MCP staging froze the host for about
+  4.4 s per Claude launch and 2.8 s per Codex launch, the Codex startup
+  catalog for another 1.8 to 2 s, and MCP cleanup for 1.2 to 2 s. Each
+  review-lane directory creation froze it for 0.45 to 1.5 s on every launch,
+  and the Claude executable trust proof for 0.65 to 0.8 s. The Claude
+  attach-route store's directory and file proofs froze it for 0.4 to 0.85 s
+  each. With this change those stages block the event loop for under 15 ms
+  each. Their wall time is unchanged.
+
+  - Every permission and identity check still runs, in the same order, with
+    the same helper script, timeout, output bound, and fixed refusals. Nothing
+    is cached, batched, or skipped.
+  - A Stop or shutdown during an awaited step still launches no provider, and
+    the artifacts staged so far are removed through the same identity-checked
+    cleanup. Host disposal now waits for those removals to finish.
+  - Pi launches were already free of these helpers and are unchanged.
+  - Two synchronous helper calls remain, each about one helper run: removing
+    a staged Codex startup catalog when its row is stopped, and creating the
+    Claude attach-route store directory the first time under a new state
+    root.
+
+- Show the current Claude Code or Codex model in local and paired
+  `SessionPeers` listings when the owning host can verify it for that live
+  conversation. The model stays `null` when evidence is unavailable.
+  If you already share peers, these listings now include provider model IDs,
+  which can contain cloud account or deployment identifiers.
+
+- Stop a paused turn's settlement from throwing "this review window already
+  has a review in progress; retry paused settlement after it settles" out of
+  `agent_settled` as an uncaught extension error. Pi can settle a new turn
+  while an earlier settlement, review, or reviewer question still owns the
+  review window. The paused settlement now waits for that owner and then
+  settles the turn's exchange exclusively, with the same inputs.
+
+  - Nothing is completed or written to the review bundle while another owner
+    holds the window, including a restored window object over the same bundle.
+  - If the session ends while it waits, the settlement returns without
+    settling or throwing and leaves the exchange active.
+  - A turn that starts while the previous turn's paused settlement is still in
+    flight shares that turn's exchange. The older settlement now defers instead
+    of completing it early, so the later turn's settlement records one exchange
+    with both turns' evidence, requests, and acting usage. Carried usage stays
+    bound to that exchange: an aborted turn does not drop it, an automatic
+    review that completes the exchange records it, and an automatic review
+    that ends without completing it keeps its turn's usage for the settlement
+    that does. A manual `/review-now` still records no acting usage, as
+    before.
+  - A reviewer question whose pause is overtaken this way is refused with a
+    retry notice instead of being asked against a changing workspace.
+  - `/review-now` and `/ask-reviewer` still refuse a window that is in use, so
+    they can be retried.
+
+- **Session cards now name the harness each row runs.** The status line in the
+  terminal sidebar and on Android session cards says `Pi`, `Codex`, or `Claude`
+  where it used to say `agent`, for example `Claude running | input none`, so
+  rows from different harnesses can be told apart at a glance.
+
+  The names have their own colors: violet for Pi, cyan/teal for Codex, and
+  orange for Claude. State words keep their existing colors, and cards keep
+  their existing rows and dimensions. The one-line session summaries under
+  Network activity use the same names, as plain text.
+
+  A row from a paired host whose connection does not report the harness keeps
+  the generic `agent` label, and the label does not change when that host's
+  roster goes stale.
+
+- Stop an automatic review from throwing "this review window already has a
+  review in progress" out of `agent_settled` as an uncaught extension error
+  when an earlier settlement, a review, or a reviewer question still owns the
+  review window. It now waits for that owner and then reviews, as paused
+  settlements already do.
+
+  - Cancelling the review or ending the session ends the wait without a
+    verdict. While it waits behind a `/review-now`, the automatic review
+    stays in progress: Escape still cancels it, and it releases queued input
+    itself when it settles.
+  - If a newer turn starts during the wait, the older turn's review defers
+    without a verdict. The exchange stays active, and the newer turn's
+    settlement reviews both turns' work and records both turns' acting usage.
+  - If the owner changed the window meanwhile, for example a `/review-now` that
+    completed the turn's exchange, the automatic review is skipped with a
+    notice. It records no verdict and leaves the window open.
+  - `/review-now` and `/ask-reviewer` still refuse a window that is in use.
+  - A reviewer question is now also refused with the retry notice when a newer
+    turn started while its pause had nothing left to settle. Previously the
+    question was asked against a changing workspace.
+
+- Pin the host-reported config mode across external-agent settings
+  replacement. Windows chmod is advisory for a writable regular file, so
+  the rename/edit/delete round-trip now records the mode the host reports
+  after its `chmod(0600)` setup — `0666` on Windows, `0600` on POSIX —
+  immediately before the save and requires that same observed mode after
+  the atomic replacement, with no ACL or Unix-privacy claim on Windows.
+  Every data, identity, and latest-unrelated-definition assertion is
+  unchanged. Windows CI schedules exactly this title declared in
+  `.github/windows-test-coverage.json`; the rest of the file stays in the
+  Linux full suite.
+
+- Split the launch config validation test so only its POSIX FIFO check skips
+  on Windows. The malformed-config secrecy check now runs in Windows CI, and
+  the regular-file symlink check still fails if the link cannot be created.
+
+- Match real line endings in the managed-walker source assertions. The two
+  CommonJS and one PowerShell multi-line checks pinned literal `\n` between
+  adjacent statements, so they failed on a Windows checkout where
+  `scripts/managed-generations.cjs` and `scripts/pi-review-sessions-node.ps1`
+  are CRLF. Their boundaries now use `\r?\n`; adjacency, indentation, and the
+  LF-pinned `scripts/node-generations.sh` patterns are unchanged.
+
+- Keep the queued restore fixture undispatched before detach. The restored
+  queued-task case started its original controller with the dispatcher
+  enabled, and on the Windows pins that run was observed to register a
+  runtime before detach, after which teardown's removal of the fixture
+  root failed with EBUSY. With the original dispatcher held at zero the
+  pre-detach runtime count stayed 0 and teardown succeeded. The exact
+  process holding the directory was not established. The fixture now sets
+  `config.execution!.maxWorkers = 0` immediately before the original
+  controller starts, asserts the task really stays `queued` with no
+  registered runtime before `detach()`, and restores `maxWorkers` to 1
+  immediately after detach and before the restored controller is
+  constructed, so the restored dispatcher is fully enabled throughout.
+  The real missing-owner refusal, persisted bundle and state, the
+  empty-runtime and no-launch-marker checks, and every deadline and
+  cleanup are unchanged.
+
+- Keep tasks queued in the test "the staged form adds to an existing group and
+  inherits its immutable kind and workspace". Incidental Git capture probes
+  from a dispatched task can race workspace removal on Windows; the exact lock
+  owner was not established. The test covers admission, not execution, so it
+  now sets `maxWorkers` to 0, asserts the added task is `queued`, and removes
+  its workspace only after shutdown and detach.
+
+- Fix one Windows-only fixture failure in the #833 raw-checkpoint
+  controls: the disposable `[core] excludesFile` value embedded the
+  raw backslash path of `global-excludes`, and Git config parses
+  those backslashes as escapes, so the capture failed with "cannot
+  initialize ignore matcher". The interpolation in
+  `tests/review-checkpoint.test.ts` is now `${JSON.stringify(excludes)}`
+  on every host: it quotes the path and doubles the backslashes on
+  Windows and only quotes it on POSIX. No-ignore, global, nested, and
+  template behavior, assertions, real Git, environment scoping and
+  restoration, and all other fixtures are unchanged; no production
+  code changed.
+
+- Check on Windows that the saved-session catalog refuses a directory named
+  `s.jsonl`. That portable check was tied to a POSIX FIFO fixture, so it now has
+  its own test, and the combined FIFO test skips on Windows with a reason.
+
+- Accept LF or CRLF at the newline boundaries three portable source-contract
+  tests match against. Windows checkouts with core.autocrlf=true carry CRLF,
+  so the question-authoring docs section, the SKILL_MIGRATION_PLAN entries,
+  and two runner trust-boundary phrases were not found. Wording, digest
+  checks, and historical fixtures are unchanged.
+
+- Pin `core.autocrlf=false` in the disposable source repo of the
+  executor-PWD regression fixture in
+  `tests/wave-no-changes-regression.test.ts`. The fake executor writes
+  literal LF, and a host `core.autocrlf=true` smudged the landed
+  `pwd-output.txt` to CRLF on Windows, so the PWD line kept a trailing
+  `\r` the cwd line did not and the equality assertion failed.
+
+- Prove background-count record privacy natively on Windows. POSIX mode
+  bits prove nothing there, so the lifecycle-publication, nested-name, and
+  throwing-seam cases now prove the real Windows security descriptors
+  through a narrow test-only seam in the job fixture's publisher: a private
+  scratch root, the empty preparation leaf before its first byte, both
+  pre-commit checks against the exact prepared identity, and the committed
+  record while both names link it and again as the single retained leaf.
+  POSIX keeps every 0600 mode, refusal, and cleanup assertion unchanged; no
+  skip or fallback is introduced, and the live job is untouched. Windows CI
+  runs all four anchored titles in the file's existing native step, and the
+  coverage manifest binds them.
+
+- Run the #953 controlled-reread and startup-backoff resolver tests on Windows.
+  `chmod 0750` leaves a Windows directory's reported mode unchanged, so the
+  authority cases there make a real `0666` to `0444` change and restore it.
+  The linked profile uses a real junction. POSIX keeps its exact mutations,
+  and every scenario and assertion is unchanged.
+
+- Run the marker external-address refusal case natively on Windows. The
+  observed files input keeps the literal LF "[... truncated ...]" decoy
+  spelling everywhere; Windows writes the real decoy bytes at the
+  separator-free bracketed name instead, and also observes that path
+  immediately after the LF spelling, so both marker spellings refuse while
+  POSIX keeps its exact original file and four inputs.
+
+- Keep held deliveries occupied in the Windows native hook admission tests
+  (`tests/session-host-native-hook.test.ts`). On win32 named pipes full
+  ACK reads can drain the held slots during the probes, so the wrong/stale
+  case failed after its probes (0 vs 8) while the matching-loss case
+  passed. Holders now read one ACK byte and leave the rest pending, so the
+  eight deliveries survive every probe. Tests only; Windows CI runs both.
+
+- Prove two host-refusal tests against real Windows ACLs, so Windows CI
+  covers genuine EPERM failures instead of relying on POSIX mode bits.
+
+  - "YOLO overrides a stored deny, but a host write refusal stays honest"
+    denies writes on its empty destination directory.
+  - "resolveNativePi rejects unreadable, unknown, and opaque non-Node
+    entries before probing" denies reads on its fake pi file.
+
+  Both share one bounded test helper that always removes the denial. POSIX
+  fixtures and assertions are unchanged.
+
+- Exercise the real Windows forced PTY exit inside three native-status
+  retirement callbacks. The identity, title, and status-integration
+  staleness cases now run natively in the Windows shell job: a confirmed
+  Stop of the exact row retires its callbacks, the full grace window
+  passes with no PTY signal at all, and the forced step is exactly one
+  zero-argument `kill()` on that row's own fake PTY, whose recorded real
+  argument list distinguishes `[]` from `[undefined]` and whose exit
+  event from that call settles the stop as `exited`. In the identity and
+  title cases, the other row's PTY receives no kill of any arity. POSIX
+  keeps its unchanged SIGTERM grace signal and exit code, and every
+  existing observer, registration, capture, lease, and late-hook
+  assertion is unchanged. No production code, deadline, or skip changed;
+  each scheduled title is declared in
+  `.github/windows-test-coverage.json`, and the rest of each file stays
+  in the Linux full suite.
+
+- Enumerate a genuine newline-containing Git path on Windows. The
+  newline-name enumeration case now builds its commit with shell-free
+  `git hash-object -w --no-filters --stdin` and `git mktree -z`, then the
+  fixture's own `commit-tree` and `update-ref` calls, because a literal LF
+  is no valid Win32 file name and the worktree write fails `ENOENT`;
+  `git ls-tree -r --name-only -z HEAD` pins the exact committed name
+  before discovery. POSIX keeps its real file, index, and commit, and
+  production enumeration is unchanged.
+
+- Prove fifteen peer preference store tests against real Windows private
+  protection, so Windows CI checks genuine ACLs and refusals instead of only
+  POSIX mode bits. They share the peer coordinator's recording policy; the
+  first-byte case also checks the saved file and directory descriptors.
+  POSIX assertions and the store's other tests are unchanged.
+
+- Keep active profile hardlink and directory-alias checks running even when
+  Windows denies file symlink creation. Only the four tests that need file
+  symlinks skip when their own Windows creation probe returns `EPERM`. POSIX
+  and capable Windows hosts still exercise real file symlinks.
+
+- Prove the raw parent checkpoint's mode-only delta natively on Windows.
+  Because `chmod 0755` leaves a Windows file's mode unchanged, the case now
+  uses the real read-only attribute there: it asserts an actual `0666` leaf
+  before capture, changes the identical bytes to a real `0444` with a real
+  `chmod`, and asserts the exact `100666` -> `100444` mode change beside the
+  binary delta before restoring the writable attribute. POSIX keeps its
+  exact `0755`/`100755` fixture, and the clean-file exclusion, binary,
+  verdict and reload assertions are unchanged. Windows CI binds one title.
+
+- Run the Claude reviewer stream and run-as-binary auditor fixtures as
+  genuine children natively on Windows, where the direct `.mjs` spawn was
+  refused with `EFTYPE`. Windows now launches the reviewer script through
+  a real sibling `.cmd` shim (host Node, `%~dp0` lookup, `%*` forwarding)
+  and the auditor through the host Node executable with the script path
+  as the first shared argument, keeping the child's own argv exactly
+  `["--shared", "--execution"]`. POSIX keeps its direct executable and
+  `chmod`, every assertion is unchanged, and Windows CI schedules exactly
+  the two titles declared in `.github/windows-test-coverage.json`.
+
+- Run the ShellStop, reapAll, and output truncation tests on Windows with a
+  real Node grandchild and an unbroken 8,000,000-byte line. The existing
+  PowerShell CI step now selects all nine cases without changing POSIX commands
+  or deadlines.
+
+- Prove the fail-closed uncertain-state persist on Windows runners. A
+  `chmod(dir, 0555)` never blocks the save there, so the case now makes the
+  existing sidecar read-only with `chmod(statePath, 0444)` on win32: the
+  uncertain transition's atomic rename of its owned `statePath.tmp.*` temp
+  onto the read-only sidecar genuinely fails `EPERM` at the commit point,
+  and the case asserts the exact `code`, `syscall`, `dest`, and owned temp
+  source, then restores the writable flag before fixture removal. POSIX
+  keeps its directory-chmod `EACCES` control, and the real transport throw,
+  the rejection, the absence of the uncertainty notice, and the durable
+  `dispatching` record are unchanged. Windows CI schedules exactly this
+  title declared in `.github/windows-test-coverage.json`; the rest of the
+  file stays in the Linux full suite.
+
+- Run the two genuine workspace directory-alias fixtures natively on
+  Windows. The canonical-workspace case in
+  session-host-native-cli-launch.test.ts and the absolute-source-path
+  alias regression in wave-no-changes-regression.test.ts planted their
+  aliases with a raw directory symlink, which reproducibly fails EPERM
+  under the unprivileged Windows runner account. Both now plant the
+  alias through the shared directory-link helper — a real junction on
+  win32, verified through lstat and exact realpath, and the unchanged
+  directory symlink on POSIX — so each case keeps its real paths and
+  exact byte assertions. The CLI case supplies its one explicit
+  configured command in the POSIX spelling the simulated linux launch
+  reads as an explicit path (identity on POSIX), and the wave case
+  pins `core.autocrlf false` in its disposable source repo right after
+  init so the exact LF comparisons hold on the runner. Both titles are
+  pinned by exact filters in the Windows shell job and declared for
+  their files in the coverage manifest.
+
+- Keep sidebar Auto reconnect retrying every 30 seconds once the delay reaches
+  its cap, so a remembered host can come back after a long outage without a
+  manual Connect.
+
 ## [0.1.0-dev.394]
 
 - Make `/subtasks-view` status rows truthful about review and keep the fixed

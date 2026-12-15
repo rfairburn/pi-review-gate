@@ -152,6 +152,59 @@ function cleanupNativeTempTestRoot(root: string, ownedFiles: Array<OwnedFixtureF
   }
 }
 
+/**
+ * #833: Windows stat mode bits derive only from the host read-only attribute,
+ * so a writable regular file always reads back 0o666 and can never show the
+ * 0o600 a create requested. Where a native run must prove such a create, this
+ * scoped call-through spy records — without replacing — the real operations:
+ * every openSync whose string pathname and flags match the target predicate is
+ * performed on the real fs and bound here to its live descriptor's regular
+ * file by nonzero bigint device and inode; every other call passes through
+ * untouched; and each fchmodSync made on a recorded descriptor is logged with
+ * its requested mode. Callers assert the recorded requests, and the test's
+ * mock teardown restores the real fs. Nothing is mocked into success, and a
+ * mode request proves no Windows ACL privacy.
+ */
+function observeModeRequests(
+  t: TestContext,
+  target: (path: string, flags: string | number | undefined) => boolean,
+): {
+  opens: Array<{ fd: number; flags?: string | number; mode?: fs.Mode; dev: bigint; ino: bigint }>;
+  fchmods: Array<{ fd: number; mode?: fs.Mode }>;
+} {
+  const opens: Array<{ fd: number; flags?: string | number; mode?: fs.Mode; dev: bigint; ino: bigint }> = [];
+  const fchmods: Array<{ fd: number; mode?: fs.Mode }> = [];
+  const originalOpenSync = fs.openSync.bind(fs) as (
+    path: fs.PathOrFileDescriptor,
+    flags?: string | number,
+    mode?: fs.Mode,
+  ) => number;
+  const originalFchmodSync = fs.fchmodSync.bind(fs);
+  t.mock.method(
+    fs,
+    "openSync",
+    ((path: fs.PathOrFileDescriptor, flags?: string | number, mode?: fs.Mode): number => {
+      const fd = originalOpenSync(path, flags, mode);
+      if (typeof path === "string" && target(path, flags)) {
+        const created = fs.fstatSync(fd, { bigint: true });
+        assert.ok(created.isFile(), `expected the observed open of ${path} to yield a regular file`);
+        assert.ok(created.dev !== 0n && created.ino !== 0n, "the created descriptor must carry a nonzero bigint device and inode");
+        opens.push({ fd, flags, mode, dev: created.dev, ino: created.ino });
+      }
+      return fd;
+    }) as unknown as typeof fs.openSync,
+  );
+  t.mock.method(
+    fs,
+    "fchmodSync",
+    ((fd: number, mode: fs.Mode): void => {
+      if (opens.some((open) => open.fd === fd)) fchmods.push({ fd, mode });
+      originalFchmodSync(fd, mode);
+    }) as unknown as typeof fs.fchmodSync,
+  );
+  return { opens, fchmods };
+}
+
 test("default profile state root follows the native Pi agent directory", () => {
   const env = { HOME: "/synthetic-home", [PI_AGENT_DIR_ENV]: "/custom agent dir" };
   assert.equal(defaultProfileStateRoot(env), join(piAgentDir(env), "session-host"));
@@ -234,7 +287,7 @@ test("NativeAgentRegistry admits simultaneous children against one untouched nat
   }
 });
 
-test("NativeAgentRegistry preserves native config fallback and initializes only an absent default", () => {
+test("NativeAgentRegistry preserves native config fallback and initializes only an absent default", (t) => {
   const root = makeTestRoot("native-defaults");
   const home = join(root, "home");
   const agentDir = join(home, ".pi", "agent");
@@ -253,15 +306,50 @@ test("NativeAgentRegistry preserves native config fallback and initializes only 
     adopted.release();
 
     rmSync(fallback);
+    // #833: this publication is the case's only native config creation, so a
+    // win32 run observes the exclusive-create request behind the 0600 mode
+    // assertion below, scoped to exactly this agent directory's temporary
+    // name and the exclusive open operation.
+    const modeRequests = observeModeRequests(
+      t,
+      (path, flags) => path.startsWith(join(agentDir, ".review-gate.json.")) && path.endsWith(".tmp") && flags === "wx",
+    );
     const withoutConfig = new NativeAgentRegistry({ env: { HOME: home } });
     assert.equal(withoutConfig.agentDir, realpathSync(agentDir), "the default is the snapshotted home/.pi/agent root");
     const initialized = withoutConfig.prepare({ workspace });
     const primary = join(agentDir, "review-gate.json");
     assert.equal(readFileSync(primary, "utf8"), DEFAULT_REVIEW_GATE_CONFIG_JSON);
-    assert.equal(statSync(primary).mode & 0o777, 0o600);
+    if (process.platform === "win32") {
+      // stat reports only the host read-only bit, so the native run proves
+      // the actual request instead: one scoped exclusive wx create of the
+      // temporary pathname with the 0600 mode request, the fchmod 0600 of
+      // that open descriptor, and the published primary being that very
+      // regular file by bigint device and inode. A mode request proves no
+      // Windows ACL privacy; the host keeps the writable file at 0666.
+      assert.equal(modeRequests.opens.length, 1, "exactly one scoped exclusive create was observed");
+      const [created] = modeRequests.opens;
+      assert.equal(created.flags, "wx");
+      assert.equal(created.mode, 0o600, "the exclusive create requested mode 0600");
+      assert.deepEqual(
+        modeRequests.fchmods.map((request) => [request.fd, request.mode]),
+        [[created.fd, 0o600]],
+        "native publishing fchmods the open descriptor to 0600",
+      );
+      const published = lstatSync(primary, { bigint: true });
+      assert.ok(published.isFile() && published.dev !== 0n && published.ino !== 0n);
+      assert.deepEqual(
+        [published.dev, published.ino],
+        [created.dev, created.ino],
+        "the published primary is the created descriptor's regular file",
+      );
+      assert.equal(statSync(primary).mode & 0o777, 0o666, "the host reports the writable published file as 0666");
+    } else {
+      assert.equal(statSync(primary).mode & 0o777, 0o600);
+    }
     assert.deepEqual(readdirSync(agentDir), ["review-gate.json"], "successful publication removes its owned temporary file");
     initialized.release();
   } finally {
+    t.mock.restoreAll();
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -1074,7 +1162,7 @@ test("generated profiles directory inside the workspace is rejected", () => {
   }
 });
 
-test("initializeProfileDirectory refuses overwrite and preserves unknown files on failure", () => {
+test("initializeProfileDirectory refuses overwrite and preserves unknown files on failure", (t) => {
   const root = makeTestRoot("init");
   try {
     // Pre-existing config and sentinel: the config is never clobbered and
@@ -1105,10 +1193,35 @@ test("initializeProfileDirectory refuses overwrite and preserves unknown files o
     // Success path in a fresh, positively-created mode context.
     const fresh = join(root, "fresh-profile");
     mkdirSync(fresh);
+    // #833: on win32 the fresh config reads back 0666 no matter what the
+    // create requested, so observe the genuine request for exactly this
+    // config pathname and the exclusive open operation behind the mode
+    // assertion below.
+    const modeRequests = observeModeRequests(
+      t,
+      (path, flags) => path === join(fresh, "review-gate.json") && flags === "wx",
+    );
     initializeProfileDirectory(fresh);
     assert.equal(readFileSync(join(fresh, "review-gate.json"), "utf8"), DEFAULT_REVIEW_GATE_CONFIG_JSON);
-    assert.equal(statSync(join(fresh, "review-gate.json")).mode & 0o777, 0o600);
+    if (process.platform === "win32") {
+      assert.equal(modeRequests.opens.length, 1, "the fresh success path performed one scoped exclusive create");
+      const [created] = modeRequests.opens;
+      assert.equal(created.flags, "wx");
+      assert.equal(created.mode, 0o600, "the exclusive create requested mode 0600");
+      assert.deepEqual(modeRequests.fchmods, [], "the direct profile create makes no later mode change");
+      const createdFile = lstatSync(join(fresh, "review-gate.json"), { bigint: true });
+      assert.ok(createdFile.isFile() && createdFile.dev !== 0n && createdFile.ino !== 0n);
+      assert.deepEqual(
+        [createdFile.dev, createdFile.ino],
+        [created.dev, created.ino],
+        "the observed descriptor is this exact regular file",
+      );
+      assert.equal(statSync(join(fresh, "review-gate.json")).mode & 0o777, 0o666, "the host reports the writable fresh config as 0666");
+    } else {
+      assert.equal(statSync(join(fresh, "review-gate.json")).mode & 0o777, 0o600);
+    }
   } finally {
+    t.mock.restoreAll();
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -1119,6 +1232,14 @@ test("initialization write returning zero bytes fails closed without spinning", 
     const profile = join(root, "profile");
     mkdirSync(profile);
     writeFileSync(join(profile, "unknown.txt"), "unrelated", "utf8");
+    // #833: on win32 the retained empty config reads back 0666, so observe
+    // the genuine exclusive create of exactly this config pathname behind the
+    // mode assertion below, before the controlled write failure. Installed
+    // after the setup write so setup operations are never captured.
+    const modeRequests = observeModeRequests(
+      t,
+      (path, flags) => path === join(profile, "review-gate.json") && flags === "wx",
+    );
     // Controlled production-path zero-write: every writeSync on the open
     // config descriptor returns 0. Without the guard this would spin
     // forever; it must instead report a truthful EIO-like diagnostic and
@@ -1135,7 +1256,23 @@ test("initialization write returning zero bytes fails closed without spinning", 
     // preserved, never removed, and unknown entries are untouched.
     const configStats = fs.statSync(join(profile, "review-gate.json"));
     assert.ok(configStats.isFile());
-    assert.equal(configStats.mode & 0o777, 0o600);
+    if (process.platform === "win32") {
+      assert.equal(modeRequests.opens.length, 1, "the zero-write path created the config with exactly one scoped exclusive open");
+      const [created] = modeRequests.opens;
+      assert.equal(created.flags, "wx");
+      assert.equal(created.mode, 0o600, "the retained empty config was created with a 0600 mode request");
+      assert.deepEqual(modeRequests.fchmods, [], "the failed write reaches no mode change");
+      const retained = lstatSync(join(profile, "review-gate.json"), { bigint: true });
+      assert.ok(retained.isFile() && retained.dev !== 0n && retained.ino !== 0n);
+      assert.deepEqual(
+        [retained.dev, retained.ino],
+        [created.dev, created.ino],
+        "the observed descriptor is this exact retained empty regular file",
+      );
+      assert.equal(configStats.mode & 0o777, 0o666, "the host reports the retained writable config as 0666");
+    } else {
+      assert.equal(configStats.mode & 0o777, 0o600);
+    }
     assert.equal(configStats.size, 0);
     assert.equal(readFileSync(join(profile, "unknown.txt"), "utf8"), "unrelated");
   } finally {

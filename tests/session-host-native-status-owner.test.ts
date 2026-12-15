@@ -4,6 +4,7 @@ import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
+import { Worker } from "node:worker_threads";
 
 import {
   InstanceManager,
@@ -230,10 +231,21 @@ class SpyObserver implements NativeStatusObserver {
 class SpyLease implements NativeHookArtifactLease {
   readonly root = "/synthetic/native-artifacts";
   cleanupCount = 0;
+  /** #1055: when set, cleanup settles only after this gate, like an awaited Windows removal. */
+  cleanupGate: Promise<void> | undefined;
+  cleanupSettled = false;
 
   cleanup(): Promise<NativeHookArtifactCleanup> {
     this.cleanupCount += 1;
-    return Promise.resolve({ removed: [this.root], preserved: [] });
+    const result = { removed: [this.root], preserved: [] };
+    if (this.cleanupGate === undefined) {
+      this.cleanupSettled = true;
+      return Promise.resolve(result);
+    }
+    return this.cleanupGate.then(() => {
+      this.cleanupSettled = true;
+      return result;
+    });
   }
 }
 
@@ -1289,6 +1301,48 @@ test("a synchronous exit during listener registration still respects an unsettle
     // cleanup failure rather than skipped. That is the existing contract, and it is
     // exactly why the staged files above were preserved instead of presumed clean.
     await assert.rejects(() => harness.manager.dispose(), /ConPTY reader settlement was not confirmed/);
+  }
+});
+
+test("#1055: disposal waits for a lease cleanup that its owned reader releases only during disposal", async () => {
+  const harness = makeOwnerHarness("reader-gated-cleanup");
+  const leases = withPreparedProvider(harness);
+  // A real owned reader Worker that settles only once its drain completes, after
+  // disposal has already passed its first wait for lease cleanups.
+  const worker = new Worker("setInterval(() => {}, 1000);", { eval: true });
+  const drainMs = 150;
+  harness.setPtyFactory((descriptor) => {
+    const pty = new SpyPty(descriptor);
+    Object.defineProperty(pty, "_agent", {
+      value: {
+        _useConptyDll: true,
+        _conoutSocketWorker: { _worker: worker, dispose: () => { setTimeout(() => { void worker.terminate(); }, drainMs); } },
+      },
+    });
+    captureOwnedConptyReader(pty, { confirmationWindowMs: 5_000 });
+    harness.spawned.push(pty);
+    return pty;
+  });
+  try {
+    await createNative(harness, "claude");
+    const lease = leases[0]!;
+    let release!: () => void;
+    lease.cleanupGate = new Promise<void>((resolve) => { release = resolve; });
+    lastPty(harness).emitExit(0);
+    await settle();
+    assert.equal(lease.cleanupCount, 0, "the unsettled reader keeps the files at exit");
+
+    let disposed = false;
+    const disposal = harness.manager.dispose().then(() => { disposed = true; });
+    await until(() => lease.cleanupCount === 1, "the reader's settlement to start the lease cleanup");
+    await sleep(20);
+    assert.equal(disposed, false, "disposal does not report done while that cleanup is pending");
+    release();
+    await disposal;
+    assert.equal(lease.cleanupSettled, true, "the cleanup settled before disposal resolved");
+    assert.equal(lease.cleanupCount, 1, "and it ran exactly once");
+  } finally {
+    await worker.terminate().catch(() => undefined);
   }
 });
 

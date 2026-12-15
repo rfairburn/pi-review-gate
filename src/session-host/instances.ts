@@ -13614,7 +13614,13 @@ async #ensureNativeReviewDirectoryAsync(
 		// #666: finally, every owned Windows ConPTY reader whose handle exited must
 		// have positively settled. An unconfirmed release rejects disposal, which the
 		// host reports as a cleanup failure.
-		await this.#confirmOwnedConptyReaders();
+		try {
+			await this.#confirmOwnedConptyReaders();
+		} finally {
+			// #1055: a lease cleanup gated on its reader's settlement starts only once
+			// that reader confirms, so wait again for any the confirmation released.
+			await this.#awaitNativeStatusLeaseCleanups();
+		}
 	}
 
 	/**

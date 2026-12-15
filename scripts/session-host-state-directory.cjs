@@ -280,16 +280,6 @@ function createWindows(target, probe) {
 }
 
 /**
- * The same fixed helper run as `productionSpawn`, but nonblocking: the child
- * is spawned with the same `windowsHide` and stdio shape, the request travels
- * on stdin, and the run is abandoned — the child is killed and the run counts
- * as a failure — when the same `HELPER_TIMEOUT_MS` elapses or stdout exceeds
- * the same bound. stderr is ignored. The promise settles exactly once, after
- * 'close' (or after a spawn or stream failure), and always resolves to the
- * `{ status, stdout }` shape the shared interpreter reads; an abandoned or
- * failed run reads exactly like the synchronous path's killed `spawnSync`.
- */
-/**
  * #1055 review: abandon one async helper run on its timeout or output bound.
  * Kills the child and destroys this side's pipes, so settlement follows the
  * child's exit rather than waiting for every inherited pipe handle to close.
@@ -312,6 +302,17 @@ function abandon(child) {
   }
 }
 
+/**
+ * The same fixed helper run as `productionSpawn`, but nonblocking: the child
+ * is spawned with the same `windowsHide` and stdio shape, the request travels
+ * on stdin, and the run is abandoned — the child is killed and the run counts
+ * as a failure — when the same `HELPER_TIMEOUT_MS` elapses or stdout exceeds
+ * the same bound. stderr is ignored. The promise settles exactly once, after
+ * 'close' (an abandoned run also settles on 'exit', a failed spawn on
+ * 'error'), and always resolves to the `{ status, stdout }` shape the shared
+ * interpreter reads; an abandoned or failed run reads exactly like the
+ * synchronous path's killed `spawnSync`.
+ */
 function spawnHelperAsync(file, args, options) {
   return new Promise((resolve) => {
     let child = null;

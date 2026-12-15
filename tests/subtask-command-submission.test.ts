@@ -20,7 +20,7 @@ function executionTool(tools: Array<Record<string, any>>, name: string): Record<
   return tool;
 }
 
-function harness(options: { slowExecutor?: boolean; researchCapable?: boolean } = {}) {
+function harness(options: { slowExecutor?: boolean; researchCapable?: boolean; holdQueued?: boolean } = {}) {
   const tools: Array<Record<string, any>> = [];
   const commands: string[] = [];
   const commandHandlers = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
@@ -59,6 +59,8 @@ function harness(options: { slowExecutor?: boolean; researchCapable?: boolean } 
     },
     ui: { subtasksViewExpanded: false },
   });
+  // Admission-only fixtures: tasks are admitted but nothing ever dispatches.
+  if (options.holdQueued) config.execution!.maxWorkers = 0;
   const manager = new ExecutionToolManager({
     pi,
     config,
@@ -451,12 +453,14 @@ test("the staged form can submit research with an explicit target workspace", as
 });
 
 test("the staged form adds to an existing group and inherits its immutable kind and workspace", async () => {
-  const { tools, commandHandlers, manager } = harness({ slowExecutor: true, researchCapable: true });
+  const { tools, commandHandlers, manager } = harness({ slowExecutor: true, researchCapable: true, holdQueued: true });
   let root: string | undefined;
+  let scratch: string | undefined;
   try {
     // Start a research group targeting an explicit workspace through the
     // established model-facing path, then add to it through the form.
-    const scratch = await realpath(await mkdtemp(join(tmpdir(), "prg-form-existing-")));
+    scratch = await mkdtemp(join(tmpdir(), "prg-form-existing-"));
+    scratch = await realpath(scratch);
     const start = executionTool(tools, "SubtasksStart").execute as ExecuteTool;
     const started = await start("form-existing-start", {
       kind: "research",
@@ -528,12 +532,12 @@ test("the staged form adds to an existing group and inherits its immutable kind 
     // both tasks) and inherits its kind and target, never retargeted.
     assert.equal(inspection.tasks.length, 1);
     assert.equal(inspection.cwd, scratch);
+    assert.equal(inspection.tasks[0].state, "queued");
     assert.equal(inspection.tasks[0].definition.title, "Added research task");
     assert.equal(inspection.tasks[0].definition.backgroundKind, "research");
     assert.equal(inspection.tasks[0].definition.executorToolCatalog.allowedToolCatalog.includes("bash"), false);
-    await rm(scratch, { recursive: true, force: true });
   } finally {
-    await cleanup(manager, root ? [root] : []);
+    await cleanup(manager, [root, scratch].filter((path): path is string => path !== undefined));
   }
 });
 

@@ -948,7 +948,10 @@ test("capture — nested directory structure is preserved in tree", async () => 
 
 // ── Capture: special filenames (newlines) ────────────────────────────────────
 
-test("capture — filenames with newlines are handled correctly", async () => {
+test("capture — filenames with newlines are handled correctly", {
+  // The real LF-named worktree file cannot be created on native Windows.
+  skip: process.platform === "win32" ? "Win32 filenames disallow LF characters" : false,
+}, async () => {
   const dir = await mkTmp("pi-cb-newline-");
   try {
     await git(["init", "--quiet"], dir);

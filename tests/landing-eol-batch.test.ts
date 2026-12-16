@@ -649,12 +649,19 @@ test("an incoming name gets Git's own action, not a decoding of attribute values
 // ── paths that need no quoting ───────────────────────────────────────────────
 
 test("spaces, glob metacharacters, and unicode are ordinary path characters", async (t) => {
-  const paths = ["we ird dir/file name.txt", "glob/[abc]*?.txt", "brace/{a,b}.txt", "caret/^$&+.txt",
+  // The portable names here are all legal on NTFS, so this case runs natively on
+  // the Windows lane too. NTFS can hold neither `*` nor `?`, so on Windows the
+  // glob arm carries the ordinary meaning of real bracket metacharacters instead
+  // of the impossible spelling; every name still travels as its own argv entry
+  // or as a NUL-framed field.
+  const globName = process.platform === "win32" ? "glob/[abc].txt" : "glob/[abc]*?.txt";
+  const paths = ["we ird dir/file name.txt", globName, "brace/{a,b}.txt", "caret/^$&+.txt",
     "unicode/\u00E9\u2603.txt", "hash/#frag.txt", " space/ leading.txt"];
-  // Git allows TAB and LF inside a name, and every name travels as its own argv
-  // entry or as a NUL-framed field, so they are ordinary characters too. This file
-  // is not part of the Windows lane, where such a name could not exist on NTFS.
-  paths.push("tab\tin\tname.txt", "new\nline.txt", ":(glob)literal.txt", "back\\slash.txt");
+  // Git allows TAB and LF inside a name, so they are ordinary characters too.
+  // TAB, LF, colon, and a literal backslash are Windows-invalid, so those four
+  // names stay POSIX-only.
+  if (process.platform !== "win32")
+    paths.push("tab\tin\tname.txt", "new\nline.txt", ":(glob)literal.txt", "back\\slash.txt");
   const files: Record<string, Buffer> = Object.fromEntries(paths.map((path) => [path, raw(CONTENT.lf)]));
   const batch = openBatch(t, source(t, { attrs: CRLF_RULE, files }));
   const oid = blobOid(raw(CONTENT.lf));

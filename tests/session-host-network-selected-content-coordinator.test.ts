@@ -76,7 +76,7 @@ import {
 	rowView,
 	type SnapshotLog,
 } from "./session-host-network-peer-coordinator-helpers";
-import { createPosixTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerProtectionTestPolicy } from "./session-host-network-peer-state-fixtures";
 
 const OWNER_COLS = 80;
 const OWNER_ROWS = 24;
@@ -406,8 +406,8 @@ class FakeOwnerService implements SessionContentSource, Pick<OwningHostService, 
 
 function hooks(autoReconnectDelaysMs?: readonly number[]): PeerCoordinatorTestHooks {
 	return {
-		preferencesPermissions: createPosixTestPolicy(),
-		peerStatePermissions: createPosixTestPolicy(),
+		preferencesPermissions: createPeerProtectionTestPolicy(),
+		peerStatePermissions: createPeerProtectionTestPolicy(),
 		...(autoReconnectDelaysMs === undefined ? {} : { autoReconnectDelaysMs }),
 	};
 }

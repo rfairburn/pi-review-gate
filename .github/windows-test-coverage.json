@@ -757,13 +757,14 @@
     },
     "tests/landing-eol-batch.test.ts": {
       "triage": "a",
-      "reason": "Three batched line-ending probe cases run natively on Windows: the never-written case proves the batch's read-only guarantees with real trace2 and fsmonitor fixture config, whose two trace2 basenames and whose hook touch target now use Git slash spelling (the target quoted) so Git for Windows and its own sh read the identical fixture paths without changing anything Git itself outputs; the probe-ordering case mutates the worktree or index through a scoped, Git-only Windows replacement of the CommonJS child_process.spawn property (logged in the shim's byte format, restored on stop and teardown) synchronously before the exact ls-files -s -z --eol probe, then delegates the unchanged real Git; and the shutdown race proves disposal kills and settles a real delayed host Node child that forwards to real Git after its sleep, before any scratch init. The POSIX PATH shim, both cases' timings, argv, ordering, and every assertion are unchanged. The deeply nested chunking case is not scheduled: with the seam it now reaches Git, where Git for Windows warns Filename too long on its 100-level fixture, a separately deferred issue. Only these three titles are scheduled; the rest of the file stays in the Linux full suite.",
+      "reason": "Three batched line-ending probe cases run natively on Windows: the never-written case proves the batch's read-only guarantees with real trace2 and fsmonitor fixture config, whose two trace2 basenames and whose hook touch target now use Git slash spelling (the target quoted) so Git for Windows and its own sh read the identical fixture paths without changing anything Git itself outputs; the probe-ordering case mutates the worktree or index through a scoped, Git-only Windows replacement of the CommonJS child_process.spawn property (logged in the shim's byte format, restored on stop and teardown) synchronously before the exact ls-files -s -z --eol probe, then delegates the unchanged real Git; and the shutdown race proves disposal kills and settles a real delayed host Node child that forwards to real Git after its sleep, before any scratch init. The POSIX PATH shim, both cases' timings, argv, ordering, and every assertion are unchanged. The deeply nested chunking case is not scheduled: with the seam it now reaches Git, where Git for Windows warns Filename too long on its 100-level fixture, a separately deferred issue. The ordinary-path-character case runs natively too: the portable space, brace, caret, hash, unicode, and bracket names are all legal on NTFS, so its byte and OID comparisons against real Git now also run on Windows; because NTFS can hold neither * nor ?, the Windows glob arm uses the real bracket name glob/[abc].txt, while the TAB, LF, colon, and literal-backslash names stay POSIX-only. Only these titles are scheduled; the rest of the file stays in the Linux full suite.",
       "nativeCases": [
         "the source repository is never written, even with tracing and fsmonitor",
         "an attribute change between Git probes cannot authorize conversion",
         "closing during the first scratch initialization spawns nothing after",
         "incomplete index and attribute evidence declines in every direction that needs it",
-        "an unreadable rule file outside the installed rule's subtree stays out of it"
+        "an unreadable rule file outside the installed rule's subtree stays out of it",
+        "spaces, glob metacharacters, and unicode are ordinary path characters"
       ],
       "invocations": [
         {
@@ -773,7 +774,8 @@
             "^an attribute change between Git probes cannot authorize conversion$",
             "^closing during the first scratch initialization spawns nothing after$",
             "^incomplete index and attribute evidence declines in every direction that needs it$",
-            "^an unreadable rule file outside the installed rule\\x27s subtree stays out of it$"
+            "^an unreadable rule file outside the installed rule\\x27s subtree stays out of it$",
+            "^spaces, glob metacharacters, and unicode are ordinary path characters$"
           ]
         }
       ]
@@ -1725,9 +1727,9 @@
     },
     "tests/session-host-main.test.ts": {
       "triage": "a",
-      "reason": "Submit a local clone with a native Windows path and route a remote clone using Main’s keyboard and frame writer harness.",
-      "nativeCases": ["New Session submits only a written local clone, including its branch", "New Session sends the exact remote clone once, or nothing if support was lost"],
-      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$"] }]
+      "reason": "Submit a local clone with a native Windows path and route a remote clone using Main’s keyboard and frame writer harness. The keybindings-notice case is also selected natively: because a Windows regular-file parent makes a child keybindings.json path read ENOENT — an honestly absent optional file, never POSIX ENOTDIR — its unavailable fixture plants a real directory at the keybindings.json leaf, which the bounded regular-file preflight rejects as unavailable, while the POSIX file-parent shape, the genuine absent and unsupported fixtures, the real-defaults behavior, and teardown stay unchanged. The remote-create case also runs natively: Main's one real peer coordinator answers a loopback-TLS requester under the genuine Windows peer-protection policy, and its real manager checks the workspace — refusing a missing one before any directory, child, or owner row — while the created synthetic-PTY children settle their natural exits through the real manager's registered actual-exit listeners inside the shutdown grace window, with no forced termination. That title's apostrophe is matched with the literal \\x27 regex escape so the selection survives the manifest contract's quote-stripping tokenizer while staying exactly anchored.",
+      "nativeCases": ["New Session submits only a written local clone, including its branch", "New Session sends the exact remote clone once, or nothing if support was lost", "absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen", "remote New checks the workspace in Main's real owner before publishing any row"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$", "^absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen$", "^remote New checks the workspace in Main\\x27s real owner before publishing any row$"] }]
     },
     "tests/session-host-native-backend.test.ts": {
       "triage": "c",
@@ -1783,21 +1785,25 @@
     },
     "tests/session-host-native-claude-acquisition.test.ts": {
       "triage": "a",
-      "reason": "The three transcript replacement regressions exercise real file identity changes on Windows, including moving a file held open by the parked hydration reader before installing its replacement. Other acquisition cases still run in the Linux full suite.",
+      "reason": "The five transcript replacement regressions exercise real file identity changes on Windows, including moving a file held open by a parked title reader before installing its replacement. Other acquisition cases still run in the Linux full suite.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
           "filter": [
             "^a transcript gap withdraws only the claim it supported, keeping the hook census$",
             "^lost transcript settlement coverage withdraws an exact census a later census restores$",
-            "^title: a file replaced or truncated behind an in-flight hydration read publishes nothing$"
+            "^title: a file replaced or truncated behind an in-flight hydration read publishes nothing$",
+            "^title: a Stop\\x27s queued title rerun never adopts a transcript that replaced the file it was armed for$",
+            "^replacing the bound transcript file is a gap, not a witness$"
           ]
         }
       ],
       "nativeCases": [
         "a transcript gap withdraws only the claim it supported, keeping the hook census",
         "lost transcript settlement coverage withdraws an exact census a later census restores",
-        "title: a file replaced or truncated behind an in-flight hydration read publishes nothing"
+        "title: a file replaced or truncated behind an in-flight hydration read publishes nothing",
+        "title: a Stop's queued title rerun never adopts a transcript that replaced the file it was armed for",
+        "replacing the bound transcript file is a gap, not a witness"
       ]
     },
     "tests/session-host-native-claude-attach-route-windows-daemon-inbox.test.ts": {
@@ -2006,12 +2012,13 @@
     },
     "tests/session-host-native-claude-version-probe.test.ts": {
       "triage": "a",
-      "reason": "Three eligibility/outcome controls run natively: the Linux and macOS ineligible controls and the Darwin outcomes control. On a Windows host the ineligible controls configure the wrapper with the bare command claude (the simulated POSIX launch platforms refuse the host's backslash path spelling) and the isolated PATH bin still resolves it to the same fixture file; the macOS ineligible control puts the real executable directly at bin/claude (no case asserts link identity and no eligible launch probes) and the Darwin outcomes control passes the same versioned real file's realpath with no unconsumed bin symlink. Every decline, identity, deadline, malicious-outcome, and zero-call assertion is unchanged. The prepared macOS default exact file-symlink case, the mixed Linux MCP case, and the real-runner cases stay in the Linux full suite, where their symlink, relay, and /bin/sh prerequisites hold.",
+      "reason": "Five eligibility/outcome controls run natively: the Linux and macOS ineligible controls, the Darwin outcomes control, the prepared macOS default case, and the lane-scoped mixed MCP control. On a Windows host the ineligible controls configure the wrapper with the bare command claude (the simulated POSIX launch platforms refuse the host's backslash path spelling) and the isolated PATH bin still resolves it to the same fixture file; the macOS ineligible control puts the real executable directly at bin/claude (no case asserts link identity and no eligible launch probes) and the Darwin outcomes control passes the same versioned real file's realpath with no unconsumed bin symlink. In the lane-scoped mixed MCP control every relay preparation goes through the existing preparation seam to the genuine production preparation with this host's own win32 platform, because the POSIX protection walk a simulated Linux preparation would run needs mode bits and a numeric uid a Windows host does not have, so the prepared case stages real DACL-protected artifacts under this host's default artifact parent; the one intentionally refused request alone supplies the tab-bearing path as an explicit artifact-parent INPUT, which the real artifact-parent rule rejects on its control-character guard before any filesystem call (a Windows file name cannot carry a control character), with the exact artifact-path-unprotected reason asserted, and on POSIX that refusal keeps its existing real-directory-over-TMPDIR shape. The prepared macOS default case runs through that same seam behind the symlink-capability gate. Every decline, identity, deadline, malicious-outcome, probe-count, cleanup, and zero-call assertion is unchanged. The remaining cases are not selected on Windows and stay in the Linux full suite, including the real-runner cases, whose /bin/sh prerequisites hold there.",
       "nativeCases": [
         "ineligible requests are declined without running anything",
         "#682: ineligible macOS requests never run any probe",
         "#682: Darwin probe outcomes map to fixed declines; only exact supported evidence verifies",
-        "#682: a prepared macOS default Claude launch uses only the Darwin probe, on the exact resolved file and its own identity"
+        "#682: a prepared macOS default Claude launch uses only the Darwin probe, on the exact resolved file and its own identity",
+        "a lane-scoped request probes only beside a prepared native MCP option; the standalone request is unchanged"
       ],
       "invocations": [
         {
@@ -2020,7 +2027,8 @@
             "^ineligible requests are declined without running anything$",
             "^#682: ineligible macOS requests never run any probe$",
             "^#682: Darwin probe outcomes map to fixed declines; only exact supported evidence verifies$",
-            "^\\x23682: a prepared macOS default Claude launch uses only the Darwin probe, on the exact resolved file and its own identity$"
+            "^\\x23682: a prepared macOS default Claude launch uses only the Darwin probe, on the exact resolved file and its own identity$",
+            "^a lane-scoped request probes only beside a prepared native MCP option; the standalone request is unchanged$"
           ]
         }
       ]
@@ -2136,7 +2144,7 @@
     },
     "tests/session-host-native-codex-rpc.test.ts": {
       "triage": "a",
-      "reason": "Fourteen transport-neutral native Codex RPC wire cases run the real client against the real fake backend over the product's already-supported authenticated IPv4 loopback WebSocket on native Windows, where the host refuses an AF_UNIX bind; each case is selected by its exact anchored title. The workspace-comparison case plants its workspace alias with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so the same-directory match through a genuine Windows link is proven natively; the file's remaining alias-using case keeps its ordinary directory symlink. The file's two real-Unix-socket custody cases and that remaining case stay outside the native step and remain Linux full-suite evidence; nothing is skipped or gated in source.",
+      "reason": "Sixteen transport-neutral native Codex RPC wire cases run the real client against the real fake backend over the product's already-supported authenticated IPv4 loopback WebSocket on native Windows, where the host refuses an AF_UNIX bind; each case is selected by its exact anchored title. The non-originating-client handshake case and the owned-CODEX_HOME corroboration case used to dial only a real private Unix socket and now run over the same neutral transport, which keeps that Unix socket on POSIX and asserts the endpoint kind per platform, so win32 natively proves the exact Host header (127.0.0.1 with the actually bound port), the exact two handshake frames, and both clients dialing one valid authenticated endpoint for the binding match and the mismatch. The workspace-comparison case plants its workspace alias with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so the same-directory match through a genuine Windows link is proven natively; the file's remaining alias-using case keeps its ordinary directory symlink. That remaining case is gated on real directory-symlink capability, so it stays outside the session-host-alpha step and is selected natively only by the ci.yml windows-shell invocation; none of the sixteen neutral wire cases is skipped or gated in source.",
       "nativeCases": [
         "correlates responses, and drops late or unknown ids without adopting them",
         "builds only the allowlisted read-only census requests",
@@ -2151,10 +2159,12 @@
         "malformed frames are one protocol anomaly, not a stream of failures",
         "close() rejects pending requests, stops callbacks, and is idempotent",
         "an unexpected disconnect reports one closed code",
-        "the workspace comparison matches only the same existing directory and never scans"
+        "the workspace comparison matches only the same existing directory and never scans",
+        "handshakes as a non-originating client over a real socket",
+        "corroborates the owned CODEX_HOME and never retains it"
       ],
       "invocations": [
-        { "job": "session-host-alpha.yml#windows-acceptance", "filter": ["^correlates responses, and drops late or unknown ids without adopting them$", "^builds only the allowlisted read-only census requests$", "^never answers a server request: zero reply bytes for approvals and questions$", "^a server request cannot be laundered into the pending request map$", "^reassembles a large fragmented response across TCP segments$", "^caps an oversize message with a closed code and no retained content$", "^times out a request that never answers and leaks nothing$", "^an upgraded peer that never answers initialize is bounded and leaves no socket$", "^an initialize rejection closes the socket instead of abandoning it$", "^a refused request surfaces only a closed code, never the server\\x27s text$", "^malformed frames are one protocol anomaly, not a stream of failures$", "^close\\(\\) rejects pending requests, stops callbacks, and is idempotent$", "^an unexpected disconnect reports one closed code$", "^the workspace comparison matches only the same existing directory and never scans$"] },
+        { "job": "session-host-alpha.yml#windows-acceptance", "filter": ["^correlates responses, and drops late or unknown ids without adopting them$", "^builds only the allowlisted read-only census requests$", "^never answers a server request: zero reply bytes for approvals and questions$", "^a server request cannot be laundered into the pending request map$", "^reassembles a large fragmented response across TCP segments$", "^caps an oversize message with a closed code and no retained content$", "^times out a request that never answers and leaks nothing$", "^an upgraded peer that never answers initialize is bounded and leaves no socket$", "^an initialize rejection closes the socket instead of abandoning it$", "^a refused request surfaces only a closed code, never the server\\x27s text$", "^malformed frames are one protocol anomaly, not a stream of failures$", "^close\\(\\) rejects pending requests, stops callbacks, and is idempotent$", "^an unexpected disconnect reports one closed code$", "^the workspace comparison matches only the same existing directory and never scans$", "^handshakes as a non-originating client over a real socket$", "^corroborates the owned CODEX_HOME and never retains it$"] },
         {
           "job": "ci.yml#windows-shell",
           "filter": [
@@ -2172,7 +2182,9 @@
             "^close\\(\\) rejects pending requests, stops callbacks, and is idempotent$",
             "^an unexpected disconnect reports one closed code$",
             "^the workspace comparison matches only the same existing directory and never scans$",
-            "^readThreadInWorkspace keeps the exact title on the same read-only thread/read$"
+            "^readThreadInWorkspace keeps the exact title on the same read-only thread/read$",
+            "^handshakes as a non-originating client over a real socket$",
+            "^corroborates the owned CODEX_HOME and never retains it$"
           ]
         }
       ]
@@ -2183,8 +2195,23 @@
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
     "tests/session-host-native-codex-version-probe.test.ts": {
-      "triage": "b",
-      "reason": "The Windows branch is exercised through an injected platform seam (platform: \"win32\", setShutdownPlatform, createHarness); real-platform lines only adapt expectations."
+      "triage": "a",
+      "reason": "Three launch cases run natively: the owned default probe, the ineligible requests, and the #682 handshake-eligible marker. On a Windows host their simulated Linux and macOS launches stage the managed MCP relay through the genuine production preparation on win32, with its real DACL policy, because the POSIX protection proof needs mode bits and a uid Windows does not have; the simulated platform still decides eligibility. A configured target names the same codex file, spelled with forward slashes only for a simulated POSIX launch. Every outcome, exact-file, and zero-call assertion is unchanged. The other cases are platform-neutral or need /bin/sh or the POSIX catalog proofs, and stay in the Linux full suite.",
+      "nativeCases": [
+        "an owned default Codex launch with a prepared backend MCP relay probes its exact file once",
+        "ineligible Codex requests are declined without running anything",
+        "#682: only a fully eligible launch on an unsupported platform carries the handshake-eligible marker; reasons are unchanged"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^an owned default Codex launch with a prepared backend MCP relay probes its exact file once$",
+            "^ineligible Codex requests are declined without running anything$",
+            "^#682: only a fully eligible launch on an unsupported platform carries the handshake-eligible marker; reasons are unchanged$"
+          ]
+        }
+      ]
     },
     "tests/session-host-native-codex-windows-version-probe.test.ts": {
       "triage": "b",
@@ -2734,34 +2761,69 @@
       ]
     },
     "tests/session-host-network-peer-coordinator-native-create.test.ts": {
-      "triage": "c",
-      "reason": "Selected only through the shared peer state fixtures, whose native Windows recording policy this file does not use. Its cases inject the POSIX test policy, which refuses without a POSIX owner, so they stay in the Linux full suite and prove nothing about Windows protection.",
-      "via": "tests/session-host-network-peer-state-fixtures.ts"
-    },
-    "tests/session-host-network-peer-coordinator-rename.test.ts": {
-      "triage": "c",
-      "reason": "Selected only through the shared peer state fixtures, whose native Windows recording policy this file does not use. Its cases inject the POSIX test policy, which refuses without a POSIX owner, so they stay in the Linux full suite and prove nothing about Windows protection.",
-      "via": "tests/session-host-network-peer-state-fixtures.ts"
-    },
-    "tests/session-host-network-peer-coordinator-review-settings.test.ts": {
       "triage": "a",
-      "reason": "One bounded case (#833) runs on the coordinator's production default protection policy, so the genuine native Windows ACL policy protects both sides' settings and trust stores instead of the POSIX fixture policy, which refuses everything off its own platform and would refuse the pair before the case began. It is native proof because the deadline it asserts measures how fast one real channel loss is noticed: the owner's listener stop returns in milliseconds there while the unrelated synchronous protected preference save behind it alone takes about three seconds and outlasts the case's own 2s bound, so on win32 the case loses the exact withheld attempt channel it is riding (required to be exactly one, proven open immediately before the loss and genuinely closed immediately after, with `closed` observed as a Promise rather than awaited) while the owner keeps listening, and the next automatic attempt reconnects on its own with no second re-enable. The identical endpoint, pin, and owner run across the two attempts, the original race and 2s bound, the not-sent/target-unavailable settlement, the never-became-owner-work proof, the next deliberate save, TLS, both human consents, and the POSIX listener-stop loss are unchanged, and no case skips. Exactly this one anchored title is scheduled; the rest of this file stays in the Linux full suite.",
+      "via": "tests/session-host-network-peer-state-fixtures.ts",
+      "reason": "One bounded case (#833) runs natively: this file now injects the shared recording protection policy, which on Windows performs every mandatory protection operation through the genuine createPeerStatePermissionPolicy() before recording a call or injecting the test's refusal, and stays the existing real POSIX policy elsewhere. Its old class (c) entry described the POSIX fixture policy this file no longer imports, which throws at construction wherever no POSIX owner exists, so no case here that injects it could have run natively before. The scheduled case drives one native create over the paired live destination and proves the owner's injected provider receives exactly one call carrying the exact owner run, verbatim workspace, backend, and owner-advertised target, is handed the live final re-proof, and falls through to no Pi provider, with no local row or selection and only the owner's own inventory able to add a row, while both sides' protected settings and peer state run under real native protection. Exactly this one anchored title is scheduled; the rest of this file stays in the Linux full suite.",
       "invocations": [
         {
-          "job": "ci.yml#windows-shell",
+          "job": "ci.yml#windows-launcher",
           "filter": [
-            "^a wait is bound to its own Auto attempt and is never adopted by the next schedule$"
+            "^a native create invokes the injected provider once with the exact fields and final re-proof$"
           ]
         }
       ],
       "nativeCases": [
-        "a wait is bound to its own Auto attempt and is never adopted by the next schedule"
+        "a native create invokes the injected provider once with the exact fields and final re-proof"
+      ]
+    },
+    "tests/session-host-network-peer-coordinator-rename.test.ts": {
+      "triage": "a",
+      "via": "tests/session-host-network-peer-state-fixtures.ts",
+      "reason": "One bounded case (#833) runs natively: this file now injects the shared recording protection policy, which on Windows performs every mandatory protection operation through the genuine createPeerStatePermissionPolicy() before recording a call or injecting the test's refusal, and stays the existing real POSIX policy elsewhere. Its old class (c) entry described the POSIX fixture policy this file no longer imports, which throws at construction wherever no POSIX owner exists, so no case here that injects it could have run natively before. The scheduled case proves the caller's proof is re-evaluated inside the ordered queued write — a proof that stops holding there is refused before any frame exists — and that reentering the coordinator from that last-instant proof authorizes no send either, because the independent destination facts are re-proved after the callback returns; the frame counter and owner-provider list prove nothing was written or invoked while both sides' injected stores run under real native protection. Exactly this one anchored title is scheduled; the rest of this file stays in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-launcher",
+          "filter": [
+            "^caller proof is re-proved at the queued write and reentry fails closed$"
+          ]
+        }
+      ],
+      "nativeCases": [
+        "caller proof is re-proved at the queued write and reentry fails closed"
+      ]
+    },
+    "tests/session-host-network-peer-coordinator-review-settings.test.ts": {
+      "triage": "a",
+      "reason": "Two bounded cases (#833) run natively. The reconnect case runs on the coordinator's production default protection policy on Windows, so the genuine native Windows ACL policy protects both sides' settings and trust stores with no injected wrapper on that path, while the POSIX path keeps the injected recording policy unchanged. It is native proof because the deadline it asserts measures how fast one real channel loss is noticed: the owner's listener stop returns in milliseconds there while the unrelated synchronous protected preference save behind it alone takes about three seconds and outlasts the case's own 2s bound, so on win32 the case loses the exact withheld attempt channel it is riding (required to be exactly one, proven open immediately before the loss and genuinely closed immediately after, with `closed` observed as a Promise rather than awaited) while the owner keeps listening, and the next automatic attempt reconnects on its own with no second re-enable. The identical endpoint, pin, and owner run across the two attempts, the original race and 2s bound, the not-sent/target-unavailable settlement, the never-became-owner-work proof, the next deliberate save, TLS, both human consents, and the POSIX listener-stop loss are unchanged, and no case skips. The second case poisons the owner's protected settings after publication through the recording policy's injected refusal, which fires only after the genuine native ACL check has already passed, so the fail-closed live description, the refused later load, and the refused re-enable are proven while both sides' stores run under real native protection. Exactly these two anchored titles are scheduled; the rest of this file stays in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^a wait is bound to its own Auto attempt and is never adopted by the next schedule$",
+            "^an owner whose protected settings lose authority fails the description closed, live$"
+          ]
+        }
+      ],
+      "nativeCases": [
+        "a wait is bound to its own Auto attempt and is never adopted by the next schedule",
+        "an owner whose protected settings lose authority fails the description closed, live"
       ]
     },
     "tests/session-host-network-peer-coordinator-saved.test.ts": {
-      "triage": "c",
-      "reason": "Selected only through the shared peer state fixtures, whose native Windows recording policy this file does not use. Its cases inject the POSIX test policy, which refuses without a POSIX owner, so they stay in the Linux full suite and prove nothing about Windows protection.",
-      "via": "tests/session-host-network-peer-state-fixtures.ts"
+      "triage": "a",
+      "via": "tests/session-host-network-peer-state-fixtures.ts",
+      "reason": "One bounded case (#833) runs natively: this file now injects the shared recording protection policy, which on Windows performs every mandatory protection operation through the genuine createPeerStatePermissionPolicy() before recording a call or injecting the test's refusal, and stays the existing real POSIX policy elsewhere. Its old class (c) entry described the POSIX fixture policy this file no longer imports, which throws at construction wherever no POSIX owner exists, so no case here that injects it could have run natively before. The scheduled case poisons the owner's protected settings after publication, with the injected assertPrivateFile refusal firing only after the real native check passes: the delete exposure then fails closed live to the existing viewer with no roster refresh, a later delete is refused at the current preflight before provider work, and a re-enable on the poisoned handle restores nothing, while both sides' protected settings and peer state run under real native protection. Exactly this one anchored title is scheduled; the rest of this file stays in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-launcher",
+          "filter": [
+            "^owner protected settings that become unavailable after publication fail delete exposure closed, live$"
+          ]
+        }
+      ],
+      "nativeCases": [
+        "owner protected settings that become unavailable after publication fail delete exposure closed, live"
+      ]
     },
     "tests/session-host-network-peer-coordinator.test.ts": {
       "triage": "a",
@@ -2792,7 +2854,7 @@
     },
     "tests/session-host-network-peer-preferences-store.test.ts": {
       "triage": "a",
-      "reason": "Fifteen preference store cases inject the shared recording policy, which on Windows runs the genuine createPeerStatePermissionPolicy() for all five mandatory protection operations before it records a call or injects a refusal (issue 833). The first-byte case also proves the saved file and its directory private from their real security descriptors, in place of POSIX mode bits. Only those fifteen titles are scheduled; the rest of the file is unchanged and stays in the Linux full suite.",
+      "reason": "Twenty preference store cases inject the shared recording policy, which on Windows runs the genuine createPeerStatePermissionPolicy() for all five mandatory protection operations before it records a call or injects a refusal (issue 833). The first-byte case also proves the saved file and its directory private from their real security descriptors, in place of POSIX mode bits. The dedicated-directory case proves both Windows refusals natively: the missing document is the sole gap in a real protected store after both genuine native directory proofs pass, and the no-longer-private refusal comes from one non-inheriting NULL SID write-data grant through the fixed system icacls on the exact preferences directory, classified as unsafe permissions by the real native proof, removed and proven restored afterwards, because a chmod cannot change a Windows DACL. The three data-refusal cases seed one genuinely protected private fixture on Windows, replace only its bytes per scenario, and require the recorded native checks to pass on the refusing open before the parse refusal, so the refusal is proven to come from the document itself and not from missing privacy. The symlinked-document case publishes through the real protected store, plants a real file symlink, and requires the refusal's own diagnostic to name the linked document as the unsafe object, so an unrelated permission error cannot pass; the shared capability probe skips that link half only for the exact local Windows EPERM creation refusal — GitHub Actions and POSIX always run the real link — and the case keeps its original title. Only those twenty titles are scheduled; the rest of the file is unchanged and stays in the Linux full suite.",
       "invocations": [
         {
           "job": "ci.yml#windows-launcher",
@@ -2800,6 +2862,7 @@
             "^an absent document reads as null and creates no directory, file, key, or socket$",
             "^a saved document is protected before the first byte and survives a fresh handle$",
             "^saving settings is independent of identity and the key/trust directory$",
+            "^a dedicated directory without its document, or a non-private one, is unavailable$",
             "^a failed first write leaves no document and no protected temporary$",
             "^a failed replacement keeps the committed document and the handle usable$",
             "^caller-built values are validated and bounded before any publication$",
@@ -2811,7 +2874,11 @@
             "^caller-built values must carry every flag as a real boolean$",
             "^the Network opt-ins default Off and are absent from defaults-only documents \\(#788\\)$",
             "^each Network opt-in round trips independently as a sparse explicit On \\(#788\\)$",
-            "^all three Network opt-ins On round trip together \\(#788\\)$"
+            "^all three Network opt-ins On round trip together \\(#788\\)$",
+            "^unknown, malformed, or unsafe documents are refused untouched and never defaulted$",
+            "^the inter-session communication opt-in mirrors allowHostRelay: Off by default, sparse On, strict read \\(#1020\\)$",
+            "^a document with a malformed Network opt-in is refused untouched \\(#788\\)$",
+            "^a symlinked document is refused rather than followed$"
           ]
         }
       ],
@@ -2819,6 +2886,7 @@
         "an absent document reads as null and creates no directory, file, key, or socket",
         "a saved document is protected before the first byte and survives a fresh handle",
         "saving settings is independent of identity and the key/trust directory",
+        "a dedicated directory without its document, or a non-private one, is unavailable",
         "a failed first write leaves no document and no protected temporary",
         "a failed replacement keeps the committed document and the handle usable",
         "caller-built values are validated and bounded before any publication",
@@ -2830,7 +2898,11 @@
         "caller-built values must carry every flag as a real boolean",
         "the Network opt-ins default Off and are absent from defaults-only documents (#788)",
         "each Network opt-in round trips independently as a sparse explicit On (#788)",
-        "all three Network opt-ins On round trip together (#788)"
+        "all three Network opt-ins On round trip together (#788)",
+        "unknown, malformed, or unsafe documents are refused untouched and never defaulted",
+        "the inter-session communication opt-in mirrors allowHostRelay: Off by default, sparse On, strict read (#1020)",
+        "a document with a malformed Network opt-in is refused untouched (#788)",
+        "a symlinked document is refused rather than followed"
       ]
     },
     "tests/session-host-network-peer-state-default.test.ts": {
@@ -2847,10 +2919,42 @@
       "triage": "c",
       "reason": "\"POSIX policy ... proves nothing on Windows\"; real owner/mode fixtures skip on win32. The Windows counterparts are the *-windows-native files."
     },
+    "tests/session-host-network-peer-stores-windows-live-replacement.test.ts": {
+      "triage": "a",
+      "reason": "Four cases drive both protected Network stores through the shared recording policy, which on Windows runs the genuine createPeerStatePermissionPolicy() for all five mandatory protection operations (issue 833), while publication runs each store's own protected-temporary rename-into-place path on real NTFS. The two live-reader cases prove the Windows existing-file replacement contract through a real Node reader that stays open across a successful save and keeps reading its own bytes while independent fresh opens read the replacement, with real security-descriptor privacy and no stale temporary; the two refusal cases prove the fail-closed fence against a genuinely substituted destination: refusal before any new temporary protection, the substituted bytes never overwritten, and a permanently poisoned handle. No case skips on win32; all four titles are scheduled natively and the same assertions stay in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-launcher",
+          "filter": [
+            "^a live peer state reader keeps the previous document while a later publication replaces it$",
+            "^a live preferences reader keeps the previous document while a later publication replaces it$",
+            "^a peer state publication refuses a substituted destination and never overwrites it$",
+            "^a preferences publication refuses a substituted destination and never overwrites it$"
+          ]
+        }
+      ],
+      "nativeCases": [
+        "a live peer state reader keeps the previous document while a later publication replaces it",
+        "a live preferences reader keeps the previous document while a later publication replaces it",
+        "a peer state publication refuses a substituted destination and never overwrites it",
+        "a preferences publication refuses a substituted destination and never overwrites it"
+      ]
+    },
     "tests/session-host-network-selected-content-coordinator.test.ts": {
-      "triage": "c",
-      "reason": "Selected only through the shared peer state fixtures, whose native Windows recording policy this file does not use. Its cases inject the POSIX test policy, which refuses without a POSIX owner, so they stay in the Linux full suite and prove nothing about Windows protection.",
-      "via": "tests/session-host-network-peer-state-fixtures.ts"
+      "triage": "a",
+      "via": "tests/session-host-network-peer-state-fixtures.ts",
+      "reason": "One bounded case (#833) runs natively: this file now injects the shared recording protection policy, which on Windows performs every mandatory protection operation through the genuine createPeerStatePermissionPolicy() before recording a call or injecting the test's refusal, and stays the existing real POSIX policy elsewhere. Its old class (c) entry described the POSIX fixture policy this file no longer imports, which throws at construction wherever no POSIX owner exists, so no case here that injects it could have run natively before. The scheduled case proves the content controller is inert before any selection — no install, watch, viewer, or channel — that selecting a current row streams over the existing authenticated destination with no new pairing arrival and no new consent, and that re-selecting the identical target never reopens the stream: exactly one install, watch, and viewer for one deliberate selection, while both sides' protected settings and peer state run under real native protection. Exactly this one anchored title is scheduled; the rest of this file stays in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-launcher",
+          "filter": [
+            "^the content controller is inert until selected and never reopens a stream on a repeated selection$"
+          ]
+        }
+      ],
+      "nativeCases": [
+        "the content controller is inert until selected and never reopens a stream on a repeated selection"
+      ]
     },
     "tests/session-host-network-storage-repair.test.ts": {
       "triage": "c",
@@ -2888,9 +2992,20 @@
       ]
     },
     "tests/session-host-peer-routing.test.ts": {
-      "triage": "c",
-      "reason": "Selected only through the shared peer state fixtures, whose native Windows recording policy this file does not use. Its cases inject the POSIX test policy, which refuses without a POSIX owner, so they stay in the Linux full suite and prove nothing about Windows protection.",
-      "via": "tests/session-host-network-peer-state-fixtures.ts"
+      "triage": "a",
+      "via": "tests/session-host-network-peer-state-fixtures.ts",
+      "reason": "One bounded case (#833) runs natively: this file now injects the shared recording protection policy, which on Windows performs every mandatory protection operation through the genuine createPeerStatePermissionPolicy() before recording a call or injecting the test's refusal, and stays the existing real POSIX policy elsewhere. Its old class (c) entry described the POSIX fixture policy this file no longer imports, which throws at construction wherever no POSIX owner exists, so no case here that injects it could have run natively before. The scheduled case proves the three #788 routing toggles default Off, round-trip independently through their commands, and persist across coordinator reopens, including the mixed state after one toggle turns Off, reading back through the real protected settings document under genuine native protection. Its workflow filter spells the number sign as \\x23, which the anchored pattern resolves back to the literal number sign in the title. Exactly this one anchored title is scheduled; the rest of this file stays in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-launcher",
+          "filter": [
+            "^the three \\x23788 routing toggles default Off, round-trip through their commands, and persist across a reopen$"
+          ]
+        }
+      ],
+      "nativeCases": [
+        "the three #788 routing toggles default Off, round-trip through their commands, and persist across a reopen"
+      ]
     },
     "tests/session-host-peer-state-permissions-windows-native.test.ts": {
       "triage": "a",
@@ -2934,15 +3049,19 @@
     },
     "tests/session-host-persisted-review-gate-snapshot.test.ts": {
       "triage": "a",
-      "reason": "Issue #833 schedules its real symlink kill-switch and missing/unreadable config fail-closed case natively on Windows.",
+      "reason": "Issue #833 schedules its real symlink kill-switch and missing/unreadable config fail-closed case natively on Windows. The two cases that chdir into their fixture root now restore the real process cwd in a finally block immediately around the chdir scope instead of a later after hook, because after hooks run FIFO and the fixture hook that removes the root would otherwise run while the cwd is still inside it — Windows rmSync fails EPERM there — with every assertion and all other cleanup unchanged on all platforms, and both titles are scheduled natively in the same step.",
       "nativeCases": [
-        "kill switch and missing/unreadable configs fail closed without falling back"
+        "kill switch and missing/unreadable configs fail closed without falling back",
+        "the agent-directory file needs no home; a relative home never selects a cwd file",
+        "uses the owner's effective home for the compatibility file without a home variable"
       ],
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
           "filter": [
-            "^kill switch and missing/unreadable configs fail closed without falling back$"
+            "^kill switch and missing/unreadable configs fail closed without falling back$",
+            "^the agent-directory file needs no home; a relative home never selects a cwd file$",
+            "^uses the owner\\x27s effective home for the compatibility file without a home variable$"
           ]
         }
       ]
@@ -3466,7 +3585,7 @@
     },
     "tests/wave-repository.test.ts": {
       "triage": "a",
-      "reason": "Native Windows cases: the mode-noise capture at L218 (skip !== win32) selected by the private wave name filter, and the capture-record default-mode case, whose child sets a real process umask and which on native Windows compares the published record and wave root against independent plain writeFile and mkdtemp observations on the same volume rather than numeric Unix umask semantics; both titles are selected by the exact filters below. The artifactDir-alias rejection and the symlinked-ancestor capture refusal now plant their absolute real-directory targets with the same directory-link helper, a real junction on win32 where unprivileged directory symlink creation reproducibly fails EPERM and verified through lstat and exact realpath, and run natively in a dedicated step declared as the second invocation, whose filter also repeats the two existing native case patterns so every required native case stays inside each declared filter. The committed-repo discovery case compares both gitTopLevel and captureRoot against the expected root in Git's forward-slash spelling - dir.split(sep).join('/') - because git rev-parse --show-toplevel prints slashes on Windows; the actual values stay raw under strict equality and POSIX sep is '/', so nothing else about the case changes. The executable-mode capture stages script.sh with real git update-index --chmod=+x after git add on win32 (POSIX keeps the real chmod) and asserts the exact stage-zero 100644 -> 100755 change and the identical captured blob, the Git mode rather than Windows file permissions; it runs in a scratch-wrapped step declared as the third invocation, which repeats all three native case patterns. Unsupported-entry fixture contract: the real mkfifo FIFO case (\"capture — unsupported entry type fails explicitly\") stays a real-FIFO POSIX case with its assertions unchanged, and only that case carries an explicit reason skip on native win32, which has no filesystem FIFOs; separately, the portable case (\"capture — unsupported entry type fails explicitly for a real directory at an index blob path\") runs on every platform with no win32 branch: after git update-index --add --cacheinfo stages a blob path, the fixture proves the actual stage-zero entry through git ls-files --stage, puts a real empty directory on disk at that indexed blob path, and requires captureWaveBase to reject that exact path with unsupported entry type \"directory\" rather than any other failure. That exact portable title joins the third invocation's filter as portable native scheduling, so nativeCases remain exactly the three existing native cases.",
+      "reason": "Native Windows cases: the mode-noise capture at L218 (skip !== win32) selected by the private wave name filter, and the capture-record default-mode case, whose child sets a real process umask and which on native Windows compares the published record and wave root against independent plain writeFile and mkdtemp observations on the same volume rather than numeric Unix umask semantics; both titles are selected by the exact filters below. The artifactDir-alias rejection and the symlinked-ancestor capture refusal now plant their absolute real-directory targets with the same directory-link helper, a real junction on win32 where unprivileged directory symlink creation reproducibly fails EPERM and verified through lstat and exact realpath, and run natively in a dedicated step declared as the second invocation, whose filter also repeats the two existing native case patterns so every required native case stays inside each declared filter. The committed-repo discovery case compares both gitTopLevel and captureRoot against the expected root in Git's forward-slash spelling - dir.split(sep).join('/') - because git rev-parse --show-toplevel prints slashes on Windows; the actual values stay raw under strict equality and POSIX sep is '/', so nothing else about the case changes. The executable-mode capture stages script.sh with real git update-index --chmod=+x after git add on win32 (POSIX keeps the real chmod) and asserts the exact stage-zero 100644 -> 100755 change and the identical captured blob, the Git mode rather than Windows file permissions; it runs in a scratch-wrapped step declared as the third invocation, which repeats all three native case patterns. Unsupported-entry fixture contract: the real mkfifo FIFO case (\"capture — unsupported entry type fails explicitly\") stays a real-FIFO POSIX case with its assertions unchanged, and only that unsupported-entry case carries an explicit reason skip on native win32, which has no filesystem FIFOs; the separate \"capture — filenames with newlines are handled correctly\" case keeps its body, assertions, and scheduling unchanged and now carries its own exact explicit reason skip on native win32, because Win32 filenames disallow an LF in a name; separately, the portable case (\"capture — unsupported entry type fails explicitly for a real directory at an index blob path\") runs on every platform with no win32 branch: after git update-index --add --cacheinfo stages a blob path, the fixture proves the actual stage-zero entry through git ls-files --stage, puts a real empty directory on disk at that indexed blob path, and requires captureWaveBase to reject that exact path with unsupported entry type \"directory\" rather than any other failure. That exact portable title joins the third invocation's filter as portable native scheduling, so nativeCases remain exactly the three existing native cases.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",

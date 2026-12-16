@@ -45,7 +45,7 @@ import type {
 import type { PeerUiHost, PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
 import type { PeerByteChannel } from "../src/session-host/network/channel";
 import { decodeRosterBridgeFrame } from "../src/session-host/network/roster-bridge-protocol";
-import { createPosixTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerProtectionTestPolicy } from "./session-host-network-peer-state-fixtures";
 import {
 	consentsOf,
 	createFakeInventory,
@@ -58,8 +58,8 @@ import {
 
 function hooks(): PeerCoordinatorTestHooks {
 	return {
-		preferencesPermissions: createPosixTestPolicy(),
-		peerStatePermissions: createPosixTestPolicy(),
+		preferencesPermissions: createPeerProtectionTestPolicy(),
+		peerStatePermissions: createPeerProtectionTestPolicy(),
 	};
 }
 

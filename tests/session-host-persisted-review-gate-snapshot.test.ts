@@ -234,19 +234,25 @@ test("the agent-directory file needs no home; a relative home never selects a cw
   rmSync(f.primary);
   const cwdDecoy = join(f.root, "relative-home", ".config", "pi-review-gate", "config.json");
   writeJson(cwdDecoy, { tools: { topLevelDeny: ["FromCwd"] } });
+  // The fixture's after hook removes the root, and after hooks run FIFO, so
+  // restore the cwd here before that removal: on Windows rmSync fails EPERM
+  // while the process cwd is inside the tree being deleted.
   const previousCwd = process.cwd();
   process.chdir(f.root);
-  t.after(() => process.chdir(previousCwd));
-  // The hazard is real: lenient discovery with the same relative home finds the decoy.
-  assert.equal(
-    loadConfig({ [PI_AGENT_DIR_ENV]: f.agentDir }, { homeDir: "relative-home" }).path,
-    join("relative-home", ".config", "pi-review-gate", "config.json"),
-  );
-  assertUnavailable(
-    readPersistedReviewGateSnapshot({ env: { HOME: "relative-home", USERPROFILE: "relative-home" }, agentDir: f.agentDir }),
-    "home-unresolved",
-  );
-  assertUnavailable(readPersistedReviewGateSnapshot({ env: {}, agentDir: f.agentDir }), "home-unresolved");
+  try {
+    // The hazard is real: lenient discovery with the same relative home finds the decoy.
+    assert.equal(
+      loadConfig({ [PI_AGENT_DIR_ENV]: f.agentDir }, { homeDir: "relative-home" }).path,
+      join("relative-home", ".config", "pi-review-gate", "config.json"),
+    );
+    assertUnavailable(
+      readPersistedReviewGateSnapshot({ env: { HOME: "relative-home", USERPROFILE: "relative-home" }, agentDir: f.agentDir }),
+      "home-unresolved",
+    );
+    assertUnavailable(readPersistedReviewGateSnapshot({ env: {}, agentDir: f.agentDir }), "home-unresolved");
+  } finally {
+    process.chdir(previousCwd);
+  }
 });
 
 test("uses the owner's effective home for the compatibility file without a home variable", (t) => {
@@ -269,13 +275,18 @@ test("uses the owner's effective home for the compatibility file without a home 
   );
 
   // A relative resolution is refused rather than resolved against the cwd.
+  // As above, restore the cwd before the fixture's after hook removes the
+  // root, because Windows rmSync fails EPERM while the cwd is inside it.
   const previousCwd = process.cwd();
   process.chdir(f.root);
-  t.after(() => process.chdir(previousCwd));
-  assertUnavailable(
-    readPersistedReviewGateSnapshot({ env: { HOME: f.home, USERPROFILE: f.home }, agentDir: f.agentDir, resolvedHomeDir: "home" }),
-    "home-unresolved",
-  );
+  try {
+    assertUnavailable(
+      readPersistedReviewGateSnapshot({ env: { HOME: f.home, USERPROFILE: f.home }, agentDir: f.agentDir, resolvedHomeDir: "home" }),
+      "home-unresolved",
+    );
+  } finally {
+    process.chdir(previousCwd);
+  }
 });
 
 test("malformed UTF-8 and a BOM fail closed instead of being repaired", (t) => {

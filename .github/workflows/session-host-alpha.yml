@@ -341,21 +341,29 @@ jobs:
           dist-test/tests/session-host-native-codex-owned-composite.test.js
           dist-test/tests/session-host-native-codex-root-item-evidence.test.js
       - name: Codex RPC wire fixtures over authenticated loopback (native Windows)
-        # Issue #833: the fourteen transport-neutral native Codex RPC wire
+        # Issue #833: the sixteen transport-neutral native Codex RPC wire
         # cases run the real client against the real fake backend over the
         # product's already-supported authenticated 127.0.0.1 WebSocket
         # endpoint, where a fresh ephemeral test-only bearer is wired into
-        # both sides, because the host refuses an AF_UNIX bind. Each case is
-        # selected by its exact anchored title, so this file's two
-        # real-Unix-socket custody cases stay outside this step and remain
-        # Linux full-suite evidence; nothing is skipped, gated, or narrowed
-        # in source. #833: the workspace-comparison case now plants its
-        # workspace alias with the shared directory-link helper — a real
-        # Windows directory junction here, where unprivileged directory
-        # symlink creation reproducibly fails EPERM, verified through lstat
-        # and exact realpath at creation — so the same-directory match
-        # through a genuine Windows link is proven natively and joins this
-        # step; the file's remaining alias-using case keeps its ordinary
+        # both sides, because the host refuses an AF_UNIX bind. Each case
+        # is selected by its exact anchored title. #833: the two cases
+        # that used to dial only a real Unix socket — the
+        # non-originating-client handshake and the owned-CODEX_HOME
+        # corroboration — now run over this same neutral transport and
+        # join the step: POSIX keeps the real private Unix socket, and
+        # each asserts its endpoint kind per platform, so the win32 leg
+        # can only be the authenticated loopback endpoint; there the exact
+        # Host header (127.0.0.1 with the actually bound port), the exact
+        # two handshake frames, and both clients dialing one valid
+        # endpoint for the binding match and the mismatch are proven
+        # natively; nothing is skipped, gated, or narrowed in source.
+        # #833: the workspace-comparison case now plants its workspace
+        # alias with the shared directory-link helper — a real Windows
+        # directory junction here, where unprivileged directory symlink
+        # creation reproducibly fails EPERM, verified through lstat and
+        # exact realpath at creation — so the same-directory match through
+        # a genuine Windows link is proven natively and joins this step;
+        # the file's remaining alias-using case keeps its ordinary
         # directory symlink and stays outside this step. The one `\x27`
         # carries the literal apostrophe of "server's": the manifest
         # contract strips quote characters from command tokens, so the
@@ -379,6 +387,8 @@ jobs:
           --test-name-pattern="^close\(\) rejects pending requests, stops callbacks, and is idempotent$"
           --test-name-pattern="^an unexpected disconnect reports one closed code$"
           --test-name-pattern="^the workspace comparison matches only the same existing directory and never scans$"
+          --test-name-pattern="^handshakes as a non-originating client over a real socket$"
+          --test-name-pattern="^corroborates the owned CODEX_HOME and never retains it$"
           dist-test/tests/session-host-native-codex-rpc.test.js
       # Issue 776: class (a) suites whose real-Windows cases no Windows job ran
       # before. Each is classified with its reason in
@@ -397,6 +407,8 @@ jobs:
           --test-name-pattern="^a transcript gap withdraws only the claim it supported, keeping the hook census$"
           --test-name-pattern="^lost transcript settlement coverage withdraws an exact census a later census restores$"
           --test-name-pattern="^title: a file replaced or truncated behind an in-flight hydration read publishes nothing$"
+          --test-name-pattern="^title: a Stop\x27s queued title rerun never adopts a transcript that replaced the file it was armed for$"
+          --test-name-pattern="^replacing the bound transcript file is a gap, not a witness$"
           dist-test/tests/session-host-native-claude-acquisition.test.js
       - name: Native Claude continuation transcript handle reader
         # #911 Windows slice: the exact native-handle reader behind the Claude

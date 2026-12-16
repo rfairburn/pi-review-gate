@@ -229,7 +229,11 @@ test("fails when the installed bin target lacks a Node shebang", (t) => {
   assert.throws(() => validate(f), /Node shebang/);
 });
 
-test("fails when the consumer bin shim is not executable", (t) => {
+test("fails when the consumer bin shim is not executable", {
+  skip: process.platform === "win32"
+    ? "POSIX-only: chmod(0644) executable-bit removal and the X_OK refusal are ignored on Windows"
+    : false,
+}, (t) => {
   const f = makeFixture(t);
   chmodSync(join(f.consumerNodeModules, ".bin", "pi-review-sessions"), 0o644);
   assert.throws(() => validate(f), /EACCES|EPERM|ENOENT/);
@@ -522,7 +526,11 @@ test("runtime probe rejects a Main that swallows the forbidden node-pty require"
 // Bounded synthetic command tests of the real help seam: the bin is executed
 // directly through its POSIX shebang entry point (not via a Node argument),
 // against fixture files only.
-test("runSessionHostHelp executes a synthetic bin through its Node shebang", (t) => {
+test("runSessionHostHelp executes a synthetic bin through its Node shebang", {
+  skip: process.platform === "win32"
+    ? "POSIX-only: direct kernel shebang execution of the synthetic bin is unsupported on Win32"
+    : false,
+}, (t) => {
   const f = makeFixture(t);
   const shim = join(f.consumerNodeModules, ".bin", "pi-review-sessions");
   writeFileSync(shim, "#!/usr/bin/env node\nprocess.stdout.write('SYNTHETIC HELP\\n');\n");

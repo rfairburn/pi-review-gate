@@ -1582,21 +1582,40 @@ test("truncation of the bound transcript withdraws instead of producing Ready", 
 });
 
 test("replacing the bound transcript file is a gap, not a witness", async () => {
-  const h = await createHarness();
-  await beginTurn(h);
-  h.hook("Stop", { background_counts: { tasks: 1, shells: 0 } });
+  // Windows cannot rename onto a destination the tail reader still holds open,
+  // and with the real watch a callback-triggered read can open the path at any
+  // moment (a Stop-triggered read in flight here is plausible, not proven), so
+  // the single rename below could land as an EPERM race. Windows takes the
+  // manual-watch seam: no callbacks are delivered, so the only reads are the
+  // hook-triggered ones, and they are all drained before the rename. The
+  // PostToolUse below stays the bounded second chance that finds the gap.
+  // POSIX keeps the real watch and its timing untouched.
+  const windows = process.platform === "win32";
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness(windows ? { watchFile: manualWatch(received) } : {});
+  const opens = windows ? observeOpens() : null;
+  try {
+    await beginTurn(h);
+    h.hook("Stop", { background_counts: { tasks: 1, shells: 0 } });
+    if (opens) await drainObservedReads(() => opens.of(h.transcript));
 
-  const replacement = path.join(h.dir, "replacement.jsonl");
-  await fs.writeFile(replacement, summaryRow(), "utf8");
-  await fs.rename(replacement, h.transcript);
-  // A non-work event is the bounded second chance after a lost watch callback.
-  h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "tool-b" });
+    const replacement = path.join(h.dir, "replacement.jsonl");
+    await fs.writeFile(replacement, summaryRow(), "utf8");
+    await fs.rename(replacement, h.transcript);
+    // A non-work event is the bounded second chance after a lost watch callback.
+    h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "tool-b" });
 
-  await waitFor(() => h.gaps.includes("replaced"), "a replacement should be reported as a gap");
-  assert.deepEqual(h.readySnapshots(), []);
-  assert.equal(h.latest().activeTasks, 1, "a lost file never nulls a hook-reported count");
-  assert.equal(h.latest().activeShells, 0);
-  h.controller.dispose();
+    await waitFor(() => h.gaps.includes("replaced"), "a replacement should be reported as a gap");
+    assert.deepEqual(h.readySnapshots(), []);
+    assert.equal(h.latest().activeTasks, 1, "a lost file never nulls a hook-reported count");
+    assert.equal(h.latest().activeShells, 0);
+  } finally {
+    h.controller.dispose();
+    if (opens) {
+      opens.restore();
+      await committed(opens.of(h.transcript));
+    }
+  }
 });
 
 test("a malformed record in the scanned window withdraws the supported state", async () => {
@@ -11105,10 +11124,10 @@ test("title: a Stop's queued title rerun never adopts a transcript that replaced
     const issued = opens.of(h.transcript).slice(1);
     assert.ok(issued.length >= 1, `the Stop's own read ran: ${issued.length}`);
     await committed(issued);
-    const replacement = path.join(h.dir, "replacement.jsonl");
-    await fs.writeFile(replacement,
-      priorHistory() + providerAiTitleRow("A title of the replacement file"), "utf8");
-    await fs.rename(replacement, h.transcript);
+    // The Windows replacement briefly leaves the path vacant, so a read coalesced
+    // behind those must settle too. The parked title read stays open throughout.
+    if (process.platform === "win32") await drainObservedReads(() => opens.of(h.transcript).slice(1));
+    await replaceTranscript(h, priorHistory() + providerAiTitleRow("A title of the replacement file"));
 
     // A's read lands now and rejects itself at commit, as it must. What it leaves
     // behind is the QUEUED recovery — and that request was armed for A, so it cannot

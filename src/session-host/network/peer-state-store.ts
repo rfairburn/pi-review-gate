@@ -112,6 +112,7 @@ import type {
 	DirectionalGrantStore,
 	RememberedPeerKeyStore,
 } from "./trust";
+import { windowsNativeReplaceExistingFile } from "./windows-native-peer-replacement";
 
 /** Version of the persisted peer-state document; unknown versions are refused. */
 export const PEER_STATE_STORE_VERSION = 1;
@@ -825,8 +826,9 @@ class PeerStateManager implements PeerStateStore {
 
 	/**
 	 * One full-document publication: fence the owned destination, write and fsync
-	 * an owned private temporary, rename it into place, verify the published
-	 * inode and protection, and only then make the candidate usable.
+	 * an owned private temporary, publish it in place (a `rename` on POSIX, one
+	 * native Windows replace on win32), verify the published inode and
+	 * protection, and only then make the candidate usable.
 	 */
 	private publish(next: PeerStateModel): void {
 		const body = serializePeerState(next);
@@ -834,7 +836,8 @@ class PeerStateManager implements PeerStateStore {
 		this.assertOwnedPeersDirectory();
 		this.assertOwnedDestination();
 
-		const temporaryPath = join(this.peersDir, `${PEER_STATE_FILENAME}.tmp.${randomUUID()}`);
+		const temporaryName = `${PEER_STATE_FILENAME}.tmp.${randomUUID()}`;
+		const temporaryPath = join(this.peersDir, temporaryName);
 		let fd: number | undefined;
 		let temporaryReceipt: FileReceipt | undefined;
 		let commitAttempted = false;
@@ -858,9 +861,36 @@ class PeerStateManager implements PeerStateStore {
 			this.assertOwnedPeersDirectory();
 			this.assertOwnedDestination();
 
-			// Commit point.
+			// Commit point. On win32, replacing an existing committed document is
+			// one native `FileRenameInfoEx` replace (class 22, flags 3:
+			// replace-if-exists plus POSIX semantics) issued exactly once by the
+			// fixed trusted system interpreter (issue #833): `renameSync` over an
+			// existing destination can EPERM there when a reader still holds the
+			// file open, while a POSIX-semantics replace lets that reader keep
+			// reading its already-open inode while new opens see the new bytes.
+			// No retry and no weaker fallback; every non-success fails closed.
+			// Past the last publication fence the commit is attempted: missing
+			// identities and any refused, failed, timed-out, or unsupported
+			// replace are post-commit uncertainty and poison the handle.
 			commitAttempted = true;
-			renameSync(temporaryPath, this.statePath);
+			if (process.platform === "win32") {
+				const directoryIdentity = this.peersReceipt;
+				const destinationIdentity = this.stateReceipt;
+				if (directoryIdentity === undefined || destinationIdentity === undefined
+					|| !windowsNativeReplaceExistingFile({
+						directory: this.peersDir,
+						directoryIdentity,
+						sourceName: temporaryName,
+						sourceIdentity: temporaryReceipt,
+						sourceSizeBytes: Buffer.byteLength(body),
+						destinationName: PEER_STATE_FILENAME,
+						destinationIdentity,
+					})) {
+					throw trustError();
+				}
+			} else {
+				renameSync(temporaryPath, this.statePath);
+			}
 
 			// From here on a failure is a genuine post-commit uncertainty.
 			const published = lstatBig(this.statePath);

@@ -36,7 +36,7 @@ import {
 } from "../src/session-host/network/peer-coordinator";
 import { decodeRosterBridgeFrame } from "../src/session-host/network/roster-bridge-protocol";
 import type { PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
-import { createPosixTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerProtectionTestPolicy } from "./session-host-network-peer-state-fixtures";
 import {
 	consentsOf,
 	createFakeInventory,
@@ -49,8 +49,8 @@ import {
 
 function hooks(): PeerCoordinatorTestHooks {
 	return {
-		preferencesPermissions: createPosixTestPolicy(),
-		peerStatePermissions: createPosixTestPolicy(),
+		preferencesPermissions: createPeerProtectionTestPolicy(),
+		peerStatePermissions: createPeerProtectionTestPolicy(),
 	};
 }
 

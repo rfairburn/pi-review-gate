@@ -4,12 +4,18 @@
  * The default permission policy is the real POSIX test-only implementation shared
  * with the peer state tests: it inspects actual file types, owner and mode bits of
  * the synthetic fixture, and can inject a refusal. It proves nothing about native
- * Windows ACL enforcement. The fifteen cases that pass
+ * Windows ACL enforcement. The twenty cases that pass
  * `createPeerProtectionTestPolicy()` (issue #833) run that same policy on POSIX
- * and the genuine platform policy, with real ACL checks, on Windows.
+ * and the genuine platform policy, with real ACL checks, on Windows. The three
+ * data-refusal cases seed genuinely protected private bytes on Windows, so the
+ * refusal is proven to come from the document itself and not from missing
+ * privacy. The symlinked-document case refuses a real link through its exact
+ * unsafe-object receipt, and only a local Windows EPERM creation refusal
+ * skips it.
  */
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
@@ -25,12 +31,20 @@ import {
 	type PeerPreferences,
 	type PeerPreferencesStore,
 } from "../src/session-host/network/peer-preferences-store";
-import { inspectPeerStateAcl, verifyPrivateAclEvidence } from "../src/session-host/network/peer-state-windows-permissions";
+import {
+	classifyPrivateAclEvidence,
+	inspectPeerStateAcl,
+	verifyPrivateAclEvidence,
+	type WindowsAclAceEvidence,
+} from "../src/session-host/network/peer-state-windows-permissions";
+import { peerStorageDiagnostic, type PeerStorageDiagnostic } from "../src/session-host/network/peer-storage-diagnostics";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 import {
 	createAgentDirFixture,
 	createPeerProtectionTestPolicy,
 	createPosixTestPolicy,
 	type AgentDirFixture,
+	type PeerStateTestPolicy,
 } from "./session-host-network-peer-state-fixtures";
 
 function preferencesDir(fixture: AgentDirFixture): string {
@@ -279,48 +293,215 @@ test("unknown, malformed, or unsafe documents are refused untouched and never de
 		},
 	];
 
+	// Windows shares one genuinely protected fixture across the whole case:
+	// a valid document is published through the real store under the
+	// recording native policy, the preferences directory and the file are
+	// proven private once from their real security descriptors, and then
+	// every scenario replaces only its bytes in place on the same inode.
+	// Each refusing open re-runs the native private-directory and
+	// private-file checks itself, so the per-scenario receipts below still
+	// prove the refusal boundary is the data. POSIX keeps its raw
+	// mode-bit fixture per scenario, unchanged.
+	const shared = process.platform === "win32" ? createAgentDirFixture(t) : undefined;
+	if (shared !== undefined) seedProtectedRefusalFixture(shared, cases[0]?.text ?? "");
 	for (const testCase of cases) {
-		const fixture = createAgentDirFixture(t);
-		const path = writeRawDocument(fixture, testCase.text);
+		const fixture = shared ?? createAgentDirFixture(t);
+		let path = preferencesPath(fixture);
+		if (shared !== undefined) writeFileSync(path, testCase.text);
+		else path = writeRawDocument(fixture, testCase.text);
 		const before = readFileSync(path);
+		const policy = createPeerProtectionTestPolicy();
 		assert.throws(() => {
-			const store = openStore(fixture);
+			const store = openStore(fixture, policy);
 			store.close();
 		}, unavailableRefusal, testCase.name);
+		assertNativeChecksPassedBeforeDataRefusal(policy, fixture, path);
 		assert.deepEqual(readFileSync(path), before, `${testCase.name}: the refused document is untouched`);
 		assert.deepEqual(readdirSync(preferencesDir(fixture)), ["preferences.json"], testCase.name);
 	}
 });
 
+/** The Windows well-known NULL SID: a fixed placeholder with no real
+ * account behind it — never Everyone, Users, or any logon-capable principal. */
+const NULL_SID = "S-1-0-0";
+
+function systemIcacls(): string {
+	const systemRoot = process.env.SystemRoot ?? process.env.WINDIR;
+	assert.ok(systemRoot !== undefined && systemRoot !== "", "SystemRoot is available on Windows");
+	return join(systemRoot, "System32", "icacls.exe");
+}
+
+function proveRealProtectedTarget(target: string): { dev: bigint; ino: bigint } {
+	const stats = lstatSync(target, { bigint: true });
+	assert.equal(stats.isSymbolicLink(), false, "the refusal target is not a link");
+	assert.ok(stats.isDirectory(), "the refusal target is a real directory");
+	return { dev: stats.dev, ino: stats.ino };
+}
+
+/**
+ * Windows only: makes the exact protected `peer-preferences` directory fail
+ * the real native private check and returns its exact restore, following the
+ * verified `refuseOwnerControlledParent` pattern from
+ * `tests/session-host-network-peer-coordinator.test.ts` on this store's own
+ * preferences directory. A chmod cannot change an ACL, so the refusal is
+ * produced natively with one non-inheriting explicit allow write-data
+ * (WD, numeric 2) ACE for the NULL SID, applied through the fixed system
+ * `icacls.exe` with bounded arguments to only the fixture's canonical,
+ * positively identified, real protected preferences directory. Before the
+ * grant and again before the removal the exact same directory is re-proven
+ * by unchanged bigint dev+ino and no link; the original descriptor must
+ * start genuinely private under the real native private proof and carry no
+ * NULL SID; the added ACE is observed from the native descriptor evidence
+ * (explicit allow, rights 2, no inherit or propagate flags, not inherited)
+ * and the real native private proof classifies it as `unsafe-permissions`.
+ * Removal runs on failure paths too, only on the same verified directory,
+ * only because the original descriptor carried no NULL SID, and the
+ * restored ACE set must deep-equal the original. Errors are never
+ * suppressed.
+ */
+function refusePrivatePreferencesDirectory(fixture: AgentDirFixture): () => void {
+	const directory = preferencesDir(fixture);
+	const baseline = proveRealProtectedTarget(directory);
+	const before = inspectPeerStateAcl(directory);
+	assert.ok(before !== null, "the native helper observes this test's own fixture");
+	assert.equal(classifyPrivateAclEvidence(before.evidence, before.currentSid, "dir"), null,
+		"the preferences directory starts genuinely private under the real native policy");
+	assert.equal(before.evidence.aces.some((ace) => ace.sid === NULL_SID), false,
+		"the original preferences descriptor carries no NULL SID");
+	const originalAces = before.evidence.aces.map((ace) => ({ ...ace }));
+	const sameDirectory = (): void => {
+		assert.deepEqual(proveRealProtectedTarget(directory), baseline,
+			"the refusal target is still the same real protected non-link directory");
+	};
+	const remove = (): void => {
+		sameDirectory();
+		// The original descriptor carried no NULL SID (proven above), so
+		// removing every NULL SID grant restores exactly that state.
+		execFileSync(systemIcacls(), [directory, "/remove:g", `*${NULL_SID}`], { stdio: "ignore", timeout: 30_000, windowsHide: true });
+		sameDirectory();
+		const restored = inspectPeerStateAcl(directory);
+		assert.ok(restored !== null);
+		assert.equal(restored.evidence.aces.some((ace) => ace.sid === NULL_SID), false,
+			"the NULL SID grant is gone from the exact same directory");
+		assert.deepEqual(restored.evidence.aces, originalAces, "the original private preferences ACL is fully restored");
+		assert.equal(classifyPrivateAclEvidence(restored.evidence, restored.currentSid, "dir"), null,
+			"the preferences directory is genuinely private again");
+	};
+	try {
+		execFileSync(systemIcacls(), [directory, "/grant", `*${NULL_SID}:(WD)`], { stdio: "ignore", timeout: 30_000, windowsHide: true });
+		sameDirectory();
+		const granted = inspectPeerStateAcl(directory);
+		assert.ok(granted !== null);
+		const nullSid = granted.evidence.aces.filter((ace) => ace.sid === NULL_SID);
+		assert.equal(nullSid.length, 1, "exactly one NULL SID ACE was added");
+		const expected: WindowsAclAceEvidence = { sid: NULL_SID, aceType: "allow", rights: 2, inherit: 0, propagate: 0, inherited: false };
+		assert.deepEqual(nullSid[0], expected, "the grant is one non-inheriting explicit allow write-data ACE");
+		assert.equal(classifyPrivateAclEvidence(granted.evidence, granted.currentSid, "dir"), "unsafe-permissions",
+			"the real native private proof classifies the granted preferences directory as unsafe permissions");
+	} catch (error) {
+		remove();
+		throw error;
+	}
+	return remove;
+}
+
 test("a dedicated directory without its document, or a non-private one, is unavailable", (t) => {
+	const windows = process.platform === "win32";
+
+	// Windows seeds through the real protected store first, so the only thing
+	// missing is the document itself; POSIX keeps its original synthetic setup.
 	const missingDocument = createAgentDirFixture(t);
-	mkdirSync(missingDocument.sessionHostDir, { mode: 0o700 });
-	mkdirSync(preferencesDir(missingDocument), { mode: 0o700 });
-	assert.throws(() => openStore(missingDocument), unavailableRefusal);
+	if (windows) {
+		const seed = openStore(missingDocument, createPeerProtectionTestPolicy());
+		seed.write(samplePreferences());
+		seed.close();
+		unlinkSync(preferencesPath(missingDocument));
+	} else {
+		mkdirSync(missingDocument.sessionHostDir, { mode: 0o700 });
+		mkdirSync(preferencesDir(missingDocument), { mode: 0o700 });
+	}
+	const missingChecks = createPeerProtectionTestPolicy();
+	let missingDiagnostic: PeerStorageDiagnostic | null = null;
+	assert.throws(() => openStore(missingDocument, missingChecks), (error: unknown) => {
+		missingDiagnostic = peerStorageDiagnostic(error);
+		return unavailableRefusal(error);
+	});
 	assert.deepEqual(readdirSync(preferencesDir(missingDocument)), []);
+	if (windows) {
+		// The refusal is the missing document, not a protection gap: the
+		// recording policy records a check only after the genuine native
+		// policy passed it, so both real directory proofs ran to completion.
+		assert.deepEqual(missingChecks.calls.map((call) => [call.operation, call.path]), [
+			["assertOwnerControlledDirectory", missingDocument.sessionHostDir],
+			["assertPrivateDirectory", preferencesDir(missingDocument)],
+		], "the real native directory proofs both passed on the refusing open");
+		assert.deepEqual(missingDiagnostic, { reason: "missing-initialized", object: "preferences-document" },
+			"the refusal reason is the document missing from an initialized directory");
+	}
 
 	const publicDirectory = createAgentDirFixture(t);
-	const policy = createPosixTestPolicy();
+	const policy = createPeerProtectionTestPolicy();
 	const store = openStore(publicDirectory, policy);
 	store.write(samplePreferences());
 	store.close();
-	// A second handle must refuse a directory that is no longer private.
-	chmodSync(preferencesDir(publicDirectory), 0o755);
-	assert.throws(() => openStore(publicDirectory), unavailableRefusal);
-	chmodSync(preferencesDir(publicDirectory), 0o700);
+	if (windows) {
+		// A chmod cannot change an ACL: the refusal is produced natively on
+		// this exact private preferences directory and fully restored after.
+		const restoreDirectory = refusePrivatePreferencesDirectory(publicDirectory);
+		try {
+			const reopened = createPeerProtectionTestPolicy();
+			let publicDiagnostic: PeerStorageDiagnostic | null = null;
+			// A second handle must refuse a directory that is no longer private.
+			assert.throws(() => openStore(publicDirectory, reopened), (error: unknown) => {
+				publicDiagnostic = peerStorageDiagnostic(error);
+				return unavailableRefusal(error);
+			});
+			// The owner-controlled parent still passes; the refusal is the
+			// preferences directory's own real private check, so the recording
+			// policy records nothing past the parent.
+			assert.deepEqual(reopened.calls.map((call) => [call.operation, call.path]), [
+				["assertOwnerControlledDirectory", publicDirectory.sessionHostDir],
+			], "the refusal happened on the preferences directory's real native private check");
+			assert.deepEqual(publicDiagnostic, { reason: "unsafe-permissions", object: "peer-preferences" },
+				"the refusal reason is the real unsafe native permissions");
+		} finally {
+			restoreDirectory();
+		}
+	} else {
+		// A second handle must refuse a directory that is no longer private.
+		chmodSync(preferencesDir(publicDirectory), 0o755);
+		assert.throws(() => openStore(publicDirectory), unavailableRefusal);
+		chmodSync(preferencesDir(publicDirectory), 0o700);
+	}
 });
 
 test("a symlinked document is refused rather than followed", (t) => {
 	const fixture = createAgentDirFixture(t);
-	const store = openStore(fixture);
+	// The committed document is published through the real protected store
+	// on every platform before anything links it: the seed open, write, and
+	// close are mandatory and precede the capability probe below.
+	const store = openStore(fixture, createPeerProtectionTestPolicy());
 	store.write(samplePreferences());
 	store.close();
+	// Only the exact local Windows EPERM file-symlink creation refusal
+	// skips the link half of this case. POSIX and GitHub Actions always
+	// plant and refuse the real link; every other probe outcome throws.
+	if (!canCreateTestSymlink(t, "file")) return;
 	const path = preferencesPath(fixture);
 	const target = join(fixture.root, "elsewhere.json");
 	writeFileSync(target, JSON.stringify({ ...samplePreferences(), version: 1 }), { mode: 0o600 });
 	unlinkSync(path);
 	symlinkSync(target, path);
-	assert.throws(() => openStore(fixture), unavailableRefusal);
+	assert.equal(lstatSync(path).isSymbolicLink(), true, "the refusal target is a real file symlink");
+	let linkDiagnostic: PeerStorageDiagnostic | null = null;
+	assert.throws(() => openStore(fixture, createPeerProtectionTestPolicy()), (error: unknown) => {
+		linkDiagnostic = peerStorageDiagnostic(error);
+		return unavailableRefusal(error);
+	});
+	// The receipt names the linked document as the unsafe object, so an
+	// unrelated permission error can never pass in its place.
+	assert.deepEqual(linkDiagnostic, { reason: "unsafe-object", object: "preferences-document" },
+		"the refusal reason is the real symlinked document");
 });
 
 test("a failed first write leaves no document and no protected temporary", (t) => {
@@ -404,6 +585,50 @@ function writeProtectedDocumentBytes(
 	const path = preferencesPath(fixture);
 	writeFileSync(path, text);
 	return path;
+}
+
+/**
+ * Windows only: seed one genuinely protected fixture whose bytes the case
+ * then replaces per scenario. A valid document is published through the
+ * real store under the recording native policy, only its bytes are then
+ * replaced in place, and the preferences directory and the file are proven
+ * private from their real security descriptors. Every later refusing open
+ * re-runs those native checks itself against the same private object, so a
+ * refusal can only come from the bytes the scenario wrote.
+ */
+function seedProtectedRefusalFixture(fixture: AgentDirFixture, text: string): string {
+	const path = writeProtectedDocumentBytes(fixture, text, createPeerProtectionTestPolicy());
+	assertNativePrivate(preferencesDir(fixture), "dir");
+	assertNativePrivate(path, "file");
+	return path;
+}
+
+/**
+ * Windows only: positive proof that the refusal under test came from the
+ * document's own bytes rather than a missing privacy check. The recording
+ * policy performs each genuine native check first and records only a call
+ * whose check passed — a native refusal records nothing — so these three
+ * receipts show the state directory, the preferences directory, and this
+ * exact document passed the real platform policy before the parse refused.
+ * The policy must be one no earlier open used, so every receipt here belongs
+ * to the refusing open itself.
+ */
+function assertNativeChecksPassedBeforeDataRefusal(
+	policy: PeerStateTestPolicy,
+	fixture: AgentDirFixture,
+	path: string,
+): void {
+	if (process.platform !== "win32") return;
+	for (const [operation, target] of [
+		["assertOwnerControlledDirectory", fixture.sessionHostDir],
+		["assertPrivateDirectory", preferencesDir(fixture)],
+		["assertPrivateFile", path],
+	] as const) {
+		assert.ok(
+			policy.calls.some((call) => call.operation === operation && call.path === target),
+			`the native ${operation} check passed before the intended data refusal`,
+		);
+	}
 }
 
 test("an otherwise valid legacy document without the optional flags reads them as their defaults, untouched", (t) => {
@@ -627,8 +852,15 @@ test("the inter-session communication opt-in mirrors allowHostRelay: Off by defa
 	const fixture = createAgentDirFixture(t);
 	// An explicit false in a document is a valid, Off value (never a refusal).
 	const explicitOff = `${JSON.stringify({ ...JSON.parse(legacyDocumentText()), interSessionCommunicationEnabled: false })}\n`;
-	const path = writeProtectedDocumentBytes(fixture, explicitOff);
-	let store = openStore(fixture);
+	const policy = createPeerProtectionTestPolicy();
+	const path = writeProtectedDocumentBytes(fixture, explicitOff, policy);
+	if (process.platform === "win32") {
+		// Host mode bits say nothing about Windows privacy: the seeded
+		// document and its directory are proven private for real.
+		assertNativePrivate(preferencesDir(fixture), "dir");
+		assertNativePrivate(path, "file");
+	}
+	let store = openStore(fixture, policy);
 	const read = store.read();
 	assert.ok(read);
 	assert.equal(read.interSessionCommunicationEnabled, false);
@@ -640,7 +872,7 @@ test("the inter-session communication opt-in mirrors allowHostRelay: Off by defa
 		assert.equal(Object.prototype.hasOwnProperty.call(raw, other), false, `${other} stays absent`);
 	}
 	store.close();
-	store = openStore(fixture);
+	store = openStore(fixture, policy);
 	const restarted = store.read();
 	assert.ok(restarted);
 	assert.equal(restarted.interSessionCommunicationEnabled, true, "On survives a fresh handle");
@@ -651,12 +883,21 @@ test("the inter-session communication opt-in mirrors allowHostRelay: Off by defa
 	assert.equal(Object.prototype.hasOwnProperty.call(raw, "interSessionCommunicationEnabled"), false);
 	assert.deepEqual(Object.keys(raw).sort(), ["autoReconnect", "bellEnabled", "destinations", "hosting", "version"]);
 	store.close();
-	// A present non-boolean refuses the whole document untouched.
+	// A present non-boolean refuses the whole document untouched. On
+	// Windows this reuses the protected document proven above: each
+	// scenario replaces only its bytes in place on the same inode, and
+	// every refusing open re-runs the native checks recorded below.
+	// POSIX builds a fresh raw fixture per scenario, unchanged.
 	for (const value of ["true", null, 1, {}]) {
-		const bad = createAgentDirFixture(t);
-		const badPath = writeRawDocument(bad, `${JSON.stringify({ ...JSON.parse(legacyDocumentText()), interSessionCommunicationEnabled: value })}\n`);
+		const text = `${JSON.stringify({ ...JSON.parse(legacyDocumentText()), interSessionCommunicationEnabled: value })}\n`;
+		const bad = process.platform === "win32" ? fixture : createAgentDirFixture(t);
+		let badPath = preferencesPath(bad);
+		if (process.platform === "win32") writeFileSync(badPath, text);
+		else badPath = writeRawDocument(bad, text);
 		const before = readFileSync(badPath);
-		assert.throws(() => openStore(bad).close(), unavailableRefusal, JSON.stringify(value));
+		const badPolicy = createPeerProtectionTestPolicy();
+		assert.throws(() => openStore(bad, badPolicy).close(), unavailableRefusal, JSON.stringify(value));
+		assertNativeChecksPassedBeforeDataRefusal(badPolicy, bad, badPath);
 		assert.deepEqual(readFileSync(badPath), before);
 	}
 });
@@ -675,16 +916,26 @@ test("an older caller-built value without the Network opt-ins stays valid and Of
 });
 
 test("a document with a malformed Network opt-in is refused untouched (#788)", (t) => {
+	// Windows shares one genuinely protected fixture across all twelve
+	// scenarios, proven private once and then replaced only in its bytes
+	// in place per scenario; each refusing open re-runs the recorded
+	// native checks. POSIX keeps its raw fixture per scenario, unchanged.
+	const shared = process.platform === "win32" ? createAgentDirFixture(t) : undefined;
+	if (shared !== undefined) seedProtectedRefusalFixture(shared, legacyDocumentText());
 	for (const key of NETWORK_OPT_INS) {
 		for (const value of ["true", null, 0]) {
-			const fixture = createAgentDirFixture(t);
+			const fixture = shared ?? createAgentDirFixture(t);
 			const text = `${JSON.stringify({ ...JSON.parse(legacyDocumentText()), [key]: value })}\n`;
-			const path = writeRawDocument(fixture, text);
+			let path = preferencesPath(fixture);
+			if (shared !== undefined) writeFileSync(path, text);
+			else path = writeRawDocument(fixture, text);
 			const before = readFileSync(path);
+			const policy = createPeerProtectionTestPolicy();
 			assert.throws(() => {
-				const store = openStore(fixture);
+				const store = openStore(fixture, policy);
 				store.close();
 			}, unavailableRefusal, `${key} ${JSON.stringify(value)}`);
+			assertNativeChecksPassedBeforeDataRefusal(policy, fixture, path);
 			assert.deepEqual(readFileSync(path), before);
 		}
 	}

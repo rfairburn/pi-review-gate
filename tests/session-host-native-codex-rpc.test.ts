@@ -41,19 +41,6 @@ import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const ROOT = "11111111-1111-4111-8111-111111111111";
 
-async function withUnixTransport(
-  serverOptions: FakeCodexServerOptions,
-  run: (server: FakeCodexAppServer, socketPath: string) => Promise<void>,
-): Promise<void> {
-  const server = new FakeCodexAppServer(serverOptions);
-  const socketPath = await server.listenUnix();
-  try {
-    await run(server, socketPath);
-  } finally {
-    await server.stop();
-  }
-}
-
 async function withLoopbackTransport(
   serverOptions: FakeCodexServerOptions,
   run: (server: FakeCodexAppServer, port: number) => Promise<void>,
@@ -76,8 +63,7 @@ async function withLoopbackTransport(
  * endpoint form differs. The loopback leg wires a fresh ephemeral test-only
  * bearer into both the fake and the client, exactly as a backend lease
  * would: an unauthenticated loopback endpoint is refused by design, so the
- * credential is mandatory, never optional. The real Unix-socket custody
- * cases keep `withUnixTransport` unchanged.
+ * credential is mandatory, never optional.
  */
 async function withNeutralWireTransport(
   serverOptions: FakeCodexServerOptions,
@@ -144,16 +130,22 @@ function publicApi(instance: object): string[] {
 
 /* ---------------------------------------------------------------- handshake */
 
-test("handshakes as a non-originating client over a real Unix socket", async () => {
-  await withUnixTransport({ threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }] },
-    async (server, socketPath) => {
-      const transport = new NativeCodexRpcTransport({ endpoint: { kind: "unix", socketPath } });
+test("handshakes as a non-originating client over a real socket", async () => {
+  await withNeutralWireTransport({ threads: [{ id: ROOT, parentThreadId: null, status: { type: "idle" } }] },
+    async (server, endpoint) => {
+      assert.equal(endpoint.kind, process.platform === "win32" ? "loopback-ws" : "unix",
+        "POSIX dials the real private Unix socket; win32 dials the authenticated loopback WebSocket");
+      const transport = new NativeCodexRpcTransport({ endpoint });
       await transport.connect();
       await settle();
 
       assert.equal(transport.state, "ready");
       assert.equal(server.handshakeInfo?.url, "/rpc");
-      assert.equal(server.handshakeInfo?.host, "localhost");
+      assert.equal(server.handshakeInfo?.host,
+        endpoint.kind === "loopback-ws" ? `127.0.0.1:${endpoint.port}` : "localhost",
+        endpoint.kind === "loopback-ws"
+          ? "win32 carries the loopback literal with the actually bound port"
+          : "POSIX keeps the provider's localhost handshake target");
       assert.ok(server.initializedSeen, "the initialized notification must be sent");
 
       const params = server.initializeParams;
@@ -178,11 +170,13 @@ test("handshakes as a non-originating client over a real Unix socket", async () 
 });
 
 test("corroborates the owned CODEX_HOME and never retains it", async () => {
-  await withUnixTransport({ codexHome: "/owned/codex-home" }, async (server, socketPath) => {
+  await withNeutralWireTransport({ codexHome: "/owned/codex-home" }, async (server, endpoint) => {
+    assert.equal(endpoint.kind, process.platform === "win32" ? "loopback-ws" : "unix",
+      "POSIX corroborates over the real private Unix socket; win32 over the authenticated loopback WebSocket");
     const connected: { userAgentPresent: boolean }[] = [];
     const failures: NativeCodexRpcFailureCode[] = [];
     const transport = new NativeCodexRpcTransport({
-      endpoint: { kind: "unix", socketPath },
+      endpoint,
       expectedCodexHome: "/owned/codex-home",
       onConnected: (info) => connected.push(info),
       onFailure: (code) => failures.push(code),
@@ -197,7 +191,7 @@ test("corroborates the owned CODEX_HOME and never retains it", async () => {
     // census request, and the mismatch is reported as a closed code only.
     const mismatched: NativeCodexRpcFailureCode[] = [];
     const other = new NativeCodexRpcTransport({
-      endpoint: { kind: "unix", socketPath },
+      endpoint,
       expectedCodexHome: "/some/other/home",
       onFailure: (code) => mismatched.push(code),
     });

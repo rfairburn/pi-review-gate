@@ -47,17 +47,15 @@
  * and observed inode (plus the proven target for the alias symlink), so a
  * prefix-only, truncated, or other-object listing never counts as evidence.
  *
- * Replacement and change: every observed object's dev/ino/uid/mode/ctime is
- * recorded before the ACL listings, re-observed right after its own listing,
- * and re-observed again once all listings are in. Any difference declines, so
- * a listing is accepted only for the inode the mode rule approved, and an ACL
- * rewritten on an already-listed object (which updates its ctime) is caught.
- * Unrelated activity that touches an ancestor's ctime (an entry created in a
- * shared temp directory) also declines; that is fail-closed. Only when that
- * ctime is the sole difference, on an ancestor directory, or when currency was
- * lost after the socket was validated, can the caller read the observed socket
- * identity ({@link readClaudeDarwinInboxRetryPin}) to pin a complete new
- * proof; nothing else from the failed one is kept (#1174).
+ * Replacement and change: every observed object's dev/ino/uid/mode is recorded
+ * before the ACL listings, re-observed right after its own listing, and
+ * re-observed again once every object has been listed. That whole pass then
+ * runs a second time, so every ACL is read twice. Any identity, owner, or mode
+ * difference declines, and an `allow` added to an already-listed object is read
+ * directly by the second pass. Filesystem timestamps are never consulted: they
+ * change with every unrelated entry created in a shared temp directory (#1174).
+ * Samples are not a lock: a grant or swap made and undone between two samples,
+ * or made after an object's last sample, is not seen by this proof.
  *
  * Currency: one monotonic whole-proof deadline, an optional AbortSignal, and a
  * required synchronous `isCurrent` predicate are checked after every
@@ -154,19 +152,20 @@ export interface ClaudeDarwinInboxProofRequest {
   readonly expectedEndpoint?: ClaudeDarwinInboxEndpointIdentity;
   /** Synchronous, nonblocking host predicate: is this launch still current? */
   readonly isCurrent: () => boolean;
+  /**
+   * Told the socket's identity once, when it has passed its type, owner,
+   * expected-identity, and namespace checks while current. It proves nothing:
+   * its one use is as the `expectedEndpoint` of a later complete proof (#1174).
+   */
+  readonly onSocket?: (socket: ClaudeDarwinInboxEndpointIdentity) => void;
 }
 
-/**
- * Minimal lstat view (bigint). `mode` includes the file-type bits. `ctimeNs`
- * changes on every metadata change, including an ACL change, so an object
- * whose ACL was rewritten after it was listed no longer matches its snapshot.
- */
+/** Minimal lstat view (bigint). `mode` includes the file-type bits. */
 export interface ClaudeDarwinLstat {
   readonly dev: bigint;
   readonly ino: bigint;
   readonly uid: bigint;
   readonly mode: bigint;
-  readonly ctimeNs: bigint;
 }
 
 /** Filesystem seam. Production: `fs.promises.lstat(path, { bigint: true })` and `readlink`. */
@@ -236,25 +235,6 @@ export function readClaudeDarwinInboxEndpointProof(
   return Object.freeze({ canonicalPath: state.canonicalPath, endpoint: state.endpoint, aclEvidence: state.aclEvidence });
 }
 
-/** Validated socket identity observed by each refused proof that a caller may have reason to repeat. */
-const retryPins = new WeakMap<object, ClaudeDarwinInboxEndpointIdentity>();
-
-/**
- * #1174: the socket identity a refused proof observed, for two refusals only:
- * `endpoint_replaced` caused solely by an ancestor directory's changed ctime
- * (same dev/ino/uid/mode), and `not_current` once the socket had passed its
- * type, owner, and expected-identity checks. `undefined` for every other
- * result. It proves nothing and does not by itself permit a retry: the one use
- * is as the `expectedEndpoint` of a complete new proof, so a retry can never
- * adopt a replacement socket. An ACL edit also changes only ctime; the new
- * proof lists every ACL again and refuses it.
- */
-export function readClaudeDarwinInboxRetryPin(
-  result: ClaudeDarwinInboxProofResult,
-): ClaudeDarwinInboxEndpointIdentity | undefined {
-  return retryPins.get(result);
-}
-
 const S_IFMT = 0o170000n;
 const S_IFDIR = 0o040000n;
 const S_IFLNK = 0o120000n;
@@ -299,8 +279,9 @@ export function proveClaudeDarwinInboxEndpoint(
     if (signal !== undefined && !(signal instanceof AbortSignal)) return Promise.resolve(refusal("invalid_options"));
     if (signal?.aborted) return Promise.resolve(refusal("cancelled"));
     if (typeof request !== "object" || request === null) return Promise.resolve(refusal("invalid_request"));
-    const { socketPath, expectedEndpoint, isCurrent } = request;
+    const { socketPath, expectedEndpoint, isCurrent, onSocket } = request;
     if (typeof isCurrent !== "function") return Promise.resolve(refusal("invalid_request"));
+    if (onSocket !== undefined && typeof onSocket !== "function") return Promise.resolve(refusal("invalid_request"));
     if (expectedEndpoint !== undefined && !isValidIdentity(expectedEndpoint)) return Promise.resolve(refusal("invalid_request"));
     const spelling = resolveSpelling(socketPath);
     if (typeof spelling === "string") return Promise.resolve(refusal(spelling));
@@ -322,7 +303,7 @@ export function proveClaudeDarwinInboxEndpoint(
       ? undefined
       : { dev: expectedEndpoint.dev, ino: expectedEndpoint.ino, uid: expectedEndpoint.uid };
     return runBounded({
-      spelling, expected: snapshot, isCurrent, uid: BigInt(uid), fs, aclExecutor,
+      spelling, expected: snapshot, isCurrent, onSocket, uid: BigInt(uid), fs, aclExecutor,
       expiresAt: startedAt + deadlineMs, signal,
     });
   } catch {
@@ -382,6 +363,7 @@ interface RunContext {
   readonly spelling: Spelling;
   readonly expected: ExpectedSnapshot | undefined;
   readonly isCurrent: () => boolean;
+  readonly onSocket: ClaudeDarwinInboxProofRequest["onSocket"];
   readonly uid: bigint;
   readonly fs: ClaudeDarwinFsProbe;
   readonly aclExecutor: ClaudeDarwinAclExecutor;
@@ -392,8 +374,6 @@ interface RunContext {
 /** Internal sentinel: the proof settled elsewhere; never surfaced. */
 const STOPPED = Symbol("stopped");
 type Step<T> = T | ClaudeDarwinInboxProofRefusal | typeof STOPPED;
-/** Internal sentinel: `endpoint_replaced` where only an ancestor directory's ctime differs. */
-const CHURNED = Symbol("churned");
 
 function runBounded(ctx: RunContext): Promise<ClaudeDarwinInboxProofResult> {
   return new Promise((resolve) => {
@@ -429,22 +409,16 @@ function runBounded(ctx: RunContext): Promise<ClaudeDarwinInboxProofResult> {
       if (first !== STOPPED) finish(refusal(first));
       return;
     }
-    let observedSocket: ClaudeDarwinInboxEndpointIdentity | undefined;
-    const refuse = (reason: ClaudeDarwinInboxProofRefusal | typeof CHURNED): void => {
-      const result = refusal(reason === CHURNED ? "endpoint_replaced" : reason);
-      if ((reason === CHURNED || reason === "not_current") && observedSocket !== undefined) retryPins.set(result, observedSocket);
-      finish(result);
-    };
-    void prove(ctx, gate, lifetime.signal, (socket) => { observedSocket = socket; }).then(
+    void prove(ctx, gate, lifetime.signal).then(
       (outcome) => {
         if (outcome === STOPPED) return;
         if (typeof outcome !== "object") {
-          refuse(outcome);
+          finish(refusal(outcome));
           return;
         }
         const final = gate();
         if (final !== undefined) {
-          if (final !== STOPPED) refuse(final);
+          if (final !== STOPPED) finish(refusal(final));
           return;
         }
         const proof = Object.freeze(Object.create(proofPrototype) as object);
@@ -462,9 +436,7 @@ async function prove(
   ctx: RunContext,
   gate: Gate,
   lifetime: AbortSignal,
-  /** Told the socket's identity once, when it has passed every pass-1 check. */
-  onSocket: (socket: ClaudeDarwinInboxEndpointIdentity) => void,
-): Promise<Step<ClaudeDarwinInboxEndpointProofValues> | typeof CHURNED> {
+): Promise<Step<ClaudeDarwinInboxEndpointProofValues>> {
   const { fs, spelling, uid } = ctx;
   const trusted = (owner: bigint): boolean => owner === 0n || owner === uid;
 
@@ -487,7 +459,7 @@ async function prove(
   if (typeof tool !== "object") return tool === "endpoint_unavailable" ? "acl_tool_untrusted" : tool;
   if ((tool.mode & S_IFMT) !== S_IFREG || tool.uid !== 0n || (tool.mode & (S_IWGRP | S_IWOTH)) !== 0n) return "acl_tool_untrusted";
 
-  // Pass 1: mode/owner/sticky rule and identities.
+  // Mode/owner/sticky rule and identities.
   const observed: Observed[] = [];
   const directories = ancestorsOf(spelling.canonicalPath);
   let previous: ClaudeDarwinLstat | undefined;
@@ -514,43 +486,40 @@ async function prove(
   if (previous === undefined || !childProtected(previous, socket.uid, trusted)) return "endpoint_unprotected";
   observed.push({ path: spelling.canonicalPath, kind: "socket", stats: socket });
   const endpoint = Object.freeze({ dev: socket.dev, ino: socket.ino, uid: Number(socket.uid) });
-  onSocket(endpoint);
+  ctx.onSocket?.(endpoint);
 
-  /** Same inode, owner, mode, and metadata-change time as the first observation. */
-  const unchanged = async (item: Observed): Promise<ClaudeDarwinInboxProofRefusal | typeof STOPPED | typeof CHURNED | undefined> => {
+  /** Same inode, owner, and mode as the first observation. */
+  const unchanged = async (item: Observed): Promise<ClaudeDarwinInboxProofRefusal | typeof STOPPED | undefined> => {
     const again = await observe(item.path);
     if (again === STOPPED) return STOPPED;
     if (again === "endpoint_unavailable") return "endpoint_replaced";
     if (typeof again !== "object") return again;
-    if (sameSnapshot(again, item.stats)) return undefined;
-    return item.kind === "directory" && sameSnapshot({ ...again, ctimeNs: item.stats.ctimeNs }, item.stats)
-      ? CHURNED
-      : "endpoint_replaced";
+    return sameObject(again, item.stats) ? undefined : "endpoint_replaced";
   };
 
   // ACL evidence for every object whose entry could be replaced, each listing
-  // bracketed by the pass-1 snapshot and an immediate re-observation.
+  // bracketed by observations of the same object. The second pass reads every
+  // ACL again, so a grant added after an object's first listing is refused on
+  // what it grants; each pass ends by re-observing every object, so nothing
+  // listed early may have been replaced or re-moded meanwhile.
   let sawDeny = false;
-  for (const item of observed) {
-    const listed = await listAcl(ctx, gate, lifetime, item);
-    if (listed === STOPPED) return STOPPED;
-    if (listed === "deny_only") sawDeny = true;
-    else if (listed !== "absent") return listed;
-    const after = await unchanged(item);
-    if (after !== undefined) return after;
-  }
-
-  // Pass 2: an object listed early may have been changed (ACL rewritten,
-  // replaced, re-moded) while later objects were listed. Every snapshot,
-  // including ctime, must still hold once all evidence is in.
-  for (const item of observed) {
-    const after = await unchanged(item);
-    if (after !== undefined) return after;
-  }
-  if (spelling.aliasPath !== undefined) {
-    const link = await readAlias(ctx, gate, spelling.aliasPath);
-    if (typeof link !== "object") return link === "alias_refused" ? "endpoint_replaced" : link;
-    if (link.target !== spelling.aliasTarget) return "endpoint_replaced";
+  for (let pass = 0; pass < 2; pass += 1) {
+    for (const item of observed) {
+      const listed = await listAcl(ctx, gate, lifetime, item);
+      if (listed === "deny_only") sawDeny = true;
+      else if (listed !== "absent") return listed;
+      const after = await unchanged(item);
+      if (after !== undefined) return after;
+    }
+    for (const item of observed) {
+      const after = await unchanged(item);
+      if (after !== undefined) return after;
+    }
+    if (spelling.aliasPath !== undefined) {
+      const link = await readAlias(ctx, gate, spelling.aliasPath);
+      if (typeof link !== "object") return link === "alias_refused" ? "endpoint_replaced" : link;
+      if (link.target !== spelling.aliasTarget) return "endpoint_replaced";
+    }
   }
 
   return {
@@ -759,13 +728,12 @@ function childProtected(parent: ClaudeDarwinLstat, childUid: bigint, trusted: (o
 
 function isLstat(value: unknown): value is ClaudeDarwinLstat {
   if (typeof value !== "object" || value === null) return false;
-  const { dev, ino, uid, mode, ctimeNs } = value as Record<string, unknown>;
-  return typeof dev === "bigint" && typeof ino === "bigint" && typeof uid === "bigint" && typeof mode === "bigint"
-    && typeof ctimeNs === "bigint";
+  const { dev, ino, uid, mode } = value as Record<string, unknown>;
+  return typeof dev === "bigint" && typeof ino === "bigint" && typeof uid === "bigint" && typeof mode === "bigint";
 }
 
-function sameSnapshot(a: ClaudeDarwinLstat, b: ClaudeDarwinLstat): boolean {
-  return a.dev === b.dev && a.ino === b.ino && a.uid === b.uid && a.mode === b.mode && a.ctimeNs === b.ctimeNs;
+function sameObject(a: ClaudeDarwinLstat, b: ClaudeDarwinLstat): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.uid === b.uid && a.mode === b.mode;
 }
 
 function isValidIdentity(value: unknown): value is ClaudeDarwinInboxEndpointIdentity {

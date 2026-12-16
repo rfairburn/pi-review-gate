@@ -3,7 +3,7 @@
  *
  * Portable and synthetic: the Darwin endpoint proof runs for real, but against
  * an injected fake Darwin namespace (fixed `/tmp`/`/var` aliases, owners,
- * modes, ctimes, ACL listings) through the sender's own test seams, and the
+ * modes, ACL listings, and timestamps that differ on every lookup) through the sender's own test seams, and the
  * connection is an in-process fake transport that records the connect path and
  * every written byte. No socket, listing child, Claude CLI, provider account,
  * or credential is used, so nothing here proves real macOS behavior.
@@ -56,6 +56,7 @@ const EXPECTED_WIRE =
 const TYPE = { dir: 0o040000n, link: 0o120000n, sock: 0o140000n, file: 0o100000n } as const;
 type Kind = keyof typeof TYPE;
 let inoSeq = 5000n;
+let clock = 1_700_000_000_000_000_000n;
 
 function perms(mode: bigint): string {
   const m = Number(mode & 0o7777n);
@@ -84,7 +85,9 @@ class World {
       if (path === CLAUDE_DARWIN_ACL_TOOL) this.proofs += 1;
       const stats = this.stats.get(path);
       if (stats === undefined) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-      return stats;
+      // #1174: sustained unrelated activity: no two lookups ever share a timestamp.
+      clock += 1_000_000_007n;
+      return Object.assign({}, stats, { atimeNs: clock, mtimeNs: clock, ctimeNs: clock });
     },
     readlink: async (path) => {
       const target = this.links.get(path);
@@ -110,16 +113,9 @@ class World {
 
   set(path: string, kind: Kind, uid: number, perm: number): ClaudeDarwinLstat {
     inoSeq += 1n;
-    const stats = { dev: 16777220n, ino: inoSeq, uid: BigInt(uid), mode: TYPE[kind] | BigInt(perm), ctimeNs: 1_700_000_000_000_000_000n + inoSeq };
+    const stats = { dev: 16777220n, ino: inoSeq, uid: BigInt(uid), mode: TYPE[kind] | BigInt(perm) };
     this.stats.set(path, stats);
     return stats;
-  }
-
-  /** Re-stamp an object's ctime, as any metadata change (an ACL edit) does. */
-  touch(path: string): void {
-    const stats = this.stats.get(path) as ClaudeDarwinLstat;
-    inoSeq += 1n;
-    this.stats.set(path, { ...stats, ctimeNs: stats.ctimeNs + inoSeq });
   }
 }
 
@@ -250,8 +246,9 @@ test("a fresh Darwin proof mints an opaque capability; each send re-proves befor
   useDarwin(w);
   const capability = await darwinCapability();
   const perProof = w.aclPaths.length;
-  assert.deepEqual(w.aclPaths, ["/", "/tmp", "/private", "/private/tmp", "/private/tmp/claude-2", TMP_CANONICAL],
-    "the mint proof listed the alias, every canonical ancestor, and the socket");
+  const objects = ["/", "/tmp", "/private", "/private/tmp", "/private/tmp/claude-2", TMP_CANONICAL];
+  assert.deepEqual(w.aclPaths, [...objects, ...objects],
+    "the mint proof listed the alias, every canonical ancestor, and the socket, twice");
   assertNoSecrets(capability);
   assert.equal(String(JSON.stringify(capability)), '"[ClaudeInboxSendCapability]"');
 
@@ -264,6 +261,8 @@ test("a fresh Darwin proof mints an opaque capability; each send re-proves befor
   assert.deepEqual(transport.paths, [TMP_CANONICAL], "connects only to the proven canonical spelling, never the alias");
   assert.deepEqual(transport.listingsAtConnect, [perProof * 2], "one complete re-proof ran before the connect");
   assert.equal(w.aclPaths.length, perProof * 3, "and another complete re-proof ran after the connect, before the first byte");
+  assert.equal(transport.sockets[0]!.writes.length, 1, "one write");
+  assert.equal(w.proofs, 3, "#1174: timestamps changing on every lookup cost no extra proof");
   assertNoSecrets(result);
   assert.ok(Object.isFrozen(result));
 });
@@ -347,9 +346,9 @@ test("a capability is usable only on its own platform: Darwin on Linux, Linux on
 
 test("a failed pre-connect re-proof never connects: ACL allow, replacement, removal, alias change, unprotected parent, stale run", { skip: process.platform === "win32" ? "Darwin send requires POSIX process.getuid on the host" : false }, async () => {
   const cases: Array<[string, (w: World, setCurrent: (value: boolean) => void) => void, string]> = [
-    ["allow ACL on the socket", (w) => { w.acl.set(TMP_CANONICAL, ["user:mallory allow delete"]); w.touch(TMP_CANONICAL); }, "endpoint_unprotected"],
-    ["allow ACL on a parent", (w) => { w.acl.set("/private/tmp/claude-2", ["group:staff allow add_file,delete_child"]); w.touch("/private/tmp/claude-2"); }, "endpoint_unprotected"],
-    ["unprovable ACL", (w) => { w.acl.set(TMP_CANONICAL, ["user:mallory deny frobnicate"]); w.touch(TMP_CANONICAL); }, "endpoint_unprotected"],
+    ["allow ACL on the socket", (w) => { w.acl.set(TMP_CANONICAL, ["user:mallory allow delete"]); }, "endpoint_unprotected"],
+    ["allow ACL on a parent", (w) => { w.acl.set("/private/tmp/claude-2", ["group:staff allow add_file,delete_child"]); }, "endpoint_unprotected"],
+    ["unprovable ACL", (w) => { w.acl.set(TMP_CANONICAL, ["user:mallory deny frobnicate"]); }, "endpoint_unprotected"],
     ["socket replaced", (w) => { w.set(TMP_CANONICAL, "sock", UID, 0o600); }, "endpoint_mismatch"],
     ["socket removed", (w) => { w.stats.delete(TMP_CANONICAL); }, "endpoint_unavailable"],
     ["alias retargeted", (w) => { w.links.set("/tmp", "/Users/mallory/tmp"); }, "endpoint_unprotected"],
@@ -374,7 +373,7 @@ test("a failed pre-connect re-proof never connects: ACL allow, replacement, remo
 test("a failed post-connect re-proof writes no byte", { skip: process.platform === "win32" ? "Darwin send requires POSIX process.getuid on the host" : false }, async () => {
   const cases: Array<[string, (w: World, setCurrent: (value: boolean) => void) => void, string]> = [
     ["replaced after connect", (w) => { w.set(TMP_CANONICAL, "sock", UID, 0o600); }, "endpoint_mismatch"],
-    ["allow ACL after connect", (w) => { w.acl.set(TMP_CANONICAL, ["user:mallory allow delete"]); w.touch(TMP_CANONICAL); }, "endpoint_unprotected"],
+    ["allow ACL after connect", (w) => { w.acl.set(TMP_CANONICAL, ["user:mallory allow delete"]); }, "endpoint_unprotected"],
     ["removed after connect", (w) => { w.stats.delete(TMP_CANONICAL); }, "endpoint_unavailable"],
     ["not current after connect", (_w, setCurrent) => setCurrent(false), "not_current"],
   ];
@@ -444,112 +443,52 @@ test("cancellation during a re-proof refuses and aborts the listing child", { sk
   assert.equal(transport.paths.length, 0);
 });
 
-/* #1174: a ctime-only change of a shared ancestor repeats the proof, never the connect or the write. */
-
-const DARWIN_SEND = { skip: process.platform === "win32" ? "Darwin send requires POSIX process.getuid on the host" : false };
 const PHASES = ["before connect", "after connect"] as const;
 
-const settle = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-
-/** Touch the shared temp ancestor during each of the next `count` proofs; `onChurn` runs once each has been discarded. */
-function churn(w: World, count: number, onChurn?: () => void): void {
-  let left = count;
-  w.aclHook = (path) => {
-    if (path === "/private/tmp" && left > 0) {
-      left -= 1;
-      w.touch(path);
-      if (onChurn !== undefined) setImmediate(onChurn);
-    }
-    return undefined;
-  };
-}
-
-/** A capability and transport whose churn starts in `phase`, with the proofs run before it. */
-async function churningSend(phase: typeof PHASES[number], count: number, options: {
-  readonly isCurrent?: () => boolean;
-  readonly onChurn?: (w: World, transport: Transport) => void;
-} = {}): Promise<{ w: World; capability: ClaudeInboxSendCapability; transport: Transport; earlier: number }> {
-  const w = darwinWorld();
-  useDarwin(w);
-  const capability = await darwinCapability(options.isCurrent === undefined ? {} : { isCurrent: options.isCurrent });
-  const start = (): void => churn(w, count, options.onChurn && (() => options.onChurn?.(w, transport)));
-  const transport = installTransport(w, phase === "after connect" ? start : undefined);
-  if (phase === "before connect") start();
-  return { w, capability, transport, earlier: phase === "before connect" ? 1 : 2 };
-}
-
-test("#1174: transient ancestor churn before or after the connect repeats only the proof: one connection, one write", DARWIN_SEND, async () => {
+test("#1174: a change during either check's own proof refuses with no byte, no repeated proof, and no second connection", { skip: process.platform === "win32" ? "Darwin send requires POSIX process.getuid on the host" : false }, async () => {
+  interface Attempt { readonly w: World; readonly transport: Transport; readonly cancel: AbortController; current: boolean; guard: boolean }
+  // Each change lands while the socket is first listed, after every ancestor was listed once.
+  const cases: Array<[string, (attempt: Attempt) => void, string]> = [
+    ["ACL grant on an already-listed ancestor", ({ w }) => { w.acl.set("/private/tmp", ["group:everyone allow delete_child"]); }, "endpoint_unprotected"],
+    ["shared ancestor lost its sticky bit", ({ w }) => { w.set("/private/tmp", "dir", 0, 0o777); }, "endpoint_mismatch"],
+    ["socket replaced under its listing", ({ w }) => { w.set(TMP_CANONICAL, "sock", UID, 0o600); }, "endpoint_unprotected"],
+    ["run no longer current", (attempt) => { attempt.current = false; }, "not_current"],
+    ["host guard no longer clear", (attempt) => { attempt.guard = false; }, "not_current"],
+    ["cancelled", ({ cancel }) => cancel.abort(), "cancelled"],
+    ["budget spent", () => spin(420), "deadline_exceeded"],
+  ];
   for (const phase of PHASES) {
-    const { w, capability, transport } = await churningSend(phase, 3);
-    const result = await within(sendClaudeInboxMessage(capability, MESSAGE), 5000, phase);
-    assert.equal(result.disposition, "sent_unconfirmed", `${phase}: ${JSON.stringify(result)}`);
-    assert.deepEqual(transport.paths, [TMP_CANONICAL], `${phase}: one connection`);
-    assert.equal(transport.sockets[0]!.writes.length, 1, `${phase}: one write`);
-    assert.equal(transport.sockets[0]!.writes[0]!.toString("utf8"), EXPECTED_WIRE, phase);
-    assert.equal(w.proofs, 1 + 2 + 3, `${phase}: the mint proof, one per check, and one per discarded proof`);
-    assert.deepEqual(w.aclPaths.slice(-6), ["/", "/tmp", "/private", "/private/tmp", "/private/tmp/claude-2", TMP_CANONICAL],
-      `${phase}: the accepted proof listed everything again`);
-  }
-});
-
-test("#1174: persistent ancestor churn ends at the send's original deadline or its cancellation with no byte written", DARWIN_SEND, async () => {
-  for (const phase of PHASES) {
-    for (const ending of ["deadline_exceeded", "cancelled"] as const) {
-      const label = `${ending} ${phase}`;
-      const controller = new AbortController();
-      const { w, capability, transport, earlier } = await churningSend(phase, Number.POSITIVE_INFINITY, {
-        // Cancel during the wait after the fourth discarded proof (200 ms).
-        onChurn: (world) => { if (ending === "cancelled" && world.proofs === earlier + 4) setTimeout(() => controller.abort(), 10); },
-      });
-      const started = performance.now();
+    const lost: typeof cases = phase === "after connect"
+      ? [["connection lost", ({ transport }) => { transport.sockets[0]!.destroy(); }, "connect_failed"]]
+      : [];
+    for (const [name, change, reason] of [...cases, ...lost]) {
+      const label = `${name} ${phase}`;
+      const w = darwinWorld();
+      useDarwin(w);
+      const arm = (): void => {
+        w.aclHook = (path) => {
+          if (path !== TMP_CANONICAL) return undefined;
+          w.aclHook = undefined;
+          change(attempt);
+          // A real listing child takes real time, so stream events are delivered meanwhile.
+          return new Promise((resolve) => setImmediate(() => resolve(undefined)));
+        };
+      };
+      const transport = installTransport(w, phase === "after connect" ? arm : undefined);
+      const attempt: Attempt = { w, transport, cancel: new AbortController(), current: true, guard: true };
+      const capability = await darwinCapability({ isCurrent: () => attempt.current });
+      if (phase === "before connect") arm();
       const result = await within(sendClaudeInboxMessage(capability, MESSAGE,
-        ending === "cancelled" ? { signal: controller.signal } : { deadlineMs: 400 }), 3000, label);
-      const elapsed = performance.now() - started;
-      assert.deepEqual(result, { disposition: "refused", reason: ending }, label);
-      if (ending === "deadline_exceeded") assert.ok(elapsed >= 300 && elapsed < 1500, `${label}: the waits count against the one deadline (${elapsed} ms)`);
-      const ran = w.proofs;
-      assert.ok(ran >= earlier + 2 && ran <= earlier + 5, `${label}: backoff bounds the repeats (${ran})`);
+        { deadlineMs: 400, signal: attempt.cancel.signal, preWriteGuard: () => attempt.guard }), 3000, label);
+      assert.deepEqual(result, { disposition: "refused", reason }, label);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.equal(w.aclHook, undefined, `${label}: the change ran`);
+      assert.equal(w.proofs, phase === "before connect" ? 2 : 3, `${label}: the refused proof is not repeated`);
       assert.equal(transport.paths.length, phase === "before connect" ? 0 : 1, `${label}: never a second connection`);
       for (const socket of transport.sockets) {
         assert.equal(socket.writes.length, 0, `${label}: no byte written`);
         assert.equal(socket.destroyedByClient, true, `${label}: the connection was closed`);
       }
-      await settle(250);
-      assert.equal(w.proofs, ran, `${label}: no later proof runs`);
-    }
-  }
-});
-
-test("#1174: a proof repeated after churn still refuses a replacement, a new ACL, lost currency or guard, and a lost connection", DARWIN_SEND, async () => {
-  const flags = { current: true, guard: true };
-  // [change after the discarded proof, refusal, whole proofs run by the churned check]
-  const cases: Array<[string, (w: World) => void, string, number]> = [
-    ["socket replaced", (w) => { w.set(TMP_CANONICAL, "sock", UID, 0o600); }, "endpoint_mismatch", 2],
-    ["socket removed", (w) => { w.stats.delete(TMP_CANONICAL); }, "endpoint_unavailable", 2],
-    ["the ctime change was an ACL grant", (w) => { w.acl.set("/private/tmp", ["group:everyone allow delete_child"]); }, "endpoint_unprotected", 2],
-    ["shared ancestor lost its sticky bit", (w) => { w.set("/private/tmp", "dir", 0, 0o777); }, "endpoint_unprotected", 2],
-    ["run no longer current", () => { flags.current = false; }, "not_current", 1],
-    ["host guard no longer clear", () => { flags.guard = false; }, "not_current", 1],
-  ];
-  for (const phase of PHASES) {
-    const lost: typeof cases = phase === "after connect" ? [["connection lost", () => undefined, "connect_failed", 1]] : [];
-    for (const [name, mutate, reason, checkProofs] of [...cases, ...lost]) {
-      const label = `${name} ${phase}`;
-      flags.current = true;
-      flags.guard = true;
-      const { w, capability, transport, earlier } = await churningSend(phase, 1, {
-        isCurrent: () => flags.current,
-        onChurn: (world, active) => {
-          mutate(world);
-          if (name === "connection lost") active.sockets[0]!.destroy();
-        },
-      });
-      const result = await within(sendClaudeInboxMessage(capability, MESSAGE, { preWriteGuard: () => flags.guard }), 3000, label);
-      assert.deepEqual(result, { disposition: "refused", reason }, label);
-      await settle(60);
-      assert.equal(w.proofs, earlier + checkProofs, `${label}: a terminal refusal is not retried`);
-      assert.equal(transport.paths.length, phase === "before connect" ? 0 : 1, `${label}: never a second connection`);
-      for (const socket of transport.sockets) assert.equal(socket.writes.length, 0, `${label}: no byte written`);
     }
   }
 });

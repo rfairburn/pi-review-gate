@@ -43,10 +43,8 @@
  * every send re-runs that whole proof for the announced spelling, bound to the
  * exact captured dev/ino/uid, within the send's own remaining deadline, both
  * before connecting (to the canonical spelling only) and after connecting,
- * before the first byte. An earlier proof is never reused by a send. Only a
- * proof ended by unrelated ancestor churn is run again, within that same
- * deadline (#1174); the connect and the write still happen at most once. The
- * wire bytes are identical on both platforms.
+ * before the first byte. An earlier proof is never reused by a send, and no
+ * refused proof is repeated. The wire bytes are identical on both platforms.
  *
  * Windows (#911/#912): no socket exists on this side. The one Windows
  * capability is the borrowed form below.
@@ -77,7 +75,6 @@ import { createConnection } from "node:net";
 import { performance } from "node:perf_hooks";
 import { posix as posixPath } from "node:path";
 import type { Duplex } from "node:stream";
-import { setTimeout as delay } from "node:timers/promises";
 import { types as utilTypes } from "node:util";
 
 import {
@@ -86,10 +83,10 @@ import {
   claudeDarwinInboxCanonicalSpelling,
   proveClaudeDarwinInboxEndpoint,
   readClaudeDarwinInboxEndpointProof,
-  readClaudeDarwinInboxRetryPin,
   type ClaudeDarwinInboxEndpointProof,
   type ClaudeDarwinInboxProofOptions,
   type ClaudeDarwinInboxProofRefusal,
+  type ClaudeDarwinInboxProofRequest,
   type ClaudeDarwinInboxProofResult,
 } from "./native-claude-darwin-inbox-endpoint";
 import { CLAUDE_INBOX_MAX_SOCKET_PATH_BYTES } from "./native-claude-inbox-limits";
@@ -554,17 +551,11 @@ export function claudeInboxEndpointRule(): ClaudeInboxEndpointRule | undefined {
 
 /**
  * #682: run the Darwin endpoint proof for one announced socket on this host
- * (see ./native-claude-darwin-inbox-endpoint). One raw, fail-closed proof: the
- * host's binding and the sender both reach it through
- * {@linkcode proveClaudeInboxDarwinEndpointThroughChurn}. Never throws; never
- * retries; logs nothing.
+ * (see ./native-claude-darwin-inbox-endpoint). The host's binding and the
+ * sender both use it. Never throws; never retries; logs nothing.
  */
 export function proveClaudeInboxDarwinEndpoint(
-  request: {
-    readonly socketPath: string;
-    readonly expectedEndpoint?: ClaudeInboxEndpointIdentity;
-    readonly isCurrent: () => boolean;
-  },
+  request: ClaudeDarwinInboxProofRequest,
   options: { readonly deadlineMs?: number; readonly signal?: AbortSignal } = {},
 ): Promise<ClaudeDarwinInboxProofResult> {
   const socketPath = typeof request === "object" && request !== null ? request.socketPath : undefined;
@@ -576,58 +567,6 @@ export function proveClaudeInboxDarwinEndpoint(
     if (result.ok && typeof socketPath === "string") darwinProofSpelling.set(result.proof, socketPath);
     return result;
   });
-}
-
-/** #1174: first and largest wait before re-proving a macOS inbox endpoint after ancestor churn. */
-const DARWIN_REPROOF_MIN_MS = 25;
-const DARWIN_REPROOF_MAX_MS = 1_000;
-
-/**
- * #1174: the Darwin proof, repeated only while it ends on ancestor churn (an
- * `endpoint_replaced` with a {@linkcode readClaudeDarwinInboxRetryPin}):
- * unrelated activity in a shared ancestor such as `/private/tmp` moved that
- * directory's ctime. Each repeat is a complete new proof after a capped
- * backoff, pinned to the caller's expected socket identity or else the first
- * one observed. A `not_current` refusal repeats the same way only while
- * `mayRegainCurrency` holds, whether or not it carries a pin; while
- * `isCurrent` is false such a repeat does no lookup. Every other result
- * is returned at once. There is no attempt limit: `signal`, the request's
- * `isCurrent`, `mayContinue`, and the absolute `expiresAt` (waits included; too
- * little left for a proof is a deadline refusal) end it. It only proves; it
- * never connects or writes. Never throws.
- */
-export async function proveClaudeInboxDarwinEndpointThroughChurn(
-  request: Parameters<typeof proveClaudeInboxDarwinEndpoint>[0],
-  options: {
-    readonly signal: AbortSignal;
-    /** Absolute `performance.now()` expiry; absent, only each single proof is time-bounded. */
-    readonly expiresAt?: number;
-    /** Re-read around each wait; `false` ends the repeats with the churn refusal. */
-    readonly mayContinue?: () => boolean;
-    /** Whether a false `isCurrent` may be temporary; absent, `not_current` is final. Never grants currency. */
-    readonly mayRegainCurrency?: () => boolean;
-  },
-): Promise<ClaudeDarwinInboxProofResult> {
-  const { signal, expiresAt, mayContinue = () => true, mayRegainCurrency = () => false } = options;
-  let { expectedEndpoint } = request;
-  for (let retryMs = DARWIN_REPROOF_MIN_MS; ; retryMs = Math.min(retryMs * 2, DARWIN_REPROOF_MAX_MS)) {
-    let deadlineMs: number | undefined;
-    if (expiresAt !== undefined) {
-      const remaining = Math.floor(expiresAt - performance.now());
-      if (remaining < CLAUDE_DARWIN_PROOF_MIN_DEADLINE_MS) return Object.freeze({ ok: false, reason: "deadline_exceeded" });
-      deadlineMs = Math.min(remaining, CLAUDE_DARWIN_PROOF_MAX_DEADLINE_MS);
-    }
-    const result = await proveClaudeInboxDarwinEndpoint({ ...request, expectedEndpoint }, { deadlineMs, signal });
-    const pin = readClaudeDarwinInboxRetryPin(result);
-    const churned = !result.ok && result.reason === "endpoint_replaced" && pin !== undefined;
-    const paused = !result.ok && result.reason === "not_current" && callCurrent(mayRegainCurrency);
-    if ((!churned && !paused) || !mayContinue()) return result;
-    expectedEndpoint ??= pin;
-    const waitMs = expiresAt === undefined ? retryMs : Math.min(retryMs, Math.max(0, expiresAt - performance.now()));
-    // An aborted wait ends at once; the next proof then refuses as cancelled without any lookup.
-    await delay(waitMs, undefined, { signal, ref: false }).catch(() => undefined);
-    if (!mayContinue()) return result;
-  }
 }
 
 /**
@@ -1040,10 +979,9 @@ function verifyEndpoint(
 
 /**
  * Re-run the whole Darwin proof for the announced spelling, bound to the exact
- * captured dev/ino/uid, inside the attempt's remaining budget, again only after
- * ancestor churn (#1174). Too little budget for a proof is a deadline refusal,
- * never a skipped check. The fresh proof must name the same canonical spelling
- * the capability connects to.
+ * captured dev/ino/uid, inside the attempt's remaining budget. Too little budget
+ * for a proof is a deadline refusal, never a skipped check. The fresh proof must
+ * name the same canonical spelling the capability connects to.
  */
 async function checkDarwinEndpoint(
   state: CapabilityState,
@@ -1051,11 +989,13 @@ async function checkDarwinEndpoint(
   expiresAt: number,
   signal: AbortSignal,
 ): Promise<VerifiedEndpoint> {
+  const remaining = Math.floor(expiresAt - performance.now());
+  if (remaining < CLAUDE_DARWIN_PROOF_MIN_DEADLINE_MS) return "deadline_exceeded";
   let result: ClaudeDarwinInboxProofResult;
   try {
-    result = await proveClaudeInboxDarwinEndpointThroughChurn(
+    result = await proveClaudeInboxDarwinEndpoint(
       { socketPath: state.socketPath, expectedEndpoint: state.endpoint, isCurrent: state.isCurrent },
-      { expiresAt, signal, mayContinue },
+      { deadlineMs: Math.min(remaining, CLAUDE_DARWIN_PROOF_MAX_DEADLINE_MS), signal },
     );
   } catch {
     return "endpoint_unprotected";

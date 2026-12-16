@@ -32,7 +32,6 @@ import {
 } from "../src/session-host/native-claude-inbox-announcement";
 import {
   CLAUDE_INBOX_MAX_SOCKET_PATH_BYTES,
-  proveClaudeInboxDarwinEndpointThroughChurn,
   sendClaudeInboxMessage,
   setClaudeInboxConnectorForTests,
   setClaudeInboxDarwinProofSeamsForTests,
@@ -750,7 +749,8 @@ test("real Claude observer: a foreign late SessionEnd keeps the binding and the 
  * #682: the macOS (Darwin) binding. Portable: the manager's Darwin rule is   *
  * selected through the sender's platform seam and the real Darwin endpoint   *
  * proof runs against an injected fake Darwin namespace (fixed /tmp alias,    *
- * owners, modes, ctimes, ACL listings). Nothing here proves real macOS.      *
+ * owners, modes, ACL listings, and timestamps that differ on every lookup).  *
+ * Nothing here proves real macOS.                                            *
  * ------------------------------------------------------------------------ */
 
 const DARWIN_UID = 501;
@@ -758,12 +758,15 @@ const DARWIN_SOCKET = "/tmp/claude-501/i.sock";
 const DARWIN_CANONICAL = `/private${DARWIN_SOCKET}`;
 const S_TYPE = { dir: 0o040000n, link: 0o120000n, sock: 0o140000n, file: 0o100000n } as const;
 let darwinIno = 70_000n;
+let darwinClock = 1_700_000_000_000_000_000n;
 
 class DarwinWorld {
   readonly stats = new Map<string, ClaudeDarwinLstat>();
   readonly links = new Map<string, string>();
   readonly acl = new Map<string, string[]>();
   readonly listed: string[] = [];
+  /** Whole-proof attempts that reached the filesystem: each looks up the listing tool once, first. */
+  proofs = 0;
   /** When set, each listing waits for this gate before answering. */
   gate?: Promise<void>;
   /** Runs as each listing starts, after the proof already observed the object. */
@@ -773,9 +776,12 @@ class DarwinWorld {
 
   readonly fs: ClaudeDarwinFsProbe = {
     lstat: async (path) => {
+      if (path === "/bin/ls") this.proofs += 1;
       const stats = this.stats.get(path);
       if (stats === undefined) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-      return stats;
+      // #1174: sustained unrelated activity: no two lookups ever share a timestamp.
+      darwinClock += 1_000_000_007n;
+      return Object.assign({}, stats, { atimeNs: darwinClock, mtimeNs: darwinClock, ctimeNs: darwinClock });
     },
     readlink: async (path) => {
       const target = this.links.get(path);
@@ -805,30 +811,9 @@ class DarwinWorld {
     return { status: "exited", exitCode: 0, stdout: Buffer.from(`${lines.join("\n")}\n`, "utf8") };
   };
 
-  /** Re-stamp only an object's ctime, as an unrelated entry created in a directory does. */
-  bump(path: string): void {
-    const stats = this.stats.get(path);
-    assert.ok(stats);
-    this.stats.set(path, { ...stats, ctimeNs: stats.ctimeNs + 1n });
-  }
-
-  /** Bump the shared temp ancestor during each of the next `proofs` proofs; returns the remaining count. */
-  churn(proofs: number): () => number {
-    let left = proofs;
-    this.onList = (path) => {
-      if (path !== "/private/tmp" || left === 0) return;
-      left -= 1;
-      this.bump(path);
-    };
-    return () => left;
-  }
-
-  /** Whole-proof attempts started so far (every proof lists `/` first). */
-  get proofs(): number { return this.listed.filter((path) => path === "/").length; }
-
   set(path: string, kind: keyof typeof S_TYPE, uid: number, perm: number): void {
     darwinIno += 1n;
-    this.stats.set(path, { dev: 16777220n, ino: darwinIno, uid: BigInt(uid), mode: S_TYPE[kind] | BigInt(perm), ctimeNs: 1_700_000_000_000_000_000n + darwinIno });
+    this.stats.set(path, { dev: 16777220n, ino: darwinIno, uid: BigInt(uid), mode: S_TYPE[kind] | BigInt(perm) });
   }
 }
 
@@ -1050,8 +1035,6 @@ test("#682 Darwin: without a prepared managed MCP lane there is no receipt reque
   }
 });
 
-/* #1174: a ctime-only change of a shared ancestor during a proof is transient. */
-
 /** Main's live macOS configuration: the managed lane with conversation continuity and the real observer. */
 const CONTINUITY_DARWIN: Parameters<typeof withHarness>[1] = {
   observer: "real",
@@ -1060,7 +1043,7 @@ const CONTINUITY_DARWIN: Parameters<typeof withHarness>[1] = {
 
 const settle = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-test("#1174 Darwin, real observer: startup and same-ID resume recover from ancestor ctime churn without another hook, and nothing is replayed", posixHost, async () => {
+test("#1174 Darwin, real observer: under sustained timestamp changes startup, resume, and a send each succeed first time; a pending fork refuses a send at once", posixHost, async () => {
   const world = darwinWorld();
   await withDarwinHarness(world, async (harness) => {
     const sockets: RecordingSocket[] = [];
@@ -1076,14 +1059,11 @@ test("#1174 Darwin, real observer: startup and same-ID resume recover from ances
     const current = (): ReturnType<InstanceManager["nativeClaudeInboxSender"]> =>
       harness.manager.nativeManagedClaudeInboxSender(id, SESSION_A);
 
-    let left = world.churn(1);
     deliverRootStart(harness, id, { socketPath: DARWIN_SOCKET, transcriptPath });
-    await until(() => left() === 0, "the startup proof saw churn");
-    assert.equal(current(), undefined, "a churned proof grants nothing");
-    await until(() => current() !== undefined, "startup recovers on its own");
-    const first = current()!;
-    assert.deepEqual(harness.binds, ["started", "bound"]);
-    assert.equal(world.proofs, 2, "one discarded proof, one full re-proof");
+    await allSettled(harness);
+    const first = current();
+    assert.ok(first);
+    assert.equal(world.proofs, 1, "startup binds from its one proof");
 
     // The conversation works, then the same session resumes over the same transcript.
     handlersFor(harness, id).onEvent({
@@ -1091,26 +1071,28 @@ test("#1174 Darwin, real observer: startup and same-ID resume recover from ances
       cwd: realpathSync(harness.workspace), transcript_path: transcriptPath,
     });
     assert.equal(first.isCurrent(), true);
-    // Several churned proofs in a row: no small fixed attempt count strands the row.
-    left = world.churn(5);
     deliverRootStart(harness, id, { socketPath: DARWIN_SOCKET, transcriptPath, source: "resume" });
     assert.equal(first.isCurrent(), false, "the resume replaced the earlier binding");
-    await until(() => current() !== undefined, "the resume recovers on its own");
-    assert.equal(left(), 0);
-    assert.notEqual(current(), first);
+    await allSettled(harness);
+    const second = current();
+    assert.ok(second);
     assert.equal(first.isCurrent(), false);
     assert.deepEqual(harness.binds, ["started", "bound", "started", "bound"]);
-    assert.equal(world.proofs, 2 + 6);
-    assert.equal(sockets.length, 0, "recovery never connects or sends");
+    assert.equal(world.proofs, 2);
+    assert.equal(sockets.length, 0, "binding never connects or sends");
 
-    // A send that meets churn repeats only its proof: one connection, one written message.
-    left = world.churn(2);
-    const before = world.proofs;
-    assert.equal((await sendClaudeInboxMessage(current()!.capability, "wake")).disposition, "sent_unconfirmed");
-    assert.equal(left(), 0);
-    assert.equal(world.proofs, before + 4, "two discarded proofs, then one before and one after the connect");
+    assert.equal((await sendClaudeInboxMessage(second.capability, "wake")).disposition, "sent_unconfirmed");
+    assert.equal(world.proofs, 4, "one proof before and one after the connect");
     assert.equal(sockets.length, 1);
-    assert.equal(Buffer.concat(sockets[0]!.writes).toString("utf8").split("wake").length - 1, 1);
+    assert.equal(sockets[0]!.writes.length, 1);
+
+    deliverRootStart(harness, id, {
+      session: SESSION_B, source: "fork", socketPath: DARWIN_SOCKET, transcriptPath: join(harness.root, "fork.jsonl"),
+    });
+    assert.equal(second.isCurrent(), false, "no authority while the fork is undecided");
+    assert.deepEqual(await sendClaudeInboxMessage(second.capability, "wake"), { disposition: "refused", reason: "not_current" });
+    assert.equal(world.proofs, 4, "a send neither proves nor waits for the fork");
+    assert.equal(sockets.length, 1);
   }, CONTINUITY_DARWIN);
 });
 
@@ -1132,13 +1114,12 @@ test("#1174 Darwin: a healthy bind runs one proof, and a same-ID compaction star
   }, CONTINUITY_DARWIN);
 });
 
-test("#1174 Darwin: a retry re-proves everything and refuses a replaced socket, a new ACL, or a changed namespace for good", posixHost, async () => {
+test("#1174 Darwin: a replaced socket, a new ACL, or a changed namespace during the proof refuses for good", posixHost, async () => {
   const parent = "/private/tmp/claude-501";
   const cases: Array<[string, (world: DarwinWorld) => void]> = [
-    // Same owner and mode: only the pinned dev/ino tells the replacement apart.
     ["socket replaced", (w) => w.set(DARWIN_CANONICAL, "sock", DARWIN_UID, 0o600)],
     ["socket removed", (w) => { w.stats.delete(DARWIN_CANONICAL); }],
-    ["the ctime change was an ACL grant", (w) => { w.acl.set("/private/tmp", ["group:everyone allow delete_child"]); }],
+    ["ACL grant on the shared ancestor", (w) => { w.acl.set("/private/tmp", ["group:everyone allow delete_child"]); }],
     ["ACL grant on the parent", (w) => { w.acl.set(parent, ["user:mallory allow add_file"]); }],
     ["parent owned by another account", (w) => w.set(parent, "dir", 502, 0o700)],
     ["shared ancestor lost its sticky bit", (w) => w.set("/private/tmp", "dir", 0, 0o777)],
@@ -1147,83 +1128,62 @@ test("#1174 Darwin: a retry re-proves everything and refuses a replaced socket, 
     const world = darwinWorld();
     await withDarwinHarness(world, async (harness) => {
       const id = await createClaude(harness);
-      // Churn during the first proof; the real change lands before the second one.
+      // Every ancestor was already listed once when the change lands.
       world.onList = (path) => {
-        if (path !== "/private/tmp") return;
+        if (path !== DARWIN_CANONICAL) return;
         world.onList = undefined;
-        world.bump(path);
-        setImmediate(() => mutate(world));
+        mutate(world);
       };
       deliverRootStart(harness, id, { socketPath: DARWIN_SOCKET });
       await allSettled(harness);
       assert.deepEqual(harness.binds, ["started", "dropped"], label);
       assert.equal(harness.manager.nativeClaudeInboxSender(id), undefined, label);
-      const listed = world.listed.length;
-      await settle(80);
-      assert.equal(world.listed.length, listed, `${label}: a terminal refusal is not retried`);
+      await settle(40);
+      assert.equal(world.proofs, 1, `${label}: a terminal refusal is not retried`);
     }, CONTINUITY_DARWIN);
   }
 });
 
-test("#1174 Darwin: losing the binding cancels its backoff or in-flight re-proof at once, and a successor keeps its own proof", posixHost, async () => {
+test("#1174 Darwin: losing the binding cancels its in-flight proof at once, and a successor keeps its own proof", posixHost, async () => {
   const losses: Array<[string, (harness: Harness, id: string) => void]> = [
     ["conversation changed", (h, id) => { assert.equal(observerFor(h, id).identity(SESSION_B), true); }],
     ["conversation lost", (h, id) => { assert.equal(observerFor(h, id).identity(null), true); }],
     ["child exit", (h) => h.spawned[0]!.emitExit(0)],
     ["disposal", (h) => { void h.manager.dispose(); }],
+    // A newer root start supersedes the pending one; only its own proof binds.
+    ["successor", (h, id) => deliverRootStart(h, id, { socketPath: DARWIN_SOCKET, session: SESSION_B, source: "clear" })],
   ];
-  for (const phase of ["backoff", "listing"] as const) {
-    for (const [label, lose] of losses) {
-      const name = `${label} during ${phase}`;
-      const world = darwinWorld();
-      await withDarwinHarness(world, async (harness) => {
-        const id = await createClaude(harness);
-        world.churn(Number.POSITIVE_INFINITY);
-        deliverRootStart(harness, id, { socketPath: DARWIN_SOCKET });
-        // After the fifth churned proof the next wait is several hundred milliseconds.
-        await until(() => world.proofs === 5 && world.listingSignal?.aborted === true, `${name}: sustained churn backs off`);
-        let release: (() => void) | undefined;
-        if (phase === "listing") {
-          world.gate = new Promise<void>((resolve) => { release = resolve; });
-          await until(() => world.proofs === 6, `${name}: a re-proof is in flight`);
-        }
-        assert.deepEqual(harness.binds, ["started"], `${name}: still retrying`);
-        const proofs = world.proofs;
-        lose(harness, id);
-        await settle(20);
-        assert.equal(world.listingSignal?.aborted, true, `${name}: no listing child outlives the binding`);
-        assert.deepEqual(harness.binds, ["started", "dropped"], `${name}: settles without waiting out the backoff`);
-        release?.();
-        await settle(phase === "backoff" ? 450 : 20);
-        assert.equal(world.proofs, proofs, `${name}: no later proof runs`);
-        assert.equal(harness.manager.nativeClaudeInboxSender(id), undefined, name);
-      });
-    }
+  for (const [label, lose] of losses) {
+    const world = darwinWorld();
+    await withDarwinHarness(world, async (harness) => {
+      const id = await createClaude(harness);
+      let release!: () => void;
+      world.gate = new Promise<void>((resolve) => { release = resolve; });
+      deliverRootStart(harness, id, { socketPath: DARWIN_SOCKET });
+      await until(() => world.listed.length === 1, `${label}: the proof is in flight`);
+      const signal = world.listingSignal;
+      world.gate = undefined;
+      lose(harness, id);
+      await settle(20);
+      assert.equal(signal?.aborted, true, `${label}: no listing child outlives the binding`);
+      await allSettled(harness);
+      release();
+      await settle(40);
+      const successor = label === "successor";
+      assert.deepEqual([...harness.binds].sort(), successor ? ["bound", "dropped", "started", "started"] : ["dropped", "started"], label);
+      assert.equal(world.proofs, successor ? 2 : 1, `${label}: no later proof runs`);
+      assert.equal(harness.manager.nativeClaudeInboxSender(id)?.conversationId, successor ? SESSION_B : undefined, label);
+    });
   }
-
-  // A newer root start supersedes a retrying one; only its own proof binds.
-  const world = darwinWorld();
-  await withDarwinHarness(world, async (harness) => {
-    const id = await createClaude(harness);
-    world.churn(2);
-    deliverRootStart(harness, id, { socketPath: DARWIN_SOCKET });
-    await until(() => world.proofs === 2 && world.listingSignal?.aborted === true, "the first binding backs off");
-    deliverRootStart(harness, id, { socketPath: DARWIN_SOCKET, session: SESSION_B, source: "clear" });
-    await allSettled(harness);
-    assert.deepEqual([...harness.binds].sort(), ["bound", "dropped", "started", "started"]);
-    assert.equal(harness.manager.nativeClaudeInboxSender(id)?.conversationId, SESSION_B);
-    assert.equal(world.proofs, 3);
-  });
 });
 
 /**
  * A continuity row whose announced Darwin binding is still unproved when a fork of its
- * conversation arrives: in the wait after a churned proof, inside a re-proof, or inside
- * the first listing of the very first proof, with no earlier churn.
+ * conversation arrives, while that proof makes its first or its last listing.
  * `rejectFork` moves only the monotonic clock past the fork's own handoff window.
  */
 async function withForkDuringProof(
-  phase: "backoff" | "listing" | "first listing",
+  phase: "first" | "last",
   body: (held: { harness: Harness; world: DarwinWorld; id: string; transcriptPath: string; forkToken: string; rejectFork: () => void }) => Promise<void>,
 ): Promise<void> {
   const world = darwinWorld();
@@ -1235,27 +1195,20 @@ async function withForkDuringProof(
       const id = await createClaude(harness);
       const transcriptPath = join(harness.root, `${SESSION_A}.jsonl`);
       writeFileSync(transcriptPath, "");
-      let release: (() => void) | undefined;
-      const hold = (): void => { world.gate = new Promise<void>((resolve) => { release = resolve; }); };
-      if (phase === "first listing") hold();
-      else world.churn(3);
+      let release!: () => void;
+      const heldAt = phase === "first" ? 1 : 12; // Six objects, each listed twice.
+      world.onList = () => {
+        if (world.listed.length === heldAt) world.gate = new Promise<void>((resolve) => { release = resolve; });
+      };
       deliverRootStart(harness, id, { socketPath: DARWIN_SOCKET, transcriptPath });
-      if (phase === "first listing") {
-        await until(() => world.proofs === 1, "the first proof is in its first listing");
-      } else {
-        // The wait after the third churned proof is 100 ms.
-        await until(() => world.proofs === 3 && world.listingSignal?.aborted === true, "the binding backs off");
-      }
-      if (phase === "listing") {
-        hold();
-        await until(() => world.proofs === 4, "a re-proof is in flight");
-      }
+      await until(() => world.gate !== undefined, `the proof is in its ${phase} listing`);
       const forkToken = `fork-${randomBytes(24).toString("hex")}`;
       deliverRootStart({ ...harness, token: forkToken }, id, {
         session: SESSION_B, source: "fork", socketPath: DARWIN_SOCKET, transcriptPath: join(harness.root, `${SESSION_B}.jsonl`),
       });
-      release?.();
+      release();
       world.gate = undefined;
+      world.onList = undefined;
       await body({ harness, world, id, transcriptPath, forkToken, rejectFork: () => { skew += 5_000; } });
     }, CONTINUITY_DARWIN);
   } finally {
@@ -1263,11 +1216,11 @@ async function withForkDuringProof(
   }
 }
 
-for (const phase of ["backoff", "listing", "first listing"] as const) {
-  test(`#1174 Darwin, real observer: a fork rejected during a pending ${phase} only pauses the binding, which then needs a full proof of the same socket`, posixHost, async () => {
+for (const phase of ["first", "last"] as const) {
+  test(`#1174 Darwin, real observer: a fork rejected during the ${phase} listing only pauses the binding, which then needs a full proof of the same socket`, posixHost, async () => {
     for (const replaced of [false, true]) {
       await withForkDuringProof(phase, async ({ harness, world, id, rejectFork }) => {
-        const proofs = world.proofs;
+        const { proofs, listed: { length: listed } } = world;
         await settle(150);
         assert.deepEqual(harness.binds, ["started"], "the undecided fork does not end the binding");
         assert.equal(world.proofs, proofs, "no proof runs while the fork is undecided");
@@ -1275,8 +1228,9 @@ for (const phase of ["backoff", "listing", "first listing"] as const) {
         if (replaced) world.set(DARWIN_CANONICAL, "sock", DARWIN_UID, 0o600);
         rejectFork();
         await allSettled(harness);
+        assert.equal(world.proofs, proofs + 1, "one fresh proof decides");
         // A replaced socket already fails the pinned identity, before any listing.
-        assert.equal(world.proofs, proofs + (replaced ? 0 : 1), "one complete fresh proof decides");
+        assert.equal(world.listed.length, listed + (replaced ? 0 : 12));
         assert.deepEqual(harness.binds, ["started", replaced ? "dropped" : "bound"]);
         assert.equal(harness.manager.nativeManagedClaudeInboxSender(id, SESSION_A)?.conversationId, replaced ? undefined : SESSION_A);
       });
@@ -1284,29 +1238,8 @@ for (const phase of ["backoff", "listing", "first listing"] as const) {
   });
 }
 
-test("#1174 Darwin: a proof that lost currency is final unless the caller says it may return, even with the socket pinned", posixHost, async () => {
-  for (const mayRegainCurrency of [undefined, () => false, () => true]) {
-    const world = darwinWorld();
-    await withDarwinHarness(world, async () => {
-      let current = true;
-      world.onList = () => {
-        world.onList = undefined;
-        current = false;
-        setImmediate(() => { current = true; });
-      };
-      const result = await proveClaudeInboxDarwinEndpointThroughChurn(
-        { socketPath: DARWIN_SOCKET, isCurrent: () => current },
-        { signal: new AbortController().signal, mayRegainCurrency },
-      );
-      const repeats = mayRegainCurrency?.() === true;
-      assert.equal(result.ok ? "proved" : result.reason, repeats ? "proved" : "not_current");
-      assert.equal(world.proofs, repeats ? 2 : 1);
-    });
-  }
-});
-
 test("#1174 Darwin, real observer: a fork promoted during the pause binds only its own credentials", posixHost, async () => {
-  await withForkDuringProof("backoff", async ({ harness, id, transcriptPath, forkToken }) => {
+  await withForkDuringProof("first", async ({ harness, id, transcriptPath, forkToken }) => {
     const sockets: RecordingSocket[] = [];
     setClaudeInboxConnectorForTests(() => {
       const socket = new RecordingSocket();
@@ -1349,7 +1282,7 @@ test("#1174 Darwin, real observer: a binding ended while a fork pauses it never 
     ["disposal", (h) => { void h.manager.dispose(); }],
   ];
   for (const [label, lose] of losses) {
-    await withForkDuringProof("backoff", async ({ harness, world, id, transcriptPath, rejectFork }) => {
+    await withForkDuringProof("first", async ({ harness, world, id, transcriptPath, rejectFork }) => {
       await settle(150);
       assert.deepEqual(harness.binds, ["started"], label);
       const proofs = world.proofs;

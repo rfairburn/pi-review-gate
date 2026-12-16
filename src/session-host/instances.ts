@@ -158,7 +158,7 @@ import {
 	createClaudeInboxSendCapability,
 	createClaudeWindowsBorrowedInboxSendCapability,
 	isClaudeInboxSupportedCliVersion,
-	proveClaudeInboxDarwinEndpointThroughChurn,
+	proveClaudeInboxDarwinEndpoint,
 	sendClaudeInboxMessage,
 	type ClaudeInboxEndpointIdentity,
 	type ClaudeInboxSendCapability,
@@ -3259,7 +3259,7 @@ interface OwnedNativeClaudeInboxBinding {
 	sender?: NativeClaudeInboxSender;
 	/** True once dropped; never false again. */
 	dropped: boolean;
-	/** #1174: aborted when dropped, ending a macOS proof or its backoff at once. */
+	/** #1174: aborted when dropped, ending a macOS proof or its fork pause at once. */
 	cancel?: AbortController;
 }
 
@@ -11977,13 +11977,10 @@ async #ensureNativeReviewDirectoryAsync(
 	 * that still-fresh proof, keeping the announced and canonical spellings and
 	 * the proven dev/ino/uid for the sender's own re-proof around every connect.
 	 * Any refusal, expiry, or lost fence drops the attempt, with one exception
-	 * (#1174): unrelated activity in a shared ancestor such as `/private/tmp` only
-	 * moves that directory's ctime, so that refusal runs a complete new proof
-	 * ({@linkcode proveClaudeInboxDarwinEndpointThroughChurn}). It has no attempt
-	 * limit, since ordinary later hooks never start another bind, and it ends with
-	 * this binding. A fork still being decided pauses it the same way: a rejected
-	 * one leaves this binding to a fresh proof, a promoted one drops it. Nothing is
-	 * sent or logged, and a successor binding is never touched.
+	 * (#1174): a fork still being decided only pauses it, granting nothing. A
+	 * rejected fork leaves this binding to one complete fresh proof, pinned to the
+	 * first socket that was validated; a promoted one drops it. Nothing is sent or
+	 * logged, and a successor binding is never touched.
 	 */
 	async #bindDarwinClaudeInbox(
 		record: ManagedInstance,
@@ -11996,12 +11993,19 @@ async #ensureNativeReviewDirectoryAsync(
 		const socketPath = readClaudeInboxAnnouncement(candidate)?.socketPath;
 		const cancel = new AbortController();
 		binding.cancel = cancel;
-		const proved = socketPath === undefined
-			? undefined
-			: await proveClaudeInboxDarwinEndpointThroughChurn({ socketPath, isCurrent }, {
-				signal: cancel.signal,
-				mayRegainCurrency: () => this.#claudeInboxBindingOwned(record, run, inbox, binding),
-			}).catch(() => undefined);
+		const owned = (): boolean => this.#claudeInboxBindingOwned(record, run, inbox, binding);
+		let expectedEndpoint: ClaudeInboxEndpointIdentity | undefined;
+		let proved: Awaited<ReturnType<typeof proveClaudeInboxDarwinEndpoint>> | undefined;
+		while (socketPath !== undefined) {
+			proved = await proveClaudeInboxDarwinEndpoint({
+				socketPath, expectedEndpoint, isCurrent, onSocket: (socket) => { expectedEndpoint ??= socket; },
+			}, { signal: cancel.signal }).catch(() => undefined);
+			if (proved === undefined || proved.ok || proved.reason !== "not_current" || !owned()) break;
+			// Still owned but not current: only an undecided fork, which ends by itself.
+			while (owned() && !isCurrent()) {
+				await delay(25, undefined, { signal: cancel.signal, ref: false }).catch(() => undefined);
+			}
+		}
 		const version = inbox.version;
 		const announced = readClaudeInboxAnnouncement(candidate);
 		const created = proved === undefined || !proved.ok || version === undefined || !isCurrent()

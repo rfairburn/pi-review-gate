@@ -12,9 +12,8 @@
  * here: this module never runs Python, a shell, a PATH search, an installer, a
  * compiler, or a dependency, and it never adds an environment marker.
  *
- * What ONE proof attempt ({@linkcode probeDarwinClaudeVersion}) does, and
- * nothing else, for ONE already-resolved, trusted, direct native Claude
- * executable (never a shim, wrapper, or link):
+ * What it does, and nothing else, for ONE already-resolved, trusted, direct
+ * native Claude executable (never a shim, wrapper, or link):
  *
  * 1. Refuse anything uncertain before spawning: a non-Darwin host; a runtime
  *    whose spawn path is not known to avoid the ENOEXEC `/bin/sh` retry (see
@@ -22,9 +21,7 @@
  *    non-normalized, or over-long path; any ancestor that is a symlink, not a
  *    directory, owned by someone other than root or the current effective
  *    user, world-writable (unless root-owned and sticky), or whose
- *    macOS extended ACL grants more than read/traverse to others (each verdict
- *    bound to identical before/after observations, change time included); a
- *    target that
+ *    macOS extended ACL grants more than read/traverse to others; a target that
  *    is not a regular file, is owned by anyone else, is world-writable,
  *    is setuid/setgid, is not executable by its owning class, or whose
  *    no-follow descriptor identity differs from its path identity or from the
@@ -32,8 +29,9 @@
  *    conservatively recognized as a 64-bit Mach-O executable (thin, or a fat
  *    container whose recognized slices are themselves validated Mach-O
  *    executables). Scripts, Java class files sharing the fat magic, and other
- *    lookalikes are refused.
- * 2. Run it at most once per attempt as `<file> --version` by direct absolute spawn with
+ *    lookalikes are refused. The target's whole content is digested through
+ *    that descriptor, and the chain is observed again after the ACL listings.
+ * 2. Run it exactly once as `<file> --version` by direct absolute spawn with
  *    `shell: false`, stdin ignored, its own new session/process group
  *    (`detached`), a hard wall-clock bound, and a hard combined stdout+stderr
  *    byte cap (the Linux probe's bounds).
@@ -45,29 +43,30 @@
  *    bounded, for the leader to be reaped and the group to be observed empty;
  *    when that cannot be confirmed (including a member that outlives a clean
  *    leader exit) the outcome is `cleanup-unconfirmed`, never evidence.
- * 4. Re-observe every ancestor (identity, mode, owner, and change time) and the
- *    target (also size and modification time) within the final bound after the
- *    run; any change is `target-changed`, a late observation is `timeout`.
+ * 4. After the run, before its output is trusted, prove the state again
+ *    directly: observe every ancestor and the target (device, inode, type,
+ *    owner, and mode; also the target's size), list every ACL again, re-read the
+ *    whole target through a new no-follow descriptor, and observe the chain once
+ *    more. Any difference, a same-size rewrite included, any ACL that now grants
+ *    more or cannot be proven, and any late answer is refused.
  * 5. Parse only stdout and only the exact official form
  *    `<major>.<minor>.<patch> (Claude Code)` (the Linux grammar), and yield
  *    evidence only for a stable version at or above `CLAUDE_INBOX_MIN_CLI_VERSION`.
  *
- * Elapsed time: the checks, ACL listings, and run share one monotonic deadline
- * of {@linkcode DARWIN_CLAUDE_VERSION_PROBE_TIMEOUT_MS}; forced-termination
- * reap confirmation (of the version child's group or an ACL listing child) and
- * the post-run re-observation must finish by that deadline plus
+ * Elapsed time: the checks, all ACL listings (those after the run included),
+ * and the run share one monotonic deadline of
+ * {@linkcode DARWIN_CLAUDE_VERSION_PROBE_TIMEOUT_MS}; forced-termination reap confirmation (of the version child's group or an ACL listing child) and
+ * the final content check and observation must finish by that deadline plus
  * {@linkcode DARWIN_CLAUDE_VERSION_PROBE_CLEANUP_MS}, an absolute bound that a
  * late settlement never extends. The waits are bounded subject to event-loop
  * progress and the native `spawn()` call itself returning; nothing in this
  * module performs a synchronous lookup (the ACL parser's account-name lookup is
  * disabled, see {@linkcode createDarwinAclProof}).
  *
- * Change-time binding refuses conservatively: unrelated entry churn in an
- * ancestor (for example a file created in the home directory during the probe)
- * changes that directory's ctime and yields `target-changed`. A single proof
- * never tolerates it. Only the launcher adapter recovers (#1174), by discarding
- * the whole attempt and proving everything again; see
- * {@linkcode probeWithChurnRecovery}.
+ * Filesystem timestamps are never consulted (#1174): ordinary activity changes
+ * them (a file created in the home directory, a metadata update of the
+ * executable), so they decide nothing. What they stood in for, an ACL grant or a
+ * content rewrite, is checked directly, before and after the run.
  *
  * Neither stream's contents, a path, an errno, or a mode ever appears in an
  * outcome: it is one validated version string or one fixed refusal code. The
@@ -84,9 +83,12 @@
  *   only approximates from version facts;
  * - code-signature validity is not checked (no `codesign`/Security call), and
  *   check-to-exec races are detected only when the replacement is still in
- *   place after the run (Darwin has no `fexecve`).
+ *   place after the run (Darwin has no `fexecve`). Likewise an ACL grant,
+ *   rewrite, or metadata change made and undone entirely between two of the
+ *   observations above is not seen.
  */
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { release } from "node:os";
@@ -113,7 +115,7 @@ export const DARWIN_CLAUDE_VERSION_PROBE_MAX_OUTPUT_BYTES = CLAUDE_VERSION_PROBE
 
 /**
  * Additional bound, after the run settles, for confirming the owned process
- * group is gone and re-observing the target.
+ * group is gone and for the final content check and observation.
  */
 export const DARWIN_CLAUDE_VERSION_PROBE_CLEANUP_MS = 1_000;
 
@@ -178,14 +180,8 @@ const STICKY = 0o1000;
 
 const CLEANUP_POLL_MS = 20;
 
-/**
- * #1174: launcher-adapter recovery from ancestor change-time churn. The attempt
- * cap also caps `--version` runs (at most one per attempt) and holds even when
- * the clock does not advance; the whole-check deadline usually ends it sooner.
- */
-const CHURN_MAX_ATTEMPTS = 8;
-const CHURN_BACKOFF_BASE_MS = 100;
-const CHURN_BACKOFF_MAX_MS = 500;
+/** Largest single read, and the only buffer, of one whole-target digest. */
+const DIGEST_CHUNK_BYTES = 1024 * 1024;
 
 /** Closed refusal vocabulary. Never carries a path, errno, mode, or output. */
 export type DarwinClaudeVersionRefusal =
@@ -233,7 +229,7 @@ export interface DarwinExecutableIdentity {
   readonly ino: bigint;
 }
 
-/** Normalized no-follow observation of one filesystem object. */
+/** Normalized no-follow observation of one filesystem object; deliberately without timestamps. */
 export interface DarwinFileFacts {
   readonly dev: bigint;
   readonly ino: bigint;
@@ -241,8 +237,6 @@ export interface DarwinFileFacts {
   readonly mode: number;
   readonly uid: number;
   readonly size: bigint;
-  readonly mtimeNs: bigint;
-  readonly ctimeNs: bigint;
 }
 
 /** One descriptor opened with `O_NOFOLLOW`. */
@@ -252,8 +246,10 @@ export interface DarwinFileHandle {
    * Read up to `length` bytes at `position`; a short result means end of file.
    * `checkDeadline`, when given, runs (and may throw) before every underlying
    * read, including short-read retries, so abandoned work issues no more I/O.
+   * `reuse`, when given, holds at least `length` bytes and may back the result,
+   * so a long sequence of reads needs no further memory.
    */
-  read(position: number, length: number, checkDeadline?: () => void): Promise<Uint8Array>;
+  read(position: number, length: number, checkDeadline?: () => void, reuse?: Uint8Array): Promise<Uint8Array>;
   close(): Promise<void>;
 }
 
@@ -305,8 +301,6 @@ export interface DarwinClaudeVersionProbeDeps {
   readonly kill?: (pid: number, signal: NodeJS.Signals | 0) => void;
   /** Monotonic milliseconds. */
   readonly now?: () => number;
-  /** Delay between the launcher adapter's recovery attempts; a single proof never waits. */
-  readonly wait?: (ms: number) => Promise<void>;
   readonly timeoutMs?: number;
   readonly cleanupMs?: number;
   readonly maxOutputBytes?: number;
@@ -528,17 +522,9 @@ function sameObject(a: DarwinFileFacts, b: DarwinFileFacts): boolean {
   return a.dev === b.dev && a.ino === b.ino && a.mode === b.mode && a.uid === b.uid;
 }
 
-/**
- * Same object with the same trust-relevant state. A mode, owner, or ACL change
- * updates `st_ctime`, so an ACL verdict taken between two observations that
- * agree here describes both of them.
- */
-function sameTrust(a: DarwinFileFacts, b: DarwinFileFacts): boolean {
-  return sameObject(a, b) && a.ctimeNs === b.ctimeNs;
-}
-
-function sameContent(a: DarwinFileFacts, b: DarwinFileFacts): boolean {
-  return sameTrust(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs;
+/** Same object and size; whether the bytes match is {@linkcode inspectTarget}'s digest. */
+function sameFile(a: DarwinFileFacts, b: DarwinFileFacts): boolean {
+  return sameObject(a, b) && a.size === b.size;
 }
 
 function trustedAncestor(facts: DarwinFileFacts, owners: ReadonlySet<number>): boolean {
@@ -556,7 +542,7 @@ function trustedTarget(facts: DarwinFileFacts, owners: ReadonlySet<number>, euid
   return (facts.mode & executeBit) !== 0;
 }
 
-/** Everything the post-run re-observation compares against. */
+/** One observation of the whole chain, compared with every later one. */
 interface TrustSnapshot {
   readonly ancestors: ReadonlyArray<{ readonly path: string; readonly facts: DarwinFileFacts }>;
   readonly target: DarwinFileFacts;
@@ -590,24 +576,82 @@ async function observeChain(
 function unchanged(before: TrustSnapshot, after: TrustSnapshot | null): boolean {
   if (after === null || after.ancestors.length !== before.ancestors.length) return false;
   for (let index = 0; index < before.ancestors.length; index += 1) {
-    if (!sameTrust(before.ancestors[index]!.facts, after.ancestors[index]!.facts)) return false;
+    if (!sameObject(before.ancestors[index]!.facts, after.ancestors[index]!.facts)) return false;
   }
-  return sameContent(before.target, after.target);
+  return sameFile(before.target, after.target);
 }
 
 /**
- * Every ancestor is still the same directory (device, inode, mode, owner) and
- * the target is wholly unchanged (change time, size, and modification time
- * included); only ancestor change times may differ. For observations that are
- * not {@linkcode unchanged}, this positively identifies ancestor-only churn. It
- * never validates evidence: an ACL grant looks the same, so the caller must
- * prove everything again.
+ * SHA-256 of exactly `size` bytes, read in order through one reused buffer.
+ * `checkDeadline` runs before every read; a short read means the file shrank.
  */
-function sameBinding(before: TrustSnapshot, after: TrustSnapshot | null): boolean {
-  return after !== null
-    && after.ancestors.length === before.ancestors.length
-    && before.ancestors.every(({ facts }, index) => sameObject(facts, after.ancestors[index]!.facts))
-    && sameContent(before.target, after.target);
+async function digestContent(handle: DarwinFileHandle, size: bigint, checkDeadline: () => void): Promise<string> {
+  if (size > BigInt(Number.MAX_SAFE_INTEGER)) refuse("untrusted-target");
+  const total = Number(size);
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(Math.min(total, DIGEST_CHUNK_BYTES));
+  for (let position = 0; position < total;) {
+    checkDeadline();
+    const length = Math.min(total - position, DIGEST_CHUNK_BYTES);
+    const bytes = await handle.read(position, length, checkDeadline, buffer);
+    if (bytes.byteLength !== length) refuse("target-changed");
+    hash.update(bytes);
+    position += length;
+  }
+  return hash.digest("hex");
+}
+
+/**
+ * Open the target without following links, require it to be the `expected`
+ * object, digest its whole content, and recognize its format. The header is read
+ * after the digest so that a later equal digest vouches for it too. Rejects only
+ * with a {@linkcode Refusal}, and always releases the descriptor, even when the
+ * caller has stopped waiting.
+ */
+async function inspectTarget(
+  fs: DarwinProbeFileSystem,
+  file: string,
+  expected: DarwinFileFacts,
+  checkDeadline: () => void,
+): Promise<string> {
+  checkDeadline();
+  let handle: DarwinFileHandle;
+  try {
+    handle = await fs.openNoFollow(file);
+  } catch {
+    refuse("untrusted-target");
+  }
+  try {
+    checkDeadline();
+    let opened: DarwinFileFacts;
+    try { opened = await handle.stat(); } catch { refuse("untrusted-target"); }
+    checkDeadline();
+    if (!sameFile(opened, expected)) refuse("target-identity-mismatch");
+    let digest: string;
+    try {
+      digest = await digestContent(handle, opened.size, checkDeadline);
+    } catch (error) {
+      if (error instanceof Refusal) throw error;
+      refuse("untrusted-target");
+    }
+    checkDeadline();
+    let format: Awaited<ReturnType<typeof classifyDarwinNativeExecutable>>;
+    try {
+      format = await classifyDarwinNativeExecutable((position, length) => {
+        checkDeadline();
+        return handle.read(position, length, checkDeadline);
+      }, opened.size);
+    } catch (error) {
+      // A deadline refusal stops the header reads; it is not a format verdict.
+      if (error instanceof Refusal) throw error;
+      format = null;
+    }
+    checkDeadline();
+    if (format === null) refuse("non-native-executable");
+    return digest;
+  } finally {
+    try { await handle.close(); } catch { /* descriptor already released */ }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -620,8 +664,6 @@ function factsOf(stats: import("node:fs").BigIntStats): DarwinFileFacts {
     mode: Number(stats.mode),
     uid: Number(stats.uid),
     size: stats.size,
-    mtimeNs: stats.mtimeNs,
-    ctimeNs: stats.ctimeNs,
   };
 }
 
@@ -632,8 +674,8 @@ const productionFileSystem: DarwinProbeFileSystem = {
     const handle = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0));
     return {
       stat: async () => factsOf(await handle.stat({ bigint: true })),
-      read: async (position, length, checkDeadline) => {
-        const buffer = Buffer.alloc(length);
+      read: async (position, length, checkDeadline, reuse) => {
+        const buffer = reuse ?? Buffer.alloc(length);
         let filled = 0;
         while (filled < length) {
           checkDeadline?.();
@@ -947,46 +989,7 @@ export async function probeDarwinClaudeVersion(request: DarwinClaudeVersionProbe
   }
 }
 
-/** State the attempts of one recovering check share. */
-interface ChurnRecovery {
-  /** Absolute whole-check deadline; no attempt or wait ever moves it. */
-  readonly deadline: number;
-  /** First trusted observation: later attempts must match its {@linkcode sameBinding}. */
-  original?: TrustSnapshot;
-  /** The latest attempt was invalidated by ancestor change time and nothing else. */
-  churned: boolean;
-}
-
-/**
- * #1174: repeat the whole proof while, and only while, an attempt was
- * invalidated solely by ancestor change times (see {@linkcode sameBinding}),
- * either before its spawn or after a clean, cleanup-confirmed run that printed
- * a supported version. Each attempt redoes every check, ACL listing, and the
- * run itself; no observation, verdict, or output is carried over as evidence.
- * Every other refusal is final. All attempts and capped waits share `deadline`,
- * and a wait that would not end before it is not started. May reject only if
- * an injected seam does.
- */
-async function probeWithChurnRecovery(request: DarwinClaudeVersionProbeRequest, deadline: number): Promise<DarwinClaudeVersionOutcome> {
-  const now = request.deps?.now ?? (() => performance.now());
-  const wait = request.deps?.wait ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); }));
-  const recovery: ChurnRecovery = { deadline, churned: false };
-  for (let attempt = 1; ; attempt += 1) {
-    recovery.churned = false;
-    let outcome: DarwinClaudeVersionOutcome;
-    try {
-      outcome = await probe(request, recovery);
-    } catch (error) {
-      return refused(error instanceof Refusal ? error.reason : "spawn-failed");
-    }
-    if (!recovery.churned || attempt >= CHURN_MAX_ATTEMPTS) return outcome;
-    const delay = Math.min(CHURN_BACKOFF_BASE_MS * 2 ** (attempt - 1), CHURN_BACKOFF_MAX_MS);
-    if (now() + delay >= deadline) return outcome;
-    await wait(delay);
-  }
-}
-
-async function probe(request: DarwinClaudeVersionProbeRequest, recovery?: ChurnRecovery): Promise<DarwinClaudeVersionOutcome> {
+async function probe(request: DarwinClaudeVersionProbeRequest): Promise<DarwinClaudeVersionOutcome> {
   if (request === null || typeof request !== "object") return refused("invalid-request");
   const deps = request.deps ?? {};
   const runtime = deps.runtime ?? { platform: process.platform, uvVersion: process.versions.uv, osRelease: release() };
@@ -1011,7 +1014,7 @@ async function probe(request: DarwinClaudeVersionProbeRequest, recovery?: ChurnR
   const euid = (deps.effectiveUid ?? productionEffectiveUid)();
   if (!Number.isInteger(euid) || euid < 0) return refused("untrusted-target");
   const owners: ReadonlySet<number> = new Set([0, euid]);
-  const deadline = recovery?.deadline ?? now() + timeoutMs;
+  const deadline = now() + timeoutMs;
 
   // Pre-spawn checks race the same whole-probe deadline: a hung filesystem
   // call can never hold the caller, and an abandoned check never spawns.
@@ -1019,7 +1022,7 @@ async function probe(request: DarwinClaudeVersionProbeRequest, recovery?: ChurnR
   const pastDeadline = (): void => {
     if (abandoned || now() >= deadline) refuse("timeout");
   };
-  const checks = (async (): Promise<TrustSnapshot> => {
+  const checks = (async (): Promise<{ before: TrustSnapshot; digest: string }> => {
     const before = await observeChain(fs, ancestors, file, pastDeadline);
     pastDeadline();
     if (before === null) refuse("untrusted-path");
@@ -1028,49 +1031,16 @@ async function probe(request: DarwinClaudeVersionProbeRequest, recovery?: ChurnR
     }
     if (!trustedTarget(before.target, owners, euid)) refuse("untrusted-target");
     if (before.target.dev !== identity.dev || before.target.ino !== identity.ino) refuse("target-identity-mismatch");
-    // A recovery attempt is bound to what the first one observed: a directory or
-    // executable replaced or altered since, waits included, is never adopted.
-    if (recovery?.original !== undefined && !sameBinding(recovery.original, before)) refuse("target-changed");
-
-    let handle: DarwinFileHandle;
-    try {
-      handle = await fs.openNoFollow(file);
-    } catch {
-      refuse("untrusted-target");
-    }
-    try {
-      pastDeadline();
-      let opened: DarwinFileFacts;
-      try { opened = await handle.stat(); } catch { refuse("untrusted-target"); }
-      pastDeadline();
-      if (!sameContent(opened, before.target)) refuse("target-identity-mismatch");
-      let format: Awaited<ReturnType<typeof classifyDarwinNativeExecutable>>;
-      try {
-        format = await classifyDarwinNativeExecutable((position, length) => {
-          pastDeadline();
-          return handle.read(position, length, pastDeadline);
-        }, opened.size);
-      } catch (error) {
-        // A deadline refusal stops the header reads; it is not a format verdict.
-        if (error instanceof Refusal) throw error;
-        format = null;
-      }
-      pastDeadline();
-      if (format === null) refuse("non-native-executable");
-    } finally {
-      try { await handle.close(); } catch { /* descriptor already released */ }
-    }
-
-    return before;
+    return { before, digest: await inspectTarget(fs, file, before.target, pastDeadline) };
   })();
-  const before = await withinDeadline(checks, deadline, now, () => { abandoned = true; });
-  if (recovery !== undefined) recovery.original ??= before;
+  const { before, digest } = await withinDeadline(checks, deadline, now, () => { abandoned = true; });
 
-  // macOS extended ACLs can grant replacement independently of mode bits. Each
-  // verdict is fenced by the observation before it and the identical (ctime
-  // included) re-observation after it. The production proof owns its listing
-  // deadline and its own forced-cleanup window, so the outer timer never hides
-  // a `cleanup-unconfirmed`; an injected proof is raced against the deadline.
+  // macOS extended ACLs can grant replacement independently of mode bits, and
+  // only a listing shows them: every one is listed before the spawn and again
+  // after the run, each time between two chain observations that bind the listed
+  // paths to the same objects. The production proof owns its listing deadline and
+  // its own forced-cleanup window, so the outer timer never hides a
+  // `cleanup-unconfirmed`; an injected proof is raced against the deadline.
   const verifyAcl = async (path: string, refusal: "untrusted-path" | "untrusted-target"): Promise<void> => {
     pastDeadline();
     const verdict: DarwinAclResult = deps.acl === undefined
@@ -1080,16 +1050,18 @@ async function probe(request: DarwinClaudeVersionProbeRequest, recovery?: ChurnR
     pastDeadline();
     if (verdict !== "no-acl" && verdict !== "owner-only") refuse(refusal);
   };
-  for (const { path } of before.ancestors) await verifyAcl(path, "untrusted-path");
-  await verifyAcl(file, "untrusted-target");
-
+  const verifyAcls = async (): Promise<void> => {
+    for (const path of ancestors) await verifyAcl(path, "untrusted-path");
+    await verifyAcl(file, "untrusted-target");
+  };
+  const verifyUnchanged = async (): Promise<void> => {
+    const observed = await withinDeadline(observeChain(fs, ancestors, file, pastDeadline), deadline, now, () => { abandoned = true; });
+    pastDeadline();
+    if (!unchanged(before, observed)) refuse("target-changed");
+  };
+  await verifyAcls();
   // Re-observe immediately before the spawn.
-  const rechecked = await withinDeadline(observeChain(fs, ancestors, file, pastDeadline), deadline, now, () => { abandoned = true; });
-  pastDeadline();
-  if (!unchanged(before, rechecked)) {
-    if (recovery !== undefined) recovery.churned = sameBinding(before, rechecked);
-    return refused("target-changed");
-  }
+  await verifyUnchanged();
 
   const run = await runVersionChild(file, {
     cwd: request.cwd,
@@ -1102,24 +1074,28 @@ async function probe(request: DarwinClaudeVersionProbeRequest, recovery?: ChurnR
 
   if (run.cleanup !== "confirmed") return refused("cleanup-unconfirmed");
   if (run.kind !== "completed") return refused(run.kind);
-  // The post-run re-observation shares the final bound; an observation that
+  // No earlier check vouches for the state the run left behind: prove it again.
+  // The listings keep the run's deadline, so that their own forced cleanup still
+  // ends within the final bound.
+  await verifyUnchanged();
+  await verifyAcls();
+  // The content check and the last observation share the final bound; one that
   // hangs or lands after it is never evidence.
   const finalDeadline = deadline + cleanupMs;
   const pastFinalDeadline = (): void => {
     if (abandoned || now() >= finalDeadline) refuse("timeout");
   };
-  const after = await withinDeadline(observeChain(fs, ancestors, file, pastFinalDeadline), finalDeadline, now, () => { abandoned = true; });
+  const recheck = (async (): Promise<boolean> => {
+    if (await inspectTarget(fs, file, before.target, pastFinalDeadline) !== digest) return false;
+    return unchanged(before, await observeChain(fs, ancestors, file, pastFinalDeadline));
+  })();
+  const same = await withinDeadline(recheck, finalDeadline, now, () => { abandoned = true; });
   pastFinalDeadline();
-  const version = CLAUDE_VERSION_STDOUT.exec(run.stdout)?.[1];
-  const supported = version !== undefined && isClaudeInboxSupportedCliVersion(version);
-  if (!unchanged(before, after)) {
-    // This output is discarded either way; it only decides that a run which did
-    // not answer like a supported Claude is not worth repeating.
-    if (recovery !== undefined) recovery.churned = supported && sameBinding(before, after);
-    return refused("target-changed");
-  }
-  if (version === undefined) return refused("version-unrecognized");
-  if (!supported) return refused("version-unsupported");
+  if (!same) return refused("target-changed");
+  const match = CLAUDE_VERSION_STDOUT.exec(run.stdout);
+  if (match === null) return refused("version-unrecognized");
+  const version = match[1]!;
+  if (!isClaudeInboxSupportedCliVersion(version)) return refused("version-unsupported");
   pastFinalDeadline();
   return Object.freeze({ evidence: "version", version });
 }
@@ -1141,9 +1117,7 @@ async function productionExecutableIdentity(file: string): Promise<DarwinExecuta
 /**
  * #682: launcher adapter. Takes the identity of the EXACT resolved executable
  * `file` (canonical, the one the descriptor spawns) by a no-follow lstat, runs
- * the {@linkcode probeDarwinClaudeVersion} proof for that file and identity only
- * (repeated whole, within the same deadline, when only ancestor change times
- * invalidated it: {@linkcode probeWithChurnRecovery}), and maps
+ * {@linkcode probeDarwinClaudeVersion} for that file and identity only, and maps
  * the result onto the shared compatibility outcome: only exact evidence of a
  * stable supported version is `verified`. `version-unrecognized` and
  * `version-unsupported` keep their meaning; every other refusal (untrusted path
@@ -1162,28 +1136,25 @@ export async function probeDarwinClaudeInboxCompatibility(input: {
   readonly identity?: DarwinExecutableIdentityReader;
   /** Test seam: a tighter whole-check bound; never above the probe's own. */
   readonly timeoutMs?: number;
-  /** Test seams of the proof itself; its `now` also times this whole check. */
-  readonly deps?: Omit<DarwinClaudeVersionProbeDeps, "timeoutMs">;
 }): Promise<NativeClaudeInboxCompatibilityOutcome> {
   // One whole-check deadline: the identity lookup runs under it, and the probe
   // receives only what is left, so a stalled lookup can never hold the ordinary
   // launch past the probe's bound.
   const timeoutMs = boundedOverride(input.timeoutMs, DARWIN_CLAUDE_VERSION_PROBE_TIMEOUT_MS);
   if (timeoutMs === null) return declineClaudeInboxCompatibility("version-unavailable");
-  const now = input.deps?.now ?? (() => performance.now());
-  const deadline = now() + timeoutMs;
-  const identity = await identityWithin(input.identity ?? productionExecutableIdentity, input.file, deadline, now);
+  const deadline = performance.now() + timeoutMs;
+  const identity = await identityWithin(input.identity ?? productionExecutableIdentity, input.file, deadline);
   if (!validIdentity(identity)) return declineClaudeInboxCompatibility("version-unavailable");
-  const remaining = Math.floor(deadline - now());
+  const remaining = Math.floor(deadline - performance.now());
   if (remaining <= 0) return declineClaudeInboxCompatibility("version-unavailable");
   let outcome: DarwinClaudeVersionOutcome;
   try {
-    outcome = await (input.probe ?? ((request) => probeWithChurnRecovery(request, deadline)))({
+    outcome = await (input.probe ?? probeDarwinClaudeVersion)({
       file: input.file,
       identity: Object.freeze({ dev: identity.dev, ino: identity.ino }),
       cwd: input.cwd,
       env: input.env,
-      deps: Object.freeze({ ...input.deps, timeoutMs: remaining }),
+      deps: Object.freeze({ timeoutMs: remaining }),
     });
   } catch {
     return declineClaudeInboxCompatibility("version-unavailable");
@@ -1214,7 +1185,6 @@ function identityWithin(
   reader: DarwinExecutableIdentityReader,
   file: string,
   deadline: number,
-  now: () => number,
 ): Promise<DarwinExecutableIdentity | undefined> {
   return new Promise((resolve) => {
     let settled = false;
@@ -1224,7 +1194,7 @@ function identityWithin(
       clearTimeout(timer);
       resolve(value);
     };
-    const timer = setTimeout(() => settle(undefined), Math.max(0, Math.ceil(deadline - now())));
+    const timer = setTimeout(() => settle(undefined), Math.max(0, Math.ceil(deadline - performance.now())));
     let pending: Promise<DarwinExecutableIdentity | undefined>;
     try {
       pending = Promise.resolve(reader(file));
@@ -1233,7 +1203,7 @@ function identityWithin(
       return;
     }
     pending.then(
-      (value) => settle(now() < deadline ? value : undefined),
+      (value) => settle(performance.now() < deadline ? value : undefined),
       () => settle(undefined),
     );
   });

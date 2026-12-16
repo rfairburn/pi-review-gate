@@ -28,7 +28,6 @@ import {
   classifyClaudeDarwinAclListing,
   proveClaudeDarwinInboxEndpoint,
   readClaudeDarwinInboxEndpointProof,
-  readClaudeDarwinInboxRetryPin,
   type ClaudeDarwinAclExecOptions,
   type ClaudeDarwinAclExecResult,
   type ClaudeDarwinFsProbe,
@@ -49,7 +48,14 @@ let inoSeq = 1000n;
 
 function node(kind: Kind, uid: number, perm: number): ClaudeDarwinLstat {
   inoSeq += 1n;
-  return { dev: 16777220n, ino: inoSeq, uid: BigInt(uid), mode: TYPE[kind] | BigInt(perm), ctimeNs: 1_700_000_000_000_000_000n + inoSeq };
+  return { dev: 16777220n, ino: inoSeq, uid: BigInt(uid), mode: TYPE[kind] | BigInt(perm) };
+}
+
+/** A fresh answer for one lookup: every filesystem timestamp differs from every earlier one (#1174). */
+let clock = 1_700_000_000_000_000_000n;
+function stamped(stats: ClaudeDarwinLstat): ClaudeDarwinLstat {
+  clock += 1_000_000_007n;
+  return Object.assign({}, stats, { atimeNs: clock, mtimeNs: clock, ctimeNs: clock, birthtimeNs: clock });
 }
 
 /** Independent strmode for the fake listing generator. */
@@ -100,11 +106,11 @@ class World {
       const once = this.lstatOnce.get(path);
       if (once !== undefined) {
         this.lstatOnce.delete(path);
-        return once;
+        return stamped(once);
       }
       const stats = this.stats.get(path);
       if (stats === undefined) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-      return stats;
+      return stamped(stats);
     },
     readlink: async (path) => {
       const target = this.links.get(path);
@@ -222,10 +228,12 @@ test("accepts the fixed /var alias after root-owned symlink proof and lists ACLs
   assert.ok(values);
   const socket = w.stats.get(VAR_CANONICAL) as ClaudeDarwinLstat;
   assert.deepEqual(values, { canonicalPath: VAR_CANONICAL, endpoint: { dev: socket.dev, ino: socket.ino, uid: UID }, aclEvidence: "absent" });
-  assert.deepEqual(w.aclCalls.map((call) => call.args[2]), [
+  const objects = [
     "/", "/var", "/private", "/private/var", "/private/var/folders", "/private/var/folders/zz",
     "/private/var/folders/zz/abc123", "/private/var/folders/zz/abc123/T", "/private/var/folders/zz/abc123/T/claude-1", VAR_CANONICAL,
-  ], "every canonical ancestor, the alias symlink, and the socket are listed");
+  ];
+  assert.deepEqual(w.aclCalls.map((call) => call.args[2]), [...objects, ...objects],
+    "every canonical ancestor, the alias symlink, and the socket are listed, then all listed again");
   for (const call of w.aclCalls) {
     assert.equal(call.tool, "/bin/ls");
     assert.equal(call.args.length, 3);
@@ -533,13 +541,14 @@ test("an object replaced, re-owned, or re-moded while the ACLs were listed decli
   }
 });
 
-test("an ACL rewritten on an already-listed ancestor (same dev/ino/uid/mode, new ctime) declines", async () => {
+test("an ACL granted on an already-listed object (same dev/ino/uid/mode) is read by the second listing", async () => {
   const ancestor = "/private/var/folders/zz/abc123";
   for (const [label, trigger, path] of [
     ["ancestor ACL rewritten while the socket is listed", VAR_CANONICAL, ancestor],
     ["root ACL rewritten while a later ancestor is listed", "/private/var/folders", "/"],
     ["alias ACL rewritten while the socket is listed", VAR_CANONICAL, "/var"],
     ["object ACL rewritten during its own listing", ancestor, ancestor],
+    ["socket ACL rewritten during its own listing", VAR_CANONICAL, VAR_CANONICAL],
   ] as const) {
     const w = darwinWorld();
     let done = false;
@@ -547,77 +556,65 @@ test("an ACL rewritten on an already-listed ancestor (same dev/ino/uid/mode, new
       if (listed !== trigger || done) return undefined;
       done = true;
       const result: ClaudeDarwinAclExecResult = { status: "exited", exitCode: 0, stdout: w.listingFor(listed) };
-      // A chmod +a: only the ACL and ctime change.
       w.acl.set(path, ["group:everyone allow delete_child,add_file"]);
-      const old = w.stats.get(path) as ClaudeDarwinLstat;
-      w.stats.set(path, { ...old, ctimeNs: old.ctimeNs + 1n });
       return result;
     };
-    await expectRefusal(label, proveClaudeDarwinInboxEndpoint(request(VAR_SOCKET), w.options()), "endpoint_replaced");
+    await expectRefusal(label, proveClaudeDarwinInboxEndpoint(request(VAR_SOCKET), w.options()), "acl_untrusted");
     assert.ok(done, `${label}: the mutation ran`);
   }
 });
 
-test("#1174: only an ancestor directory's ctime-only change carries a retry pin, set to the observed socket; the proof still refuses", async () => {
-  const parent = "/private/var/folders/zz/abc123/T/claude-1";
-  const restamp = (w: World, path: string, change: Partial<ClaudeDarwinLstat> = {}): void => {
-    const old = w.stats.get(path) as ClaudeDarwinLstat;
-    w.stats.set(path, { ...old, ctimeNs: old.ctimeNs + 1n, ...change });
-  };
-  const cases: Array<[string, boolean, (w: World) => void]> = [
-    ["parent ctime", true, (w) => restamp(w, parent)],
-    ["root ctime", true, (w) => restamp(w, "/")],
-    ["socket ctime", false, (w) => restamp(w, VAR_CANONICAL)],
-    ["alias ctime", false, (w) => restamp(w, "/var")],
-    ["parent inode", false, (w) => restamp(w, parent, { ino: 999_999n })],
-    ["parent device", false, (w) => restamp(w, parent, { dev: 7n })],
-    ["parent owner", false, (w) => restamp(w, parent, { uid: 0n })],
-    ["parent mode", false, (w) => restamp(w, parent, { mode: TYPE.dir | 0o755n })],
-    ["parent removed", false, (w) => { w.stats.delete(parent); }],
+test("an object re-moded or replaced during the second listing still declines", async () => {
+  const cases: Array<[string, (w: World) => void]> = [
+    ["ancestor re-moded", (w) => {
+      const old = w.stats.get("/private/var/folders") as ClaudeDarwinLstat;
+      w.stats.set("/private/var/folders", { ...old, mode: old.mode | 0o002n });
+    }],
+    ["parent replaced", (w) => w.set("/private/var/folders/zz/abc123/T/claude-1", "dir", UID, 0o700)],
+    ["alias retargeted", (w) => w.links.set("/var", "private/elsewhere")],
   ];
-  for (const [label, transient, mutate] of cases) {
+  for (const [label, mutate] of cases) {
     const w = darwinWorld();
-    const socket = w.stats.get(VAR_CANONICAL) as ClaudeDarwinLstat;
-    let done = false;
+    let listings = 0;
     w.aclHook = (path) => {
-      if (path !== VAR_CANONICAL || done) return undefined;
-      done = true;
-      const result: ClaudeDarwinAclExecResult = { status: "exited", exitCode: 0, stdout: w.listingFor(path) };
-      mutate(w);
-      return result;
+      if (path === VAR_CANONICAL && (listings += 1) === 2) mutate(w);
+      return undefined;
     };
-    const result = await proveClaudeDarwinInboxEndpoint(request(VAR_SOCKET), w.options());
-    await expectRefusal(label, Promise.resolve(result), "endpoint_replaced");
-    assert.deepEqual(readClaudeDarwinInboxRetryPin(result),
-      transient ? { dev: socket.dev, ino: socket.ino, uid: Number(socket.uid) } : undefined, label);
-    assert.equal(readClaudeDarwinInboxRetryPin({ ...result }), undefined, `${label}: a copied result carries nothing`);
+    await expectRefusal(label, proveClaudeDarwinInboxEndpoint(request(VAR_SOCKET), w.options()), "endpoint_replaced");
+    assert.equal(listings, 2, label);
   }
-  const proved = await proveClaudeDarwinInboxEndpoint(request(VAR_SOCKET), darwinWorld().options());
-  assert.equal(proved.ok, true);
-  assert.equal(readClaudeDarwinInboxRetryPin(proved), undefined);
 });
 
-test("#1174: losing currency carries a retry pin only once the socket was validated", async () => {
-  const pinAfter = async (stopAt: (w: World, stop: () => void) => void, change?: (w: World) => void): Promise<unknown> => {
+test("#1174: no filesystem timestamp is read, so none can be required or compared", async () => {
+  const w = darwinWorld();
+  const read: PropertyKey[] = [];
+  const fs: ClaudeDarwinFsProbe = {
+    ...w.fs,
+    lstat: async (path) => new Proxy(await w.fs.lstat(path), { get: (stats, key) => { read.push(key); return Reflect.get(stats, key); } }),
+  };
+  await expectProof("observed lookups", proveClaudeDarwinInboxEndpoint(request(VAR_SOCKET), w.options({ fs })));
+  assert.deepEqual(new Set(read.filter((key) => key !== "then")), new Set(["dev", "ino", "uid", "mode"]));
+});
+
+test("#1174: the socket's identity is reported once, only after it was validated while current", async () => {
+  const seenAfter = async (arrange: (w: World, stop: () => void) => void): Promise<unknown[]> => {
     const w = darwinWorld();
-    change?.(w);
     let current = true;
-    stopAt(w, () => { current = false; });
-    const result = await proveClaudeDarwinInboxEndpoint(request(VAR_SOCKET, { isCurrent: () => current }), w.options());
-    await expectRefusal("currency lost", Promise.resolve(result), "not_current");
-    const pin = readClaudeDarwinInboxRetryPin(result);
+    const seen: unknown[] = [];
+    arrange(w, () => { current = false; });
+    await expectRefusal("currency lost", proveClaudeDarwinInboxEndpoint(
+      request(VAR_SOCKET, { isCurrent: () => current, onSocket: (socket) => seen.push(socket) }), w.options()), "not_current");
     const socket = w.stats.get(VAR_CANONICAL) as ClaudeDarwinLstat;
-    if (pin !== undefined) assert.deepEqual(pin, { dev: socket.dev, ino: socket.ino, uid: Number(socket.uid) });
-    return pin;
+    for (const identity of seen) assert.deepEqual(identity, { dev: socket.dev, ino: socket.ino, uid: UID });
+    return seen;
   };
-  const duringListing = (listed: string) => (w: World, stop: () => void): void => {
-    w.aclHook = (path) => { if (path === listed) stop(); return undefined; };
-  };
-  assert.ok(await pinAfter(duringListing("/")), "first listing");
-  assert.ok(await pinAfter(duringListing(VAR_CANONICAL)), "last listing");
-  assert.equal(await pinAfter((_w, stop) => stop()), undefined, "before any lookup");
-  assert.equal(await pinAfter((w, stop) => { w.lstatHook = (path) => { if (path === VAR_CANONICAL) stop(); }; }), undefined,
-    "a socket never validated while current is not pinned");
+  for (const listed of ["/", VAR_CANONICAL]) {
+    const seen = await seenAfter((w, stop) => { w.aclHook = (path) => { if (path === listed) stop(); return undefined; }; });
+    assert.equal(seen.length, 1, `lost while listing ${listed}`);
+  }
+  assert.deepEqual(await seenAfter((_w, stop) => stop()), [], "before any lookup");
+  assert.deepEqual(await seenAfter((w, stop) => { w.lstatHook = (path) => { if (path === VAR_CANONICAL) stop(); }; }), [],
+    "a socket never validated while current");
 });
 
 test("an object swapped during its own listing and restored before the final pass still declines", async () => {
@@ -625,8 +622,8 @@ test("an object swapped during its own listing and restored before the final pas
   const w = darwinWorld();
   let swapped = false;
   w.aclHook = (path) => {
-    // The decoy is visible only until the next listing starts; by pass 2 the
-    // path names the original again, so only the per-listing recheck sees it.
+    // The decoy is visible only until the next listing starts; by the final walk
+    // the path names the original again, so only the per-listing recheck sees it.
     w.lstatOnce.delete(ancestor);
     if (path !== ancestor || swapped) return undefined;
     swapped = true;
@@ -787,10 +784,10 @@ function realFs(): ClaudeDarwinFsProbe {
   const map = (path: string): string => (!darwin && path.startsWith("/private/") ? path.slice("/private".length) : !darwin && path === "/private" ? "/" : path);
   return {
     lstat: async (path) => {
-      if (path === "/bin/ls") return { dev: 1n, ino: 1n, uid: 0n, mode: TYPE.file | 0o755n, ctimeNs: 1n };
+      if (path === "/bin/ls") return { dev: 1n, ino: 1n, uid: 0n, mode: TYPE.file | 0o755n };
       if (!darwin && (path === "/tmp" || path === "/var")) {
         const real = await lstat(path, { bigint: true });
-        return { dev: real.dev, ino: real.ino + 1_000_000n, uid: 0n, mode: TYPE.link | 0o755n, ctimeNs: 1n };
+        return { dev: real.dev, ino: real.ino + 1_000_000n, uid: 0n, mode: TYPE.link | 0o755n };
       }
       return lstat(map(path), { bigint: true });
     },
@@ -809,18 +806,6 @@ function realListingExecutor(fs: ClaudeDarwinFsProbe, onSocket?: () => Promise<v
   };
 }
 
-/**
- * Real shared temp ancestors see unrelated activity (other test files create
- * entries), which legitimately changes their ctime mid-proof and fails closed
- * as `endpoint_replaced`. Real-filesystem legs re-prove a bounded number of
- * times on exactly that code; any other result is returned as is.
- */
-async function proveSettled(run: () => Promise<ClaudeDarwinInboxProofResult>): Promise<ClaudeDarwinInboxProofResult> {
-  let result = await run();
-  for (let attempt = 1; attempt < 4 && !result.ok && result.reason === "endpoint_replaced"; attempt += 1) result = await run();
-  return result;
-}
-
 function realOptions(fs: ClaudeDarwinFsProbe, onSocket?: () => Promise<void>): ClaudeDarwinInboxProofOptions {
   const uid = process.getuid?.();
   return { platform: "darwin", getuid: () => uid, fs, aclExecutor: realListingExecutor(fs, onSocket) };
@@ -832,7 +817,7 @@ test("real filesystem: an owned socket proves with its real dev/ino; replacement
   const server = await listen(socketPath);
   const fs = realFs();
   const real = lstatSync(socketPath, { bigint: true });
-  const proof = await expectProof("real socket", proveSettled(() => proveClaudeDarwinInboxEndpoint(request(socketPath), realOptions(fs))));
+  const proof = await expectProof("real socket", proveClaudeDarwinInboxEndpoint(request(socketPath), realOptions(fs)));
   const values = readClaudeDarwinInboxEndpointProof(proof);
   assert.equal(values?.endpoint.dev, real.dev);
   assert.equal(values?.endpoint.ino, real.ino);
@@ -843,24 +828,11 @@ test("real filesystem: an owned socket proves with its real dev/ino; replacement
 
   // Replaced while the socket ACL is listed: a new socket is renamed over the
   // path while the old one is still held open, so its inode cannot be reused.
-  // The socket is listed after every ancestor, so ambient churn on a shared
-  // temp ancestor can legitimately end an attempt as `endpoint_replaced`
-  // before the swap callback runs. Only such an attempt (swap not executed,
-  // exact `endpoint_replaced`) is retried, a bounded number of times; the
-  // attempt that executes the swap is the one whose refusal is counted.
   let replacement: Server | undefined;
-  let replaced: ClaudeDarwinInboxProofResult | undefined;
-  for (let attempt = 1; attempt <= 4 && replaced === undefined; attempt += 1) {
-    const result = await within(proveClaudeDarwinInboxEndpoint(request(socketPath), realOptions(fs, async () => {
-      if (replacement !== undefined) return;
-      replacement = await replaceSocket(socketPath);
-    })), 5000, `replaced during listing (attempt ${attempt})`);
-    if (replacement !== undefined) replaced = result;
-    else assert.deepEqual(result, { ok: false, reason: "endpoint_replaced" }, `pre-swap attempt ${attempt} ended only by ambient ancestor churn`);
-  }
-  assert.ok(replacement !== undefined && replaced !== undefined, "the swap callback ran within the bounded attempts");
+  await expectRefusal("replaced during listing", proveClaudeDarwinInboxEndpoint(request(socketPath), realOptions(fs, async () => {
+    replacement ??= await replaceSocket(socketPath);
+  })), "endpoint_replaced");
   assert.notEqual(lstatSync(socketPath, { bigint: true }).ino, real.ino, "the fixture really replaced the inode");
-  await expectRefusal("replaced during listing", Promise.resolve(replaced), "endpoint_replaced");
 
   // The host's captured identity is now stale.
   await expectRefusal("stale captured identity", proveClaudeDarwinInboxEndpoint(
@@ -970,14 +942,11 @@ test("Darwin: real /bin/ls ACL evidence accepts an owned socket and declines rep
     const server = await listen(socketPath);
     const expectedCanonical = /^\/(tmp|var)\//u.test(socketPath) ? `/private${socketPath}` : socketPath;
     const prove = (): Promise<ClaudeDarwinInboxProofResult> =>
-      proveSettled(() => proveClaudeDarwinInboxEndpoint(request(socketPath), realDarwinOptions()));
+      proveClaudeDarwinInboxEndpoint(request(socketPath), realDarwinOptions());
     const proof = await expectProof("real owned socket", prove());
     assert.equal(readClaudeDarwinInboxEndpointProof(proof)?.canonicalPath, expectedCanonical);
 
-    // The change detector relies on an ACL change updating ctime; observe it.
-    const before = lstatSync(socketPath, { bigint: true }).ctimeNs;
     execFileSync("/bin/chmod", ["+a", "group:everyone deny delete", socketPath]);
-    assert.notEqual(lstatSync(socketPath, { bigint: true }).ctimeNs, before, "chmod +a must update ctime");
     const denied = await expectProof("deny-only socket ACL", prove());
     assert.equal(readClaudeDarwinInboxEndpointProof(denied)?.aclEvidence, "deny_only");
     execFileSync("/bin/chmod", ["-N", socketPath]);

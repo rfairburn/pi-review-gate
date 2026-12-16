@@ -16,6 +16,7 @@ import {
   assessDarwinDirectSpawnPrecondition,
   classifyDarwinNativeExecutable,
   createDarwinAclProof,
+  probeDarwinClaudeInboxCompatibility,
   probeDarwinClaudeVersion,
   type DarwinClaudeVersionOutcome,
   type DarwinClaudeVersionProbeDeps,
@@ -1106,6 +1107,275 @@ test("cleanup that cannot be confirmed retains uncertainty instead of yielding e
     assert.equal(w.child?.unrefs, 1, `${name}: the unconfirmed child cannot hold the host`);
     assert.equal(activeTimeouts(), timersBefore, `${name}: no poll timer leaks`);
   }
+});
+
+// ---------------------------------------------------------------------------
+// #1174: launcher-adapter recovery from ancestor change-time churn
+
+const HOME = "/Users/dev";
+const ALL_PATHS = [...ANCESTORS, FILE];
+const RECOVERED = { compatibility: "verified", version: SUPPORTED };
+const UNAVAILABLE = { compatibility: "declined", reason: "version-unavailable" };
+
+/** An atomic replacement inside `path`: only its change time matters to the probe. */
+function churn(w: World, path = HOME): void {
+  const entry = w.entries.get(path)!;
+  w.entries.set(path, { ...entry, ctimeNs: entry.ctimeNs + 1n, mtimeNs: entry.mtimeNs + 1n });
+}
+
+const alter = (w: World, path: string, change: Partial<DarwinFileFacts>): void => {
+  w.entries.set(path, { ...w.entries.get(path)!, ...change });
+};
+
+/**
+ * Runs the production adapter wiring over a synthetic world on a fake clock.
+ * `pre(n)` runs during the n-th proof's ACL listings (after its first
+ * observation, before its spawn), `run(n)` is the n-th `--version` child, and
+ * `waited(n)` runs inside the n-th recovery wait.
+ */
+async function adapt(w: World, options: {
+  pre?: (proof: number) => void;
+  run?: (spawn: number) => Behavior;
+  waited?: (wait: number) => void;
+  clock?: { ms: number };
+  extra?: Partial<DarwinClaudeVersionProbeDeps>;
+  identity?: () => void;
+  timeoutMs?: number;
+} = {}) {
+  const clock = options.clock ?? { ms: 0 };
+  const waits: number[] = [];
+  let proofs = 0;
+  w.aclHook = (path) => {
+    if (path === "/") options.pre?.(proofs += 1);
+    return undefined;
+  };
+  const target = w.entries.get(FILE)!;
+  const { timeoutMs: _bound, ...seams } = deps(w, (child) => (options.run?.(w.spawns.length) ?? answers(OUT))(child), {
+    now: () => clock.ms,
+    wait: async (ms) => {
+      waits.push(ms);
+      clock.ms += ms;
+      options.waited?.(waits.length);
+    },
+    ...options.extra,
+  });
+  const outcome = await probeDarwinClaudeInboxCompatibility({
+    file: FILE,
+    cwd: "/Users/dev/project",
+    env: { HOME },
+    identity: async () => {
+      options.identity?.();
+      return { dev: target.dev, ino: target.ino };
+    },
+    deps: seams,
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+  });
+  assert.equal(w.opens, w.closes, "no descriptor leaks");
+  return { outcome: { ...outcome }, waits, clock };
+}
+
+/** A clean, supported run during which `effect` happens. */
+const during = (effect: () => void, text = OUT): Behavior => (child) => {
+  effect();
+  answers(text)(child);
+};
+
+test("#1174: the adapter recovers from ancestor-only churn before the spawn or during the run by proving everything again", async () => {
+  const pre = world();
+  const early = await adapt(pre, { pre: (proof) => { if (proof <= 2) churn(pre); } });
+  assert.deepEqual(early.outcome, RECOVERED);
+  assert.equal(pre.spawns.length, 1, "an attempt invalidated before its spawn runs nothing");
+  assert.deepEqual(early.waits, [100, 200]);
+  assert.deepEqual(pre.aclCalls, [...ALL_PATHS, ...ALL_PATHS, ...ALL_PATHS], "every ACL is proven again");
+  assert.equal(pre.opens, 3, "the Mach-O header is read again");
+
+  // The invalidated run's answer is discarded; only the fresh run's is reported.
+  const post = world();
+  const late = await adapt(post, { run: (spawn) => (spawn === 1 ? during(() => churn(post), "9.9.9 (Claude Code)\n") : answers(OUT)) });
+  assert.deepEqual(late.outcome, RECOVERED);
+  assert.deepEqual(post.spawns.map(({ file, args }) => [file, args]), [[FILE, ["--version"]], [FILE, ["--version"]]]);
+  assert.deepEqual(late.waits, [100]);
+  assert.deepEqual(post.aclCalls, [...ALL_PATHS, ...ALL_PATHS]);
+  assert.equal(post.opens, 2);
+  assert.deepEqual(post.kills, [[-PID, 0], [-PID, 0]], "each run's group is confirmed gone");
+
+  // Control: the single proof stays strict for the same churn.
+  const single = world();
+  assert.deepEqual(await probeDarwinClaudeVersion(request(single, during(() => churn(single)))), refusal("target-changed"));
+  assert.equal(single.spawns.length, 1);
+});
+
+test("#1174: the production wait recovers on the real clock and leaves no timer", async () => {
+  const w = world();
+  const timersBefore = activeTimeouts();
+  const { outcome } = await adapt(w, {
+    run: (spawn) => (spawn === 1 ? during(() => churn(w)) : answers(OUT)),
+    extra: { now: undefined, wait: undefined },
+  });
+  assert.deepEqual(outcome, RECOVERED);
+  assert.equal(w.spawns.length, 2);
+  assert.equal(activeTimeouts(), timersBefore);
+});
+
+test("#1174: a real change, before the spawn or during the run, is never retried even alongside churn", async () => {
+  const cases: Array<[string, (w: World) => void]> = [
+    ["ancestor replaced", (w) => alter(w, HOME, { ino: 9n })],
+    ["ancestor on another device", (w) => alter(w, HOME, { dev: 9n })],
+    ["ancestor mode changed", (w) => alter(w, HOME, { mode: 0o040775 })],
+    ["ancestor owner changed", (w) => alter(w, HOME, { uid: 0 })],
+    ["ancestor removed", (w) => { w.entries.delete(HOME); }],
+    ["target replaced", (w) => alter(w, FILE, { ino: 9n })],
+    ["target change time", (w) => alter(w, FILE, { ctimeNs: 9n })],
+    ["target modification time", (w) => alter(w, FILE, { mtimeNs: 9n })],
+    ["target size", (w) => alter(w, FILE, { size: 9n })],
+  ];
+  for (const [name, mutate] of cases) {
+    for (const phase of ["pre", "post"] as const) {
+      const w = world();
+      const effect = (): void => { churn(w, "/Users"); mutate(w); };
+      const { outcome, waits } = await adapt(w, phase === "pre" ? { pre: effect } : { run: () => during(effect) });
+      assert.deepEqual(outcome, UNAVAILABLE, `${phase}: ${name}`);
+      assert.deepEqual(waits, [], `${phase}: ${name}: no retry`);
+      assert.equal(w.spawns.length, phase === "pre" ? 0 : 1, `${phase}: ${name}`);
+    }
+  }
+});
+
+test("#1174: nothing replaced, altered, or granted across a recovery wait is adopted", async () => {
+  const cases: Array<[string, (w: World) => void]> = [
+    // The replacements are otherwise trusted: only the original binding refuses them.
+    ["ancestor replaced", (w) => alter(w, HOME, { ino: 9n })],
+    ["ancestor mode changed", (w) => alter(w, HOME, { mode: 0o040775 })],
+    ["ancestor owner changed", (w) => alter(w, HOME, { uid: 0 })],
+    ["target replaced", (w) => alter(w, FILE, { ino: 9n })],
+    ["target rewritten in place", (w) => alter(w, FILE, { mtimeNs: 9n, ctimeNs: 9n })],
+    ["target change time only", (w) => alter(w, FILE, { ctimeNs: 9n })],
+    ["ancestor ACL granted", (w) => { churn(w); w.aclVerdicts.set(HOME, "untrusted"); }],
+    ["target ACL no longer provable", (w) => { w.aclVerdicts.set(FILE, "unprovable"); }],
+    ["target no longer native", (w) => { w.content = padded("#!/bin/sh\n", w.content.length); }],
+  ];
+  for (const [name, mutate] of cases) {
+    for (const phase of ["pre", "post"] as const) {
+      const w = world();
+      const { outcome, waits } = await adapt(w, {
+        ...(phase === "pre" ? { pre: (proof) => { if (proof === 1) churn(w); } } : { run: () => during(() => churn(w)) }),
+        waited: () => mutate(w),
+      });
+      assert.deepEqual(outcome, UNAVAILABLE, `${phase}: ${name}`);
+      assert.deepEqual(waits, [100], `${phase}: ${name}: refused for good by the second proof`);
+      assert.equal(w.spawns.length, phase === "pre" ? 0 : 1, `${phase}: ${name}: never run again`);
+    }
+  }
+
+  // The binding is the first observation, not merely the previous attempt's.
+  const drift = world();
+  const third = await adapt(drift, {
+    pre: (proof) => { if (proof <= 2) churn(drift); },
+    waited: (wait) => { if (wait === 2) alter(drift, HOME, { ino: 9n }); },
+  });
+  assert.deepEqual(third.outcome, UNAVAILABLE);
+  assert.equal(drift.spawns.length, 0);
+});
+
+test("#1174: a failed, unrecognized, or unconfirmed run is never repeated, churn or not", async () => {
+  const cases: Array<[string, (w: World) => Behavior, Partial<DarwinClaudeVersionProbeDeps>?]> = [
+    ["nonzero exit", () => answers(OUT, 1)],
+    ["signal", () => answers(OUT, null, "SIGTERM")],
+    ["unrecognized output", () => answers("hello\n")],
+    ["unsupported version", () => answers("2.1.329 (Claude Code)\n")],
+    ["oversized", () => (child) => { setImmediate(() => child.stdout.write(Buffer.alloc(DARWIN_CLAUDE_VERSION_PROBE_MAX_OUTPUT_BYTES + 1))); }],
+    ["stream failure", () => (child) => { setImmediate(() => child.stdout.emit("error", new Error("synthetic"))); }],
+    ["cleanup unconfirmed", (w) => { w.groupHelpers = 1; return answers(OUT); }, { now: undefined, cleanupMs: 40 }],
+    ["group unobservable", (w) => { w.eperm = true; return answers(OUT); }, { now: undefined, cleanupMs: 40 }],
+  ];
+  for (const [name, behavior, extra] of cases) {
+    const w = world();
+    const { outcome, waits } = await adapt(w, {
+      run: () => (child) => { churn(w); behavior(w)(child); },
+      extra,
+    });
+    assert.deepEqual(outcome, UNAVAILABLE, name);
+    assert.equal(w.spawns.length, 1, `${name}: one run only`);
+    assert.deepEqual(waits, [], name);
+  }
+
+  // A spawn failure, and a listing whose cleanup is unconfirmed, are final too.
+  const failed = world();
+  let spawns = 0;
+  const spawnFailure = await adapt(failed, { extra: { spawn: () => { spawns += 1; churn(failed); throw new TypeError("bad"); } } });
+  assert.deepEqual(spawnFailure.outcome, UNAVAILABLE);
+  assert.equal(spawns, 1);
+  const listing = world();
+  const uncertain = await adapt(listing, { pre: () => { churn(listing); listing.aclVerdicts.set(DIR, "cleanup-unconfirmed"); } });
+  assert.deepEqual(uncertain.outcome, UNAVAILABLE);
+  assert.deepEqual(uncertain.waits, []);
+
+  // A failure on the repeated run is final, and the first answer never resurfaces.
+  const second = world();
+  const repeated = await adapt(second, { run: (spawn) => (spawn === 1 ? during(() => churn(second)) : answers(OUT, 1)) });
+  assert.deepEqual(repeated.outcome, UNAVAILABLE);
+  assert.equal(second.spawns.length, 2);
+});
+
+test("#1174: sustained churn is bounded by attempts, capped waits, and the one original deadline", async () => {
+  // A clock that never advances: the attempt cap alone ends it.
+  for (const phase of ["pre", "post"] as const) {
+    const w = world();
+    const waits: number[] = [];
+    const { outcome } = await adapt(w, {
+      ...(phase === "pre" ? { pre: () => churn(w) } : { run: () => during(() => churn(w)) }),
+      extra: { now: () => 0, wait: async (ms) => { waits.push(ms); } },
+    });
+    assert.deepEqual(outcome, UNAVAILABLE, phase);
+    assert.deepEqual(waits, [100, 200, 400, 500, 500, 500, 500], phase);
+    assert.equal(w.spawns.length, phase === "pre" ? 0 : 8, phase);
+  }
+
+  // Each run takes 900 ms: runs end at 900, 1900, 3000, 4300; a wait to 4800
+  // fits, and that run crosses the deadline, so it is a timeout, never evidence.
+  const clock = { ms: 0 };
+  const slow = world();
+  const starts: number[] = [];
+  const bounded = await adapt(slow, { clock, run: () => during(() => { starts.push(clock.ms); clock.ms += 900; churn(slow); }) });
+  assert.deepEqual(bounded.outcome, UNAVAILABLE);
+  assert.deepEqual(starts, [0, 1000, 2100, 3400, 4800]);
+  assert.ok(starts.every((at) => at < DARWIN_CLAUDE_VERSION_PROBE_TIMEOUT_MS), "nothing starts past the original deadline");
+});
+
+test("#1174: identity lookup, waits, and late observations never extend the deadline", async () => {
+  // The identity lookup spends the shared budget: no wait fits after the churn.
+  const clock = { ms: 0 };
+  const spent = world();
+  const noRoom = await adapt(spent, { clock, identity: () => { clock.ms = 950; }, timeoutMs: 1_000, run: () => during(() => churn(spent)) });
+  assert.deepEqual(noRoom.outcome, UNAVAILABLE);
+  assert.deepEqual(noRoom.waits, []);
+  assert.equal(spent.spawns.length, 1);
+
+  // A wait that wakes past the deadline starts nothing at all.
+  const overslept = world();
+  const slept = { ms: 0 };
+  let statsAtWake = 0;
+  const late = await adapt(overslept, {
+    clock: slept,
+    run: () => during(() => churn(overslept)),
+    waited: () => { slept.ms = DARWIN_CLAUDE_VERSION_PROBE_TIMEOUT_MS; statsAtWake = overslept.lstatCount; },
+  });
+  assert.deepEqual(late.outcome, UNAVAILABLE);
+  assert.equal(overslept.lstatCount, statsAtWake, "no observation after the deadline");
+  assert.equal(overslept.spawns.length, 1);
+
+  // Churn first seen inside the cleanup window (after the deadline) is final.
+  const window = world();
+  const ending = { ms: 0 };
+  const perProof = ALL_PATHS.length * 2;
+  window.lstatHook = (_path, count) => {
+    if (count === perProof + 1) { ending.ms = DARWIN_CLAUDE_VERSION_PROBE_TIMEOUT_MS + 1; churn(window); }
+    return undefined;
+  };
+  const closing = await adapt(window, { clock: ending });
+  assert.deepEqual(closing.outcome, UNAVAILABLE);
+  assert.deepEqual(closing.waits, []);
+  assert.equal(window.spawns.length, 1);
 });
 
 // ---------------------------------------------------------------------------

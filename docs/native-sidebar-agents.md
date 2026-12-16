@@ -1426,10 +1426,17 @@ a separate question, unchanged by these minimums. Claude callbacks are
 available on Linux, macOS, and Windows. A macOS launch is eligible only
 when it uses the default `claude` target resolved to a native executable (no
 configured command, wrapper, arguments, or environment) with the host's hooks
-and managed MCP prepared. The host then checks that exact executable's version
-and proves the announced inbox socket's owner, permissions, and ACLs before it
-enables callbacks, and again before and after connecting for each send. If
-only a parent directory's change time differs during a check, the host
+and managed MCP prepared. The host checks that exact executable's version.
+If only a parent directory's change time differs, for example when another
+Claude process saves its configuration, the host discards the result and
+repeats the full trust and version check (at most eight attempts within the
+original five seconds). If `--version` ran, it must have reported a supported
+version and its process group must be gone before another attempt. The host
+never starts another conversation to recover callbacks.
+
+The host also proves the announced inbox socket's owner, permissions, and
+ACLs before enabling callbacks and again before and after connecting for each
+send. If only a parent directory's change time differs during a check, the host
 rejects that proof and checks the same socket again. During binding it backs
 off between checks. A pending fork pauses binding until the host determines
 which conversation owns the inbox. During a send the host can

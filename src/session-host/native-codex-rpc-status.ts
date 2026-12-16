@@ -138,7 +138,9 @@
  * schedules its own retry, even on an idle root where no work was ever seen: the
  * first retry waits one active-refresh interval and each further one doubles, up
  * to {@link NativeCodexRpcStatusLimits.recoveryMaxBackoffMs}. Recovery needs the
- * same proven root scope a count needs, and it stops at the first complete
+ * same proven root scope a count needs, or a required workspace proof that is
+ * still owed only because the root read failed or was unreadable; a contrary
+ * answer or a deleted root is never retried. It stops at the first complete
  * census, so a row known to be idle still has no timer at all. A root the
  * provider positively reports `notLoaded` is an answer, not a failed read, and is
  * not retried for its shell axis. One census runs at a time; requests that arrive
@@ -692,6 +694,13 @@ export class NativeCodexRpcStatusObserver {
    * never consulted) without an expected workspace.
    */
   #rootValidated = false;
+  /**
+   * True once a root read positively contradicted the expected workspace or
+   * thread on the current connection and binding. A later unread answer does not
+   * take that back, so it schedules no retry; only a positive match, a new
+   * connection, or a retirement clears it.
+   */
+  #rootContradicted = false;
   /** Stricter, non-reusable live workspace proof for an owner rename; not a status fact. */
   #liveNameProof: NativeCodexLiveNameProof | undefined;
   /** At most one read-back receipt; owned by the next census to START, never one already in flight. */
@@ -722,10 +731,11 @@ export class NativeCodexRpcStatusObserver {
    */
   #workWitness = false;
   /**
-   * True while the last committed census, with its root scope proven, left a
-   * count unknown because a provider read failed. It is the only reason a row
-   * with no known work schedules a refresh, and it never affects a published
-   * value. A complete census or the loss of that scope clears it.
+   * True while the last committed census left a count unknown, or the required
+   * workspace unproved, because a provider read failed. It is the only reason a
+   * row with no known work schedules a refresh, and it never affects a published
+   * value. A complete census, a contrary root answer, or the loss of the root
+   * scope clears it.
    */
   #censusIncomplete = false;
   /** Delay before the next recovery census; doubles per retry, reset on completion. */
@@ -1109,6 +1119,7 @@ export class NativeCodexRpcStatusObserver {
     this.#currentCensus = null;
     this.#withdrawLiveNameScope();
     this.#rootValidated = false;
+    this.#rootContradicted = false;
     this.#rootStatus = null;
     this.#censusRootHold = null;
     this.#firstStartStale = false;
@@ -1231,6 +1242,7 @@ export class NativeCodexRpcStatusObserver {
     // workspace proof belongs to the connection that made it.
     this.#withdrawLiveNameScope();
     this.#rootValidated = false;
+    this.#rootContradicted = false;
     this.#rootStatus = null;
     this.#censusRootHold = null;
     // `#firstStartStale` stays armed: a withdrawal proves nothing about the turn.
@@ -1500,6 +1512,7 @@ export class NativeCodexRpcStatusObserver {
   #retireObservation(): void {
     this.#withdrawLiveNameScope();
     this.#rootValidated = false;
+    this.#rootContradicted = false;
     this.#rootStatus = null;
     this.#censusRootHold = null;
     // `#firstStartStale` stays armed: a withdrawal proves nothing about the turn
@@ -1712,6 +1725,8 @@ export class NativeCodexRpcStatusObserver {
             this.#withdrawLiveNameScope();
             this.#rootStatus = null;
             this.#rootValidated = false;
+            this.#rootContradicted = true;
+            this.#setCensusIncomplete(false);
             // Scope loss: no count proved under the retired validation may ever
             // reappear, whatever a later census of this same id concludes.
             this.#tasks = null;
@@ -1752,6 +1767,7 @@ export class NativeCodexRpcStatusObserver {
             expectedWorkspace !== undefined ? true : this.#rootValidated,
           );
           if (expectedWorkspace !== undefined) this.#rootValidated = true;
+          this.#rootContradicted = false;
           // Fresh positive root proof for this walk; a deletion that arrives
           // after it voids this walk and sets the flag again.
           this.#rootDeleted = false;
@@ -1899,11 +1915,13 @@ export class NativeCodexRpcStatusObserver {
         && (this.#expectedWorkspace === undefined || this.#rootValidated);
       this.#tasks = scopeProven ? nextTasks : null;
       this.#shells = scopeProven ? nextShells : null;
-      // Without a proven scope there is nothing to recover: a retry could not
-      // commit a count either. A `notLoaded` root explains its own unknown
-      // shells, and the provider raises an edge when that changes.
+      // An unproved scope is worth a retry only while its proof is merely unread:
+      // a deleted root or a contrary answer is not a read gap. A `notLoaded` root
+      // explains its own unknown shells, and the provider raises an edge when
+      // that changes.
       this.#setCensusIncomplete(scopeProven
-        && (nextTasks === null || (nextShells === null && !rootReportedNotLoaded)));
+        ? nextTasks === null || (nextShells === null && !rootReportedNotLoaded)
+        : !this.#rootDeleted && !this.#rootContradicted);
 
       // Positive evidence on ANY axis keeps the witness, independently of whether
       // another axis failed: a live owned sub-agent is work even while the shell

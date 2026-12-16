@@ -3259,6 +3259,8 @@ interface OwnedNativeClaudeInboxBinding {
 	sender?: NativeClaudeInboxSender;
 	/** True once dropped; never false again. */
 	dropped: boolean;
+	/** #1174: aborted when dropped, ending a macOS proof or its fork pause at once. */
+	cancel?: AbortController;
 }
 
 /**
@@ -7101,7 +7103,10 @@ export class InstanceManager {
 		if (inbox !== undefined) {
 			const root = event.backend === "claude" && event.agent_id === undefined;
 			if (root && event.hook_event_name === "SessionEnd"
-				&& (continuity === undefined || lane?.scope?.ended === true)) {
+				&& (continuity === undefined || lane?.scope?.ended === true
+					// #1174: an end that keeps the scope still retires a pending macOS proof, so a
+					// later start can never complete it with the ended session's announcement.
+					|| (inbox.binding?.cancel !== undefined && inbox.binding.sender === undefined))) {
 				if (inbox.binding !== undefined && event.session_id === inbox.binding.sessionId) {
 					this.#dropClaudeInboxBinding(inbox, "session-end");
 				}
@@ -11785,8 +11790,23 @@ async #ensureNativeReviewDirectoryAsync(
 		return record.backend === "claude" && run.backend === "claude" && record.workspace === inbox.workspace;
 	}
 
-	/** The run fences plus this exact binding and its live accepted conversation. */
+	/** The run fences plus this exact binding and its live accepted conversation, with no undecided fork. */
 	#claudeInboxBindingCurrent(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		inbox: OwnedNativeClaudeInbox,
+		binding: OwnedNativeClaudeInboxBinding,
+	): boolean {
+		return (run.mcpLane?.claudeContinuity?.forks.size ?? 0) === 0
+			&& this.#claudeInboxBindingOwned(record, run, inbox, binding);
+	}
+
+	/**
+	 * Every fence of {@linkcode #claudeInboxBindingCurrent} except an undecided fork.
+	 * #1174: it only lets a pending macOS proof outwait that fork; it never proves,
+	 * mints, or sends.
+	 */
+	#claudeInboxBindingOwned(
 		record: ManagedInstance,
 		run: OwnedNativeStatusRun,
 		inbox: OwnedNativeClaudeInbox,
@@ -11797,7 +11817,7 @@ async #ensureNativeReviewDirectoryAsync(
 		const live = state === undefined
 			? record.nativeConversationLive === true && record.nativeConversationId === binding.sessionId
 			: lane?.scope !== undefined && !lane.scope.ended && state.providerId === binding.sessionId
-				&& state.end === undefined && state.forks.size === 0;
+				&& state.end === undefined;
 		return !binding.dropped && inbox.binding === binding
 			&& this.#claudeInboxRunCurrent(record, run, inbox)
 			&& live;
@@ -11956,7 +11976,10 @@ async #ensureNativeReviewDirectoryAsync(
 	 * every fence is re-proved after it, and the opaque capability is minted from
 	 * that still-fresh proof, keeping the announced and canonical spellings and
 	 * the proven dev/ino/uid for the sender's own re-proof around every connect.
-	 * Any refusal, expiry, or lost fence drops the attempt; nothing is retried or
+	 * Any refusal, expiry, or lost fence drops the attempt, with one exception
+	 * (#1174): a fork still being decided only pauses it, granting nothing. A
+	 * rejected fork leaves this binding to one complete fresh proof, pinned to the
+	 * first socket that was validated; a promoted one drops it. Nothing is sent or
 	 * logged, and a successor binding is never touched.
 	 */
 	async #bindDarwinClaudeInbox(
@@ -11968,11 +11991,20 @@ async #ensureNativeReviewDirectoryAsync(
 	): Promise<void> {
 		const isCurrent = (): boolean => this.#claudeInboxBindingCurrent(record, run, inbox, binding);
 		const socketPath = readClaudeInboxAnnouncement(candidate)?.socketPath;
+		const cancel = new AbortController();
+		binding.cancel = cancel;
+		const owned = (): boolean => this.#claudeInboxBindingOwned(record, run, inbox, binding);
+		let expectedEndpoint: ClaudeInboxEndpointIdentity | undefined;
 		let proved: Awaited<ReturnType<typeof proveClaudeInboxDarwinEndpoint>> | undefined;
-		try {
-			proved = socketPath === undefined ? undefined : await proveClaudeInboxDarwinEndpoint({ socketPath, isCurrent });
-		} catch {
-			proved = undefined;
+		while (socketPath !== undefined) {
+			proved = await proveClaudeInboxDarwinEndpoint({
+				socketPath, expectedEndpoint, isCurrent, onSocket: (socket) => { expectedEndpoint ??= socket; },
+			}, { signal: cancel.signal }).catch(() => undefined);
+			if (proved === undefined || proved.ok || proved.reason !== "not_current" || !owned()) break;
+			// Still owned but not current: only an undecided fork, which ends by itself.
+			while (owned() && !isCurrent()) {
+				await delay(25, undefined, { signal: cancel.signal, ref: false }).catch(() => undefined);
+			}
 		}
 		const version = inbox.version;
 		const announced = readClaudeInboxAnnouncement(candidate);
@@ -12011,6 +12043,7 @@ async #ensureNativeReviewDirectoryAsync(
 		binding.dropped = true;
 		inbox.binding = undefined;
 		inbox.lastDrop = { reason, at: Date.now() };
+		binding.cancel?.abort();
 	}
 
 	/** Revoke one slot, once and terminally: no pending proof, no binding, no rebinding. */

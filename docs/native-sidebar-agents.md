@@ -1405,8 +1405,11 @@ access too: the new thread's tools work once the host has read that thread and
 matched it to the row's workspace, the same check the row's first thread passed.
 A lost TUI connection does not by itself end the managed owner. A fresh TUI
 connection must prove that it resumed the same thread before tools and callbacks
-can use it again. Events not yet sent may wait briefly for that route; anything
-that might already have been sent is not replayed.
+can use it again. If the first workspace check times out or returns no readable
+answer, the host checks again automatically, even while the thread is idle.
+A missing answer grants nothing, and a different workspace is still refused.
+Events not yet sent may wait briefly for that route; anything that might already
+have been sent is not replayed.
 Until then its tool list is available but its calls are refused. A restored row
 follows its own switches the same way. Codex names the thread on every tool
 call, so only the row's current thread is served. A previous thread, a subagent
@@ -1423,10 +1426,22 @@ a separate question, unchanged by these minimums. Claude callbacks are
 available on Linux, macOS, and Windows. A macOS launch is eligible only
 when it uses the default `claude` target resolved to a native executable (no
 configured command, wrapper, arguments, or environment) with the host's hooks
-and managed MCP prepared. The host then checks that exact executable's version
-and proves the announced inbox socket's owner, permissions, and ACLs before it
-enables callbacks, and again before and after connecting for each send. A
-launch that fails any check gets no callbacks; its managed tools still work.
+and managed MCP prepared. The host runs `--version` at most once and compares
+executable contents before and after the run. It checks the announced inbox
+socket before enabling callbacks and again before and after connecting for
+each send. A pending fork pauses binding until the host determines which
+conversation owns the inbox. The host never retries a connection or resends
+a message.
+
+Neither macOS check uses filesystem timestamps. Saving another file in the
+home or temporary directory does not invalidate a check. Instead, the host
+checks object identity, ownership, permissions and ACLs directly. These are
+point-in-time checks. A change can go undetected if it is reversed between
+observations or happens after the last check of that property. For example,
+the final content check does not detect a new ACL grant on a directory.
+The deadlines still apply. If the launch check cannot establish
+trust in time, callbacks remain unavailable for that launch even though other
+managed tools can work.
 macOS callback support is covered by synthetic tests only; it has not yet been
 accepted against a live Claude session on a Mac. A Windows launch has the same
 eligibility, with the default target resolved to a native `claude.exe` (never a

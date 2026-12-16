@@ -43,8 +43,8 @@
  * every send re-runs that whole proof for the announced spelling, bound to the
  * exact captured dev/ino/uid, within the send's own remaining deadline, both
  * before connecting (to the canonical spelling only) and after connecting,
- * before the first byte. An earlier proof is never reused by a send. The wire
- * bytes are identical on both platforms.
+ * before the first byte. An earlier proof is never reused by a send, and no
+ * refused proof is repeated. The wire bytes are identical on both platforms.
  *
  * Windows (#911/#912): no socket exists on this side. The one Windows
  * capability is the borrowed form below.
@@ -86,6 +86,7 @@ import {
   type ClaudeDarwinInboxEndpointProof,
   type ClaudeDarwinInboxProofOptions,
   type ClaudeDarwinInboxProofRefusal,
+  type ClaudeDarwinInboxProofRequest,
   type ClaudeDarwinInboxProofResult,
 } from "./native-claude-darwin-inbox-endpoint";
 import { CLAUDE_INBOX_MAX_SOCKET_PATH_BYTES } from "./native-claude-inbox-limits";
@@ -550,16 +551,11 @@ export function claudeInboxEndpointRule(): ClaudeInboxEndpointRule | undefined {
 
 /**
  * #682: run the Darwin endpoint proof for one announced socket on this host
- * (see ./native-claude-darwin-inbox-endpoint). The trusted host calls it once
- * before {@linkcode createClaudeDarwinInboxSendCapability}; the sender calls it
- * again around every connect. Never throws; never retries; logs nothing.
+ * (see ./native-claude-darwin-inbox-endpoint). The host's binding and the
+ * sender both use it. Never throws; never retries; logs nothing.
  */
 export function proveClaudeInboxDarwinEndpoint(
-  request: {
-    readonly socketPath: string;
-    readonly expectedEndpoint?: ClaudeInboxEndpointIdentity;
-    readonly isCurrent: () => boolean;
-  },
+  request: ClaudeDarwinInboxProofRequest,
   options: { readonly deadlineMs?: number; readonly signal?: AbortSignal } = {},
 ): Promise<ClaudeDarwinInboxProofResult> {
   const socketPath = typeof request === "object" && request !== null ? request.socketPath : undefined;

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import type { SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { lstatSync } from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { PassThrough } from "node:stream";
 import test, { afterEach } from "node:test";
@@ -16,6 +18,7 @@ import {
   assessDarwinDirectSpawnPrecondition,
   classifyDarwinNativeExecutable,
   createDarwinAclProof,
+  probeDarwinClaudeInboxCompatibility,
   probeDarwinClaudeVersion,
   type DarwinClaudeVersionOutcome,
   type DarwinClaudeVersionProbeDeps,
@@ -30,8 +33,9 @@ import {
  *
  * Every portable case injects the filesystem, ACL proof, spawn, kill, clock,
  * and runtime facts: no process, Claude binary, provider, network, or real
- * filesystem object is touched. The optional Darwin-only leg probes a real
- * system executable and is skipped explicitly elsewhere.
+ * filesystem object is touched, except that one case reads its own temporary
+ * file through the production filesystem seam. The optional Darwin-only leg
+ * probes a real system executable and is skipped explicitly elsewhere.
  */
 
 const SUPPORTED = CLAUDE_INBOX_MIN_CLI_VERSION;
@@ -40,6 +44,7 @@ const PID = 4242;
 const DIR = "/Users/dev/.local/share/claude/versions";
 const FILE = `${DIR}/${SUPPORTED}`;
 const ANCESTORS = ["/", "/Users", "/Users/dev", "/Users/dev/.local", "/Users/dev/.local/share", "/Users/dev/.local/share/claude", DIR];
+const CHAIN = [...ANCESTORS, FILE];
 const RUNTIME = Object.freeze({ platform: "darwin" as const, uvVersion: "1.51.0", osRelease: "24.6.0" });
 const OUT = `${SUPPORTED} (Claude Code)\n`;
 
@@ -119,7 +124,7 @@ let nextIno = 100n;
 
 function facts(mode: number, uid: number, size = 0n, extra: Partial<DarwinFileFacts> = {}): DarwinFileFacts {
   nextIno += 1n;
-  return { dev: 16777220n, ino: nextIno, mode, uid, size, mtimeNs: 1_700_000_000_000_000_000n, ctimeNs: 1_700_000_000_000_000_000n, ...extra };
+  return { dev: 16777220n, ino: nextIno, mode, uid, size, ...extra };
 }
 
 interface World {
@@ -426,9 +431,9 @@ test("a trusted direct native target yields exact version evidence from one exac
       windowsHide: true,
     });
     assert.notEqual(options.env, req.env, "the environment is copied, never shared");
-    assert.deepEqual(w.aclCalls, [...ANCESTORS, FILE], "every ancestor and the target ACL is proven");
-    assert.equal(w.opens, 1);
-    assert.equal(w.closes, 1, "the descriptor is released");
+    assert.deepEqual(w.aclCalls, [...CHAIN, ...CHAIN], "every ancestor and the target ACL is proven before and after the run");
+    assert.equal(w.opens, 2, "the content is read before and after the run");
+    assert.equal(w.closes, 2, "both descriptors are released");
     assert.deepEqual(w.kills, [[-PID, 0]], "the group is observed empty; nothing needed killing");
     assert.equal(w.child?.stdout.destroyed, true);
     assert.equal(w.child?.stderr.destroyed, true);
@@ -522,10 +527,8 @@ test("a target with an unexpected type, owner, mode, identity, or ACL is refused
     ["untrusted target ACL", "untrusted-target", (w) => w.aclVerdicts.set(FILE, "untrusted")],
     ["unprovable target ACL", "untrusted-target", (w) => w.aclVerdicts.set(FILE, "unprovable")],
     ["descriptor identity differs", "target-identity-mismatch", (w) => { w.openedFacts = facts(0o100755, EUID, 16_384n); }],
-    ["descriptor content differs", "target-identity-mismatch", (w) => {
-      const entry = w.entries.get(FILE)!;
-      w.openedFacts = { ...entry, mtimeNs: entry.mtimeNs + 1n };
-    }],
+    ["descriptor size differs", "target-identity-mismatch", (w) => { w.openedFacts = { ...w.entries.get(FILE)!, size: 16_383n }; }],
+    ["content shorter than its size", "target-changed", (w) => { w.content = w.content.subarray(0, 16_383); }],
   ];
   for (const [name, reason, mutate] of cases) {
     const w = world();
@@ -554,70 +557,203 @@ test("scripts and lookalikes at a trusted path are refused as non-native without
   }
 });
 
-test("a change between the checks and the spawn, or across the run, is never evidence", async () => {
-  // Replaced right before the spawn: the pre-spawn re-observation catches it.
-  const pre = world();
-  const chainLength = ANCESTORS.length + 1;
-  pre.lstatHook = (path, count) => (count > chainLength && path === "/Users/dev/.local" ? facts(0o040755, EUID) : undefined);
-  assert.deepEqual(await probeDarwinClaudeVersion(request(pre)), refusal("target-changed"));
-  assert.equal(pre.spawns.length, 0);
+/** A clean, supported run during which `effect` happens. */
+const during = (effect: () => void): Behavior => (child) => {
+  effect();
+  answers(OUT)(child);
+};
 
-  // Replaced during the run: the post-run re-observation catches it.
-  for (const [name, swap] of [
-    ["ancestor replaced", (path: string) => (path === "/Users/dev/.local/share" ? facts(0o040755, EUID) : undefined)],
-    ["target rewritten", (path: string, w: World) => (path === FILE ? { ...w.entries.get(FILE)!, mtimeNs: 1n } : undefined)],
-    ["target removed", (path: string) => (path === FILE ? errno("ENOENT") : undefined)],
-  ] as const) {
-    const w = world();
-    w.lstatHook = (path, count) => (count > 2 * chainLength ? swap(path, w) : undefined);
-    assert.deepEqual(await probeDarwinClaudeVersion(request(w)), refusal("target-changed"), name);
-    assert.equal(w.spawns.length, 1, name);
+const alter = (w: World, path: string, change: Partial<DarwinFileFacts>): void => {
+  w.entries.set(path, { ...w.entries.get(path)!, ...change });
+};
+
+/** Flips one byte of the synthetic executable; size and every observed fact stay equal. */
+function flipByte(w: World, at: number): void {
+  w.content = Buffer.from(w.content);
+  w.content[at]! ^= 1;
+}
+
+test("a real change between the checks and the spawn, or across the run, is never evidence", async () => {
+  const HOME = "/Users/dev";
+  const cases: Array<[string, (w: World) => void]> = [
+    ["ancestor replaced", (w) => alter(w, HOME, { ino: 9n })],
+    ["ancestor on another device", (w) => alter(w, HOME, { dev: 9n })],
+    ["ancestor mode", (w) => alter(w, HOME, { mode: 0o040775 })],
+    ["ancestor owner", (w) => alter(w, HOME, { uid: 0 })],
+    ["ancestor now a link", (w) => alter(w, HOME, { mode: 0o120755 })],
+    ["ancestor removed", (w) => { w.entries.delete(HOME); }],
+    ["target replaced", (w) => alter(w, FILE, { ino: 9n })],
+    ["target on another device", (w) => alter(w, FILE, { dev: 9n })],
+    ["target mode", (w) => alter(w, FILE, { mode: 0o100775 })],
+    ["target owner", (w) => alter(w, FILE, { uid: 0 })],
+    ["target size", (w) => alter(w, FILE, { size: 16_385n })],
+    ["target removed", (w) => { w.entries.delete(FILE); }],
+  ];
+  for (const [name, mutate] of cases) {
+    const pre = world();
+    const req = request(pre);
+    pre.aclHook = (path) => { if (path === FILE) mutate(pre); return undefined; };
+    assert.deepEqual(await probeDarwinClaudeVersion(req), refusal("target-changed"), `pre: ${name}`);
+    assert.equal(pre.spawns.length, 0, `pre: ${name}`);
+
+    const post = world();
+    assert.deepEqual(await probeDarwinClaudeVersion(request(post, during(() => mutate(post)))), refusal("target-changed"), `post: ${name}`);
+    assert.equal(post.spawns.length, 1, `post: ${name}`);
+
+    // The last observation still sees a change made after the post-run listings.
+    const last = world();
+    last.lstatHook = (_path, count) => { if (count === 3 * CHAIN.length + 1) mutate(last); return undefined; };
+    assert.deepEqual(await probeDarwinClaudeVersion(request(last)), refusal("target-changed"), `last: ${name}`);
+    assert.equal(last.opens, last.closes);
   }
 });
 
-test("an ACL verdict is bound to identical before/after observations, change time included", async () => {
-  const chainLength = ANCESTORS.length + 1;
-  const ctimeBumped = (w: World, path: string): DarwinFileFacts => {
-    const entry = w.entries.get(path)!;
-    return { ...entry, ctimeNs: entry.ctimeNs + 1n };
-  };
-
-  // An ACL granted while the probe lists it: identity, mode, and owner are
-  // unchanged, the listing it saw is stale, and only ctime moved.
-  const racing = world();
-  racing.aclHook = (path) => {
-    if (path !== "/Users/dev") return undefined;
-    racing.entries.set(path, ctimeBumped(racing, path));
-    return Promise.resolve("no-acl");
-  };
-  assert.deepEqual(await probeDarwinClaudeVersion(request(racing)), refusal("target-changed"));
-  assert.equal(racing.spawns.length, 0, "a stale ACL verdict never reaches a spawn");
-
-  // A ctime-only ancestor change seen by the pre-spawn re-observation.
-  const pre = world();
-  pre.lstatHook = (path, count) => (count > chainLength && path === "/Users/dev/.local" ? ctimeBumped(pre, path) : undefined);
-  assert.deepEqual(await probeDarwinClaudeVersion(request(pre)), refusal("target-changed"));
-  assert.equal(pre.spawns.length, 0);
-
-  // A ctime-only ancestor change during the run is never evidence.
-  const post = world();
-  post.lstatHook = (path, count) => (count > 2 * chainLength && path === "/" ? ctimeBumped(post, path) : undefined);
-  assert.deepEqual(await probeDarwinClaudeVersion(request(post)), refusal("target-changed"));
-  assert.equal(post.spawns.length, 1);
+test("a same-size rewrite of any byte of the executable is never evidence", async () => {
+  // Larger than two read chunks, so the last byte lies in a later, partial chunk.
+  const size = 2 * 1024 * 1024 + 4096;
+  for (const at of [size - 1, 1024 * 1024, 200]) {
+    for (const phase of ["before the spawn", "during the run"]) {
+      const w = world(machO({ size }));
+      if (phase === "before the spawn") w.aclHook = (path) => { if (path === FILE && w.spawns.length === 0) flipByte(w, at); return undefined; };
+      const outcome = await probeDarwinClaudeVersion(request(w, during(() => { if (phase === "during the run") flipByte(w, at); })));
+      assert.deepEqual(outcome, refusal("target-changed"), `${phase}: byte ${at}`);
+      assert.equal(w.spawns.length, 1);
+      assert.deepEqual([w.opens, w.closes], [2, 2]);
+    }
+  }
+  assert.deepEqual(await probeDarwinClaudeVersion(request(world(machO({ size })))), VERIFIED, "control");
 });
 
-test("the post-run re-observation shares the final bound: a stalled or late observation is never evidence", async () => {
-  const chainLength = ANCESTORS.length + 1;
+test("an ACL granted, or no longer provable, before or after the run is refused by a direct listing", async () => {
+  for (const [path, reason] of [["/", "untrusted-path"], ["/Users/dev", "untrusted-path"], [FILE, "untrusted-target"]] as const) {
+    for (const [verdict, expected] of [["untrusted", reason], ["unprovable", reason], ["cleanup-unconfirmed", "cleanup-unconfirmed"]] as const) {
+      const pre = world();
+      pre.aclVerdicts.set(path, verdict);
+      assert.deepEqual(await probeDarwinClaudeVersion(request(pre)), refusal(expected), `pre: ${path} ${verdict}`);
+      assert.equal(pre.spawns.length, 0);
 
-  // Stalled post-run stat.
-  const stalled = world();
-  stalled.lstatHook = (_path, count) => (count > 2 * chainLength ? "hang" : undefined);
+      // Granted during the run: no identity, mode, owner, or size differs.
+      const post = world();
+      assert.deepEqual(
+        await probeDarwinClaudeVersion(request(post, during(() => { post.aclVerdicts.set(path, verdict); }))),
+        refusal(expected),
+        `post: ${path} ${verdict}`,
+      );
+      assert.equal(post.spawns.length, 1);
+      assert.deepEqual(post.aclCalls, [...CHAIN, ...CHAIN.slice(0, CHAIN.indexOf(path) + 1)]);
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// #1174: filesystem timestamps decide nothing
+
+/** Every observation of a path in `churned` reports timestamps never seen before. */
+function churningFileSystem(w: World, churned: readonly string[]): DarwinProbeFileSystem {
+  const inner = fileSystem(w);
+  let tick = 1_700_000_000_000_000_000n;
+  const stamp = (path: string, observed: DarwinFileFacts): DarwinFileFacts => {
+    if (!churned.includes(path)) return observed;
+    tick += 1n;
+    return Object.assign({ ...observed }, { mtimeNs: tick, ctimeNs: -tick });
+  };
+  return {
+    lstat: async (path) => stamp(path, await inner.lstat(path)),
+    openNoFollow: async (path) => {
+      const handle = await inner.openNoFollow(path);
+      return { ...handle, stat: async () => stamp(path, await handle.stat()) };
+    },
+  };
+}
+
+test("#1174: sustained timestamp changes on any object are accepted with one run, by the proof and the adapter", async () => {
+  for (const churned of [["/Users/dev"], [FILE], ANCESTORS, CHAIN]) {
+    const proof = world();
+    assert.deepEqual(await probeDarwinClaudeVersion(request(proof, undefined, { fs: churningFileSystem(proof, churned) })), VERIFIED);
+
+    const adapter = world();
+    const { identity, deps: seams, ...input } = request(adapter, undefined, { fs: churningFileSystem(adapter, churned) });
+    let probes = 0;
+    assert.deepEqual(await probeDarwinClaudeInboxCompatibility({
+      ...input,
+      identity: async () => identity,
+      probe: (req) => {
+        probes += 1;
+        return probeDarwinClaudeVersion({ ...req, deps: { ...seams, ...req.deps } });
+      },
+    }), { compatibility: "verified", version: SUPPORTED });
+    assert.equal(probes, 1);
+
+    for (const w of [proof, adapter]) {
+      assert.deepEqual(w.spawns.map(({ file, args }) => [file, args]), [[FILE, ["--version"]]], "exactly one run");
+      assert.equal(w.lstatCount, 4 * CHAIN.length, "no observation is repeated");
+      assert.deepEqual(w.aclCalls, [...CHAIN, ...CHAIN]);
+      assert.deepEqual([w.opens, w.closes], [2, 2]);
+    }
+  }
+});
+
+test("#1174: through the production filesystem seam, timestamp changes are accepted and a same-size rewrite is refused", async (t) => {
+  const euid = process.geteuid?.();
+  if (euid === undefined) { t.skip("requires POSIX ownership"); return; }
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "darwin-version-probe-")));
+  try {
+    for (let path = dirname(dir); ; path = dirname(path)) {
+      const { uid, mode } = statSync(path);
+      if ((uid !== 0 && uid !== euid) || ((mode & 0o002) !== 0 && (uid !== 0 || (mode & 0o1000) === 0))) {
+        t.skip("this host's temporary directory has an ancestor the probe does not trust");
+        return;
+      }
+      if (path === "/") break;
+    }
+    const file = join(dir, "claude");
+    const bytes = machO({ size: 2 * 1024 * 1024 + 4096 });
+    writeFileSync(file, bytes, { mode: 0o755 });
+    const { dev, ino, mtimeNs } = lstatSync(file, { bigint: true });
+    let second = 1_000_000_000;
+    const touch = (): void => { second += 1; for (const path of [file, dir]) utimesSync(path, second, second); };
+    const run = async (effect: () => void) => {
+      const w = world();
+      const outcome = await probeDarwinClaudeVersion(request(w, during(effect), {
+        fs: undefined,
+        effectiveUid: undefined,
+        acl: async () => { touch(); return "no-acl"; },
+      }, { file, identity: { dev, ino } }));
+      assert.equal(w.spawns.length, 1);
+      return outcome;
+    };
+    assert.deepEqual(await run(touch), VERIFIED);
+    assert.notEqual(lstatSync(file, { bigint: true }).mtimeNs, mtimeNs, "the timestamps really changed");
+    assert.deepEqual(await run(() => {
+      const rewritten = readFileSync(file);
+      rewritten[rewritten.length - 1]! ^= 1;
+      writeFileSync(file, rewritten);
+    }), refusal("target-changed"));
+    assert.equal(lstatSync(file, { bigint: true }).ino, ino, "rewritten in place");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the post-run checks share the existing bounds: a stalled or late answer is never evidence", async () => {
+  const chainLength = CHAIN.length;
+
+  // A stalled stat in either post-run observation, and a stalled post-run listing.
   const timersBefore = activeTimeouts();
-  const started = Date.now();
-  assert.deepEqual(await probeDarwinClaudeVersion(request(stalled, undefined, { timeoutMs: 60, cleanupMs: 40 })), refusal("timeout"));
-  assert.ok(Date.now() - started < 1_000, "settles at timeout + cleanup bound");
-  assert.equal(stalled.spawns.length, 1);
-  assert.equal(activeTimeouts(), timersBefore, "no deadline timer outlives the probe");
+  for (const stall of [
+    (w: World) => { w.lstatHook = (_path, count) => (count > 2 * chainLength ? "hang" : undefined); },
+    (w: World) => { w.lstatHook = (_path, count) => (count > 3 * chainLength ? "hang" : undefined); },
+    (w: World) => { w.aclHook = () => (w.spawns.length > 0 ? new Promise<never>(() => { /* never settles */ }) : undefined); },
+  ]) {
+    const stalled = world();
+    stall(stalled);
+    const started = Date.now();
+    assert.deepEqual(await probeDarwinClaudeVersion(request(stalled, undefined, { timeoutMs: 250, cleanupMs: 40 })), refusal("timeout"));
+    assert.ok(Date.now() - started < 1_000, "settles at timeout + cleanup bound");
+    assert.equal(stalled.spawns.length, 1);
+    assert.equal(stalled.opens, stalled.closes);
+    assert.equal(activeTimeouts(), timersBefore, "no deadline timer outlives the probe");
+  }
 
   // A stalled post-run stat that returns late issues no further stat.
   const delayed = world();
@@ -639,16 +775,20 @@ test("the post-run re-observation shares the final bound: a stalled or late obse
   assert.equal(pre.spawns.length, 0);
 
   // A post-run stat that succeeds, but only after the final bound.
-  let clock = 0;
-  const late = world();
-  late.lstatHook = (_path, count) => {
-    if (count === 2 * chainLength + 1) clock += DARWIN_CLAUDE_VERSION_PROBE_TIMEOUT_MS + DARWIN_CLAUDE_VERSION_PROBE_CLEANUP_MS;
-    return undefined;
-  };
-  assert.deepEqual(await probeDarwinClaudeVersion(request(late, undefined, { now: () => clock })), refusal("timeout"));
-
-  // Control: the same flow inside the bound verifies.
-  assert.deepEqual(await probeDarwinClaudeVersion(request(world(), undefined, { now: () => clock })), VERIFIED);
+  // The last observation may still use the cleanup window, the one before it may not.
+  for (const [observation, elapsed, expected] of [
+    [2, DARWIN_CLAUDE_VERSION_PROBE_TIMEOUT_MS, refusal("timeout")],
+    [3, DARWIN_CLAUDE_VERSION_PROBE_TIMEOUT_MS + DARWIN_CLAUDE_VERSION_PROBE_CLEANUP_MS, refusal("timeout")],
+    [3, DARWIN_CLAUDE_VERSION_PROBE_TIMEOUT_MS + DARWIN_CLAUDE_VERSION_PROBE_CLEANUP_MS - 1, VERIFIED],
+  ] as const) {
+    let clock = 0;
+    const late = world();
+    late.lstatHook = (_path, count) => {
+      if (count === observation * chainLength + 1) clock += elapsed;
+      return undefined;
+    };
+    assert.deepEqual(await probeDarwinClaudeVersion(request(late, undefined, { now: () => clock })), expected, `${observation}: ${elapsed}`);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -773,33 +913,48 @@ test("a hung filesystem check settles at the deadline and issues nothing afterwa
   }
 });
 
-test("a delayed header read past the deadline issues no further read, and the descriptor is still closed", async () => {
-  const w = world(universal());
-  const inner = fileSystem(w);
-  const reads: number[] = [];
-  let release: (() => void) | undefined;
-  const fs: DarwinProbeFileSystem = {
-    ...inner,
-    openNoFollow: async (path) => {
-      const handle = await inner.openNoFollow(path);
-      return {
-        ...handle,
-        read: (position, length, checkDeadline) => {
-          checkDeadline?.();
-          reads.push(position);
-          if (position !== 0) return handle.read(position, length);
-          return new Promise((resolve) => { release = () => { resolve(handle.read(position, length)); }; });
-        },
-      };
-    },
-  };
-  assert.deepEqual(await probeDarwinClaudeVersion(request(w, undefined, { fs, timeoutMs: 40 })), refusal("timeout"));
-  release?.();
-  await settleTurns();
-  assert.deepEqual(reads, [0], "no fat-slice read follows the late header read");
-  assert.equal(w.opens, 1);
-  assert.equal(w.closes, 1, "descriptor cleanup still runs");
-  assert.equal(w.spawns.length, 0);
+test("a delayed content or header read past its bound issues no further read, and the descriptor is still closed", async () => {
+  const MIB = 1024 * 1024;
+  const content = fat([
+    { cpu: CPU_X86_64, offset: 16_384, size: 16_384, align: 14 },
+    { cpu: CPU_ARM64, offset: 32_768, size: 2 * MIB, align: 14 },
+  ]);
+  const chunks = [0, MIB, 2 * MIB];
+  const inspection = [...chunks, 0, 16_384, 32_768];
+  for (const [name, stallAt, opened] of [
+    ["digest", 1, 1],
+    ["header", 4, 1],
+    ["post-run digest", inspection.length + 2, 2],
+  ] as const) {
+    const w = world(content);
+    const inner = fileSystem(w);
+    const reads: number[] = [];
+    let release: (() => void) | undefined;
+    const fs: DarwinProbeFileSystem = {
+      ...inner,
+      openNoFollow: async (path) => {
+        const handle = await inner.openNoFollow(path);
+        return {
+          ...handle,
+          read: (position, length, checkDeadline) => {
+            checkDeadline?.();
+            assert.ok(length <= MIB, "no read exceeds one chunk");
+            reads.push(position);
+            if (reads.length !== stallAt) return handle.read(position, length);
+            return new Promise((resolve) => { release = () => { resolve(handle.read(position, length)); }; });
+          },
+        };
+      },
+    };
+    const timersBefore = activeTimeouts();
+    assert.deepEqual(await probeDarwinClaudeVersion(request(w, undefined, { fs, timeoutMs: 400, cleanupMs: 40 })), refusal("timeout"), name);
+    assert.equal(activeTimeouts(), timersBefore, name);
+    release?.();
+    await settleTurns();
+    assert.deepEqual(reads, [...inspection, ...inspection].slice(0, stallAt), `${name}: no read follows the late one`);
+    assert.deepEqual([w.opens, w.closes], [opened, opened], `${name}: descriptor cleanup still runs`);
+    assert.equal(w.spawns.length, opened - 1, name);
+  }
 });
 
 test("a stalled ACL proof settles at the shared deadline and never spawns", async () => {

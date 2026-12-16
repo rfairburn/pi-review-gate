@@ -53,8 +53,10 @@
  * a listing is accepted only for the inode the mode rule approved, and an ACL
  * rewritten on an already-listed object (which updates its ctime) is caught.
  * Unrelated activity that touches an ancestor's ctime (an entry created in a
- * shared temp directory) also declines; that is fail-closed and the caller may
- * prove again.
+ * shared temp directory) also declines; that is fail-closed. Only when that
+ * ctime is the sole difference, on an ancestor directory, can the caller read
+ * the observed socket identity ({@link readClaudeDarwinInboxAncestorChurn}) to
+ * pin a complete new proof; nothing from the failed one is kept (#1174).
  *
  * Currency: one monotonic whole-proof deadline, an optional AbortSignal, and a
  * required synchronous `isCurrent` predicate are checked after every
@@ -233,6 +235,23 @@ export function readClaudeDarwinInboxEndpointProof(
   return Object.freeze({ canonicalPath: state.canonicalPath, endpoint: state.endpoint, aclEvidence: state.aclEvidence });
 }
 
+/** Socket identity observed by each proof that ended only on ancestor ctime churn. */
+const ancestorChurn = new WeakMap<object, ClaudeDarwinInboxEndpointIdentity>();
+
+/**
+ * #1174: for a refusal caused only by an ancestor directory's changed ctime
+ * (same dev/ino/uid/mode), the socket identity that proof observed; `undefined`
+ * for every other result. It proves nothing: the one use is as the
+ * `expectedEndpoint` of a complete new proof, so a retry can never adopt a
+ * replacement socket. An ACL edit also changes only ctime; the new proof lists
+ * every ACL again and refuses it.
+ */
+export function readClaudeDarwinInboxAncestorChurn(
+  result: ClaudeDarwinInboxProofResult,
+): ClaudeDarwinInboxEndpointIdentity | undefined {
+  return ancestorChurn.get(result);
+}
+
 const S_IFMT = 0o170000n;
 const S_IFDIR = 0o040000n;
 const S_IFLNK = 0o120000n;
@@ -370,6 +389,12 @@ interface RunContext {
 /** Internal sentinel: the proof settled elsewhere; never surfaced. */
 const STOPPED = Symbol("stopped");
 type Step<T> = T | ClaudeDarwinInboxProofRefusal | typeof STOPPED;
+/** Internal sentinel: `endpoint_replaced` where only an ancestor directory's ctime differs. */
+const CHURNED = Symbol("churned");
+/** A proof ended by {@link CHURNED}, with the socket identity it observed. */
+interface AncestorChurn {
+  readonly churnedEndpoint: ClaudeDarwinInboxEndpointIdentity;
+}
 
 function runBounded(ctx: RunContext): Promise<ClaudeDarwinInboxProofResult> {
   return new Promise((resolve) => {
@@ -412,6 +437,12 @@ function runBounded(ctx: RunContext): Promise<ClaudeDarwinInboxProofResult> {
           finish(refusal(outcome));
           return;
         }
+        if ("churnedEndpoint" in outcome) {
+          const churned = refusal("endpoint_replaced");
+          ancestorChurn.set(churned, outcome.churnedEndpoint);
+          finish(churned);
+          return;
+        }
         const final = gate();
         if (final !== undefined) {
           if (final !== STOPPED) finish(refusal(final));
@@ -428,7 +459,7 @@ function runBounded(ctx: RunContext): Promise<ClaudeDarwinInboxProofResult> {
 
 type Gate = () => ClaudeDarwinInboxProofRefusal | typeof STOPPED | undefined;
 
-async function prove(ctx: RunContext, gate: Gate, lifetime: AbortSignal): Promise<Step<ClaudeDarwinInboxEndpointProofValues>> {
+async function prove(ctx: RunContext, gate: Gate, lifetime: AbortSignal): Promise<Step<ClaudeDarwinInboxEndpointProofValues | AncestorChurn>> {
   const { fs, spelling, uid } = ctx;
   const trusted = (owner: bigint): boolean => owner === 0n || owner === uid;
 
@@ -477,14 +508,18 @@ async function prove(ctx: RunContext, gate: Gate, lifetime: AbortSignal): Promis
   }
   if (previous === undefined || !childProtected(previous, socket.uid, trusted)) return "endpoint_unprotected";
   observed.push({ path: spelling.canonicalPath, kind: "socket", stats: socket });
+  const endpoint = Object.freeze({ dev: socket.dev, ino: socket.ino, uid: Number(socket.uid) });
 
   /** Same inode, owner, mode, and metadata-change time as the first observation. */
-  const unchanged = async (item: Observed): Promise<ClaudeDarwinInboxProofRefusal | typeof STOPPED | undefined> => {
+  const unchanged = async (item: Observed): Promise<ClaudeDarwinInboxProofRefusal | typeof STOPPED | typeof CHURNED | undefined> => {
     const again = await observe(item.path);
     if (again === STOPPED) return STOPPED;
     if (again === "endpoint_unavailable") return "endpoint_replaced";
     if (typeof again !== "object") return again;
-    return sameSnapshot(again, item.stats) ? undefined : "endpoint_replaced";
+    if (sameSnapshot(again, item.stats)) return undefined;
+    return item.kind === "directory" && sameSnapshot({ ...again, ctimeNs: item.stats.ctimeNs }, item.stats)
+      ? CHURNED
+      : "endpoint_replaced";
   };
 
   // ACL evidence for every object whose entry could be replaced, each listing
@@ -496,6 +531,7 @@ async function prove(ctx: RunContext, gate: Gate, lifetime: AbortSignal): Promis
     if (listed === "deny_only") sawDeny = true;
     else if (listed !== "absent") return listed;
     const after = await unchanged(item);
+    if (after === CHURNED) return { churnedEndpoint: endpoint };
     if (after !== undefined) return after;
   }
 
@@ -504,6 +540,7 @@ async function prove(ctx: RunContext, gate: Gate, lifetime: AbortSignal): Promis
   // including ctime, must still hold once all evidence is in.
   for (const item of observed) {
     const after = await unchanged(item);
+    if (after === CHURNED) return { churnedEndpoint: endpoint };
     if (after !== undefined) return after;
   }
   if (spelling.aliasPath !== undefined) {
@@ -514,7 +551,7 @@ async function prove(ctx: RunContext, gate: Gate, lifetime: AbortSignal): Promis
 
   return {
     canonicalPath: spelling.canonicalPath,
-    endpoint: Object.freeze({ dev: socket.dev, ino: socket.ino, uid: Number(socket.uid) }),
+    endpoint,
     aclEvidence: sawDeny ? "deny_only" : "absent",
   };
 }

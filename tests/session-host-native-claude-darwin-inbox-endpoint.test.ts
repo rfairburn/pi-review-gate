@@ -27,6 +27,7 @@ import {
   claudeDarwinAclListingExecutor,
   classifyClaudeDarwinAclListing,
   proveClaudeDarwinInboxEndpoint,
+  readClaudeDarwinInboxAncestorChurn,
   readClaudeDarwinInboxEndpointProof,
   type ClaudeDarwinAclExecOptions,
   type ClaudeDarwinAclExecResult,
@@ -555,6 +556,45 @@ test("an ACL rewritten on an already-listed ancestor (same dev/ino/uid/mode, new
     await expectRefusal(label, proveClaudeDarwinInboxEndpoint(request(VAR_SOCKET), w.options()), "endpoint_replaced");
     assert.ok(done, `${label}: the mutation ran`);
   }
+});
+
+test("#1174: only an ancestor directory's ctime-only change is readable as churn, pinned to the observed socket; the proof still refuses", async () => {
+  const parent = "/private/var/folders/zz/abc123/T/claude-1";
+  const restamp = (w: World, path: string, change: Partial<ClaudeDarwinLstat> = {}): void => {
+    const old = w.stats.get(path) as ClaudeDarwinLstat;
+    w.stats.set(path, { ...old, ctimeNs: old.ctimeNs + 1n, ...change });
+  };
+  const cases: Array<[string, boolean, (w: World) => void]> = [
+    ["parent ctime", true, (w) => restamp(w, parent)],
+    ["root ctime", true, (w) => restamp(w, "/")],
+    ["socket ctime", false, (w) => restamp(w, VAR_CANONICAL)],
+    ["alias ctime", false, (w) => restamp(w, "/var")],
+    ["parent inode", false, (w) => restamp(w, parent, { ino: 999_999n })],
+    ["parent device", false, (w) => restamp(w, parent, { dev: 7n })],
+    ["parent owner", false, (w) => restamp(w, parent, { uid: 0n })],
+    ["parent mode", false, (w) => restamp(w, parent, { mode: TYPE.dir | 0o755n })],
+    ["parent removed", false, (w) => { w.stats.delete(parent); }],
+  ];
+  for (const [label, transient, mutate] of cases) {
+    const w = darwinWorld();
+    const socket = w.stats.get(VAR_CANONICAL) as ClaudeDarwinLstat;
+    let done = false;
+    w.aclHook = (path) => {
+      if (path !== VAR_CANONICAL || done) return undefined;
+      done = true;
+      const result: ClaudeDarwinAclExecResult = { status: "exited", exitCode: 0, stdout: w.listingFor(path) };
+      mutate(w);
+      return result;
+    };
+    const result = await proveClaudeDarwinInboxEndpoint(request(VAR_SOCKET), w.options());
+    await expectRefusal(label, Promise.resolve(result), "endpoint_replaced");
+    assert.deepEqual(readClaudeDarwinInboxAncestorChurn(result),
+      transient ? { dev: socket.dev, ino: socket.ino, uid: Number(socket.uid) } : undefined, label);
+    assert.equal(readClaudeDarwinInboxAncestorChurn({ ...result }), undefined, `${label}: a copied result carries nothing`);
+  }
+  const proved = await proveClaudeDarwinInboxEndpoint(request(VAR_SOCKET), darwinWorld().options());
+  assert.equal(proved.ok, true);
+  assert.equal(readClaudeDarwinInboxAncestorChurn(proved), undefined);
 });
 
 test("an object swapped during its own listing and restored before the final pass still declines", async () => {

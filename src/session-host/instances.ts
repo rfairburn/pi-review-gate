@@ -159,6 +159,7 @@ import {
 	createClaudeWindowsBorrowedInboxSendCapability,
 	isClaudeInboxSupportedCliVersion,
 	proveClaudeInboxDarwinEndpoint,
+	readClaudeDarwinInboxAncestorChurn,
 	sendClaudeInboxMessage,
 	type ClaudeInboxEndpointIdentity,
 	type ClaudeInboxSendCapability,
@@ -3259,6 +3260,8 @@ interface OwnedNativeClaudeInboxBinding {
 	sender?: NativeClaudeInboxSender;
 	/** True once dropped; never false again. */
 	dropped: boolean;
+	/** #1174: aborted when dropped, ending a macOS proof or its backoff at once. */
+	cancel?: AbortController;
 }
 
 /**
@@ -3512,6 +3515,9 @@ export const NATIVE_MCP_CLEAR_MAX_CONVERSATIONS = 64;
 export const NATIVE_MCP_REVISIT_QUARANTINE_MS = NATIVE_HOOK_TIMEOUT_SECONDS * 1000 + 10_000;
 
 const CLAUDE_MCP_HANDOFF_MS = 5_000;
+/** #1174: first and largest wait before re-proving a macOS inbox endpoint after ancestor churn. */
+const CLAUDE_DARWIN_REPROOF_MIN_MS = 25;
+const CLAUDE_DARWIN_REPROOF_MAX_MS = 1_000;
 const CLAUDE_MCP_MAX_PENDING_FORKS = 4;
 /** #911: the bound of the Windows set of successor UUIDs refused while nothing was bound. */
 const CLAUDE_MCP_MAX_UNPINNED_SEEN_FORKS = 64;
@@ -11956,8 +11962,13 @@ async #ensureNativeReviewDirectoryAsync(
 	 * every fence is re-proved after it, and the opaque capability is minted from
 	 * that still-fresh proof, keeping the announced and canonical spellings and
 	 * the proven dev/ino/uid for the sender's own re-proof around every connect.
-	 * Any refusal, expiry, or lost fence drops the attempt; nothing is retried or
-	 * logged, and a successor binding is never touched.
+	 * Any refusal, expiry, or lost fence drops the attempt, with one exception
+	 * (#1174): unrelated activity in a shared ancestor such as `/private/tmp` only
+	 * moves that directory's ctime, so that refusal runs a complete new proof,
+	 * pinned to the first observed socket identity, after a capped backoff. It has
+	 * no attempt limit, since ordinary later hooks never start another bind, and it
+	 * ends with this binding. Nothing is sent or logged, and a successor binding is
+	 * never touched.
 	 */
 	async #bindDarwinClaudeInbox(
 		record: ManagedInstance,
@@ -11968,9 +11979,20 @@ async #ensureNativeReviewDirectoryAsync(
 	): Promise<void> {
 		const isCurrent = (): boolean => this.#claudeInboxBindingCurrent(record, run, inbox, binding);
 		const socketPath = readClaudeInboxAnnouncement(candidate)?.socketPath;
+		const cancel = new AbortController();
+		binding.cancel = cancel;
 		let proved: Awaited<ReturnType<typeof proveClaudeInboxDarwinEndpoint>> | undefined;
 		try {
-			proved = socketPath === undefined ? undefined : await proveClaudeInboxDarwinEndpoint({ socketPath, isCurrent });
+			let expectedEndpoint: ClaudeInboxEndpointIdentity | undefined;
+			let retryMs = CLAUDE_DARWIN_REPROOF_MIN_MS;
+			while (socketPath !== undefined) {
+				proved = await proveClaudeInboxDarwinEndpoint({ socketPath, expectedEndpoint, isCurrent }, { signal: cancel.signal });
+				const churned = readClaudeDarwinInboxAncestorChurn(proved);
+				if (churned === undefined) break;
+				expectedEndpoint ??= churned;
+				await delay(retryMs, undefined, { signal: cancel.signal, ref: false });
+				retryMs = Math.min(retryMs * 2, CLAUDE_DARWIN_REPROOF_MAX_MS);
+			}
 		} catch {
 			proved = undefined;
 		}
@@ -12011,6 +12033,7 @@ async #ensureNativeReviewDirectoryAsync(
 		binding.dropped = true;
 		inbox.binding = undefined;
 		inbox.lastDrop = { reason, at: Date.now() };
+		binding.cancel?.abort();
 	}
 
 	/** Revoke one slot, once and terminally: no pending proof, no binding, no rebinding. */

@@ -92,6 +92,7 @@ import { CLAUDE_INBOX_MAX_SOCKET_PATH_BYTES } from "./native-claude-inbox-limits
 import { isStableCliVersionAtLeast } from "./native-cli-version-floor";
 import { isNativeConversationId } from "./native-conversation";
 export { CLAUDE_INBOX_MAX_SOCKET_PATH_BYTES };
+export { readClaudeDarwinInboxAncestorChurn } from "./native-claude-darwin-inbox-endpoint";
 
 /**
  * Minimum Claude Code CLI version admitted for inbox delivery. 2.1.330 is the
@@ -550,9 +551,10 @@ export function claudeInboxEndpointRule(): ClaudeInboxEndpointRule | undefined {
 
 /**
  * #682: run the Darwin endpoint proof for one announced socket on this host
- * (see ./native-claude-darwin-inbox-endpoint). The trusted host calls it once
- * before {@linkcode createClaudeDarwinInboxSendCapability}; the sender calls it
- * again around every connect. Never throws; never retries; logs nothing.
+ * (see ./native-claude-darwin-inbox-endpoint). The trusted host calls it
+ * before {@linkcode createClaudeDarwinInboxSendCapability}, and again only after
+ * ancestor churn ({@linkcode readClaudeDarwinInboxAncestorChurn}); the sender
+ * calls it around every connect. Never throws; never retries; logs nothing.
  */
 export function proveClaudeInboxDarwinEndpoint(
   request: {

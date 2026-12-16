@@ -1425,8 +1425,11 @@ when it uses the default `claude` target resolved to a native executable (no
 configured command, wrapper, arguments, or environment) with the host's hooks
 and managed MCP prepared. The host then checks that exact executable's version
 and proves the announced inbox socket's owner, permissions, and ACLs before it
-enables callbacks, and again before and after connecting for each send. A
-launch that fails any check gets no callbacks; its managed tools still work.
+enables callbacks, and again before and after connecting for each send. If
+unrelated activity changes a parent directory's metadata during binding, the
+host discards that proof and automatically checks the same socket again while
+the binding is current. This does not retry a message. Until all checks pass,
+callbacks stay unavailable even though other managed tools can work.
 macOS callback support is covered by synthetic tests only; it has not yet been
 accepted against a live Claude session on a Mac. A Windows launch has the same
 eligibility, with the default target resolved to a native `claude.exe` (never a

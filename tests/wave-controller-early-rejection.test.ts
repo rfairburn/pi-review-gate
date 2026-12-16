@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { ChildProcess, execFile } from "node:child_process";
 import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, sep } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 import { executeWave, type WaveResult } from "../src/execution/wave-controller";
@@ -67,15 +68,17 @@ function makeBlockingExecutorConfig(): ReviewGateConfig {
 }
 
 /**
- * PATH shim: every git invocation reaches the real git binary except the
- * worker base-snapshot `git ls-files -co --exclude-standard -z` executed
+ * POSIX PATH shim: every git invocation reaches the real git binary except
+ * the worker base-snapshot `git ls-files -co --exclude-standard -z` executed
  * inside a wave worker worktree (cwd under `<waveRoot>/workers/…` with the
  * wave repository as grandparent). That invocation writes a handshake file,
  * then blocks until killed (the abort signal) or released via a marker file,
  * so the test can prove the capture child is genuinely in flight instead of
  * relying on artifact-directory presence. The block directory and real git
  * binary are baked into the generated shim so no inherited environment is
- * trusted.
+ * trusted. On Windows an extensionless shebang script cannot execute and
+ * PATH is ';' joined, so the same hold runs through the scoped
+ * ChildProcess.prototype.spawn interception and blocker fixture below.
  */
 const GIT_SHIM_TEMPLATE = [
   "#!/usr/bin/env node",
@@ -105,6 +108,42 @@ function gitShimSource(blockDir: string, realGit: string): string {
     .replaceAll("{{realGit}}", JSON.stringify(realGit));
 }
 
+/**
+ * Windows blocker fixture: launched as a real Node child in place of the
+ * intercepted `git ls-files` spawn, with the identical hold as the POSIX
+ * shim's blocked branch — write the in-flight handshake, then block until
+ * the release marker appears or the production abort signal kills the
+ * process. A released child exits 0 with no stdout, exactly like the shim.
+ */
+const LS_FILES_BLOCKER_SOURCE = [
+  `const { existsSync, writeFileSync } = require("node:fs");`,
+  `const { join } = require("node:path");`,
+  `const blockDir = process.argv[2];`,
+  `writeFileSync(join(blockDir, "ls-files-blocked"), String(process.pid));`,
+  `const release = join(blockDir, "ls-files-release");`,
+  `setInterval(() => { if (existsSync(release)) process.exit(0); }, 10);`,
+].join("\n");
+
+/** The Node-internal normalized options shape ChildProcess.prototype.spawn receives. */
+type InternalSpawnOptions = { [key: string]: unknown };
+type InternalSpawn = (this: ChildProcess, options: InternalSpawnOptions) => boolean;
+
+/**
+ * Whether one intercepted spawn is exactly the worker base-snapshot capture
+ * child: the `git ls-files -co --exclude-standard -z` argv in the worker
+ * worktree itself, recognised by the same `workers/` path component plus
+ * `../../wave-repo.git` proof the POSIX shim applies. Anything else —
+ * including every other git invocation — is left untouched.
+ */
+function isWorkerBaseLsFiles(options: InternalSpawnOptions): boolean {
+  const { file, args, cwd } = options;
+  if (typeof file !== "string" || typeof cwd !== "string" || !Array.isArray(args)) return false;
+  const command = basename(file).toLowerCase();
+  if (command !== "git" && command !== "git.exe") return false;
+  if (JSON.stringify(args) !== JSON.stringify([file, "ls-files", "-co", "--exclude-standard", "-z"])) return false;
+  return cwd.split(sep).includes("workers") && existsSync(join(cwd, "..", "..", "wave-repo.git"));
+}
+
 async function waitForFile(path: string, deadlineMs = 20_000, message = path): Promise<void> {
   const start = Date.now();
   while (true) {
@@ -127,10 +166,15 @@ test("worker lifecycle rejection while the task-start manifest write is held is 
   const shimDir = await mkTmp("pi-er-shim-");
   const blockDir = await mkTmp("pi-er-block-");
 
-  const realGit = (await execFileAsync("sh", ["-c", "command -v git"], { env: { ...process.env, ...GIT_ENV } })).stdout.trim();
-  const shim = join(shimDir, "git");
-  await writeFile(shim, gitShimSource(blockDir, realGit), "utf8");
-  await chmod(shim, 0o755);
+  const isWindows = process.platform === "win32";
+  const blockerScript = join(blockDir, "ls-files-blocker.cjs");
+  let originalSpawnDescriptor: PropertyDescriptor | undefined;
+  if (!isWindows) {
+    const realGit = (await execFileAsync("sh", ["-c", "command -v git"], { env: { ...process.env, ...GIT_ENV } })).stdout.trim();
+    const shim = join(shimDir, "git");
+    await writeFile(shim, gitShimSource(blockDir, realGit), "utf8");
+    await chmod(shim, 0o755);
+  }
 
   const unhandledRejections: string[] = [];
   const lateHandlerWarnings: string[] = [];
@@ -171,7 +215,40 @@ test("worker lifecycle rejection while the task-start manifest write is held is 
   // deliberately blocking fake executor keep the run alive.
   const controller = new AbortController();
   try {
-    process.env.PATH = `${shimDir}:${previousPath ?? ""}`;
+    if (isWindows) {
+      // Windows cannot execute the extensionless shebang `git` shim and
+      // ';' joins PATH, so the same capture-child hold runs through a
+      // test-scoped interception of Node's internal
+      // ChildProcess.prototype.spawn: only the worker base-snapshot
+      // `git ls-files -co --exclude-standard -z` for the actual worker
+      // worktree cwd is delegated to the original spawn with the Node
+      // executable plus the blocker fixture. Every other invocation —
+      // including every other git call — reaches the original method
+      // untouched, and the blocked child remains a real child under the
+      // original execFile stdio pipes, abort-signal kill, and exit path.
+      await writeFile(blockerScript, LS_FILES_BLOCKER_SOURCE, "utf8");
+      originalSpawnDescriptor = Object.getOwnPropertyDescriptor(ChildProcess.prototype, "spawn");
+      assert.ok(
+        originalSpawnDescriptor !== undefined && typeof originalSpawnDescriptor.value === "function",
+        "Node exposes ChildProcess.prototype.spawn for the scoped interception",
+      );
+      const originalSpawn = originalSpawnDescriptor.value as InternalSpawn;
+      Object.defineProperty(ChildProcess.prototype, "spawn", {
+        ...originalSpawnDescriptor,
+        value: function (this: ChildProcess, options: InternalSpawnOptions): boolean {
+          if (isWorkerBaseLsFiles(options)) {
+            return originalSpawn.call(this, {
+              ...options,
+              file: process.execPath,
+              args: [process.execPath, blockerScript, blockDir],
+            });
+          }
+          return originalSpawn.call(this, options);
+        },
+      });
+    } else {
+      process.env.PATH = `${shimDir}:${previousPath ?? ""}`;
+    }
     wavePromise = executeWave({
       cwd: sourceDir,
       tasks: [{ title: "Early rejection", instructions: "noop", acceptanceCriteria: [] }],
@@ -230,6 +307,9 @@ test("worker lifecycle rejection while the task-start manifest write is held is 
     controller.abort(new Error("test_cleanup"));
     releaseTaskStartManifestWrite?.();
     await writeFile(join(blockDir, "ls-files-release"), "", "utf8").catch(() => {});
+    if (originalSpawnDescriptor !== undefined) {
+      Object.defineProperty(ChildProcess.prototype, "spawn", originalSpawnDescriptor);
+    }
     process.env.PATH = previousPath;
     setDurableWriteFaultInjectionForTesting(undefined);
     process.off("unhandledRejection", onUnhandledRejection);

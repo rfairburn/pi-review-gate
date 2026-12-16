@@ -638,9 +638,22 @@ async function wrappedCaseDriver(scenario: string | undefined, sentinel: string 
  * root's teardown must wait for that body under its bounded settlement wait
  * and then retain the root and leave its refusal pending. The body holds only
  * a bare promise (no handle or subprocess), so nothing outlives the process.
+ *
+ * Before the timed case is registered, the driver proves the fixture parent
+ * once through the real {@link provenParent}: a cold proof (its store probe
+ * reads and the Windows PowerShell DACL helper calls) can otherwise consume
+ * the case's whole 2 s timeout before {@link ownedRoot} allocates anything,
+ * and the timed-out case would report neither SCRATCH nor ROOT and prove
+ * nothing. The cache this real proof records is exactly what the timed case's
+ * own {@link ownedRoot} call then takes, so the root is still created and
+ * aborted on within the timed case. A setup failure rejects before any case
+ * or exit evidence is registered, so the driver exits nonzero with no
+ * SCRATCH/ROOT marker, sentinel, or settlement claim, and with whatever
+ * cleanup its own probe proofs already performed.
  */
-function heldBodyDriver(sentinel: string | undefined, content: string | undefined): void {
+async function heldBodyDriver(sentinel: string | undefined, content: string | undefined): Promise<void> {
   if (!sentinel || content === undefined) throw new Error("usage: wrapped-case held-body <sentinel> <content>");
+  await provenParent();
   let root: string | undefined;
   process.once("exit", () => {
     writeSync(1, `EXIT_MS=${Number(process.hrtime.bigint()) / 1e6}\nROOT_PRESENT=${root !== undefined && existsSync(root)}\n`);
@@ -665,7 +678,10 @@ function heldBodyDriver(sentinel: string | undefined, content: string | undefine
 
 if (require.main === module) {
   if (process.argv[2] !== "wrapped-case") throw new Error("usage: wrapped-case clean|retain|held-body <sentinel> <content>");
-  if (process.argv[3] === "held-body") heldBodyDriver(process.argv[4], process.argv[5]);
+  if (process.argv[3] === "held-body") void heldBodyDriver(process.argv[4], process.argv[5]).catch((error: unknown) => {
+    process.stderr.write(`held route-store driver setup failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  });
   else void wrappedCaseDriver(process.argv[3], process.argv[4], process.argv[5]).catch((error: unknown) => {
     process.stderr.write(`wrapped route-store driver failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
     process.exitCode = 1;

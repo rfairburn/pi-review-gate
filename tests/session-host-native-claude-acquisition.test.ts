@@ -11175,39 +11175,70 @@ test("title: a Stop's queued title rerun never adopts a transcript that replaced
 test("title: a Stop whose barrier sizes a replaced file arms no title read of that replacement", async () => {
   const workspace = await makeWorkspace();
   const titles = titleRecorder();
+  // Windows cannot rename onto a destination a reader still holds open, and the
+  // accepted prompt's own monitoring read opens the bound path once the hook is
+  // admitted, so the single rename below could land as the observed EPERM race.
+  // Windows records every open issued from here on and drains those extraneous
+  // observed readers, so none holds the path when the rename runs; the reads
+  // the harness itself armed before the observer exists are settled by that
+  // harness's existing settle. The drain also proves the binding it clears: a
+  // real read of the ORIGINAL file lands and commits with an empty gap list,
+  // and that monitoring read passes the bound identity as expectIdentity, so a
+  // settled read with a mismatched handle would have reported a gap here. The
+  // scenario itself is untouched: one real rename onto the bound path, the
+  // `Stop`'s own synchronous barrier over the replaced file, every original
+  // assertion and deadline, and no watcher notification is driven to
+  // manufacture a result. POSIX keeps the original sequence with no observer
+  // and no drain.
+  const windows = process.platform === "win32";
   const f = await lateWatchTitleHarness(workspace, titles, priorHistory());
-  f.h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+  const opens = windows ? observeOpens() : null;
+  try {
+    f.h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+    if (opens) {
+      await waitFor(() => opens.of(f.h.transcript).length >= 1,
+        "the accepted prompt issued its monitoring read");
+      const drained = await drainObservedReads(() => opens.of(f.h.transcript));
+      assert.ok(drained >= 1, "a real read of the original file lands before the rename");
+      assert.deepEqual(f.h.gaps, [], "the original file's identity was accepted before the rename");
+    }
 
-  // The bound path now holds a DIFFERENT file. This run's scan cursor and file
-  // identity still describe the file it actually scanned.
-  const before = await fs.stat(f.h.transcript);
-  const replacement = path.join(f.h.dir, "replacement.jsonl");
-  await fs.writeFile(replacement, priorHistory() + providerAiTitleRow("A replacement's title"), "utf8");
-  await fs.rename(replacement, f.h.transcript);
-  const after = await fs.stat(f.h.transcript);
-  assert.notEqual(after.ino, before.ino, "the same path, another file");
+    // The bound path now holds a DIFFERENT file. This run's scan cursor and file
+    // identity still describe the file it actually scanned.
+    const before = await fs.stat(f.h.transcript);
+    const replacement = path.join(f.h.dir, "replacement.jsonl");
+    await fs.writeFile(replacement, priorHistory() + providerAiTitleRow("A replacement's title"), "utf8");
+    await fs.rename(replacement, f.h.transcript);
+    const after = await fs.stat(f.h.transcript);
+    assert.notEqual(after.ino, before.ino, "the same path, another file");
 
-  f.h.hook("Stop", { prompt_id: "prompt-1" });
-  await settle(150);
+    f.h.hook("Stop", { prompt_id: "prompt-1" });
+    await settle(150);
 
-  // A `Stop` sizes the bound path synchronously, and that one fresh stat is not
-  // evidence that the bytes behind the path are the transcript this run scanned, so
-  // the skipped bytes are never handed to the title lane over another file.
-  assert.equal(titles.calls.length, 0,
-    "the Stop's own stat alone never adopts a replacement's title");
-  assert.deepEqual(f.h.gaps, [], "and the barrier's own read is unchanged by this");
+    // A `Stop` sizes the bound path synchronously, and that one fresh stat is not
+    // evidence that the bytes behind the path are the transcript this run scanned, so
+    // the skipped bytes are never handed to the title lane over another file.
+    assert.equal(titles.calls.length, 0,
+      "the Stop's own stat alone never adopts a replacement's title");
+    assert.deepEqual(f.h.gaps, [], "and the barrier's own read is unchanged by this");
 
-  // The title lane still follows the file it is bound to, with its own fenced read
-  // taken AFTER a real boundary: the hook lane fails, this run's own admitted root
-  // hook proves the same conversation again, and that read — not the `Stop`'s stat —
-  // is what names the conversation. No title is cached across that boundary.
-  f.h.controller.acceptFailure({ backend: "claude", reason: "input-timeout" });
-  await settle(60);
-  f.h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
-  await settle(150);
-  assert.deepEqual(titles.calls, [{ conversationId: SESSION, title: "A replacement's title" }],
-    "the current file is titled by a read of it, never from a stale position");
-  f.h.controller.dispose();
+    // The title lane still follows the file it is bound to, with its own fenced read
+    // taken AFTER a real boundary: the hook lane fails, this run's own admitted root
+    // hook proves the same conversation again, and that read — not the `Stop`'s stat —
+    // is what names the conversation. No title is cached across that boundary.
+    f.h.controller.acceptFailure({ backend: "claude", reason: "input-timeout" });
+    await settle(60);
+    f.h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
+    await settle(150);
+    assert.deepEqual(titles.calls, [{ conversationId: SESSION, title: "A replacement's title" }],
+      "the current file is titled by a read of it, never from a stale position");
+  } finally {
+    f.h.controller.dispose();
+    if (opens) {
+      opens.restore();
+      await committed(opens.of(f.h.transcript));
+    }
+  }
 });
 
 test("#682: the root tool-request verdict names only applied root work of the proved conversation, never a stale-prompt edge", async () => {

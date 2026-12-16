@@ -1640,7 +1640,10 @@ export function registerBackgroundShell(
       // callback has not fired within the window (payload larger than the pipe
       // buffer that the child is not reading), report delivery as UNCONFIRMED —
       // never as written — and leave any later failure to the stdin 'error'
-      // listener via recordStdinFailure.
+      // listener via recordStdinFailure. Exception: on Windows the late write
+      // callback can fire with ECANCELED after the timeout resolved WITHOUT any
+      // stream 'error' event (Node 24/26 reproduce this), so the callback
+      // records that failure itself; recordStdinFailure dedups either way.
       const outcome = await new Promise<{ flushed: boolean; error?: string }>((resolve) => {
         let done = false;
         const timer = setTimeout(() => {
@@ -1651,7 +1654,18 @@ export function registerBackgroundShell(
         (timer as any).unref?.();
         try {
           stdin.write(payload, (err: NodeJS.ErrnoException | null | undefined) => {
-            if (done) return; // timeout already resolved; listener records the failure
+            if (done) {
+              // Timeout already resolved the unconfirmed result. On POSIX the
+              // late failure still arrives as a stdin 'error' event, which the
+              // listener records. On win32 the late callback (ECANCELED) may be
+              // the only signal, so record it here with the listener's exact
+              // reason precedence; recordStdinFailure's first-wins dedup keeps
+              // it one bounded note even if the stream 'error' also fires.
+              if (err && process.platform === "win32") {
+                recordStdinFailure(job, err.code || err.message || "stdin write failed");
+              }
+              return;
+            }
             done = true;
             clearTimeout(timer);
             if (err) resolve({ flushed: false, error: err.code || err.message || "stdin write failed" });

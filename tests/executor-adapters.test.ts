@@ -2088,7 +2088,7 @@ test("Codex executor reports a rejected replacement turn start as a failed steer
   }
 });
 
-test("Codex executor settles from a real child close that lands while durable PID persistence is pending (#234)", async () => {
+test("Codex executor settles from a real child close that lands while durable PID persistence is pending (#234)", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-codex-startup-close-"));
   try {
     const artifactDir = join(root, "artifacts");
@@ -2171,13 +2171,31 @@ test("Codex executor settles from a real child close that lands while durable PI
         `the real close must land while onProcessStart is still pending: entered=${startEnteredAtMs}ms close=${closeSeen.atMs}ms resolved=${startResolvedAtMs}ms`,
       );
       assert.equal(result.code, 1, "a child that exits failing before any protocol traffic must settle as a failure");
-      assert.equal(result.failure?.category, "protocol");
-      // Close is now latched before persistence settles: no initialize write
-      // is attempted against the already-closed transport (#425).
-      assert.match(result.failure?.message ?? "", /exited before completing pending protocol work \(3\)/);
-      assert.equal(exits.length, 1, "the real exit must be settled exactly once through onProcessExit");
-      assert.equal(exits[0]!.code, 3, "onProcessExit must carry the child's real exit code");
-      assert.equal(exits[0]!.signal, null);
+      if (process.platform === "win32") {
+        // Native Windows retains the uncertainty the real OS state leaves
+        // behind: the owned root had already exited, so terminateProcessTree
+        // refuses to run taskkill /T and cannot confirm descendant cleanup.
+        // The settlement is still driven by the independently observed real
+        // close, but it stays the existing fail-closed process failure, keeps
+        // the underlying protocol diagnostic it was appended to, and publishes
+        // no durable exit for cleanup it never proved.
+        assert.equal(result.failure?.category, "process",
+          "unconfirmed Windows descendant cleanup stays a process failure instead of a settled protocol failure");
+        assert.match(result.failure?.message ?? "", /exited before completing pending protocol work \(3\)/,
+          "the underlying protocol diagnostic must survive the retained Windows termination uncertainty");
+        assert.match(result.failure?.message ?? "", /owned process root exited before taskkill \/T; descendants may remain live/,
+          "the Windows exited-root termination uncertainty must stay visible in the reported failure");
+        assert.equal(exits.length, 0, "an unconfirmed Windows process-tree kill must not publish a durable onProcessExit");
+        t.diagnostic("Windows: root exited before taskkill /T, descendants may remain live; settled with zero durable onProcessExit callbacks");
+      } else {
+        assert.equal(result.failure?.category, "protocol");
+        // Close is now latched before persistence settles: no initialize write
+        // is attempted against the already-closed transport (#425).
+        assert.match(result.failure?.message ?? "", /exited before completing pending protocol work \(3\)/);
+        assert.equal(exits.length, 1, "the real exit must be settled exactly once through onProcessExit");
+        assert.equal(exits[0]!.code, 3, "onProcessExit must carry the child's real exit code");
+        assert.equal(exits[0]!.signal, null);
+      }
       assert.equal(writesBeforePersistence, 0, "initialize/prompt transport must remain behind PID persistence");
       assert.equal(promptDelivered, false, "no prompt may be delivered before PID persistence completes (here: at all)");
     } finally {

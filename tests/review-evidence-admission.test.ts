@@ -40,9 +40,13 @@ test("queued Start tasks retain admission policy while Add captures its own curr
       externalAgents: {
         fake: {
           adapter: "run-as-binary",
-          command: executor,
+          // Windows cannot start a shebang script directly, so Node runs the same file there.
+          command: process.platform === "win32" ? process.execPath : executor,
           env: { PI_REVIEW_EXECUTOR_TEST_GATE: releaseGate },
-          execution: { protocol: "pi-review-executor-jsonl-v1" },
+          execution: {
+            protocol: "pi-review-executor-jsonl-v1",
+            ...(process.platform === "win32" ? { args: [executor] } : {}),
+          },
         },
       },
       execution: {
@@ -82,7 +86,14 @@ test("queued Start tasks retain admission policy while Add captures its own curr
     });
 
     await writeFile(releaseGate, "release\\n", "utf8");
-    await waitFor(() => controller!.inspect(started.executionId).activeCount === 0);
+    // One worker lands all three tasks in turn; on native Windows the third landing can pass the default 15s.
+    await waitFor(
+      () => controller!.inspect(started.executionId).activeCount === 0,
+      process.platform === "win32" ? 30_000 : undefined,
+    );
+    if (process.platform === "win32") {
+      assert.deepEqual(controller.inspect(started.executionId).tasks.map((task) => task.state), ["landed", "landed", "landed"]);
+    }
     assert.deepEqual(controller.inspect(started.executionId).tasks.map((task) => task.definition.reviewEvidencePolicy), [
       { toolOnly: true, snapshotFailureFallback: false, scope: "worktree" },
       { toolOnly: true, snapshotFailureFallback: false, scope: "worktree" },

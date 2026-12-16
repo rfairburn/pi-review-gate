@@ -241,7 +241,7 @@
     },
     "tests/background-shell-integration.test.ts": {
       "triage": "a",
-      "reason": "The pinned cases use real PowerShell through production ShellStart to check liveness through stop and settlement, urgent crash wakes, immediate routine-match wakes while the agent is busy, log tail slicing, and stdin delivery. The mid-write case waits for a nonreading child's standalone ready line, issues the real 4 MiB write, then releases the child through a test-owned file so its exit fails that write with a controlled error, one stdin note, and a refused retry. The two process-tree cases now run natively: the PowerShell shell launches a real host-Node grandchild carrying a 300000ms timer through Start-Process -NoNewWindow -PassThru, reports its actual GRANDCHILD pid, and waits on it, so ShellStop and reapAll must kill the whole tree rather than only the shell they spawned (POSIX keeps its sleep 300 grandchild). The firehose case now writes 8,000,000 unbroken 'a' bytes as raw ASCII straight to the console output stream — no PowerShell line conversion — then an LF-delimited tail line, a flush, and a clean exit 0, so the bounded log and wake truncation and paging semantics are proven against a genuine unbroken multi-megabyte line. These three titles join the six in the single invocation above rather than a separate step, so its filter carries all nine name patterns and every declared native case stays bound to that one filtered invocation.",
+      "reason": "The pinned cases use real PowerShell through production ShellStart to check liveness through stop and settlement, urgent crash wakes, immediate routine-match wakes while the agent is busy, log tail slicing, and stdin delivery. The mid-write case waits for a nonreading child's standalone ready line, issues the real 4 MiB write, then releases the child through a test-owned file so its exit fails that write with a controlled error, one stdin note, and a refused retry. Its flush-timeout sibling runs the same real 4 MiB write against a nonreading child (sleep 2) that outlives the production 1500ms write-flush timeout: ShellSend answers without an error but with NOT confirmed and no Wrote claim, and the child's eventual exit lands the queued bytes' EPIPE as exactly one late bounded [stdin error] note in the live log while the host stays alive. Three process-tree cases now run natively: the PowerShell shell launches a real host-Node grandchild carrying a 300000ms timer through Start-Process -NoNewWindow -PassThru, reports its actual GRANDCHILD pid, and waits on it, so ShellStop and reapAll must kill the whole tree rather than only the shell they spawned (POSIX keeps its sleep 300 grandchild). The parent-watchdog case kills a genuine host-Node parent there: a disposable process.execPath stand-in for pi-review-gate is hard-killed through TerminateProcess once the production spawnBackgroundJob watchdog's own record proves a live running claim naming it over that tree, and the 1s-polled watchdog then terminates the job object itself — grandchild, root shell, and watchdog all die inside the POSIX case's one shared 15s window, with evidence-safe teardown. The firehose case now writes 8,000,000 unbroken 'a' bytes as raw ASCII straight to the console output stream — no PowerShell line conversion — then an LF-delimited tail line, a flush, and a clean exit 0, so the bounded log and wake truncation and paging semantics are proven against a genuine unbroken multi-megabyte line. The two wake-coalescing cases also run natively: each reads its real matched Traceback line out of the live job log through ShellLog before timing anything, so each observes the full unchanged 3000ms observation window from that actual output with PowerShell startup consuming none of it, and the window still ends in exactly one wake — the combined exited-plus-excerpt message when the exit follows the match, and the still-running match wake when the job stays alive (POSIX keeps timing from ShellStart unchanged). These seven titles join the six in the single invocation above rather than a separate step, so its filter carries all thirteen name patterns and every declared native case stays bound to that one filtered invocation.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
@@ -252,9 +252,13 @@
             "^reads back a slice of the log on demand$",
             "^writes to a running job\\x27s stdin$",
             "^ShellSend returns a controlled error when the child exits mid-write$",
+            "^ShellSend reports delivery unconfirmed when the child outlives the flush timeout$",
             "^ShellStop kills the whole process tree, not just the shell$",
             "^reapAll leaves nothing running$",
-            "^bounds a no-newline multi-MB firehose in log and wake payloads$"
+            "^kills the job when its parent disappears without warning$",
+            "^bounds a no-newline multi-MB firehose in log and wake payloads$",
+            "^sends one message when a matched line is immediately followed by exit$",
+            "^still delivers a match wake when the job stays alive$"
           ]
         }
       ],
@@ -265,9 +269,13 @@
         "reads back a slice of the log on demand",
         "writes to a running job's stdin",
         "ShellSend returns a controlled error when the child exits mid-write",
+        "ShellSend reports delivery unconfirmed when the child outlives the flush timeout",
         "ShellStop kills the whole process tree, not just the shell",
         "reapAll leaves nothing running",
-        "bounds a no-newline multi-MB firehose in log and wake payloads"
+        "kills the job when its parent disappears without warning",
+        "bounds a no-newline multi-MB firehose in log and wake payloads",
+        "sends one message when a matched line is immediately followed by exit",
+        "still delivers a match wake when the job stays alive"
       ]
     },
     "tests/background-shell-jobs.test.ts": {
@@ -407,8 +415,17 @@
       ]
     },
     "tests/capture-rejection-recovery.test.ts": {
-      "triage": "c",
-      "reason": "ShellStart process-group readiness or a POSIX signal fixture; those cases skip on win32."
+      "triage": "a",
+      "reason": "The typed receipt case needs a real Windows host: each rejection receipt compares captureRoot with strict equality against an independent git rev-parse --show-toplevel observation taken in the case's own repository, because Git for Windows reports the root in its own forward-slash spelling while realpath returns backslashes; the two spellings are proven to name one real directory and neither actual value is normalized. Its escaping ../outside-target refusal plants the real dangling relative file link behind the shared symlink capability gate, so only the locally observed Windows EPERM creation refusal skips that one block, and its deferred skip lands only after the cancellation control and every portable assertion in the case have run. The pure diagnostic-builder cases and the registered-tool recovery case, which skips on win32, stay in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^capture rejects an over-budget or invalid entry with a typed cause and path; cancellation keeps its own code$"]
+        }
+      ],
+      "nativeCases": [
+        "capture rejects an over-budget or invalid entry with a typed cause and path; cancellation keeps its own code"
+      ]
     },
     "tests/capture.test.ts": {
       "triage": "c",
@@ -460,8 +477,19 @@
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/codex-terminal-cancellation.test.ts": {
-      "triage": "c",
-      "reason": "POSIX signal semantics; those cases skip on win32."
+      "triage": "a",
+      "reason": "One case needs a real Windows runner: 'observed child close during held startup persistence settles without a missed close or prompt' closes the owned real app-server child while durable PID persistence is still held, so on native Windows the adapter's own teardown meets an already-exited root that taskkill /T cannot signal and descendant cleanup stays unconfirmed. There the case requires the existing fail-closed uncertainty to be retained — a process-category failure naming 'owned process root exited before taskkill /T; descendants may remain live' with the underlying protocol diagnostic still inside it, and zero durable onProcessExit callbacks — while the run still settles from the actual observed close with no prompt; its POSIX branch keeps the unchanged confirmed-exit expectations (the durable exit is published). Every other case in the file stays in the Linux full suite — several of them assert POSIX signal semantics behind a win32 skip — so only this anchored title is scheduled on Windows.",
+      "nativeCases": [
+        "observed child close during held startup persistence settles without a missed close or prompt"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^observed child close during held startup persistence settles without a missed close or prompt$"
+          ]
+        }
+      ]
     },
     "tests/codex-utf8-stream.test.ts": {
       "triage": "a",
@@ -616,7 +644,7 @@
     },
     "tests/executor-adapters.test.ts": {
       "triage": "a",
-      "reason": "The #971 Pi RPC correction- and background-transition cases launch a real fake-Pi .cjs child through the host Node executable (admittedCommand), so they need a native runner. Two real-launch Codex research cases (#833) keep the owned shebang .cjs app-server fixture as the adapter command; only on win32 a test-scoped node:child_process seam relaunches that exact owned fixture through the host Node executable after the adapter's sandbox-argument guard has dispatched the exact guarded app-server argv to the real child, so the real JSON-RPC wire, steering, and reasoning-config behavior runs natively beside the two pre-launch refusal controls. The remaining shebang .cjs adapter fixtures in this file still cannot execute on win32 and stay in the Linux full suite.",
+      "reason": "The #971 Pi RPC correction- and background-transition cases launch a real fake-Pi .cjs child through the host Node executable (admittedCommand), so they need a native runner. Two real-launch Codex research cases (#833) keep the owned shebang .cjs app-server fixture as the adapter command; only on win32 a test-scoped node:child_process seam relaunches that exact owned fixture through the host Node executable after the adapter's sandbox-argument guard has dispatched the exact guarded app-server argv to the real child, so the real JSON-RPC wire, steering, and reasoning-config behavior runs natively beside the two pre-launch refusal controls. The remaining shebang .cjs adapter fixtures in this file still cannot execute on win32 and stay in the Linux full suite. The #234 Codex startup-close case also runs natively: its real model-free child exits while durable PID persistence is still held, and on win32 the adapter's own teardown then meets an already-exited root that taskkill /T cannot signal, so the case proves the retained fail-closed uncertainty there — a process-category failure naming 'owned process root exited before taskkill /T; descendants may remain live' with the underlying 'exited before completing pending protocol work (3)' diagnostic still inside it, and zero durable onProcessExit callbacks — while its POSIX branch keeps the unchanged expectations (protocol category, the real exit published exactly once). Both Windows invocations of this file select that anchored title because every invocation must cover the file's required native cases.",
       "nativeCases": [
         "Pi executor rechecks #971 correction text after an ownership-only revision without needing another settlement",
         "Pi executor authenticates a #971 correction replacement that shares one stdout delivery with the busy get_state answer it raced",
@@ -632,18 +660,28 @@
         "Pi executor fails closed on a forged settlement receipt during #971 correction evidence even though the canonical agent_settled event arrived",
         "Pi executor fails closed on a foreign-child settlement receipt during #971 correction evidence even though the canonical agent_settled event arrived",
         "Pi executor inspects once when a #971 blocked settlement's last job clears during the held probe with no wake",
-        "Pi executor hands off a #971 wake settlement authenticated during the held probe without a fallback inspection"
+        "Pi executor hands off a #971 wake settlement authenticated during the held probe without a fallback inspection",
+        "Codex executor settles from a real child close that lands while durable PID persistence is pending (#234)"
       ],
       "invocations": [
-        { "job": "ci.yml#windows-shell", "filter": ["#971"] },
         {
           "job": "ci.yml#windows-shell",
           "filter": [
             "#971",
+            "^Codex executor settles from a real child close that lands while durable PID persistence is pending \\(\\x23234\\)$"
+          ]
+        },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "#971",
+            "^Codex executor settles from a real child close that lands while durable PID persistence is pending \\(\\x23234\\)$",
             "^Codex research executor preserves the full allowed catalog with app-server steering$",
             "^Codex research executor retains safe model reasoning configuration$",
             "^Codex research executor rejects launch arguments that could bypass its sandbox$",
-            "^Codex research launch sends no startup request without the authoritative tool allowlist$"
+            "^Codex research launch sends no startup request without the authoritative tool allowlist$",
+            "^\\x23191 research /subtask-interrupt: rejected merges stop nothing, a queued failure stopped before its attempt started, an active failure reports the transport stop and no landing$",
+            "^\\x23191 model SubtasksInterrupt on research keeps its model origin for a rejected merge and an acknowledged stop$"
           ]
         }
       ]
@@ -724,11 +762,12 @@
     },
     "tests/git-read.test.ts": {
       "triage": "a",
-      "reason": "The three pathname cases that assert committed pathnames a native Windows worktree cannot create run natively: native Windows cannot create a worktree file whose name contains a literal tab or a literal colon (Win32 reads the colon as an NTFS alternate-data-stream separator, so neither colon path ever entered the old fixture's tree), so on win32 the fixtures graft those entries onto the captured revisions as pure Git objects (ls-tree -z, hash-object -w --no-filters --stdin, literal-tab and colon mktree -z records, commit-tree, and a compare-and-set update-ref of only the disposable fixture's HEAD), with nothing materialized and every byte-exact path, blob-size, status, numstat, rename, paging, literal/regex, digit-colon, case-insensitive, and path-filter assertion unchanged. Only these three titles are scheduled; the rest of the file stays in the Linux full suite, and its remaining native failures (huge-file teardown, the ext-diff driver, and the bash no-mutation case) are separate issues.",
+      "reason": "The three pathname cases that assert committed pathnames a native Windows worktree cannot create run natively: native Windows cannot create a worktree file whose name contains a literal tab or a literal colon (Win32 reads the colon as an NTFS alternate-data-stream separator, so neither colon path ever entered the old fixture's tree), so on win32 the fixtures graft those entries onto the captured revisions as pure Git objects (ls-tree -z, hash-object -w --no-filters --stdin, literal-tab and colon mktree -z records, commit-tree, and a compare-and-set update-ref of only the disposable fixture's HEAD), with nothing materialized and every byte-exact path, blob-size, status, numstat, rename, paging, literal/regex, digit-colon, case-insensitive, and path-filter assertion unchanged. The huge-file case runs natively too: its page and byte-cap overflows kill the Git children and the hardened runner settles on the kill rather than on the child's close, so the old removal raced a dying child's handles; on win32 only a pass-through child_process.spawn observation records this fixture's real Git children (Git command basename and resolved cwd in either spelling, so it never sees another fixture's or the suite's Git), attaches a real close listener synchronously at spawn, forwards every call and error unchanged, and the teardown awaits a positive close for every observed child under the shared owned-fixture settlement deadline before the unchanged removal, preserving the root and failing when settlement is uncertain; POSIX never installs the observation, and every readFile-cap, patch-page, and byte-cap assertion is unchanged on every platform. Only these four titles are scheduled; the rest of the file stays in the Linux full suite, and its remaining native failures (the ext-diff driver and the bash no-mutation case) are separate issues.",
       "nativeCases": [
         "diff inventories all affected files with statuses and stats",
         "listFiles inventories the tree at a revision with sizes",
-        "search finds historical tracked content with literal and regex modes"
+        "search finds historical tracked content with literal and regex modes",
+        "huge files are bounded: readFile cap and patch byte cap"
       ],
       "invocations": [
         {
@@ -736,7 +775,8 @@
           "filter": [
             "^diff inventories all affected files with statuses and stats$",
             "^listFiles inventories the tree at a revision with sizes$",
-            "^search finds historical tracked content with literal and regex modes$"
+            "^search finds historical tracked content with literal and regex modes$",
+            "^huge files are bounded: readFile cap and patch byte cap$"
           ]
         }
       ]
@@ -757,14 +797,15 @@
     },
     "tests/landing-eol-batch.test.ts": {
       "triage": "a",
-      "reason": "Three batched line-ending probe cases run natively on Windows: the never-written case proves the batch's read-only guarantees with real trace2 and fsmonitor fixture config, whose two trace2 basenames and whose hook touch target now use Git slash spelling (the target quoted) so Git for Windows and its own sh read the identical fixture paths without changing anything Git itself outputs; the probe-ordering case mutates the worktree or index through a scoped, Git-only Windows replacement of the CommonJS child_process.spawn property (logged in the shim's byte format, restored on stop and teardown) synchronously before the exact ls-files -s -z --eol probe, then delegates the unchanged real Git; and the shutdown race proves disposal kills and settles a real delayed host Node child that forwards to real Git after its sleep, before any scratch init. The POSIX PATH shim, both cases' timings, argv, ordering, and every assertion are unchanged. The deeply nested chunking case is not scheduled: with the seam it now reaches Git, where Git for Windows warns Filename too long on its 100-level fixture, a separately deferred issue. The ordinary-path-character case runs natively too: the portable space, brace, caret, hash, unicode, and bracket names are all legal on NTFS, so its byte and OID comparisons against real Git now also run on Windows; because NTFS can hold neither * nor ?, the Windows glob arm uses the real bracket name glob/[abc].txt, while the TAB, LF, colon, and literal-backslash names stay POSIX-only. Only these titles are scheduled; the rest of the file stays in the Linux full suite.",
+      "reason": "Three batched line-ending probe cases run natively on Windows: the never-written case proves the batch's read-only guarantees with real trace2 and fsmonitor fixture config, whose two trace2 basenames and whose hook touch target now use Git slash spelling (the target quoted) so Git for Windows and its own sh read the identical fixture paths without changing anything Git itself outputs; the probe-ordering case mutates the worktree or index through a scoped, Git-only Windows replacement of the CommonJS child_process.spawn property (logged in the shim's byte format, restored on stop and teardown) synchronously before the exact ls-files -s -z --eol probe, then delegates the unchanged real Git; and the shutdown race proves disposal kills and settles a real delayed host Node child that forwards to real Git after its sleep, before any scratch init. The POSIX PATH shim, both cases' timings, argv, ordering, and every assertion are unchanged. The deeply nested chunking case runs natively too: Git for Windows' git add -A silently omits its 100-level fixture path, so on win32 the single-path arm first proves that real worktree file's exact bytes through the native index (git hash-object -w --stdin of the bytes read from disk, git update-index --add --cacheinfo, then an exact git ls-files -s -z stage-0 mode/oid/path entry), the worktree copy stays, no core.longpaths or other setting is touched, and both shapes keep all depths, widths, and every original conversion and chunking assertion unchanged. The ordinary-path-character case runs natively too: the portable space, brace, caret, hash, unicode, and bracket names are all legal on NTFS, so its byte and OID comparisons against real Git now also run on Windows; because NTFS can hold neither * nor ?, the Windows glob arm uses the real bracket name glob/[abc].txt, while the TAB, LF, colon, and literal-backslash names stay POSIX-only. Only these titles are scheduled; the rest of the file stays in the Linux full suite.",
       "nativeCases": [
         "the source repository is never written, even with tracing and fsmonitor",
         "an attribute change between Git probes cannot authorize conversion",
         "closing during the first scratch initialization spawns nothing after",
         "incomplete index and attribute evidence declines in every direction that needs it",
         "an unreadable rule file outside the installed rule's subtree stays out of it",
-        "spaces, glob metacharacters, and unicode are ordinary path characters"
+        "spaces, glob metacharacters, and unicode are ordinary path characters",
+        "deeply nested paths are chunked by their expanded argument cost"
       ],
       "invocations": [
         {
@@ -775,7 +816,27 @@
             "^closing during the first scratch initialization spawns nothing after$",
             "^incomplete index and attribute evidence declines in every direction that needs it$",
             "^an unreadable rule file outside the installed rule\\x27s subtree stays out of it$",
-            "^spaces, glob metacharacters, and unicode are ordinary path characters$"
+            "^spaces, glob metacharacters, and unicode are ordinary path characters$",
+            "^deeply nested paths are chunked by their expanded argument cost$"
+          ]
+        }
+      ]
+    },
+    "tests/in-place-continuation.test.ts": {
+      "triage": "a",
+      "reason": "The run-as-binary executor runs through the host Node executable, and on an unprivileged Windows host turn 1 first pins the disposable wave repository's repo-local core.symlinks=false with git config --local (a repository setting only, never global or system), then stages the escaping /etc/hosts symlink natively as a genuine mode 120000 entry (git hash-object -w --stdin of the literal target, git update-index --add --cacheinfo, checked out as Git's regular-file representation by a plain checkout-index), so the product's own later git add . reads the same effective setting, preserves the real staged symlink, and its real candidate-staging validation raises the same refusal natively instead of the fixture faking one. The first case also asserts the repo-local core.symlinks=false pin. Only these three titles are scheduled: the staging-failure/repeated-refusal/landing case, the reviewed-landing case, and the admitted-continuation restore case; the rest of the file stays in the Linux full suite.",
+      "nativeCases": [
+        "in-place continuation reuses exactly the retained folder after staging failure, repeats, and lands a verified candidate while the default stays strict",
+        "an in-place candidate is checkpointed and passes through the ordinary review gate before landing",
+        "restore re-verifies an admitted-but-undispatched in-place continuation and resumes it without substituting a strict auto-resume"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^in-place continuation reuses exactly the retained folder after staging failure, repeats, and lands a verified candidate while the default stays strict$",
+            "^an in-place candidate is checkpointed and passes through the ordinary review gate before landing$",
+            "^restore re-verifies an admitted-but-undispatched in-place continuation and resumes it without substituting a strict auto-resume$"
           ]
         }
       ]
@@ -820,7 +881,7 @@
     },
     "tests/launcher.test.ts": {
       "triage": "a",
-      "reason": "Twenty-five persistent launcher contracts run natively (isWindows, L39): the real production helper scripts/pi-review-gate-launcher.cjs launches through process.execPath with shell-free spawning, a real fixture pi.cmd invokes a sibling Node recorder writing the exact original child environment values and LF-terminated argv bytes, one lazily shared real temporary DDGS venv is provisioned by the product on the first normal launch (nothing installed machine-wide), and the legacy skill alias is a genuine absolute directory junction with lstat-symlink and exact realpath target proof (L767). The first-launch private-config, PI_CODING_AGENT_DIR native-tilde, settings-persistence, and existing-directory-preservation cases run their original flow, launch diagnostics, and content assertions natively and pin the actual host-reported 0666 win32 mode for freshly created paths and before/after host-bit comparisons for existing paths (host behavior, explicitly not Windows ACL privacy evidence), with the launcher's real 0700 mkdir, exclusive 0600 temp create, 0600 chmod, and settings 0600 fallback requests kept as narrowly scoped source-contract evidence because win32 ACLs ignore POSIX mode arguments; the not-writable case keeps the identical exit-2, temporary-file-diagnostic, and no-litter assertions by applying one non-inheriting icacls deny-write ACE (shared tests/helpers/windows-fixture-deny.ts currentNumericSid and applyDirectoryWriteDeny, always removed in finally) to exactly its one freshly created owned empty agent directory, where POSIX keeps the unchanged 0500 chmod and every original 0600/0700/0755 assertion. The npm POSIX bin cases still skip on win32 (POSIX_BIN_ONLY, L1699); the ensure-ddgs bash, umask, and genuine dangling-symlink cases stay in the Linux full suite.",
+      "reason": "Twenty-six persistent launcher contracts run natively (isWindows, L40): the real production helper scripts/pi-review-gate-launcher.cjs launches through process.execPath with shell-free spawning, a real fixture pi.cmd invokes a sibling Node recorder writing the exact original child environment values and LF-terminated argv bytes, one lazily shared real temporary DDGS venv is provisioned by the product on the first normal launch (nothing installed machine-wide), and the legacy skill alias is a genuine absolute directory junction with lstat-symlink and exact realpath target proof (L781). The first-launch private-config, PI_CODING_AGENT_DIR native-tilde, settings-persistence, existing-directory-preservation, and permissive-umask first-launch cases pin the actual host-reported 0666 win32 mode for freshly created paths and keep before/after host-bit comparisons for existing paths (host behavior, explicitly not Windows ACL privacy evidence), with their content assertions shared across platforms; the first four run their original flow and launch diagnostics natively, while the permissive-umask case never launches through Git Bash — the genuine helper runs as above with one --require preload bound to that single child process, pinning the helper child's file creation mask to 0 and recording the mask that child itself observed beforehand (Windows observes 0 by default and only the owner read/write bits of a mask can be set there, with group and other bits dropped, so these pins are helper-child observations, never a POSIX access guarantee) — and it adds the shared prepare-application.cjs recursive 0700 request that creates the .pi-review-gate state root together with its application level beside the launcher's own requests; the launcher's real 0700 mkdir, exclusive 0600 temp create, 0600 chmod, shared 0700 application-state mkdir, and settings 0600 fallback requests remain narrowly scoped source-contract evidence because win32 ACLs ignore POSIX mode arguments; the not-writable case keeps the identical exit-2, temporary-file-diagnostic, and no-litter assertions by applying one non-inheriting icacls deny-write ACE (shared tests/helpers/windows-fixture-deny.ts currentNumericSid and applyDirectoryWriteDeny, always removed in finally) to exactly its one freshly created owned empty agent directory, where POSIX keeps the unchanged 0500 chmod and every original 0600/0700/0755 assertion. The npm POSIX bin cases still skip on win32 (POSIX_BIN_ONLY, L1778); the ensure-ddgs bash and genuine dangling-symlink cases stay in the Linux full suite.",
       "invocations": [
         {
           "job": "ci.yml#windows-launcher",
@@ -847,6 +908,7 @@
             "^first-launch default config stays usable for settings persistence$",
             "^persistent launcher fails closed when the agent directory is not writable$",
             "^persistent launcher fails closed over an existing invalid path at the default location$",
+            "^first launch creates private paths even under a permissive umask$",
             "^config initialization preserves directories created by another process$",
             "^a directory at a shipped-skill destination fails closed before pi starts$",
             "^persistent launcher fails closed over an invalid default config even when the fallback is valid$"
@@ -877,6 +939,7 @@
             "^first-launch default config stays usable for settings persistence$",
             "^persistent launcher fails closed when the agent directory is not writable$",
             "^persistent launcher fails closed over an existing invalid path at the default location$",
+            "^first launch creates private paths even under a permissive umask$",
             "^config initialization preserves directories created by another process$",
             "^a directory at a shipped-skill destination fails closed before pi starts$",
             "^persistent launcher fails closed over an invalid default config even when the fallback is valid$",
@@ -908,6 +971,7 @@
         "first-launch default config stays usable for settings persistence",
         "persistent launcher fails closed when the agent directory is not writable",
         "persistent launcher fails closed over an existing invalid path at the default location",
+        "first launch creates private paths even under a permissive umask",
         "config initialization preserves directories created by another process",
         "a directory at a shipped-skill destination fails closed before pi starts",
         "persistent launcher fails closed over an invalid default config even when the fallback is valid"
@@ -1234,6 +1298,21 @@
         }
       ]
     },
+    "tests/release-transport-boundary.test.ts": {
+      "triage": "a",
+      "reason": "#833: the uncorrected stale-pooled-socket case reproduces natively: the peer closes the idle pooled connection during the synchronous block and the draft-identity PATCH sent straight from the continuation is written to the stale socket and fails before the server sees it. The kernel decides the native code: Windows answers the write with a reset, and nine original reproductions (three each on native Windows Node 22, 24, and 26) each produced exactly the release diagnostics line op=update-draft-identity boundary=request transport=TypeError<ECONNRESET, so the test pins exactly that line for win32. Linux keeps its exact closed-socket label (UND_ERR_SOCKET) unchanged, and the peer-close witness, the zero server-received PATCHes, and the unchanged connection count are untouched; no production or deadline behavior changed. Exactly this one anchored title is scheduled; the rest of the file stays in the Linux full suite.",
+      "nativeCases": [
+        "uncorrected: a peer close during the synchronous block sends the PATCH to a stale socket"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^uncorrected: a peer close during the synchronous block sends the PATCH to a stale socket$"
+          ]
+        }
+      ]
+    },
     "tests/review-cancellation-settlement.test.ts": {
       "triage": "a",
       "reason": "Real reviewer cancellation through production registrations; Windows-specific settlement expectation (L61, L76).",
@@ -1358,6 +1437,17 @@
         }
       ]
     },
+    "tests/review-evidence-admission.test.ts": {
+      "triage": "a",
+      "reason": "The queued admission-policy case launches its real executor script through the host Node executable on native Windows, where a shebang script cannot start directly. One worker runs two Start tasks and one added task in turn, each making a real edit, and the case requires all three to land while the Start tasks keep their admission policy and the added task keeps its own. Only the final settlement wait is longer on Windows (30 seconds); POSIX keeps the direct script launch and the shared default wait.",
+      "nativeCases": ["queued Start tasks retain admission policy while Add captures its own current policy"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^queued Start tasks retain admission policy while Add captures its own current policy$"]
+        }
+      ]
+    },
     "tests/review-evidence-capture-classification.test.ts": {
       "triage": "a",
       "reason": "All three Git capture stage cases run natively. The injected owned-scratch cleanup fault matches the arm directory under the native checkpoints\\stage-capture\\ tree — the fragment is built with the host separator and keeps its trailing delimiter — so on Windows the failing removal is the real cleanup of this arm's scratch directory, and the case asserts the interception actually fired instead of passing without the fault. The injected content-read and revalidation EACCES, the acquisition-only fallback eligibility, the untracked_unreadable reason, and the fixture's Git baseline and settled-directory teardown are unchanged. Only these three parameterized titles are scheduled; the file's reason-names case stays in the Linux full suite.",
@@ -1408,13 +1498,15 @@
     },
     "tests/salvage.test.ts": {
       "triage": "a",
-      "reason": "The salvage controller fixture launches its synthetic .cjs worker through the host Node executable on native Windows, so a real worker starts in the retained worktree and the salvage paths run natively: an attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work with forced-salvage provenance, one explicit force-merge materializes text conflict markers while landing the clean path, and a live writer still blocks force-merge before any salvage. The restart case launches its own worker through the host Node executable the same way and pins only its synthetic repository to core.autocrlf=false, so the landed worker bytes stay LF and a salvaged landing survives a controller restart without continuation eligibility. The symlink-confinement case pins its synthetic worker root with resolve('/worker-worktree'), so the production node:path confinement compares against the same absolute host path on Windows, where a bare slash root never prefixes the drive-qualified resolution, and every raw relative, absolute and escaping target and its exact refusal assertion stays unchanged.",
+      "reason": "The salvage controller fixture launches its synthetic .cjs worker through the host Node executable on native Windows, so a real worker starts in the retained worktree and the salvage paths run natively: an attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work with forced-salvage provenance, one explicit force-merge materializes text conflict markers while landing the clean path, and a live writer still blocks force-merge before any salvage. The restart case launches its own worker through the host Node executable the same way and pins only its synthetic repository to core.autocrlf=false, so the landed worker bytes stay LF and a salvaged landing survives a controller restart without continuation eligibility. The symlink-confinement case pins its synthetic worker root with resolve('/worker-worktree'), so the production node:path confinement compares against the same absolute host path on Windows, where a bare slash root never prefixes the drive-qualified resolution, and every raw relative, absolute and escaping target and its exact refusal assertion stays unchanged. The two symlink/type-conflict cases have their synthetic worker replace a tracked file with a real file symlink before writing its dirty marker, so the real link creation, the exact link text saved in the sidecar, the preserved target and the same-call force-merge all run natively; both gate on the shared file-symlink capability probe, which skips only on the exact local Windows EPERM creation refusal and never on GitHub Actions.",
       "nativeCases": [
         "salvage — attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work",
         "salvage — one explicit force-merge materializes text conflicts and lands clean paths",
         "salvage — a live writer still blocks force-merge before any salvage",
         "salvage — a salvaged landing survives restart without continuation eligibility",
-        "salvage — symlink confinement mirrors ordinary candidate normalization"
+        "salvage — symlink confinement mirrors ordinary candidate normalization",
+        "salvage — a symlink/type conflict is preserved with the worker version alongside",
+        "salvage — a mixed clean / text-conflict / preserved landing gates until both resolve"
       ],
       "invocations": [
         {
@@ -1424,7 +1516,9 @@
             "^salvage . one explicit force-merge materializes text conflicts and lands clean paths$",
             "^salvage . a live writer still blocks force-merge before any salvage$",
             "^salvage \\u2014 a salvaged landing survives restart without continuation eligibility$",
-            "^salvage \\u2014 symlink confinement mirrors ordinary candidate normalization$"
+            "^salvage \\u2014 symlink confinement mirrors ordinary candidate normalization$",
+            "^salvage \\u2014 a symlink/type conflict is preserved with the worker version alongside$",
+            "^salvage \\u2014 a mixed clean / text-conflict / preserved landing gates until both resolve$"
           ]
         }
       ]
@@ -1737,14 +1831,15 @@
     },
     "tests/session-host-native-background-counts.test.ts": {
       "triage": "a",
-      "reason": "The path-contract case arms its linked service directory through the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — while the fixture keeps its exclusive creation, pinned receipts, recorded link text, and identity-checked disposal, so the refusal of a symlinked service directory before any mutation is proven natively. The three publication cases run the real, unmodified Windows artifact policy through the fixture's narrow proof seam in place of the POSIX mode bits: the scratch root is created through createPrivateArtifactDirectory so the service and preparation directories inherit a proven private DACL, the exclusively created empty preparation leaf is protected and proven on its exact created identity before its first byte, both pre-commit owner-only checks re-prove that exact prepared identity, and the committed leaf is proven from its own security descriptor while the preparation and final names still link it (nlink 2, bracketed by exact lstat type, identity, and complete-size witnesses) and again as the single retained leaf after preparation removal; POSIX keeps every 0600 mode witness unchanged. Only these four titles are scheduled; the file's real native PTY family stays in the macOS job and its POSIX-only FIFO leg (L2291) in the Linux full suite.",
+      "reason": "The path-contract case arms its linked service directory through the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — while the fixture keeps its exclusive creation, pinned receipts, recorded link text, and identity-checked disposal, so the refusal of a symlinked service directory before any mutation is proven natively. The publication cases run the real, unmodified Windows artifact policy through the fixture's narrow proof seam in place of the POSIX mode bits: the scratch root is created through createPrivateArtifactDirectory so the service and preparation directories inherit a proven private DACL, the exclusively created empty preparation leaf is protected and proven on its exact created identity before its first byte, both pre-commit owner-only checks re-prove that exact prepared identity, and the committed leaf is proven from its own security descriptor while the preparation and final names still link it (nlink 2, bracketed by exact lstat type, identity, and complete-size witnesses) and again as the single retained leaf after preparation removal; POSIX keeps every 0600 mode witness unchanged. The pre-commit revalidation case replaces its POSIX chmod with one inert NULL SID write-data ACE on its own disposable preparation leaf, proven from the real descriptor as the only change, and requires the policy's exact unsafe-permissions refusal; its genuine file-link leg runs last behind the shared capability gate. Only the titles listed here are scheduled; the file's real native PTY family stays in the macOS job and its POSIX-only FIFO leg in the Linux full suite.",
       "nativeCases": [
         "the job fixture path contract refuses unsafe service directories before mutation",
         "the fixture publishes each lifecycle leaf only after its complete bytes land outside the record directory",
         "the preparation contract refuses every nested name inside the record directory, including '..'-prefixed names",
         "a throwing preparation seam removes only its own preparation and preserves its own error",
         "publication refuses existing targets, keeps evidence intact, and only ever removes its own preparation",
-        "readiness leaf inspection fails closed on missing leaves, symlinks, growth, and malformed records"
+        "readiness leaf inspection fails closed on missing leaves, symlinks, growth, and malformed records",
+        "pre-commit preparation revalidation refuses publication without exposing any final record"
       ],
       "invocations": [
         { "job": "ci.yml#windows-shell", "filter": [
@@ -1753,7 +1848,8 @@
           "^the preparation contract refuses every nested name inside the record directory, including \\x27[.][.]\\x27-prefixed names$",
           "^a throwing preparation seam removes only its own preparation and preserves its own error$",
           "^publication refuses existing targets, keeps evidence intact, and only ever removes its own preparation$",
-          "^readiness leaf inspection fails closed on missing leaves, symlinks, growth, and malformed records$"
+          "^readiness leaf inspection fails closed on missing leaves, symlinks, growth, and malformed records$",
+          "^pre-commit preparation revalidation refuses publication without exposing any final record$"
         ] }
       ]
     },
@@ -1785,7 +1881,7 @@
     },
     "tests/session-host-native-claude-acquisition.test.ts": {
       "triage": "a",
-      "reason": "The five transcript replacement regressions exercise real file identity changes on Windows, including moving a file held open by a parked title reader before installing its replacement. Other acquisition cases still run in the Linux full suite.",
+      "reason": "The six transcript replacement regressions exercise real file identity changes on Windows, including moving a file held open by a parked title reader before installing its replacement, and draining the accepted prompt's recorded monitoring reads — whose settled, gap-free commit proves the original file's identity was accepted — so the single rename onto the now-unheld path cannot collide with them. Other acquisition cases still run in the Linux full suite.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -1794,6 +1890,7 @@
             "^lost transcript settlement coverage withdraws an exact census a later census restores$",
             "^title: a file replaced or truncated behind an in-flight hydration read publishes nothing$",
             "^title: a Stop\\x27s queued title rerun never adopts a transcript that replaced the file it was armed for$",
+            "^title: a Stop whose barrier sizes a replaced file arms no title read of that replacement$",
             "^replacing the bound transcript file is a gap, not a witness$"
           ]
         }
@@ -1803,6 +1900,7 @@
         "lost transcript settlement coverage withdraws an exact census a later census restores",
         "title: a file replaced or truncated behind an in-flight hydration read publishes nothing",
         "title: a Stop's queued title rerun never adopts a transcript that replaced the file it was armed for",
+        "title: a Stop whose barrier sizes a replaced file arms no title read of that replacement",
         "replacing the bound transcript file is a gap, not a witness"
       ]
     },
@@ -1946,7 +2044,7 @@
     },
     "tests/session-host-native-claude-daemon-attach.test.ts": {
       "triage": "a",
-      "reason": "The resolver admits only POSIX normalized-absolute configuration paths, so these sixteen synthetic-runner resolver cases hand it the real scratch configuration directory spelled drive-less and slash-separated on Windows (current-drive rooted) and proved to be the same real directory before any use — exact path.resolve equality plus one nonzero bigint device/inode pair on no-follow stats, refused otherwise — so the resolver's real configuration reads, mutations, and refusals run on the native Windows runner, and the injected-platform unsupported-platform control runs there unchanged. Where the reread and startup-backoff cases chmod a directory 0750 on POSIX, Windows proves a real 0666 to 0444 host mode change instead (not an ACL proof) and restores it in finally; the linked profile is a real junction there. The resolver itself stays POSIX-only: the real-spawn runner, image-trust, and ACL cases and the file's other symlink and mode-bit cases remain POSIX-only, and no case here claims real Windows daemon support.",
+      "reason": "The resolver admits only POSIX normalized-absolute configuration paths, so these sixteen synthetic-runner resolver cases hand it the real scratch configuration directory spelled drive-less and slash-separated on Windows (current-drive rooted) and proved to be the same real directory before any use — exact path.resolve equality plus one nonzero bigint device/inode pair on no-follow stats, refused otherwise — so the resolver's real configuration reads, mutations, and refusals run on the native Windows runner, and the injected-platform unsupported-platform control runs there unchanged. Where the reread and startup-backoff cases chmod a directory 0750 on POSIX, Windows proves a real 0666 to 0444 host mode change instead (not an ACL proof) and restores it in finally; the linked profile is a real junction there. Its real-read/refusal case is selected by its own title: every resolver-facing HOME/CLAUDE_CONFIG_DIR handoff in it goes through the proved POSIX spelling the resolver admits (native paths stay the spelling for every fixture mutation and cleanup), and its real file-link subcase is the case's last statement — every portable assertion above it runs before any capability is consulted — gated on the shared file-symlink capability helper, so the exact local Windows EPERM refusal skips only that tail while a genuinely capable Windows host, CI, and POSIX run the real link, verified through lstat and exact realpath, asserting the unchanged config-uninitialized refusal plus zero runs. The resolver itself stays POSIX-only: the real-spawn runner, image-trust, and ACL cases and the file's other symlink and mode-bit cases remain POSIX-only, and no case here claims real Windows daemon support.",
       "via": "tests/helpers/scratch-fixture-base.ts",
       "nativeCases": [
         "the resolver proves the build, then reads `agents --json --all`, through the exact file, identity, env, cwd, and bounds",
@@ -1965,7 +2063,8 @@
         "#953 the controlled reread latches a same-profile gap write and refuses every other change",
         "#953 startup config backoff is bounded, discard-only, and cancellable",
         "a configuration removed during the build check is rechecked before the inventory, which never runs",
-        "Windows and other non-POSIX hosts are unsupported-platform and spawn nothing"
+        "Windows and other non-POSIX hosts are unsupported-platform and spawn nothing",
+        "the read runs only against an initialized configuration and refuses one it changed"
       ],
       "invocations": [
         {
@@ -1987,7 +2086,8 @@
             "^#953 the controlled reread latches a same-profile gap write and refuses every other change$",
             "^#953 startup config backoff is bounded, discard-only, and cancellable$",
             "^a configuration removed during the build check is rechecked before the inventory, which never runs$",
-            "^Windows and other non-POSIX hosts are unsupported-platform and spawn nothing$"
+            "^Windows and other non-POSIX hosts are unsupported-platform and spawn nothing$",
+            "^the read runs only against an initialized configuration and refuses one it changed$"
           ]
         }
       ]
@@ -3068,7 +3168,11 @@
     },
     "tests/session-host-profiles.test.ts": {
       "triage": "a",
-      "reason": "Four fixtures alias a real absolute directory — the nondefault native agent root, a symlinked workspace, the out-of-tree and in-workspace state roots, and a created-workspace link — now created as a real NTFS junction on win32 (a real directory symlink needs a creation privilege the runner account lacks) with the real POSIX directory symlink retained, so canonical resolution, workspace and state containment, and untouched-root checks are proven on a real Windows host. A dedicated step schedules exactly these four exact anchored titles. A second scratch-wrapped step schedules the five profile alias-coverage cases and the three portable config-file creation-mode cases. Among the alias cases, the hardlink and directory-alias case always runs because its directory alias is a real junction on win32 verified through lstat and its exact realpath target, while the four file-symlink cases each probe real regular-file symlink creation inside their fresh owned fixture root — known valid target, absent unique link, lstat and realpath verified on success — and skip only when that creation is refused EPERM by an unprivileged Windows account, so POSIX and a privileged Windows host run the original real file-symlink refusals and the post-release reuse. The three mode-request cases keep their exact 0o600 stat assertions on POSIX; on win32 stat reports 0o666 for any writable regular file, so there each case instead proves the genuine exclusive wx create and the 0600 mode request production actually makes — including the open-descriptor fchmod 0600 in native publishing — through a scoped call-through observation of the real fs, binds each recorded descriptor to the resulting regular file by nonzero bigint device and inode even for the retained empty zero-write config, and checks the real host writable mode, exact bytes, original failure diagnostics, and lifecycle, claiming no Windows ACL privacy from a mode request. The entry declares no nativeCases because the coverage contract binds every declared native case to every filtered invocation of a file, and these two steps select disjoint titles. The remaining cases stay in the Linux suite, and the backslash-name example still drops only the second spelling on win32.",
+      "reason": "Four fixtures alias a real absolute directory — the nondefault native agent root, a symlinked workspace, the out-of-tree and in-workspace state roots, and a created-workspace link — now created as a real NTFS junction on win32 (a real directory symlink needs a creation privilege the runner account lacks) with the real POSIX directory symlink retained, so canonical resolution, workspace and state containment, and untouched-root checks are proven on a real Windows host. A dedicated step schedules exactly these four exact anchored titles plus the initialization-failure substitution case and the private-profile native ACL case named below. A second scratch-wrapped step schedules the five profile alias-coverage cases, the three portable config-file creation-mode cases, and the same private-profile case. Among the alias cases, the hardlink and directory-alias case always runs because its directory alias is a real junction on win32 verified through lstat and its exact realpath target, while the four file-symlink cases each probe real regular-file symlink creation inside their fresh owned fixture root — known valid target, absent unique link, lstat and realpath verified on success — and skip only when that creation is refused EPERM by an unprivileged Windows account, so POSIX and a privileged Windows host run the original real file-symlink refusals and the post-release reuse. The three mode-request cases keep their exact 0o600 stat assertions on POSIX; on win32 stat reports 0o666 for any writable regular file, so there each case instead proves the genuine exclusive wx create and the 0600 mode request production actually makes — including the open-descriptor fchmod 0600 in native publishing — through a scoped call-through observation of the real fs, binds each recorded descriptor to the resulting regular file by nonzero bigint device and inode even for the retained empty zero-write config, and checks the real host writable mode, exact bytes, original failure diagnostics, and lifecycle, claiming no Windows ACL privacy from a mode request. All three of this file's invocations also schedule the initialization-failure substitution case: its controlled write failure moves the created config away and replaces that pathname with a real regular-file symlink, which an unprivileged local Windows account reproducibly refuses with EPERM before the intended EIO can surface, so the case now settles the shared symlink capability probe on its own freshly allocated owned tree before that mock is installed and defers a skip only for that exact local Windows EPERM creation refusal, while POSIX, a privileged Windows host, and every GitHub Actions run still perform the real rename and link and still assert the truthful EIO diagnostic with no cleanup attempted, the preserved substituted link and its exact readlink target, the untouched unrelated file, and the retained original. That title and the private-profile native ACL case are this entry's declared native cases, and because the coverage contract binds every declared native case to every filtered invocation of a file, each invocation repeats both exact anchored patterns while every earlier selection stays exactly as it was. The private-profile case creates its state root beneath one fresh disposable parent the production exclusive creator makes private at creation (created-protected with an OICI-protected descriptor) inside the case's own root — never pre-creating the state root or any profile target and never repairing an object under test — and because a Windows stat mode can never report a 0700 directory or a 0600 file, the native run proves the real security descriptors of the actual created profile directory and config from each object itself, with its actual owning and granting SIDs and kind, never inferred from the parent alone, and separately proves the real creation mode requests the path makes — the generated profiles directory mkdir 0700, the mkdtemp creation of the unique profile directory, and the exclusive wx 0600 config create bound to the published file by nonzero bigint device and inode — checks the real host writable mode, and after release verifies the continued object identities, exact bytes, and private descriptors, claiming no Windows ACL privacy from any mode request; POSIX keeps the unchanged 0700/0600 stat assertions. The remaining cases stay in the Linux suite, and the backslash-name example still drops only the second spelling on win32.",
+      "nativeCases": [
+        "initialization failure preserves a concurrently substituted config symlink",
+        "prepare creates a private profile with the byte-exact zero-model default config"
+      ],
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
@@ -3076,7 +3180,9 @@
             "^NativeAgentRegistry admits simultaneous children against one untouched native root$",
             "^workspace acceptance: tilde expansion, relative paths, and canonical directories$",
             "^state roots are resolved through symlinks before anything is created$",
-            "^resolveWorkspaceDirectory creation keeps the shared tilde, relative, and symlink meanings$"
+            "^resolveWorkspaceDirectory creation keeps the shared tilde, relative, and symlink meanings$",
+            "^initialization failure preserves a concurrently substituted config symlink$",
+            "^prepare creates a private profile with the byte-exact zero-model default config$"
           ]
         },
         {
@@ -3089,13 +3195,17 @@
             "^identities are refreshed: an atomically replaced active config file cannot be aliased$",
             "^NativeAgentRegistry preserves native config fallback and initializes only an absent default$",
             "^initializeProfileDirectory refuses overwrite and preserves unknown files on failure$",
-            "^initialization write returning zero bytes fails closed without spinning$"
+            "^initialization write returning zero bytes fails closed without spinning$",
+            "^initialization failure preserves a concurrently substituted config symlink$",
+            "^prepare creates a private profile with the byte-exact zero-model default config$"
           ]
         },
         {
           "job": "ci.yml#windows-shell",
           "filter": [
-            "^present-but-unusable optional config entries fail closed; truly absent stays fine$"
+            "^present-but-unusable optional config entries fail closed; truly absent stays fine$",
+            "^initialization failure preserves a concurrently substituted config symlink$",
+            "^prepare creates a private profile with the byte-exact zero-model default config$"
           ]
         }
       ]
@@ -3162,7 +3272,7 @@
     },
     "tests/session-host-saved-sessions.test.ts": {
       "triage": "a",
-      "reason": "The six saved-session directory-link cases plant a real directory link: a symlink on POSIX hosts, and on win32 a real junction with the same absolute target, because unprivileged default symlink creation there reproducibly fails EPERM. The catalog's directory-symlink skip, symlinked-root refusal, and the project-swap and root-swap revalidations, the SDK loader's refusal of a public entry escaping through an intermediate directory link before any external module is evaluated, and the scoped catalog's bounded symlinked-root issue with scoped-revision accounting all observe the lstat symlink identity a junction carries, and the fixture teardown unlinks the link entry without following it, so the setup-verified planted link, the unchanged refusals, the exact listing counts, the untouched foreign trees, the never-evaluated external marker, and cleanup need native proof. The seventh case needs no link: the catalog must refuse a real directory named s.jsonl as a non-regular entry before any SDK call, retain exactly one issue, and preserve the directory. Only these seven titles are scheduled; the file's leaf file-symlink cases stay in the Linux full suite, as does the combined FIFO case, which requires a POSIX filesystem FIFO created by mkfifo and skips on win32.",
+      "reason": "The six saved-session directory-link cases plant a real directory link: a symlink on POSIX hosts, and on win32 a real junction with the same absolute target, because unprivileged default symlink creation there reproducibly fails EPERM. The catalog's directory-symlink skip, symlinked-root refusal, and the project-swap and root-swap revalidations, the SDK loader's refusal of a public entry escaping through an intermediate directory link before any external module is evaluated, and the scoped catalog's bounded symlinked-root issue with scoped-revision accounting all observe the lstat symlink identity a junction carries, and the fixture teardown unlinks the link entry without following it, so the setup-verified planted link, the unchanged refusals, the exact listing counts, the untouched foreign trees, the never-evaluated external marker, and cleanup need native proof. The seventh case needs no link: the catalog must refuse a real directory named s.jsonl as a non-regular entry before any SDK call, retain exactly one issue, and preserve the directory. Only these seven titles are scheduled; the file's leaf file-symlink cases stay in the Linux full suite, as does the combined FIFO case, which requires a POSIX filesystem FIFO created by mkfifo and skips on win32. The declared native cases additionally bind the fixture-cleanup preservation case: its win32 failed-witness subtree lives under one fresh created-protected disposable parent (the production exclusive creator, OICI) beneath the case's own fixture area, so the retained witness directory and witness file are proven private from their own real security descriptors with their actual owning and granting SIDs and kind — never inferred from the parent alone — the 0700 retention chmod is proven as the actual request through a scoped call-through observation because a Windows chmod changes no ACL, the recorded request set is exact, and post-cleanup object identities and witness bytes are verified, while POSIX keeps the unchanged 0700 retention stat assertion and every original success, replaced-root refusal, and preservation behavior.",
       "nativeCases": [
         "listSavedSessions uses the public explicit flat-directory listAll only and skips directory symlinks",
         "listSavedSessions returns an honest empty catalog for a missing sessions root and refuses a symlinked root",
@@ -3177,7 +3287,8 @@
         "readSavedSessionHeader validates the bounded public SessionHeader and fails closed",
         "resolveNativeSessionSdk stops at an invalid package boundary instead of crossing it",
         "saved deletion validation requires current file identity but not workspace availability",
-        "fresh scoped catalogs keep every existing resume and deletion refusal"
+        "fresh scoped catalogs keep every existing resume and deletion refusal",
+        "fixture cleanup preserves failed-run witnesses and cleans successful ones"
       ],
       "invocations": [
         {
@@ -3196,7 +3307,8 @@
             "^readSavedSessionHeader validates the bounded public SessionHeader and fails closed$",
             "^resolveNativeSessionSdk stops at an invalid package boundary instead of crossing it$",
             "^saved deletion validation requires current file identity but not workspace availability$",
-            "^fresh scoped catalogs keep every existing resume and deletion refusal$"
+            "^fresh scoped catalogs keep every existing resume and deletion refusal$",
+            "^fixture cleanup preserves failed-run witnesses and cleans successful ones$"
           ]
         }
       ]
@@ -3416,6 +3528,29 @@
         }
       ]
     },
+    "tests/subtask-interrupt-feedback.test.ts": {
+      "triage": "a",
+      "reason": "The two #191 research interrupt cases drive the real background controller through the registered SubtasksStart and SubtasksInterrupt surfaces with the owned shebang research-app-server.cjs codex-cli app-server fixture: native Windows cannot execute that script directly (the real spawn fails with EFTYPE), so only on win32 a test-scoped ChildProcess.prototype.spawn seam converts exactly that owned script's launch — full path plus the exact guarded app-server argv — into the original spawn of the host Node executable ahead of the original script with every remaining argument and the otherwise unchanged options, restoring the original prototype descriptor on every release path. The two selected cases prove the real JSON-RPC stdio frames, the turn/interrupt acknowledgement and actual owned-child closure, the real taskkill stop, the rejected research merge, the model-origin feedback, and the no-landing contract natively; the file's executor, merge, landing, and durability cases stay in the Linux full suite. The shared command's filter also carries executor-adapters' anchored #234 Codex startup-close title, because every invocation of that file must select its required native cases; that pattern matches no case in this file.",
+      "nativeCases": [
+        "#191 research /subtask-interrupt: rejected merges stop nothing, a queued failure stopped before its attempt started, an active failure reports the transport stop and no landing",
+        "#191 model SubtasksInterrupt on research keeps its model origin for a rejected merge and an acknowledged stop"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "#971",
+            "^Codex executor settles from a real child close that lands while durable PID persistence is pending \\(\\x23234\\)$",
+            "^Codex research executor preserves the full allowed catalog with app-server steering$",
+            "^Codex research executor retains safe model reasoning configuration$",
+            "^Codex research executor rejects launch arguments that could bypass its sandbox$",
+            "^Codex research launch sends no startup request without the authoritative tool allowlist$",
+            "^\\x23191 research /subtask-interrupt: rejected merges stop nothing, a queued failure stopped before its attempt started, an active failure reports the transport stop and no landing$",
+            "^\\x23191 model SubtasksInterrupt on research keeps its model origin for a rejected merge and an acknowledged stop$"
+          ]
+        }
+      ]
+    },
     "tests/temp-file-cleanup.test.ts": {
       "triage": "c",
       "reason": "chflags and POSIX owner fixtures (macOS job); skips on win32."
@@ -3485,6 +3620,12 @@
         }
       ]
     },
+    "tests/wave-controller-early-rejection.test.ts": {
+      "triage": "a",
+      "reason": "The case proves the worker base-snapshot git ls-files -co --exclude-standard -z capture child is genuinely in flight when the abort lands. On POSIX the real git is held behind a PATH shim. On native Windows an extensionless shebang git script cannot execute and PATH is ';' joined, so the test instead performs a test-scoped interception of Node's internal ChildProcess.prototype.spawn that recognizes only that exact argv in a cwd whose path carries a workers/ component and whose ../../wave-repo.git exists, delegating that one spawn to the original method with the host Node executable plus a blocker fixture script and every other invocation untouched, preserving the native execFile stdio, abort-signal kill, and exit semantics with no mocked result and no environment or production seam. The real child reaches the handshake, exits through the existing cancellation/release mechanism, and the durable-manifest hold, rejection window, quiescence assertions, cleanup, and every original 20s deadline are unchanged, so the lifecycle-ownership proof runs natively.",
+      "nativeCases": ["worker lifecycle rejection while the task-start manifest write is held is owned before the intervening await"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^worker lifecycle rejection while the task-start manifest write is held is owned before the intervening await$"] }]
+    },
     "tests/wave-enumeration.test.ts": {
       "triage": "a",
       "reason": "Native Windows case: the newline-in-filename case cannot materialize its LF-containing name on Windows, so it places the exact path in HEAD with real Git plumbing - shell-free bounded execFileSync git hash-object -w --no-filters --stdin of the exact content bytes and git mktree -z for the raw tree entry, then the fixture's own async git helper for commit-tree and update-ref HEAD - and pins the committed name through git ls-tree -r --name-only -z HEAD before discovery. The POSIX worktree/index/commit setup, discovery, enumeration, original assertion, and cleanup are unchanged; the file's other cases stay in the Linux full suite.",
@@ -3506,17 +3647,19 @@
     },
     "tests/wave-landing-recovery.test.ts": {
       "triage": "a",
-      "reason": "Issue #833 schedules the real symlink recovery cases natively on Windows.",
+      "reason": "Issue #833 schedules the real symlink recovery cases natively on Windows, and its executable-file recovery correction now simulates the actual backup_created crash (the original file itself moved to the backup path, the destination proven ENOENT before recovery, and the host mode pinned per platform), so that case's exact anchored title joins the same native Windows selection.",
       "nativeCases": [
         "wave-landing recovery — death after replacement install recovers all cases",
-        "wave-landing recovery — symlink recovery"
+        "wave-landing recovery — symlink recovery",
+        "wave-landing recovery — executable file recovery preserves mode"
       ],
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
           "filter": [
             "^wave-landing recovery \\u2014 death after replacement install recovers all cases$",
-            "^wave-landing recovery \\u2014 symlink recovery$"
+            "^wave-landing recovery \\u2014 symlink recovery$",
+            "^wave-landing recovery \\u2014 executable file recovery preserves mode$"
           ]
         }
       ]
@@ -3582,6 +3725,15 @@
       "reason": "The absolute-source-path alias regression reaches its disposable Git source through a workspace alias planted with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so the absolute alias rewrite, the guarded landing into the real source, and the byte-exact unchanged source HEAD and index comparisons run natively. The disposable source repo pins core.autocrlf false immediately after init so the exact LF comparisons hold on a runner whose Git default would translate line endings.",
       "nativeCases": ["regression: absolute source path aliases are rewritten to worker paths"],
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^regression: absolute source path aliases are rewritten to worker paths$"] }]
+    },
+    "tests/wave-owner-windows-live-replacement.test.ts": {
+      "triage": "a",
+      "reason": "Both cases skip explicitly off win32 and run unconditionally as the whole file in one scratch-wrapped bounded windows-shell step, against real temporary directories on the real native filesystem with one genuine fs.promises.open reader held through real publications - no mocks, delays, retries, fault injection, or other test-only seams. The live-reader case is the red control for the Windows existing-file replacement contract: against the pre-fix publication path its first contended heartbeat fails with EPERM once the durable writer's existing bounded rename contention retries are exhausted; with the approved replacement issued only after those attempts failed with contention, the heartbeat and the independent release commit while the reader is held - the held handle keeps its original bytes and its own file-object identity while every fresh open and inspect reports the current lease status and values through a replacement file identity - and exclusive acquisition stays unchanged: a live claimant refuses before release, while after the release a fresh claim and uncontented heartbeats still commit through the same directory as negative controls bracketing the contended section, and the aggregate checks require exactly one committed document with no staging remnants. The wrong-owner case guards the fallback's clobber risk: a foreign valid active lease genuinely replaces the original on disk before the original's release (unlink, then a real exclusive acquireWaveOwner), a real contended reader is held on the committed foreign document, and the stale original owner's heartbeat and release both refuse - the committed foreign bytes, bigint identity, live ownership, and single-entry directory stay untouched, so a fallback that blindly overwrote a foreign active lease would survive an acquisition-refusal check alone yet fail here - and the case still fails against the pre-fix code because the foreign owner's own contended heartbeat only commits through the approved contention fallback.",
+      "nativeCases": [
+        "a live reader on the wave owner document keeps the original bytes across real heartbeat and release publications",
+        "a stale wave owner publication refuses against a committed foreign owner while a contended reader holds the document"
+      ],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/wave-repository.test.ts": {
       "triage": "a",

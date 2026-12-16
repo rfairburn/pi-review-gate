@@ -593,10 +593,18 @@ type WatchdogRoute = "ordinary" | "msix";
  * anything, it reads root liveness through that exact handle (no pid, no
  * creation-time lookup), and it writes every record atomically (temporary file
  * then replace) so no reader can observe a truncated record. Records on that
- * route carry the ` msix` route tag.
+ * route carry the ` msix` route tag. On the ORDINARY route the poll sleep is
+ * an event-driven wait on the identity-verified root handle (#833): a root
+ * exit wakes the watchdog once, early, instead of up to a full poll later —
+ * and only ever once, because the handle is closed and abandoned at its first
+ * signal or failed wait. The MSIX route keeps its long-standing Start-Sleep
+ * loop byte for byte.
  */
 function powerShellWatchdogScript(parentPid: number, pollSeconds: number, route: WatchdogRoute): string {
   const msix = route === "msix";
+  // The root wait is bounded by exactly one poll (in milliseconds, for
+  // WaitForSingleObject); the sleep it replaces is the same duration.
+  const pollMs = Math.max(1, Math.round(pollSeconds * 1000));
   const tag = msix ? " msix" : "";
   // Record writes. The ordinary route keeps its long-standing Set-Content
   // writes; the MSIX route replaces the record atomically.
@@ -634,6 +642,25 @@ function powerShellWatchdogScript(parentPid: number, pollSeconds: number, route:
     `[DllImport("kernel32.dll",SetLastError=true)] public static extern bool GetProcessTimes(IntPtr h,out long c,out long x,out long k,out long u); ` +
     `public static bool AssignRootIfIdentity(IntPtr j,IntPtr h,long t) { if (h == IntPtr.Zero) { return false; } long c; long x; long k; long u; if (!GetProcessTimes(h,out c,out x,out k,out u)) { return false; } long s; try { s = DateTime.FromFileTime(c).Ticks; } catch { return false; } if (s != t) { return false; } return AssignProcessToJobObject(j,h); } ` +
     `public static bool AssignOwnedRoot(IntPtr j,int pid,long t) { IntPtr h = OpenProcess(0x1FFFFF,false,pid); if (h == IntPtr.Zero) { return false; } try { return AssignRootIfIdentity(j,h,t); } finally { CloseHandle(h); } } ` +
+    // #833: the early-wake pair — ORDINARY route only, so the MSIX watchdog
+    // class (and the whole MSIX script) stays byte-identical: that route has
+    // no call site for any of these members. OpenWaitableRoot is the
+    // wait-side twin of the identity guard above: it opens the root pid ONCE
+    // and returns the handle ONLY when that same handle's creation time
+    // (GetProcessTimes, converted exactly as .NET Process.StartTime does)
+    // equals the captured ticks — a reused pid can never hand out a waitable
+    // handle. Every refusal closes the handle and returns Zero, so a caller
+    // that gets Zero falls back to the original poll sleep rather than
+    // waiting on a stranger. WaitRootOnce is the bounded wait itself:
+    // WAIT_TIMEOUT (258) leaves the handle open for the next poll; a signaled
+    // root (0) or any failed wait closes the handle before returning, so the
+    // script never re-waits a signaled handle (a busy loop) and never keeps a
+    // dead handle.
+    (msix
+      ? ""
+      : `[DllImport("kernel32.dll",SetLastError=true)] public static extern uint WaitForSingleObject(IntPtr h,uint ms); ` +
+        `public static IntPtr OpenWaitableRoot(int pid,long t) { IntPtr h = OpenProcess(0x1FFFFF,false,pid); if (h == IntPtr.Zero) { return IntPtr.Zero; } long c; long x; long k; long u; if (!GetProcessTimes(h,out c,out x,out k,out u)) { CloseHandle(h); return IntPtr.Zero; } long s; try { s = DateTime.FromFileTime(c).Ticks; } catch { CloseHandle(h); return IntPtr.Zero; } if (s != t) { CloseHandle(h); return IntPtr.Zero; } return h; } ` +
+        `public static uint WaitRootOnce(IntPtr h,uint ms) { uint w = WaitForSingleObject(h,ms); if (w != 258) { CloseHandle(h); } return w; } `) +
     `}' } catch { exit 1 }; ` +
     (msix
       // MSIX route: the launcher created the job (kill-on-close, no breakaway),
@@ -698,7 +725,12 @@ function powerShellWatchdogScript(parentPid: number, pollSeconds: number, route:
     // (MSIX route: the launcher already assigned the exact root, verified above.)
     (msix
       ? ""
-      : `$assigned = $false; try { $assigned = [PiReviewBgJobApi]::AssignOwnedRoot($job, __PI_ROOT__, __PI_ROOT_TICKS__) } catch {}; if (-not $assigned) { exit 1 }; `) +
+      : `$assigned = $false; try { $assigned = [PiReviewBgJobApi]::AssignOwnedRoot($job, __PI_ROOT__, __PI_ROOT_TICKS__) } catch {}; if (-not $assigned) { exit 1 }; ` +
+        // #833: the ONE identity-verified bind of the root's wait handle,
+        // BEFORE readiness — before the handshake record ever exists. A Zero
+        // handle is NOT an ownership failure: the loop just keeps the
+        // original Start-Sleep cadence and never re-opens.
+        `$__pi_rootWait = [IntPtr]::Zero; try { $__pi_rootWait = [PiReviewBgJobApi]::OpenWaitableRoot(__PI_ROOT__, __PI_ROOT_TICKS__) } catch { $__pi_rootWait = [IntPtr]::Zero }; `) +
     // Handshake record: written only now that ownership is established.
     `try { ${record(`$PID running${tag}`)} } catch { exit 1 }; ` +
     // A stop that could not be verified sets $__pi_stopPending, and the latch
@@ -708,7 +740,21 @@ function powerShellWatchdogScript(parentPid: number, pollSeconds: number, route:
     // job can never publish `released` (or exit through the query-failure
     // path) while an explicit stop is still unconfirmed.
     `$__pi_stopPending = $false; ` +
-    `while ($true) { Start-Sleep -Seconds ${pollSeconds}; ` +
+    // #833 (ordinary route only): the poll sleeps by WAITING on the ONE root
+    // handle bound above instead of a blind sleep, so a verified root exit
+    // wakes this watchdog once, early. A signal or any failed wait (or one
+    // that never reached the call) abandons the handle — never re-opened —
+    // so every later iteration is the plain Start-Sleep branch: no busy
+    // loop, no re-armed wake, no added polling. WAIT_TIMEOUT (258) has
+    // already waited exactly one poll: keep the SAME handle, add no sleep;
+    // any other result is never read as exit and takes the full original
+    // sleep. The wake runs the SAME checks below in the same order, so an
+    // exit is never completion. A handle left open by a throwing wait call
+    // is reclaimed by the kernel at watchdog exit. The MSIX branch keeps the
+    // long-standing sleep — no early wake there.
+    (msix
+      ? `while ($true) { Start-Sleep -Seconds ${pollSeconds}; `
+      : `while ($true) { if ($__pi_rootWait -ne [IntPtr]::Zero) { $__pi_rootWaitOk = $false; try { $__pi_rootWaitState = [PiReviewBgJobApi]::WaitRootOnce($__pi_rootWait, ${pollMs}); $__pi_rootWaitOk = $true } catch {}; if ($__pi_rootWaitOk -and $__pi_rootWaitState -eq 0) { $__pi_rootWait = [IntPtr]::Zero } elseif (-not $__pi_rootWaitOk -or $__pi_rootWaitState -ne 258) { $__pi_rootWait = [IntPtr]::Zero; Start-Sleep -Seconds ${pollSeconds} } } else { Start-Sleep -Seconds ${pollSeconds} }; `) +
     // Heartbeat: the same record, refreshed mtime — readiness keys off the pid
     // and state, so a delayed heartbeat can never look like completion.
     `try { ${record(`$PID running${tag}`)} } catch {}; ` +
@@ -812,8 +858,10 @@ export function commandStatusLines(command: string): string[] {
  *   the watchdog when the shell exits: the watchdog keeps holding the job as
  *   long as owned processes remain (recording its pid and state in
  *   `ownership.markerPath` so readiness and the extension can see that),
- *   releases itself within one poll once the job's accounting query verifies
- *   it empty, and terminates the whole job — TerminateJobObject through the
+ *   releases itself as soon as its event-driven wait on the identity-verified
+ *   root reports the root gone AND the job's accounting query verifies the
+ *   job empty — bounded by one poll when no wait handle could be bound
+ *   (#833) — and terminates the whole job — TerminateJobObject through the
  *   job handle ONLY, never taskkill by pid (after the root exits that pid may
  *   identify an unrelated process) — when the host disappears or the stop file
  *   (`ownership.stopPath`) appears. That is what keeps descendants cleanable
@@ -891,8 +939,10 @@ export function commandStatusLines(command: string): string[] {
  * success, no native status) becomes 1,
  * a native failure keeps its own code, and an explicit `exit N` ends the shell
  * directly with N, like Bash. The watchdog is intentionally left running on
- * every exit path — it releases itself within one poll once no owned process
- * remains, so a finished job still leaves nothing behind.
+ * every exit path — it releases itself as soon as its identity-guarded root
+ * wait reports the root gone and no owned process remains (bounded by one
+ * poll when no wait handle could be bound, #833), so a finished job still
+ * leaves nothing behind.
  *
  * The script stays Windows-PowerShell-5.1 compatible (no `??`, no ternary),
  * because discovery may fall back to the built-in edition.

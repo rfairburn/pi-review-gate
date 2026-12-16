@@ -412,14 +412,32 @@ test('pending start persistence: cancellation closes child first, bounds callbac
   }finally{gate.resolve();}
 });
 
-test('observed child close during held startup persistence settles without a missed close or prompt',async()=>{
+test('observed child close during held startup persistence settles without a missed close or prompt',async t=>{
   const gate=deferred<void>();const start=deferred<void>();let exit=false;
   try {
     await fixture('missing',async f=>{
       await start.promise;
       terminateProcessTree(f.child(),'SIGTERM');await f.closed;gate.resolve();
       const result=await bounded(f.run,500);
-      assert.equal(result.code,1);assert.equal(exit,true);
+      assert.equal(result.code,1);
+      if(process.platform==='win32'){
+        // Native Windows keeps the uncertainty the real OS state forces. This
+        // fixture's own SIGTERM did reach the live root; what cannot be proved
+        // is the cleanup after it. By the time the adapter's own teardown ran,
+        // the owned root was already gone, so that teardown could not run
+        // taskkill /T and cannot confirm descendant cleanup. The run still
+        // settles from the actual observed close, still never prompts, and
+        // still publishes no durable exit; the existing fail-closed process
+        // diagnostic is retained together with the underlying protocol
+        // diagnostic it was appended to.
+        assert.equal(exit,false,'an unconfirmed Windows process-tree kill cannot publish a durable exit');
+        assert.equal(result.failure?.category,'process');
+        assert.match(result.failure?.message??'',/owned process root exited before taskkill \/T; descendants may remain live/);
+        assert.match(result.failure?.message??'',/Codex app-server exited before completing pending protocol work/);
+        t.diagnostic('Windows: root exited before taskkill /T, descendants may remain live; settled without a durable onProcessExit');
+      }else{
+        assert.equal(exit,true);
+      }
     },{onProcessStart:async()=>{start.resolve();await gate.promise;},onProcessExit:()=>{exit=true;},onPromptDelivery:()=>assert.fail('late prompt')});
   }finally{gate.resolve();}
 });

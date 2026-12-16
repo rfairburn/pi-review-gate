@@ -18,6 +18,7 @@ import {
 import { PI_AGENT_DIR_ENV, piAgentDir } from "../src/config-path";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 import { applyFileReadDeny, currentNumericSid, removeFileReadDeny } from "./helpers/windows-fixture-deny";
+import { assertWindowsPrivateChild, createWindowsProtectedParent } from "./helpers/session-host-windows-private-state";
 
 /**
  * Link type for the directory aliases these fixtures create on purpose. On
@@ -205,6 +206,79 @@ function observeModeRequests(
     }) as unknown as typeof fs.fchmodSync,
   );
   return { opens, fchmods };
+}
+
+/**
+ * #833: Windows records none of the modes a create requested, so where the
+ * native run must prove such requests for this case's private profile, this
+ * scoped call-through spy records — without replacing — the real operations,
+ * every one bounded to paths inside this case's own state root: the single
+ * `mkdirSync` whose string pathname is the generated profiles directory (its
+ * options object is copied at call time), every `mkdtempSync` whose prefix is
+ * the profile-directory prefix beneath that root, and every exclusive `wx`
+ * `openSync` of a `review-gate.json` beneath that root (production's later
+ * read-only validation reopen stays unrecorded), bound to its live
+ * descriptor's regular file by nonzero bigint device and inode. Every other
+ * call passes through untouched, mock teardown restores the real fs, nothing
+ * is mocked into success, and a recorded mode request proves no Windows ACL
+ * privacy — the separate real-descriptor proof carries that.
+ */
+function observePrivateCreateRequests(
+  t: TestContext,
+  stateRoot: string,
+): {
+  mkdirs: Array<{ path: string; options: { recursive?: boolean; mode?: number } }>;
+  mkdtemps: Array<{ prefix: string }>;
+  configOpens: Array<{ path: string; flags?: string | number; mode?: fs.Mode; dev: bigint; ino: bigint }>;
+} {
+  const profilesRoot = join(stateRoot, "profiles");
+  const mkdirs: Array<{ path: string; options: { recursive?: boolean; mode?: number } }> = [];
+  const mkdtemps: Array<{ prefix: string }> = [];
+  const configOpens: Array<{ path: string; flags?: string | number; mode?: fs.Mode; dev: bigint; ino: bigint }> = [];
+  const originalMkdirSync = fs.mkdirSync.bind(fs) as (path: fs.PathOrFileDescriptor, options?: unknown) => string | undefined;
+  const originalMkdtempSync = fs.mkdtempSync.bind(fs) as (prefix: string, options?: unknown) => string;
+  const originalOpenSync = fs.openSync.bind(fs) as (
+    path: fs.PathOrFileDescriptor,
+    flags?: string | number,
+    mode?: fs.Mode,
+  ) => number;
+  t.mock.method(
+    fs,
+    "mkdirSync",
+    ((path: fs.PathOrFileDescriptor, options?: unknown): string | undefined => {
+      const created = originalMkdirSync(path, options);
+      if (typeof path === "string" && path === profilesRoot) {
+        const passed = (typeof options === "object" && options !== null ? options : {}) as { recursive?: boolean; mode?: number };
+        mkdirs.push({ path, options: { recursive: passed.recursive, mode: passed.mode } });
+      }
+      return created;
+    }) as unknown as typeof fs.mkdirSync,
+  );
+  t.mock.method(
+    fs,
+    "mkdtempSync",
+    ((prefix: string, options?: unknown): string => {
+      const created = originalMkdtempSync(prefix, options);
+      if (typeof prefix === "string" && prefix.startsWith(join(profilesRoot, "session-host-"))) mkdtemps.push({ prefix });
+      return created;
+    }) as unknown as typeof fs.mkdtempSync,
+  );
+  t.mock.method(
+    fs,
+    "openSync",
+    ((path: fs.PathOrFileDescriptor, flags?: string | number, mode?: fs.Mode): number => {
+      const fd = originalOpenSync(path, flags, mode);
+      if (typeof path === "string" && flags === "wx"
+        && path.startsWith(profilesRoot) && path.endsWith("review-gate.json")) {
+        const opened = fs.fstatSync(fd, { bigint: true });
+        assert.ok(opened.isFile(), `expected the observed open of ${path} to yield a regular file`);
+        assert.ok(opened.dev !== 0n && opened.ino !== 0n, "the created descriptor must carry a nonzero bigint device and inode");
+        configOpens.push({ path, flags, mode, dev: opened.dev, ino: opened.ino });
+      }
+      return fd;
+    }) as unknown as typeof fs.openSync,
+  );
+  return { mkdirs, mkdtemps, configOpens };
 }
 
 test("default profile state root follows the native Pi agent directory", () => {
@@ -577,28 +651,80 @@ test("native default concurrent primary creation remains no-clobber", (t) => {
   }
 });
 
-test("prepare creates a private profile with the byte-exact zero-model default config", () => {
+test("prepare creates a private profile with the byte-exact zero-model default config", (t) => {
   const root = makeTestRoot("created");
   const workspace = join(root, "workspace dir");
   mkdirSync(workspace);
   const before = snapshotTree(workspace);
   try {
     // The state root itself is not pre-created; the module must create its own
-    // private subtree without touching unrelated siblings.
+    // private subtree without touching unrelated siblings. On win32 the state
+    // root hangs under one fresh disposable parent this case creates private at
+    // creation through the production exclusive creator (created-protected
+    // with an OICI-protected descriptor), so the native run can prove real
+    // NTFS privacy for the actual created objects below; the state root and
+    // every profile target are still never pre-created, and nothing under
+    // test is ever re-ACL'd. POSIX uses the root directly, unchanged.
     const sentinel = join(root, "unrelated sibling.txt");
     writeFileSync(sentinel, "unrelated", "utf8");
 
-    const registry = new ProfileRegistry({ stateRoot: join(root, "state root") });
+    const stateParent = process.platform === "win32"
+      ? createWindowsProtectedParent(root, "protected parent")
+      : root;
+    const stateRoot = join(stateParent, "state root");
+    const createRequests = process.platform === "win32"
+      ? observePrivateCreateRequests(t, stateRoot)
+      : undefined;
+
+    const registry = new ProfileRegistry({ stateRoot });
     const prepared = registry.prepare({ workspace });
 
     assert.equal(prepared.created, true);
     assert.equal(prepared.workspace, resolve(workspace));
-    assert.ok(prepared.agentDir.startsWith(join(root, "state root", "profiles", "session-host-")));
+    assert.ok(prepared.agentDir.startsWith(join(stateRoot, "profiles", "session-host-")));
 
     // Private permissions: the profile directory is 0700, the config 0600.
-    assert.equal(statSync(prepared.agentDir).mode & 0o777, 0o700);
     const configPath = join(prepared.agentDir, "review-gate.json");
-    assert.equal(statSync(configPath).mode & 0o777, 0o600);
+    if (process.platform === "win32") {
+      // A Windows stat mode derives only from the host read-only attribute and
+      // can never report a 0700 directory or a 0600 file, so the native run
+      // proves two separate facts about exactly these objects: their real
+      // security descriptors are private — each read from the object itself,
+      // never inferred from the protected parent alone — and the creation path
+      // made the exact mode requests POSIX would honour. A mode request
+      // proves no ACL privacy; the descriptors prove the privacy.
+      assert.ok(createRequests !== undefined, "the native run installed the scoped create observer");
+      const profilesRoot = join(stateRoot, "profiles");
+      assert.deepEqual(
+        createRequests.mkdirs,
+        [{ path: profilesRoot, options: { recursive: true, mode: 0o700 } }],
+        "creating the generated profiles directory requested exactly one mode 0700",
+      );
+      assert.deepEqual(
+        createRequests.mkdtemps,
+        [{ prefix: join(profilesRoot, "session-host-") }],
+        "the unique profile directory came from exactly one scoped exclusive mkdtemp",
+      );
+      assert.equal(createRequests.configOpens.length, 1, "exactly one scoped exclusive config create was observed");
+      const [configCreate] = createRequests.configOpens;
+      assert.equal(configCreate.flags, "wx");
+      assert.equal(configCreate.mode, 0o600, "the exclusive config create requested mode 0600");
+      const published = lstatSync(configPath, { bigint: true });
+      assert.ok(published.isFile() && published.dev !== 0n && published.ino !== 0n);
+      assert.deepEqual(
+        [published.dev, published.ino],
+        [configCreate.dev, configCreate.ino],
+        "the published config is the created descriptor's regular file",
+      );
+      const profileDirectory = lstatSync(prepared.agentDir, { bigint: true });
+      assert.ok(profileDirectory.isDirectory() && profileDirectory.dev !== 0n && profileDirectory.ino !== 0n);
+      assert.equal(statSync(configPath).mode & 0o777, 0o666, "the host reports the writable config file as 0666");
+      assertWindowsPrivateChild(prepared.agentDir, "dir", "the created profile directory");
+      assertWindowsPrivateChild(configPath, "file", "the created default config");
+    } else {
+      assert.equal(statSync(prepared.agentDir).mode & 0o777, 0o700);
+      assert.equal(statSync(configPath).mode & 0o777, 0o600);
+    }
 
     // Byte-exact documented native defaults, still enabled.
     assert.equal(readFileSync(configPath, "utf8"), DEFAULT_REVIEW_GATE_CONFIG_JSON);
@@ -621,10 +747,25 @@ test("prepare creates a private profile with the byte-exact zero-model default c
     assertTreesEqual(before, workspace);
     assert.equal(readFileSync(sentinel, "utf8"), "unrelated");
 
-    // Admission is per-instance state: profiles persist after release.
+    // Admission is per-instance state: profiles persist after release with
+    // their exact object identities and bytes.
+    const profileIdentity = lstatSync(prepared.agentDir, { bigint: true });
+    const configIdentity = lstatSync(configPath, { bigint: true });
     prepared.release();
     assert.equal(readFileSync(configPath, "utf8"), DEFAULT_REVIEW_GATE_CONFIG_JSON);
+    const releasedProfile = lstatSync(prepared.agentDir, { bigint: true });
+    const releasedConfig = lstatSync(configPath, { bigint: true });
+    assert.deepEqual(
+      [releasedProfile.dev, releasedProfile.ino, releasedConfig.dev, releasedConfig.ino],
+      [profileIdentity.dev, profileIdentity.ino, configIdentity.dev, configIdentity.ino],
+      "release preserves the created profile directory and config object identities",
+    );
+    if (process.platform === "win32") {
+      assertWindowsPrivateChild(prepared.agentDir, "dir", "the profile directory after release");
+      assertWindowsPrivateChild(configPath, "file", "the default config after release");
+    }
   } finally {
+    t.mock.restoreAll();
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -1284,6 +1425,13 @@ test("initialization write returning zero bytes fails closed without spinning", 
 });
 
 test("initialization failure preserves a concurrently substituted config symlink", (t) => {
+  // The substitution below plants a real regular-file symlink, so the shared
+  // capability probe decides first: it plants its own fresh owned probe tree
+  // and settles here, before this case installs its writeSync mock. Only the
+  // exact local Windows EPERM creation refusal registers the deferred skip,
+  // so POSIX hosts and every GitHub Actions run reach the genuine
+  // substitution, EIO diagnostic, and original-preservation assertions below.
+  if (!canCreateTestSymlink(t, "file")) return;
   const root = makeTestRoot("failed-write");
   try {
     const profile = join(root, "profile");

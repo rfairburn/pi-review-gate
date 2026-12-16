@@ -150,6 +150,20 @@ async function assertSettingsPersistenceRequestsPrivateMode(): Promise<void> {
     "settings persistence must request the target mode on the exclusive temporary before publishing");
 }
 
+/**
+ * The shared application-state half of the same request evidence (issue 833):
+ * the production prepare-application.cjs module the Windows launcher helper
+ * requires creates the agent-directory .pi-review-gate state root together
+ * with its application level through one recursive private request, so a
+ * single-line match pins that exact 0700 argument.
+ * Single-line matches tolerate LF or CRLF checkouts.
+ */
+async function assertSharedStateRequestsPrivateMode(): Promise<void> {
+  const source = await readFile(resolve("scripts/prepare-application.cjs"), "utf8");
+  assert.match(source, /fs\.mkdirSync\(resolvedTarget, \{ recursive: true, mode: 0o700 \}\);/,
+    "the shared application-state preparation must request mode 0700 when creating the .pi-review-gate state root and its application level");
+}
+
 /** The exact zero-model default the launcher writes on first launch (issue 32). */
 const zeroModelDefaultConfig = {
   enabled: true,
@@ -1250,16 +1264,77 @@ test("first launch creates private paths even under a permissive umask", async (
   // With umask 0, naively created directories would be world-writable; every
   // directory the launcher creates (config levels and the shared application
   // state) must be private from the instant of creation.
-  await runLauncherWithUmask("0", [], launcherEnv(fixture));
+  if (isWindows) {
+    // Native Windows path for this first-launch creation-mask contract. Git
+    // Bash cannot give the production Node helper a POSIX umask, so the
+    // genuine helper runs exactly as runLauncher runs it (process.execPath
+    // plus scripts/pi-review-gate-launcher.cjs, shell-free) with one added
+    // --require preload bound to that single child process. The preload pins
+    // the helper child's file creation mask to 0 and records the mask that
+    // child itself observed beforehand; on Windows the default observed mask
+    // is 0 and only the owner read/write bits of a mask can be set (group and
+    // other bits are dropped), so the recorded zeros are the helper child's
+    // real observed values, not a POSIX access guarantee.
+    const preload = join(fixture.root, "windows-umask-preload.cjs");
+    await writeFile(preload, [
+      "\"use strict\";",
+      "const fs = require(\"node:fs\");",
+      "const path = require(\"node:path\");",
+      "const observed = process.umask(0);",
+      "fs.writeFileSync(",
+      "  path.join(process.env.CAPTURE_DIR, \"child-umask.json\"),",
+      "  JSON.stringify({ observed, effective: process.umask() }),",
+      ");",
+    ].join("\n"), "utf8");
+    await execFileAsync(process.execPath, ["--require", preload, launcherHelperPath], { env: launcherEnv(fixture) });
 
-  assert.equal((await stat(join(fixture.home, ".pi"))).mode & 0o777, 0o700,
-    "newly created .pi must be private despite umask 0");
-  assert.equal((await stat(fixture.agentDir)).mode & 0o777, 0o700,
-    "newly created agent directory must be private despite umask 0");
-  assert.equal((await stat(join(fixture.agentDir, ".pi-review-gate"))).mode & 0o777, 0o700,
-    "the shared state directory must be private despite umask 0");
-  assert.equal((await stat(join(fixture.agentDir, ".pi-review-gate", "application"))).mode & 0o777, 0o700);
-  assert.equal((await stat(fixture.defaultConfigPath)).mode & 0o777, 0o600);
+    const maskEvidence = JSON.parse(await readFile(join(fixture.capture, "child-umask.json"), "utf8")) as {
+      observed: number;
+      effective: number;
+    };
+    assert.equal(maskEvidence.observed, 0,
+      "the launcher helper child observes the win32 default file creation mask 0 before the preload pins it");
+    assert.equal(maskEvidence.effective, 0,
+      "the scoped child-only preload pins the launcher helper child's file creation mask to 0");
+
+    // All four created directories and the config exist and report the actual
+    // win32 host bits — the same 0666 pins the adjacent first-launch and
+    // existing-directory cases keep. These bits mirror only the read-only
+    // attribute; they are host behavior, explicitly not Windows ACL privacy
+    // evidence.
+    const sharedStateDir = join(fixture.agentDir, ".pi-review-gate");
+    const applicationDir = join(sharedStateDir, "application");
+    assert.ok((await stat(join(fixture.home, ".pi"))).isDirectory());
+    await assertWindowsHostMode(join(fixture.home, ".pi"), "newly created .pi");
+    assert.ok((await stat(fixture.agentDir)).isDirectory());
+    await assertWindowsHostMode(fixture.agentDir, "newly created agent directory");
+    assert.ok((await stat(sharedStateDir)).isDirectory());
+    await assertWindowsHostMode(sharedStateDir, "shared state directory");
+    assert.ok((await stat(applicationDir)).isDirectory());
+    await assertWindowsHostMode(applicationDir, "application state directory");
+    assert.ok((await stat(fixture.defaultConfigPath)).isFile());
+    await assertWindowsHostMode(fixture.defaultConfigPath, "new config file");
+
+    // Real creation-request evidence for everything the permissive-mask run
+    // created: the launcher helper's unchanged 0700 mkdir, exclusive 0600
+    // temp create, and 0600 chmod, plus the shared prepare-application.cjs
+    // recursive 0700 request that creates the .pi-review-gate state root
+    // together with its application level. The ACL layer ignores these POSIX
+    // mode arguments; the requests are the contract, still not ACL proof.
+    await assertLauncherRequestsPrivateModes();
+    await assertSharedStateRequestsPrivateMode();
+  } else {
+    await runLauncherWithUmask("0", [], launcherEnv(fixture));
+
+    assert.equal((await stat(join(fixture.home, ".pi"))).mode & 0o777, 0o700,
+      "newly created .pi must be private despite umask 0");
+    assert.equal((await stat(fixture.agentDir)).mode & 0o777, 0o700,
+      "newly created agent directory must be private despite umask 0");
+    assert.equal((await stat(join(fixture.agentDir, ".pi-review-gate"))).mode & 0o777, 0o700,
+      "the shared state directory must be private despite umask 0");
+    assert.equal((await stat(join(fixture.agentDir, ".pi-review-gate", "application"))).mode & 0o777, 0o700);
+    assert.equal((await stat(fixture.defaultConfigPath)).mode & 0o777, 0o600);
+  }
   assert.deepEqual(JSON.parse(await readFile(fixture.defaultConfigPath, "utf8")), zeroModelDefaultConfig);
 });
 

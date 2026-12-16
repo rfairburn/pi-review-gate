@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile, stat as fsStat } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, symlink, writeFile, stat as fsStat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -1159,15 +1159,35 @@ test("wave-landing recovery — executable file recovery preserves mode", async 
 
     const plan = await planWaveLanding(capture, integration.finalCommitSha, sourceDir);
 
-    // Simulate crash: backup exists with original executable content, destination absent.
+    // Crash window: the destination→backup rename succeeded and the process
+    // died before the replacement was installed, so the backup holds the
+    // original file itself and the destination is gone.
     const landingDir = join(capture.waveRoot, "landing");
     await mkdir(landingDir, { recursive: true });
 
     const txId = "test-tx-exec";
-    const art = buildArtifactPaths(join(sourceDir, "script.sh"), "script.sh", txId);
+    const scriptPath = join(sourceDir, "script.sh");
+    const art = buildArtifactPaths(scriptPath, "script.sh", txId);
+    const planEntry = plan.paths.find((p) => p.path === "script.sh")!;
 
-    await writeFile(art.backup, "#!/bin/sh\necho hi\n", "utf8");
-    await chmod(art.backup, 0o755);
+    // Record the exact original bytes, regular-file identity through the same
+    // lstat API used after recovery, and the actual host mode pre-crash.
+    const originalBytes = await readFile(scriptPath);
+    const before = await lstat(scriptPath, { bigint: true });
+    assert.ok(before.isFile(), "the original script.sh should be a regular file");
+    const modeBefore = before.mode & 0o7777n;
+    if (process.platform !== "win32") {
+      assert.notEqual(modeBefore & 0o111n, 0n, "the original script.sh should carry the executable bit on POSIX");
+    }
+
+    // Simulate the real backup_created crash: the original file itself moves
+    // to the backup path, and the destination is proven ENOENT pre-recovery.
+    await rename(scriptPath, art.backup);
+    await assert.rejects(
+      lstat(scriptPath),
+      { code: "ENOENT" },
+      "destination should be absent before recovery",
+    );
 
     const manifestData = {
       version: 1 as const,
@@ -1180,14 +1200,17 @@ test("wave-landing recovery — executable file recovery preserves mode", async 
       paths: [
         {
           path: "script.sh",
-          destination: join(sourceDir, "script.sh"),
+          destination: scriptPath,
           temp: art.temp,
           backup: art.backup,
           phase: "backup_created" as const,
           originalState: "present" as const,
-          mode: "100755",
-          blobId: plan.paths[0].result?.blobId ?? "",
-          baseBlobId: plan.paths[0].base?.blobId ?? null,
+          // The actual planned result mode for the manifest — real on both
+          // platforms (100755 where Git records the exec bit, 100644 where
+          // it does not) rather than an invented mode.
+          mode: planEntry.result!.mode,
+          blobId: planEntry.result!.blobId!,
+          baseBlobId: planEntry.base!.blobId ?? null,
         },
       ],
       createdDirs: [],
@@ -1195,15 +1218,45 @@ test("wave-landing recovery — executable file recovery preserves mode", async 
     };
 
     const { manifestPath } = await createTestSignedManifest(landingDir, manifestData, txId);
-    // manifest written via createTestSignedManifest
 
     // Run recovery.
     const recoveryResult = await recoverLandingManifest(manifestPath);
     assert.equal(recoveryResult.status, "recovered");
+    assert.deepEqual(
+      recoveryResult.restoredPaths,
+      ["script.sh"],
+      "recovery should restore exactly script.sh",
+    );
 
-    // Verify executable bit is preserved.
-    const stat = await fsStat(join(sourceDir, "script.sh"));
-    assert.ok((stat.mode & 0o111) !== 0, "script.sh should be executable after recovery");
+    // The restored file carries the exact original bytes.
+    const restoredBytes = await readFile(scriptPath);
+    assert.ok(restoredBytes.equals(originalBytes), "restored script.sh should match the original bytes exactly");
+
+    // ...and is the same regular file: the rename recovery keeps the original
+    // dev/ino identity, checked through the same lstat API.
+    const after = await lstat(scriptPath, { bigint: true });
+    assert.ok(after.isFile(), "the restored script.sh should be a regular file");
+    assert.equal(after.dev, before.dev, "the restored script.sh should keep the original device id");
+    assert.equal(after.ino, before.ino, "the restored script.sh should keep the original inode number");
+
+    // The host mode is pinned unchanged across recovery, per platform: POSIX
+    // keeps the original executable bit; Windows keeps the actual host mode,
+    // asserted only through lstat mode bits — no executable permission is
+    // invented and no ACL claim is made.
+    const modeAfter = after.mode & 0o7777n;
+    assert.equal(modeAfter, modeBefore, "host mode should be unchanged across recovery");
+    if (process.platform === "win32") {
+      assert.equal(modeAfter & 0o111n, 0n, "recovery must not invent an executable bit on Windows");
+    } else {
+      assert.notEqual(modeAfter & 0o111n, 0n, "script.sh should still be executable after recovery");
+    }
+
+    // The backup was consumed by the restore.
+    await assert.rejects(
+      lstat(art.backup),
+      { code: "ENOENT" },
+      "backup should be consumed by the restore",
+    );
   } finally {
     await rm(artifactDir, { recursive: true, force: true });
   }

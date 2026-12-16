@@ -2978,3 +2978,114 @@ describe("Store (MSIX) PowerShell 7 route through ShellStart (#800)", () => {
     });
   });
 });
+
+// ── One early wake on a verified root exit, plain fallback (#833) ─────
+//
+// The ordinary Windows route slept a full poll (default 5 s) before noticing
+// the root exited, so a command that matched and exited within milliseconds
+// only settled (and only sent its coalesced match+exit wake) a poll later.
+// The poll sleep is now an event-driven wait on the root handle bound through
+// the same creation-time identity guard as the job assignment. These text
+// controls pin the generated script's guarantees: the handle is bound ONCE,
+// BEFORE the running record, and NEVER re-opened; exactly ONE wait site
+// exists (no added polling); the signaled branch (the single possible early
+// wake) abandons the handle so a signaled handle is never re-waited
+// (busy-loop guard); a failed or unavailable wait just keeps the full
+// original Start-Sleep cadence — no retry budget and no re-bind anywhere;
+// the root exit is still never taken as completion (job-empty gate and
+// pid+ticks liveness unchanged); and the MSIX route keeps its byte-identical
+// sleep loop — its Node-facing process is the launcher, never a verified
+// command exit, and its root liveness stays exclusively through the exact
+// inherited handle.
+
+describe("ordinary Windows route: one early wake on a verified root exit (#833)", () => {
+  const ownership = {
+    markerPath: "C:\\pi-review-bg\\earlywake.job",
+    stopPath: "C:\\pi-review-bg\\earlywake.stop",
+    commandVariable: backgroundCommandVariableName("0123456789abcdef"),
+  };
+  const wrapped = wrapWithPowerShellWatchdog(4242, 5, ownership);
+  const hereStart = wrapped.indexOf("$__pi_review_watchdog_command = @'");
+  const hereEnd = wrapped.indexOf("\n'@", hereStart);
+  const watchdog = wrapped.slice(hereStart, hereEnd);
+  const cls = producerJobApiClass();
+  const count = (text: string, needle: string): number => text.split(needle).length - 1;
+
+  it("binds the root wait handle once, before readiness, through the creation-time identity, closing every refused handle", SKIP, () => {
+    const bind = watchdog.indexOf("$__pi_rootWait = [IntPtr]::Zero; try { $__pi_rootWait = [PiReviewBgJobApi]::OpenWaitableRoot(__PI_ROOT__, __PI_ROOT_TICKS__) } catch { $__pi_rootWait = [IntPtr]::Zero };");
+    const refused = watchdog.indexOf("if (-not $assigned) { exit 1 }");
+    const firstRunning = watchdog.indexOf('Set-Content -LiteralPath $mk -Value "$PID running"');
+    expect(bind !== -1 && refused !== -1 && firstRunning !== -1).toBe(true);
+    expect(refused < bind && bind < firstRunning, "bound after the assignment guard, before the running record").toBe(true);
+    // The handle opens the pid ONCE and is returned only when that SAME
+    // handle's creation ticks equal the captured root ticks; every refusal —
+    // unreadable identity, unconvertible time, mismatch — closes the handle
+    // and yields Zero (never a wait on a stranger or a bare pid).
+    expect(cls).toContain("public static IntPtr OpenWaitableRoot(int pid,long t) { IntPtr h = OpenProcess(0x1FFFFF,false,pid); if (h == IntPtr.Zero) { return IntPtr.Zero; }");
+    expect(cls).toContain("if (!GetProcessTimes(h,out c,out x,out k,out u)) { CloseHandle(h); return IntPtr.Zero; }");
+    expect(cls).toContain("if (s != t) { CloseHandle(h); return IntPtr.Zero; }");
+  });
+
+  it("waits at ONE site for exactly one poll and wakes early only on the signaled root, disarming itself at the signal", SKIP, () => {
+    expect(count(watchdog, "[PiReviewBgJobApi]::WaitRootOnce("), "one wait site").toBe(1);
+    // The wait is bounded by exactly one poll (the sleep it replaces).
+    expect(watchdog).toContain("[PiReviewBgJobApi]::WaitRootOnce($__pi_rootWait, 5000)");
+    // WAIT_OBJECT_0 is the kernel's own notification that the identity-
+    // verified root exited: zero the handle, take no sleep, and run the
+    // unchanged poll body. Abandoning the handle at the signal — with
+    // nothing anywhere re-opening it — is what caps this at ONE early wake;
+    // a still-openable exited root could otherwise re-signal every poll and
+    // spin while survivors drain.
+    expect(watchdog).toContain("if ($__pi_rootWaitOk -and $__pi_rootWaitState -eq 0) { $__pi_rootWait = [IntPtr]::Zero }");
+    // The wait returns before closing on anything but WAIT_TIMEOUT, so a
+    // signaled or failed handle can never be waited on again.
+    expect(cls).toContain("public static uint WaitRootOnce(IntPtr h,uint ms) { uint w = WaitForSingleObject(h,ms); if (w != 258) { CloseHandle(h); } return w; }");
+  });
+
+  it("falls back to the plain original sleep on a failed wait, with no retry budget and no re-bind anywhere", SKIP, () => {
+    // Failed wait (anything but 0/258, including a wait that never reached
+    // the call): never read as exit, the already-closed handle is abandoned,
+    // and the full original sleep runs; a timeout has already waited the
+    // full poll, keeps the SAME handle for the next poll, and adds no sleep,
+    // so neither extra sleep nor added polling is introduced anywhere.
+    expect(watchdog).toContain("elseif (-not $__pi_rootWaitOk -or $__pi_rootWaitState -ne 258) { $__pi_rootWait = [IntPtr]::Zero; Start-Sleep -Seconds 5 }");
+    // No retry budget and no re-bind path exist: the ONE identity-guarded
+    // bind is the pre-readiness one, and once the handle is gone — or was
+    // never bound — the loop is the original plain Start-Sleep forever.
+    expect(count(watchdog, "[PiReviewBgJobApi]::OpenWaitableRoot("), "the ONE bind site, never re-opened").toBe(1);
+    expect(watchdog).not.toContain("__pi_rootWaitTries");
+    expect(watchdog).toContain("} else { Start-Sleep -Seconds 5 }; ");
+  });
+
+  it("still never takes the root exit as completion: same pid+ticks liveness and job-empty gate behind the early wake", SKIP, () => {
+    expect(watchdog).toContain("$rootAlive = $false; try { $rt = [System.Diagnostics.Process]::GetProcessById(__PI_ROOT__); if ($rt.StartTime.Ticks -eq __PI_ROOT_TICKS__) { $rootAlive = $true }");
+    expect(watchdog).toContain("if (-not $rootAlive) { $__pi_live = __pi_active; if ($__pi_live -lt 0) { exit 1 }; if ($__pi_live -eq 0) {");
+    // The early wake runs the same loop body: heartbeat, stop latch/retry,
+    // host-death identity check, all ahead of the release gate, unchanged.
+    expect(watchdog).toContain("if ($__pi_stopPending -or (Test-Path -LiteralPath $st))");
+    expect(watchdog).toContain("$pp.StartTime.Ticks -eq __PI_TICKS__");
+  });
+
+  it("preserves the MSIX route byte-identically: the launcher's exit is never a verified command exit", SKIP, () => {
+    const launcher = wrapWithMsixPowerShellLauncher(4242, 5, ownership);
+    const wStart = launcher.indexOf("$__pi_review_watchdog_command = @'\n") + "$__pi_review_watchdog_command = @'\n".length;
+    const msixWatchdog = launcher.slice(wStart, launcher.indexOf("\n'@", wStart));
+    // Long-standing sleep-based poll, unchanged; no handle, no early wake.
+    expect(msixWatchdog).toContain("while ($true) { Start-Sleep -Seconds 5;");
+    for (const ordinaryOnly of ["OpenWaitableRoot(", "WaitRootOnce(", "$__pi_rootWait"]) {
+      expect(msixWatchdog, `MSIX watchdog has no ${ordinaryOnly}`).not.toContain(ordinaryOnly);
+    }
+    // Root liveness stays exclusively through the exact inherited handle — a
+    // failed wait is never exit, and the launcher's own exit stays separate
+    // from ownership confirmation.
+    expect(msixWatchdog).toContain("$rootAlive = ([PiReviewBgMsixWatch]::RootState($rh) -ne 0);");
+  });
+
+  it("scales the bounded wait with other poll periods and leaves the sleep fallback aligned", SKIP, () => {
+    const poll2 = wrapWithPowerShellWatchdog(4242, 2, ownership);
+    expect(poll2).toContain("[PiReviewBgJobApi]::WaitRootOnce($__pi_rootWait, 2000)");
+    expect(poll2).toContain("$__pi_rootWait = [IntPtr]::Zero; Start-Sleep -Seconds 2 }");
+    const msix2 = wrapWithMsixPowerShellLauncher(4242, 2, ownership);
+    expect(msix2).toContain("while ($true) { Start-Sleep -Seconds 2;");
+  });
+});

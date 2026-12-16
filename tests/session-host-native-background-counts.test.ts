@@ -157,9 +157,11 @@ import {
 import { TerminalSurface, stripGeneratedSgr } from "../src/session-host/terminal-surface";
 import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
 import {
+  classifyPrivateAclEvidence,
   inspectPeerStateAcl,
   verifyPrivateAclEvidence,
 } from "../src/session-host/network/peer-state-windows-permissions";
+import { peerStorageDiagnostic } from "../src/session-host/network/peer-storage-diagnostics";
 import { waitForDurableReadyLeaf } from "./helpers/change-signal";
 import { plantDirectoryLinkSync } from "./helpers/directory-link";
 import { hasFullWidthNativeEditorRule } from "./helpers/session-host-native-saved-main-harness";
@@ -1141,6 +1143,60 @@ function createPublicationScratchRoot(prefix: string): string {
   return mkdtempSync(join(tmpParent, prefix));
 }
 
+/** The Windows well-known NULL SID: a fixed placeholder with no real
+ * account behind it — never Everyone, Users, or any logon-capable principal. */
+const NULL_SID = "S-1-0-0";
+
+/**
+ * Windows only: loosens one disposable preparation leaf this test's own
+ * publication just created, so the real private proof must refuse it. The
+ * loosening is one explicit allow write-data (WD, numeric 2) ACE for the inert
+ * NULL SID, applied through the fixed system `icacls.exe` to that leaf only, so
+ * no real principal gains any access. The same single-name inode is re-proven
+ * around the grant, the leaf must start genuinely private, and the descriptor
+ * read back must differ by exactly that ACE, which alone makes the real policy
+ * classify it as `unsafe-permissions`. Nothing is restored: the refused
+ * publication removes this leaf through its own identity-guarded cleanup.
+ */
+function loosenWindowsPreparationLeaf(prepPath: string): void {
+  const systemRoot = process.env.SystemRoot ?? process.env.WINDIR;
+  assert.ok(systemRoot !== undefined && systemRoot !== "", "SystemRoot is available on Windows");
+  const identity = (): { dev: bigint; ino: bigint; size: bigint } => {
+    const now = lstatSync(prepPath, { bigint: true });
+    assert.ok(now.isFile() && !now.isSymbolicLink(), "the loosened preparation is a regular nonsymlink file");
+    assert.equal(now.nlink, 1n, "the loosened preparation carries only its own name");
+    return { dev: now.dev, ino: now.ino, size: now.size };
+  };
+  const baseline = identity();
+  const before = inspectPeerStateAcl(prepPath);
+  assert.ok(before !== null, "the preparation yields real security-descriptor evidence");
+  assert.equal(classifyPrivateAclEvidence(before.evidence, before.currentSid, "file"), null,
+    "the preparation starts genuinely private under the real native policy");
+  assert.equal(before.evidence.aces.some((ace) => ace.sid === NULL_SID), false,
+    "the original preparation descriptor carries no NULL SID");
+  execFileSync(join(systemRoot, "System32", "icacls.exe"), [prepPath, "/grant", `*${NULL_SID}:(WD)`],
+    { stdio: "ignore", timeout: 30_000, windowsHide: true });
+  assert.deepEqual(identity(), baseline, "the grant landed on the same prepared inode and left its size unchanged");
+  const granted = inspectPeerStateAcl(prepPath);
+  assert.ok(granted !== null, "the loosened preparation yields real security-descriptor evidence");
+  assert.deepEqual(granted.evidence.aces.filter((ace) => ace.sid === NULL_SID),
+    [{ sid: NULL_SID, aceType: "allow", rights: 2, inherit: 0, propagate: 0, inherited: false }],
+    "the grant is one non-inheriting explicit allow write-data ACE");
+  // The policy reconciles the raw DACL counts with the enumerated ACEs, so the
+  // one proven allow ACE leaves both counts along with the list.
+  const withoutGrant = {
+    ...granted.evidence,
+    aces: granted.evidence.aces.filter((ace) => ace.sid !== NULL_SID),
+    daclAceCount: granted.evidence.daclAceCount - 1,
+    daclAllowCount: granted.evidence.daclAllowCount - 1,
+  };
+  assert.deepEqual(withoutGrant, before.evidence, "the NULL SID ACE is the only descriptor change");
+  assert.equal(classifyPrivateAclEvidence(withoutGrant, granted.currentSid, "file"), null,
+    "the NULL SID ACE is the only thing that makes the preparation unsafe");
+  assert.equal(classifyPrivateAclEvidence(granted.evidence, granted.currentSid, "file"), "unsafe-permissions",
+    "the real native policy classifies the loosened preparation as unsafe permissions");
+}
+
 test("native background counts refuses original role/catalog aliases without fixture mutation", () => {
   assert.doesNotThrow(() => assertOriginalEnvironmentAdmissible({ NODE_OPTIONS: "--trace-warnings" }));
   for (const name of [
@@ -1971,11 +2027,10 @@ test("the preparation contract refuses every nested name inside the record direc
   inspectServiceDir(serviceDir);
 });
 
-test("pre-commit preparation revalidation refuses publication without exposing any final record", () => {
+test("pre-commit preparation revalidation refuses publication without exposing any final record", (t) => {
   assertOriginalEnvironmentAdmissible(process.env); // guard before any fixture mutation
-  const tmpParent = realpathSync(tmpdir()); // canonical parent (macOS /var is a symlink)
-  jobFixtureModule.validateAncestors(tmpParent);
-  const root = mkdtempSync(join(tmpParent, "prg-bgc-pv-"));
+  const root = createPublicationScratchRoot("prg-bgc-pv-");
+  const windowsProof = process.platform === "win32" ? createWindowsPublicationProof() : undefined;
   const text = jobFixtureModule.buildReadinessRecord(4242, 31337);
   const pair = (name: string): { serviceDir: string; prepDir: string } => {
     const serviceDir = join(root, `svc-${name}`);
@@ -2000,6 +2055,7 @@ test("pre-commit preparation revalidation refuses publication without exposing a
     prepDir: swapped.prepDir,
     leafName: jobFixtureModule.readinessLeafName,
     text,
+    windowsPrivateProof: windowsProof,
     afterPrepare: ({ prepPath }) => {
       renameSync(prepPath, join(swapped.prepDir, "moved-away-prep"));
       writeFileSync(prepPath, "not-mine\n", { flag: "wx", mode: 0o600 });
@@ -2011,25 +2067,6 @@ test("pre-commit preparation revalidation refuses publication without exposing a
   assert.equal(readFileSync(join(swapped.prepDir, "moved-away-prep"), "utf8"), text,
     "the publisher's own moved-away preparation keeps its bytes as evidence");
 
-  // A symlink at the preparation pathname is refused on type before any link,
-  // without following it or creating its missing target.
-  const linkedPrep = pair("symlink");
-  assert.throws(() => jobFixtureModule.publishRecordExclusive({
-    serviceDir: linkedPrep.serviceDir,
-    prepDir: linkedPrep.prepDir,
-    leafName: jobFixtureModule.readinessLeafName,
-    text,
-    afterPrepare: ({ prepPath }) => {
-      renameSync(prepPath, join(linkedPrep.prepDir, "moved-away-prep"));
-      symlinkSync(join(linkedPrep.prepDir, "never-created-target"), prepPath);
-    },
-  }), /no longer identifies a regular nonsymlink file/u, "a symlinked preparation pathname never commits anything");
-  refusedWithoutFinalRecord(linkedPrep.serviceDir, "symlinked preparation");
-  assert.ok(lstatSync(prepPathOf(linkedPrep.prepDir, jobFixtureModule.readinessLeafName), { bigint: true }).isSymbolicLink(),
-    "the foreign symlink at the preparation pathname is retained, never followed or deleted");
-  assert.equal(existsSync(join(linkedPrep.prepDir, "never-created-target")), false,
-    "the dangling symlink target is never created");
-
   // The prepared inode is truncated after its descriptor was verified: the
   // incomplete record is refused before the final pathname can appear.
   const truncated = pair("truncate");
@@ -2038,20 +2075,39 @@ test("pre-commit preparation revalidation refuses publication without exposing a
     prepDir: truncated.prepDir,
     leafName: jobFixtureModule.readinessLeafName,
     text,
+    windowsPrivateProof: windowsProof,
     afterPrepare: ({ prepPath }) => truncateSync(prepPath, 3),
   }), /no longer carries the complete record/u, "a truncated preparation never exposes an incomplete final record");
   refusedWithoutFinalRecord(truncated.serviceDir, "truncated preparation");
   assertNoPrepLeaves(truncated.prepDir);
 
-  // The preparation mode is loosened after verification.
+  // The preparation mode is loosened after verification. A Windows chmod cannot
+  // loosen a DACL, so there the same owned leaf gets one inert NULL SID grant
+  // and the real artifact policy must refuse it for exactly that reason.
   const loosened = pair("mode");
+  let nativeGrantProven = false;
   assert.throws(() => jobFixtureModule.publishRecordExclusive({
     serviceDir: loosened.serviceDir,
     prepDir: loosened.prepDir,
     leafName: jobFixtureModule.readinessLeafName,
     text,
-    afterPrepare: ({ prepPath }) => chmodSync(prepPath, 0o644),
-  }), /no longer owner-only/u, "a loosened preparation mode is refused before the commit");
+    windowsPrivateProof: windowsProof,
+    afterPrepare: ({ prepPath }) => {
+      if (!windowsProof) {
+        chmodSync(prepPath, 0o644);
+        return;
+      }
+      loosenWindowsPreparationLeaf(prepPath);
+      nativeGrantProven = true;
+    },
+  }), windowsProof ? (error: unknown) => {
+    const diagnostic = peerStorageDiagnostic(error);
+    if (diagnostic === null) throw error; // not a policy refusal: keep the real failure visible
+    assert.deepEqual(diagnostic, { reason: "unsafe-permissions", object: null },
+      "the real artifact policy refuses the loosened preparation as unsafe permissions");
+    assert.equal(nativeGrantProven, true, "the refusal comes from the revalidation after the proven grant");
+    return true;
+  } : /no longer owner-only/u, "a loosened preparation mode is refused before the commit");
   refusedWithoutFinalRecord(loosened.serviceDir, "loosened preparation mode");
   assertNoPrepLeaves(loosened.prepDir);
 
@@ -2063,6 +2119,7 @@ test("pre-commit preparation revalidation refuses publication without exposing a
     prepDir: rewritten.prepDir,
     leafName: jobFixtureModule.readinessLeafName,
     text,
+    windowsPrivateProof: windowsProof,
     afterPrepare: ({ prepPath }) => {
       const prepFd = openSync(prepPath, constants.O_WRONLY);
       try {
@@ -2078,7 +2135,9 @@ test("pre-commit preparation revalidation refuses publication without exposing a
   // A replacement real directory at the admitted service-directory pathname is
   // refused by the saved ancestor identities: publication never lands in a
   // directory this publisher was never admitted to.
-  const swappedDir = pair("directory-swap");
+  // Short pair names here keep the preparation path inside the fixture's own
+  // 120-byte bound below the longer Windows private root.
+  const swappedDir = pair("dir-swap");
   const retainedDir = join(root, "retained-service");
   const admittedDirBefore = lstatSync(swappedDir.serviceDir, { bigint: true });
   assert.throws(() => jobFixtureModule.publishRecordExclusive({
@@ -2086,6 +2145,7 @@ test("pre-commit preparation revalidation refuses publication without exposing a
     prepDir: swappedDir.prepDir,
     leafName: jobFixtureModule.readinessLeafName,
     text,
+    windowsPrivateProof: windowsProof,
     afterPrepare: () => {
       renameSync(swappedDir.serviceDir, retainedDir);
       mkdirSync(swappedDir.serviceDir, { mode: 0o700 });
@@ -2100,13 +2160,14 @@ test("pre-commit preparation revalidation refuses publication without exposing a
   // A replacement real directory at the admitted preparation-directory pathname
   // is refused the same way; the publisher never follows the moved-away
   // directory to delete its own leaf, and the record directory stays empty.
-  const swappedPrep = pair("prep-directory-swap");
+  const swappedPrep = pair("prep-swap");
   const retainedPrepDir = join(root, "retained-prep");
   assert.throws(() => jobFixtureModule.publishRecordExclusive({
     serviceDir: swappedPrep.serviceDir,
     prepDir: swappedPrep.prepDir,
     leafName: jobFixtureModule.readinessLeafName,
     text,
+    windowsPrivateProof: windowsProof,
     afterPrepare: () => {
       renameSync(swappedPrep.prepDir, retainedPrepDir);
       mkdirSync(swappedPrep.prepDir, { mode: 0o700 });
@@ -2124,13 +2185,40 @@ test("pre-commit preparation revalidation refuses publication without exposing a
   const clean = pair("clean");
   const committed = jobFixtureModule.publishRecordExclusive({
     serviceDir: clean.serviceDir, prepDir: clean.prepDir, leafName: jobFixtureModule.readinessLeafName, text,
+    windowsPrivateProof: windowsProof,
   });
   assert.equal(committed.prepRemoved, true, "a clean preparation commits and cleans up its own leaf");
   assert.deepEqual(listLeafNames(clean.serviceDir), [jobFixtureModule.readinessLeafName],
     "the committed leaf is the only entry in the final record directory");
   assert.equal(readFileSync(join(clean.serviceDir, jobFixtureModule.readinessLeafName), "utf8"), text,
     "the committed leaf carries the exact complete record");
+  // On Windows the retained leaf is also proven as the exact published artifact
+  // through its real security descriptor, back down to exactly one name.
+  if (windowsProof) windowsProof.assertPublishedPrivate(join(clean.serviceDir, jobFixtureModule.readinessLeafName), committed);
   assertNoPrepLeaves(clean.prepDir);
+
+  // A symlink at the preparation pathname is refused on type before any link,
+  // without following it or creating its missing target.
+  // Last on purpose: every link-independent assertion above has already run
+  // when a host without the symlink privilege skips this scenario.
+  if (!canCreateTestSymlink(t, "file")) return;
+  const linkedPrep = pair("symlink");
+  assert.throws(() => jobFixtureModule.publishRecordExclusive({
+    serviceDir: linkedPrep.serviceDir,
+    prepDir: linkedPrep.prepDir,
+    leafName: jobFixtureModule.readinessLeafName,
+    text,
+    windowsPrivateProof: windowsProof,
+    afterPrepare: ({ prepPath }) => {
+      renameSync(prepPath, join(linkedPrep.prepDir, "moved-away-prep"));
+      symlinkSync(join(linkedPrep.prepDir, "never-created-target"), prepPath);
+    },
+  }), /no longer identifies a regular nonsymlink file/u, "a symlinked preparation pathname never commits anything");
+  refusedWithoutFinalRecord(linkedPrep.serviceDir, "symlinked preparation");
+  assert.ok(lstatSync(prepPathOf(linkedPrep.prepDir, jobFixtureModule.readinessLeafName), { bigint: true }).isSymbolicLink(),
+    "the foreign symlink at the preparation pathname is retained, never followed or deleted");
+  assert.equal(existsSync(join(linkedPrep.prepDir, "never-created-target")), false,
+    "the dangling symlink target is never created");
 });
 
 test("a throwing preparation seam removes only its own preparation and preserves its own error", () => {

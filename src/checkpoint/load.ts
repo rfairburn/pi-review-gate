@@ -7,7 +7,7 @@
 
 import { createHash } from "node:crypto";
 import { constants, type Stats } from "node:fs";
-import { open, realpath, stat } from "node:fs/promises";
+import { lstat, open, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 import { fsCodeOf, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
@@ -41,7 +41,10 @@ export interface GitCheckpointLoadOutcome {
  * 3. Data presence, type, and size: the record file in this arm's owned
  *    scratch directory (`arm-<armId>/record.json`) must exist
  *    (`checkpoint_data_missing`), be a regular file — never a symlink,
- *    FIFO, or device (`malformed_record`; opened O_NOFOLLOW) — and be at
+ *    FIFO, or device (`malformed_record`; opened O_NOFOLLOW on POSIX,
+ *    where a symlink final component is rejected at open — Windows Node
+ *    has no O_NOFOLLOW, so the final entry is checked with a
+ *    non-following `lstat` before and after the open) — and be at
  *    most 2 * (2 * maxPatchBytes + maxUntrackedBytes) bytes, the
  *    base64-inflated size of every capture arm allows plus envelope margin
  *    (`malformed_record`), all checked before anything is buffered.
@@ -107,12 +110,20 @@ export async function loadGitCheckpoint(
     // non-regular target (a symlink to /dev/zero reports size 0 but reads
     // unbounded). Open without following symlinks or blocking on a raced
     // FIFO, and recheck the type/size on the handle before reading any bytes.
+    // Windows Node has no O_NOFOLLOW, so the open below would FOLLOW a
+    // planted final-component symlink into whatever bytes it points at; on
+    // Windows take the pre-read stats from `lstat` instead so a symlink —
+    // including a loop or a dangling link — is refused as the link it is
+    // before anything is opened or read. POSIX keeps the following stat:
+    // the non-regular-target and loop diagnostics below are written for
+    // it, and the O_NOFOLLOW open still rejects links.
     // Callers with pathological untracked entry counts can raise the bound
     // via options.
     const loadCap = 2 * (2 * (options.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES) + (options.maxUntrackedBytes ?? DEFAULT_MAX_UNTRACKED_BYTES));
+    const statEntry = process.platform === "win32" ? lstat : stat;
     let recordStat: Stats;
     try {
-      recordStat = await stat(recordPath);
+      recordStat = await statEntry(recordPath);
     } catch (error) {
       if (fsCodeOf(error) === "ENOENT") {
         return { status: "failed", reason: "checkpoint_data_missing", detail: `durable checkpoint record is missing: ${recordPath}` };
@@ -121,6 +132,15 @@ export async function loadGitCheckpoint(
         return { status: "failed", reason: "malformed_record", detail: truncateDetail(`checkpoint record ${recordPath} is a symlink loop, not the regular file published at arm time`) };
       }
       return { status: "failed", reason: "checkpoint_record_unreadable", detail: truncateDetail(`cannot stat checkpoint record: ${messageOf(error)}`) };
+    }
+    if (recordStat.isSymbolicLink()) {
+      // Reachable only on Windows (POSIX's following stat never reports a
+      // symlink for the final component).
+      return {
+        status: "failed",
+        reason: "malformed_record",
+        detail: truncateDetail(`checkpoint record ${recordPath} is a symlink, not a regular file; refusing to read it`),
+      };
     }
     if (!recordStat.isFile()) {
       return { status: "failed", reason: "malformed_record", detail: truncateDetail(`checkpoint record ${recordPath} is not a regular file; refusing to read it`) };
@@ -137,6 +157,22 @@ export async function loadGitCheckpoint(
     try {
       const handle = await open(recordPath, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
       try {
+        if (process.platform === "win32") {
+          // The Windows open above followed the final component. Recheck
+          // it without following, before reading any bytes, to catch a
+          // link that persists at the path now (planted or re-planted
+          // after the pre-open check). This is a point-in-time check, not
+          // a race guarantee, and no dev/ino identity comparison is
+          // assumed.
+          const finalEntry = await lstat(recordPath);
+          if (finalEntry.isSymbolicLink()) {
+            return {
+              status: "failed",
+              reason: "malformed_record",
+              detail: truncateDetail(`checkpoint record ${recordPath} is a symlink, not a regular file; refusing to read it`),
+            };
+          }
+        }
         const opened = await handle.stat();
         if (!opened.isFile()) {
           return { status: "failed", reason: "malformed_record", detail: truncateDetail(`checkpoint record ${recordPath} is not a regular file; refusing to read it`) };

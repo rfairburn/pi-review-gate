@@ -3476,7 +3476,10 @@ test("selective descriptor loads exact selected binary and symlink state after H
   await chmod(join(repo, "landed/run.sh"), 0o751);
   await writeFile(join(repo, "landed/run.sh"), "#!/bin/sh\necho newest\n");
   await rm(join(repo, "landed/link"));
-  await symlink("../tracked.bin", join(repo, "landed/link"));
+  const exactLinkTarget = join("..", "tracked.bin");
+  await symlink(exactLinkTarget, join(repo, "landed/link"));
+  assert.equal(await readlink(join(repo, "landed/link")), exactLinkTarget,
+    "the live link carries the exact native target spelling at creation");
   const advanced = await advanceGitCheckpoint(repo, arm.value.descriptor, ["landed"], "window-advance-restart-new");
   assert.equal(advanced.status, "ok", JSON.stringify(advanced));
   if (advanced.status !== "ok") return;
@@ -3526,7 +3529,7 @@ test("selective descriptor loads exact selected binary and symlink state after H
   assert.equal(Buffer.from(scriptEntry.contentB64 ?? "", "base64").toString("utf8"), "#!/bin/sh\necho newest\n",
     "the advanced record keeps the exact selected file bytes");
   assert.equal(scriptEntry.mode & 0o777, expectedPinnedHostModeBits(0o751), "the advanced record keeps the selected file mode");
-  assert.equal(reloaded.untracked.find((entry) => entry.path === "landed/link")?.target, "../tracked.bin",
+  assert.equal(reloaded.untracked.find((entry) => entry.path === "landed/link")?.target, exactLinkTarget,
     "the advanced record keeps the exact symlink target");
 });
 

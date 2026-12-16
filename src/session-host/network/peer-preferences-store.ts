@@ -117,6 +117,7 @@ import {
 	type PeerStorageReason,
 } from "./peer-storage-diagnostics";
 import { isValidPeerLabel } from "./protocol";
+import { windowsNativeReplaceExistingFile } from "./windows-native-peer-replacement";
 
 /** Version of the persisted preferences document; unknown versions are refused. */
 export const PEER_PREFERENCES_VERSION = 1;
@@ -767,9 +768,10 @@ class PreferencesManager implements PeerPreferencesStore {
 
 	/**
 	 * One full-document publication: fence the owned destination, write and fsync
-	 * an owned private temporary, then link it exclusively (first save) or rename
-	 * it (later saves), verify the published inode and protection, and only then
-	 * make the candidate usable.
+	 * an owned private temporary, then link it exclusively (first save) or
+	 * replace the existing document (later saves: a `rename` on POSIX, one
+	 * native Windows replace on win32), verify the published inode and
+	 * protection, and only then make the candidate usable.
 	 */
 	#publish(next: PeerPreferences): void {
 		const body = serializePreferences(next);
@@ -805,7 +807,8 @@ class PreferencesManager implements PeerPreferencesStore {
 		}
 		if (!creating) this.#assertOwnedDestination();
 
-		const temporaryPath = join(this.#directory, `${PEER_PREFERENCES_FILENAME}.tmp.${randomUUID()}`);
+		const temporaryName = `${PEER_PREFERENCES_FILENAME}.tmp.${randomUUID()}`;
+		const temporaryPath = join(this.#directory, temporaryName);
 		let fd: number | undefined;
 		let temporaryReceipt: FileReceipt | undefined;
 		let commitAttempted = false;
@@ -836,10 +839,36 @@ class PreferencesManager implements PeerPreferencesStore {
 				this.#assertOwnedDestination();
 			}
 
-			// Commit point.
+			// Commit point. The first save stays an exclusive link. Replacing an
+			// existing document on win32 is one native `FileRenameInfoEx` replace
+			// (class 22, flags 3: replace-if-exists plus POSIX semantics) issued
+			// exactly once by the fixed trusted system interpreter (issue #833):
+			// `renameSync` over an existing destination can EPERM there when a
+			// reader still holds the file open. No retry and no weaker fallback;
+			// every non-success fails closed. Past the last publication fence the
+			// commit is attempted: a missing identity and any refused, failed,
+			// timed-out, or unsupported replace are post-commit uncertainty and
+			// poison the handle.
 			commitAttempted = true;
-			if (creating) linkSync(temporaryPath, this.#path);
-			else renameSync(temporaryPath, this.#path);
+			if (creating) {
+				linkSync(temporaryPath, this.#path);
+			} else if (process.platform === "win32") {
+				const destinationIdentity = this.#fileReceipt;
+				if (destinationIdentity === undefined
+					|| !windowsNativeReplaceExistingFile({
+						directory: this.#directory,
+						directoryIdentity: directoryReceipt,
+						sourceName: temporaryName,
+						sourceIdentity: temporaryReceipt,
+						sourceSizeBytes: Buffer.byteLength(body),
+						destinationName: PEER_PREFERENCES_FILENAME,
+						destinationIdentity,
+					})) {
+					throw writeFailed();
+				}
+			} else {
+				renameSync(temporaryPath, this.#path);
+			}
 
 			const published = lstatBig(this.#path);
 			if (published === undefined

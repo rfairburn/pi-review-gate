@@ -1999,8 +1999,8 @@ test("bounded cleanup ownership regressions run natively after the unchanged lau
     "the additional helper probes never precede or warm the original cold-launch tier");
   assert.doesNotMatch(cleanup, /^\s*if:|continue-on-error|timeout-minutes/m,
     "native ownership coverage is unconditional and adds no new timeout or error exemption");
-  assert.match(job, /^    timeout-minutes: 20\s*$/m,
-    "the existing Windows job budget is unchanged");
+  assert.match(job, /^    timeout-minutes: 25\s*$/m,
+    "the Windows job budget is exactly 25 minutes");
 });
 
 test("native Windows launcher job freshly installs and requires exact Pi 1.10.0 command-path coverage", () => {
@@ -2242,8 +2242,8 @@ test("compaction lineage sampling runs only on ordinary manual dispatch with the
   // the tested process/lineage paths stay exactly as they were.
   assert.match(step, /^        timeout-minutes: 10\s*$/m,
     "the sampling step must carry its own finite cap");
-  assert.match(job, /^    timeout-minutes: 20\s*$/m,
-    "the Windows launcher job cap must stay exactly 20 minutes; the samples fit inside it");
+  assert.match(job, /^    timeout-minutes: 25\s*$/m,
+    "the Windows launcher job cap must stay exactly 25 minutes; the samples fit inside it");
   assert.doesNotMatch(stepRunOf(step), /--test-timeout|--test-concurrency|--test-only/,
     "the sampling command must not add or relax per-test bounds or selection beyond the anchored name pattern");
 });

@@ -259,7 +259,31 @@ test("a lane-scoped request probes only beside a prepared native MCP option; the
   await fixture(async (root, bin, workspace) => {
     await fakeExecutable(join(bin, "claude"));
     const { runner, calls } = syntheticRunner(completed(`${SUPPORTED} (Claude Code)\n`));
-    const launcher = launcherFor(runner);
+    // Only on a Windows host do the genuine relay preparations go through
+    // the existing preparation seam with `platform: "win32"` (the precedent
+    // in the prepared macOS case later in this file): a simulated Linux
+    // preparation would run the POSIX protection walk on this host, which
+    // needs private mode bits and a numeric uid a Windows host does not
+    // have, so no relay in this test could ever prepare there. The seam
+    // hands every preparation here to the genuine production
+    // `prepareNativeMcpLaunch` on this host's own `win32` platform, where
+    // the real trusted DACL policy stages the prepared launch under this
+    // host's own default artifact parent; only the one intentionally
+    // rejected request below additionally supplies its invalid tab-bearing
+    // artifact-parent INPUT. A POSIX host passes nothing and stages exactly
+    // as before; the simulated launch, its real hooks, the probe, and every
+    // count and cleanup assertion are unchanged.
+    let rejectedArtifactParent: string | undefined;
+    const windowsRelayStaging = process.platform === "win32"
+      ? {
+        nativeMcpPreparation: (request: NativeMcpLaunchPreparationInput) => prepareNativeMcpLaunch({
+          ...request,
+          platform: "win32",
+          ...(rejectedArtifactParent === undefined ? {} : { artifactParent: rejectedArtifactParent }),
+        }),
+      }
+      : {};
+    const launcher = launcherFor(runner, windowsRelayStaging);
     const base = { workspace, env: { PATH: bin }, claudeInboxCompatibility: true } as const;
 
     // Hooks prepared, no MCP option at all: declined without probing.
@@ -272,25 +296,41 @@ test("a lane-scoped request probes only beside a prepared native MCP option; the
     }
     assert.equal(calls.length, 0);
 
-    // Hooks prepared, MCP requested but its preparation unavailable (an artifact
-    // parent the relay refuses: a control character in its path): declined
-    // without probing.
+    // Hooks prepared, MCP requested but its preparation unavailable (an
+    // artifact parent the relay refuses: a control character in its path):
+    // declined without probing. On POSIX the refused parent is a real
+    // fixture directory handed to the preparation through TMPDIR, so the
+    // POSIX artifact-parent rule refuses a directory that actually exists.
+    // A Windows file name cannot carry a control character, so there the
+    // very same tab-bearing spelling is supplied, through the seam above,
+    // to the real win32 preparation as an explicit `artifactParent` INPUT
+    // for this one launch. Inspecting that preparation's validation: the
+    // Windows artifact-parent rule tests the control-character range
+    // [\u0000-\u001f\u007f] BEFORE it canonicalizes or stats anything, so the
+    // refusal on this host is the control-character rule itself, never a
+    // mere absence, and the exact production reason is asserted below.
     const unprotected = join(root, "open\ttmp");
-    await mkdir(unprotected, { mode: 0o700 });
     const original = process.env.TMPDIR;
-    process.env.TMPDIR = unprotected;
+    if (process.platform === "win32") rejectedArtifactParent = unprotected;
+    else {
+      await mkdir(unprotected, { mode: 0o700 });
+      process.env.TMPDIR = unprotected;
+    }
     let unavailable: Awaited<ReturnType<typeof launcher>> | undefined;
     try {
       unavailable = await launcher("claude", {
         ...base, nativeHook: { bootstrap: bootstrapFor("claude") }, nativeMcp: mcpOptionFor("claude"), claudeInboxRequiresNativeMcp: true,
       });
     } finally {
+      rejectedArtifactParent = undefined;
       if (original === undefined) delete process.env.TMPDIR;
       else process.env.TMPDIR = original;
     }
     try {
       assert.equal(unavailable.nativeHook?.observation, "prepared", "the hooks themselves were prepared");
       assert.equal(unavailable.nativeMcp?.mcp, "unavailable", JSON.stringify(unavailable.nativeMcp));
+      if (unavailable.nativeMcp?.mcp !== "unavailable") throw new Error("unreachable");
+      assert.equal(unavailable.nativeMcp.reason, "artifact-path-unprotected", "the refusal is the relay's artifact-parent rule");
       assert.equal(declined(unavailable.claudeInboxCompatibility), "native-mcp-not-prepared");
     } finally {
       await releaseHook(unavailable.nativeHook);

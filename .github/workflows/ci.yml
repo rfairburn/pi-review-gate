@@ -337,7 +337,7 @@ jobs:
     # within this line never renames this required context.
     name: Windows launcher (Node 22)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       PI_REVIEW_GATE_SKIP_PLAYWRIGHT_CHROMIUM: "1"
     steps:
@@ -440,20 +440,82 @@ jobs:
           --test-name-pattern="^a trust-side late state-directory receipt refusal closes the remote review opt-in before publishing$"
           --test-name-pattern="^a late state-directory receipt refusal closes the remote review opt-in without publishing$"
           dist-test/tests/session-host-network-peer-coordinator.test.js
-      # Issue #833: these fifteen preference store cases inject the same shared
+      # Issue #833 continued: five more coordinator fixtures now inject the
+      # same shared recording protection policy. On Windows every mandatory
+      # protection operation runs the genuine native platform policy first,
+      # and only then does the wrapper record the call or inject the test's
+      # refusal with the same error; off Windows the fixture stays the
+      # existing real POSIX policy. Their old class (c) entries assumed the
+      # POSIX fixture policy these files no longer import: that policy
+      # throws at construction on a host with no POSIX owner, so no case
+      # that injected it could have run natively. One exact anchored
+      # representative per file is the bounded native proof that both
+      # coordinator sides' protected settings and peer state run under real
+      # Windows ACLs. The rest of each file stays in the Linux full suite.
+      # Anchors keep each title exact, and \x23 spells the number sign in
+      # the routing-toggle title so no filter here carries a bare '#'.
+      - name: Peer coordinator native create under native protection policy (one case)
+        timeout-minutes: 8
+        run: >-
+          node --test --test-concurrency=1 --test-timeout=120000
+          --test-name-pattern="^a native create invokes the injected provider once with the exact fields and final re-proof$"
+          dist-test/tests/session-host-network-peer-coordinator-native-create.test.js
+      - name: Peer coordinator rename re-proof under native protection policy (one case)
+        timeout-minutes: 8
+        run: >-
+          node --test --test-concurrency=1 --test-timeout=120000
+          --test-name-pattern="^caller proof is re-proved at the queued write and reentry fails closed$"
+          dist-test/tests/session-host-network-peer-coordinator-rename.test.js
+      - name: Peer coordinator saved exposure under native protection policy (one case)
+        timeout-minutes: 8
+        run: >-
+          node --test --test-concurrency=1 --test-timeout=120000
+          --test-name-pattern="^owner protected settings that become unavailable after publication fail delete exposure closed, live$"
+          dist-test/tests/session-host-network-peer-coordinator-saved.test.js
+      - name: Selected content controller under native protection policy (one case)
+        timeout-minutes: 8
+        run: >-
+          node --test --test-concurrency=1 --test-timeout=120000
+          --test-name-pattern="^the content controller is inert until selected and never reopens a stream on a repeated selection$"
+          dist-test/tests/session-host-network-selected-content-coordinator.test.js
+      - name: Peer routing toggles under native protection policy (one case)
+        timeout-minutes: 8
+        run: >-
+          node --test --test-concurrency=1 --test-timeout=120000
+          --test-name-pattern="^the three \x23788 routing toggles default Off, round-trip through their commands, and persist across a reopen$"
+          dist-test/tests/session-host-peer-routing.test.js
+      # Issue #833: these twenty preference store cases inject the same shared
       # recording policy, so every protection operation runs the genuine Windows
       # platform policy, and the first-byte case also proves the saved file and
-      # directory from their real security descriptors. Anchors keep each title
+      # directory from their real security descriptors. The dedicated-directory
+      # case proves its Windows refusals natively: a real protected store
+      # missing only its document refuses with the document as the sole gap
+      # after both genuine native directory proofs pass, and the
+      # no-longer-private refusal comes from one non-inheriting NULL SID
+      # write-data grant through the fixed system icacls on the exact
+      # preferences directory, classified as unsafe permissions by the real
+      # native proof, removed and proven restored afterwards, because a chmod
+      # cannot change a Windows DACL. The three data-refusal cases seed one
+      # genuinely protected private fixture on Windows, replace only its bytes
+      # per scenario, and require the recorded native checks to pass before the
+      # parse refusal, so the refusal is proven to come from the document
+      # itself and not from missing privacy. The symlinked-document case
+      # publishes through the real protected store, plants a real file link,
+      # and requires the refusal's own diagnostic to name the linked document,
+      # so an unrelated permission error cannot pass; only the exact local
+      # Windows EPERM creation refusal skips that link half, and GitHub
+      # Actions always runs the real link. Anchors keep each title
       # exact and \( \) escapes the literal parentheses. The list matches this
       # file's entry in .github/windows-test-coverage.json; its other cases keep
       # the POSIX test policy and stay in the Linux full suite.
-      - name: Peer preference store native protection policy (fifteen exact cases)
+      - name: Peer preference store native protection policy (twenty exact cases)
         timeout-minutes: 8
         run: >-
-          node scripts/test-scratch.cjs -- node --test --test-concurrency=1 --test-timeout=120000
+          node scripts/test-scratch.cjs -- node --test --test-concurrency=1 --test-timeout=360000
           --test-name-pattern="^an absent document reads as null and creates no directory, file, key, or socket$"
           --test-name-pattern="^a saved document is protected before the first byte and survives a fresh handle$"
           --test-name-pattern="^saving settings is independent of identity and the key/trust directory$"
+          --test-name-pattern="^a dedicated directory without its document, or a non-private one, is unavailable$"
           --test-name-pattern="^a failed first write leaves no document and no protected temporary$"
           --test-name-pattern="^a failed replacement keeps the committed document and the handle usable$"
           --test-name-pattern="^caller-built values are validated and bounded before any publication$"
@@ -466,7 +528,36 @@ jobs:
           --test-name-pattern="^the Network opt-ins default Off and are absent from defaults-only documents \(#788\)$"
           --test-name-pattern="^each Network opt-in round trips independently as a sparse explicit On \(#788\)$"
           --test-name-pattern="^all three Network opt-ins On round trip together \(#788\)$"
+          --test-name-pattern="^unknown, malformed, or unsafe documents are refused untouched and never defaulted$"
+          --test-name-pattern="^the inter-session communication opt-in mirrors allowHostRelay: Off by default, sparse On, strict read \(#1020\)$"
+          --test-name-pattern="^a document with a malformed Network opt-in is refused untouched \(#788\)$"
+          --test-name-pattern="^a symlinked document is refused rather than followed$"
           dist-test/tests/session-host-network-peer-preferences-store.test.js
+      # Issue #833: these four cases drive both protected Network stores — peer
+      # state and sidebar preferences — through the shared recording policy on
+      # genuine Windows protection, with publication running each store's own
+      # protected-temporary rename-into-place path on real NTFS. The two live
+      # reader cases prove the existing-file replacement contract: a real Node
+      # reader opened on the committed destination before a later save stays
+      # open across that successful save and keeps reading its own bytes,
+      # while independent fresh opens read the replacement, the published
+      # document and directory stay private by their real security descriptors,
+      # and no stale temporary survives. The two refusal cases prove the
+      # fail-closed substitution fence: a destination substituted out-of-band
+      # is refused before any new temporary is created or protected, its
+      # bytes are never overwritten, and the handle permanently loses
+      # authority while a fresh handle treats the substituted content as
+      # unavailable. Anchors keep each title exact, and the list matches this
+      # file's entry in .github/windows-test-coverage.json.
+      - name: Peer stores native live-reader replacement and substitution refusals (four exact cases)
+        timeout-minutes: 8
+        run: >-
+          node scripts/test-scratch.cjs -- node --test --test-concurrency=1 --test-timeout=120000
+          --test-name-pattern="^a live peer state reader keeps the previous document while a later publication replaces it$"
+          --test-name-pattern="^a live preferences reader keeps the previous document while a later publication replaces it$"
+          --test-name-pattern="^a peer state publication refuses a substituted destination and never overwrites it$"
+          --test-name-pattern="^a preferences publication refuses a substituted destination and never overwrites it$"
+          dist-test/tests/session-host-network-peer-stores-windows-live-replacement.test.js
       - name: Launcher tests (helper pipeline + native .cmd cases)
         run: node --test dist-test/tests/launcher-cmd.test.js
       # #833: the twenty-five persistent launcher contracts run natively
@@ -652,11 +743,11 @@ jobs:
       # pi bin, no provider/model call), the environment is exactly the pinned Pi
       # 1.10.0 runtime env of the child-launch step above, and no process, lineage,
       # or job deadline is extended — only this step carries its own finite cap
-      # inside the job's existing 20-minute budget. Five greens are five more
+      # inside the job's existing 25-minute budget. Five greens are five more
       # samples: they prove no cause and apply no correction.
       - name: Compaction lineage sampling (manual dispatch only)
         if: github.event_name == 'workflow_dispatch' && !inputs.target_sha
-        # Bounded inside the job's existing 20-minute cap; nothing else in this job
+        # Bounded inside the job's existing 25-minute cap; nothing else in this job
         # (or in the tested process/lineage paths) gains or loses a deadline.
         timeout-minutes: 10
         env:
@@ -749,9 +840,34 @@ jobs:
         run: npm ci
       - name: Build test bundle
         run: npm run build:test
-      - name: Written New Session clone form on local and remote hosts
+      # #833: the keybindings-notice case is selected natively as well. On
+      # Windows a regular-file parent makes the child keybindings.json path
+      # read ENOENT — an honestly absent optional file, never POSIX ENOTDIR —
+      # so its unavailable fixture plants a real directory at the
+      # keybindings.json leaf, which the bounded regular-file preflight
+      # rejects as unavailable. The POSIX file-parent shape, the genuine
+      # absent and unsupported fixtures, the real-defaults behavior, and
+      # teardown are unchanged. The remote-create case also runs natively:
+      # Main's one real peer coordinator answers a loopback-TLS requester
+      # under the genuine Windows peer-protection policy, and its real
+      # manager checks the workspace — refusing a missing one before any
+      # directory, child, or owner row — while the created synthetic-PTY
+      # children settle their natural exits through the real manager's
+      # registered actual-exit listeners inside the shutdown grace window,
+      # with no forced termination. That title's apostrophe is matched
+      # with the literal \x27 regex escape so the selection survives the
+      # manifest contract's quote-stripping tokenizer while staying
+      # exactly anchored. The filter selects exactly the four titles
+      # declared for this file in .github/windows-test-coverage.json; the
+      # rest of the file stays in the Linux full suite.
+      - name: Written New Session clone form on local and remote hosts, and native keybindings notice states
         timeout-minutes: 3
-        run: node --test --test-name-pattern="^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$" dist-test/tests/session-host-main.test.js
+        run: >-
+          node --test
+          --test-name-pattern="^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$"
+          --test-name-pattern="^absent native keybindings are silent with real defaults while unavailable/unsupported notices render in narrow forms and clear after valid reopen$"
+          --test-name-pattern="^remote New checks the workspace in Main\x27s real owner before publishing any row$"
+          dist-test/tests/session-host-main.test.js
       # #833: two clone/workspace cases plus four native-CLI stop-ladder and
       # missing-workspace cases from session-host-native-cli-instances.test.ts
       # run natively on this Windows runner. The three-backends case asserts
@@ -1474,24 +1590,41 @@ jobs:
       - name: Windows Darwin inbox sender host getuid refusal (Node 24)
         timeout-minutes: 5
         run: node --test dist-test/tests/session-host-native-claude-darwin-inbox-sender.test.js
-      # #833: three Claude eligibility and outcome controls run natively here.
+      # #833: five Claude eligibility and outcome controls run natively here.
       # Both ineligible controls configure the wrapper with the bare command
-      # claude on a Windows host, because the simulated POSIX launch platforms
-      # refuse the host's backslash path spelling; the launch environment's
-      # isolated PATH bin still resolves that bare name to the very same
-      # fixture file, so the same-file wrapper-target control is unchanged. In
-      # the macOS ineligible control the real executable stands directly at
-      # bin/claude instead of the default-layout symlink an unprivileged
-      # Windows account cannot create, because no case there asserts the link
-      # identity and no eligible macOS launch probes; in the Darwin outcomes
-      # control the same versioned real file is created and passed by realpath
-      # with no unconsumed bin/claude symlink. Every decline, exact identity
-      # and deadline bound, malicious-outcome and zero-call assertion is
-      # unchanged, and POSIX layouts are preserved exactly. This step selects
-      # exactly the three titles declared for this file in
-      # .github/windows-test-coverage.json; the prepared macOS default exact
-      # file-symlink case and the mixed Linux MCP case stay in the Linux full
-      # suite, where their real symlink and relay prerequisites hold.
+      # claude on a Windows host, because the simulated POSIX launch
+      # platforms refuse the host's backslash path spelling; the launch
+      # environment's isolated PATH bin still resolves that bare name to
+      # the very same fixture file, so the same-file wrapper-target
+      # control is unchanged. In the macOS ineligible control the real
+      # executable stands directly at bin/claude instead of the
+      # default-layout symlink an unprivileged Windows account cannot
+      # create, because no case there asserts the link identity and no
+      # eligible macOS launch probes; in the Darwin outcomes control the
+      # same versioned real file is created and passed by realpath with no
+      # unconsumed bin/claude symlink. In the lane-scoped mixed MCP
+      # control every relay preparation goes through the existing
+      # preparation seam to the genuine production preparation with this
+      # host's own win32 platform, because the POSIX protection walk a
+      # simulated Linux preparation would run needs mode bits and a
+      # numeric uid this host does not have, so the prepared launch
+      # stages real DACL-protected artifacts under this host's own
+      # default artifact parent; the one intentionally refused request
+      # alone supplies the tab-bearing path as an explicit artifact-parent
+      # INPUT, which the real artifact-parent rule rejects on its
+      # control-character guard before any filesystem call (a Windows
+      # file name cannot carry a control character), with the exact
+      # artifact-path-unprotected reason asserted; on POSIX that refusal
+      # keeps its existing real-directory-over-TMPDIR shape. Every
+      # decline, exact identity and deadline bound, malicious-outcome,
+      # probe-count, cleanup, and zero-call assertion is unchanged, and
+      # POSIX layouts are preserved exactly. This step selects exactly the
+      # five titles declared for this file in
+      # .github/windows-test-coverage.json; the prepared macOS default
+      # exact file-symlink case runs natively through that same seam
+      # behind the symlink-capability gate, and the real-runner cases
+      # stay in the Linux full suite, where their /bin/sh prerequisites
+      # hold.
       - name: Windows Claude eligibility and outcome controls (Node 24)
         timeout-minutes: 5
         run: >-
@@ -1500,7 +1633,26 @@ jobs:
           --test-name-pattern="^#682: ineligible macOS requests never run any probe$"
           --test-name-pattern="^#682: Darwin probe outcomes map to fixed declines; only exact supported evidence verifies$"
           --test-name-pattern="^\x23682: a prepared macOS default Claude launch uses only the Darwin probe, on the exact resolved file and its own identity$"
+          --test-name-pattern="^a lane-scoped request probes only beside a prepared native MCP option; the standalone request is unchanged$"
           dist-test/tests/session-host-native-claude-version-probe.test.js
+      # #833: three Codex version probe launch cases run natively here. Their
+      # simulated Linux and macOS launches stage the managed MCP relay through
+      # the genuine production preparation on this host's own win32 platform,
+      # with its real DACL policy, because the POSIX protection proof needs mode
+      # bits and a uid Windows does not have. The simulated platform still
+      # decides eligibility, and a configured target names the same file with
+      # forward slashes only for a simulated POSIX launch. This step selects
+      # exactly the three titles declared for this file in
+      # .github/windows-test-coverage.json; the rest stays in the Linux full
+      # suite.
+      - name: Windows Codex version probe launches with real relay staging (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^an owned default Codex launch with a prepared backend MCP relay probes its exact file once$"
+          --test-name-pattern="^ineligible Codex requests are declined without running anything$"
+          --test-name-pattern="^#682: only a fully eligible launch on an unsupported platform carries the handshake-eligible marker; reasons are unchanged$"
+          dist-test/tests/session-host-native-codex-version-probe.test.js
       # #833: the transformed/marker external-address refusal case runs
       # natively. The observed files input keeps the literal LF
       # "short\n[... truncated ...]" decoy spelling on every platform, and
@@ -2256,7 +2408,13 @@ jobs:
       # assertion are unchanged. The deeply nested chunking case is not
       # scheduled here: it now reaches Git, where Git for Windows warns
       # Filename too long on its 100-level fixture, a separately deferred
-      # issue. Exactly these three titles are declared for this file in
+      # issue. The metacharacter case runs natively too: the portable space,
+      # brace, caret, hash, unicode, and bracket names are all legal on NTFS,
+      # so its byte and OID comparisons against real Git now also run on
+      # Windows. NTFS can hold neither `*` nor `?`, so the Windows glob arm
+      # uses the real bracket name `glob/[abc].txt`, while the TAB, LF,
+      # colon, and literal-backslash names stay POSIX-only. Exactly these
+      # titles are declared for this file in
       # .github/windows-test-coverage.json; the rest of the file stays in
       # the Linux full suite.
       - name: Windows batched EOL probe ordering, shutdown, and trace config (Node 24)
@@ -2268,6 +2426,7 @@ jobs:
           --test-name-pattern="^closing during the first scratch initialization spawns nothing after$"
           --test-name-pattern="^incomplete index and attribute evidence declines in every direction that needs it$"
           --test-name-pattern="^an unreadable rule file outside the installed rule\x27s subtree stays out of it$"
+          --test-name-pattern="^spaces, glob metacharacters, and unicode are ordinary path characters$"
           dist-test/tests/landing-eol-batch.test.js
       # #833: the worktree registration fixture compares the exact path fields
       # real Git for Windows records in the repository's shared worktree
@@ -2626,8 +2785,8 @@ jobs:
           --test-name-pattern="^prepareNativeLaunch refuses malformed config without disclosing its contents$"
           dist-test/tests/session-host-launch.test.js
 
-      # #833: this Review-settings case proves that a bounded wait dies with the
-      # automatic attempt it was admitted against, and the bound it asserts is a
+      # #833: these Review-settings cases prove that a bounded wait dies with
+      # the automatic attempt it was admitted against, and the bound it asserts is a
       # real-time one. Natively, the way the attempt was lost was never the thing
       # under test: the owner's listener stop returns in milliseconds, but the
       # unrelated synchronous protected preference save behind it alone takes about
@@ -2635,18 +2794,26 @@ jobs:
       # The case now loses the exact channel that attempt is riding (required to be
       # exactly one, proven open before the loss and genuinely closed after) while
       # the owner keeps listening, so the next automatic attempt reconnects on its
-      # own with no second re-enable, and it omits both injected POSIX fixture
-      # protection policies so the genuine native Windows ACL policy protects both
-      # sides' settings and trust stores. The endpoint, pin, owner run, TLS, both
-      # human consents, every original assertion, and the POSIX listener-stop loss
-      # are unchanged. The step reuses the existing peer-coordinator native flags and
-      # cap, and anchors keep the one scheduled title exact; the rest of this file
+      # own with no second re-enable, and it omits both injected recording
+      # policies on Windows only, so the coordinator runs its own uninjected
+      # production default policy, which enforces the genuine native Windows
+      # ACL policy over both sides' settings and trust stores. The endpoint,
+      # pin, owner run, TLS, both human consents, every original assertion, and
+      # the POSIX listener-stop loss are unchanged. The second scheduled case
+      # poisons the owner's protected settings after publication through the
+      # recording policy's injected refusal, which fires only after the real
+      # native ACL check has already passed, so the fail-closed live
+      # description, the refused later load, and the refused re-enable are
+      # proven with both sides' stores under genuine native protection. The
+      # step reuses the existing peer-coordinator native flags and cap, and
+      # anchors keep the two scheduled titles exact; the rest of this file
       # stays in the Linux full suite.
-      - name: Windows Auto reconnect wait bound to its own attempt (Node 24)
+      - name: Windows review-settings native protection bounded cases (Node 24)
         timeout-minutes: 8
         run: >-
           node --test --test-concurrency=1 --test-timeout=120000
           --test-name-pattern="^a wait is bound to its own Auto attempt and is never adopted by the next schedule$"
+          --test-name-pattern="^an owner whose protected settings lose authority fails the description closed, live$"
           dist-test/tests/session-host-network-peer-coordinator-review-settings.test.js
       # #833: the two Android release CLI cases that drive the mock build-tools
       # binaries now run natively on this Windows runner. The unchanged
@@ -2781,6 +2948,8 @@ jobs:
           --test-name-pattern="^an unexpected disconnect reports one closed code$"
           --test-name-pattern="^the workspace comparison matches only the same existing directory and never scans$"
           --test-name-pattern="^readThreadInWorkspace keeps the exact title on the same read-only thread/read$"
+          --test-name-pattern="^handshakes as a non-originating client over a real socket$"
+          --test-name-pattern="^corroborates the owned CODEX_HOME and never retains it$"
           dist-test/tests/session-host-native-codex-rpc.test.js
       - name: Windows session-host saved-provider display strings (Node 24)
         run: >-
@@ -2791,6 +2960,8 @@ jobs:
         run: >-
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^kill switch and missing/unreadable configs fail closed without falling back$"
+          --test-name-pattern="^the agent-directory file needs no home; a relative home never selects a cwd file$"
+          --test-name-pattern="^uses the owner\x27s effective home for the compatibility file without a home variable$"
           dist-test/tests/session-host-persisted-review-gate-snapshot.test.js
       - name: Windows session-host profile unusable config symlinks (Node 24)
         run: >-

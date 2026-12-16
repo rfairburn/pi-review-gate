@@ -25,7 +25,11 @@ import {
   readCodexCallbackCompatibilityVersion,
   type NativeCodexCallbackCompatibilityOutcome,
 } from "../src/session-host/native-codex-version-probe";
-import type { NativeMcpLaunchOutcome } from "../src/session-host/native-mcp-launch-prep";
+import {
+  prepareNativeMcpLaunch,
+  type NativeMcpLaunchOutcome,
+  type NativeMcpLaunchPreparationInput,
+} from "../src/session-host/native-mcp-launch-prep";
 import type { NativeMcpBootstrap } from "../src/session-host/native-mcp-protocol";
 import { NATIVE_MCP_SERVER_NAME_PREFIX } from "../src/session-host/native-mcp-server-name";
 import { NATIVE_MCP_STARTUP_CATALOG_FILE_NAME, readNativeMcpStartupCatalogFile } from "../src/session-host/native-mcp-relay";
@@ -102,8 +106,37 @@ async function releaseMcp(outcome: NativeMcpLaunchOutcome | undefined): Promise<
   if (outcome?.mcp === "prepared") await outcome.lease.cleanup();
 }
 
+/**
+ * Relay staging for a simulated POSIX launch on a Windows host. The POSIX
+ * protection proof needs private mode bits and a numeric uid that Windows does
+ * not have, so there it can only decline (`artifact-path-unprotected`). Only
+ * the staging call is moved to the host's own `win32` platform: it is the
+ * genuine production preparation, with its real DACL policy, default artifact
+ * parent, and entry points. The launch still simulates its own platform, which
+ * alone decides eligibility. A POSIX host and a `win32` launch pass nothing and
+ * use the launcher's default preparation.
+ */
+function windowsRelayStaging(platform: NodeJS.Platform): NativeCliLauncherOptions {
+  return process.platform === "win32" && platform !== "win32"
+    ? { nativeMcpPreparation: (request: NativeMcpLaunchPreparationInput) => prepareNativeMcpLaunch({ ...request, platform: "win32" }) }
+    : {};
+}
+
+/**
+ * The configured command naming the very same `bin/codex` file. A simulated
+ * POSIX launch reads a Windows host's backslash path as a shell command string,
+ * so only that case spells the absolute path with forward slashes; a `win32`
+ * launch and a POSIX host keep the native spelling.
+ */
+function configuredCodexCommand(bin: string, platform: NodeJS.Platform): string {
+  const command = join(bin, "codex");
+  return process.platform === "win32" && platform !== "win32" ? command.replace(/\\/gu, "/") : command;
+}
+
 function launcherFor(runner: NativeVersionCommandRunner, extra: NativeCliLauncherOptions = {}, config = configWith({})) {
-  return createNativeCliLauncher(config, { platform: "linux", ownedCodexBackend: true, codexVersionCommandRunner: runner, ...extra });
+  return createNativeCliLauncher(config, {
+    platform: "linux", ownedCodexBackend: true, codexVersionCommandRunner: runner, ...windowsRelayStaging(extra.platform ?? "linux"), ...extra,
+  });
 }
 
 test("the minimum version is exactly the verified idle-wake contract baseline", () => {
@@ -232,7 +265,7 @@ test("ineligible Codex requests are declined without running anything", async ()
 
     // A configured command/wrapper target never probes, even for the very same
     // file and even with a prepared backend MCP relay.
-    const configured = configWith({ wrapper: { adapter: "codex-cli", command: join(bin, "codex"), review: {} } });
+    const configured = configWith({ wrapper: { adapter: "codex-cli", command: configuredCodexCommand(bin, "linux"), review: {} } });
     const external = await launcherFor(runner, {}, configured)("codex", {
       workspace, env: { PATH: bin }, targetId: "external:wrapper", nativeMcp: mcpOptionFor("codex"), codexCallbackCompatibility: true,
     });
@@ -279,7 +312,7 @@ test("#682: only a fully eligible launch on an unsupported platform carries the 
       }
 
       // A configured command/wrapper target with the very same file and a prepared relay: bare code.
-      const configured = configWith({ wrapper: { adapter: "codex-cli", command: join(bin, "codex"), review: {} } });
+      const configured = configWith({ wrapper: { adapter: "codex-cli", command: configuredCodexCommand(bin, platform), review: {} } });
       const external = await launcherFor(runner, { platform }, configured)("codex", {
         workspace, env: { PATH: bin }, targetId: "external:wrapper", nativeMcp: mcpOptionFor("codex"), codexCallbackCompatibility: true,
       });
@@ -298,7 +331,7 @@ test("#682: only a fully eligible launch on an unsupported platform carries the 
       assert.deepEqual(notOwned.codexCallbackCompatibility, { compatibility: "declined", reason: "unsupported-platform" });
     }
     // On Linux the same configured target keeps its existing reason and never carries the marker.
-    const configured = configWith({ wrapper: { adapter: "codex-cli", command: join(bin, "codex"), review: {} } });
+    const configured = configWith({ wrapper: { adapter: "codex-cli", command: configuredCodexCommand(bin, "linux"), review: {} } });
     const linuxExternal = await launcherFor(runner, {}, configured)("codex", {
       workspace, env: { PATH: bin }, targetId: "external:wrapper", nativeMcp: mcpOptionFor("codex"), codexCallbackCompatibility: true,
     });

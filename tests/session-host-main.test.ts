@@ -45,7 +45,7 @@ import {
 import { sidebarNoticeRows } from "./helpers/session-host-notice-witness";
 import { sidebarPaneLines } from "./helpers/session-host-native-roster-witness";
 import { consentsOf, createFakeInventory, createOwnedAgentDir, delay, startCoordinator } from "./session-host-network-peer-coordinator-helpers";
-import { createPosixTestPolicy } from "./session-host-network-peer-state-fixtures";
+import { createPeerProtectionTestPolicy } from "./session-host-network-peer-state-fixtures";
 import { NODE_SECURITY_FLOOR_CASES } from "./helpers/node-security-floor";
 import { createRealKeybindingsManager, GEOMETRY_TUI, loadRealBridgeHost, REAL_IDENTITY_THEME, skipOrFail } from "./bridge-fakes";
 import {
@@ -2058,7 +2058,16 @@ test("absent native keybindings are silent with real defaults while unavailable/
   const unavailablePath = join(root, "not-an-agent-directory");
   const unsupportedDir = join(root, "unsupported-agent");
   mkdirSync(absentDir);
-  writeFileSync(unavailablePath, "not a directory", "utf8");
+  if (process.platform === "win32") {
+    // A regular-file parent reads ENOENT for a child path on Windows — an
+    // honestly absent optional file, never POSIX ENOTDIR — so the unavailable
+    // fixture plants a real directory at the keybindings.json leaf, which the
+    // bounded regular-file preflight rejects as unavailable. POSIX keeps the
+    // original file-as-parent shape that produces ENOTDIR.
+    mkdirSync(join(unavailablePath, "keybindings.json"), { recursive: true });
+  } else {
+    writeFileSync(unavailablePath, "not a directory", "utf8");
+  }
   mkdirSync(unsupportedDir);
   const unsupportedKeybindings = join(unsupportedDir, "keybindings.json");
   writeFileSync(unsupportedKeybindings, "{invalid json", "utf8");
@@ -8894,6 +8903,10 @@ test("an actual write publishes its receipt even when a newer identical candidat
 interface AdapterSpawnedPty {
   readonly descriptor: InstanceSpawnDescriptor;
   readonly writes: (string | Buffer)[];
+  /** Signals the real manager passed to kill(); Windows forces with no signal. */
+  readonly kills: (string | undefined)[];
+  /** Actual-exit listeners the real manager itself registered through onExit(). */
+  readonly exitListeners: Array<(event: { exitCode: number; signal?: number }) => void>;
 }
 
 interface ForwardedRegistration {
@@ -8949,20 +8962,22 @@ function makeMainAdapterPackageFixture(root: string): {
 
 function adapterPtyFactory(spawned: AdapterSpawnedPty[]): (descriptor: InstanceSpawnDescriptor) => InstancePty {
   return (descriptor) => {
-    const exitListeners: Array<(event: { exitCode: number; signal?: number }) => void> = [];
-    const entry: AdapterSpawnedPty = { descriptor, writes: [] };
+    const entry: AdapterSpawnedPty = { descriptor, writes: [], kills: [], exitListeners: [] };
     spawned.push(entry);
+    const notifyExit = (): void => {
+      for (const listener of [...entry.exitListeners]) listener({ exitCode: 0 });
+    };
     return {
       pid: 61000 + spawned.length,
       cols: descriptor.cols,
       rows: descriptor.rows,
       onData: () => ({ dispose() {} }),
       onExit: (listener) => {
-        exitListeners.push(listener);
+        entry.exitListeners.push(listener);
         return {
           dispose: () => {
-            const index = exitListeners.indexOf(listener);
-            if (index >= 0) exitListeners.splice(index, 1);
+            const index = entry.exitListeners.indexOf(listener);
+            if (index >= 0) entry.exitListeners.splice(index, 1);
           },
         };
       },
@@ -8970,7 +8985,7 @@ function adapterPtyFactory(spawned: AdapterSpawnedPty[]): (descriptor: InstanceS
       removeListener: () => undefined,
       write: (data) => { entry.writes.push(data); },
       resize: () => undefined,
-      kill: () => { for (const listener of [...exitListeners]) listener({ exitCode: 0 }); },
+      kill: (signal?: string) => { entry.kills.push(signal); notifyExit(); },
       pause: () => undefined,
       resume: () => undefined,
     };
@@ -9302,12 +9317,13 @@ test("remote New checks the workspace in Main's real owner before publishing any
       // the real TLS listener, and its provider is the one Main constructs.
       createPeerCoordinator: (coordinatorOptions) => {
         // Main supplies no fixture hooks, so the one test-only seam here is the
-        // deterministic POSIX protection policy the rest of the peer suite uses.
+        // protection policy the rest of the peer suite uses: the genuine
+        // platform policy on Windows, the real POSIX policy everywhere else.
         const created = createPeerCoordinator({
           ...coordinatorOptions,
           testHooks: {
-            preferencesPermissions: createPosixTestPolicy(),
-            peerStatePermissions: createPosixTestPolicy(),
+            preferencesPermissions: createPeerProtectionTestPolicy(),
+            peerStatePermissions: createPeerProtectionTestPolicy(),
           },
         });
         ownerCoordinator = created;
@@ -9340,8 +9356,8 @@ test("remote New checks the workspace in Main's real owner before publishing any
       agentDir: requesterFixture.agentDir,
       inventory: createFakeInventory(),
       testHooks: {
-        preferencesPermissions: createPosixTestPolicy(),
-        peerStatePermissions: createPosixTestPolicy(),
+        preferencesPermissions: createPeerProtectionTestPolicy(),
+        peerStatePermissions: createPeerProtectionTestPolicy(),
       },
     });
     await requester.coordinator.perform({ type: "peer-add", label: "Owner host", host: "127.0.0.1", port: String(port) });
@@ -9438,8 +9454,41 @@ test("remote New checks the workspace in Main's real owner before publishing any
     assert.equal(spawned.at(-1)!.descriptor.cwd, realpathSync(missing));
     assert.equal(manager.list().length, 2);
 
+    // Both created children are still live when shutdown begins. POSIX
+    // settles them through the manager's stop ladder; win32 delivers their
+    // natural exits below.
+    const liveChildren = spawned.slice(spawnedBefore);
+    assert.equal(liveChildren.length, 2, "both created children reached the synthetic PTY layer");
+    if (process.platform === "win32") {
+      // Checked before shutdown starts, so a guard failure still settles the
+      // harness through the finally block's existing signal path.
+      for (const child of liveChildren) {
+        assert.ok(child.exitListeners.length > 0,
+          "the real manager registered its actual-exit listener on the synthetic child");
+      }
+    }
     closed = true;
-    assert.equal(await closeWithSignal(running), 0, "Main shuts down cleanly after the remote create");
+    // Begin Main's usual SIGTERM shutdown without awaiting it yet.
+    const shutdown = closeWithSignal(running);
+    if (process.platform === "win32") {
+      // The synthetic PTY has no real child process, so it holds no broker
+      // connection and no authenticated shutdown control, and nothing will
+      // make it exit on its own inside the grace window; Windows escalation
+      // is then correctly the forced owned-handle kill, which Main reports
+      // as forced. Deliver each live child's genuine exit synchronously,
+      // through the actual-exit listener the real manager registered at
+      // spawn, so this same shutdown settles on natural exits instead.
+      for (const child of liveChildren) {
+        for (const listener of [...child.exitListeners]) listener({ exitCode: 0 });
+      }
+    }
+    assert.equal(await shutdown, 0, "Main shuts down cleanly after the remote create");
+    // No child's exit was hidden behind force: Windows escalates only with
+    // the no-signal owned-handle kill, POSIX with SIGKILL.
+    for (const child of liveChildren) {
+      assert.deepEqual(child.kills.filter((signal) => signal === undefined || signal === "SIGKILL"), [],
+        "no live child required forced termination");
+    }
   } finally {
     if (!closed && harness !== undefined) {
       harness.signals.emit("SIGTERM");

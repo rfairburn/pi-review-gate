@@ -1579,7 +1579,10 @@ test("wave-landing — filename with leading dash is handled correctly", async (
 
 // ── Test: filename with tab character ────────────────────────────────────────
 
-test("wave-landing — filename with tab character is handled correctly", async () => {
+test("wave-landing — filename with tab character is handled correctly", {
+  // The real TAB-named worktree file cannot be created on native Windows.
+  skip: process.platform === "win32" ? "Win32 filenames disallow TAB characters" : false,
+}, async () => {
   const artifactDir = await mkTmp("pi-wl-tab-");
   try {
     const sourceDir = await mkTmp("pi-wl-tab-src-");
@@ -1622,7 +1625,10 @@ test("wave-landing — filename with tab character is handled correctly", async 
 
 // ── Test: filename with newline character ────────────────────────────────────
 
-test("wave-landing — filename with newline character is handled correctly", async () => {
+test("wave-landing — filename with newline character is handled correctly", {
+  // The real LF-named worktree file cannot be created on native Windows.
+  skip: process.platform === "win32" ? "Win32 filenames disallow LF characters" : false,
+}, async () => {
   const artifactDir = await mkTmp("pi-wl-newline-");
   try {
     const sourceDir = await mkTmp("pi-wl-newline-src-");

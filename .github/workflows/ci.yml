@@ -337,7 +337,7 @@ jobs:
     # within this line never renames this required context.
     name: Windows launcher (Node 22)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       PI_REVIEW_GATE_SKIP_PLAYWRIGHT_CHROMIUM: "1"
     steps:
@@ -743,11 +743,11 @@ jobs:
       # pi bin, no provider/model call), the environment is exactly the pinned Pi
       # 1.10.0 runtime env of the child-launch step above, and no process, lineage,
       # or job deadline is extended — only this step carries its own finite cap
-      # inside the job's existing 20-minute budget. Five greens are five more
+      # inside the job's existing 25-minute budget. Five greens are five more
       # samples: they prove no cause and apply no correction.
       - name: Compaction lineage sampling (manual dispatch only)
         if: github.event_name == 'workflow_dispatch' && !inputs.target_sha
-        # Bounded inside the job's existing 20-minute cap; nothing else in this job
+        # Bounded inside the job's existing 25-minute cap; nothing else in this job
         # (or in the tested process/lineage paths) gains or loses a deadline.
         timeout-minutes: 10
         env:

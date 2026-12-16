@@ -32,6 +32,7 @@ import {
 } from "../src/session-host/native-claude-inbox-announcement";
 import {
   CLAUDE_INBOX_MAX_SOCKET_PATH_BYTES,
+  proveClaudeInboxDarwinEndpointThroughChurn,
   sendClaudeInboxMessage,
   setClaudeInboxConnectorForTests,
   setClaudeInboxDarwinProofSeamsForTests,
@@ -1217,11 +1218,12 @@ test("#1174 Darwin: losing the binding cancels its backoff or in-flight re-proof
 
 /**
  * A continuity row whose announced Darwin binding is still unproved when a fork of its
- * conversation arrives: in the wait after a churned proof, or inside a running one.
+ * conversation arrives: in the wait after a churned proof, inside a re-proof, or inside
+ * the first listing of the very first proof, with no earlier churn.
  * `rejectFork` moves only the monotonic clock past the fork's own handoff window.
  */
 async function withForkDuringProof(
-  phase: "backoff" | "listing",
+  phase: "backoff" | "listing" | "first listing",
   body: (held: { harness: Harness; world: DarwinWorld; id: string; transcriptPath: string; forkToken: string; rejectFork: () => void }) => Promise<void>,
 ): Promise<void> {
   const world = darwinWorld();
@@ -1233,13 +1235,19 @@ async function withForkDuringProof(
       const id = await createClaude(harness);
       const transcriptPath = join(harness.root, `${SESSION_A}.jsonl`);
       writeFileSync(transcriptPath, "");
-      world.churn(3);
-      deliverRootStart(harness, id, { socketPath: DARWIN_SOCKET, transcriptPath });
-      // The wait after the third churned proof is 100 ms.
-      await until(() => world.proofs === 3 && world.listingSignal?.aborted === true, "the binding backs off");
       let release: (() => void) | undefined;
+      const hold = (): void => { world.gate = new Promise<void>((resolve) => { release = resolve; }); };
+      if (phase === "first listing") hold();
+      else world.churn(3);
+      deliverRootStart(harness, id, { socketPath: DARWIN_SOCKET, transcriptPath });
+      if (phase === "first listing") {
+        await until(() => world.proofs === 1, "the first proof is in its first listing");
+      } else {
+        // The wait after the third churned proof is 100 ms.
+        await until(() => world.proofs === 3 && world.listingSignal?.aborted === true, "the binding backs off");
+      }
       if (phase === "listing") {
-        world.gate = new Promise<void>((resolve) => { release = resolve; });
+        hold();
         await until(() => world.proofs === 4, "a re-proof is in flight");
       }
       const forkToken = `fork-${randomBytes(24).toString("hex")}`;
@@ -1255,7 +1263,7 @@ async function withForkDuringProof(
   }
 }
 
-for (const phase of ["backoff", "listing"] as const) {
+for (const phase of ["backoff", "listing", "first listing"] as const) {
   test(`#1174 Darwin, real observer: a fork rejected during a pending ${phase} only pauses the binding, which then needs a full proof of the same socket`, posixHost, async () => {
     for (const replaced of [false, true]) {
       await withForkDuringProof(phase, async ({ harness, world, id, rejectFork }) => {
@@ -1275,6 +1283,27 @@ for (const phase of ["backoff", "listing"] as const) {
     }
   });
 }
+
+test("#1174 Darwin: a proof that lost currency is final unless the caller says it may return, even with the socket pinned", posixHost, async () => {
+  for (const mayRegainCurrency of [undefined, () => false, () => true]) {
+    const world = darwinWorld();
+    await withDarwinHarness(world, async () => {
+      let current = true;
+      world.onList = () => {
+        world.onList = undefined;
+        current = false;
+        setImmediate(() => { current = true; });
+      };
+      const result = await proveClaudeInboxDarwinEndpointThroughChurn(
+        { socketPath: DARWIN_SOCKET, isCurrent: () => current },
+        { signal: new AbortController().signal, mayRegainCurrency },
+      );
+      const repeats = mayRegainCurrency?.() === true;
+      assert.equal(result.ok ? "proved" : result.reason, repeats ? "proved" : "not_current");
+      assert.equal(world.proofs, repeats ? 2 : 1);
+    });
+  }
+});
 
 test("#1174 Darwin, real observer: a fork promoted during the pause binds only its own credentials", posixHost, async () => {
   await withForkDuringProof("backoff", async ({ harness, id, transcriptPath, forkToken }) => {

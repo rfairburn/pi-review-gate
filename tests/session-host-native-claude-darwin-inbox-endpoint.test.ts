@@ -27,8 +27,8 @@ import {
   claudeDarwinAclListingExecutor,
   classifyClaudeDarwinAclListing,
   proveClaudeDarwinInboxEndpoint,
-  readClaudeDarwinInboxAncestorChurn,
   readClaudeDarwinInboxEndpointProof,
+  readClaudeDarwinInboxRetryPin,
   type ClaudeDarwinAclExecOptions,
   type ClaudeDarwinAclExecResult,
   type ClaudeDarwinFsProbe,
@@ -558,7 +558,7 @@ test("an ACL rewritten on an already-listed ancestor (same dev/ino/uid/mode, new
   }
 });
 
-test("#1174: only an ancestor directory's ctime-only change is readable as churn, pinned to the observed socket; the proof still refuses", async () => {
+test("#1174: only an ancestor directory's ctime-only change carries a retry pin, set to the observed socket; the proof still refuses", async () => {
   const parent = "/private/var/folders/zz/abc123/T/claude-1";
   const restamp = (w: World, path: string, change: Partial<ClaudeDarwinLstat> = {}): void => {
     const old = w.stats.get(path) as ClaudeDarwinLstat;
@@ -588,13 +588,36 @@ test("#1174: only an ancestor directory's ctime-only change is readable as churn
     };
     const result = await proveClaudeDarwinInboxEndpoint(request(VAR_SOCKET), w.options());
     await expectRefusal(label, Promise.resolve(result), "endpoint_replaced");
-    assert.deepEqual(readClaudeDarwinInboxAncestorChurn(result),
+    assert.deepEqual(readClaudeDarwinInboxRetryPin(result),
       transient ? { dev: socket.dev, ino: socket.ino, uid: Number(socket.uid) } : undefined, label);
-    assert.equal(readClaudeDarwinInboxAncestorChurn({ ...result }), undefined, `${label}: a copied result carries nothing`);
+    assert.equal(readClaudeDarwinInboxRetryPin({ ...result }), undefined, `${label}: a copied result carries nothing`);
   }
   const proved = await proveClaudeDarwinInboxEndpoint(request(VAR_SOCKET), darwinWorld().options());
   assert.equal(proved.ok, true);
-  assert.equal(readClaudeDarwinInboxAncestorChurn(proved), undefined);
+  assert.equal(readClaudeDarwinInboxRetryPin(proved), undefined);
+});
+
+test("#1174: losing currency carries a retry pin only once the socket was validated", async () => {
+  const pinAfter = async (stopAt: (w: World, stop: () => void) => void, change?: (w: World) => void): Promise<unknown> => {
+    const w = darwinWorld();
+    change?.(w);
+    let current = true;
+    stopAt(w, () => { current = false; });
+    const result = await proveClaudeDarwinInboxEndpoint(request(VAR_SOCKET, { isCurrent: () => current }), w.options());
+    await expectRefusal("currency lost", Promise.resolve(result), "not_current");
+    const pin = readClaudeDarwinInboxRetryPin(result);
+    const socket = w.stats.get(VAR_CANONICAL) as ClaudeDarwinLstat;
+    if (pin !== undefined) assert.deepEqual(pin, { dev: socket.dev, ino: socket.ino, uid: Number(socket.uid) });
+    return pin;
+  };
+  const duringListing = (listed: string) => (w: World, stop: () => void): void => {
+    w.aclHook = (path) => { if (path === listed) stop(); return undefined; };
+  };
+  assert.ok(await pinAfter(duringListing("/")), "first listing");
+  assert.ok(await pinAfter(duringListing(VAR_CANONICAL)), "last listing");
+  assert.equal(await pinAfter((_w, stop) => stop()), undefined, "before any lookup");
+  assert.equal(await pinAfter((w, stop) => { w.lstatHook = (path) => { if (path === VAR_CANONICAL) stop(); }; }), undefined,
+    "a socket never validated while current is not pinned");
 });
 
 test("an object swapped during its own listing and restored before the final pass still declines", async () => {

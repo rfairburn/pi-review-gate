@@ -85,8 +85,8 @@ import {
   CLAUDE_DARWIN_PROOF_MIN_DEADLINE_MS,
   claudeDarwinInboxCanonicalSpelling,
   proveClaudeDarwinInboxEndpoint,
-  readClaudeDarwinInboxAncestorChurn,
   readClaudeDarwinInboxEndpointProof,
+  readClaudeDarwinInboxRetryPin,
   type ClaudeDarwinInboxEndpointProof,
   type ClaudeDarwinInboxProofOptions,
   type ClaudeDarwinInboxProofRefusal,
@@ -583,12 +583,13 @@ const DARWIN_REPROOF_MIN_MS = 25;
 const DARWIN_REPROOF_MAX_MS = 1_000;
 
 /**
- * #1174: the Darwin proof, repeated only while it ends on ancestor churn
- * ({@linkcode readClaudeDarwinInboxAncestorChurn}): unrelated activity in a
- * shared ancestor such as `/private/tmp` moved that directory's ctime. Each
- * repeat is a complete new proof after a capped backoff, pinned to the caller's
- * expected socket identity or else the first one observed. A `not_current`
- * refusal repeats the same way only while `mayRegainCurrency` holds; while
+ * #1174: the Darwin proof, repeated only while it ends on ancestor churn (an
+ * `endpoint_replaced` with a {@linkcode readClaudeDarwinInboxRetryPin}):
+ * unrelated activity in a shared ancestor such as `/private/tmp` moved that
+ * directory's ctime. Each repeat is a complete new proof after a capped
+ * backoff, pinned to the caller's expected socket identity or else the first
+ * one observed. A `not_current` refusal repeats the same way only while
+ * `mayRegainCurrency` holds, whether or not it carries a pin; while
  * `isCurrent` is false such a repeat does no lookup. Every other result
  * is returned at once. There is no attempt limit: `signal`, the request's
  * `isCurrent`, `mayContinue`, and the absolute `expiresAt` (waits included; too
@@ -617,10 +618,11 @@ export async function proveClaudeInboxDarwinEndpointThroughChurn(
       deadlineMs = Math.min(remaining, CLAUDE_DARWIN_PROOF_MAX_DEADLINE_MS);
     }
     const result = await proveClaudeInboxDarwinEndpoint({ ...request, expectedEndpoint }, { deadlineMs, signal });
-    const churned = readClaudeDarwinInboxAncestorChurn(result);
+    const pin = readClaudeDarwinInboxRetryPin(result);
+    const churned = !result.ok && result.reason === "endpoint_replaced" && pin !== undefined;
     const paused = !result.ok && result.reason === "not_current" && callCurrent(mayRegainCurrency);
-    if ((churned === undefined && !paused) || !mayContinue()) return result;
-    expectedEndpoint ??= churned;
+    if ((!churned && !paused) || !mayContinue()) return result;
+    expectedEndpoint ??= pin;
     const waitMs = expiresAt === undefined ? retryMs : Math.min(retryMs, Math.max(0, expiresAt - performance.now()));
     // An aborted wait ends at once; the next proof then refuses as cancelled without any lookup.
     await delay(waitMs, undefined, { signal, ref: false }).catch(() => undefined);

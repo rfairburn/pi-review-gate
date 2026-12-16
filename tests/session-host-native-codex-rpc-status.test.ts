@@ -1848,6 +1848,252 @@ test("a validated root whose later read fails recovers its foreground and shells
   }
 });
 
+/** A quiet row whose root must prove the caller's workspace, with its proof callbacks counted. */
+async function startUnprovedRow(
+  overrides: Partial<FakeCodexServerOptions> = {},
+  observerOverrides: Partial<NativeCodexRpcStatusObserverOptions> = {},
+): Promise<{ h: Harness; proofs: { validated: number; contradicted: number } }> {
+  const proofs = { validated: 0, contradicted: 0 };
+  const h = await startHarness(quietRow(overrides), {
+    expectedWorkspace: "/owned/worktree",
+    onRootValidated: () => {
+      proofs.validated += 1;
+    },
+    onRootContradicted: () => {
+      proofs.contradicted += 1;
+    },
+    ...observerOverrides,
+  });
+  return { h, proofs };
+}
+
+const READY_CARD = Object.freeze({
+  busy: false, pendingInput: false, activity: [NATIVE_CODEX_RPC_ACTIVITY_READY], activeTasks: 0, activeShells: 0,
+});
+
+for (const [kind, overrides] of [
+  ["rejected", { failCalls: { "thread/read": 1 } }],
+  ["undecodable", { unreadableThreadIds: [ROOT] }],
+] as const) {
+  test(`a first ${kind} root read on an idle row recovers its workspace proof with no event`, async () => {
+    const { h, proofs } = await startUnprovedRow(overrides);
+    try {
+      assert.deepEqual(axes(h.latest()), UNKNOWN_CARD);
+      assert.ok(h.diagnostics.includes("root-read-failed"));
+      assert.equal(h.scheduler.pendingTimerCount, 1, "one recovery is scheduled");
+      h.server.unreadable.delete(ROOT);
+
+      await advanceQuiet(h, 1_999);
+      assert.equal(h.requests("thread/read"), 1, "the retry waits for its delay");
+      assert.equal(proofs.validated, 0, "nothing is granted before a positive match");
+      assert.deepEqual(axes(h.observer.snapshot), UNKNOWN_CARD);
+      await advanceQuiet(h, 1);
+      assert.deepEqual(proofs, { validated: 1, contradicted: 0 });
+      assert.deepEqual(axes(h.latest()), READY_CARD);
+      assert.equal(h.observations.length, 2, "one unknown card, one complete card, nothing in between");
+      assert.equal(h.server.connectionCount, 1, "recovered on the same connection");
+      await assertNoFurtherTraffic(h);
+    } finally {
+      await h.close();
+    }
+  });
+}
+
+test("a first root read that times out recovers on the same root, and its late answer grants nothing", async () => {
+  // Held past the request timeout, then released: the answer itself is a match.
+  const delayMs: Record<string, number> = { "thread/read": 400 };
+  const { h, proofs } = await startUnprovedRow({ delayMs }, { limits: { requestTimeoutMs: 100 } });
+  try {
+    delete delayMs["thread/read"];
+    assert.ok(h.diagnostics.includes("timeout"));
+    assert.deepEqual(axes(h.latest()), UNKNOWN_CARD);
+    await settle(400);
+    assert.equal(proofs.validated, 0, "an answer to a retired request is no proof");
+    assert.deepEqual(axes(h.observer.snapshot), UNKNOWN_CARD);
+    assert.equal(h.requests("thread/read"), 1);
+
+    await advanceQuiet(h, 2_000);
+    assert.deepEqual(h.server.requests.filter((request) => request.method === "thread/read")
+      .map((request) => request.params.threadId), [ROOT, ROOT]);
+    assert.deepEqual(proofs, { validated: 1, contradicted: 0 });
+    assert.deepEqual(axes(h.latest()), READY_CARD);
+    assert.equal(h.server.connectionCount, 1, "recovered on the same connection");
+    await assertNoFurtherTraffic(h);
+  } finally {
+    await h.close();
+  }
+});
+
+test("a repeatedly unread workspace proof backs off to the cap, grants nothing, and resets once proved", async () => {
+  const { h, proofs } = await startUnprovedRow({ failCalls: { "thread/read": 1_000 } }, {
+    limits: { recoveryMaxBackoffMs: 8_000 },
+  });
+  try {
+    let attempts = 1;
+    for (const delay of [2_000, 4_000, 8_000, 8_000]) {
+      await advanceQuiet(h, delay - 1);
+      assert.equal(h.requests("thread/read"), attempts, `no retry before ${delay}ms`);
+      await advanceQuiet(h, 1);
+      attempts += 1;
+      assert.equal(h.requests("thread/read"), attempts, `exactly one retry at ${delay}ms`);
+      assert.equal(h.scheduler.pendingTimerCount, 1, "never more than one scheduled retry");
+    }
+    assert.equal(h.observations.length, 1, "a repeated failure publishes nothing new");
+    assert.deepEqual(axes(h.observer.snapshot), UNKNOWN_CARD);
+    assert.deepEqual(proofs, { validated: 0, contradicted: 0 });
+
+    h.server.failMethod("thread/read", 0);
+    await advanceQuiet(h, 8_000);
+    assert.deepEqual(proofs, { validated: 1, contradicted: 0 });
+    assert.deepEqual(axes(h.latest()), READY_CARD);
+    assert.equal(h.scheduler.pendingTimerCount, 0);
+
+    h.server.failMethod("thread/read", 1);
+    h.observer.refresh();
+    await h.quiet();
+    assert.equal(h.latest().busy, null);
+    await advanceQuiet(h, 2_000);
+    assert.deepEqual(axes(h.latest()), READY_CARD, "a later failure starts over at the first delay");
+    await assertNoFurtherTraffic(h);
+  } finally {
+    await h.close();
+  }
+});
+
+for (const contrary of ["workspace", "thread"] as const) {
+  test(`a workspace-proof retry answered by a contrary ${contrary} stops, and a later unread answer does not restart it`, async () => {
+    const { h, proofs } = await startUnprovedRow({ failCalls: { "thread/read": 1 } });
+    try {
+      if (contrary === "workspace") h.server.setThread({ ...QUIET_ROOT, cwd: "/owned/elsewhere" });
+      else h.server.mismatched.add(ROOT);
+      await advanceQuiet(h, 2_000);
+      assert.deepEqual(proofs, { validated: 0, contradicted: 1 });
+      assert.deepEqual(axes(h.latest()), UNKNOWN_CARD);
+      await assertNoFurtherTraffic(h);
+
+      // An unread answer does not take the contradiction back.
+      h.server.failMethod("thread/read", 1);
+      h.observer.refresh();
+      await h.quiet();
+      assert.deepEqual(proofs, { validated: 0, contradicted: 1 });
+      await assertNoFurtherTraffic(h);
+
+      // Only a positive match does; an unread answer after it is an ordinary gap again.
+      h.server.mismatched.delete(ROOT);
+      h.server.setThread(QUIET_ROOT);
+      h.observer.refresh();
+      await h.quiet();
+      assert.deepEqual(proofs, { validated: 1, contradicted: 1 });
+      assert.deepEqual(axes(h.latest()), READY_CARD);
+      await assertNoFurtherTraffic(h);
+    } finally {
+      await h.close();
+    }
+  });
+}
+
+test("deletion, disposal, and rebinding each retire a pending workspace-proof retry", async () => {
+  const deleted = await startUnprovedRow({ failCalls: { "thread/read": 1 } });
+  try {
+    assert.equal(deleted.h.scheduler.pendingTimerCount, 1);
+    deleted.h.server.removeThread(ROOT);
+    deleted.h.server.broadcast("thread/deleted", { threadId: ROOT });
+    await settle(25);
+    await deleted.h.quiet();
+    assert.deepEqual(axes(deleted.h.observer.snapshot), UNKNOWN_CARD);
+    assert.equal(deleted.proofs.validated, 0);
+    await assertNoFurtherTraffic(deleted.h);
+  } finally {
+    await deleted.h.close();
+  }
+
+  const disposed = await startUnprovedRow({ failCalls: { "thread/read": 1 } });
+  try {
+    assert.equal(disposed.h.scheduler.pendingTimerCount, 1);
+    disposed.h.observer.dispose();
+    await assertNoFurtherTraffic(disposed.h);
+    assert.equal(disposed.proofs.validated, 0);
+  } finally {
+    await disposed.h.close();
+  }
+
+  const rebound = await startUnprovedRow({
+    threads: [QUIET_ROOT, { ...QUIET_ROOT, id: UNRELATED_ROOT }],
+    loadedIds: [ROOT, UNRELATED_ROOT],
+    failCalls: { "thread/read": 1_000 },
+  });
+  try {
+    for (const delay of [2_000, 4_000]) await advanceQuiet(rebound.h, delay);
+    await rebound.h.observer.rebind({ rootThreadId: UNRELATED_ROOT, generation: "gen-2" });
+    assert.equal(rebound.h.scheduler.pendingTimerCount, 1, "only the new binding's own retry remains");
+    rebound.h.server.failMethod("thread/read", 0);
+    const before = rebound.h.server.requests.length;
+    await advanceQuiet(rebound.h, 2_000);
+    assert.equal(rebound.proofs.validated, 1, "the backoff did not carry over");
+    assert.deepEqual(axes(rebound.h.latest()), READY_CARD);
+    assert.equal(rebound.h.server.requests.slice(before)[0]?.params.threadId, UNRELATED_ROOT);
+    await assertNoFurtherTraffic(rebound.h);
+  } finally {
+    await rebound.h.close();
+  }
+});
+
+test("a workspace-proof retry answered after a rebinding grants nothing to either root", async () => {
+  const { h, proofs } = await startUnprovedRow({
+    threads: [QUIET_ROOT, { ...QUIET_ROOT, id: UNRELATED_ROOT, cwd: "/owned/elsewhere" }],
+    loadedIds: [ROOT, UNRELATED_ROOT],
+    failCalls: { "thread/read": 1 },
+  });
+  try {
+    let release: (() => void) | undefined;
+    h.server.onRequest = (method, _params, reply) => {
+      if (method !== "thread/read" || release !== undefined) return undefined;
+      // A positive match for the old root, held until the binding has moved on.
+      release = () => reply({ thread: { id: ROOT, parentThreadId: null, status: { type: "idle" }, cwd: "/owned/worktree" } });
+      return "ignore";
+    };
+    await h.scheduler.advance(2_000);
+    await waitUntil(() => release !== undefined);
+    const rebinding = h.observer.rebind({ rootThreadId: UNRELATED_ROOT, generation: "gen-2" });
+    release!();
+    await rebinding;
+    await h.quiet();
+    assert.deepEqual(proofs, { validated: 0, contradicted: 1 }, "only the new root's own contrary answer counts");
+    assert.deepEqual(axes(h.observer.snapshot), UNKNOWN_CARD);
+    await assertNoFurtherTraffic(h);
+  } finally {
+    await h.close();
+  }
+});
+
+test("a disconnect during a workspace-proof retry retires it, and only the new connection proves the root", async () => {
+  const { h, proofs } = await startUnprovedRow({ failCalls: { "thread/read": 1 } });
+  try {
+    let held = false;
+    h.server.onRequest = (method) => {
+      if (method !== "thread/read" || held) return undefined;
+      held = true;
+      return "ignore";
+    };
+    await h.scheduler.advance(2_000);
+    await waitUntil(() => held);
+    h.server.dropClientConnections();
+    await waitUntil(() => !h.observer.connected);
+    await settle(25);
+    assert.equal(proofs.validated, 0);
+    assert.deepEqual(axes(h.observer.snapshot), UNKNOWN_CARD);
+    assert.equal(h.scheduler.pendingTimerCount, 1, "only the reconnect remains scheduled");
+
+    await h.scheduler.advance(250);
+    await waitUntil(() => proofs.validated === 1);
+    await h.quiet();
+    assert.deepEqual(axes(h.latest()), READY_CARD);
+    await assertNoFurtherTraffic(h);
+  } finally {
+    await h.close();
+  }
+});
+
 function h_requests(server: FakeCodexAppServer, method: string): number {
   return server.requests.filter((request) => request.method === method).length;
 }

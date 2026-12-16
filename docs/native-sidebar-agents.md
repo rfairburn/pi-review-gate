@@ -1405,8 +1405,11 @@ access too: the new thread's tools work once the host has read that thread and
 matched it to the row's workspace, the same check the row's first thread passed.
 A lost TUI connection does not by itself end the managed owner. A fresh TUI
 connection must prove that it resumed the same thread before tools and callbacks
-can use it again. Events not yet sent may wait briefly for that route; anything
-that might already have been sent is not replayed.
+can use it again. If the first workspace check times out or returns no readable
+answer, the host checks again automatically, even while the thread is idle.
+A missing answer grants nothing, and a different workspace is still refused.
+Events not yet sent may wait briefly for that route; anything that might already
+have been sent is not replayed.
 Until then its tool list is available but its calls are refused. A restored row
 follows its own switches the same way. Codex names the thread on every tool
 call, so only the row's current thread is served. A previous thread, a subagent

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { atomicWrite, atomicWriteExclusive } from "./durable-write";
+import { windowsWaveOwnerReplacementOptions } from "./windows-wave-owner-replacement";
 
 export interface WaveOwnerLease {
   version: 1;
@@ -97,7 +98,14 @@ export async function inspectWaveOwner(waveRoot: string): Promise<WaveOwnershipS
 }
 
 async function writeWaveOwner(waveRoot: string, lease: WaveOwnerLease): Promise<void> {
-  await atomicWrite(waveOwnerPath(waveRoot), `${JSON.stringify(lease, null, 2)}\n`);
+  const path = waveOwnerPath(waveRoot);
+  // On Windows these writes may recover a reader-contended rename commit by
+  // proving the existing lease is this controller's own active lease and
+  // issuing one verified native replace; elsewhere it is the plain durable
+  // replace write. A refusal before the native call keeps the old lease bytes;
+  // an uncertain result after it is reported as failure, although the new
+  // lease may already be visible.
+  await atomicWrite(path, `${JSON.stringify(lease, null, 2)}\n`, windowsWaveOwnerReplacementOptions(path, lease));
 }
 
 function isWaveOwnerLease(value: unknown): value is WaveOwnerLease {

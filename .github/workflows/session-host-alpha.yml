@@ -408,6 +408,7 @@ jobs:
           --test-name-pattern="^lost transcript settlement coverage withdraws an exact census a later census restores$"
           --test-name-pattern="^title: a file replaced or truncated behind an in-flight hydration read publishes nothing$"
           --test-name-pattern="^title: a Stop\x27s queued title rerun never adopts a transcript that replaced the file it was armed for$"
+          --test-name-pattern="^title: a Stop whose barrier sizes a replaced file arms no title read of that replacement$"
           --test-name-pattern="^replacing the bound transcript file is a gap, not a witness$"
           dist-test/tests/session-host-native-claude-acquisition.test.js
       - name: Native Claude continuation transcript handle reader

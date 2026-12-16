@@ -10,15 +10,31 @@
  */
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
+// The real CommonJS exports object, deliberately: the hardened GitRead runner
+// resolves `spawn` on it at every call (TypeScript compiles its `spawn` import
+// to a property read), so the Windows-only huge-fixture observation below can
+// be installed and restored on the very object the product calls.
+import childProcessModule = require("node:child_process");
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, sep, toNamespacedPath } from "node:path";
+import { basename, dirname, join, resolve, sep, toNamespacedPath } from "node:path";
 import test from "node:test";
 
 import { GIT_READ_LIMITS, GitReadEngine } from "../src/git-read/engine";
 import { GIT_READ_TOOL_NAME, registerGitReadTool, type GitReadHost } from "../src/git-read/tool";
+import { waitForProcessClose } from "./helpers/owned-fixture-root";
+
+// Scratch cleanup refusals keep the test-scratch.cjs wrapper (which contains
+// this fixture inside its invocation root on the scheduled Windows CI step)
+// from finalizing away a root whose settlement is uncertain. The helper is
+// resolved from the COMPILED test (dist-test/tests -> package root), never
+// from the caller's working directory, so an absolute-path invocation from
+// outside the checkout loads this repository's helper.
+const { signalCleanupRefusal } = require(resolve(__dirname, "../../scripts/test-scratch-refusal.cjs")) as {
+  signalCleanupRefusal(reason?: string): () => void;
+};
 
 // ---------------------------------------------------------------------------
 // Fixture: disposable repository in the system temp dir (outside target)
@@ -69,11 +85,34 @@ function makeFixture(name: string): Fixture {
   };
 }
 
-function withFixture<T>(name: string, fn: (fx: Fixture) => Promise<T> | T): Promise<T> {
+/**
+ * Runs `fn` against a fresh disposable repository and removes that exact root
+ * afterwards. The optional `beforeRemoval` hook (the huge fixture's child
+ * settlement) runs after the body settles and before the removal, whatever the
+ * body's outcome: if it rejects, the removal is skipped so the root is
+ * preserved as settlement evidence, and a settlement failure on top of a
+ * failed body is reported as one AggregateError rather than dropped. With no
+ * hook the semantics are exactly the previous `finally`-based removal.
+ */
+function withFixture<T>(name: string, fn: (fx: Fixture) => Promise<T> | T, beforeRemoval?: () => Promise<void>): Promise<T> {
   const fx = makeFixture(name);
-  return Promise.resolve()
-    .then(() => fn(fx))
-    .finally(() => rmSync(fx.root, { recursive: true, force: true }));
+  const body = Promise.resolve().then(() => fn(fx));
+  if (beforeRemoval === undefined) {
+    return body.finally(() => rmSync(fx.root, { recursive: true, force: true }));
+  }
+  const remove = async (): Promise<void> => {
+    await beforeRemoval();
+    rmSync(fx.root, { recursive: true, force: true });
+  };
+  return body.then(
+    (value) => remove().then(() => value),
+    (failure) => remove().then(
+      () => { throw failure; },
+      (cleanupFailure) => {
+        throw new AggregateError([failure, cleanupFailure], `${name} fixture body and its pre-removal settlement both failed`);
+      },
+    ),
+  );
 }
 
 // Native Windows cannot create a worktree file whose name contains a
@@ -136,6 +175,81 @@ function graftColonTreeEntries(fx: Fixture, rev: string, parent: string): string
     });
   const topOid = writeTree([...topRecords, record(`100644 blob ${digitOid}\tx:2`)]);
   return gitRaw(["commit-tree", topOid, "-p", parent, "-m", "colon tree fixture"]).toString("utf8").trim();
+}
+
+// #833 (Windows only): the runner's page/byte-cap overflows kill their Git
+// child and settle on the kill, not on the child's `close`, so a dying Git can
+// still hold handles inside the fixture root while the removal runs. The
+// observation below replaces the shared CommonJS `node:child_process` module
+// object's `spawn` property (which the runner reads afresh on every call) with
+// a pass-through seam: every spawn is forwarded unchanged (arguments, returned
+// child, and synchronous spawn errors alike), and only this fixture's real Git
+// children (basename `git`/`git.exe` with this root as cwd) are recorded, with
+// a real `close` listener attached synchronously at spawn. The root match
+// accepts the root's two real spellings: the 8.3 short form realpathSync keeps
+// and the long form Git for Windows reports back as every later child's cwd.
+// `restore()` puts the exact captured property descriptor back.
+interface ObservedHugeGitChild {
+  readonly child: ChildProcess;
+  /** The intercepted argv, for the settlement failure report. */
+  readonly args: readonly string[];
+  /** Resolves from the child's real `close` event, observed at spawn. */
+  readonly closed: Promise<void>;
+  /** True once the real `close` event fired; read after the shared settlement
+   *  deadline to attribute the failure report to the unsettled children. */
+  settled: boolean;
+}
+
+interface HugeGitSpawnObservation {
+  readonly children: ObservedHugeGitChild[];
+  restore(): void;
+}
+
+function observeHugeFixtureGitSpawns(root: string): HugeGitSpawnObservation {
+  const normalize = (path: string): string => path.replaceAll("\\", "/").toLowerCase();
+  // Both spellings name this same root: the short realpathSync form covers
+  // the first children, the long Git-for-Windows form the killed ones.
+  const ownedRoots = new Set([normalize(root), normalize(realpathSync.native(root))]);
+  const descriptor = Object.getOwnPropertyDescriptor(childProcessModule, "spawn")!;
+  const realSpawn = (childProcessModule.spawn as unknown as (...forwarded: unknown[]) => ChildProcess).bind(childProcessModule);
+  const children: ObservedHugeGitChild[] = [];
+  let restored = false;
+  const observation: HugeGitSpawnObservation = {
+    children,
+    restore: () => {
+      if (restored) return;
+      restored = true;
+      Object.defineProperty(childProcessModule, "spawn", descriptor);
+    },
+  };
+  const seam = (...args: unknown[]): ChildProcess => {
+    const child = realSpawn(...args);
+    const [command, second, third] = args as [unknown, unknown, unknown];
+    const argv = Array.isArray(second) ? second as readonly unknown[] : [];
+    const options = (Array.isArray(second) ? third : second) as { cwd?: unknown } | undefined;
+    const cwd = options?.cwd;
+    if (typeof command === "string"
+      && ["git", "git.exe"].includes(basename(command).toLowerCase())
+      && typeof cwd === "string"
+      && ownedRoots.has(normalize(cwd))) {
+      let settleClosed: () => void = () => {};
+      const closed = new Promise<void>((resolve) => { settleClosed = resolve; });
+      const entry: ObservedHugeGitChild = {
+        child,
+        args: argv.filter((token): token is string => typeof token === "string"),
+        closed,
+        settled: false,
+      };
+      child.once("close", () => {
+        entry.settled = true;
+        settleClosed();
+      });
+      children.push(entry);
+    }
+    return child;
+  };
+  Object.defineProperty(childProcessModule, "spawn", { value: seam, writable: true, configurable: true });
+  return observation;
 }
 
 function engineFor(fx: Fixture, options: Record<string, unknown> = {}): GitReadEngine {
@@ -964,6 +1078,15 @@ test("readFile binary detection is honest above and below the read cap", async (
 });
 
 test("huge files are bounded: readFile cap and patch byte cap", async () => {
+  // #833 (Windows only): the cap overflows exercised below kill their Git
+  // children and the runner settles on the kill, not on the child's `close`,
+  // so the removal could race a dying Git still holding handles in the root.
+  // On win32 only, the spawn observation above records this fixture's real Git
+  // children and the settlement hook beneath awaits every positive close under
+  // one shared deadline before the unchanged removal — even when the body
+  // fails. Every cap and paging assertion is unchanged, on every platform.
+  const observation: { current?: HugeGitSpawnObservation } = {};
+  let resolveSettlement: (() => void) | undefined;
   await withFixture("huge", async (fx) => {
     const line = "x".repeat(96) + "\n";
     const huge = line.repeat(4000); // ~384 KiB
@@ -971,6 +1094,14 @@ test("huge files are bounded: readFile cap and patch byte cap", async () => {
     fx.commit("after", { "huge.txt": huge });
 
     const engine = engineFor(fx);
+    if (IS_WINDOWS) {
+      // Record a scratch cleanup refusal before anything can settle
+      // uncertainly: while it is pending, the test-scratch.cjs wrapper retains
+      // the invocation root (and so the fixture) even when the test fails,
+      // instead of finalizing away a root an unsettled child still holds.
+      resolveSettlement = signalCleanupRefusal("huge GitRead fixture Git child settlement pending");
+      observation.current = observeHugeFixtureGitSpawns(fx.root);
+    }
     const read = await engine.execute({ action: "readFile", rev: "HEAD", path: "huge.txt" });
     assert.equal(read.isError, false, read.text);
     const rd = detailsOf(read);
@@ -1005,7 +1136,33 @@ test("huge files are bounded: readFile cap and patch byte cap", async () => {
     const overflow = await capped.execute({ action: "diff", from: before, to: "HEAD", file: "huge.txt", maxChars: GIT_READ_LIMITS.maxCharsMax });
     assert.equal(overflow.isError, true);
     assert.match(overflow.text, /byte cap/);
-  });
+  }, IS_WINDOWS ? async () => {
+    // #833 teardown (Windows only; POSIX passes no hook, so its removal stays
+    // the plain finally path): restore the exact spawn descriptor, prove this
+    // fixture's real Git children — including the killed ones whose handles
+    // the removal raced — were observed, then await every recorded close under
+    // ONE shared default settlement deadline, so many unconfirmed children
+    // cannot multiply the wait. Any unconfirmed close fails and keeps the
+    // scratch refusal pending, so the wrapper preserves the root and the
+    // removal is skipped instead of racing it. The refusal resolves only once
+    // every close and both proofs pass.
+    const observed = observation.current;
+    if (observed === undefined) return;
+    observed.restore();
+    assert.ok(observed.children.length > 0, "the huge fixture's real Git children were never observed");
+    const allClosed = await waitForProcessClose(Promise.all(observed.children.map(({ closed }) => closed)));
+    if (!allClosed) {
+      const unconfirmed = observed.children
+        .filter(({ settled }) => !settled)
+        .map(({ child, args }) => `git ${args.join(" ")} (pid ${child.pid ?? "unknown"}) did not close within the settlement deadline`);
+      throw new Error(`huge fixture root preserved without removal; uncertain Git child settlement:\n${unconfirmed.join("\n") || "aggregate close not confirmed within the settlement deadline"}`);
+    }
+    assert.ok(observed.children.some(({ child }) => child.killed),
+      "the huge fixture observation never covered a killed Git child, so the handle-holding children were not proven settled");
+    // Every close is positively confirmed and both proofs passed, so the
+    // unchanged removal owns the root from here on: release the refusal.
+    resolveSettlement?.();
+  } : undefined);
 });
 
 // ---------------------------------------------------------------------------

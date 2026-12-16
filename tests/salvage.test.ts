@@ -31,6 +31,7 @@ import {
 } from "../src/execution/salvage";
 import { isActiveTaskState } from "../src/execution/task-state";
 import { createState } from "../src/state";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const execFileAsync = promisify(execFile);
 
@@ -928,7 +929,13 @@ test("salvage — binary conflicts preserve the target and save the worker versi
 // conflict cannot carry text markers, so instead of aborting the whole merge
 // the target is preserved intact and the worker version (its link target) is
 // saved alongside while the remaining identified work still merges in the same call.
-test("salvage — a symlink/type conflict is preserved with the worker version alongside", async () => {
+test("salvage — a symlink/type conflict is preserved with the worker version alongside", async (t) => {
+  // The worker's symlinkSync line is real file-symlink creation, so gate the
+  // whole case on the shared capability probe before the scenario starts:
+  // only the exact local Windows EPERM creation refusal skips, never POSIX
+  // and never GitHub Actions, and the real link, exact sidecar text, and
+  // force-merge below stay unchanged wherever the probe passes.
+  if (!canCreateTestSymlink(t, "file")) return;
   const scenario = await startSalvageScenario(
     "symlink-conflict",
     [
@@ -1059,7 +1066,12 @@ test("salvage — a binary worker-side deletion is recorded without fabricating 
 // non-text (symlink/type) conflict together pins the mixed gate — the marker
 // check on the text path plus the sidecar-existence check on the preserved path
 // must BOTH be satisfied before markClean clears.
-test("salvage — a mixed clean / text-conflict / preserved landing gates until both resolve", async () => {
+test("salvage — a mixed clean / text-conflict / preserved landing gates until both resolve", async (t) => {
+  // The mixed landing's doc.txt symlink line is the same real file-symlink
+  // creation, so the shared capability gate applies here too: only the exact
+  // local Windows EPERM refusal skips this case before the scenario starts;
+  // POSIX, GitHub Actions, and capable Windows hosts run it unchanged.
+  if (!canCreateTestSymlink(t, "file")) return;
   const scenario = await startSalvageScenario(
     "mixed-conflict",
     [

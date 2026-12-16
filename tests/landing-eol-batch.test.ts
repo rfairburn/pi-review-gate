@@ -1406,6 +1406,30 @@ test("deeply nested paths are chunked by their expanded argument cost", async (t
     for (let leaf = 0; leaf < count; leaf++) files[nested(levels, width, `${leaf}`)] = raw(CONTENT.lf);
     const paths = Object.keys(files);
     const src = source(t, { attrs: CRLF_RULE, files });
+    // Git for Windows' `git add -A` silently omits this 100-level path, so
+    // there the single-path arm would otherwise probe an untracked name and
+    // never exercise chunking over a genuine stage-0 entry. Put the real
+    // worktree file's own bytes into the native index instead: the isolated
+    // git helper stores exactly what Node reads from disk, update-index
+    // --cacheinfo creates the entry without Git touching the long worktree
+    // path, and the ls-files listing binds the exact stage-0 mode, oid, and
+    // path. The worktree copy stays, no core.longpaths or other setting is
+    // touched, POSIX never enters here (its `git add -A` already staged the
+    // path), and every original conversion and chunking assertion still runs.
+    if (process.platform === "win32" && count === 1) {
+      const bytes = readFileSync(join(src.root, paths[0]!));
+      assert.deepEqual(bytes, raw(CONTENT.lf), "the worktree copy holds the exact original bytes");
+      const hashed = git(src.root, ["hash-object", "-w", "--stdin"], bytes);
+      assert.equal(hashed.code, 0, "Git stored the exact worktree bytes");
+      const oid = hashed.stdout.trim();
+      assert.equal(oid, expected, "the stored blob is the expected canonical blob");
+      assert.equal(oid, blobOid(bytes), "Git stored the id these bytes hash to on their own");
+      assert.equal(git(src.root, ["update-index", "--add", "--cacheinfo", "100644", oid, paths[0]!]).code, 0,
+        "the native index carries the entry update-index was given");
+      const entry = git(src.root, ["ls-files", "-s", "-z", "--", paths[0]!]);
+      assert.equal(entry.code, 0, "the index listing ran");
+      assert.equal(entry.stdout, `100644 ${oid} 0\t${paths[0]}\0`, "a stage-0 entry names this path with these bytes");
+    }
     const shim = instrumentGit(t);
     const batch = openBatch(t, src);
     const results = await batch.canonical(paths.map((path) => ({ path, bytes: raw(CONTENT.lf) })));

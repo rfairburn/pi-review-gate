@@ -30,6 +30,7 @@ import { MAX_SDK_ANCESTOR_STEPS, PI_PACKAGE_NAME, type NativeSessionSdkInfo } fr
 import { findInstalledAgentDirs } from "./menu-tui-fakes";
 import { skipOrFail } from "./bridge-fakes";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
+import { assertWindowsPrivateChild, createWindowsProtectedParent } from "./helpers/session-host-windows-private-state";
 
 /**
  * Owned private fixture subtree: all synthetic fixture trees live inside the
@@ -67,11 +68,14 @@ function test(name: string, optionsOrBody: TestSkip | TestBody, maybeBody?: Test
   });
 }
 
-async function makePrivateRoot(prefix: string): Promise<string> {
+async function makePrivateRoot(prefix: string, under?: string): Promise<string> {
   const run = fixtureRunStorage.getStore();
   if (run === undefined) throw new Error("fixture creation requires an owned test context");
   await mkdir(PRIVATE_FIXTURE_ROOT, { recursive: true });
-  const root = await realpath(await mkdtemp(join(PRIVATE_FIXTURE_ROOT, `.${prefix}-`)));
+  // `under` optionally nests the fresh root beneath another owned fixture
+  // directory (the win32 witness case's created-protected parent); without it
+  // every caller keeps the shared fixture-root location exactly as before.
+  const root = await realpath(await mkdtemp(join(under ?? PRIVATE_FIXTURE_ROOT, `.${prefix}-`)));
   await chmod(root, 0o700);
   // Owned-root identity: cleanup later verifies it is still the SAME directory.
   const stats = lstatSync(root, { bigint: true });
@@ -1743,23 +1747,85 @@ test("resolveNativeSessionSdk rejects versions with trailing line terminators", 
 });
 
 test("fixture cleanup preserves failed-run witnesses and cleans successful ones", async () => {
+  const windows = process.platform === "win32";
   // Failed run: fixture bytes and 0700 permissions are preserved.
   const failedRun: FixtureRun = { succeeded: false };
   let failedRoot = "";
+  // #833: on win32 the failed-witness subtree hangs beneath this case's own
+  // fresh fixture area, in one disposable parent created private at creation
+  // by the production exclusive creator (created-protected with an
+  // OICI-protected descriptor). The retained witness directory and witness
+  // file are then proven private from their own real security descriptors —
+  // actual owner, granting SIDs, and kind, never inferred from the parent
+  // alone — and the 0700 retention chmod is proven as the actual request
+  // through a scoped call-through observation, because a Windows chmod
+  // changes no ACL. Nothing here pre-creates a witness object, repairs an
+  // ACL, deletes failed evidence, or touches an existing file; POSIX runs the
+  // original flow unchanged, with its real 0700 stat assertions intact.
+  let witnessArea: string | undefined;
+  if (windows) {
+    await mkdir(PRIVATE_FIXTURE_ROOT, { recursive: true });
+    witnessArea = await realpath(await mkdtemp(join(PRIVATE_FIXTURE_ROOT, ".pi-saved-fixture-witness-")));
+    createWindowsProtectedParent(witnessArea, "witness parent");
+  }
+  const witnessParent = witnessArea === undefined ? undefined : join(witnessArea, "witness parent");
   await fixtureRunStorage.run(failedRun, async () => {
-    failedRoot = await makePrivateRoot("pi-saved-fixture-failed");
+    failedRoot = await makePrivateRoot("pi-saved-fixture-failed", witnessParent);
     await mkdir(join(failedRoot, "agent", "sessions", "proj"), { recursive: true });
     await writeFile(join(failedRoot, "agent", "sessions", "proj", "s.jsonl"), "witness-bytes\n", "utf8");
   });
-  await removeFixtureTree(failedRoot);
+  const witnessFile = join(failedRoot, "agent", "sessions", "proj", "s.jsonl");
+  const rootBefore = lstatSync(failedRoot, { bigint: true });
+  const fileBefore = lstatSync(witnessFile, { bigint: true });
+  if (windows) {
+    assertWindowsPrivateChild(failedRoot, "dir", "the failed witness root before cleanup");
+    assertWindowsPrivateChild(witnessFile, "file", "the failed witness file before cleanup");
+  }
+
+  // The retention cleanup's chmod requests are recorded without replacing
+  // the real fs, for exactly this one cleanup call.
+  const fsPromises = require("node:fs/promises") as typeof import("node:fs/promises");
+  const originalChmod = fsPromises.chmod;
+  const retentionRequests: Array<{ path: string; mode: number }> = [];
+  if (windows) {
+    fsPromises.chmod = (path: import("node:fs").PathLike, mode: import("node:fs").Mode): Promise<void> => {
+      retentionRequests.push({ path: String(path), mode: Number(mode) });
+      return originalChmod(path, mode);
+    };
+  }
+  try {
+    await removeFixtureTree(failedRoot);
+  } finally {
+    if (windows) fsPromises.chmod = originalChmod;
+  }
   const failedStats = lstatSync(failedRoot);
   assert.equal(failedStats.isDirectory(), true, "the failed witness is preserved");
-  assert.equal(failedStats.mode & 0o777, 0o700, "the failed witness is retained at 0700");
+  if (windows) {
+    assert.deepEqual(
+      retentionRequests,
+      [{ path: failedRoot, mode: 0o700 }],
+      "retaining the failed witness requested exactly the one 0700 retention chmod",
+    );
+    assert.equal(failedStats.mode & 0o777, 0o666, "the host reports the retained witness directory with its real writable mode bits");
+  } else {
+    assert.equal(failedStats.mode & 0o777, 0o700, "the failed witness is retained at 0700");
+  }
   assert.match(
-    await readFile(join(failedRoot, "agent", "sessions", "proj", "s.jsonl"), "utf8"),
+    await readFile(witnessFile, "utf8"),
     /witness-bytes/,
     "the failed witness keeps its exact bytes",
   );
+  const rootAfter = lstatSync(failedRoot, { bigint: true });
+  const fileAfter = lstatSync(witnessFile, { bigint: true });
+  assert.deepEqual(
+    [rootAfter.dev, rootAfter.ino, fileAfter.dev, fileAfter.ino],
+    [rootBefore.dev, rootBefore.ino, fileBefore.dev, fileBefore.ino],
+    "the retained witness directory and file keep their object identities after cleanup",
+  );
+  if (windows) {
+    assertWindowsPrivateChild(failedRoot, "dir", "the failed witness root after cleanup");
+    assertWindowsPrivateChild(witnessFile, "file", "the failed witness file after cleanup");
+  }
 
   // Successful run: the fixture is removed.
   const okRun: FixtureRun = { succeeded: true };
@@ -1791,10 +1857,12 @@ test("fixture cleanup preserves failed-run witnesses and cleans successful ones"
   );
 
   // This test succeeded: clean up its own helper trees directly (the failed
-  // witness and the moved original are positively identified by this test).
+  // witness, the moved original, and this case's own witness area are
+  // positively identified by this test).
   await pruneAndRemove(failedRoot);
   await pruneAndRemove(replacedRoot);
   await pruneAndRemove(moved);
+  if (witnessArea !== undefined) await pruneAndRemove(witnessArea);
 });
 
 interface SyntheticSearchSession extends NativeSessionSdkInfo {

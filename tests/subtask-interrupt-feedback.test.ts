@@ -7,7 +7,7 @@
  * the installed Pi host in tests/subtask-interrupt-feedback-host.test.ts.
  */
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { ChildProcess, execFile } from "node:child_process";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -67,6 +67,65 @@ const RESEARCH_APP_SERVER = [
   "send({jsonrpc:'2.0',id:request.id,result:{}});",
   "});",
 ];
+
+/**
+ * #833: native Windows cannot execute the shebang research-app-server.cjs
+ * launch directly — the production Codex adapter spawns the owned fixture as
+ * the command itself, so CreateProcess refuses the non-executable script and
+ * both #191 research cases would hang until their bounded waits expire. Only
+ * on win32 the research harness therefore intercepts
+ * ChildProcess.prototype.spawn — the single point below every spawn entry —
+ * and converts exactly this harness's owned app-server launch: the option
+ * file must equal the full path of the script this harness wrote and carry
+ * the adapter's exact guarded app-server argv, and the original spawn then
+ * runs the host Node executable ahead of the original script with every
+ * remaining argument and the otherwise unchanged options, so the real
+ * JSON-RPC stdio transport, the turn/interrupt acknowledgement and actual
+ * child closure, the real taskkill stop, the feedback, and the no-landing
+ * assertions all run natively. Every other launch (executors, git, the real
+ * taskkill stop) passes through untouched, the original prototype descriptor
+ * is captured at module load and restored reliably on every release path,
+ * including a failed case, and POSIX keeps the unchanged shebang launch.
+ */
+const RESEARCH_APP_SERVER_ARGV = ["app-server", "--listen", "stdio://"];
+interface NativeSpawnOptions { file: string; args: unknown[]; [key: string]: unknown }
+const nativeSpawnDescriptor = Object.getOwnPropertyDescriptor(ChildProcess.prototype, "spawn");
+
+/** win32 only; registers the matching scope settler before the patch takes effect. */
+function installWindowsResearchAppServerLaunch(scope: OwnedScope, script: string): void {
+  if (process.platform !== "win32") return;
+  const descriptor = nativeSpawnDescriptor;
+  const original = descriptor === undefined ? undefined : descriptor.value;
+  if (descriptor === undefined || typeof original !== "function") {
+    throw new Error("the research harness cannot capture ChildProcess.prototype.spawn for its Windows launch seam");
+  }
+  let restored = false;
+  const restore = () => {
+    if (restored) return;
+    restored = true;
+    Object.defineProperty(ChildProcess.prototype, "spawn", descriptor);
+  };
+  // Registered before the patch exists and released in LIFO order, which
+  // places it after this harness's manager settler: the owned children
+  // settle (and any shutdown re-dispatch stays translated) before restore.
+  scope.settlers.push(async () => { restore(); return []; });
+  Object.defineProperty(ChildProcess.prototype, "spawn", {
+    ...descriptor,
+    value: function windowsResearchAppServerLaunch(this: ChildProcess, options: NativeSpawnOptions): unknown {
+      if (options.file === script && Array.isArray(options.args)
+        && options.args[0] === script
+        && options.args.length === RESEARCH_APP_SERVER_ARGV.length + 1
+        && RESEARCH_APP_SERVER_ARGV.every((argument, index) => options.args[index + 1] === argument)) {
+        return original.call(this, {
+          ...options,
+          file: process.execPath,
+          args: [process.execPath, script, ...options.args.slice(1)],
+        });
+      }
+      return original.call(this, options);
+    },
+  });
+}
 
 /**
  * Resources one test owns, released in reverse acquisition order once the
@@ -153,6 +212,9 @@ async function harness(scope: OwnedScope, label: string, options: HarnessOptions
   if (options.research) {
     await writeFile(researcher, RESEARCH_APP_SERVER.join("\n"), "utf8");
     await chmod(researcher, 0o755);
+    // Installed before any child can launch; the registered settler releases
+    // it after the manager settler has settled this harness's children.
+    installWindowsResearchAppServerLaunch(scope, researcher);
   }
   const maxConcurrent = options.maxConcurrent ?? 2;
   const config = normalizeConfig({

@@ -560,7 +560,7 @@ jobs:
           dist-test/tests/session-host-network-peer-stores-windows-live-replacement.test.js
       - name: Launcher tests (helper pipeline + native .cmd cases)
         run: node --test dist-test/tests/launcher-cmd.test.js
-      # #833: the twenty-five persistent launcher contracts run natively
+      # #833: the twenty-six persistent launcher contracts run natively
       # through the genuine Windows launcher path. The compiled file executes
       # the production Node helper exactly as the .cmd entry point hands it
       # off (process.execPath plus scripts/pi-review-gate-launcher.cjs,
@@ -569,25 +569,34 @@ jobs:
       # LF-terminated argv bytes, one lazily shared real temporary DDGS venv
       # that product provisioning creates on the first normal launch (nothing
       # installed machine-wide), and a real absolute directory junction where
-      # the POSIX case plants its symlinked legacy skill alias. The four
+      # the POSIX case plants its symlinked legacy skill alias. The five
       # mode-pinning cases (first-launch private config, native tilde
-      # semantics, settings persistence, and existing-directory
-      # preservation) pin the actual win32 host-reported 0666 and compare
+      # semantics, settings persistence, existing-directory preservation, and
+      # the permissive-umask first launch — never Git Bash: the genuine
+      # helper runs exactly as above with one --require preload bound to that
+      # single child process, pinning the helper child's file creation mask
+      # to 0 and recording the mask that child itself observed beforehand
+      # (Windows observes 0 by default and drops group/other mask bits, with
+      # only the owner read/write bits settable, so this is child observation,
+      # not a POSIX access guarantee) — pin the actual
+      # win32 host-reported 0666 and compare
       # existing paths before and after — host behavior,
       # never claimed as Windows ACL privacy — while the launcher's real
-      # 0700 mkdir, exclusive 0600 temp/chmod, and the settings 0600 fallback
-      # stay proven by narrow source-contract checks; the fifth case, the
+      # 0700 mkdir, exclusive 0600 temp/chmod, the shared prepare-application
+      # recursive 0700 request for the .pi-review-gate state root and its
+      # application level, and the settings 0600 fallback stay proven by
+      # narrow source-contract checks; the sixth case, the
       # not-writable refusal, makes no mode assertion and instead
       # applies one non-inheriting icacls deny-write ACE to exactly its one
       # freshly created owned empty agent directory through
       # tests/helpers/windows-fixture-deny.ts and always removes it, where
       # POSIX keeps the unchanged 0500 chmod, identical exit, diagnostic, and
       # no-litter assertions on both platforms. The anchored filters select
-      # exactly these twenty-five titles and match this file's entry in
-      # .github/windows-test-coverage.json; the file's ensure-ddgs bash,
-      # umask, and genuine dangling-symlink cases keep their POSIX-only
-      # behavior and stay in the Linux full suite.
-      - name: Windows persistent launcher native contracts (twenty-five exact cases)
+      # exactly these twenty-six titles and match this file's entry in
+      # .github/windows-test-coverage.json; the file's ensure-ddgs bash and
+      # genuine dangling-symlink cases keep their POSIX-only behavior and
+      # stay in the Linux full suite.
+      - name: Windows persistent launcher native contracts (twenty-six exact cases)
         timeout-minutes: 10
         run: >-
           node --test
@@ -613,6 +622,7 @@ jobs:
           --test-name-pattern="^first-launch default config stays usable for settings persistence$"
           --test-name-pattern="^persistent launcher fails closed when the agent directory is not writable$"
           --test-name-pattern="^persistent launcher fails closed over an existing invalid path at the default location$"
+          --test-name-pattern="^first launch creates private paths even under a permissive umask$"
           --test-name-pattern="^config initialization preserves directories created by another process$"
           --test-name-pattern="^a directory at a shipped-skill destination fails closed before pi starts$"
           --test-name-pattern="^persistent launcher fails closed over an invalid default config even when the fallback is valid$"
@@ -1169,6 +1179,17 @@ jobs:
       # on this host. The scratch wrapper owns the
       # invocation's temporary root and removes only that; the fixture's own
       # dev/ino-guarded teardown owns its tree under node_modules.
+      # The same filter also selects the fixture-cleanup preservation case:
+      # its win32 failed-witness subtree lives under one fresh
+      # created-protected disposable parent (the production exclusive
+      # creator, OICI) beneath this case's own fixture area, so the retained
+      # witness directory and witness file are proven private from their own
+      # real security descriptors with their actual owning and granting SIDs
+      # and kind — never inferred from the parent alone — the 0700 retention
+      # chmod is proven as the actual request through a scoped call-through
+      # observation (a Windows chmod changes no ACL), and post-cleanup object
+      # identities and witness bytes are verified; POSIX keeps the unchanged
+      # 0700 retention stat assertion and every original behavior.
       - name: Windows saved-session catalog directory cases (Node 24)
         run: >-
           node scripts/test-scratch.cjs -- node --test
@@ -1186,6 +1207,7 @@ jobs:
           --test-name-pattern="^resolveNativeSessionSdk stops at an invalid package boundary instead of crossing it$"
           --test-name-pattern="^saved deletion validation requires current file identity but not workspace availability$"
           --test-name-pattern="^fresh scoped catalogs keep every existing resume and deletion refusal$"
+          --test-name-pattern="^fixture cleanup preserves failed-run witnesses and cleans successful ones$"
           dist-test/tests/session-host-saved-sessions.test.js
       # #833: the native hook lane's two admission-pressure cases run
       # natively on this Windows runner. Each holds eight one-shot
@@ -1239,6 +1261,36 @@ jobs:
         run: node --test --test-name-pattern="^a genuine no-review artifact-sync failure preserves its error and releases the still-private recovery$" dist-test/tests/review-checkpoint-abort-recovery.test.js
       - name: Windows exact source identity regressions (Node 24)
         run: node --test dist-test/tests/wave-source-identity.test.js
+      # Wave ownership live-reader and wrong-owner regressions: both cases
+      # skip on every non-Windows platform and run here as one whole
+      # unconditional bounded file. Each case holds one genuine
+      # fs.promises.open reader on the committed wave-owner.json through real
+      # publications: against the pre-fix Windows publication path the first
+      # contended heartbeat fails with EPERM once the durable writer's
+      # existing bounded rename contention retries are exhausted (the red
+      # control), while the replacement issued only after those attempts
+      # failed with contention lets the heartbeat and an independent release
+      # commit - the held reader keeps its original bytes and file object
+      # while fresh opens read the current lease status and values through a
+      # replacement identity - and exclusive acquisition stays unchanged (a
+      # live claimant refuses before release; after the release a fresh claim
+      # and uncontented heartbeats still commit as bracketing negative
+      # controls, aggregating to exactly one committed document with no
+      # staging remnants). The wrong-owner case guards the fallback's
+      # clobber risk: a foreign valid active lease genuinely replaces the
+      # original on disk before its release, a contended reader is held on
+      # the committed foreign document, and the stale original owner's
+      # heartbeat and release both refuse with the foreign bytes, bigint
+      # identity, live ownership, and single-entry directory untouched -
+      # a blind-overwriting fallback would survive an acquisition-refusal
+      # check alone yet fail here - and the foreign owner's own contended
+      # heartbeat then commits. The scratch wrapper
+      # owns the two fixture temporary roots and removes only those. Both
+      # declared titles match this file's entry in
+      # .github/windows-test-coverage.json; nothing else runs this file.
+      - name: Wave owner live-reader and wrong-owner regressions (Node 24)
+        timeout-minutes: 3
+        run: node scripts/test-scratch.cjs -- node --test --test-concurrency=1 --test-timeout=120000 dist-test/tests/wave-owner-windows-live-replacement.test.js
       # #833: three worker lifecycle fixtures are proven natively here. The
       # mode-only candidate stages its executable bit through the worker's own
       # Git (`update-index --chmod=+x -- app.js`, checked status), because a
@@ -1262,6 +1314,28 @@ jobs:
           --test-name-pattern="^lifecycle: reviewer receives the executor\x27s isolated path mapping$"
           --test-name-pattern="^lifecycle: cancelled via abort signal$"
           dist-test/tests/wave-worker-lifecycle.test.js
+      # #833: the early-rejection case proves the worker base-snapshot
+      # capture child is genuinely in flight when the abort lands. POSIX
+      # holds the real `git ls-files -co --exclude-standard -z` behind a
+      # PATH shim; on Windows an extensionless shebang `git` cannot execute
+      # and PATH is ';' joined, so the test instead routes exactly that
+      # argv, only for a cwd whose path carries a workers/ component and
+      # whose ../../wave-repo.git exists, through a test-scoped
+      # ChildProcess.prototype.spawn interception that hands the original
+      # spawn the host Node executable and a blocker fixture script, while
+      # every other invocation reaches the original spawn untouched. The
+      # real blocked child, its native execFile stdio and abort-kill, the
+      # durable-manifest hold, the rejection window, quiescence, cleanup,
+      # and every original deadline are unchanged. The anchored filter
+      # selects exactly the one title declared for this file in
+      # .github/windows-test-coverage.json; the file has no other Windows
+      # invocation.
+      - name: Windows wave-controller early rejection with held capture child (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^worker lifecycle rejection while the task-start manifest write is held is owned before the intervening await$"
+          dist-test/tests/wave-controller-early-rejection.test.js
       # #833: the web-network DDGS fixture compares process.platform, and on
       # win32 it admits its POSIX fake Python through the host Node executable
       # at the CommonJS spawn seam, so the real child's packaged-bridge argv,
@@ -1338,6 +1412,28 @@ jobs:
           --test-name-pattern="^capture \u2014 rejects artifactDir symlink pointing inside source tree$"
           --test-name-pattern="^capture \u2014 rejects symlinked ancestor directory before reading file bytes$"
           dist-test/tests/wave-repository.test.js
+      # #833: the typed capture-rejection receipt case runs natively. Each
+      # rejection receipt's captureRoot is compared with strict equality
+      # against an independent `git rev-parse --show-toplevel` observation taken
+      # inside the case's own disposable repository, because Git for Windows
+      # reports the root in its own forward-slash spelling while the fixture
+      # path is a native realpath; the case proves those two spellings are one
+      # real directory and rewrites neither actual value. The escaping
+      # ../outside-target refusal plants the real dangling relative file link
+      # behind the shared symlink capability gate, so only the locally observed
+      # Windows EPERM creation refusal can skip that one block, its skip is
+      # deferred until the cancellation control and every portable assertion in
+      # the case have run, and a hosted run never skips it. The anchored filter
+      # names exactly the one case declared for this file in
+      # .github/windows-test-coverage.json (its title carries a semicolon, which
+      # stays inside the quoted flag value); the file's other cases stay in the
+      # Linux full suite.
+      - name: Windows typed capture rejection roots and escaping-link refusal (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^capture rejects an over-budget or invalid entry with a typed cause and path; cancellation keeps its own code$"
+          dist-test/tests/capture-rejection-recovery.test.js
       - name: Windows CRLF subtask landing and conflict gate regressions
         run: node --test dist-test/tests/landing-line-endings.test.js
       - name: Windows CRLF landing retry with installed attributes
@@ -1512,8 +1608,24 @@ jobs:
       # fake Pi child runs through the host Node executable), so they run on the
       # native runner rather than only on Linux. The filter selects exactly the
       # #971 cases declared for this file in .github/windows-test-coverage.json.
-      - name: Windows Pi RPC correction settlement regressions (Node 24)
-        run: node --test --test-name-pattern="#971" dist-test/tests/executor-adapters.test.js
+      # #234: the Codex startup-close case joins this selection. Its real
+      # model-free child exits while durable PID persistence is still held, and
+      # on native Windows the adapter's own teardown then meets an already-exited
+      # root that taskkill /T cannot signal, so the case proves natively that the
+      # run still settles from that actual close while the fail-closed uncertainty
+      # is retained: the reported failure stays a process failure carrying
+      # "owned process root exited before taskkill /T; descendants may remain
+      # live" plus the underlying protocol diagnostic, with no durable
+      # onProcessExit. \x23 again keeps a bare number sign out of the added
+      # filter, and this anchored title also stays in the Codex research step
+      # below because every invocation of this file must cover its required
+      # native cases.
+      - name: Windows Pi RPC correction and Codex startup-close settlement regressions (Node 24)
+        run: >-
+          node --test
+          --test-name-pattern="#971"
+          --test-name-pattern="^Codex executor settles from a real child close that lands while durable PID persistence is pending \(\x23234\)$"
+          dist-test/tests/executor-adapters.test.js
       # #833: the two real-launch Codex research cases keep the owned shebang
       # .cjs app-server fixture as the adapter command; on native Windows a
       # test-scoped node:child_process seam relaunches exactly that fixture
@@ -1525,15 +1637,60 @@ jobs:
       # file's existing #971 selection — every invocation of this file covers
       # its required native cases — and adds exactly the four anchored Codex
       # controls declared for this file in .github/windows-test-coverage.json.
+      # #833 grouped cleanup: the two #191 research interrupt cases join this
+      # step. Their harness keeps the owned shebang research-app-server.cjs as
+      # the codex-cli adapter command on every platform, so native Windows
+      # likewise cannot exec it (the real spawn fails with EFTYPE); only on
+      # win32 the harness intercepts ChildProcess.prototype.spawn — the single
+      # point below every spawn entry — and converts exactly that owned
+      # script's launch, matched by full path plus the exact guarded
+      # app-server argv, into the original spawn of the host Node executable
+      # ahead of the original script with every remaining argument and the
+      # otherwise unchanged options, restoring the original prototype
+      # descriptor on every release path and forwarding every other launch
+      # untouched. The real JSON-RPC stdio frames, the turn/interrupt
+      # acknowledgement and actual child closure, the real taskkill stop, the
+      # model-origin feedback, and the no-landing assertions therefore run
+      # natively. Anchors keep the two titles exact and \x23 spells the
+      # number sign so neither added filter carries a bare '#'; the
+      # eight-pattern list matches both files' entries in
+      # .github/windows-test-coverage.json. The added #234 startup-close title is
+      # executor-adapters' own required native case — a shared command must
+      # select every required native case of each file it runs — and it selects
+      # nothing in subtask-interrupt-feedback.test.js.
       - name: Windows Codex research executor real launches and refusal controls (Node 24)
         run: >-
           node --test
           --test-name-pattern="#971"
+          --test-name-pattern="^Codex executor settles from a real child close that lands while durable PID persistence is pending \(\x23234\)$"
           --test-name-pattern="^Codex research executor preserves the full allowed catalog with app-server steering$"
           --test-name-pattern="^Codex research executor retains safe model reasoning configuration$"
           --test-name-pattern="^Codex research executor rejects launch arguments that could bypass its sandbox$"
           --test-name-pattern="^Codex research launch sends no startup request without the authoritative tool allowlist$"
+          --test-name-pattern="^\x23191 research /subtask-interrupt: rejected merges stop nothing, a queued failure stopped before its attempt started, an active failure reports the transport stop and no landing$"
+          --test-name-pattern="^\x23191 model SubtasksInterrupt on research keeps its model origin for a rejected merge and an acknowledged stop$"
           dist-test/tests/executor-adapters.test.js
+          dist-test/tests/subtask-interrupt-feedback.test.js
+      # #833: the held-startup-persistence case runs natively to pin the Codex
+      # early-exit descendant uncertainty on real Windows. The case's own SIGTERM
+      # does signal the live root, and the owned app-server fixture really closes
+      # while durable PID persistence is still held, so the adapter's own
+      # teardown meets an already-exited root: that teardown cannot run
+      # taskkill /T, descendant cleanup is unconfirmed, and the case requires
+      # that the run still settles from the actual observed close with the
+      # retained fail-closed "owned process root exited before taskkill /T;
+      # descendants may remain live" process failure, zero durable onProcessExit
+      # callbacks, the underlying protocol diagnostic intact, and no prompt. The
+      # rest of this file stays in the Linux full suite (its POSIX
+      # signal-semantics cases keep their win32 skips), so exactly this one
+      # anchored title is scheduled on Windows and the file stays out of every
+      # other Windows command.
+      - name: Windows Codex held-persistence early-exit uncertainty (Node 24)
+        timeout-minutes: 3
+        run: >-
+          node --test
+          --test-name-pattern="^observed child close during held startup persistence settles without a missed close or prompt$"
+          dist-test/tests/codex-terminal-cancellation.test.js
       # #833: the daemon-attach resolver admits only POSIX normalized-absolute
       # configuration paths, so the fixture now also spells its real scratch
       # configuration directory drive-less and slash-separated on Windows —
@@ -1548,12 +1705,22 @@ jobs:
       # native spelling. Where the reread/backoff cases chmod a directory 0750
       # on POSIX, Windows proves a real 0666 to 0444 host mode change instead
       # (not an ACL proof) and restores it in finally; the linked profile is
-      # a real junction there. This step selects exactly these seventeen titles
+      # a real junction there. This step selects exactly these eighteen titles
       # declared for this file in .github/windows-test-coverage.json (the
       # literal backticks and apostrophe use regex escapes so PowerShell and
-      # the manifest parser see them intact); the file's other real-spawn,
-      # symlink, and mode-bit cases stay in the Linux full suite, and the
-      # resolver itself remains POSIX-only.
+      # the manifest parser see them intact); the eighteenth is the
+      # real-read/refusal case itself: every resolver-facing HOME/CLAUDE_CONFIG_DIR
+      # handoff in it now uses the proved POSIX spelling, native paths staying
+      # the spelling for every fixture mutation and cleanup, and its real
+      # file-link subcase is the case's last statement behind the shared
+      # file-symlink capability gate — the exact local Windows EPERM creation
+      # refusal is the only skip, so every portable assertion runs before any
+      # capability is consulted, while a genuinely capable Windows host, CI,
+      # and POSIX plant the real link (verified through lstat and exact
+      # realpath) and assert the unchanged config-uninitialized refusal with
+      # zero spawns; the file's other real-spawn, symlink, and mode-bit cases
+      # stay in the Linux full suite, and the resolver itself remains
+      # POSIX-only.
       - name: Windows Claude daemon-attach resolver fixture paths (Node 24)
         run: >-
           node scripts/test-scratch.cjs -- node --test
@@ -1574,6 +1741,7 @@ jobs:
           --test-name-pattern="^#953 startup config backoff is bounded, discard-only, and cancellable$"
           --test-name-pattern="^a configuration removed during the build check is rechecked before the inventory, which never runs$"
           --test-name-pattern="^Windows and other non-POSIX hosts are unsupported-platform and spawn nothing$"
+          --test-name-pattern="^the read runs only against an initialized configuration and refuses one it changed$"
           dist-test/tests/session-host-native-claude-daemon-attach.test.js
       # #833: the Darwin inbox sender's five send/re-proof cases need the
       # host's real POSIX process.getuid, which a Windows host never provides
@@ -1673,6 +1841,29 @@ jobs:
           node --test
           --test-name-pattern="^production bundle refuses transformed/marker external addresses, retaining safe external after-content$"
           dist-test/tests/evidence-fidelity.test.js
+      # #833: the uncorrected stale-pooled-socket case is selected natively.
+      # The discovery GET and draft-creation POST leave a keep-alive pooled
+      # connection, the synchronous block keeps the event loop from processing
+      # the loopback peer's idle close, and the draft-identity PATCH sent
+      # straight from the continuation is written to the stale socket and
+      # fails before the server sees it. The kernel decides the native code:
+      # Linux keeps its exact closed-socket label (UND_ERR_SOCKET) unchanged,
+      # and Windows answers the write with a reset — nine original
+      # reproductions (three each on native Windows Node 22, 24, and 26)
+      # each produced exactly the release diagnostics line
+      # op=update-draft-identity boundary=request transport=TypeError<ECONNRESET,
+      # so the test now pins exactly that line for win32. The peer-close
+      # witness, the zero server-received PATCHes, and the unchanged
+      # connection count are untouched, and no production, deadline, or
+      # other assertion changed. The filter selects exactly the one title
+      # declared for this file in .github/windows-test-coverage.json; the
+      # rest of the file stays in the Linux full suite.
+      - name: Windows stale pooled socket exact reset (Node 24)
+        timeout-minutes: 3
+        run: >-
+          node --test
+          --test-name-pattern="^uncorrected: a peer close during the synchronous block sends the PATCH to a stale socket$"
+          dist-test/tests/release-transport-boundary.test.js
       # #405: PowerShell discovery follows Pi's chain (PATH plus the standard
       # install locations) with one retry when `where` times out, and this
       # job's runner image provides PowerShell 7 — so an absence here is a
@@ -1968,9 +2159,15 @@ jobs:
         # case pins its synthetic worker root with resolve('/worker-worktree')
         # so node:path confinement compares against the same absolute host
         # path natively, while every raw relative, absolute and escaping
-        # target and its refusal assertion stays unchanged. The titles' em
-        # dashes are matched with a single-character class or \u2014 so the
-        # step stays ASCII; a filter that matched nothing would pass silently.
+        # target and its refusal assertion stays unchanged. The symlink/type
+        # conflict and the mixed clean/text-conflict/preserved cases have
+        # their worker replace a tracked file with a real file symlink, so
+        # the real sidecar link text and the preserved-target force-merge
+        # run natively; both gate on the shared file-symlink capability
+        # probe, whose exact local Windows EPERM refusal is the only skip
+        # and which never skips on GitHub Actions. The titles' em dashes
+        # are matched with a single-character class or \u2014 so the step
+        # stays ASCII; a filter that matched nothing would pass silently.
         timeout-minutes: 5
         run: >-
           node --test
@@ -1979,6 +2176,8 @@ jobs:
           --test-name-pattern="^salvage . a live writer still blocks force-merge before any salvage$"
           --test-name-pattern="^salvage \u2014 a salvaged landing survives restart without continuation eligibility$"
           --test-name-pattern="^salvage \u2014 symlink confinement mirrors ordinary candidate normalization$"
+          --test-name-pattern="^salvage \u2014 a symlink/type conflict is preserved with the worker version alongside$"
+          --test-name-pattern="^salvage \u2014 a mixed clean / text-conflict / preserved landing gates until both resolve$"
           dist-test/tests/salvage.test.js
       - name: Scheduled controller starts through the host Node executor (native)
         # The scheduled controller fixture launches its JSONL executors through
@@ -2149,8 +2348,16 @@ jobs:
       # state root, or created workspace directory through an absolute real
       # directory link run natively on win32 with a real NTFS junction (POSIX
       # keeps the directory symlink), so canonical resolution, containment,
-      # and the untouched-root checks are proven on a real Windows host. These
-      # four exact anchored titles are the file's first declared invocation.
+      # and the untouched-root checks are proven on a real Windows host. This
+      # step also selects the initialization-failure substitution case, whose
+      # single real regular-file symlink now gates on the shared capability
+      # probe — a fresh owned probe settled before the case installs its
+      # writeSync mock, so only the exact local Windows EPERM creation refusal
+      # defers a skip while GitHub Actions always runs the genuine link, EIO,
+      # and original-preservation assertions. These five exact anchored titles
+      # and the private-profile native ACL case named at the second profile
+      # step below make six exact anchored titles: this is the file's first
+      # declared invocation.
       - name: Session-host profile directory-link fixtures (native)
         timeout-minutes: 5
         run: >-
@@ -2159,6 +2366,8 @@ jobs:
           --test-name-pattern="^workspace acceptance: tilde expansion, relative paths, and canonical directories$"
           --test-name-pattern="^state roots are resolved through symlinks before anything is created$"
           --test-name-pattern="^resolveWorkspaceDirectory creation keeps the shared tilde, relative, and symlink meanings$"
+          --test-name-pattern="^initialization failure preserves a concurrently substituted config symlink$"
+          --test-name-pattern="^prepare creates a private profile with the byte-exact zero-model default config$"
           dist-test/tests/session-host-profiles.test.js
       # #833: the five profile alias-coverage fixtures run natively in this
       # scratch-wrapped invocation. The hardlink and directory-alias case
@@ -2182,8 +2391,26 @@ jobs:
       # zero-write config — and check the real host writable mode, exact
       # bytes, original failure diagnostics, and lifecycle, claiming no
       # Windows ACL privacy from a mode request. The coverage manifest
-      # declares exactly these eight anchored titles as a second, disjoint
-      # invocation of this file.
+      # declares exactly these nine anchored titles as this file's second
+      # declared invocation: the eight above plus the initialization-failure
+      # substitution case, now gated on the same shared symlink capability
+      # probe. All three of this file's invocations repeat that one gated
+      # title because the coverage contract binds every declared native case
+      # to every filtered invocation of a file. The tenth title is the
+      # private-profile native ACL case: it proves Windows privacy from the
+      # actual security descriptors of the created profile directory and
+      # config — each read from the object itself with its actual owning and
+      # granting SIDs and kind — beneath one fresh created-protected
+      # disposable parent (the production exclusive creator, OICI) inside
+      # the case's own root, never pre-creating the state root or any
+      # profile target and never repairing an object under test, while
+      # separately proving the real creation mode requests (the generated
+      # profiles directory mkdir 0700 and the exclusive wx 0600 config
+      # create bound to the published file by nonzero bigint device and
+      # inode) and the mkdtemp creation of the unique profile directory,
+      # with post-release identity, byte, and descriptor continuity; a mode
+      # request claims no Windows ACL privacy. So all three invocations
+      # repeat both native-case titles.
       - name: Session-host profile alias coverage and config mode requests (native)
         timeout-minutes: 5
         run: >-
@@ -2196,6 +2423,8 @@ jobs:
           --test-name-pattern="^NativeAgentRegistry preserves native config fallback and initializes only an absent default$"
           --test-name-pattern="^initializeProfileDirectory refuses overwrite and preserves unknown files on failure$"
           --test-name-pattern="^initialization write returning zero bytes fails closed without spinning$"
+          --test-name-pattern="^initialization failure preserves a concurrently substituted config symlink$"
+          --test-name-pattern="^prepare creates a private profile with the byte-exact zero-model default config$"
           dist-test/tests/session-host-profiles.test.js
       # #833: the persisted-defaults fixtures failed on native Windows in
       # six real-child cases because the synthetic package root aliased this
@@ -2231,9 +2460,22 @@ jobs:
           dist-test/tests/codex-utf8-stream.test.js
           dist-test/tests/session-host-payload-transport.test.js
       - name: ShellStart liveness through real PowerShell (native)
-        # Keep the liveness and wake pins; add the native log, stdin, whole
-        # process-tree, and raw-byte firehose cases. Match the stdin title's
-        # apostrophe with \x27 for the manifest parser.
+        # One invocation carries all thirteen declared native titles: the
+        # liveness, crash-lane, routine-match, log-slice, and stdin pins; the
+        # mid-write exit with its controlled error, single stdin note, and
+        # refused retry; the flush-timeout case, whose nonreading child
+        # outlives the write budget so ShellSend answers NOT confirmed with no
+        # Wrote claim, and the child's eventual exit lands the late EPIPE as
+        # exactly one stdin note; the three whole-tree cases — ShellStop and
+        # reapAll over a real host-Node grandchild tree, and the parent
+        # watchdog, where a genuine host-Node parent dies through
+        # TerminateProcess and the job-object watchdog then kills the
+        # grandchild, the root shell, and itself inside one shared 15s
+        # window; the raw-byte firehose; and the two coalescing cases, each
+        # timing its full unchanged 3000ms window from the real matched line
+        # read out of the live log, so PowerShell startup consumes none of it.
+        # Match the stdin title's apostrophe with \x27 for the manifest
+        # parser.
         timeout-minutes: 5
         run: >-
           node --test
@@ -2243,9 +2485,13 @@ jobs:
           --test-name-pattern="^reads back a slice of the log on demand$"
           --test-name-pattern="^writes to a running job\x27s stdin$"
           --test-name-pattern="^ShellSend returns a controlled error when the child exits mid-write$"
+          --test-name-pattern="^ShellSend reports delivery unconfirmed when the child outlives the flush timeout$"
           --test-name-pattern="^ShellStop kills the whole process tree, not just the shell$"
           --test-name-pattern="^reapAll leaves nothing running$"
+          --test-name-pattern="^kills the job when its parent disappears without warning$"
           --test-name-pattern="^bounds a no-newline multi-MB firehose in log and wake payloads$"
+          --test-name-pattern="^sends one message when a matched line is immediately followed by exit$"
+          --test-name-pattern="^still delivers a match wake when the job stays alive$"
           dist-test/tests/background-shell-integration.test.js
       - name: Test scratch wrapper junction cleanup and ancestor replacement (native)
         # Only these two cases build real NTFS directory junctions: owned-root
@@ -2367,29 +2613,40 @@ jobs:
           node scripts/test-scratch.cjs -- node --test --test-name-pattern="^wave-worker runs one executor turn and normalizes to candidate$" dist-test/tests/wave-worker.test.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/test-scratch.cjs -- node --test --test-name-pattern="^the durable exclusive publisher stages the complete record before the final release name exists$" --test-name-pattern="^release publication refuses a symlinked final name instead of following or adopting it$" dist-test/tests/session-host-native-resume-worker-release.test.js
-      # #833: the three GitRead cases that assert committed pathnames a
-      # native Windows worktree cannot create: the two inventory cases
-      # with a literal tab in the pathname, and the search case whose
-      # colon-named paths land as NTFS alternate data streams on empty
-      # base files, so neither colon path entered the old fixture's tree.
-      # On win32 the fixtures graft those entries onto the captured
-      # revisions as pure Git objects (ls-tree -z, hash-object -w
-      # --no-filters --stdin, literal-tab or colon mktree -z records,
-      # commit-tree; the listFiles and search cases then move only the
-      # disposable fixture's HEAD with a compare-and-set update-ref).
+      # #833: four GitRead cases run natively on this Windows runner. The
+      # first three assert committed pathnames a native Windows worktree
+      # cannot create: the two inventory cases with a literal tab in the
+      # pathname, and the search case whose colon-named paths land as NTFS
+      # alternate data streams on empty base files, so neither colon path
+      # entered the old fixture's tree. On win32 the fixtures graft those
+      # entries onto the captured revisions as pure Git objects (ls-tree -z,
+      # hash-object -w --no-filters --stdin, literal-tab or colon mktree -z
+      # records, commit-tree; the listFiles and search cases then move only
+      # the disposable fixture's HEAD with a compare-and-set update-ref).
       # Nothing is materialized and every byte-exact path, size, status,
       # numstat, rename, literal/regex, digit-colon, case-insensitive,
-      # and path-filter assertion is unchanged. Only these three titles
-      # are scheduled, exactly as declared for this file in
-      # .github/windows-test-coverage.json; the rest of the file stays in
+      # and path-filter assertion is unchanged. The fourth is the huge-file
+      # paging case: its page and byte-cap overflows kill the Git children,
+      # and the runner settles on the kill rather than the child's close, so
+      # on win32 only a pass-through child_process.spawn observation records
+      # the fixture's real Git children (command and resolved cwd, Git's
+      # slash spelling included) with a close listener attached at spawn,
+      # forwards every spawn unchanged, and the teardown awaits a positive
+      # close for each under the existing child-settlement deadline before
+      # the unchanged removal, preserving the root when uncertain. POSIX
+      # never installs the observation and keeps the untouched code path, and
+      # every cap and paging assertion is unchanged on every platform. Only
+      # these four titles are scheduled, exactly as declared for this file
+      # in .github/windows-test-coverage.json; the rest of the file stays in
       # the Linux full suite.
-      - name: Windows GitRead tabbed and colon pathname fixtures (Node 24)
+      - name: Windows GitRead pathname fixtures and huge-file teardown (Node 24)
         timeout-minutes: 5
         run: >-
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^diff inventories all affected files with statuses and stats$"
           --test-name-pattern="^listFiles inventories the tree at a revision with sizes$"
           --test-name-pattern="^search finds historical tracked content with literal and regex modes$"
+          --test-name-pattern="^huge files are bounded: readFile cap and patch byte cap$"
           dist-test/tests/git-read.test.js
       # #833: three batched line-ending probe cases run natively on this
       # Windows runner. The never-written case proves the batch's read-only
@@ -2405,10 +2662,16 @@ jobs:
       # settles a real delayed host Node child — which forwards to real Git
       # after its sleep on inherited stdio — before any scratch init. The
       # POSIX PATH shim, both cases' timings, argv, ordering, and every
-      # assertion are unchanged. The deeply nested chunking case is not
-      # scheduled here: it now reaches Git, where Git for Windows warns
-      # Filename too long on its 100-level fixture, a separately deferred
-      # issue. The metacharacter case runs natively too: the portable space,
+      # assertion are unchanged. The deeply nested chunking case runs
+      # natively too: Git for Windows' `git add -A` silently omits its
+      # 100-level fixture path, so on win32 the single-path arm first proves
+      # that real worktree file's exact bytes through the native index —
+      # hash-object -w --stdin of the bytes read from disk, update-index
+      # --add --cacheinfo, then an exact ls-files -s -z stage-0 mode/oid/path
+      # entry — and the worktree copy stays; no longpaths or other setting is
+      # touched, and both shapes keep all depths, widths, and every original
+      # conversion and chunking assertion. The metacharacter case runs
+      # natively too: the portable space,
       # brace, caret, hash, unicode, and bracket names are all legal on NTFS,
       # so its byte and OID comparisons against real Git now also run on
       # Windows. NTFS can hold neither `*` nor `?`, so the Windows glob arm
@@ -2427,6 +2690,7 @@ jobs:
           --test-name-pattern="^incomplete index and attribute evidence declines in every direction that needs it$"
           --test-name-pattern="^an unreadable rule file outside the installed rule\x27s subtree stays out of it$"
           --test-name-pattern="^spaces, glob metacharacters, and unicode are ordinary path characters$"
+          --test-name-pattern="^deeply nested paths are chunked by their expanded argument cost$"
           dist-test/tests/landing-eol-batch.test.js
       # #833: the worktree registration fixture compares the exact path fields
       # real Git for Windows records in the repository's shared worktree
@@ -2481,7 +2745,7 @@ jobs:
         # fixture keeps exclusive creation, pinned receipts, the recorded
         # link text, and identity-checked disposal, so the refusal of a
         # symlinked service directory before any mutation is proven natively.
-        # The three publication cases run the real Windows artifact policy
+        # The publication cases run the real Windows artifact policy
         # through the fixture's narrow proof seam: the scratch root is created
         # privately so the service and preparation directories inherit a
         # proven private DACL, the exclusively created empty preparation leaf
@@ -2489,9 +2753,12 @@ jobs:
         # first byte, both pre-commit checks re-prove that identity, and the
         # committed leaf is proven from its own security descriptor while the
         # preparation and final names still link it, then again as the single
-        # retained leaf after preparation removal. POSIX keeps every 0600
-        # mode witness unchanged. The file's real native PTY family stays in
-        # the macOS job and its POSIX-only FIFO leg in the Linux full suite.
+        # retained leaf after preparation removal. The pre-commit revalidation
+        # case loosens only its own disposable preparation leaf, with one inert
+        # NULL SID ACE, and requires the policy's exact unsafe-permissions
+        # refusal. POSIX keeps every 0600 mode witness unchanged. The file's
+        # real native PTY family stays in the macOS job and its POSIX-only FIFO
+        # leg in the Linux full suite.
         timeout-minutes: 3
         run: >-
           node scripts/test-scratch.cjs -- node --test
@@ -2501,6 +2768,7 @@ jobs:
           --test-name-pattern="^a throwing preparation seam removes only its own preparation and preserves its own error$"
           --test-name-pattern="^publication refuses existing targets, keeps evidence intact, and only ever removes its own preparation$"
           --test-name-pattern="^readiness leaf inspection fails closed on missing leaves, symlinks, growth, and malformed records$"
+          --test-name-pattern="^pre-commit preparation revalidation refuses publication without exposing any final record$"
           dist-test/tests/session-host-native-background-counts.test.js
       - name: Review side-effect framing with a native temp-like path (native)
         # The side-effect framing case records a Bash redirect to a temp-like
@@ -2517,6 +2785,17 @@ jobs:
           node --test
           --test-name-pattern="^runReview frames temp-like outside files as captured side effects, not submitted changes$"
           dist-test/tests/review.test.js
+      - name: Queued task admission policy with three real landings (native)
+        # Issue #833: the real executor script runs through the host Node
+        # executable on Windows. One worker lands two Start tasks and one
+        # added task in turn, and all three must land with the evidence
+        # policy each captured at admission. Only the final settlement wait
+        # is longer on Windows; POSIX launch and timing are unchanged.
+        timeout-minutes: 3
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^queued Start tasks retain admission policy while Add captures its own current policy$"
+          dist-test/tests/review-evidence-admission.test.js
       - name: Git capture stage cleanup with the native checkpoint tree (native)
         # All three capture-stage cases run natively. The injected owned
         # scratch cleanup fault now matches the arm directory under the
@@ -2885,6 +3164,15 @@ jobs:
           --test-name-pattern="^selective advancement replaces only selected paths and keeps unrelated changes reviewable$"
           --test-name-pattern="^selective descriptor loads exact selected binary and symlink state after HEAD movement and GC$"
           dist-test/tests/git-checkpoint.test.js
+      # #833: the full persistent launcher native selection plus the two
+      # symlink refusal cases, on this Node 24 floor. Every
+      # ci.yml#windows-launcher title runs here too, including the
+      # permissive-umask first launch, which executes the genuine Node helper
+      # with a child-scoped --require preload pinning the helper child's
+      # observed file creation mask to 0 (the win32 default observed value;
+      # never Git Bash, and these modes are never claimed as Windows ACL
+      # privacy). The anchored filters match this file's second declared
+      # invocation in .github/windows-test-coverage.json.
       - name: Windows persistent launcher symlink refusals (Node 24)
         run: >-
           node scripts/test-scratch.cjs -- node --test
@@ -2910,6 +3198,7 @@ jobs:
           --test-name-pattern="^first-launch default config stays usable for settings persistence$"
           --test-name-pattern="^persistent launcher fails closed when the agent directory is not writable$"
           --test-name-pattern="^persistent launcher fails closed over an existing invalid path at the default location$"
+          --test-name-pattern="^first launch creates private paths even under a permissive umask$"
           --test-name-pattern="^config initialization preserves directories created by another process$"
           --test-name-pattern="^a directory at a shipped-skill destination fails closed before pi starts$"
           --test-name-pattern="^persistent launcher fails closed over an invalid default config even when the fallback is valid$"
@@ -2963,10 +3252,21 @@ jobs:
           --test-name-pattern="^the agent-directory file needs no home; a relative home never selects a cwd file$"
           --test-name-pattern="^uses the owner\x27s effective home for the compatibility file without a home variable$"
           dist-test/tests/session-host-persisted-review-gate-snapshot.test.js
+      # #833: the file-symlink profile cases that gate on the shared symlink
+      # capability probe. Besides the unusable-entries case, this step selects
+      # the initialization-failure substitution case, whose real regular-file
+      # symlink is probed on a fresh owned tree before its writeSync mock: an
+      # unprivileged local Windows account defers only that skip, and a
+      # GitHub Actions run that lost the capability fails its real operations.
+      # It also repeats the private-profile native ACL case, because the
+      # coverage contract binds every declared native case to every filtered
+      # invocation of this file.
       - name: Windows session-host profile unusable config symlinks (Node 24)
         run: >-
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^present-but-unusable optional config entries fail closed; truly absent stays fine$"
+          --test-name-pattern="^initialization failure preserves a concurrently substituted config symlink$"
+          --test-name-pattern="^prepare creates a private profile with the byte-exact zero-model default config$"
           dist-test/tests/session-host-profiles.test.js
       - name: Windows session-host review settings catalog symlink refusal (Node 24)
         run: >-
@@ -2978,11 +3278,12 @@ jobs:
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^an absent, empty, malformed, oversized, linked, or stale request is never treated as a release$"
           dist-test/tests/session-host-saved-main-parent-control.test.js
-      - name: Windows wave-landing recovery symlink cases (Node 24)
+      - name: Windows wave-landing recovery cases (Node 24)
         run: >-
           node scripts/test-scratch.cjs -- node --test
           --test-name-pattern="^wave-landing recovery \u2014 death after replacement install recovers all cases$"
           --test-name-pattern="^wave-landing recovery \u2014 symlink recovery$"
+          --test-name-pattern="^wave-landing recovery \u2014 executable file recovery preserves mode$"
           dist-test/tests/wave-landing-recovery.test.js
       - name: Windows wave-landing symlink cases (Node 24)
         run: >-
@@ -3003,6 +3304,34 @@ jobs:
           --test-name-pattern="^capture \u2014 symlink mode and target are preserved$"
           --test-name-pattern="^capture \u2014 safe in-root relative symlinks continue to work$"
           dist-test/tests/wave-repository.test.js
+      # #833: the in-place continuation fixtures drive the real wave,
+      # operation, and controller paths with a run-as-binary executor
+      # launched through the host Node executable, whose first turn leaves an
+      # escaping `/etc/hosts` symlink that the product's own `git add .` and
+      # staged-symlink validation must refuse. On an unprivileged Windows
+      # host turn 1 first pins the disposable wave repository's repo-local
+      # `core.symlinks=false` (`git config --local` in the throwaway
+      # worktree, never a global or system setting), then stages the same
+      # mode 120000 blob natively (`git hash-object -w --stdin` of the
+      # literal target, `git update-index --add --cacheinfo`, and a plain
+      # `checkout-index` writing Git's regular-file representation), so the
+      # later production `git add .` reads the same effective setting; the
+      # case asserts the repo-local pin, the physical plain
+      # file bytes plus the mode 120000 stage-0 entry and exact staged blob
+      # after the real staging failure — so the genuine refusal, repeated
+      # explicit attempts, reviewed landing, and admitted-continuation
+      # restore run natively instead of being simulated. Exactly these three
+      # titles are declared for this file in
+      # .github/windows-test-coverage.json; the rest of the file stays in the
+      # Linux full suite. The scratch wrapper owns the run's temporary roots.
+      - name: Windows in-place continuation staged Git symlink (Node 24)
+        timeout-minutes: 5
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^in-place continuation reuses exactly the retained folder after staging failure, repeats, and lands a verified candidate while the default stays strict$"
+          --test-name-pattern="^an in-place candidate is checkpointed and passes through the ordinary review gate before landing$"
+          --test-name-pattern="^restore re-verifies an admitted-but-undispatched in-place continuation and resumes it without substituting a strict auto-resume$"
+          dist-test/tests/in-place-continuation.test.js
   windows-session-host:
     # Read-only caller of the native Windows session-host alpha matrix, so the
     # nine real verification legs (three Verify floors, the full suite, the two

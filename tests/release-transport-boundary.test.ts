@@ -34,10 +34,12 @@ const STALE_SOCKET_FAILURE = "release diagnostics: op=update-draft-identity boun
 // A request written to a pooled socket the peer already closed fails before the
 // server sees it on every platform, but the kernel decides the native code:
 // Linux delivers the peer's FIN and undici reports the closed socket
-// (UND_ERR_SOCKET), while macOS answers the write with a reset (ECONNRESET).
+// (UND_ERR_SOCKET), while macOS answers the write with a reset (ECONNRESET),
+// as does native Windows — nine original reproductions (three each on native
+// Windows Node 22, 24, and 26) each produced exactly the reset label below.
 // Each platform is held to its own exact label. The release publisher runs on
 // Linux.
-const STALE_POOLED_SOCKET_FAILURE = process.platform === "darwin"
+const STALE_POOLED_SOCKET_FAILURE = process.platform === "darwin" || process.platform === "win32"
   ? "release diagnostics: op=update-draft-identity boundary=request transport=TypeError<ECONNRESET"
   : STALE_SOCKET_FAILURE;
 

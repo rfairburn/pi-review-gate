@@ -1,11 +1,17 @@
 /** #179: explicit same-worktree (in-place) continuation after a checkpoint
  *  staging failure. Every scenario drives the real wave, operation, and
  *  controller paths with a synthetic run-as-binary executor whose first turn
- *  leaves an absolute symlink that candidate staging rejects. */
+ *  leaves an absolute symlink that candidate staging rejects: a real symlink
+ *  on POSIX, and on Windows the same mode 120000 blob staged natively after
+ *  the executor pins the disposable wave repository's repo-local
+ *  core.symlinks=false — the effective setting the later production
+ *  `git add .` reads — and checked out as Git's regular-file
+ *  representation, so the identical production refusal, retries, and
+ *  landing run on both platforms. */
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { tmpdir } from "node:os";
@@ -21,7 +27,7 @@ import { transitionTaskState } from "../src/execution/task-state";
 import { executeWave } from "../src/execution/wave-controller";
 import { readWaveCaptureRecord } from "../src/execution/wave-repository";
 import { createState } from "../src/state";
-import { controllerInternals, initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
+import { controllerInternals, initExecutorFixtureRepo, waitFor } from "./helpers/background-controller-fixtures";
 
 const execFileAsync = promisify(execFile);
 
@@ -40,9 +46,19 @@ interface TurnLog {
 
 /** Turn 1 writes tracked/untracked work plus an absolute symlink that
  *  candidate staging rejects (after `git add .` already staged the index).
- *  While the symlink exists, later turns append a marker and remove it only
- *  when the instruction says REMOVE_ESCAPE; once it is gone, turns (including
- *  post-review confirmation turns) change nothing. */
+ *  On unprivileged Windows hosts, where symlink creation fails EPERM, the
+ *  executor first pins the disposable wave repository's repo-local
+ *  `core.symlinks=false` (`git config --local` in the worktree — no global
+ *  or system setting), then stages the same `/etc/hosts` symlink natively as
+ *  a real mode 120000 entry (`git hash-object -w --stdin` of the literal
+ *  target with no newline, `git update-index --add --cacheinfo`, and a plain
+ *  `checkout-index` that materializes Git's regular-file representation of
+ *  that exact blob). Because the pin is the repository's own configuration,
+ *  the product's own later `git add .` reads the same effective setting,
+ *  preserves the genuine staged symlink, and the same production refusal
+ *  fires. While the escape exists, later turns append a marker and
+ *  remove it only when the instruction says REMOVE_ESCAPE; once it is gone,
+ *  turns (including post-review confirmation turns) change nothing. */
 async function writeExecutor(dir: string, log: string): Promise<string> {
   const executor = join(dir, "in-place-executor.cjs");
   await writeFile(executor, [
@@ -60,7 +76,13 @@ async function writeExecutor(dir: string, log: string): Promise<string> {
     "indexDisclosure:prompt.includes('may have staged changes in the Git index'),",
     "taskText:prompt.includes('INPLACE_TASK_SENTINEL')};",
     `fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(entry)+'\\n');`,
-    "if(turn===1){fs.writeFileSync('task.txt','task work\\n');fs.appendFileSync('base.txt','edited\\n');fs.symlinkSync('/etc/hosts','escape');}",
+    "if(turn===1){fs.writeFileSync('task.txt','task work\\n');fs.appendFileSync('base.txt','edited\\n');",
+    "if(process.platform==='win32'){",
+    "cp.execFileSync('git',['config','--local','core.symlinks','false'],{cwd});",
+    "const oid=cp.execFileSync('git',['hash-object','-w','--stdin'],{cwd,input:'/etc/hosts',encoding:'utf8'}).trim();",
+    "cp.execFileSync('git',['update-index','--add','--cacheinfo','120000,'+oid+',escape'],{cwd});",
+    "cp.execFileSync('git',['checkout-index','--','escape'],{cwd});",
+    "}else{fs.symlinkSync('/etc/hosts','escape');}}",
     "else{let escape=false;try{fs.lstatSync('escape');escape=true;}catch{}",
     "if(escape){if(prompt.includes('REMOVE_ESCAPE'))fs.rmSync('escape',{force:true});fs.appendFileSync('task.txt',`turn ${turn}\\n`);}}",
     "console.log(JSON.stringify({type:'session',sessionId:'in-place-session'}));",
@@ -78,8 +100,8 @@ function executorConfig(executor: string, enabled: boolean, reviewerLog?: string
     externalAgents: {
       "in-place": {
         adapter: "run-as-binary",
-        command: executor,
-        execution: { protocol: "pi-review-executor-jsonl-v1", timeoutMs: 30000 },
+        command: process.execPath,
+        execution: { protocol: "pi-review-executor-jsonl-v1", timeoutMs: 30000, args: [executor] },
       },
       ...(reviewerLog ? {
         "recording-reviewer": {
@@ -128,7 +150,9 @@ async function folderState(worktree: string): Promise<string> {
 async function setupRoots(unique: string): Promise<{ root: string; tools: string; log: string; executor: string; cleanup: () => Promise<void> }> {
   const root = await realpath(await mkdtemp(join(tmpdir(), `pi-in-place-${unique}-`)));
   const tools = await realpath(await mkdtemp(join(tmpdir(), `pi-in-place-tools-${unique}-`)));
-  await initGitRepo(root);
+  // The landed task.txt/base.txt bytes are asserted exactly, so the
+  // synthetic repository pins its own end-of-line behavior.
+  await initExecutorFixtureRepo(root);
   const log = join(tools, "turns.jsonl");
   const executor = await writeExecutor(tools, log);
   return {
@@ -174,6 +198,28 @@ test("in-place continuation reuses exactly the retained folder after staging fai
     // The failed `git add .` already staged the executor's work.
     const stagedAfterFailure = (await git(worktree, "diff", "--cached", "--name-only")).split("\n").filter(Boolean).sort();
     assert.deepEqual(stagedAfterFailure, ["base.txt", "escape", "task.txt"]);
+    // The escape is a genuine staged Git symlink after the product's real
+    // `git add .`: mode 120000 at stage 0, with the exact absolute target in
+    // its blob, and a physical working file whose representation matches the
+    // platform (Git's regular-file form under the pinned repo-local
+    // core.symlinks=false on Windows, a real symlink on POSIX).
+    const stagedEntry = await git(worktree, "ls-files", "--stage", "--", "escape");
+    const stagedOid = /^120000 ([0-9a-f]{40}) 0\tescape$/.exec(stagedEntry)?.[1];
+    assert.ok(stagedOid, `escape must stay a mode 120000 stage-0 entry, got ${JSON.stringify(stagedEntry)}`);
+    assert.equal(await git(worktree, "cat-file", "-p", stagedOid), "/etc/hosts");
+    const physical = await lstat(join(worktree, "escape"));
+    if (process.platform === "win32") {
+      assert.equal(
+        await git(worktree, "config", "--local", "--get", "core.symlinks"),
+        "false",
+        "the fixture pinned the wave repository's effective core.symlinks",
+      );
+      assert.ok(physical.isFile() && !physical.isSymbolicLink(), "the working escape is a plain file on Windows");
+      assert.equal(await readFile(join(worktree, "escape"), "utf8"), "/etc/hosts");
+    } else {
+      assert.ok(physical.isSymbolicLink(), "the working escape stays a real symlink on POSIX");
+      assert.equal(await readlink(join(worktree, "escape")), "/etc/hosts");
+    }
     const before = await folderState(worktree);
 
     // Strict default: refused, nothing ran, nothing mutated, no instruction.

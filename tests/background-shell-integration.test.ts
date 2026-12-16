@@ -5,7 +5,7 @@
  */
 import { afterEach, describe, it } from "node:test";
 import { expect } from "./helpers/expect";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtemp, open, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +16,8 @@ import {
   MAX_WAKE_PAYLOAD_CHARS,
   TRUNCATION_MARKER,
 } from "../src/background-shell/jobs";
+import { spawnBackgroundJob, type SpawnedBackgroundJob } from "../src/background-shell/shell";
+import { readOwnershipRecord } from "../src/background-shell/ownership";
 import { BackgroundProcessReadiness } from "../src/background-process-readiness";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
 
@@ -615,10 +617,157 @@ describe("bg-shell against real processes", () => {
 });
 
 describe("the parent watchdog", () => {
+  /** Windows branch of the parent-watchdog case: the same guarantee through
+   *  the real production Windows spawn point — spawnBackgroundJob's job-object
+   *  watchdog with creation-time parent identity — instead of the POSIX
+   *  process-group watchdog, because /bin/bash does not exist there and
+   *  Windows has no process groups. Nothing is simulated: the parent is a
+   *  real process hard-killed through its disposable ChildProcess (Node
+   *  turns SIGKILL into TerminateProcess) only after the job proves a live
+   *  descendant it OWNS — the watchdog's own production record — the tree
+   *  dies only because the watchdog's real parent-death path terminates the
+   *  job object inside the POSIX case's own single 15s window, and the
+   *  teardown is evidence-safe: exactly the two record files this job's
+   *  token names are removed only once this invocation's watchdog is
+   *  positively proven gone, an uncertain teardown preserves them as
+   *  evidence and reports failure, and nothing is ever swept by pid. */
+  async function runWindowsParentDisappearance(): Promise<void> {
+    // A stand-in "pi-review-gate" that does nothing but stay alive — the same
+    // disposable host-Node parent the native host-death fixtures use.
+    const parent = spawn(process.execPath, ["-e", "setTimeout(()=>{},120_000)"], { stdio: "ignore" });
+    const parentPid = parent.pid;
+    if (!parentPid) throw new Error("test parent did not start");
+    let job: SpawnedBackgroundJob | undefined;
+    let watchdogPid = 0;
+    // True once the in-body work fails: the teardown then reports preserved
+    // evidence alongside the primary failure instead of replacing its
+    // diagnostic with a finally-thrown error.
+    let bodyFailed = false;
+    try {
+      // The same real tree the ShellStop/reapAll cases use (a host-Node
+      // grandchild with a 300000ms timer behind Wait-Process), polled at 1s
+      // exactly like the POSIX case so the watchdog's parent-death path lands
+      // inside the original deadline.
+      const spawned = spawnBackgroundJob(windowsTreeCommand(), parentPid, 1);
+      job = spawned;
+      const { proc, ownership } = spawned;
+      if (!ownership) throw new Error("spawnBackgroundJob returned no ownership identity on win32");
+      let out = "";
+      proc.stdout!.on("data", (d) => { out += d.toString(); });
+      proc.stderr!.on("data", () => { /* drained; wrapper diagnostics decide nothing here */ });
+      expect(await until(() => /GRANDCHILD=\d+/.test(out))).toBe(true);
+      const grandchild = Number(out.match(/GRANDCHILD=(\d+)/)![1]);
+      expect(pidAlive(grandchild)).toBe(true);
+
+      // "Owned", read through the production record parser: a live `running`
+      // claim naming the watchdog that alone holds the job object. This is
+      // what makes the descendant below killable after the root is gone.
+      // Poll, never read once: the ordinary-route watchdog refreshes the
+      // record every second with a non-atomic Set-Content, so a single read
+      // can land mid-rewrite and misread a healthy owner as absent.
+      let record = readOwnershipRecord(ownership.markerPath);
+      expect(await until(() => {
+        record = readOwnershipRecord(ownership.markerPath);
+        return record?.state === "running";
+      }), "watchdog record once the command is running").toBe(true);
+      if (record === undefined) throw new Error("the watchdog never recorded ownership");
+      watchdogPid = record.pid;
+      expect(pidAlive(watchdogPid)).toBe(true);
+
+      // Hard-kill the parent through the disposable ChildProcess we hold —
+      // on Windows that is TerminateProcess: no handler runs, nothing gets
+      // a chance to clean up — and prove the kill landed before the shutdown
+      // window starts, so the tree death below can only be the watchdog's.
+      expect(parent.kill("SIGKILL"), "parent kill signal delivered").toBe(true);
+      expect(await until(() => parent.exitCode !== null || parent.signalCode !== null), "test parent exited after the kill").toBe(true);
+
+      // The watchdog finds the parent gone (pid AND creation-time identity)
+      // on its next 1s poll and TerminateJobObjects the whole tree on its
+      // own — all three deaths inside ONE shared 15s window, the POSIX
+      // assertion's own, not each with its own fresh 15s allowance.
+      await until(() => !pidAlive(grandchild)
+        && (proc.exitCode !== null || proc.signalCode !== null)
+        && !pidAlive(watchdogPid), 15_000);
+      // The three genuine assertions, each naming its subject if the window
+      // ran out: the grandchild; the root shell — a job member too, so its
+      // exit proves the job object shut the tree down rather than Wait-
+      // Process merely noticing a manually-killed child; and the watchdog,
+      // which must release itself right after terminating the job, or a
+      // survivor holding the only job handle breaks the contract.
+      expect(!pidAlive(grandchild), "grandchild died with the job object").toBe(true);
+      expect(proc.exitCode !== null || proc.signalCode !== null, "root shell exited with the job object").toBe(true);
+      expect(!pidAlive(watchdogPid), "watchdog released itself after terminating the job").toBe(true);
+    } catch (err) {
+      bodyFailed = true;
+      throw err;
+    } finally {
+      try { parent.kill("SIGKILL"); } catch { /* already gone */ }
+      // Bounded wait, on the failure paths too: a case that aborted before
+      // the in-body hard kill has only now made the parent go away, and the
+      // watchdog notices that on its next 1s poll and releases itself right
+      // after terminating the job. Give it the same bounded window before
+      // the teardown decides — the watchdog is still never killed by pid.
+      // When the case failed before the in-body record read, recover a
+      // positive watchdog PID from this job's own record by bounded polling
+      // — a single read can land mid-rewrite of the non-atomic Set-Content
+      // and misread a healthy watchdog's record as absent — so even that
+      // path gets the death wait.
+      if (watchdogPid === 0 && job?.ownership) {
+        const { markerPath } = job.ownership;
+        await until(() => {
+          const pending = readOwnershipRecord(markerPath);
+          if (pending === undefined || pending.pid <= 0) return false;
+          watchdogPid = pending.pid;
+          return true;
+        });
+      }
+      // Deletion of this invocation's two token-named files needs positive
+      // proof no watchdog can rewrite or reclaim them: a positive PID this
+      // case recovered from the job's own record, then OBSERVED dead. An
+      // absent or mid-rewrite (unparseable) record is ABSENT evidence, and
+      // the wrapper's `0 failed` record names no watchdog while an ordinary-
+      // route watchdog may still be alive and rewrite `running` — so both
+      // are uncertain, preserve the evidence the product reads, and report
+      // failure; a still-live named PID likewise keeps its files. No pid
+      // sweep follows.
+      const watchdogClear = watchdogPid > 0
+        && await until(() => !pidAlive(watchdogPid), 15_000);
+      if (job) {
+        try { job.proc.kill("SIGKILL"); } catch { /* already gone */ }
+        const ownership = job.ownership;
+        if (ownership) {
+          if (!watchdogClear) {
+            const problem = `cleanup: preserved ${ownership.markerPath} and ${ownership.stopPath} — ` + (watchdogPid > 0
+              ? `watchdog ${watchdogPid} was still alive after the bounded wait`
+              : "no positive watchdog PID was established — the record was absent/unparseable, or `0 failed`, which names no watchdog and is preserved as uncertain evidence");
+            // With an in-body failure that error stays primary; without one,
+            // this unprovable teardown is itself the failure to report.
+            if (bodyFailed) console.error(`test cleanup: ${problem}`);
+            else throw new Error(problem);
+          } else {
+            for (const file of [ownership.markerPath, ownership.stopPath]) {
+              try { await unlink(file); } catch (err) {
+                // Already-gone is the expected end state; any other error is
+                // a real cleanup failure and must not be hidden.
+                if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // The backstop for SIGKILL, which no signal handler can catch. A job must die
   // when pi-review-gate dies by ANY means, or a training run keeps 8GB of VRAM.
   // Simulated with a throwaway parent so the test can SIGKILL it safely.
   it("kills the job when its parent disappears without warning", async () => {
+    if (process.platform === "win32") {
+      // Same guarantee, genuine Windows mechanism: the job-object watchdog
+      // spawnBackgroundJob wires, not a /bin/bash process group.
+      await runWindowsParentDisappearance();
+      return;
+    }
     const { wrapWithParentWatchdog } = await import("../src/background-shell/jobs");
 
     // A stand-in "pi-review-gate" that does nothing but stay alive.
@@ -652,11 +801,19 @@ describe("wake coalescing", () => {
   // which is the exact waste this feature exists to remove.
   it("sends one message when a matched line is immediately followed by exit", async () => {
     const { sent, call } = wire();
-    await call("ShellStart", {
+    const id = textOf(await call("ShellStart", {
       command: "echo 'Traceback (most recent call last)'; exit 1",
       label: "crasher",
       wake_on: { match: ["Traceback"] },
-    });
+    })).match(/as (job\d+)/)![1];
+    if (process.platform === "win32") {
+      // The 3000ms notification window measures from the real matched line,
+      // not process spawn: read the line out of the live log first so
+      // PowerShell startup consumes none of it, then observe the full window.
+      expect(await until(async () =>
+        textOf(await call("ShellLog", { id })).includes("Traceback (most recent call last)"),
+      )).toBe(true);
+    }
     await new Promise((r) => setTimeout(r, 3000));
     expect(sent.length).toBe(1);
     expect(sent[0].content).toContain("exited 1"); // the exit wake, not the match
@@ -666,11 +823,19 @@ describe("wake coalescing", () => {
   // But a match on a job that keeps running must still arrive.
   it("still delivers a match wake when the job stays alive", async () => {
     const { sent, call } = wire();
-    await call("ShellStart", {
+    const id = textOf(await call("ShellStart", {
       command: "echo 'Traceback here'; sleep 5",
       label: "survivor",
       wake_on: { match: ["Traceback"] },
-    });
+    })).match(/as (job\d+)/)![1];
+    if (process.platform === "win32") {
+      // As above: the window starts at the real output, so the full 3s from
+      // the match — longer than the 1.5s exit-coalesce hold — stays intact
+      // for the still-running wake.
+      expect(await until(async () =>
+        textOf(await call("ShellLog", { id })).includes("Traceback here"),
+      )).toBe(true);
+    }
     await new Promise((r) => setTimeout(r, 3000));
     expect(sent.length).toBe(1);
     expect(sent[0].content).toContain("matched");

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { appendFileSync, chmodSync, lstatSync, realpathSync, renameSync, rmSync, utimesSync } from "node:fs";
 import {
-  appendFile, chmod, chown, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, rename, rm, symlink, writeFile,
+  appendFile, chmod, chown, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile,
 } from "node:fs/promises";
 import { release } from "node:os";
 import { join, posix, resolve } from "node:path";
@@ -34,6 +34,7 @@ import {
   type NativeClaudeObjectState,
 } from "../src/session-host/native-claude-daemon-attach";
 import { plantDirectoryLink } from "./helpers/directory-link";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 import { preserveRequested, retainedFixtureBase } from "./helpers/scratch-fixture-base";
 
 /**
@@ -525,36 +526,31 @@ test("an unattributed row reaches neither absence nor an attach invocation throu
   assert.equal(buildNativeClaudeAttachInvocation(outcome).status, "refused");
 });
 
-test("the read runs only against an initialized configuration and refuses one it changed", async () => {
+test("the read runs only against an initialized configuration and refuses one it changed", async (t) => {
   const uninitialized = { outcome: "unavailable", reason: "config-uninitialized" };
   for (const [name, content] of [["cfg-missing", null], ["cfg-empty", ""]] as const) {
     const dir = await freshConfig(name, content);
     const runs: RecordedRun[] = [];
     assert.deepEqual(await resolveNativeClaudeDaemonAttach(request({
-      env: { CLAUDE_CONFIG_DIR: dir }, runner: syntheticRunner(completed("[]"), runs),
+      env: { CLAUDE_CONFIG_DIR: posixResolverSpelling(dir) }, runner: syntheticRunner(completed("[]"), runs),
     })), uninitialized, name);
     assert.equal(runs.length, 0, "nothing is spawned against an uninitialized configuration");
   }
-  const linked = await freshConfig("cfg-linked", null);
-  await symlink(join(configDir, ".claude.json"), join(linked, ".claude.json"));
-  assert.deepEqual(await resolveNativeClaudeDaemonAttach(request({
-    env: { CLAUDE_CONFIG_DIR: linked }, runner: syntheticRunner(completed("[]")),
-  })), uninitialized);
 
   // Without CLAUDE_CONFIG_DIR the selected file is $HOME/.claude.json.
   const home = await freshConfig("home-initialized");
   assert.deepEqual(await resolveNativeClaudeDaemonAttach(request({
-    env: { HOME: home }, runner: syntheticRunner(completed("[]")),
+    env: { HOME: posixResolverSpelling(home) }, runner: syntheticRunner(completed("[]")),
   })), { outcome: "no-matching-live-job", reason: "no-entry" });
   const bareHome = await freshConfig("home-bare", null);
   assert.deepEqual(await resolveNativeClaudeDaemonAttach(request({
-    env: { HOME: bareHome }, runner: syntheticRunner(completed("[]")),
+    env: { HOME: posixResolverSpelling(bareHome) }, runner: syntheticRunner(completed("[]")),
   })), uninitialized);
 
   const mutated = { outcome: "unavailable", reason: "config-mutated" };
   const rewritten = await freshConfig("cfg-rewritten");
   assert.deepEqual(await resolveNativeClaudeDaemonAttach(request({
-    env: { CLAUDE_CONFIG_DIR: rewritten },
+    env: { CLAUDE_CONFIG_DIR: posixResolverSpelling(rewritten) },
     runner: syntheticRunner(completed(inventory(liveJob())), [], undefined, () => appendFile(join(rewritten, ".claude.json"), " ")),
   })), mutated);
   // Directory metadata is no change, but ownership is: a group-only change hands a
@@ -564,7 +560,7 @@ test("the read runs only against an initialized configuration and refuses one it
   await mkdir(backups);
   const runs: RecordedRun[] = [];
   const read = (change: () => Promise<void>) => resolveNativeClaudeDaemonAttach(request({
-    env: { CLAUDE_CONFIG_DIR: churned },
+    env: { CLAUDE_CONFIG_DIR: posixResolverSpelling(churned) },
     runner: syntheticRunner(completed(inventory(liveJob())), runs, undefined, change),
   }));
   const churnedAnswer = await read(() => churn([backups]));
@@ -577,15 +573,35 @@ test("the read runs only against an initialized configuration and refuses one it
   }
   const profileAppeared = await freshConfig("home-profile-appeared");
   assert.deepEqual(await resolveNativeClaudeDaemonAttach(request({
-    env: { HOME: profileAppeared },
+    env: { HOME: posixResolverSpelling(profileAppeared) },
     runner: syntheticRunner(completed("[]"), [], undefined, () => mkdir(join(profileAppeared, ".claude"))),
   })), mutated);
   const fileBackups = await freshConfig("cfg-backups-is-a-file");
   await writeFile(join(fileBackups, "backups"), "a\n");
   assert.deepEqual(await resolveNativeClaudeDaemonAttach(request({
-    env: { CLAUDE_CONFIG_DIR: fileBackups },
+    env: { CLAUDE_CONFIG_DIR: posixResolverSpelling(fileBackups) },
     runner: syntheticRunner(completed(inventory(liveJob())), [], undefined, () => appendFile(join(fileBackups, "backups"), "b\n")),
   })), mutated);
+
+  // The real file-link subcase is last, after every portable assertion above,
+  // and the shared capability gate is its first statement: the exact local
+  // Windows EPERM symlink-creation refusal is the only skip, while a genuinely
+  // capable Windows host, GitHub Actions, and every POSIX host run the real
+  // link. The resolver-facing handoff keeps the proved POSIX spelling; the
+  // link target and every fixture write keep the native spelling; the refusal
+  // itself is unchanged.
+  if (!canCreateTestSymlink(t, "file")) return;
+  const linked = await freshConfig("cfg-linked", null);
+  const planted = join(linked, ".claude.json");
+  await symlink(join(configDir, ".claude.json"), planted, "file");
+  assert.ok((await lstat(planted)).isSymbolicLink(), `the planted file link is a real symbolic link: ${planted}`);
+  assert.equal(await realpath(planted), await realpath(join(configDir, ".claude.json")),
+    `the planted file link resolves to its exact target: ${planted}`);
+  const linkedRuns: RecordedRun[] = [];
+  assert.deepEqual(await resolveNativeClaudeDaemonAttach(request({
+    env: { CLAUDE_CONFIG_DIR: posixResolverSpelling(linked) }, runner: syntheticRunner(completed("[]"), linkedRuns),
+  })), uninitialized);
+  assert.equal(linkedRuns.length, 0, "nothing is spawned against the linked configuration");
 });
 
 test("#953 a one-time config write discards the first inventory and uses only a stable fresh answer", async () => {

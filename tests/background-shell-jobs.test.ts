@@ -674,7 +674,7 @@ describe("wrapWithPowerShellWatchdog (Windows, #99)", () => {
     // The latch is initialised ONCE, before the poll loop, so an unconfirmed
     // stop keeps being retried even if the stop file later disappears.
     const latchInit = wrapped.indexOf("$__pi_stopPending = $false; ");
-    const loop = wrapped.indexOf("while ($true) { Start-Sleep -Seconds 5;");
+    const loop = wrapped.indexOf("while ($true) { if ($__pi_rootWait -ne [IntPtr]::Zero) {");
     expect(latchInit !== -1 && loop !== -1 && latchInit < loop, "stop latch initialised before the loop").toBe(true);
     expect(wrapped.split("$__pi_stopPending = $false").length - 1, "latch initialised exactly once").toBe(1);
     expect(wrapped).not.toContain("taskkill");
@@ -835,7 +835,7 @@ describe("wrapWithPowerShellWatchdog root identity guard (Windows, #705)", () =>
     // No raw open/assign sequence or direct guard-core call outside the class.
     const script = watchdog.replace(cls, "");
     expect(occurrences(script, "[PiReviewBgJobApi]::AssignOwnedRoot("), "single production call").toBe(1);
-    for (const raw of ["::AssignProcessToJobObject(", "::OpenProcess(", "::AssignRootIfIdentity(", "::GetProcessTimes(", "::CloseHandle("]) {
+    for (const raw of ["::AssignProcessToJobObject(", "::OpenProcess(", "::AssignRootIfIdentity(", "::GetProcessTimes(", "::CloseHandle(", "::WaitForSingleObject("]) {
       expect(script, raw).not.toContain(raw);
     }
   });
@@ -845,9 +845,10 @@ describe("wrapWithPowerShellWatchdog root identity guard (Windows, #705)", () =>
     expect([...tokens].sort()).toEqual(["__PI_MARKER__", "__PI_ROOT_TICKS__", "__PI_ROOT__", "__PI_STOP__", "__PI_TICKS__"]);
     expect(occurrences(wrapped, "$__pi_review_root_ticks = "), "root identity captured once").toBe(1);
     expect(occurrences(wrapped, ".Replace('__PI_ROOT_TICKS__', [string]$__pi_review_root_ticks)"), "substituted once").toBe(1);
-    // The assignment guard and the later root-liveness check consume the
-    // same token; nothing else does.
-    expect(occurrences(watchdog, "__PI_ROOT_TICKS__"), "guard + liveness").toBe(2);
+    // The assignment guard, the later root-liveness check, and the single
+    // #833 early-wait bind all consume the SAME captured token; nothing else
+    // does — there is no in-loop re-bind to add another use.
+    expect(occurrences(watchdog, "__PI_ROOT_TICKS__"), "guard + liveness + the ONE early-wait bind").toBe(3);
     expect(watchdog).toContain("$rt.StartTime.Ticks -eq __PI_ROOT_TICKS__");
   });
 

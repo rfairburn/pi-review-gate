@@ -9,6 +9,7 @@ import { normalizeConfig } from "../src/config";
 import { EXECUTION_TOOL_NAMES, ExecutionToolManager } from "../src/execution/tool";
 import { buildWakeFailureDiagnostic, captureRejectionSummary } from "../src/execution/subtask-notifications";
 import { newTask, transitionTaskState } from "../src/execution/task-state";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 import type { BackgroundExecutionGroup } from "../src/execution/background-group-store";
 import { captureWaveBase, WaveCaptureError } from "../src/execution/wave-repository";
 import { createState } from "../src/state";
@@ -26,6 +27,29 @@ async function git(cwd: string, ...args: string[]): Promise<void> {
   await execFileAsync("git", args, { cwd });
 }
 
+/**
+ * The exact capture root a typed rejection receipt must carry, observed
+ * independently of capture.
+ *
+ * On POSIX this is the realpath'd repository root the fixture handed back.
+ * Git for Windows prints its top level in Git's own forward-slash spelling
+ * while `realpath` returns backslashes, so on Windows the expectation is a
+ * fresh `git rev-parse --show-toplevel` observation taken inside this test's
+ * own repository — never a rewriting of the fixture path — reduced only by
+ * removing its line terminator, with Git's spelling kept exactly as reported.
+ * The two spellings are first proven to name one real directory, so each
+ * receipt is compared raw under strict equality and no actual value is ever
+ * normalized to make a comparison pass.
+ */
+async function expectedCaptureRoot(repo: string): Promise<string> {
+  if (process.platform !== "win32") return repo;
+  const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], { cwd: repo });
+  const reported = stdout.trim().split(/\r?\n/)[0];
+  assert.notEqual(reported, repo, "Git's forward-slash root and the realpath'd fixture path are different spellings here");
+  assert.equal(await realpath(reported), repo, "Git's reported root names the same real directory as the fixture path");
+  return reported;
+}
+
 async function initRepo(dir: string, files: Record<string, string>): Promise<string> {
   await mkdir(dir, { recursive: true });
   await git(dir, "init", "-q");
@@ -40,7 +64,7 @@ async function initRepo(dir: string, files: Record<string, string>): Promise<str
   return realpath(dir);
 }
 
-test("capture rejects an over-budget or invalid entry with a typed cause and path; cancellation keeps its own code", async () => {
+test("capture rejects an over-budget or invalid entry with a typed cause and path; cancellation keeps its own code", async (t) => {
   const root = await mkdtemp(join(SYSTEM_TMP, "pi-467-typed-"));
   try {
     const repo = await initRepo(join(root, "repo"), { "tracked.txt": "tracked\n" });
@@ -51,18 +75,35 @@ test("capture rejects an over-budget or invalid entry with a typed cause and pat
     );
     assert.ok(sized instanceof WaveCaptureError);
     assert.equal(sized.code, "source_entry_rejected");
-    assert.deepEqual(sized.rejectedEntry, { reason: "untracked_size_limit", path: "big.bin", captureRoot: repo });
+    assert.deepEqual(sized.rejectedEntry, {
+      reason: "untracked_size_limit",
+      path: "big.bin",
+      captureRoot: await expectedCaptureRoot(repo),
+    }, "the over-budget receipt names the actual capture root exactly as Git reports it");
     assert.match(sized.message, /Snapshot size limit exceeded for untracked files.*big\.bin/, "the original cause text is preserved");
 
     // Non-size control: an escaping symlink keeps its own cause, not a size limit.
     await rm(join(repo, "big.bin"));
-    await symlink("../outside-target", join(repo, "escape-link"));
-    const escaped = await captureWaveBase({ cwd: repo, maxSnapshotBytes: 1_000_000, waveId: "t467-link" }).then(
-      () => assert.fail("escaping symlink capture must reject"),
-      (error: unknown) => error,
-    );
-    assert.ok(escaped instanceof WaveCaptureError);
-    assert.deepEqual(escaped.rejectedEntry, { reason: "symlink_target_escapes_root", path: "escape-link", captureRoot: repo });
+    // Only this link block needs real symlink capability, so the shared
+    // capability gate wraps the block alone and the cancellation control below
+    // stays portable: on a host that really refuses the link the gate registers
+    // a deferred skip that lands only after this whole body settles, so every
+    // portable assertion still runs, and on a capable host the original order
+    // is unchanged. The fixture keeps the actual dangling relative file link,
+    // its escape refusal, and this fixture tree's own cleanup.
+    if (canCreateTestSymlink(t, "file")) {
+      await symlink("../outside-target", join(repo, "escape-link"));
+      const escaped = await captureWaveBase({ cwd: repo, maxSnapshotBytes: 1_000_000, waveId: "t467-link" }).then(
+        () => assert.fail("escaping symlink capture must reject"),
+        (error: unknown) => error,
+      );
+      assert.ok(escaped instanceof WaveCaptureError);
+      assert.deepEqual(escaped.rejectedEntry, {
+        reason: "symlink_target_escapes_root",
+        path: "escape-link",
+        captureRoot: await expectedCaptureRoot(repo),
+      }, "the escaping-link receipt names the actual capture root exactly as Git reports it");
+    }
 
     // Cancellation control: unchanged code, no entry rejection.
     const abort = new AbortController();

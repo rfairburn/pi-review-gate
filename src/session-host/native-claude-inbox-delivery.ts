@@ -587,7 +587,9 @@ const DARWIN_REPROOF_MAX_MS = 1_000;
  * ({@linkcode readClaudeDarwinInboxAncestorChurn}): unrelated activity in a
  * shared ancestor such as `/private/tmp` moved that directory's ctime. Each
  * repeat is a complete new proof after a capped backoff, pinned to the caller's
- * expected socket identity or else the first one observed. Every other result
+ * expected socket identity or else the first one observed. A `not_current`
+ * refusal repeats the same way only while `mayRegainCurrency` holds; while
+ * `isCurrent` is false such a repeat does no lookup. Every other result
  * is returned at once. There is no attempt limit: `signal`, the request's
  * `isCurrent`, `mayContinue`, and the absolute `expiresAt` (waits included; too
  * little left for a proof is a deadline refusal) end it. It only proves; it
@@ -601,9 +603,11 @@ export async function proveClaudeInboxDarwinEndpointThroughChurn(
     readonly expiresAt?: number;
     /** Re-read around each wait; `false` ends the repeats with the churn refusal. */
     readonly mayContinue?: () => boolean;
+    /** Whether a false `isCurrent` may be temporary; absent, `not_current` is final. Never grants currency. */
+    readonly mayRegainCurrency?: () => boolean;
   },
 ): Promise<ClaudeDarwinInboxProofResult> {
-  const { signal, expiresAt, mayContinue = () => true } = options;
+  const { signal, expiresAt, mayContinue = () => true, mayRegainCurrency = () => false } = options;
   let { expectedEndpoint } = request;
   for (let retryMs = DARWIN_REPROOF_MIN_MS; ; retryMs = Math.min(retryMs * 2, DARWIN_REPROOF_MAX_MS)) {
     let deadlineMs: number | undefined;
@@ -614,7 +618,8 @@ export async function proveClaudeInboxDarwinEndpointThroughChurn(
     }
     const result = await proveClaudeInboxDarwinEndpoint({ ...request, expectedEndpoint }, { deadlineMs, signal });
     const churned = readClaudeDarwinInboxAncestorChurn(result);
-    if (churned === undefined || !mayContinue()) return result;
+    const paused = !result.ok && result.reason === "not_current" && callCurrent(mayRegainCurrency);
+    if ((churned === undefined && !paused) || !mayContinue()) return result;
     expectedEndpoint ??= churned;
     const waitMs = expiresAt === undefined ? retryMs : Math.min(retryMs, Math.max(0, expiresAt - performance.now()));
     // An aborted wait ends at once; the next proof then refuses as cancelled without any lookup.

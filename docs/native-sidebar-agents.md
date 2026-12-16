@@ -1431,7 +1431,8 @@ and proves the announced inbox socket's owner, permissions, and ACLs before it
 enables callbacks, and again before and after connecting for each send. If
 only a parent directory's change time differs during a check, the host
 rejects that proof and checks the same socket again. During binding it backs
-off between checks while the binding remains current. During a send it can
+off between checks. A pending fork pauses binding until the host determines
+which conversation owns the inbox. During a send the host can
 repeat the check only before the first byte and within the original deadline.
 It never retries the connection or resends a message. Until all checks pass,
 callbacks stay unavailable even though other managed tools can work.

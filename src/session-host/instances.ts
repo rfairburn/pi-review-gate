@@ -7103,7 +7103,10 @@ export class InstanceManager {
 		if (inbox !== undefined) {
 			const root = event.backend === "claude" && event.agent_id === undefined;
 			if (root && event.hook_event_name === "SessionEnd"
-				&& (continuity === undefined || lane?.scope?.ended === true)) {
+				&& (continuity === undefined || lane?.scope?.ended === true
+					// #1174: an end that keeps the scope still retires a pending macOS proof, so a
+					// later start can never complete it with the ended session's announcement.
+					|| (inbox.binding?.cancel !== undefined && inbox.binding.sender === undefined))) {
 				if (inbox.binding !== undefined && event.session_id === inbox.binding.sessionId) {
 					this.#dropClaudeInboxBinding(inbox, "session-end");
 				}
@@ -11787,8 +11790,23 @@ async #ensureNativeReviewDirectoryAsync(
 		return record.backend === "claude" && run.backend === "claude" && record.workspace === inbox.workspace;
 	}
 
-	/** The run fences plus this exact binding and its live accepted conversation. */
+	/** The run fences plus this exact binding and its live accepted conversation, with no undecided fork. */
 	#claudeInboxBindingCurrent(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		inbox: OwnedNativeClaudeInbox,
+		binding: OwnedNativeClaudeInboxBinding,
+	): boolean {
+		return (run.mcpLane?.claudeContinuity?.forks.size ?? 0) === 0
+			&& this.#claudeInboxBindingOwned(record, run, inbox, binding);
+	}
+
+	/**
+	 * Every fence of {@linkcode #claudeInboxBindingCurrent} except an undecided fork.
+	 * #1174: it only lets a pending macOS proof outwait that fork; it never proves,
+	 * mints, or sends.
+	 */
+	#claudeInboxBindingOwned(
 		record: ManagedInstance,
 		run: OwnedNativeStatusRun,
 		inbox: OwnedNativeClaudeInbox,
@@ -11799,7 +11817,7 @@ async #ensureNativeReviewDirectoryAsync(
 		const live = state === undefined
 			? record.nativeConversationLive === true && record.nativeConversationId === binding.sessionId
 			: lane?.scope !== undefined && !lane.scope.ended && state.providerId === binding.sessionId
-				&& state.end === undefined && state.forks.size === 0;
+				&& state.end === undefined;
 		return !binding.dropped && inbox.binding === binding
 			&& this.#claudeInboxRunCurrent(record, run, inbox)
 			&& live;
@@ -11963,8 +11981,9 @@ async #ensureNativeReviewDirectoryAsync(
 	 * moves that directory's ctime, so that refusal runs a complete new proof
 	 * ({@linkcode proveClaudeInboxDarwinEndpointThroughChurn}). It has no attempt
 	 * limit, since ordinary later hooks never start another bind, and it ends with
-	 * this binding. Nothing is sent or logged, and a successor binding is never
-	 * touched.
+	 * this binding. A fork still being decided pauses it the same way: a rejected
+	 * one leaves this binding to a fresh proof, a promoted one drops it. Nothing is
+	 * sent or logged, and a successor binding is never touched.
 	 */
 	async #bindDarwinClaudeInbox(
 		record: ManagedInstance,
@@ -11979,7 +11998,10 @@ async #ensureNativeReviewDirectoryAsync(
 		binding.cancel = cancel;
 		const proved = socketPath === undefined
 			? undefined
-			: await proveClaudeInboxDarwinEndpointThroughChurn({ socketPath, isCurrent }, { signal: cancel.signal }).catch(() => undefined);
+			: await proveClaudeInboxDarwinEndpointThroughChurn({ socketPath, isCurrent }, {
+				signal: cancel.signal,
+				mayRegainCurrency: () => this.#claudeInboxBindingOwned(record, run, inbox, binding),
+			}).catch(() => undefined);
 		const version = inbox.version;
 		const announced = readClaudeInboxAnnouncement(candidate);
 		const created = proved === undefined || !proved.ok || version === undefined || !isCurrent()

@@ -8,4 +8,6 @@
   Windows capture now compares symlink containment against the capture root
   with its separators normalized, because Git can report `C:/root` while
   `resolve` returns `C:\root\target.txt`; in-root links are accepted and
-  absolute, sibling-prefix, and escaping targets are still refused.
+  absolute, sibling-prefix, and escaping targets are still refused. Landing
+  now compares the containment boundary with the native separator, so an
+  in-root Windows link lands instead of raising a false symlink conflict.

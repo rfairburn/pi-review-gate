@@ -2137,7 +2137,7 @@ function isSymlinkTargetSafe(target: string, linkDir: string, allowedRoot: strin
   // Normalize and check it stays within the allowed root.
   const normalized = resolved.replace(/\/+/g, "/");
   const root = allowedRoot.replace(/\/+/g, "/");
-  return normalized.startsWith(root + "/") || normalized === root;
+  return normalized.startsWith(root + sep) || normalized === root;
 }
 
 // ── crash recovery entrypoint ────────────────────────────────────────────────

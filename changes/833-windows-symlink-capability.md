@@ -5,3 +5,7 @@
   keeps later assertion failures in mixed test bodies visible as failures.
   Windows checkpoint reload now refuses a preexisting symlink at the record
   path before reading its target, because Node lacks `O_NOFOLLOW` there.
+  Windows capture now compares symlink containment against the capture root
+  with its separators normalized, because Git can report `C:/root` while
+  `resolve` returns `C:\root\target.txt`; in-root links are accepted and
+  absolute, sibling-prefix, and escaping targets are still refused.

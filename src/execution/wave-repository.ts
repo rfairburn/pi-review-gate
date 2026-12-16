@@ -1477,6 +1477,11 @@ async function validateEligiblePaths(
 ): Promise<void> {
   let untrackedBytes = 0;
   const ancestorCache = new Map<string, Stats | null>();
+  // Git can report the capture root with forward slashes on Windows while
+  // resolve() returns backslashes, so containment compares one spelling. This
+  // normalized root is used only for the equality and prefix checks below.
+  const containmentRoot =
+    process.platform === "win32" ? captureRoot.replaceAll("/", sep) : captureRoot;
 
   for (const relPath of paths) {
     throwIfAborted(signal);
@@ -1525,7 +1530,7 @@ async function validateEligiblePaths(
       }
       const linkDir = fullPath.substring(0, fullPath.lastIndexOf(sep));
       const resolved = resolve(linkDir, symlinkTarget);
-      if (!resolved.startsWith(captureRoot + sep) && resolved !== captureRoot) {
+      if (!resolved.startsWith(containmentRoot + sep) && resolved !== containmentRoot) {
         throw entryRejection(
           `Symlink target escapes capture root and is rejected: "${relPath}" -> ${symlinkTarget} (resolves to ${resolved})`,
           "symlink_target_escapes_root",

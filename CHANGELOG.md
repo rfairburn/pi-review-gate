@@ -15,6 +15,123 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.397]
+
+- Check macOS Claude Code callback permissions and identity directly instead
+  of rejecting the executable or inbox socket when filesystem timestamps
+  change. If a fork interrupts inbox registration and is rejected, the host
+  resumes checking the original inbox.
+  Codex also retries an unreadable workspace check when connecting or
+  reconnecting so an idle thread can regain callbacks once its identity is
+  confirmed.
+
+- Keep Claude task and shell counts independent across Monitor events,
+  launch races, large foreground results and automatic compaction. Count
+  PowerShell background launches, remove matching local work on a confirmed
+  Claude `TaskStop`, and retry incomplete Codex counts even when no new turn starts.
+
+- Save existing Windows peer trust and preferences documents through one
+  handle-relative replace, so an open ordinary reader no longer fails the
+  save.
+
+  Saving an existing protected peer document on Windows now publishes
+  through one native `FileRenameInfoEx` replace (replace-if-exists plus
+  POSIX semantics) by the fixed trusted system interpreter, naming the
+  destination relative to one bound directory handle, instead of
+  `renameSync`: an open ordinary reader keeps the old bytes and new
+  opens see the new document. Every unsupported, mismatched, or
+  uncertain outcome still fails closed, and first publication and every
+  POSIX rename are unchanged.
+
+  Native Windows coverage also improves:
+
+  - Six coordinator fixtures use the genuine native ACL policy for
+    every mandatory operation, with anchored representative cases
+    running natively.
+  - Protected preference refusals — missing document, unsafe directory,
+    malformed document, and a genuine file symlink on hosts that can
+    create one — run against real fixtures with ACL evidence.
+  - A remote New now reaches Main's one real peer coordinator and real
+    manager over a loopback TLS pair, under the genuine Windows
+    peer-protection policy: a missing workspace is refused before any
+    directory, child, or owner row is produced. On Windows the test
+    delivers each synthetic-PTY child's exit through the real
+    manager's registered exit listeners, so shutdown completes with
+    no forced termination.
+  - The lane-scoped Claude probe and Codex version-probe cases run
+    natively on real staged artifacts, and the Codex RPC handshake
+    cases run over the authenticated loopback WebSocket where the host
+    refuses an AF_UNIX bind.
+  - The native keybindings notice case runs on Windows using a real
+    directory planted at the keybindings.json leaf: a Windows
+    regular-file parent reads as honestly absent there, never POSIX
+    ENOTDIR, and the bounded preflight rejects the leaf as
+    unavailable; the POSIX fixtures, notices, and teardown are
+    unchanged.
+  - Two inherently POSIX package fixture cases in
+    `tests/session-host-package.test.ts` now skip explicitly on
+    Windows: they rely on `chmod` clearing executable bits, the
+    validator's `X_OK` refusal, and kernel shebang parsing, none of
+    which Win32 performs; the other cases and
+    `scripts/package-smoke.cjs` are unchanged.
+  - Two transcript-replacement tests now avoid renaming over a file
+    with an open reader on Windows; POSIX keeps the single rename.
+  - Snapshot cases restore the process cwd around their chdir scope so
+    cleanup can remove the fixture root, and Git filename coverage runs
+    natively for characters ordinary on NTFS.
+  - TAB, LF, and other names Windows cannot express stay POSIX-only,
+    three wave worktree cases under exact reason skips.
+
+- Only the exact local Windows EPERM symlink-creation refusal skips a case,
+  and GitHub Actions always runs the real symlink operations. The skip is now
+  marked from a test `after` hook only once the test body has passed. Node
+  counts a test that skips and then throws as skipped, so deferring the skip
+  keeps later assertion failures in mixed test bodies visible as failures.
+  Windows checkpoint reload now refuses a preexisting symlink at the record
+  path before reading its target, because Node lacks `O_NOFOLLOW` there.
+  Windows capture now compares symlink containment against the capture root
+  with its separators normalized, because Git can report `C:/root` while
+  `resolve` returns `C:\root\target.txt`; in-root links are accepted and
+  absolute, sibling-prefix, and escaping targets are still refused. Landing
+  now compares the containment boundary with the native separator, so an
+  in-root Windows link lands instead of raising a false symlink conflict.
+
+- Recover contended Windows wave-owner publications and wake shell-job
+  watchdogs on a verified root exit, so a live controller's heartbeat
+  survives an open reader and finished jobs are rechecked promptly.
+
+  When the durable writer's bounded rename retries for `wave-owner.json`
+  exhaust on Windows with a contention code while an ordinary reader holds
+  the file open, the heartbeat or release now recovers through exactly one
+  native replace, issued only after the writer proves the bound directory,
+  the existing destination, and the lease's own identity through open
+  handles: new opens see the new bytes with no unlink gap while the live
+  reader keeps reading the old ones. Eligibility, helper, proof, or
+  ownership-uncertainty failures still refuse and report the original
+  rename error. If the outcome of the native replace is uncertain, the new
+  lease may already be visible even though the write reports failure, and
+  staged remnants are deleted only while an open handle still proves them
+  this call's file.
+
+  On the ordinary Windows shell route, the watchdog's poll sleep is now an
+  event-driven wait on one identity-verified root handle, so a verified
+  root exit wakes it once, early; the handle is never re-armed, every
+  later iteration and the MSIX route keep the original sleep, and the wake
+  runs the same full job-accounting and tree checks in the same order, so
+  an exit is never completion. A late Windows stdin write failure after an
+  unconfirmed `ShellSend` now records its own bounded failure note; its
+  delivery is never claimed.
+
+  Native Windows test and CI coverage now also uses real mechanisms
+  instead of stand-ins: genuine Git index staging of symlink and
+  long-path fixtures, backup recovery driven by the actual rename with
+  the host mode pinned, real hard-killed child lifecycles and ACL
+  privacy evidence, skips deferred only on the exact local
+  symlink-capability denial while hosted Windows runs the real links,
+  and an unconfirmable Codex descendant cleanup that still settles
+  fail-closed with its diagnostic retained. No production behavior
+  changed for these coverage items.
+
 ## [0.1.0-dev.396]
 
 - Prove the two Android release CLI fake-tool cases natively: the unchanged

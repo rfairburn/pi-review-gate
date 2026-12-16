@@ -1436,8 +1436,10 @@ a message.
 Neither macOS check uses filesystem timestamps. Saving another file in the
 home or temporary directory does not invalidate a check. Instead, the host
 checks object identity, ownership, permissions and ACLs directly. These are
-point-in-time checks: a change made and undone between observations can go
-undetected. The deadlines still apply. If the launch check cannot establish
+point-in-time checks. A change can go undetected if it is reversed between
+observations or happens after the last check of that property. For example,
+the final content check does not detect a new ACL grant on a directory.
+The deadlines still apply. If the launch check cannot establish
 trust in time, callbacks remain unavailable for that launch even though other
 managed tools can work.
 macOS callback support is covered by synthetic tests only; it has not yet been

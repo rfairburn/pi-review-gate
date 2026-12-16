@@ -84,8 +84,8 @@
  * - code-signature validity is not checked (no `codesign`/Security call), and
  *   check-to-exec races are detected only when the replacement is still in
  *   place after the run (Darwin has no `fexecve`). Likewise an ACL grant,
- *   rewrite, or metadata change made and undone entirely between two of the
- *   observations above is not seen.
+ *   rewrite, or metadata change can escape detection if reversed between
+ *   observations or made after the last check of that property.
  */
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";

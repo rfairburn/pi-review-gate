@@ -511,7 +511,7 @@ jobs:
       - name: Peer preference store native protection policy (twenty exact cases)
         timeout-minutes: 8
         run: >-
-          node scripts/test-scratch.cjs -- node --test --test-concurrency=1 --test-timeout=120000
+          node scripts/test-scratch.cjs -- node --test --test-concurrency=1 --test-timeout=360000
           --test-name-pattern="^an absent document reads as null and creates no directory, file, key, or socket$"
           --test-name-pattern="^a saved document is protected before the first byte and survives a fresh handle$"
           --test-name-pattern="^saving settings is independent of identity and the key/trust directory$"

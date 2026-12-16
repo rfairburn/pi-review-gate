@@ -15,6 +15,7 @@ import { join, sep } from "node:path";
 import test, { type TestContext } from "node:test";
 import { plantDirectoryLinkSync } from "./helpers/directory-link";
 import { disposableFixtureBase } from "./helpers/scratch-fixture-base";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 interface RuntimeLoad {
   resolved: string;
@@ -368,60 +369,77 @@ test("removeOwnedScratch retains unknown, symlink, and FIFO descendants without 
   writeFileSync(unknownMarker, "synthetic unknown descendant\n");
   mkdirSync(join(root, "consumer", "notes"), { recursive: true });
   writeFileSync(nestedMarker, "synthetic nested marker\n");
+
+  const assertRetainedWithoutTraversal = (): void => {
+    const violations: string[] = [];
+    const methods = [
+      "readdirSync",
+      "opendirSync",
+      "realpathSync",
+      "statSync",
+      "lstatSync",
+      "readFileSync",
+      "rmSync",
+      "rmdirSync",
+      "unlinkSync",
+    ];
+    const originals = new Map<string, unknown>();
+    const isUnderRoot = (candidate: unknown): boolean =>
+      typeof candidate === "string" && (candidate === root || candidate.startsWith(root + sep));
+    // Any descendant inspection, enumeration, or deletion is a contract failure.
+    // The sole allowed operation is the bounded lstat admission check on root.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const mutableFs = fsModule as any;
+    for (const method of methods) {
+      const original = mutableFs[method];
+      originals.set(method, original);
+      mutableFs[method] = function (this: unknown, candidate: unknown, ...args: unknown[]) {
+        const rootAdmission = method === "lstatSync" && candidate === root;
+        if (isUnderRoot(candidate) && !rootAdmission) {
+          violations.push(`${method} ${String(candidate)}`);
+          throw new Error(`unexpected descendant access: ${method} ${String(candidate)}`);
+        }
+        return original.call(this, candidate, ...args);
+      };
+    }
+
+    let retained: string[] = [];
+    try {
+      retained = smoke.removeOwnedScratch(root);
+      assert.deepEqual(violations, []);
+    } finally {
+      for (const [method, original] of originals) mutableFs[method] = original;
+    }
+
+    assert.deepEqual(retained, [root]);
+    assert.ok(existsSync(root), "the scratch root is retained");
+    assert.equal(readFileSync(unknownMarker, "utf8"), "synthetic unknown descendant\n");
+    assert.equal(readFileSync(nestedMarker, "utf8"), "synthetic nested marker\n");
+  };
+
+  // The ordinary descendants need no link, so their retention is proven before
+  // a host without the symlink privilege skips the linked and special entries.
+  assertRetainedWithoutTraversal();
+
+  if (!canCreateTestSymlink(t, "dir")) return;
   mkdirSync(join(root, "symlink-target"), { recursive: true });
   writeFileSync(symlinkTargetMarker, "synthetic symlink target\n");
   mkdirSync(join(root, "links"), { recursive: true });
   symlinkSync(join(root, "symlink-target"), symlinkPath, "dir");
   // Synthetic FIFO: cleanup must not need to classify or remove special files.
-  execFileSync("mkfifo", [fifoPath], { cwd: root, stdio: "ignore" });
-
-  const violations: string[] = [];
-  const methods = [
-    "readdirSync",
-    "opendirSync",
-    "realpathSync",
-    "statSync",
-    "lstatSync",
-    "readFileSync",
-    "rmSync",
-    "rmdirSync",
-    "unlinkSync",
-  ];
-  const originals = new Map<string, unknown>();
-  const isUnderRoot = (candidate: unknown): boolean =>
-    typeof candidate === "string" && (candidate === root || candidate.startsWith(root + sep));
-  // Any descendant inspection, enumeration, or deletion is a contract failure.
-  // The sole allowed operation is the bounded lstat admission check on root.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const mutableFs = fsModule as any;
-  for (const method of methods) {
-    const original = mutableFs[method];
-    originals.set(method, original);
-    mutableFs[method] = function (this: unknown, candidate: unknown, ...args: unknown[]) {
-      const rootAdmission = method === "lstatSync" && candidate === root;
-      if (isUnderRoot(candidate) && !rootAdmission) {
-        violations.push(`${method} ${String(candidate)}`);
-        throw new Error(`unexpected descendant access: ${method} ${String(candidate)}`);
-      }
-      return original.call(this, candidate, ...args);
-    };
+  // Native Windows has no POSIX filesystem FIFOs — mkfifo there is a no-op or
+  // missing, and no Node-visible FIFO ever exists — so the FIFO fixture and its
+  // assertion are POSIX-only; the symlink case above still runs on Windows.
+  if (process.platform !== "win32") {
+    execFileSync("mkfifo", [fifoPath], { cwd: root, stdio: "ignore" });
   }
 
-  let retained: string[] = [];
-  try {
-    retained = smoke.removeOwnedScratch(root);
-    assert.deepEqual(violations, []);
-  } finally {
-    for (const [method, original] of originals) mutableFs[method] = original;
-  }
-
-  assert.deepEqual(retained, [root]);
-  assert.ok(existsSync(root), "the scratch root is retained");
-  assert.equal(readFileSync(unknownMarker, "utf8"), "synthetic unknown descendant\n");
-  assert.equal(readFileSync(nestedMarker, "utf8"), "synthetic nested marker\n");
+  assertRetainedWithoutTraversal();
   assert.equal(lstatSync(symlinkPath).isSymbolicLink(), true, "the symlink itself is retained");
   assert.equal(readFileSync(symlinkTargetMarker, "utf8"), "synthetic symlink target\n");
-  assert.equal(lstatSync(fifoPath).isFIFO(), true, "the FIFO is retained");
+  if (process.platform !== "win32") {
+    assert.equal(lstatSync(fifoPath).isFIFO(), true, "the FIFO is retained");
+  }
 });
 
 test("removeOwnedScratch rejects non-directory and symlinked roots", (t) => {

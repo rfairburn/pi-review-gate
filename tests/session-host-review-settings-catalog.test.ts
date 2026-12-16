@@ -32,6 +32,7 @@ import { normalizeConfig } from "../src/config";
 import { createState } from "../src/state";
 import { findInstalledAgentDirs } from "./menu-tui-fakes";
 import { skipOrFail } from "./bridge-fakes";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const PI_EXECUTABLE = "/opt/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
 
@@ -506,7 +507,6 @@ test("saved provider catalog: symlinked or oversized files are refused before an
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ enabledModels: ["acme/flat", "acme/cached"] }));
   const externalCatalog = join(external, "synthetic-catalog.json");
   writeFileSync(externalCatalog, JSON.stringify({ acme: { models: [savedModel("cached")] } }));
-  symlinkSync(externalCatalog, join(agentDir, "models-store.json"));
   const open = async () => {
     const providerLog: SavedCatalogProviderLog = { contexts: [], persistRefused: [] };
     const catalog = await loadReviewSettingsChoices({ piExecutable: PI_EXECUTABLE, agentDir }, {
@@ -516,10 +516,13 @@ test("saved provider catalog: symlinked or oversized files are refused before an
     assert.deepEqual(catalog.scoped.map((choice) => choice.model), ["acme/flat"]);
     return catalog;
   };
-  const linked = await open();
-  assert.ok(linked.warnings.some((warning) => /saved provider catalog is not a regular file/.test(warning)), "a symlink is never followed");
+  if (canCreateTestSymlink(t, "file")) {
+    symlinkSync(externalCatalog, join(agentDir, "models-store.json"));
+    const linked = await open();
+    assert.ok(linked.warnings.some((warning) => /saved provider catalog is not a regular file/.test(warning)), "a symlink is never followed");
 
-  rmSync(join(agentDir, "models-store.json"));
+    rmSync(join(agentDir, "models-store.json"));
+  }
   // A sparse file past the bound: refused from its size, never read.
   const fd = openSync(join(agentDir, "models-store.json"), "w");
   try {

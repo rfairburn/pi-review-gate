@@ -28,6 +28,7 @@ import {
   type GitCheckpointReleaseOptions,
 } from "../src/git-checkpoint";
 import { compareReviewCheckpoints } from "../src/review-checkpoint";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const execFileAsync = promisify(execFile);
 
@@ -61,6 +62,27 @@ const EXPECTED_HOST_WORKTREE_MODE = process.platform === "win32" ? 0o666 : 0o644
  * 0022, `0o100664` under the Ubuntu default 0002, #1045).
  */
 const EXPECTED_HOST_SNAPSHOT_MODE = process.platform === "win32" ? 0o100666 : 0o100000 | (0o666 & ~process.umask());
+
+/**
+ * The permission bits this host reports (live `stat` and untracked-snapshot
+ * `lstat` alike) for a fixture file the test created and explicitly chmod'ed
+ * to the writable `bits`. Native Windows derives mode bits from the read-only
+ * attribute only, so a writable regular file reports `0o666` no matter which
+ * writable bits the chmod requested; POSIX reports the exact pinned bits.
+ * This is the genuine host observation, never a normalization of it.
+ */
+function expectedPinnedHostModeBits(bits: number): number {
+  return process.platform === "win32" ? 0o666 : bits;
+}
+
+/**
+ * The same pinned-file observation for untracked snapshot modes, which keep
+ * their type bits: native Windows reports `0o100666` for a writable regular
+ * file, POSIX the exact `0o100000 | bits` the chmod pinned.
+ */
+function expectedPinnedHostSnapshotMode(bits: number): number {
+  return 0o100000 | expectedPinnedHostModeBits(bits);
+}
 
 /**
  * The link type for a redirected parent directory the host can actually
@@ -524,7 +546,8 @@ test("staged and unstaged deletions are captured as the armed baseline", async (
     "the unstaged patch equals the reference worktree diff — the worktree removal");
 });
 
-test("tracked and untracked symlink targets are captured exactly", async () => {
+test("tracked and untracked symlink targets are captured exactly", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const repo = await initRepo();
   await writeFile(join(repo, "t1.txt"), "target one\n");
   await writeFile(join(repo, "t2.txt"), "target two\n");
@@ -828,11 +851,20 @@ test("nested untracked capture detects persistent parent swap even when leaf ide
   await assert.rejects(stat(join(repo, ".git", "pi-review-gate", "checkpoints", windowId)));
 });
 
-test("clean nested untracked raw bytes and nested leaf symlinks still arm", async () => {
+test("clean nested untracked raw bytes and nested leaf symlinks still arm", async (t) => {
   const repo = await initRepo();
   await mkdir(join(repo, "d"));
   const raw = Buffer.from([0, 255, 13, 10]);
   await writeFile(join(repo, "d", "file"), raw);
+  // The raw-bytes half needs no link, so it is proved before the link probe:
+  // node:test does not fail the run for an assertion thrown after t.skip().
+  const rawOnly = await armGitCheckpoint(repo, "window-nested-raw");
+  assert.equal(rawOnly.status, "ok");
+  if (rawOnly.status === "ok") {
+    assert.deepEqual(rawOnly.value.record.untracked.map((entry) => entry.path), ["d/file"]);
+    assert.deepEqual(Buffer.from(rawOnly.value.record.untracked[0]!.contentB64!, "base64"), raw);
+  }
+  if (!canCreateTestSymlink(t, "file")) return;
   await symlink("file", join(repo, "d", "link"));
   const result = await armGitCheckpoint(repo, "window-nested-clean");
   assert.equal(result.status, "ok");
@@ -1402,7 +1434,8 @@ test("parallel comparisons isolate and remove their alternate index copies", asy
   assert.deepEqual(await readFile(indexPath(repo)), before, "parallel comparisons must not write the live index");
 });
 
-test("compare exposes exact changed-untracked bytes, targets, and modes", async () => {
+test("compare exposes exact changed-untracked bytes, targets, and modes", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const repo = await initRepo();
   // Ignored untracked paths must stay out of the ordinary baseline.
   await writeFile(join(repo, ".gitignore"), "secret*\n");
@@ -1454,26 +1487,28 @@ test("compare exposes exact changed-untracked bytes, targets, and modes", async 
   assert.deepEqual(full.value.untrackedModified, ["u-bin.dat", "u-exec.sh", "u-link"]);
 
   // Typed detail: exact old/new bytes, targets, kind, and mode per path.
+  // Untracked file modes are raw `lstat` snapshots of chmod-pinned writable
+  // fixtures, so the expectation is the genuine host observation.
   assert.deepEqual(full.value.untrackedChanges, [
-    { path: "a-bin.dat", change: "added", new: { kind: "file", mode: 0o100644, content: aBin } },
+    { path: "a-bin.dat", change: "added", new: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o644), content: aBin } },
     { path: "a-link", change: "added", new: { kind: "symlink", mode: linkMode, target: "a-text.txt" } },
-    { path: "a-text.txt", change: "added", new: { kind: "file", mode: 0o100644, content: Buffer.from("added text\n") } },
+    { path: "a-text.txt", change: "added", new: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o644), content: Buffer.from("added text\n") } },
     {
       path: "u-bin.dat", change: "modified",
-      old: { kind: "file", mode: 0o100644, content: binOld },
-      new: { kind: "file", mode: 0o100644, content: binNew },
+      old: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o644), content: binOld },
+      new: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o644), content: binNew },
     },
     {
       path: "u-exec.sh", change: "modified",
-      old: { kind: "file", mode: 0o100755, content: Buffer.from("#!/bin/sh\necho hi\n") },
-      new: { kind: "file", mode: 0o100755, content: Buffer.from("#!/bin/sh\necho changed\n") },
+      old: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o755), content: Buffer.from("#!/bin/sh\necho hi\n") },
+      new: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o755), content: Buffer.from("#!/bin/sh\necho changed\n") },
     },
     {
       path: "u-link", change: "modified",
       old: { kind: "symlink", mode: linkMode, target: "u-text.txt" },
       new: { kind: "symlink", mode: linkMode, target: "u-exec.sh" },
     },
-    { path: "u-text.txt", change: "removed", old: { kind: "file", mode: 0o100644, content: Buffer.from("untracked one\n") } },
+    { path: "u-text.txt", change: "removed", old: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o644), content: Buffer.from("untracked one\n") } },
   ]);
 
   // The ignored addition is invisible to the ordinary baseline.
@@ -1490,13 +1525,13 @@ test("compare exposes exact changed-untracked bytes, targets, and modes", async 
     assert.deepEqual(namesOnly.value.untrackedRemoved, ["u-text.txt"]);
     assert.deepEqual(namesOnly.value.untrackedModified, ["u-bin.dat", "u-exec.sh", "u-link"]);
     assert.deepEqual(namesOnly.value.untrackedChanges, [
-      { path: "a-bin.dat", change: "added", new: { kind: "file", mode: 0o100644 } },
+      { path: "a-bin.dat", change: "added", new: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o644) } },
       { path: "a-link", change: "added", new: { kind: "symlink", mode: linkMode } },
-      { path: "a-text.txt", change: "added", new: { kind: "file", mode: 0o100644 } },
-      { path: "u-bin.dat", change: "modified", old: { kind: "file", mode: 0o100644 }, new: { kind: "file", mode: 0o100644 } },
-      { path: "u-exec.sh", change: "modified", old: { kind: "file", mode: 0o100755 }, new: { kind: "file", mode: 0o100755 } },
+      { path: "a-text.txt", change: "added", new: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o644) } },
+      { path: "u-bin.dat", change: "modified", old: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o644) }, new: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o644) } },
+      { path: "u-exec.sh", change: "modified", old: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o755) }, new: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o755) } },
       { path: "u-link", change: "modified", old: { kind: "symlink", mode: linkMode }, new: { kind: "symlink", mode: linkMode } },
-      { path: "u-text.txt", change: "removed", old: { kind: "file", mode: 0o100644 } },
+      { path: "u-text.txt", change: "removed", old: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o644) } },
     ]);
   }
 
@@ -1508,7 +1543,8 @@ test("compare exposes exact changed-untracked bytes, targets, and modes", async 
   assert.equal(await readlink(join(repo, "u-link")), "u-exec.sh");
 });
 
-test("compare exposes tracked mode-only changes and symlink retargets", async () => {
+test("compare exposes tracked mode-only changes and symlink retargets", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const repo = await initRepo();
   await writeFile(join(repo, "m.txt"), "mode only\n");
   await chmod(join(repo, "m.txt"), 0o644);
@@ -1521,8 +1557,24 @@ test("compare exposes tracked mode-only changes and symlink retargets", async ()
   if (arm.status !== "ok") return;
   const encoded = arm.value.encoded;
 
-  // Mode-only change: identical bytes, different permission bits.
+  // Mode-only change: identical bytes, different permission bits. On POSIX
+  // the bare worktree chmod is the genuine unstaged transition, captured
+  // under core.filemode=true. Native Windows worktree permission bits carry
+  // no Git-meaningful state (the chmod is an NTFS no-op invisible to the
+  // Windows-only core.filemode=false capture override), so only there the
+  // transition is STAGED through the real index with
+  // `update-index --chmod=+x`.
   await chmod(join(repo, "m.txt"), 0o755);
+  if (process.platform === "win32") {
+    await git(repo, "update-index", "--chmod=+x", "m.txt");
+    // Genuine index evidence of the staged transition: HEAD records the
+    // old mode, the live index the new one, for the identical blob.
+    const mTreeLine = (await git(repo, "ls-tree", "HEAD", "--", "m.txt")).trim();
+    const mIndexLine = (await git(repo, "ls-files", "-s", "--", "m.txt")).trim();
+    assert.equal(mTreeLine.split(" ")[0], "100644", "HEAD keeps the pre-transition tree mode");
+    assert.equal(mIndexLine.split(" ")[0], "100755", "the live index carries the staged 100755 mode");
+    assert.equal(mIndexLine.split(" ")[1], mTreeLine.split(" ")[2].split("\t")[0], "the mode-only change keeps the identical blob");
+  }
   // Symlink retarget: kind unchanged, target bytes differ.
   await rm(join(repo, "t-link"));
   await symlink("m.txt", join(repo, "t-link"));
@@ -1532,11 +1584,14 @@ test("compare exposes tracked mode-only changes and symlink retargets", async ()
   if (full.status !== "ok") return;
   // A mode-only change must not silently disappear just because the bytes
   // are equal, and a symlink retarget is reviewable through its targets.
+  // oldMode is the armed tree entry (object space, 0o644 on every host);
+  // newMode is the live worktree lstat observation — the exact 0o755 on
+  // POSIX, the genuine 0o666 Windows reports for a writable file.
   assert.deepEqual(full.value.trackedChanges, [
     {
       path: "m.txt", status: "modified",
       oldBytes: Buffer.from("mode only\n"), newBytes: Buffer.from("mode only\n"),
-      oldKind: "file", oldMode: 0o644, newKind: "file", newMode: 0o755,
+      oldKind: "file", oldMode: 0o644, newKind: "file", newMode: expectedPinnedHostModeBits(0o755),
     },
     {
       path: "t-link", status: "modified",
@@ -1551,7 +1606,7 @@ test("compare exposes tracked mode-only changes and symlink retargets", async ()
   assert.equal(namesOnly.status, "ok");
   if (namesOnly.status === "ok") {
     assert.deepEqual(namesOnly.value.trackedChanges, [
-      { path: "m.txt", status: "modified", oldKind: "file", oldMode: 0o644, newKind: "file", newMode: 0o755 },
+      { path: "m.txt", status: "modified", oldKind: "file", oldMode: 0o644, newKind: "file", newMode: expectedPinnedHostModeBits(0o755) },
       { path: "t-link", status: "modified", oldKind: "symlink", oldMode: 0, newKind: "symlink" },
     ]);
   }
@@ -1702,7 +1757,8 @@ test("compareGitCheckpoints compares frozen dirty worktree baselines after live 
   assert.deepEqual((await readdir(checkpointScratch)).sort(), ["cmp-pair-after", "cmp-pair-before"]);
 });
 
-test("compareGitCheckpoints preserves binary, mode, symlink, and trackedness transitions", async () => {
+test("compareGitCheckpoints preserves binary, mode, symlink, and trackedness transitions", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const repo = await initRepo();
   const binaryBefore = randomBytes(257);
   const binaryAfter = randomBytes(193);
@@ -1728,7 +1784,23 @@ test("compareGitCheckpoints preserves binary, mode, symlink, and trackedness tra
   if (beforeArm.status !== "ok") return;
 
   await writeFile(join(repo, "binary.dat"), binaryAfter);
+  // mode.sh mode-only transition: on POSIX the bare worktree chmod is the
+  // genuine unstaged transition the frozen comparison captures under
+  // core.filemode=true. Native Windows worktree chmods are NTFS no-ops
+  // invisible to the Windows-only core.filemode=false capture override, so
+  // only there the transition is STAGED through the real index so it
+  // reaches the after-arm's frozen tree.
   await chmod(join(repo, "mode.sh"), 0o755);
+  if (process.platform === "win32") {
+    await git(repo, "update-index", "--chmod=+x", "mode.sh");
+    // Genuine index evidence, as for m.txt: HEAD keeps the old mode, the
+    // live index carries the staged 100755, for the identical blob.
+    const modeTreeLine = (await git(repo, "ls-tree", "HEAD", "--", "mode.sh")).trim();
+    const modeIndexLine = (await git(repo, "ls-files", "-s", "--", "mode.sh")).trim();
+    assert.equal(modeTreeLine.split(" ")[0], "100644", "HEAD keeps the pre-transition tree mode for mode.sh");
+    assert.equal(modeIndexLine.split(" ")[0], "100755", "the live index carries the staged 100755 mode for mode.sh");
+    assert.equal(modeIndexLine.split(" ")[1], modeTreeLine.split(" ")[2].split("\t")[0], "the mode.sh mode-only change keeps the identical blob");
+  }
   await rm(join(repo, "tracked-link"));
   await symlink("target-b.txt", join(repo, "tracked-link"));
   await git(repo, "rm", "--cached", "-q", "tracked-to-untracked.txt");
@@ -1755,10 +1827,12 @@ test("compareGitCheckpoints preserves binary, mode, symlink, and trackedness tra
   assert.deepEqual(compared.value.untrackedAdded, ["tracked-to-untracked.txt"]);
   assert.deepEqual(compared.value.untrackedRemoved, ["untracked-to-tracked.bin"]);
   assert.deepEqual(compared.value.untrackedModified, ["u-link"]);
+  // Untracked file modes are raw lstat snapshots of chmod-pinned writable
+  // fixtures — the genuine host observation (0o100666 on Windows).
   assert.deepEqual(compared.value.untrackedChanges, [
-    { path: "tracked-to-untracked.txt", change: "added", new: { kind: "file", mode: 0o100644, content: transitionBytes } },
+    { path: "tracked-to-untracked.txt", change: "added", new: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o644), content: transitionBytes } },
     { path: "u-link", change: "modified", old: { kind: "symlink", mode: uLinkMode, target: "before-target" }, new: { kind: "symlink", mode: uLinkMode, target: "after-target" } },
-    { path: "untracked-to-tracked.bin", change: "removed", old: { kind: "file", mode: 0o100644, content: addedTracked } },
+    { path: "untracked-to-tracked.bin", change: "removed", old: { kind: "file", mode: expectedPinnedHostSnapshotMode(0o644), content: addedTracked } },
   ]);
 });
 
@@ -2419,7 +2493,8 @@ test("unpaired UTF-16 surrogates in record strings are refused at the record bou
   assert.throws(() => decodeGitCheckpointRecord(badPath), /malformed checkpoint record/);
 });
 
-test("symlink capture races fail closed and clean up the pin", async () => {
+test("symlink capture races fail closed and clean up the pin", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const repo = await initRepo();
   await symlink("nowhere", join(repo, "u-link"));
 
@@ -2716,7 +2791,7 @@ test("fresh process loads the exact record from the descriptor after HEAD move a
   assert.deepEqual(Buffer.from(reloaded.untracked[0]!.contentB64!, "base64"), untrackedBytes);
 });
 
-test("load fails closed on missing, corrupted, mismatched, and foreign data without mutating anything", async () => {
+test("load fails closed on missing, corrupted, mismatched, and foreign data without mutating anything", async (t) => {
   const repo = await initRepo();
   await writeFile(join(repo, "f.txt"), "v1\n");
   await commitAll(repo, "base f");
@@ -2824,34 +2899,56 @@ test("load fails closed on missing, corrupted, mismatched, and foreign data with
   // to a character device reports size 0 to stat but would read unbounded,
   // and a direct symlink is not the regular file publishRecordDurable
   // publishes (O_NOFOLLOW rejects it at open).
-  await rm(recordPath);
-  await symlink("/dev/zero", recordPath);
-  const special = await loadGitCheckpoint(repo, descriptor);
-  assert.equal(special.status, "failed");
-  if (special.status === "failed") {
-    assert.equal(special.reason, "malformed_record");
-    assert.match(special.detail ?? "", /not a regular file/);
-  }
-  await rm(recordPath);
-  await symlink(join(repo, "f.txt"), recordPath);
-  const linked = await loadGitCheckpoint(repo, descriptor);
-  assert.equal(linked.status, "failed");
-  if (linked.status === "failed") {
-    assert.equal(linked.reason, "malformed_record");
-    assert.match(linked.detail ?? "", /symlink/);
-  }
-  // A symlink loop at the record path is planted data too: it fails closed
-  // at the pre-read stat as malformed_record, not a git failure.
-  await rm(recordPath);
-  await symlink(recordPath, recordPath);
-  const looped = await loadGitCheckpoint(repo, descriptor);
-  assert.equal(looped.status, "failed");
-  if (looped.status === "failed") {
-    assert.equal(looped.reason, "malformed_record");
-    assert.match(looped.detail ?? "", /symlink/);
-  }
-  // Remove the planted symlink so the healed load below writes a fresh
-  // regular file.
+  // This is its own subtest so a host without symlink capability skips only
+  // the planted links: the parent still enforces every case after it.
+  await t.test("planted record symlinks are refused", async (linkTest) => {
+    if (!canCreateTestSymlink(linkTest, "file")) return;
+    // The non-regular-target plant keeps an EXISTING non-regular target on
+    // every host: POSIX links to /dev/zero; native Windows has no /dev/zero
+    // (a file-symlink there dangles to ENOENT), so it plants a real
+    // directory symlink — not a junction — to an owned existing directory,
+    // gated on the same host's directory-symlink capability probe. Either
+    // way the follow-stat sees a non-regular file and load refuses before
+    // any read. The regular-file link and loop plants below stay exact on
+    // every host.
+    const canPlantNonregularTarget = process.platform !== "win32" || canCreateTestSymlink(linkTest, "dir");
+    if (canPlantNonregularTarget) {
+      await rm(recordPath);
+      if (process.platform === "win32") {
+        const specialTarget = join(repo, "special-target-dir");
+        await mkdir(specialTarget);
+        await symlink(specialTarget, recordPath, "dir");
+      } else {
+        await symlink("/dev/zero", recordPath);
+      }
+      const special = await loadGitCheckpoint(repo, descriptor);
+      assert.equal(special.status, "failed");
+      if (special.status === "failed") {
+        assert.equal(special.reason, "malformed_record");
+        assert.match(special.detail ?? "", /not a regular file/);
+      }
+    }
+    await rm(recordPath);
+    await symlink(join(repo, "f.txt"), recordPath);
+    const linked = await loadGitCheckpoint(repo, descriptor);
+    assert.equal(linked.status, "failed");
+    if (linked.status === "failed") {
+      assert.equal(linked.reason, "malformed_record");
+      assert.match(linked.detail ?? "", /symlink/);
+    }
+    // A symlink loop at the record path is planted data too: it fails closed
+    // at the pre-read stat as malformed_record, not a git failure.
+    await rm(recordPath);
+    await symlink(recordPath, recordPath);
+    const looped = await loadGitCheckpoint(repo, descriptor);
+    assert.equal(looped.status, "failed");
+    if (looped.status === "failed") {
+      assert.equal(looped.reason, "malformed_record");
+      assert.match(looped.detail ?? "", /symlink/);
+    }
+  });
+  // Remove the planted symlink (or, when the links were skipped, the
+  // over-sized record) so the healed load below writes a fresh regular file.
   await rm(recordPath);
 
   // Restoring the published record makes the load verifiable again (the pin
@@ -3160,7 +3257,8 @@ test("failed-arm cleanup never deletes a newer generation's same-base pin", asyn
   assert.equal(relD.status, "ok");
 });
 
-test("selective advancement replaces only selected paths and keeps unrelated changes reviewable", async () => {
+test("selective advancement replaces only selected paths and keeps unrelated changes reviewable", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const repo = await initRepo();
   await writeFile(join(repo, "a"), "a base\n");
   await writeFile(join(repo, "ab"), "ab base\n");
@@ -3217,8 +3315,23 @@ test("selective advancement replaces only selected paths and keeps unrelated cha
   const liveBinary = Buffer.from(stagedBinary);
   liveBinary.fill(0xb2, 80, 111);
   await writeFile(join(repo, "landed/data.bin"), liveBinary);
+  // Tracked mode-only transition for landed/run.sh: on POSIX the chmod
+  // plus `git add` genuinely stages 100644 → 100755 (worktree modes are
+  // detected there). On native Windows the bare chmod yields no executable
+  // bit for `git add` to stage, so only there `update-index --chmod=+x`
+  // puts 100755 in the live index.
   await chmod(join(repo, "landed/run.sh"), 0o755);
   await git(repo, "add", "landed/run.sh");
+  if (process.platform === "win32") {
+    await git(repo, "update-index", "--chmod=+x", "landed/run.sh");
+    // Genuine index evidence: HEAD keeps 100644, the live index carries the
+    // staged 100755, for the identical blob.
+    const runTreeLine = (await git(repo, "ls-tree", "HEAD", "--", "landed/run.sh")).trim();
+    const runIndexLine = (await git(repo, "ls-files", "-s", "--", "landed/run.sh")).trim();
+    assert.equal(runTreeLine.split(" ")[0], "100644", "HEAD keeps the pre-transition mode for landed/run.sh");
+    assert.equal(runIndexLine.split(" ")[0], "100755", "the live index carries the staged 100755 mode for landed/run.sh");
+    assert.equal(runIndexLine.split(" ")[1], runTreeLine.split(" ")[2].split("\t")[0], "the landed/run.sh mode-only change keeps the identical blob");
+  }
   await rm(join(repo, "landed/link"));
   await symlink("target-two", join(repo, "landed/link"));
   await git(repo, "add", "landed/link");
@@ -3249,7 +3362,9 @@ test("selective advancement replaces only selected paths and keeps unrelated cha
   assert.deepEqual(await readFile(oldRecordPath), oldRecordBytes);
   assert.equal(await readFile(join(repo, "a"), "utf8"), "a selected worktree\n");
   assert.deepEqual(await readFile(join(repo, "landed/data.bin")), liveBinary);
-  assert.equal((await stat(join(repo, "landed/run.sh"))).mode & 0o777, 0o755);
+  // Live worktree observation: the exact 0o755 POSIX reports for the
+  // chmod'ed executable, the genuine 0o666 native Windows reports.
+  assert.equal((await stat(join(repo, "landed/run.sh"))).mode & 0o777, expectedPinnedHostModeBits(0o755));
   assert.equal(await readlink(join(repo, "landed/link")), "target-two");
 
   const loaded = await loadGitCheckpoint(repo, descriptor);
@@ -3257,7 +3372,9 @@ test("selective advancement replaces only selected paths and keeps unrelated cha
   if (loaded.status !== "ok") return;
   const selectedBinaryEntry = loaded.value.record.untracked.find((entry) => entry.path === "landed/new.bin");
   assert.equal(selectedBinaryEntry?.kind, "file");
-  assert.equal(selectedBinaryEntry?.mode & 0o777, 0o751);
+  // Untracked snapshot mode of the chmod-pinned 0o751 file: the exact
+  // pinned bits on POSIX, the genuine 0o666 native Windows reports.
+  assert.equal(selectedBinaryEntry?.mode & 0o777, expectedPinnedHostModeBits(0o751));
   assert.deepEqual(Buffer.from(selectedBinaryEntry?.contentB64 ?? "", "base64"), selectedRaw);
   assert.equal(loaded.value.record.untracked.find((entry) => entry.path === "landed/new-link")?.target, "old.txt");
   assert.deepEqual(
@@ -3300,6 +3417,12 @@ test("selective advancement replaces only selected paths and keeps unrelated cha
   assert.match(advancedStaged, /^\+a selected staged$/m);
   assert.match(advancedStaged, /^\+unrelated staged$/m);
   assert.match(advancedStaged, /GIT binary patch/);
+  // The advanced record preserved the staged 100644 → 100755 mode-only
+  // transition carried by the Windows staged index delta.
+  if (process.platform === "win32") {
+    assert.match(advancedStaged, /diff --git a\/landed\/run\.sh b\/landed\/run\.sh\nold mode 100644\nnew mode 100755/,
+      "the advanced staged patch keeps the exact landed/run.sh mode-only transition");
+  }
   const advancedUnstaged = Buffer.from(loaded.value.record.unstagedPatchB64, "base64").toString("utf8");
   assert.match(advancedUnstaged, /^\+a selected worktree$/m);
   assert.match(advancedUnstaged, /^\+unrelated armed$/m);
@@ -3333,7 +3456,8 @@ test("selective advancement replaces only selected paths and keeps unrelated cha
   assert.equal(await readFile(join(repo, "outside-late.txt"), "utf8"), "unrelated addition\n");
 });
 
-test("selective descriptor loads exact selected binary and symlink state after HEAD movement and GC", async () => {
+test("selective descriptor loads exact selected binary and symlink state after HEAD movement and GC", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const repo = await initRepo();
   await writeFile(join(repo, "tracked.bin"), randomBytes(256));
   await commitAll(repo, "binary base");
@@ -3352,7 +3476,10 @@ test("selective descriptor loads exact selected binary and symlink state after H
   await chmod(join(repo, "landed/run.sh"), 0o751);
   await writeFile(join(repo, "landed/run.sh"), "#!/bin/sh\necho newest\n");
   await rm(join(repo, "landed/link"));
-  await symlink("../tracked.bin", join(repo, "landed/link"));
+  const exactLinkTarget = join("..", "tracked.bin");
+  await symlink(exactLinkTarget, join(repo, "landed/link"));
+  assert.equal(await readlink(join(repo, "landed/link")), exactLinkTarget,
+    "the live link carries the exact native target spelling at creation");
   const advanced = await advanceGitCheckpoint(repo, arm.value.descriptor, ["landed"], "window-advance-restart-new");
   assert.equal(advanced.status, "ok", JSON.stringify(advanced));
   if (advanced.status !== "ok") return;
@@ -3401,8 +3528,8 @@ test("selective descriptor loads exact selected binary and symlink state after H
   assert.ok(scriptEntry, "the advanced record contains landed/run.sh");
   assert.equal(Buffer.from(scriptEntry.contentB64 ?? "", "base64").toString("utf8"), "#!/bin/sh\necho newest\n",
     "the advanced record keeps the exact selected file bytes");
-  assert.equal(scriptEntry.mode & 0o777, 0o751, "the advanced record keeps the selected file mode");
-  assert.equal(reloaded.untracked.find((entry) => entry.path === "landed/link")?.target, "../tracked.bin",
+  assert.equal(scriptEntry.mode & 0o777, expectedPinnedHostModeBits(0o751), "the advanced record keeps the selected file mode");
+  assert.equal(reloaded.untracked.find((entry) => entry.path === "landed/link")?.target, exactLinkTarget,
     "the advanced record keeps the exact symlink target");
 });
 

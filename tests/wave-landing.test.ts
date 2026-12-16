@@ -31,6 +31,7 @@ import {
   type LandingPath,
 } from "../src/execution/wave-landing";
 import { plantDirectoryLink } from "./helpers/directory-link";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const execFileAsync = promisify(execFile);
 
@@ -352,7 +353,8 @@ test("wave-landing — mode change action", async () => {
 
 // ── Test: symlink action ─────────────────────────────────────────────────────
 
-test("wave-landing — symlink action", async () => {
+test("wave-landing — symlink action", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const artifactDir = await mkTmp("pi-wl-symlink-");
   try {
     const sourceDir = await mkTmp("pi-wl-symlink-src-");
@@ -394,7 +396,8 @@ test("wave-landing — symlink action", async () => {
 
 // ── Test: escaping symlink rejected ──────────────────────────────────────────
 
-test("wave-landing execute — escaping symlink is rejected at candidate normalization", async () => {
+test("wave-landing execute — escaping symlink is rejected at candidate normalization", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const artifactDir = await mkTmp("pi-wl-escape-sym-");
   try {
     const sourceDir = await mkTmp("pi-wl-escape-sym-src-");
@@ -1306,7 +1309,8 @@ test("wave-landing — literal filenames with glob metacharacters handled correc
 
 // ── Test: symlinked ancestor directory is rejected ───────────────────────────
 
-test("wave-landing — symlinked ancestor directory causes conflict", async () => {
+test("wave-landing — symlinked ancestor directory causes conflict", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const artifactDir = await mkTmp("pi-wl-sym-anc-");
   try {
     const sourceDir = await mkTmp("pi-wl-sym-anc-src-");
@@ -1447,7 +1451,8 @@ test("wave-landing — repeated ancestor segment names with symlinked inner ance
 
 // ── Test: external symlink file compared by raw target ───────────────────────
 
-test("wave-landing — external symlink file compared by raw target, not resolved path", async () => {
+test("wave-landing — external symlink file compared by raw target, not resolved path", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const artifactDir = await mkTmp("pi-wl-ext-sym-");
   try {
     const sourceDir = await mkTmp("pi-wl-ext-sym-src-");
@@ -2002,7 +2007,8 @@ test("wave-landing execute — mode fidelity (executable bit)", async () => {
 
 // ── Test: symlink fidelity ───────────────────────────────────────────────────
 
-test("wave-landing execute — symlink fidelity", async () => {
+test("wave-landing execute — symlink fidelity", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const artifactDir = await mkTmp("pi-wl-exec-symlink-");
   try {
     const sourceDir = await mkTmp("pi-wl-exec-symlink-src-");

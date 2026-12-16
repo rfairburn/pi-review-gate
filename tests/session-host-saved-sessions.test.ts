@@ -29,6 +29,7 @@ import { deleteSavedSessionFile, type SavedSessionDeletionOptions } from "../src
 import { MAX_SDK_ANCESTOR_STEPS, PI_PACKAGE_NAME, type NativeSessionSdkInfo } from "../src/session-host/native-session-sdk";
 import { findInstalledAgentDirs } from "./menu-tui-fakes";
 import { skipOrFail } from "./bridge-fakes";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 /**
  * Owned private fixture subtree: all synthetic fixture trees live inside the
@@ -508,12 +509,15 @@ test("admitSavedSession refuses replaced, malformed-header, missing, symlinked, 
   // Symlinked file: refused; the target is never touched.
   const outsideTarget = join(fixture.root, "outside-target.jsonl");
   await writeFile(outsideTarget, `${sessionHeaderLine("id-a1", fixture.workspace)}\n`, "utf8");
-  await symlink(outsideTarget, file);
-  assert.deepEqual(admitSavedSession(catalog, row), { status: "refused", reason: "symlink-file" });
-  assert.match(await readFile(outsideTarget, "utf8"), /id-a1/);
+  const canLinkFile = canCreateTestSymlink(t, "file");
+  if (canLinkFile) {
+    await symlink(outsideTarget, file);
+    assert.deepEqual(admitSavedSession(catalog, row), { status: "refused", reason: "symlink-file" });
+    assert.match(await readFile(outsideTarget, "utf8"), /id-a1/);
+    await rm(file);
+  }
 
   // A copied (non-member) row pointing outside the sessions root: refused.
-  await rm(file);
   await writeSessionFile(projA, "s1.jsonl", "id-a1", fixture.workspace);
   catalog = await listSavedSessions({ agentDir: fixture.agentDir, listAll: makeInjectedListAll() });
   row = catalog.rows[0];
@@ -523,10 +527,12 @@ test("admitSavedSession refuses replaced, malformed-header, missing, symlinked, 
   // Project directory moved outside the sessions root and replaced with a
   // symlink: the file's inode and header identity are preserved, but the
   // canonical location now escapes the root; the structural check refuses.
-  const moved = join(fixture.root, "moved-proj");
-  await rename(projA, moved);
-  await symlink(moved, projA);
-  assert.deepEqual(admitSavedSession(catalog, row), { status: "refused", reason: "outside-sessions-root" });
+  if (canLinkFile) {
+    const moved = join(fixture.root, "moved-proj");
+    await rename(projA, moved);
+    await symlink(moved, projA);
+    assert.deepEqual(admitSavedSession(catalog, row), { status: "refused", reason: "outside-sessions-root" });
+  }
 });
 
 test("admitSavedSession refuses a file replaced with identical header bytes (new inode after cataloging)", async (t) => {
@@ -752,6 +758,7 @@ test("listSavedSessions rejects when listings resolve valid rows AFTER abort: no
 });
 
 test("listSavedSessions refuses a project directory with an unsafe .jsonl entry before any SDK call and preserves its bytes", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const fixture = await makeCatalogFixture();
   t.after(() => removeFixtureTree(fixture.root));
   const projA = join(fixture.sessionsRoot, "proj-a");
@@ -956,6 +963,7 @@ test("listSavedSessions never descends into nested project subdirectories (flat 
 });
 
 test("listSavedSessions retains at most MAX_CATALOG_ISSUES issues with an exact total for large faults", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const fixture = await makeCatalogFixture();
   t.after(() => removeFixtureTree(fixture.root));
   const outsideTarget = join(fixture.root, "outside-target.jsonl");
@@ -1062,11 +1070,13 @@ test("readSavedSessionHeader validates the bounded public SessionHeader and fail
   assert.deepEqual(readSavedSessionHeader(noNewline), { id: "id-eof", cwd: fixture.workspace });
 
   // Symlinked files are never probed.
-  const target = join(fixture.root, "header-target.jsonl");
-  await writeFile(target, `${sessionHeaderLine("id-t", fixture.workspace)}\n`, "utf8");
-  const link = join(projA, "link.jsonl");
-  await symlink(target, link);
-  assert.equal(readSavedSessionHeader(link), undefined);
+  if (canCreateTestSymlink(t, "file")) {
+    const target = join(fixture.root, "header-target.jsonl");
+    await writeFile(target, `${sessionHeaderLine("id-t", fixture.workspace)}\n`, "utf8");
+    const link = join(projA, "link.jsonl");
+    await symlink(target, link);
+    assert.equal(readSavedSessionHeader(link), undefined);
+  }
 });
 
 test("readSavedSessionHeader refuses a file replaced between lstat and open", async (t) => {
@@ -1601,22 +1611,24 @@ test("resolveNativeSessionSdk stops at an invalid package boundary instead of cr
   assert.match(malformedProbe.error ?? "", /invalid package boundary/);
 
   // A symlinked nested manifest is an existing invalid boundary as well.
-  const linked = await makeSdkFixture("pi-saved-sdk-link-boundary", {
-    name: PI_PACKAGE_NAME,
-    version: "1.0.4",
-    bin: { pi: "./inner/bin/pi.js" },
-    main: "./dist/sdk.js",
-  }, { "dist/sdk.js": sdkSource });
-  t.after(() => removeFixtureTree(linked.root));
-  const foreignManifest = join(linked.root, "foreign-package.json");
-  await writeFile(foreignManifest, JSON.stringify({ name: "other", version: "1.0.4" }), "utf8");
-  await mkdir(join(linked.packageDir, "inner", "bin"), { recursive: true });
-  await symlink(foreignManifest, join(linked.packageDir, "inner", "package.json"));
-  const linkedCli = join(linked.packageDir, "inner", "bin", "pi.js");
-  await writeFile(linkedCli, `#!${process.execPath}\n`, "utf8");
-  const linkedProbe = probeSdkLoader({ ...linked, piFile: linkedCli });
-  assert.equal(linkedProbe.ok, false);
-  assert.match(linkedProbe.error ?? "", /invalid package boundary/);
+  if (canCreateTestSymlink(t, "file")) {
+    const linked = await makeSdkFixture("pi-saved-sdk-link-boundary", {
+      name: PI_PACKAGE_NAME,
+      version: "1.0.4",
+      bin: { pi: "./inner/bin/pi.js" },
+      main: "./dist/sdk.js",
+    }, { "dist/sdk.js": sdkSource });
+    t.after(() => removeFixtureTree(linked.root));
+    const foreignManifest = join(linked.root, "foreign-package.json");
+    await writeFile(foreignManifest, JSON.stringify({ name: "other", version: "1.0.4" }), "utf8");
+    await mkdir(join(linked.packageDir, "inner", "bin"), { recursive: true });
+    await symlink(foreignManifest, join(linked.packageDir, "inner", "package.json"));
+    const linkedCli = join(linked.packageDir, "inner", "bin", "pi.js");
+    await writeFile(linkedCli, `#!${process.execPath}\n`, "utf8");
+    const linkedProbe = probeSdkLoader({ ...linked, piFile: linkedCli });
+    assert.equal(linkedProbe.ok, false);
+    assert.match(linkedProbe.error ?? "", /invalid package boundary/);
+  }
 });
 
 test("resolveNativeSessionSdk treats manifest inspection and read failures as invalid boundaries", async (t) => {
@@ -1874,10 +1886,14 @@ test("saved deletion validation requires current file identity but not workspace
   assert.equal(validateSavedSessionDeletion(catalog, row, { ownedLiveSessions: [{}] }), "unknown-live-binding");
 
   const alias = join(projectDir, "selected-alias.jsonl");
-  await symlink(file, alias);
-  assert.equal(validateSavedSessionDeletion(catalog, row, {
-    ownedLiveSessions: [{ kind: "current", id: "still-old-live-id", file: alias }],
-  }), "known-owned-duplicate", "the current realpath protects the cataloged file even when its header ID changed");
+  const canLinkFile = canCreateTestSymlink(t, "file");
+  if (canLinkFile) {
+    await symlink(file, alias);
+    assert.equal(validateSavedSessionDeletion(catalog, row, {
+      ownedLiveSessions: [{ kind: "current", id: "still-old-live-id", file: alias }],
+    }), "known-owned-duplicate", "the current realpath protects the cataloged file even when its header ID changed");
+    await rm(alias);
+  }
   assert.equal(validateSavedSessionDeletion(catalog, row, {
     ownedLiveSessions: [{ kind: "current", id: "still-old-live-id", file: join(fixture.root, "planned-new.jsonl") }],
   }), undefined, "a fresh /new file path is not paired with the old session ID or reservation");
@@ -1890,7 +1906,6 @@ test("saved deletion validation requires current file identity but not workspace
   assert.equal(validateSavedSessionDeletion(catalog, row, {
     ownedLiveSessions: [{ kind: "reservation", id: row.id, file: join(fixture.root, "reservation.jsonl") }],
   }), "known-owned-duplicate", "pending reservations independently preserve their exact ID/file pair");
-  await rm(alias);
 
   const heldOriginal = join(projectDir, "held-original.txt");
   await rename(file, heldOriginal);
@@ -1898,8 +1913,10 @@ test("saved deletion validation requires current file identity but not workspace
   assert.equal(validateSavedSessionDeletion(catalog, row), "replaced-file",
     "an atomic same-header replacement is not the cataloged file");
   await rm(file);
-  await symlink(heldOriginal, file);
-  assert.equal(validateSavedSessionDeletion(catalog, row), "symlink-file");
+  if (canLinkFile) {
+    await symlink(heldOriginal, file);
+    assert.equal(validateSavedSessionDeletion(catalog, row), "symlink-file");
+  }
 
   await listSavedSessions({ agentDir: fixture.agentDir, listAll: async () => [] });
   assert.equal(validateSavedSessionDeletion(catalog, row), "stale-catalog",
@@ -2425,17 +2442,22 @@ test("fresh scoped catalogs keep every existing resume and deletion refusal", as
   assert.deepEqual(admitSavedSession(scoped, row), { status: "refused", reason: "replaced-file" });
   assert.equal(validateSavedSessionDeletion(scoped, row), "replaced-file");
   await rm(fixture.file);
-  await symlink(held, fixture.file);
-  assert.deepEqual(admitSavedSession(scoped, row), { status: "refused", reason: "symlink-file" });
-  assert.equal(validateSavedSessionDeletion(scoped, row), "symlink-file");
-  await rm(fixture.file);
+  const canLinkFile = canCreateTestSymlink(t, "file");
+  if (canLinkFile) {
+    await symlink(held, fixture.file);
+    assert.deepEqual(admitSavedSession(scoped, row), { status: "refused", reason: "symlink-file" });
+    assert.equal(validateSavedSessionDeletion(scoped, row), "symlink-file");
+    await rm(fixture.file);
+  }
   await rename(held, fixture.file);
   assertCatalogCurrent(scoped, "the scoped catalog after restoring the original file");
 
   // Structural location: a project directory moved out and replaced by a symlink.
-  const moved = join(fixture.root, "moved-project");
-  await rename(fixture.projectDir, moved);
-  await symlink(moved, fixture.projectDir);
-  assert.deepEqual(admitSavedSession(scoped, row), { status: "refused", reason: "outside-sessions-root" });
-  assert.equal(validateSavedSessionDeletion(scoped, row), "outside-sessions-root");
+  if (canLinkFile) {
+    const moved = join(fixture.root, "moved-project");
+    await rename(fixture.projectDir, moved);
+    await symlink(moved, fixture.projectDir);
+    assert.deepEqual(admitSavedSession(scoped, row), { status: "refused", reason: "outside-sessions-root" });
+    assert.equal(validateSavedSessionDeletion(scoped, row), "outside-sessions-root");
+  }
 });

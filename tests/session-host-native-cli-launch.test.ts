@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import test from "node:test";
@@ -37,6 +37,8 @@ import {
 } from "../src/session-host/launch";
 import { SESSION_HOST_STARTUP_REQUEST_ENV, SESSION_HOST_TITLE_COLUMNS_ENV } from "../src/session-host/startup-request";
 import { plantDirectoryLink } from "./helpers/directory-link";
+import { recordRealFilesystemSpellings } from "./helpers/real-fs-spelling-recorder";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 /**
  * Native interactive CLI launch descriptors (issue #277, launch-adapter slice).
@@ -438,7 +440,7 @@ test("explicitly selected shared settings, MCP, plugin, and agent arguments are 
   });
 });
 
-test("a relative configured command resolves in the selected workspace, never the host process cwd", async () => {
+test("a relative configured command resolves in the selected workspace, never the host process cwd", async (t) => {
   await fixture(async (root, bin) => {
     // Two workspaces carry the SAME relative spellings. Neither name exists
     // beside the host process cwd, so a successful resolution is proof of the
@@ -477,21 +479,82 @@ test("a relative configured command resolves in the selected workspace, never th
     await mkdir(empty);
     await assert.rejects(launcher("codex", { workspace: empty, env: { PATH: bin }, targetId: "external:worker" }), /executable for target "external:worker" was not found/);
 
-    // A `..` written after a symlinked directory is a filesystem question, not a
-    // lexical one: workspace/link -> other/subdir, and only other/ carries a
-    // wrapper — the exact file the spawn in that workspace runs.
+    // A `..` written after a symlinked directory is a filesystem question, not
+    // a lexical one — on POSIX: workspace/link -> other/subdir, and there only
+    // other/ carries a wrapper, the exact file the spawn in that workspace
+    // runs. Win32 instead collapses `link/..` lexically to the link's own
+    // parent before following any link (see the win32 branch below). This is
+    // true symlink traversal, so the case gates on the real directory-symlink
+    // capability probe (the same "dir" kind the link below is planted as).
+    if (!canCreateTestSymlink(t, "dir")) return;
     const other = join(root, "other");
     await mkdir(join(other, "subdir"), { recursive: true });
     await fakeExecutable(join(other, "wrapper"));
     const linkedWorkspace = join(root, "linked workspace");
     await mkdir(linkedWorkspace);
-    await symlink(join(other, "subdir"), join(linkedWorkspace, "link"));
-    const throughLink = createNativeCliLauncher(configWith({
-      worker: { adapter: "codex-cli", command: "./link/../wrapper", review: {} },
-    }), { platform: "linux" });
-    const resolvedThroughLink = await throughLink("codex", { workspace: linkedWorkspace, env: { PATH: bin }, targetId: "external:worker" });
-    assert.equal(resolvedThroughLink.file, join(other, "wrapper"));
-    assert.equal(resolvedThroughLink.cwd, linkedWorkspace);
+    // The link target is an existing directory: the probe above and the link
+    // here both use the real-symlink "dir" type (never a junction, never the
+    // default "file"). Node ignores the type on POSIX.
+    await symlink(join(other, "subdir"), join(linkedWorkspace, "link"), "dir");
+    // Real symlink identity, and resolution through the link to a unique
+    // target inside subdir: this exact file exists only in the link's target.
+    await writeFile(join(other, "subdir", "unique-target-inside-subdir"), "the one file inside the link's target directory\n");
+    assert.ok((await lstat(join(linkedWorkspace, "link"))).isSymbolicLink(), "the planted entry is a real symbolic link");
+    assert.equal(await realpath(join(linkedWorkspace, "link")), await realpath(join(other, "subdir")),
+      "the link resolves through itself to the exact target directory");
+    assert.equal(readFileSync(join(linkedWorkspace, "link", "unique-target-inside-subdir"), "utf8"),
+      "the one file inside the link's target directory\n",
+      "resolution through the link lands on the unique target inside subdir");
+    // The real fs.stat/fs.access calls of the discovery below are recorded by
+    // a call-through that forwards to the real functions unmodified and is
+    // restored in the finally — proof of the exact UNCLEANED spelling the
+    // shared resolver hands to the filesystem.
+    const observed = recordRealFilesystemSpellings();
+    try {
+      if (process.platform === "win32") {
+        // Win32 path resolution collapses `link/..` lexically — to the link's
+        // own parent, the selected workspace — BEFORE it follows any link, so
+        // the spawn in that workspace runs the workspace file. A decoy with
+        // its own content waits exactly there; other/wrapper, reached only by
+        // following the link, is a distinct file.
+        const decoy = join(linkedWorkspace, "wrapper");
+        await writeFile(decoy, "workspace lexical-parent decoy\n");
+        await chmod(decoy, 0o755);
+        assert.notEqual(readFileSync(join(other, "wrapper"), "utf8"), "workspace lexical-parent decoy\n",
+          "the decoy is a distinct file: the descriptor's content can name only one of them");
+        const windowsLauncher = createNativeCliLauncher(configWith({
+          worker: { adapter: "codex-cli", command: "./link/../wrapper", review: {} },
+        }), { platform: "win32" });
+        // prefixBase's exact joining: the workspace base, one host separator,
+        // and the configured command spelling preserved UNCLEANED.
+        const spell = `${linkedWorkspace}\\./link/../wrapper`;
+        const resolvedThroughLinkOnWindows = await windowsLauncher("codex", { workspace: linkedWorkspace, env: { PATH: bin }, targetId: "external:worker" });
+        assert.equal(resolvedThroughLinkOnWindows.file, decoy,
+          "Win32's lexical parent of the link is the selected workspace, so the descriptor is the workspace decoy, never other/wrapper");
+        assert.equal(readFileSync(resolvedThroughLinkOnWindows.file, "utf8"), "workspace lexical-parent decoy\n",
+          "the descriptor names the workspace decoy the Win32 spawn would run");
+        assert.equal(resolvedThroughLinkOnWindows.cwd, linkedWorkspace,
+          "the child still runs in the selected workspace");
+        assert.deepEqual(observed.statPaths.filter((path) => path === spell), [spell],
+          "the real fs.stat received exactly this UNCLEANED spelling once");
+        assert.deepEqual(observed.accessPaths.filter((path) => path === spell), [spell],
+          "the real fs X_OK check received exactly this UNCLEANED spelling once");
+      } else {
+        const throughLink = createNativeCliLauncher(configWith({
+          worker: { adapter: "codex-cli", command: "./link/../wrapper", review: {} },
+        }), { platform: "linux" });
+        const posixSpell = `${linkedWorkspace}/./link/../wrapper`;
+        const resolvedThroughLink = await throughLink("codex", { workspace: linkedWorkspace, env: { PATH: bin }, targetId: "external:worker" });
+        assert.equal(resolvedThroughLink.file, join(other, "wrapper"));
+        assert.equal(resolvedThroughLink.cwd, linkedWorkspace);
+        assert.deepEqual(observed.statPaths.filter((path) => path === posixSpell), [posixSpell],
+          "the real fs.stat received exactly this UNCLEANED spelling once");
+        assert.deepEqual(observed.accessPaths.filter((path) => path === posixSpell), [posixSpell],
+          "the real fs X_OK check received exactly this UNCLEANED spelling once");
+      }
+    } finally {
+      observed.restore();
+    }
   });
 });
 

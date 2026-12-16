@@ -30,7 +30,16 @@
       "triage": "a",
       "reason": "Windows discovery is driven with an injected \"win32\" argument, and the base-directory anchoring case additionally builds a host-real drive-qualified absolute .cmd outside the run directory on a Windows host, so an absolute request is proven natively never to consult the run directory or PATH instead of only against a literal POSIX decoy spelling. Only that case is scheduled: the separate symlink-parent case in this file remains a native Windows EPERM failure of its own and is not claimed here.",
       "nativeCases": ["the base directory anchors Windows relative discovery without rewriting absolute spellings"],
-      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": ["^the base directory anchors Windows relative discovery without rewriting absolute spellings$"] }]
+      "invocations": [
+        { "job": "ci.yml#windows-launcher", "filter": ["^the base directory anchors Windows relative discovery without rewriting absolute spellings$"] },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^the base directory anchors Windows relative discovery without rewriting absolute spellings$",
+            "^anchoring keeps a \\x27[.][.]\\x27 that belongs to a symlinked directory for the filesystem$"
+          ]
+        }
+      ]
     },
     "tests/apply-patch.test.ts": {
       "triage": "a",
@@ -152,7 +161,8 @@
         "force-merge save failure after landing preserves the landed outcome",
         "force-merge publish and wake failures after landing are recorded durably",
         "settled tasks move to bounded archives and restore through stable task handles",
-        "routine saves write only the manifest and changed archives, reusing settled archives"
+        "routine saves write only the manifest and changed archives, reusing settled archives",
+        "#780 wave-root cleanup treats only positive absence as settled, never an existing or unreadable entry"
       ],
       "invocations": [
         {
@@ -161,7 +171,8 @@
             "^force-merge save failure after landing preserves the landed outcome$",
             "^force-merge publish and wake failures after landing are recorded durably$",
             "^settled tasks move to bounded archives and restore through stable task handles$",
-            "^routine saves write only the manifest and changed archives, reusing settled archives$"
+            "^routine saves write only the manifest and changed archives, reusing settled archives$",
+            "^\\x23780 wave-root cleanup treats only positive absence as settled, never an existing or unreadable entry$"
           ]
         }
       ]
@@ -171,8 +182,19 @@
       "reason": "The only Windows branch picks the temp variable (TEMP/TMP vs TMPDIR) for fixture isolation; symlink cases skip on win32."
     },
     "tests/background-controller-restore-reconcile.test.ts": {
-      "triage": "b",
-      "reason": "The only Windows branch picks the temp variable (TEMP/TMP vs TMPDIR) for fixture isolation; symlink cases skip on win32."
+      "triage": "a",
+      "reason": "The only Windows branch picks the temp variable (TEMP/TMP vs TMPDIR) for fixture isolation; symlink cases skip on win32. Issue #833 schedules the evicted modern archive obscured-leaf real symlink case natively on Windows.",
+      "nativeCases": [
+        "an evicted modern archive with an obscured leaf keeps its wave and bundle references required"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^an evicted modern archive with an obscured leaf keeps its wave and bundle references required$"
+          ]
+        }
+      ]
     },
     "tests/background-controller-steering.test.ts": {
       "triage": "a",
@@ -574,8 +596,23 @@
       ]
     },
     "tests/execution-restore-reconciliation.test.ts": {
-      "triage": "c",
-      "reason": "The POSIX path-resolution case skips on win32 (L583)."
+      "triage": "a",
+      "reason": "The POSIX path-resolution case skips on win32 (L583). Issue #833 schedules its three real symlink reconciliation cases natively on Windows.",
+      "nativeCases": [
+        "a group root is reconciled only when the directory itself is positively absent",
+        "an absent directory is never reported as a failed read",
+        "an unresolved symlink ancestor is a path-obscured reference, while a reclaimed parent still reconciles"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^a group root is reconciled only when the directory itself is positively absent$",
+            "^an absent directory is never reported as a failed read$",
+            "^an unresolved symlink ancestor is a path-obscured reference, while a reclaimed parent still reconciles$"
+          ]
+        }
+      ]
     },
     "tests/executor-adapters.test.ts": {
       "triage": "a",
@@ -654,6 +691,24 @@
             "^nested untracked capture refuses a parent redirected outside after listing$",
             "^nested untracked capture detects persistent parent swap even when leaf identity is unchanged$"
           ]
+        },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "native Windows Git checkpoint",
+            "^nested untracked capture refuses an outside parent before its first stat$",
+            "^nested untracked capture refuses a parent redirected outside after listing$",
+            "^nested untracked capture detects persistent parent swap even when leaf identity is unchanged$",
+            "^tracked and untracked symlink targets are captured exactly$",
+            "^clean nested untracked raw bytes and nested leaf symlinks still arm$",
+            "^compare exposes exact changed-untracked bytes, targets, and modes$",
+            "^compare exposes tracked mode-only changes and symlink retargets$",
+            "^compareGitCheckpoints preserves binary, mode, symlink, and trackedness transitions$",
+            "^symlink capture races fail closed and clean up the pin$",
+            "^load fails closed on missing, corrupted, mismatched, and foreign data without mutating anything$",
+            "^selective advancement replaces only selected paths and keeps unrelated changes reviewable$",
+            "^selective descriptor loads exact selected binary and symlink state after HEAD movement and GC$"
+          ]
         }
       ],
       "nativeCases": [
@@ -706,7 +761,9 @@
       "nativeCases": [
         "the source repository is never written, even with tracing and fsmonitor",
         "an attribute change between Git probes cannot authorize conversion",
-        "closing during the first scratch initialization spawns nothing after"
+        "closing during the first scratch initialization spawns nothing after",
+        "incomplete index and attribute evidence declines in every direction that needs it",
+        "an unreadable rule file outside the installed rule's subtree stays out of it"
       ],
       "invocations": [
         {
@@ -714,7 +771,9 @@
           "filter": [
             "^the source repository is never written, even with tracing and fsmonitor$",
             "^an attribute change between Git probes cannot authorize conversion$",
-            "^closing during the first scratch initialization spawns nothing after$"
+            "^closing during the first scratch initialization spawns nothing after$",
+            "^incomplete index and attribute evidence declines in every direction that needs it$",
+            "^an unreadable rule file outside the installed rule\\x27s subtree stays out of it$"
           ]
         }
       ]
@@ -790,6 +849,38 @@
             "^a directory at a shipped-skill destination fails closed before pi starts$",
             "^persistent launcher fails closed over an invalid default config even when the fallback is valid$"
           ]
+        },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^persistent launcher uses the compatibility fallback config and forwards arguments$",
+            "^persistent launcher honors the PI_REVIEW_GATE_DISABLED kill switch$",
+            "^persistent launcher clears an inherited scheduler flag and honors --scheduler$",
+            "^persistent launcher exports the wrapper codemode default without rewriting tool arguments$",
+            "^persistent launcher management passthrough \\(including native pi mcp\\) skips setup and never sets the codemode flag$",
+            "^persistent launcher refreshes stale installed orchestrator and completion skills$",
+            "^persistent launcher preserves unrelated custom skills under ~/.agents/skills$",
+            "^persistent launcher migrates proven pre-#151 generic skill copies and preserves modified or unrelated files \\(#151\\)$",
+            "^persistent launcher preserves customized generic copies that normalize to shipped content and keeps recovery.md for a customized orchestrator \\(#154\\)$",
+            "^persistent launcher removes recovery.md together with a proven generic orchestrator SKILL.md \\(#154\\)$",
+            "^persistent launcher never deletes through a symlinked legacy skill path \\(#151\\)$",
+            "^persistent launcher first launch creates a private zero-model default config in the Pi agent directory$",
+            "^persistent launcher subsequent launch preserves an existing default config$",
+            "^persistent launcher keeps fallback discovery and does not initialize when a fallback exists$",
+            "^persistent launcher prefers the default config over the compatibility fallback$",
+            "^the removed ~/.config/pi/review-gate.json location is never discovered or initialized$",
+            "^persistent launcher honors PI_CODING_AGENT_DIR with native tilde semantics$",
+            "^persistent launcher never replaces a malformed existing config$",
+            "^first-launch default config validates under normalization with zero reviewers and workers$",
+            "^first-launch default config stays usable for settings persistence$",
+            "^persistent launcher fails closed when the agent directory is not writable$",
+            "^persistent launcher fails closed over an existing invalid path at the default location$",
+            "^config initialization preserves directories created by another process$",
+            "^a directory at a shipped-skill destination fails closed before pi starts$",
+            "^persistent launcher fails closed over an invalid default config even when the fallback is valid$",
+            "^persistent launcher fails closed over a dangling default config symlink even when the fallback is valid$",
+            "^persistent launcher fails closed over an invalid fallback and never initializes a competing default$"
+          ]
         }
       ],
       "nativeCases": [
@@ -849,10 +940,14 @@
       "triage": "a",
       "reason": "The runner CLI process cases skip on win32 by design (the runner preflight refuses; managedPolicyBlockers is POSIX-only), so only the scratch-validation case is scheduled natively: the link it plants beside the scratch is planted with the shared directory-link helper - a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat symlink identity and exact realpath - so the runner-owned scratch marker requirement, the refusal of a scratch reached through a real directory link, and the evidence-stays-directly-inside-the-scratch containment all run through a genuine Windows directory link. Every original assertion and cleanup is unchanged. Only this one title is scheduled; the file's other cases stay in the Linux full suite.",
       "nativeCases": [
-        "scratch must be a marked real directory and evidence must stay inside it"
+        "scratch must be a marked real directory and evidence must stay inside it",
+        "evidence must be a new file directly under the scratch; an existing symlink is refused without touching its target"
       ],
       "invocations": [
-        { "job": "ci.yml#windows-shell", "filter": ["^scratch must be a marked real directory and evidence must stay inside it$"] }
+        { "job": "ci.yml#windows-shell", "filter": [
+          "^scratch must be a marked real directory and evidence must stay inside it$",
+          "^evidence must be a new file directly under the scratch; an existing symlink is refused without touching its target$"
+        ] }
       ]
     },
     "tests/native-fixture-disposal.test.ts": {
@@ -890,10 +985,14 @@
       "triage": "a",
       "reason": "The symlinked-roots case plants a wave root's alias and an executor layout link that leaves a real root with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so the ownership guard's refusal of a linked root, the collector's refusal to traverse the linked executor layout directory, and the removal that drops only the link itself are proven with genuine directory links. The file's platform-neutral cleanup-contract cases and its file-link case stay in the Linux full suite.",
       "nativeCases": [
-        "symlinked roots and artifact directories grant no deletion authority"
+        "symlinked roots and artifact directories grant no deletion authority",
+        "unverifiable sessions are refused with a reason and stay on disk"
       ],
       "invocations": [
-        { "job": "ci.yml#windows-shell", "filter": ["^symlinked roots and artifact directories grant no deletion authority$"] }
+        { "job": "ci.yml#windows-shell", "filter": [
+          "^symlinked roots and artifact directories grant no deletion authority$",
+          "^unverifiable sessions are refused with a reason and stay on disk$"
+        ] }
       ]
     },
     "tests/native-session-storage-windows.test.ts": {
@@ -1093,12 +1192,16 @@
         "a completed generation whose owning coordination is unavailable fails closed without installing",
         "an owning path aliased while the consumer waits is revalidated before leasing",
         "a symlinked managed state parent is refused instead of executing prepared code",
-        "same-size rewrites, permission changes, replaced roots, and retargeted entries are detected"
+        "same-size rewrites, permission changes, replaced roots, and retargeted entries are detected",
+        "a source tree containing a symlink is refused instead of being fingerprinted",
+        "malformed, oversized, symlinked, or escaping markers are misses",
+        "DDGS readiness is marker-gated: validation runs only when the environment is missing or outdated",
+        "a real update installs and compiles in an isolated generation, never in the live checkout"
       ],
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
-          "filter": ["^a completed generation whose owning coordination is unavailable fails closed without installing$", "^an owning path aliased while the consumer waits is revalidated before leasing$", "^a symlinked managed state parent is refused instead of executing prepared code$", "^same-size rewrites, permission changes, replaced roots, and retargeted entries are detected$"]
+          "filter": ["^a completed generation whose owning coordination is unavailable fails closed without installing$", "^an owning path aliased while the consumer waits is revalidated before leasing$", "^a symlinked managed state parent is refused instead of executing prepared code$", "^same-size rewrites, permission changes, replaced roots, and retargeted entries are detected$", "^a source tree containing a symlink is refused instead of being fingerprinted$", "^malformed, oversized, symlinked, or escaping markers are misses$", "^DDGS readiness is marker-gated: validation runs only when the environment is missing or outdated$", "^a real update installs and compiles in an isolated generation, never in the live checkout$"]
         }
       ]
     },
@@ -1238,13 +1341,17 @@
       "reason": "Selected through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. The displaced-arm case renames the owned arm aside and plants a genuine directory link at the arm path through the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — receipting the unowned replacement synchronously right after planting, so only the staging refusal before any temporary record, the empty outside target, and the ownership refusal with the replacement surviving cleanup in both preserve modes can pass natively. Only this title is scheduled; the file's other cases stay in the Linux full suite.",
       "via": "tests/helpers/scratch-fixture-base.ts",
       "nativeCases": [
-        "a displaced arm directory stops staging before creating a temporary record"
+        "a displaced arm directory stops staging before creating a temporary record",
+        "Git tracked symlinks retain valid targets and reject lossy non-UTF-8 parent comparisons",
+        "raw frozen comparison selects changed files only; mode, symlink, missing and corrupt records fail closed"
       ],
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
           "filter": [
-            "^a displaced arm directory stops staging before creating a temporary record$"
+            "^a displaced arm directory stops staging before creating a temporary record$",
+            "^Git tracked symlinks retain valid targets and reject lossy non-UTF-8 parent comparisons$",
+            "^raw frozen comparison selects changed files only; mode, symlink, missing and corrupt records fail closed$"
           ]
         }
       ]
@@ -1364,6 +1471,21 @@
     "tests/session-host-412-restore-recovery.test.ts": {
       "triage": "c",
       "reason": "Real host, executor or paired-TLS acceptance on POSIX; skips on win32."
+    },
+    "tests/session-host-appearance-settings.test.ts": {
+      "triage": "a",
+      "reason": "Issue #833 schedules its real symlink refusal case natively on Windows so the malformed, oversized, schema-invalid, and unsafe appearance-file refusals run against a genuine host link.",
+      "nativeCases": [
+        "malformed, oversized, schema-invalid, and unsafe appearance files refuse without touching the file"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^malformed, oversized, schema-invalid, and unsafe appearance files refuse without touching the file$"
+          ]
+        }
+      ]
     },
     "tests/session-host-broker.test.ts": {
       "triage": "a",
@@ -1516,6 +1638,16 @@
           "filter": [
             "^prepareNativeLaunch refuses malformed config without disclosing its contents$"
           ]
+        },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^prepareNativeLaunch follows the native symlink policy: leaf links replaced, external targets untouched$",
+            "^prepareNativeLaunch republishes a symlink leaf whose target is byte-identical to the shipped content$",
+            "^prepareNativeLaunch admits a regular-target config symlink$",
+            "^launch revalidates the saved file before spawn: replacement, deletion, and identity change refuse$",
+            "^owned fixture cleanup removes an owned symlink without touching its external target$"
+          ]
         }
       ]
     },
@@ -1573,7 +1705,10 @@
             "bounded process diagnostics separate stdout from stderr under one shared capture ceiling",
             "an admitted stream read error settles as a bounded failure without inventing cleanup",
             "a synthetic stream read error is never admitted as a successful build",
-            "a readable Node CLI entry is probed through the admitted Node and rejected fail-closed otherwise"
+            "a readable Node CLI entry is probed through the admitted Node and rejected fail-closed otherwise",
+            "^source staging rejects symlink aliases and retains its partial stage$",
+            "^an unsupported global install falls through to PATH discovery$",
+            "^an in-package bin symlink that resolves outside is never executed$"
           ]
         }
       ],
@@ -1582,7 +1717,10 @@
         "bounded process diagnostics separate stdout from stderr under one shared capture ceiling",
         "an admitted stream read error settles as a bounded failure without inventing cleanup",
         "a synthetic stream read error is never admitted as a successful build",
-        "a readable Node CLI entry is probed through the admitted Node and rejected fail-closed otherwise"
+        "a readable Node CLI entry is probed through the admitted Node and rejected fail-closed otherwise",
+        "source staging rejects symlink aliases and retains its partial stage",
+        "an unsupported global install falls through to PATH discovery",
+        "an in-package bin symlink that resolves outside is never executed"
       ]
     },
     "tests/session-host-main.test.ts": {
@@ -1602,14 +1740,18 @@
         "the job fixture path contract refuses unsafe service directories before mutation",
         "the fixture publishes each lifecycle leaf only after its complete bytes land outside the record directory",
         "the preparation contract refuses every nested name inside the record directory, including '..'-prefixed names",
-        "a throwing preparation seam removes only its own preparation and preserves its own error"
+        "a throwing preparation seam removes only its own preparation and preserves its own error",
+        "publication refuses existing targets, keeps evidence intact, and only ever removes its own preparation",
+        "readiness leaf inspection fails closed on missing leaves, symlinks, growth, and malformed records"
       ],
       "invocations": [
         { "job": "ci.yml#windows-shell", "filter": [
           "^the job fixture path contract refuses unsafe service directories before mutation$",
           "^the fixture publishes each lifecycle leaf only after its complete bytes land outside the record directory$",
           "^the preparation contract refuses every nested name inside the record directory, including \\x27[.][.]\\x27-prefixed names$",
-          "^a throwing preparation seam removes only its own preparation and preserves its own error$"
+          "^a throwing preparation seam removes only its own preparation and preserves its own error$",
+          "^publication refuses existing targets, keeps evidence intact, and only ever removes its own preparation$",
+          "^readiness leaf inspection fails closed on missing leaves, symlinks, growth, and malformed records$"
         ] }
       ]
     },
@@ -1622,7 +1764,8 @@
         "candidate copy refuses a linked destination root or ancestor without following it",
         "candidate copy preserves regular bytes, Unicode names, and permissions",
         "candidate copy refuses to overwrite an existing destination leaf and preserves it",
-        "candidate copy detects a replaced destination ancestor mid-copy and retains partial output"
+        "candidate copy detects a replaced destination ancestor mid-copy and retains partial output",
+        "candidate copy refuses linked and special source entries and a linked source root"
       ],
       "invocations": [
         {
@@ -1632,7 +1775,8 @@
             "^candidate copy refuses a linked destination root or ancestor without following it$",
             "^candidate copy preserves regular bytes, Unicode names, and permissions$",
             "^candidate copy refuses to overwrite an existing destination leaf and preserves it$",
-            "^candidate copy detects a replaced destination ancestor mid-copy and retains partial output$"
+            "^candidate copy detects a replaced destination ancestor mid-copy and retains partial output$",
+            "^candidate copy refuses linked and special source entries and a linked source root$"
           ]
         }
       ]
@@ -1866,7 +2010,8 @@
       "nativeCases": [
         "ineligible requests are declined without running anything",
         "#682: ineligible macOS requests never run any probe",
-        "#682: Darwin probe outcomes map to fixed declines; only exact supported evidence verifies"
+        "#682: Darwin probe outcomes map to fixed declines; only exact supported evidence verifies",
+        "#682: a prepared macOS default Claude launch uses only the Darwin probe, on the exact resolved file and its own identity"
       ],
       "invocations": [
         {
@@ -1874,7 +2019,8 @@
           "filter": [
             "^ineligible requests are declined without running anything$",
             "^#682: ineligible macOS requests never run any probe$",
-            "^#682: Darwin probe outcomes map to fixed declines; only exact supported evidence verifies$"
+            "^#682: Darwin probe outcomes map to fixed declines; only exact supported evidence verifies$",
+            "^\\x23682: a prepared macOS default Claude launch uses only the Darwin probe, on the exact resolved file and its own identity$"
           ]
         }
       ]
@@ -1899,8 +2045,16 @@
     "tests/session-host-native-cli-launch.test.ts": {
       "triage": "a",
       "reason": "The absolute/existing/canonical workspace case plants its workspace alias with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so the linked-workspace canonicalization, the explicit configured-command launch (supplied in the POSIX spelling the simulated linux launch reads as an explicit path; identity on POSIX, where a raw backslash spelling would be a rejected shell string) and the exact missing-executable refusals are proven natively, with the asserted descriptor file staying the exact native realpath.",
-      "nativeCases": ["the workspace is absolute, existing, and canonical; a missing executable refuses with no substitution"],
-      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^the workspace is absolute, existing, and canonical; a missing executable refuses with no substitution$"] }]
+      "nativeCases": [
+        "the workspace is absolute, existing, and canonical; a missing executable refuses with no substitution",
+        "a relative configured command resolves in the selected workspace, never the host process cwd"
+      ],
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": [
+          "^the workspace is absolute, existing, and canonical; a missing executable refuses with no substitution$",
+          "^a relative configured command resolves in the selected workspace, never the host process cwd$"
+        ] }
+      ]
     },
     "tests/session-host-native-cli-main-pty.test.ts": {
       "triage": "c",
@@ -1999,7 +2153,29 @@
         "an unexpected disconnect reports one closed code",
         "the workspace comparison matches only the same existing directory and never scans"
       ],
-      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": ["^correlates responses, and drops late or unknown ids without adopting them$", "^builds only the allowlisted read-only census requests$", "^never answers a server request: zero reply bytes for approvals and questions$", "^a server request cannot be laundered into the pending request map$", "^reassembles a large fragmented response across TCP segments$", "^caps an oversize message with a closed code and no retained content$", "^times out a request that never answers and leaks nothing$", "^an upgraded peer that never answers initialize is bounded and leaves no socket$", "^an initialize rejection closes the socket instead of abandoning it$", "^a refused request surfaces only a closed code, never the server\\x27s text$", "^malformed frames are one protocol anomaly, not a stream of failures$", "^close\\(\\) rejects pending requests, stops callbacks, and is idempotent$", "^an unexpected disconnect reports one closed code$", "^the workspace comparison matches only the same existing directory and never scans$"] }]
+      "invocations": [
+        { "job": "session-host-alpha.yml#windows-acceptance", "filter": ["^correlates responses, and drops late or unknown ids without adopting them$", "^builds only the allowlisted read-only census requests$", "^never answers a server request: zero reply bytes for approvals and questions$", "^a server request cannot be laundered into the pending request map$", "^reassembles a large fragmented response across TCP segments$", "^caps an oversize message with a closed code and no retained content$", "^times out a request that never answers and leaks nothing$", "^an upgraded peer that never answers initialize is bounded and leaves no socket$", "^an initialize rejection closes the socket instead of abandoning it$", "^a refused request surfaces only a closed code, never the server\\x27s text$", "^malformed frames are one protocol anomaly, not a stream of failures$", "^close\\(\\) rejects pending requests, stops callbacks, and is idempotent$", "^an unexpected disconnect reports one closed code$", "^the workspace comparison matches only the same existing directory and never scans$"] },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^correlates responses, and drops late or unknown ids without adopting them$",
+            "^builds only the allowlisted read-only census requests$",
+            "^never answers a server request: zero reply bytes for approvals and questions$",
+            "^a server request cannot be laundered into the pending request map$",
+            "^reassembles a large fragmented response across TCP segments$",
+            "^caps an oversize message with a closed code and no retained content$",
+            "^times out a request that never answers and leaks nothing$",
+            "^an upgraded peer that never answers initialize is bounded and leaves no socket$",
+            "^an initialize rejection closes the socket instead of abandoning it$",
+            "^a refused request surfaces only a closed code, never the server\\x27s text$",
+            "^malformed frames are one protocol anomaly, not a stream of failures$",
+            "^close\\(\\) rejects pending requests, stops callbacks, and is idempotent$",
+            "^an unexpected disconnect reports one closed code$",
+            "^the workspace comparison matches only the same existing directory and never scans$",
+            "^readThreadInWorkspace keeps the exact title on the same read-only thread/read$"
+          ]
+        }
+      ]
     },
     "tests/session-host-native-codex-tui-relay.test.ts": {
       "triage": "b",
@@ -2284,8 +2460,16 @@
     "tests/session-host-native-resume-worker-release.test.ts": {
       "triage": "a",
       "reason": "The real exclusive writer's staged and final release record modes are observed natively without inferring Windows ACLs.",
-      "nativeCases": ["the durable exclusive publisher stages the complete record before the final release name exists"],
-      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^the durable exclusive publisher stages the complete record before the final release name exists$"] }]
+      "nativeCases": [
+        "the durable exclusive publisher stages the complete record before the final release name exists",
+        "release publication refuses a symlinked final name instead of following or adopting it"
+      ],
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": [
+          "^the durable exclusive publisher stages the complete record before the final release name exists$",
+          "^release publication refuses a symlinked final name instead of following or adopting it$"
+        ] }
+      ]
     },
     "tests/session-host-native-resume-tasks.test.ts": {
       "triage": "c",
@@ -2534,6 +2718,21 @@
       "triage": "c",
       "reason": "Real host, executor or paired-TLS acceptance on POSIX; skips on win32."
     },
+    "tests/session-host-network-native-saved-provider.test.ts": {
+      "triage": "a",
+      "reason": "Issue #833 schedules its exact native Saved display-string window case natively on Windows, including its real symlink fixture.",
+      "nativeCases": [
+        "a window carries the owner's exact native Saved display strings and nothing else"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^a window carries the owner\\x27s exact native Saved display strings and nothing else$"
+          ]
+        }
+      ]
+    },
     "tests/session-host-network-peer-coordinator-native-create.test.ts": {
       "triage": "c",
       "reason": "Selected only through the shared peer state fixtures, whose native Windows recording policy this file does not use. Its cases inject the POSIX test policy, which refuses without a POSIX owner, so they stay in the Linux full suite and prove nothing about Windows protection.",
@@ -2662,10 +2861,14 @@
       "reason": "Selected through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. The symlinked-root refusal case plants its linked scratch root with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so removeOwnedScratch's rejection of a symlinked root with the rejected link and its target left in place is proven with a genuine directory link. Only that title is scheduled; the file's other package and source smoke cases stay in the Linux full suite.",
       "via": "tests/helpers/scratch-fixture-base.ts",
       "nativeCases": [
-        "removeOwnedScratch rejects non-directory and symlinked roots"
+        "removeOwnedScratch rejects non-directory and symlinked roots",
+        "removeOwnedScratch retains unknown, symlink, and FIFO descendants without traversal"
       ],
       "invocations": [
-        { "job": "ci.yml#windows-shell", "filter": ["^removeOwnedScratch rejects non-directory and symlinked roots$"] }
+        { "job": "ci.yml#windows-shell", "filter": [
+          "^removeOwnedScratch rejects non-directory and symlinked roots$",
+          "^removeOwnedScratch retains unknown, symlink, and FIFO descendants without traversal$"
+        ] }
       ]
     },
     "tests/session-host-payload-transport.test.ts": {
@@ -2729,6 +2932,21 @@
         "implicit canonical-then-fallback discovery and --model launch args are re-evaluated per child"
       ]
     },
+    "tests/session-host-persisted-review-gate-snapshot.test.ts": {
+      "triage": "a",
+      "reason": "Issue #833 schedules its real symlink kill-switch and missing/unreadable config fail-closed case natively on Windows.",
+      "nativeCases": [
+        "kill switch and missing/unreadable configs fail closed without falling back"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^kill switch and missing/unreadable configs fail closed without falling back$"
+          ]
+        }
+      ]
+    },
     "tests/session-host-profiles.test.ts": {
       "triage": "a",
       "reason": "Four fixtures alias a real absolute directory — the nondefault native agent root, a symlinked workspace, the out-of-tree and in-workspace state roots, and a created-workspace link — now created as a real NTFS junction on win32 (a real directory symlink needs a creation privilege the runner account lacks) with the real POSIX directory symlink retained, so canonical resolution, workspace and state containment, and untouched-root checks are proven on a real Windows host. A dedicated step schedules exactly these four exact anchored titles. A second scratch-wrapped step schedules the five profile alias-coverage cases and the three portable config-file creation-mode cases. Among the alias cases, the hardlink and directory-alias case always runs because its directory alias is a real junction on win32 verified through lstat and its exact realpath target, while the four file-symlink cases each probe real regular-file symlink creation inside their fresh owned fixture root — known valid target, absent unique link, lstat and realpath verified on success — and skip only when that creation is refused EPERM by an unprivileged Windows account, so POSIX and a privileged Windows host run the original real file-symlink refusals and the post-release reuse. The three mode-request cases keep their exact 0o600 stat assertions on POSIX; on win32 stat reports 0o666 for any writable regular file, so there each case instead proves the genuine exclusive wx create and the 0600 mode request production actually makes — including the open-descriptor fchmod 0600 in native publishing — through a scoped call-through observation of the real fs, binds each recorded descriptor to the resulting regular file by nonzero bigint device and inode even for the retained empty zero-write config, and checks the real host writable mode, exact bytes, original failure diagnostics, and lifecycle, claiming no Windows ACL privacy from a mode request. The entry declares no nativeCases because the coverage contract binds every declared native case to every filtered invocation of a file, and these two steps select disjoint titles. The remaining cases stay in the Linux suite, and the backslash-name example still drops only the second spelling on win32.",
@@ -2753,6 +2971,12 @@
             "^NativeAgentRegistry preserves native config fallback and initializes only an absent default$",
             "^initializeProfileDirectory refuses overwrite and preserves unknown files on failure$",
             "^initialization write returning zero bytes fails closed without spinning$"
+          ]
+        },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^present-but-unusable optional config entries fail closed; truly absent stays fine$"
           ]
         }
       ]
@@ -2779,6 +3003,21 @@
         }
       ]
     },
+    "tests/session-host-review-settings-catalog.test.ts": {
+      "triage": "a",
+      "reason": "Issue #833 schedules its saved provider catalog symlink/oversize refusal case natively on Windows.",
+      "nativeCases": [
+        "saved provider catalog: symlinked or oversized files are refused before any read; static choices stay"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^saved provider catalog: symlinked or oversized files are refused before any read; static choices stay$"
+          ]
+        }
+      ]
+    },
     "tests/session-host-review-settings.test.ts": {
       "triage": "b",
       "reason": "The Windows branch only skips a POSIX mode-bit assertion or a symlink case; the rest is portable."
@@ -2786,6 +3025,21 @@
     "tests/session-host-roster-main.test.ts": {
       "triage": "c",
       "reason": "The Claude roster restart regression exercises a POSIX launch descriptor and real Unix socket; it skips on Windows."
+    },
+    "tests/session-host-saved-main-parent-control.test.ts": {
+      "triage": "a",
+      "reason": "Issue #833 schedules its absent/empty/malformed/oversized/linked/stale request release refusal case natively on Windows.",
+      "nativeCases": [
+        "an absent, empty, malformed, oversized, linked, or stale request is never treated as a release"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^an absent, empty, malformed, oversized, linked, or stale request is never treated as a release$"
+          ]
+        }
+      ]
     },
     "tests/session-host-saved-sessions.test.ts": {
       "triage": "a",
@@ -2797,7 +3051,14 @@
         "listSavedSessions refuses a project directory swapped for a symlink before the SDK call",
         "listSavedSessions refuses a sessions root swapped for a symlink between listings",
         "resolveNativeSessionSdk refuses a public entry that escapes through an intermediate directory symlink",
-        "scoped early-return catalogs remember their scope and never supersede the default domain"
+        "scoped early-return catalogs remember their scope and never supersede the default domain",
+        "admitSavedSession refuses replaced, malformed-header, missing, symlinked, and outside-root rows",
+        "listSavedSessions refuses a project directory with an unsafe .jsonl entry before any SDK call and preserves its bytes",
+        "listSavedSessions retains at most MAX_CATALOG_ISSUES issues with an exact total for large faults",
+        "readSavedSessionHeader validates the bounded public SessionHeader and fails closed",
+        "resolveNativeSessionSdk stops at an invalid package boundary instead of crossing it",
+        "saved deletion validation requires current file identity but not workspace availability",
+        "fresh scoped catalogs keep every existing resume and deletion refusal"
       ],
       "invocations": [
         {
@@ -2809,7 +3070,14 @@
             "^listSavedSessions refuses a project directory swapped for a symlink before the SDK call$",
             "^listSavedSessions refuses a sessions root swapped for a symlink between listings$",
             "^resolveNativeSessionSdk refuses a public entry that escapes through an intermediate directory symlink$",
-            "^scoped early-return catalogs remember their scope and never supersede the default domain$"
+            "^scoped early-return catalogs remember their scope and never supersede the default domain$",
+            "^admitSavedSession refuses replaced, malformed-header, missing, symlinked, and outside-root rows$",
+            "^listSavedSessions refuses a project directory with an unsafe [.]jsonl entry before any SDK call and preserves its bytes$",
+            "^listSavedSessions retains at most MAX_CATALOG_ISSUES issues with an exact total for large faults$",
+            "^readSavedSessionHeader validates the bounded public SessionHeader and fails closed$",
+            "^resolveNativeSessionSdk stops at an invalid package boundary instead of crossing it$",
+            "^saved deletion validation requires current file identity but not workspace availability$",
+            "^fresh scoped catalogs keep every existing resume and deletion refusal$"
           ]
         }
       ]
@@ -2864,6 +3132,9 @@
     "tests/session-host-windows-copier.test.ts": {
       "triage": "a",
       "reason": "Real-filesystem bounded copier used by the alpha workflow, including NTFS junction and file-symlink refusals. Only the Unix-socket case skips on Windows.",
+      "nativeCases": [
+        "copy-scripts refuses a file symlink in the source tree"
+      ],
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -3009,12 +3280,20 @@
       "triage": "a",
       "reason": "The artifact-root escape refusal now plants its outside tree with the shared directory-link helper - a real junction on win32, where unprivileged default directory symlink creation reproducibly fails EPERM, verified through lstat symlink identity and exact realpath - so the controller's refusal of an artifact root escaping its wave root before any context read is proven through a genuine directory link natively. The file's leaf file-symlink cases stay in the Linux full suite.",
       "nativeCases": [
-        "controller: artifact root escaping the wave root is refused before any context read"
+        "controller: artifact root escaping the wave root is refused before any context read",
+        "confinement: symlinks and escaping artifact roots are refused",
+        "controller: operation.json context is confined, bounded, and ownership-validated",
+        "active correction: missing, invalid, foreign, or refused review records are explicit, never silent"
       ],
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
-          "filter": ["^controller: artifact root escaping the wave root is refused before any context read$"]
+          "filter": [
+            "^controller: artifact root escaping the wave root is refused before any context read$",
+            "^confinement: symlinks and escaping artifact roots are refused$",
+            "^controller: operation[.]json context is confined, bounded, and ownership-validated$",
+            "^active correction: missing, invalid, foreign, or refused review records are explicit, never silent$"
+          ]
         }
       ]
     },
@@ -3071,14 +3350,18 @@
       "reason": "The two worker mode cases stage the executable bit with real git update-index --chmod=+x -- app.js on win32 (POSIX keeps the real chmod), since Windows worktree stat carries no executable bit. They assert the exact stage-zero 100644 -> 100755 change over the captured blob, the same candidate tree blob, and the exact mode-only review patch. This proves the Git mode, not Windows file permissions. The rest of the file stays in the Linux full suite.",
       "nativeCases": [
         "wave-commits — mode changes are captured",
-        "wave-commits — buildCandidateReviewPatch captures mode-only changes"
+        "wave-commits — buildCandidateReviewPatch captures mode-only changes",
+        "wave-commits — symlink changes are captured",
+        "wave-commits — validates staged symlink blob, not worktree symlink"
       ],
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
           "filter": [
             "^wave-commits \\u2014 mode changes are captured$",
-            "^wave-commits \\u2014 buildCandidateReviewPatch captures mode-only changes$"
+            "^wave-commits \\u2014 buildCandidateReviewPatch captures mode-only changes$",
+            "^wave-commits \\u2014 symlink changes are captured$",
+            "^wave-commits \\u2014 validates staged symlink blob, not worktree symlink$"
           ]
         }
       ]
@@ -3101,6 +3384,23 @@
     "tests/wave-inventory-overflow.test.ts": {
       "triage": "b",
       "reason": "The Windows branch only leaves out POSIX symlink, mode or binary fixtures; the remaining assertions are platform-neutral."
+    },
+    "tests/wave-landing-recovery.test.ts": {
+      "triage": "a",
+      "reason": "Issue #833 schedules the real symlink recovery cases natively on Windows.",
+      "nativeCases": [
+        "wave-landing recovery — death after replacement install recovers all cases",
+        "wave-landing recovery — symlink recovery"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^wave-landing recovery \\u2014 death after replacement install recovers all cases$",
+            "^wave-landing recovery \\u2014 symlink recovery$"
+          ]
+        }
+      ]
     },
     "tests/wave-landing.test.ts": {
       "triage": "a",
@@ -3140,6 +3440,17 @@
           "filter": [
             "native Windows wave",
             "^wave-landing execute \\u2014 mode fidelity \\(executable bit\\)$"
+          ]
+        },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "native Windows wave",
+            "^wave-landing \\u2014 symlink action$",
+            "^wave-landing execute \\u2014 escaping symlink is rejected at candidate normalization$",
+            "^wave-landing \\u2014 symlinked ancestor directory causes conflict$",
+            "^wave-landing \\u2014 external symlink file compared by raw target, not resolved path$",
+            "^wave-landing execute \\u2014 symlink fidelity$"
           ]
         }
       ],
@@ -3183,6 +3494,16 @@
             "^discoverWaveSource \\u2014 committed repo$",
             "^capture \\u2014 executable mode is preserved$",
             "^capture \\u2014 unsupported entry type fails explicitly for a real directory at an index blob path$"
+          ]
+        },
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "native Windows wave",
+            "^capture \\u2014 the capture record keeps the plain-writeFile default mode under the process umask$",
+            "^discoverWaveSource \\u2014 committed repo$",
+            "^capture \\u2014 symlink mode and target are preserved$",
+            "^capture \\u2014 safe in-root relative symlinks continue to work$"
           ]
         }
       ],

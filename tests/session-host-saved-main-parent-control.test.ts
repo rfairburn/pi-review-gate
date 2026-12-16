@@ -46,6 +46,7 @@ import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { basename, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const requireFromCheckout = createRequire(__filename);
 /** The same builtin module instance the fixture captured, so this patch is visible to it. */
@@ -416,13 +417,15 @@ test("an absent, empty, malformed, oversized, linked, or stale request is never 
     { label: "unknown action", write: (fixture) => publishControl(fixture, 1, { requestId: 1, action: "approve" }) },
     { label: "release without an action", write: (fixture) => publishControl(fixture, 1, { requestId: 1 }) },
     { label: "oversized leaf", write: (fixture) => writeFileSync(fixture.controlPath, `${JSON.stringify(oversized)}\n`) },
-    { label: "linked control leaf", write: (fixture) => {
+  ];
+  if (canCreateTestSymlink(t, "file")) {
+    cases.push({ label: "linked control leaf", write: (fixture) => {
       const target = join(fixture.root, "linked-target.json");
       writeFileSync(target, `${JSON.stringify({ requestId: 1, action: "release" })}\n`, { mode: 0o600 });
       rmSync(fixture.controlPath);
       symlinkSync(target, fixture.controlPath);
-    } },
-  ];
+    } });
+  }
 
   for (const [index, testCase] of cases.entries()) {
     const fixture = createControlFixture(t, `held-${index}`);

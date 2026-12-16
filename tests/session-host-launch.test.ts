@@ -26,6 +26,7 @@ import {
 } from "../src/session-host/saved-sessions";
 import { FixtureHandles, withFixtureDescriptor } from "./helpers/fixture-handles";
 import { disposableFixtureBase, preserveRequested } from "./helpers/scratch-fixture-base";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 import { applyFileReadDeny, currentNumericSid, removeFileReadDeny } from "./helpers/windows-fixture-deny";
 
 const requireCjs = createRequire(join(process.cwd(), "tests", "session-host-launch.test.ts"));
@@ -1416,6 +1417,9 @@ test("prepareNativeLaunch rejects a directory skill destination with no partial 
 });
 
 test("prepareNativeLaunch follows the native symlink policy: leaf links replaced, external targets untouched", async (t) => {
+  // Both scenarios need a real link: a file leaf, then a directory ancestor whose
+  // omitted link type Node resolves to "dir" from the existing target.
+  if (!canCreateTestSymlink(t, "file") || !canCreateTestSymlink(t, "dir")) return;
   const pkg = await makePackageFixture();
   const external = join(pkg.root, "external-target.md");
   await mkdir(join(pkg.skillsRoot, "pi-review-gate-execution"), { recursive: true });
@@ -1768,6 +1772,7 @@ test("prepareNativeLaunch publishes (never hangs on) an over-cap stale destinati
 });
 
 test("prepareNativeLaunch republishes a symlink leaf whose target is byte-identical to the shipped content", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const pkg = await makePackageFixture();
   // The target holds exactly the shipped bytes: parity must NOT be claimed
   // through the link (targets are never read); the link itself is replaced.
@@ -2479,12 +2484,13 @@ test("prepareNativeLaunch role rejection diagnostics never echo the role flag va
 });
 
 test("prepareNativeLaunch admits a regular-target config symlink", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const pkg = await makePackageFixture();
 
   // A regular-target symlink is admitted (profile registry may stage it).
-  // This case runs on every host with real file-symlink creation as a hard
-  // requirement: no skip, no capability probe, and no error catch, so a
-  // local EPERM stays a genuine failure rather than a silent recovery.
+  // Real file-symlink creation is a hard requirement on POSIX and GitHub
+  // Windows. Only the shared probe's confirmed local Windows EPERM skips;
+  // the creation below has no error catch, so any failure there is genuine.
   const linkedTarget = join(pkg.root, "real-config.json");
   await writeFile(linkedTarget, JSON.stringify({ enabled: true, review: { activeReviewers: [] } }), "utf8");
   rmSync(pkg.configPath);
@@ -3014,7 +3020,7 @@ test("alien receipts and foreign agent directories are refused at launch", async
   );
 });
 
-test("launch revalidates the saved file before spawn: replacement, deletion, and identity change refuse", async () => {
+test("launch revalidates the saved file before spawn: replacement, deletion, and identity change refuse", async (t) => {
   // Per-entry ownership receipts: teardown removes only the exact entries this
   // fixture/test created (identity-checked), never unknown or replaced content.
   // runWithCleanup aggregates a body failure with a cleanup failure so neither
@@ -3076,6 +3082,7 @@ test("launch revalidates the saved file before spawn: replacement, deletion, and
     const target = join(pkg.root, "saved-target.jsonl");
     await writeFile(target, `${JSON.stringify({ type: "session", id: "saved-1", cwd: pkg.workspace })}\n`, { encoding: "utf8", flag: "wx" }, ownership);
     await requireOwnedIdentity(savedFile, replacementIdentity);
+    if (!canCreateTestSymlink(t, "file")) return; // owned cleanup still runs through runWithCleanup
     await rm(savedFile);
     await symlink(target, savedFile, ownership); // the owned entry is now this symlink (its target stays external)
     assert.throws(
@@ -3257,6 +3264,7 @@ test("makeFixtureRoot reports and retains an allocation whose post-mkdtemp setup
 });
 
 test("owned fixture cleanup removes an owned symlink without touching its external target", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const extRoot = await makeFixtureRoot("pi-native-host-ownext", "native-host external target fixture");
   const external = join(extRoot, "target.txt");
   await writeFile(external, "external bytes\n", "utf8");

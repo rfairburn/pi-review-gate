@@ -18,6 +18,7 @@ import {
 import { persistSubtasksViewPreference } from "../src/settings/persistence";
 import { piAgentConfigPath, reviewGateConfigCandidates } from "../src/config-path";
 import { extensionFromArgs, isCompiledExtension, writeFakeNpm } from "./launcher-prepare-fixtures";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 import { applyDirectoryWriteDeny, currentNumericSid, removeDirectoryWriteDeny } from "./helpers/windows-fixture-deny";
 
 const execFileAsync = promisify(execFile);
@@ -1635,7 +1636,8 @@ test("persistent launcher fails closed over an invalid default config even when 
   assert.ok((await stat(fixture.defaultConfigPath)).isDirectory(), "the invalid path must not be removed");
 });
 
-test("persistent launcher fails closed over a dangling default config symlink even when the fallback is valid", async () => {
+test("persistent launcher fails closed over a dangling default config symlink even when the fallback is valid", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const fixture = await makeLauncherFixture("pi-review-launcher-dangling-primary-");
   await mkdir(fixture.agentDir, { recursive: true });
   await symlink("/nonexistent/review-gate-target", fixture.defaultConfigPath);
@@ -1659,11 +1661,13 @@ test("persistent launcher fails closed over a dangling default config symlink ev
   );
 });
 
-test("persistent launcher fails closed over an invalid fallback and never initializes a competing default", async () => {
+test("persistent launcher fails closed over an invalid fallback and never initializes a competing default", async (t) => {
   // The default is absent; the compatibility fallback exists but is not a
   // usable regular file. Initialization at the default location would silently
   // create a competing default and must be refused.
   for (const kind of ["directory", "dangling-symlink"] as const) {
+    // The directory case has already been asserted when the link is probed.
+    if (kind === "dangling-symlink" && !canCreateTestSymlink(t, "file")) continue;
     const fixture = await makeLauncherFixture(`pi-review-launcher-invalid-fallback-${kind}-`);
     if (kind === "directory") {
       await mkdir(join(fixture.fallbackConfigPath, ".."), { recursive: true });

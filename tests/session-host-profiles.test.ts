@@ -16,6 +16,8 @@ import {
   resolveWorkspaceDirectory,
 } from "../src/session-host/profiles";
 import { PI_AGENT_DIR_ENV, piAgentDir } from "../src/config-path";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
+import { applyFileReadDeny, currentNumericSid, removeFileReadDeny } from "./helpers/windows-fixture-deny";
 
 /**
  * Link type for the directory aliases these fixtures create on purpose. On
@@ -1349,36 +1351,38 @@ test("present-but-unusable optional config entries fail closed; truly absent sta
       return profile;
     };
 
-    const missingTarget = join(root, "no-such-shared-target");
-    // Two dangling settings.json symlinks to the SAME missing target would
-    // couple both profiles on first write; admission must already fail for
-    // the first one instead of treating the entry as absent.
-    const danglingA = buildProfile("dangling-a");
-    symlinkSync(missingTarget, join(danglingA, "settings.json"), "file");
-    const danglingBeforeA = snapshotTree(danglingA);
-    expectError(
-      () => registry.prepare({ workspace, profile: danglingA }),
-      join(danglingA, "settings.json"),
-      "symlink to a missing or unreadable target",
-    );
-    assertTreesEqual(danglingBeforeA, danglingA);
+    if (canCreateTestSymlink(t, "file")) {
+      const missingTarget = join(root, "no-such-shared-target");
+      // Two dangling settings.json symlinks to the SAME missing target would
+      // couple both profiles on first write; admission must already fail for
+      // the first one instead of treating the entry as absent.
+      const danglingA = buildProfile("dangling-a");
+      symlinkSync(missingTarget, join(danglingA, "settings.json"), "file");
+      const danglingBeforeA = snapshotTree(danglingA);
+      expectError(
+        () => registry.prepare({ workspace, profile: danglingA }),
+        join(danglingA, "settings.json"),
+        "symlink to a missing or unreadable target",
+      );
+      assertTreesEqual(danglingBeforeA, danglingA);
 
-    const danglingB = buildProfile("dangling-b");
-    symlinkSync(missingTarget, join(danglingB, "settings.json"), "file");
-    expectError(
-      () => registry.prepare({ workspace, profile: danglingB }),
-      join(danglingB, "settings.json"),
-      "symlink to a missing or unreadable target",
-    );
+      const danglingB = buildProfile("dangling-b");
+      symlinkSync(missingTarget, join(danglingB, "settings.json"), "file");
+      expectError(
+        () => registry.prepare({ workspace, profile: danglingB }),
+        join(danglingB, "settings.json"),
+        "symlink to a missing or unreadable target",
+      );
 
-    // Cyclic symlink: present, resolvable by lstat, unusable.
-    const cyclic = buildProfile("cyclic");
-    symlinkSync(join(cyclic, "settings.json"), join(cyclic, "settings.json"), "file");
-    expectError(
-      () => registry.prepare({ workspace, profile: cyclic }),
-      join(cyclic, "settings.json"),
-      "refusing to admit a profile with an unusable config file",
-    );
+      // Cyclic symlink: present, resolvable by lstat, unusable.
+      const cyclic = buildProfile("cyclic");
+      symlinkSync(join(cyclic, "settings.json"), join(cyclic, "settings.json"), "file");
+      expectError(
+        () => registry.prepare({ workspace, profile: cyclic }),
+        join(cyclic, "settings.json"),
+        "refusing to admit a profile with an unusable config file",
+      );
+    }
 
     // Present non-regular optional entry (directory named settings.json).
     const nonRegular = buildProfile("non-regular");
@@ -1427,10 +1431,43 @@ test("present-but-unusable optional config entries fail closed; truly absent sta
       assertTreesEqual(controlledBefore, controlled);
     }
 
-    // The same rejection via a real permission error where the platform
-    // honors file modes (root ignores them, so that environment is excluded
+    // The same rejection via a real permission error. Windows ignores
+    // chmod 000 for reads, so there one non-inheriting deny-read ACE on this
+    // fresh owned settings.json makes the host itself refuse the open. POSIX
+    // strips the mode bits (root ignores them, so that environment is excluded
     // from this variant rather than producing a dishonest negative).
-    if (process.getuid?.() !== 0) {
+    if (process.platform === "win32") {
+      const unreadable = buildProfile("unreadable");
+      const settingsPath = writeConfig(unreadable, JSON.stringify({ theme: "owned" }), "settings.json");
+      // Taken while still readable, so the comparison after the deny ACE is
+      // removed covers the real file bytes.
+      const unreadableBefore = snapshotTree(unreadable);
+      const denySid = currentNumericSid();
+      applyFileReadDeny(settingsPath, denySid);
+      try {
+        let refusal: unknown;
+        try {
+          readFileSync(settingsPath);
+        } catch (error) {
+          refusal = error;
+        }
+        const code = (refusal as NodeJS.ErrnoException | undefined)?.code;
+        assert.ok(
+          code === "EACCES" || code === "EPERM",
+          `the denied settings.json must genuinely refuse reads, got: ${String(refusal)}`,
+        );
+        expectError(
+          () => registry.prepare({ workspace, profile: unreadable }),
+          settingsPath,
+          "is present but not a readable regular file",
+          `(${code})`,
+          "refusing to admit a profile with an unusable config file",
+        );
+      } finally {
+        removeFileReadDeny(settingsPath, denySid);
+      }
+      assertTreesEqual(unreadableBefore, unreadable);
+    } else if (process.getuid?.() !== 0) {
       const unreadable = buildProfile("unreadable");
       writeConfig(unreadable, JSON.stringify({ theme: "owned" }), "settings.json");
       const settingsPath = join(unreadable, "settings.json");

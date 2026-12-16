@@ -26,6 +26,7 @@ import { executeWaveLanding, planWaveLanding } from "../src/execution/wave-landi
 import { integrationRefName } from "../src/execution/wave-worktrees";
 import { isSourceIdentity } from "../src/execution/source-identity";
 import { plantDirectoryLink } from "./helpers/directory-link";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const execFileAsync = promisify(execFile);
 
@@ -553,7 +554,8 @@ test("capture — executable mode is preserved", async () => {
 
 // ── Capture: symlink mode/target ────────────────────────────────────────────
 
-test("capture — symlink mode and target are preserved", async () => {
+test("capture — symlink mode and target are preserved", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const dir = await mkTmp("pi-cb-symlink-");
   try {
     await git(["init", "--quiet"], dir);
@@ -1793,7 +1795,8 @@ test("capture — sourceIdentity is captured with dev and ino", async () => {
   }
 });
 
-test("capture — safe in-root relative symlinks continue to work", async () => {
+test("capture — safe in-root relative symlinks continue to work", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const dir = await mkTmp("pi-cb-safe-symlink-");
   const artifactDir = await mkTmp("pi-cb-safe-symlink-artifact-");
   try {

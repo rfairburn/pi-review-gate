@@ -5,6 +5,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, 
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import nodeTest, { type TestContext } from "node:test";
 import { NODE_SECURITY_FLOOR_CASES, stableNodeMeetsSecurityFloor } from "./helpers/node-security-floor";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 interface ParsedArguments {
   help: boolean;
@@ -1410,6 +1411,7 @@ test("exclusive stage creation never adopts a preexisting random-name collision"
 });
 
 test("source staging rejects symlink aliases and retains its partial stage", (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const fixture = makePackageFixture(true);
   cleanupFixture(t, fixture);
   const outside = join(fixture.root, "alias target");
@@ -2370,6 +2372,7 @@ test("npm global package root is resolved by metadata with bin containment and a
 });
 
 test("an unsupported global install falls through to PATH discovery", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const fixture = makeRuntimeFixture(".session-host-pi-runtime-fallthrough-");
   cleanupFixture(t, fixture);
   const globalPkgDir = join(fixture.globalRoot, "@earendil-works", "pi-coding-agent");
@@ -2940,6 +2943,7 @@ test("bin containment rejects a package whose pi entry escapes the package direc
 });
 
 test("an in-package bin symlink that resolves outside is never executed", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const fixture = makeRuntimeFixture(".session-host-pi-runtime-symlink-escape-");
   cleanupFixture(t, fixture);
   const pkgDir = join(fixture.root, "symlink package", "@earendil-works", "pi-coding-agent");

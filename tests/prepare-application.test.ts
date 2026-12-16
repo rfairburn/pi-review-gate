@@ -25,9 +25,10 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcessByStdio, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import type { Readable } from "node:stream";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { PRESERVE_FIXTURE_FILES, createOwnedFixtureRoot, disposeOwnedFixtures, waitForProcessClose, type OwnedFixtureRoot } from "./helpers/owned-fixture-root";
 import { plantDirectoryLinkSync } from "./helpers/directory-link";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 import {
   chmodSync,
   cpSync,
@@ -36,6 +37,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -97,6 +99,7 @@ const prepare = requireCjs("../scripts/prepare-application.cjs") as PrepareModul
 const applicationBuild = requireCjs("../scripts/application-build.cjs") as {
   REQUIRED_COMPILED_ENTRIES: string[][];
   createOwnedStage(parent: string, prefix: string): { root: string };
+  findNpmCli(env: NodeJS.ProcessEnv): string | undefined;
 };
 
 after(async () => { await disposeOwnedFixtures(); });
@@ -574,6 +577,34 @@ function writeExecutable(file: string, content: string): void {
   chmodSync(file, 0o755);
 }
 
+/**
+ * One native Windows console interpreter stub that exits 0 under every
+ * argument — exactly the behavior of the POSIX ready stub `bin/python`.
+ * Windows DDGS readiness spawns the venv's `Scripts/python.exe` natively, so
+ * a shell script cannot satisfy it, and a missing interpreter sends
+ * preparation down real Python discovery, venv creation, and network
+ * installation. The stub is built by the inbox .NET Framework compiler
+ * inside the fixture's own root (the tests/release-android.cases.cjs
+ * precedent): absolute SystemRoot path, no PATH and no shell, compilation
+ * artifacts confined to the fixture root, and a failed build fails closed.
+ */
+function writeReadyPythonStub(exe: string, buildDir: string): void {
+  const systemRoot = process.env.SystemRoot ?? process.env.WINDIR;
+  assert.ok(systemRoot !== undefined && isAbsolute(systemRoot), "SystemRoot must be an absolute path");
+  const compiler = join(systemRoot, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe");
+  assert.ok(existsSync(compiler), `the inbox .NET Framework compiler must exist at ${compiler}`);
+  const source = join(buildDir, "ready-python-stub.cs");
+  writeFileSync(source, "class ReadyPythonStub { static int Main() { return 0; } }\n", "utf8");
+  const compilerEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:TEMP|TMP)$/i.test(key)));
+  const built = spawnSync(compiler, ["/nologo", "/noconfig", "/target:exe", `/out:${exe}`, source],
+    { cwd: buildDir, env: { ...compilerEnv, TEMP: buildDir, TMP: buildDir }, encoding: "utf8", windowsHide: true, timeout: 120_000 });
+  // csc.exe writes its diagnostics to stdout, so a failed build must show
+  // both streams to be diagnosable in hosted CI.
+  assert.equal(built.status, 0,
+    `the native ready-interpreter stub failed to build: ${built.error?.message ?? `${built.stdout ?? ""}${built.stderr ?? ""}`}`);
+  assert.ok(existsSync(exe), "the native ready-interpreter stub build produced no executable");
+}
+
 interface SourcePackageFixture {
   root: string;
   agentDir: string;
@@ -716,7 +747,8 @@ test("touch-only and irrelevant changes never force preparation", async () => {
   assert.equal(identity.directories.some((directory) => directory.path.includes("infra")), false);
 });
 
-test("a source tree containing a symlink is refused instead of being fingerprinted", () => {
+test("a source tree containing a symlink is refused instead of being fingerprinted", (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const fixture = makeSourcePackage("dev-symlink");
   symlinkSync(join(fixture.root, "src", "index.ts"), join(fixture.root, "src", "alias.ts"));
   assert.throws(() => prepare.computeInputIdentity(fixture.root), /symlink/u);
@@ -752,7 +784,7 @@ test("packaged installs compare the full exact prerelease version and never comp
   assert.equal((await run()).mode, "current");
 });
 
-test("malformed, oversized, symlinked, or escaping markers are misses", async () => {
+test("malformed, oversized, symlinked, or escaping markers are misses", async (t) => {
   const fixture = makeSourcePackage("marker-shapes");
   const first = await prepareWith(fixture);
   const stateRoot = prepare.applicationStateRoot(fixture.agentDir);
@@ -795,6 +827,7 @@ test("malformed, oversized, symlinked, or escaping markers are misses", async ()
   assert.equal(prepare.applicationStatus({ packageRoot: fixture.root, agentDir: fixture.agentDir }).current, false, "a missing compiled output must be a miss");
 
   // A symlinked marker is never followed.
+  if (!canCreateTestSymlink(t, "file")) return;
   rmSync(marker);
   const target = join(stateRoot, "marker-target.json");
   writeFileSync(target, JSON.stringify(valid), "utf8");
@@ -899,7 +932,7 @@ test("a live consumer's lease protects its prepared generation from update clean
   assert.equal(existsSync(leasedRoot), false, "an unleased generation is reclaimed by the next preparation");
 });
 
-test("DDGS readiness is marker-gated: validation runs only when the environment is missing or outdated", async () => {
+test("DDGS readiness is marker-gated: validation runs only when the environment is missing or outdated", async (t) => {
   const root = makeFixture("ddgs-marker");
   const agentDir = join(root, "agent");
   const homeDir = join(root, "home");
@@ -952,6 +985,7 @@ test("DDGS readiness is marker-gated: validation runs only when the environment 
   assert.equal(provisions, 4);
 
   // A provisioned interpreter may legitimately be a virtual-environment symlink.
+  if (!canCreateTestSymlink(t, "file")) return;
   const linkVenv = join(root, "link-venv");
   mkdirSync(join(linkVenv, "bin"), { recursive: true });
   const base = join(root, "base-python");
@@ -1064,7 +1098,9 @@ test("the shared CLI reports prepared state, then current state, with zero child
   assert.equal(existsSync(npmRecord), false, "a current start must not invoke npm");
 });
 
-test("a real update installs and compiles in an isolated generation, never in the live checkout", () => {
+test("a real update installs and compiles in an isolated generation, never in the live checkout", (t) => {
+  // The fake npm installation exposes its CLI through a real file symlink.
+  if (!canCreateTestSymlink(t, "file")) return;
   const owned = makeOwnedFixture("cli-source-update");
   const root = owned.root;
   const homeDir = join(root, "home");
@@ -1093,12 +1129,44 @@ test("a real update installs and compiles in an isolated generation, never in th
   // Fake npm: stage a TypeScript package in the staging root and record calls.
   const npmCalls = join(root, "npm-calls.txt");
   writeFakeNpm(bin, npmCalls);
+  assert.equal(lstatSync(join(bin, "npm")).isSymbolicLink(), true, "the fake npm exposes its CLI through a real symlink");
+  assert.equal(realpathSync(join(bin, "npm")),
+    realpathSync(join(bin, "node_modules", "npm", "bin", "npm-cli.js")),
+    "the relative symlink resolves to the exact fake npm CLI file");
 
   // DDGS provisioning would need a real venv; this test is about application
   // preparation, so give the marker path a ready interpreter.
   const venv = join(root, "ddgs-venv");
   mkdirSync(join(venv, "bin"), { recursive: true });
   writeExecutable(join(venv, "bin", "python"), "#!/bin/sh\nexit 0\n");
+  if (process.platform === "win32") {
+    // Windows readiness resolves the venv interpreter as Scripts/python.exe
+    // and spawns it natively; without it the CLI would fall through to the
+    // host's Python and provision a real DDGS environment from the network.
+    // Match the ready bin/python stub (every probe exits 0) with a native exe.
+    mkdirSync(join(venv, "Scripts"), { recursive: true });
+    writeReadyPythonStub(join(venv, "Scripts", "python.exe"), root);
+  }
+
+  // The fake npm must precede the host's npm under the platform's path
+  // delimiter. On Windows the spread also carries the inherited PATH case
+  // variant, so the copy keeps exactly one PATH key; the POSIX environment
+  // shape stays the original.
+  const cliEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: [bin, process.env.PATH ?? ""].join(delimiter),
+    PI_REVIEW_GATE_DDGS_VENV: venv,
+  };
+  if (process.platform === "win32") {
+    for (const key of Object.keys(cliEnv)) {
+      if (key.toUpperCase() === "PATH" && key !== "PATH") delete cliEnv[key];
+    }
+  }
+  // Prove the shared resolver itself selects the fake installation, under
+  // exactly the PATH the CLI receives, before any launch: a host-npm
+  // fallback fails here instead of installing and compiling for real.
+  const fakeNpmCli = realpathSync(join(bin, "node_modules", "npm", "bin", "npm-cli.js"));
+  assert.equal(applicationBuild.findNpmCli(cliEnv), fakeNpmCli, "the shared resolver picks the fake npm CLI first");
 
   const run = () => runOwnedPrepareCli(owned, [
     "scripts/prepare-application.cjs",
@@ -1108,11 +1176,7 @@ test("a real update installs and compiles in an isolated generation, never in th
     "--agent-dir", agentDir,
   ], {
     cwd: process.cwd(),
-    env: {
-      ...process.env,
-      PATH: `${bin}:${process.env.PATH ?? ""}`,
-      PI_REVIEW_GATE_DDGS_VENV: venv,
-    },
+    env: cliEnv,
     encoding: "utf8",
   });
 
@@ -1143,18 +1207,36 @@ test("a real update installs and compiles in an isolated generation, never in th
   assert.equal(updated.status, 0, updated.stderr);
   assert.match(updated.stdout, /^mode\tprepared$/mu);
   assert.equal(readFileSync(npmCalls, "utf8").trim().split("\n").length, 2);
-  // A chmod-only change is a real input change (staging preserves executable
-  // bits), so it prepares a new generation and the staged copy keeps the bits.
   chmodSync(join(root, "scripts", "tool.cjs"), 0o755);
-  const modeRun = run();
-  assert.equal(modeRun.status, 0, modeRun.stderr);
-  assert.match(modeRun.stdout, /^mode\tprepared$/mu);
-  assert.equal(readFileSync(npmCalls, "utf8").trim().split("\n").length, 3);
-  const modeRootLine = modeRun.stdout.split("\n").find((line) => line.startsWith("root\t"));
-  assert.ok(modeRootLine, "the prepared root is reported");
-  const modeRoot = modeRootLine.slice("root\t".length);
-  assert.equal(lstatSync(join(modeRoot, "scripts", "tool.cjs")).mode & 0o111, 0o111,
-    "the staged generation preserves the new executable bits");
+  if (process.platform === "win32") {
+    // A Windows chmod(0755) grants no execute bits, so this is not an input
+    // change: the run stays current with no third install, and the staged
+    // copy under the reported root likewise has zero execute bits.
+    assert.equal(lstatSync(join(root, "scripts", "tool.cjs")).mode & 0o111, 0,
+      "a Windows chmod(0755) results in zero execute bits");
+    const modeRun = run();
+    assert.equal(modeRun.status, 0, modeRun.stderr);
+    assert.match(modeRun.stdout, /^mode\tcurrent$/mu);
+    assert.equal(readFileSync(npmCalls, "utf8").trim().split("\n").length, 2,
+      "an impossible executable-bit change prepares no third generation");
+    const modeRootLine = modeRun.stdout.split("\n").find((line) => line.startsWith("root\t"));
+    assert.ok(modeRootLine, "the current root is reported");
+    const modeRoot = modeRootLine.slice("root\t".length);
+    assert.equal(lstatSync(join(modeRoot, "scripts", "tool.cjs")).mode & 0o111, 0,
+      "the staged generation copy has zero execute bits");
+  } else {
+    // A chmod-only change is a real input change (staging preserves executable
+    // bits), so it prepares a new generation and the staged copy keeps the bits.
+    const modeRun = run();
+    assert.equal(modeRun.status, 0, modeRun.stderr);
+    assert.match(modeRun.stdout, /^mode\tprepared$/mu);
+    assert.equal(readFileSync(npmCalls, "utf8").trim().split("\n").length, 3);
+    const modeRootLine = modeRun.stdout.split("\n").find((line) => line.startsWith("root\t"));
+    assert.ok(modeRootLine, "the prepared root is reported");
+    const modeRoot = modeRootLine.slice("root\t".length);
+    assert.equal(lstatSync(join(modeRoot, "scripts", "tool.cjs")).mode & 0o111, 0o111,
+      "the staged generation preserves the new executable bits");
+  }
   assert.match(run().stdout, /^mode\tcurrent$/mu);
   assert.equal(lstatSync(markerPath(agentDir)).isFile(), true);
 });

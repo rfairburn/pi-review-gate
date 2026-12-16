@@ -24,6 +24,7 @@ import {
   type EolDeclineReason,
   type LandingEolBatch,
 } from "../src/execution/landing-eol-batch.js";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const NO_EOL: CheckoutEolConfig = { autocrlf: "", eol: "" };
 const CRLF_RULE = "*.txt text eol=crlf\n";
@@ -445,7 +446,9 @@ test("incomplete index and attribute evidence declines in every direction that n
     assert.equal(git(root, ["update-index", "--index-info"], raw(lines.join(""))).code, 0);
   const cases: Array<{ name: string; path: string; attrs?: string; files?: Record<string, string>;
     config?: CheckoutEolConfig; setup: (root: string) => void; reason: EolDeclineReason | null;
-    clean?: boolean; render?: boolean; raw?: boolean }> = [
+    clean?: boolean; render?: boolean; raw?: boolean;
+    /** The type of the real filesystem symlink `setup` plants, if any. */
+    link?: "file" | "dir" }> = [
     { name: "unmerged path", path: "file.txt", attrs, files: LF_FILE,
       setup: (root) => index(root, unmerged("file.txt"), unmerged(".gitattributes")),
       reason: "index-evidence-incomplete", clean: true, render: true, raw: true },
@@ -458,17 +461,17 @@ test("incomplete index and attribute evidence declines in every direction that n
     { name: "staged gitlink", path: "sub", attrs, files: LF_FILE,
       setup: (root) => stage(root, blobOid(raw("gitlink")), "sub", "160000"),
       reason: "index-evidence-incomplete", clean: true, render: true, raw: true },
-    { name: "untracked symlink", path: "untracked.txt", attrs, files: { "keep.txt": CONTENT.lf },
+    { name: "untracked symlink", link: "file", path: "untracked.txt", attrs, files: { "keep.txt": CONTENT.lf },
       setup: (root) => symlinkSync(join(root, "keep.txt"), join(root, "untracked.txt")),
       reason: "index-evidence-incomplete", clean: true, render: true, raw: true },
-    { name: "tracked file replaced by a symlink", path: "file.txt", attrs, files: LF_TWO_FILES,
+    { name: "tracked file replaced by a symlink", link: "file", path: "file.txt", attrs, files: LF_TWO_FILES,
       setup: (root) => { rmSync(join(root, "file.txt")); symlinkSync(join(root, "keep.txt"), join(root, "file.txt")); },
       reason: "index-evidence-incomplete", clean: true, render: true, raw: true },
-    { name: "dangling directory symlink", path: "dangling/missing.txt", attrs, files: LF_FILE,
+    { name: "dangling directory symlink", link: "file", path: "dangling/missing.txt", attrs, files: LF_FILE,
       setup: (root) => symlinkSync(join(root, "nowhere"), join(root, "dangling")),
       reason: "index-evidence-incomplete", clean: true, render: true, raw: true },
-    { name: "entry inside a symlinked directory", path: "linkdir/x.txt", attrs, files: { "keep.txt": CONTENT.lf },
-      setup: (root) => { mkdirSync(join(root, "real")); writeFileSync(join(root, "real", "x.txt"), CONTENT.lf); symlinkSync("real", join(root, "linkdir")); },
+    { name: "entry inside a symlinked directory", link: "dir", path: "linkdir/x.txt", attrs, files: { "keep.txt": CONTENT.lf },
+      setup: (root) => { mkdirSync(join(root, "real")); writeFileSync(join(root, "real", "x.txt"), CONTENT.lf); symlinkSync("real", join(root, "linkdir"), "dir"); },
       reason: "index-evidence-incomplete", clean: true, render: true, raw: true },
     { name: "incoming governed only by a staged attribute file", path: "new.txt", attrs, files: LF_FILE,
       setup: (root) => rmSync(join(root, ".gitattributes")),
@@ -478,7 +481,7 @@ test("incomplete index and attribute evidence declines in every direction that n
     { name: "attribute file is a directory", path: "file.txt", attrs, files: LF_TWO_FILES,
       setup: (root) => { rmSync(join(root, ".gitattributes")); mkdirSync(join(root, ".gitattributes")); },
       reason: "attr-evidence-incomplete", clean: true },
-    { name: "attribute file is a symlink", path: "file.txt", attrs, files: LF_TWO_FILES,
+    { name: "attribute file is a symlink", link: "file", path: "file.txt", attrs, files: LF_TWO_FILES,
       setup: (root) => { rmSync(join(root, ".gitattributes")); symlinkSync(join(root, "keep.txt"), join(root, ".gitattributes")); },
       reason: "attr-evidence-incomplete", clean: true },
     { name: "stage-0 object the source cannot read", path: "file.txt", files: LF_FILE,
@@ -490,7 +493,18 @@ test("incomplete index and attribute evidence declines in every direction that n
       setup: (root) => { mkdirSync(join(root, "sub")); writeFileSync(join(root, "sub", ".gitattributes"), "*.bin filter=marker\n"); },
       reason: "conversion-managed", clean: true },
   ];
-  for (const c of cases) {
+  // Link cases run last: a capability skip marks the whole test, so every
+  // independent case must already have been asserted by then. Each kind the
+  // matrix needs is probed exactly once, just before the first case that
+  // plants that kind, and the kind is passed literally so the manifest's AST
+  // drift guard binds this case to the gate; later cases of the same kind
+  // reuse the one verdict instead of reporting the same skip again.
+  let fileLinks: boolean | undefined;
+  let dirLinks: boolean | undefined;
+  for (const c of [...cases.filter((entry) => !entry.link), ...cases.filter((entry) => entry.link)]) {
+    if (c.link === "file" && fileLinks === undefined) fileLinks = canCreateTestSymlink(t, "file");
+    if (c.link === "dir" && dirLinks === undefined) dirLinks = canCreateTestSymlink(t, "dir");
+    if ((c.link === "file" && !fileLinks) || (c.link === "dir" && !dirLinks)) continue;
     const src = source(t, { attrs: c.attrs, files: c.files, config: c.config });
     c.setup(src.root);
     const batch = openBatch(t, src);
@@ -977,6 +991,7 @@ test("a relative core.attributesFile still gates the viewed probes", async (t) =
 });
 
 test("an unreadable rule file outside the installed rule's subtree stays out of it", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   // The only declared change is `sub/.gitattributes`. A rule file the probe
   // cannot read under `other/` governs only `other/`: it must not reach into
   // the view for a clean edit under `sub/`, which used to lose its installed

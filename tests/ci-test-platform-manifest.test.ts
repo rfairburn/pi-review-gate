@@ -20,6 +20,8 @@ import ts from "typescript";
 // bound to the exact titles of real node:test call expressions (read through
 // the TypeScript parser, so commented-out declarations do not count), and
 // declared prerequisite steps can be pinned by their exact run commands.
+// Every literal test case gated on real symlink capability must also be selected
+// by at least one declared Windows invocation of its file, classified or not.
 // Only unconditional jobs and steps count as coverage, except the one pinned
 // launcher acceptance gate.
 //
@@ -194,8 +196,44 @@ function isNotWindowsPlatform(node: ts.Node): boolean {
     && sides.some((side) => ts.isStringLiteralLike(side) && side.text === WIN_ID);
 }
 
+/** The shared capability gate from tests/helpers; hosts that cannot create the link skip the case. */
+const SYMLINK_GATE = "canCreateTestSymlink";
+
+function isInlineCallback(node: ts.Node): node is ts.ArrowFunction | ts.FunctionExpression {
+  return ts.isArrowFunction(node) || ts.isFunctionExpression(node);
+}
+
+/**
+ * Whether a test callback passes its own context to the symlink capability gate
+ * with a literal "file" or "dir" kind, at any depth of its body. A nested
+ * function that rebinds the context name (a subtest's own `t`) is not this case.
+ * A subtest started from this context (`t.test(...)`) with an inline callback and
+ * a distinctly named context is: it only runs when this case is selected.
+ */
+function gatesOnSymlink(callback: ts.ArrowFunction | ts.FunctionExpression): boolean {
+  const context = callback.parameters[0]?.name;
+  if (context === undefined || !ts.isIdentifier(context)) return false;
+  const visit = (node: ts.Node): boolean => {
+    if (ts.isFunctionLike(node) && node.parameters.some(({ name }) => ts.isIdentifier(name) && name.text === context.text)) return false;
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === SYMLINK_GATE) {
+      const [subject, kind] = node.arguments;
+      if (subject !== undefined && ts.isIdentifier(subject) && subject.text === context.text
+        && kind !== undefined && ts.isStringLiteralLike(kind) && ["file", "dir"].includes(kind.text)) return true;
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "test"
+      && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === context.text) {
+      const subtest = node.arguments.find(isInlineCallback);
+      const subject = subtest?.parameters[0]?.name;
+      if (subtest !== undefined && subject !== undefined && ts.isIdentifier(subject) && subject.text !== context.text
+        && gatesOnSymlink(subtest)) return true;
+    }
+    return ts.forEachChild(node, visit) ?? false;
+  };
+  return visit(callback.body);
+}
+
 /** Parsed declaration facts for one exact source text. */
-type CaseFacts = { titles: Set<string>; windowsOnly: string[] };
+type CaseFacts = { titles: Set<string>; windowsOnly: string[]; symlinkGated: string[] };
 
 /**
  * Declaration facts keyed by the exact source text they were parsed from. A case
@@ -206,8 +244,9 @@ type CaseFacts = { titles: Set<string>; windowsOnly: string[] };
 const caseFacts = new Map<string, CaseFacts>();
 
 /**
- * Exact literal titles of real `test(...)`/`it(...)` call expressions, and the
- * ones whose options skip unless on Windows. Comments and strings are not calls.
+ * Exact literal titles of real `test(...)`/`it(...)` call expressions, the ones
+ * whose options skip unless on Windows, and the ones whose callback gates on real
+ * symlink capability. Comments and strings are not calls.
  * Identical source text reuses the parsed facts; every caller gets its own copy,
  * so no case can mutate another case's facts.
  */
@@ -217,12 +256,13 @@ function declaredCases(source: string): CaseFacts {
     parsed = parseCaseFacts(source);
     caseFacts.set(source, parsed);
   }
-  return { titles: new Set(parsed.titles), windowsOnly: [...parsed.windowsOnly] };
+  return { titles: new Set(parsed.titles), windowsOnly: [...parsed.windowsOnly], symlinkGated: [...parsed.symlinkGated] };
 }
 
 function parseCaseFacts(source: string): CaseFacts {
   const titles = new Set<string>();
   const windowsOnly: string[] = [];
+  const symlinkGated: string[] = [];
   const file = ts.createSourceFile("case.test.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && ["test", "it", "nodeTest"].includes(node.expression.text)) {
@@ -233,12 +273,14 @@ function parseCaseFacts(source: string): CaseFacts {
           ? second.properties.find((property) => ts.isPropertyAssignment(property) && property.name.getText() === "skip")
           : undefined;
         if (skip !== undefined && ts.isPropertyAssignment(skip) && isNotWindowsPlatform(skip.initializer)) windowsOnly.push(first.text);
+        const callback = node.arguments.find(isInlineCallback);
+        if (callback !== undefined && gatesOnSymlink(callback)) symlinkGated.push(first.text);
       }
     }
     ts.forEachChild(node, visit);
   };
   visit(file);
-  return { titles, windowsOnly };
+  return { titles, windowsOnly, symlinkGated };
 }
 
 /** Repository-relative support modules a test imports, transitively, within tests/. */
@@ -306,6 +348,19 @@ function coverageProblems(input: CoverageInput): string[] {
     if (selected.has(name) || files[keyOf(name)]) continue;
     const where = [...new Set(refs.map(({ job, step }) => `${job} step "${step.name}"`))].join(", ");
     problems.push(`${keyOf(name)} runs in ${where} but has no entry in .github/windows-test-coverage.json`);
+  }
+
+  // Every case gated on real symlink capability must be selected on Windows by at
+  // least one declared invocation (the checks below bind those to real commands).
+  // This covers all test files, so a file without a manifest entry is not exempt.
+  for (const [name, source] of input.tests) {
+    // Only avoids parsing files that never spell the gate; the parsed facts decide.
+    if (!source.includes(SYMLINK_GATE)) continue;
+    const invocations = files[keyOf(name)]?.invocations ?? [];
+    for (const title of declaredCases(source).symlinkGated) {
+      const covered = invocations.some(({ filter }) => filter === "full" || filter.some((pattern) => new RegExp(pattern).test(title)));
+      if (!covered) problems.push(`${keyOf(name)}: symlink capability-gated case ${JSON.stringify(title)} is not selected by any Windows invocation`);
+    }
   }
 
   for (const [key, entry] of Object.entries(files)) {
@@ -614,4 +669,76 @@ test("the declaration parser binds exact literal titles and skip-unless-Windows 
   const { titles, windowsOnly } = declaredCases(source);
   assert.deepEqual([...titles].sort(), ["native case", "plain case", "quoted 'single' case"]);
   assert.deepEqual(windowsOnly, ["native case"]);
+});
+
+test("a symlink capability-gated case that no Windows invocation selects fails although other titles match", () => {
+  const key = "tests/synthetic-windows-symlink.test.ts";
+  const source = [
+    "test(\"first gated\", (t) => { if (!canCreateTestSymlink(t, \"file\")) return; });",
+    "it(\"second gated\", { timeout: 1000 }, async (ctx) => { try { { const ok = canCreateTestSymlink(ctx, 'dir'); } } finally {} });",
+    "nodeTest(\"third gated\", async function (t) { await cleanup(async () => { if (canCreateTestSymlink(t, \"file\")) {} }); });",
+    "test(\"commented gate\", (t) => { /* canCreateTestSymlink(t, \"file\"); */ // canCreateTestSymlink(t, \"dir\")",
+    "});",
+    "test(\"quoted gate\", (t) => { t.diagnostic('canCreateTestSymlink(t, \"file\")'); });",
+    "test(\"subtest gate\", async (t) => { await t.test(\"child\", (t) => { canCreateTestSymlink(t, \"file\"); }); });",
+    "// test(\"commented case\", (t) => { canCreateTestSymlink(t, \"file\"); });",
+  ].join("\n");
+  assert.deepEqual(declaredCases(source).symlinkGated, ["first gated", "second gated", "third gated"]);
+
+  // One declared invocation and one matching enforced step per filter.
+  const problemsFor = (filters: Array<"full" | string[]>): string[] => {
+    const input = baseInput();
+    const anchor = "      - name: Reviewer CLI launch preparation (native cmd.exe, UNC, volume)\n";
+    const steps = filters.map((filter, index) => {
+      const flags = filter === "full" ? "" : filter.map((pattern) => `--test-name-pattern="${pattern}" `).join("");
+      return `      - name: Synthetic symlink step ${index}\n        run: node --test ${flags}dist-test/tests/synthetic-windows-symlink.test.js\n`;
+    });
+    const entry: Entry = { triage: "a", reason: "synthetic", invocations: filters.map((filter) => ({ job: "ci.yml#windows-shell", filter })) };
+    return coverageProblems({
+      ...input,
+      ci: once(input.ci, anchor, steps.join("") + anchor),
+      manifest: { ...input.manifest, files: { ...input.manifest.files, [key]: entry } },
+      tests: new Map(input.tests).set("synthetic-windows-symlink", source),
+    }).filter((problem) => problem.startsWith(key));
+  };
+  const missing = (title: string): string => `${key}: symlink capability-gated case "${title}" is not selected by any Windows invocation`;
+
+  assert.deepEqual(problemsFor([["^first gated$"], ["^third gated$"]]), [missing("second gated")]);
+  assert.deepEqual(problemsFor([["^first gated$", "^second gated$"], ["^third gated$"]]), [], "separate invocations may share the gated cases");
+  assert.deepEqual(problemsFor(["full"]), [], "a full-file invocation selects every gated case");
+
+  // A gated file that nothing else selects still needs a manifest entry that runs it.
+  const input = baseInput();
+  const unlisted = coverageProblems({ ...input, tests: new Map(input.tests).set("synthetic-unlisted", source) })
+    .filter((problem) => problem.startsWith("tests/synthetic-unlisted.test.ts"));
+  assert.equal(unlisted.length, 3, JSON.stringify(unlisted));
+});
+
+test("a symlink gate in a distinctly named subtest context requires its top-level case on Windows", () => {
+  const key = "tests/synthetic-nested-symlink.test.ts";
+  const source = [
+    "test(\"arrow parent\", async (t) => { await t.test(\"arrow child\", async (linkTest) => { if (!canCreateTestSymlink(linkTest, \"file\")) return; }); });",
+    "test(\"function parent\", async (t) => { await t.test(\"function child\", { timeout: 1000 }, async function (sub) { canCreateTestSymlink(sub, \"dir\"); }); });",
+    "test(\"shadowed context\", async (t) => { await t.test(\"child\", (t) => { canCreateTestSymlink(t, \"file\"); }); });",
+    "test(\"foreign receiver\", async (t) => { await other.test(\"child\", (sub) => { canCreateTestSymlink(sub, \"file\"); }); });",
+    "test(\"foreign method\", async (t) => { await t.other(\"child\", (sub) => { canCreateTestSymlink(sub, \"file\"); }); });",
+    "test(\"foreign subject\", async (t) => { await t.test(\"child\", (sub) => { canCreateTestSymlink(other, \"file\"); }); });",
+    "test(\"rebound receiver\", async (t) => { await run(async (t) => { await t.test(\"child\", (sub) => { canCreateTestSymlink(sub, \"file\"); }); }); });",
+    "test(\"commented gate\", async (t) => { await t.test(\"child\", (sub) => { /* canCreateTestSymlink(sub, \"file\"); */ }); });",
+  ].join("\n");
+  assert.deepEqual(declaredCases(source).symlinkGated, ["arrow parent", "function parent"]);
+
+  // Only the gate problems matter here; the synthetic invocation has no workflow step.
+  const missingFor = (filter: string[]): string[] => {
+    const input = baseInput();
+    const entry: Entry = { triage: "a", reason: "synthetic", invocations: [{ job: "ci.yml#windows-shell", filter }] };
+    return coverageProblems({
+      ...input,
+      manifest: { ...input.manifest, files: { ...input.manifest.files, [key]: entry } },
+      tests: new Map(input.tests).set("synthetic-nested-symlink", source),
+    }).filter((problem) => problem.startsWith(`${key}: symlink capability-gated case`));
+  };
+  const missing = (title: string): string => `${key}: symlink capability-gated case "${title}" is not selected by any Windows invocation`;
+  assert.deepEqual(missingFor(["^arrow child$", "^function parent$"]), [missing("arrow parent")], "a subtest title does not select its parent");
+  assert.deepEqual(missingFor(["^arrow parent$", "^function parent$"]), []);
 });

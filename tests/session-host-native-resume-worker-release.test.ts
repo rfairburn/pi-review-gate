@@ -40,6 +40,7 @@ import { basename, join } from "node:path";
 import test, { type TestContext } from "node:test";
 
 import { atomicWriteExclusive } from "../src/execution/durable-write";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const WORKER_FIXTURE = join(process.cwd(), "tests", "fixtures", "session-host-native-resume-task-worker.cjs");
 const RELEASE_NAMES = ["worker-release.json", "stopped-recoverable-release.json"] as const;
@@ -579,6 +580,7 @@ test("release publication stays exclusive: an existing final record is never ove
 });
 
 test("release publication refuses a symlinked final name instead of following or adopting it", async (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const directory = ownedReleaseDirectory(t);
   const retained = join(directory, "retained-record.json");
   writeRelease(retained, '{"release":false}\n');

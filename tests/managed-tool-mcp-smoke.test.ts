@@ -40,6 +40,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
 import { plantDirectoryLink } from "./helpers/directory-link";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 import { assertEnvelopeParity, managedToolFixture } from "./managed-tool-fixtures";
 import {
   SMOKE_AUTHORITY_FLAG,
@@ -464,10 +465,33 @@ test("the mock provider listens on loopback only and requires the synthetic key"
   }
 });
 
-test("evidence must be a new file directly under the scratch; an existing symlink is refused without touching its target", async () => {
+test("evidence must be a new file directly under the scratch; an existing symlink is refused without touching its target", async (t) => {
   const scratch = await smokeScratch();
   const outside = await mkdtemp(join(tmpdir(), "prg-mcp-smoke-outside-"));
   try {
+    // Independent refusals and the fresh-name success run before the link
+    // probes: a capability skip marks the whole test, so they come first.
+    await writeFile(join(scratch, "existing.jsonl"), "keep\n");
+    await assert.rejects(SmokeOwner.create({ scratch, evidencePath: join(scratch, "existing.jsonl") }), /existing files and symlinks are refused/);
+    assert.equal(await readFile(join(scratch, "existing.jsonl"), "utf8"), "keep\n");
+    await mkdir(join(scratch, "sub"));
+    for (const nested of [join(scratch, "sub", "evidence.jsonl"), join(scratch, "evidence.txt")]) {
+      await assert.rejects(SmokeOwner.create({ scratch, evidencePath: nested }), /directly inside the smoke scratch/, nested);
+    }
+    const assertNothingCreated = (): void => {
+      assert.deepEqual(readdirSync(outside), [], "nothing was created outside the scratch");
+      assert.ok(!readdirSync(scratch).some((name) => name.startsWith("owner-")), "a refused sink creates no owner");
+    };
+    // A fresh name works and is written through the descriptor opened at creation.
+    const assertFreshName = async (name: string): Promise<void> => {
+      const owner = await SmokeOwner.create({ scratch, evidencePath: join(scratch, name) });
+      await owner.dispose();
+      assert.match(await readFile(join(scratch, name), "utf8"), /"event":"owner_disposed"/);
+    };
+    assertNothingCreated();
+    await assertFreshName("fresh.jsonl");
+
+    if (!canCreateTestSymlink(t, "file")) return;
     const target = join(outside, "target.jsonl");
     await writeFile(target, "original\n");
     await symlink(target, join(scratch, "evidence-link.jsonl"));
@@ -477,20 +501,15 @@ test("evidence must be a new file directly under the scratch; an existing symlin
     await rm(target);
     await assert.rejects(SmokeOwner.create({ scratch, evidencePath: join(scratch, "dangling-or-not.jsonl") }), /existing files and symlinks are refused/);
     assert.equal(existsSync(target), false, "a dangling evidence symlink is not followed to create its target");
-    await writeFile(join(scratch, "existing.jsonl"), "keep\n");
-    await assert.rejects(SmokeOwner.create({ scratch, evidencePath: join(scratch, "existing.jsonl") }), /existing files and symlinks are refused/);
-    assert.equal(await readFile(join(scratch, "existing.jsonl"), "utf8"), "keep\n");
-    await mkdir(join(scratch, "sub"));
+    assertNothingCreated();
+
+    // Node resolves an untyped link to this existing directory as "dir".
+    if (!canCreateTestSymlink(t, "dir")) return;
     await symlink(outside, join(scratch, "linked-dir"));
-    for (const nested of [join(scratch, "sub", "evidence.jsonl"), join(scratch, "linked-dir", "evidence.jsonl"), join(scratch, "evidence.txt")]) {
-      await assert.rejects(SmokeOwner.create({ scratch, evidencePath: nested }), /directly inside the smoke scratch/, nested);
-    }
-    assert.deepEqual(readdirSync(outside), [], "nothing was created outside the scratch");
-    assert.ok(!readdirSync(scratch).some((name) => name.startsWith("owner-")), "a refused sink creates no owner");
-    // A fresh name works and is written through the descriptor opened at creation.
-    const owner = await SmokeOwner.create({ scratch, evidencePath: join(scratch, "fresh.jsonl") });
-    await owner.dispose();
-    assert.match(await readFile(join(scratch, "fresh.jsonl"), "utf8"), /"event":"owner_disposed"/);
+    const linked = join(scratch, "linked-dir", "evidence.jsonl");
+    await assert.rejects(SmokeOwner.create({ scratch, evidencePath: linked }), /directly inside the smoke scratch/, linked);
+    assertNothingCreated();
+    await assertFreshName("fresh-after-links.jsonl");
   } finally {
     await rm(scratch, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });

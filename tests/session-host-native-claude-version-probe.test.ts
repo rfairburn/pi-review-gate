@@ -22,7 +22,11 @@ import {
 } from "../src/session-host/native-cli-launch";
 import { NATIVE_HOOK_BOOTSTRAP_ENV, type NativeHookBootstrap } from "../src/session-host/native-hook-protocol";
 import { type NativeHookLaunchOutcome } from "../src/session-host/native-hook-launch-prep";
-import type { NativeMcpLaunchOutcome } from "../src/session-host/native-mcp-launch-prep";
+import {
+  prepareNativeMcpLaunch,
+  type NativeMcpLaunchOutcome,
+  type NativeMcpLaunchPreparationInput,
+} from "../src/session-host/native-mcp-launch-prep";
 import type { NativeMcpBootstrap } from "../src/session-host/native-mcp-protocol";
 import { NATIVE_MCP_SERVER_NAME_PREFIX } from "../src/session-host/native-mcp-server-name";
 import {
@@ -32,6 +36,7 @@ import {
   type DarwinClaudeVersionProbeRequest,
   type DarwinClaudeVersionRefusal,
 } from "../src/session-host/native-darwin-claude-version-probe";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 /**
  * #682: explicitly requested Claude inbox compatibility evidence.
@@ -674,12 +679,50 @@ async function darwinLayout(root: string, bin: string): Promise<string> {
   return exact;
 }
 
-test("#682: a prepared macOS default Claude launch uses only the Darwin probe, on the exact resolved file and its own identity", async () => {
+test("#682: a prepared macOS default Claude launch uses only the Darwin probe, on the exact resolved file and its own identity", async (t) => {
   await fixture(async (root, bin, workspace) => {
+    // Linux keeps its runner and never touches the Darwin probe.
+    const linuxKeepsItsRunner = async (runner: NativeVersionCommandRunner, probe: DarwinClaudeVersionProbe): Promise<void> => {
+      await fakeExecutable(join(bin, "claude"));
+      const linux = await launcherFor(runner, { darwinClaudeVersionProbe: probe })("claude", {
+        workspace, env: { PATH: bin }, nativeHook: { bootstrap: bootstrapFor("claude") }, claudeInboxCompatibility: true,
+      });
+      try {
+        assert.deepEqual(linux.claudeInboxCompatibility, { compatibility: "verified", version: SUPPORTED });
+      } finally {
+        await releaseHook(linux.nativeHook);
+      }
+    };
+    // This control needs no link, so it runs before the capability check: a
+    // host without the symlink privilege still proves it before skipping.
+    const linuxOnly = syntheticRunner(completed(`${SUPPORTED} (Claude Code)\n`));
+    const darwinUnused = syntheticDarwinProbe(darwinVerified());
+    await linuxKeepsItsRunner(linuxOnly.runner, darwinUnused.probe);
+    assert.equal(linuxOnly.calls.length, 1);
+    assert.equal(darwinUnused.calls.length, 0, "a Linux launch never runs the Darwin probe");
+    await rm(join(bin, "claude"));
+
+    if (!canCreateTestSymlink(t, "file")) return;
     const exact = await darwinLayout(root, bin);
     const { runner, calls: linuxCalls } = syntheticRunner(completed(`${SUPPORTED} (Claude Code)\n`));
     const { probe, calls } = syntheticDarwinProbe(darwinVerified());
-    const launcher = launcherFor(runner, { platform: "darwin", darwinClaudeVersionProbe: probe });
+    // This launch stages real relay artifacts, and the platform handed to that
+    // staging decides which protection proof runs: the POSIX walk a simulated
+    // Darwin preparation selects needs private mode bits and a numeric uid a
+    // Windows host does not have, so there it can only decline the lane
+    // (`artifact-path-unprotected`), and no eligible launch below ever probes.
+    // Only that one staging call goes to the genuine production preparation on
+    // this host's own `win32` platform, through the existing seam: the real
+    // trusted DACL policy, this host's own default artifact parent, and the real
+    // entry points, with no substituted policy and no weakened or simulated ACL.
+    // The launch keeps simulating Darwin, so the Darwin probe it selects, the
+    // exact linked file, the bootstrap marker, and every identity, environment,
+    // and cleanup assertion below are unchanged. A POSIX host passes nothing and
+    // stages exactly as before.
+    const windowsRelayStaging = process.platform === "win32"
+      ? { nativeMcpPreparation: (request: NativeMcpLaunchPreparationInput) => prepareNativeMcpLaunch({ ...request, platform: "win32" }) }
+      : {};
+    const launcher = launcherFor(runner, { platform: "darwin", darwinClaudeVersionProbe: probe, ...windowsRelayStaging });
     const env = { PATH: bin, HOME: "/Users/operator" };
     const baseline = await launcher("claude", { workspace, env, nativeHook: { bootstrap: bootstrapFor("claude") } });
     try {
@@ -715,17 +758,9 @@ test("#682: a prepared macOS default Claude launch uses only the Darwin probe, o
       await releaseHook(baseline.nativeHook);
     }
 
-    // Linux keeps its runner and never touches the Darwin probe.
+    // The same Linux control after the macOS launch, over the shared recorders.
     await rm(join(bin, "claude"));
-    await fakeExecutable(join(bin, "claude"));
-    const linux = await launcherFor(runner, { darwinClaudeVersionProbe: probe })("claude", {
-      workspace, env: { PATH: bin }, nativeHook: { bootstrap: bootstrapFor("claude") }, claudeInboxCompatibility: true,
-    });
-    try {
-      assert.deepEqual(linux.claudeInboxCompatibility, { compatibility: "verified", version: SUPPORTED });
-    } finally {
-      await releaseHook(linux.nativeHook);
-    }
+    await linuxKeepsItsRunner(runner, probe);
     assert.equal(linuxCalls.length, 1);
     assert.equal(calls.length, 1, "the Darwin probe ran only for the macOS launch");
   });

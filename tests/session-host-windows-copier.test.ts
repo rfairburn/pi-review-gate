@@ -4,6 +4,7 @@ import { closeSync, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, r
 import { dirname, join } from "node:path";
 import test, { after } from "node:test";
 import { createOwnedFixtureRoot, disposeOwnedFixtures, killProcessAndWait } from "./helpers/owned-fixture-root";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 // Pure contract tests for the bounded scripts copier in
 // scripts/ci/session-host-windows-acceptance.cjs (copy-scripts): exclusive
@@ -169,9 +170,10 @@ test("copy-scripts refuses a non-empty destination directory", () => {
 });
 
 // The file and directory cases are separate tests so a host that cannot
-// create a file symlink still runs the directory case; the file case is never
-// skipped for a missing privilege and fails with the creation error instead.
-test("copy-scripts refuses a file symlink in the source tree", () => {
+// create a file symlink still runs the directory case. The file case skips
+// only through the shared local Windows symlink capability probe.
+test("copy-scripts refuses a file symlink in the source tree", (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const root = allocateFixtureRoot();
   const source = join(root, "source");
   writeFileTree(source, { "a.txt": "alpha", "target.txt": "target" });

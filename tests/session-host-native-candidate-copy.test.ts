@@ -41,6 +41,7 @@ import { join } from "node:path";
 import test, { after } from "node:test";
 import { plantDirectoryLinkSync } from "./helpers/directory-link";
 import { disposableFixtureBase } from "./helpers/scratch-fixture-base";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 import {
   readCandidateManifestForTest,
@@ -117,7 +118,8 @@ test("candidate copy preserves regular bytes, Unicode names, and permissions", (
     "a nested regular leaf is copied through an owned destination directory");
 });
 
-test("candidate copy refuses linked and special source entries and a linked source root", () => {
+test("candidate copy refuses linked and special source entries and a linked source root", (t) => {
+  if (!canCreateTestSymlink(t, "file")) return;
   const root = fixtureRoot("source-refusal");
   const outside = join(root, "outside");
   mkdirSync(outside, { mode: 0o700 });

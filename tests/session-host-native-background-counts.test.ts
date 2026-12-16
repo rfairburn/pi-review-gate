@@ -174,6 +174,7 @@ import {
   sidebarPaneLines,
   type RosterCardEntry,
 } from "./helpers/session-host-native-roster-witness";
+import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const PROVIDER_FIXTURE = join(process.cwd(), "tests", "fixtures", "session-host-native-provider.cjs");
 const JOB_FIXTURE = join(process.cwd(), "tests", "fixtures", "session-host-background-count-job.cjs");
@@ -1809,11 +1810,10 @@ test("the fixture publishes each lifecycle leaf only after its complete bytes la
   assert.equal(retained.ino, inspected.ino, "a later commit never recreates the retained readiness leaf");
 });
 
-test("publication refuses existing targets, keeps evidence intact, and only ever removes its own preparation", () => {
+test("publication refuses existing targets, keeps evidence intact, and only ever removes its own preparation", (t) => {
   assertOriginalEnvironmentAdmissible(process.env); // guard before any fixture mutation
-  const tmpParent = realpathSync(tmpdir()); // canonical parent (macOS /var is a symlink)
-  jobFixtureModule.validateAncestors(tmpParent);
-  const root = mkdtempSync(join(tmpParent, "prg-bgc-nc-"));
+  const root = createPublicationScratchRoot("prg-bgc-nc-");
+  const windowsProof = process.platform === "win32" ? createWindowsPublicationProof() : undefined;
   const text = jobFixtureModule.buildReadinessRecord(4242, 31337);
   const pair = (name: string): { serviceDir: string; prepDir: string } => {
     const serviceDir = join(root, `svc-${name}`);
@@ -1830,6 +1830,7 @@ test("publication refuses existing targets, keeps evidence intact, and only ever
   const existingBefore = lstatSync(existing, { bigint: true });
   assert.throws(() => jobFixtureModule.publishRecordExclusive({
     serviceDir: kept.serviceDir, prepDir: kept.prepDir, leafName: jobFixtureModule.readinessLeafName, text,
+    windowsPrivateProof: windowsProof,
   }), /pre-existing lifecycle leaf/u, "an existing lifecycle leaf is never adopted or overwritten");
   const existingAfter = lstatSync(existing, { bigint: true });
   assert.equal(readFileSync(existing, "utf8"), "keepme\n", "the existing leaf keeps its exact bytes");
@@ -1838,19 +1839,6 @@ test("publication refuses existing targets, keeps evidence intact, and only ever
   assert.equal(Number(existingAfter.mode & 0o777n), Number(existingBefore.mode & 0o777n), "the existing leaf keeps its mode");
   assertNoPrepLeaves(kept.prepDir);
   inspectServiceDir(kept.serviceDir);
-
-  // A dangling symlink at the final name is refused, never followed, replaced,
-  // or had its missing target created.
-  const linked = pair("symlink");
-  const danglingTarget = join(linked.serviceDir, "never-created-target");
-  symlinkSync(danglingTarget, join(linked.serviceDir, jobFixtureModule.completionLeafName));
-  assert.throws(() => jobFixtureModule.publishRecordExclusive({
-    serviceDir: linked.serviceDir, prepDir: linked.prepDir, leafName: jobFixtureModule.completionLeafName, text,
-  }), /pre-existing lifecycle leaf/u, "a symlinked lifecycle leaf is never adopted or overwritten");
-  assert.ok(lstatSync(join(linked.serviceDir, jobFixtureModule.completionLeafName), { bigint: true }).isSymbolicLink(),
-    "the symlink stays a symlink: publication never replaces it");
-  assert.equal(existsSync(danglingTarget), false, "publication never creates a symlink target to justify the link");
-  assertNoPrepLeaves(linked.prepDir);
 
   // A pathname that appears between preparation and commit still fails the
   // exclusive link; the interloper keeps its bytes and the publisher gives back
@@ -1861,6 +1849,7 @@ test("publication refuses existing targets, keeps evidence intact, and only ever
     prepDir: raced.prepDir,
     leafName: jobFixtureModule.readinessLeafName,
     text,
+    windowsPrivateProof: windowsProof,
     afterPrepare: ({ leafPath }) => writeFileSync(leafPath, "interloper\n", { flag: "wx", mode: 0o600 }),
   }), /already exists; no overwrite performed/u, "the exclusive link never overwrites a pathname created in between");
   assert.equal(readFileSync(join(raced.serviceDir, jobFixtureModule.readinessLeafName), "utf8"), "interloper\n",
@@ -1876,6 +1865,7 @@ test("publication refuses existing targets, keeps evidence intact, and only ever
     prepDir: uncertain.prepDir,
     leafName: jobFixtureModule.readinessLeafName,
     text,
+    windowsPrivateProof: windowsProof,
     afterPrepare: ({ prepPath, leafPath }) => {
       writeFileSync(leafPath, "interloper\n", { flag: "wx", mode: 0o600 });
       renameSync(prepPath, join(uncertain.prepDir, "moved-away-prep"));
@@ -1901,9 +1891,27 @@ test("publication refuses existing targets, keeps evidence intact, and only ever
   assert.throws(() => jobFixtureModule.validatePrepDir(join(root, "missing-prep"), confined.serviceDir), /not inspectable/u);
   assert.throws(() => jobFixtureModule.publishRecordExclusive({
     serviceDir: confined.serviceDir, prepDir: inner, leafName: jobFixtureModule.readinessLeafName, text,
+    windowsPrivateProof: windowsProof,
   }), /outside the confined service directory/u, "publication never prepares inside the final record directory");
   assert.deepEqual(listLeafNames(confined.serviceDir), [], "the refused publication created nothing in the record directory");
   assertNoPrepLeaves(confined.prepDir);
+
+  // A dangling symlink at the final name is refused, never followed, replaced,
+  // or had its missing target created.
+  // Last on purpose: every link-independent assertion above has already run
+  // when a host without the symlink privilege skips this scenario.
+  if (!canCreateTestSymlink(t, "file")) return;
+  const linked = pair("symlink");
+  const danglingTarget = join(linked.serviceDir, "never-created-target");
+  symlinkSync(danglingTarget, join(linked.serviceDir, jobFixtureModule.completionLeafName));
+  assert.throws(() => jobFixtureModule.publishRecordExclusive({
+    serviceDir: linked.serviceDir, prepDir: linked.prepDir, leafName: jobFixtureModule.completionLeafName, text,
+    windowsPrivateProof: windowsProof,
+  }), /pre-existing lifecycle leaf/u, "a symlinked lifecycle leaf is never adopted or overwritten");
+  assert.ok(lstatSync(join(linked.serviceDir, jobFixtureModule.completionLeafName), { bigint: true }).isSymbolicLink(),
+    "the symlink stays a symlink: publication never replaces it");
+  assert.equal(existsSync(danglingTarget), false, "publication never creates a symlink target to justify the link");
+  assertNoPrepLeaves(linked.prepDir);
 });
 
 test("the preparation contract refuses every nested name inside the record directory, including '..'-prefixed names", () => {
@@ -2249,7 +2257,7 @@ test("active provider journal observations admit only byte-stable same-inode app
     "the deterministic truncation preserves the byte-identical confirmed initial prefix");
 });
 
-test("readiness leaf inspection fails closed on missing leaves, symlinks, growth, and malformed records", () => {
+test("readiness leaf inspection fails closed on missing leaves, symlinks, growth, and malformed records", (t) => {
   assertOriginalEnvironmentAdmissible(process.env); // guard before any fixture mutation
   const tmpParent = realpathSync(tmpdir()); // canonical parent (macOS /var is a symlink)
   jobFixtureModule.validateAncestors(tmpParent);
@@ -2265,13 +2273,6 @@ test("readiness leaf inspection fails closed on missing leaves, symlinks, growth
   writeFileSync(leaf, jobFixtureModule.buildReadinessRecord(4242, 31337), { flag: "wx", mode: 0o600 });
   const admitted = inspectReadinessLeaf(leaf);
   assert.deepEqual(admitted.record, { pid: 4242, port: 31337, status: "ready" });
-
-  // A symlinked leaf is refused.
-  const target = join(dir, "target.json");
-  writeFileSync(target, jobFixtureModule.buildReadinessRecord(1, 2), { flag: "wx", mode: 0o600 });
-  const link = join(dir, "symlink-leaf.json");
-  symlinkSync(target, link);
-  assert.throws(() => inspectReadinessLeaf(link), /nonsymlink/u);
 
   // Over-limit growth is refused before any content is read.
   const grown = join(dir, "grown.json");
@@ -2309,6 +2310,16 @@ test("readiness leaf inspection fails closed on missing leaves, symlinks, growth
   assert.equal(sameLeafIdentity(base, { ...base }), true);
   assert.equal(sameLeafIdentity(base, { ...base, ino: 9n }), false, "a swapped inode is never the same leaf");
   assert.equal(sameLeafIdentity(base, { ...base, size: 4n }), false, "a grown or shrunken leaf is never the same leaf");
+
+  // A symlinked leaf is refused.
+  // Last on purpose: every link-independent assertion above has already run
+  // when a host without the symlink privilege skips this scenario.
+  if (!canCreateTestSymlink(t, "file")) return;
+  const target = join(dir, "target.json");
+  writeFileSync(target, jobFixtureModule.buildReadinessRecord(1, 2), { flag: "wx", mode: 0o600 });
+  const link = join(dir, "symlink-leaf.json");
+  symlinkSync(target, link);
+  assert.throws(() => inspectReadinessLeaf(link), /nonsymlink/u);
 });
 
 test("scenario frame witnesses reject partial and mixed footers", () => {

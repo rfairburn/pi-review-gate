@@ -158,8 +158,7 @@ import {
 	createClaudeInboxSendCapability,
 	createClaudeWindowsBorrowedInboxSendCapability,
 	isClaudeInboxSupportedCliVersion,
-	proveClaudeInboxDarwinEndpoint,
-	readClaudeDarwinInboxAncestorChurn,
+	proveClaudeInboxDarwinEndpointThroughChurn,
 	sendClaudeInboxMessage,
 	type ClaudeInboxEndpointIdentity,
 	type ClaudeInboxSendCapability,
@@ -3515,9 +3514,6 @@ export const NATIVE_MCP_CLEAR_MAX_CONVERSATIONS = 64;
 export const NATIVE_MCP_REVISIT_QUARANTINE_MS = NATIVE_HOOK_TIMEOUT_SECONDS * 1000 + 10_000;
 
 const CLAUDE_MCP_HANDOFF_MS = 5_000;
-/** #1174: first and largest wait before re-proving a macOS inbox endpoint after ancestor churn. */
-const CLAUDE_DARWIN_REPROOF_MIN_MS = 25;
-const CLAUDE_DARWIN_REPROOF_MAX_MS = 1_000;
 const CLAUDE_MCP_MAX_PENDING_FORKS = 4;
 /** #911: the bound of the Windows set of successor UUIDs refused while nothing was bound. */
 const CLAUDE_MCP_MAX_UNPINNED_SEEN_FORKS = 64;
@@ -11964,11 +11960,11 @@ async #ensureNativeReviewDirectoryAsync(
 	 * the proven dev/ino/uid for the sender's own re-proof around every connect.
 	 * Any refusal, expiry, or lost fence drops the attempt, with one exception
 	 * (#1174): unrelated activity in a shared ancestor such as `/private/tmp` only
-	 * moves that directory's ctime, so that refusal runs a complete new proof,
-	 * pinned to the first observed socket identity, after a capped backoff. It has
-	 * no attempt limit, since ordinary later hooks never start another bind, and it
-	 * ends with this binding. Nothing is sent or logged, and a successor binding is
-	 * never touched.
+	 * moves that directory's ctime, so that refusal runs a complete new proof
+	 * ({@linkcode proveClaudeInboxDarwinEndpointThroughChurn}). It has no attempt
+	 * limit, since ordinary later hooks never start another bind, and it ends with
+	 * this binding. Nothing is sent or logged, and a successor binding is never
+	 * touched.
 	 */
 	async #bindDarwinClaudeInbox(
 		record: ManagedInstance,
@@ -11981,21 +11977,9 @@ async #ensureNativeReviewDirectoryAsync(
 		const socketPath = readClaudeInboxAnnouncement(candidate)?.socketPath;
 		const cancel = new AbortController();
 		binding.cancel = cancel;
-		let proved: Awaited<ReturnType<typeof proveClaudeInboxDarwinEndpoint>> | undefined;
-		try {
-			let expectedEndpoint: ClaudeInboxEndpointIdentity | undefined;
-			let retryMs = CLAUDE_DARWIN_REPROOF_MIN_MS;
-			while (socketPath !== undefined) {
-				proved = await proveClaudeInboxDarwinEndpoint({ socketPath, expectedEndpoint, isCurrent }, { signal: cancel.signal });
-				const churned = readClaudeDarwinInboxAncestorChurn(proved);
-				if (churned === undefined) break;
-				expectedEndpoint ??= churned;
-				await delay(retryMs, undefined, { signal: cancel.signal, ref: false });
-				retryMs = Math.min(retryMs * 2, CLAUDE_DARWIN_REPROOF_MAX_MS);
-			}
-		} catch {
-			proved = undefined;
-		}
+		const proved = socketPath === undefined
+			? undefined
+			: await proveClaudeInboxDarwinEndpointThroughChurn({ socketPath, isCurrent }, { signal: cancel.signal }).catch(() => undefined);
 		const version = inbox.version;
 		const announced = readClaudeInboxAnnouncement(candidate);
 		const created = proved === undefined || !proved.ok || version === undefined || !isCurrent()

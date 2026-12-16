@@ -1429,9 +1429,11 @@ configured command, wrapper, arguments, or environment) with the host's hooks
 and managed MCP prepared. The host then checks that exact executable's version
 and proves the announced inbox socket's owner, permissions, and ACLs before it
 enables callbacks, and again before and after connecting for each send. If
-unrelated activity changes a parent directory's metadata during binding, the
-host discards that proof and automatically checks the same socket again while
-the binding is current. This does not retry a message. Until all checks pass,
+only a parent directory's change time differs during a check, the host
+rejects that proof and checks the same socket again. During binding it backs
+off between checks while the binding remains current. During a send it can
+repeat the check only before the first byte and within the original deadline.
+It never retries the connection or resends a message. Until all checks pass,
 callbacks stay unavailable even though other managed tools can work.
 macOS callback support is covered by synthetic tests only; it has not yet been
 accepted against a live Claude session on a Mac. A Windows launch has the same

@@ -1102,11 +1102,12 @@ test("#1174 Darwin, real observer: startup and same-ID resume recover from ances
     assert.equal(world.proofs, 2 + 6);
     assert.equal(sockets.length, 0, "recovery never connects or sends");
 
-    // A send that meets churn is refused once, never retried; a later one is written once.
-    world.churn(1);
-    assert.deepEqual(await sendClaudeInboxMessage(current()!.capability, "wake"), { disposition: "refused", reason: "endpoint_mismatch" });
-    assert.equal(sockets.length, 0);
+    // A send that meets churn repeats only its proof: one connection, one written message.
+    left = world.churn(2);
+    const before = world.proofs;
     assert.equal((await sendClaudeInboxMessage(current()!.capability, "wake")).disposition, "sent_unconfirmed");
+    assert.equal(left(), 0);
+    assert.equal(world.proofs, before + 4, "two discarded proofs, then one before and one after the connect");
     assert.equal(sockets.length, 1);
     assert.equal(Buffer.concat(sockets[0]!.writes).toString("utf8").split("wake").length - 1, 1);
   }, CONTINUITY_DARWIN);

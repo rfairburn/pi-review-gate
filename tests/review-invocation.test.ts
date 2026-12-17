@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
 import { isReadOnlyInvocation } from "../src/review-invocation";
 
@@ -90,6 +91,17 @@ test("ShellStart uses the platform runner's fixed shell grammar", () => {
   }
   assert.equal(isReadOnlyInvocation("ShellStart", { command: "rg x src/{a,b}.ts" }), !windows);
   assert.equal(isReadOnlyInvocation("ShellStart", { command: "git status; Set-Content x y" }), false);
+  // Exercise both platform selections without changing the test runner or
+  // starting either shell. The evaluator binds the dialect on module load.
+  for (const platform of ["linux", "win32"]) {
+    const result = execFileSync(process.execPath, ["-e", `
+      Object.defineProperty(process, "platform", { value: process.argv[1] });
+      const { isReadOnlyInvocation } = require(process.argv[2]);
+      console.log(JSON.stringify(["Get-Content 'O''Brien'", "rg x src/{a,b}.ts", "git status; Set-Content x y"]
+        .map(command => isReadOnlyInvocation("ShellStart", { command }))));
+    `, platform, require.resolve("../src/review-invocation")], { encoding: "utf8" });
+    assert.deepEqual(JSON.parse(result), [platform === "win32", platform !== "win32", false]);
+  }
 });
 
 test("ordinary PowerShell and cross-shell read invocations are read-only", () => {

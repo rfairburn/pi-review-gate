@@ -1481,6 +1481,10 @@
         }
       ]
     },
+    "tests/review-invocation.test.ts": {
+      "triage": "b",
+      "reason": "The pure invocation grammar runs on Linux with both Bash and PowerShell inputs. Isolated Node children bind ShellStart to each mocked platform without launching a shell."
+    },
     "tests/review.test.ts": {
       "triage": "a",
       "reason": "The temp-like side-effect framing case runs natively: on Windows the recorded Bash redirect names its outside target in the single-quoted slash spelling the shell token scan reads (embedded apostrophes escaped; POSIX keeps the raw spelling), the raw fixture write and cleanup keep the native spelling, and the reviewer-side expectation compares against the forward-slash label the captured side-effect summary carries on every host. The submitted-versus-side-effect split, the external_temp_like heuristic framing, and every positive and negative prompt assertion are unchanged. The file's remaining POSIX symlink, mode or binary fixtures stay in the Linux full suite.",

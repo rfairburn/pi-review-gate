@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { createEvidenceState, extractCandidatePaths, isWriteObservation, recordObservedToolEventEvidence,
   restoreEvidenceState, serializeEvidenceState } from "../src/evidence";
@@ -51,6 +52,23 @@ test("positive rules include composites, outputs, direct mutations and in-place 
   for (const name of ["Set-Content", "Add-Content", "Out-File", "Remove-Item", "New-Item", "Copy-Item", "Move-Item"]) {
     assert.ok(shellWrites(name + " file other", true).length, name);
   }
+});
+
+test("cd && rebases only subsequent relative writes in the same shell", () => {
+  const targets = (command: string, windows = false) => shellWrites(command, windows).map(write => write.target);
+  assert.deepEqual(targets('cd src && echo "updated" > index.ts'), [join("src", "index.ts")]);
+  assert.deepEqual(targets("touch before; cd 'two words' && cd src && echo ok | tee out && touch /absolute"),
+    ["before", join("two words", "src", "out"), "/absolute"]);
+  assert.deepEqual(targets("(cd ../outside && touch file); touch here"), [join("..", "outside", "file"), "here"]);
+  assert.deepEqual(targets("cd src && sleep 1 & touch out"), ["out"]);
+  assert.deepEqual(targets("cd src && touch a; cd sub && touch b & touch c"),
+    [join("src", "a"), join("src", "sub", "b"), join("src", "c")]);
+  assert.deepEqual(targets("sh -c 'cd src && git -C sub diff --output=log'"), [join("src", "sub", "log")]);
+  assert.deepEqual(targets("cd src && Set-Content file value", true), [join("src", "file")]);
+  assert.deepEqual(targets('cd "$dir" && echo updated > index.ts'), [undefined]);
+  expectAll([["bash", 'cd "$dir" && echo updated > index.ts']], false);
+  expectAll([["bash", "cd src && cat index.ts"], ["bash", "cd src && echo ok >/dev/null"],
+    ["PowerShell", "cd src && echo ok > NUL"]], true);
 });
 
 test("ShellStart applies the platform dialect to writes, not reads", () => {

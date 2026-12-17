@@ -217,6 +217,28 @@ for (const mode of MODES) {
     await assertNoOwnedLeftovers(root);
   });
 
+  test(`#754 Primary ${mode.label}: cd && checks the changed directory and keeps outside writes eligible`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "prg-754-cd-"));
+    let s: Session | undefined;
+    try {
+      s = await primarySession(root, mode);
+      await s.turn("edit index.ts", () => editIndex(s!, "reviewed\n"));
+      const redirect = (directory: string) => s!.tool("bash", { command: `cd ${directory} && echo updated > index.ts` },
+        () => writeFile(join(s!.ws, directory, "index.ts"), "updated\n"));
+      await s.respond(() => redirect("src"));
+      assert.equal(await s.reviews(), 2, "the unchanged root index.ts cannot hide a change in src");
+      assert.match(await s.prompt(2), evidenceCallLine("bash", join("src", "index.ts"), " risks=shell_redirection:"));
+      await writeFile(join(s.outside, "index.ts"), "updated\n");
+      await s.respond(() => redirect("../outside"));
+      assert.equal(await s.reviews(), 3, "an outside write needs no content change");
+      assert.match(await s.prompt(3), evidenceCallLine("bash", join("..", "outside", "index.ts"), " risks=shell_redirection:"));
+    } finally {
+      await s?.close();
+      await rm(root, { recursive: true, force: true });
+    }
+    await assertNoOwnedLeftovers(root);
+  });
+
   for (const writer of ["direct", "shell"] as const) {
     test(`#754 Primary ${mode.label}: ${writer} outside-only writes reach the reviewer initially and after a pass; the same outside reads do not trigger`, async () => {
       const root = await mkdtemp(join(tmpdir(), `prg-754-outside-${writer}-`));

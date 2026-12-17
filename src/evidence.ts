@@ -1132,7 +1132,8 @@ export function isWriteObservation(event: Pick<EvidenceEvent, "toolName" | "cand
     return !event.riskSignals.includes("discard_output");
   }
   return event.riskSignals.some(signal =>
-    ["in_place_shell_edit", "find_delete", "git_output", "git_clean", "git_apply", "git_restore", "apply_patch_mutation"].includes(signal));
+    ["in_place_shell_edit", "find_delete", "git_output", "git_clean", "git_apply", "git_restore", "apply_patch_mutation",
+      "shell_redirection", "shell_touch", "shell_mkdir", "shell_rm", "shell_mv", "shell_cp", "tee_write", "sort_output", "powershell_write"].includes(signal));
 }
 
 const TOOL_COMMAND_ALIASES = ["command", "cmd", "script", "chars"] as const;

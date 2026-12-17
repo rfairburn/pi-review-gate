@@ -119,19 +119,52 @@ export function shellWrites(command: string, powershell: boolean, depth = 0): Wr
       }
     }
   }
+  // Rebase each command's findings together, including redirects and wrapper
+  // results. Only an && successor can rely on a successful literal cd.
+  let cwd: string | undefined = "";
+  let chainStart: string | undefined = cwd;
+  const parents: Array<[string | undefined, string | undefined]> = [];
+  let firstWrite = 0;
+  function finish(separator: string): void {
+    inspect();
+    for (; firstWrite < writes.length; firstWrite++) {
+      const write = writes[firstWrite]!;
+      const target = write.target;
+      if (!target || cwd === "" || isAbsolute(target) || /^~(?:\/|$)/.test(target)) continue;
+      write.target = cwd === undefined ? undefined : join(cwd, target);
+    }
+    const [name, ...args] = words;
+    if (name?.literal && (powershell ? !name.quoted && /^cd$/i.test(name.text) : name.text === "cd")) {
+      const dir = args.length === 2 && args[0]?.text === "--" ? args[1] : args.length === 1 ? args[0] : undefined;
+      if (separator !== "&&" || !dir?.literal || !dir.text || dir.text === "-") cwd = undefined;
+      else if (isAbsolute(dir.text) || /^~(?:\/|$)/.test(dir.text)) cwd = dir.text;
+      else if (cwd !== undefined) cwd = join(cwd, dir.text);
+    }
+    if (separator === "(") {
+      parents.push([cwd, chainStart]);
+      chainStart = cwd;
+    } else if (separator === ")" && parents.length) {
+      [cwd, chainStart] = parents.pop()!;
+    } else if (separator === "&" && !powershell) {
+      // POSIX backgrounds the whole AND/OR list, not just its last command.
+      cwd = chainStart;
+    } else if (separator === ";" || separator === "\n") {
+      chainStart = cwd;
+    }
+    words = [];
+  }
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]!;
     if (!token.operator) {
       if (words.length || !(token.assignment || token.commandPrefix)) words.push(token);
     } else if ([";", "\n", "|", "||", "&&", "&", "(", ")"].includes(token.text)) {
-      inspect();
-      words = [];
+      finish(token.text);
     } else {
       const operand = tokens[++i];
       if ([">", ">>", "&>", "&>>"].includes(token.text)) output("shell_redirection", operand);
     }
   }
-  inspect();
+  finish("");
   return writes;
 }
 

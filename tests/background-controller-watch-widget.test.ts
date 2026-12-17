@@ -314,6 +314,7 @@ workerResources: { "default": { selection: { source: "external", id: "fake" }, m
 
 test("watch checkpoint delivery options come from the shared notification policy", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-watch-delivery-"));
+  let controller: BackgroundExecutionController | undefined;
   try {
     await initGitRepo(root);
     const executor = join(root, "executor.cjs");
@@ -333,8 +334,8 @@ test("watch checkpoint delivery options come from the shared notification policy
       externalAgents: {
         "fake": {
           adapter: "run-as-binary",
-          command: executor,
-          execution: { protocol: "pi-review-executor-jsonl-v1" as const }
+          command: process.execPath,
+          execution: { protocol: "pi-review-executor-jsonl-v1" as const, args: [executor] }
         }
       },
       execution: {
@@ -345,7 +346,7 @@ workerResources: { "default": { selection: { source: "external", id: "fake" }, m
     });
     const contents: string[] = [];
     const deliveries: Array<{ deliverAs: string; triggerTurn: boolean } | undefined> = [];
-    const controller = new BackgroundExecutionController({
+    controller = new BackgroundExecutionController({
       pi: { sendMessage: (message: { content: string }, options?: { deliverAs: "steer" | "followUp"; triggerTurn: boolean }) => {
         contents.push(message.content);
         deliveries.push(options);
@@ -362,8 +363,11 @@ workerResources: { "default": { selection: { source: "external", id: "fake" }, m
     const watchIndex = contents.findIndex((content) => content.startsWith("[pi-review-subtask-watch]"));
     assert.deepEqual(deliveries[watchIndex], { deliverAs: "steer", triggerTurn: true },
       "watch checkpoints steer with a turn, matching watchCheckpointDelivery()");
-    await controller.shutdown();
+    // Shutdown during capture aborts its `git rev-parse` probe (cwd: this root),
+    // whose dying handle could still EBUSY rm; landed proves it closed cleanly.
+    await waitFor(() => controller!.inspect(started.executionId).tasks[0]?.state === "landed");
   } finally {
+    await controller?.shutdown();
     await rm(root, { recursive: true, force: true });
   }
 });

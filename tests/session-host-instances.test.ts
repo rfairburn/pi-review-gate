@@ -5038,6 +5038,21 @@ test("automatic protocol replies on a hosted Pi row go out raw and never become 
 test("a hosted Pi row still fails and stops its owned child on a genuine protocol PTY write error", async () => {
   const harness = makePiRowHarness("pi-reply-write-error");
   try {
+    // Windows has no PTY signal for a graceful owned stop: the failure path asks
+    // exactly the failed row's own registration for native shutdown, and the
+    // forced no-argument handle kill is the 8000 ms grace escalation. Waiting
+    // for a signal there raced that default against `until`'s own 8000 ms
+    // bound, so the Windows stop is observed on the request seam itself.
+    // POSIX keeps the unchanged SIGTERM-ladder observation below.
+    const gracefulRequests: RegistrarEntry[] = [];
+    if (process.platform === "win32") {
+      // Wiring must precede register(): the fake only binds `shutdown` when a
+      // handler already exists at registration time.
+      harness.registrar.shutdownHandler = async (entry) => {
+        gracefulRequests.push(entry);
+        return { requestId: `synthetic-stop-${entry.instanceId}`, status: "requested" };
+      };
+    }
     const row = await createPiRowFixture(harness);
     // The harness child exits on SIGTERM by default; this one ignores the graceful
     // stop, so retention before the real exit is observed rather than raced.
@@ -5048,9 +5063,20 @@ test("a hosted Pi row still fails and stops its owned child on a genuine protoco
     const view = viewFor(harness.manager, row.id);
     assert.equal(view.lifecycle, "error");
     assert.equal(view.error, "session-host: instance query reply write failed");
-    await until(() => row.pty.killSignals.length > 0, "the failed row's owned child gets its graceful stop");
-    assert.equal(row.pty.killSignals.includes("SIGKILL"), false,
-      "the owned stop starts gracefully, not with a force signal");
+    if (process.platform === "win32") {
+      await until(() => gracefulRequests.length > 0,
+        "the failed row's owned child gets its graceful native shutdown request");
+      assert.strictEqual(gracefulRequests.length, 1,
+        "exactly one native shutdown request started the owned stop");
+      assert.strictEqual(gracefulRequests[0], harness.registrar.entryFor(row.id),
+        "the request went to exactly the failed row's own registration");
+      assert.deepEqual(row.pty.killSignals, [], "no PTY signal is a graceful owned stop on Windows");
+      assert.deepEqual(row.pty.killArgumentCounts, [], "and no owned-handle kill() happens before the real exit");
+    } else {
+      await until(() => row.pty.killSignals.length > 0, "the failed row's owned child gets its graceful stop");
+      assert.equal(row.pty.killSignals.includes("SIGKILL"), false,
+        "the owned stop starts gracefully, not with a force signal");
+    }
     assert.equal(row.pty.exited, false);
     assert.equal(row.entry.released, false, "ownership stays until the real exit");
     row.pty.emitExit(0);
@@ -5065,6 +5091,21 @@ test("a hosted Pi row still fails and stops its owned child on a genuine protoco
 test("an unresolved stop closes the raw Pi input seam for both write sources while ownership stays retained", async () => {
   const harness = makePiRowHarness("pi-stop-fence");
   try {
+    // Windows has no PTY signal for a graceful owned stop: the confirmed stop
+    // asks exactly this row's own registration for native shutdown, and the
+    // forced no-argument handle kill is the 8000 ms grace escalation. Waiting
+    // for a signal here raced that default against `until`'s own 8000 ms
+    // bound, so the Windows stop is observed on the request seam itself.
+    // POSIX keeps the unchanged SIGTERM-ladder observation below.
+    const gracefulRequests: RegistrarEntry[] = [];
+    if (process.platform === "win32") {
+      // Wiring must precede register(): the fake only binds `shutdown` when a
+      // handler already exists at registration time.
+      harness.registrar.shutdownHandler = async (entry) => {
+        gracefulRequests.push(entry);
+        return { requestId: `synthetic-stop-${entry.instanceId}`, status: "requested" };
+      };
+    }
     const row = await createPiRowFixture(harness);
     // A stubborn child: the owned stop signals it, but no exit event ever
     // arrives, so the stop stays unconfirmed while the row is still `alive`.
@@ -5073,12 +5114,25 @@ test("an unresolved stop closes the raw Pi input seam for both write sources whi
     const writesBefore = row.pty.writes.length;
     assert.equal(row.pty.writes.at(-1), "before-stop", "the row took raw input while it was running");
 
-    // Fire-and-forget: the confirmed stop signals the child and then waits for
-    // the actual exit this child never sends.
+    // Fire-and-forget: the confirmed stop starts the owned graceful stop —
+    // SIGTERM on POSIX, one native shutdown request to this row's own
+    // registration on Windows — and then waits for the actual exit this
+    // child never sends.
     void harness.manager.stop(row.id, { confirmed: true }).catch(() => undefined);
-    await until(() => row.pty.killSignals.length > 0, "the owned stop signalled its own child");
-    assert.equal(row.pty.killSignals.includes("SIGKILL"), false,
-      "the stop is the owned graceful signal path, never a force signal");
+    if (process.platform === "win32") {
+      await until(() => gracefulRequests.length > 0,
+        "the owned stop asked this row's own registration for native shutdown");
+      assert.strictEqual(gracefulRequests.length, 1,
+        "exactly one native shutdown request started the owned stop");
+      assert.strictEqual(gracefulRequests[0], harness.registrar.entryFor(row.id),
+        "the request went to exactly this row's own registration, not a kill");
+      assert.deepEqual(row.pty.killSignals, [], "no PTY signal is a graceful owned stop on Windows");
+      assert.deepEqual(row.pty.killArgumentCounts, [], "and no owned-handle kill() starts the stop");
+    } else {
+      await until(() => row.pty.killSignals.length > 0, "the owned stop signalled its own child");
+      assert.equal(row.pty.killSignals.includes("SIGKILL"), false,
+        "the stop is the owned graceful signal path, never a force signal");
+    }
     assert.equal(row.entry.released, false, "an unconfirmed stop never releases the registration");
 
     // Raw input is not a standing grant. Local user input is refused on CURRENT
@@ -5095,12 +5149,23 @@ test("an unresolved stop closes the raw Pi input seam for both write sources whi
     const failed = viewFor(harness.manager, row.id);
     assert.equal(failed.lifecycle, "error");
     assert.equal(failed.error, "session-host: instance query reply write failed");
-    assert.equal(row.pty.killSignals.length, 1,
-      "the failure joins the existing owned stop instead of starting a second one");
+    if (process.platform === "win32") {
+      assert.strictEqual(gracefulRequests.length, 1,
+        "the failed protocol delivery joins the existing owned stop instead of starting a second request");
+      assert.deepEqual(row.pty.killSignals, [], "and the failure added no PTY signal on Windows");
+      assert.deepEqual(row.pty.killArgumentCounts, [], "or any owned-handle kill() before the real exit");
+    } else {
+      assert.equal(row.pty.killSignals.length, 1,
+        "the failure joins the existing owned stop instead of starting a second one");
+    }
     assert.equal(row.entry.released, false, "ownership is retained, never silently dropped");
 
     // The row still settles on the child's actual exit, and nothing arrives after.
     row.pty.emitExit(0);
+    if (process.platform === "win32") {
+      assert.deepEqual(row.pty.killArgumentCounts, [],
+        "the real exit settled the ladder before the forced no-argument handle kill: ownership reached the exit unforced");
+    }
     await until(() => row.entry.released, "the confirmed exit released the registration");
     assert.equal(row.pty.writes.length, writesBefore, "the row received nothing after the stop began");
     assert.throws(() => harness.manager.write(row.id, "after-exit"), /not accepting input/);

@@ -940,7 +940,7 @@ jobs:
       - name: Direct Git clone and failure handling
         timeout-minutes: 3
         run: node --test dist-test/tests/session-host-workspace-clone.test.js
-      # #833: seventeen session-instance cases run natively on this Windows
+      # #833: nineteen session-instance cases run natively on this Windows
       # runner. The two real host-descriptor cases assert the complete
       # platform-native descriptor composed by src/session-host/launch.ts:
       # Windows runs the canonical Pi CLI through the host Node executable
@@ -953,16 +953,27 @@ jobs:
       # unresponsive child is forced exactly once by the owned handle's
       # zero-argument kill() and confirms its exit only after that call, and
       # a child that never settles keeps its admission and stays in
-      # remainingIds. The six failure-owned-stop cases (synchronous
+      # remainingIds. The seven failure-owned-stop cases (synchronous
       # output-queue failure, PTY setup failure, native PTY read error,
-      # throwing resume, throwing pause, resize with a failing child) prove
-      # the same real #runGracefulStop path for a row that fails while owned:
+      # genuine protocol reply write error, throwing resume, throwing pause,
+      # resize with a failing child) prove the same real #runGracefulStop
+      # path for a row that fails while owned:
       # on Windows the failed row's OWN registration receives exactly one
       # native shutdown request, the graceful path sends no signal and no
       # kill(), the acknowledgement never substitutes for the child's real
       # exit event (admission, ownership, the error row, and sibling
       # isolation persist until that exit), and each healthy sibling settles
-      # only on its own registration's request. Six further PTY lifecycle
+      # only on its own registration's request. The protocol reply
+      # write-error case observes the Windows stop on the shutdown-request
+      # seam itself, where no signal ever arrives, while POSIX keeps its
+      # unchanged SIGTERM-ladder observation. The unresolved-stop case keeps
+      # one row alive through a stop whose exit never arrives: on Windows the
+      # owned stop is exactly one native shutdown request on that row's own
+      # registration with zero PTY signals and zero kill() calls, both raw
+      # input sources — the local write and the protocol reply — are refused
+      # with no owner byte reaching the stopping child, and ownership stays
+      # retained until that child's real exit settles the ladder unforced.
+      # Six further PTY lifecycle
       # cases cover native registration shutdown, disposal, and privacy: every
       # graceful request is matched to that row's own registration and an
       # acknowledgement never counts as an exit, so a graceful child settles
@@ -986,7 +997,7 @@ jobs:
       # every kill() call, so a Windows run can never claim a POSIX
       # SIGTERM/SIGKILL sequence it did not send; those POSIX sequences stay
       # asserted by the Linux full suite. The filter selects exactly the
-      # seventeen titles declared for this file in
+      # nineteen titles declared for this file in
       # .github/windows-test-coverage.json; the rest of the file stays
       # in the Linux full suite. The scratch wrapper owns the run's temporary
       # roots.
@@ -1001,6 +1012,8 @@ jobs:
           --test-name-pattern="^a synchronous output-queue failure stays an error and stops only its owner$"
           --test-name-pattern="^PTY setup failure keeps process truth and admission until the owned child exits$"
           --test-name-pattern="^a native PTY read error is contained to its owner until that child confirms exit$"
+          --test-name-pattern="^a hosted Pi row still fails and stops its owned child on a genuine protocol PTY write error$"
+          --test-name-pattern="^an unresolved stop closes the raw Pi input seam for both write sources while ownership stays retained$"
           --test-name-pattern="^a throwing resume after successful pause fails only its owner and retains admission until exit$"
           --test-name-pattern="^a throwing pause is a fatal owned PTY I/O error$"
           --test-name-pattern="^resize updates hidden and visible live children while containing per-instance failures$"
@@ -2108,6 +2121,22 @@ jobs:
           --test-name-pattern="^#117 user-actor mark-clean keeps the completion wake and folds nothing in$"
           --test-name-pattern="^#117 a suppressed model mark-clean cancels the group\x27s armed watch instead of letting a stale checkpoint fire$"
           dist-test/tests/background-controller-notifications.test.js
+      # #833: the watch checkpoint delivery case is scheduled on this native
+      # Windows runner. It arms a one-shot watch and pins that the delivered
+      # checkpoint's sendMessage options are exactly the shared notification
+      # policy's watchCheckpointDelivery() steer shape (deliverAs steer with
+      # a triggered turn); the controller drives the configured run-as-binary
+      # external agent through the shared shell-free process seam, and the
+      # case's disposable Git fixture is initialized and torn down natively
+      # through real Git for Windows commands. Exactly this title is
+      # declared for this file in .github/windows-test-coverage.json; the
+      # file's other cases stay in the Linux full suite.
+      - name: Watch checkpoint delivery through the shared notification policy (native)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^watch checkpoint delivery options come from the shared notification policy$"
+          dist-test/tests/background-controller-watch-widget.test.js
       # #833: the external-agent catalog rename/edit/delete round-trip runs
       # natively on this Windows runner. The fixture keeps its chmod(0600)
       # setup, and because Windows chmod is advisory for a writable regular

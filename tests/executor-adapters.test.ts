@@ -11,7 +11,9 @@ import { CodexExecutorAdapter } from "../src/execution/adapters/codex-cli";
 import { ClaudeExecutorAdapter } from "../src/execution/adapters/claude-cli";
 import { PiExecutorAdapter, PiRpc, type PiExecutorOptions } from "../src/execution/adapters/pi-model";
 import { BackgroundProcessReadiness } from "../src/background-process-readiness";
-import type { ExecutorLiveControl, ExecutorRequest } from "../src/execution/types";
+import type { ExecutorLiveControl, ExecutorRequest, ExecutorToolObservation } from "../src/execution/types";
+import { createEvidenceState, recordObservedToolEventEvidence } from "../src/evidence";
+import { isReviewableToolObservation } from "../src/review-evidence";
 
 // Real pi 1.4 `get_state` answers carry the child's own native session id and
 // file, so fake RPC children report the same identity the adapter launched
@@ -1817,7 +1819,7 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
       "}});",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
-    const observations: Array<{ stage: string; toolName: string; toolInput?: Record<string, unknown>; observationId?: string }> = [];
+    const observations: ExecutorToolObservation[] = [];
     const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
     const result = await adapter.run({
       cwd: root,
@@ -1827,10 +1829,16 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
       onToolObservation: (event) => observations.push(event),
     });
     assert.equal(result.text, "codex completed");
-    assert.deepEqual(observations.filter(event => event.observationId === "webSearch"), [
-      { stage: "start", toolName: "web_search", observationId: "webSearch" },
-      { stage: "end", toolName: "web_search", observationId: "webSearch" },
-    ]);
+    const search = observations.filter(event => event.observationId === "webSearch");
+    assert.deepEqual(search.map(event => event.stage), ["start", "end"]);
+    const state = createEvidenceState();
+    for (const observation of search) {
+      const { event } = recordObservedToolEventEvidence({ ...observation, state, cwd: root, selectedRoot: root, adapter: "codex-cli" });
+      assert.equal(event.toolName, "web_search");
+      assert.equal(isReviewableToolObservation(event), false);
+      assert.doesNotMatch(JSON.stringify(event), /fixture/);
+    }
+    assert.match(state.events[1]!.summary, /web search payload not captured/);
     const untrusted = observations.filter(event => event.observationId?.endsWith("ToolCall"));
     assert.deepEqual(untrusted.map(event => [event.stage, "extensionTool" in event && event.extensionTool]),
       [["start", true], ["end", true], ["start", true], ["end", true]]);

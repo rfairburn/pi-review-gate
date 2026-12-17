@@ -788,7 +788,11 @@ function codexToolObservations(method: string, params: unknown): ExecutorToolObs
   }
   if (type === "websearch") {
     // Match the hosted item identity without retaining queries or results.
-    return [{ stage, toolName: "web_search", ...(typeof item.id === "string" ? { observationId: item.id } : {}) }];
+    return [{
+      stage, toolName: "web_search",
+      ...(typeof item.id === "string" ? { observationId: item.id } : {}),
+      ...(stage === "end" ? { result: "(web search payload not captured)", isError: item.status === "failed" } : {}),
+    }];
   }
   if (type === "dynamictoolcall") {
     // Keep the invocation uncertain without introducing a new payload

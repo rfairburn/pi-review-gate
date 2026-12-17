@@ -642,7 +642,7 @@ test(`an idle scheduled orchestrator turn arms review before its model request a
     started = await startScheduledSession(dir, async (message) => {
       // The "model" performs one observed write-tool edit during the
       // scheduled turn so its review has changes to settle.
-      if (typeof message.customType === "string" && message.customType.startsWith("pi-review-")) {
+      if (message.customType === "pi-review-scheduled-orchestrator-turn") {
         await invokeNativeToolCall(started!.machine.hooks, {
           name: "write",
           execute: async () => {
@@ -756,14 +756,16 @@ test(`a busy queued scheduled turn shares the existing armed window and settles 
       }, toolCallId, { path: "index.ts", content }, started!.machine.buildCtx());
     };
     started = await startScheduledSession(dir, (message) => {
-      if (message.role === "user") {
+      // A pass transmission is a follow-up, not a request to write again.
+      if (message.role === "user" && message.text === "run the human change") {
         // The human turn blocks mid-cycle until the test releases it.
         const gated = humanPhaseGate.then(() => observedWrite("human-write", "human\n"));
         void gated;
         return gated;
       }
       // The scheduled queued segment's model phase edits again.
-      return observedWrite("scheduled-write", "human+scheduled\n");
+      return message.customType === "pi-review-scheduled-orchestrator-turn"
+        ? observedWrite("scheduled-write", "human+scheduled\n") : undefined;
     }, variant);
     const { machine, tracker } = started;
 

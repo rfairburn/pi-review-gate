@@ -763,9 +763,12 @@ async function runReviewSettled(
   const positiveExchangeWrite = positiveWriteIn(completedExchange);
   // An open window may reuse the same baseline across several exchanges.
   // Do not attribute an earlier idle turn's still-visible delta to a later read.
+  // Native activity already has a verdict watermark: a cancelled or failed
+  // attempt must not spend the pending delta when its Stop is retried.
   const exchangeDelta = settled.evidenceMethod === "snapshot"
     && (exchangeSplit.sideEffectChanges.length > 0 || (exchangeWorkspaceChanges.length > 0
-      && (previousExchange?.causedByReviewSequence !== completedExchange?.causedByReviewSequence
+      && (input.qualifyingToolActivity !== undefined
+        || previousExchange?.causedByReviewSequence !== completedExchange?.causedByReviewSequence
         || !isDeepStrictEqual(previousExchange?.workspaceChanges, exchangeWorkspaceChanges))));
   // A caller that records no evidence of its own (the native lane) supplies the
   // actual tool-activity fact; every other caller derives it from the events

@@ -29,7 +29,7 @@ import { DEFAULT_MAX_UNTRACKED_BYTES } from "../src/checkpoint/run-git";
 import { ScheduledTaskRuntime } from "../src/scheduling/dispatcher";
 import { getSchedulerRuntime, resetSchedulerRuntimeForTests } from "../src/scheduling/runtime";
 import { agentCatalog } from "./helpers";
-import { countingPassReviewerWithPromptDump, createSessionRuntime, extractBundleDir, indexTestConfig, testAgentDir, trigger, triggerAgentEnd } from "./entrypoint-harness";
+import { countingPassReviewerWithPromptDump, createSessionRuntime, extractBundleDir, indexTestConfig, invokeNativeToolCall, reviewToolRegistry, testAgentDir, trigger, triggerAgentEnd } from "./entrypoint-harness";
 
 /** Reviewer-directed evidence prose that must not appear in local user warnings (#465). */
 const REVIEWER_PROSE = /supplied claims|claims\/context|NOT certification|Unobserved external edits|missing observations are not proof/i;
@@ -109,7 +109,7 @@ async function fixture(evidence: Record<string, boolean> = {}, primaryEnabled = 
     };
     rt.ctx.ui.notify = localNotice as typeof rt.ctx.ui.notify;
     rt.pi.notify = localNotice as typeof rt.pi.notify;
-    Object.assign(rt.pi, {
+    Object.assign(rt.pi, reviewToolRegistry(), {
       sendMessage(message: unknown, delivery: unknown) { modelInputs.push({ via: "sendMessage", message, delivery }); },
       sendSystemMessage(message: unknown) { modelInputs.push({ via: "sendSystemMessage", message }); },
     });
@@ -125,11 +125,16 @@ async function fixture(evidence: Record<string, boolean> = {}, primaryEnabled = 
       await trigger(rt.hooks, "input", { cwd, source: "user", text }, rt.ctx);
       await trigger(rt.hooks, "before_agent_start", { cwd }, rt.ctx);
     };
+    let writeId = 0;
     const writeScript = async (content: string) => {
-      const input = { path: "SCRIPT", content };
-      await trigger(rt.hooks, "tool_call", { toolName: "write", input }, rt.ctx);
-      await writeFile(join(cwd, "SCRIPT"), content);
-      await trigger(rt.hooks, "tool_result", { toolName: "write", input, result: { content: [{ type: "text", text: "written" }] } }, rt.ctx);
+      const result = await invokeNativeToolCall(rt.hooks, {
+        name: "write",
+        execute: async () => {
+          await writeFile(join(cwd, "SCRIPT"), content);
+          return { content: [{ type: "text", text: "written" }] };
+        },
+      }, `script-${++writeId}`, { path: "SCRIPT", content }, rt.ctx);
+      assert.notEqual(result.isError, true, "fixture write must be admitted before asserting its review outcome");
     };
     const end = () => triggerAgentEnd(rt.hooks, { cwd, messages: [{ role: "assistant", content: "done" }] }, rt.ctx);
     const settings = async (steps: Array<string | undefined | (() => Promise<string | undefined>)>) => {

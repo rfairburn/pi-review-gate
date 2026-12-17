@@ -53,7 +53,6 @@ const SHELL_TOOLS: Readonly<Record<string, Dialect>> = {
   Bash: "posix",
   PowerShell: "powershell",
   powershell: "powershell",
-  Shell: "posix",
   [BACKGROUND_SHELL_TOOL_NAMES.start]: process.platform === "win32" ? "powershell" : "posix",
 };
 

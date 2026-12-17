@@ -42,14 +42,14 @@ test("shell calls need one string command and only ordinary metadata", () => {
   assert.equal(isReadOnlyInvocation("Bash", { command: "git status", dangerouslyDisableSandbox: true }), false, "unknown key");
   assert.equal(isReadOnlyInvocation("Bash", { command: "git status", description: "Show status", timeout: 5000, run_in_background: false }), true);
   assert.equal(isReadOnlyInvocation("ShellStart", { command: "rg -n TODO src", label: "scan", wake_on: { exit: true } }), true);
-  assert.equal(isReadOnlyInvocation("Shell", { command: "git log --oneline -5", timeout: 10 }), true);
+  assert.equal(isReadOnlyInvocation("bash", { command: "git log --oneline -5", timeout: 10 }), true);
   assert.equal(isReadOnlyInvocation("bash", { command: "git status\n" }), true, "trailing newline");
   assert.equal(isReadOnlyInvocation("bash", { command: "git status;" }), true, "trailing separator");
 });
 
 test("the original composite rg pipelines are read-only", () => {
   expectAll([
-    ["Shell", "rg --glob '!.cache' -n 'a|b' src/{a,b}.ts | head -28; rg -n 'x|y' src/y.ts | head -18"],
+    ["Bash", "rg --glob '!.cache' -n 'a|b' src/{a,b}.ts | head -28; rg -n 'x|y' src/y.ts | head -18"],
     ["bash", "rg --glob '!.cache' -n 'a|b' src/{a,b}.ts scripts/a.cjs | head -28; rg -n 'x|y' src/y.ts | head -18"],
     ["Bash", "rg --glob '!.cache/**' -n 'a|b' src/{a,b}.ts scripts/a.cjs | head -28\nrg -n 'x|y' src/y.ts | head -18"],
     ["bash", "rg --glob='!.generated' -n \"a|b\" src/{a,b}.ts | head -n 28"],
@@ -116,7 +116,7 @@ test("ordinary PowerShell and cross-shell read invocations are read-only", () =>
     ["PowerShell", "gh pr checks 123 --repo owner/repo"],
     ["PowerShell", "Test-Path -Path C:\\repo\\package.json"],
     ["ShellStart", "git log --oneline -5"],
-    ["Shell", "rg -n 'x|y' src/y.ts | head -18"],
+    ["ShellStart", "rg -n 'x|y' src/y.ts | head -18"],
   ], true);
 });
 
@@ -189,7 +189,7 @@ test("hidden effects, substitutions, and redirects are not read-only", () => {
     ["bash", "rg x \"\"*"],
     ["bash", "rg x ''[-]*"],
     ["bash", "rg x ''?"],
-    ["Shell", "rg x ''*"],
+    ["Bash", "rg x ''*"],
     ["PowerShell", "rg x ''*"],
     ["bash", "rg x {--pre=sh,src}"],
     ["bash", "rg x src/{a,{b,c}}.ts"],
@@ -242,6 +242,6 @@ test("malformed, ambiguous, and mixed composite calls are not read-only", () => 
     ["ShellStart", "cat C:\\repo\\notes.txt"],
     ["ShellStart", "rg x 2>/dev/null"],
     ["ShellStart", "npm test"],
-    ["Shell", "rg x > out"],
+    ["ShellStart", "rg x > out"],
   ], false);
 });

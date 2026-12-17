@@ -151,7 +151,7 @@ const APPLY_PATCH_TOOL = "applypatch";
  * identical side-effect evidence treatment. ShellStart stays listed: it is
  * the extension's own background shell tool name.
  */
-const SHELL_TOOLS = new Set(["bash", "powershell", "shellstart", "shell"]);
+const SHELL_TOOLS = new Set(["bash", "powershell", "shellstart"]);
 
 export function shouldRecordToolCallEvidence(toolName: string): boolean {
   return !TRANSIENT_DISCOVERY_TOOLS.has(normalizedToolName(toolName));

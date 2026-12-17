@@ -13,15 +13,16 @@ function expectAll(rows: readonly Row[], expected: boolean, extra: Record<string
 test("known read tools are trusted by exact name only", () => {
   const trusted = [
     "read", "Read", "grep", "Grep", "glob", "Glob", "find", "ls", "LS", "NotebookRead", "TodoRead",
+    "TodoWrite", "ListMcpResourcesTool", "ReadMcpResourceTool",
     "GitRead", "WebSearch", "web_search", "WebFetch", "BrowserScreenshot", "SubtasksInspect", "ShellList", "ShellLog",
   ];
   for (const name of trusted) assert.equal(isReadOnlyInvocation(name), true, name);
   for (const name of trusted) assert.equal(isReadOnlyInvocation(name, { path: "/outside/file" }), true, name);
   const untrusted = [
-    "", "READ", " read", "Edit", "Write", "MultiEdit", "NotebookEdit", "ApplyPatch", "Task", "Agent", "TodoWrite",
+    "", "READ", " read", "Edit", "Write", "MultiEdit", "NotebookEdit", "ApplyPatch", "Task", "Agent", "mcp__third_party__TodoWrite",
     "ShellSend", "ShellStop", "SubtasksStart", "SubtasksForceMerge", "BrowserClick", "codemode",
     "mcp__server__read", "mcp__pi_review_gate_0123456789abcdef0123456789abcdef__GitRead",
-    "ReadMcpResourceTool", "ListMcpResourcesTool", "constructor", "__proto__", "toString",
+    "mcp__third_party__ReadMcpResourceTool", "mcp__third_party__ListMcpResourcesTool", "constructor", "__proto__", "toString",
   ];
   for (const name of untrusted) assert.equal(isReadOnlyInvocation(name, { command: "git status" }), false, name);
 });
@@ -82,6 +83,15 @@ test("ordinary POSIX read invocations are read-only", () => {
   ], true);
 });
 
+test("ShellStart uses the platform runner's fixed shell grammar", () => {
+  const windows = process.platform === "win32";
+  for (const command of ["Get-ChildItem -Recurse -Filter *.ts", String.raw`Get-Content -LiteralPath 'C:\Temp\O''Brien outside A&B.txt'`]) {
+    assert.equal(isReadOnlyInvocation("ShellStart", { command }), windows);
+  }
+  assert.equal(isReadOnlyInvocation("ShellStart", { command: "rg x src/{a,b}.ts" }), !windows);
+  assert.equal(isReadOnlyInvocation("ShellStart", { command: "git status; Set-Content x y" }), false);
+});
+
 test("ordinary PowerShell and cross-shell read invocations are read-only", () => {
   expectAll([
     ["PowerShell", "Get-Content C:\\repo\\notes.txt -TotalCount 20"],
@@ -94,7 +104,6 @@ test("ordinary PowerShell and cross-shell read invocations are read-only", () =>
     ["PowerShell", "gh pr checks 123 --repo owner/repo"],
     ["PowerShell", "Test-Path -Path C:\\repo\\package.json"],
     ["ShellStart", "git log --oneline -5"],
-    ["ShellStart", "Get-ChildItem -Recurse -Filter *.ts"],
     ["Shell", "rg -n 'x|y' src/y.ts | head -18"],
   ], true);
 });
@@ -218,7 +227,6 @@ test("malformed, ambiguous, and mixed composite calls are not read-only", () => 
     ["PowerShell", "Get-ChildItem | Where-Object { $_.Length -gt 1 }"],
     ["PowerShell", "Remove-Item x"],
     ["PowerShell", "& rg x"],
-    ["ShellStart", "rg x src/{a,b}.ts"],
     ["ShellStart", "cat C:\\repo\\notes.txt"],
     ["ShellStart", "rg x 2>/dev/null"],
     ["ShellStart", "npm test"],

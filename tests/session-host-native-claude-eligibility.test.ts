@@ -498,6 +498,9 @@ for (const mode of MODES) {
       assert.equal(row.payloads().length, 2, "the next edit earned exactly one new review");
       const second = sessionEvidence(row.payloads()[1]!);
       assert.match(second, /toolu_edit_2|second/);
+      for (const name of ["TodoWrite", "ListMcpResourcesTool", "ReadMcpResourceTool"]) {
+        await row.tool("prompt_edit-2", { id: `toolu_${name}`, name, input: {}, response: {} });
+      }
       assertNoReview(await row.stop("prompt_edit-2", "Confirmed.", true), "the confirmation after the second pass");
       assert.equal(row.payloads().length, 2, "the confirmation adds nothing");
     } finally {

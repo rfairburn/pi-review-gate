@@ -2,8 +2,8 @@
  * #754: the one shared, bounded, read-only invocation evaluator.
  *
  * `isReadOnlyInvocation()` answers one question about a normalized, trusted tool
- * call: is it positively known to be a read? It is pure and deterministic — no
- * filesystem, process, environment, or configuration access — and it never
+ * call: is it positively known to be a read? It is deterministic for the
+ * platform's fixed shell — no I/O, environment or configuration lookup — and it never
  * grants, approves, or prevents anything. Callers own adapters, event storage,
  * and path extraction.
  *
@@ -38,22 +38,23 @@ import { WEB_TOOL_NAMES } from "./web/tool-names";
 const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "read", "Read", "grep", "Grep", "glob", "Glob", "find", "ls", "LS",
   "NotebookRead", "TodoRead", "GitRead",
+  // Built-in todo bookkeeping and resource inspection are not workspace
+  // operations. A third-party MCP tool with a similar label is not a builtin.
+  "TodoWrite", "ListMcpResourcesTool", "ReadMcpResourceTool",
   WEB_TOOL_NAMES.search, "web_search", WEB_TOOL_NAMES.fetch, WEB_TOOL_NAMES.browserScreenshot,
   EXECUTION_TOOL_NAMES.inspect, BACKGROUND_SHELL_TOOL_NAMES.list, BACKGROUND_SHELL_TOOL_NAMES.log,
 ]);
 
-type Dialect = "posix" | "powershell" | "either";
+type Dialect = "posix" | "powershell";
 
-/** Shell tools and the syntax their command string is read in. `either` names
- * a platform-dependent shell (Bash or PowerShell): the command must be lexically
- * valid and read-only under both. */
+/** ShellStart uses the same fixed platform shell as the background runner. */
 const SHELL_TOOLS: Readonly<Record<string, Dialect>> = {
   bash: "posix",
   Bash: "posix",
   PowerShell: "powershell",
   powershell: "powershell",
   Shell: "posix",
-  [BACKGROUND_SHELL_TOOL_NAMES.start]: "either",
+  [BACKGROUND_SHELL_TOOL_NAMES.start]: process.platform === "win32" ? "powershell" : "posix",
 };
 
 /** Ordinary shell-call metadata. Any other input key is not recognized. */
@@ -174,7 +175,7 @@ function lex(source: string, dialect: Dialect): Word[][] | undefined {
     if (c === "'" || c === "\"") {
       let close = source.indexOf(c, i + 1);
       // In a known PowerShell single-quoted string, two apostrophes
-      // represent one literal apostrophe. Never infer this for a mixed dialect.
+      // represent one literal apostrophe.
       if (dialect === "powershell" && c === "'") {
         while (close >= 0 && source[close + 1] === c) close = source.indexOf(c, close + 2);
       }

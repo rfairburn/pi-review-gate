@@ -633,7 +633,7 @@ function invocationCount(path: string): number {
 }
 
 for (const variant of HOST_VARIANTS) {
-test(`an idle scheduled orchestrator turn arms review before its model request and completes only at its own turn end (${variant} host)`, async () => {
+test(`an idle scheduled orchestrator turn arms review before its model request and completes only at its own turn end (${variant} host)`, { timeout: 30_000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-turn-host-idle-"));
   const editedPath = join(dir, "index.ts");
   writeFileSync(editedPath, "before\n", "utf8");
@@ -642,7 +642,7 @@ test(`an idle scheduled orchestrator turn arms review before its model request a
     started = await startScheduledSession(dir, async (message) => {
       // The "model" performs one observed write-tool edit during the
       // scheduled turn so its review has changes to settle.
-      if (message.customType === "pi-review-scheduled-orchestrator-turn") {
+      if (typeof message.customType === "string" && message.customType.startsWith("pi-review-")) {
         await invokeNativeToolCall(started!.machine.hooks, {
           name: "write",
           execute: async () => {
@@ -735,7 +735,7 @@ test(`an idle scheduled orchestrator turn arms review before its model request a
   }
 });
 
-test(`a busy queued scheduled turn shares the existing armed window and settles with its consuming cycle (${variant} host)`, async () => {
+test(`a busy queued scheduled turn shares the existing armed window and settles with its consuming cycle (${variant} host)`, { timeout: 30_000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-turn-host-busy-"));
   const editedPath = join(dir, "index.ts");
   writeFileSync(editedPath, "before\n", "utf8");
@@ -745,7 +745,9 @@ test(`a busy queued scheduled turn shares the existing armed window and settles 
     // The human turn's model phase is gated so the scheduled dispatch lands
     // while the unrelated human cycle is streaming.
     const humanPhaseGate = new Promise<void>((resolvePromise) => { releaseGate = resolvePromise; });
-    // Each model phase edits through one observed write-tool call.
+    // Repeat the last write on confirmation. Bound the fixture even if the
+    // gate regresses and asks for a second confirmation.
+    let confirmationWrites = 0;
     const observedWrite = async (toolCallId: string, content: string): Promise<void> => {
       await invokeNativeToolCall(started!.machine.hooks, {
         name: "write",
@@ -756,16 +758,17 @@ test(`a busy queued scheduled turn shares the existing armed window and settles 
       }, toolCallId, { path: "index.ts", content }, started!.machine.buildCtx());
     };
     started = await startScheduledSession(dir, (message) => {
-      // A pass transmission is a follow-up, not a request to write again.
       if (message.role === "user" && message.text === "run the human change") {
         // The human turn blocks mid-cycle until the test releases it.
         const gated = humanPhaseGate.then(() => observedWrite("human-write", "human\n"));
         void gated;
         return gated;
       }
-      // The scheduled queued segment's model phase edits again.
-      return message.customType === "pi-review-scheduled-orchestrator-turn"
-        ? observedWrite("scheduled-write", "human+scheduled\n") : undefined;
+      if (message.customType === "pi-review-scheduled-orchestrator-turn") {
+        return observedWrite("scheduled-write", "human+scheduled\n");
+      }
+      if (++confirmationWrites > 1) return undefined;
+      return observedWrite("confirmation-write", "human+scheduled\n");
     }, variant);
     const { machine, tracker } = started;
 
@@ -810,7 +813,10 @@ test(`a busy queued scheduled turn shares the existing armed window and settles 
     assert.equal(tracker.pendingOccurrences().length, 0);
     // One review ran for the whole cycle (human + queued scheduled changes).
     await waitForCondition(() => invocationCount(started!.invocationMarker) >= 1);
-    assert.ok(invocationCount(started.invocationMarker) >= 1, "the consuming cycle's workspace changes reached the existing review gate");
+    await waitForCondition(() => confirmationWrites >= 1);
+    await Promise.allSettled(machine.sendPromises);
+    assert.equal(confirmationWrites, 1);
+    assert.equal(invocationCount(started.invocationMarker), 1, "identical confirmation rewrite does not rearm review");
     for (const event of machine.beforeAgentStartEvents) {
       assert.equal(event.messageType, variant === "pi-1.2" ? "user" : undefined);
       assert.ok(event.results.some(injectedContent), "user prompts keep their review-gate prompt injection");

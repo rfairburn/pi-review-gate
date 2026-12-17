@@ -64,7 +64,7 @@ import { recoverPendingModelDeliveries, releaseQueuedUserInputs } from "./activa
 import { createReviewTurnCoordinator, isToolError } from "./activation/review-turn";
 import { createPrimaryEvidenceSettings, sendPrimaryEvidenceWarning } from "./activation/primary-evidence";
 import { sendNonGitWorkspaceWarning } from "./activation/non-git-workspace";
-import { capturePrimaryOperationBoundary, primaryEvidencePolicy, retainPrimaryToolAfter, settlePrimaryOperationBoundary } from "./review-evidence";
+import { capturePrimaryOperationBoundary, markBlockedPrimaryOperation, primaryEvidencePolicy, retainPrimaryToolAfter, settlePrimaryOperationBoundary } from "./review-evidence";
 import { registerApplyPatchTool } from "./apply-patch/tool";
 import { registerGitReadTool, type GitReadHost } from "./git-read/tool";
 import { WebToolManager, type PiWebHost } from "./web/tools";
@@ -1230,9 +1230,12 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     const window = state.reviewWindow;
     const recordCall = shouldRecordToolCallEvidence(name);
     if (window?.activeExchange && !recordCall) window.activeExchange.discoveryActivity = true;
+    let callSequence: number | undefined;
+    const passResponse = isPrimaryPassResponseExchange(window?.activeExchange);
     if (window && recordCall) {
       try {
         await reviewTurn.trackEvidenceCapture(recordToolCallEvidence({
+          onRecorded: sequence => { callSequence = sequence; },
           state: window.evidence,
           cwd: currentCwd,
           toolName: name,
@@ -1243,10 +1246,11 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
           },
           exchangeSequence: window.activeExchange?.sequence,
         }));
-        if (isPrimaryPassResponseExchange(window.activeExchange)) {
+        if (passResponse && !decision) {
           // Same-pass eligibility needs this operation's own prestate; it lives
           // transiently only until the matching result hook.
           await capturePrimaryOperationBoundary({
+            callSequence,
             state: window.evidence, cwd: currentCwd, toolName: name,
             toolCallId: extractToolCallId(args), exchangeSequence: window.activeExchange?.sequence,
             toolInput: toolArgs, config,
@@ -1256,7 +1260,10 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
         if (!decision) throw error;
       }
     }
-    if (decision) return decision;
+    if (decision) {
+      if (passResponse && window && callSequence !== undefined) markBlockedPrimaryOperation(window.evidence, callSequence);
+      return decision;
+    }
     // One shared protection level for top-level and delegated calls. The audit
     // is held at this admission seam; Off returns without touching the native
     // result, and a refusal is recorded as a policy block (not an execution
@@ -1266,6 +1273,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     // was (#557).
     const protectionDecision = await toolProtection.admitToolCall(args);
     if (protectionDecision) {
+      if (passResponse && window && callSequence !== undefined) markBlockedPrimaryOperation(window.evidence, callSequence);
       nativeToolPreflight.markPolicyBlocked(
         extractToolCallId(args) ?? "",
         name,
@@ -1302,10 +1310,6 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     const samePassResponse = isPrimaryPassResponseExchange(window.activeExchange);
     const exchangeSequence = window.activeExchange?.sequence;
     const toolCallId = extractToolCallId(args);
-    // Recording is synchronous, so the sequence cannot move between these two
-    // statements even when another tool runs concurrently. Only an affirmative
-    // captured effect for this exact result is retained.
-    const resultSequence = window.evidence.nextSequence;
     recordToolResultEvidence({
       state: window.evidence,
       toolName: name,
@@ -1317,7 +1321,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     if (samePassResponse) {
       await settlePrimaryOperationBoundary({
         state: window.evidence, cwd: currentCwd, toolName: name, toolCallId,
-        exchangeSequence, resultSequence, config,
+        exchangeSequence, config,
       });
     }
   });

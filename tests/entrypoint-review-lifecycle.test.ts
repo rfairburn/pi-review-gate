@@ -26,6 +26,7 @@ import {
   countingPassReviewerWithPromptDump,
   extractBundleDir,
   indexTestConfig,
+  reviewToolRegistry,
   stableJsonForTest,
   trigger,
   triggerAgentEnd,
@@ -2269,7 +2270,8 @@ review: { activeReviewers: [
       },
     };
 
-    await activate(pi, testActivation());
+    await activate({ ...pi, ...reviewToolRegistry() }, testActivation());
+    await trigger(hooks, "session_start", { type: "session_start", reason: "startup", cwd: dir });
     await trigger(hooks, "input", { cwd: dir, text: "implement the change", source: "user" });
     await trigger(hooks, "before_agent_start", { cwd: dir });
     await trigger(hooks, "tool_call", { cwd: dir, toolName: "write", input: { path: join(dir, "index.ts") } });
@@ -2301,9 +2303,12 @@ review: { activeReviewers: [
     assert.equal(delivery.deliveries[0].content, "implementing-model-transmission.md");
     assert.equal(delivery.deliveries[0].message, undefined);
 
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "write", input: { path: join(dir, "index.ts") } });
-    await writeFile(join(dir, "index.ts"), "follow-up implementation\n", "utf8");
-    await trigger(hooks, "tool_result", { cwd: dir, toolName: "write", input: { path: join(dir, "index.ts") }, result: "written" });
+    const input = { path: join(dir, "index.ts"), content: "follow-up implementation\n" };
+    await trigger(hooks, "message_end", { message: { role: "assistant",
+      content: [{ type: "toolCall", id: "follow-up", name: "write", arguments: input }] } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolCallId: "follow-up", toolName: "write", input });
+    await writeFile(input.path, input.content, "utf8");
+    await trigger(hooks, "tool_result", { cwd: dir, toolCallId: "follow-up", toolName: "write", input, result: "written" });
     await triggerAgentEnd(hooks, { cwd: dir });
 
     assert.equal(await readFile(alphaCount, "utf8"), "2");
@@ -2409,9 +2414,16 @@ async function primaryToolPrerequisiteSession(root: string, primaryToolOnly = fa
   const open = async (reason: "startup" | "resume") => {
     const s = createSessionRuntime("tool-prerequisite", sessionFile, ws);
     const commands = new Map<string, (args: string, ctx: unknown) => unknown>();
-    await activate({ ...s.pi, registerCommand(name: string, options: { handler: (args: string, ctx: unknown) => unknown }) { commands.set(name, options.handler); } }, testActivation());
+    await activate({ ...s.pi, ...reviewToolRegistry(), registerCommand(name: string, options: { handler: (args: string, ctx: unknown) => unknown }) { commands.set(name, options.handler); } }, testActivation());
     await trigger(s.hooks, "session_start", { type: "session_start", reason }, s.ctx);
-    const call = (toolName: string, input: Record<string, unknown>) => trigger(s.hooks, "tool_call", { cwd: ws, toolName, input }, s.ctx);
+    let sequence = 0;
+    const call = async (toolName: string, input: Record<string, unknown>) => {
+      const toolCallId = `primary-${++sequence}`;
+      const args = toolName === "write" ? { ...input, content: `implementation ${sequence}` } : input;
+      await trigger(s.hooks, "message_end", { message: { role: "assistant",
+        content: [{ type: "toolCall", id: toolCallId, name: toolName, arguments: args }] } }, s.ctx);
+      await trigger(s.hooks, "tool_call", { cwd: ws, toolCallId, toolName, input: args }, s.ctx);
+    };
     const respond = async (act: () => Promise<unknown> = async () => {}) => {
       await trigger(s.hooks, "before_agent_start", { cwd: ws }, s.ctx);
       await act();
@@ -2421,7 +2433,8 @@ async function primaryToolPrerequisiteSession(root: string, primaryToolOnly = fa
       await trigger(s.hooks, "input", { cwd: ws, text: "turn", source: "user" }, s.ctx);
       await respond(act);
     };
-    const result = (toolName: string, input: Record<string, unknown>) => trigger(s.hooks, "tool_result", { cwd: ws, toolName, input, result: "completed" }, s.ctx);
+    const result = (toolName: string, input: Record<string, unknown>, isError = false) => trigger(s.hooks, "tool_result",
+      { cwd: ws, toolCallId: `primary-${sequence}`, toolName, input, isError, result: isError ? "failed before mutation" : "completed" }, s.ctx);
     const command = (name: string) => commands.get(name)!("", s.ctx);
     const close = () => trigger(s.hooks, "session_shutdown", { type: "session_shutdown", reason: "quit" }, s.ctx);
     return { ...s, call, result, turn, respond, command, close };
@@ -2437,14 +2450,10 @@ const RETIRED_POST_PASS_WARNING_LANGUAGE = /passed only its earlier captured evi
 
 const SAME_PASS_SCENARIOS = ["sibling", "process", "call-only", "candidate-call-only", "completed-noop", "failed-local", "checkpoint", "restored", "unchanged", "already-reviewed", "read-only", "missing", "unsupported", "incomplete"] as const;
 type SamePassScenario = typeof SAME_PASS_SCENARIOS[number];
-/** #754 positive write detection only: a known write call (even failed,
- * incomplete or unchanged) is reviewable work in both evidence methods. */
-const SAME_PASS_KNOWN_WRITES: readonly SamePassScenario[] = ["candidate-call-only", "failed-local", "already-reviewed", "incomplete"];
-/** #754: an unknown command with an actual delta in the same tool-active
- * response qualifies under snapshot evidence only; Tools only stays quiet. */
-const SAME_PASS_UNKNOWN_WITH_DELTA: readonly SamePassScenario[] = ["call-only", "completed-noop", "unsupported"];
-const samePassReviewed = (toolOnly: boolean, scenario: SamePassScenario): boolean =>
-  SAME_PASS_KNOWN_WRITES.includes(scenario) || (!toolOnly && SAME_PASS_UNKNOWN_WITH_DELTA.includes(scenario));
+// Only a recognized write whose outcome remains indeterminate re-arms
+// these confirmations: no workspace drift or confirmed no-op can do so.
+const samePassReviewed = (scenario: SamePassScenario): boolean =>
+  scenario === "candidate-call-only" || scenario === "incomplete";
 
 /** The pass response each same-pass scenario performs. */
 async function samePassResponse(
@@ -2460,7 +2469,7 @@ async function samePassResponse(
   if (scenario === "failed-local") {
     const input = { path: join(f.ws, "MISSING") };
     await s.call("write", input);
-    await trigger(s.hooks, "tool_result", { cwd: f.ws, toolName: "write", input, result: "failed before mutation", isError: true }, s.ctx);
+    await s.result("write", input, true);
   }
   if (scenario === "unsupported") await s.call("unknown", {});
   if (scenario === "incomplete") await s.call("write", { path: "x".repeat(100000) });
@@ -2483,7 +2492,7 @@ async function samePassResponse(
 }
 
 for (const toolOnly of [false, true]) for (const scenario of SAME_PASS_SCENARIOS) {
-  if (samePassReviewed(toolOnly, scenario)) continue;
+  if (samePassReviewed(scenario)) continue;
   test(`Primary ${toolOnly ? "tool" : "snapshot"} same-pass ${scenario} retains its identifiable pass without another review`, async () => {
     const root = await mkdtemp(join(tmpdir(), "primary-pass-activity-"));
     try {
@@ -2527,7 +2536,7 @@ for (const toolOnly of [false, true]) for (const scenario of SAME_PASS_SCENARIOS
 }
 
 for (const toolOnly of [false, true]) for (const scenario of SAME_PASS_SCENARIOS) {
-  if (!samePassReviewed(toolOnly, scenario)) continue;
+  if (!samePassReviewed(scenario)) continue;
   test(`Primary ${toolOnly ? "tool" : "snapshot"} same-pass ${scenario} is reviewed exactly once (#754)`, async () => {
     const root = await mkdtemp(join(tmpdir(), "primary-pass-activity-reviewed-"));
     try {
@@ -2541,9 +2550,7 @@ for (const toolOnly of [false, true]) for (const scenario of SAME_PASS_SCENARIOS
       assert.equal(await f.reviews(), 1);
       const first = extractBundleDir(s.sent[0]!.message, 1);
       await s.respond(() => samePassResponse(f, s, scenario));
-      assert.equal(await f.reviews(), 2, SAME_PASS_KNOWN_WRITES.includes(scenario)
-        ? "a known write after a pass is reviewed even without a captured delta"
-        : "an actual delta in a tool-active response is reviewed under snapshot evidence");
+      assert.equal(await f.reviews(), 2, "a recognized write with indeterminate outcome remains eligible");
       assert.equal(s.sent.length, 2);
       assert.equal(extractBundleDir(s.sent[1]!.message, 2), first, "same canonical review window");
       assert.match(s.sent[1]!.message, /Gate verdict: pass/);
@@ -2646,12 +2653,11 @@ test("#461 a latched truncation flag never rearms automatic Primary review; a ne
       const toolCallId = `manual-call-${++callSequence}`;
       await recordToolCallEvidence({ state: window.evidence, cwd: f.ws, toolName, toolInput,
         snapshotOptions: { maxFileBytes: config.maxFileBytes, maxSnapshotBytes: config.maxSnapshotBytes }, exchangeSequence: window.activeExchange!.sequence });
-      await capturePrimaryOperationBoundary({ state: window.evidence, cwd: f.ws, toolName, toolCallId, toolInput, config });
+      await capturePrimaryOperationBoundary({ state: window.evidence, cwd: f.ws, toolName, toolCallId, toolInput, config,
+        callSequence: window.evidence.events.at(-1)!.sequence });
       return toolCallId;
     };
-    // #754: a read-only call is not a write; with no actual delta in its own
-    // tool-active response it is not reviewable activity either. (An actual
-    // delta in a tool-active response is reviewed independently of this flag.)
+    // A read cannot rearm this pass even alongside unrelated drift.
     for (const act of [async () => {}, () => f.edit("external writer\n"), async () => {
       await call("GitRead", { args: ["status"] });
     }]) {
@@ -2665,8 +2671,7 @@ test("#461 a latched truncation flag never rearms automatic Primary review; a ne
       const toolCallId = await call("write", toolInput);
       await f.edit("second implementation\n");
       await retainPrimaryToolAfter({ state: window.evidence, cwd: f.ws, toolName: "write", toolInput, config });
-      await settlePrimaryOperationBoundary({ state: window.evidence, cwd: f.ws, toolName: "write", toolCallId,
-        resultSequence: window.evidence.nextSequence, config });
+      await settlePrimaryOperationBoundary({ state: window.evidence, cwd: f.ws, toolName: "write", toolCallId, config });
       recordToolResultEvidence({ state: window.evidence, toolName: "write", toolInput, result: "written", exchangeSequence: window.activeExchange!.sequence });
     });
     await reviewed.releaseReviewedBaseline?.();
@@ -3051,7 +3056,7 @@ test("settings replace the mode prompt on the next run in the same conversation"
 });
 
 for (const toolOnly of [false, true]) for (const scenario of ["sibling-noop", "sibling-restore"] as const) {
-  test(`Primary ${toolOnly ? "tool" : "snapshot"} same-pass ${scenario} known writes are reviewed once regardless of each operation's own prestate`, async () => {
+  test(`Primary ${toolOnly ? "tool" : "snapshot"} same-pass ${scenario} compares each operation's own prestate`, async () => {
     const root = await mkdtemp(join(tmpdir(), "primary-operation-prestate-"));
     try {
       const f = await primaryToolPrerequisiteSession(root, toolOnly);
@@ -3074,16 +3079,15 @@ for (const toolOnly of [false, true]) for (const scenario of ["sibling-noop", "s
         if (scenario === "sibling-restore") await f.edit("reviewed implementation\n");
         await s.result("write", { path });
       });
-      // #754: known writes are reviewable work whether or not their own
-      // per-operation boundary captured a change, so both shapes are reviewed
-      // exactly once and neither is reported as an unattributed delta.
-      assert.equal(await f.reviews(), 2, scenario === "sibling-noop"
-        ? "a known write is reviewed even when its own operation was a no-op" : "a genuine restore is");
-      assert.equal(s.sent.length, 2, "exact reviewer transmissions");
-      assert.match(s.sent[1]!.message, /Gate verdict: pass/);
-      assert.doesNotMatch(s.notices.join("\n"), POST_PASS_UNATTRIBUTED_WARNING);
-      await s.respond();
-      assert.equal(await f.reviews(), 2, "the reviewed response is not reviewed again");
+      assert.equal(await f.reviews(), scenario === "sibling-noop" ? 1 : 2,
+        scenario === "sibling-noop" ? "a completed no-op is not fresh captured activity" : "a genuine restore is");
+      assert.equal(s.sent.length, scenario === "sibling-noop" ? 1 : 2, "exact reviewer transmissions");
+      if (scenario === "sibling-noop") {
+        assert.match(s.notices.join("\n"), POST_PASS_UNATTRIBUTED_WARNING);
+        assert.doesNotMatch(s.notices.join("\n"), RETIRED_POST_PASS_WARNING_LANGUAGE);
+      } else {
+        assert.match(s.sent[1]!.message, /Gate verdict: pass/);
+      }
       await s.close();
     } finally { await rm(root, { recursive: true, force: true }); }
   });

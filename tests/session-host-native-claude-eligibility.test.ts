@@ -26,7 +26,10 @@
  * quiet unless a real workspace delta in that tool-active turn earns a snapshot
  * review; configured Tools only needs a complete positive observation. A known
  * direct write, even one that leaves the file unchanged, and an outside-only
- * write are reviewed in both modes, including after a pass.
+ * write are reviewed in both modes. After a pass (#316 under #754), a known
+ * write whose outcome is unknown or changed, and an outside-only write, are
+ * reviewed again, while a rewrite whose own returned result proves it identical
+ * stays quiet.
  *
  * Every root lives under the current working directory (the caller's own
  * checkout or scratch tree), long Unix-socket paths are shortened to relative
@@ -412,6 +415,14 @@ function write(id: string, filePath: string, content: string): ToolCall {
   return { id, name: "Write", input: { file_path: filePath, content }, response: { type: "create", filePath, content } };
 }
 
+/** #316: an update whose actually returned patch is empty, so the provider proves an identical rewrite. */
+function identicalRewrite(id: string, filePath: string, content: string): ToolCall {
+  return {
+    id, name: "Write", input: { file_path: filePath, content },
+    response: { type: "update", filePath, content, structuredPatch: [], userModified: false },
+  };
+}
+
 function read(id: string, filePath: string, content: string): ToolCall {
   return {
     id, name: "Read", input: { file_path: filePath },
@@ -687,12 +698,17 @@ for (const mode of MODES) {
       assertPassed(await row.stop("prompt_unk-4", "Rewrote notes.txt.", false), "an unchanged known write");
       assert.equal(row.payloads().length, reviewed + 1);
       assert.match(sessionEvidence(row.payloads().at(-1)!), /toolu_same_write|Write/);
+      // #316: its returned result reports no patch, so its outcome is unknown
+      // and the recognized write stays eligible after the pass.
       await row.tool("prompt_unk-4", write("toolu_same_write_again", notes, current));
-      assertPassed(await row.stop("prompt_unk-4", "Rewrote it again.", true), "an unchanged known write after the pass");
+      assertPassed(await row.stop("prompt_unk-4", "Rewrote it again.", true), "an unknown-outcome known write after the pass");
       assert.equal(row.payloads().length, reviewed + 2, "a post-pass known write earned exactly one more review");
+      // #316: a rewrite whose own returned result proves it identical, beside a
+      // read, is not new work after the pass.
+      await row.tool("prompt_unk-4", identicalRewrite("toolu_same_write_proved", notes, current));
       await row.tool("prompt_unk-4", read("toolu_unk_final_read", notes, current));
-      assertNoReview(await row.stop("prompt_unk-4", "Confirmed.", true), "a read after the second pass");
-      assert.equal(row.payloads().length, reviewed + 2, "the read after the pass added nothing");
+      assertNoReview(await row.stop("prompt_unk-4", "Confirmed.", true), "a proved identical rewrite and a read after the second pass");
+      assert.equal(row.payloads().length, reviewed + 2, "the proved no-op after the pass added nothing");
     } finally {
       await row.dispose();
     }

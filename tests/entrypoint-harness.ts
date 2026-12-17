@@ -63,6 +63,23 @@ afterEach(() => {
   else process.env.PI_REVIEW_GATE_RUNTIME_ROLE = previousRuntimeRole;
 });
 
+/** Registry for lifecycle fixtures that need admitted native operations,
+ * not just delivery of the preflight hooks. */
+export function reviewToolRegistry() {
+  let active = ["write", "read", "bash"];
+  const definitions = new Map<string, Record<string, unknown>>(active.map(name =>
+    [name, { name, description: `Fixture ${name}`, exposure: "direct" }]));
+  return {
+    registerTool(tool: Record<string, unknown>) {
+      definitions.set(String(tool.name), tool);
+      if (tool.exposure !== "hidden") active.push(String(tool.name));
+    },
+    getAllTools: () => [...definitions.values()].map(tool => ({ ...tool })),
+    getActiveTools: () => [...active],
+    setActiveTools(names: string[]) { active = [...names]; },
+  };
+}
+
 export const indexTestConfig = {
   enabled: true,
   maxCorrectionCycles: 3,

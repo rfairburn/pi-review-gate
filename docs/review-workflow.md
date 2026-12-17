@@ -199,7 +199,7 @@ certify those earlier edits.
 ### Automatic review trigger
 
 Pi, Claude Code and Codex use the same best-effort write detector before
-reviewer selection. A direct edit, a recognized mutation command or a file
+reviewer selection. For initial work, a direct edit, a mutation command or a file
 redirect can trigger review even if the workspace is unchanged. The detector
 checks individual operations: `echo ok >/dev/null` and quoted examples do not
 count, but `echo ok >/dev/null; touch report` does. Unknown commands, missing
@@ -213,7 +213,7 @@ evidence, not a claim that the target is a submitted workspace change or
 that its exact contents were verified. Reading that same target does not
 qualify just because it is outside the workspace.
 
-With **Tools + workspace changes**, a new captured workspace delta during
+For new work with **Tools + workspace changes**, a captured workspace delta during
 a tool-active turn can independently trigger review, including when the command
 is unknown. The delta can include work from other writers. Idle turns do not
 gain a new trigger. With **Tools only**, an indirect write such as one inside
@@ -230,13 +230,21 @@ including the run-as-binary final pass response, are in
 
 ### Passing-review confirmations and follow-ups
 
-Within the **same passing-review confirmation/follow-up loop**, a new
-recognized write can re-enter review, as can a new workspace delta during
-tool activity in snapshot mode. A repeated final, a command with no detected
-write and no new delta, or already-reviewed evidence does not by itself
-trigger another review.
+Within the **same passing-review confirmation/follow-up loop**, Primary,
+hosted Claude Code and Codex, and every InPlace adapter require new
+originating-session/task **captured reviewable activity** under either
+evidence method. A tool call paired with sibling, process or other workspace
+drift is not enough. Missing evidence alone does not trigger review.
 
-Without tool activity, workspace-only drift, including churn confined to
+A recognized write remains eligible if its outcome is indeterminate. Where
+existing operation-specific evidence establishes that an in-workspace write
+changed nothing, including an identical rewrite or a failed no-op, it does
+not rearm review. An actual edit or observed outside-workspace write still
+qualifies. Native tool status alone is not a write observation; a reported
+write target is not proof of a content change. Existing evidence admission
+requirements still apply.
+
+Workspace-only drift, including churn confined to
 `.pi-review-gate/checkpoints/`, keeps the identifiable prior pass. Primary emits
 an attribution warning only when changes are detected after that pass: they
 could not be attributed to the running model and were not subject to further

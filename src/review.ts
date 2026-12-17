@@ -141,7 +141,11 @@ export interface ReviewRunInput {
   /** Capture-capable native callers only. Tools methods additionally require a
    * complete reviewable observation in the held scope. A fallback hands this
    * caller a private tool response basis to commit with its delivered verdict. */
-  nativeToolEvidence?: { readonly qualifyingObservation: boolean };
+  nativeToolEvidence?: {
+    readonly qualifyingObservation: boolean;
+    readonly qualifyingPassObservation?: boolean;
+    readonly qualifyingPassPair?: boolean;
+  };
   /**
    * #803: trusted automatic-caller opt-in, set only after the outer Primary or
    * native coordinator has independently confirmed writer settlement. It is
@@ -837,19 +841,18 @@ async function runReviewSettled(
       && window !== undefined && keepsForwardOnlyRawBasis(window, input.cwd)
       && window.exchanges.some((exchange) => exchange !== completedExchange
         && exchange.causedByReviewSequence === lastReview?.sequence
-        && (exchange.capturedGapPassActivity === true || positiveWriteIn(exchange) || capturedIn(exchange)));
+        && (exchange.capturedGapPassActivity === true || capturedIn(exchange)));
   };
-  // #754: a pass response is reviewed for a positive write in the response
-  // exchange (even an unchanged known write), a captured per-operation effect,
-  // or — under snapshot evidence — an actual delta of this exchange while tools
-  // were active in it. A read, an unknown call without a delta, or a delta
-  // without tool activity leaves the pass standing.
+  // Confirmation is not a fresh task. Only this session's write evidence
+  // can rearm a pass; a workspace delta plus unrelated activity cannot.
   const capturedPassActivity = input.capturedPassActivity === true || (input.requireNewToolActivity === true && passResponse
     && (callerQualifyingToolActivity
-      ? qualifyingToolActivity
+      ? qualifyingToolActivity && (nativeTools
+        ? nativeTools.qualifyingPassPair === true
+        : input.nativeToolEvidence?.qualifyingPassObservation === true)
       : (!(settled.evidenceMethod === "snapshot" && responseExchange.activityCutoff === true)
-          && (positiveWriteIn(responseExchange) || capturedIn(responseExchange)))
-        || deltaActivity || earlierCapturedPassActivity()));
+          && capturedIn(responseExchange))
+        || earlierCapturedPassActivity()));
   const throwIfPreInvocationRecoveryCancelled = (): void => {
     // Both staged shapes stop here: a staged recovery with its rollback handler,
     // and a staged Git-loss gap exchange that is appended only at this boundary.

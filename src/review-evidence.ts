@@ -138,24 +138,36 @@ export function hasObservedOutsideCandidate(event: EvidenceEvent, cwd: string, r
     isUsableObservedPathIdentity(path) && isOutsideObservedPath(path, cwd, reviewRoot));
 }
 
+/** A known write remains eligible when its outcome is indeterminate.
+ * Missing evidence alone is not a write. Outside operations don't need a diff. */
+export function shouldRearmAfterPass(recognizedWrite: boolean, outside: boolean, unchanged: boolean): boolean {
+  return recognizedWrite && (outside || !unchanged);
+}
+
 /** Runtime-only per-operation boundary evidence for Primary's same-pass
  * eligibility check. A prestate is retained only between a matching tool-call
- * and tool-result hook and is deleted once compared; only the derived result
+ * and tool-result hook and is deleted once compared; only the derived event
  * sequences remain, in memory. It is never serialized, restored, or displayed,
  * and it is not a second candidate, baseline, or event ledger. */
 interface PrimaryOperationBoundaries {
-  prestates: Map<string, Map<string, FileSnapshot | undefined>>;
-  changedResults: Set<number>;
+  prestates: Map<string, { callSequence?: number; snapshots: Map<string, FileSnapshot | undefined> }>;
+  unchangedCalls: Set<number>;
+  blockedCalls: Set<number>;
 }
 const primaryOperationBoundaries = new WeakMap<EvidenceState, PrimaryOperationBoundaries>();
 
 function primaryBoundaryState(state: EvidenceState): PrimaryOperationBoundaries {
   let boundaries = primaryOperationBoundaries.get(state);
   if (!boundaries) {
-    boundaries = { prestates: new Map(), changedResults: new Set() };
+    boundaries = { prestates: new Map(), unchangedCalls: new Set(), blockedCalls: new Set() };
     primaryOperationBoundaries.set(state, boundaries);
   }
   return boundaries;
+}
+
+/** A policy refusal is a known non-execution, not an unpaired write. */
+export function markBlockedPrimaryOperation(state: EvidenceState, sequence: number): void {
+  primaryBoundaryState(state).blockedCalls.add(sequence);
 }
 
 /** Capture the pre-operation candidate states at the Primary tool-call boundary.
@@ -163,7 +175,7 @@ function primaryBoundaryState(state: EvidenceState): PrimaryOperationBoundaries 
  * rather than affirmative evidence. */
 export async function capturePrimaryOperationBoundary(input: {
   state: EvidenceState; cwd: string; toolName: string; toolCallId?: string; exchangeSequence?: number;
-  toolInput?: Record<string, unknown>; config: ReviewGateConfig;
+  toolInput?: Record<string, unknown>; config: ReviewGateConfig; callSequence?: number;
 }): Promise<void> {
   const boundaries = primaryBoundaryState(input.state);
   // Hosts provide a tool-call id. A legacy/synthetic host without one falls back
@@ -171,8 +183,13 @@ export async function capturePrimaryOperationBoundary(input: {
   // calls always carry the host id.
   const key = input.toolCallId ?? `exchange:${input.exchangeSequence ?? "?"}:tool:${input.toolName}`;
   const identities = new Set<string>();
-  for (const { path } of extractCandidatePaths(input.toolName, input.toolInput).paths) {
-    if (isObservablePathAddress(path)) identities.add(resolve(input.cwd, expandHomePath(path)));
+  const candidates = extractCandidatePaths(input.toolName, input.toolInput);
+  // An unchanged named output cannot establish the outcome of a different
+  // write in the same command for which we have no target.
+  if (candidates.untargetedWrite) return;
+  for (const { path } of candidates.paths) {
+    if (!isObservablePathAddress(path)) return;
+    identities.add(resolve(input.cwd, expandHomePath(path)));
   }
   if (identities.size === 0) return;
   const snapshots = new Map<string, FileSnapshot | undefined>();
@@ -181,32 +198,27 @@ export async function capturePrimaryOperationBoundary(input: {
       maxFileBytes: input.config.maxFileBytes, maxSnapshotBytes: input.config.maxSnapshotBytes,
     }).then(withoutSnapshotContent).catch(() => undefined));
   }
-  boundaries.prestates.set(key, snapshots);
+  boundaries.prestates.set(key, { callSequence: input.callSequence, snapshots });
 }
 
-/** Compare the same candidate identities after the operation and record only an
- * affirmative change for the upcoming result event. Unavailable, unpaired, or
- * unreadable boundaries never count as activity. */
+/** Suppress a write only when all its candidate boundaries are known unchanged. */
 export async function settlePrimaryOperationBoundary(input: {
   state: EvidenceState; cwd: string; toolName: string; toolCallId?: string; exchangeSequence?: number;
-  resultSequence: number; config: ReviewGateConfig;
+  config: ReviewGateConfig;
 }): Promise<void> {
   const boundaries = primaryBoundaryState(input.state);
   const key = input.toolCallId ?? `exchange:${input.exchangeSequence ?? "?"}:tool:${input.toolName}`;
   const pre = boundaries.prestates.get(key);
   if (!pre) return;
   boundaries.prestates.delete(key);
-  for (const [identity, before] of pre) {
-    if (!before || (before.exists && before.sha256 === null)) continue;
+  for (const [identity, before] of pre.snapshots) {
+    if (!before || (before.exists && before.sha256 === null)) return;
     const after = await createPathSnapshot(input.cwd, identity, {
       maxFileBytes: input.config.maxFileBytes, maxSnapshotBytes: input.config.maxSnapshotBytes,
     }).then(withoutSnapshotContent).catch(() => undefined);
-    if (!after || (after.exists && after.sha256 === null)) continue;
-    if (compareFileSnapshots(before, after)) {
-      boundaries.changedResults.add(input.resultSequence);
-      return;
-    }
+    if (!after || (after.exists && after.sha256 === null) || compareFileSnapshots(before, after)) return;
   }
+  if (pre.callSequence !== undefined) boundaries.unchangedCalls.add(pre.callSequence);
 }
 
 /** Same-pass Primary eligibility consumes per-operation captured effects and
@@ -216,10 +228,15 @@ export async function settlePrimaryOperationBoundary(input: {
 export function hasCapturedPrimaryActivity(
   evidence: EvidenceState | undefined, events: EvidenceEvent[], cwd: string, reviewRoot: string, exchangeSequence: number,
 ): boolean {
-  if (events.some((event) => hasObservedOutsideCandidate(event, cwd, reviewRoot))) return true;
-  const changed = evidence ? primaryOperationBoundaries.get(evidence)?.changedResults : undefined;
-  return changed !== undefined && events.some((event) => event.phase === "tool_result"
-    && event.exchangeSequence === exchangeSequence && changed.has(event.sequence));
+  const boundaries = evidence ? primaryOperationBoundaries.get(evidence) : undefined;
+  return events.some(event => {
+    if (event.phase !== "tool_call" || event.exchangeSequence !== exchangeSequence
+      || boundaries?.blockedCalls.has(event.sequence)) return false;
+    const unchanged = boundaries?.unchangedCalls.has(event.sequence) === true;
+    // Only a confirmed no-op needs the outside-root exception.
+    const outside = unchanged && hasObservedOutsideCandidate(event, cwd, reviewRoot);
+    return shouldRearmAfterPass(isReviewableToolObservation(event), outside, unchanged);
+  });
 }
 
 /** Raised only by acquisition stages, never baseline verification/comparison/cleanup. */

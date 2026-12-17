@@ -340,8 +340,8 @@ Attribution and review:
   always observable, no-progress detection cannot be fooled by a same-path
   content rewrite. A passing verdict is bound to the reviewed content plus the
   bounded write-observation revision; a pass confirmation re-enters review
-  for a new recognized write or a new workspace delta during a tool-active
-  turn. For no-progress detection, a new observed write also
+  only for new originating-task captured reviewable activity as described
+  below. For no-progress detection, a new observed write also
   distinguishes correction cycles when the workspace delta is unchanged; it is
   evidence of an observed path, not proof of a particular external content
   change. The observation revision detects new evidence, not a verified file
@@ -362,10 +362,11 @@ Attribution and review:
 - Within the same passing-review confirmation/follow-up loop, **every InPlace
   adapter** follows the same
   [post-pass rule as Primary](review-workflow.md#passing-review-confirmations-and-follow-ups):
-  a new write or a newly captured workspace delta on a tool-active turn
-  can qualify. Unchanged confirmations, calls without detected writes or
-  workspace changes, and already-reviewed evidence do not retrigger review.
-  Without tool activity, workspace-only or
+  a tool call alone paired with sibling, process or other workspace drift is
+  not enough. A recognized write with an indeterminate outcome remains
+  eligible, but missing evidence alone does not qualify. In-workspace writes
+  shown by their own operation boundaries to have changed nothing do not
+  retrigger review. Workspace-only or
   `.pi-review-gate/checkpoints/`-only churn retains the identifiable earlier
   pass with an explicit attribution warning: **the pass covers previously
   reviewed evidence only; later unattributed changes are not approved, and the

@@ -801,6 +801,145 @@ test("#961: a same-id Claude prompt after its turn ended takes the ordinary disc
   }
 });
 
+// ---------------------------------------------------------------------------
+// #316 under #754: the native same-pass decision from existing evidence only.
+// ---------------------------------------------------------------------------
+
+type PassEdge = NativeReviewToolObservation["call"];
+
+/** One edge projected exactly as a native relay projects it. */
+function passEdge(adapter: string, toolName: string, toolId: string, stage: "start" | "end", payload: unknown, isError?: boolean): PassEdge {
+  return projectObservedToolEvidence({
+    toolName, adapter, observationId: toolId, stage,
+    ...(stage === "start" ? { toolInput: payload as Record<string, unknown> } : { result: payload, isError: isError === true }),
+  }).event;
+}
+
+function claudeTool(sessionId: string, toolId: string, toolName: string, input: Record<string, unknown>,
+  output: unknown, options: { isError?: boolean; incomplete?: boolean } = {}): NativeReviewToolObservation {
+  return {
+    sessionId, turnId: "root", toolId,
+    call: passEdge("claude-cli", toolName, toolId, "start", input),
+    result: passEdge("claude-cli", toolName, toolId, "end", output, options.isError),
+    ...(options.incomplete === true ? { incomplete: true } : {}),
+  };
+}
+
+function codexFileChange(sessionId: string, toolId: string, files: readonly string[], status: string): NativeReviewToolObservation {
+  return {
+    sessionId, turnId: "root", toolId,
+    call: passEdge("codex-tui", "write", toolId, "start", files.length === 0 ? undefined : { files }),
+    result: passEdge("codex-tui", "write", toolId, "end", { status, changes: files.map((path) => ({ path, kind: "update" })) },
+      status === "failed"),
+  };
+}
+
+for (const primaryToolOnly of [false, true]) test(`#316: a same-pass write needs its own admitted evidence (Tools only: ${primaryToolOnly})`, async () => {
+  const harness = await createHarness({ backend: "claude", git: false });
+  harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly } } };
+  const { coordinator, workspace } = harness;
+  const outside = join(dirname(workspace), "outside-target.ts");
+  const write = (content: string) => ({ file_path: "index.ts", content });
+  type Case = {
+    readonly name: string;
+    readonly expected: boolean;
+    readonly drift?: boolean;
+    readonly observe: (id: string) => readonly NativeReviewToolObservation[];
+  };
+  const cases: readonly Case[] = [
+    { name: "a complete no-op cannot supply a pair for an unpaired write", expected: !primaryToolOnly,
+      observe: (id) => [
+        claudeTool(id, "w-noop", "Write", write("a\n"), { type: "update", filePath: "index.ts", structuredPatch: [] }),
+        { sessionId: id, turnId: "root", toolId: "w-unpaired",
+          call: passEdge("claude-cli", "Write", "w-unpaired", "start", write("b\n")), incomplete: true },
+      ] },
+    { name: "unknown-outcome write call only, path-free", expected: !primaryToolOnly,
+      observe: (id) => [{ sessionId: id, turnId: "root", toolId: "w-call-only",
+        call: { phase: "tool_call", toolName: "Write", adapter: "claude-cli", observationId: "w-call-only",
+          summary: "(no input captured)", candidatePaths: [], riskSignals: [] },
+        incomplete: true }] },
+    { name: "actual change reported by a returned patch", expected: true,
+      observe: (id) => [claudeTool(id, "w-changed", "Write", write("b\n"), { type: "update", filePath: "index.ts", content: "b\n",
+        structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-a", "+b"] }] })] },
+    { name: "created file (an empty patch is not an unchanged update)", expected: true,
+      observe: (id) => [claudeTool(id, "w-create", "Write", { file_path: "new.ts", content: "n\n" },
+        { type: "create", filePath: "new.ts", content: "n\n", structuredPatch: [] })] },
+    { name: "proved identical rewrite", expected: false,
+      observe: (id) => [claudeTool(id, "w-same", "Write", write("a\n"), { type: "update", filePath: "index.ts", content: "a\n", structuredPatch: [] })] },
+    { name: "proved identical rewrite with a sibling read and workspace drift", expected: false, drift: true,
+      observe: (id) => [
+        claudeTool(id, "w-same-sib", "Write", write("a\n"), { type: "update", filePath: "index.ts", content: "a\n", structuredPatch: [] }),
+        claudeTool(id, "r-sib", "Read", { file_path: "index.ts" }, { type: "text", file: { filePath: "index.ts", content: "a\n" } }),
+      ] },
+    { name: "an incomplete observation cannot prove an identical rewrite", expected: !primaryToolOnly,
+      observe: (id) => [claudeTool(id, "w-same-partial", "Write", write("a\n"),
+        { type: "update", filePath: "index.ts", content: "a\n", structuredPatch: [] }, { incomplete: true })] },
+    { name: "failed edit with confirmed unchanged text", expected: false,
+      observe: (id) => [claudeTool(id, "e-noop", "Edit", { file_path: "index.ts" },
+        { filePath: "index.ts", oldString: "a", newString: "a" }, { isError: true })] },
+    { name: "direct edit error alone does not prove unchanged content", expected: true,
+      observe: (id) => [claudeTool(id, "e-failed", "Edit", { file_path: "index.ts", old_string: "x", new_string: "y" },
+        "String to replace not found in file.", { isError: true })] },
+    { name: "redacted equal before/after text proves nothing", expected: true,
+      observe: (id) => [claudeTool(id, "e-redacted", "Edit", { file_path: "index.ts", old_string: "token=one", new_string: "token=two" },
+        { filePath: "index.ts", oldString: "password=[REDACTED]", newString: "password=[REDACTED]" })] },
+    { name: "observed outside write even when proved identical", expected: true,
+      observe: (id) => [claudeTool(id, "w-outside", "Write", { file_path: outside, content: "o\n" },
+        { type: "update", filePath: outside, content: "o\n", structuredPatch: [] })] },
+    { name: "Codex fileChange with paths and status only", expected: true,
+      observe: (id) => [codexFileChange(id, "c-done", ["index.ts"], "completed")] },
+    { name: "Codex fileChange status alone never proves a no-op", expected: true,
+      observe: (id) => [codexFileChange(id, "c-failed", ["index.ts"], "failed")] },
+    { name: "read alone with workspace drift", expected: false, drift: true,
+      observe: (id) => [claudeTool(id, "r-only", "Read", { file_path: "index.ts" }, { type: "text", file: { filePath: "index.ts", content: "a\n" } })] },
+    { name: "unknown command with workspace drift", expected: false, drift: true,
+      observe: (id) => [claudeTool(id, "b-unknown", "Bash", { command: "./tool --sync" }, "stdout:\nok")] },
+    { name: "status-only identity edge with workspace drift", expected: false, drift: true,
+      observe: (id) => [{ sessionId: id, turnId: "root", toolId: "s-only", result: claudeReviewIdentityEvidence("Write", "s-only", false), incomplete: true }] },
+    { name: "no observation at all with workspace drift", expected: false, drift: true, observe: () => [] },
+  ];
+  try {
+    await harness.setMode("pass");
+    for (const [index, item] of cases.entries()) {
+      const id = `same-pass-${index}`;
+      const send = (request: NativeReviewRequest) =>
+        coordinator.onReviewRequest(observationCut("claude", request, "root"), newAbortSignal().signal, true);
+      await writeFile(join(workspace, "index.ts"), "a\n");
+      assert.equal((await send(ups(id))).action, "allow", item.name);
+      coordinator.noteToolObservation(observation(id, "root", `first-${index}`, "first"));
+      coordinator.noteToolActivity(id, { toolName: "Write" });
+      await writeFile(join(workspace, "index.ts"), `first ${index}\n`);
+      const passed = await send(stop(id));
+      assert.equal(passed.action, "block", `${item.name}: the first turn passes and arms its response`);
+
+      for (const observed of item.observe(id)) coordinator.noteToolObservation(observed);
+      coordinator.noteToolActivity(id, { toolName: "Write" });
+      if (item.drift === true) await writeFile(join(workspace, "index.ts"), `drift ${index}\n`);
+      const response = await send({ ...stop(id, "Confirmed."), stopHookActive: true });
+      assert.equal(response.action, item.expected ? "block" : "allow", item.name);
+    }
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("#316: a route without structured capture never supplies a same-pass observation", async () => {
+  const harness = await createHarness();
+  try {
+    await harness.setMode("pass");
+    await harness.coordinator.onReviewRequest(ups("same-pass-unstructured"), newAbortSignal().signal);
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity("same-pass-unstructured", { toolName: "Write" });
+    assert.equal((await harness.coordinator.onReviewRequest(stop("same-pass-unstructured"), newAbortSignal().signal)).action, "block");
+    harness.coordinator.noteToolActivity("same-pass-unstructured", { toolName: "Write" });
+    await writeFile(join(harness.workspace, "index.ts"), "drift\n", "utf8");
+    const confirmation = { ...stop("same-pass-unstructured"), stopHookActive: true };
+    assert.equal((await harness.coordinator.onReviewRequest(confirmation, newAbortSignal().signal)).action, "allow");
+  } finally {
+    await harness.dispose();
+  }
+});
+
 test("#961: at the event limit, captured payload evicts staged identity-only edges and never the reverse", async () => {
   const harness = await createHarness({ backend: "claude", git: false });
   const { coordinator } = harness;
@@ -1390,7 +1529,10 @@ for (const backend of ["claude", "codex"] as const) {
     const note = (o: NativeReviewToolObservation) => coordinator.noteToolObservation(o);
     const prompt = observationCut(backend, ups(session), turn);
     const settlement = observationCut(backend, stop(session), turn);
-    const send = (event: typeof prompt) => coordinator.onReviewRequest(event, newAbortSignal().signal);
+    // Exact host capture scope on every boundary: the response review below is
+    // a passing review's follow-up, which only this Stop's own admitted write
+    // observation can rearm (#316 under #754); status and drift cannot.
+    const send = (event: typeof prompt) => coordinator.onReviewRequest(event, newAbortSignal().signal, true);
     const gap = observation(session, turn, "pre-arm", "pre-arm observation");
     try {
       const arming = send(prompt);
@@ -1649,7 +1791,10 @@ for (const loss of ["late observation", "payload-free gap"] as const) {
     const harness = await createHarness({ backend });
     const session = "session-observed-gap-cutoff";
     const turn = "prompt";
-    const send = (event: NativeReviewRequest) => harness.coordinator.onReviewRequest(observationCut(backend, event, turn), newAbortSignal().signal);
+    // Exact capture scope: the second review follows a pass, so only the
+    // response's own admitted write ("second edit") may rearm it.
+    const send = (event: NativeReviewRequest) =>
+      harness.coordinator.onReviewRequest(observationCut(backend, event, turn), newAbortSignal().signal, true);
     try {
       await send(ups(session));
       harness.coordinator.noteToolObservation(observation(session, turn, "first", "first edit"));
@@ -1805,7 +1950,10 @@ test("#772: a fresh prompt after a pass retains matching evidence in an independ
 test("#772: a mismatched held Stop cannot promote or reopen an interval", async () => {
   const harness = await createHarness();
   const session = "session-unmatched";
-  const send = (event: NativeReviewRequest, promptId: string) => harness.coordinator.onReviewRequest({ ...event, promptId }, newAbortSignal().signal);
+  // Exact capture scope, so the only thing keeping the post-pass Stop below
+  // from rearming review is that no interval admitted its late observations.
+  const send = (event: NativeReviewRequest, promptId: string) =>
+    harness.coordinator.onReviewRequest({ ...event, promptId }, newAbortSignal().signal, true);
   try {
     await send(ups(session), "prompt-a");
     harness.coordinator.noteToolObservation(observation(session, "prompt-a", "before", "mismatched cut"));
@@ -1819,8 +1967,14 @@ test("#772: a mismatched held Stop cannot promote or reopen an interval", async 
     harness.coordinator.noteToolObservation(observation(session, "prompt-b", "late", "unarmed response"));
     await writeFile(join(harness.workspace, "index.ts"), "second state\n");
     harness.coordinator.noteToolActivity(session, { toolName: "Write" });
-    const second = await observationBundle(await send(stop(session), "prompt-b"), "0002");
-    assert.deepEqual(second.evidence.events, []);
+    // #316 under #754: this Stop answers the pass. Had either late write been
+    // promoted into a reopened interval, it would be this Stop's own admitted
+    // write and would rearm review; reported activity plus drift cannot.
+    const second = await send(stop(session), "prompt-b");
+    assert.equal(second.action, "allow", "no late observation was admitted to rearm the passed review");
+    assert.match(second.userMessage ?? "", /Unattributed changes were detected after review 1 passed/,
+      "the unreviewed post-pass change is disclosed, not certified");
+    assert.equal(await harness.calls(), 1, "no reviewer ran for observations no interval admitted");
   } finally {
     await harness.dispose();
   }
@@ -2085,7 +2239,10 @@ test("#772: a flag-less root Stop replay cannot claim reopened response observat
   const harness = await createHarness({ backend: "codex" });
   const session = "session-observed-replay";
   const turn = "root-turn";
-  const send = (event: NativeReviewRequest) => harness.coordinator.onReviewRequest(observationCut("codex", event, turn), newAbortSignal().signal);
+  // Exact capture scope, so a replay that DID claim the reopened response
+  // interval would carry that interval's admitted write and rearm review.
+  const send = (event: NativeReviewRequest) =>
+    harness.coordinator.onReviewRequest(observationCut("codex", event, turn), newAbortSignal().signal, true);
   const rootStop = stop(session);
   try {
     await send(ups(session));
@@ -2093,16 +2250,19 @@ test("#772: a flag-less root Stop replay cannot claim reopened response observat
     await writeFile(join(harness.workspace, "index.ts"), "reviewed\n");
     harness.coordinator.noteToolActivity(session, { toolName: "Write" });
     const first = await observationBundle(await send(rootStop));
+    assert.deepEqual(first.evidence.events.map((event) => event.summary), ["original root call", "original root result"]);
 
     harness.coordinator.noteToolObservation(observation(session, turn, "response", "unclaimed response"));
     await writeFile(join(harness.workspace, "index.ts"), "response edit\n");
     harness.coordinator.noteToolActivity(session, { toolName: "Write" });
-    // The legacy review path still runs, but this cut proves no continuation.
-    const second = await observationBundle(await send(rootStop), "0002");
-    assert.deepEqual(second.evidence.events, first.evidence.events);
-    assert.match(second.evidence.toolObservabilityNotes.join("\n"), /unmatched or closed boundary/);
-    assert.deepEqual(JSON.parse(await readText(join(first.root, "exchanges", "0002", "tool-events.json"))), []);
-    assert.equal(await harness.calls(), 2);
+    // This cut proves no continuation, so the response's write is not this
+    // Stop's own admitted observation. #316 under #754: after a pass, reported
+    // activity and drift alone no longer rearm the legacy snapshot review.
+    const second = await send(rootStop);
+    assert.equal(second.action, "allow", "the flag-less replay claimed no response observation");
+    assert.match(second.userMessage ?? "", /Unattributed changes were detected after review 1 passed/,
+      "the unreviewed post-pass change is disclosed, not certified");
+    assert.equal(await harness.calls(), 1, "no reviewer ran on an unclaimed observation");
   } finally {
     await harness.dispose();
   }
@@ -4352,7 +4512,10 @@ test("a reconcile notice a quiet Stop could not carry is said once by the next r
       "the notice the quiet Stop could not carry travels with the first verdict that can carry one",
     );
 
-    // A following reviewed Stop of the same window never repeats it.
+    // A following reviewed Stop of the same window never repeats it. This route
+    // reports no structured writes, so after the pass only a new user request
+    // (not status or drift) makes the next turn reviewable work (#316/#754).
+    await harness.coordinator.onReviewRequest(ups("session-pending-reconcile", "make one more change"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after again\n", "utf8");
     harness.coordinator.noteToolActivity("session-pending-reconcile", { toolName: "Write" });
     const following = await harness.coordinator.onReviewRequest(stop("session-pending-reconcile"), newAbortSignal().signal);
@@ -4491,6 +4654,9 @@ test("a second review in one window retires the checkpoint the first one reviewe
     harness.coordinator.noteToolActivity("session-chain", { toolName: "Write" }); // U21: a change alone is no longer a review
     assert.equal((await harness.coordinator.onReviewRequest(stop("session-chain"), newAbortSignal().signal)).action, "block");
     await harness.setMode("needs_changes");
+    // A new request in the same window: this route reports no structured
+    // writes, so status and drift alone would not rearm the passed review.
+    await harness.coordinator.onReviewRequest(ups("session-chain", "now add two.ts"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "two.ts"), "two\n", "utf8");
     harness.coordinator.noteToolActivity("session-chain", { toolName: "Write" });
     assert.equal((await harness.coordinator.onReviewRequest(stop("session-chain"), newAbortSignal().signal)).action, "block");
@@ -5357,6 +5523,11 @@ test("#803 a settlement whose owned checkpoint could not be released still deliv
 
     // Settlement 2: a real needs_changes, which retires settlement 1's record.
     await harness.setMode("needs_changes");
+    // A new request in the same window, before any of its work: this route
+    // reports no structured writes, so after a pass only a new user request
+    // (never status or drift alone) makes the next turn reviewable (#316/#754).
+    // The request joins the response exchange and captures nothing new.
+    await harness.coordinator.onReviewRequest(ups("session-retain", "also handle the later case"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
     harness.coordinator.noteToolActivity("session-retain", { toolName: "Write" });
     beforeSecond = await harness.records();
@@ -5447,6 +5618,11 @@ test("#803 fallback Off: a pass survives a release that failed, and the cleanup 
     assert.equal((await harness.coordinator.onReviewRequest({ ...stop("session-retain-codex"), backend: "codex" }, newAbortSignal().signal)).action, "block");
     assert.equal((await harness.records()).length, 2);
 
+    // A new request in the same window, before any of its work: this route
+    // reports no structured writes, so after a pass only a new user request
+    // (never status or drift alone) makes the next turn reviewable (#316/#754).
+    // The request joins the response exchange and captures nothing new.
+    await harness.coordinator.onReviewRequest({ ...ups("session-retain-codex", "also handle the later case"), backend: "codex" }, newAbortSignal().signal);
     await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
     harness.coordinator.noteToolActivity("session-retain-codex", { toolName: "Write" });
     beforeSecond = await harness.records();
@@ -5608,6 +5784,11 @@ test("#803 more cleanup failures than the channel holds are coalesced, never sil
     assert.equal((await harness.coordinator.onReviewRequest(stop("session-overflow"), newAbortSignal().signal)).action, "block");
 
     await harness.setMode("needs_changes");
+    // A new request in the same window, before any of its work: this route
+    // reports no structured writes, so after a pass only a new user request
+    // (never status or drift alone) makes the next turn reviewable (#316/#754).
+    // The request joins the response exchange and captures nothing new.
+    await harness.coordinator.onReviewRequest(ups("session-overflow", "also handle the later case"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
     harness.coordinator.noteToolActivity("session-overflow", { toolName: "Write" });
     beforeSecond = await harness.records();
@@ -5802,7 +5983,7 @@ test("a settlement that cannot be interrupted cannot hold the provider past its 
   }
 });
 
-test("a write reported while the reviewer runs is not covered by that review and earns the next Stop one", async () => {
+test("a write reported while the reviewer runs is not covered by that review and is disclosed, never certified, at the next Stop", async () => {
   const harness = await createHarness({ reviewerDelayMs: 800 });
   try {
     await harness.coordinator.onReviewRequest(ups("session-midreview"), newAbortSignal().signal);
@@ -5818,11 +5999,19 @@ test("a write reported while the reviewer runs is not covered by that review and
     const first = await running;
     assert.equal(first.action, "block", "the first review still passes what it examined");
 
-    // No further tool event: the second write was never reviewed, so the next
-    // Stop must launch a reviewer instead of taking the no-activity path.
+    // No further tool event. The only late item past the reviewed receipt cut
+    // is a status-only activity report: this route captured no write evidence
+    // for it, so the passing review's follow-up is not rearmed (#316 under
+    // #754). The second write was never reviewed, and it is not passed off as
+    // reviewed either: the post-pass change is disclosed and the window, with
+    // its baseline, stays open over it instead of closing as accepted.
     const next = await harness.coordinator.onReviewRequest(stop("session-midreview", "Done."), newAbortSignal().signal);
-    assert.equal(await harness.calls(), 2, "the write made during the first review reached a reviewer");
-    assert.equal(next.action, "block");
+    assert.equal(next.action, "allow", "status-only activity never stands in for write evidence");
+    assert.equal(next.reason, undefined, "nothing claims a review of evidence that was not captured");
+    assert.match(next.userMessage ?? "", /Unattributed changes were detected after review 1 passed/,
+      "the write made during the first review is disclosed as unreviewed");
+    assert.equal(await harness.calls(), 1, "no reviewer was launched on status alone");
+    assert.ok((await harness.records()).length >= 1, "the window survives with the unreviewed change");
   } finally {
     await harness.dispose();
   }
@@ -8455,32 +8644,35 @@ for (const backend of ["claude", "codex"] as const) {
 }
 
 /**
- * #803: what the reviewer is actually told on a fallback basis. The pass-response
- * leg below is a fallback review that really runs on this base, so the bundle it
- * writes is the evidence for the contract: the request, the provider's claims,
- * the actual Tools only basis and its missing coverage — and no claim of a
- * captured workspace change, which the fallback has none of.
+ * #803: what the reviewer is actually told on a fallback basis. This route
+ * reports no structured writes, so its only fallback review is the window's
+ * first assessment (#316 under #754: a passing review's follow-up needs the
+ * Stop's own admitted write, which this route can never supply). The
+ * settlement leg below is a fallback review that really runs on this base, so
+ * the bundle it writes is the evidence for the contract: the request, the
+ * provider's claims, the actual Tools only basis and its missing coverage —
+ * and no claim of a captured workspace change, which the fallback has none of.
  */
 test("#803: the fallback reviewer input carries the request, the claims, and the missing coverage, never a captured change", async () => {
   const harness = await createHarness({ git: false });
   let undo: (() => Promise<void>) | undefined;
   try {
-    await harness.coordinator.onReviewRequest(ups("session-fallback-input", "add a retry to upload()"), newAbortSignal().signal);
-    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-fallback-input", { toolName: "Write" });
-    const first = await harness.coordinator.onReviewRequest(stop("session-fallback-input", "I made the change."), newAbortSignal().signal);
-    assert.equal(first.action, "block", "the first pass is an ordinary snapshot review");
+    const armed = await harness.coordinator.onReviewRequest(ups("session-fallback-input", "add a retry to upload()"), newAbortSignal().signal);
+    assert.deepEqual(armed, { action: "allow" }, "the prompt armed a real checkpoint baseline");
+    assert.equal((await harness.records()).length, 1);
 
-    // The after-checkpoint fails from here on, and this turn is a pass-response
-    // turn with qualifying activity, so the fallback review really runs.
+    // The after-checkpoint fails from here on, and this turn has qualifying
+    // activity and a verified idle writer census, so the fallback review of the
+    // window's first assessment really runs.
     undo = await breakCapture(harness);
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
     harness.coordinator.noteToolActivity("session-fallback-input", { toolName: "Write" });
     const fallback = await harness.coordinator.onReviewRequest(stop("session-fallback-input", "I also added a test."), newAbortSignal().signal);
     assert.equal(fallback.action, "block", "the fallback review ran and was delivered");
-    assert.equal(await harness.calls(), 2, "a real reviewer invocation on the fallback basis");
+    assert.equal(await harness.calls(), 1, "a real reviewer invocation on the fallback basis");
 
-    const request = await readText(join(bundleDirOf(fallback.reason!), "reviews", "0002", "request.md"));
+    const request = await readText(join(bundleDirOf(fallback.reason!), "reviews", "0001", "request.md"));
     assert.match(request, /Review evidence method: Tools only \(snapshot-failure fallback\)/, "the actual basis, in the reviewer's own input");
     assert.match(request, /No structured tool observations were collected/, "the missing structured evidence");
     assert.match(request, /add a retry to upload\(\)/, "the request the reviewer is checking");

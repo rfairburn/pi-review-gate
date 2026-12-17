@@ -22,6 +22,7 @@ import { activate } from "../src/index";
 import {
   createSessionRuntime,
   indexTestConfig,
+  reviewToolRegistry,
   testActivation,
   trigger,
   triggerAgentEnd,
@@ -95,12 +96,14 @@ async function primarySession(root: string, mode: Mode) {
   delete process.env.PI_REVIEW_GATE_DISABLED;
 
   const s = createSessionRuntime("primary-invocation-eligibility", join(root, "session.jsonl"), ws);
-  await activate(s.pi, testActivation());
+  await activate({ ...s.pi, ...reviewToolRegistry() }, testActivation());
   await trigger(s.hooks, "session_start", { type: "session_start", reason: "startup" }, s.ctx);
   let callIds = 0;
   /** Pi order for one tool: tool_call, the tool's own effect, tool_result. */
   const tool = async (toolName: string, input: Record<string, unknown>, effect: () => unknown = () => undefined, result = "completed") => {
     const toolCallId = `call-${++callIds}`;
+    await trigger(s.hooks, "message_end", { message: { role: "assistant",
+      content: [{ type: "toolCall", id: toolCallId, name: toolName, arguments: input }] } }, s.ctx);
     await trigger(s.hooks, "tool_call", { cwd: ws, toolCallId, toolName, input }, s.ctx);
     const output = await effect();
     await trigger(s.hooks, "tool_result", {
@@ -297,7 +300,7 @@ for (const mode of MODES) {
 // or a read is never a write by itself; under Tools + workspace changes an
 // actual new workspace delta in a tool-active turn qualifies independently,
 // while Tools only stays quiet for it. A known write is reviewed even when it
-// leaves the workspace unchanged, initially and after a pass, and an idle
+// leaves the workspace unchanged initially, not on confirmation. An idle
 // workspace delta never starts a review.
 const UNKNOWN_COMMAND = "node scripts/generate.js";
 
@@ -326,7 +329,7 @@ for (const mode of MODES) {
     await assertNoOwnedLeftovers(root);
   });
 
-  test(`#754 Primary ${mode.label}: an actual delta from an unknown command or a read ${mode.primaryToolOnly ? "stays quiet" : "is reviewed initially and after a pass"}`, async () => {
+  test(`#754 Primary ${mode.label}: an actual delta from an unknown command or a read ${mode.primaryToolOnly ? "stays quiet" : "qualifies initially but not on confirmation"}`, async () => {
     const root = await mkdtemp(join(tmpdir(), "prg-754-unknown-delta-"));
     let s: Session | undefined;
     try {
@@ -345,17 +348,13 @@ for (const mode of MODES) {
         : "an actual delta in a tool-active turn is reviewed");
       if (!mode.primaryToolOnly) assert.match(await s.prompt(1), /^\+export const generated = 1;$/m, "the reviewer saw the actual delta");
 
-      // After a pass (or, for Tools only, in the same open window): a read
-      // turn with an actual delta qualifies under snapshot evidence only.
+      // A read cannot attribute concurrent drift to the confirming session.
       await s.respond(readWriting("export const generated = 2;\n"));
-      assert.equal(await s.reviews(), expected * 2, mode.primaryToolOnly
-        ? "Tools only stays quiet for a read with a delta"
-        : "a read turn with an actual delta after the pass is reviewed");
-      if (!mode.primaryToolOnly) assert.match(await s.prompt(2), /^\+export const generated = 2;$/m);
+      assert.equal(await s.reviews(), expected, "an unrelated delta after the pass stays quiet");
 
       // No delta and no positive write: the pass stands.
       await s.respond(() => s!.tool("bash", { command: "cat generated.ts" }, () => readFile(generated, "utf8")));
-      assert.equal(await s.reviews(), expected * 2, "a read without a delta after the pass starts no review");
+      assert.equal(await s.reviews(), expected, "a read without a delta after the pass starts no review");
     } finally {
       await s?.close();
       await rm(root, { recursive: true, force: true });
@@ -363,7 +362,23 @@ for (const mode of MODES) {
     await assertNoOwnedLeftovers(root);
   });
 
-  test(`#754 Primary ${mode.label}: an unchanged known write is reviewed initially and after a pass without post-pass spam`, async () => {
+  test(`#754 Primary ${mode.label}: an unchanged target cannot hide an untargeted write`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "prg-754-mixed-write-"));
+    let s: Session | undefined;
+    try {
+      s = await primarySession(root, mode);
+      await s.turn("edit index.ts", () => editIndex(s!, "first edit\n"));
+      assert.equal(await s.reviews(), 1);
+      await s.respond(() => s!.tool("bash", { command: "touch index.ts; sed -i 's/before/after/' src/util.ts" }));
+      assert.equal(await s.reviews(), 2, "the second operation still has an indeterminate outcome");
+    } finally {
+      await s?.close();
+      await rm(root, { recursive: true, force: true });
+    }
+    await assertNoOwnedLeftovers(root);
+  });
+
+  test(`#754 Primary ${mode.label}: an unchanged known write is reviewed initially but not during confirmation`, async () => {
     const root = await mkdtemp(join(tmpdir(), "prg-754-unchanged-write-"));
     let s: Session | undefined;
     try {
@@ -375,16 +390,9 @@ for (const mode of MODES) {
       assert.match(await s.prompt(1), mode.methodLine);
       assert.match(await s.prompt(1), /^- #\d+ tool_call write paths=\S*index\.ts: /m, "the reviewer saw the write operation");
 
-      await s.respond(async () => { await fifteenClearReads(s!); });
-      assert.equal(await s.reviews(), 1, "reads after the pass start no review");
-
       await s.respond(() => editIndex(s!, original));
-      assert.equal(await s.reviews(), 2, "an unchanged known write after a pass is reviewed");
-      await s.respond();
-      assert.equal(await s.reviews(), 2, "a response without tools after that pass starts no review");
-      await s.respond(async () => { await fifteenClearReads(s!); });
-      assert.equal(await s.reviews(), 2, "reads after the second pass start no review");
-      assert.equal(s.sent.length, 2);
+      assert.equal(await s.reviews(), 1, "an identical confirmation rewrite leaves the pass standing");
+      assert.equal(s.sent.length, 1);
     } finally {
       await s?.close();
       await rm(root, { recursive: true, force: true });

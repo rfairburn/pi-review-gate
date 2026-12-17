@@ -481,7 +481,7 @@ export function recordObservedToolEventEvidence(input: {
   toolInput?: Record<string, unknown>;
   result?: unknown;
   isError?: boolean;
-}): { event: EvidenceEvent; observedPaths: string[] } {
+}): { event: EvidenceEvent; observedPaths: string[]; incompleteTargets?: true } {
   input = redactSessionEvidence(input);
   const boundedInput = boundObservedInput(input.toolInput);
   const inputDetail = detailedToolInput(input.toolName, boundedInput.displayInput, boundedInput.hasGenericData);
@@ -527,6 +527,8 @@ export function recordObservedToolEventEvidence(input: {
     input.state.toolObservationsTruncated = true;
     input.state.requiresReview = true;
   }
+  const targetCoverage = extracted.untargetedWrite || boundedInput.identitiesUnavailable
+    || usableObservedPaths.length < extracted.paths.length ? { incompleteTargets: true as const } : {};
   const candidatePaths = unique(observedPaths.map(({ path }) => truncate(redactSensitiveText(path), MAX_OBSERVED_PATH_LENGTH)));
   const event: EvidenceEvent = {
     sequence: eventWindowFull ? input.state.nextSequence : input.state.nextSequence++,
@@ -564,7 +566,7 @@ export function recordObservedToolEventEvidence(input: {
     // immediate eligibility classification without retaining a second event
     // ledger, and an observation that arrived over the admitted window never
     // admits a new candidate or widens after-state collection.
-    return { event, observedPaths: unique(usableObservedPaths.map(({ path }) => path)) };
+    return { event, observedPaths: unique(usableObservedPaths.map(({ path }) => path)), ...targetCoverage };
   }
   input.state.events.push(event);
 
@@ -609,7 +611,7 @@ export function recordObservedToolEventEvidence(input: {
   // Original usable spellings are returned transiently for eligibility
   // classification. They are never persisted or displayed by this path; the
   // retained event keeps its redacted/truncated display projection.
-  return { event, observedPaths: unique(usableObservedPaths.map(({ path }) => path)) };
+  return { event, observedPaths: unique(usableObservedPaths.map(({ path }) => path)), ...targetCoverage };
 }
 
 /** Capture exact candidate paths only after the executor turn; never infer a diff from this snapshot. */
@@ -679,6 +681,7 @@ export async function recordToolCallEvidence(input: {
   toolInput?: Record<string, unknown>;
   snapshotOptions: SnapshotOptions;
   exchangeSequence?: number;
+  onRecorded?: (sequence: number) => void;
 }): Promise<void> {
   input = redactSessionEvidence(input);
   const extracted = extractCandidatePaths(input.toolName, input.toolInput);
@@ -696,8 +699,9 @@ export async function recordToolCallEvidence(input: {
     );
   }
 
+  const sequence = input.state.nextSequence++;
   input.state.events.push({
-    sequence: input.state.nextSequence++,
+    sequence,
     exchangeSequence: input.exchangeSequence,
     phase: "tool_call",
     toolName: input.toolName || "unknown",
@@ -706,6 +710,7 @@ export async function recordToolCallEvidence(input: {
     candidatePaths: unique(candidatePaths),
     riskSignals: extracted.riskSignals,
   });
+  input.onRecorded?.(sequence);
 }
 
 export function recordToolResultEvidence(input: {
@@ -974,7 +979,7 @@ export function rememberFinalAssistantSummaryText(state: EvidenceState, summary:
 export function extractCandidatePaths(
   toolName: string,
   input?: Record<string, unknown>,
-): { paths: Array<{ path: string; source: string }>; riskSignals: string[] } {
+): { paths: Array<{ path: string; source: string }>; riskSignals: string[]; untargetedWrite?: true } {
   const paths: Array<{ path: string; source: string }> = [];
   const riskSignals: string[] = [];
   if (!input) {
@@ -1031,12 +1036,14 @@ export function extractCandidatePaths(
     }
   }
 
+  let untargetedWrite = false;
   const command = commandText(input);
   if (command && SHELL_TOOLS.has(normalizedName)) {
     const findings = shellWrites(command, normalizedName === "powershell"
       || (normalizedName === "shellstart" && process.platform === "win32"));
     for (const finding of findings) {
       if (finding.target) paths.push({ path: finding.target, source: `${toolName}:command` });
+      else untargetedWrite = true;
       riskSignals.push(finding.operation);
     }
   }
@@ -1044,6 +1051,7 @@ export function extractCandidatePaths(
   return {
     paths: dedupePathSources(paths),
     riskSignals: unique(riskSignals),
+    ...(untargetedWrite && paths.length ? { untargetedWrite: true as const } : {}),
   };
 }
 

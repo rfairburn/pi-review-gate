@@ -8,9 +8,10 @@ import {
   recordToolEventObservability,
   type EvidenceEvent,
 } from "../evidence";
-import { isReviewableToolObservation } from "../review-evidence";
+import { isRecord } from "../record-guard";
+import { hasObservedOutsideCandidate, isReviewableToolObservation, shouldRearmAfterPass } from "../review-evidence";
 import type { ActiveReviewExchange, ReviewWindow } from "../state";
-import { MAX_NATIVE_REVIEW_ID_BYTES } from "./native-review-hook-protocol";
+import { CLAUDE_REVIEW_EVIDENCE_ADAPTER, MAX_NATIVE_REVIEW_ID_BYTES } from "./native-review-hook-protocol";
 
 type Fragment = Omit<EvidenceEvent, "sequence" | "exchangeSequence">;
 
@@ -66,6 +67,48 @@ function copyFragment(event: Fragment, phase: Fragment["phase"]): Fragment | und
   };
 }
 
+/** Only these Claude tools return direct edit results. */
+const CLAUDE_DIRECT_EDIT_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
+const REDACTION_MARKER = "[REDACTED]";
+
+/**
+ * #316/#754: whether one complete, admitted Claude direct-edit pair PROVES its
+ * operation left the file unchanged: an
+ * actually returned empty `structuredPatch` for an update of an existing file
+ * (an identical rewrite), or actually returned equal before/after text where no
+ * patch was returned. Only the provider's returned result is consulted, never
+ * the requested input: a missing, empty, unparsable, or redacted result proves
+ * nothing, and an actual difference is always a change. Anything that is not
+ * proof leaves the outcome indeterminate, which keeps a recognized write
+ * eligible. Pure: no filesystem access and no new capture.
+ */
+function provesNoEffect(call: Fragment, result: Fragment): boolean {
+  if (call.adapter !== CLAUDE_REVIEW_EVIDENCE_ADAPTER || result.adapter !== CLAUDE_REVIEW_EVIDENCE_ADAPTER
+    || call.toolName !== result.toolName || !CLAUDE_DIRECT_EDIT_TOOLS.has(call.toolName)
+    || result.detail === undefined) return false;
+  let output: unknown;
+  try {
+    output = JSON.parse(result.detail);
+  } catch {
+    return false;
+  }
+  if (!isRecord(output) || Array.isArray(output)) return false;
+  const notebook = call.toolName === "NotebookEdit";
+  const before = notebook ? output.old_source : output.oldString;
+  const after = notebook ? output.new_source : output.newString;
+  const texts = typeof before === "string" && typeof after === "string"
+    && !before.includes(REDACTION_MARKER) && !after.includes(REDACTION_MARKER);
+  if (texts && before !== after) return false;
+  if (Object.hasOwn(output, "structuredPatch")) {
+    if (!Array.isArray(output.structuredPatch) || output.structuredPatch.length > 0) return false;
+    // A newly created file also reports an empty patch: only an update of an
+    // existing file proves an identical rewrite.
+    return call.toolName === "Write" ? output.type === "update" : !notebook;
+  }
+  if (!texts) return false;
+  return notebook ? output.edit_mode === "replace" && output.error === undefined : call.toolName === "Edit";
+}
+
 const CALL = 1;
 const RESULT = 2;
 interface SeenTool {
@@ -75,6 +118,10 @@ interface SeenTool {
   disqualified?: true;
   /** #754: an admitted edge carried a positive write finding (`isReviewableToolObservation`). */
   reviewable?: true;
+  /** #316: an admitted write edge named an observed outside-root candidate. */
+  outside?: true;
+  /** #316: this tool's own complete admitted pair proved no effect (see {@linkcode provesNoEffect}). */
+  unchanged?: true;
 }
 
 interface Interval {
@@ -126,6 +173,16 @@ interface Cut {
    * qualifies a turn, and reads, unknowns, or missing inputs alone never set it.
    */
   readonly unreviewedRisk?: true;
+  /**
+   * #316 under #754, frozen at receipt for a matched Stop: an admitted
+   * recognized write in this exchange that either named an observed
+   * outside-root target or was not proved to be a no-op by its own complete
+   * result ({@linkcode shouldRearmAfterPass}). Indeterminate outcomes stay
+   * eligible. Reads, unknown commands, identity/status-only edges, missing or
+   * lost observations, and workspace drift never set it.
+   */
+  readonly passWrite?: true;
+  readonly passPair?: true;
   /** ID-only replay protection and payload-free loss while a known prompt is arming. */
   readonly opening?: {
     readonly tools: Map<string, SeenTool>;
@@ -147,6 +204,14 @@ export class NativeReviewObservations {
   /** IDs only, retained across windows until the turn is claimed or the conversation ends. */
   private readonly earlyTools = new Map<string, { turnId: string; toolId: string }>();
   private earlyToolsOverflow = false;
+
+  /** Resolves observed target spellings for outside-root classification only;
+   * it is never read. Omitted, no target is classified as outside. */
+  private readonly cwd: string | undefined;
+
+  constructor(cwd?: string) {
+    this.cwd = cwd;
+  }
 
   /** A live steering prompt (Codex steering, or a Claude prompt queued into the
    * busy turn under the same root prompt_id) shares the armed exchange. It cannot
@@ -188,16 +253,20 @@ export class NativeReviewObservations {
       this.gap = true;
       this.interval = undefined;
     }
+    const current = matches ? [...interval.tools.values()].filter(tool =>
+      tool.exchangeSequence === interval.exchange.sequence && tool.reviewable) : [];
+    const paired = (tool: SeenTool) => tool.phases === (CALL | RESULT) && !tool.disqualified;
+    const passWrites = current.filter(tool => shouldRearmAfterPass(true, tool.outside === true,
+      tool.unchanged === true && paired(tool)));
     const cut: Cut = {
       turnId, interval: matches ? interval : undefined, gap: this.gap,
       exactGap: matches && interval.exactGap,
       scopedGap: matches && (interval.scopedGap || interval.lateGap),
-      reviewablePair: matches && [...interval.tools.values()].some((tool) =>
-        tool.exchangeSequence === interval.exchange.sequence && tool.phases === (CALL | RESULT)
-        && tool.reviewable && !tool.disqualified),
-      ...(matches && (interval.exactGap || interval.scopedGap || interval.lateGap || interval.overflow
-        || [...interval.tools.values()].some((tool) => tool.exchangeSequence === interval.exchange.sequence && tool.reviewable))
+      reviewablePair: current.some(paired),
+      ...(matches && (interval.exactGap || interval.scopedGap || interval.lateGap || interval.overflow || current.length)
         ? { unreviewedRisk: true as const } : {}),
+      ...(passWrites.length ? { passWrite: true as const } : {}),
+      ...(passWrites.some(paired) ? { passPair: true as const } : {}),
       ...(event === "UserPromptSubmit" && turnId !== undefined
         ? { opening: { tools: new Map<string, SeenTool>(), pending: true, exactGap: false, ambiguousGap: false } } : {}),
     };
@@ -290,6 +359,16 @@ export class NativeReviewObservations {
    */
   hasUnreviewedRisk(cut: Cut, window: ReviewWindow): boolean {
     return cut.unreviewedRisk === true && this.matchesStop(cut, window);
+  }
+
+  /**
+   * #316 under #754: whether this exact matched Stop observed a write that may
+   * rearm review after a passing verdict (see {@linkcode Cut.passWrite}). The
+   * shared run consults it only within that pass's own response; it is never
+   * a substitute for activity or for a complete reviewable pair.
+   */
+  hasQualifyingPassWrite(cut: Cut, window: ReviewWindow): boolean {
+    return cut.passWrite === true && this.matchesStop(cut, window);
   }
 
   hasReviewablePair(cut: Cut, window: ReviewWindow): boolean {
@@ -521,18 +600,18 @@ export class NativeReviewObservations {
     if (observation.incomplete) tool.disqualified = true;
     if (observation.incomplete || (observation.call === undefined && observation.result === undefined)) interval.incomplete = true;
     const pending = this.intakeFor(window, interval.exchange);
-    const append = (fragment: Fragment | undefined, phase: Fragment["phase"], bit: number): void => {
-      if (fragment === undefined || (tool.phases & bit)) return;
+    const append = (fragment: Fragment | undefined, phase: Fragment["phase"], bit: number): Fragment | undefined => {
+      if (fragment === undefined || (tool.phases & bit)) return undefined;
       const copy = copyFragment(fragment, phase);
       if (copy === undefined) {
         tool.disqualified = true;
         interval.incomplete = true;
-        return;
+        return undefined;
       }
       // Do not admit a result in a response if its purported start was invalid.
       if (interval.response && bit === RESULT && !(tool.phases & CALL)) {
         interval.incomplete = true;
-        return;
+        return undefined;
       }
       // #961: an identity-only edge never displaces captured payload. It gets
       // no room of its own, and a payload edge first evicts an older identity.
@@ -541,14 +620,22 @@ export class NativeReviewObservations {
       if (window.evidence.events.length + pendingCount + interval.staged.length >= MAX_OBSERVED_TOOL_EVENTS
         && (isUncapturedToolEvidence(copy) || (!this.evictUncapturedEdge(interval) && !this.makePayloadRoom(interval)))) {
         interval.overflow = true;
-        return;
+        return undefined;
       }
       tool.phases |= bit;
       if (isReviewableToolObservation(copy)) tool.reviewable = true;
+      // Lexical classification of an already admitted spelling; nothing is read.
+      if (this.cwd !== undefined && hasObservedOutsideCandidate({ ...copy, sequence: 0 }, this.cwd)) tool.outside = true;
       interval.staged.push(copy);
+      return copy;
     };
-    append(observation.call, "tool_call", CALL);
-    append(observation.result, "tool_result", RESULT);
+    const call = append(observation.call, "tool_call", CALL);
+    const result = append(observation.result, "tool_result", RESULT);
+    // Only one complete observation carrying both admitted edges can prove a
+    // no-op; a partial, lost, or separately delivered edge stays indeterminate.
+    if (call !== undefined && result !== undefined && observation.incomplete !== true && provesNoEffect(call, result)) {
+      tool.unchanged = true;
+    }
   }
 
   /** Bind the sealed intake to this invocation, never to a different exchange. */

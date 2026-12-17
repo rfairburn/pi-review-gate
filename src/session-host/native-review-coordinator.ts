@@ -60,7 +60,12 @@
  *     a write finding. Activity alone is not a review: the shared run still
  *     needs a real workspace delta or a positive write finding for a snapshot,
  *     and a complete, matching positive observation pair for the Tools methods
- *     (`nativeToolEvidence.qualifyingObservation`). Observations never create
+ *     (`nativeToolEvidence.qualifyingObservation`). Within a passing review's
+ *     own response, structured lanes in both methods also supply
+ *     `nativeToolEvidence.qualifyingPassObservation` (#316 under #754): only a
+ *     recognized write this Stop observed, whose outcome is unknown, changed,
+ *     or named an outside target, rearms review — never drift, a read, a
+ *     status-only edge, or a proved no-op. Observations never create
  *     activity. Zero reported activity is never a review, and a turn that does
  *     not qualify still settles through `runReview`, which returns the
  *     no-review outcome and decides whether the window closes.
@@ -925,7 +930,7 @@ export function createNativeReviewCoordinator(
       sessionId,
       scope,
       state,
-      observations: new NativeReviewObservations(),
+      observations: new NativeReviewObservations(deps.workspace),
       chain: Promise.resolve(),
       controllers: new Set(),
       closed: false,
@@ -1754,6 +1759,15 @@ export function createNativeReviewCoordinator(
       if (structured && matched && !signal.aborted && !scopeLost() && session.primarySnapshotFallback) onFallback();
     };
     const qualifyingObservation = matched && writerCensusIdle && conversation.observations.hasReviewablePair(observationCut, window);
+    // #316 under #754: the special same-pass fact, from this exact Stop's own
+    // admitted observations only — a recognized write whose outcome is unknown,
+    // a real change, or an observed outside write. A proved no-op, a read, an
+    // unknown command, a status-only edge, missing evidence, and any workspace
+    // drift never set it. The shared run consults it only within a passing
+    // review's own response, together with ordinary activity and (for Tools
+    // methods) the complete pair above; it never captures anything new.
+    const qualifyingPassObservation = matched && writerCensusIdle
+      && conversation.observations.hasQualifyingPassWrite(observationCut, window);
 
     // K1: the no-reviewer notice belongs to a turn that was going to review. A
     // non-qualifying turn runs no reviewer either way and settles into one of
@@ -1844,7 +1858,11 @@ export function createNativeReviewCoordinator(
       const hasDisplayEvents = evidence.events.length > 0 || (originContext?.length ?? 0) > 0;
       const reviewInput: ReviewRunInput = {
         evidencePolicy,
-        ...(structured ? { nativeToolEvidence: { qualifyingObservation } } : {}),
+        ...(structured ? { nativeToolEvidence: {
+          qualifyingObservation, qualifyingPassObservation,
+          // A complete no-op must not supply the pair for a different, unpaired write.
+          qualifyingPassPair: qualifyingObservation && observationCut.passPair === true,
+        } } : {}),
         cwd: deps.workspace,
         checkpointScope: conversation.scope,
         request: `${hasDisplayEvents ? NATIVE_BOUNDED_TOOL_EVIDENCE_NOTE : NATIVE_TOOL_EVIDENCE_NOTE}\n\n${buildRequestContext(state, window, { priorFeedback: "latest" })}`,

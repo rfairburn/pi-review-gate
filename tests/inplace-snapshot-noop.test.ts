@@ -271,13 +271,13 @@ test("snapshot pass followed by REPORT-only churn settles the reviewed pass with
 });
 
 for (const mode of ["snapshot", "tool"] as const) for (const scenario of ["sibling", "process", "call-only", "candidate-call-only", "completed-noop", "failed-local", "checkpoint", "restored", "unchanged", "already-reviewed", "read-only", "missing", "unsupported", "incomplete"] as const) {
-  // #754: a positive write (a known write even when it fails, is incomplete,
-  // or leaves content unchanged) re-reviews in both modes; a real new delta
-  // from a tool-active turn (unknown command or tool) re-reviews only under
-  // the snapshot method; idle drift, reads and missing capture stay quiet.
-  const positiveWrite = ["candidate-call-only", "failed-local", "already-reviewed", "incomplete"].includes(scenario);
-  const toolActiveDelta = mode === "snapshot" && ["call-only", "completed-noop", "unsupported"].includes(scenario);
-  test(`InPlace ${mode} same-pass ${scenario} ${positiveWrite || toolActiveDelta ? "re-reviews exactly once" : "retains the actual pass without reviewing unattributed drift"}`, async (t) => {
+  // #316 under #754, same passing-review response: a recognized write whose
+  // outcome is indeterminate (an unmatched call, an unobservable target)
+  // re-reviews in both modes. A proven identical rewrite or failed no-op stays
+  // quiet, and no delta alone arms here: unknown commands or tools, reads,
+  // idle sibling/process drift and missing capture never qualify.
+  const positiveWrite = ["candidate-call-only", "incomplete"].includes(scenario);
+  test(`InPlace ${mode} same-pass ${scenario} ${positiveWrite ? "re-reviews exactly once" : "retains the actual pass without reviewing unattributed drift"}`, async (t) => {
     const f = await fixture(t, mode);
     f.setAction(async (request, turn) => {
       if (turn === 1) {
@@ -311,7 +311,7 @@ for (const mode of ["snapshot", "tool"] as const) for (const scenario of ["sibli
     });
     const result = await runInplaceLifecycle(f.input);
     assert.equal(result.status, "reviewed", result.error);
-    if (positiveWrite || toolActiveDelta) {
+    if (positiveWrite) {
       assert.equal(f.turns, 3, "one follow-up pass response, no confirmation loop");
       assert.equal((await f.prompts()).length, 2, "actual reviewer invocation count");
       assert.deepEqual(result.reviewCycles.map((cycle) => [cycle.cycle, cycle.verdict]), [[1, "pass"], [2, "pass"]]);
@@ -368,7 +368,7 @@ for (const mode of ["snapshot", "tool"] as const) for (const scenario of ["sibli
 }
 
 for (const mode of ["snapshot", "tool"] as const) {
-  test(`#754 InPlace ${mode} a known unchanged write re-reviews once, including a later sibling edit in its window`, async (t) => {
+  test(`#316 InPlace ${mode} same-pass proven identical rewrite stays quiet, including a later sibling edit in its window`, async (t) => {
     const f = await fixture(t, mode);
     f.setAction(async (request, turn) => {
       if (turn === 1) await f.observedWrite(request, "reviewed SCRIPT\n");
@@ -380,11 +380,35 @@ for (const mode of ["snapshot", "tool"] as const) {
     });
     const result = await runInplaceLifecycle(f.input);
     assert.equal(result.status, "reviewed", result.error);
-    assert.deepEqual(result.reviewCycles.map((cycle) => [cycle.cycle, cycle.verdict]), [[1, "pass"], [2, "pass"]]);
-    assert.equal((await f.prompts()).length, 2, "a known write qualifies even when it leaves content unchanged");
-    assert.equal(f.turns, 3, "one follow-up pass response, no confirmation loop");
+    assert.deepEqual(result.reviewCycles.map((cycle) => [cycle.cycle, cycle.verdict]), [[1, "pass"]]);
+    assert.equal((await f.prompts()).length, 1, "a write proven to leave its target unchanged does not rearm the same-pass gate");
+    assert.equal(f.turns, 2, "exactly one pass response");
     assert.doesNotMatch((await f.prompts())[0]!, /late sibling SCRIPT/);
-    assert.equal(result.passResponseActivity, "no_tool_calls");
+    // The later sibling drift is disclosed, never approved by the earlier pass.
+    assert.equal(result.passResponseActivity, undefined);
+    assert.match(result.summary, /Later unattributed changes are NOT approved/);
+    if (mode === "snapshot") assert.match(result.summary, /NOT reviewed: modified SCRIPT/);
+  });
+
+  test(`#316 InPlace ${mode} acknowledged steering ends the same-pass window: an identical rewrite then re-reviews`, async (t) => {
+    const f = await fixture(t, mode);
+    let live: ExecutorLiveControl | undefined;
+    f.input.onLiveControl = (control) => { live = control; };
+    f.setAction(async (request, turn) => {
+      if (turn === 1) await f.observedWrite(request, "reviewed SCRIPT\n");
+      if (turn === 2) {
+        request.onLiveControl?.({ adapter: "pi-model", generation: 1, capabilities: { steer: true, interrupt: false },
+          steer: async () => ({ status: "acknowledged", message: "controlled transport acknowledgement" }),
+          interrupt: async () => ({ status: "blocked", message: "unsupported" }) });
+        assert.equal((await live!.steer("Rewrite SCRIPT under newer instructions", "new-instruction")).status, "acknowledged");
+        await f.observedWrite(request, "reviewed SCRIPT\n");
+        request.onLiveControl?.(undefined);
+      }
+    });
+    const result = await runInplaceLifecycle(f.input);
+    assert.equal(result.status, "reviewed", result.error);
+    assert.equal(result.reviewCycles.length, 2, "new work keeps the ordinary gate: a known write qualifies whatever its content effect");
+    assert.equal((await f.prompts()).length, 2);
   });
 
   for (const status of ["acknowledged", "blocked"] as const) {
@@ -496,25 +520,82 @@ for (const mode of ["snapshot", "tool"] as const) {
     });
   }
 
-  test(`#754 InPlace ${mode} same-pass known mutation with no content effect still re-reviews exactly once`, async (t) => {
+  test(`#316 InPlace ${mode} same-pass recognized mutation with no content effect stays quiet`, async (t) => {
     const f = await fixture(t, mode);
     f.setAction(async (request, turn) => {
       if (turn === 1) await f.observedWrite(request, "first reviewed SCRIPT\n");
       if (turn === 2) {
-        // A positively recognized mutation qualifies even when its completed
-        // operation leaves the content unchanged.
+        // The completed operation's paired boundaries prove its target unchanged.
         await request.onToolObservation?.({ stage: "start", toolName: "bash", toolInput: { command: "touch SCRIPT" } });
         await request.onToolObservation?.({ stage: "end", toolName: "bash", toolInput: { command: "touch SCRIPT" }, result: "completed", isError: false });
       }
     });
     const result = await runInplaceLifecycle(f.input);
     assert.equal(result.status, "reviewed", result.error);
-    assert.equal(result.reviewCycles.length, 2);
-    assert.equal(f.turns, 3, "no post-pass review spam after the second pass");
-    assert.equal((await f.prompts()).length, 2);
+    assert.equal(result.reviewCycles.length, 1);
+    assert.equal(f.turns, 2, "exactly one pass response");
+    assert.equal((await f.prompts()).length, 1);
   });
 
-  test(`#754 InPlace ${mode} same-pass partially applied ApplyPatch error and a failed known write both re-review`, async (t) => {
+  for (const command of ["touch SCRIPT; sed -i 's/a/b/' OTHER", `rm ${Array.from({ length: 26 }, (_, i) => `f${i}`).join(" ")}`]) {
+  test(`#316 InPlace ${mode} same-pass unchanged targets cannot hide an unobserved operation: ${command}`, async (t) => {
+    const f = await fixture(t, mode);
+    f.setAction(async (request, turn) => {
+      if (turn === 1) await f.observedWrite(request, "first reviewed SCRIPT\n");
+      if (turn !== 2) return;
+      const toolInput = { command };
+      await request.onToolObservation?.({ stage: "start", toolName: "bash", toolInput });
+      await request.onToolObservation?.({ stage: "end", toolName: "bash", toolInput, result: "completed" });
+    });
+    const result = await runInplaceLifecycle(f.input);
+    assert.equal(result.reviewCycles.length, 2, "an operation still has an indeterminate outcome");
+  });
+  }
+
+  for (const scenario of ["call-only", "paired-no-target"] as const) {
+    test(`#316 InPlace ${mode} same-pass path-free ${scenario} write has an unknown outcome and re-reviews once`, async (t) => {
+      const f = await fixture(t, mode);
+      f.setAction(async (request, turn) => {
+        if (turn === 1) await f.observedWrite(request, "first reviewed SCRIPT\n");
+        if (turn === 2) {
+          // A clearly recognized write call without any target identity.
+          await request.onToolObservation?.({ stage: "start", toolName: "write", observationId: "path-free" });
+          if (scenario === "paired-no-target") {
+            await request.onToolObservation?.({ stage: "end", toolName: "write", observationId: "path-free", result: "completed", isError: false });
+          }
+        }
+      });
+      const result = await runInplaceLifecycle(f.input);
+      assert.equal(result.status, "reviewed", result.error);
+      assert.equal(result.reviewCycles.length, 2, "an indeterminate recognized write stays eligible");
+      assert.equal(f.turns, 3, "one follow-up pass response, no confirmation loop");
+      assert.equal((await f.prompts()).length, 2);
+    });
+  }
+
+  test(`#316 InPlace ${mode} same-pass unknown command that produced a new file does not arm on its delta alone`, async (t) => {
+    const f = await fixture(t, mode);
+    const command = "fixture-unknown --flag";
+    f.setAction(async (request, turn) => {
+      if (turn === 1) await f.observedWrite(request, "first reviewed SCRIPT\n");
+      if (turn === 2) {
+        await request.onToolObservation?.({ stage: "start", toolName: "bash", toolInput: { command } });
+        await writeFile(join(f.workspaceRoot, "PRODUCED"), "produced by an unknown command\n");
+        await request.onToolObservation?.({ stage: "end", toolName: "bash", toolInput: { command }, result: "ok", isError: false });
+      }
+    });
+    const result = await runInplaceLifecycle(f.input);
+    assert.equal(result.status, "reviewed", result.error);
+    assert.equal(result.reviewCycles.length, 1, "no delta-only arming inside the same-pass response");
+    assert.equal(f.turns, 2);
+    assert.equal((await f.prompts()).length, 1);
+    if (mode === "snapshot") {
+      assert.match(result.summary, /Later unattributed changes are NOT approved/);
+      assert.match(result.summary, /NOT reviewed: added PRODUCED/);
+    } else assert.match(result.summary, /Workspace changes are not captured/);
+  });
+
+  test(`#316 InPlace ${mode} same-pass partially applied ApplyPatch error re-reviews; a failed no-op write stays quiet`, async (t) => {
     const partial = await fixture(t, mode);
     const toolInput = { patch: "*** Begin Patch\n*** Update File: SCRIPT\n@@\n-first reviewed SCRIPT\n+partially applied SCRIPT\n*** Add File: LATER\n+never attempted\n*** End Patch" };
     partial.setAction(async (request, turn) => {
@@ -544,12 +625,14 @@ for (const mode of ["snapshot", "tool"] as const) {
     });
     const failedResult = await runInplaceLifecycle(failed.input);
     assert.equal(failedResult.status, "reviewed", failedResult.error);
-    assert.equal(failedResult.reviewCycles.length, 2, "a known write tool qualifies by itself; its error is not a discard");
-    assert.equal((await failed.prompts()).length, 2);
+    assert.equal(failedResult.reviewCycles.length, 1, "a failed write that left its target absent is a proven no-op");
+    assert.equal(failed.turns, 2);
+    assert.equal((await failed.prompts()).length, 1);
   });
 
   for (const scenario of ["sibling-noop", "sibling-restore"] as const) {
-    test(`#754 InPlace ${mode} same-pass ${scenario} known write re-reviews whatever its content effect`, async (t) => {
+    const rereview = scenario === "sibling-restore";
+    test(`#316 InPlace ${mode} same-pass ${scenario} known write ${rereview ? "re-reviews its actual change" : "stays quiet over sibling drift"}`, async (t) => {
       const f = await fixture(t, mode);
       const drift = "sibling drift SCRIPT\n";
       f.setAction(async (request, turn) => {
@@ -563,10 +646,13 @@ for (const mode of ["snapshot", "tool"] as const) {
       });
       const result = await runInplaceLifecycle(f.input);
       assert.equal(result.status, "reviewed", result.error);
-      assert.equal(result.reviewCycles.length, 2);
-      assert.equal((await f.prompts()).length, 2, "actual reviewer invocation count");
-      assert.equal(f.turns, 3);
-      assert.ok((await f.prompts())[1]!.includes(scenario === "sibling-noop" ? "sibling drift SCRIPT" : "first reviewed SCRIPT"));
+      // sibling-noop: the drift preceded the call, so the write itself left its
+      // target unchanged and the drift alone never qualifies.
+      assert.equal(result.reviewCycles.length, rereview ? 2 : 1);
+      assert.equal((await f.prompts()).length, rereview ? 2 : 1, "actual reviewer invocation count");
+      assert.equal(f.turns, rereview ? 3 : 2);
+      if (rereview) assert.ok((await f.prompts())[1]!.includes("first reviewed SCRIPT"));
+      else assert.match(result.summary, /Later unattributed changes are NOT approved/);
     });
   }
 
@@ -630,17 +716,27 @@ for (const mode of ["snapshot", "tool"] as const) {
 }
 
 for (const mode of ["snapshot", "tool"] as const) {
-  test(`#754 InPlace ${mode} known writes qualify without boundary pairing or content effect`, async (t) => {
-    for (const scenario of ["end-only-failed", "unpaired-identities", "reordered-unchanged"] as const) {
+  test(`#316 InPlace ${mode} same-pass writes rearm unless every known paired target is proven unchanged`, async (t) => {
+    for (const scenario of ["end-only-failed", "unpaired-identities", "reordered-unchanged", "outside-identical"] as const) {
+      // Only a complete pairing that proves every in-root target unchanged
+      // stays quiet; an outside-root target qualifies whatever its content.
+      const rereview = scenario !== "reordered-unchanged";
       const f = await fixture(t, mode);
       const other = join(f.workspaceRoot, "OTHER");
+      const outside = resolve(f.workspaceRoot, "../outside-identical.txt");
       f.setAction(async (request, turn) => {
         if (turn === 1) await f.observedWrite(request, "first reviewed SCRIPT\n");
         if (turn === 2) {
           if (scenario === "end-only-failed") {
             const toolInput = { path: join(f.workspaceRoot, "MISSING") };
-            // Delivery lost the call stage; the result edge alone qualifies.
+            // Delivery lost the call stage: no prestate, so the outcome is unknown.
             await request.onToolObservation?.({ stage: "end", toolName: "write", toolInput, result: "failed before mutation", isError: true });
+          } else if (scenario === "outside-identical") {
+            await writeFile(outside, "same outside body\n");
+            const toolInput = { path: outside, content: "same outside body\n" };
+            await request.onToolObservation?.({ stage: "start", toolName: "write", toolInput });
+            await writeFile(outside, "same outside body\n");
+            await request.onToolObservation?.({ stage: "end", toolName: "write", toolInput, result: "written", isError: false });
           } else {
             const files = [join(f.workspaceRoot, "SCRIPT"), other];
             await writeFile(other, "other body\n");
@@ -651,9 +747,10 @@ for (const mode of ["snapshot", "tool"] as const) {
       });
       const result = await runInplaceLifecycle(f.input);
       assert.equal(result.status, "reviewed", `${scenario}: ${result.error}`);
-      assert.equal(result.reviewCycles.length, 2, `${scenario}: the shared positive write decision applies on either edge`);
-      assert.equal(f.turns, 3, `${scenario}: no post-pass review spam`);
-      assert.equal((await f.prompts()).length, 2, `${scenario}: exact reviewer invocations`);
+      assert.equal(result.reviewCycles.length, rereview ? 2 : 1, `${scenario}: paired boundary outcome`);
+      assert.equal(f.turns, rereview ? 3 : 2, `${scenario}: no post-pass review spam`);
+      assert.equal((await f.prompts()).length, rereview ? 2 : 1, `${scenario}: exact reviewer invocations`);
+      if (scenario === "outside-identical") assert.ok((await f.prompts())[1]!.includes("outside-identical.txt"));
     }
   });
 }

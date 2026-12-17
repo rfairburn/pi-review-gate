@@ -1,7 +1,10 @@
 import { DEFAULT_EXECUTION_RETRY_POLICY, executorAgentFingerprint, type ReviewGateConfig } from "../../config";
-import { recordObservedToolEventEvidence, type EvidenceEvent, type EvidenceState } from "../../evidence";
+import { compareFileSnapshots, createPathSnapshot, withoutSnapshotContent, type FileSnapshot, type SnapshotOptions } from "../../capture";
+import { recordObservedToolEventEvidence, isObservablePathAddress, type EvidenceEvent, type EvidenceState } from "../../evidence";
+import { expandHomePath } from "../../apply-patch/paths";
+import { resolve } from "node:path";
 import { isReviewableToolObservation } from "../../review-evidence";
-import type { ExecutorAdapter, ExecutorLiveControl, ExecutorSession, ExecutorTurn, SubtaskDispatchRecord, SubtaskProgressUpdate } from "../types";
+import type { ExecutorAdapter, ExecutorLiveControl, ExecutorSession, ExecutorToolObservation, ExecutorTurn, SubtaskDispatchRecord, SubtaskProgressUpdate } from "../types";
 import type { WaveWorkerTask } from "../wave-worker";
 import type { ExecutorPoolAssignment } from "../executor-pool";
 import {
@@ -47,6 +50,29 @@ interface InPlaceChildProcessSettlement {
 export interface InPlaceObservationActivity {
   event: EvidenceEvent;
   paths: string[];
+  /** Same-pass tracking only (#316 under #754): present only when every known
+   * target of the operation was captured completely at both of its boundaries
+   * and none changed (a proven identical rewrite or a failed no-op). Any
+   * unknown outcome — no usable target, an unmatched or unpaired boundary, an
+   * unobservable spelling, or incomplete capture — leaves it absent. */
+  verifiedUnchanged?: true;
+}
+
+/** Whether one operation's boundaries prove every known target unchanged.
+ * Each identity named at either boundary must have a complete capture at both;
+ * any missing, unreadable, unpaired, or changed identity is not proof. */
+function boundaryUnchanged(
+  pre: Map<string, FileSnapshot | undefined>, post: Map<string, FileSnapshot | undefined>,
+): boolean {
+  const identities = new Set([...pre.keys(), ...post.keys()]);
+  if (identities.size === 0) return false;
+  for (const identity of identities) {
+    const before = pre.get(identity);
+    const after = post.get(identity);
+    if (!before || !after || (before.exists && before.sha256 === null) || (after.exists && after.sha256 === null)) return false;
+    if (compareFileSnapshots(before, after)) return false;
+  }
+  return true;
 }
 
 /** Local failure classifier for in-place turns: same taxonomy, no checkpoint stage. */
@@ -209,10 +235,18 @@ export async function runInplaceTurnLoop(input: {
   onUpdate?: (update: SubtaskProgressUpdate) => void;
   onLiveControl?: (control: ExecutorLiveControl | undefined) => void;
   /** Called for each observation (call or result edge) the shared positive
-   * write decision counts as reviewable work (#754). */
+   * write decision counts as reviewable work (#754). Under
+   * `trackObservationEffects` it is called once per positive write operation
+   * after the attempt settles, with its boundary outcome. */
   onQualifyingObservation?: (observation: InPlaceObservationActivity) => void;
   /** Called once per tool observation of either stage, with its shared reviewable classification (#759). */
   onToolObservation?: (observation: { reviewable: boolean }) => void;
+  /** Same-pass confirmation only (#316 under #754): pair each operation's
+   * call and result boundaries by normalized target identity so the caller can
+   * keep a proven identical rewrite or failed no-op quiet. The shared positive
+   * write decision still selects every candidate; other windows keep the
+   * per-observation rule unchanged. */
+  trackObservationEffects?: boolean;
 }): Promise<RecoveredInPlaceRun> {
   const retryPolicy = input.config.execution?.retryPolicy ?? DEFAULT_EXECUTION_RETRY_POLICY;
   const incidents: ExecutionIncident[] = [];
@@ -258,6 +292,70 @@ export async function runInplaceTurnLoop(input: {
 
       let turn: ExecutorTurn | undefined;
       let thrown: unknown;
+      // Per-attempt transient boundary evidence for the same-pass response,
+      // derived from the existing bounded path snapshots, never persisted and
+      // never a second event or review ledger. Only the shared positive write
+      // decision selects candidates; this evidence can only quiet a write whose
+      // every known target is proven unchanged, never arm a non-write.
+      const tracking = input.trackObservationEffects === true;
+      type BoundaryCapture = Map<string, Promise<FileSnapshot | undefined>>;
+      interface PendingStart { event: EvidenceEvent; paths: string[]; reviewable: boolean; pre: BoundaryCapture }
+      const observationStarts = new Map<string, PendingStart[]>();
+      const pendingObservationEffects: Array<{
+        event: EvidenceEvent;
+        paths: string[];
+        pre?: BoundaryCapture;
+        post?: BoundaryCapture;
+      }> = [];
+      const snapshotOptions: SnapshotOptions = {
+        maxFileBytes: input.config.maxFileBytes,
+        maxSnapshotBytes: input.config.maxSnapshotBytes,
+        ...(input.signal ? { signal: input.signal } : {}),
+      };
+      const boundaryIdentity = (path: string) => resolve(input.workspaceRoot, expandHomePath(path));
+      const boundarySnapshot = (identity: string) => createPathSnapshot(input.workspaceRoot, identity, snapshotOptions)
+        .then(withoutSnapshotContent).catch(() => undefined);
+      // Boundary snapshots are keyed by normalized absolute identity, never by
+      // array position: the same candidates may be listed in a different order
+      // at each stage, and different files must never be compared as one pair.
+      const boundaryObservations = (identities: Iterable<string>): BoundaryCapture => {
+        const snapshots: BoundaryCapture = new Map();
+        for (const identity of identities) {
+          if (!snapshots.has(identity)) snapshots.set(identity, boundarySnapshot(identity));
+        }
+        return snapshots;
+      };
+      const observableIdentities = (paths: string[]) => paths.filter(isObservablePathAddress).map(boundaryIdentity);
+      const observationKey = (event: ExecutorToolObservation) => event.observationId ?? event.toolName;
+      const settleBoundary = async (capture: BoundaryCapture | undefined) => capture
+        ? new Map(await Promise.all([...capture].map(async ([identity, snapshot]) => [identity, await snapshot] as const)))
+        : undefined;
+      const settleObservationEffects = async (): Promise<void> => {
+        // A positive write call whose result never arrived has an unknown
+        // outcome and stays eligible; it is never proven unchanged.
+        for (const starts of observationStarts.values()) {
+          for (const start of starts) {
+            if (start.reviewable) pendingObservationEffects.push({ event: start.event, paths: start.paths, pre: start.pre });
+          }
+        }
+        observationStarts.clear();
+        while (pendingObservationEffects.length > 0) {
+          const batch = pendingObservationEffects.splice(0);
+          for (const pending of batch) {
+            const pre = await settleBoundary(pending.pre);
+            const post = await settleBoundary(pending.post);
+            // Every named spelling must be observable: a redacted, truncated,
+            // or path-free write has an unknown target set.
+            const verifiedUnchanged = pre !== undefined && post !== undefined && pending.paths.length > 0
+              && pending.paths.every(isObservablePathAddress) && boundaryUnchanged(pre, post);
+            input.onQualifyingObservation?.({
+              event: pending.event,
+              paths: pending.paths,
+              ...(verifiedUnchanged ? { verifiedUnchanged: true as const } : {}),
+            });
+          }
+        }
+      };
       const warning = input.evidence.reviewEvidenceNotes?.filter((note) => note.startsWith("WARNING: InPlace")).at(-1);
       if (warning && !prompt.includes(warning)) prompt = `${warning}\n\n${prompt}`;
       // Cancellation that arrived while earlier awaited steps ran (for example
@@ -313,7 +411,7 @@ export async function runInplaceTurnLoop(input: {
           }),
           onLiveControl: input.onLiveControl,
           onToolObservation: (event) => {
-            const { event: observation, observedPaths } = recordObservedToolEventEvidence({
+            const { event: observation, observedPaths, incompleteTargets } = recordObservedToolEventEvidence({
               state: input.evidence,
               cwd: input.workspaceRoot,
               selectedRoot: input.baseline.workspaceRoot,
@@ -336,7 +434,35 @@ export async function runInplaceTurnLoop(input: {
             // the lifecycle, never by this per-observation decision.
             const reviewable = isReviewableToolObservation(observation);
             input.onToolObservation?.({ reviewable });
-            if (reviewable) input.onQualifyingObservation?.({ event: observation, paths: observedPaths });
+            if (!tracking) {
+              if (reviewable) input.onQualifyingObservation?.({ event: observation, paths: observedPaths });
+              return;
+            }
+            // Same-pass tracking: one decision per operation, after its result
+            // boundary (or at settlement when the result never arrives).
+            const key = observationKey(event);
+            if (event.stage === "start") {
+              const pre = boundaryObservations(incompleteTargets ? [] : observableIdentities(observedPaths));
+              const starts = observationStarts.get(key) ?? [];
+              starts.push({ event: observation, paths: observedPaths, reviewable, pre });
+              observationStarts.set(key, starts);
+              // Returning the pending capture lets a caller that owns the
+              // operation (or a test fixture) align its mutation with the
+              // observation, while ordinary adapters keep their existing flow.
+              return Promise.all(pre.values()).then(() => undefined);
+            }
+            const starts = observationStarts.get(key);
+            const start = starts?.shift();
+            if (starts && starts.length === 0) observationStarts.delete(key);
+            if (!reviewable && !start?.reviewable) return;
+            const paths = [...new Set([...(start?.paths ?? []), ...observedPaths])];
+            // The result capture covers every known target from both edges, so
+            // a target named only at the call is still verified afterwards; a
+            // target named only at the result has no prestate and stays unknown.
+            const post = boundaryObservations(incompleteTargets ? [] : [...(start?.pre.keys() ?? []), ...observableIdentities(observedPaths)]);
+            pendingObservationEffects.push({ event: reviewable ? observation : start!.event, paths,
+              ...(start ? { pre: start.pre } : {}), post });
+            return Promise.all(post.values()).then(() => undefined);
           },
           // #93: the authoritative dispatch capture fires at the transport
           // delivery boundary. In-place dispatches name the in-place workspace
@@ -405,6 +531,7 @@ export async function runInplaceTurnLoop(input: {
       } catch (error) {
         thrown = error;
       } finally {
+        await settleObservationEffects();
         input.onLiveControl?.(undefined);
       }
 

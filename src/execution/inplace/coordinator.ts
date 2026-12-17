@@ -153,7 +153,12 @@ async function recoverInPlaceContinuationContext(input: {
  * write), or under the snapshot method a real new workspace delta produced in
  * a tool-active turn, whatever the calls were. Reads, unknown commands, unknown
  * tools and truncated or incomplete evidence never qualify by themselves, and
- * the Tools only method stays quiet without a positive write. Workspace changes
+ * the Tools only method stays quiet without a positive write. The same
+ * passing-review response is narrower still (#316): only a positive write that
+ * reached an observed outside-root target, or whose paired call/result
+ * boundaries do not prove every known target unchanged (an actual change or an
+ * indeterminate outcome), qualifies; a proven identical rewrite or failed no-op
+ * stays quiet, and no delta alone arms there. Workspace changes
  * from idle turns then settle without a new review: unreviewed before any
  * review, unresolved findings after needs_changes, and the earlier pass (with
  * the later delta disclosed as not reviewed) after a pass. Unobserved turns keep the existing
@@ -1116,7 +1121,12 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
         : undefined;
       // #754: qualifying means a positive write observation or, under the
       // snapshot method, a new workspace delta produced in a tool-active turn.
-      const driftRule = method === "snapshot"
+      // #316: within the same passing-review response only a recognized write
+      // that is not proven to leave its targets unchanged (or that reached an
+      // observed outside-root target) qualifies; no delta alone arms there.
+      const driftRule = passResponseFinal
+        ? "workspace changes and tool calls without a positive write observation, and positive writes proven to leave every target unchanged, do not arm"
+        : method === "snapshot"
         ? "workspace changes from turns without tool activity, and tool calls that left no new workspace delta, do not arm"
         : "filesystem changes or tool calls without a positive write observation do not arm";
       const trigger = passResponseFinal
@@ -1612,6 +1622,10 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       startingTurn: lastExecutorTurn + 1,
       feedback: passFeedback,
       priorSession: currentResult.session,
+      // #316 under #754: positive writes in this same passing-review response
+      // are judged by their paired boundary outcome while it stays current;
+      // acknowledged steering ends the window and restores the ordinary gate.
+      passResponse: { isCurrent: () => passResponseFinal },
     });
     lastExecutorTurn = confirmed.lastExecutorTurn ?? lastExecutorTurn + 1;
     if (confirmed.status === "cancelled" || signal?.aborted) {
@@ -1659,14 +1673,17 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       toolObservations: confirmed.toolObservations,
       reviewableToolObservations: confirmed.reviewableToolObservations,
     };
-    // #754: the same-pass response qualifies through the shared positive write
-    // decision (a known write, even with unchanged content, or an observed
-    // outside-root write) or, under the snapshot method, a real new delta
-    // produced while the turn was tool-active. Reads, unknown commands and
-    // truncation alone never reopen review; idle drift stays disclosure only,
-    // and missing hooks cannot reopen snapshot review.
+    // #316 under #754: the same-pass response qualifies only through a
+    // recognized positive write that reached an observed outside-root target or
+    // whose outcome is not proven unchanged (an actual change or an
+    // indeterminate outcome). A proven identical rewrite or failed no-op stays
+    // quiet, and no delta-only arming applies while the response is current:
+    // reads, unknown commands, missing evidence and sibling or process drift
+    // never reopen review, idle drift stays disclosure only, and missing hooks
+    // cannot reopen snapshot review. Acknowledged steering made the turn new
+    // work, so it keeps the ordinary snapshot delta rule.
     const confirmAttribution = passedMethod === "snapshot" ? await baselineFor() : toolAttribution();
-    if (passedMethod === "snapshot") await noteSnapshotTurnDelta(confirmDeltaBefore, confirmAttribution);
+    if (passedMethod === "snapshot" && !passResponseFinal) await noteSnapshotTurnDelta(confirmDeltaBefore, confirmAttribution);
     else toolActiveSinceAttribution = false;
     // The workspace changed after the pass: the old pass does not cover the
     // new delta. The loop's qualifying-activity gate decides whether it is

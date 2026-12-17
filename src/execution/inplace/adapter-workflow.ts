@@ -1,4 +1,5 @@
 import { join, resolve } from "node:path";
+import { isOutsideObservedPath, shouldRearmAfterPass } from "../../review-evidence";
 import { DEFAULT_EXECUTION_RETRY_POLICY, type ReviewGateConfig } from "../../config";
 import { captureObservedToolPathAfterStates, recordToolEventObservability, type EvidenceState } from "../../evidence";
 import { createExecutorAdapter } from "../adapters/factory";
@@ -59,6 +60,9 @@ export async function runInplaceTurnWorker(input: InPlaceRunInput & {
   priorSession?: ExecutorSession;
   evidence: EvidenceState;
   baseline: InPlaceBasis;
+  /** Only this run's same passing-review response uses paired boundary
+   * outcomes for positive writes; every other window keeps the ordinary gate. */
+  passResponse?: { isCurrent?: () => boolean };
 }): Promise<InPlaceWorkerResult> {
   const { taskId, task, config } = input;
   normalizeExecutorToolCatalog(task);
@@ -221,13 +225,25 @@ export async function runInplaceTurnWorker(input: InPlaceRunInput & {
           toolObservations += 1;
           if (reviewable) reviewableToolObservations += 1;
         },
+        trackObservationEffects: Boolean(input.passResponse),
         // #754: the shared positive write decision is the only per-observation
-        // qualifier, identical in every window and on both edges. A known
-        // write qualifies even with unchanged content (including in-root during
-        // the same-pass response); reads, unknown commands, unknown tools and
-        // incomplete or truncated observations never qualify by themselves.
-        onQualifyingObservation: () => {
-          qualifyingObservations += 1;
+        // qualifier, identical on both edges. Reads, unknown commands, unknown
+        // tools and incomplete or truncated observations never qualify by
+        // themselves. Outside the same-pass response a known write qualifies
+        // even with unchanged content.
+        onQualifyingObservation: ({ paths, verifiedUnchanged }) => {
+          if (!input.passResponse || input.passResponse.isCurrent?.() === false) {
+            qualifyingObservations += 1;
+            return;
+          }
+          // #316 under #754, same passing-review response only: a recognized
+          // write rearms when it reached an observed outside-root target or
+          // when its outcome is not proven unchanged (an actual change or an
+          // indeterminate outcome). A proven identical rewrite or failed no-op
+          // stays quiet. Redacted/truncated display spellings are never
+          // resolved, only the recorder's usable identities.
+          const outside = paths.some((path) => isOutsideObservedPath(path, input.workspaceRoot));
+          if (shouldRearmAfterPass(true, outside, verifiedUnchanged === true)) qualifyingObservations += 1;
         },
       });
     } finally {

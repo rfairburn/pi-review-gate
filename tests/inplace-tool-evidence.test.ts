@@ -236,9 +236,10 @@ test("read-only confirmation calls that first cross the retention limit after a 
   for (const toolOnly of [true, false]) {
     for (const activity of ["reads", "reads+drift", "reads+write"] as const) {
       const label = `${toolOnly ? "tool" : "snapshot"} ${activity}`;
-      // #754: truncation and reads never rearm; a positive write does in both
-      // modes; a real delta from the same tool-active turn does under snapshot.
-      const rereview = activity === "reads+write" || (activity === "reads+drift" && !toolOnly);
+      // #754: truncation and reads never rearm; a positive write that changes
+      // its target does in both modes. #316: inside the same passing-review
+      // response a delta alone (here sibling drift) never arms, in either mode.
+      const rereview = activity === "reads+write";
       const f = await fixture(t, { toolOnly });
       f.setAction(async (request, n) => {
         if (n === 1) await f.edit(request, scriptContent);
@@ -476,6 +477,21 @@ test("structured correction without qualifying activity keeps findings unresolve
   assert.equal((await f.captured()).length, 1);
   assert.match(result.summary, /findings of review cycle 1 remain unresolved/);
   assert.equal(f.requests.length, 2, "the correction request still reached the executor");
+});
+
+test("#316 a correction keeps the ordinary gate for an identical rewrite; the same rewrite in the pass response stays quiet", async (t) => {
+  for (const toolOnly of [true, false]) {
+    const label = toolOnly ? "tool" : "snapshot";
+    const f = await fixture(t, { toolOnly, verdicts: ["needs_changes", "pass"] });
+    // Every turn rewrites SCRIPT with identical content: the correction turn is
+    // not the same-pass window, so its known write still re-reviews.
+    f.setAction(async (request) => { await f.edit(request, scriptContent); });
+    const result = await runInplaceLifecycle(f.input);
+    assert.equal(result.status, "reviewed", `${label}: ${result.error}`);
+    assert.deepEqual(result.reviewCycles.map((cycle) => cycle.verdict), ["needs_changes", "pass"], label);
+    assert.equal((await f.captured()).length, 2, `${label}: exact reviewer invocations`);
+    assert.equal(f.requests.length, 3, `${label}: initial, correction, one pass response`);
+  }
 });
 
 test("run-as-binary keeps needs_changes corrections, then reports its final pass response as evidence without another review", async (t) => {

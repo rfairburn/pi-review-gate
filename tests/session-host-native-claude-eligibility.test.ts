@@ -530,6 +530,16 @@ const OPERATIONS = [
     tool: "Bash",
     operation: /printf .* > /,
   },
+  {
+    name: "git diff with an output file",
+    perform(row: Row, id: string, target: string): ToolCall {
+      execFileSync("git", ["diff", `--output=${target}`], { cwd: row.workspace });
+      assert.ok(fs.existsSync(target));
+      return bash(id, `git diff --output='${target.replaceAll("'", "'\\''")}'`, "");
+    },
+    tool: "Bash",
+    operation: /git diff --output=/,
+  },
 ] as const;
 
 /**
@@ -547,7 +557,7 @@ function assertOperationEvidence(payload: string, op: (typeof OPERATIONS)[number
 
 for (const mode of MODES) {
   for (const op of OPERATIONS) {
-    const slug = `${mode.toolsOnly ? "t" : "w"}-${op.name.startsWith("outside") ? "write" : "redir"}`;
+    const slug = `${mode.toolsOnly ? "t" : "w"}-${op.name.split(" ")[0]}`;
 
     test(`#754 ${mode.name}: an initial ${op.name} is reviewed with its operation and target; reads alone are not`, { timeout: 180_000 }, async () => {
       const row = await openRow(`${slug}-init`, { toolsOnly: mode.toolsOnly });

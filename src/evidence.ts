@@ -1167,6 +1167,21 @@ function extractShellCandidatePaths(command: string, powershell: boolean): { pat
     const tool = token.text;
     const args: ShellLiteralToken[] = [];
     for (let next = index + 1; next < tokens.length && !tokens[next]!.operator; next++) args.push(tokens[next]!);
+    // Git can write its diff directly without a shell redirect. A pathspec
+    // after `--` is data even when it looks like an output option.
+    if (tool === "git" && args[0]?.literal && ["diff", "log", "show"].includes(args[0].text)) {
+      for (let i = 1; i < args.length; i++) {
+        const option = args[i]!;
+        if (option.text === "--") break;
+        if (!option.literal) continue;
+        const target = option.text === "--output" ? args[++i]
+          : option.text.startsWith("--output=") ? { literal: true, text: option.text.slice(9) } : undefined;
+        if (target?.literal && target.text && !isNullSinkCandidatePath(target.text)) {
+          paths.push(target.text);
+          riskSignals.push("git_output");
+        }
+      }
+    }
     if (powershell && /^(?:Set-Content|Add-Content|Out-File)$/i.test(tool)) {
       const target = args[0]?.text.startsWith("-")
         ? (/^-(?:LiteralPath|Path|FilePath)$/i.test(args[0].text) ? args[1] : undefined)

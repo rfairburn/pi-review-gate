@@ -14,6 +14,19 @@ const marker = EVIDENCE_TEXT_TRUNCATION_MARKER;
 const omitted = marker.trimStart();
 const snapshotOptions = { maxFileBytes: 1024, maxSnapshotBytes: 1024 };
 
+test("Git output options retain outside targets but pathspecs do not", () => {
+  const path = String.raw`C:\Temp\outside A&B.txt`;
+  for (const toolName of ["PowerShell", "bash"]) {
+    for (const separator of ["=", " "]) {
+      const command = `git diff --no-index --output${separator}"${path}" one two`;
+      const { event } = projectObservedToolEvidence({ ...base, stage: "start", toolName, toolInput: { command } });
+      assert.deepEqual(event.candidatePaths, [path]);
+    }
+    const { event } = projectObservedToolEvidence({ ...base, stage: "start", toolName, toolInput: { command: "git diff -- --output=../outside" } });
+    assert.deepEqual(event.candidatePaths, []);
+  }
+});
+
 test("PowerShell outside writes retain decoded literal paths, reads do not", () => {
   const path = String.raw`C:\Temp\O'Brien & team.txt`;
   const quoted = `'${path.replaceAll("'", "''")}'`;

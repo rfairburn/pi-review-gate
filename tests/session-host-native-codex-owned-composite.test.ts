@@ -1682,8 +1682,8 @@ test("a launch that carries the owner-private review sink receives only its own 
       toolId: published.toolId,
       readOnly: published.readOnly,
     },
-    { sessionId: "thread-a", turnId: "turn-1", toolId: "cmd-1", readOnly: false },
-    "the observation carries exactly the binder's proven scope and the provider's item id",
+    { sessionId: "thread-a", turnId: "turn-1", toolId: "cmd-1", readOnly: true },
+    "the echo read carries exactly the binder's proven scope and the provider's item id",
   );
 
   relay.resolveReady();

@@ -7259,7 +7259,11 @@ test("a child-lane read requested while one is in flight is drained after it com
     const [first] = opens.of(childFile);
     assert.ok(first !== undefined, "the binding read the child lane");
     await first.closing;
-    await committed(opens.of(h.transcript));
+    // Drain the root lane to a settled open count instead of committing one
+    // snapshot of it: a root read's commit immediately runs the read queued
+    // behind it, and a read left in flight by that snapshot later commits,
+    // requests its own child drain, and doubles the drain this test counts.
+    await drainObservedReads(() => opens.of(h.transcript));
     assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 }, "A parks on its own shell");
 
     // The provider delivers into A's own transcript and records the root row. The
@@ -7267,8 +7271,14 @@ test("a child-lane read requested while one is in flight is drained after it com
     // flight: one read at a time, so it must be remembered, not run concurrently.
     await fs.appendFile(childFile, childDeliveryRow(), "utf8");
     await h.append(queueOperationRow("remove", { reason: "delivered_to_agent" }));
+    const rootsBeforeNotification = opens.of(h.transcript).length;
     readNow(received);
-    await committed(opens.of(h.transcript));
+    // Drain again so the notification's root read, and any read its commit
+    // re-arms, all commit while the first child read is still parked: nothing
+    // may be left in flight to request a second drain once that read commits.
+    await drainObservedReads(() => opens.of(h.transcript));
+    assert.ok(opens.of(h.transcript).length > rootsBeforeNotification,
+      "the delivered notification really woke a root read, and it committed");
     assert.equal(opens.of(childFile).length, 1, "no second read runs beside the first");
     assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 }, "nothing has read the delivery yet");
 

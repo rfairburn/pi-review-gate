@@ -931,6 +931,9 @@ async function runReviewSettled(
     settled.promoteBaseline?.();
   }
 
+  // A reported outside target is operation evidence, not an exact file
+  // delta. Do not point reviewers at an empty patch as proof of no effects.
+  const outsideWithoutPatch = outsideOperation && sideEffectChanges.length === 0;
   // When exactChange is present, use the exact Git commit patch as authoritative.
   const patchResult = settled.evidenceMethod === "snapshot" && input.exactChange !== undefined
     ? {
@@ -943,13 +946,21 @@ async function runReviewSettled(
       : {
           patch: unassessedWorkspacePatch ?? (isCorrectionValidation
             ? "(no net submitted workspace changes; validate the current workspace against the prior review feedback)"
-            : "(no submitted workspace changes detected; review captured side effects below)"),
+            : outsideWithoutPatch
+              ? "(no submitted workspace changes detected; see session evidence for the observed outside operation)"
+              : "(no submitted workspace changes detected; review captured side effects below)"),
           truncated: false,
           omitted: [],
         };
   const sideEffectPatchResult = sideEffectChanges.length > 0
     ? buildUnifiedPatch(sideEffectChanges, input.config.maxPatchBytes)
-    : { patch: "", truncated: false, omitted: [] };
+    : {
+        patch: outsideWithoutPatch
+          ? "(observed outside-workspace operation; no content delta was captured. See session evidence for the operation and target.)"
+          : "",
+        truncated: false,
+        omitted: [],
+      };
   const { reviewers, unavailableResults } = resolveExecutableReviewers(input.config);
   if (reviewers.length === 0 && unavailableResults.length === 0) {
     if (stageNative) commitNative();

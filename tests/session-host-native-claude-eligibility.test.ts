@@ -551,6 +551,8 @@ const OPERATIONS = [
  * and its target/effect path on that same call line.
  */
 function assertOperationEvidence(payload: string, op: (typeof OPERATIONS)[number], id: string, target: string, label: string): void {
+  assert.match(payload, /observed outside-workspace operation; no content delta was captured/);
+  assert.doesNotMatch(payload, /no captured side-effect changes detected|review captured side effects below/);
   const evidence = sessionEvidence(payload);
   const call = evidence.split("\n").find((line) => line.includes(`tool_call claude-cli/${op.tool} id=${id} `));
   assert.ok(call, `${label}: the reviewer sees the native ${op.tool} call ${id}`);

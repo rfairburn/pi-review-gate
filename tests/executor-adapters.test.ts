@@ -1810,7 +1810,7 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
       "if(c.method==='initialize')send({jsonrpc:'2.0',id:c.id,result:{userAgent:'codex-test/1.0'}});",
       "else if(c.method==='thread/start')send({jsonrpc:'2.0',id:c.id,result:{thread:{id:'thread-observe'}}});",
       `else if(c.method==='turn/start'){send({jsonrpc:'2.0',id:c.id,result:{turn:{id:'turn-observe'}}});const command={type:'commandExecution',id:'cmd-1',command:${JSON.stringify(`printf value > ${externalPath}`)},status:'completed',exit_code:0,aggregated_output:'ok'};send({jsonrpc:'2.0',method:'item/started',params:{item:command}});send({jsonrpc:'2.0',method:'item/completed',params:{item:command}});const change={type:'fileChange',id:'change-1',changes:[{path:${JSON.stringify(externalPath)},kind:'add'}]};send({jsonrpc:'2.0',method:'item/started',params:{item:change}});send({jsonrpc:'2.0',method:'item/completed',params:{item:change}});const mcp={type:'mcpToolCall',id:'mcp-1',tool:'write',arguments:{path:${JSON.stringify(externalPath)}}};send({jsonrpc:'2.0',method:'item/started',params:{item:mcp}});send({jsonrpc:'2.0',method:'item/completed',params:{item:{...mcp,result:'ok'}}});
-      for(const type of ['mcpToolCall','dynamicToolCall']) for(const method of ['item/started','item/completed']) {
+      for(const type of ['mcpToolCall','dynamicToolCall','webSearch']) for(const method of ['item/started','item/completed']) {
         send({jsonrpc:'2.0',method,params:{item:{type,id:type,tool:'read',arguments:{path:'fixture'},success:true}}});
       }
       send({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'agentMessage',text:'codex completed'}}});send({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-observe',turn:{id:'turn-observe',status:'completed'}}});}`,
@@ -1827,6 +1827,10 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
       onToolObservation: (event) => observations.push(event),
     });
     assert.equal(result.text, "codex completed");
+    assert.deepEqual(observations.filter(event => event.observationId === "webSearch"), [
+      { stage: "start", toolName: "web_search", observationId: "webSearch" },
+      { stage: "end", toolName: "web_search", observationId: "webSearch" },
+    ]);
     const untrusted = observations.filter(event => event.observationId?.endsWith("ToolCall"));
     assert.deepEqual(untrusted.map(event => [event.stage, "extensionTool" in event && event.extensionTool]),
       [["start", true], ["end", true], ["start", true], ["end", true]]);

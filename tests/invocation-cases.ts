@@ -2,6 +2,8 @@
 export const invocationCases = [
   ["gh pr checks 123", true],
   ["/bin/bash -lc 'gh pr checks 123'", true],
+  ["/bin/bash -lc pwd", true],
+  ["/bin/bash -lc pwd; touch outside", false],
   [`/bin/bash -lc "rg --glob '"'!.cache'"' -n 'one|two' src/{a,b}.ts | head -28; rg -n 'three|four' src/c.ts | head -18"`, true],
   [`/bin/bash -lc "rg 'a|b' README.md | head -3; git status --short"`, true],
   ["/bin/bash -lc 'git status' other", false],

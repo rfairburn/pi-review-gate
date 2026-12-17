@@ -85,6 +85,9 @@ export function literalShellScript(command: string): string | undefined {
   if (!prefix) return undefined;
   let script = "";
   let i = prefix[0].length;
+  // Codex leaves a single simple word unquoted (e.g. `-lc pwd`).
+  const bare = command.slice(i);
+  if (/^[A-Za-z0-9_./-]+$/.test(bare)) return bare;
   while (i < command.length) {
     const quote = command[i++];
     if (quote === "\\" && command[i] === "'") { script += command[i++]; continue; }

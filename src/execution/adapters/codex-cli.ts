@@ -786,6 +786,10 @@ function codexToolObservations(method: string, params: unknown): ExecutorToolObs
       ...(stage === "end" ? { result: item, isError: item.status === "failed" } : {}),
     }];
   }
+  if (type === "websearch") {
+    // Match the hosted item identity without retaining queries or results.
+    return [{ stage, toolName: "web_search", ...(typeof item.id === "string" ? { observationId: item.id } : {}) }];
+  }
   if (type === "dynamictoolcall") {
     // Keep the invocation uncertain without introducing a new payload
     // capture surface or interpreting an extension label as a built-in.

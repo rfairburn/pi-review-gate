@@ -202,8 +202,21 @@ For initial/new-window reviews and `needs_changes` corrections, automatic
 Primary review, and automatic review of InPlace workers whose adapter reports
 structured tool events, runs only when the existing eligibility rules hold
 **and** the agent made a new qualifying tool call since the preceding review.
-Calls the existing read-only classification already knows (`read`, `grep`,
-`find`, `ls`, `GitRead`, web fetch/search) do not qualify. Filesystem changes
+Pi, Claude Code and Codex use the same deterministic rules before reviewer
+selection. File reads, searches, log inspection and commands such as
+`gh pr checks 123`, `git status`, and `rg pattern src | head -20` do not
+qualify when the invocation establishes read-only behavior. Every component
+must qualify as read-only. A write, a redirect to a file, an unsupported
+option or an ambiguous command keeps the call eligible. No model judges
+the command, and this decision does not grant permission to run it.
+
+An observed outside-root mutation can warrant review without a workspace
+diff, both initially and after a pass. Reviewers see the bounded operation
+evidence, not a claim that the target is a submitted workspace change or
+that its exact contents were verified. Reading that same target does not
+qualify just because it is outside the workspace.
+
+Filesystem changes
 alone — runtime, background, generator, or other external writers, in any
 workspace whether or not it is an agent directory — neither start nor retrigger
 automatic review. The call is necessary, not sufficient: a turn without
@@ -279,9 +292,11 @@ the host's answer. Then:
   in that window.
 - On `Stop` the host first applies the
   [automatic review trigger](#automatic-review-trigger): the row must have made
-  a qualifying tool call since the preceding review. For Claude Code that is any
-  root tool outside the read-only set; for Codex it is any root tool item other
-  than a web search. The host checks the conversation's managed subtasks
+  a qualifying tool call since the preceding review. When the host can match a
+  root activity report to the same invocation, a Claude `Bash` label or Codex
+  command category does not override a read-only decision. Missing or
+  mismatched arguments do not establish a read-only command. The host checks
+  the conversation's managed subtasks
   alongside Claude Code's background tasks or Codex's background tasks and
   shells. While any are active, a notice explains the deferral. No reviewer
   runs, and the baseline and pending changes stay in the review window. If

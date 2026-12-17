@@ -581,19 +581,9 @@ export function redactSessionPeerToolInput(
 }
 
 /**
- * The Pi `tool_call` admission refusal for a NESTED (scripted, e.g. codemode)
- * call to either peer tool, or undefined. Peer messaging is reserved for the
- * top-level session's own calls. SessionSend stays root-only: every nested
- * call to it is refused whatever its authorization.
- *
- * #1044: a nested SessionPeers listing is admitted only on the caller's proof
- * that its own live preflight correlation recorded the scripted parent as this
- * session's OWN admitted, still-live codemode call (`ownCodemodeScript`).
- * Without that proof — another scripted parent, an unknown, untrusted, or
- * already-settled correlation, or the default when the caller cannot prove it
- * — the refusal stands and nothing is listed. An admitted nested listing then
- * runs under the same live authorization, client, scope, identity, and outcome
- * semantics as the direct call; this function grants nothing by itself.
+ * A scripted peer call must be a direct child of the top-level session's
+ * own admitted, still-live codemode call. Only the caller's live preflight
+ * correlation can prove that. Passing this check grants no permissions.
  */
 export function sessionPeerNestedCallRefusal(
   toolName: unknown,
@@ -601,6 +591,6 @@ export function sessionPeerNestedCallRefusal(
   ownCodemodeScript = false,
 ): string | undefined {
   if (!nested || (toolName !== SESSION_PEERS_TOOL_NAME && toolName !== SESSION_SEND_TOOL_NAME)) return undefined;
-  if (toolName === SESSION_PEERS_TOOL_NAME && ownCodemodeScript) return undefined;
-  return `review gate: ${toolName} may only be called directly by the top-level session, never from a nested or scripted tool call; nothing was ${toolName === SESSION_SEND_TOOL_NAME ? "sent" : "listed"}.`;
+  if (ownCodemodeScript) return undefined;
+  return `review gate: ${toolName} may only be called directly by the top-level session or from its own live codemode script; nothing was ${toolName === SESSION_SEND_TOOL_NAME ? "sent" : "listed"}.`;
 }

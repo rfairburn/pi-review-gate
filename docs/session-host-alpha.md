@@ -1448,8 +1448,6 @@ Read the [relay trust boundary](security-model.md#session-messaging) before enab
    return { outcome, count: peers.filter(peer => peer.available).length };
    ```
 
-   Call `SessionSend` directly, not through `codemode`.
-
    For local and paired peers, `model` is the current model ID when the
    owning host can verify it. Claude Code supplies `statusLine.model.id` for
    the current conversation visit. Codex supplies the selected thread's
@@ -1477,6 +1475,11 @@ Read the [relay trust boundary](security-model.md#session-messaging) before enab
      "message": "Please review the parser change and send your findings back here."
    }
    ```
+
+   An authorized top-level Pi session can also call `SessionSend` in the
+   same `codemode` script that listed the recipient. The script must run
+   under that session's own live, admitted `codemode` call. Each send uses
+   the same sender identity, checks and delivery result as a direct call.
 
 3. The recipient sees the attributed message in the conversation, with an
    authority warning and a reply address. To answer, call `SessionSend` with

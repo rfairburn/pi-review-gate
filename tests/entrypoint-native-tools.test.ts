@@ -411,15 +411,20 @@ test("SessionSpawn is reporter-capability-gated for top-level hosted children an
   }
 });
 
-test("#1020/#1044: hosted Pi refuses a nested SessionSend before its client, admits the top-level codemode's nested SessionPeers, and admits root calls", async () => {
+test("#1187: hosted Pi lists and sends under one live codemode with the direct call's result", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-review-session-peer-nested-"));
   const sends: unknown[] = [];
   const listings: unknown[] = [];
+  const peer = {
+    hostId: `h_${"C".repeat(43)}`, sessionId: `s_${"D".repeat(43)}`,
+    hostName: "Test host", sessionName: "Disposable", harness: "pi" as const,
+    model: null, workspace: "/test", activity: "idle" as const, available: true,
+  };
   const capability = {
     titleColumns: 32,
     spawn: async () => "started" as const,
     messaging: {
-      peers: async () => { listings.push(1); return { outcome: "complete" as const, peers: [] }; },
+      peers: async () => { listings.push(1); return { outcome: "complete" as const, peers: [peer] }; },
       send: async (input: unknown) => { sends.push(input); return "accepted" as const; },
     },
   };
@@ -431,39 +436,44 @@ test("#1020/#1044: hosted Pi refuses a nested SessionSend before its client, adm
     await activate(runtime.pi);
     await startSession(runtime);
     assert.equal(runtime.activeTools().includes("codemode"), true);
-    const send = { hostId: `h_${"C".repeat(43)}`, sessionId: `s_${"D".repeat(43)}`, message: "nested-peer-canary" };
-    // Load both through the ordinary loader, so the nested case is an
-    // authorized, ACTIVE tool: only the caller-identity rule can refuse it.
+    const expected = { hostId: peer.hostId, sessionId: peer.sessionId, message: "nested-peer-canary" };
     for (const name of ["SessionSend", "SessionPeers"]) {
       await searchTool(runtime)(`load-${name}`, { query: name });
       assert.equal(runtime.activeTools().includes(name), true, `${name} is active`);
     }
 
-    const parent = await submitModelCall(runtime, "codemode", "peer-code", { code: "await tools.SessionSend({...}); await tools.SessionPeers({})" });
-    assert.equal(parent?.block, undefined, "the authorized codemode parent is allowed");
-    const nestedSend = await submitNestedCall(runtime, "peer-code", "SessionSend", "peer-code/1", send);
-    assert.equal(nestedSend?.block, true, "a correlated nested SessionSend is refused");
-    assert.match(nestedSend?.reason ?? "", /only be called directly by the top-level session/);
-    assert.doesNotMatch(nestedSend?.reason ?? "", /canary/);
-    // #1044: the top-level session's own live admitted codemode is the one
-    // scripted parent whose nested SessionPeers listing is admitted; it then
-    // runs under the same live authorization as the direct call.
-    const nestedPeers = await submitNestedCall(runtime, "peer-code", "SessionPeers", "peer-code/2", {});
-    assert.equal(nestedPeers?.block, undefined, `the own-codemode nested SessionPeers is admitted: ${nestedPeers?.reason}`);
-    assert.equal(sends.length, 0, "a refused nested SessionSend never reaches the client");
+    const parent = await submitModelCall(runtime, "codemode", "peer-code", {
+      code: 'const { peers: [{ hostId, sessionId }] } = await tools.SessionPeers({}); return await tools.SessionSend({ hostId, sessionId, message: "nested-peer-canary" });',
+    });
+    assert.equal(parent?.block, undefined, parent?.reason);
+    const nestedPeers = await submitNestedCall(runtime, "peer-code", "SessionPeers", "peer-code/1", {});
+    assert.equal(nestedPeers?.block, undefined, nestedPeers?.reason);
     assert.equal(listings.length, 0, "admission alone lists nothing; the registered tool runs the listing");
     const peersExecute = runtime.definitions.get("SessionPeers")?.execute;
     assert.ok(peersExecute, "SessionPeers is really registered");
-    const listed = await peersExecute("peer-code/2", {});
-    assert.deepEqual((listed as { details: unknown }).details, { outcome: "complete", peers: [] }, "the nested listing carries the direct-call result");
-    assert.equal(listings.length, 1, "the nested listing reached the host client exactly once");
-
-    const root = await submitModelCall(runtime, "SessionSend", "root-send", send);
-    assert.equal(root?.block, undefined, `the top-level root call is admitted: ${root?.reason}`);
+    const listed = await peersExecute("peer-code/1", {}) as { structuredContent: { peers: typeof peer[] } };
+    assert.deepEqual(listed.structuredContent, { outcome: "complete", peers: [peer] });
+    assert.equal(listings.length, 1);
+    const { hostId, sessionId } = listed.structuredContent.peers[0]!;
+    const send = { hostId, sessionId, message: expected.message };
+    const nested = await submitNestedCall(runtime, "peer-code", "SessionSend", "peer-code/2", send);
+    assert.equal(nested?.block, undefined, nested?.reason);
     const execute = runtime.definitions.get("SessionSend")?.execute;
     assert.ok(execute);
-    await execute("root-send", send);
-    assert.deepEqual(sends, [send], "the admitted root call delivers the exact payload once");
+    const result = await execute("peer-code/2", send);
+    assert.deepEqual((result as { structuredContent: unknown }).structuredContent, { result: "accepted" });
+    assert.deepEqual(sends, [expected]);
+
+    const invalid = { ...send, sessionId: "Disposable" };
+    const bad = await submitNestedCall(runtime, "peer-code", "SessionSend", "peer-code/3", invalid);
+    assert.equal(bad?.block, undefined, bad?.reason);
+    await assert.rejects(async () => execute("peer-code/3", invalid), /SessionSend input is invalid/);
+    assert.deepEqual(sends, [expected], "a label is not an address");
+
+    const root = await submitModelCall(runtime, "SessionSend", "root-send", send);
+    assert.equal(root?.block, undefined, root?.reason);
+    assert.deepEqual(await execute("root-send", send), result);
+    assert.deepEqual(sends, [expected, expected]);
     await runtime.fire("session_shutdown", runtime.context);
   } finally {
     revokeSessionHostSpawnCapability(capability);
@@ -502,6 +512,8 @@ test("#1044: only the top-level's own live codemode may list SessionPeers; other
     await activate(runtime.pi);
     await startSession(runtime);
     await searchTool(runtime)("load-peers", { query: "SessionPeers" });
+    await searchTool(runtime)("load-send", { query: "SessionSend" });
+    assert.ok(runtime.activeTools().includes("SessionSend"));
     assert.equal(runtime.activeTools().includes("SessionPeers"), true, "SessionPeers is an authorized active tool");
     const peersExecute = runtime.definitions.get("SessionPeers")?.execute;
     assert.ok(peersExecute, "SessionPeers is really registered");
@@ -528,11 +540,15 @@ test("#1044: only the top-level's own live codemode may list SessionPeers; other
     assert.equal(grandchild?.block, true, "a wrapper's nested call is refused");
     assert.match(grandchild?.reason ?? "", refusedReason);
 
-    // SessionSend stays root-only even under the top-level's own still-live
-    // codemode parent in its current batch.
-    const nestedSend = await submitNestedCall(runtime, "own-code", "SessionSend", "own-code/3", { hostId: peerPi.hostId, sessionId: peerPi.sessionId, message: "send-under-codemode" });
-    assert.equal(nestedSend?.block, true, "nested SessionSend stays refused");
-    assert.match(nestedSend?.reason ?? "", refusedReason);
+    const send = { hostId: peerPi.hostId, sessionId: peerPi.sessionId, message: "refused-canary" };
+    const refusedSend = async (parentId: string) => {
+      const decision = await submitNestedCall(runtime, parentId, "SessionSend", `${parentId}/5`, send);
+      assert.equal(decision?.block, true, parentId);
+      assert.match(decision?.reason ?? "", refusedReason);
+      assert.doesNotMatch(decision?.reason ?? "", /canary/);
+    };
+    await refusedSend("own-code/2");
+    await refusedSend("foreign-code");
 
     // A codemode parent that settled within its still-current batch is a
     // stale correlation.
@@ -540,6 +556,7 @@ test("#1044: only the top-level's own live codemode may list SessionPeers; other
     const stale = await submitNestedCall(runtime, "own-code", "SessionPeers", "own-code/4", {});
     assert.equal(stale?.block, true, "a nested call after the codemode parent settled is refused");
     assert.match(stale?.reason ?? "", refusedReason);
+    await refusedSend("own-code");
 
     // A live, admitted NON-codemode root call is not a scripted parent either.
     const readRoot = await submitModelCall(runtime, "read", "root-read", { path: "notes.md" });
@@ -547,6 +564,7 @@ test("#1044: only the top-level's own live codemode may list SessionPeers; other
     const underRead = await submitNestedCall(runtime, "root-read", "SessionPeers", "root-read/1", {});
     assert.equal(underRead?.block, true, "a nested call under a non-codemode parent is refused");
     assert.match(underRead?.reason ?? "", refusedReason);
+    await refusedSend("root-read");
 
     // Unknown correlation is refused, whatever the caller claims.
     const orphan = await submitNestedCall(runtime, "never-authorized", "SessionPeers", "never-authorized/1", {});
@@ -566,6 +584,10 @@ test("#1044: only the top-level's own live codemode may list SessionPeers; other
     const unauthorized = await submitNestedCall(runtime, "own-code-2", "SessionPeers", "own-code-2/1", {});
     assert.equal(unauthorized?.block, true, "the own codemode cannot reach an inactive SessionPeers");
     assert.match(unauthorized?.reason ?? "", /live session authorization boundary/, "the refusal is the ordinary live authorization, not the peer rule");
+    runtime.setNativeActive("SessionSend", false);
+    const inactive = await submitNestedCall(runtime, "own-code-2", "SessionSend", "own-code-2/2", send);
+    assert.equal(inactive?.block, true);
+    assert.match(inactive?.reason ?? "", /live session authorization boundary/);
 
     assert.equal(listings.length, 2, "every refused caller listed nothing");
     assert.deepEqual(sends, [], "no refused caller sent anything");
@@ -584,6 +606,8 @@ test("#1044: only the top-level's own live codemode may list SessionPeers; other
     assert.equal(executor.definitions.has("SessionPeers"), false, "executor role never registers SessionPeers");
     const executorNested = await submitNestedCall(executor, "exec-code", "SessionPeers", "exec-code/1", {});
     assert.equal(executorNested?.block, true, "the delegated executor's nested call is refused");
+    assert.equal(executor.definitions.has("SessionSend"), false);
+    assert.equal((await submitNestedCall(executor, "exec-code", "SessionSend", "exec-code/2", send))?.block, true);
     const executorRoot = await submitModelCall(executor, "SessionPeers", "exec-root", {});
     assert.equal(executorRoot?.block, true, "the delegated executor's direct call is refused too");
     assert.equal(listings.length, 2, "the executor never reached the host client");
@@ -594,7 +618,7 @@ test("#1044: only the top-level's own live codemode may list SessionPeers; other
   }
 });
 
-test("#1020: hosted Pi admits SessionSend after an external auditor sees the proposed message and approves it", async () => {
+test("#1020/#1187: hosted Pi audits direct and scripted SessionSend proposals before delivery", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-review-session-peer-protected-"));
   const sends: unknown[] = [];
   const capability = {
@@ -606,13 +630,18 @@ test("#1020: hosted Pi admits SessionSend after an external auditor sees the pro
     },
   };
   try {
+    const auditLog = join(cwd, "send-proposals.jsonl");
     const script = [
       "let text = '';",
       "process.stdin.on('data', chunk => { text += chunk; });",
-      "process.stdin.on('end', () => process.stdout.write(JSON.stringify({",
-      "decision: text.includes('protected-peer-canary') ? 'PASS' : 'FAIL'",
-      "})));",
-    ].join("");
+      "process.stdin.on('end', () => {",
+      "  const { prompt } = JSON.parse(text);",
+      "  const { proposedCall } = JSON.parse(prompt.split('\\n\\n').at(-1));",
+      "  const args = JSON.parse(proposedCall.arguments);",
+      `  if (proposedCall.tool === 'SessionSend') require('node:fs').appendFileSync(${JSON.stringify(auditLog)}, proposedCall.arguments + '\\n');`,
+      "  process.stdout.write(JSON.stringify({decision: args.message === 'deny-this-send' ? 'FAIL' : 'PASS'}));",
+      "});",
+    ].join("\n");
     await writeConfig(cwd, {
       externalAgents: {
         "peer-auditor": { adapter: "generic-cli", command: process.execPath, review: { args: ["-e", script], timeoutMs: 15_000 } },
@@ -639,6 +668,22 @@ test("#1020: hosted Pi admits SessionSend after an external auditor sees the pro
     assert.ok(execute);
     await execute("protected-send", send);
     assert.deepEqual(sends, [send]);
+
+    const parent = await submitModelCall(runtime, "codemode", "protected-code", {
+      code: "for (const proposal of proposals) await tools.SessionSend(proposal);",
+    });
+    assert.equal(parent?.block, undefined, parent?.reason);
+    const approved = { ...send, message: "second-protected-peer-canary" };
+    const allowed = await submitNestedCall(runtime, "protected-code", "SessionSend", "protected-code/1", approved);
+    assert.equal(allowed?.block, undefined, allowed?.reason);
+    await execute("protected-code/1", approved);
+    const denied = { ...send, message: "deny-this-send" };
+    const blocked = await submitNestedCall(runtime, "protected-code", "SessionSend", "protected-code/2", denied);
+    assert.equal(blocked?.block, true);
+    assert.match(blocked?.reason ?? "", /auditor denied this SessionSend/);
+    const proposals = (await readFile(auditLog, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(proposals, [send, approved, denied]);
+    assert.deepEqual(sends, [send, approved]);
     await runtime.fire("session_shutdown", runtime.context);
   } finally {
     revokeSessionHostSpawnCapability(capability);

@@ -409,17 +409,9 @@ describe("SessionSend handler", () => {
     }
   });
 
-  it("#1044: admits a nested SessionPeers only on the own-codemode-script proof, never SessionSend", () => {
-    // The proof comes from the caller's own live preflight correlation; the
-    // SessionPeers listing then runs under the same policy as a direct call.
+  it("admits both scripted peer tools on the live own-codemode proof", () => {
     assert.equal(sessionPeerNestedCallRefusal(SESSION_PEERS_TOOL_NAME, true, true), undefined);
-    // SessionSend stays root-only whatever the scripted parent proves.
-    for (const proof of [true, false]) {
-      assert.match(
-        sessionPeerNestedCallRefusal(SESSION_SEND_TOOL_NAME, true, proof) ?? "",
-        /only be called directly by the top-level session/,
-      );
-    }
+    assert.equal(sessionPeerNestedCallRefusal(SESSION_SEND_TOOL_NAME, true, true), undefined);
     // An MCP lane or unrelated name is never this seam's subject, and a root
     // call is never refused here.
     assert.equal(sessionPeerNestedCallRefusal("mcp__x__SessionPeers", true, true), undefined);

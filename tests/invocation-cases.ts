@@ -1,9 +1,20 @@
+const pwsh = String.raw`"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command `;
+
 /** Identical input strings across Pi's recorder, Claude's hook and Codex's root item. */
 export const invocationCases = [
   ["gh pr checks 123", true],
   ["/bin/bash -lc 'gh pr checks 123'", true],
   ["/bin/bash -lc pwd", true],
   ["/bin/bash -lc pwd; touch outside", false],
+  [`${pwsh}'git status'`, true],
+  [`${pwsh.replace("-Command", "-NoProfile -Command")}'git diff --stat'`, true],
+  [`${pwsh}"rg 'a|b' file | head -2; rg 'c' file | head -1"`, true],
+  [String.raw`${pwsh}"Get-Content -LiteralPath 'C:\\Temp\\O''Brien & team.txt' | Select-Object -First 1"`, true],
+  [`${pwsh}"Get-Content -LiteralPath 'read me.txt'"`, true],
+  [`${pwsh}'Get-Content -LiteralPath "read me.txt" | Select-Object -First 1'`, true],
+  [`${pwsh}'git status' extra`, false],
+  [`${pwsh}'git status; Set-Content ../outside.txt changed'`, false],
+  [`${pwsh}'git status' > ../outside.txt`, false],
   [`/bin/bash -lc "rg --glob '"'!.cache'"' -n 'one|two' src/{a,b}.ts | head -28; rg -n 'three|four' src/c.ts | head -18"`, true],
   [`/bin/bash -lc "rg 'a|b' README.md | head -3; git status --short"`, true],
   ["/bin/bash -lc 'git status' other", false],

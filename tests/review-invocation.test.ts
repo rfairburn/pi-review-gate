@@ -86,6 +86,7 @@ test("ordinary PowerShell and cross-shell read invocations are read-only", () =>
   expectAll([
     ["PowerShell", "Get-Content C:\\repo\\notes.txt -TotalCount 20"],
     ["PowerShell", "Get-Content -Path src\\a.ts | Select-Object -First 28"],
+    ["PowerShell", "Get-Content 'a''b'"],
     ["PowerShell", "Select-String -Path src\\*.ts -Pattern 'x|y' | Select-Object -First 18"],
     ["PowerShell", "get-childitem -Recurse -Filter *.ts | Measure-Object"],
     ["powershell", "git status; git diff --stat"],
@@ -207,7 +208,8 @@ test("malformed, ambiguous, and mixed composite calls are not read-only", () => 
     ["PowerShell", "Get-Content x | Out-File y"],
     ["PowerShell", "Get-Content x > y"],
     ["PowerShell", "Get-Content x *> y"],
-    ["PowerShell", "Get-Content 'a''b'"],
+    ["PowerShell", "Get-Content 'a''b'; Set-Content x changed"],
+    ["PowerShell", "Get-Content 'a''b"],
     ["PowerShell", "Get-Content \"a`$b\""],
     ["PowerShell", "rg x --% --pre=sh"],
     ["PowerShell", "rg x a,--pre=sh"],

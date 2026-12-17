@@ -73,21 +73,25 @@ export function isReadOnlyInvocation(toolName: string, input?: Record<string, un
   if (!Object.hasOwn(input, "command") || Object.keys(input).some((key) => !SHELL_METADATA_KEYS.has(key))) return false;
   const command = input.command;
   if (typeof command !== "string" || command.length > MAX_COMMAND_LENGTH) return false;
-  const script = dialect === "posix" ? literalShellScript(command) : undefined;
-  return isReadOnlyCommand(script ?? command, dialect);
+  const wrapped = dialect === "posix" ? literalShellScript(command) : undefined;
+  return isReadOnlyCommand(wrapped?.script ?? command, wrapped?.dialect ?? dialect);
 }
 
 /** Codex renders the shell argv as one command line. Decode exactly one
  * wholly literal script word, never a prefix, a second wrapper, or an
  * expansion. Preserve the original command for reviewer display. */
-export function literalShellScript(command: string): string | undefined {
-  const prefix = /^\/(?:usr\/)?bin\/(?:bash|zsh|sh)[ \t]+-l?c[ \t]+/.exec(command);
+export function literalShellScript(command: string): { script: string; dialect: "posix" | "powershell" } | undefined {
+  // Codex renders the Windows executable with doubled backslashes, then
+  // quotes the script as a single argv word just like the POSIX launcher.
+  const windows = /^"[A-Za-z]:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh\.exe" (?:-NoProfile )?-Command /.exec(command);
+  const prefix = windows ?? /^\/(?:usr\/)?bin\/(?:bash|zsh|sh)[ \t]+-l?c[ \t]+/.exec(command);
   if (!prefix) return undefined;
+  const dialect = windows ? "powershell" : "posix";
   let script = "";
   let i = prefix[0].length;
   // Codex leaves a single simple word unquoted (e.g. `-lc pwd`).
   const bare = command.slice(i);
-  if (/^[A-Za-z0-9_./-]+$/.test(bare)) return bare;
+  if (/^[A-Za-z0-9_./-]+$/.test(bare)) return { script: bare, dialect };
   while (i < command.length) {
     const quote = command[i++];
     if (quote === "\\" && command[i] === "'") { script += command[i++]; continue; }
@@ -103,7 +107,7 @@ export function literalShellScript(command: string): string | undefined {
     }
     if (command[i++] !== quote) return undefined;
   }
-  return script;
+  return { script, dialect };
 }
 
 // ---------------------------------------------------------------------------
@@ -168,9 +172,15 @@ function lex(source: string, dialect: Dialect): Word[][] | undefined {
     if (c === "\\" && posixRules) return undefined;
     if (ps && "{},@".includes(c)) return undefined;
     if (c === "'" || c === "\"") {
-      const close = source.indexOf(c, i + 1);
+      let close = source.indexOf(c, i + 1);
+      // In a known PowerShell single-quoted string, two apostrophes
+      // represent one literal apostrophe. Never infer this for a mixed dialect.
+      if (dialect === "powershell" && c === "'") {
+        while (close >= 0 && source[close + 1] === c) close = source.indexOf(c, close + 2);
+      }
       if (close < 0) return undefined;
-      const body = source.slice(i + 1, close);
+      const raw = source.slice(i + 1, close);
+      const body = dialect === "powershell" && c === "'" ? raw.replaceAll("''", "'") : raw;
       // PowerShell doubles a quote to escape it; Bash concatenates. Ambiguous.
       if (ps && source[close + 1] === c) return undefined;
       if (c === "\"" && (/[$`]/.test(body) || (posixRules && body.includes("\\")))) return undefined;
@@ -366,7 +376,10 @@ function sed(args: readonly string[]): boolean {
 }
 
 /** Native programs with the same grammar under every shell. */
-const NATIVE: Readonly<Record<string, Validator>> = { rg: RG, git, gh };
+const NATIVE: Readonly<Record<string, Validator>> = {
+  rg: RG, git, gh,
+  head: spec({ flags: ["-q", "-v"], values: ["-n", "--lines", "-c", "--bytes"], numericShort: true }),
+};
 
 const POSIX_COMMANDS: Readonly<Record<string, Validator>> = {
   ...NATIVE,
@@ -376,7 +389,6 @@ const POSIX_COMMANDS: Readonly<Record<string, Validator>> = {
     values: ["-e", "--regexp", "-m", "--max-count", "-A", "-B", "-C", "--context", "--include", "--exclude", "--exclude-dir"],
   }),
   cat: spec({ flags: ["-n", "-b", "-s", "-A", "-v", "-E", "-T"] }),
-  head: spec({ flags: ["-q", "-v"], values: ["-n", "--lines", "-c", "--bytes"], numericShort: true }),
   tail: spec({ flags: ["-q", "-v"], values: ["-n", "--lines", "-c", "--bytes"], numericShort: true }),
   wc: spec({ flags: ["-l", "-w", "-c", "-m", "-L"] }),
   sort: spec({ flags: ["-n", "-r", "-u", "-f", "-h", "-V", "-b"], values: ["-k", "-t"] }),

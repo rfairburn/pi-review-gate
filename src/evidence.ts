@@ -1136,7 +1136,9 @@ async function captureExchangeBaseline(
 function extractShellCandidatePaths(command: string, powershell: boolean): { paths: string[]; riskSignals: string[] } {
   const paths: string[] = [];
   const riskSignals: string[] = [];
-  const tokens = literalShellTokens(powershell ? command : literalShellScript(command) ?? command, powershell);
+  const wrapped = powershell ? undefined : literalShellScript(command);
+  powershell = powershell || wrapped?.dialect === "powershell";
+  const tokens = literalShellTokens(wrapped?.script ?? command, powershell);
 
   // Operators are separate tokens even when attached to a word. Quoted and
   // escaped data never supplies operators or additional executable words.

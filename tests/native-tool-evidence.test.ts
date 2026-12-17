@@ -27,6 +27,14 @@ test("Git output options retain outside targets but pathspecs do not", () => {
   }
 });
 
+test("Codex PowerShell output preserves the rendered operation and decoded outside target", () => {
+  const command = String.raw`"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "Set-Content -LiteralPath 'C:\\Temp\\O''Brien & team.txt' -Value changed"`;
+  const { event } = projectObservedToolEvidence({ ...base, stage: "start", toolInput: { command } });
+  assert.deepEqual(event.candidatePaths, [String.raw`C:\Temp\O'Brien & team.txt`]);
+  assert.equal(event.detail, command);
+  assert.ok(event.riskSignals.includes("powershell_write"));
+});
+
 test("PowerShell outside writes retain decoded literal paths, reads do not", () => {
   const path = String.raw`C:\Temp\O'Brien & team.txt`;
   const quoted = `'${path.replaceAll("'", "''")}'`;

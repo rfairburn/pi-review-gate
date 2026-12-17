@@ -933,7 +933,7 @@ async function runReviewSettled(
 
   // A reported outside target is operation evidence, not an exact file
   // delta. Do not point reviewers at an empty patch as proof of no effects.
-  const outsideWithoutPatch = outsideOperation && sideEffectChanges.length === 0;
+  const outsideWithoutPatch = input.nativeToolEvidence !== undefined && outsideOperation && sideEffectChanges.length === 0;
   // When exactChange is present, use the exact Git commit patch as authoritative.
   const patchResult = settled.evidenceMethod === "snapshot" && input.exactChange !== undefined
     ? {

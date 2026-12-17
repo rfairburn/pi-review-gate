@@ -974,9 +974,11 @@ async function settleReviewEvidenceUnavailable(input: {
  *    integration-eligible), and a corrective turn with no file delta stays
  *    reviewable instead of stopping early.
  * 7. On pass, transmits the actual evidence method and resumes once. New
- *    reviewable evidence re-enters review. Otherwise pins the independently
- *    verified landing candidate under workers/<task-id>; a tool-method pass
- *    never certifies the candidate's exact tree.
+ *    reviewable evidence re-enters review — including an observed outside-root
+ *    side effect or a new genuine unknown with an unchanged tree (#754).
+ *    Otherwise pins the independently verified landing candidate under
+ *    workers/<task-id>; a tool-method pass never certifies the candidate's
+ *    exact tree.
  * 8. If subtask review is off, the gate is disabled, or no subtask reviewers
  *    resolve, pins the changed candidate and returns
  *    completed_unreviewed.
@@ -1284,8 +1286,12 @@ export async function runWaveWorkerLifecycle(
     }
     effectiveAssignment = steeredResult.effectiveAssignment ?? effectiveAssignment;
     nextExecutorTurn = (steeredResult.lastExecutorTurn ?? nextExecutorTurn) + 1;
+    // #754: `requiresReview` is a canonical-evidence fact in either evidence
+    // method — an observed outside-root side effect, an incomplete/unknown
+    // scope observation, or truncated evidence — so it gates a steered no-file
+    // turn regardless of method; the in-tree delta is gated separately.
     if (["executor_error", "timeout", "cancelled"].includes(steeredResult.status)
-      || (steeredResult.status === "no_changes" && !(evidencePolicy.toolOnly && window.evidence.requiresReview))) {
+      || (steeredResult.status === "no_changes" && window.evidence.requiresReview !== true)) {
       const status: WaveWorkerLifecycleStatus = steeredResult.status === "executor_error"
         ? "executor_error"
         : steeredResult.status === "timeout"
@@ -1634,8 +1640,11 @@ export async function runWaveWorkerLifecycle(
       }
       effectiveAssignment = steeredResult.effectiveAssignment ?? effectiveAssignment;
       nextExecutorTurn = (steeredResult.lastExecutorTurn ?? nextExecutorTurn) + 1;
+      // #754: same canonical-evidence rule as the deferred-steering gate —
+      // observed external side effects reach a reviewer even when the steered
+      // turn leaves no in-tree delta in either evidence method.
       if (["executor_error", "timeout", "cancelled"].includes(steeredResult.status)
-        || (steeredResult.status === "no_changes" && !(evidencePolicy.toolOnly && window.evidence.requiresReview))) {
+        || (steeredResult.status === "no_changes" && window.evidence.requiresReview !== true)) {
         // A steered turn with no file delta is the canonical no-file outcome,
         // never a correction-budget claim (#538).
         const status: WaveWorkerLifecycleStatus = steeredResult.status === "no_changes"
@@ -1973,6 +1982,12 @@ export async function runWaveWorkerLifecycle(
     const passedCommitSha = currentCandidate.commitSha;
     const passedTreeSha = currentCandidate.treeSha;
     const passedToolIdentity = cycle.toolReviewIdentity;
+    // #754: the canonical external/unknown-scope observation revision as of
+    // this verified pass. An observed outside-root effect (or a newly
+    // incomplete observation) during the confirmation turn moves this even
+    // with an unchanged tree and must re-enter review; read-only activity
+    // never moves it.
+    const passedExternalRevision = window.evidence.externalObservationRevision ?? 0;
     const toolMethod = reviewOutput.evidenceMethod === "tool-only" || reviewOutput.evidenceMethod === "tool-only-fallback";
 
     reportProgress(input, {
@@ -2105,7 +2120,14 @@ export async function runWaveWorkerLifecycle(
       return result;
     }
 
-    if (confirmResult.status === "no_changes" && !toolMethod) {
+    // #754: short-circuit to no_changes only while the canonical
+    // external-observation revision still matches the passing one. A newly
+    // observed outside effect during this confirmation falls through instead,
+    // so the unchanged-tree/moved-revision branch re-enters review — the
+    // candidate is set even for a no-delta turn, and no-delta acceptance
+    // still never pins a landing ref.
+    if (confirmResult.status === "no_changes" && !toolMethod
+      && (window.evidence.externalObservationRevision ?? 0) === passedExternalRevision) {
       // Confirmation reverted all changes — return no_changes without pinning.
       const result: WaveWorkerLifecycleResult = {
         status: "no_changes",
@@ -2127,8 +2149,14 @@ export async function runWaveWorkerLifecycle(
     // Snapshot verdicts certify a tree. Tool-method verdicts certify only
     // the retained observed identity, independently of the normalized landing
     // candidate. REPORT-only changes must not cause repeated reviews; new
-    // same-path edits or unknown-scope observations must.
-    if (toolMethod ? workerToolReviewIdentity(window.evidence) === passedToolIdentity : confirmCandidate.treeSha === passedTreeSha) {
+    // same-path edits or unknown-scope observations must. A snapshot pass is
+    // re-armed the same way when the canonical external-observation revision
+    // moved, so an observed outside-only write or a new genuine unknown still
+    // reaches a reviewer with an unchanged in-tree diff (#754).
+    if (toolMethod
+      ? workerToolReviewIdentity(window.evidence) === passedToolIdentity
+      : confirmCandidate.treeSha === passedTreeSha
+        && (window.evidence.externalObservationRevision ?? 0) === passedExternalRevision) {
       // The pass is tied to the exact immutable cycle candidate/tree: the
       // cycle alias must still pin the passed commit before acceptance.
       const passedCycle = reviewCycles[reviewCycles.length - 1];

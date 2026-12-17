@@ -1610,6 +1610,428 @@ test("lifecycle: an external artifact refresh reaches review without attributing
   }
 });
 
+// ── #754: observed outside-only writes and reviewer evidence ─────────────────
+
+/** Write one disposable file outside the isolated worktree through real
+ * structured tool-event evidence — a direct mutation-tool call or a Shell
+ * output redirection — and produce the actual outside effect. */
+async function observedOutsideWrite(
+  request: ExecutorRequest,
+  path: string,
+  content: string,
+  via: "direct" | "shell",
+): Promise<void> {
+  const toolName = via === "shell" ? "bash" : "write";
+  const toolInput = via === "shell"
+    ? { command: `printf '%s\\n' ${JSON.stringify(content.trimEnd())} > ${JSON.stringify(path)}` }
+    : { path, content };
+  request.onToolObservation?.({ stage: "start", toolName, toolInput });
+  await writeFile(path, content, "utf8");
+  request.onToolObservation?.({ stage: "end", toolName, toolInput, result: "written" });
+}
+
+/** Reviewer that assesses after a delay (so steering can interrupt it) and
+ * retains the actual bundle of every review that completes. */
+function delayedPassReviewerWithProof(root: string, delayMs: number): ExternalAgentConfig {
+  const script = [
+    "const fs=require('node:fs');const path=require('node:path');",
+    "let prompt='';process.stdin.setEncoding('utf8');process.stdin.on('data',s=>prompt+=s);",
+    "process.stdin.on('end',()=>setTimeout(()=>{",
+    "  const bundle=process.env.PI_REVIEW_GATE_BUNDLE_DIR;",
+    "  const reviews=fs.readdirSync(path.join(bundle,'reviews')).filter(d=>/^\\d+$/.test(d)).sort();",
+    "  const dir=path.join(bundle,'reviews',reviews.at(-1));",
+    "  fs.appendFileSync(process.env.REVIEW_PROOF,JSON.stringify({",
+    "    prompt,",
+    "    evidence:JSON.parse(fs.readFileSync(path.join(dir,'evidence.json'),'utf8')),",
+    "    markdown:fs.readFileSync(path.join(dir,'evidence.md'),'utf8'),",
+    "    patch:fs.readFileSync(path.join(dir,'patch.diff'),'utf8'),",
+    "  })+'\\n');",
+    "  process.stdout.write(JSON.stringify({verdict:'pass',summary:'assessed retained evidence',findings:[]}));",
+    `},${delayMs}));`,
+  ].join("\n");
+  return {
+    id: "delayed-pass",
+    adapter: "generic-cli",
+    command: process.execPath,
+    args: [],
+    review: {
+      args: ["-e", script],
+      timeoutMs: 15_000,
+      env: { REVIEW_PROOF: join(root, "review-proof.jsonl") },
+    },
+  };
+}
+
+for (const evidenceMethod of ["snapshot", "tools"] as const) {
+  for (const via of ["direct", "shell"] as const) {
+    test(`lifecycle: an observed outside-only ${via} write after a pass triggers exactly one more review (${evidenceMethod} evidence)`, async () => {
+      const taskId = `task-confirm-outside-${evidenceMethod}-${via}`;
+      const root = await mkTmp("pi-wwl-confirm-outside-");
+      try {
+        const { capture } = await setupCapture(root);
+        const worker = await createWorkerWorktree(capture, taskId);
+        const artifactDir = join(capture.waveRoot, "artifacts", taskId);
+        await mkdir(artifactDir, { recursive: true });
+        const externalPath = join(root, "outside-deliverable.md");
+        const adapter = installLifecycleAdapter(async (request, turn) => {
+          if (turn === 1) {
+            await observedWorktreeWrite(request, "SCRIPT", "reviewed v1\n");
+            return "SCRIPT delivered.";
+          }
+          if (turn === 2) {
+            // The review passed; this confirmation turn touches only the file
+            // outside the isolated worktree. The in-tree candidate is unchanged.
+            await observedOutsideWrite(request, externalPath, "refreshed v2\n", via);
+            return "Refreshed the outside-worktree deliverable.";
+          }
+          return "Acknowledged.";
+        });
+        const config = buildConfig(process.execPath, "fake-exec", [scriptedReviewer(root, ["pass", "pass"])], [{ source: "external", id: "scripted" }]);
+        const updates: Array<{ phase: string; message: string }> = [];
+        const result = await runWaveWorkerLifecycle({
+          sourceRoot: capture.discovery.captureRoot,
+          taskId,
+          task: evidenceMethod === "tools"
+            ? { ...testTask(), reviewEvidencePolicy: { scope: "worktree", toolOnly: true, snapshotFailureFallback: false } }
+            : testTask(),
+          capture,
+          worktree: worker,
+          artifactDir,
+          config,
+          onUpdate: (update) => updates.push(update),
+        });
+
+        assert.equal(result.status, "accepted", `expected accepted, got ${result.status}: ${result.error ?? result.summary}`);
+        assert.deepEqual(result.reviewCycles.map((cycle) => cycle.verdict), ["pass", "pass"],
+          "the outside-only confirmation write must cause exactly one additional review");
+        assert.equal(adapter.turns(), 3, "initial turn, the outside-write confirmation, and one fresh confirmation");
+        const [first, second] = result.reviewCycles;
+        assert.equal(second!.candidateTreeSha, first!.candidateTreeSha, "the candidate tree stayed unchanged");
+        assert.ok(second!.externalObservationRevision! > first!.externalObservationRevision!,
+          "the observed outside write moved the canonical external observation revision");
+        assert.equal(updates.filter((update) => update.phase === "confirming").length, 2,
+          "each pass received its own independent confirmation turn");
+
+        const proofs = await reviewerProof(root);
+        assert.equal(proofs.length, 2, "the real reviewer child ran again for the outside effect");
+        assert.ok(!proofs[0]!.evidence.candidates.some((candidate) => candidate.externalSideEffect),
+          "the first review had no outside evidence yet");
+        const outside = proofs[1]!.evidence.candidates.find((candidate) => candidate.path.endsWith("outside-deliverable.md"));
+        assert.equal(outside?.externalSideEffect, true, "the reviewer input names the outside effect as external");
+        assert.equal(outside?.afterSnapshot?.content, "refreshed v2\n", "the reviewer sees the observed effect content");
+        assert.match(proofs[1]!.markdown, /Tool-observed external side-effect candidates/);
+        assert.match(proofs[1]!.markdown, /outside-deliverable\.md/, "the reviewer sees the outside target");
+        // The outside effect is evidence, never a submitted workspace edit.
+        assert.equal(proofs[1]!.patch, proofs[0]!.patch, "the exact candidate patch is unchanged");
+        assert.doesNotMatch(proofs[1]!.patch, /outside-deliverable/);
+        assert.ok(!proofs[1]!.evidence.changedCandidatePaths.some((path) => path.includes("outside-deliverable")));
+        assert.equal(await readFile(externalPath, "utf8"), "refreshed v2\n");
+
+        // Landing stays independently tied to the final passing cycle's verified candidate.
+        assert.equal(result.acceptedCommitSha, second!.candidateCommit);
+        assert.match(await git(["show", `${result.acceptedCommitSha}:SCRIPT`], capture.repositoryPath), /reviewed v1/);
+
+        await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
+      } finally {
+        mock.restoreAll();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  }
+}
+
+for (const evidenceMethod of ["snapshot", "tools"] as const) {
+  test(`lifecycle: a read-only query after a pass confirms without another review (${evidenceMethod} evidence)`, async () => {
+    const taskId = `task-confirm-readonly-${evidenceMethod}`;
+    const root = await mkTmp("pi-wwl-confirm-readonly-");
+    try {
+      const { capture } = await setupCapture(root);
+      const worker = await createWorkerWorktree(capture, taskId);
+      const artifactDir = join(capture.waveRoot, "artifacts", taskId);
+      await mkdir(artifactDir, { recursive: true });
+      const externalPath = join(root, "external-report.md");
+      const adapter = installLifecycleAdapter(async (request, turn) => {
+        if (turn === 1) {
+          await observedWorktreeWrite(request, "SCRIPT", "reviewed v1\n");
+          await observedOutsideWrite(request, externalPath, "report v1\n", "direct");
+          return "SCRIPT and the external report are delivered.";
+        }
+        // Read-only confirmation activity only: a status query and a read of
+        // the same outside file. Neither is a write.
+        request.onToolObservation?.({ stage: "start", toolName: "bash", toolInput: { command: "gh pr checks 754" } });
+        request.onToolObservation?.({ stage: "end", toolName: "bash", toolInput: { command: "gh pr checks 754" }, result: "all checks pass" });
+        request.onToolObservation?.({ stage: "start", toolName: "read", toolInput: { path: externalPath } });
+        request.onToolObservation?.({ stage: "end", toolName: "read", toolInput: { path: externalPath }, result: "report v1" });
+        return "Confirmed the delivered report.";
+      });
+      const config = buildConfig(process.execPath, "fake-exec", [scriptedReviewer(root, ["pass"])], [{ source: "external", id: "scripted" }]);
+      const result = await runWaveWorkerLifecycle({
+        sourceRoot: capture.discovery.captureRoot,
+        taskId,
+        task: evidenceMethod === "tools"
+          ? { ...testTask(), reviewEvidencePolicy: { scope: "worktree", toolOnly: true, snapshotFailureFallback: false } }
+          : testTask(),
+        capture,
+        worktree: worker,
+        artifactDir,
+        config,
+      });
+
+      assert.equal(result.status, "accepted", `expected accepted, got ${result.status}: ${result.error ?? result.summary}`);
+      assert.deepEqual(result.reviewCycles.map((cycle) => cycle.verdict), ["pass"],
+        "a read-only sequence after the pass must not rearm another review");
+      assert.equal(adapter.turns(), 2, "only the initial turn and the read-only confirmation ran");
+      const proofs = await reviewerProof(root);
+      assert.equal(proofs.length, 1, "no extra reviewer may run for a read-only confirmation");
+      const outside = proofs[0]!.evidence.candidates.find((candidate) => candidate.path.endsWith("external-report.md"));
+      assert.equal(outside?.externalSideEffect, true, "the actual write is still visible to the reviewer");
+      assert.equal(outside?.afterSnapshot?.content, "report v1\n");
+
+      await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
+    } finally {
+      mock.restoreAll();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("lifecycle: initial no_changes with an observed outside write reaches the reviewer", async () => {
+  const root = await mkTmp("pi-wwl-initial-outside-");
+  try {
+    const { capture } = await setupCapture(root);
+    const worker = await createWorkerWorktree(capture, "task-initial-outside");
+    const artifactDir = join(capture.waveRoot, "artifacts", "task-initial-outside");
+    await mkdir(artifactDir, { recursive: true });
+    const externalPath = join(root, "external-note.md");
+    const adapter = installLifecycleAdapter(async (request, turn) => {
+      if (turn === 1) {
+        // The whole turn happens outside the worktree; the candidate stays at base.
+        await observedOutsideWrite(request, externalPath, "external deliverable v1\n", "direct");
+        return "Delivered only the outside-worktree note.";
+      }
+      return "Acknowledged.";
+    });
+    const config = buildConfig(process.execPath, "fake-exec", [scriptedReviewer(root, ["pass"])], [{ source: "external", id: "scripted" }]);
+    const result = await runWaveWorkerLifecycle({
+      sourceRoot: capture.discovery.captureRoot,
+      taskId: "task-initial-outside",
+      task: testTask(),
+      capture,
+      worktree: worker,
+      artifactDir,
+      config,
+    });
+
+    // The reviewer assesses the observed outside effect even with an empty
+    // in-tree diff; a candidate still equal to base stays a no-change outcome.
+    assert.equal(result.status, "no_changes", `expected no_changes, got ${result.status}: ${result.error ?? result.summary}`);
+    assert.deepEqual(result.reviewCycles.map((cycle) => cycle.verdict), ["pass"],
+      "the initial no_changes with an outside write must still reach a review");
+    assert.equal(result.acceptedRef, undefined, "a candidate with no file delta is never pinned for landing");
+    assert.equal(adapter.turns(), 2);
+
+    const proofs = await reviewerProof(root);
+    assert.equal(proofs.length, 1, "the real reviewer child assessed the outside effect");
+    const outside = proofs[0]!.evidence.candidates.find((candidate) => candidate.path.endsWith("external-note.md"));
+    assert.equal(outside?.externalSideEffect, true);
+    assert.equal(outside?.afterSnapshot?.content, "external deliverable v1\n");
+    assert.match(proofs[0]!.markdown, /Tool-observed external side-effect candidates/);
+    assert.equal(proofs[0]!.patch.trim(), "", "no workspace edit is submitted for an outside-only turn");
+    assert.deepEqual(proofs[0]!.evidence.changedCandidatePaths, []);
+
+    await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
+  } finally {
+    mock.restoreAll();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("lifecycle: an outside write during a base-candidate confirmation re-reviews before settling no_changes", async () => {
+  const root = await mkTmp("pi-wwl-confirm-twice-");
+  try {
+    const { capture } = await setupCapture(root);
+    const worker = await createWorkerWorktree(capture, "task-confirm-twice");
+    const artifactDir = join(capture.waveRoot, "artifacts", "task-confirm-twice");
+    await mkdir(artifactDir, { recursive: true });
+    const externalPath = join(root, "confirmation-note.md");
+    const adapter = installLifecycleAdapter(async (request, turn) => {
+      if (turn === 1) {
+        // Outside-only initial work: the candidate stays at base and the
+        // review runs for that observed effect.
+        await observedOutsideWrite(request, externalPath, "external deliverable v1\n", "direct");
+        return "Delivered only the outside-worktree note.";
+      }
+      if (turn === 2) {
+        // The pass is confirmed by writing the outside file again with new
+        // content; the no-delta candidate must not end the task unreviewed.
+        await observedOutsideWrite(request, externalPath, "external deliverable v2\n", "shell");
+        return "Refreshed the outside-worktree note.";
+      }
+      return "Acknowledged.";
+    });
+    const config = buildConfig(process.execPath, "fake-exec", [scriptedReviewer(root, ["pass", "pass"])], [{ source: "external", id: "scripted" }]);
+    const result = await runWaveWorkerLifecycle({
+      sourceRoot: capture.discovery.captureRoot,
+      taskId: "task-confirm-twice",
+      task: testTask(),
+      capture,
+      worktree: worker,
+      artifactDir,
+      config,
+    });
+
+    assert.equal(result.status, "no_changes", `expected no_changes, got ${result.status}: ${result.error ?? result.summary}`);
+    assert.equal(result.acceptedRef, undefined, "a candidate with no file delta is never pinned for landing");
+    assert.deepEqual(result.reviewCycles.map((cycle) => cycle.verdict), ["pass", "pass"],
+      "the outside confirmation write with a base candidate must cause exactly one additional review");
+    assert.equal(adapter.turns(), 3, "initial, outside-write confirmation, and final confirmation turns");
+
+    const proofs = await reviewerProof(root);
+    assert.equal(proofs.length, 2, "the real reviewer child must assess the refreshed outside effect");
+    const outside = proofs[1]!.evidence.candidates.find((candidate) => candidate.path.endsWith("confirmation-note.md"));
+    assert.equal(outside?.externalSideEffect, true);
+    assert.equal(outside?.afterSnapshot?.content, "external deliverable v2\n",
+      "the second review sees the refreshed outside content");
+    assert.equal(proofs[1]!.patch.trim(), "", "the base candidate still submits no workspace edit");
+    assert.equal(await readFile(externalPath, "utf8"), "external deliverable v2\n");
+
+    await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
+  } finally {
+    mock.restoreAll();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("lifecycle: a deferred-steered no_changes turn with an observed outside write reaches the reviewer", async () => {
+  const root = await mkTmp("pi-wwl-steered-outside-");
+  try {
+    const { capture } = await setupCapture(root);
+    const worker = await createWorkerWorktree(capture, "task-steered-outside");
+    const artifactDir = join(capture.waveRoot, "artifacts", "task-steered-outside");
+    await mkdir(artifactDir, { recursive: true });
+    const externalPath = join(root, "steered-note.md");
+    let claimed = 0;
+    const adapter = installLifecycleAdapter(async (request, turn) => {
+      if (turn === 1) {
+        await observedWorktreeWrite(request, "SCRIPT", "first draft\n");
+        return "First draft delivered.";
+      }
+      if (turn === 2) {
+        // The steered turn retracts the in-tree file and delivers only outside.
+        const command = "rm SCRIPT";
+        request.onToolObservation?.({ stage: "start", toolName: "bash", toolInput: { command } });
+        await rm(join(request.cwd, "SCRIPT"), { force: true });
+        request.onToolObservation?.({ stage: "end", toolName: "bash", toolInput: { command }, result: "removed" });
+        await observedOutsideWrite(request, externalPath, "final external note\n", "shell");
+        return "Delivered only the external note.";
+      }
+      return "Acknowledged.";
+    });
+    const config = buildConfig(process.execPath, "fake-exec", [scriptedReviewer(root, ["pass"])], [{ source: "external", id: "scripted" }]);
+    const result = await runWaveWorkerLifecycle({
+      sourceRoot: capture.discovery.captureRoot,
+      taskId: "task-steered-outside",
+      task: testTask(),
+      capture,
+      worktree: worker,
+      artifactDir,
+      config,
+      takeDeferredSteering: async () => ++claimed === 1
+        ? [{ instruction: "Skip the in-tree change; deliver the note externally instead.", instructionId: "steer-outside-1" }]
+        : [],
+    });
+
+    assert.equal(result.status, "no_changes", `expected no_changes, got ${result.status}: ${result.error ?? result.summary}`);
+    assert.deepEqual(result.reviewCycles.map((cycle) => cycle.verdict), ["pass"],
+      "the steered no_changes with an observed outside write must reach a review");
+    assert.equal(result.acceptedRef, undefined, "a candidate with no file delta is never pinned for landing");
+    assert.equal(adapter.turns(), 3, "initial, steered, and pass-confirmation turns");
+
+    const proofs = await reviewerProof(root);
+    assert.equal(proofs.length, 1);
+    const outside = proofs[0]!.evidence.candidates.find((candidate) => candidate.path.endsWith("steered-note.md"));
+    assert.equal(outside?.externalSideEffect, true);
+    assert.equal(outside?.afterSnapshot?.content, "final external note\n");
+    assert.match(proofs[0]!.markdown, /Tool-observed external side-effect candidates/);
+    assert.equal(proofs[0]!.patch.trim(), "", "the retracted candidate submits no workspace edit");
+
+    const persisted = JSON.parse(await readFile(join(artifactDir, "task.json"), "utf8"));
+    assert.deepEqual(persisted.task.authoritativeUpdates.map((item: { instructionId: string }) => item.instructionId), ["steer-outside-1"]);
+
+    await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
+  } finally {
+    mock.restoreAll();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("lifecycle: a review-steered no_changes turn with an observed outside write reaches the reviewer", async () => {
+  const root = await mkTmp("pi-wwl-review-steered-outside-");
+  try {
+    const { capture } = await setupCapture(root);
+    const worker = await createWorkerWorktree(capture, "task-review-steered-outside");
+    const artifactDir = join(capture.waveRoot, "artifacts", "task-review-steered-outside");
+    await mkdir(artifactDir, { recursive: true });
+    const externalPath = join(root, "steered-review-note.md");
+    const adapter = installLifecycleAdapter(async (request, turn) => {
+      if (turn === 1) {
+        await observedWorktreeWrite(request, "SCRIPT", "first draft\n");
+        return "First draft delivered.";
+      }
+      if (turn === 2) {
+        // Steering interrupted the review; this turn retracts the in-tree file
+        // and delivers only outside the worktree.
+        const command = "rm SCRIPT";
+        request.onToolObservation?.({ stage: "start", toolName: "bash", toolInput: { command } });
+        await rm(join(request.cwd, "SCRIPT"), { force: true });
+        request.onToolObservation?.({ stage: "end", toolName: "bash", toolInput: { command }, result: "removed" });
+        await observedOutsideWrite(request, externalPath, "steered external note\n", "direct");
+        return "Delivered only the external note.";
+      }
+      return "Acknowledged.";
+    });
+    const config = buildConfig(process.execPath, "fake-exec", [delayedPassReviewerWithProof(root, 1200)], [{ source: "external", id: "delayed-pass" }]);
+    let steered = false;
+    const result = await runWaveWorkerLifecycle({
+      sourceRoot: capture.discovery.captureRoot,
+      taskId: "task-review-steered-outside",
+      task: testTask(),
+      capture,
+      worktree: worker,
+      artifactDir,
+      config,
+      onLiveControl: (control) => {
+        if (steered || control?.protocol !== "review-to-executor-handoff-v1") return;
+        steered = true;
+        void control.steer("Skip the in-tree change; deliver the note externally instead.", "review-steered-outside-1");
+      },
+    });
+
+    assert.equal(steered, true);
+    assert.equal(result.status, "no_changes", `expected no_changes, got ${result.status}: ${result.error ?? result.summary}`);
+    assert.deepEqual(result.reviewCycles.map((cycle) => cycle.verdict), ["pass"],
+      "the review-steered no_changes with an observed outside write must complete a review");
+    assert.equal(result.acceptedRef, undefined, "a candidate with no file delta is never pinned for landing");
+    assert.equal(adapter.turns(), 3, "initial, steered, and pass-confirmation turns");
+
+    // The interrupted review never completed; the fresh review assessed the
+    // outside effect and retained its real bundle.
+    const proofs = await reviewerProof(root);
+    assert.ok(proofs.length >= 1);
+    const last = proofs[proofs.length - 1]!;
+    const outside = last.evidence.candidates.find((candidate) => candidate.path.endsWith("steered-review-note.md"));
+    assert.equal(outside?.externalSideEffect, true);
+    assert.equal(outside?.afterSnapshot?.content, "steered external note\n");
+    assert.match(last.markdown, /Tool-observed external side-effect candidates/);
+    assert.equal(last.patch.trim(), "", "the retracted candidate submits no workspace edit");
+
+    await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
+  } finally {
+    mock.restoreAll();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 // ── Focused tests for lifecycle stabilization ────────────────────────────────
 
 test("lifecycle: reviewer-blocked does not create artifact directory", async () => {

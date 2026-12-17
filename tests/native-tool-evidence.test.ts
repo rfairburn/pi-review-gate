@@ -40,6 +40,8 @@ test("PowerShell outside writes retain decoded literal paths, reads do not", () 
   const quoted = `'${path.replaceAll("'", "''")}'`;
   for (const [command, write] of [
     [`Set-Content -LiteralPath ${quoted} -Value update`, true],
+    [`Set-Content -Value update -LiteralPath ${quoted}`, true],
+    [`'update' | Out-File -Encoding utf8 -LiteralPath ${quoted}`, true],
     [`Get-Item LICENSE | Out-File -FilePath ${quoted}`, true],
     [`Get-Content ${quoted}`, false],
   ] as const) {
@@ -47,6 +49,11 @@ test("PowerShell outside writes retain decoded literal paths, reads do not", () 
     assert.deepEqual(event.candidatePaths, write ? [path] : []);
     assert.equal(event.riskSignals.includes("powershell_write"), write);
   }
+  const cmd = (script: string) => projectObservedToolEvidence({ ...base, stage: "start", toolName: "powershell",
+    toolInput: { command: `cmd.exe /d /c '${script}'` } }).event;
+  assert.deepEqual(cmd(String.raw`echo update > "C:\Temp\outside A&B.txt"`).candidatePaths, [String.raw`C:\Temp\outside A&B.txt`]);
+  assert.deepEqual(cmd(String.raw`echo update > "%TEMP%\unknown.txt"`).candidatePaths, []);
+  assert.deepEqual(cmd(String.raw`type "C:\Temp\outside A&B.txt"`).candidatePaths, []);
 });
 
 async function piCall(toolName: string, toolInput?: Record<string, unknown>) {

@@ -1185,12 +1185,28 @@ function extractShellCandidatePaths(command: string, powershell: boolean): { pat
       }
     }
     if (powershell && /^(?:Set-Content|Add-Content|Out-File)$/i.test(tool)) {
-      const target = args[0]?.text.startsWith("-")
-        ? (/^-(?:LiteralPath|Path|FilePath)$/i.test(args[0].text) ? args[1] : undefined)
-        : args[0];
+      // Named parameters need not put the path first. Skip complete value
+      // pairs, not arbitrary tokens that might be an option's value.
+      let i = 0;
+      while (args[i]?.literal && /^-(?:Value|Encoding)$/i.test(args[i]!.text) && args[i + 1]?.literal) i += 2;
+      const parameter = args[i];
+      const target = parameter?.text.startsWith("-")
+        ? (parameter.literal && /^-(?:LiteralPath|Path|FilePath)$/i.test(parameter.text) ? args[i + 1] : undefined)
+        : parameter;
       if (target?.literal && !target.text.startsWith("-")) {
         paths.push(target.text);
         riskSignals.push("powershell_write");
+      }
+    }
+    // A literal cmd.exe script passed through PowerShell has a separate
+    // redirection layer. Retain only a simple final quoted file target;
+    // never interpret expansion, escaping or further nested commands.
+    if (powershell && /^cmd\.exe$/i.test(tool) && args.length === 3 && args.every(arg => arg.literal)
+      && /^\/d$/i.test(args[0]!.text) && /^\/c$/i.test(args[1]!.text)) {
+      const target = /^[^"%!)^&|<>(\r\n]+>>?\s*"([^"%!*?^<>|\r\n]+)"\s*$/.exec(args[2]!.text)?.[1];
+      if (target && !isNullSinkCandidatePath(target)) {
+        paths.push(target);
+        riskSignals.push("shell_redirection");
       }
     }
     if (["sed", "perl"].includes(tool) && args.some((arg) => /^-[a-zA-Z]*i\b/.test(arg.text))) {

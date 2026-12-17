@@ -166,8 +166,8 @@ async function runTurn(
 ): Promise<void> {
   await trigger(rt.hooks, "input", { cwd: dir, text: request, source: "user" });
   await trigger(rt.hooks, "before_agent_start", { cwd: dir });
+  await trigger(rt.hooks, "tool_call", { cwd: dir, toolName: "write", input: { path: file.name, content: file.content } });
   await writeFile(join(dir, file.name), file.content, "utf8");
-  await trigger(rt.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: `echo ${file.name}` } });
   await triggerAgentEnd(rt.hooks, {
     cwd: dir,
     messages: [{ role: "assistant", content: `completed: ${request}` }],

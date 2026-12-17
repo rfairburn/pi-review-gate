@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import {
   createEvidenceState,
@@ -15,6 +16,16 @@ const omitted = marker.trimStart();
 const snapshotOptions = { maxFileBytes: 1024, maxSnapshotBytes: 1024 };
 
 test("Git output options retain outside targets but pathspecs do not", () => {
+  const absolute = resolve("..", "outside.log");
+  for (const [prefix, output, expected] of [
+    ["--no-pager", absolute, absolute], ["-C .", absolute, absolute],
+    ["-C .. --no-pager -C other", "outside.log", join("..", "other", "outside.log")],
+  ] as const) {
+    const command = `git ${prefix} log -1 --format=%h --output='${output}'`;
+    const { event } = projectObservedToolEvidence({ ...base, stage: "start", toolInput: { command } });
+    assert.deepEqual(event.candidatePaths, [expected]);
+    assert.ok(event.riskSignals.includes("git_output"));
+  }
   const path = String.raw`C:\Temp\outside A&B.txt`;
   for (const toolName of ["PowerShell", "bash"]) {
     for (const separator of ["=", " "]) {

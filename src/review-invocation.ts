@@ -332,13 +332,19 @@ const GIT_SUBCOMMANDS: Readonly<Record<string, Validator>> = {
 
 /** `git [--no-pager] [-C <dir>] <read subcommand> ...`; every other global
  * option (notably `-c`, `--exec-path`, `--git-dir`) is rejected. */
-function git(args: readonly string[]): boolean {
+export function gitSubcommandIndex(args: readonly string[]): number {
   let i = 0;
   while (i < args.length && args[i]!.startsWith("-")) {
     if (args[i] === "--no-pager") i++;
     else if (args[i] === "-C" && valueOk(args[i + 1])) i += 2;
-    else return false;
+    else return -1;
   }
+  return i;
+}
+
+function git(args: readonly string[]): boolean {
+  const i = gitSubcommandIndex(args);
+  if (i < 0) return false;
   const validate = own(GIT_SUBCOMMANDS, args[i]);
   return validate !== undefined && validate(args.slice(i + 1));
 }

@@ -1,6 +1,6 @@
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { types } from "node:util";
-import { isReadOnlyInvocation, literalShellScript } from "./review-invocation";
+import { gitSubcommandIndex, isReadOnlyInvocation, literalShellScript } from "./review-invocation";
 import {
   compareFileSnapshots,
   createPathSnapshot,
@@ -1171,15 +1171,27 @@ function extractShellCandidatePaths(command: string, powershell: boolean): { pat
     for (let next = index + 1; next < tokens.length && !tokens[next]!.operator; next++) args.push(tokens[next]!);
     // Git can write its diff directly without a shell redirect. A pathspec
     // after `--` is data even when it looks like an output option.
-    if (tool === "git" && args[0]?.literal && ["diff", "log", "show"].includes(args[0].text)) {
-      for (let i = 1; i < args.length; i++) {
+    const subcommand = tool === "git" ? gitSubcommandIndex(args.map(arg => arg.text)) : -1;
+    if (subcommand >= 0 && args[subcommand]?.literal && ["diff", "log", "show"].includes(args[subcommand]!.text)) {
+      // Repeated -C arguments are relative to the preceding directory. An
+      // absolute output path is independent even of an unresolved directory.
+      let directory: string | undefined = "";
+      for (let i = 0; i < subcommand; i++) {
+        if (args[i]!.text !== "-C") continue;
+        const dir = args[++i]!;
+        if (!dir.literal) directory = undefined;
+        else if (isAbsolute(dir.text)) directory = dir.text;
+        else if (directory !== undefined) directory = join(directory, dir.text);
+      }
+      for (let i = subcommand + 1; i < args.length; i++) {
         const option = args[i]!;
         if (option.text === "--") break;
         if (!option.literal) continue;
         const target = option.text === "--output" ? args[++i]
           : option.text.startsWith("--output=") ? { literal: true, text: option.text.slice(9) } : undefined;
         if (target?.literal && target.text && !isNullSinkCandidatePath(target.text)) {
-          paths.push(target.text);
+          if (isAbsolute(target.text) || directory === "") paths.push(target.text);
+          else if (directory !== undefined) paths.push(join(directory, target.text));
           riskSignals.push("git_output");
         }
       }

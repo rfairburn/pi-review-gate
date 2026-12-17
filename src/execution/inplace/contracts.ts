@@ -149,12 +149,13 @@ export interface InPlaceLifecycleResult {
   /**
    * Set only when a pass reviewed in this run settles after a final
    * pass-response turn with complete tool evidence that made no tool calls,
-   * or only known read-only calls (#759). Under the snapshot method the
+   * or only calls without a positive write observation (#759, #754): reads
+   * and unclassified calls, never claimed to be read-only. Under the snapshot method the
    * recorded delta also shows no change after the pass; under the configured
    * Tools only method no delta exists and the wording says it does not
    * certify the workspace. Wording only; never changes status selection.
    */
-  passResponseActivity?: "no_tool_calls" | "read_only_tool_calls";
+  passResponseActivity?: "no_tool_calls" | "no_write_tool_calls";
   reviewReport?: SubtaskReviewReport;
   artifactDir: string;
   operationRecord: string;

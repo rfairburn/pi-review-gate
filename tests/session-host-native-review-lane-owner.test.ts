@@ -647,7 +647,7 @@ for (const backend of ["claude", "codex"] as const) {
     });
     const write = async (file: string, text: string): Promise<void> => {
       await writeFile(join(lane.workspace, file), text, "utf8");
-      lane.handle.noteToolActivity(session, { toolName: "Write", readOnly: false });
+      lane.handle.noteToolActivity(session, { toolName: "Write" });
     };
     try {
       await lane.handle.onReviewRequest(ups(), signal());

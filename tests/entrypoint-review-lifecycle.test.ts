@@ -2356,7 +2356,7 @@ test("#461 automatic review requires a new qualifying tool call; filesystem-only
     };
     await activate(pi, testActivation());
 
-    // A qualifying call without reviewable changes is not newly reviewed.
+    // #754: an unknown command without an actual delta is not a write.
     await turn("run a command", () => trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update no-change" } }));
     assert.equal(await reviews(), 0);
     // Filesystem-only work (another writer) does not start review.
@@ -2435,7 +2435,55 @@ async function primaryToolPrerequisiteSession(root: string, primaryToolOnly = fa
 const POST_PASS_UNATTRIBUTED_WARNING = /WARNING: review gate: Unattributed changes were detected after review 1 passed\. They could not be attributed to the running model and were not subject to further review\./;
 const RETIRED_POST_PASS_WARNING_LANGUAGE = /passed only its earlier captured evidence|not certified as unchanged or fully reviewed|best effort: missing, unsupported or incomplete observations/;
 
-for (const toolOnly of [false, true]) for (const scenario of ["sibling", "process", "call-only", "candidate-call-only", "completed-noop", "failed-local", "checkpoint", "restored", "unchanged", "already-reviewed", "read-only", "missing", "unsupported", "incomplete"] as const) {
+const SAME_PASS_SCENARIOS = ["sibling", "process", "call-only", "candidate-call-only", "completed-noop", "failed-local", "checkpoint", "restored", "unchanged", "already-reviewed", "read-only", "missing", "unsupported", "incomplete"] as const;
+type SamePassScenario = typeof SAME_PASS_SCENARIOS[number];
+/** #754 positive write detection only: a known write call (even failed,
+ * incomplete or unchanged) is reviewable work in both evidence methods. */
+const SAME_PASS_KNOWN_WRITES: readonly SamePassScenario[] = ["candidate-call-only", "failed-local", "already-reviewed", "incomplete"];
+/** #754: an unknown command with an actual delta in the same tool-active
+ * response qualifies under snapshot evidence only; Tools only stays quiet. */
+const SAME_PASS_UNKNOWN_WITH_DELTA: readonly SamePassScenario[] = ["call-only", "completed-noop", "unsupported"];
+const samePassReviewed = (toolOnly: boolean, scenario: SamePassScenario): boolean =>
+  SAME_PASS_KNOWN_WRITES.includes(scenario) || (!toolOnly && SAME_PASS_UNKNOWN_WITH_DELTA.includes(scenario));
+
+/** The pass response each same-pass scenario performs. */
+async function samePassResponse(
+  f: Awaited<ReturnType<typeof primaryToolPrerequisiteSession>>,
+  s: Awaited<ReturnType<Awaited<ReturnType<typeof primaryToolPrerequisiteSession>>["open"]>>,
+  scenario: SamePassScenario,
+): Promise<void> {
+  if (scenario === "call-only" || scenario === "completed-noop") {
+    await s.call("bash", { command: "fixture-update no mutation" });
+    if (scenario === "completed-noop") await s.result("bash", { command: "fixture-update no mutation" });
+  }
+  if (scenario === "candidate-call-only") await s.call("write", { path: join(f.ws, "index.ts") });
+  if (scenario === "failed-local") {
+    const input = { path: join(f.ws, "MISSING") };
+    await s.call("write", input);
+    await trigger(s.hooks, "tool_result", { cwd: f.ws, toolName: "write", input, result: "failed before mutation", isError: true }, s.ctx);
+  }
+  if (scenario === "unsupported") await s.call("unknown", {});
+  if (scenario === "incomplete") await s.call("write", { path: "x".repeat(100000) });
+  if (scenario === "read-only") await s.call("read", { path: join(f.ws, "index.ts") });
+  if (scenario === "already-reviewed") {
+    await s.call("write", { path: join(f.ws, "index.ts") });
+    await f.edit("reviewed implementation\n");
+    await s.result("write", { path: join(f.ws, "index.ts") });
+  }
+  if (scenario === "checkpoint") {
+    const checkpointDir = join(f.ws, ".pi-review-gate", "checkpoints", "arbitrary-synthetic");
+    await mkdir(checkpointDir, { recursive: true });
+    await writeFile(join(checkpointDir, "state"), "runtime checkpoint churn\n");
+  } else if (scenario === "restored") await f.edit("before\n");
+  else if (scenario === "process") execFileSync(process.execPath, ["-e", "require('node:fs').writeFileSync('index.ts','unattributed process edit\\n')"], { cwd: f.ws, timeout: 5000 });
+  else if (scenario === "sibling" || scenario === "call-only" || scenario === "candidate-call-only" || scenario === "completed-noop") await f.edit("unattributed shared-root edit\n");
+  else if (scenario !== "unchanged" && scenario !== "already-reviewed" && scenario !== "read-only") {
+    await writeFile(join(f.ws, "REPORT"), "sibling/process change\n");
+  }
+}
+
+for (const toolOnly of [false, true]) for (const scenario of SAME_PASS_SCENARIOS) {
+  if (samePassReviewed(toolOnly, scenario)) continue;
   test(`Primary ${toolOnly ? "tool" : "snapshot"} same-pass ${scenario} retains its identifiable pass without another review`, async () => {
     const root = await mkdtemp(join(tmpdir(), "primary-pass-activity-"));
     try {
@@ -2451,36 +2499,7 @@ for (const toolOnly of [false, true]) for (const scenario of ["sibling", "proces
       const bundleDir = extractBundleDir(transmission, 1);
       const artifact = join(bundleDir, "reviews", "0001", "implementing-model-transmission.md");
       const originalPass = await readFile(artifact, "utf8");
-      await s.respond(async () => {
-        if (scenario === "call-only" || scenario === "completed-noop") {
-          await s.call("bash", { command: "fixture-update no mutation" });
-          if (scenario === "completed-noop") await s.result("bash", { command: "fixture-update no mutation" });
-        }
-        if (scenario === "candidate-call-only") await s.call("write", { path: join(f.ws, "index.ts") });
-        if (scenario === "failed-local") {
-          const input = { path: join(f.ws, "MISSING") };
-          await s.call("write", input);
-          await trigger(s.hooks, "tool_result", { cwd: f.ws, toolName: "write", input, result: "failed before mutation", isError: true }, s.ctx);
-        }
-        if (scenario === "unsupported") await s.call("unknown", {});
-        if (scenario === "incomplete") await s.call("write", { path: "x".repeat(100000) });
-        if (scenario === "read-only") await s.call("read", { path: join(f.ws, "index.ts") });
-        if (scenario === "already-reviewed") {
-          await s.call("write", { path: join(f.ws, "index.ts") });
-          await f.edit("reviewed implementation\n");
-          await s.result("write", { path: join(f.ws, "index.ts") });
-        }
-        if (scenario === "checkpoint") {
-          const checkpointDir = join(f.ws, ".pi-review-gate", "checkpoints", "arbitrary-synthetic");
-          await mkdir(checkpointDir, { recursive: true });
-          await writeFile(join(checkpointDir, "state"), "runtime checkpoint churn\n");
-        } else if (scenario === "restored") await f.edit("before\n");
-        else if (scenario === "process") execFileSync(process.execPath, ["-e", "require('node:fs').writeFileSync('index.ts','unattributed process edit\\n')"], { cwd: f.ws, timeout: 5000 });
-        else if (scenario === "sibling" || scenario === "call-only" || scenario === "candidate-call-only" || scenario === "completed-noop") await f.edit("unattributed shared-root edit\n");
-        else if (scenario !== "unchanged" && scenario !== "already-reviewed" && scenario !== "read-only") {
-          await writeFile(join(f.ws, "REPORT"), "sibling/process change\n");
-        }
-      });
+      await s.respond(() => samePassResponse(f, s, scenario));
       if (scenario === "checkpoint" && !toolOnly) {
         assert.match(await readFile(join(bundleDir, "exchanges", "0002", "submitted.patch"), "utf8"), /\.pi-review-gate\/checkpoints\/arbitrary-synthetic\/state/,
           "checkpoint churn is captured, not hidden by relocation or an exclusion");
@@ -2502,6 +2521,37 @@ for (const toolOnly of [false, true]) for (const scenario of ["sibling", "proces
       }
       assert.doesNotMatch(s.notices.join("\n"), RETIRED_POST_PASS_WARNING_LANGUAGE,
         "the corrected warning no longer carries the workspace-certification/capture disclaimer");
+      await s.close();
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+}
+
+for (const toolOnly of [false, true]) for (const scenario of SAME_PASS_SCENARIOS) {
+  if (!samePassReviewed(toolOnly, scenario)) continue;
+  test(`Primary ${toolOnly ? "tool" : "snapshot"} same-pass ${scenario} is reviewed exactly once (#754)`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "primary-pass-activity-reviewed-"));
+    try {
+      const f = await primaryToolPrerequisiteSession(root, toolOnly);
+      const s = await f.open("startup");
+      await s.turn(async () => {
+        await s.call("write", { path: join(f.ws, "index.ts") });
+        await f.edit("reviewed implementation\n");
+        await s.result("write", { path: join(f.ws, "index.ts") });
+      });
+      assert.equal(await f.reviews(), 1);
+      const first = extractBundleDir(s.sent[0]!.message, 1);
+      await s.respond(() => samePassResponse(f, s, scenario));
+      assert.equal(await f.reviews(), 2, SAME_PASS_KNOWN_WRITES.includes(scenario)
+        ? "a known write after a pass is reviewed even without a captured delta"
+        : "an actual delta in a tool-active response is reviewed under snapshot evidence");
+      assert.equal(s.sent.length, 2);
+      assert.equal(extractBundleDir(s.sent[1]!.message, 2), first, "same canonical review window");
+      assert.match(s.sent[1]!.message, /Gate verdict: pass/);
+      assert.doesNotMatch(s.notices.join("\n"), /Unattributed changes were detected after review/,
+        "a reviewed response is not reported as unattributed");
+      await triggerAgentEnd(s.hooks, { cwd: f.ws, messages: [{ role: "assistant", content: "repeated final" }] }, s.ctx); // No new run or activity.
+      await s.respond();
+      assert.equal(await f.reviews(), 2, "the reviewed response is not reviewed again");
       await s.close();
     } finally { await rm(root, { recursive: true, force: true }); }
   });
@@ -2599,9 +2649,11 @@ test("#461 a latched truncation flag never rearms automatic Primary review; a ne
       await capturePrimaryOperationBoundary({ state: window.evidence, cwd: f.ws, toolName, toolCallId, toolInput, config });
       return toolCallId;
     };
+    // #754: a read-only call is not a write; with no actual delta in its own
+    // tool-active response it is not reviewable activity either. (An actual
+    // delta in a tool-active response is reviewed independently of this flag.)
     for (const act of [async () => {}, () => f.edit("external writer\n"), async () => {
       await call("GitRead", { args: ["status"] });
-      await f.edit("external writer two\n");
     }]) {
       const skipped = await review(act);
       assert.equal(skipped.noReviewReason, "no_new_reviewable_activity", "the truncation flag is not fresh captured reviewable activity");
@@ -2999,7 +3051,7 @@ test("settings replace the mode prompt on the next run in the same conversation"
 });
 
 for (const toolOnly of [false, true]) for (const scenario of ["sibling-noop", "sibling-restore"] as const) {
-  test(`Primary ${toolOnly ? "tool" : "snapshot"} same-pass ${scenario} compares each operation's own prestate`, async () => {
+  test(`Primary ${toolOnly ? "tool" : "snapshot"} same-pass ${scenario} known writes are reviewed once regardless of each operation's own prestate`, async () => {
     const root = await mkdtemp(join(tmpdir(), "primary-operation-prestate-"));
     try {
       const f = await primaryToolPrerequisiteSession(root, toolOnly);
@@ -3022,15 +3074,16 @@ for (const toolOnly of [false, true]) for (const scenario of ["sibling-noop", "s
         if (scenario === "sibling-restore") await f.edit("reviewed implementation\n");
         await s.result("write", { path });
       });
-      assert.equal(await f.reviews(), scenario === "sibling-noop" ? 1 : 2,
-        scenario === "sibling-noop" ? "a completed no-op is not fresh captured activity" : "a genuine restore is");
-      assert.equal(s.sent.length, scenario === "sibling-noop" ? 1 : 2, "exact reviewer transmissions");
-      if (scenario === "sibling-noop") {
-        assert.match(s.notices.join("\n"), POST_PASS_UNATTRIBUTED_WARNING);
-        assert.doesNotMatch(s.notices.join("\n"), RETIRED_POST_PASS_WARNING_LANGUAGE);
-      } else {
-        assert.match(s.sent[1]!.message, /Gate verdict: pass/);
-      }
+      // #754: known writes are reviewable work whether or not their own
+      // per-operation boundary captured a change, so both shapes are reviewed
+      // exactly once and neither is reported as an unattributed delta.
+      assert.equal(await f.reviews(), 2, scenario === "sibling-noop"
+        ? "a known write is reviewed even when its own operation was a no-op" : "a genuine restore is");
+      assert.equal(s.sent.length, 2, "exact reviewer transmissions");
+      assert.match(s.sent[1]!.message, /Gate verdict: pass/);
+      assert.doesNotMatch(s.notices.join("\n"), POST_PASS_UNATTRIBUTED_WARNING);
+      await s.respond();
+      assert.equal(await f.reviews(), 2, "the reviewed response is not reviewed again");
       await s.close();
     } finally { await rm(root, { recursive: true, force: true }); }
   });

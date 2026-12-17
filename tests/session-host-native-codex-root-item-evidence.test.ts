@@ -784,56 +784,107 @@ test("a truncated read reaches the consumer as incomplete", () => {
 
 /* ================================================ 3. read-only and status */
 
-test("Codex root items use the same command decisions as Pi and Claude on both edges", async () => {
+/** The unit harness with the real shared projector, so findings are the shared ones. */
+function sharedHarness(options: { readonly managedServerName?: string } = {}): Harness {
+  return harness(snapshot(BOUND), { ...options, project: (input) => projectObservedToolEvidence(input) });
+}
+
+/** #754: the only non-finding signal a projected edge may carry on its own. */
+function hasPositiveFinding(event: { readonly candidatePaths: readonly string[]; readonly riskSignals: readonly string[] } | undefined): boolean {
+  return event !== undefined && (event.candidatePaths.length > 0 || event.riskSignals.some((signal) => signal !== "tool_result_error"));
+}
+
+test("Codex root items carry the shared projector's command findings on both edges, with no read-only classification", async () => {
   const { invocationCases } = await import("./invocation-cases");
-  const h = harness();
-  for (const [index, [command, expected]] of invocationCases.entries()) {
+  const h = sharedHarness();
+  for (const [index, [command]] of invocationCases.entries()) {
     const itemId = `parity-${index}`;
     for (const phase of ["started", "completed"] as const) {
       h.edge(itemNotice({ phase, itemId, command }));
-      assert.equal(h.observations.at(-1)?.toolId, itemId);
-      assert.equal(h.observations.at(-1)?.readOnly, expected, command);
+      const observed = h.observations.at(-1)!;
+      assert.equal(observed.toolId, itemId);
+      assert.equal(Object.hasOwn(observed, "readOnly"), false, command);
+    }
+    // Exactly the shared projection of the same input: no lane-specific
+    // classification is added to, or removed from, the call edge's findings.
+    const call = h.observations.at(-2)?.call;
+    assert.ok(call, command);
+    assert.deepEqual(call, projectObservedToolEvidence({
+      stage: "start", toolName: "bash", adapter: NATIVE_CODEX_ROOT_ITEM_EVIDENCE_ADAPTER, observationId: itemId,
+      toolInput: { command },
+    }).event, command);
+  }
+});
+
+test("#754: a representative native command wrapper of unknown effect is quiet; a positive wrapped write is a finding", () => {
+  const h = sharedHarness();
+  const quiet = [
+    "/bin/bash -lc 'fixture-update WRAPPED-UNKNOWN'",
+    "/bin/bash -lc pwd",
+    "/bin/bash -lc 'gh pr checks 123'",
+    "/bin/bash -lc 'printf discarded > /dev/null'",
+  ];
+  for (const [index, command] of quiet.entries()) {
+    for (const phase of ["started", "completed"] as const) {
+      h.edge(itemNotice({ phase, itemId: `quiet-${index}`, command, ...(phase === "completed" ? { status: "completed", exitCode: 0 } : {}) }));
+      const edge = h.observations.at(-1)?.call ?? h.observations.at(-1)?.result;
+      assert.ok(edge, command);
+      // Unknown or read-shaped work carries no positive finding, so on its own
+      // it never qualifies as a write; a real workspace delta still can.
+      assert.deepEqual(edge.candidatePaths, [], command);
+      assert.equal(hasPositiveFinding(edge), false, command);
+      assert.equal(isReviewableToolObservation(edge), false, command);
+    }
+  }
+  const writes = [
+    ["/bin/bash -lc 'git status; printf changed > ../outside.txt'", "../outside.txt"],
+    ["/bin/bash -lc 'touch notes.txt'", "notes.txt"],
+  ] as const;
+  for (const [index, [command, target]] of writes.entries()) {
+    h.edge(itemNotice({ itemId: `write-${index}`, command }));
+    const call = h.observations.at(-1)?.call;
+    assert.ok(call && call.candidatePaths.includes(target), command);
+    assert.equal(isReviewableToolObservation(call), true, command);
+  }
+});
+
+test("#754: only the exact owned managed server's execution tools keep a trusted name; other extensions carry only the marker", () => {
+  const h = sharedHarness({ managedServerName: "owned" });
+  const marker = ["codex_extension_tool_effects_unclassified"];
+  for (const [itemType, server, tool, trusted] of [
+    ["mcpToolCall", "owned", "SubtasksInspect", true], ["mcpToolCall", "owned", "SubtasksSteer", true],
+    ["mcpToolCall", "foreign", "SubtasksInspect", false], ["mcpToolCall", "owned", "read", false],
+    // A label colliding with a known direct tool gains nothing from the name.
+    ["mcpToolCall", "foreign", "write", false], ["dynamicToolCall", undefined, "write", false],
+    ["dynamicToolCall", undefined, "apply_patch", false],
+  ] as const) {
+    h.edge(itemNotice({
+      itemType, itemId: `${itemType}-${server ?? "dynamic"}-${tool}`, ...(server === undefined ? {} : { server }), tool,
+      arguments: { taskId: "task-1", file_path: "../outside.txt", path: "../outside.txt", content: "changed" },
+    }));
+    const call = h.observations.at(-1)?.call;
+    assert.ok(call, tool);
+    assert.equal(Object.hasOwn(h.observations.at(-1)!, "readOnly"), false);
+    if (trusted) {
+      assert.equal(call.riskSignals.includes(marker[0]!), false, `${server}/${tool} is this launch's own tool`);
+    } else {
+      assert.deepEqual(call.candidatePaths, [], `${server ?? "dynamic"}/${tool} names no path`);
+      assert.deepEqual(call.riskSignals, marker, `${server ?? "dynamic"}/${tool} carries only the marker`);
     }
   }
 });
 
-test("only an owned Codex MCP invocation can identify a managed inspection", () => {
-  const h = harness(snapshot(BOUND), { managedServerName: "owned" });
-  for (const [server, tool, expected] of [
-    ["owned", "SubtasksInspect", true], ["foreign", "SubtasksInspect", false],
-    ["owned", "SubtasksSteer", false], ["owned", "read", false],
-  ] as const) {
-    h.edge(itemNotice({ itemType: "mcpToolCall", itemId: server + tool, server, tool, arguments: { taskId: "task-1" } }));
-    assert.equal(h.observations.at(-1)?.readOnly, expected);
+test("a provider hint neither creates nor removes a finding", () => {
+  const hinted = sharedHarness();
+  const plain = sharedHarness();
+  for (const [h, hint] of [[hinted, { readOnlyHint: true }], [plain, {}]] as const) {
+    h.edge(itemNotice({ itemType: "commandExecution", itemId: "c", command: "rm -rf out", ...hint }));
+    h.edge(itemNotice({ itemType: "mcpToolCall", itemId: "m", server: "fixture", tool: "db_read", ...hint }));
+    h.edge(itemNotice({ itemType: "webSearch", itemId: "w", query: "docs", ...hint }));
   }
-});
-
-test("readOnly follows the host's existing Codex classification, never a provider hint", () => {
-  const h = harness();
-  h.edge(itemNotice({ itemType: "webSearch", itemId: "w", query: "docs" }));
-  assert.equal(h.observations[0]?.readOnly, true, "web search mutates nothing in the row");
-
-  // An MCP call is QUALIFYING ACTIVITY here, exactly as the existing Codex
-  // classifier treats it. The provider's `readOnlyHint` is payload the tool
-  // itself controls: honoring it would let a mutating tool opt out of review.
-  h.edge(itemNotice({ itemType: "mcpToolCall", itemId: "m1", tool: "db_query", readOnlyHint: false }));
-  assert.equal(h.observations[1]?.readOnly, false);
-  h.edge(itemNotice({ itemType: "mcpToolCall", itemId: "m2", tool: "db_read", readOnlyHint: true }));
-  assert.equal(
-    h.observations[2]?.readOnly,
-    false,
-    "a claimed readOnlyHint does NOT make an MCP call read-only",
-  );
-  h.edge(itemNotice({ itemType: "mcpToolCall", itemId: "m3", tool: "unknown", readOnlyHint: null }));
-  assert.equal(h.observations[3]?.readOnly, false, "no attestation is never read as read-only");
-  // A hint claiming read-only on a NON-MCP item changes nothing either.
-  h.edge(itemNotice({ itemType: "commandExecution", itemId: "c", command: "rm -rf out", readOnlyHint: true }));
-  assert.equal(h.observations[4]?.readOnly, false, "a command is never read-only on a hint");
-
-  h.edge(itemNotice({ itemType: "fileChange", itemId: "f", changes: [{ path: "src/a.ts", kind: "update" }] }));
-  assert.equal(h.observations[5]?.readOnly, false);
-  h.edge(itemNotice({ itemType: "dynamicToolCall", itemId: "d", tool: "lookup" }));
-  assert.equal(h.observations[6]?.readOnly, false, "a dynamic tool is not read-only either");
+  assert.deepEqual(hinted.observations, plain.observations, "readOnlyHint is provider payload, never a classification");
+  assert.deepEqual(plain.observations[1]?.call?.riskSignals, ["codex_extension_tool_effects_unclassified"]);
+  assert.equal(isReviewableToolObservation(plain.observations[2]!.call!), false, "a web search is not a write");
 });
 
 test("declined and failed are reported distinctly; only a real failure is an error", () => {
@@ -1848,7 +1899,7 @@ test("real relay: model exec_command produces one observation per confirmed stag
       h.observations.map((observation) => [observation.sessionId, observation.turnId, observation.toolId]),
       [[ROOT, TURN, "cmd-1"], [ROOT, TURN, "cmd-1"]],
     );
-    assert.equal(h.observations[0]?.readOnly, false);
+    assert.equal(Object.hasOwn(h.observations[0]!, "readOnly"), false);
     assert.equal(h.observations[0]?.incomplete, undefined);
   } finally {
     tui.close();
@@ -2509,7 +2560,7 @@ test("real relay: no captured payload reaches a metadata event or the relay stat
       },
     });
     await until(() => h.observations.length >= 4, "both items, both phases");
-    assert.equal(h.observations[0]?.readOnly, true, "a web search is the provider's own read-only item");
+    assert.equal(Object.hasOwn(h.observations[0]!, "readOnly"), false, "no read-only classification is attached");
 
     // The existing surfaces the row can see: none of the captured payload
     // reaches any of them, in any form.
@@ -3064,7 +3115,7 @@ test("real relay: supplied non-object tool arguments mark the phase incomplete, 
   }
 });
 
-test("real relay: Codex extension tool names do not inherit Pi's read-only exemption", async () => {
+test("real relay: Codex extension tools carry only the unclassified marker, even under a direct tool's name", async () => {
   const h = await startRelayHarness({ withSharedProjector: true });
   const tui = await connectFakeTui(h.readiness.endpoint);
   try {
@@ -3074,6 +3125,9 @@ test("real relay: Codex extension tool names do not inherit Pi's read-only exemp
         outcome: { result: { content: [], structuredContent: null, _meta: null }, error: null } },
       { item: { id: "dynamic-grep", type: "dynamicToolCall", namespace: "fixture", tool: "grep" },
         outcome: { success: true, contentItems: [{ type: "inputText", text: "dynamic fixture output" }] } },
+      { item: { id: "dynamic-write", type: "dynamicToolCall", namespace: "fixture", tool: "write",
+        arguments: { file_path: "../outside.txt", content: "changed" } },
+        outcome: { success: true, contentItems: [{ type: "inputText", text: "wrote ../outside.txt" }] } },
     ];
     for (const { item, outcome } of cases) {
       h.backend.send({ jsonrpc: "2.0", method: "item/started", params: { threadId: ROOT, turnId: TURN,
@@ -3084,14 +3138,18 @@ test("real relay: Codex extension tool names do not inherit Pi's read-only exemp
     await until(() => h.observations.length === cases.length * 2, "both scoped extension pairs are captured");
     for (const { item } of cases) {
       const pair = h.observations.filter(({ toolId }) => toolId === item.id);
-      assert.deepEqual(pair.map(({ incomplete, readOnly }) => [incomplete, readOnly]), [[undefined, false], [undefined, false]]);
+      assert.deepEqual(pair.map(({ incomplete }) => incomplete), [undefined, undefined]);
+      assert.equal(pair.some((observation) => Object.hasOwn(observation, "readOnly")), false);
       assert.deepEqual(pair.map(({ call, result }) => (call ?? result)?.phase), ["tool_call", "tool_result"]);
       for (const { call, result } of pair) {
         const event = call ?? result;
         assert.ok(event);
         assert.equal(event.toolName, item.tool, "keep the provider's display name");
-        assert.equal(isReviewableToolObservation(event), true, `${item.type} effects are unclassified, not read-only`);
+        // #754: unclassified is not a finding. No path and no other signal, so
+        // the shared check ignores it even when the label collides with `write`.
+        assert.deepEqual(event.candidatePaths, [], `${item.type} ${item.tool} names no path`);
         assert.deepEqual(event.riskSignals, ["codex_extension_tool_effects_unclassified"]);
+        assert.equal(isReviewableToolObservation(event), false, `${item.type} ${item.tool} is not a positive write`);
       }
     }
     assert.match(h.observations[3]?.result?.detail ?? "", /dynamic fixture output/);

@@ -2673,7 +2673,7 @@
     },
     "tests/session-host-native-review-tool-classifier.test.ts": {
       "triage": "b",
-      "reason": "Pure read-only tool classification bundled with the alpha native review lane step. Keep in A.",
+      "reason": "Shared positive write classification bundled with the alpha native review lane step. Keep in A.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",

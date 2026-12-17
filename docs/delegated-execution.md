@@ -339,10 +339,9 @@ Attribution and review:
   metadata): a turn that rewrites the content of an already-changed path is
   always observable, no-progress detection cannot be fooled by a same-path
   content rewrite. A passing verdict is bound to the reviewed content plus the
-  bounded external-observation revision and truncation state; a pass
-  confirmation re-enters review only for new originating-task captured
-  reviewable activity under the post-pass rule below, not for workspace drift
-  alone. For no-progress detection, a new external observation also
+  bounded write-observation revision; a pass confirmation re-enters review
+  for a new recognized write or a new workspace delta during a tool-active
+  turn. For no-progress detection, a new observed write also
   distinguishes correction cycles when the workspace delta is unchanged; it is
   evidence of an observed path, not proof of a particular external content
   change. The observation revision detects new evidence, not a verified file
@@ -363,10 +362,10 @@ Attribution and review:
 - Within the same passing-review confirmation/follow-up loop, **every InPlace
   adapter** follows the same
   [post-pass rule as Primary](review-workflow.md#passing-review-confirmations-and-follow-ups):
-  only new originating-task captured reviewable activity re-enters review. A
-  qualifying call alone plus sibling/process/workspace drift is insufficient.
-  Unchanged confirmations, repeated finals, read-only/nonreviewable calls, and
-  already-reviewed evidence do not retrigger review. Workspace-only or
+  a new write or a newly captured workspace delta on a tool-active turn
+  can qualify. Unchanged confirmations, calls without detected writes or
+  workspace changes, and already-reviewed evidence do not retrigger review.
+  Without tool activity, workspace-only or
   `.pi-review-gate/checkpoints/`-only churn retains the identifiable earlier
   pass with an explicit attribution warning: **the pass covers previously
   reviewed evidence only; later unattributed changes are not approved, and the
@@ -378,10 +377,10 @@ Attribution and review:
   Existing capture/integrity failures remain blocking under their ordinary
   rules.
 - The final pass-response turn is the expected success path. When it made no
-  tool calls, or only known read-only calls, on a structured tool-event stream,
+  tool calls, or only calls with no recognized write, on a structured stream,
   and the snapshot records no workspace change after the passing cycle, the
   disposition reads as a normal pass (`passed; final response turn made no tool
-  calls`, or one naming the read-only calls) with an informational
+  calls`, or one reporting no observed write) with an informational
   evidence-method note: tool capture is best effort and is not a whole-root
   snapshot certification. Under the configured Tools only method there is no
   workspace delta to check, so the same pass adds `(Tools only: workspace

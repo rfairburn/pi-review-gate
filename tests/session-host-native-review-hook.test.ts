@@ -2464,7 +2464,8 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   await post("PostToolUse", { ...CLAUDE_BASH_POST, agent_type: "reviewer" }); // root --agent session
   assert.equal(observations.length, 1);
   const [bash] = observations;
-  assert.deepEqual([bash!.sessionId, bash!.turnId, bash!.toolId, bash!.readOnly], ["root-session", "prompt_One-2", "toolu_exact", false]);
+  assert.deepEqual([bash!.sessionId, bash!.turnId, bash!.toolId], ["root-session", "prompt_One-2", "toolu_exact"]);
+  assert.equal(Object.hasOwn(bash!, "readOnly"), false, "#754: an observation carries no read-only classification");
   assert.equal(bash!.call?.phase, "tool_call");
   assert.equal(bash!.call?.adapter, CLAUDE_REVIEW_EVIDENCE_ADAPTER);
   assert.equal(bash!.call?.observationId, "toolu_exact");
@@ -2509,7 +2510,8 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     tool_response: { type: "text", file: { filePath: "/workspace/README.md", content: "known text", numLines: 1, startLine: 3, transcript_path: "provider-only-secret" } },
   };
   await post("PostToolUse", read);
-  assert.equal(observations[2]!.readOnly, true);
+  assert.equal(Object.hasOwn(observations[2]!, "readOnly"), false);
+  assert.deepEqual(observations[2]!.call?.candidatePaths, [], "#754: a read names no write target");
   assert.match(observations[2]!.call?.detail ?? "", /"offset": 3/);
   assert.match(observations[2]!.result?.detail ?? "", /"content": "known text"/);
 
@@ -2531,7 +2533,7 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     // outcome only: exact name and call id, no input, output, or failure text.
     const toolName = ["Agent", "Task", "mcp__unknown__tool"][index]!;
     assert.deepEqual(hint, {
-      sessionId: "root-session", turnId: "prompt_One-2", toolId: "toolu_exact", readOnly: false,
+      sessionId: "root-session", turnId: "prompt_One-2", toolId: "toolu_exact",
       result: claudeReviewIdentityEvidence(toolName, "toolu_exact", false),
       incomplete: true,
     });
@@ -2665,7 +2667,7 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     assert.deepEqual(failed.result, claudeReviewIdentityEvidence(steer, toolUseId, true));
   }
   assert.deepEqual(observations[18], {
-    sessionId: "root-session", turnId: "prompt_One-2", toolId: "toolu_echo_envelope", readOnly: false,
+    sessionId: "root-session", turnId: "prompt_One-2", toolId: "toolu_echo_envelope",
     result: claudeReviewIdentityEvidence("mcp__probe_echo__Echo", "toolu_echo_envelope", true), incomplete: true,
   });
   assert.equal(JSON.stringify(observations.slice(16)).includes("executor-private-diagnostic"), false);
@@ -2711,15 +2713,20 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   ] as const) {
     await post("PostToolUse", { ...CLAUDE_BASH_POST, tool_name: "PowerShell", tool_input: { command } });
     assert.equal(observations.at(-1)?.call?.detail, command);
-    assert.equal(observations.at(-1)?.readOnly, expected);
+    // #754: a read is no finding; only the positive write names its target.
     assert.deepEqual(observations.at(-1)?.call?.candidatePaths, expected ? [] : ["../outside A&B.txt"]);
   }
   const { invocationCases } = await import("./invocation-cases");
-  for (const [index, [command, expected]] of invocationCases.entries()) {
+  for (const [index, [command]] of invocationCases.entries()) {
     const id = `toolu_parity_${index}`;
     await post("PostToolUse", { ...CLAUDE_BASH_POST, tool_use_id: id, tool_input: { command } });
     assert.equal(observations.at(-1)?.toolId, id);
-    assert.equal(observations.at(-1)?.readOnly, expected, command);
+    // #754: the wire carries the shared projector's own findings, unchanged.
+    const shared = projectObservedToolEvidence({
+      stage: "start", toolName: "Bash", adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: id, toolInput: { command },
+    }).event;
+    assert.deepEqual(observations.at(-1)?.call?.candidatePaths, shared.candidatePaths, command);
+    assert.deepEqual(observations.at(-1)?.call?.riskSignals, shared.riskSignals, command);
   }
   assert.equal(children.size, 0, "every relay process and its stdio settled");
   assert.equal(recorded.requests.length, 0);
@@ -3154,7 +3161,7 @@ test("#772: staged Claude hooks reach the manager's own review bundle with exact
         if (point === "settlement") breakCapture();
 
         const toolId = `toolu_${label}`;
-        await hook({ ...failure, ...cut, tool_use_id: toolId, tool_input: { command: `fixture-update CLAUDE-${label}` } });
+        await hook({ ...failure, ...cut, tool_use_id: toolId, tool_input: { command: `touch CLAUDE-${label}` } });
         await activity(cut, toolId);
         const output = await stopOutput(cut, `Finished ${label}.`);
         if (!fallback) {
@@ -3268,7 +3275,7 @@ test("observation ingress is one-shot and strictly bounded, even when the held r
     summary: "token=forged-summary-secret", detail: "password=forged-detail-secret", candidatePaths: [], riskSignals: [],
   };
   const line = encodeNativeReviewToolObservation(registration.bootstrap, {
-    sessionId: "session", turnId: "prompt", toolId: "toolu_1", readOnly: false, call: event, incomplete: true,
+    sessionId: "session", turnId: "prompt", toolId: "toolu_1", call: event, incomplete: true,
   });
   assert.ok(line);
   assert.equal((await sendRaw(broker.socketPath, line)).raw, NATIVE_REVIEW_TOOL_OBSERVATION_ACK);
@@ -3337,7 +3344,7 @@ test("observation ingress is one-shot and strictly bounded, even when the held r
   const summary = "s".repeat(1000) + EVIDENCE_TEXT_TRUNCATION_MARKER;
   const detail = "d".repeat(MAX_OBSERVED_CONTENT_CHARS) + EVIDENCE_TEXT_TRUNCATION_MARKER;
   const bounded = encodeNativeReviewToolObservation(registration.bootstrap, {
-    sessionId: "session", turnId: "prompt", toolId: "toolu_1", readOnly: false,
+    sessionId: "session", turnId: "prompt", toolId: "toolu_1",
     call: { ...event, summary, detail }, incomplete: true,
   });
   assert.ok(bounded);
@@ -3402,7 +3409,7 @@ test("the broker applies the shared review wire ceiling before parsing an observ
     onToolObservation: () => { delivered++; },
   });
   const line = encodeNativeReviewToolObservation(registration.bootstrap, {
-    sessionId: "preparse-boundary-fixture", turnId: "prompt", toolId: "tool", readOnly: false, incomplete: true,
+    sessionId: "preparse-boundary-fixture", turnId: "prompt", toolId: "tool", incomplete: true,
   });
   assert.ok(line);
   assert.ok(MAX_NATIVE_REVIEW_CLIENT_FRAME_BYTES > MAX_PRE_AUTH_FRAME_BYTES);

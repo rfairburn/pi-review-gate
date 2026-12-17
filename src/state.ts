@@ -117,6 +117,8 @@ export interface ReviewWindow {
 }
 
 export interface ActiveReviewExchange {
+  /** Tool activity without retaining discovery arguments or results. */
+  discoveryActivity?: true;
   sequence: number;
   startedAt: string;
   /** Same-kind invariant: when both this and the window baseline are set, they hold the same baseline kind. */
@@ -130,6 +132,7 @@ export interface ActiveReviewExchange {
 }
 
 export interface ReviewExchangeContext {
+  discoveryActivity?: true;
   sequence: number;
   startedAt: string;
   endedAt: string;
@@ -513,6 +516,7 @@ export function prepareActiveExchangeCompletion(
     sideEffectChanges: input.sideEffectChanges,
     workspacePatch: input.workspacePatch,
     sideEffectPatch: input.sideEffectPatch,
+    ...(active.discoveryActivity ? { discoveryActivity: true as const } : {}),
     evidenceEvents: evidenceEventsSince(window.evidence, active.evidenceEventStart),
     assistantSummaries: window.evidence.finalAssistantSummaries.slice(active.assistantSummaryStart),
     userRequests: window.requestHistory.slice(active.requestHistoryStart, requestEnd).map((request) => ({ ...request })),

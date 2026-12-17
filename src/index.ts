@@ -1228,7 +1228,9 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
         : nativeToolAuthorizationBlock(name, nested, deferredTools.primaryRoleDenialReason(name, nested));
     const toolArgs = extractToolArgs(args);
     const window = state.reviewWindow;
-    if (window && shouldRecordToolCallEvidence(name)) {
+    const recordCall = shouldRecordToolCallEvidence(name);
+    if (window?.activeExchange && !recordCall) window.activeExchange.discoveryActivity = true;
+    if (window && recordCall) {
       try {
         await reviewTurn.trackEvidenceCapture(recordToolCallEvidence({
           state: window.evidence,

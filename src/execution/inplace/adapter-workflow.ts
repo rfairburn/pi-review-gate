@@ -1,5 +1,4 @@
 import { join, resolve } from "node:path";
-import { isOutsideObservedPath } from "../../review-evidence";
 import { DEFAULT_EXECUTION_RETRY_POLICY, type ReviewGateConfig } from "../../config";
 import { captureObservedToolPathAfterStates, recordToolEventObservability, type EvidenceState } from "../../evidence";
 import { createExecutorAdapter } from "../adapters/factory";
@@ -60,8 +59,6 @@ export async function runInplaceTurnWorker(input: InPlaceRunInput & {
   priorSession?: ExecutorSession;
   evidence: EvidenceState;
   baseline: InPlaceBasis;
-  /** Only this run's pass response uses captured activity, not a call alone. */
-  passResponse?: { isCurrent?: () => boolean };
 }): Promise<InPlaceWorkerResult> {
   const { taskId, task, config } = input;
   normalizeExecutorToolCatalog(task);
@@ -220,28 +217,17 @@ export async function runInplaceTurnWorker(input: InPlaceRunInput & {
         assignment,
         onUpdate: input.onUpdate,
         onLiveControl: input.onLiveControl,
-        trackObservationEffects: Boolean(input.passResponse),
         onToolObservation: ({ reviewable }) => {
           toolObservations += 1;
           if (reviewable) reviewableToolObservations += 1;
         },
-        onQualifyingObservation: ({ event, paths, capturedEffect }) => {
-          if (!input.passResponse || input.passResponse.isCurrent?.() === false) {
-            qualifyingObservations += 1;
-            return;
-          }
-          // A relevant observed outside-root candidate qualifies without a
-          // verified external diff; redacted/truncated display spellings are
-          // never resolved, only the recorder's usable identities.
-          if (paths.some((path) => isOutsideObservedPath(path, input.workspaceRoot))) {
-            qualifyingObservations += 1;
-            return;
-          }
-          // In-root activity needs affirmative captured effect evidence from the
-          // same operation's boundaries. A call alone, a no-op, or an
-          // unavailable/unpaired boundary never qualifies merely by being
-          // incomplete; uncertainty is disclosed without fabricating activity.
-          if (event.phase === "tool_result" && capturedEffect === true) qualifyingObservations += 1;
+        // #754: the shared positive write decision is the only per-observation
+        // qualifier, identical in every window and on both edges. A known
+        // write qualifies even with unchanged content (including in-root during
+        // the same-pass response); reads, unknown commands, unknown tools and
+        // incomplete or truncated observations never qualify by themselves.
+        onQualifyingObservation: () => {
+          qualifyingObservations += 1;
         },
       });
     } finally {
@@ -251,7 +237,11 @@ export async function runInplaceTurnWorker(input: InPlaceRunInput & {
         : "failed";
       await writeOperationRecord(operation);
     }
-    if ((input.evidence.toolObservationRevision ?? 0) !== observedBefore[0]
+    // Refresh retained after-states after any observed tool activity: a
+    // non-qualifying call (#754) can still change an earlier candidate, and the
+    // retained evidence must stay current without that call becoming a write.
+    if (toolObservations > 0
+      || (input.evidence.toolObservationRevision ?? 0) !== observedBefore[0]
       || (input.evidence.externalObservationRevision ?? 0) !== observedBefore[1]
       || inPlaceObservedWorkIdentity(input.evidence) !== observedWorkBefore) {
       await captureObservedToolPathAfterStates(input.evidence, input.workspaceRoot, {

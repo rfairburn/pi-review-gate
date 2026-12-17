@@ -114,7 +114,8 @@ for (const scenario of [
       setReviewWindowCheckpointBaseline(state, { kind: "tool", cwd: f.source, capturedAt: new Date().toISOString() });
       const window = state.reviewWindow!;
       for (let index = 0; index < MAX_OBSERVED_TOOL_EVENTS; index++) {
-        recordObservedToolEventEvidence({ state: window.evidence, cwd: f.source, selectedRoot: f.source, adapter: "pi-model", stage: "start", toolName: "opaque", toolInput: {} });
+        recordObservedToolEventEvidence({ state: window.evidence, cwd: f.source, selectedRoot: f.source, adapter: "pi-model", stage: "start",
+          toolName: index === 0 ? "write" : "opaque", toolInput: index === 0 ? { path: "SCRIPT" } : {} });
       }
       const assess = () => runReview({ cwd: f.source, request: "Assess retained Primary evidence and landing context.", before: window.baseline!, config: cfg, evidence: window.evidence, window });
       const prior = await assess(); assert.ok(prior.result); assert.ok(prior.reviewedBaseline);
@@ -168,8 +169,11 @@ for (const later of ["report", "same-path", "unknown-scope"] as const) {
       });
       const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: { scope: "worktree", toolOnly: true, snapshotFailureFallback: false } }, config: config(f.root) });
       assert.equal(result.status, "accepted");
-      assert.equal(result.reviewCycles.length, later === "report" ? 1 : 2);
-      assert.equal(adapter.turns(), later === "report" ? 2 : 3);
+      // #754: only a positive write re-arms a tool-method pass; an unknown,
+      // incomplete observation stays quiet like REPORT-only drift.
+      const rereview = later === "same-path";
+      assert.equal(result.reviewCycles.length, rereview ? 2 : 1);
+      assert.equal(adapter.turns(), rereview ? 3 : 2);
       const inputs = await proof(f.root);
       assert.equal(inputs[0]!.evidence.candidates.find(c => c.path === "SCRIPT")?.afterSnapshot?.content, "SCRIPT-1\n");
       for (const input of inputs) {
@@ -188,7 +192,7 @@ for (const later of ["report", "same-path", "unknown-scope"] as const) {
   });
 }
 
-test("full event ledger still invokes a second actual reviewer for a new unknown-scope confirmation observation", async () => {
+test("#754 full event ledger still invokes a second actual reviewer for a same-tree known write confirmation observation", async () => {
   const f = await fixture();
   try {
     const adapter = installAdapter(async (request, turn) => {
@@ -199,13 +203,15 @@ test("full event ledger still invokes a second actual reviewer for a new unknown
           request.onToolObservation?.({ stage: "start", toolName: "opaque", toolInput: {} });
         }
       } else if (turn === 2) {
-        request.onToolObservation?.({ stage: "start", toolName: "opaque", toolInput: { body: "x".repeat(501) } });
+        // A known write call that leaves the tree identical still qualifies.
+        request.onToolObservation?.({ stage: "start", toolName: "write", toolInput: { path: "SCRIPT", content: "SCRIPT-FULL-LEDGER\n" } });
       }
     });
     const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: { scope: "worktree", toolOnly: true, snapshotFailureFallback: false } }, config: config(f.root) });
     assert.equal(result.status, "accepted", result.error);
     assert.equal(adapter.turns(), 3);
     assert.deepEqual(result.reviewCycles.map(cycle => cycle.verdict), ["pass", "pass"]);
+    assert.equal(result.reviewCycles[1]!.candidateTreeSha, result.reviewCycles[0]!.candidateTreeSha, "the second write left the tree identical");
     assert.notEqual(result.reviewCycles[0]!.toolReviewIdentity, result.reviewCycles[1]!.toolReviewIdentity);
     assert.ok(result.reviewCycles[1]!.externalObservationRevision! > result.reviewCycles[0]!.externalObservationRevision!);
     const invocations = await proof(f.root);
@@ -312,11 +318,12 @@ test(`isolated execute correction gets its own recent evidence after the first e
     const bundle = `${JSON.stringify(invocations[1]!.evidence)}\n${invocations[1]!.md}`;
     assert.doesNotMatch(bundle, /VERIFY-831-SECRET/);
     assert.match(bundle, /\[REDACTED\]/);
-    // Sticky truncation, its current wording, and the per-overflow revision.
+    // Sticky truncation and its current wording. #754: overflow and an unknown
+    // verification command never advance the positive-write revision.
     assert.equal(invocations[1]!.evidence.toolObservationsTruncated, true);
-    assert.equal(invocations[1]!.evidence.requiresReview, true, "the correction bundle still requires review");
+    assert.equal(invocations[1]!.evidence.requiresReview, true, "the earlier positive write still requires review");
     assert.match(invocations[1]!.md, /additional observations were omitted/);
-    assert.ok(result.reviewCycles[1]!.externalObservationRevision! > result.reviewCycles[0]!.externalObservationRevision!);
+    assert.equal(result.reviewCycles[1]!.externalObservationRevision, result.reviewCycles[0]!.externalObservationRevision);
     // The durable ledger stays bounded and strictly ordered with gaps.
     const durable = JSON.parse(await readFile(join(f.artifactDir, "observed-tool-evidence.json"), "utf8")) as { events: Array<{ sequence: number }>; nextSequence: number; requiresReview: boolean; toolObservationsTruncated: boolean };
     assert.equal(durable.events.length, MAX_OBSERVED_TOOL_EVENTS);
@@ -341,24 +348,30 @@ test("tool-only re-reviews an observed SCRIPT restoration even when the normaliz
   } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
 });
 
-for (const newUnknownObservation of [false, true]) {
-  test(`tool-method correction progress uses canonical unknown-scope revision: ${newUnknownObservation}`, async () => {
+for (const correction of ["none", "unknown", "same-content-write"] as const) {
+  test(`tool-method correction progress: ${correction}`, async () => {
     const f = await fixture();
     try {
       const cfg = config(f.root);
       cfg.externalAgents!.reviewer!.review!.env = { PROOF: join(f.root, "proof.jsonl"), REVIEW_NEEDS_CHANGES: "1" };
       installAdapter(async (request, turn) => {
         assert.ok(turn < 5);
-        if (turn === 1) await observedWrite(request, "SAME-SCRIPT\n");
-        if (turn === 2 && newUnknownObservation) request.onToolObservation?.({ stage: "start", toolName: "opaque", toolInput: { body: "x".repeat(501) } });
+        if (turn === 1 || (turn === 2 && correction === "same-content-write")) await observedWrite(request, "SAME-SCRIPT\n");
+        if (turn === 2 && correction === "unknown") request.onToolObservation?.({ stage: "start", toolName: "opaque", toolInput: { body: "x".repeat(501) } });
         await exec(process.execPath, ["-e", "require('fs').appendFileSync('REPORT','independent\\n')"], { cwd: request.cwd });
       });
       const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: { scope: "worktree", toolOnly: true, snapshotFailureFallback: false } }, config: cfg, maxCorrectionCycles: 3 });
-      assert.equal(result.status, newUnknownObservation ? "accepted" : "no_progress");
-      assert.equal(result.reviewCycles.length, newUnknownObservation ? 3 : 2);
-      if (newUnknownObservation) {
+      assert.equal(result.status, correction === "none" ? "no_progress" : "accepted");
+      assert.equal(result.reviewCycles.length, correction === "none" ? 2 : 3);
+      if (correction === "same-content-write") {
+        // #754: the second same-tree known write is a positive write too.
         assert.notEqual(result.reviewCycles[0]!.toolReviewIdentity, result.reviewCycles[1]!.toolReviewIdentity);
         assert.ok(result.reviewCycles[1]!.externalObservationRevision! > result.reviewCycles[0]!.externalObservationRevision!);
+      } else if (correction === "unknown") {
+        // A retained check-like observation is a new contribution (#538), but
+        // never a positive write: the write identity and revision stay put.
+        assert.equal(result.reviewCycles[0]!.toolReviewIdentity, result.reviewCycles[1]!.toolReviewIdentity);
+        assert.equal(result.reviewCycles[1]!.externalObservationRevision, result.reviewCycles[0]!.externalObservationRevision);
       } else {
         // #538: the tool-method repeat is a recoverable no-progress pause with
         // the configured budget disclosed as not exhausted, never a cap claim.
@@ -370,6 +383,68 @@ for (const newUnknownObservation of [false, true]) {
     } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
   });
 }
+
+for (const toolOnly of [false, true]) for (const withDelta of toolOnly ? [false] : [false, true]) {
+  test(`#754 isolated ${toolOnly ? "tool-only" : "snapshot"} unknown command ${withDelta ? "with" : "without"} a tree delta`, async () => {
+    const f = await fixture();
+    try {
+      const command = "fixture-unknown --flag";
+      const adapter = installAdapter(async (request, turn) => {
+        if (turn !== 1) return;
+        request.onToolObservation?.({ stage: "start", toolName: "bash", toolInput: { command } });
+        if (withDelta) await writeFile(join(request.cwd, "PRODUCED"), "produced by an unknown command\n");
+        request.onToolObservation?.({ stage: "end", toolName: "bash", toolInput: { command }, result: "ok" });
+      });
+      const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: { scope: "worktree", toolOnly, snapshotFailureFallback: false } }, config: config(f.root) });
+      if (!withDelta) {
+        // Neither a positive write nor a tree delta: the idle no-change gate holds.
+        assert.equal(result.status, "no_changes", result.error);
+        assert.equal(result.reviewCycles.length, 0);
+        assert.equal(adapter.turns(), 1);
+        return;
+      }
+      // The real tree delta independently requires review before landing.
+      assert.equal(result.status, "accepted", result.error);
+      assert.equal(result.reviewCycles.length, 1);
+      assert.equal(adapter.turns(), 2, "one pass confirmation, no post-pass review spam");
+      assert.match((await proof(f.root))[0]!.patch, /PRODUCED/);
+    } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+  });
+}
+
+test("#754 isolated snapshot: a known write that leaves the tree at base still reaches the reviewer", async () => {
+  const f = await fixture();
+  try {
+    const adapter = installAdapter(async (request, turn) => { if (turn === 1) await observedWrite(request, "before\n"); });
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: { scope: "worktree", toolOnly: false, snapshotFailureFallback: false } }, config: config(f.root) });
+    // The passed no-delta candidate never pins a landing ref.
+    assert.equal(result.status, "no_changes", result.error);
+    assert.equal(result.reviewCycles.length, 1);
+    assert.equal(result.acceptedRef, undefined);
+    assert.equal(adapter.turns(), 2);
+    assert.equal((await proof(f.root)).length, 1, "the real reviewer assessed the unchanged known write");
+  } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("#754 isolated snapshot: first and second same-tree known writes both qualify; later reads stay quiet", async () => {
+  const f = await fixture();
+  try {
+    const adapter = installAdapter(async (request, turn) => {
+      assert.ok(turn <= 3, "no post-pass review spam");
+      if (turn <= 2) await observedWrite(request, "SCRIPT-SAME\n");
+      if (turn === 3) request.onToolObservation?.({ stage: "end", toolName: "read", toolInput: { path: "SCRIPT" }, result: "SCRIPT-SAME\n" });
+    });
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: { scope: "worktree", toolOnly: false, snapshotFailureFallback: false } }, config: config(f.root) });
+    assert.equal(result.status, "accepted", result.error);
+    assert.deepEqual(result.reviewCycles.map(cycle => cycle.verdict), ["pass", "pass"]);
+    assert.equal(adapter.turns(), 3);
+    const [first, second] = result.reviewCycles;
+    assert.equal(second!.candidateTreeSha, first!.candidateTreeSha, "the second write left the tree identical");
+    assert.ok(second!.externalObservationRevision! > first!.externalObservationRevision!, "the same-tree write moved the positive-write revision");
+    assert.equal((await proof(f.root)).length, 2);
+    assert.equal(result.acceptedCommitSha, second!.candidateCommit, "landing stays tied to the passed candidate");
+  } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
 
 // A real git diff child fails only the evidence acquisition command. Parent,
 // candidate/checkpoint, construction, and landing plumbing remain real.

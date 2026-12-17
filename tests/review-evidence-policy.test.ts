@@ -167,13 +167,13 @@ test("#491 mandatory review-disabled warnings reject missing local transports wi
 test("#465 known read-only observations are not reviewable Primary tool work; mutation-capable ones are", async () => {
   const { isReviewableToolObservation } = await import("../src/review-evidence");
   const event = (toolName: string, extra: Partial<{ candidatePaths: string[]; riskSignals: string[] }> = {}) => ({
-    sequence: 1, phase: "tool_result" as const, toolName, summary: "", candidatePaths: [], riskSignals: [], ...extra,
+    sequence: 1, phase: "tool_call" as const, toolName, summary: "", candidatePaths: [], riskSignals: [], ...extra,
   });
-  for (const name of ["read", "Grep", "find", "ls", "GitRead", "WebFetch"]) {
+  for (const name of ["read", "Grep", "find", "ls", "GitRead", "WebFetch", "bash", "custom_extension_tool"]) {
     assert.equal(isReviewableToolObservation(event(name)), false, name);
     assert.equal(isReviewableToolObservation(event(name, { riskSignals: ["tool_result_error"] })), false, `${name} error`);
   }
-  for (const name of ["bash", "write", "edit", "ApplyPatch", "custom_extension_tool"]) {
+  for (const name of ["write", "edit", "ApplyPatch"]) {
     assert.equal(isReviewableToolObservation(event(name)), true, name);
   }
   assert.equal(isReviewableToolObservation(event("read", { candidatePaths: ["x"] })), true);

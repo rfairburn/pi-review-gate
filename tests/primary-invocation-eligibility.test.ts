@@ -192,6 +192,11 @@ for (const mode of MODES) {
       assert.equal(s.sent.length, 1, "no additional transmission after the read-only response");
       assert.deepEqual(git(s.ws, "status", "--porcelain").trim(), "M index.ts", "the reads left the workspace unchanged");
 
+      await s.respond(async () => {
+        for (let i = 0; i < 15; i++) await s!.tool("bash", { command: "unknown --flag-" + i });
+      });
+      assert.equal(await s.reviews(), 1, "15 unknown commands add no reviews");
+
       const secondEdit = () => editIndex(s!, "export const value = 'second edit';\n");
       if (followUp === "pass response") await s.respond(secondEdit);
       else await s.turn("make the next edit", secondEdit);
@@ -280,6 +285,126 @@ for (const mode of MODES) {
       assert.equal(await s.reviews(), 0, "outside reads alone start no review");
       assert.deepEqual(await readdir(join(root, "reviewer")), [], "the reviewer was never invoked");
       assert.equal(await readFile(target, "utf8"), "pre-existing outside content\n", "the outside file is unchanged");
+    } finally {
+      await s?.close();
+      await rm(root, { recursive: true, force: true });
+    }
+    await assertNoOwnedLeftovers(root);
+  });
+}
+
+// #754 corrected contract: positive write detection only. An unknown command
+// or a read is never a write by itself; under Tools + workspace changes an
+// actual new workspace delta in a tool-active turn qualifies independently,
+// while Tools only stays quiet for it. A known write is reviewed even when it
+// leaves the workspace unchanged, initially and after a pass, and an idle
+// workspace delta never starts a review.
+const UNKNOWN_COMMAND = "node scripts/generate.js";
+
+for (const mode of MODES) {
+  test(`#754 Primary ${mode.label}: an unknown command without a delta starts no review, initially or after a pass`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "prg-754-unknown-quiet-"));
+    let s: Session | undefined;
+    try {
+      s = await primarySession(root, mode);
+      const unknown = () => s!.tool("bash", { command: UNKNOWN_COMMAND }, () => "generated nothing");
+      await s.turn("run the generator", unknown);
+      assert.equal(await s.reviews(), 0, "an unknown command alone is not a write");
+      assert.equal(git(s.ws, "status", "--porcelain").trim(), "", "the workspace is unchanged");
+
+      await s.turn("implement the change", () => editIndex(s!, "export const value = 'implemented';\n"));
+      assert.equal(await s.reviews(), 1, "the edit is reviewed once");
+      await s.respond(unknown);
+      assert.equal(await s.reviews(), 1, "an unknown command without a delta after the pass starts no review");
+      await s.respond(unknown);
+      assert.equal(await s.reviews(), 1, "repeating it still starts no review");
+      assert.equal(s.sent.length, 1, "no additional transmission");
+    } finally {
+      await s?.close();
+      await rm(root, { recursive: true, force: true });
+    }
+    await assertNoOwnedLeftovers(root);
+  });
+
+  test(`#754 Primary ${mode.label}: an actual delta from an unknown command or a read ${mode.primaryToolOnly ? "stays quiet" : "is reviewed initially and after a pass"}`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "prg-754-unknown-delta-"));
+    let s: Session | undefined;
+    try {
+      s = await primarySession(root, mode);
+      const generated = join(s.ws, "generated.ts");
+      const unknownWriting = (content: string) => () => s!.tool("bash", { command: UNKNOWN_COMMAND },
+        async () => { await writeFile(generated, content, "utf8"); return "generated"; });
+      // Pi omits transient discovery input and output but keeps the activity fact.
+      const readWriting = (content: string) => () => s!.tool("read", { path: "README.md" },
+        async () => { await writeFile(generated, content, "utf8"); return readFile(join(s!.ws, "README.md"), "utf8"); });
+      const expected = mode.primaryToolOnly ? 0 : 1;
+
+      await s.turn("run the generator", unknownWriting("export const generated = 1;\n"));
+      assert.equal(await s.reviews(), expected, mode.primaryToolOnly
+        ? "Tools only stays quiet without a positive write observation"
+        : "an actual delta in a tool-active turn is reviewed");
+      if (!mode.primaryToolOnly) assert.match(await s.prompt(1), /^\+export const generated = 1;$/m, "the reviewer saw the actual delta");
+
+      // After a pass (or, for Tools only, in the same open window): a read
+      // turn with an actual delta qualifies under snapshot evidence only.
+      await s.respond(readWriting("export const generated = 2;\n"));
+      assert.equal(await s.reviews(), expected * 2, mode.primaryToolOnly
+        ? "Tools only stays quiet for a read with a delta"
+        : "a read turn with an actual delta after the pass is reviewed");
+      if (!mode.primaryToolOnly) assert.match(await s.prompt(2), /^\+export const generated = 2;$/m);
+
+      // No delta and no positive write: the pass stands.
+      await s.respond(() => s!.tool("bash", { command: "cat generated.ts" }, () => readFile(generated, "utf8")));
+      assert.equal(await s.reviews(), expected * 2, "a read without a delta after the pass starts no review");
+    } finally {
+      await s?.close();
+      await rm(root, { recursive: true, force: true });
+    }
+    await assertNoOwnedLeftovers(root);
+  });
+
+  test(`#754 Primary ${mode.label}: an unchanged known write is reviewed initially and after a pass without post-pass spam`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "prg-754-unchanged-write-"));
+    let s: Session | undefined;
+    try {
+      s = await primarySession(root, mode);
+      const original = await readFile(join(s.ws, "index.ts"), "utf8");
+      await s.turn("rewrite index.ts", () => editIndex(s!, original));
+      assert.equal(git(s.ws, "status", "--porcelain").trim(), "", "the known write left the workspace unchanged");
+      assert.equal(await s.reviews(), 1, "an unchanged known write is reviewed");
+      assert.match(await s.prompt(1), mode.methodLine);
+      assert.match(await s.prompt(1), /^- #\d+ tool_call write paths=\S*index\.ts: /m, "the reviewer saw the write operation");
+
+      await s.respond(async () => { await fifteenClearReads(s!); });
+      assert.equal(await s.reviews(), 1, "reads after the pass start no review");
+
+      await s.respond(() => editIndex(s!, original));
+      assert.equal(await s.reviews(), 2, "an unchanged known write after a pass is reviewed");
+      await s.respond();
+      assert.equal(await s.reviews(), 2, "a response without tools after that pass starts no review");
+      await s.respond(async () => { await fifteenClearReads(s!); });
+      assert.equal(await s.reviews(), 2, "reads after the second pass start no review");
+      assert.equal(s.sent.length, 2);
+    } finally {
+      await s?.close();
+      await rm(root, { recursive: true, force: true });
+    }
+    await assertNoOwnedLeftovers(root);
+  });
+
+  test(`#754 Primary ${mode.label}: an idle workspace delta starts no review, initially or after a pass`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "prg-754-idle-delta-"));
+    let s: Session | undefined;
+    try {
+      s = await primarySession(root, mode);
+      const external = join(s.ws, "external.ts");
+      await s.turn("think about the change", () => writeFile(external, "export const external = 1;\n", "utf8"));
+      assert.equal(await s.reviews(), 0, "a delta without tool activity never starts a review");
+
+      await s.turn("implement the change", () => editIndex(s!, "export const value = 'implemented';\n"));
+      assert.equal(await s.reviews(), 1, "the edit is reviewed once");
+      await s.respond(() => writeFile(external, "export const external = 2;\n", "utf8"));
+      assert.equal(await s.reviews(), 1, "an idle delta after the pass starts no review");
     } finally {
       await s?.close();
       await rm(root, { recursive: true, force: true });

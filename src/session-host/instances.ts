@@ -133,7 +133,6 @@ import type {
 	NativeReviewHookArtifactLease,
 	NativeReviewHookLaunchOutcome,
 } from "./native-review-hook-launch-prep";
-import { isClaudeReadOnlyTool, isCodexReadOnlyItemCategory } from "./native-review-tool-classifier";
 import { createSessionHostStateDirectoryAsync, ensureHostStateDir, sessionHostStateDir } from "./roster-store";
 import {
 	NATIVE_CLI_DEFAULT_TARGET_IDS,
@@ -1534,11 +1533,8 @@ export interface NativeMcpSourceRegistrar {
 export interface NativeReviewCoordinatorHandle {
 	onReviewRequest(request: NativeReviewRequest, signal: AbortSignal, captureScope?: NativeReviewCaptureScope,
 		conflictsWithLiveTurn?: (protectedTurn?: string, pending?: boolean) => boolean): Promise<NativeReviewVerdict>;
-	/** #754: `turnId`/`toolId` are the status lane's own optional ids, for correlation only. */
-	noteToolActivity(
-		sessionId: string,
-		activity: { toolName: string; readOnly: boolean; turnId?: string; toolId?: string },
-	): void;
+	/** #754: any actual root tool activity; never a write classification. */
+	noteToolActivity(sessionId: string, activity: { toolName: string }): void;
 	noteToolObservation?(observation: NativeReviewToolObservation): void;
 	noteToolObservationGap?(sessionId: string, turnId?: string): void;
 	dispose(): Promise<unknown>;
@@ -1956,16 +1952,11 @@ export interface NativeStatusObserverContext {
 	 * #736 owner-private root TOOL-ACTIVITY channel of an owned Codex run: one rooted
 	 * tool item of the exact bound root thread was seen starting, with the relay's
 	 * closed tool category. The manager forwards it only to this exact run's own
-	 * automatic review lane, as qualifying (or read-only) activity for the review
-	 * gate. It carries no argument, result, path, or text, and it is fire-and-forget.
-	 * #754: the optional third argument is the item's own turn and item ids, used
-	 * only to correlate this activity with a matched Stop's read-only proof.
+	 * automatic review lane, as actual tool activity for the review gate (#754:
+	 * activity, never a write classification). It carries no argument, result,
+	 * path, or text, and it is fire-and-forget.
 	 */
-	readonly emitRootToolActivity?: (
-		threadId: string,
-		category: string,
-		identity?: { readonly turnId: string; readonly itemId: string },
-	) => void;
+	readonly emitRootToolActivity?: (threadId: string, category: string) => void;
 	/**
 	 * #682 owner-private, per-dispatch verdict channel: report, SYNCHRONOUSLY during
 	 * the `acceptHook` dispatch of that very event, that one authenticated root
@@ -6960,8 +6951,8 @@ export class InstanceManager {
 					this.#emitNativeConversationIdentity(record, run, conversationId),
 				emitConversationTitle: (conversationId, title) =>
 					this.#emitNativeConversationTitle(record, run, conversationId, title),
-				emitRootToolActivity: (threadId, category, identity) =>
-					this.#noteNativeReviewCodexToolActivity(record, run, threadId, category, identity),
+				emitRootToolActivity: (threadId, category) =>
+					this.#noteNativeReviewCodexToolActivity(record, run, threadId, category),
 				emitRootToolRequest: (conversationId, toolUseId, toolName) =>
 					this.#emitNativeRootToolRequest(record, run, conversationId, toolUseId, toolName),
 				emitRootTranscriptRebound: (conversationId) =>
@@ -9436,17 +9427,16 @@ async #ensureNativeReviewDirectoryAsync(
 	/**
 	 * Note one ROOT tool item of an owned Codex run for its own review coordinator
 	 * (#736). The item reached here through the run's own owned status consumer, which
-	 * reports only a bound root thread's newly started item, once per item. The closed
-	 * Codex category rule (./native-review-tool-classifier) fails toward review:
-	 * anything not positively read-only counts as qualifying activity. Fire-and-forget
-	 * and contained, like the Claude half below.
+	 * reports only a bound root thread's newly started item, once per item. #754: every
+	 * category is actual tool activity; whether it was a write is decided only from
+	 * positive observation findings or the workspace delta, never from the category.
+	 * Fire-and-forget and contained, like the Claude half below.
 	 */
 	#noteNativeReviewCodexToolActivity(
 		record: ManagedInstance,
 		run: OwnedNativeStatusRun,
 		threadId: string,
 		category: string,
-		identity?: { readonly turnId: string; readonly itemId: string },
 	): void {
 		const lane = run.reviewLane;
 		if (lane === undefined || lane.retired || run.retired || record.nativeStatusRun !== run
@@ -9458,15 +9448,7 @@ async #ensureNativeReviewDirectoryAsync(
 			return;
 		}
 		try {
-			// #754: the status lane's own ids, never the evidence lane's; the
-			// coordinator validates them and stays conservative without them.
-			const turnId = identity?.turnId;
-			const toolId = identity?.itemId;
-			lane.handle.noteToolActivity(threadId, {
-				toolName: category,
-				readOnly: isCodexReadOnlyItemCategory(category),
-				...(typeof turnId === "string" && typeof toolId === "string" ? { turnId, toolId } : {}),
-			});
+			lane.handle.noteToolActivity(threadId, { toolName: category });
 		} catch {
 			// Fire-and-forget: a coordinator that throws never disturbs this run.
 		}
@@ -9478,9 +9460,8 @@ async #ensureNativeReviewDirectoryAsync(
 	 * Only a root event of this exact run's backend qualifies: `agent_id === undefined`
 	 * is the provider's own root scope, and a child/subagent event is never root
 	 * activity. Only the two post-tool events count, and only with a usable
-	 * `tool_name` and `session_id`. The classification is the closed rule in
-	 * ./native-review-tool-classifier, which fails toward review: anything this host
-	 * does not positively name read-only is reported as not read-only.
+	 * `tool_name` and `session_id`. #754: the note is activity only; the tool name is
+	 * never a read-only exemption or a write finding.
 	 *
 	 * Nothing is queued, retried, or replayed, and a throw is contained: this note can
 	 * never disturb the delivery, the row, or the observer that received the same event.
@@ -9503,14 +9484,7 @@ async #ensureNativeReviewDirectoryAsync(
 			return;
 		}
 		try {
-			const turnId = event.prompt_id;
-			const toolId = event.tool_use_id;
-			lane.handle.noteToolActivity(sessionId, {
-				toolName,
-				readOnly: isClaudeReadOnlyTool(toolName, this.#nativeMcpLane?.serverName),
-				// #754: the authenticated root hook's own ids, for exact correlation only.
-				...(typeof turnId === "string" && typeof toolId === "string" ? { turnId, toolId } : {}),
-			});
+			lane.handle.noteToolActivity(sessionId, { toolName });
 		} catch {
 			// A review lane's own activity note is advisory and contained.
 		}

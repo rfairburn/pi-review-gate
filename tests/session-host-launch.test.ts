@@ -3779,7 +3779,6 @@ test("the startup options helper resolves only the own compiled package scripts 
       "session-host/native-peer-model.js",
       "session-host/native-conversation.js",
       "session-host/native-review-hook-protocol.js",
-      "session-host/native-review-tool-classifier.js",
       "session-host/native-review-managed-evidence.js",
       "review-invocation.js",
       "background-shell/tool-names.js",

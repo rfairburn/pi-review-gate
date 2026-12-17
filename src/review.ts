@@ -124,12 +124,17 @@ export interface ReviewRunInput {
   /**
    * #736: a caller that records no review evidence of its own (the native
    * automatic-review lane reports a tool call only as a name plus a read-only
-   * flag) supplies the qualifying-activity fact directly: true when a new
-   * qualifying tool call happened since the last recorded review. Present,
-   * it REPLACES both evidence-derived facts the automatic Primary gates use —
+   * flag) supplies the activity fact directly. Present, it REPLACES both
+   * evidence-derived facts the automatic Primary gates use —
    * {@linkcode hasNewQualifyingToolCall} for the `requireNewToolActivity`
    * check and the captured pass-response activity. Absent (every Pi caller)
-   * both stay evidence-derived and behavior is unchanged.
+   * both stay evidence-derived.
+   *
+   * #754: under snapshot evidence it means only that tools were actually
+   * active in this exchange. It qualifies together with an actual exchange
+   * delta or a positive write observation in the completed exchange, never on
+   * a tool category alone. Tools methods additionally require
+   * {@linkcode ReviewRunInput.nativeToolEvidence}'s qualifying observation.
    */
   qualifyingToolActivity?: boolean;
   /** Capture-capable native callers only. Tools methods additionally require a
@@ -748,7 +753,25 @@ async function runReviewSettled(
   const observedToolWork = settled.evidenceMethod !== "snapshot" && (settled.primaryToolChangeGate
     ? (completedExchange?.evidenceEvents ?? input.evidence?.events ?? []).some(isReviewableToolObservation)
     : (completedExchange?.evidenceEvents.length ?? input.evidence?.events.length ?? 0) > 0);
-  const exchangeHasReviewableChanges = outsideOperation || exchangeWorkspaceChanges.length > 0 || exchangeSplit.sideEffectChanges.length > 0 || hasExactChanges || retainedObservationNeedsReview || observedToolWork;
+  // Tool activity admits a new snapshot delta, but is not itself a write.
+  // Use the current exchange, not the cumulative window, for both facts.
+  const primaryScope = (input.evidencePolicy?.scope ?? "primary") === "primary";
+  const positiveWriteIn = (exchange: ReviewExchangeContext | undefined): boolean =>
+    exchange?.evidenceEvents.some(isReviewableToolObservation) === true;
+  const positiveExchangeWrite = positiveWriteIn(completedExchange);
+  const exchangeDelta = settled.evidenceMethod === "snapshot"
+    && (exchangeWorkspaceChanges.length > 0 || exchangeSplit.sideEffectChanges.length > 0);
+  // A caller that records no evidence of its own (the native lane) supplies the
+  // actual tool-activity fact; every other caller derives it from the events
+  // this exchange observed.
+  const exchangeToolActive = input.qualifyingToolActivity !== undefined
+    ? input.qualifyingToolActivity === true
+    : completedExchange?.discoveryActivity === true || (completedExchange?.evidenceEvents.length ?? 0) > 0;
+  const deltaActivity = exchangeDelta && exchangeToolActive;
+  // Snapshot Primary: a known write is reviewable work even with no content
+  // delta. Tools only already counts positive observations above.
+  const positiveSnapshotWork = primaryScope && settled.evidenceMethod === "snapshot" && positiveExchangeWrite;
+  const exchangeHasReviewableChanges = outsideOperation || exchangeWorkspaceChanges.length > 0 || exchangeSplit.sideEffectChanges.length > 0 || hasExactChanges || retainedObservationNeedsReview || observedToolWork || positiveSnapshotWork;
   const syncUnreviewedExchangeArtifacts = async (): Promise<void> => {
     if (input.window?.bundleDir) {
       await syncReviewWindowArtifacts({
@@ -775,8 +798,14 @@ async function runReviewSettled(
   // at the #461 gate below. Absent, both stay evidence-derived.
   const nativeTools = settled.evidenceMethod !== "snapshot" ? input.nativeToolEvidence : undefined;
   const callerQualifyingToolActivity = input.qualifyingToolActivity !== undefined || nativeTools !== undefined;
+  // #754: under snapshot evidence the caller's fact means only that tools were
+  // actually active; it qualifies with an actual exchange delta or a positive
+  // write observation, never on a tool category. Tools methods still require
+  // the caller's complete qualifying observation.
   const qualifyingToolActivity = input.qualifyingToolActivity === true
-    && (nativeTools?.qualifyingObservation ?? true);
+    && (nativeTools !== undefined
+      ? nativeTools.qualifyingObservation
+      : settled.evidenceMethod !== "snapshot" || exchangeDelta || positiveExchangeWrite);
   // #758: what makes tool activity qualifying is the last real review, never the
   // kind of checkpoint the window happens to carry. Installing, replacing, or
   // combining Git and raw before-states moves evidence boundaries only; it must
@@ -795,13 +824,19 @@ async function runReviewSettled(
       && window !== undefined && keepsForwardOnlyRawBasis(window, input.cwd)
       && window.exchanges.some((exchange) => exchange !== completedExchange
         && exchange.causedByReviewSequence === lastReview?.sequence
-        && (exchange.capturedGapPassActivity === true || capturedIn(exchange)));
+        && (exchange.capturedGapPassActivity === true || positiveWriteIn(exchange) || capturedIn(exchange)));
   };
+  // #754: a pass response is reviewed for a positive write in the response
+  // exchange (even an unchanged known write), a captured per-operation effect,
+  // or — under snapshot evidence — an actual delta of this exchange while tools
+  // were active in it. A read, an unknown call without a delta, or a delta
+  // without tool activity leaves the pass standing.
   const capturedPassActivity = input.capturedPassActivity === true || (input.requireNewToolActivity === true && passResponse
     && (callerQualifyingToolActivity
       ? qualifyingToolActivity
       : (!(settled.evidenceMethod === "snapshot" && responseExchange.activityCutoff === true)
-          && capturedIn(responseExchange)) || earlierCapturedPassActivity()));
+          && (positiveWriteIn(responseExchange) || capturedIn(responseExchange)))
+        || deltaActivity || earlierCapturedPassActivity()));
   const throwIfPreInvocationRecoveryCancelled = (): void => {
     // Both staged shapes stop here: a staged recovery with its rollback handler,
     // and a staged Git-loss gap exchange that is appended only at this boundary.
@@ -870,12 +905,16 @@ async function runReviewSettled(
     }, true);
   }
   const isCorrectionValidation = hasUnresolvedReview(input.window) || correctionAttemptCount > 0;
-  if (settled.evidenceMethod === "snapshot" && changes.length === 0 && !isCorrectionValidation && !hasExactChanges && !outsideOperation && !capturedPassActivity && input.evidence?.requiresReview !== true) {
+  // #754: a known write in THIS exchange is reviewable Primary work even when
+  // it left the workspace unchanged. An earlier unreviewed exchange's write (a
+  // paused turn, an unassessed #758 gap) never turns a later unchanged run into
+  // a review: it keeps only its ordinary #461 activity eligibility below.
+  if (settled.evidenceMethod === "snapshot" && changes.length === 0 && !isCorrectionValidation && !hasExactChanges && !outsideOperation && !capturedPassActivity && !positiveSnapshotWork && input.evidence?.requiresReview !== true) {
     return completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_initial_changes" });
   }
-  // #465: an evidence method, its warning, an assistant summary, or known
-  // read-only observations are not work. Primary Tools only review needs
-  // retained changes, a mutation-capable/uncertain observation, or an
+  // #465: an evidence method, its warning, an assistant summary, or
+  // read-only/unknown observations are not work. Primary Tools only review
+  // needs retained changes, a positive write observation (#754), or an
   // outstanding correction — the same no-change rule snapshots apply.
   // #803: only this assessment's own typed evidence failure on the window's
   // first assessment can admit a context-only fallback; a session-latched
@@ -892,15 +931,12 @@ async function runReviewSettled(
     && input.evidence?.requiresReview !== true && !initialFallbackAdmitted && !(input.evidence?.events ?? []).some(isReviewableToolObservation)) {
     return completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_initial_changes" });
   }
-  // #461: automatic Primary review also needs a new qualifying tool call since
-  // the last recorded review. This only narrows the checks above: workspace
-  // changes alone (runtime, external or background writers) never start or
-  // retrigger it, and a call is a prerequisite, not proof of authorship. The
-  // window, its evidence and any unresolved feedback stay open, unreviewed.
+  // #461: idle drift alone does not start review. Keep the window and any
+  // unresolved feedback open for later work.
   if (input.requireNewToolActivity === true && !capturedPassActivity && !optInInitialFallback
     && !(callerQualifyingToolActivity
       ? qualifyingToolActivity
-      : hasNewQualifyingToolCall(input.window))) {
+      : hasNewQualifyingToolCall(input.window) || deltaActivity)) {
     return await completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_new_tool_activity" }, true);
   }
   if (settled.reviewMethodNotice) {
@@ -1123,8 +1159,8 @@ async function runReviewSettled(
 }
 
 /**
- * #461: whether a known qualifying tool call (the existing read-only
- * classifier; results are not calls) was recorded since the window's last
+ * #461: whether a positive write call ({@linkcode isReviewableToolObservation};
+ * results are not calls) was recorded since the window's last
  * recorded review. A call counts when its own exchange attribution is not an
  * earlier exchange (a later exchange-slice reset cannot hide it), or when a
  * completed exchange since that review retained it. A truncation flag or an

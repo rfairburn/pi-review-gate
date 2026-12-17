@@ -148,10 +148,15 @@ async function recoverInPlaceContinuationContext(input: {
  * Automatic review is only ever narrowed, never widened: when every executor
  * turn since the last completed review ran on a structured tool-event stream,
  * a review (initial, correction, or post-pass) additionally requires new
- * qualifying tool activity since that review. Filesystem changes alone then
- * settle without a new review: unreviewed before any review, unresolved
- * findings after needs_changes, and the earlier pass (with the later delta
- * disclosed as not reviewed) after a pass. Unobserved turns keep the existing
+ * qualifying activity since that review (#754): a positive write observation
+ * (a known write even with unchanged content, or an observed outside-root
+ * write), or under the snapshot method a real new workspace delta produced in
+ * a tool-active turn, whatever the calls were. Reads, unknown commands, unknown
+ * tools and truncated or incomplete evidence never qualify by themselves, and
+ * the Tools only method stays quiet without a positive write. Workspace changes
+ * from idle turns then settle without a new review: unreviewed before any
+ * review, unresolved findings after needs_changes, and the earlier pass (with
+ * the later delta disclosed as not reviewed) after a pass. Unobserved turns keep the existing
  * eligibility, except that a run-as-binary final pass response is reported as
  * evidence without another review.
  * 7. Writes result.json with the truthful status and attribution data.
@@ -427,6 +432,11 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
   // across continuations after a review interrupted before publication.
   let reviewAttempted = restoredActivity?.reviewAttempted === true;
   let passResponseFinal = false;
+  // #754: whether any executor turn since the last workspace attribution made
+  // a structured tool observation of any kind. Only combined with a real new
+  // snapshot delta produced across those turns does it qualify (see
+  // `noteSnapshotTurnDelta`); idle turns never qualify on workspace drift.
+  let toolActiveSinceAttribution = false;
   // #759: what the final pass-response turn itself reported, for wording only.
   let passResponseTurn: { structured: boolean; toolObservations?: number; reviewableToolObservations?: number } | undefined;
   const saveActivity = (inFlight: boolean) => persistInPlaceReviewActivity(resolvedArtifactDir, {
@@ -451,6 +461,7 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       effectiveAssignment = result.effectiveAssignment ?? effectiveAssignment;
       if (result.structuredToolEvents !== true) unobservedSinceReview = true;
       if ((result.qualifyingObservations ?? 0) > 0) qualifyingSinceReview = true;
+      if ((result.toolObservations ?? 0) > 0) toolActiveSinceAttribution = true;
       if (result.status === "completed") {
         // #266: record the completed turn's final summary BEFORE this turn's
         // durable evidence checkpoint in the finally block below. Reviewers
@@ -474,6 +485,12 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
 
   let currentResult: InPlaceWorkerResult;
   let lastExecutorTurn: number;
+  // #754: the snapshot delta identity observed immediately before this run's
+  // first executor turn. A continuation measures it live, never from a stored
+  // review identity (earlier idle drift or a tool-method identity would read as
+  // a new delta); unavailable capture leaves it undefined so only positive
+  // writes qualify. An initial run starts from the launch snapshot.
+  let firstTurnDeltaBefore: string | undefined = baseline.mode === "tool" ? undefined : "";
   // #220 pass-1 correction (finding 3): an admitted continuation is the
   // AUTHORITATIVE turn for its dispatch. Any retained prior result is
   // prior-turn context only — even a failed, timed-out, or cancelled one —
@@ -507,6 +524,14 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
         message: `the retained prior turn ended in ${prior.status}; it is prior-turn context only, and the requested continuation is dispatched now`,
         artifactDir: resolvedArtifactDir,
       });
+    }
+    firstTurnDeltaBefore = undefined;
+    if (baseline.mode !== "tool" && !evidencePolicy.toolOnly && snapshotBasis && !reviewDisabledBasis) {
+      try {
+        firstTurnDeltaBefore = inPlaceDeltaIdentity(await computeInPlaceAttribution(snapshotBasis, config, signal));
+      } catch (error) {
+        if (!isInPlaceLiveEvidenceFailure(error) || signal?.aborted) throw error;
+      }
     }
     let resumed: InPlaceWorkerResult;
     try {
@@ -735,6 +760,26 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
   let acquisitionFailure: ReviewEvidenceCaptureFailure | undefined;
   const toolAttribution = (): InPlaceAttribution => ({ baseline, changes: [], evidenceMethod: method,
     evidenceCoverageNotice: coverageNotice, toolIdentity: inPlaceToolIdentity(window.evidence) });
+  // #754: the snapshot-method delta identity, or undefined when the
+  // attribution has no snapshot pair (Tools only, fallback, review disabled).
+  const snapshotDeltaIdentity = (current: InPlaceAttribution): string | undefined =>
+    inPlaceDeltaEntries(current) === undefined ? undefined : inPlaceDeltaIdentity(current);
+  // #754: under the snapshot method a real new workspace delta produced across
+  // tool-active turns qualifies independently of the per-observation positive
+  // write decision — including a delta made by an unknown command or around a
+  // read. Both sides must be snapshot identities; Tools only and fallback
+  // attributions stay quiet without a positive write. An idle turn (no tool
+  // observation) never qualifies on workspace drift alone. Consumes the turn
+  // activity so a later unrelated delta cannot reuse it.
+  const noteSnapshotTurnDelta = async (before: string | undefined, current: InPlaceAttribution): Promise<void> => {
+    const active = toolActiveSinceAttribution;
+    toolActiveSinceAttribution = false;
+    if (!active || qualifyingSinceReview || before === undefined) return;
+    const after = snapshotDeltaIdentity(current);
+    if (after === undefined || after === before) return;
+    qualifyingSinceReview = true;
+    await saveActivity(false);
+  };
   const baselineFor = async (): Promise<InPlaceAttribution> => {
     acquisitionFailure = undefined;
     reviewUnavailable = undefined;
@@ -797,6 +842,7 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
 
   // Attribution so far; refreshed after every executor turn.
   let attribution = await baselineFor();
+  await noteSnapshotTurnDelta(firstTurnDeltaBefore, attribution);
 
   for (;;) {
     // Claim deferred steering that could not reach the completed live turn,
@@ -805,6 +851,7 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
     if (input.takeDeferredSteering) {
       const deferred = await input.takeDeferredSteering();
       for (const item of deferred) {
+        const deltaBefore = snapshotDeltaIdentity(attribution);
         reportLifecycleProgress(input, {
           phase: "correcting",
           message: `applying deferred steering before review: ${item.instructionId}`,
@@ -849,12 +896,19 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
         currentResult = resumed;
         passResponseFinal = false; // Newer instructions are new work, not the final pass response.
         attribution = await baselineFor();
+        await noteSnapshotTurnDelta(deltaBefore, attribution);
       }
     }
 
     const changedPaths = attribution.changes.map((change) => ({ status: change.status, path: change.path }));
     const currentDeltaIdentity = inPlaceDeltaIdentity(attribution);
-    if (!passResponseFinal && method === "snapshot" && correctionCount === 0 && changedPaths.length === 0 && !window.evidence.requiresReview
+    // #754: `requiresReview` is sticky for the task's evidence window. A flag
+    // already set when the last completed review ran was assessed by it; only
+    // a flag raised since that boundary, or with new qualifying activity, still
+    // forbids an empty-delta no_changes settlement. No new flag or counter.
+    const requiresReviewSinceBoundary = window.evidence.requiresReview === true
+      && (lastReview?.requiresReview !== true || qualifyingSinceReview);
+    if (!passResponseFinal && method === "snapshot" && correctionCount === 0 && changedPaths.length === 0 && !requiresReviewSinceBoundary
       && !snapshotBasis?.toolOnlyHistory && baseline.mode !== "tool" && !reviewUnavailable) {
       // The empty-delta upper bound still invokes no reviewer, but restored
       // unresolved findings are never reported as a successful no_changes.
@@ -1036,8 +1090,10 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       // #759: a clean final pass-response turn reads as a normal pass. That
       // needs complete tool evidence for the turn — a structured tool-event
       // stream, nothing unobserved since the review, no truncation or
-      // fallback — plus either no tool calls at all or only known read-only
-      // calls. Under the snapshot method the whole-root delta must also show no
+      // fallback — plus either no tool calls at all or only calls without a
+      // positive write observation (#754: reads and unclassified calls alike,
+      // so the wording never claims they were read-only). Under the snapshot
+      // method the whole-root delta must also show no
       // change after the passing cycle, with no overflowed omission ledger.
       // Under the configured Tools only method no workspace delta exists, so
       // the wording keeps an explicit "does not certify the workspace" caveat
@@ -1048,22 +1104,28 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       const snapshotEvidenceClean = method === "snapshot" && currentEntries !== undefined && unreviewed.length === 0
         // An overflowed snapshot omission ledger is incomplete capture.
         && attribution.baseline.snapshot?.omissionsTruncated !== true && attribution.snapshotAfter?.omissionsTruncated !== true;
-      const toolsOnlyEvidence = method === "tool-only" && evidencePolicy.toolOnly === true && currentEntries === undefined;
+      const toolsOnlyEvidence = method === "tool-only" && evidencePolicy.toolOnly === true && currentEntries === undefined
+        && passedCycle?.identity === currentDeltaIdentity;
       const passResponseActivity = passedCycle && passResponseTurn?.structured === true && !unobservedSinceReview
         && acquisitionFailure === undefined && (snapshotEvidenceClean || toolsOnlyEvidence)
         && window.evidence.toolObservationsTruncated !== true
         && passResponseTurn.toolObservations !== undefined && passResponseTurn.reviewableToolObservations !== undefined
         ? passResponseTurn.toolObservations === 0
           ? "no_tool_calls" as const
-          : passResponseTurn.reviewableToolObservations === 0 ? "read_only_tool_calls" as const : undefined
+          : passResponseTurn.reviewableToolObservations === 0 ? "no_write_tool_calls" as const : undefined
         : undefined;
+      // #754: qualifying means a positive write observation or, under the
+      // snapshot method, a new workspace delta produced in a tool-active turn.
+      const driftRule = method === "snapshot"
+        ? "workspace changes from turns without tool activity, and tool calls that left no new workspace delta, do not arm"
+        : "filesystem changes or tool calls without a positive write observation do not arm";
       const trigger = passResponseFinal
-        ? "No new originating-task captured reviewable activity was observed in the final pass-response turn (known read-only calls do not qualify); filesystem changes or tool calls alone do not arm another review."
-        : `No new qualifying structured tool activity was observed ${since} (known read-only calls do not qualify); filesystem changes alone do not arm automatic InPlace review.`;
+        ? `No new originating-task captured reviewable activity was observed in the final pass-response turn (known read-only calls do not qualify); ${driftRule} another review.`
+        : `No new qualifying structured tool activity was observed ${since} (known read-only calls do not qualify); ${driftRule} automatic InPlace review.`;
       const notArmed = passResponseActivity
         ? `${passResponseActivity === "no_tool_calls"
           ? "The final pass-response turn made no tool calls, so no further review was needed."
-          : "The final pass-response turn made only known read-only tool calls, which do not qualify for review, so no further review was needed."} ${toolsOnlyEvidence
+          : "The final pass-response turn made tool calls but no observed write (reads and unclassified calls do not qualify for review), so no further review was needed."} ${toolsOnlyEvidence
           ? `Workspace changes are not captured under the ${TOOLS_ONLY_LABEL} evidence method, so this does not certify the workspace. Evidence-method note: tool capture is best effort; missing, unsupported or incomplete observations are not proof that no effects occurred.`
           : `No workspace delta change was recorded after review cycle ${passedCycle!.cycle}. Evidence-method note: tool capture is best effort and is not a whole-root snapshot certification; the recorded delta is bounded by the snapshot policy.`}`
         : `${trigger} ${scope}${passResponseFinal ? " Later unattributed changes are NOT approved by the earlier pass." : ""} Tool capture is best effort: missing, unsupported or incomplete observations are not proof that no effects occurred.`;
@@ -1245,6 +1307,7 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
           session: currentResult.session,
         });
       }
+      const steeredDeltaBefore = snapshotDeltaIdentity(attribution);
       const steered = await runTurn({
         ...input,
         mode: "continuation",
@@ -1284,6 +1347,7 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       currentResult = steered;
       passResponseFinal = false;
       attribution = await baselineFor();
+      await noteSnapshotTurnDelta(steeredDeltaBefore, attribution);
       continue;
     }
 
@@ -1458,6 +1522,7 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
         window.nextReviewSequence - 1,
         "correction_required",
       );
+      const correctedDeltaBefore = snapshotDeltaIdentity(attribution);
       const corrected = await runTurn({
         ...input,
         mode: "continuation",
@@ -1491,6 +1556,7 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       }
       currentResult = corrected;
       attribution = await baselineFor();
+      await noteSnapshotTurnDelta(correctedDeltaBefore, attribution);
       continue;
     }
 
@@ -1530,6 +1596,7 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       "passed",
     );
     passResponseFinal = true;
+    const confirmDeltaBefore = snapshotDeltaIdentity(attribution);
     const confirmed = await runTurn({
       ...input,
       onLiveControl: (control) => input.onLiveControl?.(control ? {
@@ -1545,7 +1612,6 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       startingTurn: lastExecutorTurn + 1,
       feedback: passFeedback,
       priorSession: currentResult.session,
-      passResponse: { isCurrent: () => passResponseFinal },
     });
     lastExecutorTurn = confirmed.lastExecutorTurn ?? lastExecutorTurn + 1;
     if (confirmed.status === "cancelled" || signal?.aborted) {
@@ -1593,10 +1659,15 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       toolObservations: confirmed.toolObservations,
       reviewableToolObservations: confirmed.reviewableToolObservations,
     };
-    // Keep workspace attribution for disclosure, not as activity eligibility.
-    // The turn's existing qualifying counter now measures captured activity
-    // for this same-pass response; missing hooks cannot reopen snapshot review.
+    // #754: the same-pass response qualifies through the shared positive write
+    // decision (a known write, even with unchanged content, or an observed
+    // outside-root write) or, under the snapshot method, a real new delta
+    // produced while the turn was tool-active. Reads, unknown commands and
+    // truncation alone never reopen review; idle drift stays disclosure only,
+    // and missing hooks cannot reopen snapshot review.
     const confirmAttribution = passedMethod === "snapshot" ? await baselineFor() : toolAttribution();
+    if (passedMethod === "snapshot") await noteSnapshotTurnDelta(confirmDeltaBefore, confirmAttribution);
+    else toolActiveSinceAttribution = false;
     // The workspace changed after the pass: the old pass does not cover the
     // new delta. The loop's qualifying-activity gate decides whether it is
     // reviewed or reported as unreviewed evidence (the review verdict is

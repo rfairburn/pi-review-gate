@@ -48,7 +48,6 @@ import {
   type NativeReviewToolObservation,
   type NativeReviewVerdict,
 } from "../src/session-host/native-review-hook-protocol";
-import { isClaudeReadOnlyTool } from "../src/session-host/native-review-tool-classifier";
 import type { NativeHookBootstrap, NativeHookEvent } from "../src/session-host/native-hook-protocol";
 import type { NativeCliBackend } from "../src/session-host/session-backend";
 
@@ -199,7 +198,7 @@ class FakeBrokerRegistrar {
 /** A coordinator handle whose every call the test observes. */
 class SpyReviewHandle implements NativeReviewCoordinatorHandle {
   readonly requests: { request: NativeReviewRequest; signal: AbortSignal }[] = [];
-  readonly activity: { sessionId: string; toolName: string; readOnly: boolean }[] = [];
+  readonly activity: { sessionId: string; toolName: string }[] = [];
   disposeCount = 0;
   /** When set, `dispose()` waits on this gate, so the test drives the settle order. */
   disposeGate: Promise<void> | undefined;
@@ -210,8 +209,9 @@ class SpyReviewHandle implements NativeReviewCoordinatorHandle {
     return this.verdict;
   }
 
-  noteToolActivity(sessionId: string, activity: { toolName: string; readOnly: boolean }): void {
-    this.activity.push({ sessionId, toolName: activity.toolName, readOnly: activity.readOnly });
+  noteToolActivity(sessionId: string, activity: { toolName: string }): void {
+    // Copy every forwarded field, so any extra classification fails the equality checks.
+    this.activity.push({ sessionId, ...(activity as Record<string, unknown>) } as { sessionId: string; toolName: string });
   }
 
   async dispose(): Promise<void> {
@@ -570,7 +570,7 @@ test("#824 both native backends' lanes receive an exact managed task census; no 
   });
 });
 
-test("an owned Codex run's root tool activity reaches only its own review lane, classified by category", async () => {
+test("an owned Codex run's root tool activity reaches only its own review lane as unclassified activity", async () => {
   await withHarness("codex-activity", async (harness) => {
     const id = await createCodex(harness);
     const context = harness.observers.get(id)!.context;
@@ -578,9 +578,10 @@ test("an owned Codex run's root tool activity reaches only its own review lane, 
     context.emitRootToolActivity!("thread-1", "file-change");
     context.emitRootToolActivity!("thread-1", "web-search");
     context.emitRootToolActivity!("", "command");
+    // #754: every category is activity only; none is exempted as read-only.
     assert.deepEqual(harness.handles[0]!.activity, [
-      { sessionId: "thread-1", toolName: "file-change", readOnly: false },
-      { sessionId: "thread-1", toolName: "web-search", readOnly: true },
+      { sessionId: "thread-1", toolName: "file-change" },
+      { sessionId: "thread-1", toolName: "web-search" },
     ]);
     harness.handles[0]!.noteToolActivity = () => { throw new Error("synthetic coordinator failure"); };
     assert.doesNotThrow(() => context.emitRootToolActivity!("thread-1", "command"), "a throwing coordinator is contained");
@@ -641,7 +642,7 @@ test("a private Claude observation is contained and never reaches a retired or d
     assert.ok(callback);
     const handle = harness.handles[0]!;
     const observation: NativeReviewToolObservation = {
-      sessionId: "session-1", turnId: "prompt-1", toolId: "tool-1", readOnly: false, incomplete: true,
+      sessionId: "session-1", turnId: "prompt-1", toolId: "tool-1", incomplete: true,
     };
     assert.doesNotThrow(() => callback(observation), "a legacy handle has no observation method");
     Object.defineProperty(handle, "noteToolObservation", {
@@ -806,7 +807,7 @@ test("a provider silent about a lane this manager armed drops the lane the same 
 // Root tool activity
 // ---------------------------------------------------------------------------
 
-test("root Claude post-tool activity is noted with the closed read-only classification; child scope is not", async () => {
+test("root Claude post-tool activity is noted as unclassified activity; child scope is not", async () => {
   await withHarness("activity", async (harness) => {
     const id = await createClaude(harness);
     const handle = harness.handles[0]!;
@@ -821,16 +822,14 @@ test("root Claude post-tool activity is noted with the closed read-only classifi
     onEvent(hook({ hook_event_name: "PreToolUse", session_id: "s-1", tool_name: "Read" }));
     onEvent(hook({ hook_event_name: "PostToolUse", session_id: "s-1" }));
     onEvent(hook({ hook_event_name: "PostToolUse", tool_name: "Read" }));
+    // #754: every root call is activity only, with no read-only classification.
     assert.deepEqual(handle.activity, [
-      { sessionId: "s-1", toolName: "Read", readOnly: true },
-      { sessionId: "s-1", toolName: "Edit", readOnly: false },
-      { sessionId: "s-1", toolName: "Bash", readOnly: false },
-      { sessionId: "s-1", toolName: "mcp__server__thing", readOnly: false },
-      { sessionId: "s-1", toolName: "SomeNewTool", readOnly: false },
+      { sessionId: "s-1", toolName: "Read" },
+      { sessionId: "s-1", toolName: "Edit" },
+      { sessionId: "s-1", toolName: "Bash" },
+      { sessionId: "s-1", toolName: "mcp__server__thing" },
+      { sessionId: "s-1", toolName: "SomeNewTool" },
     ]);
-    for (const noted of handle.activity) {
-      assert.equal(noted.readOnly, isClaudeReadOnlyTool(noted.toolName));
-    }
   });
 });
 

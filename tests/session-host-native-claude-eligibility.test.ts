@@ -20,10 +20,13 @@
  *   `testHooks.createCoordinator` seam wraps the REAL coordinator only to record
  *   the activity/observation facts the manager forwards; it changes nothing.
  *
- * Integration contract asserted here: the manager's independent activity note
- * carries `toolId` and `turnId` that match the review observation for the same
- * call (Claude `tool_use_id` / `prompt_id`). Activity with no correlated
- * observation evidence is never exempted from review.
+ * Integration contract asserted here (#754, positive write detection only):
+ * every root call is activity, never a read-only exemption and never a write
+ * finding by name alone. Reads, unknown commands, and missing observations are
+ * quiet unless a real workspace delta in that tool-active turn earns a snapshot
+ * review; configured Tools only needs a complete positive observation. A known
+ * direct write, even one that leaves the file unchanged, and an outside-only
+ * write are reviewed in both modes, including after a pass.
  *
  * Every root lives under the current working directory (the caller's own
  * checkout or scratch tree), long Unix-socket paths are shortened to relative
@@ -416,8 +419,8 @@ function read(id: string, filePath: string, content: string): ToolCall {
   };
 }
 
-/** Fifteen clearly read-only root calls: shell inspection, built-in reads, and managed inspection. */
-function readOnlyBatch(row: Row, prefix: string): ToolCall[] {
+/** Fifteen root calls with no positive write finding: shell inspection, built-in reads, and managed inspection. */
+function inspectionBatch(row: Row, prefix: string): ToolCall[] {
   const notes = path.join(row.workspace, "notes.txt");
   return [
     bash(`${prefix}_gh_checks`, "gh pr checks 123", "lint\tpass\t1m\ttests\tpass\t4m"),
@@ -461,6 +464,9 @@ function assertPassed(output: StopOutput, label: string): void {
 
 function assertNoReview(output: StopOutput, label: string): void {
   assert.equal(output.decision, undefined, `${label}: no review verdict (${output.systemMessage ?? "no notice"})`);
+  // #754: quiet means no reviewer and no unreviewed-turn notice either.
+  assert.doesNotMatch(output.systemMessage ?? "", /this turn was not reviewed|passed|changes requested|reviewer failed/,
+    `${label}: no review notice`);
 }
 
 const MODES = [
@@ -485,7 +491,7 @@ for (const mode of MODES) {
       assert.match(sessionEvidence(row.payloads()[0]!), /toolu_edit_1|Edit/);
 
       // The response turn after the pass: inspection only, nothing changes.
-      for (const call of readOnlyBatch(row, "toolu_ro")) await row.tool("prompt_edit-1", call);
+      for (const call of inspectionBatch(row, "toolu_ro")) await row.tool("prompt_edit-1", call);
       const unchanged = await row.stop("prompt_edit-1", "Confirmed: checks pass and nothing else changed.", true);
       assertNoReview(unchanged, "the unchanged summary after fifteen read-only calls");
       assert.equal(row.payloads().length, 1, "fifteen read-only calls after a pass earned zero extra reviews");
@@ -624,62 +630,69 @@ for (const mode of MODES) {
 }
 
 // ---------------------------------------------------------------------------
-// Integration contract: correlated activity, and no exemption without evidence
+// #754: unknown commands with and without a delta, missing observations, and
+// known writes that leave the workspace unchanged
 // ---------------------------------------------------------------------------
 
-test("#754: the manager's independent activity note carries toolId and turnId matching its observation", { timeout: 120_000 }, async () => {
-  const row = await openRow("corr", { toolsOnly: false });
-  try {
-    assert.deepEqual(await row.prompt("prompt_corr-1", "Inspect."), {});
-    const calls = [bash("toolu_corr_bash", "git status --short", ""), read("toolu_corr_read", path.join(row.workspace, "notes.txt"), "before\n")];
-    for (const call of calls) await row.tool("prompt_corr-1", call);
-    assert.deepEqual(row.observations.map(({ toolId, turnId, sessionId }) => ({ toolId, turnId, sessionId })), calls.map((call) => ({
-      toolId: call.id, turnId: "prompt_corr-1", sessionId: SESSION,
-    })), "the review family delivered one observation per call");
-    assert.equal(row.activity.length, calls.length, "the status family delivered one activity fact per call");
-    for (const [index, call] of calls.entries()) {
-      const fact = row.activity[index]!;
-      assert.equal(fact.sessionId, SESSION);
-      assert.equal(fact.toolName, call.name);
-      assert.equal(fact.toolId, call.id, `activity for ${call.name} names its tool_use_id`);
-      assert.equal(fact.turnId, "prompt_corr-1", `activity for ${call.name} names its prompt_id`);
-    }
-  } finally {
-    await row.dispose();
-  }
-});
-
 for (const mode of MODES) {
-  test(`#754 ${mode.name}: activity with no correlated observation evidence is never exempted after a pass`, { timeout: 120_000 }, async () => {
-    const row = await openRow(mode.toolsOnly ? "unc-t" : "unc-w", { toolsOnly: mode.toolsOnly });
+  test(`#754 ${mode.name}: unknowns stay quiet without a delta, a delta qualifies only a snapshot, and known writes always qualify`, { timeout: 180_000 }, async () => {
+    const row = await openRow(mode.toolsOnly ? "unk-t" : "unk-w", { toolsOnly: mode.toolsOnly });
     try {
       const notes = path.join(row.workspace, "notes.txt");
-      assert.deepEqual(await row.prompt("prompt_unc-1", "Change notes.txt."), {});
+      assert.deepEqual(await row.prompt("prompt_unk-1", "Change notes.txt."), {});
       fs.writeFileSync(notes, "after\n");
-      await row.tool("prompt_unc-1", edit("toolu_unc_edit", notes, "before", "after"));
-      assertPassed(await row.stop("prompt_unc-1", "Changed.", false), "the edit");
+      await row.tool("prompt_unk-1", edit("toolu_unk_edit", notes, "before", "after"));
+      assertPassed(await row.stop("prompt_unk-1", "Changed.", false), "the edit");
       assert.equal(row.payloads().length, 1);
 
-      // A read-only-looking shell call whose review observation never arrived:
-      // only the independent status activity fact reaches the lane.
+      // After the pass: a call whose review observation never arrived. Only the
+      // independent activity fact reaches the lane; missing input is not a write.
       const before = row.observations.length;
-      await row.tool("prompt_unc-1", bash("toolu_unc_missing", "git status --short", ""), { statusOnly: true });
-      assert.equal(row.observations.length, before, "no observation was delivered for the uncorrelated call");
+      await row.tool("prompt_unk-1", bash("toolu_unk_missing", "fixture-update STATUS-ONLY", ""), { statusOnly: true });
+      assert.equal(row.observations.length, before, "no observation was delivered for the status-only call");
       assert.ok(row.activity.some((fact) => fact.toolName === "Bash"), "its activity fact was delivered");
-      const output = await row.stop("prompt_unc-1", "Checked the status.", true);
-      if (!mode.toolsOnly) {
-        assert.equal(output.decision, "block", `missing evidence is not an exemption (${output.systemMessage ?? "no notice"})`);
-        assert.equal(row.payloads().length, 2, "the uncorrelated call earned a review");
+      assert.equal(row.activity.some((fact) => Object.hasOwn(fact, "readOnly") || Object.hasOwn(fact, "toolId")), false,
+        "activity carries no read-only classification and no correlation ledger ids");
+      assertNoReview(await row.stop("prompt_unk-1", "Checked the status.", true), "a post-pass call with missing evidence");
+      assert.equal(row.payloads().length, 1, "missing evidence alone earned no review after the pass");
+
+      // An unknown command with no delta is quiet in both modes.
+      assert.deepEqual(await row.prompt("prompt_unk-2", "Run the fixture tool."), {});
+      await row.tool("prompt_unk-2", bash("toolu_unk_nodelta", "fixture-update NO-DELTA", "ok"));
+      assertNoReview(await row.stop("prompt_unk-2", "Ran it.", false), "an unknown command without a delta");
+      assert.equal(row.payloads().length, 1);
+
+      // The same unknown command with a real workspace delta: the snapshot
+      // reviews the delta; Tools only has no positive finding and stays quiet.
+      assert.deepEqual(await row.prompt("prompt_unk-3", "Run the fixture updater."), {});
+      fs.writeFileSync(notes, "after\nupdated\n");
+      await row.tool("prompt_unk-3", bash("toolu_unk_delta", "fixture-update NOTES", "ok"));
+      const delta = await row.stop("prompt_unk-3", "Updated notes.", false);
+      if (mode.toolsOnly) {
+        assertNoReview(delta, "Tools only: an unknown command with a delta");
+        assert.equal(row.payloads().length, 1);
       } else {
-        // Configured Tools only keeps its existing rule: with no retained
-        // reviewable observation the turn is disclosed as not reviewed. What it
-        // must never become is the quiet allow a correlated read-only exemption
-        // gives.
-        const reviewed = output.decision === "block";
-        assert.ok(reviewed || /this turn was not reviewed/.test(output.systemMessage ?? ""),
-          `missing evidence is reviewed or disclosed as unreviewed, never quietly exempted (${output.systemMessage ?? "no notice"})`);
-        assert.equal(row.payloads().length, reviewed ? 2 : 1);
+        assertPassed(delta, "workspace: an unknown command with a delta");
+        assert.equal(row.payloads().length, 2, "the delta in a tool-active turn earned exactly one review");
+        assert.match(row.payloads()[1]!, /updated/);
+        assertNoReview(await row.stop("prompt_unk-3", "Confirmed.", true), "the unchanged confirmation");
       }
+      const reviewed = row.payloads().length;
+
+      // A known direct write is a positive finding even when it leaves the
+      // workspace byte-identical, and it is reviewed again after the pass.
+      const current = fs.readFileSync(notes, "utf8");
+      assert.deepEqual(await row.prompt("prompt_unk-4", "Rewrite notes.txt as is."), {});
+      await row.tool("prompt_unk-4", write("toolu_same_write", notes, current));
+      assertPassed(await row.stop("prompt_unk-4", "Rewrote notes.txt.", false), "an unchanged known write");
+      assert.equal(row.payloads().length, reviewed + 1);
+      assert.match(sessionEvidence(row.payloads().at(-1)!), /toolu_same_write|Write/);
+      await row.tool("prompt_unk-4", write("toolu_same_write_again", notes, current));
+      assertPassed(await row.stop("prompt_unk-4", "Rewrote it again.", true), "an unchanged known write after the pass");
+      assert.equal(row.payloads().length, reviewed + 2, "a post-pass known write earned exactly one more review");
+      await row.tool("prompt_unk-4", read("toolu_unk_final_read", notes, current));
+      assertNoReview(await row.stop("prompt_unk-4", "Confirmed.", true), "a read after the second pass");
+      assert.equal(row.payloads().length, reviewed + 2, "the read after the pass added nothing");
     } finally {
       await row.dispose();
     }

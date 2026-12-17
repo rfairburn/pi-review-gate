@@ -115,8 +115,6 @@ import {
 } from "./native-hook-protocol";
 import { isNativeMcpLocalPipeAddress, isValidNativeBrokerSocketPath } from "./native-mcp-protocol";
 import { parseClaudeReviewManagedToolName } from "./native-review-managed-evidence";
-import { isReadOnlyInvocation } from "../review-invocation";
-import { isClaudeReadOnlyTool } from "./native-review-tool-classifier";
 import { isNativeCliBackend, type NativeCliBackend } from "./session-backend";
 
 /**
@@ -409,7 +407,6 @@ export interface NativeReviewToolObservation {
   sessionId: string;
   turnId: string;
   toolId: string;
-  readOnly: boolean;
   call?: NativeReviewToolEvidenceEvent;
   result?: NativeReviewToolEvidenceEvent;
   incomplete?: boolean;
@@ -503,7 +500,7 @@ const BOOTSTRAP_KEYS: ReadonlySet<string> = new Set([
 ]);
 const TOOL_OBSERVATION_KEYS: ReadonlySet<string> = new Set([
   "version", "type", "instanceId", "generation", "backend", "token",
-  "sessionId", "turnId", "toolId", "readOnly", "call", "result", "incomplete",
+  "sessionId", "turnId", "toolId", "call", "result", "incomplete",
 ]);
 const TOOL_EVIDENCE_KEYS: ReadonlySet<string> = new Set([
   "phase", "toolName", "adapter", "observationId", "summary", "detail", "candidatePaths", "riskSignals", "isError",
@@ -1007,25 +1004,17 @@ function parseToolEvidence(
 }
 
 function parseToolObservation(value: Record<string, unknown>, token: string, redact: boolean): NativeReviewToolObservation | undefined {
-  const { sessionId, turnId, toolId, readOnly, incomplete } = value;
+  const { sessionId, turnId, toolId, incomplete } = value;
   if (!isClaudeReviewToolIdentity(sessionId) || !isClaudeReviewToolIdentity(turnId)
-    || !isClaudeReviewToolIdentity(toolId, 200) || typeof readOnly !== "boolean"
+    || !isClaudeReviewToolIdentity(toolId, 200)
     || [sessionId, turnId, toolId].some((id) => id.toLowerCase().includes(token))
     || (incomplete !== undefined && typeof incomplete !== "boolean")) return undefined;
   const call = value.call === undefined ? undefined : parseToolEvidence(value.call, "tool_call", toolId, token, redact, incomplete === true);
   const result = value.result === undefined ? undefined : parseToolEvidence(value.result, "tool_result", toolId, token, redact, incomplete === true);
   if ((value.call !== undefined && !call) || (value.result !== undefined && !result)
     || (call && result && call.toolName !== result.toolName) || ((!call || !result) && incomplete !== true)) return undefined;
-  const toolName = (call ?? result)?.toolName;
-  // A positive command decision must survive the bounded wire projection.
-  // Never let a clipped, redacted or result-only preview establish a read.
-  if (toolName && isNativeHookShellLaunchTool(toolName)) {
-    if (readOnly && (!call?.detail || call.candidatePaths.length || call.riskSignals.length
-      || call.detail.endsWith(EVIDENCE_TEXT_TRUNCATION_MARKER)
-      || !isReadOnlyInvocation(toolName, { command: call.detail }))) return undefined;
-  } else if (toolName !== undefined && readOnly !== isClaudeReadOnlyTool(toolName)) return undefined;
   return {
-    sessionId, turnId, toolId, readOnly,
+    sessionId, turnId, toolId,
     ...(call === undefined ? {} : { call }),
     ...(result === undefined ? {} : { result }),
     ...(incomplete === undefined ? {} : { incomplete }),

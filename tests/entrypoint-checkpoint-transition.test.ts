@@ -2379,10 +2379,14 @@ test("an automatic unchanged settlement never closes a window a newer exchange t
   assert.equal(first?.reviewWindow.reviewHistory.length, 1, "the first review recorded its verdict");
   assert.ok(first?.reviewWindow.bundleDir !== undefined, "the window owns an evidence bundle");
 
-  // A qualifying call that changes nothing: the settlement completes the exchange
-  // and reports an unchanged response instead of a verdict.
-  await f.start("touch the story without changing it");
-  await f.edit("story-write", afterTransition);
+  // A recorded read-only call that changes nothing: the settlement completes the
+  // exchange and reports an unchanged response instead of a verdict. (#754: an
+  // unchanged known write is itself reviewable work, so it is not used here.)
+  await f.start("look at the story without changing it");
+  const readInput = { command: "cat story.txt" };
+  await trigger(f.rt.hooks, "tool_call", { toolName: "bash", toolCallId: "story-read", input: readInput }, f.rt.ctx);
+  await trigger(f.rt.hooks, "tool_result", { toolName: "bash", toolCallId: "story-read", input: readInput,
+    result: { content: [{ type: "text", text: afterTransition }] } }, f.rt.ctx);
   const realSync = bundle.syncReviewWindowArtifacts;
   let armed = false;
   t.mock.method(bundle, "syncReviewWindowArtifacts", async (...args: Parameters<typeof realSync>) => {

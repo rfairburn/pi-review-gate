@@ -5,6 +5,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { resolvedExecutorPool, type ExecutorPoolEntry, type ReviewGateConfig } from "../config";
 import { atomicWrite } from "./durable-write";
+import { createEvidenceState, captureObservedToolPathAfterStates } from "../evidence";
+import { persistObservedToolEvidence, restoreObservedToolEvidence } from "./observed-evidence";
 import { normalizeWorkerReviewEvidencePolicy, workerReviewEvidenceScope } from "./review-evidence-policy";
 import type { ExecutorPoolAssignment } from "./executor-pool";
 import {
@@ -582,7 +584,16 @@ export async function continueOperation(input: {
   };
   let continued: WaveWorkerResult;
   try {
+    // An explicit continuation runs its first turn before the normal lifecycle
+    // resumes. Record that turn in the same bounded ledger, not just the later
+    // confirmation, so the first reviewer sees the current operation.
+    const evidence = createEvidenceState();
+    evidence.observedEventRolling = true;
+    await restoreObservedToolEvidence(evidence, record.artifactDir, recoveryWorktree.worktreeRoot, {
+      required: task.reviewEvidencePolicy?.toolOnly === true || task.reviewEvidencePolicy?.snapshotFailureFallback === true,
+    });
     continued = await resumeWaveWorker({
+    evidence,
     taskId: record.taskId,
     task,
     capture: continuationCapture,
@@ -602,6 +613,10 @@ export async function continueOperation(input: {
     onUpdate: (update) => input.onUpdate?.(update),
     ...(inPlace ? { inPlace: true } : {}),
     });
+    await captureObservedToolPathAfterStates(evidence, recoveryWorktree.worktreeRoot, {
+      maxFileBytes: input.config.maxFileBytes, maxSnapshotBytes: input.config.maxSnapshotBytes,
+    });
+    await persistObservedToolEvidence(evidence, record.artifactDir);
     if (continued.status === "completed") {
       await steeringEvidence.record(input.instructions, input.instructionId, "continue");
     }

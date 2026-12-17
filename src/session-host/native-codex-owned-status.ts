@@ -217,12 +217,6 @@ function ownedRpcGeneration(
   return composed.length <= 256 ? composed : `owned-codex:${epoch}`;
 }
 
-/** #754: the provider's own ids for one rooted Codex tool item; no argument or result. */
-export interface NativeCodexRootToolIdentity {
-  readonly turnId: string;
-  readonly itemId: string;
-}
-
 export interface OwnedNativeCodexStatusObserverOptions {
   /** The exact legacy Codex source this run starts with; retired by the switch. */
   readonly legacy: NativeStatusObserver;
@@ -266,10 +260,9 @@ export interface OwnedNativeCodexStatusObserverOptions {
    * that thread id and the relay's closed tool category. Never called for a
    * candidate (unbound) root, a helper or child thread, after retirement, or twice
    * for one item. It carries no tool argument, result, path, or text. A throw is
-   * contained. #754: when the rooted item states its turn, the provider's own
-   * turn and item ids follow as a third argument, for exact correlation only.
+   * contained.
    */
-  readonly onRootToolStarted?: (threadId: string, category: string, identity?: NativeCodexRootToolIdentity) => void;
+  readonly onRootToolStarted?: (threadId: string, category: string) => void;
   /**
    * Owner-private LIVE NAME SCOPE channel (#903): called whenever the exact live
    * Codex selection this consumer's read proof describes may have changed — its
@@ -319,7 +312,7 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
   readonly #onConversationIdentity: ((conversationId: string | null) => boolean) | undefined;
   readonly #onConversationTitle: ((conversationId: string, title: string | null) => boolean) | undefined;
   readonly #onNameScopeChanged: (() => void) | undefined;
-  readonly #onRootToolStarted: ((threadId: string, category: string, identity?: NativeCodexRootToolIdentity) => void) | undefined;
+  readonly #onRootToolStarted: ((threadId: string, category: string) => void) | undefined;
   /**
    * The root whose provider cwd the CURRENT observer positively matched to the
    * workspace. Evidence retained across a refused report so the next validated
@@ -739,14 +732,8 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
     if (typeof tool.itemId !== "string" || tool.itemId === this.#lastReportedToolItemId) return;
     if (typeof tool.category !== "string" || tool.category.length === 0) return;
     this.#lastReportedToolItemId = tool.itemId;
-    // #754: identifiers only, never an argument; absent when the item names no turn.
-    const turnId = tool.turnId;
     try {
-      if (typeof turnId === "string" && turnId.length > 0) {
-        report(threadId, tool.category, Object.freeze({ turnId, itemId: tool.itemId }));
-      } else {
-        report(threadId, tool.category);
-      }
+      report(threadId, tool.category);
     } catch {
       // The owner's note is fire-and-forget; it can never disturb this run.
     }

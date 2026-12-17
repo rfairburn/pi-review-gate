@@ -120,15 +120,13 @@
  * item or settled-window overflow, a throwing projector, or a throwing sink.
  *
  * The observation envelope carries only the binder's exact ids, the provider's
- * exact item id, one derived `readOnly` flag, and the shared projector's already
- * redacted bounded projection — no raw frame, no provider error text of this
- * module's own making, no secret, and no filesystem read. A throwing sink is
+ * exact item id, and the shared projector's already redacted bounded
+ * projection — no raw frame, no provider error text of this module's own making, no secret, and no filesystem read. A throwing sink is
  * contained and counted: a consumer can no more disturb the row than a throwing
  * observer can.
  */
 
 import { EXECUTION_TOOL_NAMES } from "../execution/tool-names";
-import { isReadOnlyInvocation } from "../review-invocation";
 import { projectObservedToolEvidence, type EvidenceEvent } from "../evidence";
 import {
   isSessionSendToolName,
@@ -166,15 +164,13 @@ export const NATIVE_CODEX_ROOT_EVIDENCE_MAX_RETIRED_TURNS = 32;
  * turn; `toolId` is the provider's exact item id, so independently interleaved
  * items pair by identity and never by arrival order. `call` and `result` are
  * the shared projector's bounded projections of one stage each, and either may
- * be absent. `readOnly` comes from the shared evaluator, never a tool hint.
- * `incomplete` says this item's account is known to be partial — never that
- * nothing happened.
+ * be absent. `incomplete` says this item's account is known to be partial —
+ * never that nothing happened.
  */
 export interface NativeCodexRootToolEvidenceObservation {
   readonly sessionId: string;
   readonly turnId: string;
   readonly toolId: string;
-  readonly readOnly: boolean;
   readonly call?: NativeCodexProjectedToolEvidence;
   readonly result?: NativeCodexProjectedToolEvidence;
   readonly incomplete?: boolean;
@@ -352,7 +348,6 @@ interface OpenItem {
   readonly threadId: string;
   readonly turnId: string;
   readonly itemType: NativeCodexTuiRelayRootItemPayload["itemType"];
-  readonly readOnly: boolean;
   /** #857: the paired start was a SessionSpawn clone request; its completion is withheld too. */
   readonly privateSpawn: boolean;
   agentAttested: boolean;
@@ -381,7 +376,8 @@ function scopeKey(threadId: string, turnId: string): string {
   return `${threadId}\u0000${turnId}`;
 }
 
-/** Only provider-owned built-ins have known semantics. Neither an extension
+/** Only provider-owned built-ins, and the execution tools of the exact managed
+ * server this launch owns, have trusted names. Neither another extension's
  * label nor a provider readOnlyHint establishes the effect of a tool. */
 function isExtensionTool(payload: NativeCodexTuiRelayRootItemPayload, serverName?: string): boolean {
   return payload.itemType === "dynamicToolCall" || (payload.itemType === "mcpToolCall"
@@ -1150,7 +1146,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       // and its result is then delivered against the same exact id.
       open.disclosed = true;
       openAtCutoff += 1;
-      this.#deliver({ sessionId: threadId, turnId, toolId, readOnly: open.readOnly, incomplete: true });
+      this.#deliver({ sessionId: threadId, turnId, toolId, incomplete: true });
     }
     if (openAtCutoff > 0) this.#discard("open-at-cutoff", openAtCutoff);
     this.#cutoffs += 1;
@@ -1180,7 +1176,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       this.#open.delete(toolId);
       if (item.disclosed) continue;
       open += 1;
-      this.#deliver({ sessionId: threadId, turnId, toolId, readOnly: item.readOnly, incomplete: true });
+      this.#deliver({ sessionId: threadId, turnId, toolId, incomplete: true });
     }
     if (open > 0) this.#discard("terminal-without-cutoff", open, { kind: "bound", threadId, turnId });
 
@@ -1310,26 +1306,23 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     const projection = this.#projectStage(envelope, payload, privateSpawn);
     if (projection === undefined) return;
 
-    const readOnly = isResult && open !== undefined ? open.readOnly
-      : !payload.truncated && !isExtensionTool(payload, this.#sink.managedServerName)
-        && isReadOnlyInvocation(toolNameOf(payload), toolInputOf(payload));
     const wasDisclosed = open?.disclosed === true;
     if (isResult) {
       this.#open.delete(envelope.itemId);
       this.#noteSettled(itemKey, envelope.itemType);
     } else {
-      this.#noteOpen(envelope, readOnly, privateSpawn);
+      this.#noteOpen(envelope, privateSpawn);
     }
     const incomplete
       = projection.incomplete || payload.truncated || extraIncomplete || wasDisclosed || privateSpawn;
     const event = projection.event;
     this.#deliver(isResult
       ? incomplete
-        ? { sessionId: envelope.threadId, turnId: envelope.turnId, toolId: envelope.itemId, readOnly, result: event, incomplete: true }
-        : { sessionId: envelope.threadId, turnId: envelope.turnId, toolId: envelope.itemId, readOnly, result: event }
+        ? { sessionId: envelope.threadId, turnId: envelope.turnId, toolId: envelope.itemId, result: event, incomplete: true }
+        : { sessionId: envelope.threadId, turnId: envelope.turnId, toolId: envelope.itemId, result: event }
       : incomplete
-        ? { sessionId: envelope.threadId, turnId: envelope.turnId, toolId: envelope.itemId, readOnly, call: event, incomplete: true }
-        : { sessionId: envelope.threadId, turnId: envelope.turnId, toolId: envelope.itemId, readOnly, call: event });
+        ? { sessionId: envelope.threadId, turnId: envelope.turnId, toolId: envelope.itemId, call: event, incomplete: true }
+        : { sessionId: envelope.threadId, turnId: envelope.turnId, toolId: envelope.itemId, call: event });
   }
 
   #projectStage(
@@ -1374,13 +1367,16 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       return undefined;
     }
     const event = projection.event;
-    // Codex does not classify extension tool effects as read-only. Preserve the
-    // projected name and content, but do not grant Pi's name-based exemption to
-    // an unrelated tool also named e.g. `read`. This does not assert a mutation.
+    // #754: an untrusted extension tool's effects are unclassified. Preserve the
+    // projected name and content for display, but carry NO positive finding: no
+    // candidate path and no signal but the unclassified marker, which the shared
+    // eligibility check ignores even when the label collides with a known
+    // direct tool such as `write`. This neither asserts nor denies a mutation;
+    // a real workspace delta still qualifies a snapshot on its own.
     const extensionTool = isExtensionTool(payload, this.#sink.managedServerName);
     return {
       event: extensionTool
-        ? { ...event, candidatePaths: [], riskSignals: [...event.riskSignals, "codex_extension_tool_effects_unclassified"] }
+        ? { ...event, candidatePaths: [], riskSignals: ["codex_extension_tool_effects_unclassified"] }
         : event,
       incomplete: projection.incomplete === true,
     };
@@ -1411,7 +1407,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     this.#settled.set(key, itemType);
   }
 
-  #noteOpen(envelope: NativeCodexTuiRelayRootItemEnvelope, readOnly: boolean, privateSpawn: boolean): void {
+  #noteOpen(envelope: NativeCodexTuiRelayRootItemEnvelope, privateSpawn: boolean): void {
     // No eviction: an OPEN id is a replay fence the moment its call was
     // published, so capacity is enforced at admission (`#precheck`, `#publish`).
     // Deleting the oldest here would let that same id return as a second call.
@@ -1419,7 +1415,6 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       threadId: envelope.threadId,
       turnId: envelope.turnId,
       itemType: envelope.itemType,
-      readOnly,
       privateSpawn,
       agentAttested: envelope.sourceScope === "agent",
       disclosed: false,

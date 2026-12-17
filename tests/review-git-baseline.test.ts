@@ -1401,16 +1401,29 @@ test("Primary outside-root scope uses the enclosing Git review root independentl
       });
     };
 
+    // Scope classification resolves the candidate against the path-resolution
+    // cwd and classifies it against the enclosing review root.
+    const writeCall = (candidate: string) => ({
+      sequence: 1, phase: "tool_call" as const, toolName: "write", summary: "write",
+      candidatePaths: [candidate], riskSignals: [],
+    });
+    assert.equal(hasObservedOutsideCandidate(writeCall("../package-b/file.ts"), packageA, repo), false,
+      "a sibling package inside the enclosing review root is not an outside-root candidate");
+    assert.equal(hasObservedOutsideCandidate(writeCall("../../outside-candidate.ts"), packageA, repo), true,
+      "a true outside-root identity is an outside-root candidate");
+
+    // #754: a known write after a pass is reviewable work even when it left the
+    // workspace unchanged, inside or outside the review root; each response
+    // invokes exactly one reviewer.
     const inside = await reviewCandidate("../package-b/file.ts");
     await inside.releaseReviewedBaseline?.();
-    assert.equal(inside.noReviewReason, "no_new_reviewable_activity",
-      "a sibling package inside the enclosing review root is not an outside-root candidate");
-    assert.equal(await readFile(calls, "utf8").catch(() => ""), "", "no reviewer process was invoked");
+    assert.equal(inside.result?.verdict, "pass", "an unchanged in-root known write after a pass is reviewed");
+    assert.equal((await readFile(calls, "utf8")).trim().split("\n").length, 1);
 
     const outside = await reviewCandidate("../../outside-candidate.ts");
     await outside.releaseReviewedBaseline?.();
     assert.equal(outside.result?.verdict, "pass");
-    assert.equal((await readFile(calls, "utf8")).trim().split("\n").length, 1,
+    assert.equal((await readFile(calls, "utf8")).trim().split("\n").length, 2,
       "a true outside-root identity still invokes exactly one reviewer");
   } finally { await rm(repo, { recursive: true, force: true }); }
 });

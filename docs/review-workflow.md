@@ -198,17 +198,14 @@ certify those earlier edits.
 
 ### Automatic review trigger
 
-For initial/new-window reviews and `needs_changes` corrections, automatic
-Primary review, and automatic review of InPlace workers whose adapter reports
-structured tool events, runs only when the existing eligibility rules hold
-**and** the agent made a new qualifying tool call since the preceding review.
-Pi, Claude Code and Codex use the same deterministic rules before reviewer
-selection. File reads, searches, log inspection and commands such as
-`gh pr checks 123`, `git status`, and `rg pattern src | head -20` do not
-qualify when the invocation establishes read-only behavior. Every component
-must qualify as read-only. A write, a redirect to a file, an unsupported
-option or an ambiguous command keeps the call eligible. No model judges
-the command, and this decision does not grant permission to run it.
+Pi, Claude Code and Codex use the same best-effort write detector before
+reviewer selection. A direct edit, a recognized mutation command or a file
+redirect can trigger review even if the workspace is unchanged. The detector
+checks individual operations: `echo ok >/dev/null` and quoted examples do not
+count, but `echo ok >/dev/null; touch report` does. Unknown commands, missing
+arguments, unsupported options and evidence truncation alone do not qualify.
+Neither `gh pr checks 123 --watch` nor `rg pattern src | head -20` requests a
+review. Classification neither runs the command nor authorizes it.
 
 An observed outside-root mutation can warrant review without a workspace
 diff, both initially and after a pass. Reviewers see the bounded operation
@@ -216,13 +213,12 @@ evidence, not a claim that the target is a submitted workspace change or
 that its exact contents were verified. Reading that same target does not
 qualify just because it is outside the workspace.
 
-Filesystem changes
-alone — runtime, background, generator, or other external writers, in any
-workspace whether or not it is an agent directory — neither start nor retrigger
-automatic review. The call is necessary, not sufficient: a turn without
-reviewable changes still runs no reviewer, and this rule never forces an
-empty-diff review. When it skips a review, captured changes stay unreviewed
-evidence and earlier requested changes stay unresolved (Primary points to
+With **Tools + workspace changes**, a new captured workspace delta during
+a tool-active turn can independently trigger review, including when the command
+is unknown. The delta can include work from other writers. Idle turns do not
+gain a new trigger. With **Tools only**, an indirect write such as one inside
+an unfamiliar script can go undetected. When a review is skipped, earlier
+requested changes stay unresolved (Primary points to
 `/review-now`); nothing is silently accepted. Missing or truncated call
 attribution is not itself a new qualifying call and cannot rearm review. An
 unknown retained review boundary cannot certify completion. There is no new
@@ -234,14 +230,13 @@ including the run-as-binary final pass response, are in
 
 ### Passing-review confirmations and follow-ups
 
-Within the **same passing-review confirmation/follow-up loop**, both Primary and
-every InPlace adapter require new originating-session/task **captured reviewable
-activity** to re-enter automatic review, under either evidence method. A
-qualifying call alone paired with sibling, process, or other workspace drift is
-not enough. Unchanged confirmations, repeated finals, read-only or nonreviewable
-calls, and already-reviewed evidence do not start another review.
+Within the **same passing-review confirmation/follow-up loop**, a new
+recognized write can re-enter review, as can a new workspace delta during
+tool activity in snapshot mode. A repeated final, a command with no detected
+write and no new delta, or already-reviewed evidence does not by itself
+trigger another review.
 
-Workspace-only drift, including churn confined to
+Without tool activity, workspace-only drift, including churn confined to
 `.pi-review-gate/checkpoints/`, keeps the identifiable prior pass. Primary emits
 an attribution warning only when changes are detected after that pass: they
 could not be attributed to the running model and were not subject to further
@@ -291,11 +286,9 @@ the host's answer. Then:
   unreviewed. A later prompt does not capture a baseline over work already done
   in that window.
 - On `Stop` the host first applies the
-  [automatic review trigger](#automatic-review-trigger): the row must have made
-  a qualifying tool call since the preceding review. When the host can match a
-  root activity report to the same invocation, a Claude `Bash` label or Codex
-  command category does not override a read-only decision. Missing or
-  mismatched arguments do not establish a read-only command. The host checks
+  [automatic review trigger](#automatic-review-trigger): the row must have reported
+  tool activity since the preceding review. A Claude `Bash` label or Codex
+  command category counts as activity, not evidence of a write. The host checks
   the conversation's managed subtasks
   alongside Claude Code's background tasks or Codex's background tasks and
   shells. While any are active, a notice explains the deferral. No reviewer
@@ -494,12 +487,11 @@ changes. A new observed edit still requires review; a summary alone is not proof
 of a change or a passing verdict.
 
 Automatic Primary tool-only review, including snapshot-failure fallback, needs
-reviewable change evidence: retained changed content, a mutation-capable or uncertain
-observation (for example a shell command, an edit tool, or bounded/truncated evidence),
-or an outstanding correction requirement. The evidence method, its warning, an assistant
-summary, or known read-only observations (`read`, `grep`, `find`, `ls`, `GitRead`, web
-fetch/search) alone run no reviewer, the same as a snapshot review with no changes;
-`/review-now` follows that same no-change rule. Reviewer questions are unchanged.
+reviewable change evidence: retained changed content, a recognized write
+operation or an outstanding correction requirement. Neither the evidence
+method, an assistant summary, an ambiguous command nor truncation alone runs
+a reviewer. Explicit requests and reviewer questions keep their existing
+requirements.
 
 This is a narrower evidence basis, not perfect authorship or universal
 side-effect coverage. Adapter events can be missing, unsupported, bounded, or
@@ -705,9 +697,9 @@ file-evidence producer.
   after-turn content under the existing in-place policy. Generic adapter arguments
   remain bounded and redacted evidence, not inferred filesystem targets. Omitted
   fields, values, nested data, or unsupported reflection are explicitly incomplete
-  evidence. Initial/correction review and observation-revision handling remain unchanged;
-  the [post-pass rule](#passing-review-confirmations-and-follow-ups) does not turn
-  capture incompleteness alone into new reviewable activity or proof of no effects.
+  evidence. A new recognized write advances the review revision even beyond
+  the retention limit. Capture incompleteness alone neither advances it nor
+  proves an absence of effects.
 - Failed calls remain evidence. ApplyPatch can successfully edit one file before
   a later operation fails; the earlier file change must survive review capture.
   An overall error is neither proof of no effects nor proof that every requested

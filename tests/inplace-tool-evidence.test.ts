@@ -234,26 +234,28 @@ test("read-only confirmation calls after the bounded ledger fills do not rearm r
 
 test("read-only confirmation calls that first cross the retention limit after a pass do not rearm review", async (t) => {
   for (const toolOnly of [true, false]) {
-    for (const qualifying of [false, true]) {
-      const label = `${toolOnly ? "tool" : "snapshot"}${qualifying ? " + qualifying" : ""}`;
+    for (const activity of ["reads", "reads+drift", "reads+write"] as const) {
+      const label = `${toolOnly ? "tool" : "snapshot"} ${activity}`;
+      // #754: truncation and reads never rearm; a positive write does in both
+      // modes; a real delta from the same tool-active turn does under snapshot.
+      const rereview = activity === "reads+write" || (activity === "reads+drift" && !toolOnly);
       const f = await fixture(t, { toolOnly });
       f.setAction(async (request, n) => {
         if (n === 1) await f.edit(request, scriptContent);
         if (n === 2) {
-          if (!toolOnly) await writeFile(join(f.workspaceRoot, "REPORT"), "independent report writer\n");
+          if (activity === "reads+drift") await writeFile(join(f.workspaceRoot, "REPORT"), "independent report writer\n");
           for (let i = 0; i < MAX_OBSERVED_TOOL_EVENTS + 2; i++) await request.onToolObservation?.({ stage: "end", toolName: "read", toolInput: { path: "SCRIPT" }, result: scriptContent });
-          if (qualifying) await f.edit(request, "rewritten after overflow\n");
+          if (activity === "reads+write") await f.edit(request, "rewritten after overflow\n");
         }
       });
       const result = await runInplaceLifecycle(f.input);
       assert.equal(result.status, "reviewed", `${label}: ${result.error}`);
       assert.equal(result.toolObservationsTruncated, true, `${label}: overflow disclosure is preserved`);
-      assert.equal(result.reviewCycles.length, qualifying ? 2 : 1, label);
-      assert.equal((await f.captured()).length, qualifying ? 2 : 1, `${label}: exact reviewer invocations`);
-      assert.equal(f.requests.length, qualifying ? 3 : 2, `${label}: bounded executor turns`);
-      if (qualifying) assert.match(result.automaticReviewNotArmed ?? "", /Later unattributed changes are NOT approved/, label);
+      assert.equal(result.reviewCycles.length, rereview ? 2 : 1, label);
+      assert.equal((await f.captured()).length, rereview ? 2 : 1, `${label}: exact reviewer invocations`);
+      assert.equal(f.requests.length, rereview ? 3 : 2, `${label}: bounded executor turns, no post-pass spam`);
+      if (rereview) assert.match(result.automaticReviewNotArmed ?? "", /Later unattributed changes are NOT approved/, label);
       else assert.match(result.automaticReviewNotArmed ?? "", /known read-only calls do not qualify/, label);
-      if (!qualifying && !toolOnly) assert.match(result.summary, /captured but NOT reviewed: added REPORT/, label);
     }
   }
 });
@@ -392,7 +394,7 @@ test("overflow classification never reads raw tool input; a call alone cannot re
   assert.match(result.summary, /best effort: missing, unsupported or incomplete observations/);
 });
 
-test("unknown scope beyond a full event ledger is disclosed without snapshot-only post-pass review", async (t) => {
+test("#754 a known write beyond a full event ledger still re-reviews once; truncation alone never does", async (t) => {
   const f = await fixture(t);
   f.setAction(async (request, n) => {
     if (n === 1) {
@@ -403,8 +405,11 @@ test("unknown scope beyond a full event ledger is disclosed without snapshot-onl
   });
   const result = await runInplaceLifecycle(f.input);
   assert.equal(result.status, "reviewed", result.error);
-  assert.equal(result.reviewCycles.length, 1);
-  assert.equal((await f.captured()).length, 1);
+  assert.equal(result.reviewCycles.length, 2, "the known write tool qualifies past the bounded ledger");
+  assert.ok(result.reviewCycles[1]!.externalObservationRevision! > result.reviewCycles[0]!.externalObservationRevision!,
+    "the positive-write revision advances even past overflow");
+  assert.equal((await f.captured()).length, 2);
+  assert.equal(f.requests.length, 3, "the idle final turn does not rearm on sticky truncation");
   assert.equal(result.toolObservationsTruncated, true);
   assert.match(result.summary, /Later unattributed changes are NOT approved/);
 });
@@ -422,11 +427,10 @@ test("valid empty structured event stream arms no automatic review and settles h
   assert.match(buildInPlaceCompletionLines(result).join("\n"), /Review: not run \(no new qualifying tool activity\)/);
 });
 
-test("structured snapshot FS-only and read-only activity arms no review; a later qualifying edit still reviews", async (t) => {
+test("#754 structured snapshot FS-only idle activity arms no review; a read-only turn's own delta and a qualifying edit review", async (t) => {
   const f = await fixture(t, { toolOnly: false });
-  f.setAction(async (request) => {
+  f.setAction(async () => {
     await writeFile(join(f.workspaceRoot, "SCRIPT"), "unobserved SCRIPT rewrite\n");
-    await request.onToolObservation?.({ stage: "end", toolName: "read", toolInput: { path: "SCRIPT" }, result: "old script" });
   });
   const result = await runInplaceLifecycle(f.input);
   assert.equal(result.status, "unreviewed", result.error);
@@ -435,6 +439,21 @@ test("structured snapshot FS-only and read-only activity arms no review; a later
   const durable = JSON.parse(await readFile(join(f.artifactDir, "result.json"), "utf8"));
   assert.equal(durable.status, "unreviewed");
   assert.match(durable.automaticReviewNotArmed, /known read-only calls do not qualify/);
+  assert.match(durable.automaticReviewNotArmed, /workspace changes from turns without tool activity/);
+  // The same rewrite in a turn that also made a read is a real new delta in a
+  // tool-active turn: it qualifies under the snapshot method. The identical
+  // pass-response rewrite leaves no new delta, so it does not rearm.
+  const h = await fixture(t, { toolOnly: false });
+  h.setAction(async (request) => {
+    await writeFile(join(h.workspaceRoot, "SCRIPT"), "unobserved SCRIPT rewrite\n");
+    await request.onToolObservation?.({ stage: "end", toolName: "read", toolInput: { path: "SCRIPT" }, result: "old script" });
+  });
+  const active = await runInplaceLifecycle(h.input);
+  assert.equal(active.status, "reviewed", active.error);
+  assert.equal((await h.captured()).length, 1);
+  assert.ok((await h.captured())[0]!.includes("unobserved SCRIPT rewrite"));
+  assert.equal(h.requests.length, 2, "no post-pass review spam");
+  assert.equal(active.passResponseActivity, "no_write_tool_calls");
   const g = await fixture(t, { toolOnly: false });
   g.setAction(async (request, n) => { if (n === 1) await g.edit(request, scriptContent); });
   const reviewed = await runInplaceLifecycle(g.input);

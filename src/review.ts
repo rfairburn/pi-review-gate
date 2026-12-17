@@ -31,7 +31,7 @@ import { completeActiveExchange, hasUnresolvedReview, isReviewBaseline, keepsFor
 import { aggregateReviewDisposition } from "./review-report";
 import { describeReviewCheckpointFailure } from "./review-checkpoint-failure";
 import { isLostLocalGitReviewCheckpoint } from "./review-checkpoint-transition";
-import { acquireReviewWorkspaceSnapshot, primaryEvidencePolicy, evidenceMethodNotice, ephemeralCheckpointReleaseWarning, retainedToolChanges, isEligibleReviewCaptureFailure, isReviewableToolObservation, latchPrimarySnapshotFallback, primaryFallbackUserWarning, primarySessionFallbackNotice, toolReviewBaseline, hasCapturedPrimaryActivity, ReviewEvidenceCaptureFailure, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_WARNING, TOOLS_ONLY_LABEL, TOOL_ONLY_HISTORY_NOTICE, type ReviewEvidencePolicy, type ReviewEvidenceMethod } from "./review-evidence";
+import { acquireReviewWorkspaceSnapshot, primaryEvidencePolicy, evidenceMethodNotice, ephemeralCheckpointReleaseWarning, retainedToolChanges, isEligibleReviewCaptureFailure, isReviewableToolObservation, latchPrimarySnapshotFallback, primaryFallbackUserWarning, primarySessionFallbackNotice, toolReviewBaseline, hasCapturedPrimaryActivity, hasObservedOutsideCandidate, ReviewEvidenceCaptureFailure, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_WARNING, TOOLS_ONLY_LABEL, TOOL_ONLY_HISTORY_NOTICE, type ReviewEvidencePolicy, type ReviewEvidenceMethod } from "./review-evidence";
 
 export interface ReviewRunInput {
   evidencePolicy?: ReviewEvidencePolicy;
@@ -737,12 +737,18 @@ async function runReviewSettled(
     completedExchange === undefined || output.settledExchange !== undefined
       ? output
       : { ...output, settledExchange: completedExchange };
+  // A native operation has display evidence, never a host-captured target
+  // snapshot. A fresh observed outside target is independently reviewable
+  // even when the submitted workspace has no delta. Keep the activity and
+  // complete-pair prerequisites below; old exchanges cannot re-arm a pass.
+  const outsideOperation = completedExchange?.evidenceEvents.some(event =>
+    event.phase === "tool_call" && hasObservedOutsideCandidate(event, input.cwd, settled.evidenceRoot ?? input.cwd)) === true;
   const retainedObservationNeedsReview = input.evidence?.requiresReview === true
     && (settled.evidenceMethod === "snapshot" || (completedExchange?.evidenceEvents.length ?? input.evidence.events.length) > 0);
   const observedToolWork = settled.evidenceMethod !== "snapshot" && (settled.primaryToolChangeGate
     ? (completedExchange?.evidenceEvents ?? input.evidence?.events ?? []).some(isReviewableToolObservation)
     : (completedExchange?.evidenceEvents.length ?? input.evidence?.events.length ?? 0) > 0);
-  const exchangeHasReviewableChanges = exchangeWorkspaceChanges.length > 0 || exchangeSplit.sideEffectChanges.length > 0 || hasExactChanges || retainedObservationNeedsReview || observedToolWork;
+  const exchangeHasReviewableChanges = outsideOperation || exchangeWorkspaceChanges.length > 0 || exchangeSplit.sideEffectChanges.length > 0 || hasExactChanges || retainedObservationNeedsReview || observedToolWork;
   const syncUnreviewedExchangeArtifacts = async (): Promise<void> => {
     if (input.window?.bundleDir) {
       await syncReviewWindowArtifacts({
@@ -864,7 +870,7 @@ async function runReviewSettled(
     }, true);
   }
   const isCorrectionValidation = hasUnresolvedReview(input.window) || correctionAttemptCount > 0;
-  if (settled.evidenceMethod === "snapshot" && changes.length === 0 && !isCorrectionValidation && !hasExactChanges && !capturedPassActivity && input.evidence?.requiresReview !== true) {
+  if (settled.evidenceMethod === "snapshot" && changes.length === 0 && !isCorrectionValidation && !hasExactChanges && !outsideOperation && !capturedPassActivity && input.evidence?.requiresReview !== true) {
     return completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_initial_changes" });
   }
   // #465: an evidence method, its warning, an assistant summary, or known

@@ -198,7 +198,7 @@ review: { activeReviewers: [
     await trigger(resumed.hooks, "input", { cwd: dir, text: "continue the change", source: "user" }, resumed.ctx);
     await trigger(resumed.hooks, "before_agent_start", { cwd: dir }, resumed.ctx);
     await writeFile(join(dir, "index.ts"), "v2\n", "utf8");
-    await trigger(resumed.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo second-evidence" } }, resumed.ctx);
+    await trigger(resumed.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update second-evidence" } }, resumed.ctx);
     await triggerAgentEnd(resumed.hooks, {
       cwd: dir,
       messages: [{ role: "assistant", content: "second assistant summary" }],
@@ -260,7 +260,7 @@ review: { activeReviewers: [
     await trigger(session.hooks, "input", { cwd: dir, text: "implement the change", source: "user" }, session.ctx);
     await trigger(session.hooks, "before_agent_start", { cwd: dir }, session.ctx);
     await writeFile(join(dir, "index.ts"), "v1\n", "utf8");
-    await trigger(session.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo reconcile-evidence" } }, session.ctx);
+    await trigger(session.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update reconcile-evidence" } }, session.ctx);
     await triggerAgentEnd(session.hooks, {
       cwd: dir,
       messages: [{ role: "assistant", content: "first assistant summary" }],
@@ -309,7 +309,7 @@ review: { activeReviewers: [
     await trigger(session.hooks, "input", { cwd: dir, text: "continue the change", source: "user" }, session.ctx);
     await trigger(session.hooks, "before_agent_start", { cwd: dir }, session.ctx);
     await writeFile(join(dir, "index.ts"), "v2\n", "utf8");
-    await trigger(session.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo second-evidence" } }, session.ctx);
+    await trigger(session.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update second-evidence" } }, session.ctx);
     await triggerAgentEnd(session.hooks, {
       cwd: dir,
       messages: [{ role: "assistant", content: "second assistant summary" }],
@@ -368,7 +368,7 @@ review: { activeReviewers: [
     await trigger(session.hooks, "input", { cwd: dir, text: "implement the change", source: "user" }, session.ctx);
     await trigger(session.hooks, "before_agent_start", { cwd: dir }, session.ctx);
     await writeFile(join(dir, "index.ts"), "v1\n", "utf8");
-    await trigger(session.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo zero-usable-evidence" } }, session.ctx);
+    await trigger(session.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update zero-usable-evidence" } }, session.ctx);
     await triggerAgentEnd(session.hooks, {
       cwd: dir,
       messages: [{ role: "assistant", content: "first assistant summary" }],
@@ -421,7 +421,7 @@ review: { activeReviewers: [
     await trigger(session.hooks, "input", { cwd: dir, text: "continue the change", source: "user" }, session.ctx);
     await trigger(session.hooks, "before_agent_start", { cwd: dir }, session.ctx);
     await writeFile(join(dir, "index.ts"), "v2\n", "utf8");
-    await trigger(session.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo second-evidence" } }, session.ctx);
+    await trigger(session.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update second-evidence" } }, session.ctx);
     await triggerAgentEnd(session.hooks, {
       cwd: dir,
       messages: [{ role: "assistant", content: "second assistant summary" }],
@@ -488,7 +488,7 @@ review: { activeReviewers: [
     await trigger(session.hooks, "input", { cwd: dir, text: "implement the change", source: "user" }, session.ctx);
     await trigger(session.hooks, "before_agent_start", { cwd: dir }, session.ctx);
     await writeFile(join(dir, "index.ts"), "v1\n", "utf8");
-    await trigger(session.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo inflight-evidence" } }, session.ctx);
+    await trigger(session.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update inflight-evidence" } }, session.ctx);
 
     // Start the settle without awaiting it; alpha's invocation is in flight
     // and provably cannot finish until the parent writes the release file.
@@ -555,7 +555,7 @@ review: { activeReviewers: [
     await trigger(session.hooks, "input", { cwd: dir, text: "continue the change", source: "user" }, session.ctx);
     await trigger(session.hooks, "before_agent_start", { cwd: dir }, session.ctx);
     await writeFile(join(dir, "index.ts"), "v2\n", "utf8");
-    await trigger(session.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo second-evidence" } }, session.ctx);
+    await trigger(session.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update second-evidence" } }, session.ctx);
     await triggerAgentEnd(session.hooks, {
       cwd: dir,
       messages: [{ role: "assistant", content: "second assistant summary" }],
@@ -635,7 +635,7 @@ review: { activeReviewers: [
     await trigger(first.hooks, "input", { cwd: dir, text: "implement the change", source: "user" }, first.ctx);
     await trigger(first.hooks, "before_agent_start", { cwd: dir }, first.ctx);
     await writeFile(join(dir, "index.ts"), "v1\n", "utf8");
-    await trigger(first.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo legacy-evidence" } }, first.ctx);
+    await trigger(first.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update legacy-evidence" } }, first.ctx);
     await triggerAgentEnd(first.hooks, {
       cwd: dir,
       messages: [{ role: "assistant", content: "first assistant summary" }],
@@ -681,7 +681,7 @@ review: { activeReviewers: [
     await trigger(resumed.hooks, "input", { cwd: dir, text: "continue the change", source: "user" }, resumed.ctx);
     await trigger(resumed.hooks, "before_agent_start", { cwd: dir }, resumed.ctx);
     await writeFile(join(dir, "index.ts"), "v2\n", "utf8");
-    await trigger(resumed.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo second-evidence" } }, resumed.ctx);
+    await trigger(resumed.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update second-evidence" } }, resumed.ctx);
     await triggerAgentEnd(resumed.hooks, {
       cwd: dir,
       messages: [{ role: "assistant", content: "second assistant summary" }],
@@ -1305,7 +1305,7 @@ review: { activeReviewers: [
     await trigger(first.hooks, "input", { cwd: dir, text: "implement the change", source: "user" }, first.ctx);
     await trigger(first.hooks, "before_agent_start", { cwd: dir }, first.ctx);
     await writeFile(join(dir, "index.ts"), "v1\n", "utf8");
-    await trigger(first.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo evidence" } }, first.ctx);
+    await trigger(first.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update evidence" } }, first.ctx);
     await triggerAgentEnd(first.hooks, {
       cwd: dir,
       messages: [{ role: "assistant", content: "first assistant summary" }],
@@ -1343,7 +1343,7 @@ review: { activeReviewers: [
     await trigger(resumed.hooks, "input", { cwd: dir, text: "continue the change", source: "user" }, resumed.ctx);
     await trigger(resumed.hooks, "before_agent_start", { cwd: dir }, resumed.ctx);
     await writeFile(join(dir, "index.ts"), "v2\n", "utf8");
-    await trigger(resumed.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo more" } }, resumed.ctx);
+    await trigger(resumed.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update more" } }, resumed.ctx);
     await triggerAgentEnd(resumed.hooks, {
       cwd: dir,
       messages: [{ role: "assistant", content: "second assistant summary" }],

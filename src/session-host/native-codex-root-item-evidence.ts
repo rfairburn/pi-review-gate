@@ -52,8 +52,8 @@
  * Exact root and turn ids do NOT establish that a shell command came from the
  * agent rather than the operator. The provider's own `source` tag decides:
  *
- * - `source: "agent"` — this agent's own tool work; the payload may be read.
- * - `source: "userShell" | "unifiedExecStartup" | "unifiedExecInteraction"` —
+ * - `source: "agent" | "unifiedExecStartup"` — the agent's own tool work.
+ * - `source: "userShell" | "unifiedExecInteraction"` —
  *   the operator's own shell; the relay never reads it and reports it closed.
  * - present but unreadable or unrecognized — never assumed to be the agent's.
  * - ABSENT or null — recorded as `unspecified`, which is an UNPROVEN origin, not
@@ -127,6 +127,8 @@
  * observer can.
  */
 
+import { EXECUTION_TOOL_NAMES } from "../execution/tool-names";
+import { isReadOnlyInvocation } from "../review-invocation";
 import { projectObservedToolEvidence, type EvidenceEvent } from "../evidence";
 import {
   isSessionSendToolName,
@@ -164,7 +166,7 @@ export const NATIVE_CODEX_ROOT_EVIDENCE_MAX_RETIRED_TURNS = 32;
  * turn; `toolId` is the provider's exact item id, so independently interleaved
  * items pair by identity and never by arrival order. `call` and `result` are
  * the shared projector's bounded projections of one stage each, and either may
- * be absent. `readOnly` is derived only from the provider's own attestation.
+ * be absent. `readOnly` comes from the shared evaluator, never a tool hint.
  * `incomplete` says this item's account is known to be partial — never that
  * nothing happened.
  */
@@ -204,6 +206,8 @@ export interface NativeCodexRootEvidenceGap {
  * needs to distinguish loss from an empty turn implements it.
  */
 export interface NativeCodexRootToolEvidenceSink {
+  /** Only the exact server owned by this launch supplies managed tool identities. */
+  readonly managedServerName?: string;
   noteToolObservation(observation: NativeCodexRootToolEvidenceObservation): void;
   noteEvidenceGap?(gap: NativeCodexRootEvidenceGap): void;
 }
@@ -377,20 +381,11 @@ function scopeKey(threadId: string, turnId: string): string {
   return `${threadId}\u0000${turnId}`;
 }
 
-/**
- * The provider's own read-only attestations, and NOTHING else. This mirrors the
- * host's existing Codex classification
- * ({@link CODEX_READ_ONLY_ITEM_CATEGORIES}): only a `web-search` item mutates
- * nothing. `file-change`, `command`, `mcp-tool`, `dynamic-tool` and anything
- * else are not read-only.
- *
- * In particular an MCP item's `readOnlyHint` is deliberately NOT consulted. That
- * field is provider-controlled payload, the existing classifier treats every MCP
- * call as qualifying activity, and honoring the hint here would let a mutating
- * tool talk its way out of review the moment the coalesced trigger is replaced.
- */
-function isReadOnlyItem(payload: NativeCodexTuiRelayRootItemPayload): boolean {
-  return payload.itemType === "webSearch";
+/** Only provider-owned built-ins have known semantics. Neither an extension
+ * label nor a provider readOnlyHint establishes the effect of a tool. */
+function isExtensionTool(payload: NativeCodexTuiRelayRootItemPayload, serverName?: string): boolean {
+  return payload.itemType === "dynamicToolCall" || (payload.itemType === "mcpToolCall"
+    && (!serverName || payload.server !== serverName || !Object.values(EXECUTION_TOOL_NAMES).includes(payload.tool ?? "")));
 }
 
 /** The projector's tool label for one provider item type. */
@@ -1315,7 +1310,9 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     const projection = this.#projectStage(envelope, payload, privateSpawn);
     if (projection === undefined) return;
 
-    const readOnly = isResult && open !== undefined ? open.readOnly : isReadOnlyItem(payload);
+    const readOnly = isResult && open !== undefined ? open.readOnly
+      : !payload.truncated && !isExtensionTool(payload, this.#sink.managedServerName)
+        && isReadOnlyInvocation(toolNameOf(payload), toolInputOf(payload));
     const wasDisclosed = open?.disclosed === true;
     if (isResult) {
       this.#open.delete(envelope.itemId);
@@ -1380,10 +1377,10 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     // Codex does not classify extension tool effects as read-only. Preserve the
     // projected name and content, but do not grant Pi's name-based exemption to
     // an unrelated tool also named e.g. `read`. This does not assert a mutation.
-    const extensionTool = payload.itemType === "mcpToolCall" || payload.itemType === "dynamicToolCall";
+    const extensionTool = isExtensionTool(payload, this.#sink.managedServerName);
     return {
       event: extensionTool
-        ? { ...event, riskSignals: [...event.riskSignals, "codex_extension_tool_effects_unclassified"] }
+        ? { ...event, candidatePaths: [], riskSignals: [...event.riskSignals, "codex_extension_tool_effects_unclassified"] }
         : event,
       incomplete: projection.incomplete === true,
     };

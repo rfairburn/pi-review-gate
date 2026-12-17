@@ -1,0 +1,672 @@
+/**
+ * #754: Linux hosted Claude review counts and reviewer payload, end to end.
+ *
+ * EVIDENCE SCOPE, stated so fixture and native evidence are never confused:
+ *
+ * - NATIVE (production code, unmodified): `InstanceManager` with the real
+ *   status broker (both the observe-only hook family and the review family),
+ *   the real `createNativeReviewLaneOwner` and `createNativeReviewCoordinator`,
+ *   the real native CLI launcher that stages BOTH Claude plugins, and the real
+ *   staged `hooks.json` handlers run as compiled child processes — the review
+ *   relay (tool observations, `UserPromptSubmit`, `Stop`) and the status relay
+ *   (the independent tool-activity fact). Every count and payload below crossed
+ *   that path; nothing calls `noteToolActivity` or `noteToolObservation`
+ *   directly.
+ * - FIXTURE (test-only stand-ins): the provider UI is a synthetic PTY (no
+ *   Claude binary, no model, no provider session), the provider hook stdin is
+ *   provider-shaped JSON written by this file, and the reviewer is a local
+ *   generic-cli Node script that records the exact stdin it receives (the actual
+ *   reviewer prompt) and always answers `pass`. The lane owner's documented
+ *   `testHooks.createCoordinator` seam wraps the REAL coordinator only to record
+ *   the activity/observation facts the manager forwards; it changes nothing.
+ *
+ * Integration contract asserted here: the manager's independent activity note
+ * carries `toolId` and `turnId` that match the review observation for the same
+ * call (Claude `tool_use_id` / `prompt_id`). Activity with no correlated
+ * observation evidence is never exempted from review.
+ *
+ * Every root lives under the current working directory (the caller's own
+ * checkout or scratch tree), long Unix-socket paths are shortened to relative
+ * spellings exactly as the review-hook suite does, and each test removes only
+ * the root it created after asserting its relay children settled.
+ */
+
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as net from "node:net";
+import * as path from "node:path";
+import test, { afterEach } from "node:test";
+
+import { normalizeConfig } from "../src/config";
+import { __test as brokerTest, createStatusBroker, type NativeReviewStatusBroker } from "../src/session-host/broker";
+import { InstanceManager, type InstanceSpawnDescriptor, type NativeReviewCoordinatorHandle } from "../src/session-host/instances";
+import { createNativeCliLauncher } from "../src/session-host/native-cli-launch";
+import { createNativeReviewCoordinator } from "../src/session-host/native-review-coordinator";
+import { createNativeReviewLaneOwner } from "../src/session-host/native-review-lane-owner";
+import type { NativeReviewToolObservation } from "../src/session-host/native-review-hook-protocol";
+
+// ---------------------------------------------------------------------------
+// Socket-path shortening (same approach as the review-hook suite): roots live
+// under the cwd, so absolute socket paths can exceed the Unix limit.
+// ---------------------------------------------------------------------------
+
+function shortenSocketAddress(address: string): string {
+  const relative = path.relative(process.cwd(), address);
+  if (path.isAbsolute(address) && relative && relative !== ".." && !relative.startsWith(`..${path.sep}`)
+    && Buffer.byteLength(address, "utf8") > 100) return `./${relative}`;
+  return address;
+}
+
+function shortenSocketArgument(value: unknown): unknown {
+  if (typeof value === "string") return shortenSocketAddress(value);
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const options = value as Record<string, unknown>;
+    if (typeof options.path === "string") return { ...options, path: shortenSocketAddress(options.path) };
+  }
+  return value;
+}
+
+const originalServerListen = net.Server.prototype.listen;
+net.Server.prototype.listen = function (this: net.Server, ...args: unknown[]): net.Server {
+  args[0] = shortenSocketArgument(args[0]);
+  return Reflect.apply(originalServerListen, this, args) as net.Server;
+} as typeof net.Server.prototype.listen;
+
+const originalSocketConnect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (this: net.Socket, ...args: unknown[]): net.Socket {
+  if (Array.isArray(args[0]) && args[0].length > 0) args[0][0] = shortenSocketArgument(args[0][0]);
+  else if (typeof args[0] === "string") args[0] = { path: shortenSocketAddress(args[0]) };
+  else args[0] = shortenSocketArgument(args[0]);
+  return Reflect.apply(originalSocketConnect, this, args) as net.Socket;
+} as typeof net.Socket.prototype.connect;
+
+const SOCKET_PATH_PRELOAD = `
+const net = require("node:net");
+const path = require("node:path");
+const original = net.Socket.prototype.connect;
+function shorten(address) {
+  if (typeof address !== "string" || !path.isAbsolute(address) || Buffer.byteLength(address, "utf8") <= 100) return address;
+  const relative = path.relative(process.cwd(), address);
+  if (!relative || relative === ".." || relative.startsWith(".." + path.sep)) return address;
+  return "./" + relative;
+}
+net.Socket.prototype.connect = function (...args) {
+  if (Array.isArray(args[0]) && args[0].length > 0) {
+    const first = args[0][0];
+    if (typeof first === "string") args[0][0] = { path: shorten(first) };
+    else if (first && typeof first === "object" && typeof first.path === "string") args[0][0] = { ...first, path: shorten(first.path) };
+  } else if (typeof args[0] === "string") args[0] = { path: shorten(args[0]) };
+  else if (args[0] && typeof args[0] === "object" && typeof args[0].path === "string") args[0] = { ...args[0], path: shorten(args[0].path) };
+  return original.apply(this, args);
+};
+`;
+
+// ---------------------------------------------------------------------------
+// Owned resources and teardown
+// ---------------------------------------------------------------------------
+
+const ownedRoots = new Set<string>();
+const children = new Set<ReturnType<typeof spawn>>();
+
+afterEach(() => {
+  for (const root of ownedRoots) fs.rmSync(root, { recursive: true, force: true });
+  ownedRoots.clear();
+});
+
+interface ChildOutcome {
+  readonly code: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+function runHandler(entry: { readonly command: string; readonly args: readonly string[] }, env: NodeJS.ProcessEnv, stdin: Buffer): Promise<ChildOutcome> {
+  return new Promise<ChildOutcome>((resolve, reject) => {
+    const child = spawn(entry.command, [...entry.args], {
+      cwd: process.cwd(), env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false,
+    });
+    children.add(child);
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+    child.once("error", reject);
+    child.once("close", (code) => {
+      children.delete(child);
+      resolve({ code, stdout, stderr });
+    });
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(stdin);
+  });
+}
+
+const compiledReviewRelay = path.join(__dirname, "..", "src", "session-host", "native-review-hook-relay.js");
+const SERVER_NAME = `pi_review_gate_${"0123456789abcdef".repeat(2)}`;
+
+type HookHandler = { readonly command: string; readonly args: readonly string[] };
+type HookInput = Record<string, unknown> & { hook_event_name: string };
+interface StopOutput { readonly decision?: string; readonly reason?: string; readonly systemMessage?: string }
+
+/** One activity fact exactly as the manager forwarded it to the real coordinator. */
+type ForwardedActivity = { readonly sessionId: string } & Record<string, unknown>;
+
+interface Row {
+  readonly root: string;
+  readonly workspace: string;
+  /** A directory beside, never inside, the reviewed workspace. */
+  readonly outside: string;
+  readonly activity: ForwardedActivity[];
+  readonly observations: NativeReviewToolObservation[];
+  hook(input: HookInput): Promise<string>;
+  prompt(promptId: string, text: string): Promise<StopOutput>;
+  tool(promptId: string, call: ToolCall, options?: { readonly statusOnly?: boolean }): Promise<void>;
+  stop(promptId: string, text: string, response: boolean): Promise<StopOutput>;
+  /** Exact reviewer stdin bodies, in invocation order. */
+  payloads(): string[];
+  dispose(): Promise<void>;
+}
+
+interface ToolCall {
+  readonly id: string;
+  readonly name: string;
+  readonly input: Record<string, unknown>;
+  readonly response: unknown;
+}
+
+const SESSION = "root-session";
+
+async function openRow(label: string, options: { readonly toolsOnly: boolean }): Promise<Row> {
+  brokerTest.setSocketPathLimitForTests(4096);
+  const root = fs.mkdtempSync(path.join(process.cwd(), `.prg-ce-${label}-`));
+  ownedRoots.add(root);
+  const workspace = path.join(root, "work");
+  const outside = path.join(root, "outside");
+  const agentDir = path.join(root, "agent");
+  const home = path.join(root, "home");
+  const captures = path.join(root, "reviewer-stdin");
+  const packageRoot = path.join(root, "package");
+  const dist = path.join(packageRoot, "dist", "src");
+  for (const dir of [workspace, outside, agentDir, home, captures, path.join(dist, "session-host")]) fs.mkdirSync(dir, { recursive: true });
+  for (const file of ["index.js", "session-host/reporter.js", "session-host/bootstrap-preload.js"]) {
+    fs.writeFileSync(path.join(dist, file), "// Synthetic host entry, never executed.\n");
+  }
+  // Bound checkpoint Git discovery to the disposable workspace, never the checkout.
+  execFileSync("git", ["init", "-q", "--template="], {
+    cwd: workspace,
+    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, SystemRoot: process.env.SystemRoot, GIT_CONFIG_NOSYSTEM: "1" },
+  });
+  fs.writeFileSync(path.join(workspace, "notes.txt"), "before\n");
+  const preload = path.join(root, "socket-path-shim.cjs");
+  fs.writeFileSync(preload, SOCKET_PATH_PRELOAD, { mode: 0o600 });
+
+  // FIXTURE reviewer: records the exact prompt it was given, always passes.
+  const reviewerScript = `
+    const fs = require('node:fs'); const p = require('node:path');
+    let body = ''; process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => { body += chunk; });
+    process.stdin.on('end', () => {
+      const dir = ${JSON.stringify(captures)};
+      const n = fs.readdirSync(dir).length + 1;
+      fs.writeFileSync(p.join(dir, 'call-' + String(n).padStart(3, '0') + '.txt'), body);
+      process.stdout.write(JSON.stringify({ verdict: 'pass', summary: 'fixture pass', findings: [] }));
+    });`;
+  const settingsPath = path.join(agentDir, "fixture.json");
+  const settings = {
+    enabled: true,
+    externalAgents: {
+      claude: { adapter: "claude-cli", command: process.execPath, review: {} },
+      fixture: { adapter: "generic-cli", command: process.execPath, review: { timeoutMs: 20_000, args: ["-e", reviewerScript] } },
+    },
+    review: {
+      primaryClaudeCodeEnabled: true,
+      primaryReviewers: [{ source: "external", id: "fixture" }],
+      evidence: { primaryToolOnly: options.toolsOnly },
+    },
+  };
+  fs.writeFileSync(settingsPath, JSON.stringify(settings));
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: agentDir, SystemRoot: process.env.SystemRoot,
+  };
+
+  const activity: ForwardedActivity[] = [];
+  const observations: NativeReviewToolObservation[] = [];
+  const broker: NativeReviewStatusBroker = await createStatusBroker({ socketRoot: root });
+  let launched: InstanceSpawnDescriptor | undefined;
+  const manager = new InstanceManager({
+    packageRoot, piExecutable: process.execPath, statusRegistrar: broker,
+    env, args: [], nativeHookRegistrar: broker,
+    nativeCliLaunch: createNativeCliLauncher(normalizeConfig(settings)),
+    nativeStatusObserverFactory: () => ({ acceptHook: () => undefined, acceptFailure: () => undefined, dispose: () => undefined }),
+    // Only the exact server name matters: managed payloads are kept for it alone.
+    nativeMcpLane: {
+      registrar: broker, serverName: SERVER_NAME,
+      delegate: { listTools: async () => [], callTool: async () => ({ content: [{ type: "text", text: "unused" }] }) },
+    },
+    nativeReviewLane: createNativeReviewLaneOwner({
+      settings: { env: { ...env, PI_REVIEW_GATE_CONFIG: settingsPath }, agentDir, resolvedHomeDir: home },
+      admittedPiCommand: process.execPath,
+      testHooks: {
+        // The REAL coordinator; the wrapper only records what the manager forwards.
+        createCoordinator: (deps) => {
+          const real = createNativeReviewCoordinator(deps);
+          const recorded: NativeReviewCoordinatorHandle = new Proxy(real, {
+            get(target, property) {
+              if (property === "noteToolActivity") {
+                return (sessionId: string, fact: Parameters<NativeReviewCoordinatorHandle["noteToolActivity"]>[1]) => {
+                  activity.push({ sessionId, ...fact });
+                  target.noteToolActivity(sessionId, fact);
+                };
+              }
+              if (property === "noteToolObservation") {
+                return (observation: NativeReviewToolObservation) => {
+                  observations.push(observation);
+                  target.noteToolObservation(observation);
+                };
+              }
+              const value: unknown = Reflect.get(target, property, target);
+              return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+            },
+          });
+          return recorded;
+        },
+      },
+    }),
+    ptyFactory: (descriptor) => {
+      launched = descriptor;
+      let onExit: ((event: { exitCode: number }) => void) | undefined;
+      return {
+        pid: 820_754, cols: descriptor.cols, rows: descriptor.rows,
+        onExit: (listener) => { onExit = listener; return { dispose() { onExit = undefined; } }; },
+        onData: () => ({ dispose() {} }),
+        on() {}, removeListener() {},
+        write() {}, resize() {}, pause() {}, resume() {}, kill() { onExit?.({ exitCode: 0 }); },
+      };
+    },
+  });
+
+  const plugins: string[] = [];
+  let disposed = false;
+  const dispose = async (): Promise<void> => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      await manager.dispose();
+    } finally {
+      await broker.dispose();
+    }
+    for (const plugin of plugins) assert.equal(fs.existsSync(plugin), false, "manager retirement released each staged plugin");
+    assert.equal(children.size, 0, "every relay child and its stdio settled");
+  };
+
+  try {
+    await manager.create({ workspace, backend: "claude", nativeCliTarget: "external:claude" });
+    assert.ok(launched, "the native row started with the synthetic PTY");
+    const reviewHandlers = new Map<string, HookHandler>();
+    const statusHandlers = new Map<string, HookHandler[]>();
+    // The review family is a staged plugin (`--plugin-dir`); the observe-only
+    // status family is staged as a hook settings file (`--settings`).
+    const stagedHookFiles: string[] = [];
+    launched.args.forEach((arg, index) => {
+      const value = launched!.args[index + 1];
+      if (value === undefined) return;
+      if (arg === "--plugin-dir") {
+        plugins.push(value);
+        stagedHookFiles.push(path.join(value, "hooks", "hooks.json"));
+      } else if (arg === "--settings") {
+        plugins.push(path.dirname(value));
+        stagedHookFiles.push(value);
+      }
+    });
+    for (const file of stagedHookFiles) {
+      if (!fs.existsSync(file)) continue;
+      const { hooks } = JSON.parse(fs.readFileSync(file, "utf8")) as { hooks?: Record<string, { hooks: HookHandler[] }[]> };
+      for (const [event, groups] of Object.entries(hooks ?? {})) {
+        for (const handler of groups.flatMap((group) => group.hooks)) {
+          if (handler.args[0] === compiledReviewRelay) reviewHandlers.set(event, handler);
+          else if (/native-hook-relay\.js$/.test(String(handler.args[0]))) {
+            statusHandlers.set(event, [...(statusHandlers.get(event) ?? []), handler]);
+          }
+        }
+      }
+    }
+    for (const event of ["UserPromptSubmit", "Stop", "PostToolUse", "PostToolUseFailure"]) {
+      assert.ok(reviewHandlers.has(event), `the staged review plugin answers ${event}`);
+    }
+    assert.ok(statusHandlers.has("PostToolUse"), "the staged status hooks report PostToolUse activity");
+    const hookEnv = { ...launched.env, NODE_OPTIONS: `--require=${JSON.stringify(preload)}` };
+
+    const runAll = async (input: HookInput, which: "review" | "status" | "both"): Promise<string> => {
+      const stdin = Buffer.from(JSON.stringify(input));
+      let reviewStdout = "";
+      if (which !== "status") {
+        const handler = reviewHandlers.get(input.hook_event_name)!;
+        const child = await runHandler(handler, hookEnv, stdin);
+        assert.equal(child.code, 0);
+        assert.equal(child.stderr, "");
+        reviewStdout = child.stdout;
+      }
+      if (which !== "review") {
+        for (const handler of statusHandlers.get(input.hook_event_name) ?? []) {
+          const child = await runHandler(handler, hookEnv, stdin);
+          assert.equal(child.code, 0, child.stderr);
+        }
+      }
+      return reviewStdout;
+    };
+    const parse = (stdout: string): StopOutput => stdout.trim() === "" ? {} : JSON.parse(stdout) as StopOutput;
+    const row: Row = {
+      root, workspace, outside, activity, observations,
+      hook: (input) => runAll(input, "both"),
+      async prompt(promptId, text) {
+        return parse(await runAll({ session_id: SESSION, prompt_id: promptId, hook_event_name: "UserPromptSubmit", prompt: text, cwd: workspace }, "both"));
+      },
+      async tool(promptId, call, toolOptions = {}) {
+        // Provider order is not guaranteed between the two plugins; the review
+        // observation is delivered first, then the independent status fact.
+        await runAll({
+          session_id: SESSION, prompt_id: promptId, hook_event_name: "PostToolUse", cwd: workspace,
+          transcript_path: path.join(root, "provider-transcript.jsonl"),
+          tool_use_id: call.id, tool_name: call.name, tool_input: call.input, tool_response: call.response,
+        }, toolOptions.statusOnly === true ? "status" : "both");
+      },
+      async stop(promptId, text, response) {
+        return parse(await runAll({
+          session_id: SESSION, prompt_id: promptId, hook_event_name: "Stop", cwd: workspace,
+          last_assistant_message: text, stop_hook_active: response, background_tasks: [],
+        }, "both"));
+      },
+      payloads() {
+        return fs.readdirSync(captures).sort().map((name) => fs.readFileSync(path.join(captures, name), "utf8"));
+      },
+      dispose,
+    };
+    return row;
+  } catch (error) {
+    await dispose().catch(() => undefined);
+    throw error;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Provider-shaped tool calls
+// ---------------------------------------------------------------------------
+
+function bash(id: string, command: string, stdout: string): ToolCall {
+  return { id, name: "Bash", input: { command, description: "inspect" }, response: { stdout, stderr: "", interrupted: false } };
+}
+
+function edit(id: string, filePath: string, oldString: string, newString: string): ToolCall {
+  return {
+    id, name: "Edit",
+    input: { file_path: filePath, old_string: oldString, new_string: newString },
+    response: { filePath, oldString, newString, structuredPatch: [], userModified: false },
+  };
+}
+
+function write(id: string, filePath: string, content: string): ToolCall {
+  return { id, name: "Write", input: { file_path: filePath, content }, response: { type: "create", filePath, content } };
+}
+
+function read(id: string, filePath: string, content: string): ToolCall {
+  return {
+    id, name: "Read", input: { file_path: filePath },
+    response: { type: "text", file: { filePath, content, numLines: 1, startLine: 1, totalLines: 1 } },
+  };
+}
+
+/** Fifteen clearly read-only root calls: shell inspection, built-in reads, and managed inspection. */
+function readOnlyBatch(row: Row, prefix: string): ToolCall[] {
+  const notes = path.join(row.workspace, "notes.txt");
+  return [
+    bash(`${prefix}_gh_checks`, "gh pr checks 123", "lint\tpass\t1m\ttests\tpass\t4m"),
+    bash(`${prefix}_git_status`, "git status --short", " M notes.txt"),
+    bash(`${prefix}_git_diff`, "git diff", "-before\n+after"),
+    bash(`${prefix}_git_diff_stat`, "git diff --stat", " notes.txt | 2 +-"),
+    bash(`${prefix}_git_log`, "git log --oneline -5", "(no commits yet)"),
+    bash(`${prefix}_rg_head`, "rg -n \"after\" . | head -20", "./notes.txt:1:after"),
+    bash(`${prefix}_cat`, "cat notes.txt", "after"),
+    bash(`${prefix}_ls`, "ls -la", "notes.txt"),
+    bash(`${prefix}_wc`, "wc -l notes.txt", "1 notes.txt"),
+    read(`${prefix}_read`, notes, "after\n"),
+    { id: `${prefix}_grep`, name: "Grep", input: { pattern: "after", path: row.workspace }, response: { mode: "files_with_matches", filenames: [notes], numFiles: 1 } },
+    { id: `${prefix}_glob`, name: "Glob", input: { pattern: "**/*.txt", path: row.workspace }, response: { filenames: [notes], numFiles: 1, truncated: false } },
+    { id: `${prefix}_ls_tool`, name: "LS", input: { path: row.workspace }, response: "- notes.txt" },
+    {
+      id: `${prefix}_inspect`, name: `mcp__${SERVER_NAME}__SubtasksInspect`,
+      input: { executionId: "exec-aa11", taskId: "task-bb22" },
+      response: [{ type: "text", text: "SubtasksInspect: execute group exec-aa11, 0 active task(s).\n- task-bb22 · landed" }],
+    },
+    {
+      id: `${prefix}_inspect_log`, name: `mcp__${SERVER_NAME}__SubtasksInspect`,
+      input: { executionId: "exec-aa11", taskId: "task-bb22", evidence: { find: "landed" } },
+      response: [{ type: "text", text: "SubtasksInspect: execute group exec-aa11, 0 active task(s).\n- task-bb22 · landed" }],
+    },
+  ];
+}
+
+function sessionEvidence(payload: string): string {
+  // Native provenance: the hosted native lane, not the fixture, authored this prompt.
+  assert.match(payload, /hosted native (coding-agent )?session/, "the reviewer prompt came through the native lane");
+  const match = /<session_evidence>\n([\s\S]*?)\n<\/session_evidence>/.exec(payload);
+  assert.ok(match, "the reviewer prompt carries a session evidence section");
+  return match[1]!;
+}
+
+function assertPassed(output: StopOutput, label: string): void {
+  assert.equal(output.decision, "block", `${label}: a review ran and its pass was transmitted (${output.systemMessage ?? "no notice"})`);
+  assert.match(output.systemMessage ?? "", /passed/, label);
+}
+
+function assertNoReview(output: StopOutput, label: string): void {
+  assert.equal(output.decision, undefined, `${label}: no review verdict (${output.systemMessage ?? "no notice"})`);
+}
+
+const MODES = [
+  { name: "workspace", toolsOnly: false },
+  { name: "Tools only", toolsOnly: true },
+] as const;
+
+// ---------------------------------------------------------------------------
+// #754 reproducer: edit -> pass -> 15 read-only calls -> unchanged -> edit
+// ---------------------------------------------------------------------------
+
+for (const mode of MODES) {
+  test(`#754 ${mode.name}: fifteen read-only calls after a pass add zero reviews, and the next edit adds exactly one`, { timeout: 180_000 }, async () => {
+    const row = await openRow(mode.toolsOnly ? "ro-tools" : "ro-ws", { toolsOnly: mode.toolsOnly });
+    try {
+      const notes = path.join(row.workspace, "notes.txt");
+      assert.deepEqual(await row.prompt("prompt_edit-1", "Change notes.txt from before to after."), {});
+      fs.writeFileSync(notes, "after\n");
+      await row.tool("prompt_edit-1", edit("toolu_edit_1", notes, "before", "after"));
+      assertPassed(await row.stop("prompt_edit-1", "Changed notes.txt.", false), "the edit");
+      assert.equal(row.payloads().length, 1, "the edit earned exactly one review");
+      assert.match(sessionEvidence(row.payloads()[0]!), /toolu_edit_1|Edit/);
+
+      // The response turn after the pass: inspection only, nothing changes.
+      for (const call of readOnlyBatch(row, "toolu_ro")) await row.tool("prompt_edit-1", call);
+      const unchanged = await row.stop("prompt_edit-1", "Confirmed: checks pass and nothing else changed.", true);
+      assertNoReview(unchanged, "the unchanged summary after fifteen read-only calls");
+      assert.equal(row.payloads().length, 1, "fifteen read-only calls after a pass earned zero extra reviews");
+
+      // A later real edit is reviewed exactly once.
+      assert.deepEqual(await row.prompt("prompt_edit-2", "Append a second line."), {});
+      fs.writeFileSync(notes, "after\nsecond\n");
+      await row.tool("prompt_edit-2", edit("toolu_edit_2", notes, "after\n", "after\nsecond\n"));
+      assertPassed(await row.stop("prompt_edit-2", "Appended a line.", false), "the second edit");
+      assert.equal(row.payloads().length, 2, "the next edit earned exactly one new review");
+      const second = sessionEvidence(row.payloads()[1]!);
+      assert.match(second, /toolu_edit_2|second/);
+      assertNoReview(await row.stop("prompt_edit-2", "Confirmed.", true), "the confirmation after the second pass");
+      assert.equal(row.payloads().length, 2, "the confirmation adds nothing");
+    } finally {
+      await row.dispose();
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Outside-only direct edit and shell redirect: initial and after a pass
+// ---------------------------------------------------------------------------
+
+const OPERATIONS = [
+  {
+    name: "outside-only direct Write",
+    perform(row: Row, id: string, target: string): ToolCall {
+      fs.writeFileSync(target, `${id}\n`);
+      return write(id, target, `${id}\n`);
+    },
+    tool: "Write",
+    operation: /"file_path":/,
+  },
+  {
+    name: "shell redirect to a disposable file",
+    perform(row: Row, id: string, target: string): ToolCall {
+      const command = `printf '%s\\n' ${id} > '${target.replaceAll("'", "'\\''")}'`;
+      execFileSync("sh", ["-c", command], { cwd: row.workspace });
+      return bash(id, command, "");
+    },
+    tool: "Bash",
+    operation: /printf .* > /,
+  },
+] as const;
+
+/**
+ * The reviewer's own prompt names this exact native call (projected by the
+ * Claude review relay as `claude-cli/<tool> id=<tool_use_id>`), its operation,
+ * and its target/effect path on that same call line.
+ */
+function assertOperationEvidence(payload: string, op: (typeof OPERATIONS)[number], id: string, target: string, label: string): void {
+  const evidence = sessionEvidence(payload);
+  const call = evidence.split("\n").find((line) => line.includes(`tool_call claude-cli/${op.tool} id=${id} `));
+  assert.ok(call, `${label}: the reviewer sees the native ${op.tool} call ${id}`);
+  assert.match(call, op.operation, `${label}: the reviewer sees the operation`);
+  assert.ok(call.includes(target), `${label}: the reviewer sees the target/effect path ${target}`);
+}
+
+for (const mode of MODES) {
+  for (const op of OPERATIONS) {
+    const slug = `${mode.toolsOnly ? "t" : "w"}-${op.name.startsWith("outside") ? "write" : "redir"}`;
+
+    test(`#754 ${mode.name}: an initial ${op.name} is reviewed with its operation and target; reads alone are not`, { timeout: 180_000 }, async () => {
+      const row = await openRow(`${slug}-init`, { toolsOnly: mode.toolsOnly });
+      try {
+        const notes = path.join(row.workspace, "notes.txt");
+        // Reads alone never trigger.
+        assert.deepEqual(await row.prompt("prompt_reads-1", "Look around only."), {});
+        await row.tool("prompt_reads-1", read("toolu_read_only", notes, "before\n"));
+        await row.tool("prompt_reads-1", { id: "toolu_grep_only", name: "Grep", input: { pattern: "before", path: row.workspace },
+          response: { mode: "files_with_matches", filenames: [notes], numFiles: 1 } });
+        assertNoReview(await row.stop("prompt_reads-1", "Only looked.", false), "reads alone");
+        assert.equal(row.payloads().length, 0, "reads alone earned no review");
+
+        // Initial: the only effect is outside the reviewed workspace.
+        const target = path.join(row.outside, "initial-target.log");
+        assert.deepEqual(await row.prompt("prompt_op-1", "Record the status outside the workspace."), {});
+        await row.tool("prompt_op-1", op.perform(row, "toolu_initial_op", target));
+        assertPassed(await row.stop("prompt_op-1", "Done.", false), `initial ${op.name}`);
+        assert.equal(row.payloads().length, 1, `initial ${op.name} earned exactly one review`);
+        assertOperationEvidence(row.payloads()[0]!, op, "toolu_initial_op", target, `initial ${op.name}`);
+
+        // A read-only confirmation after that pass adds nothing.
+        await row.tool("prompt_op-1", read("toolu_read_final", notes, "before\n"));
+        assertNoReview(await row.stop("prompt_op-1", "Confirmed.", true), "a read-only confirmation");
+        assert.equal(row.payloads().length, 1, "reads after the pass earned nothing");
+      } finally {
+        await row.dispose();
+      }
+    });
+
+    test(`#754 ${mode.name}: after a pass, ${op.name} is reviewed with its operation and target`, { timeout: 180_000 }, async () => {
+      const row = await openRow(`${slug}-after`, { toolsOnly: mode.toolsOnly });
+      try {
+        const notes = path.join(row.workspace, "notes.txt");
+        // The pass comes from an ordinary in-workspace edit, so this phase is
+        // measured independently of the initial outside-only case.
+        assert.deepEqual(await row.prompt("prompt_after-1", "Change notes.txt, then record the status."), {});
+        fs.writeFileSync(notes, "after\n");
+        await row.tool("prompt_after-1", edit("toolu_after_edit", notes, "before", "after"));
+        assertPassed(await row.stop("prompt_after-1", "Changed notes.txt.", false), "the in-workspace edit");
+        assert.equal(row.payloads().length, 1, "the edit earned exactly one review");
+
+        // The response turn after that pass: reads, then the outside-only effect.
+        const target = path.join(row.outside, "after-pass-target.log");
+        await row.tool("prompt_after-1", read("toolu_read_after", notes, "after\n"));
+        await row.tool("prompt_after-1", op.perform(row, "toolu_after_pass_op", target));
+        assertPassed(await row.stop("prompt_after-1", "Also recorded the status.", true), `after-pass ${op.name}`);
+        assert.equal(row.payloads().length, 2, `after-pass ${op.name} earned exactly one new review`);
+        assertOperationEvidence(row.payloads()[1]!, op, "toolu_after_pass_op", target, `after-pass ${op.name}`);
+
+        await row.tool("prompt_after-1", read("toolu_read_final", notes, "after\n"));
+        assertNoReview(await row.stop("prompt_after-1", "Confirmed.", true), "a read-only confirmation");
+        assert.equal(row.payloads().length, 2, "reads after the second pass earned nothing");
+      } finally {
+        await row.dispose();
+      }
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Integration contract: correlated activity, and no exemption without evidence
+// ---------------------------------------------------------------------------
+
+test("#754: the manager's independent activity note carries toolId and turnId matching its observation", { timeout: 120_000 }, async () => {
+  const row = await openRow("corr", { toolsOnly: false });
+  try {
+    assert.deepEqual(await row.prompt("prompt_corr-1", "Inspect."), {});
+    const calls = [bash("toolu_corr_bash", "git status --short", ""), read("toolu_corr_read", path.join(row.workspace, "notes.txt"), "before\n")];
+    for (const call of calls) await row.tool("prompt_corr-1", call);
+    assert.deepEqual(row.observations.map(({ toolId, turnId, sessionId }) => ({ toolId, turnId, sessionId })), calls.map((call) => ({
+      toolId: call.id, turnId: "prompt_corr-1", sessionId: SESSION,
+    })), "the review family delivered one observation per call");
+    assert.equal(row.activity.length, calls.length, "the status family delivered one activity fact per call");
+    for (const [index, call] of calls.entries()) {
+      const fact = row.activity[index]!;
+      assert.equal(fact.sessionId, SESSION);
+      assert.equal(fact.toolName, call.name);
+      assert.equal(fact.toolId, call.id, `activity for ${call.name} names its tool_use_id`);
+      assert.equal(fact.turnId, "prompt_corr-1", `activity for ${call.name} names its prompt_id`);
+    }
+  } finally {
+    await row.dispose();
+  }
+});
+
+for (const mode of MODES) {
+  test(`#754 ${mode.name}: activity with no correlated observation evidence is never exempted after a pass`, { timeout: 120_000 }, async () => {
+    const row = await openRow(mode.toolsOnly ? "unc-t" : "unc-w", { toolsOnly: mode.toolsOnly });
+    try {
+      const notes = path.join(row.workspace, "notes.txt");
+      assert.deepEqual(await row.prompt("prompt_unc-1", "Change notes.txt."), {});
+      fs.writeFileSync(notes, "after\n");
+      await row.tool("prompt_unc-1", edit("toolu_unc_edit", notes, "before", "after"));
+      assertPassed(await row.stop("prompt_unc-1", "Changed.", false), "the edit");
+      assert.equal(row.payloads().length, 1);
+
+      // A read-only-looking shell call whose review observation never arrived:
+      // only the independent status activity fact reaches the lane.
+      const before = row.observations.length;
+      await row.tool("prompt_unc-1", bash("toolu_unc_missing", "git status --short", ""), { statusOnly: true });
+      assert.equal(row.observations.length, before, "no observation was delivered for the uncorrelated call");
+      assert.ok(row.activity.some((fact) => fact.toolName === "Bash"), "its activity fact was delivered");
+      const output = await row.stop("prompt_unc-1", "Checked the status.", true);
+      if (!mode.toolsOnly) {
+        assert.equal(output.decision, "block", `missing evidence is not an exemption (${output.systemMessage ?? "no notice"})`);
+        assert.equal(row.payloads().length, 2, "the uncorrelated call earned a review");
+      } else {
+        // Configured Tools only keeps its existing rule: with no retained
+        // reviewable observation the turn is disclosed as not reviewed. What it
+        // must never become is the quiet allow a correlated read-only exemption
+        // gives.
+        const reviewed = output.decision === "block";
+        assert.ok(reviewed || /this turn was not reviewed/.test(output.systemMessage ?? ""),
+          `missing evidence is reviewed or disclosed as unreviewed, never quietly exempted (${output.systemMessage ?? "no notice"})`);
+        assert.equal(row.payloads().length, reviewed ? 2 : 1);
+      }
+    } finally {
+      await row.dispose();
+    }
+  });
+}

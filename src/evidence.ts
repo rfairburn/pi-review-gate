@@ -1,5 +1,6 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { types } from "node:util";
+import { isReadOnlyInvocation, literalShellScript } from "./review-invocation";
 import {
   compareFileSnapshots,
   createPathSnapshot,
@@ -59,6 +60,8 @@ export interface AcceptedReviewerQuestion {
 export interface EvidenceEvent {
   sequence: number;
   exchangeSequence?: number;
+  /** Positive decision from complete invocation arguments, never inferred from result text. */
+  readOnlyInvocation?: true;
   phase: "tool_call" | "tool_result";
   toolName: string;
   adapter?: string;
@@ -148,7 +151,7 @@ const APPLY_PATCH_TOOL = "applypatch";
  * identical side-effect evidence treatment. ShellStart stays listed: it is
  * the extension's own background shell tool name.
  */
-const SHELL_TOOLS = new Set(["bash", "powershell", "shellstart"]);
+const SHELL_TOOLS = new Set(["bash", "powershell", "shellstart", "shell"]);
 
 export function shouldRecordToolCallEvidence(toolName: string): boolean {
   return !TRANSIENT_DISCOVERY_TOOLS.has(normalizedToolName(toolName));
@@ -469,6 +472,7 @@ function redactSessionEvidence<T extends { toolName: string; toolInput?: Record<
  * receives only a later, bounded after observation.
  */
 export function recordObservedToolEventEvidence(input: {
+  extensionTool?: boolean;
   state: EvidenceState;
   cwd: string;
   selectedRoot: string;
@@ -498,6 +502,9 @@ export function recordObservedToolEventEvidence(input: {
   // Parse only transient, bounded raw identities, never display-redacted text
   // or a clipped command/patch whose last token could name a different file.
   const extracted = extractCandidatePaths(input.toolName, boundedInput.input);
+  if (input.extensionTool) extracted.riskSignals.push("extension_tool_effects_unclassified");
+  const readOnly = !input.extensionTool && !boundedInput.identitiesUnavailable && !boundedInput.incomplete
+    && isReadOnlyInvocation(input.toolName, boundedInput.displayInput);
   if (boundedInput.identitiesUnavailable) {
     input.state.toolObservationsTruncated = true;
     input.state.requiresReview = true;
@@ -545,6 +552,7 @@ export function recordObservedToolEventEvidence(input: {
   }
   const candidatePaths = unique(observedPaths.map(({ path }) => truncate(redactSensitiveText(path), MAX_OBSERVED_PATH_LENGTH)));
   const event: EvidenceEvent = {
+    ...(readOnly ? { readOnlyInvocation: true } : {}),
     sequence: eventWindowFull ? input.state.nextSequence : input.state.nextSequence++,
     phase: input.stage === "start" ? "tool_call" : "tool_result",
     toolName: truncate(redactSensitiveText(input.toolName || "unknown"), 200),
@@ -715,6 +723,7 @@ export async function recordToolCallEvidence(input: {
     exchangeSequence: input.exchangeSequence,
     phase: "tool_call",
     toolName: input.toolName || "unknown",
+    ...(isReadOnlyInvocation(input.toolName, input.toolInput) ? { readOnlyInvocation: true } : {}),
     summary: summarizeToolInput(input.toolName, input.toolInput),
     detail: detailedToolInput(input.toolName, input.toolInput),
     candidatePaths: unique(candidatePaths),
@@ -743,6 +752,7 @@ export function recordToolResultEvidence(input: {
     exchangeSequence: input.exchangeSequence,
     phase: "tool_result",
     toolName: input.toolName || "unknown",
+    ...(isReadOnlyInvocation(input.toolName, input.toolInput) ? { readOnlyInvocation: true } : {}),
     summary: summarizeToolResult(input.result, input.isError),
     detail: detailedToolResult(input.result),
     candidatePaths: unique(extracted.paths.map((candidate) => candidate.path)),
@@ -751,7 +761,7 @@ export function recordToolResultEvidence(input: {
   });
 }
 
-/** Format one native observation without recording it or identifying any file.
+/** Format one native observation without recording it or opening any file.
  * Pass plain JSON decoded from a transport with a hard pre-decode size cap
  * (for example BoundedJsonlDecoder), not an unchecked provider envelope or
  * encoded transport. Collectors must reject oversized frames before parsing
@@ -816,6 +826,21 @@ export function projectObservedToolEvidence(input: {
   const toolName = metadata(rawToolName, 200) || "unknown";
   const adapter = metadata(input.adapter, 100);
   const observationId = metadata(input.observationId, 200);
+  // Project only already-selected, bounded identities. These names are
+  // evidence of an operation, not permission to read a native target.
+  const observed = isStart && !budget.incomplete ? extractCandidatePaths(inputToolName ?? "", args) : undefined;
+  // Never recover a spelling from inside a redacted command or an omitted
+  // field. Only expose a target already present in the retained detail.
+  // Decoding literal shell quoting (e.g. PowerShell's doubled apostrophe)
+  // can change a path's spelling. Require the entire command in that case.
+  const literalCommand = args && commandText(args);
+  const commandVisible = !!literalCommand && SHELL_TOOLS.has(inputToolName ?? "")
+    && (includeAllFields ? detail?.includes(JSON.stringify(literalCommand)) : detail === literalCommand);
+  const paths = observed?.paths.map(({ path }) => redactSensitiveText(path)).filter(path =>
+    commandVisible || detail?.includes(includeAllFields ? JSON.stringify(path) : path)) ?? [];
+  if (paths.length > MAX_OBSERVED_PATHS_PER_EVENT || paths.some(path => path.length > MAX_OBSERVED_PATH_LENGTH)) {
+    budget.incomplete = true;
+  }
   const event: Omit<EvidenceEvent, "sequence" | "exchangeSequence"> = {
     phase: isStart ? "tool_call" : "tool_result",
     toolName,
@@ -823,8 +848,8 @@ export function projectObservedToolEvidence(input: {
     ...(observationId !== undefined ? { observationId } : {}),
     summary,
     ...(detail !== undefined ? { detail } : {}),
-    candidatePaths: [],
-    riskSignals: !isStart && input.isError === true ? ["tool_result_error"] : [],
+    candidatePaths: unique(paths.slice(0, MAX_OBSERVED_PATHS_PER_EVENT).map(path => truncate(path, MAX_OBSERVED_PATH_LENGTH))),
+    riskSignals: !isStart && input.isError === true ? ["tool_result_error"] : observed?.riskSignals ?? [],
     ...(!isStart && typeof input.isError === "boolean" ? { isError: input.isError } : {}),
   };
   return { event, incomplete: budget.incomplete };
@@ -982,11 +1007,11 @@ export function extractCandidatePaths(
 
   const normalizedName = normalizedToolName(toolName);
 
-  if (PATH_MUTATION_TOOLS.has(normalizedName)) {
+  if (PATH_MUTATION_TOOLS.has(normalizedName) || normalizedName === "multiedit" || normalizedName === "notebookedit") {
     // Writing directly to /dev/null drops output. Other mutation tools keep
     // the device path as a candidate rather than assuming a discard write.
     const omitSinkTarget = normalizedName === "write";
-    for (const key of ["path", "file_path", "filePath", "target", "dest", "destination"]) {
+    for (const key of normalizedName === "notebookedit" ? ["notebook_path"] : ["path", "file_path", "filePath", "target", "dest", "destination"]) {
       const value = input[key];
       if (typeof value === "string" && value.trim() && !(omitSinkTarget && isNullSinkCandidatePath(value.trim()))) {
         paths.push({ path: value.trim(), source: `${toolName}:${key}` });
@@ -1111,7 +1136,7 @@ async function captureExchangeBaseline(
 function extractShellCandidatePaths(command: string, powershell: boolean): { paths: string[]; riskSignals: string[] } {
   const paths: string[] = [];
   const riskSignals: string[] = [];
-  const tokens = literalShellTokens(command, powershell);
+  const tokens = literalShellTokens(powershell ? command : literalShellScript(command) ?? command, powershell);
 
   // Operators are separate tokens even when attached to a word. Quoted and
   // escaped data never supplies operators or additional executable words.
@@ -1142,6 +1167,15 @@ function extractShellCandidatePaths(command: string, powershell: boolean): { pat
     const tool = token.text;
     const args: ShellLiteralToken[] = [];
     for (let next = index + 1; next < tokens.length && !tokens[next]!.operator; next++) args.push(tokens[next]!);
+    if (powershell && /^(?:Set-Content|Add-Content|Out-File)$/i.test(tool)) {
+      const target = args[0]?.text.startsWith("-")
+        ? (/^-(?:LiteralPath|Path|FilePath)$/i.test(args[0].text) ? args[1] : undefined)
+        : args[0];
+      if (target?.literal && !target.text.startsWith("-")) {
+        paths.push(target.text);
+        riskSignals.push("powershell_write");
+      }
+    }
     if (["sed", "perl"].includes(tool) && args.some((arg) => /^-[a-zA-Z]*i\b/.test(arg.text))) {
       riskSignals.push("in_place_shell_edit");
     }
@@ -1172,8 +1206,7 @@ interface ShellLiteralToken {
 }
 
 /** Local lexical handling for easy literal targets, not shell evaluation. No
- * expansion, dynamic cwd tracking, conditional execution, or shell-wrapper
- * interpretation is attempted. PowerShell keeps its literal path backslashes;
+ * expansion, dynamic cwd tracking or conditional execution is attempted. PowerShell keeps its literal path backslashes;
  * this small token scan is not a general PowerShell parser either. */
 function literalShellTokens(command: string, powershell: boolean): ShellLiteralToken[] {
   const tokens: ShellLiteralToken[] = [];
@@ -1719,7 +1752,7 @@ function boundObservedInput(input: Record<string, unknown> | undefined): {
       bounded[key] = retainIdentity(field.value, MAX_OBSERVED_CONTENT_CHARS);
     }
   }
-  for (const key of ["path", "file_path", "filePath", "target", "dest", "destination"]) {
+  for (const key of ["path", "file_path", "filePath", "target", "dest", "destination", "notebook_path"]) {
     const value = readIdentity(input, key);
     if (typeof value === "string") bounded[key] = retainIdentity(value, MAX_OBSERVED_PATH_LENGTH);
   }

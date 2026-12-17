@@ -2705,6 +2705,22 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   for (const secret of ["private-corp", "payroll", "secret-team"]) {
     assert.equal(cloneEvidence.includes(secret), false, `no clone value (${secret}) reaches the callback`);
   }
+  for (const [command, expected] of [
+    ["Get-Content -LiteralPath '../outside A&B.txt'", true],
+    ["Set-Content -LiteralPath '../outside A&B.txt' -Value changed", false],
+  ] as const) {
+    await post("PostToolUse", { ...CLAUDE_BASH_POST, tool_name: "PowerShell", tool_input: { command } });
+    assert.equal(observations.at(-1)?.call?.detail, command);
+    assert.equal(observations.at(-1)?.readOnly, expected);
+    assert.deepEqual(observations.at(-1)?.call?.candidatePaths, expected ? [] : ["../outside A&B.txt"]);
+  }
+  const { invocationCases } = await import("./invocation-cases");
+  for (const [index, [command, expected]] of invocationCases.entries()) {
+    const id = `toolu_parity_${index}`;
+    await post("PostToolUse", { ...CLAUDE_BASH_POST, tool_use_id: id, tool_input: { command } });
+    assert.equal(observations.at(-1)?.toolId, id);
+    assert.equal(observations.at(-1)?.readOnly, expected, command);
+  }
   assert.equal(children.size, 0, "every relay process and its stdio settled");
   assert.equal(recorded.requests.length, 0);
   assert.equal(observer.events.length, 0);
@@ -3138,7 +3154,7 @@ test("#772: staged Claude hooks reach the manager's own review bundle with exact
         if (point === "settlement") breakCapture();
 
         const toolId = `toolu_${label}`;
-        await hook({ ...failure, ...cut, tool_use_id: toolId, tool_input: { command: `echo CLAUDE-${label}` } });
+        await hook({ ...failure, ...cut, tool_use_id: toolId, tool_input: { command: `fixture-update CLAUDE-${label}` } });
         await activity(cut, toolId);
         const output = await stopOutput(cut, `Finished ${label}.`);
         if (!fallback) {

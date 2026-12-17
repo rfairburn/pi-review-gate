@@ -104,6 +104,8 @@ import {
 import { isRecord } from "../record-guard";
 import { redactSensitiveText } from "../redaction";
 import {
+  isNativeHookShellLaunchTool,
+  NATIVE_HOOK_SHELL_LAUNCH_TOOLS,
   MAX_NATIVE_HOOK_MEMBERS_ID_BYTES,
   MAX_NATIVE_HOOK_BACKGROUND_TASKS,
   NATIVE_HOOK_BACKGROUND_KINDS,
@@ -113,6 +115,7 @@ import {
 } from "./native-hook-protocol";
 import { isNativeMcpLocalPipeAddress, isValidNativeBrokerSocketPath } from "./native-mcp-protocol";
 import { parseClaudeReviewManagedToolName } from "./native-review-managed-evidence";
+import { isReadOnlyInvocation } from "../review-invocation";
 import { isClaudeReadOnlyTool } from "./native-review-tool-classifier";
 import { isNativeCliBackend, type NativeCliBackend } from "./session-backend";
 
@@ -230,7 +233,7 @@ export const CLAUDE_REVIEW_TOOL_HOOK_TIMEOUT_SECONDS = 4;
 export const NATIVE_REVIEW_TOOL_OBSERVATION_ACK = '{"version":1,"type":"native_review_tool_observation_ack"}\n';
 export const CLAUDE_REVIEW_EVIDENCE_ADAPTER = "claude-cli";
 export const CLAUDE_REVIEW_EVIDENCE_TOOLS = Object.freeze([
-  "Bash", "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch",
+  ...NATIVE_HOOK_SHELL_LAUNCH_TOOLS, "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch",
 ] as const);
 export type ClaudeReviewEvidenceTool = (typeof CLAUDE_REVIEW_EVIDENCE_TOOLS)[number];
 
@@ -949,7 +952,7 @@ function parseToolEvidence(
   const omissionMarker = EVIDENCE_TEXT_TRUNCATION_MARKER.trimStart();
   const completeDetail = detail !== undefined && !detail.endsWith(EVIDENCE_TEXT_TRUNCATION_MARKER)
     && detail !== omissionMarker ? detail : undefined;
-  const plainText = value.toolName === "Bash" || (phase === "tool_result" && value.isError === true);
+  const plainText = isNativeHookShellLaunchTool(value.toolName) || (phase === "tool_result" && value.isError === true);
   const omitted = phase === "tool_call" && detail === omissionMarker && summary === omissionMarker;
   // A clipped JSON display cannot be reprojected. The encoder can fall back
   // to the other edge or an identity-only observation marked incomplete.
@@ -1014,7 +1017,13 @@ function parseToolObservation(value: Record<string, unknown>, token: string, red
   if ((value.call !== undefined && !call) || (value.result !== undefined && !result)
     || (call && result && call.toolName !== result.toolName) || ((!call || !result) && incomplete !== true)) return undefined;
   const toolName = (call ?? result)?.toolName;
-  if (toolName !== undefined && readOnly !== isClaudeReadOnlyTool(toolName)) return undefined;
+  // A positive command decision must survive the bounded wire projection.
+  // Never let a clipped, redacted or result-only preview establish a read.
+  if (toolName && isNativeHookShellLaunchTool(toolName)) {
+    if (readOnly && (!call?.detail || call.candidatePaths.length || call.riskSignals.length
+      || call.detail.endsWith(EVIDENCE_TEXT_TRUNCATION_MARKER)
+      || !isReadOnlyInvocation(toolName, { command: call.detail }))) return undefined;
+  } else if (toolName !== undefined && readOnly !== isClaudeReadOnlyTool(toolName)) return undefined;
   return {
     sessionId, turnId, toolId, readOnly,
     ...(call === undefined ? {} : { call }),

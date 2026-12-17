@@ -8,7 +8,7 @@ import {
   NATIVE_CODEX_ACQUISITION_SUPPORT,
 } from "./native-codex-acquisition";
 import type { NativeHookEvent, NativeHookFailure } from "./native-hook-protocol";
-import { createOwnedNativeCodexStatusObserver } from "./native-codex-owned-status";
+import { createOwnedNativeCodexStatusObserver, type NativeCodexRootToolIdentity } from "./native-codex-owned-status";
 import type { NativeStatusObserverContext, NativeStatusObserverFactory } from "./instances";
 import type { NativeStatusObservation } from "./native-status";
 
@@ -42,7 +42,7 @@ function identityOptions(context: NativeObserverFactoryContext): {
   readonly resumeConversationId?: string;
   readonly onConversationIdentity?: (conversationId: string | null) => boolean;
   readonly onConversationTitle?: (conversationId: string, title: string | null) => boolean;
-  readonly onRootToolStarted?: (threadId: string, category: string) => void;
+  readonly onRootToolStarted?: (threadId: string, category: string, identity?: NativeCodexRootToolIdentity) => void;
   readonly onNameScopeChanged?: () => void;
 } {
   return {

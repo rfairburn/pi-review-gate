@@ -8,6 +8,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { redactSensitiveText } from "./redaction";
 import type { EvidenceEvent } from "./evidence";
 import type { ReviewBaseline } from "./state";
+import { isReadOnlyInvocation } from "./review-invocation";
 
 /** Per-invocation policy. Worker callers must pass their captured scope explicitly. */
 export interface ReviewEvidencePolicy {
@@ -104,12 +105,11 @@ export function evidenceMethodNotice(method: ReviewEvidenceMethod): string {
     : `WARNING: Review evidence method: ${TOOLS_ONLY_LABEL}${method === "tool-only-fallback" ? " (snapshot-failure fallback)" : ""}. ${method === "tool-only-fallback" ? "Snapshot evidence was unavailable for this assessment; CURRENT tool evidence was preserved, not reset. " : ""}Available observed tool evidence and supplied claims/context are assessed with their disclosed limits; missing observations are not proof of no effects. This is NOT certification of an exact workspace snapshot. Unobserved external edits are outside this review.`;
 }
 
-const KNOWN_READ_ONLY_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "gitread", "websearch", "webfetch", "browserscreenshot"]);
 /** Primary tool-method change evidence (#465). Known read-only observations
  * (including their errors) alone are not reviewable work; every other tool,
  * any named candidate path, and any mutation/risk signal stays conservative. */
-export function isReviewableToolObservation(event: Pick<EvidenceEvent, "toolName" | "candidatePaths" | "riskSignals">): boolean {
-  return !KNOWN_READ_ONLY_TOOLS.has(event.toolName.trim().toLowerCase())
+export function isReviewableToolObservation(event: Pick<EvidenceEvent, "toolName" | "candidatePaths" | "riskSignals" | "readOnlyInvocation">): boolean {
+  return !(event.readOnlyInvocation === true || isReadOnlyInvocation(event.toolName))
     || event.candidatePaths.length > 0
     || event.riskSignals.some((signal) => signal !== "tool_result_error");
 }

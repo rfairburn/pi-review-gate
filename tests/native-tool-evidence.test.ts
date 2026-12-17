@@ -14,6 +14,20 @@ const marker = EVIDENCE_TEXT_TRUNCATION_MARKER;
 const omitted = marker.trimStart();
 const snapshotOptions = { maxFileBytes: 1024, maxSnapshotBytes: 1024 };
 
+test("PowerShell outside writes retain decoded literal paths, reads do not", () => {
+  const path = String.raw`C:\Temp\O'Brien & team.txt`;
+  const quoted = `'${path.replaceAll("'", "''")}'`;
+  for (const [command, write] of [
+    [`Set-Content -LiteralPath ${quoted} -Value update`, true],
+    [`Get-Item LICENSE | Out-File -FilePath ${quoted}`, true],
+    [`Get-Content ${quoted}`, false],
+  ] as const) {
+    const { event } = projectObservedToolEvidence({ ...base, stage: "start", toolName: "PowerShell", toolInput: { command } });
+    assert.deepEqual(event.candidatePaths, write ? [path] : []);
+    assert.equal(event.riskSignals.includes("powershell_write"), write);
+  }
+});
+
 async function piCall(toolName: string, toolInput?: Record<string, unknown>) {
   const state = createEvidenceState();
   // These fixtures name no path candidates; exercising the actual producer
@@ -34,6 +48,18 @@ function piResult(result: unknown, isError?: boolean) {
 function display(event: { summary: string; detail?: string }) {
   return { summary: event.summary, detail: event.detail };
 }
+
+test("Pi invocation evidence agrees with hosted commands on calls and results", async () => {
+  const { invocationCases } = await import("./invocation-cases");
+  const { isReviewableToolObservation } = await import("../src/review-evidence");
+  for (const [command, expected] of invocationCases) {
+    const state = createEvidenceState();
+    const call = { state, toolName: "bash", toolInput: { command } };
+    await recordToolCallEvidence({ ...call, cwd: process.cwd(), snapshotOptions });
+    recordToolResultEvidence({ ...call, result: "ok" });
+    assert.deepEqual(state.events.map(isReviewableToolObservation), [!expected, !expected], command);
+  }
+});
 
 test("bounded native arguments use Pi's actual command, structured and browser display", async () => {
   const cases = [
@@ -57,10 +83,22 @@ test("bounded native arguments use Pi's actual command, structured and browser d
   const edit = projectObservedToolEvidence({ ...base, stage: "start", toolName: "edit",
     toolInput: { path: "/outside/example.txt", edits: [{ oldText: "old", newText: "new" }] },
   });
-  assert.deepEqual(edit.event.candidatePaths, []);
+  assert.deepEqual(edit.event.candidatePaths, ["/outside/example.txt"]);
   assert.deepEqual(edit.event.riskSignals, []);
   assert.ok(!Object.hasOwn(edit.event, "sequence") && !Object.hasOwn(edit.event, "exchangeSequence"));
   assert.match(edit.event.detail!, /\/outside\/example.txt/);
+});
+
+test("outside PowerShell writes and direct native edits retain only bounded target evidence", () => {
+  for (const [toolName, toolInput] of [
+    ["powershell", { command: "Set-Content -LiteralPath '../outside.txt' -Value changed" }],
+    ["powershell", { command: "'changed' | Out-File -FilePath ../outside.txt" }],
+    ["MultiEdit", { file_path: "../outside.txt" }],
+    ["NotebookEdit", { notebook_path: "../outside.txt" }],
+  ] as const) {
+    const { event } = projectObservedToolEvidence({ ...base, stage: "start", toolName, toolInput });
+    assert.deepEqual(event.candidatePaths, ["../outside.txt"]);
+  }
 });
 
 test("bounded native results use Pi's actual result, text-block and error display", () => {

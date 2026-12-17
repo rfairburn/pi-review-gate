@@ -20,12 +20,9 @@ test("the Claude read-only set is exactly the names this host positively classif
     "Glob",
     "Grep",
     "LS",
-    "ListMcpResourcesTool",
     "NotebookRead",
     "Read",
-    "ReadMcpResourceTool",
     "TodoRead",
-    "TodoWrite",
     "WebFetch",
     "WebSearch",
   ].sort());
@@ -34,7 +31,7 @@ test("the Claude read-only set is exactly the names this host positively classif
 test("every mutating, delegating, or MCP Claude tool is NOT read-only", () => {
   for (const toolName of [
     "Edit", "MultiEdit", "Write", "NotebookEdit", "Bash", "BashOutput", "KillBash",
-    "Task", "Agent", "ExitPlanMode", "KillShell", "Skill",
+    "Task", "Agent", "TodoWrite", "ReadMcpResourceTool", "ListMcpResourcesTool", "ExitPlanMode", "KillShell", "Skill",
     "mcp__pi__review_code", "mcp__anything__read", "mcp__server__list",
   ]) {
     assert.equal(isClaudeReadOnlyTool(toolName), false, `${toolName} is never read-only`);

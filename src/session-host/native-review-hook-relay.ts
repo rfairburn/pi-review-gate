@@ -126,6 +126,8 @@ import {
   projectClaudeManagedToolInput,
   projectClaudeManagedToolResult,
 } from "./native-review-managed-evidence";
+import { isNativeHookShellLaunchTool } from "./native-hook-protocol";
+import { isReadOnlyInvocation } from "../review-invocation";
 import { isClaudeReadOnlyTool } from "./native-review-tool-classifier";
 
 /** Upper bound for the provider's stdin document read, in milliseconds. */
@@ -683,8 +685,10 @@ const searchFields = { pattern: fieldText, path: fieldText };
 const matches = { filenames: fieldList(fieldText), numFiles: fieldNumber, truncated: fieldBoolean };
 
 /** Explicit SDK tool fields, not recursive copying (including for unfamiliar tools or fields). */
+const shellInput = { command: fieldText, timeout: fieldNumber, run_in_background: fieldBoolean };
 const toolFields: Record<ClaudeReviewEvidenceTool, { input: ToolFields; output?: ToolFields }> = {
-  Bash: { input: { command: fieldText, timeout: fieldNumber, run_in_background: fieldBoolean } },
+  Bash: { input: shellInput },
+  PowerShell: { input: shellInput },
   Read: { input: { file_path: fieldText, offset: fieldNumber, limit: fieldNumber, pages: fieldText } },
   Write: {
     input: { file_path: fieldText, content: fieldText },
@@ -795,9 +799,10 @@ function projectClaudeToolObservation(
   const fields = toolFields[toolName];
 
   const toolInput = selectFields(fields.input, value.tool_input, lost);
-  if (toolName === "Bash" && typeof toolInput?.command !== "string") lost();
+  const shell = isNativeHookShellLaunchTool(toolName);
+  if (shell && typeof toolInput?.command !== "string") lost();
   let result: unknown;
-  if (toolName === "Bash") result = selectBashResult(response, value.error, isError, lost);
+  if (shell) result = selectBashResult(response, value.error, isError, lost);
   else if (isError) result = fieldText(value.error, lost);
   else if (toolName === "Read") {
     if (isRecord(response) && response.type === "text") {
@@ -819,7 +824,9 @@ function projectClaudeToolObservation(
   const call = toolInput === undefined ? undefined : projectObservedToolEvidence({ ...common, stage: "start", toolInput });
   const end = result === undefined && !isError ? undefined : projectObservedToolEvidence({ ...common, stage: "end", result, isError });
   return {
-    sessionId, turnId, toolId, readOnly,
+    sessionId, turnId, toolId,
+    readOnly: readOnly || (shell && call !== undefined && !call.incomplete
+      && call.event.detail === toolInput?.command && isReadOnlyInvocation(toolName, toolInput)),
     ...edges(call?.event, end?.event),
     ...(!call || !end || incomplete || call.incomplete || end.incomplete ? { incomplete: true } : {}),
   };
@@ -883,6 +890,8 @@ async function runClaudeToolObservation(
     const observation = projectClaudeToolObservation(parsed, event);
     if (!observation) return dropped;
     const { call, result, ...identity } = observation;
+    // A result-only fallback no longer carries the invocation proof.
+    const outcomeOnly = { ...identity, readOnly: isClaudeReadOnlyTool((call ?? result)?.toolName ?? "") };
     // #961: the projection always names a result edge, so the tool name and
     // its genuine outcome (including an MCP envelope's error bit) are known; a
     // fallback never turns a failure into a success.
@@ -894,9 +903,9 @@ async function runClaudeToolObservation(
       // field, keep a usable edge if possible, name the outcome by identity,
       // never synthesize a start, and never imply completeness.
       ?? (call && encodeNativeReviewToolObservation(bootstrap, { ...identity, call, result: identityResult, incomplete: true }))
-      ?? (result && encodeNativeReviewToolObservation(bootstrap, { ...identity, result, incomplete: true }))
-      ?? encodeNativeReviewToolObservation(bootstrap, { ...identity, result: identityResult, incomplete: true })
-      ?? encodeNativeReviewToolObservation(bootstrap, { ...identity, incomplete: true });
+      ?? (result && encodeNativeReviewToolObservation(bootstrap, { ...outcomeOnly, result, incomplete: true }))
+      ?? encodeNativeReviewToolObservation(bootstrap, { ...outcomeOnly, result: identityResult, incomplete: true })
+      ?? encodeNativeReviewToolObservation(bootstrap, { ...outcomeOnly, incomplete: true });
     if (!line || !await exchangeObservation(line, bootstrap.socketPath, options, isParentAlive)) return dropped;
     return { status: "observation-acknowledged" };
   } catch {

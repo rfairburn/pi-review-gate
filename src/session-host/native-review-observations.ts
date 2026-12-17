@@ -43,8 +43,12 @@ function boundedList(value: unknown, count: number, length: number): value is st
   return Array.isArray(value) && value.length <= count && value.every((item) => isBoundedEvidenceText(item, length));
 }
 
-/** Take ownership of the canonical display fields only. No filesystem or raw input handling. */
-function copyFragment(event: Fragment, phase: Fragment["phase"]): Fragment | undefined {
+/**
+ * Take ownership of the canonical display fields only. No filesystem or raw input handling.
+ * `readOnlyInvocation` is derived here from the observation's own normalized
+ * decision and never read from the edge: it is display provenance, not a proof.
+ */
+function copyFragment(event: Fragment, phase: Fragment["phase"], readOnly: boolean): Fragment | undefined {
   if (!event || event.phase !== phase) return undefined;
   const errorPrefix = "error: ";
   // Pi bounds the summary before prepending the result error prefix.
@@ -65,6 +69,8 @@ function copyFragment(event: Fragment, phase: Fragment["phase"]): Fragment | und
     ...(event.detail === undefined ? {} : { detail: event.detail }),
     ...(event.isError === undefined ? {} : { isError: event.isError }),
     candidatePaths: [...event.candidatePaths], riskSignals: [...event.riskSignals],
+    // Spread, so this compiles before and after the shared event type names it.
+    ...(readOnly ? { readOnlyInvocation: true as const } : {}),
   };
 }
 
@@ -76,6 +82,13 @@ interface SeenTool {
   phases: number;
   disqualified?: true;
   reviewable?: true;
+  /** The normalized observation decision for this exact identity; both must agree. */
+  readOnlyObserved?: true;
+  mutableObserved?: true;
+  /** Any incomplete, invalid, dropped, or unpaired edge: never a read-only proof. */
+  unproven?: true;
+  /** The admitted edges' one tool name; edges that disagree make the identity unproven. */
+  toolName?: string;
 }
 
 interface Interval {
@@ -120,6 +133,13 @@ interface Cut {
   readonly exactGap: boolean;
   readonly scopedGap: boolean;
   readonly reviewablePair: boolean;
+  /**
+   * Exact tool IDs this matched Stop proved read-only, each from its own
+   * complete, scoped, same-exchange call and result edges, frozen at receipt,
+   * mapped to the admitted edges' tool name. Absent when the interval carried a
+   * capture gap, so activity stays conservative.
+   */
+  readonly readOnlyProofs?: ReadonlyMap<string, string>;
   /** ID-only replay protection and payload-free loss while a known prompt is arming. */
   readonly opening?: {
     readonly tools: Map<string, SeenTool>;
@@ -128,6 +148,27 @@ interface Cut {
     exactGap: boolean;
     ambiguousGap: boolean;
   };
+}
+
+/**
+ * The read-only proofs one matched interval can lend its Stop. Each is positive
+ * and per identity: an ID of the interval's own exchange whose call and result
+ * were both admitted, with no incomplete, invalid, dropped, or unpaired edge,
+ * and whose every observation carried the normalized read-only decision.
+ * Another identity's incomplete result or overflow never invalidates it; an
+ * identity without its own proof simply is not in the set. Only an exact,
+ * scoped, or late capture gap — loss whose identity is unknown — withholds all.
+ */
+function readOnlyProofsOf(interval: Interval): { readOnlyProofs?: ReadonlyMap<string, string> } {
+  if (interval.exactGap || interval.scopedGap || interval.lateGap) return {};
+  const proofs = new Map<string, string>();
+  for (const [toolId, tool] of interval.tools) {
+    if (tool.exchangeSequence === interval.exchange.sequence && tool.phases === (CALL | RESULT)
+      && tool.readOnlyObserved && !tool.mutableObserved && !tool.reviewable && !tool.unproven && tool.toolName !== undefined) {
+      proofs.set(toolId, tool.toolName);
+    }
+  }
+  return proofs.size > 0 ? { readOnlyProofs: proofs } : {};
 }
 
 /** One conversation's observation admission, never a router or an eligibility source. */
@@ -189,6 +230,7 @@ export class NativeReviewObservations {
       reviewablePair: matches && [...interval.tools.values()].some((tool) =>
         tool.exchangeSequence === interval.exchange.sequence && tool.phases === (CALL | RESULT)
         && tool.reviewable && !tool.disqualified),
+      ...(matches ? readOnlyProofsOf(interval) : {}),
       ...(event === "UserPromptSubmit" && turnId !== undefined
         ? { opening: { tools: new Map<string, SeenTool>(), pending: true, exactGap: false, ambiguousGap: false } } : {}),
     };
@@ -272,6 +314,16 @@ export class NativeReviewObservations {
     return interval?.window === window && interval.state === "sealed"
       && (window.activeExchange !== undefined ? window.activeExchange === interval.exchange
         : window.exchanges.at(-1)?.sequence === interval.exchange.sequence);
+  }
+
+  /**
+   * The frozen read-only proofs of this exact matched Stop, keyed by its turn.
+   * Undefined for any unmatched, revoked, or lossy boundary. A proof can only
+   * withhold status activity from qualifying; it never creates activity.
+   */
+  readOnlyProof(cut: Cut, window: ReviewWindow): { readonly turnId: string; readonly tools: ReadonlyMap<string, string> } | undefined {
+    if (cut.turnId === undefined || cut.readOnlyProofs === undefined || !this.matchesStop(cut, window)) return undefined;
+    return { turnId: cut.turnId, tools: cut.readOnlyProofs };
   }
 
   hasReviewablePair(cut: Cut, window: ReviewWindow): boolean {
@@ -494,25 +546,30 @@ export class NativeReviewObservations {
     // Within a same-turn response, an unpaired result may be the tail of the
     // prior exchange. Even a later call with that ID may just be out of order.
     if (interval.response && seen === undefined && observation.call === undefined) {
-      interval.tools.set(observation.toolId, { phases: 0 });
+      interval.tools.set(observation.toolId, { phases: 0, unproven: true });
       interval.incomplete = true;
       return;
     }
     const tool = seen ?? { exchangeSequence: interval.exchange.sequence, phases: 0 };
     interval.tools.set(observation.toolId, tool);
     if (observation.incomplete || observation.readOnly) tool.disqualified = true;
+    if (observation.readOnly === true) tool.readOnlyObserved = true;
+    else tool.mutableObserved = true;
+    if (observation.incomplete) tool.unproven = true;
     if (observation.incomplete || (observation.call === undefined && observation.result === undefined)) interval.incomplete = true;
     const pending = this.intakeFor(window, interval.exchange);
     const append = (fragment: Fragment | undefined, phase: Fragment["phase"], bit: number): void => {
       if (fragment === undefined || (tool.phases & bit)) return;
-      const copy = copyFragment(fragment, phase);
+      const copy = copyFragment(fragment, phase, observation.readOnly === true);
       if (copy === undefined) {
         tool.disqualified = true;
+        tool.unproven = true;
         interval.incomplete = true;
         return;
       }
       // Do not admit a result in a response if its purported start was invalid.
       if (interval.response && bit === RESULT && !(tool.phases & CALL)) {
+        tool.unproven = true;
         interval.incomplete = true;
         return;
       }
@@ -522,10 +579,13 @@ export class NativeReviewObservations {
       const pendingCount = pending?.staged.length ?? 0;
       if (window.evidence.events.length + pendingCount + interval.staged.length >= MAX_OBSERVED_TOOL_EVENTS
         && (isUncapturedToolEvidence(copy) || (!this.evictUncapturedEdge(interval) && !this.makePayloadRoom(interval)))) {
+        tool.unproven = true;
         interval.overflow = true;
         return;
       }
       tool.phases |= bit;
+      if (tool.toolName === undefined) tool.toolName = copy.toolName;
+      else if (tool.toolName !== copy.toolName) tool.unproven = true;
       if (isReviewableToolObservation(copy)) tool.reviewable = true;
       interval.staged.push(copy);
     };

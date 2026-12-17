@@ -206,6 +206,7 @@ function harness(
   options: {
     readonly project?: NativeCodexProjectToolEvidence;
     readonly throwingSink?: boolean;
+    readonly managedServerName?: string;
     /** True: the sink records the callback BEFORE throwing, to prove delivery. */
     readonly recordSinkCall?: boolean;
     /** False: an existing sink that cannot receive gap notes at all. */
@@ -222,6 +223,7 @@ function harness(
   const capture = createNativeCodexRootItemEvidenceCapture({
     facts: () => facts(),
     sink: {
+      managedServerName: options.managedServerName,
       noteToolObservation: (observation) => {
         // Record FIRST, then fail: that is what lets a test prove the callback
         // genuinely happened, with which turn, rather than merely that a throw
@@ -781,6 +783,30 @@ test("a truncated read reaches the consumer as incomplete", () => {
 });
 
 /* ================================================ 3. read-only and status */
+
+test("Codex root items use the same command decisions as Pi and Claude on both edges", async () => {
+  const { invocationCases } = await import("./invocation-cases");
+  const h = harness();
+  for (const [index, [command, expected]] of invocationCases.entries()) {
+    const itemId = `parity-${index}`;
+    for (const phase of ["started", "completed"] as const) {
+      h.edge(itemNotice({ phase, itemId, command }));
+      assert.equal(h.observations.at(-1)?.toolId, itemId);
+      assert.equal(h.observations.at(-1)?.readOnly, expected, command);
+    }
+  }
+});
+
+test("only an owned Codex MCP invocation can identify a managed inspection", () => {
+  const h = harness(snapshot(BOUND), { managedServerName: "owned" });
+  for (const [server, tool, expected] of [
+    ["owned", "SubtasksInspect", true], ["foreign", "SubtasksInspect", false],
+    ["owned", "SubtasksSteer", false], ["owned", "read", false],
+  ] as const) {
+    h.edge(itemNotice({ itemType: "mcpToolCall", itemId: server + tool, server, tool, arguments: { taskId: "task-1" } }));
+    assert.equal(h.observations.at(-1)?.readOnly, expected);
+  }
+});
 
 test("readOnly follows the host's existing Codex classification, never a provider hint", () => {
   const h = harness();

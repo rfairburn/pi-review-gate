@@ -7509,8 +7509,8 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       "only the correlated response's turn gets the pre-response shape loss");
     assert.equal(received.length, 0, "a malformed item emits no observation");
     const foreign = await bind("foreign");
-    foreign.command("foreign-item", "echo FOREIGN-SCOPE-MARKER");
-    foreign.command("foreign-item", "echo DUPLICATE-REPLAY-MARKER");
+    foreign.command("foreign-item", "fixture-update FOREIGN-SCOPE-MARKER");
+    foreign.command("foreign-item", "fixture-update DUPLICATE-REPLAY-MARKER");
     foreign.command("operator-item", "echo OPERATOR-SHELL-MARKER", { source: "userShell" });
     await flush();
     assert.deepEqual(received, [[foreign.id, foreign.threadId, "foreign-item"], [foreign.id, foreign.threadId, "foreign-item"]]);
@@ -7529,7 +7529,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
     assert.deepEqual(gaps.splice(0), [[foreign.id, foreign.threadId, foreign.turnId], [foreign.id, foreign.threadId, foreign.turnId]],
       "unreadable sources and malformed items can mark only their own verified scope; no turn is guessed");
 
-    const commandText = "echo TARGET-INPUT password=fixture-input-secret";
+    const commandText = "fixture-update TARGET-INPUT password=fixture-input-secret";
     target.command("target-item", commandText, { omitResultSource: true });
     target.command("target-item", commandText, { omitResultSource: true, start: false });
     await flush();
@@ -7538,13 +7538,13 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
     ], "the replayed source-less completion cannot deliver a second result");
     assert.deepEqual(gaps, [], "the exact source-less replay cannot manufacture coverage loss");
     throwObservation = true;
-    target.command("throwing-handle", "echo OMITTED-BY-HANDLE");
+    target.command("throwing-handle", "fixture-update OMITTED-BY-HANDLE");
     await flush();
     throwObservation = false;
     const targetGap = [target.id, target.threadId, target.turnId];
     assert.equal(received.filter(([, , id]) => id === "throwing-handle").length, 2, "both phases attempted delivery");
     assert.deepEqual(gaps.splice(0), [targetGap, targetGap], "each failed phase delivers only its scope to the working gap handler");
-    target.command("after-throw", "echo RECOVERED-DELIVERY");
+    target.command("after-throw", "fixture-update RECOVERED-DELIVERY");
     target.command("no-start", "echo UNMATCHED-COMPLETION-MARKER", { start: false });
     await flush();
     assert.deepEqual(gaps.splice(0), [targetGap], "only the attributable loss crosses, with no reason or count");
@@ -7591,7 +7591,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
           await breakWorkspaceCapture(row.workspace);
         } else assert.doesNotMatch(armedRefs, /^refs\/pi-review-gate\/checkpoints\//m, "configured Tools only takes no snapshot");
 
-        row.command("new-tool", `echo CODEX-${label}`);
+        row.command("new-tool", `fixture-update CODEX-${label}`);
         if (point === "configured") {
           await flush();
           assert.deepEqual(await row.steer("also add a steering regression test"), {});
@@ -7644,7 +7644,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
         await undo?.();
         undo = undefined;
         await writeFile(modeFile, "pass");
-        row.command("correction-tool", `echo CORRECTED-${label}`);
+        row.command("correction-tool", `fixture-update CORRECTED-${label}`);
         const corrected = await row.stopOutput(true);
         assert.equal(corrected.decision, "block", JSON.stringify(corrected));
         const second = await observationBundle({ action: "block", reason: String(corrected.reason) }, "0002");
@@ -7665,7 +7665,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       }, "unconfirmed-hook-turn");
       assert.match(String(row.armed.systemMessage ?? ""), /baseline capture failed \(untracked_too_large\)/);
       assert.doesNotMatch(String(row.armed.systemMessage ?? ""), /rest of this session/);
-      row.command("actual-root-tool", "echo ACTUAL-BOUND-TURN");
+      row.command("actual-root-tool", "fixture-update ACTUAL-BOUND-TURN");
       const stopped = await row.stopOutput();
       assert.equal(stopped.decision, undefined);
       assert.match(String(stopped.systemMessage ?? ""), /without an exact native capture scope.*not reviewed/);
@@ -7686,7 +7686,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       const row = await bind("terminal-before-stop", async (workspace) => {
         undoTerminal = await breakCapture({ workspace });
       });
-      row.command("before-terminal", "echo MUST-NOT-REVIEW-TERMINAL");
+      row.command("before-terminal", "fixture-update MUST-NOT-REVIEW-TERMINAL");
       await row.terminal();
       assert.deepEqual(await row.steer("replayed terminal prompt"), {});
       const out = await row.stopOutput();
@@ -7703,7 +7703,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
     for (const identified of [true, false]) {
       const row = await bind(identified ? "terminal-historical-snapshot" : "terminal-historical-idless-snapshot");
       await writeFile(modeFile, "pass");
-      row.command("historical", "echo HISTORICAL-OBSERVATION-MUST-NOT-APPEAR");
+      row.command("historical", "fixture-update HISTORICAL-OBSERVATION-MUST-NOT-APPEAR");
       await row.terminal();
       const ready = await row.lease.readiness;
       assert.deepEqual(ready.tuiRootCallbackFacts?.callbackFacts()?.activity, { state: "idle", lastTurnId: row.turnId });
@@ -7729,7 +7729,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       const next = "successor-after-terminal-prompt";
       assert.deepEqual(await row.startNext(next, "CURRENT-SUCCESSOR-PROMPT"), {});
       await waitFor(() => ready.tuiRootCallbackFacts?.reviewTurnSignal?.(row.threadId, next)?.aborted === false);
-      row.command("successor-tool", "echo SUCCESSOR-TOOL");
+      row.command("successor-tool", "fixture-update SUCCESSOR-TOOL");
       await flush();
       const { invocation, evidence } = await row.review();
       assert.deepEqual(evidence.events.map(({ observationId, phase }) => [observationId, phase]),
@@ -7742,7 +7742,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
     {
       const row = await bind("stale-held-boundaries");
       await writeFile(modeFile, "pass");
-      row.command("older-tool", "echo OLDER-TURN-TOOL");
+      row.command("older-tool", "fixture-update OLDER-TURN-TOOL");
       await flush();
       // Leave T1 armed without a Stop: only its observed terminal lets the
       // genuine T2 prompt replace that interval.
@@ -7765,7 +7765,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
         assert.equal(await reviewerCount(), callsBefore, "idle(T1) does not release T2's provisional interval");
       }), {});
       await waitFor(() => ready.tuiRootCallbackFacts?.reviewTurnSignal?.(row.threadId, t2)?.aborted === false);
-      row.command("current-tool", "echo CURRENT-TURN-TOOL");
+      row.command("current-tool", "fixture-update CURRENT-TURN-TOOL");
       await flush();
       assert.deepEqual(received.filter(([rowId, , id]) => rowId === row.id && id === "current-tool"),
         [[row.id, row.threadId, "current-tool"], [row.id, row.threadId, "current-tool"]], "both T2 phases arrived before either stale hook");
@@ -7858,7 +7858,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       row.rpc(5, "turn/start", { threadId, input: [] });
       await waitFor(() => ready.tuiRootCallbackFacts?.reviewTurnSignal?.(threadId, turnId)?.aborted === false);
       assert.equal(ready.tuiRootFacts?.current().rootThreadId, threadId);
-      const item = { type: "commandExecution", id: "successor-root-tool", source: "agent", command: "echo SUCCESSOR-ROOT-TOOL" };
+      const item = { type: "commandExecution", id: "successor-root-tool", source: "agent", command: "fixture-update SUCCESSOR-ROOT-TOOL" };
       server.broadcast("item/started", { threadId, turnId, item: { ...item, status: "inProgress" } });
       server.broadcast("item/completed", { threadId, turnId, item: { ...item, status: "completed", exitCode: 0 } });
       await flush();
@@ -7933,7 +7933,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
 
       server.sendRaw(JSON.stringify({ jsonrpc: "2.0", id: replyId, result: { turn: { id: preCorrelationTurn } } }));
       await waitFor(() => ready.tuiRootCallbackFacts?.reviewTurnSignal?.(row.threadId, preCorrelationTurn)?.aborted === false);
-      row.command("successor-after-reply", "echo SUCCESSOR-AFTER-REPLY");
+      row.command("successor-after-reply", "fixture-update SUCCESSOR-AFTER-REPLY");
       await flush();
       const out = await row.stopOutput(false, false, "CURRENT-CORRELATED-SUMMARY");
       assert.equal(out.decision, "block", JSON.stringify(out));
@@ -7991,7 +7991,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       assert.equal(ready.tuiRootCallbackFacts?.reviewTurnSignal?.(row.threadId, preCorrelationTurn), undefined);
       server.sendRaw(JSON.stringify({ jsonrpc: "2.0", id: replyId, result: { turn: { id: preCorrelationTurn } } }));
       await waitFor(() => ready.tuiRootCallbackFacts?.reviewTurnSignal?.(row.threadId, preCorrelationTurn)?.aborted === false);
-      row.command("pending-arm-successor-tool", "echo PENDING-ARM-SUCCESSOR-TOOL");
+      row.command("pending-arm-successor-tool", "fixture-update PENDING-ARM-SUCCESSOR-TOOL");
       await flush();
       const { invocation, evidence } = await row.review();
       assert.deepEqual(evidence.events.map(({ observationId, phase }) => [observationId, phase]),
@@ -8015,7 +8015,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
         const row = await bind(`scope-loss-during-${stage}`, stage === "census"
           ? async (workspace) => { undo = await breakCapture({ workspace }); } : undefined);
         const callsBefore = await reviewerCount();
-        row.command("pre-stop", "echo MUST-NOT-REVIEW-WHEN-REVOKED");
+        row.command("pre-stop", "fixture-update MUST-NOT-REVIEW-WHEN-REVOKED");
         await writeFile(join(row.workspace, "index.ts"), `pending ${stage}\n`);
         await flush();
         gate.arm();
@@ -8046,7 +8046,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
     {
       const row = await bind("terminal-during-bundle-preparation");
       await writeFile(modeFile, "needs_changes");
-      row.command("prior", "echo ALREADY-AUTHORIZED-OBSERVATION");
+      row.command("prior", "fixture-update ALREADY-AUTHORIZED-OBSERVATION");
       await flush();
       const first = await row.review();
       const snapshotArtifacts = async () => Promise.all((await walkFiles(first.root)).map(async (path) => [path, await readText(path)]));
@@ -8064,9 +8064,9 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
         }
         return await write(...args);
       });
-      row.command("revoked", "echo REVOKED-BUNDLE-MARKER");
+      row.command("revoked", "fixture-update REVOKED-BUNDLE-MARKER");
       server.broadcast("item/started", { threadId: row.threadId, turnId: row.turnId, item: {
-        type: "commandExecution", id: "revoked-open", source: "agent", command: "echo REVOKED-OPEN-MARKER", status: "inProgress",
+        type: "commandExecution", id: "revoked-open", source: "agent", command: "fixture-update REVOKED-OPEN-MARKER", status: "inProgress",
       } });
       await writeFile(join(row.workspace, "index.ts"), "terminal during bundle preparation\n");
       await flush();
@@ -8087,7 +8087,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
 
       await row.startNext("fresh-after-bundle-revocation");
       await writeFile(modeFile, "pass");
-      row.command("qualified", "echo FRESH-BUNDLE-MARKER");
+      row.command("qualified", "fixture-update FRESH-BUNDLE-MARKER");
       await flush();
       const following = await row.stopOutput(false, true, "FRESH-ASSISTANT-SUMMARY");
       const next = await observationBundle({ action: "block", reason: String(following.reason) }, "0002");
@@ -8120,7 +8120,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       });
       const undo = await breakCapture(row);
       try {
-        row.command("revoked-generation", "echo REVOKED-GENERATION-MARKER");
+        row.command("revoked-generation", "fixture-update REVOKED-GENERATION-MARKER");
         await writeFile(join(row.workspace, "index.ts"), "generation-loss fallback candidate\n");
         await flush();
         const stopping = row.stopOutput();
@@ -8154,7 +8154,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
     {
       const row = await bind("retry-failed-bundle-publication");
       await writeFile(modeFile, "needs_changes");
-      row.command("prior", "echo PRIOR-PUBLICATION-MARKER");
+      row.command("prior", "fixture-update PRIOR-PUBLICATION-MARKER");
       await flush();
       const first = await row.review();
       const snapshotArtifacts = async () => Promise.all((await walkFiles(first.root)).map(async (path) => [path, await readText(path)]));
@@ -8172,7 +8172,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
         }
         renameSync(from, to);
       });
-      row.command("pending", "echo RETRY-PUBLICATION-MARKER");
+      row.command("pending", "fixture-update RETRY-PUBLICATION-MARKER");
       await writeFile(join(row.workspace, "index.ts"), "pending publication retry\n");
       await flush();
       try {

@@ -1534,7 +1534,11 @@ export interface NativeMcpSourceRegistrar {
 export interface NativeReviewCoordinatorHandle {
 	onReviewRequest(request: NativeReviewRequest, signal: AbortSignal, captureScope?: NativeReviewCaptureScope,
 		conflictsWithLiveTurn?: (protectedTurn?: string, pending?: boolean) => boolean): Promise<NativeReviewVerdict>;
-	noteToolActivity(sessionId: string, activity: { toolName: string; readOnly: boolean }): void;
+	/** #754: `turnId`/`toolId` are the status lane's own optional ids, for correlation only. */
+	noteToolActivity(
+		sessionId: string,
+		activity: { toolName: string; readOnly: boolean; turnId?: string; toolId?: string },
+	): void;
 	noteToolObservation?(observation: NativeReviewToolObservation): void;
 	noteToolObservationGap?(sessionId: string, turnId?: string): void;
 	dispose(): Promise<unknown>;
@@ -1954,8 +1958,14 @@ export interface NativeStatusObserverContext {
 	 * closed tool category. The manager forwards it only to this exact run's own
 	 * automatic review lane, as qualifying (or read-only) activity for the review
 	 * gate. It carries no argument, result, path, or text, and it is fire-and-forget.
+	 * #754: the optional third argument is the item's own turn and item ids, used
+	 * only to correlate this activity with a matched Stop's read-only proof.
 	 */
-	readonly emitRootToolActivity?: (threadId: string, category: string) => void;
+	readonly emitRootToolActivity?: (
+		threadId: string,
+		category: string,
+		identity?: { readonly turnId: string; readonly itemId: string },
+	) => void;
 	/**
 	 * #682 owner-private, per-dispatch verdict channel: report, SYNCHRONOUSLY during
 	 * the `acceptHook` dispatch of that very event, that one authenticated root
@@ -6950,8 +6960,8 @@ export class InstanceManager {
 					this.#emitNativeConversationIdentity(record, run, conversationId),
 				emitConversationTitle: (conversationId, title) =>
 					this.#emitNativeConversationTitle(record, run, conversationId, title),
-				emitRootToolActivity: (threadId, category) =>
-					this.#noteNativeReviewCodexToolActivity(record, run, threadId, category),
+				emitRootToolActivity: (threadId, category, identity) =>
+					this.#noteNativeReviewCodexToolActivity(record, run, threadId, category, identity),
 				emitRootToolRequest: (conversationId, toolUseId, toolName) =>
 					this.#emitNativeRootToolRequest(record, run, conversationId, toolUseId, toolName),
 				emitRootTranscriptRebound: (conversationId) =>
@@ -9436,6 +9446,7 @@ async #ensureNativeReviewDirectoryAsync(
 		run: OwnedNativeStatusRun,
 		threadId: string,
 		category: string,
+		identity?: { readonly turnId: string; readonly itemId: string },
 	): void {
 		const lane = run.reviewLane;
 		if (lane === undefined || lane.retired || run.retired || record.nativeStatusRun !== run
@@ -9447,7 +9458,15 @@ async #ensureNativeReviewDirectoryAsync(
 			return;
 		}
 		try {
-			lane.handle.noteToolActivity(threadId, { toolName: category, readOnly: isCodexReadOnlyItemCategory(category) });
+			// #754: the status lane's own ids, never the evidence lane's; the
+			// coordinator validates them and stays conservative without them.
+			const turnId = identity?.turnId;
+			const toolId = identity?.itemId;
+			lane.handle.noteToolActivity(threadId, {
+				toolName: category,
+				readOnly: isCodexReadOnlyItemCategory(category),
+				...(typeof turnId === "string" && typeof toolId === "string" ? { turnId, toolId } : {}),
+			});
 		} catch {
 			// Fire-and-forget: a coordinator that throws never disturbs this run.
 		}
@@ -9484,7 +9503,14 @@ async #ensureNativeReviewDirectoryAsync(
 			return;
 		}
 		try {
-			lane.handle.noteToolActivity(sessionId, { toolName, readOnly: isClaudeReadOnlyTool(toolName) });
+			const turnId = event.prompt_id;
+			const toolId = event.tool_use_id;
+			lane.handle.noteToolActivity(sessionId, {
+				toolName,
+				readOnly: isClaudeReadOnlyTool(toolName, this.#nativeMcpLane?.serverName),
+				// #754: the authenticated root hook's own ids, for exact correlation only.
+				...(typeof turnId === "string" && typeof toolId === "string" ? { turnId, toolId } : {}),
+			});
 		} catch {
 			// A review lane's own activity note is advisory and contained.
 		}
@@ -12417,6 +12443,7 @@ async #ensureNativeReviewDirectoryAsync(
 			}
 		};
 		const rootToolEvidence: NativeCodexRootToolEvidenceSink | undefined = lane !== undefined && ownsLane() ? {
+			managedServerName: this.#nativeMcpLane?.serverName,
 			noteToolObservation: (observation) => {
 				try {
 					if (!ownsLiveResource() || resource === undefined || ownedCodexBackendKnownEnded(resource)) return;

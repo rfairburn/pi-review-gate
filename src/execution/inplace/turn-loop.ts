@@ -395,6 +395,7 @@ export async function runInplaceTurnLoop(input: {
               selectedRoot: input.baseline.workspaceRoot,
               adapter: input.adapter.kind,
               stage: event.stage,
+              extensionTool: event.extensionTool,
               toolName: event.toolName,
               observationId: event.observationId,
               toolInput: event.toolInput,

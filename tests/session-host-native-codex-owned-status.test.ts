@@ -169,7 +169,10 @@ interface Harness {
 
 async function startHarness(
   serverOptions: Partial<FakeCodexServerOptions> = {},
-  options: { readonly capEndpoint?: string; readonly onRootToolStarted?: (threadId: string, category: string) => void } = {},
+  options: {
+    readonly capEndpoint?: string;
+    readonly onRootToolStarted?: (threadId: string, category: string, identity?: { readonly turnId: string; readonly itemId: string }) => void;
+  } = {},
 ): Promise<Harness> {
   const server = new FakeCodexAppServer({
     threads: POPULATION,
@@ -432,6 +435,25 @@ test("#736: each newly started bound-root tool item is reported once with its ca
     await settle(40);
     assert.deepEqual(reported, [[ROOT, "command"], [ROOT, "web-search"]],
       "a completion, a child thread's tool, and a repeat report nothing");
+  } finally {
+    await h.close();
+  }
+});
+
+test("#754: a rooted tool start carries the provider's own turn and item ids, and never an argument", async () => {
+  const reported: unknown[][] = [];
+  const h = await startHarness({}, { onRootToolStarted: (...args: unknown[]) => { reported.push(args); } });
+  try {
+    h.server.setStatus(ROOT, activeStatus([]));
+    bindFreshRoot(h.facts);
+    h.facts.observe(turnWorkTargetEvent(ROOT, TURN_ONE));
+    h.deliverCap();
+    await until(() => h.observations.some((o) => o.busy === true), "the active root census");
+    h.facts.observe(turnWorkTargetEvent(ROOT, TURN_TWO));
+    h.facts.observe(itemPhaseEvent("started", "item-cmd-1", "command", ROOT, TURN_TWO));
+    await until(() => reported.length === 1, "the rooted tool start");
+    assert.deepEqual(reported, [[ROOT, "command", { turnId: TURN_TWO, itemId: "item-cmd-1" }]]);
+    assert.equal(Object.isFrozen(reported[0]![2]), true);
   } finally {
     await h.close();
   }

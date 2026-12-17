@@ -112,7 +112,7 @@ async function arm(f: Fixture) {
 async function settle(f: Fixture, rt: Awaited<ReturnType<typeof activateSession>>, marker: string) {
   await writeFile(join(f.cwd, "work.txt"), `${(await readFile(join(f.cwd, "work.txt"), "utf8"))}${marker}\n`);
   await writeFile(join(f.cwd, "loose.bin"), Buffer.from([0, 254, 3, 8]));
-  await trigger(rt.hooks, "tool_call", { cwd: f.cwd, toolName: "bash", input: { command: "echo edit" } }, rt.ctx);
+  await trigger(rt.hooks, "tool_call", { cwd: f.cwd, toolName: "bash", input: { command: "fixture-update edit" } }, rt.ctx);
   await triggerAgentEnd(rt.hooks, {
     cwd: f.cwd, messages: [{ role: "assistant", content: "edited work and binary" }],
   }, rt.ctx);

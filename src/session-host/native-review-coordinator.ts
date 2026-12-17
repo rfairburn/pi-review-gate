@@ -57,7 +57,12 @@
  *     fact supplied as `qualifyingToolActivity`: a native row reports a tool
  *     call as a name plus a read-only flag on the independent activity lane.
  *     Complete, matching reviewable observations narrow eligibility for the
- *     Tools methods; they never replace that independent trigger. Zero reported
+ *     Tools methods; they never replace that independent trigger. The only way
+ *     an observation touches that trigger is narrowing: a non-read-only status
+ *     activity that carries the provider's own turn and tool identity is not
+ *     qualifying when the exact matched Stop proved that same identity a
+ *     read-only invocation from complete scoped observations (see
+ *     `spendProvenReadOnlyActivity`). Observations never create activity. Zero reported
  *     activity is never a review, and a turn that does not qualify still settles through
  *     `runReview`, which returns the no-review outcome and decides whether the
  *     window closes.
@@ -229,6 +234,14 @@ export type NativeReviewBackgroundState =
 export interface NativeReviewToolActivity {
   readonly toolName: string;
   readonly readOnly: boolean;
+  /**
+   * The provider's own status identifiers for this exact invocation, when the
+   * trusted status lane has them: Claude `prompt_id`/`tool_use_id`, Codex root
+   * `turnId`/`itemId`. Used only to correlate with a matched Stop's read-only
+   * proof; absent or malformed identifiers keep the activity conservative.
+   */
+  readonly turnId?: string;
+  readonly toolId?: string;
 }
 
 export interface NativeReviewCoordinatorDependencies {
@@ -574,6 +587,45 @@ function isReviewStartProgress(message: string): boolean {
 const MAX_CONFIG_UNREADABLE_WARNED_SESSIONS = 64;
 
 /**
+ * Identified non-read-only activities retained per conversation id for read-only
+ * correlation and duplicate detection. Past the bound, new activities are simply
+ * not recorded, so they stay qualifying; spent entries are dropped first.
+ */
+const MAX_IDENTIFIED_ACTIVITY = 4096;
+
+/** One identified non-read-only status activity at its position in the count. */
+interface IdentifiedActivity {
+  readonly ordinal: number;
+  readonly key: string;
+  readonly turnId: string;
+  readonly toolId: string;
+  /** The status lane's own name (Claude) or closed category (Codex). */
+  readonly toolName: string;
+}
+
+/** The one owned MCP tool a Codex `mcp-tool` status item may be proved read-only as. */
+const OWNED_CODEX_READ_ONLY_MCP_TOOL = "SubtasksInspect";
+
+/**
+ * Whether a same-ID read-only proof may stand for this status activity's kind.
+ * Ordinary invocations (a shell command or any other non-extension tool) rest
+ * on the ID and the observation's normalized decision. Extension tools never
+ * rest on a name alone: a Codex `mcp-tool` item is provable only as the owned
+ * `SubtasksInspect` (its source normalizer proves the exact owned server
+ * before deciding read-only), and a Codex `dynamic-tool` item or a Claude
+ * `mcp__` tool is never provable here. Claude's status and evidence lanes share
+ * one tool vocabulary, so its names must also agree exactly; Codex status uses
+ * closed categories that differ from its evidence names.
+ */
+function proofAdmitsStatusTool(backend: NativeReviewCoordinatorBackend, statusName: string, observedName: string): boolean {
+  if (backend === "codex") {
+    if (statusName === "mcp-tool") return observedName === OWNED_CODEX_READ_ONLY_MCP_TOOL;
+    return statusName === "command" && observedName === "bash";
+  }
+  return !statusName.startsWith("mcp__") && statusName === observedName;
+}
+
+/**
  * The ONE thing a timed-out review says beyond a plain cancellation: the wait
  * is over, the turn was NOT reviewed, and the change is still pending, so the
  * next turn of this conversation still earns a review.
@@ -808,6 +860,12 @@ export function createNativeReviewCoordinator(
    * This count is the native stand-in for the same fact.
    */
   const allActivity = new Map<string, number>();
+  /**
+   * Identified entries of `nonReadOnlyActivity`, in ordinal order. This never
+   * changes that count; it only lets a matched Stop spend a proven read-only
+   * prefix of it (see `spendProvenReadOnlyActivity`).
+   */
+  const identifiedActivity = new Map<string, IdentifiedActivity[]>();
   /** Every in-flight review's controller, so dispose can abort all of them. */
   const inFlight = new Set<AbortController>();
   /**
@@ -912,6 +970,63 @@ export function createNativeReviewCoordinator(
   const activityCount = (sessionId: string): number => nonReadOnlyActivity.get(sessionId) ?? 0;
 
   const allActivityCount = (sessionId: string): number => allActivity.get(sessionId) ?? 0;
+
+  /**
+   * Advance the watermark across the longest run of activity since it that the
+   * exact matched Stop proved read-only: every ordinal must be an identified
+   * activity of that Stop's turn whose tool ID is in the frozen proof and whose
+   * identity occurs exactly once in the retained ledger, and whose status kind
+   * admits the proved tool (`proofAdmitsStatusTool`). The first unidentified,
+   * mismatched, duplicate, unrecorded (overflow), or unproven activity stops the
+   * run, so it and everything after it — including earlier unspent activity from
+   * another boundary — still qualify. Spending only non-qualifying activity is
+   * safe for cancellation and retry, and spending it here, rather than leaving it
+   * above the mark, keeps a suppressed read from re-qualifying at a later Stop
+   * whose own interval cannot prove it again. A capture scope revoked later in
+   * the settlement does not restore it: the proof was admitted while the scope
+   * was exact and matched, and it spends only reads the same exact provider IDs
+   * proved; revocation discards that boundary's evidence tail, not this fact.
+   */
+  function spendProvenReadOnlyActivity(
+    conversation: Conversation,
+    proof: { readonly turnId: string; readonly tools: ReadonlyMap<string, string> } | undefined,
+  ): void {
+    const ledger = identifiedActivity.get(conversation.sessionId);
+    const total = activityCount(conversation.sessionId);
+    if (proof === undefined || ledger === undefined || total <= conversation.mark) return;
+    const occurrences = new Map<string, number>();
+    for (const entry of ledger) occurrences.set(entry.key, (occurrences.get(entry.key) ?? 0) + 1);
+    const byOrdinal = new Map(ledger.map((entry) => [entry.ordinal, entry]));
+    let mark = conversation.mark;
+    while (mark < total) {
+      const entry = byOrdinal.get(mark + 1);
+      const observedName = entry === undefined ? undefined : proof.tools.get(entry.toolId);
+      if (entry === undefined || entry.turnId !== proof.turnId || observedName === undefined
+        || occurrences.get(entry.key) !== 1 || !proofAdmitsStatusTool(deps.backend, entry.toolName, observedName)) break;
+      mark += 1;
+    }
+    conversation.mark = mark;
+  }
+
+  /** Record one identified non-read-only activity at `ordinal`, within the bound. */
+  function recordIdentifiedActivity(sessionId: string, ordinal: number, activity: NativeReviewToolActivity): void {
+    const { turnId, toolId, toolName } = activity;
+    if (!isNativeObservationId(turnId) || !isNativeObservationId(toolId) || typeof toolName !== "string") return;
+    let ledger = identifiedActivity.get(sessionId);
+    if (ledger === undefined) {
+      ledger = [];
+      identifiedActivity.set(sessionId, ledger);
+    }
+    if (ledger.length >= MAX_IDENTIFIED_ACTIVITY) {
+      // Only spent entries may go: a conversation's mark covers them, and a
+      // conversation not yet opened will start its mark at the current count.
+      const spent = conversations.get(sessionId)?.mark ?? ordinal - 1;
+      const kept = ledger.filter((entry) => entry.ordinal > spent);
+      ledger.splice(0, ledger.length, ...kept);
+      if (ledger.length >= MAX_IDENTIFIED_ACTIVITY) return;
+    }
+    ledger.push({ ordinal, key: JSON.stringify([turnId, toolId]), turnId, toolId, toolName });
+  }
 
   function openConversation(sessionId: string): Conversation {
     const state = createState();
@@ -1162,6 +1277,7 @@ export function createNativeReviewCoordinator(
     void release.then(() => pendingReleases.delete(release));
     nonReadOnlyActivity.delete(conversation.sessionId);
     allActivity.delete(conversation.sessionId);
+    identifiedActivity.delete(conversation.sessionId);
   }
 
   /**
@@ -1658,7 +1774,6 @@ export function createNativeReviewCoordinator(
     // always reaches `runReview` with `requireNewToolActivity` and hands it the
     // fact, so the no-review outcome completes the exchange and decides the
     // window's fate instead of an early return leaving both open.
-    const qualifying = activityCount(conversation.sessionId) > conversation.mark;
     const captureConfig = conversation.captureWindow?.window === window ? conversation.captureWindow.config : undefined;
     const structured = captureScope !== undefined || captureConfig !== undefined;
     const scopeLost = (): boolean => conflictsWithBoundary?.() === true
@@ -1666,6 +1781,10 @@ export function createNativeReviewCoordinator(
     const unowned = (): NativeReviewVerdict => ({ action: "allow", userMessage: NATIVE_TOOL_SCOPE_UNAVAILABLE_NOTICE });
     if (scopeLost()) return unowned();
     const matched = exactCaptureScope(captureScope) && conversation.observations.matchesStop(observationCut, window);
+    // #754: only this exact matched, live-scoped Stop can lend a read-only proof,
+    // and only to its own turn's identified status activity.
+    if (matched) spendProvenReadOnlyActivity(conversation, conversation.observations.readOnlyProof(observationCut, window));
+    const qualifying = activityCount(conversation.sessionId) > conversation.mark;
     if (conversation.provisionalFallbackTurn !== undefined
       && (!matched || observationCut.turnId !== conversation.provisionalFallbackTurn)) {
       // Only a proved different root turn settles this provisional window as
@@ -2875,7 +2994,9 @@ export function createNativeReviewCoordinator(
       if (disposed) return;
       allActivity.set(sessionId, (allActivity.get(sessionId) ?? 0) + 1);
       if (activity.readOnly) return;
-      nonReadOnlyActivity.set(sessionId, (nonReadOnlyActivity.get(sessionId) ?? 0) + 1);
+      const ordinal = (nonReadOnlyActivity.get(sessionId) ?? 0) + 1;
+      nonReadOnlyActivity.set(sessionId, ordinal);
+      recordIdentifiedActivity(sessionId, ordinal, activity);
     },
 
     get activityTracked(): boolean {
@@ -2904,6 +3025,7 @@ export function createNativeReviewCoordinator(
       await Promise.all([...pendingReleases]);
       nonReadOnlyActivity.clear();
       allActivity.clear();
+      identifiedActivity.clear();
       observationScopes.clear();
       return { unreviewedConversations };
     },

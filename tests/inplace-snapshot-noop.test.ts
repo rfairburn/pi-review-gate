@@ -199,7 +199,7 @@ for (const mode of ["snapshot", "tool"] as const) for (const scenario of ["sibli
         if (scenario === "missing") f.unavailableObservations();
       } else if (turn === 2) {
         if (scenario === "call-only" || scenario === "completed-noop") {
-          const event = { toolName: "bash", toolInput: { command: "echo no mutation" } };
+          const event = { toolName: "bash", toolInput: { command: "fixture-update no mutation" } };
           await request.onToolObservation?.({ ...event, stage: "start" });
           if (scenario === "completed-noop") await request.onToolObservation?.({ ...event, stage: "end", result: "no mutation" });
         }
@@ -475,6 +475,32 @@ for (const mode of ["snapshot", "tool"] as const) {
       else assert.ok((await f.prompts())[1]!.includes("first reviewed SCRIPT"));
     });
   }
+
+  for (const shell of [false, true]) test(`InPlace ${mode} outside-only ${shell ? "shell" : "direct"} writes reach both reviews, reads stay quiet`, async (t) => {
+    const f = await fixture(t, mode);
+    const path = resolve(f.workspaceRoot, "../external-operation.txt");
+    f.setAction(async (request, turn) => {
+      const body = `outside-version-${turn}`;
+      const command = `printf '%s' '${body}' > ../external-operation.txt`;
+      const call = turn > 2 ? { toolName: "bash", toolInput: { command: "cat ../external-operation.txt" } }
+        : shell ? { toolName: "bash", toolInput: { command } }
+        : { toolName: "write", toolInput: { path, content: body } };
+      await request.onToolObservation?.({ stage: "start", ...call });
+      if (turn > 2) assert.equal(await readFile(path, "utf8"), "outside-version-2");
+      else if (shell) execFileSync("sh", ["-c", command], { cwd: f.workspaceRoot });
+      else await writeFile(path, body);
+      await request.onToolObservation?.({ stage: "end", ...call, result: "ok" });
+    });
+    const result = await runInplaceLifecycle(f.input);
+    assert.equal(result.status, "reviewed", result.error);
+    const prompts = await f.prompts();
+    assert.equal(prompts.length, 2);
+    for (const [index, prompt] of prompts.entries()) {
+      assert.match(prompt, /external-operation\.txt/);
+      assert.ok(prompt.includes(`outside-version-${index + 1}`));
+    }
+    assert.equal(result.passResponseActivity, "read_only_tool_calls");
+  });
 
   test(`InPlace ${mode} redacted display spelling never fabricates an outside-root candidate; a usable outside identity still re-reviews`, async (t) => {
     const redacted = await fixture(t, mode);

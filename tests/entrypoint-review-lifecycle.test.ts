@@ -243,7 +243,7 @@ review: { activeReviewers: [
     await trigger(hooks, "input", { cwd: dir, text: "first paused change", source: "user" });
     await trigger(hooks, "before_agent_start", { cwd: dir });
     await writeFile(join(dir, "index.ts"), "paused one\n", "utf8");
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo paused-tool-one" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update paused-tool-one" } });
     await triggerAgentEnd(hooks, {
       cwd: dir,
       messages: [{ role: "assistant", content: "completed first paused change" }],
@@ -252,7 +252,7 @@ review: { activeReviewers: [
     await trigger(hooks, "input", { cwd: dir, text: "second paused change", source: "user" });
     await trigger(hooks, "before_agent_start", { cwd: dir });
     await writeFile(join(dir, "index.ts"), "paused two\n", "utf8");
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo paused-tool-two" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update paused-tool-two" } });
     await triggerAgentEnd(hooks, {
       cwd: dir,
       messages: [{ role: "assistant", content: "completed second paused change" }],
@@ -1506,7 +1506,7 @@ review: { activeReviewers: [
     await activate(pi, testActivation());
     await trigger(hooks, "input", { cwd: dir, text: "change index", source: "user" });
     await trigger(hooks, "before_agent_start", { cwd: dir });
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo original-tool-evidence" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update original-tool-evidence" } });
     await writeFile(join(dir, "index.ts"), "broken\n", "utf8");
     await triggerAgentEnd(hooks, {
       cwd: dir,
@@ -1517,7 +1517,7 @@ review: { activeReviewers: [
     assert.match(followUps[0]?.message ?? "", /missing guard/);
 
     await trigger(hooks, "before_agent_start", { cwd: dir });
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo fix-tool-evidence" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update fix-tool-evidence" } });
     await writeFile(join(dir, "index.ts"), "fixed\n", "utf8");
     await triggerAgentEnd(hooks, {
       cwd: dir,
@@ -1623,7 +1623,7 @@ review: { activeReviewers: [
     assert.match(followUps[0]?.message ?? "", /restore the original content/);
 
     await trigger(hooks, "before_agent_start", { cwd: dir });
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo correction-tool-evidence" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update correction-tool-evidence" } });
     await trigger(hooks, "tool_call", { cwd: dir, toolName: "write", input: { path: join(dir, "index.ts") } });
     await writeFile(join(dir, "index.ts"), "original\n", "utf8");
     await triggerAgentEnd(hooks, {
@@ -1843,7 +1843,7 @@ review: { activeReviewers: [
     await activate(pi, testActivation());
     await trigger(hooks, "input", { cwd: dir, text: "change index", source: "user" });
     await trigger(hooks, "before_agent_start", { cwd: dir });
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo capped-original-evidence" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update capped-original-evidence" } });
     await writeFile(join(dir, "index.ts"), "broken\n", "utf8");
     await triggerAgentEnd(hooks, {
       cwd: dir,
@@ -1869,7 +1869,7 @@ review: { activeReviewers: [
       ["deferred", "correction_required"],
     );
 
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo continued-fix-evidence" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update continued-fix-evidence" } });
     await writeFile(join(dir, "index.ts"), "fixed after continue\n", "utf8");
     await triggerAgentEnd(hooks, {
       cwd: dir,
@@ -1963,7 +1963,7 @@ review: { activeReviewers: [
     await activate(pi, testActivation());
     await trigger(hooks, "input", { cwd: dir, text: "change index", source: "user" });
     await trigger(hooks, "before_agent_start", { cwd: dir });
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo old-capped-evidence" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update old-capped-evidence" } });
     await writeFile(join(dir, "index.ts"), "broken\n", "utf8");
     await triggerAgentEnd(hooks, {
       cwd: dir,
@@ -1974,7 +1974,7 @@ review: { activeReviewers: [
 
     await trigger(hooks, "input", { cwd: dir, text: "start a different task", source: "user" });
     await trigger(hooks, "before_agent_start", { cwd: dir });
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo fresh-task-evidence" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update fresh-task-evidence" } });
     await writeFile(join(dir, "index.ts"), "fresh change\n", "utf8");
     await triggerAgentEnd(hooks, {
       cwd: dir,
@@ -2357,7 +2357,7 @@ test("#461 automatic review requires a new qualifying tool call; filesystem-only
     await activate(pi, testActivation());
 
     // A qualifying call without reviewable changes is not newly reviewed.
-    await turn("run a command", () => trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo no-change" } }));
+    await turn("run a command", () => trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update no-change" } }));
     assert.equal(await reviews(), 0);
     // Filesystem-only work (another writer) does not start review.
     await turn("chat only", () => writeFile(join(dir, "index.ts"), "external writer\n", "utf8"));
@@ -2453,8 +2453,8 @@ for (const toolOnly of [false, true]) for (const scenario of ["sibling", "proces
       const originalPass = await readFile(artifact, "utf8");
       await s.respond(async () => {
         if (scenario === "call-only" || scenario === "completed-noop") {
-          await s.call("bash", { command: "echo no mutation" });
-          if (scenario === "completed-noop") await s.result("bash", { command: "echo no mutation" });
+          await s.call("bash", { command: "fixture-update no mutation" });
+          if (scenario === "completed-noop") await s.result("bash", { command: "fixture-update no mutation" });
         }
         if (scenario === "candidate-call-only") await s.call("write", { path: join(f.ws, "index.ts") });
         if (scenario === "failed-local") {
@@ -2556,7 +2556,7 @@ test("Primary post-pass drift remains manually reviewable and a new prompt gets 
     assert.equal(await f.reviews(), 2, "explicit review still reviews current drift without the automatic prerequisite");
     await s.respond();
     await s.turn(async () => {
-      await s.call("bash", { command: "echo initial-window prerequisite" });
+      await s.call("bash", { command: "fixture-update initial-window prerequisite" });
       await f.edit("new task workspace delta\n");
     });
     assert.equal(await f.reviews(), 3, "initial-window eligibility remains unchanged, not the post-pass capture policy");
@@ -2661,7 +2661,7 @@ test("#461 restored legacy unattributed calls arm only their unreviewed paused e
     assert.equal(await f.reviews(), 1, "an unattributed retained call is not a new qualifying call");
     assert.equal(s.sent.length, 1);
     await s.turn(async () => {
-      await s.call("bash", { command: "echo new-qualifying-call" });
+      await s.call("bash", { command: "fixture-update new-qualifying-call" });
       await f.edit("new implementation\n");
     });
     assert.equal(await f.reviews(), 2);

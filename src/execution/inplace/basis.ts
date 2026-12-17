@@ -10,7 +10,7 @@ import {
 } from "../../capture";
 import type { ReviewGateConfig } from "../../config";
 import type { EvidenceState } from "../../evidence";
-import { acquireReviewWorkspaceSnapshot, type ReviewEvidenceMethod } from "../../review-evidence";
+import { acquireReviewWorkspaceSnapshot, isReviewableToolObservation, type ReviewEvidenceMethod } from "../../review-evidence";
 import { InPlaceSnapshotComparisonFailure, isOperationalComparisonFailure } from "./evidence-failure";
 
 // ── launch-time baseline and attribution ─────────────────────────────────────
@@ -62,9 +62,7 @@ export function createInPlaceToolBasis(workspaceRoot: string, origin?: "fallback
 /** Retained calls with possible effects/unknown scope matter even without lexical paths.
  * Known read-only observations alone do not create a new work identity. */
 export function inPlaceObservedWorkIdentity(evidence: EvidenceState): string {
-  const readOnly = new Set(["read", "Read", "ls", "find", "grep", "Grep", "Glob", "WebSearch", "WebFetch", "GitRead"]);
-  const events = evidence.events.filter((event) => !readOnly.has(event.toolName)
-    || event.candidatePaths.length > 0 || event.riskSignals.length > 0);
+  const events = evidence.events.filter(isReviewableToolObservation);
   return createHash("sha256").update(JSON.stringify(events)).digest("hex");
 }
 

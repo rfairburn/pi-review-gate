@@ -285,7 +285,7 @@ for (const gitRoot of [true, false]) {
         assert.ok(failedAttempts >= 1, "the prior owners' retirement was attempted and failed");
         for (const owner of owners) assert.equal(await ownerExists(f.cwd, owner.descriptor), true, "failed retirement keeps the owner pinned");
         await writeFile(join(f.cwd, "work.txt"), "second reviewed edit\n");
-        await trigger(rt.hooks, "tool_call", { cwd: f.cwd, toolName: "bash", input: { command: "echo edit" } }, rt.ctx);
+        await trigger(rt.hooks, "tool_call", { cwd: f.cwd, toolName: "bash", input: { command: "fixture-update edit" } }, rt.ctx);
         await triggerAgentEnd(rt.hooks, { cwd: f.cwd, messages: [{ role: "assistant", content: "second edit" }] }, rt.ctx);
         assert.equal(await readFile(f.callsPath, "utf8"), "2", `second real review ran; notices: ${rt.notices.join(" | ")}`);
         assert.equal(rt.notices.filter((notice) => /review gate: passed/.test(notice)).length, 2);
@@ -423,7 +423,7 @@ for (const gitRoot of [true, false]) {
 async function finish(f: Awaited<ReturnType<typeof fixture>>, rt: ReturnType<typeof createSessionRuntime>) {
   await writeFile(join(f.cwd, "work.txt"), "staged baseline\nunstaged baseline\nreviewed edit\n");
   await writeFile(join(f.cwd, "loose.bin"), Buffer.from([0, 254, 3, 8]));
-  await trigger(rt.hooks, "tool_call", { cwd: f.cwd, toolName: "bash", input: { command: "echo edit" } }, rt.ctx);
+  await trigger(rt.hooks, "tool_call", { cwd: f.cwd, toolName: "bash", input: { command: "fixture-update edit" } }, rt.ctx);
   await triggerAgentEnd(rt.hooks, {
     cwd: f.cwd,
     messages: [{ role: "assistant", content: "edited work and binary" }],

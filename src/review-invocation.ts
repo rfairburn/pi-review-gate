@@ -125,7 +125,10 @@ export function shellWrites(command: string, powershell: boolean, depth = 0): Wr
   let chainStart: string | undefined = cwd;
   const parents: Array<[string | undefined, string | undefined]> = [];
   let firstWrite = 0;
+  let previous = "";
   function finish(separator: string): void {
+    // A newline immediately after a connector continues the same list.
+    if (separator === "\n" && !words.length && firstWrite === writes.length && ["&&", "||", "|"].includes(previous)) return;
     inspect();
     for (; firstWrite < writes.length; firstWrite++) {
       const write = writes[firstWrite]!;
@@ -136,7 +139,7 @@ export function shellWrites(command: string, powershell: boolean, depth = 0): Wr
     const [name, ...args] = words;
     if (name?.literal && (powershell ? !name.quoted && /^cd$/i.test(name.text) : name.text === "cd")) {
       const dir = args.length === 2 && args[0]?.text === "--" ? args[1] : args.length === 1 ? args[0] : undefined;
-      if (separator !== "&&" || !dir?.literal || !dir.text || dir.text === "-") cwd = undefined;
+      if (separator !== "&&" || previous === "|" || !dir?.literal || !dir.text || dir.text === "-") cwd = undefined;
       else if (isAbsolute(dir.text) || /^~(?:\/|$)/.test(dir.text)) cwd = dir.text;
       else if (cwd !== undefined) cwd = join(cwd, dir.text);
     }
@@ -148,9 +151,13 @@ export function shellWrites(command: string, powershell: boolean, depth = 0): Wr
     } else if (separator === "&" && !powershell) {
       // POSIX backgrounds the whole AND/OR list, not just its last command.
       cwd = chainStart;
-    } else if (separator === ";" || separator === "\n") {
-      chainStart = cwd;
+    } else if (separator === ";" || separator === "\n" || separator === "||") {
+      // The next command may run even if the cd failed. An uncertain target
+      // cannot establish that a recognized write was a no-op.
+      if (cwd !== chainStart) cwd = undefined;
+      if (separator !== "||") chainStart = cwd;
     }
+    previous = separator;
     words = [];
   }
   for (let i = 0; i < tokens.length; i++) {

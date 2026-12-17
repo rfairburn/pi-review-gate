@@ -62,7 +62,15 @@ test("cd && rebases only subsequent relative writes in the same shell", () => {
   assert.deepEqual(targets("(cd ../outside && touch file); touch here"), [join("..", "outside", "file"), "here"]);
   assert.deepEqual(targets("cd src && sleep 1 & touch out"), ["out"]);
   assert.deepEqual(targets("cd src && touch a; cd sub && touch b & touch c"),
-    [join("src", "a"), join("src", "sub", "b"), join("src", "c")]);
+    [join("src", "a"), undefined, undefined]);
+  assert.deepEqual(targets("cd src &&\n echo updated > index.ts"), [join("src", "index.ts")]);
+  for (const command of [
+    "cd missing && true; echo x > index.ts", "cd missing && true\necho x > index.ts",
+    "cd src && make || echo failed > log", "cd src && true; touch c", "echo x | cd src && touch a",
+  ]) {
+    assert.deepEqual(targets(command), [undefined], command);
+    expectAll([["bash", command]], false);
+  }
   assert.deepEqual(targets("sh -c 'cd src && git -C sub diff --output=log'"), [join("src", "sub", "log")]);
   assert.deepEqual(targets("cd src && Set-Content file value", true), [join("src", "file")]);
   assert.deepEqual(targets('cd "$dir" && echo updated > index.ts'), [undefined]);

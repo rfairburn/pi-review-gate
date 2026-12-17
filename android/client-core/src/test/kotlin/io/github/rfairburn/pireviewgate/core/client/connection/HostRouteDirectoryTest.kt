@@ -348,13 +348,25 @@ class HostRouteDirectoryTest {
         val relayD = HostRouteDirectory.relayHostId(keyD)
         assertTrue(awaitUntil { entry(relayC)?.phase == HostConnectionPhase.CONNECTED && entry(relayD)?.phase == HostConnectionPhase.CONNECTED })
         val genC = entry(relayC)!!.generation
+        val genD = entry(relayD)!!.generation
         wire.end()
         publish(host(b, endpointB, "Relay B", HostConnectionPhase.DISCONNECTED, 4))
         source.emitLost(HostChannelLost(b, endpointB, 3, HostConnectionReason.CONNECTION_LOST, stale = false))
-        assertTrue(awaitUntil { entry(relayC) == null && entry(relayD) == null })
-        assertTrue(awaitUntil { events.lost.any { it.hostId == relayC && it.generation == genC } })
-        assertTrue(events.lost.any { it.hostId == relayD })
-        assertTrue(events.lost.any { it.hostId == b && it.generation == HostRouteDirectory.directGeneration(3) })
+        assertTrue(awaitUntil { entry(relayC) == null && entry(relayD) == null }, "both routes withdrawn: ${directory.snapshot.value.hosts}")
+        // Withdrawal changes the snapshot under the directory lock, but each loss is
+        // delivered afterwards, one at a time, from the directory's event queue, and
+        // the session end, the route ends, reconciliation and the registry loss can
+        // enqueue them in any order. Seeing one loss says nothing about the others:
+        // await each one with its exact identity and generation.
+        val expected = listOf(relayC to genC, relayD to genD, b to HostRouteDirectory.directGeneration(3))
+        for ((id, generation) in expected) {
+            assertTrue(
+                awaitUntil { events.lost.any { it.hostId == id && it.generation == generation } },
+                "loss of $id at generation $generation: ${events.log}",
+            )
+        }
+        // Each route is withdrawn once; nothing is reported twice.
+        for ((id, _) in expected) assertEquals(1, events.lost.count { it.hostId == id }, "single loss of $id: ${events.log}")
     }
 
     @Test

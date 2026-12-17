@@ -419,6 +419,7 @@ const SELECT_STRING = ps({
   values: [...PATH_VALUES, "-pattern", "-context", "-encoding", "-include", "-exclude"],
 });
 const GET_CHILD_ITEM = ps({ flags: ["-recurse", "-file", "-directory", "-force", "-name", "-hidden"], values: [...PATH_VALUES, "-filter", "-include", "-exclude", "-depth"] });
+const GET_LOCATION = ps({ maxOperands: 0 });
 const SELECT_OBJECT = ps({ flags: ["-unique"], values: ["-first", "-last", "-skip", "-index", "-property", "-expandproperty"] });
 
 /** PowerShell cmdlets (lower-case keys; PowerShell resolves names
@@ -435,7 +436,8 @@ const POWERSHELL_CMDLETS: Readonly<Record<string, Validator>> = {
   select: SELECT_OBJECT,
   "measure-object": ps({ flags: ["-line", "-word", "-character", "-ignorewhitespace"], maxOperands: 0 }),
   "sort-object": ps({ flags: ["-unique", "-descending", "-casesensitive"], values: ["-property"] }),
-  "get-location": ps({ maxOperands: 0 }),
+  "get-location": GET_LOCATION,
+  pwd: GET_LOCATION,
   "get-item": ps({ flags: ["-force"], values: PATH_VALUES }),
   "test-path": ps({ values: [...PATH_VALUES, "-pathtype"] }),
   "resolve-path": ps({ flags: ["-relative"], values: PATH_VALUES }),

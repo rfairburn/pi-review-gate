@@ -7,6 +7,8 @@ export const invocationCases = [
   ["/bin/bash -lc pwd", true],
   ["/bin/bash -lc pwd; touch outside", false],
   [`${pwsh}'git status'`, true],
+  [`${pwsh}pwd`, true],
+  [`${pwsh}'pwd > ../outside.txt'`, false],
   [`${pwsh.replace("-Command", "-NoProfile -Command")}'git diff --stat'`, true],
   [`${pwsh}"rg 'a|b' file | head -2; rg 'c' file | head -1"`, true],
   [String.raw`${pwsh}"Get-Content -LiteralPath 'C:\\Temp\\O''Brien & team.txt' | Select-Object -First 1"`, true],

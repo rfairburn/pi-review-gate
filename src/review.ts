@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, isAbsolute, sep } from "node:path";
 import { resolveReviewers, reviewerConfigFingerprint, reviewerDisplayLabel, reviewerDisplayLabels, unresolvedReviewerSelectionsFor, type DeciderConfig, type ReviewGateConfig } from "./config";
 import { createReviewerQuestionBundle, createReviewBundle, removeReviewBundle, stageNativeReviewBundle, syncNativeReviewWindowArtifacts, syncReviewWindowArtifacts, type ReviewBundle, type ReviewBundleInput } from "./bundle";
+import { isDeepStrictEqual } from "node:util";
 import { BINARY_SAMPLE_BYTES, looksBinary, compareFileSnapshots, compareSnapshots, createPathSnapshot, type ChangedFile, type FileSnapshot, type SnapshotOmission, type WorkspaceSnapshot } from "./capture";
 import { RAW_CHECKPOINT_DAMAGE_PREFIX, captureRawReviewCheckpointAfterGitLoss, captureReviewAfterCheckpoint, captureReviewCheckpoint, compareReviewCheckpoints, loadReviewCheckpoint, locallyArmedGitWorkspace, matchesLocallyArmedGitWorkspace, releaseReviewCheckpoint, reviewCheckpointGitAbsenceSync, reviewCheckpointWorkspaceRoot, type ReviewCheckpointDescriptor, type ReviewCheckpointChange, type ReviewCheckpointScope, type ReviewCheckpointState } from "./review-checkpoint";
 import { buildUnifiedPatch, type PatchBuildResult } from "./diff";
@@ -670,6 +671,7 @@ async function runReviewSettled(
   // When exactChange is present with nonempty changedPaths, treat as reviewable
   // even if workspace snapshots show no content hash changes (e.g., mode-only or binary changes).
   const hasExactChanges = settled.evidenceMethod === "snapshot" && input.exactChange !== undefined && input.exactChange.changedPaths.length > 0;
+  const previousExchange = input.window?.exchanges.at(-1);
   const exchangeSequence = input.window?.activeExchange?.sequence;
   const reviewResponseMode = input.window?.activeExchange?.reviewResponseMode;
   const exchangeWorkspaceChanges = settled.exchangeWorkspaceChanges;
@@ -759,8 +761,12 @@ async function runReviewSettled(
   const positiveWriteIn = (exchange: ReviewExchangeContext | undefined): boolean =>
     exchange?.evidenceEvents.some(isReviewableToolObservation) === true;
   const positiveExchangeWrite = positiveWriteIn(completedExchange);
+  // An open window may reuse the same baseline across several exchanges.
+  // Do not attribute an earlier idle turn's still-visible delta to a later read.
   const exchangeDelta = settled.evidenceMethod === "snapshot"
-    && (exchangeWorkspaceChanges.length > 0 || exchangeSplit.sideEffectChanges.length > 0);
+    && (exchangeSplit.sideEffectChanges.length > 0 || (exchangeWorkspaceChanges.length > 0
+      && (previousExchange?.causedByReviewSequence !== completedExchange?.causedByReviewSequence
+        || !isDeepStrictEqual(previousExchange?.workspaceChanges, exchangeWorkspaceChanges))));
   // A caller that records no evidence of its own (the native lane) supplies the
   // actual tool-activity fact; every other caller derives it from the events
   // this exchange observed.
@@ -802,10 +808,14 @@ async function runReviewSettled(
   // actually active; it qualifies with an actual exchange delta or a positive
   // write observation, never on a tool category. Tools methods still require
   // the caller's complete qualifying observation.
+  // A requested correction is an independent validation reason even if
+  // addressing it left the tree unchanged. It still needs tool activity.
+  const correctionActivity = settled.evidenceMethod === "snapshot" && exchangeToolActive
+    && (reviewResponseMode === "correction" || hasUnresolvedReview(input.window));
   const qualifyingToolActivity = input.qualifyingToolActivity === true
     && (nativeTools !== undefined
       ? nativeTools.qualifyingObservation
-      : settled.evidenceMethod !== "snapshot" || exchangeDelta || positiveExchangeWrite);
+      : settled.evidenceMethod !== "snapshot" || exchangeDelta || positiveExchangeWrite || correctionActivity);
   // #758: what makes tool activity qualifying is the last real review, never the
   // kind of checkpoint the window happens to carry. Installing, replacing, or
   // combining Git and raw before-states moves evidence boundaries only; it must
@@ -936,7 +946,7 @@ async function runReviewSettled(
   if (input.requireNewToolActivity === true && !capturedPassActivity && !optInInitialFallback
     && !(callerQualifyingToolActivity
       ? qualifyingToolActivity
-      : hasNewQualifyingToolCall(input.window) || deltaActivity)) {
+      : hasNewQualifyingToolCall(input.window) || deltaActivity || correctionActivity)) {
     return await completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_new_tool_activity" }, true);
   }
   if (settled.reviewMethodNotice) {
@@ -1176,7 +1186,7 @@ function hasNewQualifyingToolCall(window: ReviewWindow | undefined): boolean {
   const earlier = new Set<number>();
   for (const exchange of window.exchanges) {
     if (exchange.causedByReviewSequence !== lastReview) earlier.add(exchange.sequence);
-    else if (exchange.evidenceEvents.some(isCall)) return true;
+    else if (exchange.evidenceEvents.some(isCall) || exchange.pausedToolDelta) return true;
   }
   return window.evidence.events.some((event) => isCall(event)
     && event.exchangeSequence !== undefined && !earlier.has(event.exchangeSequence));
@@ -1297,7 +1307,8 @@ async function collectPausedReviewExchangeCore(input: PausedExchangeInput): Prom
         // window re-armed while this settlement was settling is never finished
         // with the older exchange's evidence.
         settled.checkGapExchangeBeforeCompletion?.();
-        completeActiveExchange(input.window, {
+        const previous = input.window.exchanges.at(-1);
+        const completed = completeActiveExchange(input.window, {
           workspaceChanges: settled.workspaceChanges,
           sideEffectChanges: split.sideEffectChanges,
           workspacePatch: settled.evidenceMethod === "tool-only-fallback" ? WORKSPACE_CHANGES_NOT_ASSESSED
@@ -1308,6 +1319,11 @@ async function collectPausedReviewExchangeCore(input: PausedExchangeInput): Prom
             : "",
           actingUsage: combineTokenUsage(input.takeCarriedUsage?.(), input.actingUsage),
         });
+        if (completed && settled.evidenceMethod === "snapshot" && settled.workspaceChanges.length
+          && (completed.discoveryActivity || completed.evidenceEvents.some(event => event.phase === "tool_call"))
+          && !isDeepStrictEqual(previous?.workspaceChanges, settled.workspaceChanges)) {
+          completed.pausedToolDelta = true;
+        }
         if (input.window.bundleDir) {
           await syncReviewWindowArtifacts({
             dir: input.window.bundleDir,

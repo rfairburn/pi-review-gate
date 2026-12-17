@@ -1319,10 +1319,14 @@ test("Primary Tools only: summary-only and read-only turns run no automatic revi
     assert.equal(f.rt.sent.length, 0, "no review transmission, follow-up, or steering");
     assert.deepEqual(f.modelInputs, []);
     assert.doesNotMatch(f.rt.notices.join("\n"), /Review evidence method/, "no method notice labels a review that never ran");
-    // A shell command is mutation-capable even without a named path.
+    // Unknown commands do not qualify. A redirect does.
     await f.start("run the generator");
     await trigger(f.rt.hooks, "tool_call", { toolName: "bash", input: { command: "make generate" } }, f.rt.ctx);
     await trigger(f.rt.hooks, "tool_result", { toolName: "bash", input: { command: "make generate" }, result: { content: [{ type: "text", text: "ok" }] } }, f.rt.ctx);
+    await f.end();
+    await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/);
+    await f.start("write the report");
+    await trigger(f.rt.hooks, "tool_call", { toolName: "bash", input: { command: "make generate > REPORT" } }, f.rt.ctx);
     await f.end();
     assert.equal(await readFile(f.calls, "utf8"), "1");
     assert.match(f.rt.sent[0]!.message, /Review evidence method: Tools only\./);

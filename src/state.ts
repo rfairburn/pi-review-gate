@@ -133,6 +133,8 @@ export interface ActiveReviewExchange {
 
 export interface ReviewExchangeContext {
   discoveryActivity?: true;
+  /** Tool-active workspace change awaiting the end of a review pause. */
+  pausedToolDelta?: true;
   sequence: number;
   startedAt: string;
   endedAt: string;

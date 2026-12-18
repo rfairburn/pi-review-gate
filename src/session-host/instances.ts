@@ -215,6 +215,7 @@ import type {
 import type { NativeCodexTuiRootCallbackFactsReader, NativeCodexTuiRootFactsSource } from "./native-codex-tui-root-facts";
 import type { NativeCodexRootToolEvidenceSink } from "./native-codex-root-item-evidence";
 import { deliverNativeCodexManagedCallback, type NativeCodexManagedDeliveryResult } from "./native-codex-managed-delivery";
+import { claudeInboxSessionPeerResult, codexCallbackSessionPeerResult } from "./session-peer-handoff";
 import { renameNativeCodexThread } from "./native-codex-name-transport";
 import type { NativeCodexNameEdit, NativeCodexNameEditResult } from "./native-codex-name-edit";
 import { NATIVE_CODEX_RPC_DEFAULT_REQUEST_TIMEOUT_MS } from "./native-codex-rpc";
@@ -8289,10 +8290,12 @@ export class InstanceManager {
 	 * #1020: the native half of {@linkcode sessionPeerTarget}. The target is
 	 * minted only from the lane's CURRENT proved root scope, and every use
 	 * re-reads the row's host-owned callback sender fresh: a Claude row
-	 * delivers over its current inbox sender (an unacknowledged inbox write is
-	 * `unknown`, never a claimed acceptance), and a Codex row over its current
-	 * owned callback sender (a provider-accepted steer is `accepted`; nothing
-	 * written is `refused`; an unprovable effect is `unknown`). Before any
+	 * delivers over its current inbox sender (a complete inbox write is
+	 * `claude_inbox_delivered`, an indeterminate one `unknown`), and a Codex row
+	 * over its current owned callback sender (a provider-accepted steer, started
+	 * turn, or confirmed queued row is `accepted`; nothing written is `refused`;
+	 * an unprovable effect is `unknown`) — the shared #1192 rule in
+	 * ./session-peer-handoff. Before any
 	 * handoff the target re-proves the row fence (stop, exit, replacement) and
 	 * the human-input guard: a positively observed human question — the row's
 	 * pending-input fact for Claude, plus the exact Codex relay's async
@@ -8387,13 +8390,10 @@ export class InstanceManager {
 							// the MCP connection or scope a peer target depends on.
 							preWriteGuard: () => claudeCurrent() && humanInput() === "none",
 						});
-						if (result.disposition === "refused") return "refused";
-						// #1078: `sent_unconfirmed` means the whole message was written
-						// to Claude's inbox. That reports inbox delivery only — the inbox
-						// socket never answers, so it is not proof the model read or
-						// acted on it. An indeterminate write (`unknown`) stays unknown.
-						if (result.disposition === "sent_unconfirmed") return "claude_inbox_delivered";
-						return "unknown";
+						// #1078 / #1192: the shared handoff rule — a complete inbox write
+						// is `claude_inbox_delivered` (not proof the model read it); an
+						// indeterminate write stays `unknown`.
+						return claudeInboxSessionPeerResult(result);
 					},
 				});
 			};
@@ -8434,12 +8434,9 @@ export class InstanceManager {
 						signal,
 						extraCurrent: () => humanInput() === "none",
 					});
-					if (outcome.route === "precheck-declined") {
-						return outcome.reason === "not-current" ? "unavailable" : "refused";
-					}
-					if (outcome.route === "transport-unavailable") return "unavailable";
-					if (outcome.delivery === "not-delivered") return "refused";
-					return outcome.delivery === "unknown" ? "unknown" : "accepted";
+					// #1192: the shared handoff rule, including a provider-confirmed
+					// queued row whose start alone is uncertain.
+					return codexCallbackSessionPeerResult(outcome);
 				},
 			});
 		};

@@ -1506,11 +1506,11 @@ delivery. The address stays the same when the session becomes available.
 
 | Result | Meaning |
 | --- | --- |
-| `accepted` | The receiving adapter accepted the handoff. The model might not have acted on it yet. |
+| `accepted` | The receiving host or its provider accepted the whole message for delivery. The tool reports "The peer's host accepted the message for delivery." For Pi, Pi accepted the message. For Codex, Codex accepted a steer, started a turn from the message or confirmed the queued message. This does not show that the model has read or acted on it. |
 | `claude_inbox_delivered` | The whole message was written to the Claude Code recipient's inbox. The tool reports "The message was delivered to Claude's inbox." This does not show that Claude has read or acted on it. |
 | `unavailable` | The live destination or its receiving channel could not be reached. Rediscover before trying again. |
 | `refused` | The request or current permissions do not allow the handoff. |
-| `unknown` | Delivery may have occurred. Check with the recipient before resending. A Claude Code inbox write that may not have completed reports `unknown`. Codex may start a queued message before the host can confirm it. A host that predates `claude_inbox_delivered` reports `unknown` in its place. |
+| `unknown` | Delivery may have occurred. Check with the recipient before resending. A Claude Code inbox write that may not have completed reports `unknown`. So does a Codex handoff that Codex did not confirm. A later reply from the recipient does not change the result. A host that predates `claude_inbox_delivered` reports `unknown` in its place. A destination host that predates confirmed Codex queue reporting can still report `unknown` after Codex queued the message. |
 
 `SessionHosts` can also report `ownHostId` and a destination's `hostId` for
 messaging. Continue to use the entry's `id` as the `SessionSpawn` selector.

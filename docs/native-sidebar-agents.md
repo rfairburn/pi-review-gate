@@ -1526,6 +1526,8 @@ Inbound delivery uses the current root conversation's native callback channel.
 The conversation shows the message, sender and reply address. A completed
 write to Claude's inbox reports `claude_inbox_delivered`. Claude's inbox does
 not acknowledge receipt, so this does not show that Claude has read the
+message. A Codex steer, a started turn or a queued message that Codex
+confirmed reports `accepted`. This also does not show that Codex has read the
 message. After an `unknown` result, check the conversation before repeating a
 send.
 The host refuses delivery during an observed human wait. Claude's question

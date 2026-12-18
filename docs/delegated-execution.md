@@ -15,17 +15,26 @@ not require Git or a repository. See
 ## Native Pi duplicate-call preflight
 
 For native Pi assistant tool-call groups, review-gate compares the exact
-submitted tool name and JSON argument values before any member runs. A later
-identical member in the same group is blocked, as is an identical call in the
-immediately preceding tool group. Distinct calls remain eligible, including a
-one-member group and one `SubtasksStart` request containing several independent
-tasks. If a batch cannot be safely correlated, every member is blocked before
+submitted tool name and JSON argument values before any member runs. Only
+consecutive identical calls are duplicates: a call is blocked when the call
+submitted immediately before it was identical, whether that call is in the same
+group or ended the immediately preceding one. Any distinct call in between,
+including the same tool with different arguments, ends the sequence, so reading
+a file, backing it up, and reading it again all run. The intervening call does
+not have to change anything, or even succeed. The calls inside one `codemode`
+script follow the same rule in the order the script issues them; calls that one
+of those tools makes itself form their own sequence. Script calls are compared
+by their arguments after Pi validates them. Order here is submission order: Pi
+can run the members of one group in parallel, so a check that must observe an
+earlier call's effect belongs in a later group, or after an `await` in a script.
+If a batch cannot be safely correlated, every member is blocked before
 execution; feedback identifies the member without repeating its arguments.
 
 One identical retry is allowed only when Pi observed the earlier operation start and
 its matching result explicitly reported an error. That retry is the last automatic
 attempt: after two observed failures a third call is blocked as repeated failures; if
 the retry returned without an error, an additional call is blocked as a repeated call.
+A distinct call in between starts this allowance afresh.
 Unknown results and preflight-policy blocks do not count as operation failures.
 
 `ShellStart` and `SubtasksStart` have an additional liveness check: an identical

@@ -29,18 +29,14 @@ interface NestedCallRecord {
   returnedErrorObserved: boolean;
   executionStartObserved: boolean;
   retryAttempt: boolean;
-  preflighted: boolean;
 }
 
 /**
- * Nested calls of one codemode parent, in preflight order. The fingerprint
- * set is the nested analogue of the direct per-batch duplicate set: each
- * prefighted nested call registers whether it was admitted or blocked.
+ * A nested call Pi announced that has not reached this guard's preflight. It may
+ * never do so (unknown tool, invalid arguments, role boundary), but it still
+ * separates the calls around it, as it does in a native batch.
  */
-interface NestedTree {
-  children: NestedCallRecord[];
-  readonly seenFingerprints: Set<string>;
-}
+type AnnouncedNestedCall = Pick<NestedCallRecord, "id" | "name"> & { fingerprint?: string; outcome?: undefined };
 
 type NestedLineageCause = "unrooted" | "blocked" | "settled";
 
@@ -68,7 +64,6 @@ interface ToolCallGroup {
   /** Known before prefights begin, so every member can be blocked in turn. */
   fallbackReason?: string;
   fallbackOffender?: { position: number; name: string };
-  readonly seenFingerprints: Set<string>;
   fallbackPosition: number;
 }
 
@@ -90,8 +85,13 @@ export class NativeToolCallPreflight {
   private uncorrelatedCallsUntilMessageEnd = false;
   private readonly membersById = new Map<string, ToolCallMember>();
   private readonly nestedById = new Map<string, NestedCallRecord>();
-  private readonly nestedTreesByRoot = new Map<string, NestedTree>();
-  private readonly pendingNestedStarts = new Map<string, string>();
+  /**
+   * The calls each caller issued, in issue order, keyed by the caller's id. A
+   * wrapper's own calls belong to the wrapper's sequence, not its caller's, just
+   * as a codemode call is one member of its native batch. Preflight replaces an
+   * announced call with its record in place.
+   */
+  private readonly nestedCallsByParent = new Map<string, Array<AnnouncedNestedCall | NestedCallRecord>>();
 
   constructor(private readonly options: NativeToolCallPreflightOptions = {}) {}
 
@@ -112,8 +112,7 @@ export class NativeToolCallPreflight {
     this.uncorrelatedCallsUntilMessageEnd = false;
     this.membersById.clear();
     this.nestedById.clear();
-    this.nestedTreesByRoot.clear();
-    this.pendingNestedStarts.clear();
+    this.nestedCallsByParent.clear();
   }
 
   /** Register the native preflight event with an optional composed observer. */
@@ -192,19 +191,13 @@ export class NativeToolCallPreflight {
     member.preflighted = true;
     if (member.id) this.membersById.set(member.id, member);
 
-    const duplicateInBatch = group.seenFingerprints.has(member.fingerprint);
-    group.seenFingerprints.add(member.fingerprint);
-    // The batch reservation itself is never erased: what an identity did or did
-    // not do stays readable from the recorded members of this batch. The most
-    // recent earlier member carrying this identity is the one that holds it.
-    const precedingInBatch = duplicateInBatch ? precedingSameBatchMember(group, member) : undefined;
-    if (duplicateInBatch && precedingInBatch?.outcome !== "audit-timeout") {
+    // Only consecutive identical calls are duplicates (#1194): a distinct
+    // submitted call in between ends the run, whatever that call did.
+    const batchRun = matchingRun(group.members, (candidate) => candidate.fingerprint === member.fingerprint, member.position - 2, -1);
+    const precedingInBatch = accountingCall(batchRun.filter((candidate) => candidate.preflighted));
+    if (precedingInBatch && precedingInBatch.outcome !== "audit-timeout") {
       this.markBlocked(member);
-      const earlierResultObserved = group.members.some((candidate) =>
-        candidate.position < member.position
-        && candidate.fingerprint === member.fingerprint
-        && (candidate.outcome === "success" || candidate.outcome === "error"),
-      );
+      const earlierResultObserved = batchRun.some(hasObservedResult);
       return {
         block: true,
         reason: this.targetedBlockReason(member, group, "same-batch", undefined, undefined, earlierResultObserved),
@@ -220,7 +213,10 @@ export class NativeToolCallPreflight {
       };
     }
 
-    const preceding = precedingInBatch ?? this.findPreviousMember(member.fingerprint);
+    // The run continues into the preceding group only when nothing distinct was
+    // submitted earlier in this one.
+    const preceding = precedingInBatch
+      ?? (batchRun.length === member.position - 1 ? this.findPreviousMember(member.fingerprint) : undefined);
     if (preceding) {
       if (preceding.outcome === "audit-timeout") {
         // A confirmed pre-execution auditor timeout started nothing, so it neither
@@ -240,7 +236,7 @@ export class NativeToolCallPreflight {
         return undefined;
       }
       this.markBlocked(member);
-      const earlierResultObserved = preceding.outcome === "success" || preceding.outcome === "error";
+      const earlierResultObserved = hasObservedResult(preceding);
       return {
         block: true,
         reason: this.targetedBlockReason(member, group, "previous-group", undefined, preceding, earlierResultObserved),
@@ -308,34 +304,43 @@ export class NativeToolCallPreflight {
       return { block: true, reason: unstableNestedIdentityFailureReason(event.name) };
     }
 
-    const tree = this.ensureNestedTree(lineage.rootId);
+    const issued = this.nestedCallsIssuedBy(parentToolCallId);
+    const announcedIndex = issued.findIndex((candidate) => candidate.id === id);
+    const index = announcedIndex < 0 ? issued.length : announcedIndex;
     const record: NestedCallRecord = {
       id,
       parentToolCallId,
       name: event.name,
       fingerprint,
-      position: tree.children.length + 1,
+      position: index + 1,
       outcome: "unknown",
       started: false,
       returnedErrorObserved: false,
       executionStartObserved: false,
       retryAttempt: false,
-      preflighted: true,
     };
-    tree.children.push(record);
     this.nestedById.set(id, record);
 
     // Pi emits the nested tool_execution_start before this preflight, so the
-    // observed start arrives as pending evidence; admission marks the call
+    // observed start arrives as an announced call; admission marks the call
     // started exactly like the direct member path does.
-    const pendingStartName = this.pendingNestedStarts.get(id);
-    this.pendingNestedStarts.delete(id);
-    if (pendingStartName === event.name) record.executionStartObserved = true;
+    const announced = issued[index];
+    if (announced?.name === event.name) record.executionStartObserved = true;
+    issued[index] = record;
 
-    // Every prefighted nested call registers its fingerprint, blocked or
-    // not, mirroring the direct per-batch set lifecycle.
-    const duplicateInScript = tree.seenFingerprints.has(fingerprint);
-    tree.seenFingerprints.add(fingerprint);
+    // The same consecutive-run rule as the direct path (#1194). Validation can
+    // normalize arguments, so a call still awaiting preflight is compared by what
+    // was announced. Concurrent calls can preflight out of issue order: the run
+    // extends both ways, and the most recently considered call comes first.
+    const identical = (candidate: AnnouncedNestedCall | NestedCallRecord) =>
+      candidate.fingerprint !== undefined
+      && candidate.fingerprint === (candidate.outcome === undefined ? announced?.fingerprint : fingerprint);
+    const run = new Set([
+      ...matchingRun(issued, identical, index - 1, -1),
+      ...matchingRun(issued, identical, index + 1, 1),
+    ].map((candidate) => candidate.id));
+    const scriptRun = [...this.nestedById.values()].filter((candidate) => run.has(candidate.id)).reverse();
+    const predecessor = accountingCall(scriptRun);
 
     // One liveness lookup serves both branches, mirroring the direct native
     // order (duplicates, then background-start checks, then predecessor
@@ -343,7 +348,7 @@ export class NativeToolCallPreflight {
     // including as the script's own retry after an observed failure.
     const startStatus = this.startLiveness(event.name, fingerprint);
 
-    if (duplicateInScript) {
+    if (predecessor) {
       if (startStatus.state === "active" || startStatus.state === "unknown") {
         this.markBlocked(record);
         return {
@@ -351,8 +356,7 @@ export class NativeToolCallPreflight {
           reason: this.nestedDuplicateReason(record, startStatus.state, startStatus),
         };
       }
-      const predecessor = precedingNestedRecord(tree, record);
-      if (predecessor?.outcome === "audit-timeout") {
+      if (predecessor.outcome === "audit-timeout") {
         // Same contract as the direct path (#557): the timed-out nested call ran
         // nothing, so it spends no repeated-use allowance and earns no retry
         // entitlement, while the retry lineage it carried stays attached so an
@@ -361,17 +365,13 @@ export class NativeToolCallPreflight {
         this.markAllowed(record);
         return undefined;
       }
-      if (predecessor && predecessor.outcome === "error" && predecessor.started && !predecessor.retryAttempt) {
+      if (predecessor.outcome === "error" && predecessor.started && !predecessor.retryAttempt) {
         record.retryAttempt = true;
         this.markAllowed(record);
         return undefined;
       }
       this.markBlocked(record);
-      const earlierResultObserved = tree.children.some((candidate) =>
-        candidate !== record
-        && candidate.fingerprint === fingerprint
-        && (candidate.outcome === "success" || candidate.outcome === "error"),
-      );
+      const earlierResultObserved = scriptRun.some(hasObservedResult);
       return {
         block: true,
         reason: this.nestedDuplicateReason(record, "same-script", undefined, predecessor, earlierResultObserved),
@@ -403,7 +403,7 @@ export class NativeToolCallPreflight {
    */
   private resolveNestedLineage(
     parentToolCallId: string,
-  ): { ok: true; rootId: string } | { ok: false; cause: NestedLineageCause } {
+  ): { ok: true } | { ok: false; cause: NestedLineageCause } {
     const group = this.currentGroup;
     if (!group) return { ok: false, cause: "unrooted" };
     const visited = new Set<string>([parentToolCallId]);
@@ -426,16 +426,16 @@ export class NativeToolCallPreflight {
     }
     if (root.outcome === "success" || root.outcome === "error") return { ok: false, cause: "settled" };
     if (!root.started || !isCodemodeScriptCall(root)) return { ok: false, cause: "unrooted" };
-    return { ok: true, rootId: callerId };
+    return { ok: true };
   }
 
-  private ensureNestedTree(rootId: string): NestedTree {
-    let tree = this.nestedTreesByRoot.get(rootId);
-    if (!tree) {
-      tree = { children: [], seenFingerprints: new Set() };
-      this.nestedTreesByRoot.set(rootId, tree);
+  private nestedCallsIssuedBy(parentToolCallId: string): Array<AnnouncedNestedCall | NestedCallRecord> {
+    let issued = this.nestedCallsByParent.get(parentToolCallId);
+    if (!issued) {
+      issued = [];
+      this.nestedCallsByParent.set(parentToolCallId, issued);
     }
-    return tree;
+    return issued;
   }
 
   private nestedDuplicateReason(
@@ -564,8 +564,7 @@ export class NativeToolCallPreflight {
     // Nested evidence belongs to the batch now ending; every nested execution
     // settled before its results were finalized.
     this.nestedById.clear();
-    this.nestedTreesByRoot.clear();
-    this.pendingNestedStarts.clear();
+    this.nestedCallsByParent.clear();
 
     if (typeof message.content === "string") {
       this.membersById.clear();
@@ -626,7 +625,6 @@ export class NativeToolCallPreflight {
     const group: ToolCallGroup = {
       members,
       ...(fallbackReason ? { fallbackReason, fallbackOffender } : {}),
-      seenFingerprints: new Set(),
       fallbackPosition: 0,
     };
     this.previousGroup = completed;
@@ -657,10 +655,14 @@ export class NativeToolCallPreflight {
       if (record.admission === "allowed") record.started = true;
       return;
     }
-    // Pi emits a nested tool_execution_start before the nested tool_call
-    // preflight creates its record; keep the pending observation for the
-    // nested preflight to consume.
-    if (eventParentToolCallId(args)) this.pendingNestedStarts.set(id, name);
+    // Pi announces every nested call in issue order before its tool_call
+    // preflight, including one it or an earlier guard then refuses.
+    const parentToolCallId = eventParentToolCallId(args);
+    if (!parentToolCallId || !isNestedChildCallId(id, parentToolCallId)) return;
+    if (!this.resolveNestedLineage(parentToolCallId).ok) return;
+    const input = eventArgs(args);
+    const fingerprint = input ? toolCallFingerprint(name, input) : undefined;
+    this.nestedCallsIssuedBy(parentToolCallId).push({ id, name, ...(fingerprint ? { fingerprint } : {}) });
   }
 
   private onToolResult(args: unknown[]): { isError: true } | undefined {
@@ -722,10 +724,11 @@ export class NativeToolCallPreflight {
     if (call.executionStartObserved) call.started = true;
   }
 
+  /** The identical calls, if any, that the preceding group ended with. */
   private findPreviousMember(fingerprint: string): ToolCallMember | undefined {
-    const matching = this.previousGroup?.members.filter((member) =>
-      member.fingerprint === fingerprint && !member.fallbackBlocked,
-    ) ?? [];
+    const members = this.previousGroup?.members ?? [];
+    const matching = matchingRun(members, (member) => member.fingerprint === fingerprint, members.length - 1, -1)
+      .filter((member) => !member.fallbackBlocked);
     // If an identical member was actually admitted, prefer its observed result
     // over any later same-batch member that the guard itself blocked. A timed-out
     // audit attempt is preferred last for the same reason in reverse: it carries no
@@ -734,8 +737,7 @@ export class NativeToolCallPreflight {
     // or unavailable auditor, or a guard block in the same group must never be
     // shadowed by a timed-out sibling.
     return matching.find((member) => member.admission === "allowed")
-      ?? matching.find((member) => member.outcome !== "audit-timeout")
-      ?? matching[0];
+      ?? accountingCall(matching);
   }
 
   private startLiveness(name: string, fingerprint: string): StartLiveness {
@@ -884,38 +886,25 @@ function isCodemodeScriptCall(member: ToolCallMember): boolean {
   return typeof member.input.code === "string";
 }
 
-function precedingNestedRecord(tree: NestedTree, record: NestedCallRecord): NestedCallRecord | undefined {
-  let timedOutCandidate: NestedCallRecord | undefined;
-  for (let index = tree.children.length - 2; index >= 0; index -= 1) {
-    const candidate = tree.children[index]!;
-    if (candidate.fingerprint !== record.fingerprint) continue;
-    // Same selection rule as the direct path (#557): an executed or refused
-    // sibling carries the accounting; a timed-out attempt only speaks for the
-    // identity when nothing else does.
-    if (candidate.outcome !== "audit-timeout") return candidate;
-    timedOutCandidate ??= candidate;
-  }
-  return timedOutCandidate;
+/** The unbroken run of matching calls from `start` in one direction. */
+function matchingRun<T>(calls: readonly T[], matches: (call: T) => boolean, start: number, step: -1 | 1): T[] {
+  const run: T[] = [];
+  for (let index = start; index >= 0 && index < calls.length && matches(calls[index]!); index += step) run.push(calls[index]!);
+  return run;
 }
 
 /**
- * The earlier member of one native batch that holds this batch's duplicate
- * reservation for the member's identity: the most recent one that carries
- * accounting (an executed result, a refusal, or a guard block), and otherwise the
- * most recent timed-out audit attempt. The reservation is never erased, so the
- * repeated-use decision reads what actually happened to the identity instead of
- * discarding the batch's recorded history (#557).
+ * The call of one identical run (most recently considered first) that carries its
+ * accounting: the latest executed result, refusal, or guard block, and otherwise
+ * the latest timed-out audit attempt, which speaks for the identity only when
+ * nothing else does (#557).
  */
-function precedingSameBatchMember(group: ToolCallGroup, member: ToolCallMember): ToolCallMember | undefined {
-  let timedOutCandidate: ToolCallMember | undefined;
-  for (let index = group.members.length - 1; index >= 0; index -= 1) {
-    const candidate = group.members[index]!;
-    if (candidate.position >= member.position) continue;
-    if (candidate.fingerprint !== member.fingerprint) continue;
-    if (candidate.outcome !== "audit-timeout") return candidate;
-    timedOutCandidate ??= candidate;
-  }
-  return timedOutCandidate;
+function accountingCall<T extends { outcome: ToolCallMember["outcome"] }>(run: readonly T[]): T | undefined {
+  return run.find((candidate) => candidate.outcome !== "audit-timeout") ?? run[0];
+}
+
+function hasObservedResult(call: { outcome: ToolCallMember["outcome"] }): boolean {
+  return call.outcome === "success" || call.outcome === "error";
 }
 
 /** Bounded, printable display for an observed parent call id in feedback. */
@@ -980,6 +969,13 @@ function eventParentToolCallId(args: unknown[]): string | undefined {
     if (isRecord(value) && typeof value.parentToolCallId === "string" && value.parentToolCallId.length > 0) {
       return value.parentToolCallId;
     }
+  }
+  return undefined;
+}
+
+function eventArgs(args: unknown[]): Record<string, unknown> | undefined {
+  for (const value of args) {
+    if (isRecord(value) && isRecord(value.args)) return value.args;
   }
   return undefined;
 }

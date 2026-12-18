@@ -986,12 +986,11 @@ test("real native Main restores a saved conversation with known-zero current act
   assert.equal(startedRecord.ready, true);
   await afterDriver.waitFrame((text) => {
     const counts = activityCounts(text, resumedCaption);
-    return counts !== undefined && (counts.tasks === 1 || counts.tasks === null)
-      && /^Pi (?:running|unknown) \|/u.test(counts.status);
-  }, "the actual resumed owner exposes a live-task or explicit unknown observation after foreground settlement");
+    return counts?.tasks === 1 && /^Pi bg work \|/u.test(counts.status);
+  }, "the resumed owner shows background-only work after foreground settlement");
   const liveCounts = activityCounts(afterDriver.currentText(), resumedCaption);
   assert.ok(liveCounts,
-    "the held owned worker's native sidebar observation is explicitly numeric or unknown");
+    "the held owned worker's native sidebar observation is present");
   recordActivityEvidence(evidenceFile, "owned-worker-live-foreground-idle", liveCounts!, {
     workerReady: true,
     subtasksStartObservedInSameOwnerEpoch: toolCalls.length === 1,
@@ -1373,7 +1372,7 @@ test("real native Main restores a saved conversation with known-zero current act
     "the recovery worker remains held after its real SubtasksStart dispatch")).ready, true);
   await recoveryDriver.waitFrame((text) => {
     const counts = activityCounts(text, sessionName);
-    return counts?.tasks === 1 && /^Pi (?:running|unknown) \|/u.test(counts.status);
+    return counts?.tasks === 1 && /^Pi bg work \|/u.test(counts.status);
   }, "the authenticated current-source census reports one truthful live task while its native worker is held");
   const recoveryLiveCounts = activityCounts(recoveryDriver.currentText(), sessionName);
   assert.ok(recoveryLiveCounts);

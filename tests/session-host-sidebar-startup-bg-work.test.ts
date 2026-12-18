@@ -161,6 +161,8 @@ test("Pi's empty-conversation caption, reported or literally stored, draws Pi on
     assert.deepEqual(text(draw({ ...reported, busy: false, pendingInput: false, activeTasks: 0, activeShells: 0, activity: ["Ready"] })),
       ["Pi", "  Pi idle | input none", "  bg tasks 0 | shells 0", "    Ready", ""], surface);
     assert.equal(text(draw({ label: caption }))[0], "Pi", `${surface}: a label-only row reads the same`);
+    const literal = "(session starting)";
+    assert.equal(text(draw({ label: literal, nativeSession: { sessionId: "session-1", epoch: 1, name: literal } }))[0], literal);
     for (const lifecycle of ["exited", "error"] as const) {
       assert.deepEqual(text(draw({ ...reported, lifecycle, exitCode: 2 })).slice(0, 2),
         ["Pi", `  ${lifecycle} (code 2)`], `${surface} ${lifecycle}`);

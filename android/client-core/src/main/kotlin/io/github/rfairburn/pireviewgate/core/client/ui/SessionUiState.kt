@@ -9,14 +9,6 @@ import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteSessionMetada
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterLifecycle
 
 /**
- * The fixed texts a Pi owner sends as a row's title while it has none yet: the row
- * label before the first session report, and the native name of a conversation with no
- * name and no user message. A name-unavailable diagnostic is handled separately
- * because a finished row keeps it visible.
- */
-private val PI_UNTITLED_TEXTS: Set<String> = setOf("(session starting)", "(no messages)")
-
-/**
  * Observed agent activity of one ALIVE row.
  *
  * The five values are exhaustive and [UNKNOWN] is a real answer: it means the
@@ -147,7 +139,7 @@ public data class SessionUiState(
      * Canonical card title.
      *
      * A Pi row keeps the existing validated native-conversation name, else the row
-     * label. Until the owner has an actual title for it ([PI_UNTITLED_TEXTS]) the row
+     * label. Until the owner has an actual title for it the row
      * is titled by its harness name, exactly as an untitled native CLI row already is.
      * A row whose harness is unknown keeps the owner's text. A native CLI row
      * has no Pi conversation name to show: its title is the
@@ -162,7 +154,8 @@ public data class SessionUiState(
             if (harness != SessionBackend.PI) return title
             val unavailable = title == "(session name unavailable)" &&
                 (metadata.lifecycle == RosterLifecycle.STARTING || metadata.lifecycle == RosterLifecycle.ALIVE)
-            return if (title in PI_UNTITLED_TEXTS || unavailable) SessionBackend.PI.displayLabel else title
+            val startingLabel = metadata.nativeSession == null && title == "(session starting)"
+            return if (startingLabel || title == "(no messages)" || unavailable) SessionBackend.PI.displayLabel else title
         }
 
     /** The terminal header keeps the owner's caption, independently of card placeholders. */

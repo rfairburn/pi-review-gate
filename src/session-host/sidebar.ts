@@ -3998,11 +3998,11 @@ interface CardTitleFacts {
  * finished row it is the truthful disconnected state. Card title only: the
  * reported name, Main's header, and saved captions keep the original text.
  */
-function isUntitledPiCaption(caption: string, lifecycle: CardTitleFacts["lifecycle"]): boolean {
-  return caption === PI_SESSION_STARTING_LABEL
+function isUntitledPiCaption(caption: string, item: CardTitleFacts): boolean {
+  return (caption === PI_SESSION_STARTING_LABEL && item.nativeSession == null)
     || caption === NO_MESSAGES_CAPTION
     || (caption === PI_SESSION_NAME_UNAVAILABLE_LABEL
-      && (lifecycle === "starting" || lifecycle === "alive"));
+      && (item.lifecycle === "starting" || item.lifecycle === "alive"));
 }
 
 /**
@@ -4028,7 +4028,7 @@ function cardTitle(item: CardTitleFacts): string {
     return sanitizeBounded(title, ITEM_LABEL_INPUT_MAX_CODEPOINTS);
   }
   const caption = item.nativeSession?.name ?? item.label;
-  const untitled = item.backendReported !== false && isUntitledPiCaption(caption, item.lifecycle);
+  const untitled = item.backendReported !== false && isUntitledPiCaption(caption, item);
   return sanitizeBounded(untitled ? sessionBackendDisplayLabel("pi") : caption, ITEM_LABEL_INPUT_MAX_CODEPOINTS);
 }
 

@@ -192,6 +192,20 @@ class SessionsOpenTerminalControllerComponentTest {
         assertEquals(ObservedState.RETITLED, terminal.terminal.sessionTitle)
     }
 
+    @Test fun piCardFallbackDoesNotReplaceTheTerminalHeader() {
+        val h = start()
+        harness = h
+        h.setRoster(ObservedState.REVISION + 1L, "(no messages)", reportsBackend = true)
+        compose.setContent { h.Content() }
+        val row = awaitRow()
+        assertEquals("Pi", row.displayTitle)
+        compose.waitUntil(10_000) { row.selectProof?.grantsAction() == true }
+        openTerminal().assertIsDisplayed().assertIsEnabled().performTouchInput { click(center) }
+        compose.waitUntil(10_000) { h.controller.ui.value.route is ClientRoute.Terminal }
+        val terminal = h.controller.ui.value.route as ClientRoute.Terminal
+        assertEquals("(no messages)", terminal.terminal.sessionTitle)
+    }
+
     private fun openTerminal() = compose.onAllNodesWithText("Open terminal").onFirst()
 
     private fun start(): ControllerHarness {
@@ -288,8 +302,8 @@ class SessionsOpenTerminalControllerComponentTest {
             )
         }
 
-        fun setRoster(revision: Long, title: String = ObservedState.TITLE) {
-            setRuntimeState(controller.runtime, ObservedState.runtime(revision, title))
+        fun setRoster(revision: Long, title: String = ObservedState.TITLE, reportsBackend: Boolean = false) {
+            setRuntimeState(controller.runtime, ObservedState.runtime(revision, title, reportsBackend))
             compose.runOnIdle { refreshController(controller) }
         }
 
@@ -333,8 +347,8 @@ class SessionsOpenTerminalControllerComponentTest {
             notice = null,
         )
 
-        fun runtime(revision: Long, title: String) = ClientRuntimeState(
-            hosts = listOf(HostRuntimeState(hostId, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(revision, title))),
+        fun runtime(revision: Long, title: String, reportsBackend: Boolean = false) = ClientRuntimeState(
+            hosts = listOf(HostRuntimeState(hostId, DIRECT_GENERATION, HostLanePhase.ATTACHED, roster(revision, title, reportsBackend))),
             selection = null,
             pendingSelection = null,
             rememberedTarget = null,
@@ -346,7 +360,7 @@ class SessionsOpenTerminalControllerComponentTest {
             closed = false,
         )
 
-        private fun roster(revision: Long, title: String) = RosterClientState(
+        private fun roster(revision: Long, title: String, reportsBackend: Boolean) = RosterClientState(
             hostId = hostId.value,
             generation = 1,
             phase = RosterClientPhase.SUBSCRIBED,
@@ -378,7 +392,8 @@ class SessionsOpenTerminalControllerComponentTest {
             ),
             subscriptionId = "synthetic-subscription-$revision",
             subscriptionRunId = run,
-            capabilities = listOf(
+            capabilities = listOfNotNull(
+                RosterWire.NATIVE_CAPABILITY.takeIf { reportsBackend },
                 RosterWire.CLOSE_CAPABILITY, RosterWire.CREATE_CAPABILITY,
                 RosterWire.RENAME_CAPABILITY, RosterWire.SAVED_CAPABILITY,
                 RosterWire.ROSTER_SLOT_CAPABILITY,

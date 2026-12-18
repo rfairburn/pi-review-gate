@@ -121,6 +121,7 @@ class SessionCardHarnessTransitionTest {
             if (harness == SessionBackend.PI) {
                 assertEquals("(no messages)", started.terminalTitle)
                 assertEquals("Pi", titled(started, "(no messages)").displayTitle)
+                assertEquals("(session starting)", titled(started, "(session starting)").displayTitle)
             }
             assertEquals("First question", titled(started, "First question").displayTitle)
         }

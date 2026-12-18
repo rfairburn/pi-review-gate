@@ -10,7 +10,7 @@ import {
 } from "../../capture";
 import type { ReviewGateConfig } from "../../config";
 import type { EvidenceState } from "../../evidence";
-import { acquireReviewWorkspaceSnapshot, type ReviewEvidenceMethod } from "../../review-evidence";
+import { acquireReviewWorkspaceSnapshot, isReviewableToolObservation, type ReviewEvidenceMethod } from "../../review-evidence";
 import { InPlaceSnapshotComparisonFailure, isOperationalComparisonFailure } from "./evidence-failure";
 
 // ── launch-time baseline and attribution ─────────────────────────────────────
@@ -59,12 +59,11 @@ export function createInPlaceToolBasis(workspaceRoot: string, origin?: "fallback
     ...(origin === "fallback" ? { fallback: true } : origin === "review_disabled" ? { reviewDisabled: true } : {}) };
 }
 
-/** Retained calls with possible effects/unknown scope matter even without lexical paths.
- * Known read-only observations alone do not create a new work identity. */
+/** Retained positive write observations (#754) matter even without lexical
+ * paths. Reads, unknown commands and unknown tools alone do not create a new
+ * work identity. */
 export function inPlaceObservedWorkIdentity(evidence: EvidenceState): string {
-  const readOnly = new Set(["read", "Read", "ls", "find", "grep", "Grep", "Glob", "WebSearch", "WebFetch", "GitRead"]);
-  const events = evidence.events.filter((event) => !readOnly.has(event.toolName)
-    || event.candidatePaths.length > 0 || event.riskSignals.length > 0);
+  const events = evidence.events.filter(isReviewableToolObservation);
   return createHash("sha256").update(JSON.stringify(events)).digest("hex");
 }
 
@@ -79,9 +78,10 @@ export function inPlaceUnknownEvidenceMark(evidence: EvidenceState): InPlaceUnkn
 }
 
 export function inPlaceToolIdentity(evidence: EvidenceState): string {
-  // Revisions advance before the bounded event ledger fills, including unknown scope.
+  // The positive-write revision keeps advancing past the bounded event ledger
+  // (#754). Sticky truncation is disclosure, not new work identity.
   return JSON.stringify([evidence.toolObservationRevision ?? 0, evidence.externalObservationRevision ?? 0,
-    evidence.toolObservationsTruncated === true, inPlaceObservedWorkIdentity(evidence),
+    inPlaceObservedWorkIdentity(evidence),
     [...evidence.candidates.values()].map((candidate) => [candidate.absolutePath,
       snapshotEntryId(candidate.afterSnapshot), candidate.afterContentTruncated === true, candidate.afterError ?? "",
     ]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),

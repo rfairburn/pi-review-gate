@@ -2379,10 +2379,14 @@ test("an automatic unchanged settlement never closes a window a newer exchange t
   assert.equal(first?.reviewWindow.reviewHistory.length, 1, "the first review recorded its verdict");
   assert.ok(first?.reviewWindow.bundleDir !== undefined, "the window owns an evidence bundle");
 
-  // A qualifying call that changes nothing: the settlement completes the exchange
-  // and reports an unchanged response instead of a verdict.
-  await f.start("touch the story without changing it");
-  await f.edit("story-write", afterTransition);
+  // A recorded read-only call that changes nothing: the settlement completes the
+  // exchange and reports an unchanged response instead of a verdict. (#754: an
+  // unchanged known write is itself reviewable work, so it is not used here.)
+  await f.start("look at the story without changing it");
+  const readInput = { command: "cat story.txt" };
+  await trigger(f.rt.hooks, "tool_call", { toolName: "bash", toolCallId: "story-read", input: readInput }, f.rt.ctx);
+  await trigger(f.rt.hooks, "tool_result", { toolName: "bash", toolCallId: "story-read", input: readInput,
+    result: { content: [{ type: "text", text: afterTransition }] } }, f.rt.ctx);
   const realSync = bundle.syncReviewWindowArtifacts;
   let armed = false;
   t.mock.method(bundle, "syncReviewWindowArtifacts", async (...args: Parameters<typeof realSync>) => {
@@ -4068,11 +4072,12 @@ test("a completed Git-loss gap keeps the write that qualified since the last rea
     const write = { toolName: "write", toolInput: { path: "extra.txt", content: "written during the pass response\n" } };
     const toolCallId = "gap-in-root-write";
     const toolResult = { content: [{ type: "text", text: "written" }] };
-    await capturePrimaryOperationBoundary({ state: window.evidence, cwd, ...write, toolCallId, config });
+    await capturePrimaryOperationBoundary({ state: window.evidence, cwd, ...write, toolCallId, config,
+      callSequence: window.evidence.nextSequence });
     await recordToolCallEvidence({ state: window.evidence, cwd, ...write, snapshotOptions: limits, exchangeSequence: response.sequence });
     await writeFile(join(cwd, "extra.txt"), "written during the pass response\n");
     await settlePrimaryOperationBoundary({ state: window.evidence, cwd, toolName: write.toolName, toolCallId,
-      exchangeSequence: response.sequence, resultSequence: window.evidence.nextSequence, config });
+      exchangeSequence: response.sequence, config });
     recordToolResultEvidence({ state: window.evidence, ...write, result: toolResult, exchangeSequence: response.sequence });
     await rm(join(cwd, ".git"), { recursive: true, force: true });
     await assert.rejects(gitIn(cwd, "rev-parse", "--show-toplevel"), "the Git metadata really is gone");
@@ -4200,10 +4205,11 @@ test("a raw before-state still reviews a write recorded before the workspace bec
     const write = { toolName: "write", toolInput: { path: "extra.txt", content: "written before git init\n" } };
     const toolCallId = "rawtogit-write-1";
     await recordToolCallEvidence({ state: window.evidence, cwd, ...write, snapshotOptions: limits, exchangeSequence: response.sequence });
-    await capturePrimaryOperationBoundary({ state: window.evidence, cwd, toolName: write.toolName, toolCallId, toolInput: write.toolInput, config });
+    await capturePrimaryOperationBoundary({ state: window.evidence, cwd, ...write, toolCallId, config,
+      callSequence: window.evidence.events.at(-1)!.sequence });
     await writeFile(join(cwd, "extra.txt"), "written before git init\n");
     await settlePrimaryOperationBoundary({ state: window.evidence, cwd, toolName: write.toolName, toolCallId,
-      exchangeSequence: response.sequence, resultSequence: window.evidence.nextSequence, config });
+      exchangeSequence: response.sequence, config });
     recordToolResultEvidence({ state: window.evidence, ...write, result: { content: [{ type: "text", text: "written" }] }, exchangeSequence: response.sequence });
 
     // The format change: from here a new capture would choose a Git checkpoint,

@@ -282,10 +282,10 @@ test("powershell command evidence receives the same extraction as bash", () => {
   assert.deepEqual(powershellResult.paths.map((item) => ({ path: item.path, source: item.source.split(":")[1] })),
     bashResult.paths.map((item) => ({ path: item.path, source: item.source.split(":")[1] })));
   assert.deepEqual(powershellResult.riskSignals, bashResult.riskSignals);
-  assert.deepEqual(powershellResult.paths.map((item) => item.path), ["generated/report.txt", "logs/out.txt"]);
+  assert.deepEqual(powershellResult.paths.map((item) => item.path), ["logs/out.txt", "generated/report.txt"]);
   assert.ok(powershellResult.riskSignals.includes("shell_redirection"));
   assert.ok(powershellResult.riskSignals.includes("tee_write"));
-  assert.deepEqual(extractCandidatePaths("powershell", { command: "Remove-Item /tmp/a" }).paths, []);
+  assert.deepEqual(extractCandidatePaths("powershell", { command: "Remove-Item /tmp/a" }).paths, [{ path: "/tmp/a", source: "powershell:command" }]);
   assert.equal(shouldRecordToolCallEvidence("powershell"), true);
   assert.equal(EVIDENCE_COMMAND_TOOL_NAMES.has("powershell"), true);
 });

@@ -27,6 +27,8 @@ export interface ExecutorTurn {
 }
 
 export interface ExecutorToolObservation {
+  /** A third-party label does not establish built-in tool semantics. */
+  extensionTool?: boolean;
   stage: "start" | "end";
   toolName: string;
   toolInput?: Record<string, unknown>;

@@ -736,12 +736,14 @@ function reviewedContributionBasis(
 
 // The canonical observations are the sole tool-review identity source. Do not
 // bind to full-root filesystem differences or invent a second observation
-// counter. Include unknown-scope revisions even when no path was extractable.
+// counter. The positive-write revision (#754) covers writes whose paths were
+// not extractable or retained; sticky truncation is disclosure, not identity.
+// This is the recorded tool-method identity; post-pass re-review is decided by
+// the shared positive-write revision alone.
 function workerToolReviewIdentity(evidence: EvidenceState): string {
   return createHash("sha256").update(JSON.stringify({
     revision: evidence.toolObservationRevision ?? 0,
-    unknownScopeRevision: evidence.externalObservationRevision ?? 0,
-    truncated: evidence.toolObservationsTruncated === true,
+    positiveWriteRevision: evidence.externalObservationRevision ?? 0,
     candidates: [...evidence.candidates.values()]
       .filter((candidate) => candidate.toolObserved || candidate.externalSideEffect)
       .sort((a, b) => a.absolutePath.localeCompare(b.absolutePath))
@@ -974,9 +976,11 @@ async function settleReviewEvidenceUnavailable(input: {
  *    integration-eligible), and a corrective turn with no file delta stays
  *    reviewable instead of stopping early.
  * 7. On pass, transmits the actual evidence method and resumes once. New
- *    reviewable evidence re-enters review. Otherwise pins the independently
- *    verified landing candidate under workers/<task-id>; a tool-method pass
- *    never certifies the candidate's exact tree.
+ *    reviewable evidence re-enters review — including an observed outside-root
+ *    side effect or a new genuine unknown with an unchanged tree (#754).
+ *    Otherwise pins the independently verified landing candidate under
+ *    workers/<task-id>; a tool-method pass never certifies the candidate's
+ *    exact tree.
  * 8. If subtask review is off, the gate is disabled, or no subtask reviewers
  *    resolve, pins the changed candidate and returns
  *    completed_unreviewed.
@@ -1284,8 +1288,14 @@ export async function runWaveWorkerLifecycle(
     }
     effectiveAssignment = steeredResult.effectiveAssignment ?? effectiveAssignment;
     nextExecutorTurn = (steeredResult.lastExecutorTurn ?? nextExecutorTurn) + 1;
+    // #754: `requiresReview` is a canonical-evidence fact in either evidence
+    // method — a positive write observation (a known write even with
+    // unchanged content, or an outside-root write) or an explicit safety
+    // requirement, never unknown scope or truncation alone — so it gates a
+    // steered no-file turn regardless of method; the in-tree delta is gated
+    // separately.
     if (["executor_error", "timeout", "cancelled"].includes(steeredResult.status)
-      || (steeredResult.status === "no_changes" && !(evidencePolicy.toolOnly && window.evidence.requiresReview))) {
+      || (steeredResult.status === "no_changes" && window.evidence.requiresReview !== true)) {
       const status: WaveWorkerLifecycleStatus = steeredResult.status === "executor_error"
         ? "executor_error"
         : steeredResult.status === "timeout"
@@ -1634,8 +1644,12 @@ export async function runWaveWorkerLifecycle(
       }
       effectiveAssignment = steeredResult.effectiveAssignment ?? effectiveAssignment;
       nextExecutorTurn = (steeredResult.lastExecutorTurn ?? nextExecutorTurn) + 1;
+      // #754: same canonical-evidence rule as the deferred-steering gate —
+      // positive write observations (including outside-only writes) reach a
+      // reviewer even when the steered turn leaves no in-tree delta in either
+      // evidence method.
       if (["executor_error", "timeout", "cancelled"].includes(steeredResult.status)
-        || (steeredResult.status === "no_changes" && !(evidencePolicy.toolOnly && window.evidence.requiresReview))) {
+        || (steeredResult.status === "no_changes" && window.evidence.requiresReview !== true)) {
         // A steered turn with no file delta is the canonical no-file outcome,
         // never a correction-budget claim (#538).
         const status: WaveWorkerLifecycleStatus = steeredResult.status === "no_changes"
@@ -1972,7 +1986,12 @@ export async function runWaveWorkerLifecycle(
     // ── 6. Pass: transmit for observation, resume once ──
     const passedCommitSha = currentCandidate.commitSha;
     const passedTreeSha = currentCandidate.treeSha;
-    const passedToolIdentity = cycle.toolReviewIdentity;
+    // #754: the canonical positive-write revision as of this verified pass. Any
+    // positive write during the confirmation turn — in-tree or outside-only,
+    // even with unchanged content and past the bounded ledger — moves this and
+    // must re-enter review in both evidence methods. Reads, unknown commands,
+    // unknown tools and truncation or incomplete evidence alone never move it.
+    const passedExternalRevision = window.evidence.externalObservationRevision ?? 0;
     const toolMethod = reviewOutput.evidenceMethod === "tool-only" || reviewOutput.evidenceMethod === "tool-only-fallback";
 
     reportProgress(input, {
@@ -2105,7 +2124,14 @@ export async function runWaveWorkerLifecycle(
       return result;
     }
 
-    if (confirmResult.status === "no_changes" && !toolMethod) {
+    // #754: short-circuit to no_changes only while the canonical
+    // positive-write revision still matches the passing one. A new positive
+    // write during this confirmation falls through instead,
+    // so the unchanged-tree/moved-revision branch re-enters review — the
+    // candidate is set even for a no-delta turn, and no-delta acceptance
+    // still never pins a landing ref.
+    if (confirmResult.status === "no_changes" && !toolMethod
+      && (window.evidence.externalObservationRevision ?? 0) === passedExternalRevision) {
       // Confirmation reverted all changes — return no_changes without pinning.
       const result: WaveWorkerLifecycleResult = {
         status: "no_changes",
@@ -2125,10 +2151,18 @@ export async function runWaveWorkerLifecycle(
     const confirmCandidate = confirmResult.candidate!;
 
     // Snapshot verdicts certify a tree. Tool-method verdicts certify only
-    // the retained observed identity, independently of the normalized landing
-    // candidate. REPORT-only changes must not cause repeated reviews; new
-    // same-path edits or unknown-scope observations must.
-    if (toolMethod ? workerToolReviewIdentity(window.evidence) === passedToolIdentity : confirmCandidate.treeSha === passedTreeSha) {
+    // the retained observed evidence, independently of the normalized landing
+    // candidate. One shared positive-write decision (#754) re-arms either
+    // method: a moved positive-write revision re-enters review even with an
+    // unchanged tree, so a known same-content rewrite or an outside-only write
+    // reaches a reviewer. A snapshot pass additionally re-arms on any real tree
+    // change, whatever the calls were. Under the tool method, reads, unknown
+    // commands, unknown tools, REPORT-only changes, truncation, and recaptured
+    // after-states moved by non-positive activity stay quiet; the landing
+    // candidate is still independently verified below and disclosed as not
+    // exact-snapshot certified.
+    if ((window.evidence.externalObservationRevision ?? 0) === passedExternalRevision
+      && (toolMethod || confirmCandidate.treeSha === passedTreeSha)) {
       // The pass is tied to the exact immutable cycle candidate/tree: the
       // cycle alias must still pin the passed commit before acceptance.
       const passedCycle = reviewCycles[reviewCycles.length - 1];
@@ -2219,9 +2253,10 @@ export async function runWaveWorkerLifecycle(
       return result;
     }
 
-    // The selected review identity changed. A bounded ledger can retain no
-    // new exchange events even though canonical revisions prove new unknown
-    // scope. This is an actual new assessment, not an unchanged pass response.
+    // The positive-write revision or the reviewed tree changed. A bounded
+    // ledger can retain no new exchange events even though the canonical
+    // revision proves a new positive write past overflow. This is an actual
+    // new assessment, not an unchanged pass response.
     // Keep its causal review metadata and all retained evidence; do not invent
     // an event or change candidate verification to force the shared gate.
     const activeExchange = window.activeExchange;

@@ -53,14 +53,22 @@
  *     instead of inheriting an already-passed delta. Windows that are still
  *     unresolved — deferred at the correction cap, or waiting on a repeated
  *     no-progress decision — stay open exactly as they do in Pi.
- *   - `requireNewToolActivity` is TRUE, with the row's own qualifying-activity
- *     fact supplied as `qualifyingToolActivity`: a native row reports a tool
- *     call as a name plus a read-only flag on the independent activity lane.
- *     Complete, matching reviewable observations narrow eligibility for the
- *     Tools methods; they never replace that independent trigger. Zero reported
- *     activity is never a review, and a turn that does not qualify still settles through
- *     `runReview`, which returns the no-review outcome and decides whether the
- *     window closes.
+ *   - `requireNewToolActivity` is TRUE, with the row's own tool-activity fact
+ *     supplied as `qualifyingToolActivity`: a native row reports each tool call
+ *     by name on the independent activity lane, and #754 counts EVERY reported
+ *     call as actual activity — a name is never a read-only exemption and never
+ *     a write finding. Activity alone is not a review: the shared run still
+ *     needs a real workspace delta or a positive write finding for a snapshot,
+ *     and a complete, matching positive observation pair for the Tools methods
+ *     (`nativeToolEvidence.qualifyingObservation`). Within a passing review's
+ *     own response, structured lanes in both methods also supply
+ *     `nativeToolEvidence.qualifyingPassObservation` (#316 under #754): only a
+ *     recognized write this Stop observed, whose outcome is unknown, changed,
+ *     or named an outside target, rearms review — never drift, a read, a
+ *     status-only edge, or a proved no-op. Observations never create
+ *     activity. Zero reported activity is never a review, and a turn that does
+ *     not qualify still settles through `runReview`, which returns the
+ *     no-review outcome and decides whether the window closes.
  *   - Cancellation is the provider hanging up: the broker aborts the handler's
  *     signal when the row's socket closes, and `dispose()` aborts in-flight
  *     reviews. An aborted review keeps its baseline so the next `Stop`
@@ -225,10 +233,13 @@ export type NativeReviewBackgroundState =
   | { readonly state: "running"; readonly count: number }
   | { readonly state: "unknown"; readonly detail: string };
 
-/** One completed tool call the provider reported for this row's conversation. */
+/**
+ * One completed tool call the provider reported for this row's conversation.
+ * #754: activity only. The name is never classified here; whether the call
+ * wrote anything is decided from positive observation findings or the delta.
+ */
 export interface NativeReviewToolActivity {
   readonly toolName: string;
-  readonly readOnly: boolean;
 }
 
 export interface NativeReviewCoordinatorDependencies {
@@ -429,7 +440,7 @@ interface Conversation {
   /** True once superseded by another conversation; no new request joins it. */
   closed: boolean;
   /**
-   * #736 U6: the non-read-only activity count as of this window's LAST RECORDED
+   * #736 U6: the tool activity count as of this window's LAST RECORDED
    * review — Pi's watermark, which `hasNewQualifyingToolCall` measures from
    * `window.reviewHistory.at(-1)`. It is set when a window first gets its
    * baseline and advances only when a verdict is recorded, so a review that
@@ -798,16 +809,14 @@ export function createNativeReviewCoordinator(
   // Only authenticated held cuts can claim identities. Keep tombstones across
   // windows and session switches; an evicted key could reopen a replayed prompt.
   const observationScopes = new Set<string>();
-  /** Non-read-only tool calls reported per provider conversation id. */
-  const nonReadOnlyActivity = new Map<string, number>();
   /**
-   * EVERY tool call reported per provider conversation id, read-only included.
-   * Pi's no-progress check reads `window.evidence.events.length`, which records
-   * every tool call; the separate native name/flag lane remains the source of
-   * that fact, since structured observation delivery need not be complete.
-   * This count is the native stand-in for the same fact.
+   * EVERY tool call reported per provider conversation id (#754: no read-only
+   * exemption). It is the activity gate's watermarked count, and also the
+   * native stand-in for Pi's no-progress `window.evidence.events.length`; the
+   * separate native activity lane remains the source of that fact, since
+   * structured observation delivery need not be complete.
    */
-  const allActivity = new Map<string, number>();
+  const toolActivity = new Map<string, number>();
   /** Every in-flight review's controller, so dispose can abort all of them. */
   const inFlight = new Set<AbortController>();
   /**
@@ -909,9 +918,7 @@ export function createNativeReviewCoordinator(
     recordCleanupNotice(cleanupNotice(operation, reason));
   }
 
-  const activityCount = (sessionId: string): number => nonReadOnlyActivity.get(sessionId) ?? 0;
-
-  const allActivityCount = (sessionId: string): number => allActivity.get(sessionId) ?? 0;
+  const activityCount = (sessionId: string): number => toolActivity.get(sessionId) ?? 0;
 
   function openConversation(sessionId: string): Conversation {
     const state = createState();
@@ -923,7 +930,7 @@ export function createNativeReviewCoordinator(
       sessionId,
       scope,
       state,
-      observations: new NativeReviewObservations(),
+      observations: new NativeReviewObservations(deps.workspace),
       chain: Promise.resolve(),
       controllers: new Set(),
       closed: false,
@@ -1160,8 +1167,7 @@ export function createNativeReviewCoordinator(
       .catch(() => undefined);
     pendingReleases.add(release);
     void release.then(() => pendingReleases.delete(release));
-    nonReadOnlyActivity.delete(conversation.sessionId);
-    allActivity.delete(conversation.sessionId);
+    toolActivity.delete(conversation.sessionId);
   }
 
   /**
@@ -1646,13 +1652,15 @@ export function createNativeReviewCoordinator(
       conversation.pendingReconcileNotice = { window, notice: reconcileNotice };
     }
 
-    // #736 U21: this lane's qualifying-activity fact, from the tool calls the
-    // row reported itself. A review is earned by a reported non-read-only call
-    // since the last recorded review; a workspace change alone (runtime, an
-    // external writer, or a background task) never starts one, which is Pi's
-    // #461 rule. Zero reported activity is not qualifying either — the mark
-    // starts at zero — so a conversation that never reported a call is never
-    // reviewed, whatever its workspace looks like.
+    // #736 U21: this lane's tool-activity fact, from the tool calls the row
+    // reported itself. #754: any reported call since the last recorded review
+    // is activity; it is a prerequisite, never a write finding, so the shared
+    // run still needs a delta or a positive observation before it reviews. A
+    // workspace change alone (runtime, an external writer, or a background
+    // task) never starts one, which is Pi's #461 rule. Zero reported activity
+    // is not qualifying either — the mark starts at zero — so a conversation
+    // that never reported a call is never reviewed, whatever its workspace
+    // looks like.
     //
     // #736 U3: the fact never short-circuits the settlement. Like Pi, this lane
     // always reaches `runReview` with `requireNewToolActivity` and hands it the
@@ -1751,6 +1759,15 @@ export function createNativeReviewCoordinator(
       if (structured && matched && !signal.aborted && !scopeLost() && session.primarySnapshotFallback) onFallback();
     };
     const qualifyingObservation = matched && writerCensusIdle && conversation.observations.hasReviewablePair(observationCut, window);
+    // #316 under #754: the special same-pass fact, from this exact Stop's own
+    // admitted observations only — a recognized write whose outcome is unknown,
+    // a real change, or an observed outside write. A proved no-op, a read, an
+    // unknown command, a status-only edge, missing evidence, and any workspace
+    // drift never set it. The shared run consults it only within a passing
+    // review's own response, together with ordinary activity and (for Tools
+    // methods) the complete pair above; it never captures anything new.
+    const qualifyingPassObservation = matched && writerCensusIdle
+      && conversation.observations.hasQualifyingPassWrite(observationCut, window);
 
     // K1: the no-reviewer notice belongs to a turn that was going to review. A
     // non-qualifying turn runs no reviewer either way and settles into one of
@@ -1841,7 +1858,11 @@ export function createNativeReviewCoordinator(
       const hasDisplayEvents = evidence.events.length > 0 || (originContext?.length ?? 0) > 0;
       const reviewInput: ReviewRunInput = {
         evidencePolicy,
-        ...(structured ? { nativeToolEvidence: { qualifyingObservation } } : {}),
+        ...(structured ? { nativeToolEvidence: {
+          qualifyingObservation, qualifyingPassObservation,
+          // A complete no-op must not supply the pair for a different, unpaired write.
+          qualifyingPassPair: qualifyingObservation && observationCut.passPair === true,
+        } } : {}),
         cwd: deps.workspace,
         checkpointScope: conversation.scope,
         request: `${hasDisplayEvents ? NATIVE_BOUNDED_TOOL_EVIDENCE_NOTE : NATIVE_TOOL_EVIDENCE_NOTE}\n\n${buildRequestContext(state, window, { priorFeedback: "latest" })}`,
@@ -2177,7 +2198,11 @@ export function createNativeReviewCoordinator(
         const warned = boundedUserMessage([
           ...(unresolvedFeedback ? [NATIVE_UNRESOLVED_FEEDBACK_NOTICE] : []),
           ...(pass !== undefined && unattributedChanges ? [unattributedChangesNotice(pass.sequence)] : []),
+          // #754: a Tools-only turn of reads or unclassified tools alone stays
+          // quiet; only a positive finding it could not review, or loss of
+          // unknown identity, is disclosed as an unreviewed turn.
           ...(structured && writerCensusIdle && output.evidenceMethod !== "snapshot" && !qualifyingObservation
+            && (!matched || conversation.observations.hasUnreviewedRisk(observationCut, window))
             ? [matched ? NATIVE_TOOL_OBSERVATIONS_UNAVAILABLE_NOTICE : NATIVE_TOOL_SCOPE_UNAVAILABLE_NOTICE] : []),
           ...notices,
         ]);
@@ -2205,7 +2230,7 @@ export function createNativeReviewCoordinator(
           changes: output.changes,
           // The separate activity count stands in for Pi's evidence-event count: a correction
           // turn that ran tools made progress, whatever its fingerprint looks like.
-          evidenceEventCount: allActivityCount(conversation.sessionId),
+          evidenceEventCount: activityCount(conversation.sessionId),
         })) {
           const transmission = await transmit("sent_at_cap", "deferred");
           if (transmission === undefined) return hungUp();
@@ -2230,7 +2255,7 @@ export function createNativeReviewCoordinator(
           changes: output.changes,
           // The same stand-in count, read live here as Pi reads its event list
           // live, so the next turn's activity is what raises the bar.
-          evidenceEventCount: allActivityCount(conversation.sessionId),
+          evidenceEventCount: activityCount(conversation.sessionId),
         });
         if (window.correctionCycles >= reviewConfig.maxCorrectionCycles) {
           const transmission = await transmit("sent_at_cap", "deferred");
@@ -2870,12 +2895,10 @@ export function createNativeReviewCoordinator(
       conversation.observations.noteGap(conversation.state.reviewWindow, turnId);
     },
 
-    noteToolActivity(sessionId, activity) {
+    noteToolActivity(sessionId) {
       activityTracked = true;
       if (disposed) return;
-      allActivity.set(sessionId, (allActivity.get(sessionId) ?? 0) + 1);
-      if (activity.readOnly) return;
-      nonReadOnlyActivity.set(sessionId, (nonReadOnlyActivity.get(sessionId) ?? 0) + 1);
+      toolActivity.set(sessionId, (toolActivity.get(sessionId) ?? 0) + 1);
     },
 
     get activityTracked(): boolean {
@@ -2902,8 +2925,7 @@ export function createNativeReviewCoordinator(
       // A superseded conversation's release may still be in flight; it owns
       // descriptors too, and nothing this module created is left behind.
       await Promise.all([...pendingReleases]);
-      nonReadOnlyActivity.clear();
-      allActivity.clear();
+      toolActivity.clear();
       observationScopes.clear();
       return { unreviewedConversations };
     },

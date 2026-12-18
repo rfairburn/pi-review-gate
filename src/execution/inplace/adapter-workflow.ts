@@ -1,5 +1,5 @@
 import { join, resolve } from "node:path";
-import { isOutsideObservedPath } from "../../review-evidence";
+import { isOutsideObservedPath, shouldRearmAfterPass } from "../../review-evidence";
 import { DEFAULT_EXECUTION_RETRY_POLICY, type ReviewGateConfig } from "../../config";
 import { captureObservedToolPathAfterStates, recordToolEventObservability, type EvidenceState } from "../../evidence";
 import { createExecutorAdapter } from "../adapters/factory";
@@ -60,7 +60,8 @@ export async function runInplaceTurnWorker(input: InPlaceRunInput & {
   priorSession?: ExecutorSession;
   evidence: EvidenceState;
   baseline: InPlaceBasis;
-  /** Only this run's pass response uses captured activity, not a call alone. */
+  /** Only this run's same passing-review response uses paired boundary
+   * outcomes for positive writes; every other window keeps the ordinary gate. */
   passResponse?: { isCurrent?: () => boolean };
 }): Promise<InPlaceWorkerResult> {
   const { taskId, task, config } = input;
@@ -220,28 +221,29 @@ export async function runInplaceTurnWorker(input: InPlaceRunInput & {
         assignment,
         onUpdate: input.onUpdate,
         onLiveControl: input.onLiveControl,
-        trackObservationEffects: Boolean(input.passResponse),
         onToolObservation: ({ reviewable }) => {
           toolObservations += 1;
           if (reviewable) reviewableToolObservations += 1;
         },
-        onQualifyingObservation: ({ event, paths, capturedEffect }) => {
+        trackObservationEffects: Boolean(input.passResponse),
+        // #754: the shared positive write decision is the only per-observation
+        // qualifier, identical on both edges. Reads, unknown commands, unknown
+        // tools and incomplete or truncated observations never qualify by
+        // themselves. Outside the same-pass response a known write qualifies
+        // even with unchanged content.
+        onQualifyingObservation: ({ paths, verifiedUnchanged }) => {
           if (!input.passResponse || input.passResponse.isCurrent?.() === false) {
             qualifyingObservations += 1;
             return;
           }
-          // A relevant observed outside-root candidate qualifies without a
-          // verified external diff; redacted/truncated display spellings are
-          // never resolved, only the recorder's usable identities.
-          if (paths.some((path) => isOutsideObservedPath(path, input.workspaceRoot))) {
-            qualifyingObservations += 1;
-            return;
-          }
-          // In-root activity needs affirmative captured effect evidence from the
-          // same operation's boundaries. A call alone, a no-op, or an
-          // unavailable/unpaired boundary never qualifies merely by being
-          // incomplete; uncertainty is disclosed without fabricating activity.
-          if (event.phase === "tool_result" && capturedEffect === true) qualifyingObservations += 1;
+          // #316 under #754, same passing-review response only: a recognized
+          // write rearms when it reached an observed outside-root target or
+          // when its outcome is not proven unchanged (an actual change or an
+          // indeterminate outcome). A proven identical rewrite or failed no-op
+          // stays quiet. Redacted/truncated display spellings are never
+          // resolved, only the recorder's usable identities.
+          const outside = paths.some((path) => isOutsideObservedPath(path, input.workspaceRoot));
+          if (shouldRearmAfterPass(true, outside, verifiedUnchanged === true)) qualifyingObservations += 1;
         },
       });
     } finally {
@@ -251,7 +253,11 @@ export async function runInplaceTurnWorker(input: InPlaceRunInput & {
         : "failed";
       await writeOperationRecord(operation);
     }
-    if ((input.evidence.toolObservationRevision ?? 0) !== observedBefore[0]
+    // Refresh retained after-states after any observed tool activity: a
+    // non-qualifying call (#754) can still change an earlier candidate, and the
+    // retained evidence must stay current without that call becoming a write.
+    if (toolObservations > 0
+      || (input.evidence.toolObservationRevision ?? 0) !== observedBefore[0]
       || (input.evidence.externalObservationRevision ?? 0) !== observedBefore[1]
       || inPlaceObservedWorkIdentity(input.evidence) !== observedWorkBefore) {
       await captureObservedToolPathAfterStates(input.evidence, input.workspaceRoot, {

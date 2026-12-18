@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import {
   createEvidenceState,
@@ -13,6 +14,58 @@ const base = { toolName: "bash", adapter: "test-adapter", observationId: "call-1
 const marker = EVIDENCE_TEXT_TRUNCATION_MARKER;
 const omitted = marker.trimStart();
 const snapshotOptions = { maxFileBytes: 1024, maxSnapshotBytes: 1024 };
+
+test("Git output options retain outside targets but pathspecs do not", () => {
+  const absolute = resolve("..", "outside.log");
+  for (const [prefix, output, expected] of [
+    ["--no-pager", absolute, absolute], ["-C .", absolute, absolute],
+    ["-C .. --no-pager -C other", "outside.log", join("..", "other", "outside.log")],
+  ] as const) {
+    const command = `git ${prefix} log -1 --format=%h --output='${output}'`;
+    const { event } = projectObservedToolEvidence({ ...base, stage: "start", toolInput: { command } });
+    assert.deepEqual(event.candidatePaths, [expected]);
+    assert.ok(event.riskSignals.includes("git_output"));
+  }
+  const path = String.raw`C:\Temp\outside A&B.txt`;
+  for (const toolName of ["PowerShell", "bash"]) {
+    for (const separator of ["=", " "]) {
+      const command = `git diff --no-index --output${separator}"${path}" one two`;
+      const { event } = projectObservedToolEvidence({ ...base, stage: "start", toolName, toolInput: { command } });
+      assert.deepEqual(event.candidatePaths, [path]);
+    }
+    const { event } = projectObservedToolEvidence({ ...base, stage: "start", toolName, toolInput: { command: "git diff -- --output=../outside" } });
+    assert.deepEqual(event.candidatePaths, []);
+  }
+});
+
+test("Codex PowerShell output preserves the rendered operation and decoded outside target", () => {
+  const command = String.raw`"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "Set-Content -LiteralPath 'C:\\Temp\\O''Brien & team.txt' -Value changed"`;
+  const { event } = projectObservedToolEvidence({ ...base, stage: "start", toolInput: { command } });
+  assert.deepEqual(event.candidatePaths, [String.raw`C:\Temp\O'Brien & team.txt`]);
+  assert.equal(event.detail, command);
+  assert.ok(event.riskSignals.includes("powershell_write"));
+});
+
+test("PowerShell outside writes retain decoded literal paths, reads do not", () => {
+  const path = String.raw`C:\Temp\O'Brien & team.txt`;
+  const quoted = `'${path.replaceAll("'", "''")}'`;
+  for (const [command, write] of [
+    [`Set-Content -LiteralPath ${quoted} -Value update`, true],
+    [`Set-Content -Value update -LiteralPath ${quoted}`, true],
+    [`'update' | Out-File -Encoding utf8 -LiteralPath ${quoted}`, true],
+    [`Get-Item LICENSE | Out-File -FilePath ${quoted}`, true],
+    [`Get-Content ${quoted}`, false],
+  ] as const) {
+    const { event } = projectObservedToolEvidence({ ...base, stage: "start", toolName: "PowerShell", toolInput: { command } });
+    assert.deepEqual(event.candidatePaths, write ? [path] : []);
+    assert.equal(event.riskSignals.includes("powershell_write"), write);
+  }
+  const cmd = (script: string) => projectObservedToolEvidence({ ...base, stage: "start", toolName: "powershell",
+    toolInput: { command: `cmd.exe /d /c '${script}'` } }).event;
+  assert.deepEqual(cmd(String.raw`echo update > "C:\Temp\outside A&B.txt"`).candidatePaths, [String.raw`C:\Temp\outside A&B.txt`]);
+  assert.deepEqual(cmd(String.raw`echo update > "%TEMP%\unknown.txt"`).candidatePaths, []);
+  assert.deepEqual(cmd(String.raw`type "C:\Temp\outside A&B.txt"`).candidatePaths, []);
+});
 
 async function piCall(toolName: string, toolInput?: Record<string, unknown>) {
   const state = createEvidenceState();
@@ -34,6 +87,18 @@ function piResult(result: unknown, isError?: boolean) {
 function display(event: { summary: string; detail?: string }) {
   return { summary: event.summary, detail: event.detail };
 }
+
+test("Pi invocation evidence agrees with hosted commands on calls and results", async () => {
+  const { invocationCases } = await import("./invocation-cases");
+  const { isReviewableToolObservation } = await import("../src/review-evidence");
+  for (const [command, expected] of invocationCases) {
+    const state = createEvidenceState();
+    const call = { state, toolName: "bash", toolInput: { command } };
+    await recordToolCallEvidence({ ...call, cwd: process.cwd(), snapshotOptions });
+    recordToolResultEvidence({ ...call, result: "ok" });
+    assert.deepEqual(state.events.map(isReviewableToolObservation), [!expected, !expected], command);
+  }
+});
 
 test("bounded native arguments use Pi's actual command, structured and browser display", async () => {
   const cases = [
@@ -57,10 +122,22 @@ test("bounded native arguments use Pi's actual command, structured and browser d
   const edit = projectObservedToolEvidence({ ...base, stage: "start", toolName: "edit",
     toolInput: { path: "/outside/example.txt", edits: [{ oldText: "old", newText: "new" }] },
   });
-  assert.deepEqual(edit.event.candidatePaths, []);
+  assert.deepEqual(edit.event.candidatePaths, ["/outside/example.txt"]);
   assert.deepEqual(edit.event.riskSignals, []);
   assert.ok(!Object.hasOwn(edit.event, "sequence") && !Object.hasOwn(edit.event, "exchangeSequence"));
   assert.match(edit.event.detail!, /\/outside\/example.txt/);
+});
+
+test("outside PowerShell writes and direct native edits retain only bounded target evidence", () => {
+  for (const [toolName, toolInput] of [
+    ["powershell", { command: "Set-Content -LiteralPath '../outside.txt' -Value changed" }],
+    ["powershell", { command: "'changed' | Out-File -FilePath ../outside.txt" }],
+    ["MultiEdit", { file_path: "../outside.txt" }],
+    ["NotebookEdit", { notebook_path: "../outside.txt" }],
+  ] as const) {
+    const { event } = projectObservedToolEvidence({ ...base, stage: "start", toolName, toolInput });
+    assert.deepEqual(event.candidatePaths, ["../outside.txt"]);
+  }
 });
 
 test("bounded native results use Pi's actual result, text-block and error display", () => {

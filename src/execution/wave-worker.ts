@@ -880,6 +880,7 @@ async function runWithPoolFailover(input: {
             selectedRoot: input.worker.worktree.worktreeRoot,
             adapter: adapter!.kind,
             stage: event.stage,
+            extensionTool: event.extensionTool,
             toolName: event.toolName,
             observationId: event.observationId,
             toolInput: event.toolInput,

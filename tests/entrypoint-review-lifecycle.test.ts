@@ -26,6 +26,7 @@ import {
   countingPassReviewerWithPromptDump,
   extractBundleDir,
   indexTestConfig,
+  reviewToolRegistry,
   stableJsonForTest,
   trigger,
   triggerAgentEnd,
@@ -243,7 +244,7 @@ review: { activeReviewers: [
     await trigger(hooks, "input", { cwd: dir, text: "first paused change", source: "user" });
     await trigger(hooks, "before_agent_start", { cwd: dir });
     await writeFile(join(dir, "index.ts"), "paused one\n", "utf8");
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo paused-tool-one" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update paused-tool-one" } });
     await triggerAgentEnd(hooks, {
       cwd: dir,
       messages: [{ role: "assistant", content: "completed first paused change" }],
@@ -252,7 +253,7 @@ review: { activeReviewers: [
     await trigger(hooks, "input", { cwd: dir, text: "second paused change", source: "user" });
     await trigger(hooks, "before_agent_start", { cwd: dir });
     await writeFile(join(dir, "index.ts"), "paused two\n", "utf8");
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo paused-tool-two" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update paused-tool-two" } });
     await triggerAgentEnd(hooks, {
       cwd: dir,
       messages: [{ role: "assistant", content: "completed second paused change" }],
@@ -1506,7 +1507,7 @@ review: { activeReviewers: [
     await activate(pi, testActivation());
     await trigger(hooks, "input", { cwd: dir, text: "change index", source: "user" });
     await trigger(hooks, "before_agent_start", { cwd: dir });
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo original-tool-evidence" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update original-tool-evidence" } });
     await writeFile(join(dir, "index.ts"), "broken\n", "utf8");
     await triggerAgentEnd(hooks, {
       cwd: dir,
@@ -1517,7 +1518,7 @@ review: { activeReviewers: [
     assert.match(followUps[0]?.message ?? "", /missing guard/);
 
     await trigger(hooks, "before_agent_start", { cwd: dir });
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo fix-tool-evidence" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update fix-tool-evidence" } });
     await writeFile(join(dir, "index.ts"), "fixed\n", "utf8");
     await triggerAgentEnd(hooks, {
       cwd: dir,
@@ -1623,7 +1624,7 @@ review: { activeReviewers: [
     assert.match(followUps[0]?.message ?? "", /restore the original content/);
 
     await trigger(hooks, "before_agent_start", { cwd: dir });
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo correction-tool-evidence" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update correction-tool-evidence" } });
     await trigger(hooks, "tool_call", { cwd: dir, toolName: "write", input: { path: join(dir, "index.ts") } });
     await writeFile(join(dir, "index.ts"), "original\n", "utf8");
     await triggerAgentEnd(hooks, {
@@ -1843,7 +1844,7 @@ review: { activeReviewers: [
     await activate(pi, testActivation());
     await trigger(hooks, "input", { cwd: dir, text: "change index", source: "user" });
     await trigger(hooks, "before_agent_start", { cwd: dir });
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo capped-original-evidence" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update capped-original-evidence" } });
     await writeFile(join(dir, "index.ts"), "broken\n", "utf8");
     await triggerAgentEnd(hooks, {
       cwd: dir,
@@ -1869,7 +1870,7 @@ review: { activeReviewers: [
       ["deferred", "correction_required"],
     );
 
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo continued-fix-evidence" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update continued-fix-evidence" } });
     await writeFile(join(dir, "index.ts"), "fixed after continue\n", "utf8");
     await triggerAgentEnd(hooks, {
       cwd: dir,
@@ -1963,7 +1964,7 @@ review: { activeReviewers: [
     await activate(pi, testActivation());
     await trigger(hooks, "input", { cwd: dir, text: "change index", source: "user" });
     await trigger(hooks, "before_agent_start", { cwd: dir });
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo old-capped-evidence" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update old-capped-evidence" } });
     await writeFile(join(dir, "index.ts"), "broken\n", "utf8");
     await triggerAgentEnd(hooks, {
       cwd: dir,
@@ -1974,7 +1975,7 @@ review: { activeReviewers: [
 
     await trigger(hooks, "input", { cwd: dir, text: "start a different task", source: "user" });
     await trigger(hooks, "before_agent_start", { cwd: dir });
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo fresh-task-evidence" } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update fresh-task-evidence" } });
     await writeFile(join(dir, "index.ts"), "fresh change\n", "utf8");
     await triggerAgentEnd(hooks, {
       cwd: dir,
@@ -2269,7 +2270,8 @@ review: { activeReviewers: [
       },
     };
 
-    await activate(pi, testActivation());
+    await activate({ ...pi, ...reviewToolRegistry() }, testActivation());
+    await trigger(hooks, "session_start", { type: "session_start", reason: "startup", cwd: dir });
     await trigger(hooks, "input", { cwd: dir, text: "implement the change", source: "user" });
     await trigger(hooks, "before_agent_start", { cwd: dir });
     await trigger(hooks, "tool_call", { cwd: dir, toolName: "write", input: { path: join(dir, "index.ts") } });
@@ -2301,9 +2303,12 @@ review: { activeReviewers: [
     assert.equal(delivery.deliveries[0].content, "implementing-model-transmission.md");
     assert.equal(delivery.deliveries[0].message, undefined);
 
-    await trigger(hooks, "tool_call", { cwd: dir, toolName: "write", input: { path: join(dir, "index.ts") } });
-    await writeFile(join(dir, "index.ts"), "follow-up implementation\n", "utf8");
-    await trigger(hooks, "tool_result", { cwd: dir, toolName: "write", input: { path: join(dir, "index.ts") }, result: "written" });
+    const input = { path: join(dir, "index.ts"), content: "follow-up implementation\n" };
+    await trigger(hooks, "message_end", { message: { role: "assistant",
+      content: [{ type: "toolCall", id: "follow-up", name: "write", arguments: input }] } });
+    await trigger(hooks, "tool_call", { cwd: dir, toolCallId: "follow-up", toolName: "write", input });
+    await writeFile(input.path, input.content, "utf8");
+    await trigger(hooks, "tool_result", { cwd: dir, toolCallId: "follow-up", toolName: "write", input, result: "written" });
     await triggerAgentEnd(hooks, { cwd: dir });
 
     assert.equal(await readFile(alphaCount, "utf8"), "2");
@@ -2356,8 +2361,8 @@ test("#461 automatic review requires a new qualifying tool call; filesystem-only
     };
     await activate(pi, testActivation());
 
-    // A qualifying call without reviewable changes is not newly reviewed.
-    await turn("run a command", () => trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo no-change" } }));
+    // #754: an unknown command without an actual delta is not a write.
+    await turn("run a command", () => trigger(hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update no-change" } }));
     assert.equal(await reviews(), 0);
     // Filesystem-only work (another writer) does not start review.
     await turn("chat only", () => writeFile(join(dir, "index.ts"), "external writer\n", "utf8"));
@@ -2409,9 +2414,16 @@ async function primaryToolPrerequisiteSession(root: string, primaryToolOnly = fa
   const open = async (reason: "startup" | "resume") => {
     const s = createSessionRuntime("tool-prerequisite", sessionFile, ws);
     const commands = new Map<string, (args: string, ctx: unknown) => unknown>();
-    await activate({ ...s.pi, registerCommand(name: string, options: { handler: (args: string, ctx: unknown) => unknown }) { commands.set(name, options.handler); } }, testActivation());
+    await activate({ ...s.pi, ...reviewToolRegistry(), registerCommand(name: string, options: { handler: (args: string, ctx: unknown) => unknown }) { commands.set(name, options.handler); } }, testActivation());
     await trigger(s.hooks, "session_start", { type: "session_start", reason }, s.ctx);
-    const call = (toolName: string, input: Record<string, unknown>) => trigger(s.hooks, "tool_call", { cwd: ws, toolName, input }, s.ctx);
+    let sequence = 0;
+    const call = async (toolName: string, input: Record<string, unknown>) => {
+      const toolCallId = `primary-${++sequence}`;
+      const args = toolName === "write" ? { ...input, content: `implementation ${sequence}` } : input;
+      await trigger(s.hooks, "message_end", { message: { role: "assistant",
+        content: [{ type: "toolCall", id: toolCallId, name: toolName, arguments: args }] } }, s.ctx);
+      await trigger(s.hooks, "tool_call", { cwd: ws, toolCallId, toolName, input: args }, s.ctx);
+    };
     const respond = async (act: () => Promise<unknown> = async () => {}) => {
       await trigger(s.hooks, "before_agent_start", { cwd: ws }, s.ctx);
       await act();
@@ -2421,7 +2433,8 @@ async function primaryToolPrerequisiteSession(root: string, primaryToolOnly = fa
       await trigger(s.hooks, "input", { cwd: ws, text: "turn", source: "user" }, s.ctx);
       await respond(act);
     };
-    const result = (toolName: string, input: Record<string, unknown>) => trigger(s.hooks, "tool_result", { cwd: ws, toolName, input, result: "completed" }, s.ctx);
+    const result = (toolName: string, input: Record<string, unknown>, isError = false) => trigger(s.hooks, "tool_result",
+      { cwd: ws, toolCallId: `primary-${sequence}`, toolName, input, isError, result: isError ? "failed before mutation" : "completed" }, s.ctx);
     const command = (name: string) => commands.get(name)!("", s.ctx);
     const close = () => trigger(s.hooks, "session_shutdown", { type: "session_shutdown", reason: "quit" }, s.ctx);
     return { ...s, call, result, turn, respond, command, close };
@@ -2435,7 +2448,51 @@ async function primaryToolPrerequisiteSession(root: string, primaryToolOnly = fa
 const POST_PASS_UNATTRIBUTED_WARNING = /WARNING: review gate: Unattributed changes were detected after review 1 passed\. They could not be attributed to the running model and were not subject to further review\./;
 const RETIRED_POST_PASS_WARNING_LANGUAGE = /passed only its earlier captured evidence|not certified as unchanged or fully reviewed|best effort: missing, unsupported or incomplete observations/;
 
-for (const toolOnly of [false, true]) for (const scenario of ["sibling", "process", "call-only", "candidate-call-only", "completed-noop", "failed-local", "checkpoint", "restored", "unchanged", "already-reviewed", "read-only", "missing", "unsupported", "incomplete"] as const) {
+const SAME_PASS_SCENARIOS = ["sibling", "process", "call-only", "candidate-call-only", "completed-noop", "failed-local", "checkpoint", "restored", "unchanged", "already-reviewed", "read-only", "missing", "unsupported", "incomplete"] as const;
+type SamePassScenario = typeof SAME_PASS_SCENARIOS[number];
+// Only a recognized write whose outcome remains indeterminate re-arms
+// these confirmations: no workspace drift or confirmed no-op can do so.
+const samePassReviewed = (scenario: SamePassScenario): boolean =>
+  scenario === "candidate-call-only" || scenario === "incomplete";
+
+/** The pass response each same-pass scenario performs. */
+async function samePassResponse(
+  f: Awaited<ReturnType<typeof primaryToolPrerequisiteSession>>,
+  s: Awaited<ReturnType<Awaited<ReturnType<typeof primaryToolPrerequisiteSession>>["open"]>>,
+  scenario: SamePassScenario,
+): Promise<void> {
+  if (scenario === "call-only" || scenario === "completed-noop") {
+    await s.call("bash", { command: "fixture-update no mutation" });
+    if (scenario === "completed-noop") await s.result("bash", { command: "fixture-update no mutation" });
+  }
+  if (scenario === "candidate-call-only") await s.call("write", { path: join(f.ws, "index.ts") });
+  if (scenario === "failed-local") {
+    const input = { path: join(f.ws, "MISSING") };
+    await s.call("write", input);
+    await s.result("write", input, true);
+  }
+  if (scenario === "unsupported") await s.call("unknown", {});
+  if (scenario === "incomplete") await s.call("write", { path: "x".repeat(100000) });
+  if (scenario === "read-only") await s.call("read", { path: join(f.ws, "index.ts") });
+  if (scenario === "already-reviewed") {
+    await s.call("write", { path: join(f.ws, "index.ts") });
+    await f.edit("reviewed implementation\n");
+    await s.result("write", { path: join(f.ws, "index.ts") });
+  }
+  if (scenario === "checkpoint") {
+    const checkpointDir = join(f.ws, ".pi-review-gate", "checkpoints", "arbitrary-synthetic");
+    await mkdir(checkpointDir, { recursive: true });
+    await writeFile(join(checkpointDir, "state"), "runtime checkpoint churn\n");
+  } else if (scenario === "restored") await f.edit("before\n");
+  else if (scenario === "process") execFileSync(process.execPath, ["-e", "require('node:fs').writeFileSync('index.ts','unattributed process edit\\n')"], { cwd: f.ws, timeout: 5000 });
+  else if (scenario === "sibling" || scenario === "call-only" || scenario === "candidate-call-only" || scenario === "completed-noop") await f.edit("unattributed shared-root edit\n");
+  else if (scenario !== "unchanged" && scenario !== "already-reviewed" && scenario !== "read-only") {
+    await writeFile(join(f.ws, "REPORT"), "sibling/process change\n");
+  }
+}
+
+for (const toolOnly of [false, true]) for (const scenario of SAME_PASS_SCENARIOS) {
+  if (samePassReviewed(scenario)) continue;
   test(`Primary ${toolOnly ? "tool" : "snapshot"} same-pass ${scenario} retains its identifiable pass without another review`, async () => {
     const root = await mkdtemp(join(tmpdir(), "primary-pass-activity-"));
     try {
@@ -2451,36 +2508,7 @@ for (const toolOnly of [false, true]) for (const scenario of ["sibling", "proces
       const bundleDir = extractBundleDir(transmission, 1);
       const artifact = join(bundleDir, "reviews", "0001", "implementing-model-transmission.md");
       const originalPass = await readFile(artifact, "utf8");
-      await s.respond(async () => {
-        if (scenario === "call-only" || scenario === "completed-noop") {
-          await s.call("bash", { command: "echo no mutation" });
-          if (scenario === "completed-noop") await s.result("bash", { command: "echo no mutation" });
-        }
-        if (scenario === "candidate-call-only") await s.call("write", { path: join(f.ws, "index.ts") });
-        if (scenario === "failed-local") {
-          const input = { path: join(f.ws, "MISSING") };
-          await s.call("write", input);
-          await trigger(s.hooks, "tool_result", { cwd: f.ws, toolName: "write", input, result: "failed before mutation", isError: true }, s.ctx);
-        }
-        if (scenario === "unsupported") await s.call("unknown", {});
-        if (scenario === "incomplete") await s.call("write", { path: "x".repeat(100000) });
-        if (scenario === "read-only") await s.call("read", { path: join(f.ws, "index.ts") });
-        if (scenario === "already-reviewed") {
-          await s.call("write", { path: join(f.ws, "index.ts") });
-          await f.edit("reviewed implementation\n");
-          await s.result("write", { path: join(f.ws, "index.ts") });
-        }
-        if (scenario === "checkpoint") {
-          const checkpointDir = join(f.ws, ".pi-review-gate", "checkpoints", "arbitrary-synthetic");
-          await mkdir(checkpointDir, { recursive: true });
-          await writeFile(join(checkpointDir, "state"), "runtime checkpoint churn\n");
-        } else if (scenario === "restored") await f.edit("before\n");
-        else if (scenario === "process") execFileSync(process.execPath, ["-e", "require('node:fs').writeFileSync('index.ts','unattributed process edit\\n')"], { cwd: f.ws, timeout: 5000 });
-        else if (scenario === "sibling" || scenario === "call-only" || scenario === "candidate-call-only" || scenario === "completed-noop") await f.edit("unattributed shared-root edit\n");
-        else if (scenario !== "unchanged" && scenario !== "already-reviewed" && scenario !== "read-only") {
-          await writeFile(join(f.ws, "REPORT"), "sibling/process change\n");
-        }
-      });
+      await s.respond(() => samePassResponse(f, s, scenario));
       if (scenario === "checkpoint" && !toolOnly) {
         assert.match(await readFile(join(bundleDir, "exchanges", "0002", "submitted.patch"), "utf8"), /\.pi-review-gate\/checkpoints\/arbitrary-synthetic\/state/,
           "checkpoint churn is captured, not hidden by relocation or an exclusion");
@@ -2502,6 +2530,35 @@ for (const toolOnly of [false, true]) for (const scenario of ["sibling", "proces
       }
       assert.doesNotMatch(s.notices.join("\n"), RETIRED_POST_PASS_WARNING_LANGUAGE,
         "the corrected warning no longer carries the workspace-certification/capture disclaimer");
+      await s.close();
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+}
+
+for (const toolOnly of [false, true]) for (const scenario of SAME_PASS_SCENARIOS) {
+  if (!samePassReviewed(scenario)) continue;
+  test(`Primary ${toolOnly ? "tool" : "snapshot"} same-pass ${scenario} is reviewed exactly once (#754)`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "primary-pass-activity-reviewed-"));
+    try {
+      const f = await primaryToolPrerequisiteSession(root, toolOnly);
+      const s = await f.open("startup");
+      await s.turn(async () => {
+        await s.call("write", { path: join(f.ws, "index.ts") });
+        await f.edit("reviewed implementation\n");
+        await s.result("write", { path: join(f.ws, "index.ts") });
+      });
+      assert.equal(await f.reviews(), 1);
+      const first = extractBundleDir(s.sent[0]!.message, 1);
+      await s.respond(() => samePassResponse(f, s, scenario));
+      assert.equal(await f.reviews(), 2, "a recognized write with indeterminate outcome remains eligible");
+      assert.equal(s.sent.length, 2);
+      assert.equal(extractBundleDir(s.sent[1]!.message, 2), first, "same canonical review window");
+      assert.match(s.sent[1]!.message, /Gate verdict: pass/);
+      assert.doesNotMatch(s.notices.join("\n"), /Unattributed changes were detected after review/,
+        "a reviewed response is not reported as unattributed");
+      await triggerAgentEnd(s.hooks, { cwd: f.ws, messages: [{ role: "assistant", content: "repeated final" }] }, s.ctx); // No new run or activity.
+      await s.respond();
+      assert.equal(await f.reviews(), 2, "the reviewed response is not reviewed again");
       await s.close();
     } finally { await rm(root, { recursive: true, force: true }); }
   });
@@ -2556,7 +2613,7 @@ test("Primary post-pass drift remains manually reviewable and a new prompt gets 
     assert.equal(await f.reviews(), 2, "explicit review still reviews current drift without the automatic prerequisite");
     await s.respond();
     await s.turn(async () => {
-      await s.call("bash", { command: "echo initial-window prerequisite" });
+      await s.call("bash", { command: "fixture-update initial-window prerequisite" });
       await f.edit("new task workspace delta\n");
     });
     assert.equal(await f.reviews(), 3, "initial-window eligibility remains unchanged, not the post-pass capture policy");
@@ -2596,12 +2653,13 @@ test("#461 a latched truncation flag never rearms automatic Primary review; a ne
       const toolCallId = `manual-call-${++callSequence}`;
       await recordToolCallEvidence({ state: window.evidence, cwd: f.ws, toolName, toolInput,
         snapshotOptions: { maxFileBytes: config.maxFileBytes, maxSnapshotBytes: config.maxSnapshotBytes }, exchangeSequence: window.activeExchange!.sequence });
-      await capturePrimaryOperationBoundary({ state: window.evidence, cwd: f.ws, toolName, toolCallId, toolInput, config });
+      await capturePrimaryOperationBoundary({ state: window.evidence, cwd: f.ws, toolName, toolCallId, toolInput, config,
+        callSequence: window.evidence.events.at(-1)!.sequence });
       return toolCallId;
     };
+    // A read cannot rearm this pass even alongside unrelated drift.
     for (const act of [async () => {}, () => f.edit("external writer\n"), async () => {
       await call("GitRead", { args: ["status"] });
-      await f.edit("external writer two\n");
     }]) {
       const skipped = await review(act);
       assert.equal(skipped.noReviewReason, "no_new_reviewable_activity", "the truncation flag is not fresh captured reviewable activity");
@@ -2613,8 +2671,7 @@ test("#461 a latched truncation flag never rearms automatic Primary review; a ne
       const toolCallId = await call("write", toolInput);
       await f.edit("second implementation\n");
       await retainPrimaryToolAfter({ state: window.evidence, cwd: f.ws, toolName: "write", toolInput, config });
-      await settlePrimaryOperationBoundary({ state: window.evidence, cwd: f.ws, toolName: "write", toolCallId,
-        resultSequence: window.evidence.nextSequence, config });
+      await settlePrimaryOperationBoundary({ state: window.evidence, cwd: f.ws, toolName: "write", toolCallId, config });
       recordToolResultEvidence({ state: window.evidence, toolName: "write", toolInput, result: "written", exchangeSequence: window.activeExchange!.sequence });
     });
     await reviewed.releaseReviewedBaseline?.();
@@ -2661,7 +2718,7 @@ test("#461 restored legacy unattributed calls arm only their unreviewed paused e
     assert.equal(await f.reviews(), 1, "an unattributed retained call is not a new qualifying call");
     assert.equal(s.sent.length, 1);
     await s.turn(async () => {
-      await s.call("bash", { command: "echo new-qualifying-call" });
+      await s.call("bash", { command: "fixture-update new-qualifying-call" });
       await f.edit("new implementation\n");
     });
     assert.equal(await f.reviews(), 2);

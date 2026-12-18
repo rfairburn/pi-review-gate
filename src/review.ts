@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, isAbsolute, sep } from "node:path";
 import { resolveReviewers, reviewerConfigFingerprint, reviewerDisplayLabel, reviewerDisplayLabels, unresolvedReviewerSelectionsFor, type DeciderConfig, type ReviewGateConfig } from "./config";
 import { createReviewerQuestionBundle, createReviewBundle, removeReviewBundle, stageNativeReviewBundle, syncNativeReviewWindowArtifacts, syncReviewWindowArtifacts, type ReviewBundle, type ReviewBundleInput } from "./bundle";
+import { isDeepStrictEqual } from "node:util";
 import { BINARY_SAMPLE_BYTES, looksBinary, compareFileSnapshots, compareSnapshots, createPathSnapshot, type ChangedFile, type FileSnapshot, type SnapshotOmission, type WorkspaceSnapshot } from "./capture";
 import { RAW_CHECKPOINT_DAMAGE_PREFIX, captureRawReviewCheckpointAfterGitLoss, captureReviewAfterCheckpoint, captureReviewCheckpoint, compareReviewCheckpoints, loadReviewCheckpoint, locallyArmedGitWorkspace, matchesLocallyArmedGitWorkspace, releaseReviewCheckpoint, reviewCheckpointGitAbsenceSync, reviewCheckpointWorkspaceRoot, type ReviewCheckpointDescriptor, type ReviewCheckpointChange, type ReviewCheckpointScope, type ReviewCheckpointState } from "./review-checkpoint";
 import { buildUnifiedPatch, type PatchBuildResult } from "./diff";
@@ -31,7 +32,7 @@ import { completeActiveExchange, hasUnresolvedReview, isReviewBaseline, keepsFor
 import { aggregateReviewDisposition } from "./review-report";
 import { describeReviewCheckpointFailure } from "./review-checkpoint-failure";
 import { isLostLocalGitReviewCheckpoint } from "./review-checkpoint-transition";
-import { acquireReviewWorkspaceSnapshot, primaryEvidencePolicy, evidenceMethodNotice, ephemeralCheckpointReleaseWarning, retainedToolChanges, isEligibleReviewCaptureFailure, isReviewableToolObservation, latchPrimarySnapshotFallback, primaryFallbackUserWarning, primarySessionFallbackNotice, toolReviewBaseline, hasCapturedPrimaryActivity, ReviewEvidenceCaptureFailure, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_WARNING, TOOLS_ONLY_LABEL, TOOL_ONLY_HISTORY_NOTICE, type ReviewEvidencePolicy, type ReviewEvidenceMethod } from "./review-evidence";
+import { acquireReviewWorkspaceSnapshot, primaryEvidencePolicy, evidenceMethodNotice, ephemeralCheckpointReleaseWarning, retainedToolChanges, isEligibleReviewCaptureFailure, isReviewableToolObservation, latchPrimarySnapshotFallback, primaryFallbackUserWarning, primarySessionFallbackNotice, toolReviewBaseline, hasCapturedPrimaryActivity, hasObservedOutsideCandidate, ReviewEvidenceCaptureFailure, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_WARNING, TOOLS_ONLY_LABEL, TOOL_ONLY_HISTORY_NOTICE, type ReviewEvidencePolicy, type ReviewEvidenceMethod } from "./review-evidence";
 
 export interface ReviewRunInput {
   evidencePolicy?: ReviewEvidencePolicy;
@@ -124,18 +125,27 @@ export interface ReviewRunInput {
   /**
    * #736: a caller that records no review evidence of its own (the native
    * automatic-review lane reports a tool call only as a name plus a read-only
-   * flag) supplies the qualifying-activity fact directly: true when a new
-   * qualifying tool call happened since the last recorded review. Present,
-   * it REPLACES both evidence-derived facts the automatic Primary gates use —
+   * flag) supplies the activity fact directly. Present, it REPLACES both
+   * evidence-derived facts the automatic Primary gates use —
    * {@linkcode hasNewQualifyingToolCall} for the `requireNewToolActivity`
    * check and the captured pass-response activity. Absent (every Pi caller)
-   * both stay evidence-derived and behavior is unchanged.
+   * both stay evidence-derived.
+   *
+   * #754: under snapshot evidence it means only that tools were actually
+   * active in this exchange. It qualifies together with an actual exchange
+   * delta or a positive write observation in the completed exchange, never on
+   * a tool category alone. Tools methods additionally require
+   * {@linkcode ReviewRunInput.nativeToolEvidence}'s qualifying observation.
    */
   qualifyingToolActivity?: boolean;
   /** Capture-capable native callers only. Tools methods additionally require a
    * complete reviewable observation in the held scope. A fallback hands this
    * caller a private tool response basis to commit with its delivered verdict. */
-  nativeToolEvidence?: { readonly qualifyingObservation: boolean };
+  nativeToolEvidence?: {
+    readonly qualifyingObservation: boolean;
+    readonly qualifyingPassObservation?: boolean;
+    readonly qualifyingPassPair?: boolean;
+  };
   /**
    * #803: trusted automatic-caller opt-in, set only after the outer Primary or
    * native coordinator has independently confirmed writer settlement. It is
@@ -665,6 +675,7 @@ async function runReviewSettled(
   // When exactChange is present with nonempty changedPaths, treat as reviewable
   // even if workspace snapshots show no content hash changes (e.g., mode-only or binary changes).
   const hasExactChanges = settled.evidenceMethod === "snapshot" && input.exactChange !== undefined && input.exactChange.changedPaths.length > 0;
+  const previousExchange = input.window?.exchanges.at(-1);
   const exchangeSequence = input.window?.activeExchange?.sequence;
   const reviewResponseMode = input.window?.activeExchange?.reviewResponseMode;
   const exchangeWorkspaceChanges = settled.exchangeWorkspaceChanges;
@@ -737,12 +748,43 @@ async function runReviewSettled(
     completedExchange === undefined || output.settledExchange !== undefined
       ? output
       : { ...output, settledExchange: completedExchange };
+  // A native operation has display evidence, never a host-captured target
+  // snapshot. A fresh observed outside target is independently reviewable
+  // even when the submitted workspace has no delta. Keep the activity and
+  // complete-pair prerequisites below; old exchanges cannot re-arm a pass.
+  const outsideOperation = completedExchange?.evidenceEvents.some(event =>
+    event.phase === "tool_call" && hasObservedOutsideCandidate(event, input.cwd, settled.evidenceRoot ?? input.cwd)) === true;
   const retainedObservationNeedsReview = input.evidence?.requiresReview === true
     && (settled.evidenceMethod === "snapshot" || (completedExchange?.evidenceEvents.length ?? input.evidence.events.length) > 0);
   const observedToolWork = settled.evidenceMethod !== "snapshot" && (settled.primaryToolChangeGate
     ? (completedExchange?.evidenceEvents ?? input.evidence?.events ?? []).some(isReviewableToolObservation)
     : (completedExchange?.evidenceEvents.length ?? input.evidence?.events.length ?? 0) > 0);
-  const exchangeHasReviewableChanges = exchangeWorkspaceChanges.length > 0 || exchangeSplit.sideEffectChanges.length > 0 || hasExactChanges || retainedObservationNeedsReview || observedToolWork;
+  // Tool activity admits a new snapshot delta, but is not itself a write.
+  // Use the current exchange, not the cumulative window, for both facts.
+  const primaryScope = (input.evidencePolicy?.scope ?? "primary") === "primary";
+  const positiveWriteIn = (exchange: ReviewExchangeContext | undefined): boolean =>
+    exchange?.evidenceEvents.some(isReviewableToolObservation) === true;
+  const positiveExchangeWrite = positiveWriteIn(completedExchange);
+  // An open window may reuse the same baseline across several exchanges.
+  // Do not attribute an earlier idle turn's still-visible delta to a later read.
+  // Native activity already has a verdict watermark: a cancelled or failed
+  // attempt must not spend the pending delta when its Stop is retried.
+  const exchangeDelta = settled.evidenceMethod === "snapshot"
+    && (exchangeSplit.sideEffectChanges.length > 0 || (exchangeWorkspaceChanges.length > 0
+      && (input.qualifyingToolActivity !== undefined
+        || previousExchange?.causedByReviewSequence !== completedExchange?.causedByReviewSequence
+        || !isDeepStrictEqual(previousExchange?.workspaceChanges, exchangeWorkspaceChanges))));
+  // A caller that records no evidence of its own (the native lane) supplies the
+  // actual tool-activity fact; every other caller derives it from the events
+  // this exchange observed.
+  const exchangeToolActive = input.qualifyingToolActivity !== undefined
+    ? input.qualifyingToolActivity === true
+    : completedExchange?.discoveryActivity === true || (completedExchange?.evidenceEvents.length ?? 0) > 0;
+  const deltaActivity = exchangeDelta && exchangeToolActive;
+  // Snapshot Primary: a known write is reviewable work even with no content
+  // delta. Tools only already counts positive observations above.
+  const positiveSnapshotWork = primaryScope && settled.evidenceMethod === "snapshot" && positiveExchangeWrite;
+  const exchangeHasReviewableChanges = outsideOperation || exchangeWorkspaceChanges.length > 0 || exchangeSplit.sideEffectChanges.length > 0 || hasExactChanges || retainedObservationNeedsReview || observedToolWork || positiveSnapshotWork;
   const syncUnreviewedExchangeArtifacts = async (): Promise<void> => {
     if (input.window?.bundleDir) {
       await syncReviewWindowArtifacts({
@@ -769,8 +811,18 @@ async function runReviewSettled(
   // at the #461 gate below. Absent, both stay evidence-derived.
   const nativeTools = settled.evidenceMethod !== "snapshot" ? input.nativeToolEvidence : undefined;
   const callerQualifyingToolActivity = input.qualifyingToolActivity !== undefined || nativeTools !== undefined;
+  // #754: under snapshot evidence the caller's fact means only that tools were
+  // actually active; it qualifies with an actual exchange delta or a positive
+  // write observation, never on a tool category. Tools methods still require
+  // the caller's complete qualifying observation.
+  // A requested correction is an independent validation reason even if
+  // addressing it left the tree unchanged. It still needs tool activity.
+  const correctionActivity = settled.evidenceMethod === "snapshot" && exchangeToolActive
+    && (reviewResponseMode === "correction" || hasUnresolvedReview(input.window));
   const qualifyingToolActivity = input.qualifyingToolActivity === true
-    && (nativeTools?.qualifyingObservation ?? true);
+    && (nativeTools !== undefined
+      ? nativeTools.qualifyingObservation
+      : settled.evidenceMethod !== "snapshot" || exchangeDelta || positiveExchangeWrite || correctionActivity);
   // #758: what makes tool activity qualifying is the last real review, never the
   // kind of checkpoint the window happens to carry. Installing, replacing, or
   // combining Git and raw before-states moves evidence boundaries only; it must
@@ -791,11 +843,16 @@ async function runReviewSettled(
         && exchange.causedByReviewSequence === lastReview?.sequence
         && (exchange.capturedGapPassActivity === true || capturedIn(exchange)));
   };
+  // Confirmation is not a fresh task. Only this session's write evidence
+  // can rearm a pass; a workspace delta plus unrelated activity cannot.
   const capturedPassActivity = input.capturedPassActivity === true || (input.requireNewToolActivity === true && passResponse
     && (callerQualifyingToolActivity
-      ? qualifyingToolActivity
+      ? qualifyingToolActivity && (nativeTools
+        ? nativeTools.qualifyingPassPair === true
+        : input.nativeToolEvidence?.qualifyingPassObservation === true)
       : (!(settled.evidenceMethod === "snapshot" && responseExchange.activityCutoff === true)
-          && capturedIn(responseExchange)) || earlierCapturedPassActivity()));
+          && capturedIn(responseExchange))
+        || earlierCapturedPassActivity()));
   const throwIfPreInvocationRecoveryCancelled = (): void => {
     // Both staged shapes stop here: a staged recovery with its rollback handler,
     // and a staged Git-loss gap exchange that is appended only at this boundary.
@@ -864,12 +921,16 @@ async function runReviewSettled(
     }, true);
   }
   const isCorrectionValidation = hasUnresolvedReview(input.window) || correctionAttemptCount > 0;
-  if (settled.evidenceMethod === "snapshot" && changes.length === 0 && !isCorrectionValidation && !hasExactChanges && !capturedPassActivity && input.evidence?.requiresReview !== true) {
+  // #754: a known write in THIS exchange is reviewable Primary work even when
+  // it left the workspace unchanged. An earlier unreviewed exchange's write (a
+  // paused turn, an unassessed #758 gap) never turns a later unchanged run into
+  // a review: it keeps only its ordinary #461 activity eligibility below.
+  if (settled.evidenceMethod === "snapshot" && changes.length === 0 && !isCorrectionValidation && !hasExactChanges && !outsideOperation && !capturedPassActivity && !positiveSnapshotWork && input.evidence?.requiresReview !== true) {
     return completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_initial_changes" });
   }
-  // #465: an evidence method, its warning, an assistant summary, or known
-  // read-only observations are not work. Primary Tools only review needs
-  // retained changes, a mutation-capable/uncertain observation, or an
+  // #465: an evidence method, its warning, an assistant summary, or
+  // read-only/unknown observations are not work. Primary Tools only review
+  // needs retained changes, a positive write observation (#754), or an
   // outstanding correction — the same no-change rule snapshots apply.
   // #803: only this assessment's own typed evidence failure on the window's
   // first assessment can admit a context-only fallback; a session-latched
@@ -886,15 +947,12 @@ async function runReviewSettled(
     && input.evidence?.requiresReview !== true && !initialFallbackAdmitted && !(input.evidence?.events ?? []).some(isReviewableToolObservation)) {
     return completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_initial_changes" });
   }
-  // #461: automatic Primary review also needs a new qualifying tool call since
-  // the last recorded review. This only narrows the checks above: workspace
-  // changes alone (runtime, external or background writers) never start or
-  // retrigger it, and a call is a prerequisite, not proof of authorship. The
-  // window, its evidence and any unresolved feedback stay open, unreviewed.
+  // #461: idle drift alone does not start review. Keep the window and any
+  // unresolved feedback open for later work.
   if (input.requireNewToolActivity === true && !capturedPassActivity && !optInInitialFallback
     && !(callerQualifyingToolActivity
       ? qualifyingToolActivity
-      : hasNewQualifyingToolCall(input.window))) {
+      : hasNewQualifyingToolCall(input.window) || deltaActivity || correctionActivity)) {
     return await completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_new_tool_activity" }, true);
   }
   if (settled.reviewMethodNotice) {
@@ -925,6 +983,9 @@ async function runReviewSettled(
     settled.promoteBaseline?.();
   }
 
+  // A reported outside target is operation evidence, not an exact file
+  // delta. Do not point reviewers at an empty patch as proof of no effects.
+  const outsideWithoutPatch = input.nativeToolEvidence !== undefined && outsideOperation && sideEffectChanges.length === 0;
   // When exactChange is present, use the exact Git commit patch as authoritative.
   const patchResult = settled.evidenceMethod === "snapshot" && input.exactChange !== undefined
     ? {
@@ -937,13 +998,21 @@ async function runReviewSettled(
       : {
           patch: unassessedWorkspacePatch ?? (isCorrectionValidation
             ? "(no net submitted workspace changes; validate the current workspace against the prior review feedback)"
-            : "(no submitted workspace changes detected; review captured side effects below)"),
+            : outsideWithoutPatch
+              ? "(no submitted workspace changes detected; see session evidence for the observed outside operation)"
+              : "(no submitted workspace changes detected; review captured side effects below)"),
           truncated: false,
           omitted: [],
         };
   const sideEffectPatchResult = sideEffectChanges.length > 0
     ? buildUnifiedPatch(sideEffectChanges, input.config.maxPatchBytes)
-    : { patch: "", truncated: false, omitted: [] };
+    : {
+        patch: outsideWithoutPatch
+          ? "(observed outside-workspace operation; no content delta was captured. See session evidence for the operation and target.)"
+          : "",
+        truncated: false,
+        omitted: [],
+      };
   const { reviewers, unavailableResults } = resolveExecutableReviewers(input.config);
   if (reviewers.length === 0 && unavailableResults.length === 0) {
     if (stageNative) commitNative();
@@ -1106,8 +1175,8 @@ async function runReviewSettled(
 }
 
 /**
- * #461: whether a known qualifying tool call (the existing read-only
- * classifier; results are not calls) was recorded since the window's last
+ * #461: whether a positive write call ({@linkcode isReviewableToolObservation};
+ * results are not calls) was recorded since the window's last
  * recorded review. A call counts when its own exchange attribution is not an
  * earlier exchange (a later exchange-slice reset cannot hide it), or when a
  * completed exchange since that review retained it. A truncation flag or an
@@ -1123,7 +1192,7 @@ function hasNewQualifyingToolCall(window: ReviewWindow | undefined): boolean {
   const earlier = new Set<number>();
   for (const exchange of window.exchanges) {
     if (exchange.causedByReviewSequence !== lastReview) earlier.add(exchange.sequence);
-    else if (exchange.evidenceEvents.some(isCall)) return true;
+    else if (exchange.evidenceEvents.some(isCall) || exchange.pausedToolDelta) return true;
   }
   return window.evidence.events.some((event) => isCall(event)
     && event.exchangeSequence !== undefined && !earlier.has(event.exchangeSequence));
@@ -1244,7 +1313,8 @@ async function collectPausedReviewExchangeCore(input: PausedExchangeInput): Prom
         // window re-armed while this settlement was settling is never finished
         // with the older exchange's evidence.
         settled.checkGapExchangeBeforeCompletion?.();
-        completeActiveExchange(input.window, {
+        const previous = input.window.exchanges.at(-1);
+        const completed = completeActiveExchange(input.window, {
           workspaceChanges: settled.workspaceChanges,
           sideEffectChanges: split.sideEffectChanges,
           workspacePatch: settled.evidenceMethod === "tool-only-fallback" ? WORKSPACE_CHANGES_NOT_ASSESSED
@@ -1255,6 +1325,11 @@ async function collectPausedReviewExchangeCore(input: PausedExchangeInput): Prom
             : "",
           actingUsage: combineTokenUsage(input.takeCarriedUsage?.(), input.actingUsage),
         });
+        if (completed && settled.evidenceMethod === "snapshot" && settled.workspaceChanges.length
+          && (completed.discoveryActivity || completed.evidenceEvents.some(event => event.phase === "tool_call"))
+          && !isDeepStrictEqual(previous?.workspaceChanges, settled.workspaceChanges)) {
+          completed.pausedToolDelta = true;
+        }
         if (input.window.bundleDir) {
           await syncReviewWindowArtifacts({
             dir: input.window.bundleDir,

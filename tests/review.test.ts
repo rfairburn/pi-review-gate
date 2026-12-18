@@ -232,6 +232,81 @@ test("runReview's qualifyingToolActivity replaces the evidence-derived new-call 
   }
 });
 
+test("#754 runReview automatic snapshot Primary: an actual exchange delta with any tool activity or a positive write qualifies; reads, idle deltas and a bare activity fact do not", async () => {
+  // Positive write detection only. A read is never a write, but an actual new
+  // workspace delta in a tool-active exchange qualifies independently under
+  // snapshot evidence. A delta without tool activity keeps the idle gate, and
+  // a known write qualifies even when it left the workspace unchanged.
+  const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-754-positive-"));
+  try {
+    const file = join(dir, "index.ts");
+    const snapshotOptions = { maxFileBytes: baseConfig.maxFileBytes, maxSnapshotBytes: baseConfig.maxSnapshotBytes };
+    const run = async (input: {
+      tool?: "read" | "write";
+      delta: boolean;
+      qualifyingToolActivity?: boolean;
+    }) => {
+      await writeFile(file, "before\n", "utf8");
+      const before = await createWorkspaceSnapshot(dir, snapshotOptions);
+      const state = createState();
+      beginAgentRun(state);
+      setReviewWindowBaseline(state, before);
+      const window = state.reviewWindow!;
+      if (input.tool !== undefined) {
+        await recordToolCallEvidence({
+          state: window.evidence,
+          cwd: dir,
+          toolName: input.tool,
+          toolInput: input.tool === "write" ? { path: file, content: "before\n" } : { path: file },
+          snapshotOptions,
+          exchangeSequence: window.activeExchange!.sequence,
+        });
+      }
+      // A known write of identical content leaves the workspace unchanged.
+      if (input.tool === "write") await writeFile(file, "before\n", "utf8");
+      if (input.delta) await writeFile(file, "after\n", "utf8");
+      return runReview({
+        cwd: dir,
+        request: "change index",
+        before,
+        config: baseConfig,
+        evidence: window.evidence,
+        window,
+        requireNewToolActivity: true,
+        ...(input.qualifyingToolActivity === undefined ? {} : { qualifyingToolActivity: input.qualifyingToolActivity }),
+      });
+    };
+
+    // Evidence-derived (Pi) activity.
+    const readWithDelta = await run({ tool: "read", delta: true });
+    assert.equal(readWithDelta.result?.verdict, "needs_changes", "a read in a turn with an actual delta is reviewed");
+    const readWithoutDelta = await run({ tool: "read", delta: false });
+    assert.equal(readWithoutDelta.result, undefined, "a read alone is not a write");
+    assert.equal(readWithoutDelta.noReviewReason, "no_initial_changes");
+    const idleDelta = await run({ delta: true });
+    assert.equal(idleDelta.result, undefined, "a delta without tool activity never starts a review");
+    assert.equal(idleDelta.noReviewReason, "no_new_tool_activity");
+    const unchangedWrite = await run({ tool: "write", delta: false });
+    assert.equal(unchangedWrite.changed, true);
+    assert.equal(unchangedWrite.result?.verdict, "needs_changes", "a known write is reviewed even when unchanged");
+
+    // Caller-supplied activity (native lane): the fact means only that tools
+    // were active; it needs an actual delta or a positive observation.
+    const activeWithoutDelta = await run({ delta: false, qualifyingToolActivity: true });
+    assert.equal(activeWithoutDelta.result, undefined, "bare activity without delta or positive write is not a review");
+    const activeReadWithoutDelta = await run({ tool: "read", delta: false, qualifyingToolActivity: true });
+    assert.equal(activeReadWithoutDelta.result, undefined, "a reported read without delta is not a review");
+    const activeWithDelta = await run({ delta: true, qualifyingToolActivity: true });
+    assert.equal(activeWithDelta.result?.verdict, "needs_changes", "activity with an actual delta is reviewed");
+    const activePositiveUnchanged = await run({ tool: "write", delta: false, qualifyingToolActivity: true });
+    assert.equal(activePositiveUnchanged.result?.verdict, "needs_changes", "activity with a positive write is reviewed unchanged");
+    const inactiveWithDelta = await run({ tool: "write", delta: true, qualifyingToolActivity: false });
+    assert.equal(inactiveWithDelta.noReviewReason, "no_new_tool_activity", "no reported activity keeps the idle gate");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("runReview uses an OR gate and preserves individual blocking finding identities", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-reviewers-"));
   const markerA = join(tmpdir(), `pi-review-gate-reviewer-a-${process.pid}-${Date.now()}`);

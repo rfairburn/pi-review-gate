@@ -1401,16 +1401,27 @@ test("Primary outside-root scope uses the enclosing Git review root independentl
       });
     };
 
+    // Scope classification resolves the candidate against the path-resolution
+    // cwd and classifies it against the enclosing review root.
+    const writeCall = (candidate: string) => ({
+      sequence: 1, phase: "tool_call" as const, toolName: "write", summary: "write",
+      candidatePaths: [candidate], riskSignals: [],
+    });
+    assert.equal(hasObservedOutsideCandidate(writeCall("../package-b/file.ts"), packageA, repo), false,
+      "a sibling package inside the enclosing review root is not an outside-root candidate");
+    assert.equal(hasObservedOutsideCandidate(writeCall("../../outside-candidate.ts"), packageA, repo), true,
+      "a true outside-root identity is an outside-root candidate");
+
+    // A recognized call with no result has an indeterminate outcome.
     const inside = await reviewCandidate("../package-b/file.ts");
     await inside.releaseReviewedBaseline?.();
-    assert.equal(inside.noReviewReason, "no_new_reviewable_activity",
-      "a sibling package inside the enclosing review root is not an outside-root candidate");
-    assert.equal(await readFile(calls, "utf8").catch(() => ""), "", "no reviewer process was invoked");
+    assert.equal(inside.result?.verdict, "pass", "an unpaired recognized in-root write remains eligible");
+    assert.equal((await readFile(calls, "utf8")).trim().split("\n").length, 1);
 
     const outside = await reviewCandidate("../../outside-candidate.ts");
     await outside.releaseReviewedBaseline?.();
     assert.equal(outside.result?.verdict, "pass");
-    assert.equal((await readFile(calls, "utf8")).trim().split("\n").length, 1,
+    assert.equal((await readFile(calls, "utf8")).trim().split("\n").length, 2,
       "a true outside-root identity still invokes exactly one reviewer");
   } finally { await rm(repo, { recursive: true, force: true }); }
 });
@@ -1431,8 +1442,9 @@ test("Primary activity classification never resolves a redacted display spelling
     const events = evidence.events;
     // The original spelling normalizes inside the resolution root; the retained
     // display projection would redact the sensitive segment into a marker.
-    assert.equal(hasCapturedPrimaryActivity(evidence, events, packageA, packageA, 1), false,
-      "the unchanged identity stays in-root");
+    assert.equal(hasObservedOutsideCandidate(events[0]!, packageA, packageA), false, "the identity stays in-root");
+    assert.equal(hasCapturedPrimaryActivity(evidence, events, packageA, packageA, 1), true,
+      "the write has no captured boundary comparison");
     const displayOnly: typeof events = [{
       sequence: 9, phase: "tool_result", toolName: "write", summary: "",
       candidatePaths: ["../token=[REDACTED]"], riskSignals: [], isError: false,

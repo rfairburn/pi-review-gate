@@ -428,7 +428,7 @@ interface Harness {
    * the reviewed checkpoint, so it still earns the NEXT `Stop` a review (#736
    * U6) while that next turn itself reports nothing at all.
    */
-  noteActivityDuringNextReview(sessionId: string, activity?: { toolName: string; readOnly: boolean }): void;
+  noteActivityDuringNextReview(sessionId: string, activity?: { toolName: string }): void;
   calls(): Promise<number>;
   records(): Promise<string[]>;
   dispose(): Promise<{ unreviewedConversations: number }>;
@@ -455,7 +455,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
   await writeFile(modeFile, "pass", "utf8");
   if (delayFile !== undefined) await writeFile(delayFile, String(options.reviewerDelayMs ?? 0), "utf8");
   /** Armed by `noteActivityDuringNextReview`; drained inside the next settlement. */
-  const reviewNotes: { sessionId: string; toolName: string; readOnly: boolean }[] = [];
+  const reviewNotes: { sessionId: string; toolName: string }[] = [];
 
   const config: ReviewGateConfig = {
     enabled: true,
@@ -490,7 +490,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
     async setMode(mode) {
       await writeFile(modeFile, mode, "utf8");
     },
-    noteActivityDuringNextReview(sessionId, activity = { toolName: "Write", readOnly: false }) {
+    noteActivityDuringNextReview(sessionId, activity = { toolName: "Write" }) {
       reviewNotes.push({ sessionId, ...activity });
     },
     ...(delayFile === undefined
@@ -550,7 +550,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
     // settlement; without a caller-supplied mapper this is the identity.
     reviewOutputForTests: (output) => {
       for (const note of reviewNotes.splice(0)) {
-        harness.coordinator.noteToolActivity(note.sessionId, { toolName: note.toolName, readOnly: note.readOnly });
+        harness.coordinator.noteToolActivity(note.sessionId, { toolName: note.toolName });
       }
       return options.reviewOutputForTests?.(output) ?? output;
     },
@@ -609,7 +609,7 @@ function observationCut(backend: "claude" | "codex", request: NativeReviewReques
 
 function observation(sessionId: string, turnId: string, toolId: string, label: string): NativeReviewToolObservation {
   return {
-    sessionId, turnId, toolId, readOnly: false,
+    sessionId, turnId, toolId,
     call: { phase: "tool_call", toolName: "Write", summary: `${label} call`, candidatePaths: ["index.ts"], riskSignals: [] },
     result: { phase: "tool_result", toolName: "Write", summary: `${label} result`, candidatePaths: [], riskSignals: [] },
   };
@@ -648,7 +648,7 @@ test("#772 phase 2: a fenced Git-loss correction keeps its fallback basis withou
     coordinator.onReviewRequest(observationCut("codex", request, turnId), newAbortSignal().signal, scope);
   const write = (toolId: string) => {
     coordinator.noteToolObservation(observation(id, "root", toolId, toolId));
-    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(id, { toolName: "Write" });
   };
   try {
     await harness.setMode("needs_changes");
@@ -715,7 +715,7 @@ test("#961: a Claude prompt queued into the busy turn keeps that turn's observat
     coordinator.onReviewRequest(observationCut("claude", request, turnId), newAbortSignal().signal, true);
   const write = (label: string, turnId = "root") => {
     coordinator.noteToolObservation(observation(id, turnId, label, label));
-    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(id, { toolName: "Write" });
   };
   try {
     await harness.setMode("needs_changes");
@@ -753,7 +753,7 @@ test("#961: a same-id Claude prompt queued into a Stop-block continuation joins 
     coordinator.onReviewRequest(observationCut("claude", request, "root"), newAbortSignal().signal, true);
   const write = (label: string) => {
     coordinator.noteToolObservation(observation(id, "root", label, label));
-    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(id, { toolName: "Write" });
   };
   try {
     await harness.setMode("needs_changes");
@@ -791,11 +791,150 @@ test("#961: a same-id Claude prompt after its turn ended takes the ordinary disc
     // nothing is revived and the gap is disclosed instead of attributed.
     assert.deepEqual(await send(ups(id, "replayed")), { action: "allow" });
     coordinator.noteToolObservation(observation(id, "root", "after-replay", "after-replay"));
-    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(id, { toolName: "Write" });
     await writeFile(join(harness.workspace, "index.ts"), "replayed\n");
     const { evidence } = await observationBundle(await send(stop(id)));
     assert.deepEqual(evidence.events, []);
     assert.match(evidence.toolObservabilityNotes.join("\n"), /does not establish that no tools ran/);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// #316 under #754: the native same-pass decision from existing evidence only.
+// ---------------------------------------------------------------------------
+
+type PassEdge = NativeReviewToolObservation["call"];
+
+/** One edge projected exactly as a native relay projects it. */
+function passEdge(adapter: string, toolName: string, toolId: string, stage: "start" | "end", payload: unknown, isError?: boolean): PassEdge {
+  return projectObservedToolEvidence({
+    toolName, adapter, observationId: toolId, stage,
+    ...(stage === "start" ? { toolInput: payload as Record<string, unknown> } : { result: payload, isError: isError === true }),
+  }).event;
+}
+
+function claudeTool(sessionId: string, toolId: string, toolName: string, input: Record<string, unknown>,
+  output: unknown, options: { isError?: boolean; incomplete?: boolean } = {}): NativeReviewToolObservation {
+  return {
+    sessionId, turnId: "root", toolId,
+    call: passEdge("claude-cli", toolName, toolId, "start", input),
+    result: passEdge("claude-cli", toolName, toolId, "end", output, options.isError),
+    ...(options.incomplete === true ? { incomplete: true } : {}),
+  };
+}
+
+function codexFileChange(sessionId: string, toolId: string, files: readonly string[], status: string): NativeReviewToolObservation {
+  return {
+    sessionId, turnId: "root", toolId,
+    call: passEdge("codex-tui", "write", toolId, "start", files.length === 0 ? undefined : { files }),
+    result: passEdge("codex-tui", "write", toolId, "end", { status, changes: files.map((path) => ({ path, kind: "update" })) },
+      status === "failed"),
+  };
+}
+
+for (const primaryToolOnly of [false, true]) test(`#316: a same-pass write needs its own admitted evidence (Tools only: ${primaryToolOnly})`, async () => {
+  const harness = await createHarness({ backend: "claude", git: false });
+  harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly } } };
+  const { coordinator, workspace } = harness;
+  const outside = join(dirname(workspace), "outside-target.ts");
+  const write = (content: string) => ({ file_path: "index.ts", content });
+  type Case = {
+    readonly name: string;
+    readonly expected: boolean;
+    readonly drift?: boolean;
+    readonly observe: (id: string) => readonly NativeReviewToolObservation[];
+  };
+  const cases: readonly Case[] = [
+    { name: "a complete no-op cannot supply a pair for an unpaired write", expected: !primaryToolOnly,
+      observe: (id) => [
+        claudeTool(id, "w-noop", "Write", write("a\n"), { type: "update", filePath: "index.ts", structuredPatch: [] }),
+        { sessionId: id, turnId: "root", toolId: "w-unpaired",
+          call: passEdge("claude-cli", "Write", "w-unpaired", "start", write("b\n")), incomplete: true },
+      ] },
+    { name: "unknown-outcome write call only, path-free", expected: !primaryToolOnly,
+      observe: (id) => [{ sessionId: id, turnId: "root", toolId: "w-call-only",
+        call: { phase: "tool_call", toolName: "Write", adapter: "claude-cli", observationId: "w-call-only",
+          summary: "(no input captured)", candidatePaths: [], riskSignals: [] },
+        incomplete: true }] },
+    { name: "actual change reported by a returned patch", expected: true,
+      observe: (id) => [claudeTool(id, "w-changed", "Write", write("b\n"), { type: "update", filePath: "index.ts", content: "b\n",
+        structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-a", "+b"] }] })] },
+    { name: "created file (an empty patch is not an unchanged update)", expected: true,
+      observe: (id) => [claudeTool(id, "w-create", "Write", { file_path: "new.ts", content: "n\n" },
+        { type: "create", filePath: "new.ts", content: "n\n", structuredPatch: [] })] },
+    { name: "proved identical rewrite", expected: false,
+      observe: (id) => [claudeTool(id, "w-same", "Write", write("a\n"), { type: "update", filePath: "index.ts", content: "a\n", structuredPatch: [] })] },
+    { name: "proved identical rewrite with a sibling read and workspace drift", expected: false, drift: true,
+      observe: (id) => [
+        claudeTool(id, "w-same-sib", "Write", write("a\n"), { type: "update", filePath: "index.ts", content: "a\n", structuredPatch: [] }),
+        claudeTool(id, "r-sib", "Read", { file_path: "index.ts" }, { type: "text", file: { filePath: "index.ts", content: "a\n" } }),
+      ] },
+    { name: "an incomplete observation cannot prove an identical rewrite", expected: !primaryToolOnly,
+      observe: (id) => [claudeTool(id, "w-same-partial", "Write", write("a\n"),
+        { type: "update", filePath: "index.ts", content: "a\n", structuredPatch: [] }, { incomplete: true })] },
+    { name: "failed edit with confirmed unchanged text", expected: false,
+      observe: (id) => [claudeTool(id, "e-noop", "Edit", { file_path: "index.ts" },
+        { filePath: "index.ts", oldString: "a", newString: "a" }, { isError: true })] },
+    { name: "direct edit error alone does not prove unchanged content", expected: true,
+      observe: (id) => [claudeTool(id, "e-failed", "Edit", { file_path: "index.ts", old_string: "x", new_string: "y" },
+        "String to replace not found in file.", { isError: true })] },
+    { name: "redacted equal before/after text proves nothing", expected: true,
+      observe: (id) => [claudeTool(id, "e-redacted", "Edit", { file_path: "index.ts", old_string: "token=one", new_string: "token=two" },
+        { filePath: "index.ts", oldString: "password=[REDACTED]", newString: "password=[REDACTED]" })] },
+    { name: "observed outside write even when proved identical", expected: true,
+      observe: (id) => [claudeTool(id, "w-outside", "Write", { file_path: outside, content: "o\n" },
+        { type: "update", filePath: outside, content: "o\n", structuredPatch: [] })] },
+    { name: "Codex fileChange with paths and status only", expected: true,
+      observe: (id) => [codexFileChange(id, "c-done", ["index.ts"], "completed")] },
+    { name: "Codex fileChange status alone never proves a no-op", expected: true,
+      observe: (id) => [codexFileChange(id, "c-failed", ["index.ts"], "failed")] },
+    { name: "read alone with workspace drift", expected: false, drift: true,
+      observe: (id) => [claudeTool(id, "r-only", "Read", { file_path: "index.ts" }, { type: "text", file: { filePath: "index.ts", content: "a\n" } })] },
+    { name: "unknown command with workspace drift", expected: false, drift: true,
+      observe: (id) => [claudeTool(id, "b-unknown", "Bash", { command: "./tool --sync" }, "stdout:\nok")] },
+    { name: "status-only identity edge with workspace drift", expected: false, drift: true,
+      observe: (id) => [{ sessionId: id, turnId: "root", toolId: "s-only", result: claudeReviewIdentityEvidence("Write", "s-only", false), incomplete: true }] },
+    { name: "no observation at all with workspace drift", expected: false, drift: true, observe: () => [] },
+  ];
+  try {
+    await harness.setMode("pass");
+    for (const [index, item] of cases.entries()) {
+      const id = `same-pass-${index}`;
+      const send = (request: NativeReviewRequest) =>
+        coordinator.onReviewRequest(observationCut("claude", request, "root"), newAbortSignal().signal, true);
+      await writeFile(join(workspace, "index.ts"), "a\n");
+      assert.equal((await send(ups(id))).action, "allow", item.name);
+      coordinator.noteToolObservation(observation(id, "root", `first-${index}`, "first"));
+      coordinator.noteToolActivity(id, { toolName: "Write" });
+      await writeFile(join(workspace, "index.ts"), `first ${index}\n`);
+      const passed = await send(stop(id));
+      assert.equal(passed.action, "block", `${item.name}: the first turn passes and arms its response`);
+
+      for (const observed of item.observe(id)) coordinator.noteToolObservation(observed);
+      coordinator.noteToolActivity(id, { toolName: "Write" });
+      if (item.drift === true) await writeFile(join(workspace, "index.ts"), `drift ${index}\n`);
+      const response = await send({ ...stop(id, "Confirmed."), stopHookActive: true });
+      assert.equal(response.action, item.expected ? "block" : "allow", item.name);
+    }
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("#316: a route without structured capture never supplies a same-pass observation", async () => {
+  const harness = await createHarness();
+  try {
+    await harness.setMode("pass");
+    await harness.coordinator.onReviewRequest(ups("same-pass-unstructured"), newAbortSignal().signal);
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity("same-pass-unstructured", { toolName: "Write" });
+    assert.equal((await harness.coordinator.onReviewRequest(stop("same-pass-unstructured"), newAbortSignal().signal)).action, "block");
+    harness.coordinator.noteToolActivity("same-pass-unstructured", { toolName: "Write" });
+    await writeFile(join(harness.workspace, "index.ts"), "drift\n", "utf8");
+    const confirmation = { ...stop("same-pass-unstructured"), stopHookActive: true };
+    assert.equal((await harness.coordinator.onReviewRequest(confirmation, newAbortSignal().signal)).action, "allow");
   } finally {
     await harness.dispose();
   }
@@ -808,7 +947,7 @@ test("#961: at the event limit, captured payload evicts staged identity-only edg
   const send = (request: NativeReviewRequest) =>
     coordinator.onReviewRequest(observationCut("claude", request, "root"), newAbortSignal().signal, true);
   const named = (toolId: string): NativeReviewToolObservation => ({
-    sessionId: id, turnId: "root", toolId, readOnly: false, incomplete: true,
+    sessionId: id, turnId: "root", toolId, incomplete: true,
     result: claudeReviewIdentityEvidence("ToolSearch", toolId, false),
   });
   try {
@@ -817,7 +956,7 @@ test("#961: at the event limit, captured payload evicts staged identity-only edg
     // One identity-only result each; one id short of the per-interval id limit.
     for (let index = 0; index < MAX_OBSERVED_TOOL_EVENTS - 1; index += 1) coordinator.noteToolObservation(named(`toolu_n${index}`));
     coordinator.noteToolObservation(observation(id, "root", "payload", "payload"));
-    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(id, { toolName: "Write" });
     coordinator.noteToolObservation(named("toolu_late"));
     await writeFile(join(harness.workspace, "index.ts"), "after\n");
     const { evidence } = await observationBundle(await send(stop(id)));
@@ -840,21 +979,21 @@ test("#961: a correction's captured payload evicts identities an earlier exchang
   const send = (request: NativeReviewRequest) =>
     coordinator.onReviewRequest(observationCut("claude", request, "root"), newAbortSignal().signal, true);
   const named = (toolId: string): NativeReviewToolObservation => ({
-    sessionId: id, turnId: "root", toolId, readOnly: false, incomplete: true,
+    sessionId: id, turnId: "root", toolId, incomplete: true,
     result: claudeReviewIdentityEvidence("ToolSearch", toolId, false),
   });
   try {
     await harness.setMode("needs_changes");
     assert.deepEqual(await send(ups(id)), { action: "allow" });
     coordinator.noteToolObservation(observation(id, "root", "toolu_original", "original"));
-    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(id, { toolName: "Write" });
     for (let index = 0; index < MAX_OBSERVED_TOOL_EVENTS - 2; index += 1) coordinator.noteToolObservation(named(`toolu_n${index}`));
     await writeFile(join(harness.workspace, "index.ts"), "first\n");
     const first = await observationBundle(await send(stop(id)));
     assert.equal(first.evidence.events.length, MAX_OBSERVED_TOOL_EVENTS, "the first pass fills the shared limit");
 
     coordinator.noteToolObservation(observation(id, "root", "toolu_correction", "correction"));
-    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(id, { toolName: "Write" });
     await writeFile(join(harness.workspace, "index.ts"), "corrected\n");
     const second = await observationBundle(await send({ ...stop(id), stopHookActive: true }), "0002");
     const summaries = second.evidence.events.map((event) => event.summary);
@@ -884,16 +1023,16 @@ test("#961: a first-seen identity-only result after a Stop block is not attribut
     await harness.setMode("needs_changes");
     assert.deepEqual(await send(ups(id)), { action: "allow" });
     coordinator.noteToolObservation(observation(id, "root", "toolu_first", "first"));
-    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(id, { toolName: "Write" });
     await writeFile(join(harness.workspace, "index.ts"), "first\n");
     await observationBundle(await send(stop(id)));
     // A late uncaptured result with no start evidence: it may be the prior exchange's tail.
     coordinator.noteToolObservation({
-      sessionId: id, turnId: "root", toolId: "toolu_tail", readOnly: false, incomplete: true,
+      sessionId: id, turnId: "root", toolId: "toolu_tail", incomplete: true,
       result: claudeReviewIdentityEvidence("mcp__probe_echo__Echo", "toolu_tail", false),
     });
     coordinator.noteToolObservation(observation(id, "root", "toolu_correction", "correction"));
-    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(id, { toolName: "Write" });
     await writeFile(join(harness.workspace, "index.ts"), "corrected\n");
     const second = await observationBundle(await send({ ...stop(id), stopHookActive: true }), "0002");
     assert.equal(second.evidence.events.filter((event) => event.observationId === "toolu_tail").length, 0);
@@ -918,7 +1057,7 @@ test("#772 phase 2: a full live tool ledger admits a new correction pair without
     for (let i = 0; i < MAX_OBSERVED_TOOL_EVENTS / 2; i++) {
       coordinator.noteToolObservation(observation(id, "root", `original-${i}`, `original-${i}`));
     }
-    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(id, { toolName: "Write" });
     const blocked = await send(stop(id));
     assert.match(blocked.userMessage ?? "", /changes requested/);
     const first = await observationBundle(blocked);
@@ -929,7 +1068,7 @@ test("#772 phase 2: a full live tool ledger admits a new correction pair without
     await harness.setMode("pass");
     coordinator.noteToolObservation(observation(id, "root", "original-0", "old replay"));
     coordinator.noteToolObservation(observation(id, "root", "new-pair", "correction"));
-    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(id, { toolName: "Write" });
     const second = await observationBundle(await send({ ...stop(id), stopHookActive: true }), "0002");
     await assertToolMethodBundle(second.invocation, "tool-only");
     assert.equal(second.evidence.toolObservationsTruncated, true);
@@ -955,7 +1094,7 @@ for (const failurePoint of ["arm", "settlement"] as const) {
       coordinator.onReviewRequest(observationCut("codex", request, turnId), newAbortSignal().signal, true);
     const write = (turnId: string, label: string) => {
       coordinator.noteToolObservation(observation(id, turnId, label, label));
-      coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+      coordinator.noteToolActivity(id, { toolName: "Write" });
     };
     let undo: (() => Promise<void>) | undefined;
     try {
@@ -1044,7 +1183,7 @@ for (const failure of ["rejection", "record publication"] as const) {
         assert.match(armed.userMessage ?? "", new RegExp(`baseline capture failed \\(${failure === "rejection" ? "rejected" : "raw_checkpoint_failed"}\\).*fixture initial capture failure`));
         assert.deepEqual(await harness.records(), [], "no descriptor from the failed capture remains trusted");
         harness.coordinator.noteToolObservation(observation(id, "root", "write", "reviewable write"));
-        harness.coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+        harness.coordinator.noteToolActivity(id, { toolName: "Write" });
         const done = await send(stop(id));
         if (failure === "record publication") {
           assert.equal(injectedRenames, 1, "expected exactly one owned record publication failure");
@@ -1098,7 +1237,7 @@ test("#772 phase 2: configured Tools only reports a missing reviewer only for a 
       await send(ups(id));
       const pair = observation(id, turnId, "write", turnId);
       harness.coordinator.noteToolObservation(turnId === "pair" ? pair : { ...pair, result: undefined });
-      harness.coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+      harness.coordinator.noteToolActivity(id, { toolName: "Write" });
       const done = await send(stop(id));
       assert.equal(done.action, "allow");
       if (turnId === "pair") assert.match(done.userMessage ?? "", /no configured reviewer is currently available/);
@@ -1121,7 +1260,7 @@ for (const earlierRetry of [false, true]) {
         { signal: root.signal, isLive: () => !root.signal.aborted });
     const note = (turn: string, label: string) => {
       harness.coordinator.noteToolObservation(observation(id, turn, label, label));
-      harness.coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+      harness.coordinator.noteToolActivity(id, { toolName: "Write" });
     };
     try {
       harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
@@ -1193,7 +1332,7 @@ test("#772: a queued historical Stop cannot cut or settle the prompt whose turn 
     assert.equal(await harness.calls(), 0);
 
     harness.coordinator.noteToolObservation(observation(id, "current", "write", "current write"));
-    harness.coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(id, { toolName: "Write" });
     await writeFile(join(harness.workspace, "index.ts"), "current workspace change\n");
     const { invocation, evidence } = await observationBundle(await send(stop(id, "current summary"), "current", true));
     assert.deepEqual(evidence.events.map(({ summary }) => summary), ["current write call", "current write result"]);
@@ -1221,7 +1360,7 @@ test("#772: a historical Stop cannot settle a provisionally armed successor befo
   try {
     await send(ups(id, "older request"), "older", "provisional");
     await send(ups(id, "provisionally armed successor"), "current", "provisional");
-    harness.coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(id, { toolName: "Write" });
     await writeFile(join(harness.workspace, "index.ts"), "successor workspace change\n");
     census.arm();
     harness.background = async () => {
@@ -1266,7 +1405,7 @@ test("#772: steering revoked before its queue slot cannot append to the successo
     const next = send(ups(id, "successor request"), "current", "provisional");
     assert.deepEqual(await Promise.all([steering, next]), [{ action: "allow" }, { action: "allow" }]);
     harness.coordinator.noteToolObservation(observation(id, "current", "write", "current write"));
-    harness.coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(id, { toolName: "Write" });
     await writeFile(join(harness.workspace, "index.ts"), "successor workspace change\n");
     const { invocation, evidence } = await observationBundle(await send(stop(id), "current", true));
     const request = await readText(join(invocation, "request.md"));
@@ -1285,7 +1424,7 @@ test("#772 phase 2: a call-only post-pass exchange stays pending without a new T
   const note = (turnId: string, label: string, partial = false) => {
     const pair = observation(id, turnId, label, label);
     harness.coordinator.noteToolObservation(partial ? { ...pair, result: undefined, incomplete: true } : pair);
-    harness.coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(id, { toolName: "Write" });
   };
   try {
     harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
@@ -1320,7 +1459,7 @@ for (const point of ["arm", "settlement"] as const) {
       if (point === "arm") undo = await breakCapture(harness);
       const armed = await send(ups(id));
       if (point === "settlement") undo = await breakCapture(harness);
-      coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+      coordinator.noteToolActivity(id, { toolName: "Write" });
       coordinator.noteToolObservationGap(id, "root");
       const stopped = await send(stop(id), point === "settlement" ? "unproved" : true);
       assert.equal(stopped.action, "allow");
@@ -1352,7 +1491,7 @@ for (const scenario of ["read-only", "no tools", "observation only", "call only"
         coordinator.noteToolObservation({ ...pair, call: { ...pair.call!, toolName: "Read", candidatePaths: [] }, result: { ...pair.result!, toolName: "Read" } });
       } else if (scenario === "gap and duplicate status") {
         coordinator.noteToolObservationGap(id, "root");
-        coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+        coordinator.noteToolActivity(id, { toolName: "Write" });
       } else if (scenario !== "no tools" && scenario !== "expired") {
         coordinator.noteToolObservation({ ...pair, ...(scenario === "call only" ? { result: undefined } : {}), incomplete: scenario === "declared incomplete" });
       }
@@ -1366,7 +1505,7 @@ for (const scenario of ["read-only", "no tools", "observation only", "call only"
         coordinator.noteToolObservation(pair);
       }
       if (scenario !== "no tools" && scenario !== "observation only") {
-        coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+        coordinator.noteToolActivity(id, { toolName: "Write" });
       }
       if (scenario === "unknown writer census") harness.background = { state: "unknown", detail: "fixture census unknown" };
       await writeFile(join(harness.workspace, "index.ts"), "external delta alone is not eligible\n");
@@ -1390,7 +1529,10 @@ for (const backend of ["claude", "codex"] as const) {
     const note = (o: NativeReviewToolObservation) => coordinator.noteToolObservation(o);
     const prompt = observationCut(backend, ups(session), turn);
     const settlement = observationCut(backend, stop(session), turn);
-    const send = (event: typeof prompt) => coordinator.onReviewRequest(event, newAbortSignal().signal);
+    // Exact host capture scope on every boundary: the response review below is
+    // a passing review's follow-up, which only this Stop's own admitted write
+    // observation can rearm (#316 under #754); status and drift cannot.
+    const send = (event: typeof prompt) => coordinator.onReviewRequest(event, newAbortSignal().signal, true);
     const gap = observation(session, turn, "pre-arm", "pre-arm observation");
     try {
       const arming = send(prompt);
@@ -1414,7 +1556,7 @@ for (const backend of ["claude", "codex"] as const) {
       // A distinct incomplete item makes a result after the block demonstrably old.
       note({ ...observation(session, turn, "pending-root", "pending root"), result: undefined });
       await writeFile(join(harness.workspace, "index.ts"), "first reviewed state\n");
-      coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+      coordinator.noteToolActivity(session, { toolName: "Write" });
       const stopping = send(settlement);
       note(observation(session, turn, "cut-gap", "late after receipt"));
       const firstBundle = await observationBundle(await stopping);
@@ -1442,7 +1584,7 @@ for (const backend of ["claude", "codex"] as const) {
       note(observation(session, turn, "unpaired", "out of order response"));
       note(observation(session, turn, "response", "new response"));
       await writeFile(join(harness.workspace, "index.ts"), "second reviewed state\n");
-      coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+      coordinator.noteToolActivity(session, { toolName: "Write" });
       const second = await observationBundle(await send({ ...settlement, stopHookActive: true }), "0002");
       assert.deepEqual(second.evidence.events.map((event) => event.summary),
         ["root call", "root result", "pending root call", "new response call", "new response result"]);
@@ -1473,7 +1615,7 @@ for (const scope of ["exact", "ambiguous"] as const) {
         assert.equal(coordinator.activityTracked, false);
         if (phase === "open") coordinator.noteToolObservation(observation(session, turn, "item", "observed"));
         await writeFile(join(harness.workspace, "index.ts"), "independently qualified edit\n");
-        coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+        coordinator.noteToolActivity(session, { toolName: "Write" });
         const { evidence } = await observationBundle(await send(stop(session)));
         assert.deepEqual(evidence.events.map((event) => event.summary), phase === "open" ? ["observed call", "observed result"] : []);
         assert.deepEqual(evidence.candidates, []);
@@ -1514,7 +1656,7 @@ test("#772: foreign, unscoped, and superseded Codex gaps do not follow a new tur
     Reflect.apply(coordinator.noteToolObservationGap, coordinator, []);
     coordinator.noteToolObservation(observation(session, "fresh", "item", "fresh edit"));
     await writeFile(join(harness.workspace, "index.ts"), "independently qualified edit\n");
-    coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(session, { toolName: "Write" });
     const stopping = send(stop(session), "fresh");
     coordinator.noteToolObservationGap(session); // After receipt, no open turn to attribute it to.
     const { evidence } = await observationBundle(await stopping);
@@ -1543,12 +1685,12 @@ test("#772: bounded canonical projection retains Pi's failed-result summary and 
     assert.equal(result.event.summary, `error: ${"x".repeat(1000)}${marker}`);
     assert.equal(result.event.detail, `${"x".repeat(50_000)}${marker}`);
     assert.equal(call.event.detail, `${"c".repeat(MAX_OBSERVED_CONTENT_CHARS)}${marker}`);
-    coordinator.noteToolObservation({ sessionId: session, turnId: turn, toolId: "oversized", readOnly: false,
+    coordinator.noteToolObservation({ sessionId: session, turnId: turn, toolId: "oversized",
       call: { ...call.event, summary: "oversized call", detail: `${"d".repeat(MAX_OBSERVED_CONTENT_CHARS + 1)}${marker}` } });
-    coordinator.noteToolObservation({ sessionId: session, turnId: turn, toolId: "projected", readOnly: false,
+    coordinator.noteToolObservation({ sessionId: session, turnId: turn, toolId: "projected",
       call: call.event, result: result.event, incomplete: call.incomplete || result.incomplete });
     await writeFile(join(harness.workspace, "index.ts"), "independently qualified edit\n");
-    coordinator.noteToolActivity(session, { toolName: "Bash", readOnly: false });
+    coordinator.noteToolActivity(session, { toolName: "Bash" });
     const { evidence } = await observationBundle(await send(stop(session)));
     assert.deepEqual(evidence.events, [
       { ...call.event, sequence: 1, exchangeSequence: 1 },
@@ -1575,7 +1717,7 @@ test("#772: a tool first seen before its turn is claimed cannot replay into the 
     coordinator.noteToolObservation(early);
     coordinator.noteToolObservation(observation(session, "turn-b", "tool-y", "fresh tool"));
     await writeFile(join(harness.workspace, "index.ts"), "independently qualified edit\n");
-    coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(session, { toolName: "Write" });
     const { evidence, root } = await observationBundle(await send(stop(session), "turn-b"));
     assert.deepEqual(evidence.events.map((event) => event.summary), ["fresh tool call", "fresh tool result"]);
     assert.match(evidence.toolObservabilityNotes.join("\n"), /unmatched or closed boundary/);
@@ -1602,7 +1744,7 @@ test("#772: early replay ledger overflow withholds new-turn observations but not
     coordinator.noteToolObservation(overflow);
     coordinator.noteToolObservation(observation(session, "turn-b", "new", "new tool"));
     await writeFile(join(harness.workspace, "index.ts"), "independently qualified edit\n");
-    coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(session, { toolName: "Write" });
     const { evidence } = await observationBundle(await send(stop(session), "turn-b"));
     assert.deepEqual(evidence.events, []);
     assert.equal(evidence.toolObservationRevision, 0);
@@ -1624,7 +1766,7 @@ test("#772: a correction's historical display paths agree with its bundle covera
     await send(ups(session));
     harness.coordinator.noteToolObservation(observation(session, turn, "origin", "origin edit"));
     await writeFile(join(harness.workspace, "index.ts"), "first review\n");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
     const first = await send(stop(session));
     assert.equal(first.action, "block");
     assert.match(first.userMessage ?? "", /correction cap reached/);
@@ -1632,7 +1774,7 @@ test("#772: a correction's historical display paths agree with its bundle covera
     await harness.setMode("pass");
     harness.coordinator.noteToolObservation(observation(session, turn, "response", "withheld response"));
     await writeFile(join(harness.workspace, "index.ts"), "independently qualified response edit\n");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
     const { evidence, invocation } = await observationBundle(await send({ ...stop(session), stopHookActive: true }), "0002");
     assert.deepEqual(evidence.events.map((event) => event.summary), ["origin edit call", "origin edit result"]);
     assert.equal(evidence.toolObservationRevision, 1);
@@ -1649,12 +1791,15 @@ for (const loss of ["late observation", "payload-free gap"] as const) {
     const harness = await createHarness({ backend });
     const session = "session-observed-gap-cutoff";
     const turn = "prompt";
-    const send = (event: NativeReviewRequest) => harness.coordinator.onReviewRequest(observationCut(backend, event, turn), newAbortSignal().signal);
+    // Exact capture scope: the second review follows a pass, so only the
+    // response's own admitted write ("second edit") may rearm it.
+    const send = (event: NativeReviewRequest) =>
+      harness.coordinator.onReviewRequest(observationCut(backend, event, turn), newAbortSignal().signal, true);
     try {
       await send(ups(session));
       harness.coordinator.noteToolObservation(observation(session, turn, "first", "first edit"));
       await writeFile(join(harness.workspace, "index.ts"), "first review\n");
-      harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+      harness.coordinator.noteToolActivity(session, { toolName: "Write" });
       const stopping = send(stop(session));
       if (loss === "late observation") harness.coordinator.noteToolObservation(observation(session, turn, "unseen", "after the cut"));
       else harness.coordinator.noteToolObservationGap(session, turn);
@@ -1664,7 +1809,7 @@ for (const loss of ["late observation", "payload-free gap"] as const) {
 
       harness.coordinator.noteToolObservation(observation(session, turn, "second", "second edit"));
       await writeFile(join(harness.workspace, "index.ts"), "second review\n");
-      harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+      harness.coordinator.noteToolActivity(session, { toolName: "Write" });
       const second = await observationBundle(await send({ ...stop(session), stopHookActive: true }), "0002");
       assert.deepEqual(second.evidence.events.map((event) => event.summary),
         ["first edit call", "first edit result", "second edit call", "second edit result"]);
@@ -1687,7 +1832,7 @@ test("#772: a matching retry after a cancelled cutoff retains its staged events 
     await send(ups(session));
     coordinator.noteToolObservation(observation(session, turn, "item", "staged"));
     await writeFile(join(harness.workspace, "index.ts"), "pending review\n");
-    coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(session, { toolName: "Write" });
     const cancel = newAbortSignal();
     const stopping = send(stop(session), cancel.signal);
     coordinator.noteToolObservationGap(session, turn);
@@ -1722,7 +1867,7 @@ test("#772: late loss reaches a matching retry after the cancelled reviewer cons
     await send(ups(session));
     coordinator.noteToolObservation(observation(session, turn, "item", "reviewed"));
     await writeFile(join(harness.workspace, "index.ts"), "pending review\n");
-    coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(session, { toolName: "Write" });
     const cancel = newAbortSignal();
     const stopping = send(stop(session), cancel.signal);
     await waitFor(async () => await harness.calls() === 1);
@@ -1755,7 +1900,7 @@ test("#772: an exact gap note does not follow a fresh turn in the same retained 
     coordinator.noteToolObservation(observation(session, "original", "item", "original"));
     coordinator.noteToolObservationGap(session, "original");
     await writeFile(join(harness.workspace, "index.ts"), "first review\n");
-    coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(session, { toolName: "Write" });
     const first = await observationBundle(await send(stop(session), "original"));
     const incomplete = /incomplete.*call or result/;
     assert.match(first.evidence.toolObservabilityNotes.join("\n"), incomplete);
@@ -1763,7 +1908,7 @@ test("#772: an exact gap note does not follow a fresh turn in the same retained 
     await send(ups(session, "make another edit"), "fresh");
     coordinator.noteToolObservation(observation(session, "fresh", "item", "fresh"));
     await writeFile(join(harness.workspace, "index.ts"), "second review\n");
-    coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(session, { toolName: "Write" });
     const second = await observationBundle(await send(stop(session), "fresh"), "0002");
     assert.equal(second.root, first.root, "the new turn shares the retained review window");
     assert.deepEqual(second.evidence.events.filter((event) => event.exchangeSequence === 2).map((event) => event.summary),
@@ -1783,14 +1928,14 @@ test("#772: a fresh prompt after a pass retains matching evidence in an independ
     harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } } };
     await send(ups(session), "original");
     await writeFile(join(harness.workspace, "index.ts"), "first review\n");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
     const first = await observationBundle(await send(stop(session), "original"));
     assert.deepEqual(first.evidence.events, []);
 
     await send(ups(session, "make another edit"), "fresh");
     harness.coordinator.noteToolObservation(observation(session, "fresh", "edit", "fresh edit"));
     await writeFile(join(harness.workspace, "index.ts"), "independent second edit\n");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
     const second = await observationBundle(await send(stop(session), "fresh"), "0002");
     assert.match(await readText(join(second.invocation, "request.md")), /Review evidence method: Tools \+ workspace changes/);
     assert.deepEqual(second.evidence.events.map((event) => [event.exchangeSequence, event.summary]),
@@ -1805,12 +1950,15 @@ test("#772: a fresh prompt after a pass retains matching evidence in an independ
 test("#772: a mismatched held Stop cannot promote or reopen an interval", async () => {
   const harness = await createHarness();
   const session = "session-unmatched";
-  const send = (event: NativeReviewRequest, promptId: string) => harness.coordinator.onReviewRequest({ ...event, promptId }, newAbortSignal().signal);
+  // Exact capture scope, so the only thing keeping the post-pass Stop below
+  // from rearming review is that no interval admitted its late observations.
+  const send = (event: NativeReviewRequest, promptId: string) =>
+    harness.coordinator.onReviewRequest({ ...event, promptId }, newAbortSignal().signal, true);
   try {
     await send(ups(session), "prompt-a");
     harness.coordinator.noteToolObservation(observation(session, "prompt-a", "before", "mismatched cut"));
     await writeFile(join(harness.workspace, "index.ts"), "first state\n");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
     const first = await observationBundle(await send(stop(session), "prompt-b"));
     assert.deepEqual(first.evidence.events, []);
     assert.match(first.evidence.toolObservabilityNotes.join("\n"), /No matching.*not establish that no tools ran/);
@@ -1818,9 +1966,15 @@ test("#772: a mismatched held Stop cannot promote or reopen an interval", async 
     harness.coordinator.noteToolObservation(observation(session, "prompt-a", "late", "old binding"));
     harness.coordinator.noteToolObservation(observation(session, "prompt-b", "late", "unarmed response"));
     await writeFile(join(harness.workspace, "index.ts"), "second state\n");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
-    const second = await observationBundle(await send(stop(session), "prompt-b"), "0002");
-    assert.deepEqual(second.evidence.events, []);
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
+    // #316 under #754: this Stop answers the pass. Had either late write been
+    // promoted into a reopened interval, it would be this Stop's own admitted
+    // write and would rearm review; reported activity plus drift cannot.
+    const second = await send(stop(session), "prompt-b");
+    assert.equal(second.action, "allow", "no late observation was admitted to rearm the passed review");
+    assert.match(second.userMessage ?? "", /Unattributed changes were detected after review 1 passed/,
+      "the unreviewed post-pass change is disclosed, not certified");
+    assert.equal(await harness.calls(), 1, "no reviewer ran for observations no interval admitted");
   } finally {
     await harness.dispose();
   }
@@ -1838,7 +1992,7 @@ test("#772: bounded observations disclose overflow and malformed/partial fragmen
       harness.coordinator.noteToolObservation(observation(session, "prompt", `item-${i}`, `item ${i}`));
     }
     await writeFile(join(harness.workspace, "index.ts"), "reviewable change\n");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
     const { evidence } = await observationBundle(await send(stop(session)));
     assert.equal(evidence.events.length, MAX_OBSERVED_TOOL_EVENTS);
     assert.equal(evidence.events[0]?.summary, "partial result");
@@ -1859,7 +2013,7 @@ test("#772: cancellation preserves admitted evidence without adding post-cut res
     const item = observation(session, turn, "interrupted", "retained");
     harness.coordinator.noteToolObservation({ ...item, result: undefined });
     await writeFile(join(harness.workspace, "index.ts"), "not yet reviewed\n");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
     const cancel = newAbortSignal();
     const running = send(stop(session), cancel.signal);
     await waitFor(async () => await harness.calls() === 1); // The real invocation already has its bundle.
@@ -1886,7 +2040,7 @@ test("#772: a future tool first seen during a cancelled reviewer cannot replay a
   try {
     await send(ups(session), "turn-a");
     await writeFile(join(harness.workspace, "index.ts"), "reviewable edit\n");
-    coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(session, { toolName: "Write" });
     const cancel = newAbortSignal();
     const stopping = send(stop(session), "turn-a", cancel.signal);
     // A real invocation is running, so the shared core already completed A's exchange.
@@ -1934,7 +2088,7 @@ test("#772: a future tool first seen during a cancelled transmission cannot repl
   try {
     await send(ups(session), "turn-a");
     await writeFile(join(harness.workspace, "index.ts"), "reviewable edit\n");
-    coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    coordinator.noteToolActivity(session, { toolName: "Write" });
     assert.deepEqual(await send(stop(session), "turn-a", cancel.signal), { action: "allow" });
     assert.equal(interrupted, true);
     assert.equal(await harness.calls(), 1);
@@ -1962,7 +2116,7 @@ test("#772: a cancelled Stop before its slot preserves sealed evidence across a 
     await send(ups(session), "original");
     harness.coordinator.noteToolObservation(observation(session, "original", "tool", "original sealed"));
     await writeFile(join(harness.workspace, "index.ts"), "still pending\n");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
     const cancel = newAbortSignal();
     const stopping = send(stop(session), "original", cancel.signal);
     cancel.abort(); // The matching cut ran synchronously, but its chained handler did not.
@@ -1990,7 +2144,7 @@ test("#961: after a cancelled Stop, a fresh prompt's payload evicts identities f
   const send = (event: NativeReviewRequest, promptId: string, signal = newAbortSignal().signal) =>
     harness.coordinator.onReviewRequest({ ...event, promptId }, signal);
   const named = (toolId: string): NativeReviewToolObservation => ({
-    sessionId: session, turnId: "original", toolId, readOnly: false, incomplete: true,
+    sessionId: session, turnId: "original", toolId, incomplete: true,
     result: claudeReviewIdentityEvidence("ToolSearch", toolId, false),
   });
   try {
@@ -1998,7 +2152,7 @@ test("#961: after a cancelled Stop, a fresh prompt's payload evicts identities f
     harness.coordinator.noteToolObservation(observation(session, "original", "tool", "original sealed"));
     for (let index = 0; index < MAX_OBSERVED_TOOL_EVENTS - 2; index += 1) harness.coordinator.noteToolObservation(named(`toolu_n${index}`));
     await writeFile(join(harness.workspace, "index.ts"), "still pending\n");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
     const cancel = newAbortSignal();
     const stopping = send(stop(session), "original", cancel.signal);
     cancel.abort(); // The matching cut sealed the full ledger, but its chained handler did not run.
@@ -2042,12 +2196,12 @@ for (const interruptedBy of ["writer deferral", "checkpoint cancellation"] as co
       await send(ups(session), "original");
       harness.coordinator.noteToolObservation(observation(session, "original", "first", "initial canonical"));
       await writeFile(join(harness.workspace, "index.ts"), "reviewed\n");
-      harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+      harness.coordinator.noteToolActivity(session, { toolName: "Write" });
       await observationBundle(await send(stop(session), "original"));
 
       harness.coordinator.noteToolObservation(observation(session, "original", "response", "pending response"));
       await writeFile(join(harness.workspace, "index.ts"), "changed in response\n");
-      harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+      harness.coordinator.noteToolActivity(session, { toolName: "Write" });
       const response = { ...stop(session), stopHookActive: true };
       if (interruptedBy === "writer deferral") {
         harness.background = { state: "running", count: 1 };
@@ -2085,24 +2239,30 @@ test("#772: a flag-less root Stop replay cannot claim reopened response observat
   const harness = await createHarness({ backend: "codex" });
   const session = "session-observed-replay";
   const turn = "root-turn";
-  const send = (event: NativeReviewRequest) => harness.coordinator.onReviewRequest(observationCut("codex", event, turn), newAbortSignal().signal);
+  // Exact capture scope, so a replay that DID claim the reopened response
+  // interval would carry that interval's admitted write and rearm review.
+  const send = (event: NativeReviewRequest) =>
+    harness.coordinator.onReviewRequest(observationCut("codex", event, turn), newAbortSignal().signal, true);
   const rootStop = stop(session);
   try {
     await send(ups(session));
     harness.coordinator.noteToolObservation(observation(session, turn, "root", "original root"));
     await writeFile(join(harness.workspace, "index.ts"), "reviewed\n");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
     const first = await observationBundle(await send(rootStop));
+    assert.deepEqual(first.evidence.events.map((event) => event.summary), ["original root call", "original root result"]);
 
     harness.coordinator.noteToolObservation(observation(session, turn, "response", "unclaimed response"));
     await writeFile(join(harness.workspace, "index.ts"), "response edit\n");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
-    // The legacy review path still runs, but this cut proves no continuation.
-    const second = await observationBundle(await send(rootStop), "0002");
-    assert.deepEqual(second.evidence.events, first.evidence.events);
-    assert.match(second.evidence.toolObservabilityNotes.join("\n"), /unmatched or closed boundary/);
-    assert.deepEqual(JSON.parse(await readText(join(first.root, "exchanges", "0002", "tool-events.json"))), []);
-    assert.equal(await harness.calls(), 2);
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
+    // This cut proves no continuation, so the response's write is not this
+    // Stop's own admitted observation. #316 under #754: after a pass, reported
+    // activity and drift alone no longer rearm the legacy snapshot review.
+    const second = await send(rootStop);
+    assert.equal(second.action, "allow", "the flag-less replay claimed no response observation");
+    assert.match(second.userMessage ?? "", /Unattributed changes were detected after review 1 passed/,
+      "the unreviewed post-pass change is disclosed, not certified");
+    assert.equal(await harness.calls(), 1, "no reviewer ran on an unclaimed observation");
   } finally {
     await harness.dispose();
   }
@@ -2117,7 +2277,7 @@ test("#772: a late queued Stop cannot relabel the exchange opened by an earlier 
     await send(ups(session));
     harness.coordinator.noteToolObservation(observation(session, turn, "first", "first interval"));
     await writeFile(join(harness.workspace, "index.ts"), "first review\n");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
     const first = send(stop(session));
     await waitFor(async () => await harness.calls() === 1);
     const duplicate = send(stop(session));
@@ -2143,7 +2303,7 @@ test("#772: structured evidence neither triggers review nor keeps a passed windo
 
     await send(ups(session), "qualifying");
     await writeFile(join(harness.workspace, "index.ts"), "now qualified\n");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
     assert.equal((await send(stop(session), "qualifying")).action, "block");
     harness.coordinator.noteToolObservation(observation(session, "qualifying", "only-structured", "not fresh activity"));
     assert.equal((await send(stop(session), "qualifying")).action, "allow");
@@ -2169,7 +2329,7 @@ for (const unavailable of ["off", "unreadable", "configured Tools only"] as cons
       else harness.config = { ...config, review: { ...config.review!, evidence: { primaryToolOnly: true } } };
       harness.coordinator.noteToolObservation(observation(session, "old", "after-setting-change", "old settings"));
       await writeFile(join(harness.workspace, "index.ts"), "not reviewed under these settings\n");
-      harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+      harness.coordinator.noteToolActivity(session, { toolName: "Write" });
       assert.equal((await send(stop(session), "old")).action, "allow");
       assert.equal(await harness.calls(), 0);
       assert.deepEqual(await harness.records(), []);
@@ -2182,7 +2342,7 @@ for (const unavailable of ["off", "unreadable", "configured Tools only"] as cons
       harness.coordinator.noteToolObservation(old);
       harness.coordinator.noteToolObservation(observation(session, "fresh", "item", "fresh window"));
       await writeFile(join(harness.workspace, "index.ts"), "review under recovered settings\n");
-      harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+      harness.coordinator.noteToolActivity(session, { toolName: "Write" });
       const { evidence } = await observationBundle(await send(stop(session), "fresh"));
       assert.deepEqual(evidence.events.map((event) => event.summary), ["fresh window call", "fresh window result"]);
     } finally {
@@ -2437,7 +2597,7 @@ test("settings that become unreadable retire the armed window instead of freezin
   try {
     await harness.coordinator.onReviewRequest(ups("session-gap"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-gap", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-gap", { toolName: "Write" });
     assert.ok((await harness.records()).length > 0, "the conversation is armed with a real checkpoint baseline");
 
     harness.settingsUnreadable = true;
@@ -2520,7 +2680,7 @@ test("UserPromptSubmit captures a raw baseline and Stop reviews the change to a 
     assert.ok(records[0]!.includes(join("sessions", "pi-review-gate", "session-raw")));
 
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-raw", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-raw", { toolName: "Write" });
     const verdict = await harness.coordinator.onReviewRequest(stop("session-raw"), newAbortSignal().signal);
     assert.equal(verdict.action, "block", "a passing review is transmitted to the model");
     assert.match(verdict.reason ?? "", /PASS|passed/i);
@@ -2551,7 +2711,7 @@ test("a pass verdict's notice never repeats the review-start progress line (#736
   try {
     await harness.coordinator.onReviewRequest(ups("session-no-progress-line"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-no-progress-line", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-no-progress-line", { toolName: "Write" });
     const verdict = await harness.coordinator.onReviewRequest(stop("session-no-progress-line"), newAbortSignal().signal);
     assert.equal(verdict.action, "block", "the review ran and passed");
     assert.match(verdict.userMessage ?? "", /^review gate: passed \(/);
@@ -2574,7 +2734,7 @@ test("a Git workspace arms through the checkpoint strategy and reviews to a pass
     assert.notEqual((await execOut(harness)).trim(), before.trim(), "the review armed a checkpoint ref");
 
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-git", { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+    harness.coordinator.noteToolActivity("session-git", { toolName: "Write" }); // U21: a change alone is no longer a review
     const verdict = await harness.coordinator.onReviewRequest(stop("session-git"), newAbortSignal().signal);
     assert.equal(verdict.action, "block");
     assert.match(verdict.userMessage ?? "", /^review gate: passed/);
@@ -2609,7 +2769,7 @@ test("an unchanged turn allows without launching a reviewer", async () => {
   const harness = await createHarness();
   try {
     await harness.coordinator.onReviewRequest(ups("session-clean"), newAbortSignal().signal);
-    harness.coordinator.noteToolActivity("session-clean", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-clean", { toolName: "Write" });
     const verdict = await harness.coordinator.onReviewRequest(stop("session-clean"), newAbortSignal().signal);
     assert.deepEqual(verdict, { action: "allow" });
     assert.equal(await harness.calls(), 0, "no change means no reviewer");
@@ -2679,7 +2839,7 @@ test("fallback On: an eligible capture failure arms a Tools only basis, warns on
     assert.deepEqual(await harness.records(), [], "no checkpoint was captured, and none is claimed");
 
     await writeFile(join(harness.workspace, "added.ts"), "new\n", "utf8");
-    harness.coordinator.noteToolActivity("session-fallback", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-fallback", { toolName: "Write" });
     assert.deepEqual(await harness.coordinator.onReviewRequest(ups("session-fallback", "again"), newAbortSignal().signal), { action: "allow" },
       "a repeated failure retries quietly: no second warning");
     assert.deepEqual(await harness.records(), [], "and a later prompt never captures a baseline over this turn's work");
@@ -2747,7 +2907,7 @@ test("fallback Off: a snapshot failure at settlement warns at each failing Stop 
     assert.equal((await harness.records()).length, 1, "the prompt armed normally");
     undo = await breakCapture(harness);
     await writeFile(join(harness.workspace, "added.ts"), "new\n", "utf8");
-    harness.coordinator.noteToolActivity("session-settle-fallback-off", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-settle-fallback-off", { toolName: "Write" });
 
     for (const attempt of [1, 2]) {
       const verdict = await harness.coordinator.onReviewRequest(stop("session-settle-fallback-off"), newAbortSignal().signal);
@@ -2806,7 +2966,7 @@ test("a window that never armed closes at its Stop, so the next prompt opens a f
     assert.equal((await harness.records()).length, 1, "the fresh window captured its own baseline");
 
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-close-unarmed", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-close-unarmed", { toolName: "Write" });
     const reviewed = await harness.coordinator.onReviewRequest(stop("session-close-unarmed"), newAbortSignal().signal);
     assert.equal(reviewed.action, "block");
     assert.equal(await harness.calls(), 1);
@@ -2993,7 +3153,7 @@ test("requests cancelled while queued still take their slots and leave the next 
 
     // The lost turn's work is what no later baseline may cover.
     await writeFile(join(harness.workspace, "index.ts"), "written by the lost turn\n", "utf8");
-    harness.coordinator.noteToolActivity("session-lost-slot", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-lost-slot", { toolName: "Write" });
     assert.deepEqual(await between, { action: "allow" });
     assert.deepEqual(await harness.records(), [], "no baseline is captured over the unreviewed turn");
 
@@ -3043,7 +3203,7 @@ test("a baseline capture that cannot fall back warns, disables the window, and n
         "and the user is not promised a recapture this window will never try");
 
       await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-      harness.coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+      harness.coordinator.noteToolActivity(id, { toolName: "Write" });
       const settled = await harness.coordinator.onReviewRequest(stop(id, "I changed index.ts."), newAbortSignal().signal);
       assert.equal(settled.action, "allow", "the turn is never blocked at settlement either");
       assert.doesNotMatch(settled.userMessage ?? "", /passed/, "nothing is reported as reviewed");
@@ -3068,7 +3228,7 @@ test("configured Tools only arms nothing, says once that these turns are not rev
     assert.deepEqual(again, { action: "allow" }, "said once per conversation, not on every prompt");
     assert.deepEqual(await harness.records(), []);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-toolonly", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-toolonly", { toolName: "Write" });
     const settled = await harness.coordinator.onReviewRequest(stop("session-toolonly"), newAbortSignal().signal);
     assert.deepEqual(settled, { action: "allow" }, "nothing was armed, so nothing is reported as reviewed");
     assert.equal(await harness.calls(), 0);
@@ -3098,7 +3258,7 @@ test("switching to configured Tools only after arming is not a snapshot failure"
     assert.deepEqual(await harness.coordinator.onReviewRequest(ups(id), newAbortSignal().signal), { action: "allow" });
     assert.equal((await harness.records()).length, 1, "the baseline captured normally");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(id, { toolName: "Write" });
     harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
     assert.deepEqual(await harness.coordinator.onReviewRequest(stop(id), newAbortSignal().signal), { action: "allow" },
       "quiet, as it was before the fallback existed: no snapshot failed, so nothing warns about one");
@@ -3119,7 +3279,7 @@ test("needs_changes blocks with the complete transmission and a changes-requeste
     await harness.coordinator.onReviewRequest(ups("session-needs-changes"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-needs-changes", { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+    harness.coordinator.noteToolActivity("session-needs-changes", { toolName: "Write" }); // U21: a change alone is no longer a review
     const verdict = await harness.coordinator.onReviewRequest(stop("session-needs-changes"), newAbortSignal().signal);
     assert.equal(verdict.action, "block");
     assert.match(verdict.reason ?? "", /missing test/, "the reviewer's finding reaches the model");
@@ -3137,7 +3297,7 @@ test("a passing review arms the response turn so a following unchanged Stop allo
   try {
     await harness.coordinator.onReviewRequest(ups("session-response"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-response", { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+    harness.coordinator.noteToolActivity("session-response", { toolName: "Write" }); // U21: a change alone is no longer a review
     const passed = await harness.coordinator.onReviewRequest(stop("session-response"), newAbortSignal().signal);
     assert.equal(passed.action, "block");
     assert.equal(await harness.calls(), 1);
@@ -3145,7 +3305,9 @@ test("a passing review arms the response turn so a following unchanged Stop allo
     // The model answers the pass without touching the workspace, so no
     // qualifying call is reported: the settlement runs no reviewer and returns
     // runReview's pass-without-activity outcome.
-    harness.coordinator.noteToolActivity("session-response", { toolName: "Read", readOnly: true });
+    // #754: a read is activity, but with no delta and no positive finding the
+    // pass response is not re-reviewed (no post-pass spam).
+    harness.coordinator.noteToolActivity("session-response", { toolName: "Read" });
     const response = await harness.coordinator.onReviewRequest(stop("session-response", "Confirmed, nothing else to change."), newAbortSignal().signal);
     assert.deepEqual(response, { action: "allow" }, "an unchanged response turn is not re-reviewed");
     assert.equal(await harness.calls(), 1, "the response turn never launched a second reviewer");
@@ -3161,14 +3323,14 @@ test("automatic correction stops at the configured cap", async () => {
     await harness.coordinator.onReviewRequest(ups("session-cap"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "one.ts"), "one\n", "utf8");
-    harness.coordinator.noteToolActivity("session-cap", { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+    harness.coordinator.noteToolActivity("session-cap", { toolName: "Write" }); // U21: a change alone is no longer a review
     const first = await harness.coordinator.onReviewRequest(stop("session-cap"), newAbortSignal().signal);
     assert.equal(first.action, "block");
     assert.match(first.userMessage ?? "", /changes requested \(/, "the first cycle is a normal correction");
 
     // A genuinely different change keeps this out of the no-progress guard.
     await writeFile(join(harness.workspace, "two.ts"), "two\n", "utf8");
-    harness.coordinator.noteToolActivity("session-cap", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-cap", { toolName: "Write" });
     const second = await harness.coordinator.onReviewRequest(stop("session-cap"), newAbortSignal().signal);
     assert.equal(second.action, "block");
     assert.match(second.userMessage ?? "", /correction cap reached/);
@@ -3192,11 +3354,11 @@ test("a prompt into a capped window resumes automatic correction with a fresh bu
     await harness.coordinator.onReviewRequest(ups("session-continuation"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "one.ts"), "one\n", "utf8");
-    harness.coordinator.noteToolActivity("session-continuation", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-continuation", { toolName: "Write" });
     await harness.coordinator.onReviewRequest(stop("session-continuation"), newAbortSignal().signal);
 
     await writeFile(join(harness.workspace, "two.ts"), "two\n", "utf8");
-    harness.coordinator.noteToolActivity("session-continuation", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-continuation", { toolName: "Write" });
     const capped = await harness.coordinator.onReviewRequest(stop("session-continuation"), newAbortSignal().signal);
     assert.match(capped.userMessage ?? "", /correction cap reached/);
     assert.match(capped.userMessage ?? "", /Prompt the assistant again to resume automatic correction with a fresh correction budget/);
@@ -3211,7 +3373,7 @@ test("a prompt into a capped window resumes automatic correction with a fresh bu
 
     // The next qualifying needs_changes is a CORRECTION again, not a second cap.
     await writeFile(join(harness.workspace, "three.ts"), "three\n", "utf8");
-    harness.coordinator.noteToolActivity("session-continuation", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-continuation", { toolName: "Write" });
     const corrected = await harness.coordinator.onReviewRequest(stop("session-continuation"), newAbortSignal().signal);
     assert.equal(corrected.action, "block");
     assert.match(corrected.userMessage ?? "", /changes requested \(/);
@@ -3245,7 +3407,7 @@ test("peer text with Unicode separators arms native review without becoming huma
   try {
     await harness.coordinator.onReviewRequest(ups(sessionId, parsed.selection.prompt), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "one.ts"), "one\n", "utf8");
-    harness.coordinator.noteToolActivity(sessionId, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(sessionId, { toolName: "Write" });
     const reviewed = await harness.coordinator.onReviewRequest(stop(sessionId), newAbortSignal().signal);
     assert.equal(reviewed.action, "block");
     const request = await readText(join(bundleDirOf(reviewed.reason!), "reviews", "0001", "request.md"));
@@ -3262,10 +3424,10 @@ test("the continuation marks the capped feedback sent and clears the cap marker"
     await harness.coordinator.onReviewRequest(ups("session-capped-mark"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "one.ts"), "one\n", "utf8");
-    harness.coordinator.noteToolActivity("session-capped-mark", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-capped-mark", { toolName: "Write" });
     await harness.coordinator.onReviewRequest(stop("session-capped-mark"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "two.ts"), "two\n", "utf8");
-    harness.coordinator.noteToolActivity("session-capped-mark", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-capped-mark", { toolName: "Write" });
     assert.match((await harness.coordinator.onReviewRequest(stop("session-capped-mark"), newAbortSignal().signal)).userMessage ?? "",
       /correction cap reached/);
 
@@ -3283,7 +3445,7 @@ test("the continuation marks the capped feedback sent and clears the cap marker"
 
     // The capped pass's disposition is what the NEXT reviewer request renders.
     await writeFile(join(harness.workspace, "three.ts"), "three\n", "utf8");
-    harness.coordinator.noteToolActivity("session-capped-mark", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-capped-mark", { toolName: "Write" });
     const corrected = await harness.coordinator.onReviewRequest(stop("session-capped-mark"), newAbortSignal().signal);
     const request = await readText(join(bundleDirOf(corrected.reason!), "reviews", "0003", "request.md"));
     assert.doesNotMatch(request, /private-peer-continue/);
@@ -3307,10 +3469,10 @@ test("a continued capped window proves the resumed correction even with no net c
     await harness.coordinator.onReviewRequest(ups("session-continuation-unchanged"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "one.ts"), "one\n", "utf8");
-    harness.coordinator.noteToolActivity("session-continuation-unchanged", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-continuation-unchanged", { toolName: "Write" });
     await harness.coordinator.onReviewRequest(stop("session-continuation-unchanged"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "two.ts"), "two\n", "utf8");
-    harness.coordinator.noteToolActivity("session-continuation-unchanged", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-continuation-unchanged", { toolName: "Write" });
     assert.match((await harness.coordinator.onReviewRequest(stop("session-continuation-unchanged"), newAbortSignal().signal)).userMessage ?? "",
       /correction cap reached/);
 
@@ -3319,7 +3481,7 @@ test("a continued capped window proves the resumed correction even with no net c
       /continuing review; correction budget reset to 1/);
 
     // A qualifying call with NO file change since the capped pass's checkpoint.
-    harness.coordinator.noteToolActivity("session-continuation-unchanged", { toolName: "Bash", readOnly: false });
+    harness.coordinator.noteToolActivity("session-continuation-unchanged", { toolName: "Bash" });
     const resumed = await harness.coordinator.onReviewRequest(stop("session-continuation-unchanged", "I addressed the findings without touching the tree."), newAbortSignal().signal);
     assert.equal(await harness.calls(), 3, "the resumed correction really reached the reviewer");
     assert.equal(resumed.action, "block", "and its verdict is delivered, not swallowed as an unchanged deferral");
@@ -3340,13 +3502,13 @@ test("a newer no-progress deferral supersedes an earlier cap marker", async () =
     await harness.coordinator.onReviewRequest(ups("session-stale-cap"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-stale-cap", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-stale-cap", { toolName: "Write" });
     assert.match((await harness.coordinator.onReviewRequest(stop("session-stale-cap"), newAbortSignal().signal)).userMessage ?? "",
       /changes requested \(/, "an ordinary correction first");
 
     // A genuinely different change set reaches the cap.
     await writeFile(join(harness.workspace, "asset.bin"), Buffer.from([0, 1]));
-    harness.coordinator.noteToolActivity("session-stale-cap", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-stale-cap", { toolName: "Write" });
     // The NEXT Stop's qualifying call is the one the row reports while THIS
     // reviewer runs: it is not in the reviewed checkpoint (#736 U6), and the cap
     // marker already counts it, so the next turn can report nothing at all.
@@ -3378,7 +3540,7 @@ test("a prompt into a window with no capped feedback is unchanged", async () => 
     await harness.coordinator.onReviewRequest(ups("session-uncapped"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "one.ts"), "one\n", "utf8");
-    harness.coordinator.noteToolActivity("session-uncapped", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-uncapped", { toolName: "Write" });
     const first = await harness.coordinator.onReviewRequest(stop("session-uncapped"), newAbortSignal().signal);
     assert.match(first.userMessage ?? "", /changes requested \(/, "the first cycle is an ordinary correction");
 
@@ -3389,7 +3551,7 @@ test("a prompt into a window with no capped feedback is unchanged", async () => 
     // The spent budget survives the prompt: the next needs_changes still reaches
     // the cap, so the continuation is not a blanket reset on every prompt.
     await writeFile(join(harness.workspace, "two.ts"), "two\n", "utf8");
-    harness.coordinator.noteToolActivity("session-uncapped", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-uncapped", { toolName: "Write" });
     const capped = await harness.coordinator.onReviewRequest(stop("session-uncapped"), newAbortSignal().signal);
     assert.match(capped.userMessage ?? "", /correction cap reached/);
   } finally {
@@ -3403,7 +3565,7 @@ test("a prompt after a repeated-no-progress deferral continues nothing", async (
     await harness.coordinator.onReviewRequest(ups("session-no-progress"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "one.ts"), "one\n", "utf8");
-    harness.coordinator.noteToolActivity("session-no-progress", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-no-progress", { toolName: "Write" });
     // The correction turn reports NO tool activity at all: its qualifying call
     // is the one reported while this reviewer runs (#736 U6), already counted in
     // the marker this turn records (#736 U7).
@@ -3431,7 +3593,7 @@ test("a correction turn that reported tool activity is not judged no-progress", 
     await harness.coordinator.onReviewRequest(ups("session-activity-evidence"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-activity-evidence", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-activity-evidence", { toolName: "Write" });
     // The NEXT Stop's qualifying call is the one the row reports while THIS
     // reviewer runs (#736 U6), so the correction turn's own report can be
     // read-only alone and that turn still reaches the reviewer.
@@ -3446,7 +3608,7 @@ test("a correction turn that reported tool activity is not judged no-progress", 
     // toward the no-progress evidence exactly as Pi's evidence events do, so it
     // alone keeps this a correction. Drop it and the unchanged fingerprint makes
     // this the no-progress deferral instead.
-    harness.coordinator.noteToolActivity("session-activity-evidence", { toolName: "Read", readOnly: true });
+    harness.coordinator.noteToolActivity("session-activity-evidence", { toolName: "Read" });
     const second = await harness.coordinator.onReviewRequest(stop("session-activity-evidence", "I did not change anything."), newAbortSignal().signal);
     assert.equal(second.action, "block");
     assert.doesNotMatch(second.userMessage ?? "", /repeated changes requested with no new correction evidence/,
@@ -3465,7 +3627,7 @@ test("repeated identical feedback with no new correction evidence stops the loop
     await harness.coordinator.onReviewRequest(ups("session-noprogress"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-noprogress", { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+    harness.coordinator.noteToolActivity("session-noprogress", { toolName: "Write" }); // U21: a change alone is no longer a review
     // The correction turn reports NO tool activity at all: its qualifying call
     // is the one reported while THIS reviewer runs (#736 U6), which the marker
     // this settlement records already counts (#736 U7).
@@ -3494,7 +3656,7 @@ test("a reviewer that produces no verdict allows the turn with a reviewer-failed
     await harness.coordinator.onReviewRequest(ups("session-review-error"), newAbortSignal().signal);
     await harness.setMode("error");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-review-error", { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+    harness.coordinator.noteToolActivity("session-review-error", { toolName: "Write" }); // U21: a change alone is no longer a review
     const verdict = await harness.coordinator.onReviewRequest(stop("session-review-error"), newAbortSignal().signal);
     assert.equal(verdict.action, "block", "an error verdict is still a transmitted review outcome");
     assert.match(verdict.userMessage ?? "", /reviewer failed/);
@@ -3520,7 +3682,7 @@ test("background work defers the review, and unverifiable background state block
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     // U21: a workspace change alone never reaches the background census, so one
     // qualifying call is reported; the census, not the activity gate, defers.
-    harness.coordinator.noteToolActivity("session-background", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-background", { toolName: "Write" });
 
     // The user fixes the reviewer while background work is still running.
     harness.config = {
@@ -3548,7 +3710,7 @@ test("background work defers the review, and unverifiable background state block
 
     // The window, its baseline and its evidence all survive both answers.
     harness.background = { state: "idle" };
-    harness.coordinator.noteToolActivity("session-background", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-background", { toolName: "Write" });
     const settled = await harness.coordinator.onReviewRequest(stop("session-background"), newAbortSignal().signal);
     assert.equal(settled.action, "block");
     assert.match(settled.userMessage ?? "", /passed/, "the reconciled selection is what reviewed the change");
@@ -3558,26 +3720,28 @@ test("background work defers the review, and unverifiable background state block
   }
 });
 
-test("read-only activity alone never earns a review, and one qualifying call does", async () => {
+test("#754: any reported call is activity: with no delta it is quiet, and with a real delta it earns a snapshot review", async () => {
   const harness = await createHarness();
   try {
     await harness.coordinator.onReviewRequest(ups("session-activity"), newAbortSignal().signal);
-    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     assert.equal(harness.coordinator.activityTracked, false, "nothing reported yet");
-
-    harness.coordinator.noteToolActivity("session-activity", { toolName: "Read", readOnly: true });
-    harness.coordinator.noteToolActivity("session-activity", { toolName: "Grep", readOnly: true });
+    harness.coordinator.noteToolActivity("session-activity", { toolName: "Read" });
+    harness.coordinator.noteToolActivity("session-activity", { toolName: "Grep" });
     assert.equal(harness.coordinator.activityTracked, true);
     const quiet = await harness.coordinator.onReviewRequest(stop("session-activity"), newAbortSignal().signal);
-    assert.deepEqual(quiet, { action: "allow" }, "looking around is not reviewable work");
+    assert.deepEqual(quiet, { action: "allow" }, "activity without a delta or a positive finding is not reviewable work");
     assert.equal(await harness.calls(), 0);
 
-    harness.coordinator.noteToolActivity("session-activity", { toolName: "Write", readOnly: false });
+    // A read-named or unknown call is still actual activity: a real workspace
+    // delta in that tool-active turn is reviewed in snapshot mode.
+    await harness.coordinator.onReviewRequest(ups("session-activity", "inspect, then fix"), newAbortSignal().signal);
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity("session-activity", { toolName: "Read" });
     const reviewed = await harness.coordinator.onReviewRequest(stop("session-activity"), newAbortSignal().signal);
     assert.equal(reviewed.action, "block");
     assert.equal(await harness.calls(), 1);
 
-    // Another Stop with no further qualifying call is not a second review.
+    // Another Stop with no further call is not a second review.
     const again = await harness.coordinator.onReviewRequest(stop("session-activity"), newAbortSignal().signal);
     assert.deepEqual(again, { action: "allow" });
     assert.equal(await harness.calls(), 1);
@@ -3591,7 +3755,7 @@ test("activity for another conversation never earns this one a review", async ()
   try {
     await harness.coordinator.onReviewRequest(ups("session-mine"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-someone-else", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-someone-else", { toolName: "Write" });
     const verdict = await harness.coordinator.onReviewRequest(stop("session-mine"), newAbortSignal().signal);
     assert.deepEqual(verdict, { action: "allow" });
     assert.equal(await harness.calls(), 0);
@@ -3600,19 +3764,18 @@ test("activity for another conversation never earns this one a review", async ()
   }
 });
 
-test("a turn with no qualifying activity and no change closes the window, so the next prompt starts its own", async () => {
-  // U3: a non-qualifying turn settles through runReview rather than returning
-  // before it. Nothing changed, so the run's no-change outcome completes the
-  // exchange and retires the window instead of leaving it open. A read-only
-  // call IS reported, because that is the turn the old gate short-circuited:
-  // with nothing reported at all the old coordinator fell through to a run
-  // anyway, and this test would prove nothing.
+test("a tool-active turn with no change closes the window, so the next prompt starts its own", async () => {
+  // U3: a turn with nothing to review settles through runReview rather than
+  // returning before it. Nothing changed, so the run's no-change outcome
+  // completes the exchange and retires the window instead of leaving it open.
+  // #754: the reported read is activity, so only the missing delta (and the
+  // missing positive finding) keeps this turn from a review.
   const harness = await createHarness();
   try {
     await harness.coordinator.onReviewRequest(ups("session-quiet-close", "the first request"), newAbortSignal().signal);
     assert.equal((await harness.records()).length, 1, "the armed window owns one baseline");
 
-    harness.coordinator.noteToolActivity("session-quiet-close", { toolName: "Read", readOnly: true });
+    harness.coordinator.noteToolActivity("session-quiet-close", { toolName: "Read" });
     const settled = await harness.coordinator.onReviewRequest(stop("session-quiet-close", "Nothing to do."), newAbortSignal().signal);
     assert.deepEqual(settled, { action: "allow" }, "a no-change turn is a quiet allow");
     assert.equal(await harness.calls(), 0, "nothing to review means no reviewer");
@@ -3622,7 +3785,7 @@ test("a turn with no qualifying activity and no change closes the window, so the
     // piling into the closed one behind the first prompt's stale request.
     await harness.coordinator.onReviewRequest(ups("session-quiet-close", "the second request"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-quiet-close", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-quiet-close", { toolName: "Write" });
     const reviewed = await harness.coordinator.onReviewRequest(stop("session-quiet-close"), newAbortSignal().signal);
     assert.equal(reviewed.action, "block");
     const request = await readText(join(bundleDirOf(reviewed.reason!), "reviews", "0001", "request.md"));
@@ -3634,18 +3797,16 @@ test("a turn with no qualifying activity and no change closes the window, so the
   }
 });
 
-test("a workspace change with no qualifying call completes its exchange and keeps the window open", async () => {
+test("a workspace change with no reported call completes its exchange and keeps the window open", async () => {
   // U3: the changed-but-not-qualifying turn settles through runReview
   // (no_new_tool_activity), which COMPLETES the exchange it settled instead of
   // returning before the run and leaving it active, and keeps the window, its
   // baseline, and the unreviewed change available to a later qualifying turn.
-  // Again the turn reports a read-only call, so it is one the old gate skipped
-  // itself out of rather than one the old code reviewed anyway.
+  // #754: any reported call is activity, so this turn reports none at all.
   const harness = await createHarness();
   try {
     await harness.coordinator.onReviewRequest(ups("session-quiet-open", "the first request"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-quiet-open", { toolName: "Read", readOnly: true });
     const quiet = await harness.coordinator.onReviewRequest(stop("session-quiet-open"), newAbortSignal().signal);
     assert.deepEqual(quiet, { action: "allow" }, "the turn is quiet, with no notice of any kind");
     assert.equal(await harness.calls(), 0, "no qualifying call means no reviewer");
@@ -3655,7 +3816,7 @@ test("a workspace change with no qualifying call completes its exchange and keep
     // completed the exchange it settled. Had it left the exchange active, this
     // prompt would have joined it and the bundle would list exchange 1 alone.
     await harness.coordinator.onReviewRequest(ups("session-quiet-open", "the second request"), newAbortSignal().signal);
-    harness.coordinator.noteToolActivity("session-quiet-open", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-quiet-open", { toolName: "Write" });
     const reviewed = await harness.coordinator.onReviewRequest(stop("session-quiet-open"), newAbortSignal().signal);
     assert.equal(reviewed.action, "block");
     assert.equal(await harness.calls(), 1);
@@ -3683,7 +3844,7 @@ test("a workspace change with no reported tool activity at all never reaches a r
     assert.equal(await harness.calls(), 0, "no reviewer ever ran");
 
     // The pending change is not lost: the first qualifying call earns its review.
-    harness.coordinator.noteToolActivity("session-never-reported", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-never-reported", { toolName: "Write" });
     assert.equal((await harness.coordinator.onReviewRequest(stop("session-never-reported"), newAbortSignal().signal)).action, "block");
     assert.equal(await harness.calls(), 1);
   } finally {
@@ -3700,7 +3861,7 @@ test("a Stop deferred by running background work still records its final assista
   try {
     await harness.coordinator.onReviewRequest(ups("session-summary-deferred"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-summary-deferred", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-summary-deferred", { toolName: "Write" });
 
     harness.background = { state: "running", count: 2 };
     const deferred = await harness.coordinator.onReviewRequest(
@@ -3741,7 +3902,7 @@ test("a Stop that answers the no-reviewer notice still records its final assista
     };
     await harness.coordinator.onReviewRequest(ups("session-summary-no-reviewer"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-summary-no-reviewer", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-summary-no-reviewer", { toolName: "Write" });
 
     const blocked = await harness.coordinator.onReviewRequest(
       stop("session-summary-no-reviewer", "NO REVIEWER TURN SUMMARY: changed upload() and its caller."),
@@ -3843,7 +4004,7 @@ test("aborting mid-review releases nothing the next turn needs and answers allow
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     // One qualifying call, reported before the first attempt and never again:
     // a cancelled review must not have spent it.
-    harness.coordinator.noteToolActivity("session-abort", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-abort", { toolName: "Write" });
 
     const first = newAbortSignal();
     const running = harness.coordinator.onReviewRequest(stop("session-abort"), first.signal);
@@ -3867,7 +4028,7 @@ test("a UserPromptSubmit that arrives during an in-flight Stop is serialized", a
   try {
     await harness.coordinator.onReviewRequest(ups("session-race"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-race", { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+    harness.coordinator.noteToolActivity("session-race", { toolName: "Write" }); // U21: a change alone is no longer a review
 
     const settling = harness.coordinator.onReviewRequest(stop("session-race"), newAbortSignal().signal);
     await waitFor(async () => (await harness.calls()) === 1);
@@ -3897,7 +4058,7 @@ test("dispose aborts an in-flight review and reports the conversations left unre
   try {
     await harness.coordinator.onReviewRequest(ups("session-dispose-abort"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-dispose-abort", { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+    harness.coordinator.noteToolActivity("session-dispose-abort", { toolName: "Write" }); // U21: a change alone is no longer a review
     const running = harness.coordinator.onReviewRequest(stop("session-dispose-abort"), newAbortSignal().signal);
     await waitFor(async () => (await harness.calls()) === 1);
     const disposed = await harness.dispose();
@@ -3914,7 +4075,7 @@ test("dispose releases every owned record and bundle and counts open windows", a
   try {
     await harness.coordinator.onReviewRequest(ups("session-open"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-open", { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+    harness.coordinator.noteToolActivity("session-open", { toolName: "Write" }); // U21: a change alone is no longer a review
     const verdict = await harness.coordinator.onReviewRequest(stop("session-open"), newAbortSignal().signal);
     const bundleDir = bundleDirOf(verdict.reason!);
     // The pass armed a response exchange, whose reviewed baseline is a second
@@ -4016,7 +4177,7 @@ test("a background failure is reported honestly and stays inside the notice boun
     };
     await harness.coordinator.onReviewRequest(ups("session-huge-unknown"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-huge-unknown", { toolName: "Write", readOnly: false }); // U21: the census is only consulted for a qualifying turn
+    harness.coordinator.noteToolActivity("session-huge-unknown", { toolName: "Write" }); // U21: the census is only consulted for a qualifying turn
     harness.background = { state: "unknown", detail: "x".repeat(100_000) };
     harness.config = {
       ...harness.config,
@@ -4105,7 +4266,7 @@ test("the submitted prompt and the final answer reach the reviewer through state
   try {
     await coordinator.onReviewRequest(ups("session-body", "add exponential backoff to upload()"), newAbortSignal().signal);
     await writeFile(join(workspace, "index.ts"), "after\n", "utf8");
-    coordinator.noteToolActivity("session-body", { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+    coordinator.noteToolActivity("session-body", { toolName: "Write" }); // U21: a change alone is no longer a review
     const verdict = await coordinator.onReviewRequest(stop("session-body", "Added backoff with a jitter test."), newAbortSignal().signal);
     assert.equal(verdict.action, "block");
     const promptBody = await readText(bodyFile);
@@ -4138,7 +4299,7 @@ test("a cancelled prompt into an armed window still reaches the next review as m
     assert.deepEqual(abandoned, { action: "allow" }, "a cancelled prompt answers allow, as it always did");
 
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-cancelled-prompt", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-cancelled-prompt", { toolName: "Write" });
     const reviewed = await harness.coordinator.onReviewRequest(
       stop("session-cancelled-prompt", "Added the retry, capped at three."),
       newAbortSignal().signal,
@@ -4180,7 +4341,7 @@ test("a cancelled prompt during an unreadable settings stretch still reaches the
     harness.settingsUnreadable = false;
 
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-outage-prompt", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-outage-prompt", { toolName: "Write" });
     const reviewed = await harness.coordinator.onReviewRequest(
       stop("session-outage-prompt", "Added the retry, capped at three."),
       newAbortSignal().signal,
@@ -4211,7 +4372,7 @@ test("a Stop never reaches a reviewer when the frozen window has no resolvable r
     await harness.coordinator.onReviewRequest(ups("session-no-reviewer"), newAbortSignal().signal);
     assert.ok((await harness.records()).length >= 1, "arming still captures a baseline");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-no-reviewer", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-no-reviewer", { toolName: "Write" });
     const verdict = await harness.coordinator.onReviewRequest(stop("session-no-reviewer"), newAbortSignal().signal);
     assert.equal(verdict.action, "allow");
     assert.match(verdict.userMessage ?? "", /no configured reviewer is currently available/);
@@ -4241,7 +4402,7 @@ test("a reviewer change in Review settings reconciles the open window at its nex
     };
     await harness.coordinator.onReviewRequest(ups("session-reconcile"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-reconcile", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-reconcile", { toolName: "Write" });
 
     // The user fixes the reviewer mid-window. Native reads fresh settings on
     // every request, so this Stop reconciles the window instead of reporting the
@@ -4270,7 +4431,7 @@ test("a Stop whose reviewer settings are unchanged carries no reconcile notice",
   try {
     await harness.coordinator.onReviewRequest(ups("session-no-change"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-no-change", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-no-change", { toolName: "Write" });
     const verdict = await harness.coordinator.onReviewRequest(stop("session-no-change"), newAbortSignal().signal);
     assert.equal(verdict.action, "block");
     assert.match(verdict.userMessage ?? "", /passed/);
@@ -4341,7 +4502,7 @@ test("a reconcile notice a quiet Stop could not carry is said once by the next r
 
     // The next qualifying `Stop` of the SAME window runs the review the reconciled
     // selection makes possible, and carries the notice this window still owed.
-    harness.coordinator.noteToolActivity("session-pending-reconcile", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-pending-reconcile", { toolName: "Write" });
     const reviewed = await harness.coordinator.onReviewRequest(stop("session-pending-reconcile"), newAbortSignal().signal);
     assert.equal(reviewed.action, "block");
     assert.match(reviewed.userMessage ?? "", /passed/);
@@ -4351,9 +4512,12 @@ test("a reconcile notice a quiet Stop could not carry is said once by the next r
       "the notice the quiet Stop could not carry travels with the first verdict that can carry one",
     );
 
-    // A following reviewed Stop of the same window never repeats it.
+    // A following reviewed Stop of the same window never repeats it. This route
+    // reports no structured writes, so after the pass only a new user request
+    // (not status or drift) makes the next turn reviewable work (#316/#754).
+    await harness.coordinator.onReviewRequest(ups("session-pending-reconcile", "make one more change"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after again\n", "utf8");
-    harness.coordinator.noteToolActivity("session-pending-reconcile", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-pending-reconcile", { toolName: "Write" });
     const following = await harness.coordinator.onReviewRequest(stop("session-pending-reconcile"), newAbortSignal().signal);
     assert.equal(following.action, "block");
     assert.match(following.userMessage ?? "", /passed/);
@@ -4378,7 +4542,7 @@ test("a Stop that reconciled the window and then hit its deadline still reports 
     };
     await harness.coordinator.onReviewRequest(ups("session-deadline-reconcile"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-deadline-reconcile", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-deadline-reconcile", { toolName: "Write" });
     harness.config = {
       ...harness.config,
       externalAgents: agents,
@@ -4428,7 +4592,7 @@ test("a transmission that could not be created still reports the reconciliation 
     };
     await harness.coordinator.onReviewRequest(ups("session-transmission-fail"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-transmission-fail", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-transmission-fail", { toolName: "Write" });
     harness.config = {
       ...harness.config,
       externalAgents: agents,
@@ -4458,7 +4622,7 @@ test("a pass's reviewed after-checkpoint is retired by the response turn, not le
   try {
     await harness.coordinator.onReviewRequest(ups("session-after"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-after", { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+    harness.coordinator.noteToolActivity("session-after", { toolName: "Write" }); // U21: a change alone is no longer a review
     const passed = await harness.coordinator.onReviewRequest(stop("session-after"), newAbortSignal().signal);
     assert.equal(passed.action, "block");
     // The open window owns its baseline AND the reviewed after-checkpoint the
@@ -4467,7 +4631,8 @@ test("a pass's reviewed after-checkpoint is retired by the response turn, not le
 
     // The confirmation reports no qualifying call, so it settles as a pass that
     // produced nothing new and closes the window, releasing both checkpoints.
-    harness.coordinator.noteToolActivity("session-after", { toolName: "Read", readOnly: true });
+    // #754: activity alone after a pass, with no delta, is not a review.
+    harness.coordinator.noteToolActivity("session-after", { toolName: "Read" });
     const response = await harness.coordinator.onReviewRequest(stop("session-after", "Confirmed, nothing else."), newAbortSignal().signal);
     assert.equal(response.action, "allow");
     // Asserted BEFORE teardown: a reviewed-after record that only disappears
@@ -4486,11 +4651,14 @@ test("a second review in one window retires the checkpoint the first one reviewe
   try {
     await harness.coordinator.onReviewRequest(ups("session-chain"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "one.ts"), "one\n", "utf8");
-    harness.coordinator.noteToolActivity("session-chain", { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+    harness.coordinator.noteToolActivity("session-chain", { toolName: "Write" }); // U21: a change alone is no longer a review
     assert.equal((await harness.coordinator.onReviewRequest(stop("session-chain"), newAbortSignal().signal)).action, "block");
     await harness.setMode("needs_changes");
+    // A new request in the same window: this route reports no structured
+    // writes, so status and drift alone would not rearm the passed review.
+    await harness.coordinator.onReviewRequest(ups("session-chain", "now add two.ts"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "two.ts"), "two\n", "utf8");
-    harness.coordinator.noteToolActivity("session-chain", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-chain", { toolName: "Write" });
     assert.equal((await harness.coordinator.onReviewRequest(stop("session-chain"), newAbortSignal().signal)).action, "block");
     // Two settlements, one live chain of descriptors — never a pile of every
     // baseline this window ever passed.
@@ -4509,7 +4677,7 @@ test("a cancelled review keeps its qualifying activity so the next Stop retries 
     await harness.coordinator.onReviewRequest(ups("session-retry"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     // One qualifying call, reported BEFORE the first attempt, and never again.
-    harness.coordinator.noteToolActivity("session-retry", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-retry", { toolName: "Write" });
 
     const first = newAbortSignal();
     const running = harness.coordinator.onReviewRequest(stop("session-retry"), first.signal);
@@ -4563,7 +4731,7 @@ test("a review the overall deadline cancelled is retried by the next Stop of the
     assert.deepEqual(armed, { action: "allow" });
     assert.equal((await harness.records()).length, 1, "the prompt captured the baseline before the write");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-u6-deadline", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-u6-deadline", { toolName: "Write" });
 
     // The fake reviewer records its call after stdin closes. Expire this Stop
     // only once it has reached the reviewer, not after an assumed startup time.
@@ -4613,7 +4781,7 @@ test("a reviewer failure that recorded no verdict is retried by the next Stop wi
   try {
     await harness.coordinator.onReviewRequest(ups("session-u6-noresult"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-u6-noresult", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-u6-noresult", { toolName: "Write" });
 
     const failed = await harness.coordinator.onReviewRequest(stop("session-u6-noresult"), newAbortSignal().signal);
     assert.deepEqual(
@@ -4642,7 +4810,7 @@ test("a transmitted verdict advances the watermark, so a following turn with no 
     await harness.coordinator.onReviewRequest(ups("session-u6-recorded"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-u6-recorded", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-u6-recorded", { toolName: "Write" });
     const corrected = await harness.coordinator.onReviewRequest(stop("session-u6-recorded"), newAbortSignal().signal);
     assert.equal(corrected.action, "block", "the correction was transmitted and recorded");
     assert.equal(await harness.calls(), 1);
@@ -4669,7 +4837,7 @@ test("a second prompt of an armed window never spends activity reported since th
     await harness.coordinator.onReviewRequest(ups("session-u6-prompt", "the first request"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-u6-prompt", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-u6-prompt", { toolName: "Write" });
     const corrected = await harness.coordinator.onReviewRequest(stop("session-u6-prompt"), newAbortSignal().signal);
     assert.equal(corrected.action, "block", "a recorded verdict advances the watermark to here");
     assert.equal(await harness.calls(), 1);
@@ -4685,7 +4853,7 @@ test("a second prompt of an armed window never spends activity reported since th
     // The qualifying call is reported BEFORE the next prompt, so it is activity
     // since the recorded verdict, and the prompt itself may not spend it.
     await writeFile(join(harness.workspace, "index.ts"), "the correction\n", "utf8");
-    harness.coordinator.noteToolActivity("session-u6-prompt", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-u6-prompt", { toolName: "Write" });
     await harness.coordinator.onReviewRequest(ups("session-u6-prompt", "the second request"), newAbortSignal().signal);
 
     const reviewed = await harness.coordinator.onReviewRequest(stop("session-u6-prompt"), newAbortSignal().signal);
@@ -4712,7 +4880,7 @@ test("a review that outlives its overall deadline is cancelled like a hang-up an
   try {
     await harness.coordinator.onReviewRequest(ups("session-deadline"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-deadline", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-deadline", { toolName: "Write" });
 
     const started = Date.now();
     const timedOut = await harness.coordinator.onReviewRequest(stop("session-deadline"), newAbortSignal().signal);
@@ -4784,7 +4952,7 @@ test("a request accepted behind another answers allow with its own notice when i
     const armed = await guard.watch(requests.start(ups("session-queued")).answer);
     assert.deepEqual(armed, { action: "allow" }, "PREMISE: the prompt armed its window, which is what both Stops need");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-queued", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-queued", { toolName: "Write" });
 
     const running = requests.start(stop("session-queued"));
     let runningAnswered = false;
@@ -4863,7 +5031,7 @@ test("#816 a queued request whose deadline fires while the request ahead is held
     const armed = await guard.watch(requests.start(ups("session-816-queued")).answer);
     assert.deepEqual(armed, { action: "allow" }, "PREMISE: the prompt armed its window");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-816-queued", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-816-queued", { toolName: "Write" });
 
     const running = requests.start(stop("session-816-queued"));
     let runningAnswered = false;
@@ -4941,7 +5109,7 @@ test("#816 a prompt that times out during its own capture leaves the later Stops
     // have reviewed this: the only thing that can keep these Stops quiet is that
     // the timed-out prompt armed nothing.
     await writeFile(join(harness.workspace, "index.ts"), "written while the capture was held\n", "utf8");
-    harness.coordinator.noteToolActivity("session-816", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-816", { toolName: "Write" });
 
     const first = requests.start(stop("session-816"));
     const firstVerdict = await guard.watch(first.answer);
@@ -5016,7 +5184,7 @@ test("a cancelled baseline verification releases the queue, so a later Stop revi
     const armed = await guard.watch(request(ups("session-hold")).answer);
     assert.deepEqual(armed, { action: "allow" }, "the prompt armed its window");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-hold", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-hold", { toolName: "Write" });
 
     holdNext = true;
     let firstAnswered = false;
@@ -5080,7 +5248,7 @@ test("a configured Pi-model reviewer resolves only inside the host's Pi-scoped m
       const session = `session-scope-${scenario.name}`;
       await harness.coordinator.onReviewRequest(ups(session), newAbortSignal().signal);
       await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-      harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+      harness.coordinator.noteToolActivity(session, { toolName: "Write" });
       const verdict = await harness.coordinator.onReviewRequest(stop(session), newAbortSignal().signal);
       const invoked = fs.existsSync(marker);
       assert.equal(invoked, scenario.expectInvoked, `${scenario.name}: the Pi reviewer launch`);
@@ -5101,7 +5269,7 @@ test("a retained bundle outlives its closed window and is removed when the conve
     harness.config = { ...harness.config, retainBundles: "always" };
     await harness.coordinator.onReviewRequest(ups("session-retain"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-retain", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-retain", { toolName: "Write" });
     const verdict = await harness.coordinator.onReviewRequest(stop("session-retain"), newAbortSignal().signal);
     assert.equal(verdict.action, "block");
     const bundleDir = bundleDirOf(verdict.reason!);
@@ -5152,7 +5320,7 @@ test("a prompt whose baseline capture outlives the deadline frees the queue and 
 
     // The provider proceeded and wrote; the late baseline must never cover it.
     await writeFile(join(harness.workspace, "index.ts"), "written while the capture was held\n", "utf8");
-    harness.coordinator.noteToolActivity("session-arm-stall", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-arm-stall", { toolName: "Write" });
     const stopped = await guard.watch(harness.coordinator.onReviewRequest(stop("session-arm-stall"), newAbortSignal().signal));
     assert.deepEqual(stopped, { action: "allow" }, "the queue advanced past the held capture, and nothing was armed to review");
     assert.equal(await harness.calls(), 0);
@@ -5279,7 +5447,7 @@ test("a release that fails after its conversation is gone is still said, whole, 
       review: { ...harness.config.review!, primaryReviewers: [{ source: "external", id: "fake" }] },
     };
     harness.background = { state: "unknown", detail: "unverifiable ".repeat(600) };
-    harness.coordinator.noteToolActivity("session-late-b", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-late-b", { toolName: "Write" });
     const told = await guard.watch(harness.coordinator.onReviewRequest(stop("session-late-b"), newAbortSignal().signal));
     assert.equal(told.action, "allow");
     const lines = (told.userMessage ?? "").split("\n");
@@ -5348,15 +5516,20 @@ test("#803 a settlement whose owned checkpoint could not be released still deliv
     await harness.coordinator.onReviewRequest(ups("session-retain"), newAbortSignal().signal);
     baselineRecord = (await harness.records())[0]!;
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-retain", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-retain", { toolName: "Write" });
     const passed = await harness.coordinator.onReviewRequest(stop("session-retain"), newAbortSignal().signal);
     assert.equal(passed.action, "block");
     assert.equal((await harness.records()).length, 2, "the window owns its baseline AND the reviewed after-checkpoint");
 
     // Settlement 2: a real needs_changes, which retires settlement 1's record.
     await harness.setMode("needs_changes");
+    // A new request in the same window, before any of its work: this route
+    // reports no structured writes, so after a pass only a new user request
+    // (never status or drift alone) makes the next turn reviewable (#316/#754).
+    // The request joins the response exchange and captures nothing new.
+    await harness.coordinator.onReviewRequest(ups("session-retain", "also handle the later case"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
-    harness.coordinator.noteToolActivity("session-retain", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-retain", { toolName: "Write" });
     beforeSecond = await harness.records();
     const second = await harness.coordinator.onReviewRequest(stop("session-retain", "I made the correction."), newAbortSignal().signal);
 
@@ -5441,12 +5614,17 @@ test("#803 fallback Off: a pass survives a release that failed, and the cleanup 
     await harness.coordinator.onReviewRequest({ ...ups("session-retain-codex"), backend: "codex" }, newAbortSignal().signal);
     baselineRecord = (await harness.records())[0]!;
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-retain-codex", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-retain-codex", { toolName: "Write" });
     assert.equal((await harness.coordinator.onReviewRequest({ ...stop("session-retain-codex"), backend: "codex" }, newAbortSignal().signal)).action, "block");
     assert.equal((await harness.records()).length, 2);
 
+    // A new request in the same window, before any of its work: this route
+    // reports no structured writes, so after a pass only a new user request
+    // (never status or drift alone) makes the next turn reviewable (#316/#754).
+    // The request joins the response exchange and captures nothing new.
+    await harness.coordinator.onReviewRequest({ ...ups("session-retain-codex", "also handle the later case"), backend: "codex" }, newAbortSignal().signal);
     await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
-    harness.coordinator.noteToolActivity("session-retain-codex", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-retain-codex", { toolName: "Write" });
     beforeSecond = await harness.records();
     const second = await harness.coordinator.onReviewRequest({ ...stop("session-retain-codex", "Still fine."), backend: "codex" }, newAbortSignal().signal);
 
@@ -5548,12 +5726,12 @@ test("#803 a cleanup failure a hung-up settlement could not say is still said by
     await harness.coordinator.onReviewRequest(ups("session-hangup-cleanup"), newAbortSignal().signal);
     baselineRecord = (await harness.records())[0]!;
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-hangup-cleanup", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-hangup-cleanup", { toolName: "Write" });
     assert.equal((await harness.coordinator.onReviewRequest(stop("session-hangup-cleanup"), newAbortSignal().signal)).action, "block");
 
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
-    harness.coordinator.noteToolActivity("session-hangup-cleanup", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-hangup-cleanup", { toolName: "Write" });
     beforeSecond = await harness.records();
     const hung = await harness.coordinator.onReviewRequest(stop("session-hangup-cleanup", "I made the correction."), relay.signal);
     assert.deepEqual(hung, { action: "allow" }, "a hang-up answers nothing, and consumes no warning it cannot show");
@@ -5602,12 +5780,17 @@ test("#803 more cleanup failures than the channel holds are coalesced, never sil
     await harness.coordinator.onReviewRequest(ups("session-overflow"), newAbortSignal().signal);
     baselineRecord = (await harness.records())[0]!;
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-overflow", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-overflow", { toolName: "Write" });
     assert.equal((await harness.coordinator.onReviewRequest(stop("session-overflow"), newAbortSignal().signal)).action, "block");
 
     await harness.setMode("needs_changes");
+    // A new request in the same window, before any of its work: this route
+    // reports no structured writes, so after a pass only a new user request
+    // (never status or drift alone) makes the next turn reviewable (#316/#754).
+    // The request joins the response exchange and captures nothing new.
+    await harness.coordinator.onReviewRequest(ups("session-overflow", "also handle the later case"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
-    harness.coordinator.noteToolActivity("session-overflow", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-overflow", { toolName: "Write" });
     beforeSecond = await harness.records();
     const second = await harness.coordinator.onReviewRequest(stop("session-overflow", "I made the correction."), newAbortSignal().signal);
     assert.match(second.userMessage ?? "", /could not release a retired review checkpoint/,
@@ -5679,7 +5862,7 @@ test("a capture whose publish was cancelled is released, not made the next basel
     // The next Stop has no baseline to review, and the capture the cancelled
     // prompt had already made is not used as one.
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-publish-cancel", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-publish-cancel", { toolName: "Write" });
     const stopped = await guard.watch(harness.coordinator.onReviewRequest(stop("session-publish-cancel"), newAbortSignal().signal));
     assert.deepEqual(stopped, { action: "allow" });
     assert.equal(await harness.calls(), 0, "the cancelled capture never became a baseline");
@@ -5713,7 +5896,7 @@ test("a cancelled checkpoint comparison releases the queue, and its late after-c
   try {
     await guard.watch(harness.coordinator.onReviewRequest(ups("session-compare"), newAbortSignal().signal));
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-compare", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-compare", { toolName: "Write" });
     const armed = new Set(await harness.records());
     assert.ok(armed.size > 0, "the armed baseline is a real checkpoint record");
 
@@ -5765,7 +5948,7 @@ test("a settlement that cannot be interrupted cannot hold the provider past its 
   try {
     await harness.coordinator.onReviewRequest(ups("session-stall"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-stall", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-stall", { toolName: "Write" });
 
     const started = Date.now();
     const timedOut = await guard.watch(harness.coordinator.onReviewRequest(stop("session-stall"), newAbortSignal().signal));
@@ -5800,27 +5983,35 @@ test("a settlement that cannot be interrupted cannot hold the provider past its 
   }
 });
 
-test("a write reported while the reviewer runs is not covered by that review and earns the next Stop one", async () => {
+test("a write reported while the reviewer runs is not covered by that review and is disclosed, never certified, at the next Stop", async () => {
   const harness = await createHarness({ reviewerDelayMs: 800 });
   try {
     await harness.coordinator.onReviewRequest(ups("session-midreview"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-midreview", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-midreview", { toolName: "Write" });
 
     const running = harness.coordinator.onReviewRequest(stop("session-midreview"), newAbortSignal().signal);
     // The reviewer records its call only after the reviewed checkpoint was
     // captured, so a write from here on is outside what it is examining.
     await waitFor(async () => (await harness.calls()) === 1);
     await writeFile(join(harness.workspace, "index.ts"), "second write\n", "utf8");
-    harness.coordinator.noteToolActivity("session-midreview", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-midreview", { toolName: "Write" });
     const first = await running;
     assert.equal(first.action, "block", "the first review still passes what it examined");
 
-    // No further tool event: the second write was never reviewed, so the next
-    // Stop must launch a reviewer instead of taking the no-activity path.
+    // No further tool event. The only late item past the reviewed receipt cut
+    // is a status-only activity report: this route captured no write evidence
+    // for it, so the passing review's follow-up is not rearmed (#316 under
+    // #754). The second write was never reviewed, and it is not passed off as
+    // reviewed either: the post-pass change is disclosed and the window, with
+    // its baseline, stays open over it instead of closing as accepted.
     const next = await harness.coordinator.onReviewRequest(stop("session-midreview", "Done."), newAbortSignal().signal);
-    assert.equal(await harness.calls(), 2, "the write made during the first review reached a reviewer");
-    assert.equal(next.action, "block");
+    assert.equal(next.action, "allow", "status-only activity never stands in for write evidence");
+    assert.equal(next.reason, undefined, "nothing claims a review of evidence that was not captured");
+    assert.match(next.userMessage ?? "", /Unattributed changes were detected after review 1 passed/,
+      "the write made during the first review is disclosed as unreviewed");
+    assert.equal(await harness.calls(), 1, "no reviewer was launched on status alone");
+    assert.ok((await harness.records()).length >= 1, "the window survives with the unreviewed change");
   } finally {
     await harness.dispose();
   }
@@ -5832,7 +6023,7 @@ test("a cancelled review never arms the response exchange it did not deliver", a
     await harness.coordinator.onReviewRequest(ups("session-unarmed"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-unarmed", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-unarmed", { toolName: "Write" });
 
     const first = newAbortSignal();
     const running = harness.coordinator.onReviewRequest(stop("session-unarmed"), first.signal);
@@ -5845,7 +6036,7 @@ test("a cancelled review never arms the response exchange it did not deliver", a
     // A recorded transmission would have armed a response exchange and counted
     // a correction cycle for feedback the model never saw; the next turn is
     // therefore a plain re-review of the same change, not an answer.
-    harness.coordinator.noteToolActivity("session-unarmed", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-unarmed", { toolName: "Write" });
     const retry = await harness.coordinator.onReviewRequest(stop("session-unarmed"), newAbortSignal().signal);
     assert.equal(retry.action, "block");
     assert.match(retry.userMessage ?? "", /changes requested \(/, "a fresh correction cycle, not a cap deferral");
@@ -5860,7 +6051,7 @@ test("a completed pass closes its window so a later prompt cannot re-review the 
   try {
     await harness.coordinator.onReviewRequest(ups("session-closed"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-closed", { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+    harness.coordinator.noteToolActivity("session-closed", { toolName: "Write" }); // U21: a change alone is no longer a review
     assert.equal((await harness.coordinator.onReviewRequest(stop("session-closed"), newAbortSignal().signal)).action, "block");
     assert.equal(await harness.calls(), 1);
 
@@ -5890,7 +6081,7 @@ test("an unresolved correction with no qualifying call tells the user and stays 
     await harness.coordinator.onReviewRequest(ups("session-unresolved-notice"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "one.ts"), "one\n", "utf8");
-    harness.coordinator.noteToolActivity("session-unresolved-notice", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-unresolved-notice", { toolName: "Write" });
     const corrected = await harness.coordinator.onReviewRequest(stop("session-unresolved-notice"), newAbortSignal().signal);
     assert.equal(corrected.action, "block", "the reviewer's feedback is transmitted to the model");
     assert.equal(await harness.calls(), 1);
@@ -5941,7 +6132,7 @@ test("changes nobody can attribute to the model are warned about after its pass"
   try {
     await harness.coordinator.onReviewRequest(ups("session-unattributed"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-unattributed", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-unattributed", { toolName: "Write" });
     const passed = await harness.coordinator.onReviewRequest(stop("session-unattributed"), newAbortSignal().signal);
     assert.equal(passed.action, "block", "the pass is transmitted for observation");
     assert.equal(await harness.calls(), 1);
@@ -5974,7 +6165,7 @@ test("an unchanged confirmation after a pass warns about nothing and closes the 
   try {
     await harness.coordinator.onReviewRequest(ups("session-attributed-quiet"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-attributed-quiet", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-attributed-quiet", { toolName: "Write" });
     assert.equal((await harness.coordinator.onReviewRequest(stop("session-attributed-quiet"), newAbortSignal().signal)).action, "block");
     assert.equal(await harness.calls(), 1);
 
@@ -5996,10 +6187,10 @@ test("a deferred window survives a completed turn so its unresolved feedback is 
     await harness.coordinator.onReviewRequest(ups("session-deferred"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "one.ts"), "one\n", "utf8");
-    harness.coordinator.noteToolActivity("session-deferred", { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+    harness.coordinator.noteToolActivity("session-deferred", { toolName: "Write" }); // U21: a change alone is no longer a review
     await harness.coordinator.onReviewRequest(stop("session-deferred"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "two.ts"), "two\n", "utf8");
-    harness.coordinator.noteToolActivity("session-deferred", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-deferred", { toolName: "Write" });
     const capped = await harness.coordinator.onReviewRequest(stop("session-deferred"), newAbortSignal().signal);
     assert.match(capped.userMessage ?? "", /correction cap reached/);
 
@@ -6007,7 +6198,7 @@ test("a deferred window survives a completed turn so its unresolved feedback is 
     // are what a later turn is still answering.
     await harness.setMode("pass");
     await writeFile(join(harness.workspace, "three.ts"), "three\n", "utf8");
-    harness.coordinator.noteToolActivity("session-deferred", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-deferred", { toolName: "Write" });
     const next = await harness.coordinator.onReviewRequest(stop("session-deferred"), newAbortSignal().signal);
     assert.equal(next.action, "block", "a deferred window is reviewed again, not silently accepted");
     assert.ok((await harness.records()).length >= 1, "the deferred window keeps its baseline");
@@ -6023,7 +6214,7 @@ test("reviewer text that cannot travel inline is made deliverable before the cor
       await harness.coordinator.onReviewRequest(ups(`session-${mode}`), newAbortSignal().signal);
       await harness.setMode(mode);
       await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-      harness.coordinator.noteToolActivity(`session-${mode}`, { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+      harness.coordinator.noteToolActivity(`session-${mode}`, { toolName: "Write" }); // U21: a change alone is no longer a review
       const verdict = await harness.coordinator.onReviewRequest(stop(`session-${mode}`), newAbortSignal().signal);
       assert.equal(verdict.action, "block");
       const reason = verdict.reason ?? "";
@@ -6058,10 +6249,10 @@ test("an oversized deferred verdict still forbids an unauthorized correction", a
     await harness.coordinator.onReviewRequest(ups("session-oversized-cap"), newAbortSignal().signal);
     await harness.setMode("needs_changes_oversized");
     await writeFile(join(harness.workspace, "one.ts"), "one\n", "utf8");
-    harness.coordinator.noteToolActivity("session-oversized-cap", { toolName: "Write", readOnly: false }); // U21: a change alone is no longer a review
+    harness.coordinator.noteToolActivity("session-oversized-cap", { toolName: "Write" }); // U21: a change alone is no longer a review
     await harness.coordinator.onReviewRequest(stop("session-oversized-cap"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "two.ts"), "two\n", "utf8");
-    harness.coordinator.noteToolActivity("session-oversized-cap", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-oversized-cap", { toolName: "Write" });
     const capped = await harness.coordinator.onReviewRequest(stop("session-oversized-cap"), newAbortSignal().signal);
     assert.equal(capped.action, "block");
     assert.match(capped.userMessage ?? "", /correction cap reached/);
@@ -6193,7 +6384,7 @@ test("a superseded conversation releasing late still releases its own window", a
   try {
     await harness.coordinator.onReviewRequest(ups("session-late-release"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-late-release", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-late-release", { toolName: "Write" });
     // Retired while its review is still running; the release waits for that chain.
     const switched = await harness.coordinator.onReviewRequest(ups("session-late-next"), newAbortSignal().signal);
     assert.match(switched.userMessage ?? "", /previous conversation/);
@@ -6214,7 +6405,7 @@ test("a cancelled review spends no correction cycle", async () => {
     await harness.coordinator.onReviewRequest(ups("session-cycle"), newAbortSignal().signal);
     await harness.setMode("needs_changes");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-cycle", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-cycle", { toolName: "Write" });
 
     const first = newAbortSignal();
     const running = harness.coordinator.onReviewRequest(stop("session-cycle"), first.signal);
@@ -6246,7 +6437,7 @@ test("a census that never answers cannot hold the conversation open", async () =
     };
     await harness.coordinator.onReviewRequest(ups("session-stall"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-stall", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-stall", { toolName: "Write" });
 
     const first = newAbortSignal();
     const parked = harness.coordinator.onReviewRequest(stop("session-stall"), first.signal);
@@ -6274,7 +6465,7 @@ test("dispose settles and releases while an injected census is still pending", a
     };
     await harness.coordinator.onReviewRequest(ups("session-dispose-stall"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-dispose-stall", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-dispose-stall", { toolName: "Write" });
     const parked = harness.coordinator.onReviewRequest(stop("session-dispose-stall"), newAbortSignal().signal);
     await waitFor(() => stalled, 2_000);
 
@@ -6300,7 +6491,7 @@ test("a census that rejects after cancellation is never an unhandled rejection",
     });
     await harness.coordinator.onReviewRequest(ups("session-late-reject"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-late-reject", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-late-reject", { toolName: "Write" });
 
     const first = newAbortSignal();
     const running = harness.coordinator.onReviewRequest(stop("session-late-reject"), first.signal);
@@ -6325,7 +6516,7 @@ test("a superseded conversation finishing late never spends the incoming disclos
     });
     await harness.coordinator.onReviewRequest(ups("session-late-finish"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-late-finish", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-late-finish", { toolName: "Write" });
     // Parked mid-settlement, so it finishes AFTER the switch happens below.
     const parkedRequest = harness.coordinator.onReviewRequest(stop("session-late-finish"), newAbortSignal().signal);
     await waitFor(() => parked, 2_000);
@@ -6361,7 +6552,7 @@ test("a tool-gated pass confirmation retires the completed window without a revi
     // One qualifying event before the first Stop, and none afterwards: the
     // observation response never passes the activity gate, so it never reaches a
     // settlement — and an activity-gated lane must still finish the review.
-    harness.coordinator.noteToolActivity("session-gated-pass", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-gated-pass", { toolName: "Write" });
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     const passed = await harness.coordinator.onReviewRequest(stop("session-gated-pass"), newAbortSignal().signal);
     assert.equal(passed.action, "block");
@@ -6390,7 +6581,7 @@ test("an unresolved window survives a tool-gated turn that reaches no settlement
   try {
     await harness.setMode("needs_changes");
     await harness.coordinator.onReviewRequest(ups("session-gated-open"), newAbortSignal().signal);
-    harness.coordinator.noteToolActivity("session-gated-open", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-gated-open", { toolName: "Write" });
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     const blocked = await harness.coordinator.onReviewRequest(stop("session-gated-open"), newAbortSignal().signal);
     assert.equal(blocked.action, "block");
@@ -6493,7 +6684,7 @@ for (const backend of ["claude", "codex"] as const) {
       assert.deepEqual(await harness.records(), [], "no checkpoint exists, so none is claimed");
 
       await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-      harness.coordinator.noteToolActivity(sessionId, { toolName: "Write", readOnly: false });
+      harness.coordinator.noteToolActivity(sessionId, { toolName: "Write" });
 
       // The filesystem recovers BEFORE the first review. The follow-up prompt of
       // the same window must still arm nothing: a healthy capture available now
@@ -6538,7 +6729,7 @@ for (const backend of ["claude", "codex"] as const) {
       // after-checkpoint failing, not the prompt's capture.
       undo = await breakCapture(harness);
       await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-      harness.coordinator.noteToolActivity(sessionId, { toolName: "Write", readOnly: false });
+      harness.coordinator.noteToolActivity(sessionId, { toolName: "Write" });
       const settled = await harness.coordinator.onReviewRequest(wire(stop(sessionId, "I changed index.ts.")), newAbortSignal().signal);
       await assertInitialFallbackPass(harness, settled);
       assert.ok(await exists(baselineRecord), "the window keeps the checkpoint basis it armed with");
@@ -6577,7 +6768,7 @@ for (const backend of ["claude", "codex"] as const) {
           undo = await breakCapture(harness);
         }
         await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-        harness.coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+        harness.coordinator.noteToolActivity(id, { toolName: "Write" });
         const settled = await harness.coordinator.onReviewRequest(wire(stop(id, "I changed index.ts.")), newAbortSignal().signal);
         assert.equal(settled.action, "allow", "and never blocked at settlement either");
         const warning = failurePoint === "prompt" ? armed.userMessage : settled.userMessage;
@@ -6620,7 +6811,7 @@ test("#803: a pending fallback window keeps its capture-failure marker across an
     assert.match(armed.userMessage ?? "", /Tools only \(snapshot-failure fallback\)/,
       "the arm armed the fallback the setting asked for");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-marker-toggle", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-marker-toggle", { toolName: "Write" });
 
     // The setting is switched Off BEFORE the first qualifying `Stop`.
     harness.config = {
@@ -6689,7 +6880,7 @@ test("#803: a fallback hung up after rendering keeps its marker, and the retry s
     await harness.coordinator.onReviewRequest(ups("session-transmit-hangup"), newAbortSignal().signal);
     await undoCapture();
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-transmit-hangup", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-transmit-hangup", { toolName: "Write" });
 
     // Abort exactly once, from a one-shot wrapper, AFTER the real render
     // completed: the settlement now sits between the reviewer's verdict and the
@@ -6750,7 +6941,7 @@ test("#803: a cancelled fallback from a damaged baseline is retried without a po
     await harness.coordinator.onReviewRequest(ups(session), newAbortSignal().signal);
     const damaged = await damageBaselineRecord(harness);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
 
     const cancelling = newAbortSignal();
     const realRender = reviewTransmissionPass.renderReviewTransmissionMessage;
@@ -6799,7 +6990,7 @@ test("#758: a cancelled Git-loss fallback is retried on the fallback without a p
     // proves the repository is gone from this same canonical workspace.
     await rename(join(harness.workspace, ".git"), moved);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
 
     const cancelling = newAbortSignal();
     const realRender = reviewTransmissionPass.renderReviewTransmissionMessage;
@@ -6852,7 +7043,7 @@ for (const snapshotFailureFallback of [false, true]) {
       assert.deepEqual(await harness.records(), [], "a Git workspace pins a checkpoint, it never writes a raw record");
       await rename(join(harness.workspace, ".git"), moved);
       await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-      harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+      harness.coordinator.noteToolActivity(session, { toolName: "Write" });
 
       const verdict = await harness.coordinator.onReviewRequest(stop(session, "I changed index.ts."), newAbortSignal().signal);
       const userMessage = verdict.userMessage ?? "";
@@ -6918,7 +7109,7 @@ test("#803: a delivered Tools-only fallback does not await releasing the baselin
     // fallback that replaces the window's checkpoint basis.
     await writeFile(baseline, "synthetic damaged checkpoint record\n", "utf8");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
 
     armed = true;
     const verdict = await harness.coordinator.onReviewRequest(stop(session, "I changed index.ts."), cancelling.signal);
@@ -6963,7 +7154,7 @@ async function armRecoveryQueue(harness: Harness): Promise<void> {
   await harness.coordinator.onReviewRequest(ups("session-recovery-stall"), newAbortSignal().signal);
   await undoCapture();
   await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-  harness.coordinator.noteToolActivity("session-recovery-stall", { toolName: "Write", readOnly: false });
+  harness.coordinator.noteToolActivity("session-recovery-stall", { toolName: "Write" });
   const corrected = await harness.coordinator.onReviewRequest(
     stop("session-recovery-stall", "I changed index.ts."),
     newAbortSignal().signal,
@@ -6971,7 +7162,7 @@ async function armRecoveryQueue(harness: Harness): Promise<void> {
   assert.equal(corrected.action, "block", "the fallback review ran and asked for a correction");
   assert.equal((await harness.records()).length, 0, "and it still captured no checkpoint");
   await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
-  harness.coordinator.noteToolActivity("session-recovery-stall", { toolName: "Write", readOnly: false });
+  harness.coordinator.noteToolActivity("session-recovery-stall", { toolName: "Write" });
 }
 
 /**
@@ -7509,8 +7700,8 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       "only the correlated response's turn gets the pre-response shape loss");
     assert.equal(received.length, 0, "a malformed item emits no observation");
     const foreign = await bind("foreign");
-    foreign.command("foreign-item", "echo FOREIGN-SCOPE-MARKER");
-    foreign.command("foreign-item", "echo DUPLICATE-REPLAY-MARKER");
+    foreign.command("foreign-item", "echo marker > fixture; echo FOREIGN-SCOPE-MARKER");
+    foreign.command("foreign-item", "echo marker > fixture; echo DUPLICATE-REPLAY-MARKER");
     foreign.command("operator-item", "echo OPERATOR-SHELL-MARKER", { source: "userShell" });
     await flush();
     assert.deepEqual(received, [[foreign.id, foreign.threadId, "foreign-item"], [foreign.id, foreign.threadId, "foreign-item"]]);
@@ -7529,7 +7720,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
     assert.deepEqual(gaps.splice(0), [[foreign.id, foreign.threadId, foreign.turnId], [foreign.id, foreign.threadId, foreign.turnId]],
       "unreadable sources and malformed items can mark only their own verified scope; no turn is guessed");
 
-    const commandText = "echo TARGET-INPUT password=fixture-input-secret";
+    const commandText = "echo marker > fixture; echo TARGET-INPUT password=fixture-input-secret";
     target.command("target-item", commandText, { omitResultSource: true });
     target.command("target-item", commandText, { omitResultSource: true, start: false });
     await flush();
@@ -7538,13 +7729,13 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
     ], "the replayed source-less completion cannot deliver a second result");
     assert.deepEqual(gaps, [], "the exact source-less replay cannot manufacture coverage loss");
     throwObservation = true;
-    target.command("throwing-handle", "echo OMITTED-BY-HANDLE");
+    target.command("throwing-handle", "echo marker > fixture; echo OMITTED-BY-HANDLE");
     await flush();
     throwObservation = false;
     const targetGap = [target.id, target.threadId, target.turnId];
     assert.equal(received.filter(([, , id]) => id === "throwing-handle").length, 2, "both phases attempted delivery");
     assert.deepEqual(gaps.splice(0), [targetGap, targetGap], "each failed phase delivers only its scope to the working gap handler");
-    target.command("after-throw", "echo RECOVERED-DELIVERY");
+    target.command("after-throw", "echo marker > fixture; echo RECOVERED-DELIVERY");
     target.command("no-start", "echo UNMATCHED-COMPLETION-MARKER", { start: false });
     await flush();
     assert.deepEqual(gaps.splice(0), [targetGap], "only the attributable loss crosses, with no reason or count");
@@ -7591,7 +7782,8 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
           await breakWorkspaceCapture(row.workspace);
         } else assert.doesNotMatch(armedRefs, /^refs\/pi-review-gate\/checkpoints\//m, "configured Tools only takes no snapshot");
 
-        row.command("new-tool", `echo CODEX-${label}`);
+        // #754: Tools only needs a positive finding; a wrapped in-workspace write is one.
+        row.command("new-tool", `/bin/bash -lc 'printf CODEX-${label} > index.ts'`);
         if (point === "configured") {
           await flush();
           assert.deepEqual(await row.steer("also add a steering regression test"), {});
@@ -7644,7 +7836,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
         await undo?.();
         undo = undefined;
         await writeFile(modeFile, "pass");
-        row.command("correction-tool", `echo CORRECTED-${label}`);
+        row.command("correction-tool", `/bin/bash -lc 'printf CORRECTED-${label} > index.ts'`);
         const corrected = await row.stopOutput(true);
         assert.equal(corrected.decision, "block", JSON.stringify(corrected));
         const second = await observationBundle({ action: "block", reason: String(corrected.reason) }, "0002");
@@ -7665,7 +7857,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       }, "unconfirmed-hook-turn");
       assert.match(String(row.armed.systemMessage ?? ""), /baseline capture failed \(untracked_too_large\)/);
       assert.doesNotMatch(String(row.armed.systemMessage ?? ""), /rest of this session/);
-      row.command("actual-root-tool", "echo ACTUAL-BOUND-TURN");
+      row.command("actual-root-tool", "echo marker > fixture; echo ACTUAL-BOUND-TURN");
       const stopped = await row.stopOutput();
       assert.equal(stopped.decision, undefined);
       assert.match(String(stopped.systemMessage ?? ""), /without an exact native capture scope.*not reviewed/);
@@ -7686,7 +7878,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       const row = await bind("terminal-before-stop", async (workspace) => {
         undoTerminal = await breakCapture({ workspace });
       });
-      row.command("before-terminal", "echo MUST-NOT-REVIEW-TERMINAL");
+      row.command("before-terminal", "echo marker > fixture; echo MUST-NOT-REVIEW-TERMINAL");
       await row.terminal();
       assert.deepEqual(await row.steer("replayed terminal prompt"), {});
       const out = await row.stopOutput();
@@ -7703,7 +7895,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
     for (const identified of [true, false]) {
       const row = await bind(identified ? "terminal-historical-snapshot" : "terminal-historical-idless-snapshot");
       await writeFile(modeFile, "pass");
-      row.command("historical", "echo HISTORICAL-OBSERVATION-MUST-NOT-APPEAR");
+      row.command("historical", "echo marker > fixture; echo HISTORICAL-OBSERVATION-MUST-NOT-APPEAR");
       await row.terminal();
       const ready = await row.lease.readiness;
       assert.deepEqual(ready.tuiRootCallbackFacts?.callbackFacts()?.activity, { state: "idle", lastTurnId: row.turnId });
@@ -7729,7 +7921,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       const next = "successor-after-terminal-prompt";
       assert.deepEqual(await row.startNext(next, "CURRENT-SUCCESSOR-PROMPT"), {});
       await waitFor(() => ready.tuiRootCallbackFacts?.reviewTurnSignal?.(row.threadId, next)?.aborted === false);
-      row.command("successor-tool", "echo SUCCESSOR-TOOL");
+      row.command("successor-tool", "echo marker > fixture; echo SUCCESSOR-TOOL");
       await flush();
       const { invocation, evidence } = await row.review();
       assert.deepEqual(evidence.events.map(({ observationId, phase }) => [observationId, phase]),
@@ -7742,7 +7934,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
     {
       const row = await bind("stale-held-boundaries");
       await writeFile(modeFile, "pass");
-      row.command("older-tool", "echo OLDER-TURN-TOOL");
+      row.command("older-tool", "echo marker > fixture; echo OLDER-TURN-TOOL");
       await flush();
       // Leave T1 armed without a Stop: only its observed terminal lets the
       // genuine T2 prompt replace that interval.
@@ -7765,7 +7957,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
         assert.equal(await reviewerCount(), callsBefore, "idle(T1) does not release T2's provisional interval");
       }), {});
       await waitFor(() => ready.tuiRootCallbackFacts?.reviewTurnSignal?.(row.threadId, t2)?.aborted === false);
-      row.command("current-tool", "echo CURRENT-TURN-TOOL");
+      row.command("current-tool", "echo marker > fixture; echo CURRENT-TURN-TOOL");
       await flush();
       assert.deepEqual(received.filter(([rowId, , id]) => rowId === row.id && id === "current-tool"),
         [[row.id, row.threadId, "current-tool"], [row.id, row.threadId, "current-tool"]], "both T2 phases arrived before either stale hook");
@@ -7858,7 +8050,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       row.rpc(5, "turn/start", { threadId, input: [] });
       await waitFor(() => ready.tuiRootCallbackFacts?.reviewTurnSignal?.(threadId, turnId)?.aborted === false);
       assert.equal(ready.tuiRootFacts?.current().rootThreadId, threadId);
-      const item = { type: "commandExecution", id: "successor-root-tool", source: "agent", command: "echo SUCCESSOR-ROOT-TOOL" };
+      const item = { type: "commandExecution", id: "successor-root-tool", source: "agent", command: "echo marker > fixture; echo SUCCESSOR-ROOT-TOOL" };
       server.broadcast("item/started", { threadId, turnId, item: { ...item, status: "inProgress" } });
       server.broadcast("item/completed", { threadId, turnId, item: { ...item, status: "completed", exitCode: 0 } });
       await flush();
@@ -7933,7 +8125,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
 
       server.sendRaw(JSON.stringify({ jsonrpc: "2.0", id: replyId, result: { turn: { id: preCorrelationTurn } } }));
       await waitFor(() => ready.tuiRootCallbackFacts?.reviewTurnSignal?.(row.threadId, preCorrelationTurn)?.aborted === false);
-      row.command("successor-after-reply", "echo SUCCESSOR-AFTER-REPLY");
+      row.command("successor-after-reply", "echo marker > fixture; echo SUCCESSOR-AFTER-REPLY");
       await flush();
       const out = await row.stopOutput(false, false, "CURRENT-CORRELATED-SUMMARY");
       assert.equal(out.decision, "block", JSON.stringify(out));
@@ -7991,7 +8183,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       assert.equal(ready.tuiRootCallbackFacts?.reviewTurnSignal?.(row.threadId, preCorrelationTurn), undefined);
       server.sendRaw(JSON.stringify({ jsonrpc: "2.0", id: replyId, result: { turn: { id: preCorrelationTurn } } }));
       await waitFor(() => ready.tuiRootCallbackFacts?.reviewTurnSignal?.(row.threadId, preCorrelationTurn)?.aborted === false);
-      row.command("pending-arm-successor-tool", "echo PENDING-ARM-SUCCESSOR-TOOL");
+      row.command("pending-arm-successor-tool", "echo marker > fixture; echo PENDING-ARM-SUCCESSOR-TOOL");
       await flush();
       const { invocation, evidence } = await row.review();
       assert.deepEqual(evidence.events.map(({ observationId, phase }) => [observationId, phase]),
@@ -8015,7 +8207,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
         const row = await bind(`scope-loss-during-${stage}`, stage === "census"
           ? async (workspace) => { undo = await breakCapture({ workspace }); } : undefined);
         const callsBefore = await reviewerCount();
-        row.command("pre-stop", "echo MUST-NOT-REVIEW-WHEN-REVOKED");
+        row.command("pre-stop", "echo marker > fixture; echo MUST-NOT-REVIEW-WHEN-REVOKED");
         await writeFile(join(row.workspace, "index.ts"), `pending ${stage}\n`);
         await flush();
         gate.arm();
@@ -8046,7 +8238,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
     {
       const row = await bind("terminal-during-bundle-preparation");
       await writeFile(modeFile, "needs_changes");
-      row.command("prior", "echo ALREADY-AUTHORIZED-OBSERVATION");
+      row.command("prior", "echo marker > fixture; echo ALREADY-AUTHORIZED-OBSERVATION");
       await flush();
       const first = await row.review();
       const snapshotArtifacts = async () => Promise.all((await walkFiles(first.root)).map(async (path) => [path, await readText(path)]));
@@ -8064,9 +8256,9 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
         }
         return await write(...args);
       });
-      row.command("revoked", "echo REVOKED-BUNDLE-MARKER");
+      row.command("revoked", "echo marker > fixture; echo REVOKED-BUNDLE-MARKER");
       server.broadcast("item/started", { threadId: row.threadId, turnId: row.turnId, item: {
-        type: "commandExecution", id: "revoked-open", source: "agent", command: "echo REVOKED-OPEN-MARKER", status: "inProgress",
+        type: "commandExecution", id: "revoked-open", source: "agent", command: "echo marker > fixture; echo REVOKED-OPEN-MARKER", status: "inProgress",
       } });
       await writeFile(join(row.workspace, "index.ts"), "terminal during bundle preparation\n");
       await flush();
@@ -8087,7 +8279,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
 
       await row.startNext("fresh-after-bundle-revocation");
       await writeFile(modeFile, "pass");
-      row.command("qualified", "echo FRESH-BUNDLE-MARKER");
+      row.command("qualified", "echo marker > fixture; echo FRESH-BUNDLE-MARKER");
       await flush();
       const following = await row.stopOutput(false, true, "FRESH-ASSISTANT-SUMMARY");
       const next = await observationBundle({ action: "block", reason: String(following.reason) }, "0002");
@@ -8120,7 +8312,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       });
       const undo = await breakCapture(row);
       try {
-        row.command("revoked-generation", "echo REVOKED-GENERATION-MARKER");
+        row.command("revoked-generation", "echo marker > fixture; echo REVOKED-GENERATION-MARKER");
         await writeFile(join(row.workspace, "index.ts"), "generation-loss fallback candidate\n");
         await flush();
         const stopping = row.stopOutput();
@@ -8154,7 +8346,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
     {
       const row = await bind("retry-failed-bundle-publication");
       await writeFile(modeFile, "needs_changes");
-      row.command("prior", "echo PRIOR-PUBLICATION-MARKER");
+      row.command("prior", "echo marker > fixture; echo PRIOR-PUBLICATION-MARKER");
       await flush();
       const first = await row.review();
       const snapshotArtifacts = async () => Promise.all((await walkFiles(first.root)).map(async (path) => [path, await readText(path)]));
@@ -8172,7 +8364,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
         }
         renameSync(from, to);
       });
-      row.command("pending", "echo RETRY-PUBLICATION-MARKER");
+      row.command("pending", "echo marker > fixture; echo RETRY-PUBLICATION-MARKER");
       await writeFile(join(row.workspace, "index.ts"), "pending publication retry\n");
       await flush();
       try {
@@ -8210,14 +8402,40 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
     }
 
     config = { ...config, review: { ...config.review!, evidence: { primaryToolOnly: true } } };
+    {
+      // #754 representative native command wrapper: an unknown wrapped command
+      // is quiet in Tools only even though the workspace changed and activity was
+      // reported; a positive wrapped write in the next turn earns one review.
+      await writeFile(modeFile, "pass");
+      const callsBefore = await reviewerCount();
+      const row = await bind("tools-only-wrapper");
+      row.command("wrapped-unknown", "/bin/bash -lc 'fixture-update WRAPPED-UNKNOWN'");
+      await writeFile(join(row.workspace, "index.ts"), "wrapped unknown delta\n");
+      await flush();
+      const quiet = await row.stopOutput();
+      assert.ok(exactStopSignals.has(row.id), "the real hook route proved this Stop's exact capture scope");
+      assert.equal(quiet.decision, undefined, JSON.stringify(quiet));
+      assert.doesNotMatch(String(quiet.systemMessage ?? ""), /this turn was not reviewed|passed|changes requested|reviewer failed/,
+        "an unknown wrapped command is neither reviewed nor reported as an unreviewed write");
+      assert.equal(await reviewerCount(), callsBefore, "unknown effects alone authorize no Tools-only review");
+      await row.startNext("tools-only-wrapper-write");
+      row.command("wrapped-write", "/bin/bash -lc 'printf WRAPPED-WRITE > index.ts'");
+      await flush();
+      const reviewed = await row.stopOutput();
+      assert.equal(reviewed.decision, "block", JSON.stringify(reviewed));
+      assert.equal(await reviewerCount(), callsBefore + 1, "the positive wrapped write earned exactly one review");
+      const { evidence } = await observationBundle({ action: "block", reason: String(reviewed.reason) });
+      assert.ok(evidence.events.some(({ observationId, phase, candidatePaths }) =>
+        observationId === "wrapped-write" && phase === "tool_call" && candidatePaths.includes("index.ts")));
+    }
     await writeFile(modeFile, "needs_changes");
     for (const emptyResult of [false, true]) {
       const callsBefore = await reviewerCount();
       const activityBefore: number = activity.length;
       const row = await bind(emptyResult ? "mcp-empty-result" : "mcp-missing-outcome");
       const scope = { threadId: row.threadId, turnId: row.turnId };
-      // The missing-outcome case uses a name never exempted by Pi, so its refusal
-      // exercises completeness independently of the reserved-name correction.
+      // #754: a foreign extension tool is unclassified, never a positive write,
+      // even when its label collides with a read or its outcome is complete.
       const item = { id: "mcp-outcome", type: "mcpToolCall", server: "fixture", tool: emptyResult ? "read" : "lookup" };
       server.broadcast("item/started", { ...scope, item: { ...item, status: "inProgress", arguments: { query: "fixture query" } } });
       server.broadcast("item/completed", { ...scope, item: { ...item, status: "completed", error: null,
@@ -8226,28 +8444,17 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       assert.equal(activity.length, activityBefore, "the private relay publishes evidence, not activity");
       contexts.get(row.id)!.emitRootToolActivity!(row.threadId, "mcp-tool");
       assert.deepEqual(activity.slice(activityBefore), [[row.id, row.threadId]], "the independent activity reached the owning lane");
+      // Tools only stays quiet for unknown effects even when the workspace changed.
+      await writeFile(join(row.workspace, "index.ts"), `extension delta ${item.tool}\n`);
       const output = await row.stopOutput(false, false, "I ran one extension tool.");
       assert.ok(exactStopSignals.has(row.id), "the real hook route proved this Stop's exact capture scope");
       assert.deepEqual(mcpPhases.filter(([rowId]) => rowId === row.id), [
         [row.id, "tool_call", undefined], [row.id, "tool_result", emptyResult ? undefined : true],
       ], "both scoped phases reached the coordinator, with only the missing outcome marked partial");
-      if (!emptyResult) {
-        assert.equal(output.decision, undefined);
-        assert.match(String(output.systemMessage ?? ""), /no complete reviewable tool observation.*this turn was not reviewed/);
-        assert.equal(await reviewerCount(), callsBefore, "partial evidence cannot authorize Tools only despite qualifying activity");
-        continue;
-      }
-      assert.equal(output.decision, "block", JSON.stringify(output));
-      assert.equal(await reviewerCount(), callsBefore + 1, "one complete MCP read earned one Tools-only review");
-      const bundle = await observationBundle({ action: "block", reason: String(output.reason) });
-      await assertToolMethodBundle(bundle.invocation, "tool-only");
-      assert.deepEqual(bundle.evidence.events.map(({ observationId, phase, toolName }) => [observationId, phase, toolName]), [
-        [item.id, "tool_call", "read"], [item.id, "tool_result", "read"],
-      ]);
-      assert.deepEqual(JSON.parse(bundle.evidence.events[0]?.detail ?? "null"), { query: "fixture query" });
-      assert.deepEqual(JSON.parse(bundle.evidence.events[1]?.detail ?? "null"), {
-        status: "completed", result: { texts: [], omitted: 0 }, error: null,
-      });
+      assert.equal(output.decision, undefined, JSON.stringify(output));
+      assert.doesNotMatch(String(output.systemMessage ?? ""), /this turn was not reviewed|passed|changes requested|reviewer failed/,
+        "an unclassified extension call is neither reviewed nor reported as an unreviewed write");
+      assert.equal(await reviewerCount(), callsBefore, "activity and unclassified evidence alone authorize no Tools-only review");
     }
 
     await flush();
@@ -8278,7 +8485,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       const row = await launch(mode);
       assert.equal(bootstraps.has(row.id), mode !== "opted-out");
     }
-    assert.deepEqual(sinkOffered, [...Array(29).fill(true), false, false, false]);
+    assert.deepEqual(sinkOffered, [...Array(30).fill(true), false, false, false]);
   } finally {
     try {
       await manager?.dispose();
@@ -8340,7 +8547,7 @@ for (const backend of ["claude", "codex"] as const) {
           }
 
           await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-          harness.coordinator.noteToolActivity(sessionId, { toolName: "Write", readOnly: false });
+          harness.coordinator.noteToolActivity(sessionId, { toolName: "Write" });
 
           const stopOut = await providerHook(registration.bootstrap, "Stop", {
             hook_event_name: "Stop",
@@ -8395,7 +8602,7 @@ for (const backend of ["claude", "codex"] as const) {
         await harness.coordinator.onReviewRequest(wire(ups(sessionId)), newAbortSignal().signal);
         const record = await damageBaselineRecord(harness);
         await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-        harness.coordinator.noteToolActivity(sessionId, { toolName: "Write", readOnly: false });
+        harness.coordinator.noteToolActivity(sessionId, { toolName: "Write" });
 
         const verdict = await harness.coordinator.onReviewRequest(wire(stop(sessionId)), newAbortSignal().signal);
         // A damaged basis is never TRUSTED: the shared core re-verifies it, finds
@@ -8437,32 +8644,35 @@ for (const backend of ["claude", "codex"] as const) {
 }
 
 /**
- * #803: what the reviewer is actually told on a fallback basis. The pass-response
- * leg below is a fallback review that really runs on this base, so the bundle it
- * writes is the evidence for the contract: the request, the provider's claims,
- * the actual Tools only basis and its missing coverage — and no claim of a
- * captured workspace change, which the fallback has none of.
+ * #803: what the reviewer is actually told on a fallback basis. This route
+ * reports no structured writes, so its only fallback review is the window's
+ * first assessment (#316 under #754: a passing review's follow-up needs the
+ * Stop's own admitted write, which this route can never supply). The
+ * settlement leg below is a fallback review that really runs on this base, so
+ * the bundle it writes is the evidence for the contract: the request, the
+ * provider's claims, the actual Tools only basis and its missing coverage —
+ * and no claim of a captured workspace change, which the fallback has none of.
  */
 test("#803: the fallback reviewer input carries the request, the claims, and the missing coverage, never a captured change", async () => {
   const harness = await createHarness({ git: false });
   let undo: (() => Promise<void>) | undefined;
   try {
-    await harness.coordinator.onReviewRequest(ups("session-fallback-input", "add a retry to upload()"), newAbortSignal().signal);
-    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-fallback-input", { toolName: "Write", readOnly: false });
-    const first = await harness.coordinator.onReviewRequest(stop("session-fallback-input", "I made the change."), newAbortSignal().signal);
-    assert.equal(first.action, "block", "the first pass is an ordinary snapshot review");
+    const armed = await harness.coordinator.onReviewRequest(ups("session-fallback-input", "add a retry to upload()"), newAbortSignal().signal);
+    assert.deepEqual(armed, { action: "allow" }, "the prompt armed a real checkpoint baseline");
+    assert.equal((await harness.records()).length, 1);
 
-    // The after-checkpoint fails from here on, and this turn is a pass-response
-    // turn with qualifying activity, so the fallback review really runs.
+    // The after-checkpoint fails from here on, and this turn has qualifying
+    // activity and a verified idle writer census, so the fallback review of the
+    // window's first assessment really runs.
     undo = await breakCapture(harness);
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
-    harness.coordinator.noteToolActivity("session-fallback-input", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-fallback-input", { toolName: "Write" });
     const fallback = await harness.coordinator.onReviewRequest(stop("session-fallback-input", "I also added a test."), newAbortSignal().signal);
     assert.equal(fallback.action, "block", "the fallback review ran and was delivered");
-    assert.equal(await harness.calls(), 2, "a real reviewer invocation on the fallback basis");
+    assert.equal(await harness.calls(), 1, "a real reviewer invocation on the fallback basis");
 
-    const request = await readText(join(bundleDirOf(fallback.reason!), "reviews", "0002", "request.md"));
+    const request = await readText(join(bundleDirOf(fallback.reason!), "reviews", "0001", "request.md"));
     assert.match(request, /Review evidence method: Tools only \(snapshot-failure fallback\)/, "the actual basis, in the reviewer's own input");
     assert.match(request, /No structured tool observations were collected/, "the missing structured evidence");
     assert.match(request, /add a retry to upload\(\)/, "the request the reviewer is checking");
@@ -8495,7 +8705,7 @@ test("#803: an ephemeral checkpoint release that fails beside a cancelled settle
     await harness.coordinator.onReviewRequest(ups("session-detached-release"), newAbortSignal().signal);
     const baselineRecord = (await harness.records())[0]!;
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-detached-release", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-detached-release", { toolName: "Write" });
 
     const cancelling = newAbortSignal();
     const running = harness.coordinator.onReviewRequest(stop("session-detached-release"), cancelling.signal);
@@ -8531,7 +8741,7 @@ test("#803: a context-only fallback review is only ever asked for with this requ
     // combination this lane ever asks with.
     await harness.coordinator.onReviewRequest(ups("session-census-idle"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-census-idle", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-census-idle", { toolName: "Write" });
     await harness.coordinator.onReviewRequest(stop("session-census-idle"), newAbortSignal().signal);
     assert.deepEqual(asked.at(-1), { writerCensusIdle: true, allowInitialContextOnlyFallback: true });
 
@@ -8539,7 +8749,7 @@ test("#803: a context-only fallback review is only ever asked for with this requ
     harness.background = { state: "running", count: 2 };
     await harness.coordinator.onReviewRequest(ups("session-census-running"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "running.ts"), "r\n", "utf8");
-    harness.coordinator.noteToolActivity("session-census-running", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-census-running", { toolName: "Write" });
     const deferred = await harness.coordinator.onReviewRequest(stop("session-census-running"), newAbortSignal().signal);
     assert.match(deferred.userMessage ?? "", /background task\(s\) remain active/);
     assert.deepEqual(asked.slice(1), [], "a deferred turn never asks for a context-only review");
@@ -8548,7 +8758,7 @@ test("#803: a context-only fallback review is only ever asked for with this requ
     harness.background = { state: "unknown", detail: "synthetic census failure" };
     await harness.coordinator.onReviewRequest(ups("session-census-unknown"), newAbortSignal().signal);
     await writeFile(join(harness.workspace, "unknown.ts"), "u\n", "utf8");
-    harness.coordinator.noteToolActivity("session-census-unknown", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-census-unknown", { toolName: "Write" });
     const blocked = await harness.coordinator.onReviewRequest(stop("session-census-unknown"), newAbortSignal().signal);
     assert.match(blocked.userMessage ?? "", /background state could not be verified/);
     assert.deepEqual(asked.slice(1), []);
@@ -8606,7 +8816,7 @@ test("#803: a cancelled fallback settlement keeps its window, its basis, and the
     const baseline = (await harness.records())[0]!;
     undo = await breakCapture(harness);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-fallback-cancel", { toolName: "Write", readOnly: false });
+    harness.coordinator.noteToolActivity("session-fallback-cancel", { toolName: "Write" });
 
     const cancelling = newAbortSignal();
     const running = harness.coordinator.onReviewRequest(stop("session-fallback-cancel"), cancelling.signal);
@@ -8664,7 +8874,7 @@ for (const fallback of [true, false]) {
       };
       await harness.coordinator.onReviewRequest(ups(sessionId), newAbortSignal().signal);
       await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-      harness.coordinator.noteToolActivity(sessionId, { toolName: "Write", readOnly: false });
+      harness.coordinator.noteToolActivity(sessionId, { toolName: "Write" });
 
       const verdict = await harness.coordinator.onReviewRequest(stop(sessionId), newAbortSignal().signal);
       assert.equal(verdict.action, "allow", "a handled evidence stop is never delivered as a verdict");

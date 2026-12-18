@@ -183,18 +183,18 @@ test("structured tool observations retain bounded current SCRIPT content and adv
   }
 });
 
-test("in-root observation restoration retains canonical evidence without forcing snapshot review or clearing prior requirements", () => {
+test("in-root writes retain positive evidence and review requirements through restoration", () => {
   const workspace = join(process.cwd(), "selected-root");
   const state = createEvidenceState();
   recordObservedToolEventEvidence({ state, cwd: workspace, selectedRoot: workspace,
     adapter: "pi-model", stage: "start", toolName: "write", toolInput: { path: "SCRIPT", content: "retained" } });
-  assert.equal(state.requiresReview, false);
+  assert.equal(state.requiresReview, true);
   assert.equal(state.candidates.size, 1);
   assert.equal(state.toolObservationRevision, 1);
   const persisted = JSON.parse(JSON.stringify(serializeEvidenceState(state))) as ReturnType<typeof serializeEvidenceState>;
   const restored = createEvidenceState();
   restoreEvidenceState(restored, persisted, workspace);
-  assert.equal(restored.requiresReview, false);
+  assert.equal(restored.requiresReview, true);
   assert.deepEqual(serializeEvidenceState(restored), persisted, "events, candidates and revisions survive without a parallel ledger");
 
   for (const cause of ["live", "persisted"] as const) {
@@ -293,7 +293,7 @@ test("extractCandidatePaths finds shell redirection and tee targets", () => {
   ]);
   assert.ok(result.riskSignals.includes("shell_redirection"));
   assert.ok(result.riskSignals.includes("tee_write"));
-  assert.ok(result.riskSignals.includes("heredoc"));
+  assert.ok(!result.riskSignals.includes("heredoc"));
 });
 
 test("/dev/null discard-write extraction omits sink writes while destructive device edits stay evidenced", async (t) => {
@@ -319,7 +319,7 @@ test("/dev/null discard-write extraction omits sink writes while destructive dev
   for (const command of sinkWrites) {
     const result = extractCandidatePaths("bash", { command });
     assert.deepEqual(result.paths, [], `no discard-write candidate for: ${command}`);
-    assert.ok(result.riskSignals.length > 0, `non-null risk signals stay attached: ${command}`);
+    assert.deepEqual(result.riskSignals, [], command);
   }
 
   // Deleting, renaming, replacing, creating, or altering metadata of the
@@ -445,7 +445,7 @@ test("null-only observed shell writes do not create candidates, review, or revis
     assert.equal(state.events.length, 2, "the observed command remains normal tool history");
     for (const event of state.events) {
       assert.deepEqual(event.candidatePaths, []);
-      assert.ok(event.riskSignals.includes("shell_redirection"), "non-null risk signals stay attached");
+      assert.ok(!event.riskSignals.includes("shell_redirection"), "discard is not a write");
     }
     const startEvent = state.events[0]!;
     assert.match(startEvent.summary, /ls hello\.txt 2>\/dev\/null \|\| echo fallback/);
@@ -579,7 +579,7 @@ test("a compound null redirect and destructive sink command keeps the deletion c
     assert.equal(state.requiresReview, true, "the device deletion still triggers review");
     for (const event of state.events) {
       assert.deepEqual(event.candidatePaths, ["/dev/null"]);
-      assert.ok(event.riskSignals.includes("shell_redirection"), "the null redirect stays a recorded risk signal");
+      assert.ok(!event.riskSignals.includes("shell_redirection"), "discard is not a write");
       assert.ok(event.riskSignals.includes("shell_rm"), "the device deletion stays a risk signal");
     }
     assert.ok(state.events[0]!.detail?.includes(command), "the raw compound command stays verbatim in history");

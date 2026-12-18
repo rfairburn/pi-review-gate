@@ -205,8 +205,8 @@ test("#961: managed clipping, typed SessionHosts results, and non-text results s
 function observation(toolName: string, edges: "payload" | "identity" = "payload"): NativeReviewToolObservation {
   const toolId = "toolu_x";
   return edges === "identity"
-    ? { sessionId: "s", turnId: "p", toolId, readOnly: false, incomplete: true, result: claudeReviewIdentityEvidence(toolName, toolId, true) }
-    : { sessionId: "s", turnId: "p", toolId, readOnly: false,
+    ? { sessionId: "s", turnId: "p", toolId, incomplete: true, result: claudeReviewIdentityEvidence(toolName, toolId, true) }
+    : { sessionId: "s", turnId: "p", toolId,
       call: { phase: "tool_call", toolName, adapter: "claude-cli", observationId: toolId, summary: "{}", detail: "{}", candidatePaths: [], riskSignals: [] },
       result: { phase: "tool_result", toolName, adapter: "claude-cli", observationId: toolId, summary: "ok", detail: "ok", candidatePaths: [], riskSignals: [], isError: false } };
 }
@@ -218,7 +218,7 @@ test("#961: the host keeps a managed payload only for its own exact server name"
   for (const serverName of [foreignServer, undefined]) {
     const restricted = restrictClaudeReviewManagedEvidence(own, serverName);
     assert.deepEqual(restricted, {
-      sessionId: "s", turnId: "p", toolId: "toolu_x", readOnly: false, incomplete: true,
+      sessionId: "s", turnId: "p", toolId: "toolu_x", incomplete: true,
       result: claudeReviewIdentityEvidence(own.call!.toolName, "toolu_x", false),
     }, "only the observed outcome survives; the dropped start stays absent");
   }

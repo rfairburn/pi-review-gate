@@ -63,6 +63,23 @@ afterEach(() => {
   else process.env.PI_REVIEW_GATE_RUNTIME_ROLE = previousRuntimeRole;
 });
 
+/** Registry for lifecycle fixtures that need admitted native operations,
+ * not just delivery of the preflight hooks. */
+export function reviewToolRegistry() {
+  let active = ["write", "read", "bash"];
+  const definitions = new Map<string, Record<string, unknown>>(active.map(name =>
+    [name, { name, description: `Fixture ${name}`, exposure: "direct" }]));
+  return {
+    registerTool(tool: Record<string, unknown>) {
+      definitions.set(String(tool.name), tool);
+      if (tool.exposure !== "hidden") active.push(String(tool.name));
+    },
+    getAllTools: () => [...definitions.values()].map(tool => ({ ...tool })),
+    getActiveTools: () => [...active],
+    setActiveTools(names: string[]) { active = [...names]; },
+  };
+}
+
 export const indexTestConfig = {
   enabled: true,
   maxCorrectionCycles: 3,
@@ -194,7 +211,7 @@ export async function runFirstReviewSession(dir: string, sessionFile: string) {
   await trigger(first.hooks, "input", { cwd: dir, text: "implement the change", source: "user" }, first.ctx);
   await trigger(first.hooks, "before_agent_start", { cwd: dir }, first.ctx);
   await writeFile(join(dir, "index.ts"), "v1\n", "utf8");
-  await trigger(first.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "echo reconcile-evidence" } }, first.ctx);
+  await trigger(first.hooks, "tool_call", { cwd: dir, toolName: "bash", input: { command: "fixture-update reconcile-evidence" } }, first.ctx);
   await triggerAgentEnd(first.hooks, {
     cwd: dir,
     messages: [{ role: "assistant", content: "first assistant summary" }],

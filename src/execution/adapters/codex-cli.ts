@@ -786,11 +786,29 @@ function codexToolObservations(method: string, params: unknown): ExecutorToolObs
       ...(stage === "end" ? { result: item, isError: item.status === "failed" } : {}),
     }];
   }
+  if (type === "websearch") {
+    // Match the hosted item identity without retaining queries or results.
+    return [{
+      stage, toolName: "web_search",
+      ...(typeof item.id === "string" ? { observationId: item.id } : {}),
+      ...(stage === "end" ? { result: "(web search payload not captured)", isError: item.status === "failed" } : {}),
+    }];
+  }
+  if (type === "dynamictoolcall") {
+    // Keep the invocation uncertain without introducing a new payload
+    // capture surface or interpreting an extension label as a built-in.
+    return [{
+      stage, toolName: "dynamic_tool_call", extensionTool: true,
+      ...(typeof item.id === "string" ? { observationId: item.id } : {}),
+      ...(stage === "end" ? { result: "(dynamic tool payload not captured)", isError: item.success === false } : {}),
+    }];
+  }
   if (type === "mcptoolcall") {
     const toolName = typeof item.tool === "string" ? item.tool : "mcp_tool_call";
     const toolInput = isRecord(item.arguments) ? item.arguments : isRecord(item.input) ? item.input : undefined;
     return [{
       stage,
+      extensionTool: true,
       toolName,
       ...(toolInput ? { toolInput } : {}),
       ...(stage === "end" ? { result: item.result ?? item.error, isError: item.status === "failed" || item.error !== undefined } : {}),

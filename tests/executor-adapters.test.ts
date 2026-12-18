@@ -11,7 +11,9 @@ import { CodexExecutorAdapter } from "../src/execution/adapters/codex-cli";
 import { ClaudeExecutorAdapter } from "../src/execution/adapters/claude-cli";
 import { PiExecutorAdapter, PiRpc, type PiExecutorOptions } from "../src/execution/adapters/pi-model";
 import { BackgroundProcessReadiness } from "../src/background-process-readiness";
-import type { ExecutorLiveControl, ExecutorRequest } from "../src/execution/types";
+import type { ExecutorLiveControl, ExecutorRequest, ExecutorToolObservation } from "../src/execution/types";
+import { createEvidenceState, recordObservedToolEventEvidence } from "../src/evidence";
+import { isReviewableToolObservation } from "../src/review-evidence";
 
 // Real pi 1.4 `get_state` answers carry the child's own native session id and
 // file, so fake RPC children report the same identity the adapter launched
@@ -1809,11 +1811,15 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);if(!c.id)continue;",
       "if(c.method==='initialize')send({jsonrpc:'2.0',id:c.id,result:{userAgent:'codex-test/1.0'}});",
       "else if(c.method==='thread/start')send({jsonrpc:'2.0',id:c.id,result:{thread:{id:'thread-observe'}}});",
-      `else if(c.method==='turn/start'){send({jsonrpc:'2.0',id:c.id,result:{turn:{id:'turn-observe'}}});const command={type:'commandExecution',id:'cmd-1',command:${JSON.stringify(`printf value > ${externalPath}`)},status:'completed',exit_code:0,aggregated_output:'ok'};send({jsonrpc:'2.0',method:'item/started',params:{item:command}});send({jsonrpc:'2.0',method:'item/completed',params:{item:command}});const change={type:'fileChange',id:'change-1',changes:[{path:${JSON.stringify(externalPath)},kind:'add'}]};send({jsonrpc:'2.0',method:'item/started',params:{item:change}});send({jsonrpc:'2.0',method:'item/completed',params:{item:change}});const mcp={type:'mcpToolCall',id:'mcp-1',tool:'write',arguments:{path:${JSON.stringify(externalPath)}}};send({jsonrpc:'2.0',method:'item/started',params:{item:mcp}});send({jsonrpc:'2.0',method:'item/completed',params:{item:{...mcp,result:'ok'}}});send({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'agentMessage',text:'codex completed'}}});send({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-observe',turn:{id:'turn-observe',status:'completed'}}});}`,
+      `else if(c.method==='turn/start'){send({jsonrpc:'2.0',id:c.id,result:{turn:{id:'turn-observe'}}});const command={type:'commandExecution',id:'cmd-1',command:${JSON.stringify(`printf value > ${externalPath}`)},status:'completed',exit_code:0,aggregated_output:'ok'};send({jsonrpc:'2.0',method:'item/started',params:{item:command}});send({jsonrpc:'2.0',method:'item/completed',params:{item:command}});const change={type:'fileChange',id:'change-1',changes:[{path:${JSON.stringify(externalPath)},kind:'add'}]};send({jsonrpc:'2.0',method:'item/started',params:{item:change}});send({jsonrpc:'2.0',method:'item/completed',params:{item:change}});const mcp={type:'mcpToolCall',id:'mcp-1',tool:'write',arguments:{path:${JSON.stringify(externalPath)}}};send({jsonrpc:'2.0',method:'item/started',params:{item:mcp}});send({jsonrpc:'2.0',method:'item/completed',params:{item:{...mcp,result:'ok'}}});
+      for(const type of ['mcpToolCall','dynamicToolCall','webSearch']) for(const method of ['item/started','item/completed']) {
+        send({jsonrpc:'2.0',method,params:{item:{type,id:type,tool:'read',arguments:{path:'fixture'},success:true}}});
+      }
+      send({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'agentMessage',text:'codex completed'}}});send({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-observe',turn:{id:'turn-observe',status:'completed'}}});}`,
       "}});",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
-    const observations: Array<{ stage: string; toolName: string; toolInput?: Record<string, unknown>; observationId?: string }> = [];
+    const observations: ExecutorToolObservation[] = [];
     const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
     const result = await adapter.run({
       cwd: root,
@@ -1823,6 +1829,20 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
       onToolObservation: (event) => observations.push(event),
     });
     assert.equal(result.text, "codex completed");
+    const search = observations.filter(event => event.observationId === "webSearch");
+    assert.deepEqual(search.map(event => event.stage), ["start", "end"]);
+    const state = createEvidenceState();
+    for (const observation of search) {
+      const { event } = recordObservedToolEventEvidence({ ...observation, state, cwd: root, selectedRoot: root, adapter: "codex-cli" });
+      assert.equal(event.toolName, "web_search");
+      assert.equal(isReviewableToolObservation(event), false);
+      assert.doesNotMatch(JSON.stringify(event), /fixture/);
+    }
+    assert.match(state.events[1]!.summary, /web search payload not captured/);
+    const untrusted = observations.filter(event => event.observationId?.endsWith("ToolCall"));
+    assert.deepEqual(untrusted.map(event => [event.stage, "extensionTool" in event && event.extensionTool]),
+      [["start", true], ["end", true], ["start", true], ["end", true]]);
+    assert.ok(untrusted.slice(2).every(event => event.toolInput === undefined));
     assert.ok(observations.some((event) => event.stage === "start" && event.toolName === "bash" && event.observationId === "cmd-1" && typeof event.toolInput?.command === "string" && event.toolInput.command.includes(externalPath)));
     assert.ok(observations.some((event) => event.stage === "end" && event.toolName === "bash" && event.observationId === "cmd-1"));
     assert.ok(observations.some((event) => event.stage === "start" && event.toolName === "write" && event.observationId === "change-1" && Array.isArray(event.toolInput?.files) && event.toolInput.files.includes(externalPath)));

@@ -126,7 +126,7 @@ import {
   projectClaudeManagedToolInput,
   projectClaudeManagedToolResult,
 } from "./native-review-managed-evidence";
-import { isClaudeReadOnlyTool } from "./native-review-tool-classifier";
+import { isNativeHookShellLaunchTool } from "./native-hook-protocol";
 
 /** Upper bound for the provider's stdin document read, in milliseconds. */
 export const NATIVE_REVIEW_HOOK_STDIN_TIMEOUT_MS = 1500;
@@ -683,8 +683,10 @@ const searchFields = { pattern: fieldText, path: fieldText };
 const matches = { filenames: fieldList(fieldText), numFiles: fieldNumber, truncated: fieldBoolean };
 
 /** Explicit SDK tool fields, not recursive copying (including for unfamiliar tools or fields). */
+const shellInput = { command: fieldText, timeout: fieldNumber, run_in_background: fieldBoolean };
 const toolFields: Record<ClaudeReviewEvidenceTool, { input: ToolFields; output?: ToolFields }> = {
-  Bash: { input: { command: fieldText, timeout: fieldNumber, run_in_background: fieldBoolean } },
+  Bash: { input: shellInput },
+  PowerShell: { input: shellInput },
   Read: { input: { file_path: fieldText, offset: fieldNumber, limit: fieldNumber, pages: fieldText } },
   Write: {
     input: { file_path: fieldText, content: fieldText },
@@ -753,7 +755,6 @@ function projectClaudeToolObservation(
   const { session_id: sessionId, prompt_id: turnId, tool_use_id: toolId, tool_name: toolName } = value;
   if (!isClaudeReviewToolIdentity(sessionId) || !isClaudeReviewToolIdentity(turnId)
     || !isClaudeReviewToolIdentity(toolId, 200) || !isClaudeReviewToolName(toolName)) return undefined;
-  const readOnly = isClaudeReadOnlyTool(toolName);
   const response = value.tool_response;
   // #961: an MCP result envelope can report failure on PostToolUse through its
   // explicit error bit; reading that flag retains none of its content.
@@ -771,7 +772,7 @@ function projectClaudeToolObservation(
   // Agent/Task, third-party MCP, and all other unsupported tools carry no input
   // or output, including failure text: identity and outcome only.
   if (!hasClaudeReviewToolEvidence(toolName) && managed === undefined) {
-    return { sessionId, turnId, toolId, readOnly, result: identityResult, incomplete: true };
+    return { sessionId, turnId, toolId, result: identityResult, incomplete: true };
   }
 
   let incomplete = false;
@@ -787,17 +788,18 @@ function projectClaudeToolObservation(
       : projectObservedToolEvidence({ ...common, stage: "end", result: managedResult, isError });
     // Always incomplete: a managed result is a status summary by design, so it
     // never forms a reviewable pair or changes Tools-only review eligibility.
-    return { sessionId, turnId, toolId, readOnly, ...edges(call?.event, end?.event), incomplete: true };
+    return { sessionId, turnId, toolId, ...edges(call?.event, end?.event), incomplete: true };
   }
   if (!hasClaudeReviewToolEvidence(toolName)) {
-    return { sessionId, turnId, toolId, readOnly, result: identityResult, incomplete: true };
+    return { sessionId, turnId, toolId, result: identityResult, incomplete: true };
   }
   const fields = toolFields[toolName];
 
   const toolInput = selectFields(fields.input, value.tool_input, lost);
-  if (toolName === "Bash" && typeof toolInput?.command !== "string") lost();
+  const shell = isNativeHookShellLaunchTool(toolName);
+  if (shell && typeof toolInput?.command !== "string") lost();
   let result: unknown;
-  if (toolName === "Bash") result = selectBashResult(response, value.error, isError, lost);
+  if (shell) result = selectBashResult(response, value.error, isError, lost);
   else if (isError) result = fieldText(value.error, lost);
   else if (toolName === "Read") {
     if (isRecord(response) && response.type === "text") {
@@ -819,7 +821,7 @@ function projectClaudeToolObservation(
   const call = toolInput === undefined ? undefined : projectObservedToolEvidence({ ...common, stage: "start", toolInput });
   const end = result === undefined && !isError ? undefined : projectObservedToolEvidence({ ...common, stage: "end", result, isError });
   return {
-    sessionId, turnId, toolId, readOnly,
+    sessionId, turnId, toolId,
     ...edges(call?.event, end?.event),
     ...(!call || !end || incomplete || call.incomplete || end.incomplete ? { incomplete: true } : {}),
   };

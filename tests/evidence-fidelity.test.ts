@@ -125,7 +125,7 @@ process.stdin.on('end', () => {
       }
     }
     if (expected.genericOmissions) {
-      assert.equal(evidence.requiresReview, true);
+      assert.equal(evidence.requiresReview, false);
       assert.equal(evidence.toolObservationsTruncated, true);
       assert.ok(evidence.toolObservabilityNotes.some(n => /tool input evidence is incomplete/i.test(n)));
       assert.ok(text('evidence.md').includes('additional observations were omitted'));
@@ -536,10 +536,13 @@ test("production bundle discloses generic field, array, string and accessor omis
     Object.defineProperty(options, "accessor", { enumerable: true, get(): never { throw new Error("accessor invoked"); } });
     const fields = Object.fromEntries(Array.from({ length: 31 }, (_, index) => [`field${index}`, index === 30 ? "OMITTED-GENERIC-FIELD" : `kept-${index}`]));
     Object.defineProperty(fields, "field30", { enumerable: true, get(): never { throw new Error("out-of-bounds field read"); } });
-    for (const [index, toolInput] of [{ url: "https://example.test", options }, fields, { options: fields }].entries()) {
+    for (const [, toolInput] of [{ url: "https://example.test", options }, fields, { options: fields }].entries()) {
       recordObservedToolEventEvidence({ state: evidence, cwd: workspace, selectedRoot: workspace, adapter: "codex-cli", stage: "start", toolName: "mcp__example__request", toolInput });
-      assert.equal(evidence.externalObservationRevision, index + 1, "each incomplete generic observation invalidates prior review scope");
+      assert.equal(evidence.externalObservationRevision, 0, "an omitted field is not a write");
     }
+    // The disclosure accompanies independent reviewable work; an omitted
+    // generic argument alone must not start a review.
+    await writeFile(join(workspace, "REPORT"), "independent workspace change");
     await review(root, workspace, before, evidence, { genericOmissions: true });
   });
 });
@@ -556,8 +559,8 @@ test("generic JSON capture bounds depth and a shared node budget before redactio
       recordObservedToolEventEvidence({ state, cwd: workspace, selectedRoot: workspace, adapter: "pi-model", stage: "start", toolName: "unknown", toolInput });
     }
     assert.equal(state.toolObservationsTruncated, true);
-    assert.equal(state.requiresReview, true);
-    assert.equal(state.externalObservationRevision, 2);
+    assert.equal(state.requiresReview, false);
+    assert.equal(state.externalObservationRevision, 0);
     assert.equal(state.candidates.size, 0);
     assert.ok(state.events.every(event => event.detail!.includes("visible")));
     assert.ok(state.events.every(event => event.detail!.includes("[... truncated ...]")));
@@ -570,9 +573,9 @@ test("serialized generic detail overflow is explicitly incomplete even within fi
     const state = createEvidenceState();
     const record = Object.fromEntries(Array.from({ length: 30 }, (_, index) => [`field${index}`, "v".repeat(500)]));
     recordObservedToolEventEvidence({ state, cwd: workspace, selectedRoot: workspace, adapter: "pi-model", stage: "start", toolName: "unknown", toolInput: { first: record, second: record } });
-    assert.equal(state.requiresReview, true);
+    assert.equal(state.requiresReview, false);
     assert.equal(state.toolObservationsTruncated, true);
-    assert.equal(state.externalObservationRevision, 1);
+    assert.equal(state.externalObservationRevision, 0);
     assert.equal(state.candidates.size, 0);
     assert.match(state.events[0]!.detail!, /\[\.\.\. truncated \.\.\.\]$/);
     assert.ok(state.events[0]!.detail!.length <= 20_024);
@@ -610,13 +613,13 @@ test("unsupported values and failing reflection never execute accessors or lose 
     recordObservedToolEventEvidence({ state: shellState, cwd: workspace, selectedRoot: workspace, adapter: "pi-model", stage: "start", toolName: "bash", toolInput: accessorInput });
     assert.deepEqual(shellState.events[0]?.candidatePaths, [], "an unreadable command cannot select its cmd alias instead");
     assert.equal(shellState.candidates.size, 0);
-    assert.equal(shellState.requiresReview, true);
+    assert.equal(shellState.requiresReview, false);
     assert.equal(shellState.toolObservationsTruncated, true);
-    assert.equal(shellState.externalObservationRevision, 1);
+    assert.equal(shellState.externalObservationRevision, 0);
   });
 });
 
-test("late incomplete generic observations advance revisions even with a full event window", async () => {
+test("late incomplete generic observations do not advance revisions even with a full event window", async () => {
   await fixture(async (_root, workspace) => {
     const state = createEvidenceState();
     const observation = { state, cwd: workspace, selectedRoot: workspace, adapter: "pi-model", stage: "start" as const, toolName: "mcp__example__request" };
@@ -625,14 +628,14 @@ test("late incomplete generic observations advance revisions even with a full ev
     for (let index = 0; index < 2; index++) {
       recordObservedToolEventEvidence({ ...observation, toolInput: { options: { large: "x".repeat(501) } } });
       assert.equal(state.events.length, 200);
-      assert.equal(state.externalObservationRevision, index + 1);
-      assert.equal(state.requiresReview, true);
+      assert.equal(state.externalObservationRevision, 0);
+      assert.equal(state.requiresReview, false);
       assert.equal(state.toolObservationsTruncated, true);
     }
   });
 });
 
-test("late path-free observations invalidate identity when the event ledger overflows", async () => {
+test("late path-free observations do not invalidate identity when the event ledger overflows", async () => {
   await fixture(async (_root, workspace) => {
     const evidence = createEvidenceState();
     const observation = { state: evidence, cwd: workspace, selectedRoot: workspace, adapter: "pi-model", stage: "start" as const, toolName: "mcp__example__request" };
@@ -641,15 +644,15 @@ test("late path-free observations invalidate identity when the event ledger over
     }
     assert.equal(evidence.externalObservationRevision, 0);
     assert.equal(evidence.toolObservationRevision, 0);
-    for (const [index, action] of ["first omitted request", "second omitted request"].entries()) {
+    for (const [, action] of ["first omitted request", "second omitted request"].entries()) {
       recordObservedToolEventEvidence({ ...observation, toolInput: { action } });
       assert.equal(evidence.events.length, 200);
       assert.equal(evidence.candidates.size, 0, "generic requests do not invent filesystem candidates");
       assert.equal(evidence.toolObservationRevision, 0, "no mutation path was observed");
-      assert.equal(evidence.requiresReview, true);
+      assert.equal(evidence.requiresReview, false);
       assert.equal(evidence.toolObservationsTruncated, true);
-      assert.equal(serializeEvidenceState(evidence).externalObservationRevision, index + 1,
-        "each omitted observation must invalidate a prior pass even without a named path");
+      assert.equal(serializeEvidenceState(evidence).externalObservationRevision, 0,
+        "overflow alone is disclosure, not positive write evidence");
       assert.ok(!JSON.stringify(evidence.events).includes(action), "the event window remains bounded");
     }
   });
@@ -684,14 +687,14 @@ test("distinct late identity-unavailable observations advance canonical revision
       recordObservedToolEventEvidence({ ...observation, toolName: "other", toolInput: {} });
     }
     assert.equal(evidence.externalObservationRevision, 0);
-    for (const [index, target] of ["late-first", "late-second"].entries()) {
+    for (const [, target] of ["late-first", "late-second"].entries()) {
       recordObservedToolEventEvidence({ ...observation, toolName: "bash", toolInput: { command: `${" ".repeat(20_000)}touch ../${target}` } });
       assert.equal(evidence.events.length, 200);
       assert.equal(evidence.candidates.size, 0);
-      assert.equal(evidence.requiresReview, true);
+      assert.equal(evidence.requiresReview, false);
       assert.equal(evidence.toolObservationsTruncated, true);
-      assert.equal(serializeEvidenceState(evidence).externalObservationRevision, index + 1,
-        "a new unavailable call cannot reuse a prior pass/no-progress revision");
+      assert.equal(serializeEvidenceState(evidence).externalObservationRevision, 0,
+        "an unavailable command alone cannot invalidate a prior pass");
     }
   });
 });

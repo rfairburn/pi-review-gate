@@ -22,11 +22,13 @@
  *   an unknown guard result refuses the delivery with nothing written. A busy
  *   turn is never a block: busy tools are preserved and the message is
  *   delivered into the busy turn by the transport itself.
- * - The result is the transport's honest verdict: `refused` only when nothing
- *   was written, `unknown` when the effect cannot be established (including a
- *   Claude inbox write, which is never acknowledged), `unavailable` when the
- *   row's sender or fence fell before or during the attempt, and `accepted`
- *   only when the provider itself accepted the input (a Codex steer).
+ * - The result is the transport's honest verdict under the shared #1192
+ *   handoff rule (./session-peer-handoff): `refused` only when nothing was
+ *   written, `unknown` when the effect cannot be established, `unavailable`
+ *   when the row's sender or fence fell before or during the attempt,
+ *   `claude_inbox_delivered` for a complete Claude inbox write, and `accepted`
+ *   only when the provider itself accepted the input (a Codex steer, started
+ *   turn, or confirmed queued row).
  *
  * ## Root-only
  *

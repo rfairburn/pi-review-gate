@@ -236,8 +236,14 @@ export function sessionPeersResult(listing: SessionPeerListing): Record<string, 
   return { content: [{ type: "text", text }], details: data, structuredContent: data };
 }
 
+/**
+ * #1192: each completed handoff (`accepted`, `claude_inbox_delivered`) is one
+ * plain positive sentence stating the strongest fact the destination
+ * established (see ./session-peer-handoff), with no warning or retry advice.
+ * Genuine uncertainty, refusals, and unavailability keep their wording.
+ */
 const SEND_TEXT: Readonly<Record<SessionPeerResult, string>> = Object.freeze({
-  accepted: "The peer's host accepted the message for live delivery to that session. This confirms acceptance only, not that the peer has read, processed, or will act on it. A reply, if any, arrives later as a separate peer message.",
+  accepted: "The peer's host accepted the message for delivery.",
   unavailable: "The peer session is not available for live delivery (for example offline, not accepting peer messages, or no longer current). The message was not delivered or queued, and no retry was made.",
   refused: "The message was refused and nothing was delivered. The address may not be reachable from this session, or the peer or its host does not accept it. No retry was made.",
   unknown: "The delivery outcome is unknown: the message may or may not have reached the peer. No automatic retry was made; resend only if a duplicate message is acceptable.",

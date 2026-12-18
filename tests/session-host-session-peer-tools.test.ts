@@ -256,7 +256,7 @@ describe("SessionSend handler", () => {
       assert.doesNotMatch(JSON.stringify(result), /canary|PR 7/);
       assert.doesNotMatch(JSON.stringify(result), new RegExp(`${HOST_ID}|${SESSION_ID}`));
     }
-    assert.match(textOf(sessionSendResult("accepted")), /acceptance only/);
+    assert.equal(textOf(sessionSendResult("accepted")), "The peer's host accepted the message for delivery.");
     assert.match(textOf(sessionSendResult("unknown")), /may or may not.*No automatic retry/);
     assert.match(textOf(sessionSendResult("unavailable")), /not delivered or queued/);
   });
@@ -273,7 +273,8 @@ describe("SessionSend handler", () => {
     assert.equal(capability.record.sends.length, 1, "exactly one attempt, never retried");
     // Every pre-existing result keeps its byte-for-byte text.
     const expected: Record<string, string> = {
-      accepted: "The peer's host accepted the message for live delivery to that session. This confirms acceptance only, not that the peer has read, processed, or will act on it. A reply, if any, arrives later as a separate peer message.",
+      // #1192: a completed handoff is one plain positive sentence.
+      accepted: "The peer's host accepted the message for delivery.",
       unavailable: "The peer session is not available for live delivery (for example offline, not accepting peer messages, or no longer current). The message was not delivered or queued, and no retry was made.",
       refused: "The message was refused and nothing was delivered. The address may not be reachable from this session, or the peer or its host does not accept it. No retry was made.",
       unknown: "The delivery outcome is unknown: the message may or may not have reached the peer. No automatic retry was made; resend only if a duplicate message is acceptable.",
@@ -753,6 +754,18 @@ describe("review evidence never retains a peer message", () => {
     assert.equal(failed!.isError, true, "the error flag is kept as reported");
     assert.match(`${failed!.summary}${failed!.detail ?? ""}`, /\[peer send diagnostic withheld\]/);
     assert.doesNotMatch(`${failed!.summary}${failed!.detail ?? ""}`, /accepted|refused|unavailable/);
+  });
+
+  it("#1192 each completed handoff is one positive sentence without warnings", () => {
+    for (const outcome of ["accepted", "claude_inbox_delivered"] as SessionPeerResult[]) {
+      const text = textOf(sessionSendResult(outcome));
+      assert.equal(text.split(/(?<=\.)\s/).length, 1, `${outcome} is one sentence`);
+      assert.doesNotMatch(text, /unknown|resend|retry|duplicate|not that|read|process|act on|reply/i, outcome);
+      assert.equal(sessionSendOutcomeFromEvidenceText(text), outcome);
+    }
+    assert.equal(textOf(sessionSendResult("accepted")), "The peer's host accepted the message for delivery.");
+    // Genuine uncertainty keeps its warning and resend guidance.
+    assert.match(textOf(sessionSendResult("unknown")), /may or may not have reached the peer/);
   });
 
   it("#1078 evidence projection recognizes claude_inbox_delivered from its structured result or fixed text", () => {

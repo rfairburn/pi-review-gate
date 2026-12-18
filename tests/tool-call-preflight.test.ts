@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -320,8 +320,8 @@ test("duplicate blockers name each approved request cause without changing membe
   const batchInput = { command: "repeat-safe-check" };
   const sameBatchRuntime = nativePiHarness();
   const sameBatch = await onlyDecisionBatch(sameBatchRuntime, [
+    call("batch-other", "read", { path: "other.txt" }),
     call("batch-first", "bash", batchInput),
-    call("batch-middle", "read", { path: "other.txt" }),
     call("batch-duplicate", "bash", batchInput),
   ]);
   assert.equal(sameBatch.decisions[2]?.reason, "Duplicate bash blocked: member 3 (bash) of 3 matches an earlier identical request in this native batch; this member did not run. Review any existing command result and the current workspace state.");
@@ -615,18 +615,19 @@ test("unknown outcomes and policy-blocked calls do not create retry entitlement"
   assert.doesNotMatch(afterOwnedPolicyBlock.decisions[0]?.reason ?? "", /after two observed operation failures/);
 });
 
-test("[A,B,C]→[B,D,F] blocks only the shared member in either direction", async () => {
-  const runDirection = async (firstInputs: string[], secondInputs: string[]) => {
+test("across native groups only a call consecutive with the preceding group's last call is a duplicate", async () => {
+  const run = async (firstInputs: string[], secondInputs: string[]): Promise<boolean[]> => {
     const runtime = nativePiHarness();
     const make = (prefix: string, values: string[]) => values.map((value, index) => call(`${prefix}-${index}`, "read", { path: value }));
     const first = await onlyDecisionBatch(runtime, make("first", firstInputs));
-    assert.deepEqual(first.decisions.map((decision) => decision.block), [false, false, false]);
-    const second = await onlyDecisionBatch(runtime, make("second", secondInputs));
-    assert.deepEqual(second.decisions.map((decision) => decision.block), secondInputs.map((value) => firstInputs.includes(value)));
-    assert.equal(second.ran.length, 2);
+    assert.deepEqual(first.decisions.map((decision) => decision.block), firstInputs.map(() => false));
+    return (await onlyDecisionBatch(runtime, make("second", secondInputs))).decisions.map((decision) => decision.block);
   };
-  await runDirection(["A", "B", "C"], ["B", "D", "F"]);
-  await runDirection(["B", "D", "F"], ["A", "B", "C"]);
+  assert.deepEqual(await run(["A", "B", "C"], ["B", "D", "F"]), [false, false, false]);
+  assert.deepEqual(await run(["B", "D", "F"], ["A", "B", "C"]), [false, false, false]);
+  assert.deepEqual(await run(["A", "B"], ["A"]), [false], "A→B→A split across two groups");
+  assert.deepEqual(await run(["A"], ["B", "A"]), [false, false], "A→B→A split the other way");
+  assert.deepEqual(await run(["B", "A"], ["A", "B"]), [true, false], "A→A spans the group boundary");
 });
 
 test("later identical ShellStart and SubtasksStart members in one native batch are blocked selectively", async () => {
@@ -846,12 +847,16 @@ test("innocent fallback siblings are retryable while the identified offender rem
   const firstSibling = await runtime.emit("tool_call", { toolCallId: "read-first", toolName: "read", input: readInput });
   assert.ok([...firstOffender, ...firstSibling].every((result) => (result as { block?: boolean } | undefined)?.block === true));
 
-  const next = await dispatchNativeBatch(runtime, [
-    call("read-retry", "read", readInput),
-    call("bad-retry", "SubtasksStart", badInput),
-  ]);
-  assert.deepEqual(next.decisions.map((decision) => decision.block), [false, true]);
-  assert.equal(next.decisions[1]?.reason, "Duplicate SubtasksStart blocked: member 2 (SubtasksStart) of 2 follows an identical request that was blocked before execution; this member did not run.");
+  const next = await dispatchNativeBatch(runtime, [call("read-retry", "read", readInput)]);
+  assert.deepEqual(next.decisions.map((decision) => decision.block), [false]);
+
+  // The offender stays blocked when its repeat is consecutive.
+  await runtime.emit("message_end", {
+    message: { role: "assistant", content: [{ type: "toolCall", name: "SubtasksStart", arguments: badInput }] },
+  });
+  await runtime.emit("tool_call", { toolCallId: "bad-second", toolName: "SubtasksStart", input: badInput });
+  const badRetry = await dispatchNativeBatch(runtime, [call("bad-retry", "SubtasksStart", badInput)]);
+  assert.equal(badRetry.decisions[0]?.reason, "Duplicate SubtasksStart blocked: member 1 (SubtasksStart) of 1 follows an identical request that was blocked before execution; this member did not run.");
 });
 
 function codemodeCall(id: string, code: string): Call {
@@ -1779,4 +1784,333 @@ test("#1044: hasLiveCodemodeParent proves only a live admitted direct codemode-s
   assert.equal(runtime.hasLiveCodemodeParent(nestedEvent("code-1", "code-1/3")), false);
   await runtime.emit("session_tree");
   assert.equal(runtime.hasLiveCodemodeParent(nestedEvent("read-1", "read-1/2")), false);
+});
+
+/**
+ * Issue #1194: only consecutive identical calls are duplicates. Each sequence is
+ * checked the same way whether its calls arrive as separate native groups, as one
+ * native batch, or from one codemode script.
+ */
+type SequenceRunner = (calls: Array<Omit<Call, "id">>) => Promise<boolean[]>;
+const sequenceRunners: Record<string, SequenceRunner> = {
+  "separate groups": async (calls) => {
+    const runtime = nativePiHarness();
+    const blocked: boolean[] = [];
+    for (const [index, entry] of calls.entries()) {
+      const result = await onlyDecisionBatch(runtime, [{ id: `group-${index}`, ...entry }]);
+      blocked.push(result.decisions[0]!.block);
+    }
+    return blocked;
+  },
+  "one native batch": async (calls) => {
+    const result = await onlyDecisionBatch(nativePiHarness(), calls.map((entry, index) => ({ id: `batch-${index}`, ...entry })));
+    return result.decisions.map((decision) => decision.block);
+  },
+  "one codemode script": async (calls) => {
+    const result = await dispatchCodemodeParent(nativePiHarness(), {
+      parent: codemodeCall("cm-1194", "sequential calls"),
+      children: calls.map((entry, index) => ({ call: { id: `cm-1194/${index + 1}`, ...entry } })),
+    });
+    return result.childDecisions.map((decision) => decision.block);
+  },
+};
+
+test("#1194: only consecutive identical calls are duplicates on every native path", async () => {
+  const read = (path: string) => ({ name: "read", input: { path } });
+  const bash = (command: string) => ({ name: "bash", input: { command } });
+  const cases: Array<[string, Array<Omit<Call, "id">>, boolean[]]> = [
+    ["A→A", [read("a"), read("a")], [false, true]],
+    ["A→B→A", [read("a"), read("b"), read("a")], [false, false, false]],
+    ["A→B→C→A", [read("models.json"), bash("cp models.json backup.json"), read("backup.json"), read("models.json")], [false, false, false, false]],
+    ["A→B→A→A", [read("a"), read("b"), read("a"), read("a")], [false, false, false, true]],
+    ["A→B→A→B", [read("a"), read("b"), read("a"), read("b")], [false, false, false, false]],
+    ["git status around an operation", [bash("git status"), bash("git add ."), bash("git status")], [false, false, false]],
+    ["service state around an operation", [bash("service status"), bash("service restart"), bash("service status")], [false, false, false]],
+    ["same tests after a correction", [bash("run tests"), { name: "ApplyPatch", input: { patch: "fix" } }, bash("run tests")], [false, false, false]],
+  ];
+  for (const [path, run] of Object.entries(sequenceRunners)) {
+    for (const [label, calls, expected] of cases) {
+      assert.deepEqual(await run(calls), expected, `${label} as ${path}`);
+    }
+  }
+});
+
+test("#1194: a codemode script rereads the original after backing it up and sees its current contents", async () => {
+  const root = await mkdtemp(join(tmpdir(), "prg-consecutive-"));
+  try {
+    const original = join(root, "models.json");
+    const backup = join(root, "models.backup.json");
+    await writeFile(original, "before");
+    const runtime = nativePiHarness();
+    const script = codemodeCall("cm-backup", "read, back up, read backup, read original");
+    await runtime.emit("message_end", {
+      message: { role: "assistant", content: [{ type: "toolCall", id: script.id, name: script.name, arguments: script.input }] },
+    });
+    await runtime.emit("tool_execution_start", { toolCallId: script.id, toolName: script.name, args: script.input });
+    await runtime.emit("tool_call", { toolCallId: script.id, toolName: script.name, input: script.input });
+    let next = 1;
+    const issue = async (name: string, input: Record<string, unknown>, execute: () => Promise<string>): Promise<string> => {
+      const nested = call(`${script.id}/${next++}`, name, input);
+      const decision = await runtime.emitNestedCall(script.id, nested);
+      if (decision.block) return `blocked: ${decision.reason}`;
+      const output = await execute();
+      await runtime.emitNestedToolResult(script.id, nested, "success");
+      return output;
+    };
+    const read = (path: string) => issue("read", { path }, () => readFile(path, "utf8"));
+
+    assert.equal(await read(original), "before");
+    assert.equal(await issue("bash", { command: "back up, then change the original" }, async () => {
+      await copyFile(original, backup);
+      await writeFile(original, "after");
+      return "done";
+    }), "done");
+    assert.equal(await read(backup), "before");
+    assert.equal(await read(original), "after", "the reread ran and observed the current file");
+    assert.equal(
+      await read(original),
+      "blocked: Duplicate read blocked: nested call 5 (read) in this codemode script matches an earlier identical request in this script; this call did not run. Use the returned result.",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("#1194: a distinct call refused before this guard separates identical calls in a batch and a script", async () => {
+  const a = { path: "a.txt" };
+  // Pi announces the refused call but never dispatches its tool_call hook (an
+  // unknown tool or invalid arguments), or an earlier guard refuses it there.
+  const direct = nativePiHarness();
+  await direct.emit("message_end", {
+    message: {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "d1", name: "read", arguments: a },
+        { type: "toolCall", id: "d2", name: "missing_tool", arguments: {} },
+        { type: "toolCall", id: "d3", name: "read", arguments: a },
+      ],
+    },
+  });
+  for (const id of ["d1", "d2", "d3"]) {
+    await direct.emit("tool_execution_start", { toolCallId: id, toolName: id === "d2" ? "missing_tool" : "read" });
+    if (id === "d2") continue;
+    const [decision] = await direct.emit("tool_call", { toolCallId: id, toolName: "read", input: a });
+    assert.equal(decision, undefined, `${id} is admitted`);
+  }
+
+  const nested = nativePiHarness();
+  const script = codemodeCall("cm-refused", "refused call between reads");
+  await nested.emit("message_end", {
+    message: { role: "assistant", content: [{ type: "toolCall", id: script.id, name: script.name, arguments: script.input }] },
+  });
+  await nested.emit("tool_execution_start", { toolCallId: script.id, toolName: script.name, args: script.input });
+  await nested.emit("tool_call", { toolCallId: script.id, toolName: script.name, input: script.input });
+  assert.equal((await nested.emitNestedCall(script.id, call("cm-refused/1", "read", a))).block, false);
+  await nested.emit("tool_execution_start", {
+    toolCallId: "cm-refused/2", toolName: "missing_tool", args: {}, parentToolCallId: script.id,
+  });
+  assert.equal((await nested.emitNestedCall(script.id, call("cm-refused/3", "read", a))).block, false);
+  assert.equal((await nested.emitNestedCall(script.id, call("cm-refused/4", "read", a))).block, true);
+});
+
+test("#1194: a distinct call starts a fresh retry allowance and keeps feedback about the current run", async () => {
+  const probe = (index: number) => call(`cm-run/${index}`, "bash", { command: "run tests" });
+  const result = await dispatchCodemodeParent(nativePiHarness(), {
+    parent: codemodeCall("cm-run", "tests around a correction"),
+    children: [
+      { call: probe(1), outcome: "error" },
+      { call: probe(2), outcome: "error" },
+      { call: call("cm-run/3", "ApplyPatch", { patch: "fix" }) },
+      { call: probe(4), outcome: "error" },
+      { call: probe(5), outcome: "error" },
+      { call: probe(6) },
+    ],
+  });
+  assert.deepEqual(result.childDecisions.map((decision) => decision.block), [false, false, false, false, false, true]);
+  assert.match(result.childDecisions[5]?.reason ?? "", /follows two identical executions that failed/);
+
+  // An older result outside the current run is not offered as this call's result.
+  const pending = await dispatchCodemodeParent(nativePiHarness(), {
+    parent: codemodeCall("cm-pending", "reread without an observed result"),
+    children: [
+      { call: call("cm-pending/1", "read", { path: "a" }) },
+      { call: call("cm-pending/2", "read", { path: "b" }) },
+      { call: call("cm-pending/3", "read", { path: "a" }), outcome: "unknown" },
+      { call: call("cm-pending/4", "read", { path: "a" }) },
+    ],
+  });
+  assert.match(pending.childDecisions[3]?.reason ?? "", /outcome was not observed; this call did not run\. This blocked member produced no result\.$/);
+});
+
+test("#1194: background starts keep their liveness protection across distinct calls", async () => {
+  const start = (id: string) => call(id, "ShellStart", { command: "serve" });
+  const other = (id: string) => call(id, "read", { path: "a.txt" });
+  let state: StartLiveness = "inactive";
+  const harness = () => nativePiHarness({ shellStart: () => ({ state }) });
+
+  const batch = await onlyDecisionBatch(harness(), [start("s1"), other("s2"), start("s3")]);
+  assert.deepEqual(batch.decisions.map((decision) => decision.block), [false, false, true], "the earlier start is still pending");
+  assert.match(batch.decisions[2]?.reason ?? "", /could not verify whether an identical job is active/);
+
+  for (const [live, blocked] of [["active", true], ["unknown", true], ["inactive", false]] as const) {
+    state = "inactive";
+    const script = await dispatchCodemodeParent(harness(), {
+      parent: codemodeCall("cm-live", "start, read, start"),
+      children: [
+        { call: start("cm-live/1") },
+        { call: other("cm-live/2") },
+        { call: start("cm-live/3"), beforePreflight: () => { state = live; } },
+      ],
+    });
+    assert.deepEqual(script.childDecisions.map((decision) => decision.block), [false, false, blocked], `${live} job`);
+  }
+});
+
+/** An admitted, running codemode script, ready to issue nested calls. */
+async function startScript(runtime: ReturnType<typeof nativePiHarness>, id: string): Promise<void> {
+  const script = codemodeCall(id, `script ${id}`);
+  await runtime.emit("message_end", {
+    message: { role: "assistant", content: [{ type: "toolCall", id, name: script.name, arguments: script.input }] },
+  });
+  await runtime.emit("tool_execution_start", { toolCallId: id, toolName: script.name, args: script.input });
+  const [decision] = await runtime.emit("tool_call", { toolCallId: id, toolName: script.name, input: script.input });
+  assert.equal(decision, undefined);
+}
+
+test("#1194: a wrapper's own calls neither separate nor repeat its caller's calls", async () => {
+  for (const outcome of ["success", "error"] as const) {
+    const runtime = nativePiHarness();
+    await startScript(runtime, "cm-wrap");
+    const decisions: boolean[] = [];
+    for (const index of [1, 2, 3]) {
+      const wrapper = call(`cm-wrap/${index}`, "wrap", { job: 1 });
+      const { block } = await runtime.emitNestedCall("cm-wrap", wrapper);
+      decisions.push(block);
+      if (block) continue;
+      const child = call(`${wrapper.id}/1`, "read", { path: "y" });
+      assert.equal((await runtime.emitNestedCall(wrapper.id, child)).block, false);
+      await runtime.emitNestedToolResult(wrapper.id, child, "success");
+      const repeat = await runtime.emitNestedCall(wrapper.id, call(`${wrapper.id}/2`, "read", { path: "y" }));
+      assert.equal(repeat.block, true, "the wrapper's own consecutive calls stay protected");
+      await runtime.emitNestedToolResult("cm-wrap", wrapper, outcome);
+    }
+    assert.deepEqual(decisions, outcome === "success" ? [false, true, true] : [false, false, true], outcome);
+  }
+
+  // The script's read → wrap → read is A→B→A even when the wrapper reads the same file.
+  const runtime = nativePiHarness();
+  await startScript(runtime, "cm-outer");
+  const issue = async (parent: string, nested: Call): Promise<boolean> => {
+    const { block } = await runtime.emitNestedCall(parent, nested);
+    return block;
+  };
+  assert.equal(await issue("cm-outer", call("cm-outer/1", "read", { path: "y" })), false);
+  assert.equal(await issue("cm-outer", call("cm-outer/2", "wrap", {})), false);
+  assert.equal(await issue("cm-outer/2", call("cm-outer/2/1", "read", { path: "y" })), false);
+  assert.equal(await issue("cm-outer", call("cm-outer/3", "read", { path: "y" })), false);
+});
+
+test("#1194: concurrent nested calls follow issue order and admit one of each consecutive pair", async () => {
+  const run = async (paths: string[], preflightOrder: number[]): Promise<boolean[]> => {
+    const runtime = nativePiHarness();
+    await startScript(runtime, "cm-all");
+    const calls = paths.map((path, index) => call(`cm-all/${index + 1}`, "read", { path }));
+    for (const nested of calls) {
+      await runtime.emit("tool_execution_start", {
+        toolCallId: nested.id, toolName: nested.name, args: nested.input, parentToolCallId: "cm-all",
+      });
+    }
+    const blocked: boolean[] = [];
+    for (const index of preflightOrder) {
+      blocked[index] = (await runtime.emitNestedCall("cm-all", calls[index]!, { skipStart: true })).block;
+    }
+    return blocked;
+  };
+  assert.deepEqual(await run(["a", "a"], [0, 1]), [false, true]);
+  assert.deepEqual(await run(["a", "a"], [1, 0]), [true, false], "another handler delayed the first call");
+  assert.deepEqual(await run(["a", "b", "a"], [0, 1, 2]), [false, false, false]);
+  assert.deepEqual(await run(["a", "b", "a"], [2, 0, 1]), [false, false, false]);
+});
+
+test("#1194: a distinct call ends the run after an audit timeout or a blocked repeat", async () => {
+  const runtime = nativePiHarness();
+  const read = (id: string, path: string) => call(id, "read", { path });
+  const first = await dispatchNativeBatch(runtime, [read("t1", "a"), read("t2", "b"), read("t3", "a")], ["policy-timeout"], { refuseDuringPreflight: true });
+  assert.deepEqual(first.decisions.map((decision) => decision.block), [false, false, false]);
+  const second = await onlyDecisionBatch(runtime, [read("t4", "b"), read("t5", "a"), read("t6", "a")]);
+  assert.deepEqual(second.decisions.map((decision) => decision.block), [false, false, true]);
+  const third = await onlyDecisionBatch(runtime, [read("t7", "a"), read("t8", "b"), read("t9", "a")]);
+  assert.deepEqual(third.decisions.map((decision) => decision.block), [true, false, false], "only the repeat that continues the run is blocked");
+});
+
+test("#1194: concurrent retries after a failure share one retry whatever order they preflight in", async () => {
+  const path = { path: "a" };
+  const announce = async (runtime: ReturnType<typeof nativePiHarness>, nested: Call): Promise<void> => {
+    await runtime.emit("tool_execution_start", {
+      toolCallId: nested.id, toolName: nested.name, args: nested.input, parentToolCallId: "cm-retry",
+    });
+  };
+  const calls = [1, 2, 3, 4].map((index) => call(`cm-retry/${index}`, "read", path));
+  const [first, second, third, fourth] = calls as [Call, Call, Call, Call];
+  const consider = async (runtime: ReturnType<typeof nativePiHarness>, nested: Call): Promise<boolean> =>
+    (await runtime.emitNestedCall("cm-retry", nested, { skipStart: true })).block;
+
+  for (const outcome of ["pending", "success", "error", "policy-refusal"] as const) {
+    const runtime = nativePiHarness();
+    await startScript(runtime, "cm-retry");
+    for (const nested of [first, second, third]) await announce(runtime, nested);
+    assert.equal(await consider(runtime, first), false);
+    await runtime.emitNestedToolResult("cm-retry", first, "error");
+    assert.equal(await consider(runtime, third), false, "the one retry");
+    if (outcome === "policy-refusal") composePolicyRefusal(runtime, third, outcome);
+    else if (outcome !== "pending") await runtime.emitNestedToolResult("cm-retry", third, outcome);
+    assert.equal(await consider(runtime, second), true, `the delayed call adds no second retry (${outcome})`);
+  }
+
+  // Two failures exhaust the allowance even when they ran in reverse order.
+  const runtime = nativePiHarness();
+  await startScript(runtime, "cm-retry");
+  for (const nested of [first, second]) await announce(runtime, nested);
+  for (const nested of [second, first]) {
+    assert.equal(await consider(runtime, nested), false);
+    await runtime.emitNestedToolResult("cm-retry", nested, "error");
+  }
+  for (const nested of [third, fourth]) {
+    await announce(runtime, nested);
+    assert.equal(await consider(runtime, nested), true);
+  }
+});
+
+test("#1194: arguments normalized by validation do not separate identical concurrent calls", async () => {
+  const runtime = nativePiHarness();
+  await startScript(runtime, "cm-coerce");
+  const ids = [1, 2, 3].map((index) => `cm-coerce/${index}`);
+  for (const id of ids) {
+    await runtime.emit("tool_execution_start", {
+      toolCallId: id, toolName: "read", args: { path: "a", limit: "5" }, parentToolCallId: "cm-coerce",
+    });
+  }
+  const blocked: boolean[] = [];
+  for (const index of [0, 2, 1]) {
+    const nested = call(ids[index]!, "read", { path: "a", limit: 5 });
+    blocked[index] = (await runtime.emitNestedCall("cm-coerce", nested, { skipStart: true })).block;
+  }
+  assert.deepEqual(blocked, [false, true, true]);
+});
+
+test("#1194: a refused call whose arguments have no comparable identity still separates identical calls", async () => {
+  const runtime = nativePiHarness();
+  await startScript(runtime, "cm-shorthand");
+  const announce = (index: number, toolName: string, args: unknown) => runtime.emit("tool_execution_start", {
+    toolCallId: `cm-shorthand/${index}`, toolName, args, parentToolCallId: "cm-shorthand",
+  });
+  const consider = async (index: number): Promise<boolean> =>
+    (await runtime.emitNestedCall("cm-shorthand", call(`cm-shorthand/${index}`, "foo", { value: "a" }), { skipStart: true })).block;
+  await announce(1, "foo", "a");
+  assert.equal(await consider(1), false);
+  await announce(2, "bar", "x");
+  await announce(3, "foo", "a");
+  assert.equal(await consider(3), false);
+  await announce(4, "foo", "a");
+  assert.equal(await consider(4), true);
 });

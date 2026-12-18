@@ -283,6 +283,10 @@ test("wrapper codemode intent is consumed synchronously and composes primary dir
     assert.equal(runtime.activeTools().includes("NativeDeferred"), false, "nested native reachability never promotes a direct declaration");
     const modelOnlyChild = await submitNestedCall(runtime, "active-code", "ModelOnly", "active-code/2", {});
     assert.equal(modelOnlyChild?.block, true, "model-only exposure is never nested-callable");
+    const afterRefusal = await submitNestedCall(runtime, "active-code", "NativeDeferred", "active-code/3", {});
+    assert.equal(afterRefusal?.block, undefined, "#1194: a distinct refused call still separates identical calls");
+    const consecutive = await submitNestedCall(runtime, "active-code", "NativeDeferred", "active-code/4", {});
+    assert.match(consecutive?.reason ?? "", /^Duplicate NativeDeferred blocked/);
 
     // A nested call without an authorized parent is blocked.
     const orphan = await submitNestedCall(runtime, "never-authorized", "NativeDeferred", "orphan/1", {});

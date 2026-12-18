@@ -105,6 +105,7 @@ fun RosterFreshnessChip(freshness: RosterFreshness?, modifier: Modifier = Modifi
 fun AgentActivityChip(activity: AgentActivity?, modifier: Modifier = Modifier) {
     val label = when (activity) {
         AgentActivity.RUNNING -> stringResource(R.string.activity_running)
+        AgentActivity.BACKGROUND_WORK -> stringResource(R.string.activity_background_work)
         AgentActivity.WAITING -> stringResource(R.string.activity_waiting)
         AgentActivity.IDLE -> stringResource(R.string.activity_idle)
         AgentActivity.UNKNOWN -> stringResource(R.string.activity_unknown)

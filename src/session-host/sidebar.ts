@@ -235,11 +235,14 @@ import {
   isNativeDisplayName,
   isSessionBackend,
   MAX_NATIVE_DISPLAY_NAME_CHARS,
+  PI_SESSION_NAME_UNAVAILABLE_LABEL,
+  PI_SESSION_STARTING_LABEL,
   projectNativeCliNewSessionTargets,
   sessionBackendDisplayLabel,
   type NativeCliBackend,
   type SessionBackend,
 } from "./session-backend";
+import { NO_MESSAGES_CAPTION } from "./saved-sessions";
 import {
   asHostKeyId,
   assertHostShortcutsDistinct,
@@ -3666,9 +3669,10 @@ const HARNESS_LABEL_ROLES: Readonly<Record<SessionBackend, SidebarThemeRole>> = 
 });
 
 /**
- * #1132: the live row's agent label is its harness name, from the typed backend
- * only. Absence means Pi, except on a remote row whose channel could not report
- * a backend: that harness is unknown, so the label stays generic and unpainted.
+ * #1132: a starting (#841) or live row's agent label is its harness name, from
+ * the typed backend only. Absence means Pi, except on a remote row whose channel
+ * could not report a backend: that harness is unknown, so the label stays generic
+ * and unpainted.
  */
 function harnessLabel(item: SessionStatusFacts): Pick<CardStatusSegment, "label" | "labelRole"> {
   if (item.backend === undefined && item.backendReported === false) return { label: GENERIC_AGENT_LABEL };
@@ -3683,7 +3687,7 @@ function harnessLabel(item: SessionStatusFacts): Pick<CardStatusSegment, "label"
  * foreground composition existed.
  *
  * A hosted provider row that declared its own applicability is classified by
- * `nativeForegroundAtRest` instead, where that provider's background counts are
+ * `observedForegroundAtRest` instead, where that provider's background counts are
  * display facts rather than foreground facts. This helper itself is unchanged.
  *
  * This is DISPLAY ONLY. The stop/remove confirmation gate is `isCompleteIdle`, a
@@ -3712,34 +3716,48 @@ function hasNativeStatusDeclaration(item: SessionStatusFacts): boolean {
 
 /**
  * The agent line's running claim. A positively observed busy foreground always
- * reads running. A hosted provider row's two numeric background counts describe
- * THAT provider harness's jobs: they are display facts, never foreground
- * activity and never ownership, so they can never keep a positively at-rest
- * foreground from reading Ready; for every other foreground state they keep
- * their existing reading, and every non-native row keeps the unchanged
- * count-based reading.
+ * reads running, with or without background work. Positive activity-intent counts
+ * keep their existing running reading for a foreground that is not positively at
+ * rest (unknown, or holding an open input); beside a foreground that IS at rest
+ * they are background-only work, which `backgroundOnlyWork` names instead.
  */
 function foregroundRunning(item: SessionStatusFacts): boolean {
   if (item.busy === true) return true;
   const counts = (sanitizeCount(item.activeTasks) ?? 0) > 0
     || (sanitizeCount(item.activeShells) ?? 0) > 0;
-  if (!counts) return false;
-  return !(hasNativeStatusDeclaration(item) && nativeForegroundAtRest(item));
+  return counts && !observedForegroundAtRest(item);
 }
 
 /**
- * The agent line's rest claim for a hosted provider row: its FOREGROUND facts
- * alone decide. A positively observed idle foreground with no open input surface
- * and a positively observed input-none (or an input category this source cannot
- * report) is at rest whether its background counts are 1, 0, or lost. The counts
- * row keeps stating the actual numbers or `unknown`; nothing here invents a zero
- * to satisfy it, and a supported-but-unobserved input is unknown rather than rest.
+ * #1180: background-only activity, the same rule for every harness: the
+ * foreground is positively at rest and at least one count the row can report is
+ * an observed positive number. It holds while either category is positive, and a
+ * lost or not-applicable count is never read as work.
+ *
+ * DISPLAY ONLY, like every claim here: it reads the activity-intent counts, and
+ * `isCompleteIdle` alone remains the stop/remove gate.
+ */
+function backgroundOnlyWork(item: SessionStatusFacts): boolean {
+  if (!observedForegroundAtRest(item)) return false;
+  const positive = (category: "tasks" | "shells", count: unknown): boolean =>
+    !isNativeCategoryUnsupported(item.statusSupport, category) && (sanitizeCount(count) ?? 0) > 0;
+  return positive("tasks", item.activeTasks) || positive("shells", item.activeShells);
+}
+
+/**
+ * Whether the row's FOREGROUND facts alone are at rest. A positively observed
+ * idle foreground with no open input surface and a positively observed input-none
+ * (or an input category this source cannot report) is at rest whether its
+ * background counts are 1, 0, or lost. For a hosted provider row without positive
+ * counts this is also the idle claim; a Pi row's idle claim is `agentAtRest`. The
+ * counts row keeps stating the actual numbers or `unknown`; nothing here invents a
+ * zero to satisfy it, and a supported-but-unobserved input is unknown, not rest.
  *
  * This is DISPLAY ONLY, exactly like `agentAtRest`: `isCompleteIdle` remains the
  * stop/remove gate and keeps requiring the conservative ownership counts to be
  * positively observed zeros, so this composition grants no Stop authority.
  */
-function nativeForegroundAtRest(item: SessionStatusFacts): boolean {
+function observedForegroundAtRest(item: SessionStatusFacts): boolean {
   if (item.busy !== false) return false;
   if (item.inputSurface !== false) return false;
   return isNativeCategoryUnsupported(item.statusSupport, "input") || item.pendingInput === false;
@@ -3747,7 +3765,7 @@ function nativeForegroundAtRest(item: SessionStatusFacts): boolean {
 
 /** The agent line's rest claim, selected by the row's own source facts. */
 function foregroundAtRest(item: SessionStatusFacts): boolean {
-  return hasNativeStatusDeclaration(item) ? nativeForegroundAtRest(item) : agentAtRest(item);
+  return hasNativeStatusDeclaration(item) ? observedForegroundAtRest(item) : agentAtRest(item);
 }
 
 /**
@@ -3773,7 +3791,7 @@ function cardStatusSegments(item: SessionStatusFacts): CardStatusSegment[] {
   const inputUnreportable = isNativeCategoryUnsupported(item.statusSupport, "input");
   switch (item.lifecycle) {
     case "starting":
-      parts.push({ label: "", value: "starting", role: "statusStarting" });
+      parts.push({ ...harnessLabel(item), value: "starting", role: "statusStarting" });
       break;
     case "alive": {
       const harness = harnessLabel(item);
@@ -3782,11 +3800,13 @@ function cardStatusSegments(item: SessionStatusFacts): CardStatusSegment[] {
           ? { ...harness, value: NATIVE_STATUS_NOT_APPLICABLE_TEXT, role: null }
           : foregroundRunning(item)
             ? { ...harness, value: "running", role: "statusRunning" }
-            : item.pendingInput === true || item.inputSurface === true
-              ? { ...harness, value: "waiting", role: "statusWaiting" }
-              : foregroundAtRest(item)
-                ? { ...harness, value: "idle", role: "statusIdle" }
-                : { ...harness, value: "unknown", role: "statusUnknown" },
+            : backgroundOnlyWork(item)
+              ? { ...harness, value: "bg work", role: "statusBackground" }
+              : item.pendingInput === true || item.inputSurface === true
+                ? { ...harness, value: "waiting", role: "statusWaiting" }
+                : foregroundAtRest(item)
+                  ? { ...harness, value: "idle", role: "statusIdle" }
+                  : { ...harness, value: "unknown", role: "statusUnknown" },
       );
       break;
     }
@@ -3964,12 +3984,31 @@ interface CardTitleFacts {
   readonly nativeSession?: { readonly name: string } | null;
   /** Absence (or `pi`) keeps the existing label/native-name title. */
   readonly backend?: SessionBackend;
+  /** `false` only for a remote row whose channel could not report a backend. */
+  readonly backendReported?: boolean;
   readonly lifecycle?: SidebarItem["lifecycle"];
   readonly unavailable?: boolean;
 }
 
 /**
- * Canonical card title: validated native name, else the row label. A native CLI
+ * #841: true when a Pi row's caption only states that no conversation title
+ * exists yet, including Pi's own empty-conversation caption (and, by the same
+ * rule, a stored name that is literally that text). The reporter's
+ * name-unavailable caption counts only while the row is starting or alive: on a
+ * finished row it is the truthful disconnected state. Card title only: the
+ * reported name, Main's header, and saved captions keep the original text.
+ */
+function isUntitledPiCaption(caption: string, lifecycle: CardTitleFacts["lifecycle"]): boolean {
+  return caption === PI_SESSION_STARTING_LABEL
+    || caption === NO_MESSAGES_CAPTION
+    || (caption === PI_SESSION_NAME_UNAVAILABLE_LABEL
+      && (lifecycle === "starting" || lifecycle === "alive"));
+}
+
+/**
+ * Canonical card title: validated native name, else the row label, else (#841) the
+ * harness name while a Pi row has no title. A remote row whose owner could not
+ * report its backend keeps its own caption: its harness is unknown. A native CLI
  * row is titled by the label this host owns for it and nothing else (issue
  * #277): that label IS the stable provider label until the operator captions the
  * row, and their caption afterwards. It has no Pi conversation name to show, so
@@ -3988,7 +4027,17 @@ function cardTitle(item: CardTitleFacts): string {
       : caption;
     return sanitizeBounded(title, ITEM_LABEL_INPUT_MAX_CODEPOINTS);
   }
-  return sanitizeBounded(item.nativeSession?.name ?? item.label, ITEM_LABEL_INPUT_MAX_CODEPOINTS);
+  const caption = item.nativeSession?.name ?? item.label;
+  const untitled = item.backendReported !== false && isUntitledPiCaption(caption, item.lifecycle);
+  return sanitizeBounded(untitled ? sessionBackendDisplayLabel("pi") : caption, ITEM_LABEL_INPUT_MAX_CODEPOINTS);
+}
+
+/** One projected remote card's title, with the entry's own backend provenance. */
+function remoteCardTitle(remote: Pick<SidebarRemoteEntry, "row" | "backendReported">): string {
+  return cardTitle({
+    ...remote.row,
+    ...(remote.backendReported === undefined ? {} : { backendReported: remote.backendReported }),
+  });
 }
 
 function requiresQuitConfirmation(item: SidebarItem): boolean {
@@ -7907,7 +7956,7 @@ export class SidebarController {
       lifecycle: remote.row.lifecycle,
       hasLiveProcess: remote.row.hasLiveProcess,
       idle: isCompleteIdle(remote.row),
-      title: cardTitle(remote.row),
+      title: remoteCardTitle(remote),
       hostLabel: sanitizeBounded(remote.hostLabel, PEER_LABEL_MAX_CODEPOINTS),
     });
   }
@@ -10290,7 +10339,7 @@ export class SidebarController {
       cols: shown.cols,
       rows: shown.rows,
       focus: shown.focus,
-      title: cardTitle(remote.row),
+      title: remoteCardTitle(remote),
       hostLabel: sanitizeBounded(remote.hostLabel, PEER_LABEL_MAX_CODEPOINTS),
     });
   }
@@ -10348,7 +10397,7 @@ export class SidebarController {
       cols: shown.cols,
       rows: shown.rows,
       focus: shown.focus,
-      title: cardTitle(remote.row),
+      title: remoteCardTitle(remote),
       hostLabel: sanitizeBounded(remote.hostLabel, PEER_LABEL_MAX_CODEPOINTS),
     });
   }
@@ -18791,7 +18840,7 @@ export class SidebarController {
     // The explicit reset closes the name's own run before the row's padding.
     const paintedHostLabel = `${this.paint("remoteHost")}${hostLabel}\x1b[0m`;
     const lines = [
-      wrapRow(cardTitle(remote.row), cols, titleSgr),
+      wrapRow(remoteCardTitle(remote), cols, titleSgr),
       wrapRow(`${prefix}${relayMarker}${paintedHostLabel}${relayFits ? via : ""}`, cols),
       wrapRow(`${insertionMarker ?? marker}${this.cardStatusRuns(facts, cols)}`, cols),
       wrapRow(this.cardBackgroundLine(facts, cols), cols),

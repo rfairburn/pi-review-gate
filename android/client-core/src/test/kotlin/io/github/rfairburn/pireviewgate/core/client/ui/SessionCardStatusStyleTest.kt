@@ -23,6 +23,7 @@ class SessionCardStatusStyleTest {
         val expected = mapOf(
             SessionStatusRole.STARTING to (0x69ADD0 to 0x2F7899), // mdLink
             SessionStatusRole.RUNNING to (0x68B78D to 0x337E58), // success
+            SessionStatusRole.BACKGROUND_WORK to (0x69ADD0 to 0x2F7899), // mdLink
             SessionStatusRole.WAITING to (0xCD9A22 to 0x8F6802), // warning
             SessionStatusRole.INPUT_PENDING to (0xCD9A22 to 0x8F6802), // warning
             SessionStatusRole.IDLE to (0x9DA5A9 to 0x677176), // muted
@@ -42,6 +43,7 @@ class SessionCardStatusStyleTest {
         for (theme in SessionStatusTheme.entries) {
             for (role in listOf(
                 SessionStatusRole.RUNNING,
+                SessionStatusRole.BACKGROUND_WORK,
                 SessionStatusRole.WAITING,
                 SessionStatusRole.ERROR,
                 SessionStatusRole.INPUT_PENDING,
@@ -118,9 +120,9 @@ class SessionCardStatusStyleTest {
     }
 
     @Test
-    fun `a positive activity count is running even when busy is false`() {
+    fun `a positive activity count beside a resting foreground is background work`() {
         val row = ClientUiFixtures.row("a", busy = false, pendingInput = false, activeTasks = 0L, activeShells = 2L)
-        assertEquals(SessionStatusRole.RUNNING, roles(row).agent)
+        assertEquals(SessionStatusRole.BACKGROUND_WORK, roles(row).agent)
         assertEquals(SessionStatusRole.IDLE, roles(row).input)
     }
 

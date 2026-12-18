@@ -405,8 +405,8 @@ test("the remote card's counts use the same bands as the local card", () => {
     // The row above is the owner row, and the row above that is the title: the
     // card keeps its exact existing 6-row expanded grammar.
     assert.equal(plainText(rowBelow(lines, "Remote build", 1)), "  host studio");
-    assert.equal(plainText(rowBelow(lines, "Remote build", 2)), "  Pi running | input none",
-      "the activity counts keep the remote card honestly running, exactly as before");
+    assert.equal(plainText(rowBelow(lines, "Remote build", 2)), "  Pi bg work | input none",
+      "the activity counts name the remote card's background-only work");
   }
 });
 
@@ -664,17 +664,17 @@ test("the terminal's effective cells band each activity count and dim only the u
           `${where}: both labels and the separator are drawn as ordinary text, even when both counts are unknown`);
       }
       // The red band changes nothing about the status row's own cells: the same
-      // running/none pair as any other running card, and no cell on that row
+      // bg work/none pair as any other background-only card, and no cell on that row
       // resolves to the palette's error foreground.
       const hotRuns = cellRuns(surface, lines, "Seven", 1);
       const hotPainted = hotRuns.filter((run) => run.fg?.value !== canvasRgb);
       assert.deepEqual(hotPainted.map((run) => ({ text: run.text, fg: run.fg?.value, bold: run.bold === true })),
         [
           { text: "Pi", fg: paletteForegroundRgb(palette.harnessPi), bold: false },
-          { text: "running", fg: paletteForegroundRgb(palette.statusRunning), bold: true },
+          { text: "bg work", fg: paletteForegroundRgb(palette.statusBackground), bold: true },
           { text: "none", fg: paletteForegroundRgb(palette.statusIdle), bold: false },
         ],
-        `${theme}: a 7-task card still resolves to a plain running agent, never an error state`);
+        `${theme}: a 7-task card still resolves to plain background work, never an error state`);
       const errorRgb = paletteForegroundRgb(palette.statusError);
       for (const run of hotRuns) {
         assert.notEqual(run.fg?.value, errorRgb, `${theme}: no status cell borrows the count's red band`);

@@ -191,6 +191,11 @@ export function resolveSessionBackend(value: unknown): SessionBackend {
   return value;
 }
 
+/** A Pi row's caption before its reporter has named any conversation. */
+export const PI_SESSION_STARTING_LABEL = "(session starting)";
+/** A Pi row's caption while its reporter names no current conversation. */
+export const PI_SESSION_NAME_UNAVAILABLE_LABEL = "(session name unavailable)";
+
 /**
  * The stable provider display label for one backend. It names the backend and
  * nothing else: it is never a native conversation name, never derived from

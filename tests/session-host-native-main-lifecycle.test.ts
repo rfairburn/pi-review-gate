@@ -64,7 +64,7 @@ import {
 } from "./helpers/session-host-native-main-harness";
 import {
   NATIVE_PANE_START,
-  renderedTitleMatches,
+  rosterTitleMatches,
   rosterCards,
   SIDEBAR_COLUMNS,
   type RosterCardEntry,
@@ -190,7 +190,7 @@ function providerJournalRecords(path: string): ProviderJournalRecord[] {
 
 /** The one native card whose complete title line belongs to `label`, if any. */
 function cardFor(text: string, label: string): RosterCardEntry | undefined {
-  const matches = rosterCards(text, SIDEBAR_COLUMNS).filter((card) => renderedTitleMatches(card.title, label));
+  const matches = rosterCards(text, SIDEBAR_COLUMNS).filter((card) => rosterTitleMatches(card.title, label));
   return matches.length === 1 ? matches[0] : undefined;
 }
 

@@ -30,11 +30,11 @@ class SessionProjectionTest {
     }
 
     @Test
-    fun `a positive activity-intent count is running even when busy is false`() {
+    fun `a positive activity-intent count beside a resting foreground is background work`() {
         val byTasks = ClientUiFixtures.row("a", busy = false, pendingInput = false, activeTasks = 2L, activeShells = 0L)
         val byShells = ClientUiFixtures.row("a", busy = false, pendingInput = false, activeTasks = 0L, activeShells = 1L)
-        assertEquals(AgentActivity.RUNNING, byTasks.agentActivity)
-        assertEquals(AgentActivity.RUNNING, byShells.agentActivity)
+        assertEquals(AgentActivity.BACKGROUND_WORK, byTasks.agentActivity)
+        assertEquals(AgentActivity.BACKGROUND_WORK, byShells.agentActivity)
     }
 
     @Test

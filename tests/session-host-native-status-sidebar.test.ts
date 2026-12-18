@@ -243,7 +243,7 @@ const CODEX_SUPPORT = {
   activity: "supported",
 } as const;
 
-test("a known idle native foreground keeps Ready beside genuine background counts or a lost count source", () => {
+test("a native foreground at rest reads bg work beside genuine counts, idle beside a lost count source, and keeps Ready", () => {
   const harness = rosterWith([
     nativeItem({
       id: "claude-bg",
@@ -281,7 +281,7 @@ test("a known idle native foreground keeps Ready beside genuine background count
   ]);
   const texts = rosterLines(harness, 48, 40);
   const known = cardLines(texts, "Claude bg").join("\n");
-  assert.ok(known.includes("Claude idle | input none"), known);
+  assert.ok(known.includes("Claude bg work | input none"), known);
   assert.ok(known.includes("bg tasks 1 | shells 1"), `the observed counts stay truthful:\n${known}`);
   assert.ok(known.includes("Ready"), `the existing activity line is the Ready statement:\n${known}`);
   const lost = cardLines(texts, "Claude lost").join("\n");
@@ -445,7 +445,7 @@ test("the same row's recovered facts re-render in place, with distinct count nam
   assert.ok(unknown.card.includes("bg tasks unknown | shells unknown"), unknown.card);
 
   // Definitive input clear with the surface off: the first authoritative render is
-  // rest. The provider task category is still unknown; it neither erases the known
+  // background-only work beside a foreground at rest. The provider task category is still unknown; it neither erases the known
   // shells nor takes the managed ownership zero.
   const rest = step({
     busy: false,
@@ -456,7 +456,7 @@ test("the same row's recovered facts re-render in place, with distinct count nam
     backgroundTasks: 0,
     backgroundShells: 0,
   });
-  assert.ok(rest.card.includes("Claude idle | input none"), rest.card);
+  assert.ok(rest.card.includes("Claude bg work | input none"), rest.card);
   assert.ok(rest.card.includes("bg tasks unknown | shells 2"), rest.card);
   assert.ok(!rest.card.includes("bg tasks 0"), `an ownership zero is never the displayed task count:\n${rest.card}`);
 
@@ -470,11 +470,11 @@ test("the same row's recovered facts re-render in place, with distinct count nam
     backgroundTasks: 0,
     backgroundShells: 0,
   });
-  assert.ok(fresh.card.includes("Claude idle | input none"), fresh.card);
+  assert.ok(fresh.card.includes("Claude bg work | input none"), fresh.card);
   assert.ok(fresh.card.includes("bg tasks 1 | shells 2"), fresh.card);
 });
 
-test("Pi's nonzero and unknown count readings are unchanged and a native rest line grants no Stop authority", () => {
+test("Pi reads bg work for nonzero counts, a lost count still blocks rest, and a native rest line grants no Stop authority", () => {
   const piHarness = rosterWith([
     piItem({
       id: "pi-bg",
@@ -489,8 +489,8 @@ test("Pi's nonzero and unknown count readings are unchanged and a native rest li
   ]);
   const texts = rosterLines(piHarness, 44, 30);
   const bg = cardLines(texts, "Pi bg").join("\n");
-  assert.ok(bg.includes("Pi running | input none"),
-    `a Pi row keeps its unchanged nonzero-count reading:\n${bg}`);
+  assert.ok(bg.includes("Pi bg work | input none"),
+    `a Pi foreground at rest names its background-only work:\n${bg}`);
   assert.ok(bg.includes("bg tasks 1 | shells 1"), bg);
   const lost = cardLines(texts, "Pi lost").join("\n");
   assert.ok(lost.includes("Pi unknown | input none"),
@@ -700,6 +700,6 @@ test("the Network pane's plain activity summary uses the same applicability word
   const summary = lines.filter((line) => line.includes("plain summary")).join("\n");
   // The observed shell is a background DISPLAY fact: the foreground is at rest,
   // and the unreportable categories say so in the same plain line.
-  assert.ok(summary.includes("Pi idle | input N/A"), summary);
+  assert.ok(summary.includes("Pi bg work | input N/A"), summary);
   assert.ok(summary.includes("bg tasks N/A | shells 1"), summary);
 });

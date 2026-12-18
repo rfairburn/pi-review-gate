@@ -163,8 +163,8 @@ class NativeCardReadyCompositionTest {
         val CASES: List<Case> = listOf(
             Case(false, false, 0L, 0L, AgentActivity.IDLE, InputObservation.NONE),
             Case(true, false, 0L, 0L, AgentActivity.RUNNING, InputObservation.NONE),
-            Case(false, false, 2L, 0L, AgentActivity.RUNNING, InputObservation.NONE),
-            Case(false, false, 0L, 1L, AgentActivity.RUNNING, InputObservation.NONE),
+            Case(false, false, 2L, 0L, AgentActivity.BACKGROUND_WORK, InputObservation.NONE),
+            Case(false, false, 0L, 1L, AgentActivity.BACKGROUND_WORK, InputObservation.NONE),
             Case(false, true, 0L, 0L, AgentActivity.WAITING, InputObservation.PENDING),
             Case(false, false, null, 0L, AgentActivity.UNKNOWN, InputObservation.NONE),
             Case(false, false, 0L, null, AgentActivity.UNKNOWN, InputObservation.NONE),

@@ -31,6 +31,9 @@ public enum class SessionStatusRole {
     /** Agent running. */
     RUNNING,
 
+    /** Agent at rest with background work only. */
+    BACKGROUND_WORK,
+
     /** Agent waiting. */
     WAITING,
 
@@ -99,7 +102,7 @@ private enum class PiThemeToken(val dark: Int, val light: Int) {
 /** The desktop color and weight of this role in [theme]. */
 public fun SessionStatusRole.style(theme: SessionStatusTheme): SessionStatusStyle {
     val token = when (this) {
-        SessionStatusRole.STARTING -> PiThemeToken.MD_LINK
+        SessionStatusRole.STARTING, SessionStatusRole.BACKGROUND_WORK -> PiThemeToken.MD_LINK
         SessionStatusRole.RUNNING -> PiThemeToken.SUCCESS
         SessionStatusRole.WAITING, SessionStatusRole.INPUT_PENDING -> PiThemeToken.WARNING
         SessionStatusRole.IDLE -> PiThemeToken.MUTED
@@ -109,6 +112,7 @@ public fun SessionStatusRole.style(theme: SessionStatusTheme): SessionStatusStyl
     val bold = when (this) {
         SessionStatusRole.STARTING -> theme == SessionStatusTheme.DARK
         SessionStatusRole.RUNNING,
+        SessionStatusRole.BACKGROUND_WORK,
         SessionStatusRole.WAITING,
         SessionStatusRole.ERROR,
         SessionStatusRole.INPUT_PENDING,
@@ -185,6 +189,7 @@ public fun sessionCardStatusRoles(row: SessionUiState): SessionCardStatusRoles {
     }
     val agentRole = when (row.agentActivity) {
         AgentActivity.RUNNING -> SessionStatusRole.RUNNING
+        AgentActivity.BACKGROUND_WORK -> SessionStatusRole.BACKGROUND_WORK
         AgentActivity.WAITING -> SessionStatusRole.WAITING
         AgentActivity.IDLE -> SessionStatusRole.IDLE
         AgentActivity.UNKNOWN -> SessionStatusRole.UNKNOWN

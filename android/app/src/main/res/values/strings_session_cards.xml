@@ -19,6 +19,8 @@
     <string name="session_card_input_label">Input</string>
     <string name="session_card_input_state_label">Input state</string>
     <string name="session_card_value_running">running</string>
+    <string name="session_card_value_starting">starting</string>
+    <string name="session_card_value_background_work">bg work</string>
     <string name="session_card_value_waiting">waiting</string>
     <string name="session_card_value_idle">idle</string>
     <string name="session_card_value_pending">pending</string>

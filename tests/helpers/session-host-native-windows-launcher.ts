@@ -41,7 +41,8 @@ import { TerminalSurface, stripGeneratedSgr } from "../../src/session-host/termi
 import {
   frameHeaderMatches,
   isSidebarFocusedFrame,
-  renderedTitleMatches,
+  rosterTitleFor,
+  rosterTitleMatches,
   selectedRosterEntry,
   sidebarRosterHidden,
   SIDEBAR_COLUMNS,
@@ -1184,7 +1185,7 @@ export class LauncherPtyDriver {
   async moveRosterTo(label: string): Promise<void> {
     await this.ensureSidebarFocus();
     for (let presses = 0; presses < 8; presses += 1) {
-      if (selectedRosterLabel(this.currentText()) === label) return;
+      if (selectedRosterLabel(this.currentText()) === rosterTitleFor(label)) return;
       const beforeLabel = selectedRosterLabel(this.currentText());
       assert.ok(beforeLabel, "actual public Main sidebar exposes a selected row");
       const before = this.frameRevision;
@@ -1192,7 +1193,7 @@ export class LauncherPtyDriver {
       await this.waitFrame((frame) => selectedRosterLabel(frame) !== beforeLabel,
         "sidebar selection advances", before);
     }
-    assert.equal(selectedRosterLabel(this.currentText()), label, "actual launcher Main sidebar selected the requested row");
+    assert.equal(selectedRosterLabel(this.currentText()), rosterTitleFor(label), "actual launcher Main sidebar selected the requested row");
   }
 
   async createNativeSession(workspace: string, label: string): Promise<WindowsOwnedSession> {
@@ -1288,7 +1289,7 @@ export class LauncherPtyDriver {
    */
   private async renameSelectedNativeSession(record: NativeJournalRecord, label: string, startupCaption: string): Promise<void> {
     await this.ensureSidebarFocus();
-    assert.ok(renderedTitleMatches(selectedRosterLabel(this.currentText()), startupCaption),
+    assert.ok(rosterTitleMatches(selectedRosterLabel(this.currentText()), startupCaption),
       "the observed target row is the single highlight for the public Edit key");
     const beforeEdit = this.frameRevision;
     this.write("e", "open Edit form");
@@ -1316,7 +1317,7 @@ export class LauncherPtyDriver {
       && typeof entry.displayName === "string").at(-1);
     assert.ok(nameRecord, "the actual stored-name event includes its canonical bounded display caption");
     const displayName = requireLauncherDisplayName(nameRecord, `${label} public Edit replacement`);
-    await this.waitFrame((frame) => renderedTitleMatches(selectedRosterLabel(frame), displayName)
+    await this.waitFrame((frame) => rosterTitleMatches(selectedRosterLabel(frame), displayName)
         && frameHeaderMatches(frame, displayName),
       "the renamed active owner reports its new caption as the owner header");
     assert.ok(frameHeaderMatches(this.currentText(), displayName),

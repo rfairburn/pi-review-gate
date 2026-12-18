@@ -77,7 +77,6 @@ import {
   processIsAlive,
   ptyJournalHasForceAttempt,
   readOwnedJsonl,
-  renderedTitleMatches,
   requirePublicRuntimeDependencies,
   resolveSavedRuntimePin,
   rosterEntries,
@@ -91,7 +90,7 @@ import {
   workspaceOnlyNewFrame,
   type ProcessIncarnation,
 } from "./helpers/session-host-native-saved-main-harness";
-import { SIDEBAR_COLUMNS, frameHeader, rosterCards, sidebarPaneLines } from "./helpers/session-host-native-roster-witness";
+import { SIDEBAR_COLUMNS, frameHeader, rosterCards, rosterTitleFor, rosterTitleMatches, sidebarPaneLines } from "./helpers/session-host-native-roster-witness";
 
 const RESUME_TASK_WORKER = join(process.cwd(), "tests", "fixtures", "session-host-native-resume-task-worker.cjs");
 const SEED_PROMPT = "synthetic-saved-resume-seed-user";
@@ -182,7 +181,7 @@ function isMainFocusFrame(text: string): boolean {
 }
 
 function activityCounts(text: string, caption: string): ActivityCounts | undefined {
-  const cards = rosterCards(text, SIDEBAR_COLUMNS).filter((card) => renderedTitleMatches(card.title, caption));
+  const cards = rosterCards(text, SIDEBAR_COLUMNS).filter((card) => rosterTitleMatches(card.title, caption));
   if (cards.length !== 1) return undefined;
   if (cards[0]!.background === BOTH_UNKNOWN_BACKGROUND) {
     return { tasks: null, shells: null, status: cards[0]!.status };
@@ -489,7 +488,7 @@ async function submitWorkspaceOnlyNew(
   const binding = await driver.awaitSessionStart(process, beforeSubmit,
     (record) => record.cwd === workspace && record.displayName === "(no messages)");
   await driver.waitFrame((text) => frameHeader(text) === "(no messages)"
-    && isMainFocusFrame(text) && selectedRosterEntry(text)?.label === "(no messages)",
+    && isMainFocusFrame(text) && selectedRosterEntry(text)?.label === rosterTitleFor("(no messages)"),
   "the newly created native child becomes the actual Main input owner", beforeSubmit.frameRevision);
   const selected = selectedRosterEntry(driver.currentText());
   assert.ok(selected);
@@ -511,7 +510,7 @@ async function renameNativeRow(
 ): Promise<void> {
   await ensureSidebarFocus(driver);
   await moveRosterTo(driver,
-    (entry) => entry.kind === "native" && renderedTitleMatches(entry.title, binding.displayName),
+    (entry) => entry.kind === "native" && rosterTitleMatches(entry.title, binding.displayName),
     "the exact freshly owned native session row");
   const beforeEdit = driver.snapshot();
   driver.pty.write("e");
@@ -529,14 +528,14 @@ async function renameNativeRow(
   assert.ok(nameRecords.some((record) => record.type === "native_session_name" && record.pid === process.pid
     && record.sessionId === binding.sessionId && record.storedName === name));
   await driver.waitFrame((text) => rosterCards(text, SIDEBAR_COLUMNS)
-    .some((card) => renderedTitleMatches(card.title, name)),
+    .some((card) => rosterTitleMatches(card.title, name)),
   "the real Main roster renders the saved conversation's exact native name", beforeSave.frameRevision);
 }
 
 async function activateNativeRow(driver: SavedMainDriver, caption: string): Promise<void> {
   await ensureSidebarFocus(driver);
   await moveRosterTo(driver,
-    (entry) => entry.kind === "native" && renderedTitleMatches(entry.title, caption),
+    (entry) => entry.kind === "native" && rosterTitleMatches(entry.title, caption),
     `restored native row ${caption}`);
   const before = driver.snapshot();
   driver.pty.write(KEYS.enter);
@@ -1283,7 +1282,7 @@ test("real native Main restores a saved conversation with known-zero current act
   // nothing and leave both held records untouched.
   await ensureSidebarFocus(recoveryDriver);
   await moveRosterTo(recoveryDriver,
-    (entry) => entry.kind === "native" && renderedTitleMatches(entry.title, sessionName),
+    (entry) => entry.kind === "native" && rosterTitleMatches(entry.title, sessionName),
     "the exact unreadable-history current-zero session row");
   const beforeHeldStop = recoveryDriver.snapshot();
   recoveryDriver.pty.write("d");
@@ -1296,7 +1295,7 @@ test("real native Main restores a saved conversation with known-zero current act
     "the exact current child PID stays live through the pre-repair stop warning");
   recoveryDriver.pty.write(KEYS.escape);
   await recoveryDriver.waitFrame((text) => parseRosterFrame(text, SIDEBAR_COLUMNS).complete
-    && rosterCards(text, SIDEBAR_COLUMNS).some((card) => renderedTitleMatches(card.title, sessionName)),
+    && rosterCards(text, SIDEBAR_COLUMNS).some((card) => rosterTitleMatches(card.title, sessionName)),
   "Escape cancels the pre-repair stop warning without sending input to the child or removing its row");
   assert.equal(ptyJournalHasForceAttempt(recoveryDriver.ptyRecords()), false,
     "the cancelled pre-repair stop warning produced no exact-child force attempt");
@@ -1430,7 +1429,7 @@ test("real native Main restores a saved conversation with known-zero current act
   // channel: a live row with unresolved ownership still requires confirmation.
   await ensureSidebarFocus(recoveryDriver);
   await moveRosterTo(recoveryDriver,
-    (entry) => entry.kind === "native" && renderedTitleMatches(entry.title, sessionName),
+    (entry) => entry.kind === "native" && rosterTitleMatches(entry.title, sessionName),
     "the exact settled recovery session row");
   const beforeConservativeStop = recoveryDriver.snapshot();
   recoveryDriver.pty.write("d");
@@ -1441,7 +1440,7 @@ test("real native Main restores a saved conversation with known-zero current act
     "the conservative stop warning does not stop or replace the exact resumed child");
   recoveryDriver.pty.write(KEYS.escape);
   await recoveryDriver.waitFrame((text) => parseRosterFrame(text, SIDEBAR_COLUMNS).complete
-    && rosterCards(text, SIDEBAR_COLUMNS).some((card) => renderedTitleMatches(card.title, sessionName)),
+    && rosterCards(text, SIDEBAR_COLUMNS).some((card) => rosterTitleMatches(card.title, sessionName)),
   "Escape cancels the stop warning without sending input to the child or removing its row");
 
   const recoveryProviderRecords = await waitForJsonl<ProviderRecord>(recoveryProviderJournal,

@@ -3039,6 +3039,24 @@ retain their last terminal frame until explicitly removed. There is no heartbeat
 timeout that declares a quiet session dead, so a valid idle state may remain for
 hours.
 
+In the terminal sidebar and on Android, a session card uses `Pi`, `Claude`, or
+`Codex` as its title until the conversation has a title. Pi cards display `Pi`
+for the exact caption `(no messages)`, even if entered as a literal title.
+They also show `Pi` for `(session name unavailable)` while starting or alive;
+failed and exited cards keep that diagnostic. This doesn't rename the session
+or change the terminal header.
+
+During startup the status line shows the harness and `starting`, for example
+`Pi starting | input unknown`. Input, counts, and activity still reflect what
+the session reports.
+
+An active foreground shows `running` even when background work is in progress.
+If the foreground would otherwise be idle, a positive task or shell count shows
+**`bg work`** in bold blue. It stays blue while either count is positive and
+returns to `idle` when both reach zero. The activity line can still say `Ready`
+during background work. These labels don't determine whether a session can be
+stopped or removed without confirmation.
+
 A live card's status line starts with the name of the harness the row runs: `Pi`,
 `Codex`, or `Claude`, as in `Claude running | input none`. The name comes from the row's
 own typed backend, never from its title, model, or activity, and is drawn unbolded in one

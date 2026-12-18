@@ -383,7 +383,7 @@ class SessionCardStatusComponentTest {
         assertPaintedValue("Input state unknown", "unknown", 0x7E888E, bold = false)
         compose.onAllNodesWithText("Pi idle").let { assertEquals(0, it.fetchSemanticsNodes().size) }
         reveal("Status starting")
-        assertPaintedValue("Starting", "Starting", 0x69ADD0, bold = true)
+        assertHarnessChip("Status starting", "Pi starting", "Pi", 0xA798D7, "starting", 0x69ADD0, valueBold = true)
         reveal("Status error")
         assertPaintedValue("Exited 0", "Exited 0", 0x7E888E, bold = false)
         assertPaintedValue("Error 2", "Error 2", 0xEA7F81, bold = true)
@@ -397,7 +397,7 @@ class SessionCardStatusComponentTest {
         assertHarnessChip("Status unknown", "Pi state unknown", "Pi", 0x7459B4, "unknown", 0x879095, valueBold = false)
         reveal("Status starting")
         // Starting is bold on dark only.
-        assertPaintedValue("Starting", "Starting", 0x2F7899, bold = false)
+        assertHarnessChip("Status starting", "Pi starting", "Pi", 0x7459B4, "starting", 0x2F7899, valueBold = false)
         reveal("Status error")
         assertPaintedValue("Exited 0", "Exited 0", 0x879095, bold = false)
         assertPaintedValue("Error 2", "Error 2", 0xC8253D, bold = true)
@@ -510,7 +510,7 @@ class SessionCardStatusComponentTest {
         }
 
         // Background chips do not replace or alter the established accessible status chips.
-        // Positive activity-intent counts mean running; input is a separate observation.
+        // Positive counts beside an unobserved foreground stay running; input is a separate observation.
         compose.runOnIdle { dark = true }
         compose.waitForIdle()
         reveal("Status background-positive")
@@ -519,6 +519,89 @@ class SessionCardStatusComponentTest {
         compose.onNode(hasText("Input state unknown") and hasAnyAncestor(card("Status background-positive")))
             .performScrollTo().assertIsDisplayed()
         assertEquals(0, compose.onAllNodesWithText("bg tasks 2 | shells 1").fetchSemanticsNodes().size)
+    }
+
+    /** Name colors of every harness, in the dark and light variants. */
+    private val harnessColors = mapOf(
+        SessionBackend.PI to (0xA798D7 to 0x7459B4),
+        SessionBackend.CODEX to (0x5DB3BA to 0x287A81),
+        SessionBackend.CLAUDE to (0xDE8D5A to 0xA45417),
+    )
+
+    @Test fun everyHarnessNamesItsStartingValueUntilTheNormalStatusReplacesIt() {
+        val cards = SessionBackend.entries.map {
+            row("starting-${it.wireName}", lifecycle = RosterLifecycle.STARTING, backend = it)
+        } + row("starting-unreported", lifecycle = RosterLifecycle.STARTING, backendReported = false)
+        show(cards)
+        for (variant in listOf(true, false)) {
+            compose.runOnIdle { dark = variant }
+            compose.waitForIdle()
+            for ((harness, colors) in harnessColors) {
+                val title = "Status starting-${harness.wireName}"
+                val name = harness.displayLabel
+                reveal(title)
+                assertHarnessChip(
+                    title, "$name starting", name, if (variant) colors.first else colors.second,
+                    "starting", if (variant) 0x69ADD0 else 0x2F7899, valueBold = variant,
+                )
+                val texts = cardTexts(title)
+                assertTrue(texts.containsAll(listOf("Input state unknown", "bg tasks unknown", "bg shells unknown")))
+                assertTrue(texts.none { it == "Starting" || it == "No agent" })
+            }
+        }
+        // A harness the channel could not report keeps the existing generic chips.
+        reveal("Status starting-unreported")
+        assertTrue(cardTexts("Status starting-unreported").containsAll(listOf("Starting", "No agent")))
+
+        compose.runOnIdle {
+            shown = cards.map {
+                it.copy(metadata = it.metadata.copy(lifecycle = RosterLifecycle.ALIVE, busy = true))
+            }
+        }
+        compose.waitForIdle()
+        for (harness in SessionBackend.entries) {
+            val title = "Status starting-${harness.wireName}"
+            reveal(title)
+            val texts = cardTexts(title)
+            assertTrue(texts.contains("${harness.displayLabel} running"))
+            assertTrue(texts.none { it.contains("starting", ignoreCase = true) && it != title })
+        }
+    }
+
+    @Test fun backgroundOnlyWorkIsBoldBlueUntilBothCountsReachZero() {
+        fun cards(tasks: Long, shells: Long) = SessionBackend.entries.map {
+            row(
+                "bg-${it.wireName}", busy = false, pendingInput = false, activeTasks = tasks,
+                activeShells = shells, activity = listOf("Ready"), backend = it,
+            )
+        }
+        show(cards(2, 1))
+        for ((tasks, shells) in listOf(2L to 1L, 0L to 1L, 1L to 0L, 0L to 0L)) {
+            compose.runOnIdle { shown = cards(tasks, shells) }
+            compose.waitForIdle()
+            val atRest = tasks == 0L && shells == 0L
+            for (variant in listOf(true, false)) {
+                compose.runOnIdle { dark = variant }
+                compose.waitForIdle()
+                val blue = if (variant) 0x69ADD0 else 0x2F7899
+                val muted = if (variant) 0x9DA5A9 else 0x677176
+                for ((harness, colors) in harnessColors) {
+                    val title = "Status bg-${harness.wireName}"
+                    val name = harness.displayLabel
+                    val value = if (atRest) "idle" else "bg work"
+                    reveal(title)
+                    assertHarnessChip(
+                        title, "$name $value", name, if (variant) colors.first else colors.second,
+                        value, if (atRest) muted else blue, valueBold = !atRest,
+                    )
+                    assertTrue(
+                        cardTexts(title).containsAll(
+                            listOf("Input none", "bg tasks $tasks", "bg shells $shells", "Ready"),
+                        ),
+                    )
+                }
+            }
+        }
     }
 
     @Test fun inputStatusIsShownOnlyForStartingAndAliveCards() {

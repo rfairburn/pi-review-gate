@@ -32,7 +32,7 @@ import test from "node:test";
 
 import { SidebarController, type SidebarAction, type SidebarItem } from "../src/session-host/sidebar";
 import type { PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
-import { NATIVE_PANE_START, NETWORK_ACTION, ROSTER_ACTIONS, SETTINGS_ACTION, SIDEBAR_COLUMNS } from "./helpers/session-host-native-roster-witness";
+import { NATIVE_PANE_START, NETWORK_ACTION, ROSTER_ACTIONS, SETTINGS_ACTION, SIDEBAR_COLUMNS, rosterTitleFor } from "./helpers/session-host-native-roster-witness";
 
 import {
   KEYS,
@@ -390,7 +390,7 @@ async function submitWorkspaceOnlyNew(
     (record) => record.cwd === workspace && record.displayName === "(no messages)");
   await driver.waitFrame((text) => frameHeader(text) === "(no messages)"
     && isCompleteMainFocusedRoster(text)
-    && selectedRosterEntry(text)?.label === "(no messages)",
+    && selectedRosterEntry(text)?.label === rosterTitleFor("(no messages)"),
   "the genuine New completion activates the fresh no-messages row as the Main input owner", beforeSubmit.frameRevision);
   const selected = selectedRosterEntry(driver.currentText());
   assert.ok(selected, "the completed New process is tied to its actual active highlight");
@@ -1075,10 +1075,10 @@ test("real public Main proves current-binding exited-restart and isolated d-stop
       && frameHeader(text) === "(no messages)"
       && !entries.some((entry) => entry.kind === "native" && entryStatus(entry) === "exited (code 0)")
       && nativeCardCount(text) === 2
-      && entries.some((entry) => entry.kind === "native" && entry.label === "(no messages)");
+      && entries.some((entry) => entry.kind === "native" && entry.label === rosterTitleFor("(no messages)"));
   }, "the never-saved fallback replaces the old placeholder with a fresh no-messages row in the exact same workspace",
   beforeResume2.frameRevision);
-  const a3Entry = rosterEntries(driver.currentText()).find((entry) => entry.kind === "native" && entry.label === "(no messages)");
+  const a3Entry = rosterEntries(driver.currentText()).find((entry) => entry.kind === "native" && entry.label === rosterTitleFor("(no messages)"));
   assert.ok(a3Entry, "the fresh fallback row is visibly present");
   driver.ledger.setRosterPosition(processA3, a3Entry.position);
   assert.equal(processA3.cwd, workspaceA, "the fresh fallback child uses the exact same owned workspace");

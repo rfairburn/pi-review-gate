@@ -1,18 +1,23 @@
 /** Queue timing and modal behavior for tool-protection overrides (#1129). */
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { visibleWidth } from "pi-session-host-tui";
+import { visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "pi-session-host-tui";
 import { routeForegroundEscape } from "../src/foreground-escape";
 import { ToolProtectionOverrideQueue } from "../src/tool-protection/override";
 import type { ToolProtectionOverrideProposal } from "../src/tool-protection/coordinator";
 
 const CTRL_X = "\x18";
 const ESCAPE = "\x1b";
+const UP = "\x1b[A";
+const DOWN = "\x1b[B";
+const ENTER = "\r";
+/** Long enough on screen for a press to be meant for the displayed call. */
 const TIMEOUT_MS = 30_000;
 
 interface Modal {
   render(width: number): string[];
   handleInput(data: string): void;
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined;
   dispose(): void;
 }
 
@@ -59,6 +64,14 @@ function harness(t: TestContext) {
     closeHost: () => closeHost(),
     text: (width = 72): string => modal?.render(width).join("\n") ?? "",
     press: (...keys: string[]) => { for (const key of keys) modal?.handleInput(key); },
+    /** Deliver one event to a cell of the drawn frame, as Pi's compositor does. */
+    mouse(type: TuiMouseEvent["type"], cell: { x: number; y: number }, overrides: Partial<TuiMouseEvent> = {}) {
+      assert.ok(modal, "the modal is open");
+      return modal.handleMouse({
+        type, button: "left", ...cell, screenX: cell.x, screenY: cell.y, width: 72, height: 10,
+        shift: false, alt: false, ctrl: false, ...overrides,
+      });
+    },
     tick: async (ms: number) => { t.mock.timers.tick(ms); await flush(); },
     deny(name: string, overrides: Partial<ToolProtectionOverrideProposal> = {}, timeoutMs = TIMEOUT_MS): void {
       void queue.request(ctx, { toolName: "bash", input: { command: name }, reason: "Out of scope.", auditorError: false, ...overrides }, timeoutMs)
@@ -78,7 +91,8 @@ test("the modal shows the call, reason, position and live countdown", async (t) 
     `│${" ".repeat(70)}│`,
     `│ Auditor: Out of scope.${" ".repeat(47)}│`,
     `│${" ".repeat(70)}│`,
-    `│ [Ctrl+X O] Allow once    [Esc] Keep blocked${" ".repeat(26)}│`,
+    `│   [Allow once]    Ctrl+X O${" ".repeat(33)}↑↓ Select │`,
+    `│ → [Keep blocked]  Esc${" ".repeat(34)}Enter Confirm │`,
     `╰${"─".repeat(70)}╯`,
   ].join("\n"));
   const before = h.renders();
@@ -178,6 +192,135 @@ test("a chord started for an expired call cannot allow the next one", async (t) 
   await flush();
   assert.deepEqual(h.outcomes, { a: false });
   assert.match(h.text(), /│ b /);
+});
+
+test("arrows select, Enter confirms, and Keep blocked is the default", async (t) => {
+  const h = harness(t);
+  const cases = [
+    { name: "default", arrows: [], enter: ENTER, allowed: false },
+    { name: "up", arrows: [UP, UP], enter: ENTER, allowed: true },
+    { name: "up then down", arrows: [UP, DOWN], enter: ENTER, allowed: false },
+    { name: "kitty", arrows: ["\x1b[1;1:1A"], enter: "\x1b[13u", allowed: true },
+  ];
+  for (const { name } of cases) h.deny(name);
+  for (const { name, arrows, enter, allowed } of cases) {
+    assert.match(h.text(), /→ \[Keep blocked\]/, "every call starts on Keep blocked");
+    h.press(...arrows);
+    assert.match(h.text(), allowed ? /→ \[Allow once\][^→]*$/ : /→ \[Keep blocked\]/);
+    h.press(enter);
+    await flush();
+    assert.equal(h.outcomes[name], allowed, name);
+  }
+});
+
+test("a selection or held Enter never carries over to the next call", async (t) => {
+  const h = harness(t);
+  h.deny("expires", {}, 1_000);
+  for (const name of ["aborted", "b", "c"]) h.deny(name);
+  h.text();
+  h.press(UP);
+  await h.tick(1_000);
+  h.press(UP, ENTER);
+  await flush();
+  assert.deepEqual(h.outcomes, { expires: false }, "keys meant for the expired call do not answer an undrawn one");
+  assert.match(h.text(), /→ \[Keep blocked\]/);
+  h.press(UP, ENTER, "\x1b[13;1:2u", "\x1b[1;1:2A", "\x1b[13;1:3u");
+  assert.match(h.text(), /│ b .*→ \[Keep blocked\]/s);
+  h.press(ENTER, "\x1b[13;1:2u");
+  await flush();
+  assert.deepEqual(h.outcomes, { expires: false, aborted: true, b: false });
+  assert.match(h.text(), /│ c /);
+});
+
+const ALLOW = { x: 5, y: 7 };
+const BLOCK = { x: 5, y: 8 };
+
+test("a completed left click on a drawn button answers the call", async (t) => {
+  const h = harness(t);
+  h.deny("allow");
+  h.deny("block");
+  for (const cell of [ALLOW, BLOCK]) {
+    const row = h.text().split("\n")[cell.y]!;
+    assert.match(row, cell === ALLOW ? /\[Allow once\]/ : /\[Keep blocked\]/);
+    assert.equal(h.mouse("press", cell)?.handled, true);
+    h.mouse("release", cell);
+    h.mouse("click", cell);
+    await flush();
+  }
+  assert.deepEqual(h.outcomes, { allow: true, block: false });
+});
+
+test("only a left press and click on the same drawn button activates it", async (t) => {
+  const h = harness(t);
+  h.deny("a");
+  h.text();
+  const click = (from: { x: number; y: number }, to = from, overrides: Partial<TuiMouseEvent> = {}): void => {
+    h.mouse("press", from, overrides);
+    h.mouse("click", to, overrides);
+  };
+  for (const x of [0, 1, 28, 71]) click({ x, y: ALLOW.y }); // Borders, padding and blank cells.
+  for (const y of [0, 3, 6, 9]) click({ x: ALLOW.x, y }); // Everything above and below the buttons.
+  click(ALLOW, BLOCK);
+  click(BLOCK, ALLOW);
+  click(ALLOW, ALLOW, { button: "right" });
+  click(ALLOW, ALLOW, { height: 11 }); // Bounds of a frame that is no longer drawn.
+  h.mouse("click", ALLOW);
+  for (const type of ["press", "drag", "release", "move", "wheel"] as const) h.mouse(type, ALLOW);
+  await flush();
+  assert.deepEqual(h.outcomes, {});
+  assert.match(h.text(), /→ \[Keep blocked\]/, "an unfinished press leaves the keyboard default alone");
+});
+
+test("a pointer gesture aimed at one call never answers the next", async (t) => {
+  const h = harness(t);
+  h.deny("expires", {}, 1_000);
+  for (const name of ["b", "c"]) h.deny(name);
+  h.text();
+  await h.tick(999);
+  h.mouse("press", ALLOW);
+  await h.tick(1);
+  h.mouse("click", ALLOW); // The next call is current but not drawn yet.
+  h.mouse("press", ALLOW);
+  h.text();
+  h.mouse("click", ALLOW);
+  await flush();
+  assert.deepEqual(h.outcomes, { expires: false });
+
+  h.mouse("press", ALLOW);
+  h.mouse("click", ALLOW);
+  h.text();
+  h.mouse("press", ALLOW);
+  h.mouse("click", ALLOW);
+  await flush();
+  assert.deepEqual(h.outcomes, { expires: false, b: true }, "a double-click answers one call");
+  assert.match(h.text(), /│ c /);
+  await h.tick(499);
+  h.mouse("press", ALLOW);
+  h.mouse("click", ALLOW);
+  await flush();
+  assert.deepEqual(h.outcomes, { expires: false, b: true });
+  await h.tick(1);
+  h.mouse("press", ALLOW);
+  h.mouse("click", ALLOW);
+  await flush();
+  assert.deepEqual(h.outcomes, { expires: false, b: true, c: true });
+});
+
+test("Enter or a click dispatched ahead of an already-due expiry cannot allow the call", async (t) => {
+  const h = harness(t);
+  for (const [name, answer] of [
+    ["enter", () => h.press(UP, ENTER)],
+    ["click", () => h.mouse("click", ALLOW)],
+  ] as const) {
+    const deadline = Date.now() + TIMEOUT_MS;
+    h.deny(name);
+    h.text();
+    h.mouse("press", ALLOW);
+    t.mock.timers.setTime(deadline);
+    answer();
+    await flush();
+    assert.equal(h.outcomes[name], false);
+  }
 });
 
 test("a key dispatched ahead of an already-due expiry cannot allow the call", async (t) => {
@@ -337,8 +480,8 @@ test("long calls disclose truncation, keep every field and fit the terminal", (t
     for (const line of lines) assert.equal(visibleWidth(line), width, line);
     const text = lines.join("\n");
     assert.match(text, /truncated/);
-    assert.match(text, /Ctrl\+X O.*Allow once/);
-    assert.match(text, /\[Esc\] Keep blocked/);
+    assert.match(text, /\[Allow once\] +Ctrl\+X O/);
+    assert.match(text, /→ \[Keep blocked\] +Esc/);
     if (rows >= 14) assert.match(text, /path: src\/a\.ts/);
   }
 });

@@ -28,14 +28,20 @@ With `toolProtection.allowOverrides` enabled (default **Off**), the top-level
 Pi terminal pauses a denied call **before it runs**. The prompt shows the tool,
 proposed operation, reason, queue position and countdown. An auditor error
 (including an HTTP 500 or timeout) is distinct from an explicit refusal. Both
-offer the same choices:
+offer the same choices. Click a button in fullscreen Pi with mouse reporting
+on, or use **↑/↓** to select and **Enter** to confirm. Each new decision starts
+on **Keep blocked**. Clicking acts immediately. When a click advances the queue,
+Pi ignores a repeat click on that same button for 500 ms so a double-click
+cannot answer the next prompt. The other button and keyboard remain available.
+The shortcuts below act directly, regardless of selection.
 
-- **Ctrl+X**, then **O**: allow only this invocation to continue. For example,
+- **Allow once** (**Ctrl+X**, then **O**): release just this call. For example,
   if a codemode script made a backup and stopped at an edit, it continues from
   the edit to validation without repeating the backup. An identical later call
   gets no exemption.
-- **Esc**, dismissal or expiry: keep the original denial. There is no text
-  reply, new model turn, automatic retry, batch approval or saved exception.
+- **Keep blocked** (**Esc**): return the original denial. Dismissal and expiry
+  do the same. There is no text reply, new model turn, automatic retry, batch
+  approval or saved exception.
 
 The sidebar shows **Input** while decisions are pending. The oldest denial is
 shown first. Each call has its own `overrideTimeoutMs` (default **30 seconds**)

@@ -506,8 +506,8 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   // A single continuous Pi custom prompt owns the sidebar's native Input
   // contribution for the queue. The executor registration returned above.
   const overrides = new ToolProtectionOverrideQueue();
-  registerHook(pi, "tool_execution_end", (...args) => overrides.retire(extractToolCallId(args)));
   registerHook(pi, "session_tree", () => overrides.clear());
+  registerHook(pi, "tool_execution_end", (...args) => overrides.retire(extractToolCallId(args)));
   let checkpointRestartBlocked: string | undefined;
   const reviewCancellation = createReviewCancellationCoordinator();
   const sessionAbortController = new AbortController();

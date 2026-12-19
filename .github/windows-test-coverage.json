@@ -3626,8 +3626,11 @@
     },
     "tests/tool-protection-override-pi-host.test.ts": {
       "triage": "a",
-      "reason": "Exercises keyboard dispatch through the installed Pi terminal and overlay stack on Windows.",
-      "nativeCases": ["Pi routes the chord and Escape to one continuous prompt"],
+      "reason": "Exercises shortcuts, arrow selection and Enter in the installed Pi terminal, plus fullscreen mouse dispatch to the override buttons on Windows.",
+      "nativeCases": [
+        "Pi routes the chord and Escape to one continuous prompt",
+        "Pi's fullscreen mouse dispatch activates only the button the operator clicked"
+      ],
       "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full", "env": { "PI_REVIEW_GATE_REQUIRE_PI_HOST": "1" } }]
     },
     "tests/tool-protection-override.test.ts": {

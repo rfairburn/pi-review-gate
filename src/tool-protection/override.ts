@@ -3,10 +3,11 @@
  *
  * A denied call stays held while its entry is pending here. Every entry has its
  * own absolute deadline, counted from the denial, whether or not it was ever
- * displayed. Only an explicit, in-time Ctrl+X O on the displayed entry allows
- * it; every other ending — Escape, expiry, {@link
- * ToolProtectionOverrideQueue.clear}, a host without a custom UI, or a host that
- * closes the modal — keeps the call blocked.
+ * displayed. Only an explicit, in-time Allow once on the displayed entry — Ctrl+X
+ * O, Enter on the selected button, or a click on it — allows it; every other
+ * ending — Keep blocked, expiry, {@link ToolProtectionOverrideQueue.clear}, a
+ * host without a custom UI, or a host that closes the modal — keeps the call
+ * blocked.
  *
  * One custom overlay stays open for as long as the queue is nonempty and
  * advances in place. Pi brackets each `ui.custom` with `ui_prompt_start` and
@@ -14,7 +15,10 @@
  * that indicator covers exactly the pending period without a second signal.
  */
 
-import { isKeyRelease, isKeyRepeat, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "pi-session-host-tui";
+import {
+  isKeyRelease, isKeyRepeat, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi,
+  type TuiMouseEvent, type TuiMouseEventResult,
+} from "pi-session-host-tui";
 import { publishForegroundEscape } from "../foreground-escape";
 import { isEscapeTerminalInput } from "../pi";
 import { isRecord } from "../record-guard";
@@ -42,14 +46,32 @@ interface OverrideTui {
   requestRender(): void;
 }
 
+/** The last rendered frame, which is what the operator sees and points at. */
+interface DrawnFrame {
+  readonly entry: PendingOverride;
+  readonly width: number;
+  readonly height: number;
+}
+
 const MODAL_WIDTH = 72;
 const MAX_OPERATION_ROWS = 12;
 const MAX_REASON_ROWS = 6;
-/** Borders, header and key hints; three spacer rows are added when they fit. */
-const FIXED_ROWS = 4;
+/** The decision buttons, drawn in this order directly above the bottom border. */
+const BUTTONS = [
+  { allow: true, label: "[Allow once]    Ctrl+X O" },
+  { allow: false, label: "[Keep blocked]  Esc     " },
+] as const;
+/** Columns before a button: the modal's left border and padding. */
+const BUTTON_LEFT = 2;
+/** A selection marker column pair, then the equally wide labels. */
+const BUTTON_WIDTH = 2 + BUTTONS[0].label.length;
+/**
+ * A double-click must not answer the next call under the same button.
+ */
+const POINTER_GUARD_MS = 500;
+/** Borders, header and buttons; three spacer rows are added when they fit. */
+const FIXED_ROWS = 3 + BUTTONS.length;
 const SPACER_ROWS = 3;
-const ALLOW_HINT = "[Ctrl+X O] Allow once";
-const BLOCK_HINT = "[Esc] Keep blocked";
 
 export class ToolProtectionOverrideQueue {
   /** FIFO; the head is the displayed entry. */
@@ -108,6 +130,12 @@ export class ToolProtectionOverrideQueue {
     let countdown: ReturnType<typeof setTimeout> | undefined;
     /** The entry Ctrl+X was pressed for; it never carries over to the next one. */
     let chordEntry: PendingOverride | undefined;
+    /** The entry Allow once is selected for; any other head has Keep blocked selected. */
+    let allowEntry: PendingOverride | undefined;
+    let drawn: DrawnFrame | undefined;
+    let repeatGuard: { entry: PendingOverride; allow: boolean; until: number } | undefined;
+    /** The button a left press landed on, for the click that may complete it. */
+    let pressed: { readonly entry: PendingOverride; readonly allow: boolean } | undefined;
 
     const isCurrent = (): boolean => this.surface === surface;
     const abandon = (): void => {
@@ -122,6 +150,29 @@ export class ToolProtectionOverrideQueue {
       if (isEscapeTerminalInput(data)) this.settle(head, false);
       else if (matchesKey(data, "ctrl+x")) chordEntry = head;
       else if (chordStarted && (matchesKey(data, "o") || matchesKey(data, "shift+o"))) this.settle(head, true);
+      // These answer what is on screen, so they wait until the head is drawn.
+      else if (drawn?.entry !== head) return;
+      else if (matchesKey(data, "up")) allowEntry = head;
+      else if (matchesKey(data, "down")) allowEntry = undefined;
+      else if (matchesKey(data, "enter")) this.settle(head, allowEntry === head);
+    };
+    /** Pi sends `click` only after a press and release on the same cell. */
+    const handleMouse = (event: TuiMouseEvent): TuiMouseEventResult | undefined => {
+      if (event.type !== "press" && event.type !== "click") return undefined;
+      const started = pressed;
+      pressed = undefined;
+      const button = event.button === "left" && drawn ? buttonAt(drawn, event) : undefined;
+      const head = this.pending[0];
+      if (!isCurrent() || !head || !drawn || !button) return undefined;
+      if (event.type === "press") {
+        const repeat = repeatGuard?.entry === head && repeatGuard.allow === button.allow && Date.now() < repeatGuard.until;
+        if (drawn.entry === head && !repeat) pressed = { entry: head, allow: button.allow };
+      } else if (started?.entry === head && started.allow === button.allow) {
+        this.settle(head, button.allow);
+        const next = this.pending[0];
+        if (next) repeatGuard = { entry: next, allow: button.allow, until: Date.now() + POINTER_GUARD_MS };
+      }
+      return { handled: true, render: false };
     };
     const surface: OverrideSurface = {
       refresh: () => {
@@ -176,9 +227,13 @@ export class ToolProtectionOverrideQueue {
           return {
             render: (width: number): string[] => {
               const head = this.pending[0];
-              return head ? renderOverride(head, this.pending.length, width, hostTui.terminal.rows, theme) : [];
+              if (!head) return [];
+              const lines = renderOverride(head, this.pending.length, allowEntry === head, width, hostTui.terminal.rows, theme);
+              drawn = { entry: head, width, height: lines.length };
+              return lines;
             },
             handleInput,
+            handleMouse,
             invalidate: (): void => {},
             // Pi disposes without calling done() on reload and session switches.
             dispose: abandon,
@@ -198,23 +253,35 @@ export class ToolProtectionOverrideQueue {
   }
 }
 
+/** The button whose drawn cells contain the event, if any. */
+function buttonAt(frame: DrawnFrame, event: TuiMouseEvent): typeof BUTTONS[number] | undefined {
+  // Pi reports the bounds of the frame the press landed on.
+  if (event.width !== frame.width || event.height !== frame.height) return undefined;
+  const column = event.x - BUTTON_LEFT;
+  if (column < 0 || column >= Math.min(BUTTON_WIDTH, frame.width - 2 * BUTTON_LEFT)) return undefined;
+  return BUTTONS[event.y - (frame.height - 1 - BUTTONS.length)];
+}
+
 function renderOverride(
   entry: PendingOverride,
   total: number,
+  allowSelected: boolean,
   width: number,
   terminalRows: number,
   themeValue: unknown,
 ): string[] {
   const theme = auditDisplayTheme(themeValue);
   const paint = (color: AuditDisplayColor, text: string): string => theme ? theme.fg(color, text) : text;
-  const inner = Math.max(1, width - 4);
+  const inner = Math.max(1, width - 2 * BUTTON_LEFT);
   const { proposal } = entry;
 
   const spacer = terminalRows >= FIXED_ROWS + SPACER_ROWS + 2 ? [""] : [];
-  const hints = visibleWidth(`${ALLOW_HINT}    ${BLOCK_HINT}`) <= inner
-    ? [`${paint("accent", ALLOW_HINT)}    ${paint("accent", BLOCK_HINT)}`]
-    : [paint("accent", ALLOW_HINT), paint("accent", BLOCK_HINT)];
-  const contentRows = terminalRows - FIXED_ROWS - (hints.length - 1) - spacer.length * SPACER_ROWS;
+  const buttons = BUTTONS.map(({ allow, label }) => {
+    const button = allow === allowSelected ? paint("accent", `→ ${label}`) : `  ${label}`;
+    const hint = allow ? "↑↓ Select" : "Enter Confirm";
+    return inner >= BUTTON_WIDTH + 16 ? button + hint.padStart(inner - BUTTON_WIDTH) : button;
+  });
+  const contentRows = terminalRows - FIXED_ROWS - spacer.length * SPACER_ROWS;
   const reason = clipRows(
     `${proposal.auditorError ? "Auditor error" : "Auditor"}: ${proposal.reason}`,
     inner,
@@ -242,7 +309,7 @@ function renderOverride(
     row(`${paint("error", title)}${gap}${status}`),
     ...[...spacer, ...operation, ...spacer].map(row),
     ...reason.map((line) => row(paint(proposal.auditorError ? "warning" : "error", line))),
-    ...[...spacer, ...hints].map(row),
+    ...[...spacer, ...buttons].map(row),
     `╰${"─".repeat(Math.max(0, width - 2))}╯`,
   ];
 }

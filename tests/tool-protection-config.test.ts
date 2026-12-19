@@ -23,6 +23,7 @@ import {
   normalizeToolProtectionConfig,
   toolProtectionAppliesTo,
 } from "../src/tool-protection/config";
+import { captureToolProtectionBootstrap, createToolProtectionBootstrap, TOOL_PROTECTION_BOOTSTRAP_ENV } from "../src/tool-protection/coordinator";
 import { DEFERRED_TOOL_SEARCH_NAME } from "../src/tool-inventory";
 
 const enabled = { level: "dangerous", auditor: { source: "external", id: "auditor-1" } } as const;
@@ -48,6 +49,8 @@ test("an absent block stays Off, stores no second enable flag, and audits nothin
     // Debug output is default-off and part of the same block: also not a second
     // enable flag, and never a second store.
     debug: false,
+    allowOverrides: false,
+    overrideTimeoutMs: 30_000,
   });
   assert.deepEqual([...PROTECTION_LEVELS], ["off", "dangerous", "aligned", "workspace"]);
   assert.equal(toolProtectionAppliesTo(settings, "bash"), false);
@@ -66,6 +69,8 @@ test("optional fields default and an unresolved auditor selection is preserved",
     maxContextChars: DEFAULT_TOOL_PROTECTION_CONFIG.maxContextChars,
     retainAuditorSessions: false,
     debug: false,
+    allowOverrides: false,
+    overrideTimeoutMs: 30_000,
   });
 
   const pi = normalizeToolProtectionConfig({
@@ -239,6 +244,8 @@ test("recovery keeps a valid block and never discards an unresolvable auditor re
     maxContextChars: DEFAULT_TOOL_PROTECTION_CONFIG.maxContextChars,
     retainAuditorSessions: false,
     debug: false,
+    allowOverrides: false,
+    overrideTimeoutMs: 30_000,
   });
   assert.equal(mixed.config.maxPatchBytes, DEFAULT_CONFIG.maxPatchBytes);
   assert.deepEqual(mixed.warnings, ["maxPatchBytes is invalid or unsupported; using its default."]);
@@ -450,4 +457,49 @@ test("a stored file without the debug field loads as Off and an explicit On surv
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// #1129: the opt-in operator override
+// ---------------------------------------------------------------------------
+
+test("operator overrides default to Off with a 30-second timeout and normalize strictly", () => {
+  const defaults = { allowOverrides: false, overrideTimeoutMs: 30_000 };
+  const overridesOf = ({ allowOverrides, overrideTimeoutMs }: typeof defaults) => ({ allowOverrides, overrideTimeoutMs });
+  assert.deepEqual(overridesOf(DEFAULT_TOOL_PROTECTION_CONFIG), defaults);
+  assert.deepEqual(overridesOf(effectiveToolProtectionSettings(normalizeConfig({}))), defaults);
+  assert.deepEqual(overridesOf(normalizeToolProtectionConfig({ ...enabled })), defaults);
+
+  const on = normalizeToolProtectionConfig({ ...enabled, allowOverrides: true, overrideTimeoutMs: 45_000 });
+  assert.deepEqual(overridesOf(on), { allowOverrides: true, overrideTimeoutMs: 45_000 });
+  assert.deepEqual(normalizeToolProtectionConfig(on), on, "a normalized block normalizes to itself");
+  assert.deepEqual(overridesOf(effectiveToolProtectionSettings({ toolProtection: on })), overridesOf(on));
+  for (const overrideTimeoutMs of [1, 2_147_483_647]) {
+    assert.equal(normalizeToolProtectionConfig({ ...enabled, overrideTimeoutMs }).overrideTimeoutMs, overrideTimeoutMs);
+  }
+
+  for (const value of ["true", 1, 0, null, [], {}]) {
+    assert.throws(() => normalizeToolProtectionConfig({ ...enabled, allowOverrides: value }),
+      /toolProtection\.allowOverrides must be true or false/, JSON.stringify(value));
+  }
+  for (const value of ["30000", 1.5, null, true, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => normalizeToolProtectionConfig({ ...enabled, overrideTimeoutMs: value }),
+      /toolProtection\.overrideTimeoutMs must be a whole number/, String(value));
+  }
+  for (const value of [0, -1, 2_147_483_648]) {
+    assert.throws(() => normalizeToolProtectionConfig({ ...enabled, overrideTimeoutMs: value }),
+      /toolProtection\.overrideTimeoutMs must be between 1 and 2147483647/, String(value));
+  }
+
+  const recovered = recoverConfig({ toolProtection: { ...enabled, allowOverrides: "true" } });
+  assert.match(recovered.toolProtectionError ?? "", /toolProtection\.allowOverrides must be true or false/);
+  assert.equal(recovered.config.toolProtection, undefined);
+});
+
+test("a delegated worker's pinned settings never carry the operator override", () => {
+  const settings = effectiveToolProtectionSettings(normalizeConfig({
+    toolProtection: { ...enabled, allowOverrides: true, overrideTimeoutMs: 45_000 },
+  }));
+  const pin = captureToolProtectionBootstrap({ [TOOL_PROTECTION_BOOTSTRAP_ENV]: createToolProtectionBootstrap({ settings }) });
+  assert.deepEqual(pin?.settings, { ...settings, allowOverrides: false, overrideTimeoutMs: 30_000 });
 });

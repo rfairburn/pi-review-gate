@@ -1259,8 +1259,14 @@ OS-sandboxed process, and receives the exact call, governing instructions, and
 selected evidence. Only a non-Off level adds the gate, and turning it Off
 removes only that gate.
 
-What the gate prints about a call is presentation, not authority. A `FAIL`, an
-audit error, and a nested refusal are reported to you and to the acting model,
+The optional [Allow once prompt](tool-protection.md#allow-once) lets the
+top-level Pi operator release one held proposal despite a refusal or an audit
+failure. This can let an unaudited operation run. It does not override any
+independent guard or apply to workers. By default, or without an explicit
+decision before expiry, the denial stands.
+
+What the gate prints about a call is presentation, not authority. If a call
+stays blocked, its refusal or audit error is reported to you and the acting model,
 and an auditor-session save warning is always visible to you without changing a
 verdict. A routine `PASS` or `NOT AUDITED` result adds no audit text to what the
 acting model receives, and whether it is also shown to you is the user-only

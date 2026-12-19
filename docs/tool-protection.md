@@ -5,7 +5,8 @@ calls. One configured auditor receives a bounded, code-selected representation
 of the proposed call and surrounding context before the call can take effect,
 and answers `PASS` or `FAIL`. `FAIL`, a timeout, a malformed answer, an
 unavailable auditor, cancellation, or an invalidated decision stops the proposed
-call under the existing fail-closed admission path.
+call by default. The optional [one-call override](#allow-once) keeps the call
+on hold for your decision instead of immediately returning the denial.
 
 The gate only adds a restriction. It never grants authority, and existing role and mode
 ceilings, native permissions and trust, scoped tool denials, duplicate/liveness
@@ -20,6 +21,33 @@ optional, user-only switch that also shows you those routine positive results. S
 This page describes the gate's own limits, not a general-availability sandbox or
 an all-harness guarantee. It requires a build that contains these native
 admission hooks; do not assume an older build enforces the configuration block.
+
+## Allow once
+
+With `toolProtection.allowOverrides` enabled (default **Off**), the top-level
+Pi terminal pauses a denied call **before it runs**. The prompt shows the tool,
+proposed operation, reason, queue position and countdown. An auditor error
+(including an HTTP 500 or timeout) is distinct from an explicit refusal. Both
+offer the same choices:
+
+- **Ctrl+X**, then **O**: allow only this invocation to continue. For example,
+  if a codemode script made a backup and stopped at an edit, it continues from
+  the edit to validation without repeating the backup. An identical later call
+  gets no exemption.
+- **Esc**, dismissal or expiry: keep the original denial. There is no text
+  reply, new model turn, automatic retry, batch approval or saved exception.
+
+The sidebar shows **Input** while decisions are pending. The oldest denial is
+shown first. Each call has its own `overrideTimeoutMs` (default **30 seconds**)
+from denial, even while hidden. If A is denied at 0s and B at 2s, resolving A
+at 10s leaves B 22s. Unattended, they expire at 30s and 32s. Simultaneous
+denials expire together. Serialized preflight can take longer: if B is first
+denied at 30s, it has until 60s.
+
+This changes only the tool-protection decision, not permissions, duplicate
+checks, review or cancellation. It does not turn a refusal into an auditor
+`PASS`. Delegated workers never enter the queue. Without an interactive Pi
+prompt the denial stands.
 
 ## Protection levels
 
@@ -129,9 +157,11 @@ descendants, or provider/server-side effects. See
 The audit's output is presentation, not authority, and the gate is quiet about
 the calls it does not stop.
 
-- A `FAIL`, an audit error (timeout, malformed decision, unavailable auditor,
-  context missing mandatory context, an invalidated pending decision), and a
-  nested refusal are reported to you and to the acting model at either
+- If you allow a call once, Pi returns the native result rather than a refusal.
+  An optional saved audit still records the auditor’s actual outcome.
+- When a call stays blocked, a `FAIL`, an audit error (timeout, malformed decision,
+  unavailable auditor, missing mandatory context, an invalidated pending decision),
+  or a nested refusal is reported to you and to the acting model at either
   `toolProtection.debug` value. A native tool error that follows a `PASS` stays
   a native tool error; this gate never restates it as an audit `FAIL`.
 - A refused call never reaches the tool. For this extension's own tools — the
@@ -174,7 +204,8 @@ the calls it does not stop.
 `/review-settings` → **Tools** → **Tool protection** exposes the controls: the
 shared level, one auditor selection, the audit scope and the exact names
 (toggled in the same searchable tool-name picker as the deny selectors, where
-checked means audited), the decision timeout, the context budget, and **Debug
+checked means audited), the audit timeout, one-call overrides and their
+separate timeout, the context budget, and **Debug
 audit output**.
 
 - Entering the exact-name scope with no established list checks every tool name the
@@ -594,15 +625,19 @@ an array, or a truncated or otherwise invalid envelope — is malformed, and so 
 a reply in which no valid decision is found; both fail closed.
 
 A nonzero exit, timeout, empty or truncated output, unconfirmed process
-settlement, malformed decision, or unavailable auditor fails closed: the
-proposed call does not run. It is reported as an unavailable or error outcome,
+settlement, malformed decision, or unavailable auditor fails closed unless
+you [allow that call once](#allow-once). It is an unavailable or error outcome,
 not as a policy `FAIL`, and it is never retried, replayed, routed to a fallback,
 or answered from a cache.
 
 ## Failure, cancellation, and approvals
 
-- A timeout, malformed decision, unavailable auditor, or context-capacity failure stops
-  missing mandatory context stops the proposed call. There is no automatic retry, replay,
+The refusal rules below apply when you do not [allow the call once](#allow-once).
+An invocation that has changed, been cancelled, or lost its session is no
+longer the original pending call and cannot be released.
+
+- A timeout, malformed decision, unavailable auditor, or missing mandatory
+  context blocks the proposal by default. There is no automatic retry, replay,
   fallback auditor, or cached decision. Size alone is not one of these failures.
 - Cancellation or a policy, level, or auditor change invalidates a pending
   audit. A late PASS cannot revive it.
@@ -622,7 +657,7 @@ or answered from a cache.
 - A `FAIL` with no supplied reason stops the call exactly like one with a reason: the
   refusal is reported to you and to the acting model, and nothing is invented to fill the
   gap.
-- A fresh, contextual user approval can address alignment or authorization
+- A fresh, contextual user approval in chat can address alignment or authorization
   ambiguity for a specific proposal. It is not a standing grant, does not replay
   a refused call, and cannot waive the minimum floor while a level is enabled.
   Only a human setting the level to Off removes this gate; approval text in a

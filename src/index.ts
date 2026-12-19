@@ -17,7 +17,7 @@ import {
   shouldRecordToolCallEvidence,
   shouldRecordToolResultEvidence,
 } from "./evidence";
-import { registerHook, captureSessionNotice, extractContext, extractCwd, extractInputSource, extractInputText, extractToolArgs, extractToolCallId, extractToolName, sendLocalWarning, sendNotice, setStatus, type HookHandler } from "./pi";
+import { registerHook, captureSessionNotice, extractContext, extractCwd, extractInputSource, extractInputText, extractSignal, extractToolArgs, extractToolCallId, extractToolName, sendLocalWarning, sendNotice, setStatus, type HookHandler } from "./pi";
 import { createReviewCancellationCoordinator } from "./review-cancellation";
 import {
   beginAgentRun,
@@ -50,6 +50,7 @@ import {
   noteToolProtectionLoadError,
   type ToolProtectionLaunchPin,
 } from "./tool-protection/coordinator";
+import { ToolProtectionOverrideQueue } from "./tool-protection/override";
 import { queueModelDelivery } from "./durable-delivery";
 import { replaceReviewGateState, sessionPersistenceIdentity, SessionStateCwdMismatchError, SessionStateStore } from "./session-state";
 import { prepareNativeSessionStorage } from "./native-session-storage";
@@ -502,6 +503,9 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   let currentScopedModels: string[] = [];
   let sessionActive = true;
   let sessionEpoch = 0;
+  // A single continuous Pi custom prompt owns the sidebar's native Input
+  // contribution for the queue. The executor registration returned above.
+  const overrides = new ToolProtectionOverrideQueue();
   let checkpointRestartBlocked: string | undefined;
   const reviewCancellation = createReviewCancellationCoordinator();
   const sessionAbortController = new AbortController();
@@ -724,6 +728,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     nativeToolPreflight.reset();
     sessionEpoch += 1;
     sessionActive = false;
+    overrides.clear();
     setStatus(extractContext(args) ?? pi, "review-gate", undefined);
     setStatus(extractContext(args) ?? pi, "review-gate-mode", undefined);
     sessionAbortController.abort();
@@ -773,6 +778,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     const restoreCompletion = beginSessionHostRestore(restoreSessionId);
     try {
     const restoreSessionEpoch = ++sessionEpoch;
+    overrides.clear();
     const context = extractContext(args);
     const notifyRestore = captureSessionNotice(pi, context, () =>
       sessionActive && sessionEpoch === restoreSessionEpoch);
@@ -1220,6 +1226,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   });
 
   toolCallObserver = async (...args) => {
+    const callEpoch = sessionEpoch;
     const pendingPolicyCompletion = applyPrimaryEvidenceSettings.completePending();
     if (pendingPolicyCompletion) await pendingPolicyCompletion;
     const triggeringFailure = reviewTurn.triggeringFailure();
@@ -1289,7 +1296,15 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     // confirmed auditor timeout is recorded as a refusal that started nothing, so
     // it spends no repeated-use allowance while every other refusal stays as it
     // was (#557).
-    const protectionDecision = await toolProtection.admitToolCall(args);
+    const protectionDecision = await toolProtection.admitToolCall(args,
+      config.toolProtection?.allowOverrides === true ? async proposal => {
+        const ctx = extractContext(args);
+        const settings = config.toolProtection;
+        if (!sessionActive || callEpoch !== sessionEpoch || !contextIsInteractiveTui(ctx)
+          || !settings?.allowOverrides) return false;
+        const approved = await overrides.request(ctx, proposal, settings.overrideTimeoutMs, extractSignal(args));
+        return approved && sessionActive && callEpoch === sessionEpoch;
+      } : undefined);
     if (protectionDecision) {
       if (passResponse && window && callSequence !== undefined) markBlockedPrimaryOperation(window.evidence, callSequence);
       nativeToolPreflight.markPolicyBlocked(

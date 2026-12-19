@@ -157,6 +157,8 @@ test("Tools offers Tool protection and a config without the block opens on the e
           "Context budget 128000 characters",
           "Save auditor sessions Off — audits are not saved",
           "Debug audit output Off — only what a call already reports is shown",
+          "Allow-once prompts Off — blocked calls stay blocked",
+          "Allow-once timeout 30s (entered in seconds)",
           "Back",
         ]);
         return back(title, options);
@@ -257,6 +259,8 @@ test("enabling a level and choosing an external auditor persists the canonical b
       // So is the #549 debug switch: the staged effective value is written with
       // the rest of the owned fields rather than left ambiguous.
       debug: false,
+      allowOverrides: false,
+      overrideTimeoutMs: 30_000,
     });
     assert.equal(saved.customFutureKey, "keep");
     assert.deepEqual(config.toolProtection?.auditor, { source: "external", id: "generic-auditor" });
@@ -739,7 +743,7 @@ test("a worker rename follows the auditor id while a delete keeps the unresolved
     toolProtection: { level: "workspace", auditor: { source: "external", id: "aud" } },
   });
   const renamed = changeExternalAgent(opening, "aud", "aud2", opening.externalAgents!.aud);
-  assert.deepEqual(renamed.config.toolProtection, { level: "workspace", auditor: { source: "external", id: "aud2" }, scope: "all", toolNames: [], timeoutMs: 10_000, maxContextChars: 128_000, retainAuditorSessions: false, debug: false });
+  assert.deepEqual(renamed.config.toolProtection, { level: "workspace", auditor: { source: "external", id: "aud2" }, scope: "all", toolNames: [], timeoutMs: 10_000, maxContextChars: 128_000, retainAuditorSessions: false, debug: false, allowOverrides: false, overrideTimeoutMs: 30_000 });
   assert.deepEqual(renamed.warnings, []);
   assert.ok(renamed.notices.some((notice) => notice.includes("Tool protection auditor reference updated to aud2")), JSON.stringify(renamed.notices));
 
@@ -1315,4 +1319,60 @@ test("debug is an owned field of the stored block for change detection", () => {
   assert.equal(recoverConfig({ toolProtection: legacy }).config.toolProtection?.debug, false);
   assert.equal(toolProtectionStagedWriteNeeded(legacy, { ...defaults, level: "dangerous", auditor: { source: "external", id: "auditor-1" } }), false,
     "an unchanged legacy block is not rewritten just to add the field");
+});
+
+// ---------------------------------------------------------------------------
+// Opt-in operator override (#1129)
+// ---------------------------------------------------------------------------
+
+test("Allow-once prompts and their timeout stage in the submenu and persist with the block", async () => {
+  const { dir, configPath, config } = await tempConfig(debugBody(false));
+  try {
+    const registered = commandHarness();
+    registerReviewSettings({ pi: registered.pi, config, configPath });
+    const { context, notices, editors } = scripted([
+      ...intoProtection,
+      (title, options) => {
+        assert.ok(flat(options).includes("Allow-once prompts Off — blocked calls stay blocked"), flat(options).join(" | "));
+        assert.ok(flat(options).includes("Allow-once timeout 30s (entered in seconds)"), flat(options).join(" | "));
+        return pick("Allow-once prompts")(title, options);
+      },
+      pick("Allow-once timeout"),
+      pick("Allow-once timeout"),
+      (title, options) => {
+        assert.ok(flat(options).includes("Allow-once prompts On — you can allow a blocked top-level call once"), flat(options).join(" | "));
+        assert.ok(flat(options).includes("Allow-once timeout 45s (entered in seconds)"), flat(options).join(" | "));
+        return back(title, options);
+      },
+      back,
+      save,
+    ], { editors: [() => "0", () => "45"] });
+    await registered.handler("", context);
+
+    assert.deepEqual(editors.map((editor) => editor.prefill), ["30", "30"], "a rejected value stages nothing");
+    assert.equal(notices.filter((notice) => notice.type === "error").length, 1, JSON.stringify(notices));
+    const disclosure = notices.find((notice) => notice.message.includes("Allow-once prompts staged as On"));
+    assert.ok(disclosure?.message.includes("Delegated workers are unchanged"), JSON.stringify(notices));
+
+    const saved = JSON.parse(await readFile(configPath, "utf8")) as { toolProtection: Record<string, unknown> };
+    assert.deepEqual(saved.toolProtection, {
+      ...debugBody(false).toolProtection as Record<string, unknown>,
+      allowOverrides: true,
+      overrideTimeoutMs: 45_000,
+    });
+    assert.equal(config.toolProtection?.allowOverrides, true);
+    assert.equal(config.toolProtection?.overrideTimeoutMs, 45_000);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the override fields are owned fields of the stored block for change detection", () => {
+  const defaults = stagedToolProtectionSettings(normalizeConfig({}));
+  for (const change of [{ allowOverrides: true }, { overrideTimeoutMs: 45_000 }]) {
+    assert.equal(toolProtectionStagedWriteNeeded(undefined, { ...defaults, ...change }), true, JSON.stringify(change));
+    assert.equal(toolProtectionStagedWriteNeeded({ level: "off" }, { ...defaults, ...change }), true, JSON.stringify(change));
+    assert.equal(toolProtectionStagedWriteNeeded({ level: "off", ...change }, { ...defaults, ...change }), false, JSON.stringify(change));
+  }
+  assert.equal(toolProtectionStagedWriteNeeded({ level: "off" }, defaults), false, "a block that predates the fields is not rewritten");
 });

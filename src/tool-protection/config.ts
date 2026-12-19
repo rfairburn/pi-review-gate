@@ -89,6 +89,14 @@ export const TOOL_PROTECTION_TIMEOUT_MIN_MS = 1_000;
 export const TOOL_PROTECTION_TIMEOUT_MAX_MS = 120_000;
 
 /**
+ * Operator-override deadline bounds: any positive whole millisecond count the
+ * runtime can schedule. The maximum is Node's signed 32-bit timer limit; a
+ * larger delay would fire immediately instead of waiting.
+ */
+export const TOOL_PROTECTION_OVERRIDE_TIMEOUT_MIN_MS = 1;
+export const TOOL_PROTECTION_OVERRIDE_TIMEOUT_MAX_MS = 2_147_483_647;
+
+/**
  * Adjustable assembled-context bounds. The lower bound is the smallest budget
  * the configuration and the settings budget control accept; it is the one
  * canonical minimum, and no other module restates it.
@@ -111,6 +119,8 @@ export const DEFAULT_TOOL_PROTECTION_CONFIG: ToolProtectionConfig = {
   maxContextChars: 128_000,
   retainAuditorSessions: false,
   debug: false,
+  allowOverrides: false,
+  overrideTimeoutMs: 30_000,
 };
 
 export interface ToolProtectionConfig {
@@ -174,6 +184,20 @@ export interface ToolProtectionConfig {
    * regression in it.
    */
   debug: boolean;
+  /**
+   * Optional, default-off operator override (issue #1129): when `true`, a
+   * tool-protection denial of a top-level Pi orchestrator call is offered to the
+   * operator, who may allow that one pending call. Only JSON booleans are
+   * accepted. It never applies to delegated workers: the launch pin does not
+   * carry it, so a worker always reads the default. Every other permission,
+   * guard, and review gate stays in force.
+   */
+  allowOverrides: boolean;
+  /**
+   * How long, in milliseconds from the moment a call is denied, the operator has
+   * to allow it before it stays blocked. Unused while `allowOverrides` is off.
+   */
+  overrideTimeoutMs: number;
 }
 
 /**
@@ -206,6 +230,10 @@ export interface EffectiveToolProtectionSettings {
   retainAuditorSessions: boolean;
   /** See {@link ToolProtectionConfig.debug}. */
   debug: boolean;
+  /** See {@link ToolProtectionConfig.allowOverrides}. */
+  allowOverrides: boolean;
+  /** See {@link ToolProtectionConfig.overrideTimeoutMs}. */
+  overrideTimeoutMs: number;
 }
 
 /**
@@ -261,6 +289,14 @@ export function normalizeToolProtectionConfig(value: unknown): ToolProtectionCon
     ),
     retainAuditorSessions: normalizeProtectionRetention(value.retainAuditorSessions),
     debug: normalizeProtectionDebug(value.debug),
+    allowOverrides: normalizeProtectionOverrides(value.allowOverrides),
+    overrideTimeoutMs: boundedIntegerOrDefault(
+      value.overrideTimeoutMs,
+      DEFAULT_TOOL_PROTECTION_CONFIG.overrideTimeoutMs,
+      TOOL_PROTECTION_OVERRIDE_TIMEOUT_MIN_MS,
+      TOOL_PROTECTION_OVERRIDE_TIMEOUT_MAX_MS,
+      "toolProtection.overrideTimeoutMs",
+    ),
   };
 }
 
@@ -284,6 +320,8 @@ export function effectiveToolProtectionSettings(
       maxContextChars: DEFAULT_TOOL_PROTECTION_CONFIG.maxContextChars,
       retainAuditorSessions: DEFAULT_TOOL_PROTECTION_CONFIG.retainAuditorSessions,
       debug: DEFAULT_TOOL_PROTECTION_CONFIG.debug,
+      allowOverrides: DEFAULT_TOOL_PROTECTION_CONFIG.allowOverrides,
+      overrideTimeoutMs: DEFAULT_TOOL_PROTECTION_CONFIG.overrideTimeoutMs,
     };
   }
   return {
@@ -298,6 +336,9 @@ export function effectiveToolProtectionSettings(
     // A stored block built before this field existed (or any hand-assembled
     // object that omits it) is Off, never `undefined` treated as truthy.
     debug: stored.debug === true,
+    // The same holds for the override fields.
+    allowOverrides: stored.allowOverrides === true,
+    overrideTimeoutMs: stored.overrideTimeoutMs ?? DEFAULT_TOOL_PROTECTION_CONFIG.overrideTimeoutMs,
   };
 }
 
@@ -422,6 +463,16 @@ function normalizeProtectionDebug(value: unknown): boolean {
   if (value === undefined) return DEFAULT_TOOL_PROTECTION_CONFIG.debug;
   if (typeof value === "boolean") return value;
   throw new Error("toolProtection.debug must be true or false");
+}
+
+/**
+ * Operator-override opt-in. Absent means Off. A present value must be a real
+ * JSON boolean: a half-written value must never loosen a protection control.
+ */
+function normalizeProtectionOverrides(value: unknown): boolean {
+  if (value === undefined) return DEFAULT_TOOL_PROTECTION_CONFIG.allowOverrides;
+  if (typeof value === "boolean") return value;
+  throw new Error("toolProtection.allowOverrides must be true or false");
 }
 
 function boundedIntegerOrDefault(value: unknown, fallback: number, minimum: number, maximum: number, field: string): number {

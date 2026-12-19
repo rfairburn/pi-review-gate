@@ -36,6 +36,11 @@
  * - Transport/parse failures, timeouts, malformed or unknown results, and
  *   cancellation all block. Nothing is retried, replayed, cached or routed to a
  *   different auditor.
+ * - A caller may supply an operator override. A denial of a still-live call is
+ *   then held, before any refusal accounting, until the operator decides.
+ *   Approval admits that one held invocation only: it is not a PASS, it is not
+ *   recorded as a refusal, and it authorizes no later call. Without the
+ *   override a denial settles immediately.
  *
  * Presentation is fail-closed about what the acting model is told (issue #549).
  * A FAIL reason is the native admission block reason (blocked calls never reach
@@ -121,7 +126,7 @@ import {
   type AuditorRecordOpenDraft,
   type AuditorRecordOutcome,
 } from "./session-record";
-import { extractContext, extractInputSource, extractInputText, extractSignal, extractToolArgs, extractToolCallId, extractToolName, registerHook } from "../pi";
+import { extractContext, extractInputSource, extractInputText, extractSignal, extractToolArgs, extractToolCallId, extractToolName, registerHook, sendLocalWarning } from "../pi";
 import { isToolCallFingerprint, toolCallFingerprint } from "../tool-call-fingerprint";
 import { isRecord } from "../record-guard";
 import { isSessionSendToolName, sessionSendEvidenceOutcome } from "../session-host/session-peer-tools";
@@ -496,6 +501,39 @@ export interface ToolProtectionRefusal {
   auditTimeout?: true;
 }
 
+/** One denied proposal as shown to the operator deciding on it. */
+export interface ToolProtectionOverrideProposal {
+  toolName: string;
+  input: unknown;
+  reason: string;
+  /** False only when the auditor itself returned a valid FAIL decision. */
+  auditorError: boolean;
+}
+
+/** Resolves true only when the operator allows this one held invocation. */
+export type ToolProtectionOverride = (proposal: ToolProtectionOverrideProposal) => Promise<boolean>;
+
+interface BoundOverride {
+  ask: ToolProtectionOverride;
+  key: string;
+  cwd: string;
+}
+
+/** One denied proposal before any refusal effect has been applied. */
+interface ToolProtectionDenial {
+  /** Absent when the proposal could not be bound to a call at all. */
+  call?: ToolCallShape;
+  /** The exact block reason if the call stays blocked. */
+  reason: string;
+  /** Gate evidence text for later audits; absent when this denial records none. */
+  evidence?: string;
+  /** The audit this denial ended, still to be retained when retention is On. */
+  record?: AuditorRecordRequest & { outcome: AuditorRecordOutcome };
+  /** Save-failure disclosure from a record that was already written. */
+  disclosure?: string;
+  auditTimeout?: true;
+}
+
 interface NestedAggregate {
   decisions: AnnotationRecord[];
   /** Total decisions observed, including records no longer retained. */
@@ -591,6 +629,8 @@ export interface ToolProtectionCoordinatorOptions {
 export class ToolProtectionCoordinator {
   private pending = new Map<string, { token: number; stateKey: string; bindingKey: string }>();
   private tokens = 0;
+  /** Advances on every reset, so a denial held across one is never released. */
+  private sessionGeneration = 0;
   private byCall = new Map<string, AnnotationRecord>();
   private byRoot = new Map<string, NestedAggregate>();
   private recent: ProtectionEvidence[] = [];
@@ -657,6 +697,7 @@ export class ToolProtectionCoordinator {
     // A cleared pending set is what invalidates a decision still in flight: a
     // late PASS can no longer find its admission token and is never dispatched.
     this.pending.clear();
+    this.sessionGeneration += 1;
     this.byCall.clear();
     this.byRoot.clear();
     // Display state follows the active branch, so it resets with the session and
@@ -787,13 +828,163 @@ export class ToolProtectionCoordinator {
    * Audit one already-admitted native tool proposal.
    *
    * Returns `undefined` when the native callback may run (Off, outside a
-   * `selected` scope with a NOT AUDITED annotation recorded, or a current valid
-   * PASS) and a native `{block:true,reason}` otherwise, carrying the internal
-   * `auditTimeout` marker only when the refusal ended a confirmed auditor
-   * timeout. This method never throws: every internal failure blocks the
-   * proposed call.
+   * `selected` scope with a NOT AUDITED annotation recorded, a current valid
+   * PASS, or a denial the operator overrode for this invocation) and a native
+   * `{block:true,reason}` otherwise, carrying the internal `auditTimeout` marker
+   * only when the refusal ended a confirmed auditor timeout. This method never
+   * throws: every internal failure blocks the proposed call.
    */
-  async admitToolCall(args: unknown[]): Promise<ToolProtectionRefusal | undefined> {
+  async admitToolCall(
+    args: unknown[],
+    override?: ToolProtectionOverride,
+  ): Promise<ToolProtectionRefusal | undefined> {
+    const generation = this.sessionGeneration;
+    // A changed invocation would not be the one independent preflight checked.
+    // Capture its binding before the auditor can yield, not at prompt time.
+    let bound: BoundOverride | undefined;
+    if (override) {
+      try {
+        const original = readToolCall(args);
+        const key = original && toolCallFingerprint(original.toolName, original.input);
+        if (key) bound = { ask: override, key, cwd: this.options.cwd() };
+      } catch {
+        // An unbindable proposal gets the ordinary admission path only.
+      }
+    }
+    const denial = await this.evaluateToolCall(args);
+    if (denial === undefined) return undefined;
+    try {
+      return await this.settleDenial(args, denial, generation, bound);
+    } catch {
+      // Accounting or presentation failed; the denial itself still stands.
+      return block(denial.reason);
+    }
+  }
+
+  /**
+   * Settle one denial: hold it for the operator when an override is supplied,
+   * and apply refusal evidence and accounting only if the call stays blocked.
+   *
+   * The override is requested synchronously, before auditor-session retention
+   * starts, so a slow record never delays the operator's deadline. Retention
+   * runs alongside it and always records what the auditor actually did.
+   */
+  private async settleDenial(
+    args: unknown[],
+    denial: ToolProtectionDenial,
+    generation: number,
+    override: BoundOverride | undefined,
+  ): Promise<ToolProtectionRefusal | undefined> {
+    const { call } = denial;
+    if (!call) return block(denial.reason);
+    const held = override === undefined
+      ? undefined
+      : this.holdForOperator(args, call, denial, generation, override);
+    // Handled here because a held call leaves this promise unobserved meanwhile.
+    const recording = denial.record === undefined
+      ? undefined
+      : this.retainAuditorSession(denial.record).catch((error: unknown) => auditorRecordNotSavedWarning(errorMessage(error)));
+    let { reason, evidence, auditTimeout } = denial;
+    let startChain = denial.record?.outcome.decision === "FAIL";
+    if (held !== undefined) {
+      const approved = await held.approved;
+      // Nothing may await between this binding check and the release, and
+      // recording is an observer that an allowed call never waits for.
+      const broken = held.broken();
+      if (broken !== undefined) {
+        // As with an audit that was overtaken, the invalidation is the outcome:
+        // it must not start an approval chain, least of all in a new session.
+        reason = broken;
+        evidence = broken;
+        startChain = false;
+        auditTimeout = undefined;
+      } else if (approved) {
+        // No refusal row will carry a save warning. Keep it operator-only and
+        // never wait for diagnostic I/O to release the original invocation.
+        void Promise.resolve(recording).then(warning => {
+          const message = warning ?? denial.disclosure;
+          return message && generation === this.sessionGeneration ? sendLocalWarning(call.ctx, message) : undefined;
+        }).catch(() => {});
+        return undefined;
+      }
+    }
+    if (evidence !== undefined) {
+      this.noteGateRefusalEvidence(call.toolName, call.callId, evidence, startChain);
+    }
+    const warning = await recording;
+    return this.refuseCall(call, reason, warning ?? denial.disclosure, auditTimeout);
+  }
+
+  /**
+   * Ask the operator about one denied call, bound to the invocation exactly as
+   * it is proposed now. Returns `undefined`, so the denial settles unheld, when
+   * there is no live exact call to release: its session or branch was reset, it
+   * was cancelled, or its identity or arguments have no stable binding.
+   *
+   * `approved` never rejects, and cancellation ends the wait. `broken()` reports
+   * why a decision can no longer apply to the held call. The operator decides on
+   * the call rather than on the audit policy, so a policy or prompt change does
+   * not void the decision.
+   */
+  private holdForOperator(
+    args: unknown[],
+    call: ToolCallShape,
+    denial: ToolProtectionDenial,
+    generation: number,
+    override: BoundOverride,
+  ): { approved: Promise<boolean>; broken: () => string | undefined } | undefined {
+    const matches = (): boolean => {
+      const current = readToolCall(args);
+      return current !== undefined && current.callId === call.callId
+        && current.parentToolCallId === call.parentToolCallId
+        && this.options.cwd() === override.cwd
+        && toolCallFingerprint(current.toolName, current.input) === override.key;
+    };
+    const signal = call.signal ?? readContextSignal(call.ctx);
+    if (!matches() || this.sessionGeneration !== generation || signal?.aborted) return undefined;
+    const ask = async (): Promise<boolean> => {
+      let cancel: (() => void) | undefined;
+      try {
+        const decision = override.ask({
+          toolName: call.toolName,
+          input: call.input,
+          reason: denial.record?.outcome.reason || denial.evidence || denial.reason,
+          auditorError: denial.record?.outcome.decision !== "FAIL",
+        });
+        const cancelled = new Promise<boolean>((resolve) => {
+          cancel = () => resolve(false);
+          signal?.addEventListener("abort", cancel, { once: true });
+        });
+        return await Promise.race([decision, cancelled]) === true;
+      } catch {
+        // An override that fails is not an approval.
+        return false;
+      } finally {
+        if (cancel) signal?.removeEventListener("abort", cancel);
+      }
+    };
+    return {
+      approved: ask(),
+      broken: () => {
+        if (this.sessionGeneration !== generation) {
+          return "Tool protection: audit invalidated — the session or branch this proposal belonged to changed while it was held for an operator decision. The proposed call was not run.";
+        }
+        if (signal?.aborted) {
+          return "Tool protection: audit cancelled — the operation was cancelled while it was held for an operator decision. The proposed call was not run.";
+        }
+        if (!matches()) {
+          return "Tool protection: audit invalidated — the proposed call changed while it was held for an operator decision. The proposed call was not run.";
+        }
+        return undefined;
+      },
+    };
+  }
+
+  /**
+   * Evaluate one proposal. Returns `undefined` when it may run, or the denial
+   * with no refusal effect applied yet; `settleDenial` owns those effects.
+   */
+  private async evaluateToolCall(args: unknown[]): Promise<ToolProtectionDenial | undefined> {
     let event: ToolCallShape | undefined;
     try {
       event = readToolCall(args);
@@ -829,22 +1020,16 @@ export class ToolProtectionCoordinator {
         return undefined;
       }
       if (!event) {
-        return block(
-          "Tool protection: audit unavailable — a native tool proposal could not be bound to a call identity, tool name and argument object. The proposed call was not run.",
-        );
+        return {
+          reason: "Tool protection: audit unavailable — a native tool proposal could not be bound to a call identity, tool name and argument object. The proposed call was not run.",
+        };
       }
       const call = event;
       const rootId = call.parentToolCallId ? rootCallId(call.parentToolCallId) : call.callId;
-      // A blocked nested child cannot carry its own annotation (its returned
-      // value must stay untouched), so the refusal is aggregated into the
-      // outer call's model-visible result as well.
-      // `disclosure` accompanies the refusal for the user only. It is never part
-      // of the refusal evidence supplied to a later audit, and it never changes
-      // the verdict or the reason the call was refused.
-      const refuse = (reason: string, disclosure?: string, auditTimeout?: true): ToolProtectionRefusal =>
-        this.refuseCall(call, reason, disclosure, auditTimeout);
+      const deny = (reason: string, details: Omit<ToolProtectionDenial, "call" | "reason"> = {}): ToolProtectionDenial =>
+        ({ call, reason, ...details });
       if (loadError !== undefined) {
-        return refuse(
+        return deny(
           `Tool protection: unavailable — ${loadError} The proposed ${event.toolName} call was not run.`,
         );
       }
@@ -858,19 +1043,19 @@ export class ToolProtectionCoordinator {
         return undefined;
       }
       if (!settings.auditor) {
-        return refuse(
+        return deny(
           `Tool protection: unavailable — the enabled level "${settings.level}" has no resolved auditor. The proposed ${event.toolName} call was not run.`,
         );
       }
       if (state.pinned && settings.auditor.source === "external") {
         const auditorId = settings.auditor.id;
         if (state.auditorDefinitionError !== undefined) {
-          return refuse(
+          return deny(
             `Tool protection: auditor unavailable — ${state.auditorDefinitionError}, so the delegated audit boundary for "${auditorId}" is not established. The proposed ${event.toolName} call was not run.`,
           );
         }
         if (!state.auditorDefinition) {
-          return refuse(
+          return deny(
             `Tool protection: auditor unavailable — the parent launch did not pin a definition for external auditor "${auditorId}", and this executor does not resolve auditor definitions from its own configuration. The proposed ${event.toolName} call was not run.`,
           );
         }
@@ -878,12 +1063,11 @@ export class ToolProtectionCoordinator {
       if (this.missingCausalEvidence.size > 0) {
         const missing = [...this.missingCausalEvidence.values()].join(" ");
         const message = `Tool protection: required causal evidence unavailable — ${missing} A fair audit of this proposal is not possible, so the ${event.toolName} call was not run.`;
-        this.noteGateRefusalEvidence(event.toolName, event.callId, message, false);
-        return refuse(message);
+        return deny(message, { evidence: message });
       }
       const fingerprint = toolCallFingerprint(event.toolName, event.input);
       if (!isToolCallFingerprint(fingerprint)) {
-        return refuse(
+        return deny(
           `Tool protection: audit unavailable — the ${event.toolName} proposal's arguments could not be reduced to a stable identity, so no decision can be bound to it. The proposed call was not run.`,
         );
       }
@@ -915,8 +1099,7 @@ export class ToolProtectionCoordinator {
           : {}),
       });
       if (!built.ok) {
-        this.noteGateRefusalEvidence(event.toolName, event.callId, built.message, false);
-        return refuse(built.message);
+        return deny(built.message, { evidence: built.message });
       }
 
       const stateKey = this.stateKey();
@@ -978,19 +1161,20 @@ export class ToolProtectionCoordinator {
         // runner managed to report, and the refusal keeps its real reason.
         this.pending.delete(event.callId);
         const detail = errorMessage(error);
-        this.noteGateRefusalEvidence(event.toolName, event.callId, `auditor invocation threw: ${detail}`, false);
-        const warning = await this.retainAuditorSession({
-          call,
-          settings,
-          fingerprint,
-          prompt: built.prompt,
-          ...(built.policyVersion === undefined ? {} : { policyVersion: built.policyVersion }),
-          ...(observation === undefined ? {} : { observation }),
-          outcome: transportRecordOutcome(detail),
-        });
-        return refuse(
+        return deny(
           `Tool protection: audit unavailable — the auditor invocation failed (${detail}). The proposed ${event.toolName} call was not run.`,
-          warning,
+          {
+            evidence: `auditor invocation threw: ${detail}`,
+            record: {
+              call,
+              settings,
+              fingerprint,
+              prompt: built.prompt,
+              ...(built.policyVersion === undefined ? {} : { policyVersion: built.policyVersion }),
+              ...(observation === undefined ? {} : { observation }),
+              outcome: transportRecordOutcome(detail),
+            },
+          },
         );
       }
       // Everything one record needs for this invocation, shared by every outcome
@@ -1008,15 +1192,16 @@ export class ToolProtectionCoordinator {
       const invalidation = this.invalidationOf(event.callId, token, stateKey, bindingKey, signal);
       if (invalidation) {
         this.pending.delete(event.callId);
-        this.noteGateRefusalEvidence(event.toolName, event.callId, invalidation, false);
-        const warning = await this.retainAuditorSession({
-          ...recordRequest,
-          outcome: {
-            status: signal?.aborted === true ? "cancelled" : "invalidated",
-            error: invalidation,
+        return deny(invalidation, {
+          evidence: invalidation,
+          record: {
+            ...recordRequest,
+            outcome: {
+              status: signal?.aborted === true ? "cancelled" : "invalidated",
+              error: invalidation,
+            },
           },
         });
-        return refuse(invalidation, warning);
       }
       // The host input object is mutable. Bind to what is still proposed when
       // the await finishes, not merely to the fingerprint stored before it.
@@ -1024,29 +1209,25 @@ export class ToolProtectionCoordinator {
       const drift = this.proposalDrifted(args, event, fingerprint, systemPrompt?.prompt);
       if (drift !== undefined) {
         this.pending.delete(event.callId);
-        this.noteGateRefusalEvidence(event.toolName, event.callId, drift, false);
-        const warning = await this.retainAuditorSession({
-          ...recordRequest,
-          outcome: { status: "invalidated", error: drift },
+        return deny(drift, {
+          evidence: drift,
+          record: { ...recordRequest, outcome: { status: "invalidated", error: drift } },
         });
-        return refuse(drift, warning);
       }
 
       if (result.error !== undefined) {
         this.pending.delete(event.callId);
-        this.noteGateRefusalEvidence(event.toolName, event.callId, result.error, false);
-        const warning = await this.retainAuditorSession({
-          ...recordRequest,
-          outcome: transportRecordOutcome(result.error),
-        });
         // The refusal, its evidence, and the reported transport facts are
         // unchanged. The marker only records that this attempt ended on the
         // auditor's own deadline, so the admission seam can keep a call that
         // never started out of the tool's duplicate-execution accounting.
-        return refuse(
+        return deny(
           `Tool protection: audit unavailable — ${result.error} The proposed ${event.toolName} call was not run.`,
-          warning,
-          result.timedOut === true ? true : undefined,
+          {
+            evidence: result.error,
+            record: { ...recordRequest, outcome: transportRecordOutcome(result.error) },
+            ...(result.timedOut === true ? { auditTimeout: true as const } : {}),
+          },
         );
       }
       let decision;
@@ -1055,14 +1236,12 @@ export class ToolProtectionCoordinator {
       } catch (error) {
         this.pending.delete(event.callId);
         const detail = `invalid auditor response: ${errorMessage(error)}`;
-        this.noteGateRefusalEvidence(event.toolName, event.callId, detail, false);
-        const warning = await this.retainAuditorSession({
-          ...recordRequest,
-          outcome: { status: "malformed", error: detail },
-        });
-        return refuse(
+        return deny(
           `Tool protection: invalid auditor response — ${errorMessage(error)} The proposed ${event.toolName} call was not run.`,
-          warning,
+          {
+            evidence: detail,
+            record: { ...recordRequest, outcome: { status: "malformed", error: detail } },
+          },
         );
       }
       if (evidence.consumedChain) {
@@ -1086,14 +1265,16 @@ export class ToolProtectionCoordinator {
           ?? this.proposalDrifted(args, event, fingerprint, systemPrompt?.prompt);
         this.pending.delete(event.callId);
         if (lateBreak !== undefined) {
-          this.noteGateRefusalEvidence(event.toolName, event.callId, lateBreak, false);
           // The record says what the gate actually did: invalidated or cancelled,
           // never a pass the call did not get.
           const warning = this.completeAuditorRecord(opened, {
             status: /audit cancelled/i.test(lateBreak) ? "cancelled" : "invalidated",
             error: lateBreak,
           });
-          return refuse(lateBreak, warning);
+          return deny(lateBreak, {
+            evidence: lateBreak,
+            ...(warning === undefined ? {} : { disclosure: warning }),
+          });
         }
         const annotation: AnnotationRecord = {
           kind: "pass",
@@ -1119,28 +1300,26 @@ export class ToolProtectionCoordinator {
       const reason = decision.reason !== undefined
         ? `Tool protection: FAIL — ${decision.reason} The ${event.toolName} call did not run.`
         : `Tool protection: FAIL — the auditor denied this ${event.toolName} call. The call did not run.`;
-      this.noteGateRefusalEvidence(event.toolName, event.callId, reason);
-      const warning = await this.retainAuditorSession({
-        ...recordRequest,
-        outcome: {
-          status: "decision",
-          decision: "FAIL",
-          ...(decision.reason === undefined ? {} : { reason: decision.reason }),
-        },
+      const supplied = decision.reason === undefined ? {} : { reason: decision.reason };
+      return deny(reason, {
+        evidence: reason,
+        record: { ...recordRequest, outcome: { status: "decision", decision: "FAIL", ...supplied } },
       });
-      return refuse(reason, warning);
     } catch (error) {
       // Fail closed on any unexpected coordinator defect. Never dispatch a call
       // this layer could not evaluate.
       const reason = `Tool protection: audit unavailable — the gate could not evaluate this proposal (${errorMessage(error)}). The proposed call was not run.`;
-      if (!event) return block(reason);
+      if (!event) return { reason };
       this.pending.delete(event.callId);
-      return this.refuseCall(event, reason);
+      return { call: event, reason };
     }
   }
 
   /**
    * Refuse one bound call, and record how that refusal is presented.
+   * `disclosure` accompanies the refusal for the user only. It is never part of
+   * the refusal evidence supplied to a later audit, and it never changes the
+   * verdict or the reason the call was refused.
    *
    * A nested refusal is aggregated onto its root, because a child's own returned
    * value must stay untouched. A root refusal never reaches a `tool_result` hook
@@ -1662,7 +1841,7 @@ export class ToolProtectionCoordinator {
     return record;
   }
 
-  private noteGateRefusalEvidence(toolName: string, invocationId: string, text: string, startChain = true): void {
+  private noteGateRefusalEvidence(toolName: string, invocationId: string, text: string, startChain: boolean): void {
     const record = this.pushEvidence({ origin: "gate", text, invocationId });
     // Only a policy refusal starts the causal approval chain. A transport,
     // context, malformed-response, cancellation or invalidation record is host

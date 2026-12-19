@@ -19,6 +19,9 @@ told.
 
 ## Key capabilities
 
+- **[Tool protection](docs/tool-protection.md)** — audit proposed Pi tool calls
+  before execution. An optional timed prompt lets the top-level operator allow
+  one blocked call without retrying it or disabling protection.
 - **Post-turn review gate** — automatic review of the primary orchestrator with
   a classified transmission, bounded correction cycles, deferred-at-cap
   semantics, and command-driven reruns, pauses, cancellations, and ad hoc

@@ -674,6 +674,15 @@ jobs:
           npm ci --no-audit --no-fund
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
+      - name: Tool protection override queue and nested Pi calls (Windows)
+        timeout-minutes: 3
+        env:
+          PI_REVIEW_GATE_INSTALLED_AGENT: ${{ runner.temp }}\pi-ui-runtime\node_modules\@earendil-works\pi-coding-agent
+          PI_REVIEW_GATE_REQUIRE_PI_HOST: "1"
+        run: |
+          node --test dist-test/tests/tool-protection-override.test.js dist-test/tests/tool-protection-override-admission.test.js dist-test/tests/tool-protection-override-pi-host.test.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test --test-name-pattern="^#1129:" dist-test/tests/entrypoint-native-tools.test.js
       - name: Installed Pi command RPC and registration smoke (native Windows)
         # Resolve `pi` through src/pi-invocation, run npm's actual installed
         # Windows command shim, and prove RPC + candidate registration without
@@ -3506,6 +3515,13 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: npm run build:test
+      - name: Tool protection override queue and nested Pi calls (macOS)
+        timeout-minutes: 3
+        env:
+          PI_REVIEW_GATE_REQUIRE_PI_HOST: "1"
+        run: |
+          node --test dist-test/tests/tool-protection-override.test.js dist-test/tests/tool-protection-override-admission.test.js dist-test/tests/tool-protection-override-pi-host.test.js
+          node --test --test-name-pattern="^#1129:" dist-test/tests/entrypoint-native-tools.test.js
       - name: Written New Session clone form on local and remote hosts
         timeout-minutes: 3
         run: node --test --test-name-pattern="^(New Session submits only a written local clone, including its branch|New Session sends the exact remote clone once, or nothing if support was lost)$" dist-test/tests/session-host-main.test.js

@@ -760,6 +760,8 @@ const TOOL_PROTECTION_FIELDS = [
   "maxContextChars",
   "retainAuditorSessions",
   "debug",
+  "allowOverrides",
+  "overrideTimeoutMs",
 ] as const;
 const WEB_FIELDS = [
   "enabled",

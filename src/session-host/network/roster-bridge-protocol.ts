@@ -348,9 +348,11 @@ export const ROSTER_BRIDGE_CLONE_WORKSPACE_CAPABILITY = "roster-clone-workspace-
  * 1 never carried them. A peer that only advertises the v1 identifier is not
  * known here and is therefore never acknowledged: the mixed-version pair
  * simply has no Review-settings lane instead of advertising one that fails to
- * decode (issue #736).
+ * decode (issue #736). Generation 3 likewise carries the version-3 payloads,
+ * whose closed `toolProtection` schema adds the operator-override fields
+ * (issue #1129).
  */
-export const ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY = "roster-review-settings-v2";
+export const ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY = "roster-review-settings-v3";
 /**
  * The creation lanes {@link ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY} may ride
  * beside. Acknowledged, the capability applies to EVERY one of these that is also

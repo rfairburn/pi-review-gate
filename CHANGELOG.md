@@ -15,6 +15,45 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.399]
+
+- Report every completed SessionSend handoff in one plain sentence, without
+  a delivery warning or resend advice.
+
+  A shared rule now maps each destination's outcome to a result. An accepted
+  handoff reports "The peer's host accepted the message for delivery." A
+  Codex message that Codex confirmed on its queue now reports `accepted`.
+  Before, it reported `unknown` when Codex started it before the host could
+  confirm the start. That happens on an idle thread.
+
+  - An uncertain Codex queue add or delete, an uncertain steer, and other
+    indeterminate attempts still report `unknown`.
+  - Claude inbox results, refusals and unavailable destinations are
+    unchanged. So are transport, attempts, retries, permissions, privacy,
+    recipient presentation and subtask callbacks.
+
+- Block only consecutive identical tool calls as duplicates, so a script or
+  batch can repeat a check after doing something else.
+
+  Reading a file, backing it up, and reading it again now runs the last read
+  instead of returning a duplicate error. The same applies to checking Git or
+  service status around an operation, or rerunning tests after a fix.
+
+  - The rule is the same for separate tool calls, calls batched in one message,
+    and calls inside a `codemode` script.
+  - An identical call right after the first is still blocked, with the existing
+    single retry after a failure. An identical `ShellStart` or `SubtasksStart`
+    is still blocked while the earlier one is active.
+
+- Bound review checkpoint acquisition to five seconds by default so a slow
+  workspace does not hold up prompts indefinitely. Set `reviewCaptureTimeoutMs`
+  to adjust the budget. Timeouts warn and follow the existing snapshot-failure
+  policy without using incomplete evidence.
+
+- Show the harness name while a session starts and until its title is available
+  in the terminal sidebar and on Android. Bold blue `bg work` distinguishes an
+  idle foreground with active tasks or shells from `running` and `idle`.
+
 ## [0.1.0-dev.398]
 
 - Let an authorized top-level Pi session discover a peer and send a message

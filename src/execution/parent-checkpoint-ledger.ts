@@ -482,7 +482,7 @@ export class ParentCheckpointLedger {
           checkReviewCaptureSignal(signal);
           if (env.state().reviewWindow?.id !== reviewWindowId) return;
           const accumulated = snapshotOfReviewBaseline(activeExchangeBaseline(env.state()));
-          if (accumulated) return selectiveCheckpoint(accumulated, taskBaseline.snapshot, before, after, landedPaths, sourceRoot, signal);
+          return accumulated && selectiveCheckpoint(accumulated, taskBaseline.snapshot, before, after, landedPaths, sourceRoot, signal);
         });
         if (next && env.state().reviewWindow?.id === reviewWindowId) checkpointReviewWindow(env.state(), next);
       } catch (error) {

@@ -11,7 +11,6 @@ import { RAW_CHECKPOINT_DAMAGE_PREFIX, captureRawReviewCheckpointAfterGitLoss, c
 import { buildUnifiedPatch, type PatchBuildResult } from "./diff";
 import { buildEvidenceBundle, collectEvidenceChanges, recordReviewEvidenceNote, type EvidenceEvent, type EvidenceState } from "./evidence";
 import {
-  armGitCheckpoint,
   compareGitCheckpoints,
   loadGitCheckpoint,
   type GitCheckpointDescriptor,
@@ -30,7 +29,7 @@ import type { ModelAdapter, ReviewerSession } from "./adapters/types";
 import { combineTokenUsage, type TokenUsage } from "./usage";
 import { completeActiveExchange, hasUnresolvedReview, isReviewBaseline, keepsForwardOnlyRawBasis, prepareActiveExchangeCompletion, type GitCheckpointBaseline, type UnifiedReviewBaseline, type ReviewBaseline, type ReviewExchangeContext, type ReviewWindow } from "./state";
 import { aggregateReviewDisposition } from "./review-report";
-import { describeReviewCheckpointFailure } from "./review-checkpoint-failure";
+import { CAPTURE_TIMEOUT_REASON, describeReviewCheckpointFailure, reviewCaptureTimeoutDetail } from "./review-checkpoint-failure";
 import { isLostLocalGitReviewCheckpoint } from "./review-checkpoint-transition";
 import { acquireReviewWorkspaceSnapshot, primaryEvidencePolicy, evidenceMethodNotice, ephemeralCheckpointReleaseWarning, retainedToolChanges, isEligibleReviewCaptureFailure, isReviewableToolObservation, latchPrimarySnapshotFallback, primaryFallbackUserWarning, primarySessionFallbackNotice, toolReviewBaseline, hasCapturedPrimaryActivity, hasObservedOutsideCandidate, ReviewEvidenceCaptureFailure, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_WARNING, TOOLS_ONLY_LABEL, TOOL_ONLY_HISTORY_NOTICE, type ReviewEvidencePolicy, type ReviewEvidenceMethod } from "./review-evidence";
 
@@ -2652,7 +2651,7 @@ async function settleReviewEvidence(
       // that appeared since the classification.
       requireArmedWorkspaceIdentity();
       const captured = await captureRawReviewCheckpointAfterGitLoss(input.cwd, randomUUID(), lostGit.checkpoint,
-        { scope: input.checkpointScope, signal: input.signal });
+        { scope: input.checkpointScope, signal: input.signal, reviewCaptureTimeoutMs: input.config.reviewCaptureTimeoutMs });
       if (isProvenCancellation(input.signal, captured)) throw new ReviewRunCancelled();
       if (captured.status === "failed" && captured.reason === "cleanup_unconfirmed") {
         // An independent cleanup failure is not "no replacement was possible".
@@ -3044,8 +3043,12 @@ async function settleReviewEvidence(
     if (!(input.evidenceCaptureFailure instanceof ReviewEvidenceCaptureFailure)) throw new Error("review gate: invalid evidence acquisition failure handoff");
     input.signal?.throwIfAborted();
     if (policy.toolOnly) throw input.evidenceCaptureFailure;
-    const acquisition: ReviewEvidenceFailure = { operation: "evidence_acquisition", reason: boundedEvidenceReason((input.evidenceCaptureFailure as { reason?: unknown }).reason, "acquisition_failed") };
-    if (!policy.snapshotFailureFallback) return evidenceUnavailable(acquisition, undefined);
+    const acquisition: ReviewEvidenceFailure = { operation: "evidence_acquisition", reason: reviewCaptureTimeoutDetail(input.evidenceCaptureFailure)
+      ? CAPTURE_TIMEOUT_REASON
+      : boundedEvidenceReason((input.evidenceCaptureFailure as { reason?: unknown }).reason, "acquisition_failed") };
+    const acquisitionCause = acquisition.reason === CAPTURE_TIMEOUT_REASON
+      ? describeReviewCheckpointFailure("acquiring review evidence", input.evidenceCaptureFailure) : undefined;
+    if (!policy.snapshotFailureFallback) return evidenceUnavailable(acquisition, undefined, acquisitionCause);
     // An external acquisition failure never substitutes for baseline identity
     // verification. Worker candidate/construction/landing checks remain separate.
     const checkpoint = typedCheckpointBaselineOf(input.before);
@@ -3072,7 +3075,7 @@ async function settleReviewEvidence(
       if (!(verificationFailure instanceof ReviewEvidenceUnavailable) || input.signal?.aborted) throw verificationFailure;
       return evidenceUnavailable(verificationFailure.failure, undefined, verificationFailure.localCause);
     }
-    return tools(true, legacyOrTypedBasis(), undefined, undefined, false, acquisition);
+    return tools(true, legacyOrTypedBasis(), undefined, undefined, false, acquisition, { cause: acquisitionCause });
   }
   // #803: a Primary window's queued originating capture failure settles here,
   // before the ordinary session-latched Tools only branch. Explicit Tools only
@@ -3107,7 +3110,9 @@ async function settleReviewEvidence(
     // still produces is released, never published: the staged recovery basis stays
     // private to this run and is never promoted for a run that no longer exists.
     const recover = async (): Promise<Awaited<ReturnType<typeof captureReviewCheckpoint>>> =>
-      await captureReviewCheckpoint(input.cwd, randomUUID(), { scope: input.checkpointScope, signal: input.signal });
+      await captureReviewCheckpoint(input.cwd, randomUUID(), {
+        scope: input.checkpointScope, signal: input.signal, reviewCaptureTimeoutMs: input.config.reviewCaptureTimeoutMs,
+      });
     // One warning-only release path for BOTH the staged recovery and a late
     // detached one: a refused release never throws into (or behind) a run that is
     // already settled, and it never passes silently either — the bounded cleanup
@@ -3253,11 +3258,14 @@ async function settleReviewEvidence(
     // Only typed evidence-method failures route here. Reviewer, persistence,
     // invalid input, release and any failure racing this run's abort keep
     // their own diagnostic error.
+    const timedOut = error instanceof ReviewEvidenceCaptureFailure && reviewCaptureTimeoutDetail(error) !== undefined;
     const failure: ReviewEvidenceFailure | undefined = error instanceof ReviewEvidenceUnavailable ? error.failure
-      : error instanceof ReviewEvidenceCaptureFailure ? { operation: "settlement_capture", reason: "snapshot_acquisition_failed" }
+      : error instanceof ReviewEvidenceCaptureFailure
+        ? { operation: "settlement_capture", reason: timedOut ? CAPTURE_TIMEOUT_REASON : "snapshot_acquisition_failed" }
         : undefined;
     if (!failure || input.signal?.aborted) throw error;
-    return evidenceUnavailable(failure, legacyOrTypedBasis(), error instanceof ReviewEvidenceUnavailable ? error.localCause : undefined);
+    return evidenceUnavailable(failure, legacyOrTypedBasis(), error instanceof ReviewEvidenceUnavailable ? error.localCause
+      : timedOut ? describeReviewCheckpointFailure("capturing the workspace snapshot", error) : undefined);
   }
 }
 
@@ -3316,13 +3324,14 @@ function evidenceUnavailableWarning(failure: ReviewEvidenceFailure, cause?: stri
  */
 class ReviewEvidenceUnavailable extends Error {
   /** Local-warning cause only: `<operation> failed (<reason>)`, plus the
-   * loader's fixed, path-free raw damage text when that is the detail. Any
+   * loader's fixed, path-free raw damage text when that is the detail, or the
+   * fixed capture-deadline text when the configured deadline expired. Any
    * other detail (Git refs, paths, command output) stays in the diagnostic. */
   readonly localCause: string;
   constructor(readonly failure: ReviewEvidenceFailure, diagnostic: Error, context: string, outcome: EvidenceOutcome) {
     super(diagnostic.message);
     this.name = "ReviewEvidenceUnavailable";
-    this.localCause = outcome.detail?.startsWith(RAW_CHECKPOINT_DAMAGE_PREFIX)
+    this.localCause = failure.reason === CAPTURE_TIMEOUT_REASON || outcome.detail?.startsWith(RAW_CHECKPOINT_DAMAGE_PREFIX)
       ? describeReviewCheckpointFailure(context, outcome)
       : `${context} failed (${failure.reason})`;
   }
@@ -3666,7 +3675,9 @@ function evidenceOperationFailure(operation: ReviewEvidenceOperation, context: s
       || (rawReadOnly && isRawEvidenceVerificationRefusal(outcome)));
   // An explicit reason keeps its own token; only a stage-typed failure
   // reports its stage.
-  const reason = explicit ? outcome.reason : evidenceUnavailableStage(operation, outcome);
+  const reason = explicit
+    ? reviewCaptureTimeoutDetail(outcome) ? CAPTURE_TIMEOUT_REASON : outcome.reason
+    : evidenceUnavailableStage(operation, outcome);
   return explicit || reason !== undefined
     ? new ReviewEvidenceUnavailable({ operation, reason: boundedEvidenceReason(reason) }, diagnostic, context, outcome) : diagnostic;
 }
@@ -3949,7 +3960,8 @@ async function settleCheckpointReview(input: {
     return settleCheckpointFailure(context, outcome, input.signal, operation, rawReadOnly);
   };
   // #758: keep the after-checkpoint bound to the verified before format.
-  const captured = await captureReviewAfterCheckpoint(cwd, randomUUID(), before.descriptor, options);
+  const captured = await captureReviewAfterCheckpoint(cwd, randomUUID(), before.descriptor,
+    { ...options, reviewCaptureTimeoutMs: config.reviewCaptureTimeoutMs });
   if (captured.status !== "ok") {
     // Re-verification of the old raw record is a read, not a capture writer failure.
     if (before.descriptor.kind === "raw" && isRawEvidenceVerificationRefusal(captured)) {
@@ -4085,11 +4097,13 @@ async function settleGitReview(input: {
       throw settleGitFailure("verifying the Git exchange baseline", exchangeLoaded, signal, "baseline_verification");
     }
   }
-  // Arm exactly ONE new checkpoint with a unique safe per-generation id.
-  const windowId = randomUUID();
-  const armed = await armGitCheckpoint(cwd, windowId, options ?? {});
+  // Arm exactly ONE new checkpoint with a unique safe per-generation id. The
+  // shared Git after-capture owns the capture deadline and its late cleanup.
+  const armed = await captureReviewAfterCheckpoint(cwd, randomUUID(), { kind: "git", checkpoint: before.descriptor },
+    { ...options, reviewCaptureTimeoutMs: config.reviewCaptureTimeoutMs });
   if (armed.status !== "ok") throw settleGitFailure("arming the Git after-checkpoint", armed, signal, "settlement_capture");
-  const afterDescriptor = armed.value.descriptor;
+  if (armed.value.kind !== "git") throw new Error("review gate: the Git after-capture did not yield a Git checkpoint");
+  const afterDescriptor = armed.value.checkpoint;
   const releaseOrphan = releaseEphemeralCheckpoint(
     () => releaseGitReviewPin(cwd, afterDescriptor),
     "releasing the ephemeral Git after-checkpoint pin",

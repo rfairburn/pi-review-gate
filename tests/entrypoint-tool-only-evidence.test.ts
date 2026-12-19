@@ -2545,3 +2545,80 @@ for (const retry of ["keep-removed", "restore-before-retry"] as const) {
     } finally { await f.dispose(); }
   });
 }
+
+// #1200: the configured capture deadline reaches every Pi Primary capture, and
+// an expired one is a disclosed capture failure under the saved fallback.
+const CAPTURE_TIMEOUT = {
+  status: "failed" as const, reason: "raw_checkpoint_failed" as const,
+  detail: "Review checkpoint capture timed out after 1234 ms.", evidenceCaptureFailure: true as const,
+};
+const withCaptureTimeout: FixtureSetupProbe = async (stage, { root }) => {
+  if (stage !== "beforeActivation") return;
+  const path = join(root, "config.json");
+  await writeFile(path, JSON.stringify({ ...JSON.parse(await readFile(path, "utf8")), reviewCaptureTimeoutMs: 1234 }));
+};
+for (const fallback of [true, false]) {
+  test(`Pi prompt capture timeout with fallback ${fallback ? "On latches Tools only until /review-clear" : "Off stays unreviewed and retries next prompt"}`, async () => {
+    const f = await fixture({ snapshotFailureFallback: fallback }, true, undefined, withCaptureTimeout);
+    try {
+      let fail = true;
+      const budgets: unknown[] = [];
+      const capture = checkpoints.captureReviewCheckpoint;
+      mock.method(checkpoints, "captureReviewCheckpoint", async (...args: Parameters<typeof capture>) => {
+        budgets.push(args[2]?.reviewCaptureTimeoutMs);
+        return fail ? CAPTURE_TIMEOUT : capture(...args);
+      });
+      const timeoutWarnings = () => f.warnings.filter((warning) => /Cause: baseline capture failed \(capture_timeout\): Review checkpoint capture timed out after 1234 ms/.test(warning));
+      await f.start();
+      assert.equal(timeoutWarnings().length, 1);
+      assert.match(timeoutWarnings()[0]!, fallback ? /^WARNING: Review evidence method: Tools only/ : /^WARNING: Review disabled for this turn/);
+      await f.writeScript("AFTER_TIMEOUT\n");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8").catch(() => ""), fallback ? "1" : "");
+      if (fallback) {
+        assert.match(await readFile(f.prompt, "utf8"), /checkpoint_capture: capture_timeout/);
+        await f.start("latched prompt");
+        await f.end();
+        assert.deepEqual(budgets, [1234], "the session latch never retries the capture");
+        await f.commands.get("review-clear")!("", f.rt.ctx);
+      }
+      fail = false;
+      await f.start("retry");
+      assert.deepEqual(budgets, [1234, 1234]);
+      assert.equal((await f.restored())!.state.reviewWindow!.baseline?.kind, "checkpoint");
+      assert.equal(timeoutWarnings().length, 1);
+      assert.deepEqual(f.modelInputs, []);
+    } finally { await f.dispose(); }
+  });
+
+  test(`Pi settings-change and /review-continue captures carry the deadline (fallback ${fallback ? "On" : "Off"})`, async () => {
+    const f = await fixture({ primaryToolOnly: true, snapshotFailureFallback: fallback }, true, 1, withCaptureTimeout);
+    try {
+      const budgets: unknown[] = [];
+      mock.method(checkpoints, "captureReviewCheckpoint", async (...args: Parameters<typeof checkpoints.captureReviewCheckpoint>) => {
+        budgets.push(args[2]?.reviewCaptureTimeoutMs);
+        return CAPTURE_TIMEOUT;
+      });
+      mock.method(GenericCliAdapter.prototype, "run", async (request: ModelAdapterRequest): Promise<ReviewResult> =>
+        ({ reviewerId: request.id, verdict: "needs_changes", summary: "CAP_REQUIRED_CORRECTION", findings: [] }));
+      await f.start();
+      await f.writeScript("ONE\n");
+      await f.end();
+      await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+      await f.writeScript("TWO\n");
+      await f.end();
+      assert.ok((await f.restored())!.state.reviewWindow!.lastCappedFollowUp);
+      assert.deepEqual(budgets, []);
+      await f.settings(["Reviewers", "Evidence methods", "Primary /", "Back", "Back", undefined]);
+      assert.deepEqual(budgets, [1234]);
+      assert.match(f.warnings.at(-1)!, /snapshot baseline capture failed \(capture_timeout\): Review checkpoint capture timed out after 1234 ms/);
+      if (!fallback) {
+        // On is latched by the settings failure, so only Off captures again here.
+        await f.commands.get("review-continue")!("", f.rt.ctx);
+        assert.deepEqual(budgets, [1234, 1234]);
+        assert.match(f.warnings.at(-1)!, /^WARNING: Primary \/review-continue: .*response checkpoint capture failed \(capture_timeout\): Review checkpoint capture timed out after 1234 ms/);
+        assert.equal((await f.restored())!.state.reviewWindow!.reviewHistory.at(-1)!.verdict, "needs_changes");
+      }
+    } finally { await f.dispose(); }
+  });
+}

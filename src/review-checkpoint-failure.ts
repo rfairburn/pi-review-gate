@@ -48,13 +48,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * Describe one checkpoint operation failure as `<operation> failed (<reason>): <detail>`.
  * Accepts a typed non-ok checkpoint result (`failed`/`unsupported` with a
  * reason and optional detail) or a rejection value; output is redacted,
- * single-line, and bounded.
+ * single-line, and bounded. An expired capture deadline is named as such.
  */
 export function describeReviewCheckpointFailure(operation: string, failure: unknown): string {
   const op = oneLine(operation, MAX_OPERATION_CHARS) || "checkpoint operation";
   let reason: string;
   let detail: string;
-  if (isRecord(failure) && typeof failure.status === "string" && failure.status !== "ok" && typeof failure.reason === "string") {
+  const timeout = reviewCaptureTimeoutDetail(failure);
+  if (timeout !== undefined) {
+    reason = CAPTURE_TIMEOUT_REASON;
+    detail = timeout;
+  } else if (isRecord(failure) && typeof failure.status === "string" && failure.status !== "ok" && typeof failure.reason === "string") {
     reason = failure.reason;
     detail = typeof failure.detail === "string" ? failure.detail : "";
   } else if (failure instanceof Error) {
@@ -67,6 +71,26 @@ export function describeReviewCheckpointFailure(operation: string, failure: unkn
   const boundedReason = oneLine(reason, MAX_REASON_CHARS) || "unknown";
   const boundedDetail = oneLine(detail, MAX_DETAIL_CHARS) || "no detail";
   return `${op} failed (${boundedReason}): ${boundedDetail}`;
+}
+
+/** Reason token for a capture that exceeded `reviewCaptureTimeoutMs`. */
+export const CAPTURE_TIMEOUT_REASON = "capture_timeout";
+
+/**
+ * The configured capture deadline's own fixed, path-free message, or undefined.
+ * A result counts only when its producer marked it as an eligible acquisition
+ * failure; a thrown acquisition failure may carry the deadline as its cause.
+ */
+export function reviewCaptureTimeoutDetail(failure: unknown): string | undefined {
+  if (!isRecord(failure)) return undefined;
+  const texts = failure instanceof Error
+    ? [failure.message, failure.cause instanceof Error ? failure.cause.message : undefined]
+    : failure.evidenceCaptureFailure === true ? [failure.detail] : [];
+  for (const text of texts) {
+    const match = typeof text === "string" ? /Review checkpoint capture timed out after \d+ ms/.exec(text) : null;
+    if (match) return match[0];
+  }
+  return undefined;
 }
 
 /** Mandatory local warning: snapshot capture failed with the fallback Off. */

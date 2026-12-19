@@ -2073,6 +2073,39 @@ test("a committed Git-loss Tools-only fallback with no verified replacement latc
   }
 });
 
+// #1200: the raw replacement capture carries the configured deadline too, and an
+// expired one is "no replacement" under the ordinary fallback disposition.
+for (const fallback of [true, false]) {
+  test(`a Git-loss replacement capture timeout is disclosed and adopts nothing (fallback ${fallback})`, { timeout: 20000 }, async (t) => {
+    const f = await gitLossFixture(`gitloss-timeout-${fallback}`);
+    const session: { primarySnapshotFallback?: boolean } = {};
+    const notices: string[] = [];
+    try {
+      const capture = t.mock.method(reviewCheckpoint, "captureRawReviewCheckpointAfterGitLoss", async () => ({
+        status: "failed" as const, reason: "raw_checkpoint_failed" as const, evidenceCaptureFailure: true as const,
+        detail: "Review checkpoint capture timed out after 1234 ms.",
+      }));
+      const output = await runReview({
+        cwd: f.cwd, request: "edit after the Git metadata is removed", before: f.baseline, window: f.window,
+        config: { ...f.config, reviewCaptureTimeoutMs: 1234 }, evidence: f.window.evidence, checkpointScope: f.scope,
+        allowGitBaselineReplacement: true, notify: (message) => { notices.push(message); },
+        evidencePolicy: { toolOnly: false, snapshotFailureFallback: fallback, scope: "primary", session },
+      });
+      assert.equal(capture.mock.callCount(), 1);
+      assert.equal((capture.mock.calls[0]!.arguments as unknown[] as [unknown, unknown, unknown, { reviewCaptureTimeoutMs?: number }])[3].reviewCaptureTimeoutMs, 1234);
+      assert.match(notices.join("\n"), /replacement baseline capture failed \(capture_timeout\): Review checkpoint capture timed out after 1234 ms/);
+      assert.equal(session.primarySnapshotFallback, fallback ? true : undefined);
+      if (fallback) assert.equal(f.window.baseline?.kind, "tool");
+      else {
+        assert.equal(output.noReviewReason, "snapshot_evidence_unavailable");
+        assert.equal(f.window.baseline, f.baseline, "Off retains the original basis for a retry");
+      }
+    } finally {
+      await cleanupGitLoss(f);
+    }
+  });
+}
+
 test("a Git-loss Tools-only fallback cancelled at its warning never latches the session", { timeout: 20000 }, async () => {
   const f = await gitLossFixture("gitloss-latch-cancel");
   const session: { primarySnapshotFallback?: boolean } = {};

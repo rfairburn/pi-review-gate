@@ -1205,6 +1205,51 @@ for (const failure of ["rejection", "record publication"] as const) {
   }
 }
 
+// #1200: hosted native rows carry the configured capture deadline at the prompt
+// and at Stop, and disclose an expired one under the shared fallback policy.
+for (const backend of ["claude", "codex"] as const) {
+  for (const point of ["prompt", "Stop"] as const) {
+    for (const fallback of [true, false]) {
+      test(`#1200 ${backend}: a ${point} capture timeout warns and honors fallback ${fallback ? "On" : "Off"}`, async (t) => {
+        const harness = await createHarness({ backend, git: false });
+        const id = "capture-timeout";
+        const send = (request: NativeReviewRequest) => harness.coordinator.onReviewRequest(
+          observationCut(backend, request, "root"), newAbortSignal().signal, true);
+        const budgets: unknown[] = [];
+        const expire = async (...args: unknown[]) => {
+          budgets.push((args.at(-1) as { reviewCaptureTimeoutMs?: number }).reviewCaptureTimeoutMs);
+          return { status: "failed" as const, reason: "raw_checkpoint_failed" as const, evidenceCaptureFailure: true as const,
+            detail: "Review checkpoint capture timed out after 1234 ms." };
+        };
+        try {
+          harness.config = { ...harness.config, reviewCaptureTimeoutMs: 1234,
+            review: { ...harness.config.review!, evidence: { snapshotFailureFallback: fallback } } };
+          const mocked = t.mock.method(reviewCheckpoint, point === "prompt" ? "captureReviewCheckpoint" : "captureReviewAfterCheckpoint", expire);
+          const armed = await send(ups(id));
+          await writeFile(join(harness.workspace, "added.ts"), "new\n", "utf8");
+          harness.coordinator.noteToolObservation(observation(id, "root", "write", "reviewable write"));
+          harness.coordinator.noteToolActivity(id, { toolName: "Write" });
+          const done = await send(stop(id));
+          assert.deepEqual(budgets, [1234]);
+          const warned = point === "prompt" ? armed : done;
+          assert.equal(armed.action, "allow");
+          assert.match(warned.userMessage ?? "", /failed \(capture_timeout\): Review checkpoint capture timed out after 1234 ms/);
+          assert.match(warned.userMessage ?? "", fallback ? /Tools only \(snapshot-failure fallback\).*rest of this session/s : /Review disabled.*fallback is Off/s);
+          assert.equal(await harness.calls(), fallback ? 1 : 0);
+          mocked.mock.restore();
+          if (fallback) {
+            await assertToolMethodBundle((await observationBundle(done)).invocation, "tool-only-fallback");
+          } else if (point === "Stop") {
+            // Off keeps the window: a later Stop retries against the same baseline.
+            assert.match((await send(stop(id))).userMessage ?? "", /passed/);
+            assert.equal(await harness.calls(), 1);
+          }
+        } finally { await harness.dispose(); }
+      });
+    }
+  }
+}
+
 test("#772 phase 2: a cancelled exact prompt does not publish an initial capture failure or latch", async (t) => {
   const harness = await createHarness({ backend: "codex", git: false });
   const id = "cancel-capture-failure";

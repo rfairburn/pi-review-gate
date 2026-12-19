@@ -256,6 +256,7 @@ export const NATIVE_HOOK_EVENT_NAMES = Object.freeze([
   "PreCompact",
   "Stop",
   "StopFailure",
+  "Interrupt",
   "SubagentStart",
   "SubagentStop",
 ] as const);

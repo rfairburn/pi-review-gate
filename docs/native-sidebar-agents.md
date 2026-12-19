@@ -751,7 +751,7 @@ Genuine holes in the ledger withdraw exactly as described below.
 **Claude Code: what the observer states.** The armed event set is `SessionStart`,
 `SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
 `PostToolUseFailure`, `PreCompact`, `Stop`, `StopFailure`, `SubagentStart`, and
-`SubagentStop`.
+`SubagentStop`, plus `Interrupt` on Claude Code 2.1.335 or later.
 
 - A question is a **request lifecycle**: a `PreToolUse` for the question tool
   opens a request and a matching `Post*` closes it. `Pre` means a question was
@@ -784,6 +784,24 @@ Genuine holes in the ledger withdraw exactly as described below.
   root. Trailing assistant and tool-result rows before a terminal summary belong
   to the finishing turn; newer work after that terminal boundary can withdraw
   its Ready claim.
+- An **interrupted turn** sends `Interrupt` instead of `Stop`. The event must name
+  this run's root session and the interrupted prompt. The observer checks the
+  bound transcript for newer work. With none, the card shows `Claude idle`; when a
+  message the host saw being queued starts instead, it shows running (Claude may
+  write that message just after the event, so `idle` can appear briefly first); if
+  the newer work is unexplained or the file cannot be read, the foreground is
+  `unknown`. A
+  delayed event cannot clear a newer turn, and late hooks of the interrupted
+  prompt cannot revive it. Background counts and a subagent's pending question
+  are unchanged. Interrupting an automatic review is never a pass: the review
+  stays pending for the next `Stop`.
+
+  Two cases still have no usable evidence. Claude sends nothing when Escape
+  cancels a prompt while its `UserPromptSubmit` hooks are still running, so the
+  row can show running until the next prompt. Builds before 2.1.335 never send
+  `Interrupt`, so an interrupted row there keeps its last state, or shows
+  `unknown` after an interrupted `Stop`, until the next turn. Neither is guessed
+  from the keystroke or from silence.
 - **Automatic compaction** can carry an already-known idle or running foreground
   (and its activity label) through the same root session's `SessionStart(source:
   compact)`. This needs a matching `PreCompact(trigger: auto)` on the same bound
@@ -902,8 +920,11 @@ Genuine holes in the ledger withdraw exactly as described below.
   validation of the startup title and manual `/rename` are still pending.
   When staged, the command can replace the **effective status line for that
   process**; it does not merge, run, or rewrite an existing status-line command.
+  `Interrupt` is armed beside that file through a session-scoped, hooks-only
+  `--plugin-dir`, because Claude Code 2.1.334 stops at a startup warning for an
+  event it does not know in a settings file but ignores one in a plugin.
   When the operator already supplies a `--settings` option, the host adds no
-  second one. It uses a session-scoped `--plugin-dir` with hooks only — no status
+  second one. That same `--plugin-dir` then carries every hook — no status
   line and no name observation from that route. A token after `--` is prompt
   text, not a settings conflict. Nothing is installed or written into
   global or project settings, no folder is auto-trusted, and no permission
@@ -1289,8 +1310,9 @@ never a guarantee that the owner's clipboard was untouched.
   provider hook command text or an artifact. The added flags are
   the per-launch routes described above: a `--settings` file for Claude hooks
   and, when eligible, the managed `statusLine` command as described under
-  [Native status observation](#native-status-observation); if `--settings` was
-  already supplied, one extra `--plugin-dir` holding a hooks-only plugin; or one
+  [Native status observation](#native-status-observation), and one extra
+  `--plugin-dir` holding a hooks-only plugin (the only added flag if `--settings`
+  was already supplied); or one
   `-c hooks.SessionStart=[…]` entry on the non-owned Codex route —
   and where they would conflict with the operator's own configuration they are
   skipped and the row stays unknown. Any refusal here is a **declined observer**,

@@ -148,6 +148,7 @@ import { listNativeCliNewSessionTargets, listNativeCliTargets } from "../src/ses
 import { NATIVE_CODEX_BACKEND_AUTH_ENV_PREFIX } from "../src/session-host/native-codex-backend";
 import {
   CLAUDE_NATIVE_HOOK_EVENTS,
+  CLAUDE_NATIVE_PLUGIN_HOOK_EVENTS,
   NATIVE_HOOK_TIMEOUT_SECONDS,
 } from "../src/session-host/native-hook-launch-prep";
 import { CLAUDE_STATUS_LINE_RELAY_ARG, NATIVE_HOOK_BOOTSTRAP_ENV } from "../src/session-host/native-hook-protocol";
@@ -1072,19 +1073,27 @@ function claudeObserverFlags(
   context: { readonly ownedTmpRoot: string; readonly entrypoints: HookEntrypoints },
 ): readonly string[] {
   const generated = argv.slice(2);
-  assert.equal(generated.length, 2,
-    `the claude-backed child receives exactly the shim's base argv plus the two generated --settings tokens and nothing else; its own argv was ${JSON.stringify(argv)}`);
+  assert.equal(generated.length, 4,
+    `the claude-backed child receives exactly the shim's base argv plus the generated --settings and --plugin-dir pairs and nothing else; its own argv was ${JSON.stringify(argv)}`);
   assert.equal(generated[0], "--settings",
     "the claude route is the single --settings layer for hooks and the status line, because the configured argv carries no --settings of its own");
   const settingsPath = generated[1] ?? "";
   assertClaudeHookSettingsFile({ settingsPath, ...context });
-  return ["--settings", settingsPath];
+  // `Interrupt` travels in a hooks-only plugin beside the settings file, because
+  // builds before 2.1.335 stop at a dialog for an unknown event in settings.
+  const pluginRoot = join(dirname(settingsPath), "claude-observer-plugin");
+  assert.deepEqual(generated.slice(2), ["--plugin-dir", pluginRoot]);
+  const settings = JSON.parse(readFileSync(settingsPath, "utf8")) as { hooks: Record<string, unknown> };
+  assert.deepEqual(JSON.parse(readFileSync(join(pluginRoot, "hooks", "hooks.json"), "utf8")), {
+    hooks: Object.fromEntries(CLAUDE_NATIVE_PLUGIN_HOOK_EVENTS.map((event) => [event, settings.hooks.Stop])),
+  });
+  return ["--settings", settingsPath, "--plugin-dir", pluginRoot];
 }
 
 /**
  * The Claude TUI is the default target's interactive child plus exactly the one
- * generated `--settings` pair: the unchanged base argv, then those two
- * tokens, and nothing else. Used as a non-throwing fresh-start witness so a
+ * generated `--settings` and `--plugin-dir` pair: the unchanged base argv, then
+ * those four tokens, and nothing else. Used as a non-throwing fresh-start witness so a
  * partial or unexpected record can never stand in for the launched child.
  */
 function claudeTuiArgvMatches(
@@ -1093,9 +1102,9 @@ function claudeTuiArgvMatches(
   tag: string,
   ownedTmpRoot: string,
 ): boolean {
-  if (argv === undefined || argv.length !== 4) return false;
+  if (argv === undefined || argv.length !== 6) return false;
   if (!configuredArgvPrefixMatches(argv, fixtureScript, tag)) return false;
-  if (argv[2] !== "--settings" || typeof argv[3] !== "string") return false;
+  if (argv[2] !== "--settings" || typeof argv[3] !== "string" || argv[4] !== "--plugin-dir") return false;
   return basename(argv[3]) === "claude-hook-settings.json"
     && argv[3].startsWith(`${ownedTmpRoot}${sep}`);
 }
@@ -1584,7 +1593,7 @@ test("real public Main hosts a real Pi row, a synthetic native CLI fixture, and 
     tuiArgvMatches: (argv) => claudeTuiArgvMatches(argv, fixtureScript, CLAUDE_TAG, ownedTmpRoot),
     assertTuiArgv: (argv) => assert.deepEqual(argv,
       [fixtureScript, CLAUDE_TAG, ...claudeObserverFlags(argv ?? [], { ownedTmpRoot, entrypoints: hookEntrypoints })],
-      "the claude-backed child sees exactly the shim's base argv plus this launch's own generated --settings pair, in order"),
+      "the claude-backed child sees exactly the shim's base argv plus this launch's own generated --settings and --plugin-dir pairs, in order"),
   });
   await driver.waitFrame((text) => headerNamesOwner(text, "Claude")
     && nativePaneText(text).includes(`FX ${CLAUDE_TAG} HELLO pid=${claudeFixture.pid}`)

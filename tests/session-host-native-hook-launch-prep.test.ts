@@ -38,6 +38,7 @@ import {
 } from "../src/session-host/native-cli-launch";
 import {
   CLAUDE_NATIVE_HOOK_EVENTS,
+  CLAUDE_NATIVE_PLUGIN_HOOK_EVENTS,
   CODEX_NATIVE_HOOK_EVENTS,
   NATIVE_HOOK_TIMEOUT_SECONDS,
   prepareNativeHookLaunch,
@@ -265,7 +266,7 @@ function decodeTomlField(value: string, key: string): string {
 // Claude acquisition
 // ---------------------------------------------------------------------------
 
-test("a Claude launch with no operator --settings stages one hooks-only settings file and adds exactly one flag", async () => {
+test("a Claude launch with no operator --settings stages its settings file plus an Interrupt-only plugin", async () => {
   await fixture(async (_root, bin, owned) => {
     const node = join(bin, "node");
     const relay = join(bin, "native-hook-relay.js");
@@ -276,8 +277,7 @@ test("a Claude launch with no operator --settings stages one hooks-only settings
     }))));
     assert.equal(outcome.route, "claude-settings-file");
     assert.equal(outcome.backend, "claude");
-    assert.equal(outcome.args.length, 2);
-    assert.equal(outcome.args[0], "--settings");
+    assert.deepEqual([outcome.args.length, outcome.args[0], outcome.args[2]], [4, "--settings", "--plugin-dir"]);
     const root = outcome.lease.root;
     assert.ok(root !== null);
     assertStrictlyInside(root, outcome.args[1]!, "the staged settings file lies inside its own owned root");
@@ -301,6 +301,12 @@ test("a Claude launch with no operator --settings stages one hooks-only settings
       assert.equal(entry.onFailure, "continue");
     }
 
+    // Claude 2.1.334 stops at a startup dialog for an unknown event in a settings
+    // file, but ignores one in a plugin, so `Interrupt` is staged only there.
+    assert.ok(!("Interrupt" in events));
+    const pluginHooks = JSON.parse(readFileSync(join(outcome.args[3]!, "hooks", "hooks.json"), "utf8")) as { hooks: typeof events };
+    assert.deepEqual(pluginHooks, { hooks: { Interrupt: events.Stop } }, "the same relay command, for Interrupt alone");
+
     // No secret, no identity, no provider data inside the artifact.
     const text = readFileSync(outcome.args[1]!, "utf8");
     for (const secret of [TOKEN, INSTANCE_ID, GENERATION, "/tmp/prg-synthetic-status-broker.sock"]) {
@@ -309,7 +315,7 @@ test("a Claude launch with no operator --settings stages one hooks-only settings
 
     const cleanup = await outcome.lease.cleanup();
     assert.deepEqual(cleanup.preserved, []);
-    assert.equal(cleanup.removed.length, 2, "the staged file and its own root");
+    assert.equal(cleanup.removed.length, 7, "the settings file, the plugin's two files and three directories, and the root");
     assert.ok(!existsSync(outcome.args[1]!));
     assert.ok(!existsSync(root));
     // Idempotent: a second release reports the same result and touches nothing.
@@ -327,7 +333,10 @@ test("Claude stages the unchanged POSIX statusLine command and title ordering", 
       const result = prepared(owned.track(await prepareNativeHookLaunch(preparationInput("claude", [], {
         platform, claudeStatusLine: true, entrypoints: { nodeExecutable: node, relayEntry: relay },
       }))));
-      assert.deepEqual(result.args, ["--settings", join(result.lease.root!, "claude-hook-settings.json")]);
+      assert.deepEqual(result.args, [
+        "--settings", join(result.lease.root!, "claude-hook-settings.json"),
+        "--plugin-dir", join(result.lease.root!, "claude-observer-plugin"),
+      ]);
       const settings = JSON.parse(readFileSync(result.args[1]!, "utf8"));
       const marker = parseNativeHookBootstrapEnv(result.environment[NATIVE_HOOK_BOOTSTRAP_ENV]);
       assert.ok(marker);
@@ -581,7 +590,7 @@ test("native Windows: probe the staged Claude statusLine through both documented
       });
       const result = prepared(owned.track(descriptor.nativeHook));
       assert.equal(result.route, "claude-settings-file");
-      assert.deepEqual(descriptor.args, ["--settings", result.args[1]]);
+      assert.deepEqual(descriptor.args, ["--settings", result.args[1], "--plugin-dir", result.args[3]]);
       assert.equal(result.claudeStatusLinePrepared, true);
       const marker = parseNativeHookBootstrapEnv(descriptor.env[NATIVE_HOOK_BOOTSTRAP_ENV]);
       assert.deepEqual(marker, { ...registration.bootstrap, claudeStatusLineOrdering: true });
@@ -737,7 +746,7 @@ test("an operator --settings in real option position switches to the approved ho
     const hooksFile = JSON.parse(readFileSync(join(pluginRoot, "hooks", "hooks.json"), "utf8")) as Record<string, unknown>;
     // A plugin hooks file needs the top-level `hooks` wrapper; the bare event map fails to load.
     assert.deepEqual(Object.keys(hooksFile), ["hooks"]);
-    assert.deepEqual(Object.keys(hooksFile.hooks as object), [...CLAUDE_NATIVE_HOOK_EVENTS]);
+    assert.deepEqual(Object.keys(hooksFile.hooks as object), [...CLAUDE_NATIVE_HOOK_EVENTS, ...CLAUDE_NATIVE_PLUGIN_HOOK_EVENTS]);
     assert.deepEqual(readdirSync(pluginRoot).sort(), [".claude-plugin", "hooks"], "no commands, agents, skills, MCP servers, or JavaScript");
     assert.deepEqual(readdirSync(join(pluginRoot, "hooks")), ["hooks.json"]);
 
@@ -774,7 +783,11 @@ test("cleanup refuses to delete through a replaced root or a replaced intermedia
     assert.ok(existsSync(join(movedRoot, "claude-hook-settings.json")), "nothing is deleted through a replacement root");
     assert.ok((await lstat(originalRoot)).isSymbolicLink(), "the replacement link itself survives");
     assert.deepEqual(rootCleanup.removed, []);
-    assert.deepEqual(rootCleanup.preserved, [settingsPath, originalRoot]);
+    const replacedPlugin = join(originalRoot, "claude-observer-plugin");
+    assert.deepEqual([...rootCleanup.preserved].sort(), [
+      originalRoot, settingsPath, replacedPlugin, join(replacedPlugin, ".claude-plugin"),
+      join(replacedPlugin, ".claude-plugin", "plugin.json"), join(replacedPlugin, "hooks"), join(replacedPlugin, "hooks", "hooks.json"),
+    ].sort());
 
     // The same rule one level down: the hooks directory is replaced by a fresh
     // directory holding a foreign file, so neither it nor its subtree is touched.
@@ -1045,7 +1058,7 @@ test("generated flags land in real option position and every operator token afte
     const terminator = descriptor.args.indexOf("--");
     assert.ok(terminator > 0);
     assert.deepEqual(descriptor.args.slice(terminator), configured.slice(2), "nothing past the terminator moved or changed");
-    assert.deepEqual(descriptor.args.slice(terminator - 2, terminator), [...hook.args], "the generated flag sits in option position, before the terminator");
+    assert.deepEqual(descriptor.args.slice(terminator - hook.args.length, terminator), [...hook.args], "the generated flags sit in option position, before the terminator");
     await hook.lease.cleanup();
 
     // A value-taking option still missing its operand keeps the flag ahead of it.

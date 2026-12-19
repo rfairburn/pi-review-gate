@@ -11473,6 +11473,17 @@ async #ensureNativeReviewDirectoryAsync(
 				}
 				return;
 			}
+			case "Interrupt": {
+				// Claude accepts the next prompt while this hook runs, so it retires
+				// only the interrupted prompt's own correlations, never a newer turn's.
+				for (const [toolUseId, entry] of [...successor.pending]) {
+					if (event.prompt_id !== undefined && entry.promptId === event.prompt_id) {
+						successor.pending.delete(toolUseId);
+						this.#spendNativeMcpClearCorrelation(lane, toolUseId);
+					}
+				}
+				return;
+			}
 			case "SessionStart":
 			case "Stop":
 			case "StopFailure": {
@@ -11571,6 +11582,15 @@ async #ensureNativeReviewDirectoryAsync(
 				const promptId = typeof event.prompt_id === "string" ? event.prompt_id : undefined;
 				for (const [toolUseId, entry] of [...(scope.firstScope ?? [])]) {
 					if (promptId === undefined || entry.promptId !== promptId) {
+						scope.firstScope?.delete(toolUseId);
+						this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
+					}
+				}
+				return;
+			}
+			case "Interrupt": {
+				for (const [toolUseId, entry] of [...(scope.firstScope ?? [])]) {
+					if (event.prompt_id !== undefined && entry.promptId === event.prompt_id) {
 						scope.firstScope?.delete(toolUseId);
 						this.#spendNativeMcpClearCorrelation(lane, toolUseId, false);
 					}

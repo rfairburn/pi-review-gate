@@ -223,6 +223,11 @@ test("the review hook's provider timeout is the one fixed hour-long constant thi
   }
 });
 
+/** The staged directory name behind each `--plugin-dir`; the status observer always adds its own. */
+function pluginDirNames(args: readonly string[]): string[] {
+  return args.flatMap((arg, index) => arg === "--plugin-dir" ? [basename(args[index + 1] ?? "")] : []);
+}
+
 test("a Claude review launch stages one review-only plugin dir and adds exactly one --plugin-dir", async () => {
   await fixture(async (_root, bin) => {
     const node = join(bin, "node");
@@ -848,7 +853,7 @@ test("a review preparation that declined composes no flag and no marker, and lea
       nativeReview: { bootstrap: bootstrapFor("claude") },
     });
     try {
-      assert.equal(descriptor.args.some((arg) => arg === "--plugin-dir"), false, "a declined lane adds nothing");
+      assert.deepEqual(pluginDirNames(descriptor.args), ["claude-observer-plugin"], "a declined lane adds nothing");
       assert.equal(descriptor.env[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV], undefined, "and marks nothing");
       assert.equal(descriptor.nativeReview?.review, "unavailable", "the outcome is reported, not hidden");
       assert.equal(descriptor.nativeHook?.observation, "prepared", "the status lane is untouched by the declined review lane");
@@ -924,7 +929,7 @@ test("a review preparation that throws degrades to no review lane and leaves the
     try {
       assert.equal(descriptor.nativeReview?.review, "unavailable", "the lane declined itself");
       assert.equal(descriptor.env[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV], undefined, "and marked nothing");
-      assert.equal(descriptor.args.some((arg) => arg === "--plugin-dir"), false, "and added no flag");
+      assert.deepEqual(pluginDirNames(descriptor.args), ["claude-observer-plugin"], "and added no flag");
       assert.equal(descriptor.nativeHook?.observation, "prepared", "the observer lane is still armed");
       assert.equal(descriptor.env[NATIVE_HOOK_BOOTSTRAP_ENV] !== undefined, true, "with its own marker intact");
       assert.deepEqual(stagedRoots("prg-native-review-"), before, "the failed lane staged nothing");
@@ -974,7 +979,7 @@ test("a review bootstrap the manager could not mean declines the lane instead of
         assert.equal(descriptor.nativeReview?.review, "unavailable", `${name}: declined`);
         assert.equal(descriptor.nativeReview?.review === "unavailable" ? descriptor.nativeReview.reason : "", "bootstrap-unusable");
         assert.equal(descriptor.env[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV], undefined, `${name}: no marker`);
-        assert.equal(descriptor.args.some((arg) => arg === "--plugin-dir"), false, `${name}: no flag`);
+        assert.deepEqual(pluginDirNames(descriptor.args), ["claude-observer-plugin"], `${name}: no flag`);
         assert.equal(descriptor.nativeHook?.observation, "prepared", `${name}: observation survives`);
       }
     } finally {

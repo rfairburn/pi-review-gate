@@ -235,15 +235,16 @@ test("a policy change during the audit is offered, and a change during the hold 
   assert.equal(await admission, undefined);
 });
 
-test("an execution ending during audit cannot be offered afterwards", async () => {
-  const host = harness([async () => {
-    await host.emit("tool_execution_end", { toolCallId: "ended", toolName: "bash" });
-    return FAIL;
-  }]);
-  let prompts = 0;
-  const result = await host.coordinator.admitToolCall(call("ended"), async () => { prompts++; return true; });
-  assert.equal(result?.block, true);
-  assert.equal(prompts, 0);
+test("evicting an audit token does not end the live call's opportunity to override", async () => {
+  const host = harness(Array(129).fill(FAIL));
+  const user = operator();
+  const oldest = host.coordinator.admitToolCall(call("oldest"), user.override);
+  const others = Array.from({ length: 128 }, (_, i) => host.coordinator.admitToolCall(call(`other-${i}`)));
+  await Promise.all(others);
+  await user.asked();
+  assert.match(user.proposals[0]!.reason, /audit invalidated/);
+  user.decide[0]!(true);
+  assert.equal(await oldest, undefined);
 });
 
 test("a changed invocation cannot be released using the original preflight", async () => {

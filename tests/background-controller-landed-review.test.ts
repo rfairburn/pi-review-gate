@@ -1548,11 +1548,11 @@ test("a failing parent advance preserves the conflict gate handoff: markers stay
  */
 async function setupLedgerAdvanceFailure(
   unique: string,
-  options: { distinct: boolean; supersedeWindow?: boolean; refuseRelease?: boolean; throwingActivitySink?: boolean },
+  options: { distinct: boolean; supersedeWindow?: boolean; refuseRelease?: boolean; throwingActivitySink?: boolean; reviewCaptureTimeoutMs?: number },
 ) {
   const root = await realpath(await mkdtemp(join(tmpdir(), `pi-review-advance-ledger-${unique}-`)));
   const scope = testCheckpointScope(disposableAgentDir(), unique);
-  const config = normalizeConfig({ enabled: true, review: { activeReviewers: [] } });
+  const config = normalizeConfig({ enabled: true, review: { activeReviewers: [] }, reviewCaptureTimeoutMs: options.reviewCaptureTimeoutMs });
   await writeFile(join(root, "parent.txt"), "unreviewed parent edit\n");
   const state = Object.assign(createState(), { checkpointScope: scope });
   rememberUserRequest(state, "land reviewed work whose parent advance fails");
@@ -1577,7 +1577,7 @@ async function setupLedgerAdvanceFailure(
   // the superseded composite exercises the positively-owned cleanup path.
   assert.equal(exchangeOld.kind, "raw", "this fixture arms a raw parent checkpoint");
   if (exchangeOld.kind !== "raw") throw new Error("expected a raw parent checkpoint");
-  await rm(rawReviewCheckpointRecordPath(scope, root, exchangeOld), { force: true });
+  if (!options.reviewCaptureTimeoutMs) await rm(rawReviewCheckpointRecordPath(scope, root, exchangeOld), { force: true });
   if (options.supersedeWindow) {
     // Model another landing replacing the window's owner while this advance is
     // in flight: the ledger's first read captures the owner it checks against,
@@ -1637,6 +1637,35 @@ async function setupLedgerAdvanceFailure(
     },
   };
 }
+
+test("one post-landing deadline discards both late and earlier composites without moving either owner", async t => {
+  const f = await setupLedgerAdvanceFailure("advance-timeout", { distinct: true, reviewCaptureTimeoutMs: 1200 });
+  const checkpoints = require("../src/review-checkpoint") as typeof import("../src/review-checkpoint");
+  const advance = checkpoints.advanceRawReviewCheckpoint;
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  checkpoints.advanceRawReviewCheckpoint = async (...args) => {
+    const result = await advance(...args);
+    assert.equal(result.status, "ok");
+    elapsed += 650;
+    return result;
+  };
+  try {
+    await f.run();
+    assert.equal(f.handoffs.length, 1);
+    assert.match(f.handoffs[0]!.detail, /timed out after 1200 ms/);
+    assert.ok(f.notices.some(message => /timed out/.test(message)));
+    assert.equal((f.window.baseline as UnifiedReviewBaseline).descriptor, f.windowOld);
+    assert.equal((f.window.activeExchange!.baseline as UnifiedReviewBaseline).descriptor, f.exchangeOld);
+    assert.deepEqual(exchangeOffsets(f.window), f.offsets);
+    assert.equal(f.releases.length, 2);
+    assert.equal(releaseCount(f.releases, f.windowOld), 0);
+    assert.equal(releaseCount(f.releases, f.exchangeOld), 0);
+  } finally {
+    checkpoints.advanceRawReviewCheckpoint = advance;
+    await f.restore();
+  }
+});
 
 test("the ledger hands the still-current window to onReviewCheckpointAdvanceFailure exactly once, releasing only its own composite", async () => {
   const f = await setupLedgerAdvanceFailure("handoff-once", { distinct: true });

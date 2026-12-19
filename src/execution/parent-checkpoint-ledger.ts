@@ -31,6 +31,7 @@ import {
   type ReviewGateConfig,
 } from "../config";
 import { createWorkspaceSnapshot, type FileSnapshot, type WorkspaceSnapshot } from "../capture";
+import { checkReviewCaptureSignal, ReviewCaptureTimeoutError, startReviewCaptureDeadline, withReviewCaptureDeadline } from "../review-capture-deadline";
 import {
   activeExchangeBaseline,
   checkpointReviewWindow,
@@ -469,14 +470,26 @@ export class ParentCheckpointLedger {
       // Legacy snapshot windows retain the original pre-task parent-change
       // guard; no snapshot is used as a fallback for a checkpoint window.
       if (!before || before instanceof Map) return;
-      const after = await createWorkspaceSnapshot(sourceRoot, {
-        maxFileBytes: env.config().maxFileBytes,
-        maxSnapshotBytes: env.config().maxSnapshotBytes,
-        reuseUnchangedFrom: before,
-      });
-      if (env.state().reviewWindow?.id !== reviewWindowId) return;
-      const accumulated = snapshotOfReviewBaseline(activeExchangeBaseline(env.state()));
-      if (accumulated) checkpointReviewWindow(env.state(), selectiveCheckpoint(accumulated, taskBaseline.snapshot, before, after, landedPaths, sourceRoot));
+      const config = env.config();
+      const priorWindow = window.baseline;
+      const priorExchange = window.activeExchange?.baseline;
+      try {
+        const next = await withReviewCaptureDeadline(config.reviewCaptureTimeoutMs, undefined, async signal => {
+          const after = await createWorkspaceSnapshot(sourceRoot, {
+            maxFileBytes: config.maxFileBytes, maxSnapshotBytes: config.maxSnapshotBytes,
+            reuseUnchangedFrom: before, signal,
+          });
+          checkReviewCaptureSignal(signal);
+          if (env.state().reviewWindow?.id !== reviewWindowId) return;
+          const accumulated = snapshotOfReviewBaseline(activeExchangeBaseline(env.state()));
+          if (accumulated) return selectiveCheckpoint(accumulated, taskBaseline.snapshot, before, after, landedPaths, sourceRoot, signal);
+        });
+        if (next && env.state().reviewWindow?.id === reviewWindowId) checkpointReviewWindow(env.state(), next);
+      } catch (error) {
+        if (!(error instanceof ReviewCaptureTimeoutError)) throw error;
+        this.reportReviewEvidenceAdvanceFailure(faultContext, window, priorWindow, priorExchange, error.message);
+        return;
+      }
       return;
     }
     if (taskBaseline.kind !== "checkpoint") throw new Error("Legacy Git parent baseline cannot be selectively advanced.");
@@ -492,6 +505,12 @@ export class ParentCheckpointLedger {
     // parent: retain the landing in both owners rather than advancing it.
     if (!conflictResolution && !(before instanceof Map)) return;
     const updates = new Map<ReviewCheckpointDescriptor, UnifiedReviewBaseline>();
+    const deadline = startReviewCaptureDeadline(env.config().reviewCaptureTimeoutMs);
+    const expired = () => {
+      if (!deadline.expired()) return false;
+      this.reportReviewEvidenceAdvanceFailure(faultContext, window, oldWindow, oldExchange, messageOf(deadline.signal.reason));
+      return true;
+    };
     try {
       for (const old of [oldWindow, oldExchange]) {
         if (updates.has(old.descriptor)) continue;
@@ -501,11 +520,18 @@ export class ParentCheckpointLedger {
         // provenance cannot be established: retain every selected path as
         // review evidence instead of advancing it without an ownership guard.
         if (!preExisting) continue;
-        const eligiblePaths = landedPaths.filter((path) => ![...preExisting].some((changed) =>
-          changed === path || changed.startsWith(`${path}/`) || path.startsWith(`${changed}/`)));
+        const eligiblePaths: string[] = [];
+        const changedPaths = [...preExisting];
+        for (const path of landedPaths) {
+          if (expired()) return;
+          if (!changedPaths.some(changed => changed === path || changed.startsWith(`${path}/`) || path.startsWith(`${changed}/`))) {
+            eligiblePaths.push(path);
+          }
+        }
         if (eligiblePaths.length === 0) continue;
         const checkpointId = `parent-landed-${randomUUID()}`;
-        const advanced = await this.advanceParentReviewEvidence(sourceRoot, old, eligiblePaths, checkpointId, faultContext);
+        if (expired()) return;
+        const advanced = await this.advanceParentReviewEvidence(sourceRoot, old, eligiblePaths, checkpointId, faultContext, deadline.signal);
         // Register any returned composite for owned cleanup FIRST, so a later
         // revalidation failure can neither promote it nor strand it outside the
         // cleanup path in the finally below.
@@ -518,6 +544,7 @@ export class ParentCheckpointLedger {
         if (old.descriptor.kind === "raw" && await reviewCheckpointWorkspaceRoot(sourceRoot, old.descriptor) !== old.descriptor.root) {
           throw new Error("Parent raw checkpoint belongs to a different workspace.");
         }
+        if (expired()) return;
         if (!advanced.ok) {
           // #803: the review-evidence advance is optional bookkeeping, never a
           // landing or conflict-clearance gate. Abandon the whole optional
@@ -533,7 +560,8 @@ export class ParentCheckpointLedger {
       }
       if (state.reviewWindow !== window || window.id !== reviewWindowId
         || window.baseline !== oldWindow || window.activeExchange?.baseline !== oldExchange) return;
-      if (updates.size === 0) return;
+      if (updates.size === 0 || expired()) return;
+      deadline.dispose(); // Sidecar acknowledgement and owner retirement are not capture.
       window.baseline = updates.get(oldWindow.descriptor) ?? oldWindow;
       window.activeExchange!.baseline = updates.get(oldExchange.descriptor) ?? oldExchange;
       window.activeExchange!.evidenceEventStart = window.evidence.events.length;
@@ -579,6 +607,7 @@ export class ParentCheckpointLedger {
         }
       }
     } finally {
+      deadline.dispose();
       // Failed or superseded compositions are not reachable from state. Only
       // the positively owned record this call created is released, and a
       // refused or thrown cleanup warns and retains instead of masking the
@@ -650,6 +679,7 @@ export class ParentCheckpointLedger {
     eligiblePaths: string[],
     checkpointId: string,
     context: BackgroundFaultContext,
+    signal: AbortSignal,
   ): Promise<{ ok: true; descriptor: ReviewCheckpointDescriptor } | { ok: false; detail: string }> {
     if (old.descriptor.kind === "git") {
       // Root resolution is an independent precondition, so it stays outside the
@@ -658,7 +688,7 @@ export class ParentCheckpointLedger {
       const checkpointRoot = await reviewCheckpointWorkspaceRoot(sourceRoot, old.descriptor);
       let advanced: Awaited<ReturnType<typeof advanceParentGitReviewCheckpoint>>;
       try {
-        advanced = await advanceParentGitReviewCheckpoint(checkpointRoot, old.descriptor.checkpoint, eligiblePaths, checkpointId);
+        advanced = await advanceParentGitReviewCheckpoint(checkpointRoot, old.descriptor.checkpoint, eligiblePaths, checkpointId, { signal });
       } catch (error) {
         const detail = messageOf(error);
         this.reportParentCheckpointCleanupUnconfirmed(context, "advanceGitCheckpoint", "cleanup status not reported after throw", checkpointId);
@@ -703,7 +733,7 @@ export class ParentCheckpointLedger {
     if (!scope || old.descriptor.sessionId !== scope.sessionId) throw new Error("Parent raw checkpoint does not belong to the live session.");
     let advanced: Awaited<ReturnType<typeof advanceRawReviewCheckpoint>>;
     try {
-      advanced = await advanceRawReviewCheckpoint(checkpointRoot, old.descriptor, eligiblePaths, checkpointId, { scope });
+      advanced = await advanceRawReviewCheckpoint(checkpointRoot, old.descriptor, eligiblePaths, checkpointId, { scope, signal });
     } catch (error) {
       const detail = messageOf(error);
       this.reportParentCheckpointCleanupUnconfirmed(context, "advanceRawReviewCheckpoint", "cleanup status not reported after throw", checkpointId);
@@ -750,8 +780,8 @@ export class ParentCheckpointLedger {
   private reportReviewEvidenceAdvanceFailure(
     context: BackgroundFaultContext,
     window: ReviewWindow,
-    oldWindow: UnifiedReviewBaseline,
-    oldExchange: UnifiedReviewBaseline,
+    oldWindow: ReviewBaseline | undefined,
+    oldExchange: ReviewBaseline | undefined,
     detail: string,
   ): void {
     this.addCheckpointWarningActivity(context, `Parent review-evidence advance failed: ${detail}. This advance left both prior checkpoint owners and the evidence/event offsets unchanged, did not checkpoint away the landed paths, and established no review success; the landing outcome is unchanged.`);
@@ -812,14 +842,17 @@ function selectiveCheckpoint(
   after: WorkspaceSnapshot,
   paths: string[],
   sourceRoot: string,
+  signal: AbortSignal,
 ): WorkspaceSnapshot {
   const absolute = new Set(paths.map((path) => resolve(sourceRoot, path)));
   const files = new Map(accumulatedBaseline.files);
   for (const [key, afterFile] of after.files) {
+    checkReviewCaptureSignal(signal);
     if (!absolute.has(afterFile.absolutePath)) continue;
     if (!parentChanged(taskBaseline.files.get(key), before.files.get(key))) files.set(key, afterFile);
   }
   for (const [key, baselineFile] of accumulatedBaseline.files) {
+    checkReviewCaptureSignal(signal);
     if (!absolute.has(baselineFile.absolutePath) || after.files.has(key)) continue;
     if (!parentChanged(taskBaseline.files.get(key), before.files.get(key))) files.delete(key);
   }

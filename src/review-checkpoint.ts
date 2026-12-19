@@ -1607,6 +1607,8 @@ export async function captureReviewCheckpoint(root: string, windowId: string, op
  *   failure, like any other unreadable evidence;
  * - a caller's cancellation stays `aborted`, also when it lands while an expired
  *   capture is still settling;
+ * - a caller's own enclosing capture deadline, shared with the reads that belong
+ *   to this checkpoint, is a deadline and not a cancellation;
  * - a genuine refusal or an unconfirmed cleanup that raced either one is
  *   reported as itself, never hidden behind the timeout or the cancellation;
  * - a record published too late is released before this returns.
@@ -1637,7 +1639,7 @@ async function withCaptureDeadline(
     );
   } catch (error) {
     if (refusal !== undefined) return refusal;
-    if (error instanceof ReviewCaptureTimeoutError && !options.signal?.aborted) {
+    if (error instanceof ReviewCaptureTimeoutError && (!options.signal?.aborted || isCaptureDeadlineExpired(options.signal))) {
       return { ...fail(error.message), evidenceCaptureFailure: true };
     }
     return { status: "failed", reason: "aborted", detail: "checkpoint aborted" };

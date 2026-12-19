@@ -30,6 +30,7 @@ import { combineTokenUsage, type TokenUsage } from "./usage";
 import { completeActiveExchange, hasUnresolvedReview, isReviewBaseline, keepsForwardOnlyRawBasis, prepareActiveExchangeCompletion, type GitCheckpointBaseline, type UnifiedReviewBaseline, type ReviewBaseline, type ReviewExchangeContext, type ReviewWindow } from "./state";
 import { aggregateReviewDisposition } from "./review-report";
 import { CAPTURE_TIMEOUT_REASON, describeReviewCheckpointFailure, reviewCaptureTimeoutDetail } from "./review-checkpoint-failure";
+import { startReviewCaptureDeadline } from "./review-capture-deadline";
 import { isLostLocalGitReviewCheckpoint } from "./review-checkpoint-transition";
 import { acquireReviewWorkspaceSnapshot, primaryEvidencePolicy, evidenceMethodNotice, ephemeralCheckpointReleaseWarning, retainedToolChanges, isEligibleReviewCaptureFailure, isReviewableToolObservation, latchPrimarySnapshotFallback, primaryFallbackUserWarning, primarySessionFallbackNotice, toolReviewBaseline, hasCapturedPrimaryActivity, hasObservedOutsideCandidate, ReviewEvidenceCaptureFailure, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_WARNING, TOOLS_ONLY_LABEL, TOOL_ONLY_HISTORY_NOTICE, type ReviewEvidencePolicy, type ReviewEvidenceMethod } from "./review-evidence";
 
@@ -2575,6 +2576,7 @@ async function settleReviewEvidence(
     let cancelled = false;
     let released = false;
     let releaseForward: (() => Promise<void>) | undefined;
+    let captureDeadline: ReturnType<typeof startReviewCaptureDeadline> | undefined;
     const abandon = async (): Promise<void> => {
       // Commitment alone owns the record away from this cleanup. A settlement
       // that was merely cancelled still has to release its private capture.
@@ -2650,9 +2652,12 @@ async function settleReviewEvidence(
       // selects its backend from live Git discovery and would arm a repository
       // that appeared since the classification.
       requireArmedWorkspaceIdentity();
+      // One budget covers the replacement and the per-file baselines that are
+      // published with it: neither is usable as a basis without the other.
+      captureDeadline = startReviewCaptureDeadline(input.config.reviewCaptureTimeoutMs, input.signal);
       const captured = await captureRawReviewCheckpointAfterGitLoss(input.cwd, randomUUID(), lostGit.checkpoint,
-        { scope: input.checkpointScope, signal: input.signal, reviewCaptureTimeoutMs: input.config.reviewCaptureTimeoutMs });
-      if (isProvenCancellation(input.signal, captured)) throw new ReviewRunCancelled();
+        { scope: input.checkpointScope, signal: captureDeadline.signal, reviewCaptureTimeoutMs: input.config.reviewCaptureTimeoutMs });
+      if (isCancelledCapture(input.signal, captured)) throw new ReviewRunCancelled();
       if (captured.status === "failed" && captured.reason === "cleanup_unconfirmed") {
         // An independent cleanup failure is not "no replacement was possible".
         // Stop rather than settle over an unconfirmed capture resource:
@@ -2703,24 +2708,44 @@ async function settleReviewEvidence(
         for (const candidate of input.evidence.candidates.values()) {
           const refreshRoot = refreshRoots.find((root) => insideWorkspaceRoots(candidate.absolutePath, [root]) !== undefined);
           if (refreshRoot === undefined) continue;
+          if (captureDeadline.expired()) break;
           try {
             refreshedCandidateBaselines.set(candidate.absolutePath, await createPathSnapshot(refreshRoot, candidate.absolutePath, {
               maxFileBytes: input.config.maxFileBytes, maxSnapshotBytes: input.config.maxSnapshotBytes,
-              ...(input.signal ? { signal: input.signal } : {}),
+              signal: captureDeadline.signal,
             }));
           } catch (error) {
             if (input.signal?.aborted) {
               // createPathSnapshot uses capture.ts's abort helper, which turns a
               // non-Error signal reason (for example "escape") into a new
-              // AbortError. Normalize only that abort-classified cause; a
+              // AbortError. Normalize only that abort-classified cause, or the
+              // deadline this read stopped for before the cancellation landed; a
               // genuine snapshot failure that raced this same abort stays.
-              if (isCaptureAbort(input.signal, error)) throw new ReviewRunCancelled();
+              if (error === captureDeadline.signal.reason || isCaptureAbort(input.signal, error)) throw new ReviewRunCancelled();
               throw error;
             }
             // An unrefreshable candidate is never compared against a stale
             // pre-gap value: its comparison boundary is cleared instead.
             refreshedCandidateBaselines.set(candidate.absolutePath, undefined);
           }
+        }
+        if (captureDeadline.expired()) {
+          if (input.signal?.aborted) throw new ReviewRunCancelled();
+          // The acquisition as a whole ran out of time, so the replacement is
+          // late too: adopt neither part and release the record it published.
+          // As for a late record inside the capture itself, an unconfirmed
+          // release stops here rather than settling over the retained record.
+          const late = forward.descriptor;
+          forward = undefined;
+          refreshedCandidateBaselines = undefined;
+          released = true;
+          try {
+            await releaseCheckpoint(input.cwd, late, input.checkpointScope);
+          } catch (error) {
+            throw new Error(`review gate: the Git-loss replacement capture could not confirm its own cleanup; retry baseline verification (${error instanceof Error ? error.message : String(error)})`);
+          }
+          if (input.signal?.aborted) throw new ReviewRunCancelled();
+          cause = `${cause}; no verified replacement snapshot could be captured (${describeReviewCheckpointFailure("replacement baseline capture", captureDeadline.signal.reason)})`;
         }
       }
       // The per-file and workspace boundaries are published together so a
@@ -3037,6 +3062,8 @@ async function settleReviewEvidence(
       // replacement before the original failure keeps its own identity.
       await abandon();
       throw error;
+    } finally {
+      captureDeadline?.dispose();
     }
   };
   if (input.evidenceCaptureFailure !== undefined) {
@@ -3577,6 +3604,17 @@ function isProvenCancellation(signal: AbortSignal | undefined, cause: unknown): 
   return isAbortClassifiedResult(cause);
 }
 
+/**
+ * A capture that stopped under a deadline shared with its candidate reads. That
+ * deadline can stop it first and the caller can still cancel while it settles:
+ * the run was cancelled, so its timeout is not reported. Any other failure that
+ * raced the cancellation keeps its own diagnostic.
+ */
+function isCancelledCapture(signal: AbortSignal | undefined, captured: EvidenceOutcome): boolean {
+  return isProvenCancellation(signal, captured)
+    || (signal?.aborted === true && reviewCaptureTimeoutDetail(captured) !== undefined);
+}
+
 /** A checkpoint operation's own typed cancellation outcome. */
 function isAbortClassifiedResult(value: unknown): boolean {
   return typeof value === "object" && value !== null
@@ -3919,28 +3957,6 @@ async function settleCheckpointReview(input: {
   // map is shared by the window and exchange comparisons, never reread later.
   const frozenCandidateAfter = new Map<string, FileSnapshot>();
   const freezeRoots = evidenceRoots ?? workspaceRootSpellings(checkpointRoot);
-  for (const candidate of input.evidence?.candidates.values() ?? []) {
-    if (insideWorkspaceRoots(candidate.absolutePath, freezeRoots) === undefined) continue;
-    try {
-      frozenCandidateAfter.set(candidate.absolutePath, await createPathSnapshot(checkpointRoot, candidate.absolutePath, {
-        maxFileBytes: config.maxFileBytes, maxSnapshotBytes: config.maxSnapshotBytes, ...(input.signal ? { signal: input.signal } : {}),
-      }));
-    } catch (error) {
-      if (input.signal?.aborted) {
-        // createPathSnapshot uses capture.ts's abort helper, which turns a
-        // non-Error signal reason (for example "escape") into a new AbortError.
-        // Normalize only that abort-classified cause; a genuine snapshot
-        // failure that raced this same abort remains visible.
-        if (isCaptureAbort(input.signal, error)) throw new ReviewRunCancelled();
-        throw error;
-      }
-    }
-  }
-  // A cancelled settlement stops at the next boundary rather than capturing an
-  // after-checkpoint nobody will ever publish. The settlement itself is raced by
-  // `awaitNativeCheckpointSettlement` for the caller that can release a late one;
-  // every other caller relies on these boundaries alone.
-  input.signal?.throwIfAborted();
   const classifyFailure = async (context: string, outcome: EvidenceOutcome & { status: string }, operation: "settlement_capture" | "window_comparison" | "exchange_comparison", rawReadOnly = false): Promise<Error> => {
     if (before.descriptor.kind === "git" && outcome.status === "unsupported" && outcome.reason === "not_a_git_repository") {
       // The initial verification is no longer current. Re-prove loss for every
@@ -3959,10 +3975,44 @@ async function settleCheckpointReview(input: {
     }
     return settleCheckpointFailure(context, outcome, input.signal, operation, rawReadOnly);
   };
-  // #758: keep the after-checkpoint bound to the verified before format.
-  const captured = await captureReviewAfterCheckpoint(cwd, randomUUID(), before.descriptor,
-    { ...options, reviewCaptureTimeoutMs: config.reviewCaptureTimeoutMs });
+  // The candidate values and the after-checkpoint are one after-state, so one
+  // budget covers both. An expired budget is left to the capture below, which
+  // then starts nothing and reports the ordinary typed timeout.
+  const deadline = startReviewCaptureDeadline(config.reviewCaptureTimeoutMs, input.signal);
+  let captured: Awaited<ReturnType<typeof captureReviewAfterCheckpoint>>;
+  try {
+    for (const candidate of input.evidence?.candidates.values() ?? []) {
+      if (insideWorkspaceRoots(candidate.absolutePath, freezeRoots) === undefined) continue;
+      if (deadline.expired()) break;
+      try {
+        frozenCandidateAfter.set(candidate.absolutePath, await createPathSnapshot(checkpointRoot, candidate.absolutePath, {
+          maxFileBytes: config.maxFileBytes, maxSnapshotBytes: config.maxSnapshotBytes, signal: deadline.signal,
+        }));
+      } catch (error) {
+        if (input.signal?.aborted) {
+          // createPathSnapshot uses capture.ts's abort helper, which turns a
+          // non-Error signal reason (for example "escape") into a new AbortError.
+          // Normalize only that abort-classified cause, or the deadline this read
+          // stopped for before the cancellation landed; a genuine snapshot
+          // failure that raced this same abort remains visible.
+          if (error === deadline.signal.reason || isCaptureAbort(input.signal, error)) throw new ReviewRunCancelled();
+          throw error;
+        }
+      }
+    }
+    // A cancelled settlement stops at the next boundary rather than capturing an
+    // after-checkpoint nobody will ever publish. The settlement itself is raced by
+    // `awaitNativeCheckpointSettlement` for the caller that can release a late one;
+    // every other caller relies on these boundaries alone.
+    input.signal?.throwIfAborted();
+    // #758: keep the after-checkpoint bound to the verified before format.
+    captured = await captureReviewAfterCheckpoint(cwd, randomUUID(), before.descriptor,
+      { ...options, signal: deadline.signal, reviewCaptureTimeoutMs: config.reviewCaptureTimeoutMs });
+  } finally {
+    deadline.dispose();
+  }
   if (captured.status !== "ok") {
+    if (isCancelledCapture(input.signal, captured)) throw new ReviewRunCancelled();
     // Re-verification of the old raw record is a read, not a capture writer failure.
     if (before.descriptor.kind === "raw" && isRawEvidenceVerificationRefusal(captured)) {
       throw settleCheckpointFailure("verifying the raw baseline for after-capture", captured, input.signal, "baseline_verification", true);

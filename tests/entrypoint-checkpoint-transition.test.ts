@@ -2106,6 +2106,81 @@ for (const fallback of [true, false]) {
   });
 }
 
+// #1200: the per-file baselines published with the replacement share its budget,
+// so a refresh that exhausts it makes the already published replacement late.
+for (const outcome of ["fallback On", "fallback Off", "cancelled", "release refused"] as const) {
+  test(`a Git-loss candidate refresh past the capture deadline adopts nothing (${outcome})`, { timeout: 20000 }, async (t) => {
+    const f = await gitLossFixture(`gitloss-refresh-${outcome.replace(" ", "-")}`);
+    const fallback = outcome !== "fallback Off";
+    const budget = 1500;
+    const session: { primarySnapshotFallback?: boolean } = {};
+    const notices: string[] = [];
+    const controller = new AbortController();
+    try {
+      const limits = { maxFileBytes: f.config.maxFileBytes, maxSnapshotBytes: f.config.maxSnapshotBytes };
+      for (const path of ["story.txt", "second.txt"]) {
+        const write = { toolName: "write", toolInput: { path, content: afterTransition } };
+        await recordToolCallEvidence({ state: f.window.evidence, cwd: f.cwd, ...write, snapshotOptions: limits, exchangeSequence: f.exchange.sequence });
+        await writeFile(join(f.cwd, path), afterTransition);
+        recordToolResultEvidence({ state: f.window.evidence, ...write, result: { content: [{ type: "text", text: "written" }] }, exchangeSequence: f.exchange.sequence });
+      }
+      const originals = [...f.window.evidence.candidates.values()].map((candidate) => [candidate, candidate.baseline] as const);
+      assert.equal(originals.length, 2);
+      const realSnapshot = capture.createPathSnapshot;
+      let refreshes = 0;
+      t.mock.method(capture, "createPathSnapshot", async (...args: Parameters<typeof realSnapshot>) => {
+        // The replacement is released before any later tool-evidence read.
+        if ((await rawRecords(f.scope)).length === 0) return realSnapshot(...args);
+        refreshes += 1;
+        await new Promise((resolve) => { setTimeout(resolve, budget + 50); });
+        if (outcome === "cancelled") controller.abort("escape");
+        return realSnapshot(...args);
+      });
+      const realRelease = reviewCheckpoint.releaseReviewCheckpoint;
+      let releases = 0;
+      t.mock.method(reviewCheckpoint, "releaseReviewCheckpoint", async (...args: Parameters<typeof realRelease>) => {
+        releases += 1;
+        return outcome === "release refused"
+          ? { status: "failed" as const, reason: "raw_checkpoint_failed" as const, detail: "fixture release refusal" }
+          : await realRelease(...args);
+      });
+      const run = runReview({
+        cwd: f.cwd, request: "edit after the Git metadata is removed", before: f.baseline, window: f.window,
+        config: { ...f.config, reviewCaptureTimeoutMs: budget }, evidence: f.window.evidence, checkpointScope: f.scope,
+        allowGitBaselineReplacement: true, signal: controller.signal, notify: (message) => { notices.push(message); },
+        evidencePolicy: { toolOnly: false, snapshotFailureFallback: fallback, scope: "primary", session },
+      });
+      if (outcome === "release refused") {
+        await assert.rejects(run, /replacement capture could not confirm its own cleanup.*fixture release refusal/);
+        assert.equal((await rawRecords(f.scope)).length, 1, "a refused release retains the record it could not remove");
+      } else {
+        const output = await run;
+        assert.deepEqual(await rawRecords(f.scope), [], "the late replacement is released");
+        if (outcome === "cancelled") {
+          assert.equal(output.result?.error, "aborted");
+          assert.doesNotMatch(notices.join("\n"), /timed out|fallback|Review disabled/);
+        } else {
+          assert.match(notices.join("\n"), /replacement baseline capture failed \(capture_timeout\): Review checkpoint capture timed out after 1500 ms/);
+          if (fallback) assert.equal(output.evidenceMethod, "tool-only-fallback");
+          else assert.equal(output.noReviewReason, "snapshot_evidence_unavailable");
+        }
+      }
+      assert.equal(refreshes, 1, "no refresh starts after the budget expired");
+      assert.equal(releases, 1, "the replacement is released exactly once");
+      assert.equal(session.primarySnapshotFallback, outcome === "fallback On" ? true : undefined);
+      if (outcome === "fallback On") assert.equal(f.window.baseline?.kind, "tool");
+      else {
+        assert.equal(f.window.baseline, f.baseline, "the proved-lost basis is kept for a retry");
+        assert.equal(f.window.activeExchange, f.exchange);
+        assert.equal(await readFile(f.marker, "utf8").catch(() => ""), "", "no reviewer runs");
+      }
+      for (const [candidate, baseline] of originals) assert.equal(candidate.baseline, baseline, "no partly refreshed baseline is published");
+    } finally {
+      await cleanupGitLoss(f);
+    }
+  });
+}
+
 test("a Git-loss Tools-only fallback cancelled at its warning never latches the session", { timeout: 20000 }, async () => {
   const f = await gitLossFixture("gitloss-latch-cancel");
   const session: { primarySnapshotFallback?: boolean } = {};

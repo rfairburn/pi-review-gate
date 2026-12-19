@@ -20,11 +20,12 @@
  *   REPLACES the operator's flag-settings layer, so at most ONE `--settings`
  *   may ever be added, and only when the configured argv carries none in real
  *   option position. That file carries `hooks` and, for opted-in managed Claude
- *   launches with a renderable command, a display-only `statusLine`. When the
- *   operator already supplies `--settings`, the approved session-only fallback is one
- *   additional `--plugin-dir` holding a hooks-only plugin (a minimal manifest
- *   plus its `hooks/hooks.json`, no JavaScript, no MCP server, no commands,
- *   no skills or statusLine). `--plugin-dir` is documented as repeatable and session-scoped,
+ *   launches with a renderable command, a display-only `statusLine`. Every Claude
+ *   launch also gets one additional `--plugin-dir` holding a hooks-only plugin (a
+ *   minimal manifest plus its `hooks/hooks.json`, no JavaScript, no MCP server, no
+ *   commands, no skills or statusLine). Beside our settings file it arms only
+ *   `Interrupt`, which older builds reject in a settings file; when the operator
+ *   already supplies `--settings` it is the session-only fallback for every event. `--plugin-dir` is documented as repeatable and session-scoped,
  *   and existing entries stay exactly as configured. Either route is still
  *   subject to the operator's own native policy — `disableSideloadFlags`,
  *   marketplace policy, and workspace trust can withhold hooks entirely. This
@@ -116,8 +117,9 @@ import type { NativeArgPositionScan } from "./native-cli-launch";
 export const NATIVE_HOOK_TIMEOUT_SECONDS = 5;
 
 /**
- * The Claude events this host observes: exactly the events the closed relay
- * protocol admits for Claude. Tool payloads are never relayed; the events carry
+ * The Claude events this host arms in the settings file. Together with
+ * {@link CLAUDE_NATIVE_PLUGIN_HOOK_EVENTS} they are exactly the events the closed
+ * relay protocol admits for Claude. Tool payloads are never relayed; the events carry
  * status edges, the closed PreCompact trigger, and the validated Stop-family
  * background snapshot only.
  */
@@ -133,6 +135,18 @@ export const CLAUDE_NATIVE_HOOK_EVENTS: readonly NativeHookEventName[] = Object.
   "StopFailure",
   "SubagentStart",
   "SubagentStop",
+]);
+
+/**
+ * Events armed only through a hooks-only plugin, never the settings file.
+ * Claude Code 2.1.335 introduced `Interrupt`. An older build (2.1.334 observed)
+ * answers an unknown event in a `--settings` file with a startup warning dialog
+ * that waits for a key, but ignores the same entry in a plugin's `hooks.json`.
+ * The plugin therefore needs no version gate: an older build never sends the
+ * event, and every other observation there is unchanged.
+ */
+export const CLAUDE_NATIVE_PLUGIN_HOOK_EVENTS: readonly NativeHookEventName[] = Object.freeze([
+  "Interrupt",
 ]);
 
 /**
@@ -476,6 +490,7 @@ function buildHookCommands(
 function claudeHookEventMap(
   entrypoints: NativeHookEntrypoints,
   routeArgv: readonly string[],
+  events: readonly NativeHookEventName[],
 ): Record<string, readonly unknown[]> {
   const entry = {
     type: "command",
@@ -490,7 +505,7 @@ function claudeHookEventMap(
   // No `matcher` and no `if`: the observer watches every event of these kinds,
   // and `if` is only evaluated on tool events, so filtering here would silently
   // withhold the status edges this host depends on.
-  for (const event of CLAUDE_NATIVE_HOOK_EVENTS) map[event] = [{ hooks: [entry] }];
+  for (const event of events) map[event] = [{ hooks: [entry] }];
   return map;
 }
 
@@ -755,17 +770,23 @@ function stageClaudeArtifacts(
   statusLineCommand: string | undefined,
   routeArgv: readonly string[],
 ): string[] {
-  const artifact = renderClaudeObserverArtifact(route, entrypoints, statusLineCommand, routeArgv);
-  if (artifact.kind === "settings") {
-    const settingsPath = namespace.writeFile(artifact.name, artifact.text);
-    return ["--settings", settingsPath];
+  const args: string[] = [];
+  let pluginEvents = CLAUDE_NATIVE_PLUGIN_HOOK_EVENTS;
+  if (route === "claude-settings-file") {
+    const settings = renderClaudeObserverSettings(entrypoints, statusLineCommand, routeArgv);
+    args.push("--settings", namespace.writeFile(CLAUDE_SETTINGS_FILE_NAME, settings));
+  } else {
+    pluginEvents = [...CLAUDE_NATIVE_HOOK_EVENTS, ...CLAUDE_NATIVE_PLUGIN_HOOK_EVENTS];
   }
-  const pluginRoot = namespace.makeDirectory(artifact.name);
-  namespace.makeDirectory(`${artifact.name}/.claude-plugin`);
-  namespace.makeDirectory(`${artifact.name}/hooks`);
-  namespace.writeFile(`${artifact.name}/.claude-plugin/plugin.json`, artifact.manifest);
-  namespace.writeFile(`${artifact.name}/hooks/hooks.json`, artifact.hooks);
-  return ["--plugin-dir", pluginRoot];
+  const plugin = renderClaudeObserverPlugin(entrypoints, routeArgv, pluginEvents);
+  const name = CLAUDE_OBSERVER_PLUGIN_DIR_NAME;
+  const pluginRoot = namespace.makeDirectory(name);
+  namespace.makeDirectory(`${name}/.claude-plugin`);
+  namespace.makeDirectory(`${name}/hooks`);
+  namespace.writeFile(`${name}/.claude-plugin/plugin.json`, plugin.manifest);
+  namespace.writeFile(`${name}/hooks/hooks.json`, plugin.hooks);
+  args.push("--plugin-dir", pluginRoot);
+  return args;
 }
 
 /** The settings file's own leaf name, on both staging routes. */
@@ -773,34 +794,29 @@ const CLAUDE_SETTINGS_FILE_NAME = "claude-hook-settings.json";
 /** The observer plugin directory's own name, on both staging routes. */
 const CLAUDE_OBSERVER_PLUGIN_DIR_NAME = "claude-observer-plugin";
 
-/** One rendered Claude observer artifact: the exact bytes, independent of where they are staged. */
-type ClaudeObserverArtifact =
-  | { readonly kind: "settings"; readonly name: string; readonly text: string }
-  | { readonly kind: "plugin"; readonly name: string; readonly manifest: string; readonly hooks: string };
-
-/**
- * The ONE renderer of the observer's Claude artifact bytes.
- */
-function renderClaudeObserverArtifact(
-  route: "claude-settings-file" | "claude-plugin-dir",
+/** The settings file: the hooks every supported build knows, plus the optional status line. */
+function renderClaudeObserverSettings(
   entrypoints: NativeHookEntrypoints,
   statusLineCommand: string | undefined,
   routeArgv: readonly string[],
-): ClaudeObserverArtifact {
-  const hooks = claudeHookEventMap(entrypoints, routeArgv);
-  if (route === "claude-settings-file") {
-    // statusLine is a shell command, not the hooks' exec form. The ephemeral
-    // settings may replace the effective status line, but do not edit any settings layer.
-    const statusLine = statusLineCommand === undefined ? undefined : { type: "command", command: statusLineCommand };
-    return { kind: "settings", name: CLAUDE_SETTINGS_FILE_NAME, text: `${JSON.stringify({ hooks, statusLine })}\n` };
-  }
-  // The approved session-only fallback: a hooks-only plugin. The manifest is
-  // optional for the provider but keeps the plugin name stable and the
-  // validator quiet; every other component directory stays absent, so nothing
-  // but these hooks is loaded.
+): string {
+  // statusLine is a shell command, not the hooks' exec form. The ephemeral
+  // settings may replace the effective status line, but do not edit any settings layer.
+  const statusLine = statusLineCommand === undefined ? undefined : { type: "command", command: statusLineCommand };
+  return `${JSON.stringify({ hooks: claudeHookEventMap(entrypoints, routeArgv, CLAUDE_NATIVE_HOOK_EVENTS), statusLine })}\n`;
+}
+
+/**
+ * The hooks-only plugin. The manifest is optional for the provider but keeps the
+ * plugin name stable and the validator quiet; every other component directory
+ * stays absent, so nothing but these hooks is loaded.
+ */
+function renderClaudeObserverPlugin(
+  entrypoints: NativeHookEntrypoints,
+  routeArgv: readonly string[],
+  events: readonly NativeHookEventName[],
+): { readonly manifest: string; readonly hooks: string } {
   return {
-    kind: "plugin",
-    name: CLAUDE_OBSERVER_PLUGIN_DIR_NAME,
     manifest: `${JSON.stringify({
       name: "pi-review-gate-native-observer",
       version: "1.0.0",
@@ -808,7 +824,7 @@ function renderClaudeObserverArtifact(
     })}\n`,
     // A plugin hooks file carries the event map inside a top-level `hooks` key;
     // the bare event map would fail to load.
-    hooks: `${JSON.stringify({ hooks })}\n`,
+    hooks: `${JSON.stringify({ hooks: claudeHookEventMap(entrypoints, routeArgv, events) })}\n`,
   };
 }
 

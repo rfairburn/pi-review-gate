@@ -75,7 +75,19 @@
  *    whether a question was answered. A root turn whose terminal record was read
  *    also ends the root requests still open in it, while a subagent's still-open
  *    request in another conversation is never touched by either path.
- * 2. A read barrier, not a fake identity. Native JSONL rows carry no `promptId`,
+ * 1d. An interrupted turn. Claude sends `Interrupt` instead of `Stop`, naming the
+ *    interrupted `prompt_id`. That ends the turn, so the row is idle unless newer
+ *    work exists. The provider may have started a QUEUED prompt already, under a
+ *    new id and with no `UserPromptSubmit`, and it flushes transcript rows just
+ *    before or just after the hook arrives (2.1.353: up to about 50 ms after). So
+ *    the bound transcript is checked once at the event, and the ordinary monitor
+ *    applies the same rule afterwards: the interrupted turn's own late rows change
+ *    nothing, and a root prompt row of another prompt is newer work. It reads as
+ *    running only when this run's hooks showed a message queued during that turn;
+ *    otherwise, and when the file cannot be read, the foreground is unknown. An
+ *    event without its prompt id, a keystroke, silence, and a dropped hook prove
+ *    nothing. Background membership and subagent requests are never touched here.
+ * 2. A read barrier, not a fake identity. Native summary rows carry no `promptId`,
  *    so this controller invents none. The barrier is a byte offset: the broker
  *    invokes a source callback BEFORE it writes the fixed ACK, the relay exits
  *    after that ACK, and the provider writes the summary only after the whole
@@ -656,6 +668,8 @@ interface WindowScan {
    * terminal pass and outranks any published claim wherever that row sits.
    */
   readonly newRootPromptWork: boolean;
+  /** The queued prompt this window shows running after an interrupted turn, if any. */
+  readonly queuedPromptId: string | null;
   /** Root-summary candidates in file order, capped, for the armed read. */
   readonly candidates: readonly TerminalCandidate[];
   /**
@@ -715,6 +729,19 @@ interface FreshStartProbe {
   readonly identity: NativeJsonlFileIdentity | null;
   /** True when the bound path was absent: nothing could have been recorded in it. */
   readonly absent: boolean;
+}
+
+/** One interrupted turn awaiting its transcript check. */
+interface InterruptProbe {
+  readonly generation: number;
+  readonly path: string;
+  readonly sessionId: string | null;
+  readonly identity: NativeJsonlFileIdentity;
+  readonly promptId: string;
+  /** File size at the turn's latest root-work hook; null when it had no usable one. */
+  readonly floor: number | null;
+  /** True when this run's hooks showed a message queued while that turn ran. */
+  readonly queued: boolean;
 }
 
 /**
@@ -783,6 +810,7 @@ const ADOPTABLE_EVENTS: ReadonlySet<string> = new Set([
   "UserPromptSubmit",
   "Stop",
   "StopFailure",
+  "Interrupt",
   "PreToolUse",
   "PostToolUse",
   "PostToolUseFailure",
@@ -1182,6 +1210,12 @@ export class NativeClaudeAcquisitionController {
   #compactionPromptSeen = false;
   /** One pending fresh-start corroboration read, or null. */
   #freshProbe: FreshStartProbe | null = null;
+  /** One interrupted turn's pending transcript check, or null. */
+  #interruptProbe: InterruptProbe | null = null;
+  /** The interrupted turn behind the current idle claim, until any newer work. */
+  #interruptedTurn: Pick<InterruptProbe, "promptId" | "queued"> | null = null;
+  /** The latest submitted root prompt, and whether another was queued on it. */
+  #submittedPrompt: { readonly id: string | null; readonly queued: boolean } | null = null;
   /**
    * True while the host's own launch of THIS run vouches an empty baseline: the
    * process was started by this owner, nothing has run in it, and it has received
@@ -1676,6 +1710,11 @@ export class NativeClaudeAcquisitionController {
     if (admitted && sameScope && isRoot && NEW_ROOT_WORK_EVENTS.has(hookEventName)) {
       this.#startupVouched = false;
       this.#compactionPromptSeen = false;
+      if (hookEventName === "UserPromptSubmit") {
+        // A prompt submitted into a running turn is queued, and reports that turn's id.
+        const id = readToken(event.prompt_id);
+        this.#submittedPrompt = { id, queued: id !== null && this.#submittedPrompt?.id === id };
+      }
       // The previous turn's terminal-witness authority is over, but rows this
       // controller has not scanned yet are still this run's facts: a completion
       // record written a moment before this hook must not go permanently unread
@@ -1702,6 +1741,8 @@ export class NativeClaudeAcquisitionController {
     if (admitted && sameScope && isRoot && hookEventName === "Stop") {
       this.#armTerminalRead(readToken(event.prompt_id),
         readNativeClaudeBackgroundMembers(event) !== null || readBackgroundCounts(event) !== null);
+    } else if (admitted && sameScope && isRoot && hookEventName === "Interrupt") {
+      this.#armInterruptProbe(readToken(event.prompt_id));
     } else if (admitted && sameScope && isRoot && (hookEventName === "StopFailure" || hookEventName === "SessionEnd")) {
       // Neither path can produce a terminal witness for this pass.
       this.#armed = null;
@@ -2798,6 +2839,8 @@ export class NativeClaudeAcquisitionController {
     else this.#retireCompactionMatch();
     this.#armed = null;
     this.#freshProbe = null;
+    this.#interruptProbe = null;
+    this.#interruptedTurn = null;
     this.#closeWatcher();
     // A preserved cursor is only safe together with the file identity it belongs
     // to: reading a replaced or truncated file from an old offset is worse than
@@ -3597,6 +3640,8 @@ export class NativeClaudeAcquisitionController {
    */
   #armTerminalRead(promptId: string | null, hasCensus: boolean): void {
     this.#terminalVerdict = null;
+    this.#interruptProbe = null;
+    this.#interruptedTurn = null;
     const compaction = this.#activeCompaction();
     const stat = compaction === null
       ? this.#statBound()
@@ -3854,6 +3899,81 @@ export class NativeClaudeAcquisitionController {
     }
     this.#syncTitle();
     this.#syncWatcher();
+    this.#emit();
+  }
+
+  /**
+   * Retire the interrupted turn's terminal read and check the transcript for a
+   * newer prompt. The published foreground stands for the length of that one read.
+   */
+  #armInterruptProbe(promptId: string | null): void {
+    if (promptId === null) return;
+    this.#startupVouched = false;
+    this.#retireTerminalWitness();
+    const path = this.#transcriptPath;
+    const bound = this.#statBound();
+    if (path === null || "gap" in bound) {
+      this.#reducer.noteInterruptSuperseded(promptId, null);
+      return;
+    }
+    const floor = this.#foregroundFloor;
+    this.#interruptProbe = {
+      generation: this.#generation,
+      path,
+      sessionId: this.#sessionId,
+      identity: this.#identity ?? { dev: bound.stats.dev, ino: bound.stats.ino },
+      promptId,
+      floor: Number.isFinite(floor) && floor > 0 ? floor : null,
+      queued: this.#submittedPrompt?.id === promptId && this.#submittedPrompt.queued,
+    };
+    void this.#readInterrupted();
+  }
+
+  async #readInterrupted(): Promise<void> {
+    const probe = this.#interruptProbe;
+    if (probe === null) return;
+    const current = (): boolean => !this.#disposed && this.#interruptProbe === probe
+      && this.#generation === probe.generation;
+    let outcome: InterruptScan | null = null;
+    let scannedTo = 0;
+    // The ordinary reader may consume rows appended while this read runs, and its
+    // cursor would then hide them. Read again until this check covers them too.
+    do {
+      const result = await readNativeJsonlTail({
+        path: probe.path,
+        from: probe.floor ?? 0,
+        maxBytes: this.#maxTailBytes,
+        maxLineBytes: this.#maxLineBytes,
+        expectIdentity: probe.identity,
+      });
+      if (!current()) return;
+      outcome = result.ok && result.oversizedLines === 0 ? scanInterruptedTurn(result, probe) : null;
+      if (outcome === null || !result.ok) break;
+      scannedTo = result.scannedTo;
+    } while (scannedTo < (this.#cursor ?? 0));
+
+    this.#interruptProbe = null;
+    const decided = outcome === "idle"
+      ? this.#reducer.confirmInterrupted(probe.promptId)
+      : this.#reducer.noteInterruptSuperseded(probe.promptId, outcome?.newerPromptId ?? null);
+    // A newer root edge was accepted meanwhile: it owns the foreground now.
+    if (decided.outcome !== "applied") return;
+    if (outcome === "idle") {
+      this.#interruptedTurn = probe;
+      this.#compactionPromptSeen = false;
+      if (this.#autoCompaction?.stage === "gap") this.#autoCompaction = null;
+    }
+    if (outcome !== null) {
+      // The rows this check judged are settled; only later ones are newer work.
+      this.#foregroundFloor = scannedTo;
+      if (this.#cursor === null) {
+        this.#cursor = scannedTo;
+        this.#identity = probe.identity;
+        this.#transcriptSeenPath = probe.path;
+      }
+    }
+    this.#syncWatcher();
+    if (this.#shouldRead()) void this.#readTail();
     this.#emit();
   }
 
@@ -4528,6 +4648,14 @@ export class NativeClaudeAcquisitionController {
           if (decided !== null && decided.index === 0 && decided.verdict !== "ended") contradicts = false;
         }
         if (scan.newRootPromptWork) this.#compactionPromptSeen = true;
+        if (contradicts && this.#interruptedTurn !== null && scan.queuedPromptId !== null
+          && this.#reducer.noteInterruptSuperseded(this.#interruptedTurn.promptId, scan.queuedPromptId).outcome === "applied") {
+          // Positively the queued prompt, not unexplained work: the row keeps running.
+          contradicts = false;
+          this.#interruptedTurn = null;
+          this.#compactionPromptSeen = false;
+          this.#foregroundFloor = scannedTo;
+        }
         if (contradicts) {
           this.#withdrawForRootWork(compactionFor !== null && scan.newRootPromptWork);
         } else {
@@ -4680,6 +4808,8 @@ export class NativeClaudeAcquisitionController {
     };
     let foregroundWork = false;
     let newRootPromptWork = false;
+    const interruptedTurn = this.#interruptedTurn;
+    let newerPrompt: { readonly queuedId: string | null } | null = null;
     let firstCandidateIndex = -1;
     let foregroundWorkAfterCandidate = false;
     const candidates: TerminalCandidate[] = [];
@@ -4811,7 +4941,15 @@ export class NativeClaudeAcquisitionController {
       // a row mixing in an unseen id, carrying a non-`tool_use` block, or holding
       // plain prose is a model that produced something new and still counts as
       // newer root work, exactly as before.
+      //
+      // Nor is anything the interrupted turn flushes after its `Interrupt` hook:
+      // a new turn always writes its own prompt row before any model row.
+      if (interruptedTurn !== null && newerPrompt === null && rootRow === "prompt" && recordStart >= this.#foregroundFloor
+        && parsed.rowSource !== "harness" && readToken(parsed.promptId) !== interruptedTurn.promptId) {
+        newerPrompt = { queuedId: queuedPromptId(parsed, interruptedTurn) };
+      }
       const foreground = (rootRow === "prompt" || rootRow === "model")
+        && (interruptedTurn === null || newerPrompt !== null)
         && !compactSummary
         && !(rootRow === "model" && isOwnOpenQuestionInvocation(parsed, openQuestionIds))
         && recordStart >= this.#foregroundFloor;
@@ -4855,6 +4993,7 @@ export class NativeClaudeAcquisitionController {
       restatedSettlements: [...restatedSettlements],
       foregroundWork,
       newRootPromptWork,
+      queuedPromptId: newerPrompt?.queuedId ?? null,
       candidates,
       firstCandidateIndex,
       foregroundWorkAfterCandidate,
@@ -5751,6 +5890,66 @@ function classifyRootTurnRow(
   // carries the conversation forward without a human turn behind it.
   if (isProviderInjectedUserRow(parsed)) return "signal";
   return "prompt";
+}
+
+/** Idle, a newer prompt (with a null id when it cannot be shown running), or null: undecidable. */
+type InterruptScan = "idle" | { readonly newerPromptId: string | null };
+
+/**
+ * The id of the queued prompt this root prompt row shows running, or null. The
+ * hooks must have shown a message queued on the interrupted turn: a local command
+ * also writes a row with a new id, but starts no turn.
+ */
+function queuedPromptId(row: Record<string, unknown>, turn: Pick<InterruptProbe, "queued">): string | null {
+  return turn.queued && row.rowSource !== "harness" && row.rowSource !== "local" ? readToken(row.promptId) : null;
+}
+
+/**
+ * Decide whether an interrupted turn was the conversation's last. Only row kind,
+ * rootness, position, `promptId`, and `rowSource` are read, never content.
+ *
+ * A root prompt row of another prompt is newer only when it follows one of the
+ * interrupted prompt's own rows, or starts at or past the turn's own floor. A later
+ * row of the interrupted prompt cancels it: that other row was injected mid-turn.
+ * Model rows carry no prompt id and belong to the prompt row they follow.
+ */
+function scanInterruptedTurn(
+  window: NativeJsonlTailSuccess,
+  probe: InterruptProbe,
+): InterruptScan | null {
+  let offset = window.scannedTo - window.records.reduce((bytes, record) => bytes + Buffer.byteLength(record, "utf8") + 1, 0);
+  let ownSeen = false;
+  let unplaced = false;
+  let newer: { readonly newerPromptId: string | null } | null = null;
+  for (const record of window.records) {
+    const start = offset;
+    offset += Buffer.byteLength(record, "utf8") + 1;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(record);
+    } catch {
+      return null;
+    }
+    if (!isRecord(parsed)) return null;
+    if (newer !== null && parsed.type === "system" && parsed.subtype === "stop_hook_summary") {
+      // The newer turn already reached a Stop pass this observer did not follow.
+      newer = { newerPromptId: null };
+      continue;
+    }
+    const row = parsed.type === "user" ? classifyRootTurnRow(parsed, probe.sessionId) : "none";
+    if (row === "none") continue;
+    if (readToken(parsed.promptId) === probe.promptId) {
+      ownSeen = true;
+      unplaced = false;
+      newer = null;
+    } else if (row === "prompt" && parsed.rowSource !== "harness") {
+      if (ownSeen || (probe.floor !== null && start >= probe.floor)) {
+        newer ??= { newerPromptId: queuedPromptId(parsed, probe) };
+      } else unplaced = true;
+    }
+  }
+  if (newer !== null) return newer;
+  return unplaced && probe.floor === null ? null : "idle";
 }
 
 /**

@@ -8640,6 +8640,213 @@ test("abort: an Escape-aborted hook publishes no count change, and the next root
   }
 });
 
+// The `Interrupt` cases below replay hook and row orders observed from Claude
+// Code 2.1.353 on Linux. The payloads themselves are synthetic.
+
+/** A persisted root prompt row carrying its provider prompt id. */
+function promptRow(promptId: string): string {
+  return jsonRow({
+    type: "user", sessionId: SESSION, isSidechain: false, promptId,
+    message: { role: "user", content: "synthetic prompt" },
+  });
+}
+
+/** The harness row Claude appends to an interrupted turn before it spawns `Interrupt`. */
+function interruptRow(promptId: string): string {
+  return jsonRow({
+    type: "user", sessionId: SESSION, isSidechain: false, promptId, rowSource: "harness",
+    message: { role: "user", content: [{ type: "text", text: "synthetic interrupt marker" }] },
+  });
+}
+
+function interrupt(h: Harness, promptId: string | undefined, extra: Record<string, unknown> = {}): void {
+  h.hook("Interrupt", { ...(promptId === undefined ? {} : { prompt_id: promptId }), source: "user", reason: "stop", ...extra });
+}
+
+const isIdle = (h: Harness): boolean => h.latest().busy === false && h.latest().activity[0] === "Ready";
+
+test("interrupt: ordinary work returns to idle and keeps background counts", async () => {
+  const h = await createHarness();
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  await h.append(promptRow("prompt-1"));
+  h.hook("PostToolUse", {
+    prompt_id: "prompt-1", tool_name: "Bash", tool_use_id: "tool-bg",
+    background_started: { id: SHELL_1, kind: "shell" },
+  });
+  h.hook("PreToolUse", { prompt_id: "prompt-1", tool_name: "Bash", tool_use_id: "tool-1" });
+  assert.equal(h.latest().busy, true);
+  await h.append(interruptRow("prompt-1"));
+  interrupt(h, "prompt-1");
+  await waitFor(() => isIdle(h), "the interrupted turn is idle");
+  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+  await settle();
+  assert.equal(isIdle(h), true, "the interrupt's own rows do not contradict the idle claim");
+  assert.deepEqual(h.gaps, []);
+  h.controller.dispose();
+});
+
+test("interrupt: a running Stop pass returns to idle whichever way the marker row and hook arrive", async () => {
+  for (const markerReadFirst of [true, false]) {
+    const received: NativeClaudeWatchHandlers[] = [];
+    const h = await createHarness({ watchFile: manualWatch(received) });
+    h.controller.observeOwnedStartup();
+    await beginTurn(h, "prompt-1");
+    await h.append(promptRow("prompt-1"));
+    h.hook("Stop", {
+      prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 1 },
+      background_members: [{ id: SHELL_1, kind: "shell" }],
+    });
+    await settle();
+    await h.append(interruptRow("prompt-1"));
+    if (markerReadFirst) {
+      readNow(received);
+      await waitFor(() => h.latest().busy === null, "the marker row alone leaves the foreground unknown");
+    }
+    interrupt(h, "prompt-1");
+    await waitFor(() => isIdle(h), "the interrupted Stop pass is idle");
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+    h.controller.dispose();
+  }
+});
+
+test("interrupt: a delayed event never clears a newer turn", async () => {
+  const h = await createHarness();
+  await beginTurn(h, "prompt-1");
+  await h.append(promptRow("prompt-1") + interruptRow("prompt-1"));
+  h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
+  await h.append(promptRow("prompt-2"));
+  interrupt(h, "prompt-1");
+  await settle();
+  assert.equal(h.latest().busy, true);
+
+  // The same race inside the transcript check itself.
+  interrupt(h, "prompt-2");
+  h.hook("UserPromptSubmit", { prompt_id: "prompt-3" });
+  await settle();
+  assert.equal(h.latest().busy, true, "the follow-up prompt wins over the pending check");
+  h.controller.dispose();
+});
+
+test("interrupt: a queued prompt that started without its own prompt hook stays running, then ends normally", async () => {
+  const h = await createHarness();
+  await beginTurn(h, "prompt-1");
+  await h.append(promptRow("prompt-1"));
+  h.hook("PreToolUse", { prompt_id: "prompt-1", tool_name: "Bash", tool_use_id: "tool-1" });
+  // Queueing a message submits it under the running prompt's id.
+  h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+  // The interrupt marker and the queued prompt share the new id and precede the hook.
+  await h.append(interruptRow("prompt-2") + promptRow("prompt-2"));
+  const before = h.snapshots.length;
+  interrupt(h, "prompt-1");
+  await settle();
+  assert.equal(h.latest().busy, true);
+  assert.ok(h.snapshots.slice(before).every((snapshot) => snapshot.busy === true), "never transiently idle");
+  // Late hooks of the interrupted prompt do not disturb the queued one.
+  h.hook("Stop", { prompt_id: "prompt-1" });
+  h.hook("Stop", { prompt_id: "prompt-2" });
+  await h.append(summaryRow({ preventedContinuation: false }));
+  await waitFor(() => isIdle(h), "the queued turn's own Stop pass ends it");
+  h.controller.dispose();
+});
+
+test("interrupt: the turn's own rows flushed after the hook keep the row idle", async () => {
+  // Observed live: idle was published, then these late rows withdrew it to unknown.
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(received) });
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  interrupt(h, "prompt-1");
+  await waitFor(() => isIdle(h), "idle before any row is flushed");
+  await h.append(promptRow("prompt-1") + rootAssistantTextRow() + interruptRow("prompt-1"));
+  const before = h.snapshots.length;
+  readNow(received);
+  await settle();
+  assert.ok(h.snapshots.slice(before).every((snapshot) => snapshot.busy === false));
+  assert.equal(isIdle(h), true);
+
+  // A prompt this run's hooks never described is still newer work.
+  await h.append(promptRow("prompt-2"));
+  readNow(received);
+  await waitFor(() => h.latest().busy === null, "an unexplained newer prompt withdraws idle");
+  h.controller.dispose();
+});
+
+test("interrupt: queued-prompt rows flushed after the hook restore running", async () => {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(received) });
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  await h.append(promptRow("prompt-1"));
+  h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+  interrupt(h, "prompt-1");
+  await waitFor(() => isIdle(h), "idle until the queued prompt appears");
+  await h.append(interruptRow("prompt-2") + promptRow("prompt-2"));
+  readNow(received);
+  await waitFor(() => h.latest().busy === true, "the queued prompt is running");
+  interrupt(h, "prompt-2");
+  await waitFor(() => isIdle(h), "and can itself be interrupted");
+  h.controller.dispose();
+});
+
+test("interrupt: only the exact session, root scope, and prompt id can end the turn", async () => {
+  const h = await createHarness();
+  await beginTurn(h, "prompt-1");
+  await h.append(promptRow("prompt-1"));
+  interrupt(h, undefined);
+  interrupt(h, "prompt-1", { session_id: OTHER_SESSION });
+  interrupt(h, "prompt-1", { agent_id: "agent-1" });
+  interrupt(h, "prompt-other");
+  await settle();
+  assert.equal(h.latest().busy, true);
+  h.controller.dispose();
+});
+
+test("interrupt: a late hook of the interrupted prompt does not revive it", async () => {
+  const h = await createHarness();
+  await beginTurn(h, "prompt-1");
+  await h.append(promptRow("prompt-1") + interruptRow("prompt-1"));
+  interrupt(h, "prompt-1");
+  await waitFor(() => isIdle(h), "idle");
+  h.hook("PreToolUse", { prompt_id: "prompt-1", tool_name: "Bash", tool_use_id: "tool-late" });
+  h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+  await settle();
+  assert.equal(isIdle(h), true);
+  h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
+  assert.equal(h.latest().busy, true, "the next real prompt still starts");
+  h.controller.dispose();
+});
+
+test("interrupt: the root question ends with its turn while a subagent's request stays pending", async () => {
+  const h = await createHarness();
+  await beginTurn(h, "prompt-1");
+  await h.append(promptRow("prompt-1"));
+  h.hook("PreToolUse", { prompt_id: "prompt-1", agent_id: "agent-1", tool_name: "AskUserQuestion", tool_use_id: "child-q" });
+  h.hook("PreToolUse", { prompt_id: "prompt-1", tool_name: "AskUserQuestion", tool_use_id: "root-q" });
+  await h.append(interruptRow("prompt-1"));
+  interrupt(h, "prompt-1", { reason: "permission_denied" });
+  await waitFor(() => isIdle(h), "idle");
+  assert.equal(h.latest().pendingInput, true, "the subagent still waits");
+  h.hook("PostToolUse", { prompt_id: "prompt-1", agent_id: "agent-1", tool_name: "AskUserQuestion", tool_use_id: "child-q" });
+  assert.equal(h.latest().pendingInput, false, "nothing of the root's question is left");
+  h.controller.dispose();
+});
+
+test("interrupt: a transcript that cannot be checked leaves the foreground unknown, never idle", async () => {
+  const unreadable = await createHarness();
+  await beginTurn(unreadable, "prompt-1");
+  await unreadable.append(`${promptRow("prompt-1")}not json\n`);
+  interrupt(unreadable, "prompt-1");
+  await waitFor(() => unreadable.latest().busy === null, "malformed row");
+  unreadable.controller.dispose();
+
+  const missing = await createHarness({ createEmpty: true });
+  await beginTurn(missing, "prompt-1");
+  interrupt(missing, "prompt-1");
+  assert.equal(missing.latest().busy, null, "no transcript");
+  missing.controller.dispose();
+});
+
 test("abort: no reported hook failure is mistaken for an abort; each one still withdraws the lane (#819)", async () => {
   // An aborted hook reports nothing, so no failure reason identifies one. Every
   // relay reason (without a refused boundary) and the broker's own refusal is a

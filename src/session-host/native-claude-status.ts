@@ -173,6 +173,10 @@ export type NativeClaudeReduceReason =
   | "turn-ended-confirmed"
   | "turn-continues-confirmed"
   | "turn-failed"
+  | "interrupt-candidate"
+  | "interrupt-unidentified"
+  | "turn-interrupted"
+  | "interrupt-superseded"
   | "non-root-terminal-record"
   | "terminal-record-inconclusive"
   | "duplicate-terminal-record"
@@ -429,6 +433,8 @@ const MAX_TRACKED_QUESTION_REQUESTS = 32;
 const MAX_REMEMBERED_CLOSED_REQUESTS = 32;
 /** Bounded memory of consumed terminal reads, so an intervening read never makes one fresh again. */
 const MAX_REMEMBERED_TERMINAL_READS = 32;
+/** Bounded memory of interrupted prompts, so their delayed hooks stay stale. */
+const MAX_INTERRUPTED_PROMPTS = 8;
 /** Bounded per-turn tool request ledger; eviction only ever degrades to unknown. */
 const MAX_TRACKED_TOOL_REQUESTS = 64;
 /**
@@ -447,6 +453,7 @@ const ADOPTABLE_EVENTS: ReadonlySet<string> = new Set([
   "UserPromptSubmit",
   "Stop",
   "StopFailure",
+  "Interrupt",
   "PreToolUse",
   "PostToolUse",
   "PostToolUseFailure",
@@ -523,6 +530,14 @@ export class NativeClaudeStatusReducer {
     const prompt = this.#rootPrompt;
     return prompt?.kind === "accepted" || prompt?.kind === "correlated" ? prompt.id : null;
   }
+
+  /**
+   * Prompts the provider reported interrupted, newest last. A prompt id names one
+   * turn, so any later turn edge naming one of these is a delayed delivery.
+   */
+  readonly #interruptedPrompts: string[] = [];
+  /** The interrupted prompt still awaiting the caller's transcript check, if any. */
+  #pendingInterrupt: string | null = null;
 
   #isSupersededPrompt(promptId: string | null): boolean {
     return promptId !== null && this.#rootPrompt?.kind === "superseded" && this.#rootPrompt.id === promptId;
@@ -933,18 +948,7 @@ export class NativeClaudeStatusReducer {
     if (this.#scope === null && sessionId !== null) this.#scope = sessionId;
     if (currentPromptId === null && promptId !== null) this.#rootPrompt = { id: promptId, kind: "correlated" };
     this.#rememberTerminalRead(sourceToken);
-    // The confirmed end ends the root census hole too: the root is stopped on
-    // nothing, so nothing it could have asked unobserved is still awaiting input.
-    this.#censusHoles.delete("root");
-    this.#retireRootRequestsWithTurnEnd();
-    this.#clearTurnToolState();
-    this.#busy = false;
-    this.#activity = [READY_ACTIVITY];
-    this.#blockingQuestion = null;
-    this.#waitingQuestionKey = null;
-    this.#foregroundOrigin = "transcript";
-    this.#freshStartPending = false;
-    this.#startupVouched = false;
+    this.#endRootTurn();
     return { outcome: "applied", reason: "turn-ended-confirmed", snapshot: this.snapshot() };
   }
 
@@ -1025,6 +1029,13 @@ export class NativeClaudeStatusReducer {
       && normalizeToolType(event.tool_name) === QUESTION_TOOL_TYPE;
     const promptId = readToken(event.prompt_id);
     const currentPromptId = this.#currentPromptId();
+    const interrupted = promptId !== null && this.#interruptedPrompts.includes(promptId);
+    // A tool close is not a turn edge: it can still settle its own request or
+    // background launch, and never claims that the turn is running.
+    if (scope === "root" && interrupted && hookEventName !== "SessionEnd"
+      && hookEventName !== "PostToolUse" && hookEventName !== "PostToolUseFailure") {
+      return { outcome: "ignored", reason: "stale-prompt" };
+    }
     if (scope === "root" && hookEventName === "Stop" && this.#isSupersededPrompt(promptId)) {
       return { outcome: "ignored", reason: "stale-prompt" };
     }
@@ -1043,7 +1054,7 @@ export class NativeClaudeStatusReducer {
       return { outcome: "ignored", reason: "stale-prompt" };
     }
     if (scope === "root" && !isQuestionClose && currentPromptId === null && promptId !== null
-      && this.#rootPrompt?.kind !== "superseded") {
+      && !interrupted && this.#rootPrompt?.kind !== "superseded") {
       this.#rootPrompt = { id: promptId, kind: "correlated" };
     }
 
@@ -1056,6 +1067,8 @@ export class NativeClaudeStatusReducer {
         return this.#reduceStop(scope);
       case "StopFailure":
         return this.#reduceStopFailure(scope);
+      case "Interrupt":
+        return this.#reduceInterrupt(scope, promptId);
       case "PreToolUse":
         return this.#reducePreToolUse(scope, event, childId);
       case "PostToolUse":
@@ -1192,6 +1205,7 @@ export class NativeClaudeStatusReducer {
   #reduceUserPromptSubmit(scope: ObservedScope, promptId: string | null): NativeClaudeReduceResult {
     if (scope === "subagent") return { outcome: "ignored", reason: "subagent-scope" };
     this.#censusHoles.delete("root");
+    this.#pendingInterrupt = null;
     this.#rootPrompt = promptId === null ? null : { id: promptId, kind: "accepted" };
     this.#busy = true;
     this.#activity = [WORKING_ACTIVITY];
@@ -1234,6 +1248,7 @@ export class NativeClaudeStatusReducer {
     // The UNDERLYING observed value, not the published projection: a turn paused
     // on one open request is still an observed running turn underneath it.
     const observedRunning = this.#busy === true;
+    this.#pendingInterrupt = null;
     this.#clearTurnToolState();
     if (!observedRunning) {
       this.#busy = null;
@@ -1245,9 +1260,81 @@ export class NativeClaudeStatusReducer {
     return { outcome: "applied", reason: "turn-end-candidate", snapshot: this.snapshot() };
   }
 
+  /**
+   * The provider ended this prompt's turn by interruption. That is positive, but
+   * the provider may already have started a QUEUED prompt, with no prompt hook of
+   * its own, before this event arrived. So the observed foreground stands until the
+   * caller has checked the transcript and calls
+   * {@link NativeClaudeStatusReducer.confirmInterrupted} or
+   * {@link NativeClaudeStatusReducer.noteInterruptSuperseded}. The prompt binding is
+   * released now, so that queued prompt's own hooks are admitted.
+   */
+  #reduceInterrupt(scope: ObservedScope, promptId: string | null): NativeClaudeReduceResult {
+    if (scope === "subagent") return { outcome: "ignored", reason: "subagent-scope" };
+    // Without a prompt id a delayed event cannot be told from a current one.
+    if (promptId === null) return { outcome: "ignored", reason: "interrupt-unidentified" };
+    this.#interruptedPrompts.push(promptId);
+    if (this.#interruptedPrompts.length > MAX_INTERRUPTED_PROMPTS) this.#interruptedPrompts.shift();
+    this.#pendingInterrupt = promptId;
+    this.#rootPrompt = { id: promptId, kind: "finished" };
+    return { outcome: "applied", reason: "interrupt-candidate", snapshot: this.snapshot() };
+  }
+
+  /**
+   * The caller read the bound transcript and found no newer prompt: the
+   * interrupted turn was the last one, so the root is idle. Refused once any newer
+   * root edge was accepted. Root question requests end with their turn; a
+   * subagent's request and census are untouched.
+   */
+  confirmInterrupted(promptId: string): NativeClaudeReduceResult {
+    if (this.#pendingInterrupt !== promptId) return { outcome: "ignored", reason: "stale-prompt" };
+    this.#rootPrompt = { id: promptId, kind: "finished" };
+    this.#endRootTurn();
+    return { outcome: "applied", reason: "turn-interrupted", snapshot: this.snapshot() };
+  }
+
+  /**
+   * The interrupted turn ended, but the transcript shows a newer prompt, whether
+   * before or after {@link NativeClaudeStatusReducer.confirmInterrupted}. With that
+   * prompt's identity the root is running it. Without one, or when the caller could
+   * not read the transcript, the foreground is unverifiable.
+   */
+  noteInterruptSuperseded(promptId: string, newerPromptId: string | null): NativeClaudeReduceResult {
+    const confirmed = this.#rootPrompt?.kind === "finished" && this.#rootPrompt.id === promptId;
+    if (this.#pendingInterrupt !== promptId && !confirmed) return { outcome: "ignored", reason: "stale-prompt" };
+    this.#endRootTurn();
+    if (newerPromptId === null) {
+      this.noteRootWorkBeyondClaims();
+    } else {
+      this.#rootPrompt = { id: newerPromptId, kind: "correlated" };
+      this.#busy = true;
+      this.#activity = [WORKING_ACTIVITY];
+      this.#foregroundOrigin = "observed";
+    }
+    return { outcome: "applied", reason: "interrupt-superseded", snapshot: this.snapshot() };
+  }
+
+  /** The one root turn end: idle and Ready, with the root's own requests ended. */
+  #endRootTurn(): void {
+    this.#pendingInterrupt = null;
+    // The confirmed end ends the root census hole too: the root is stopped on
+    // nothing, so nothing it could have asked unobserved is still awaiting input.
+    this.#censusHoles.delete("root");
+    this.#retireRootRequestsWithTurnEnd();
+    this.#clearTurnToolState();
+    this.#busy = false;
+    this.#activity = [READY_ACTIVITY];
+    this.#blockingQuestion = null;
+    this.#waitingQuestionKey = null;
+    this.#foregroundOrigin = "transcript";
+    this.#freshStartPending = false;
+    this.#startupVouched = false;
+  }
+
   /** `StopFailure` is an unsuccessful or unverifiable boundary: never idle. */
   #reduceStopFailure(scope: ObservedScope): NativeClaudeReduceResult {
     if (scope === "subagent") return { outcome: "ignored", reason: "subagent-scope" };
+    this.#pendingInterrupt = null;
     this.#clearTurnToolState();
     this.#busy = null;
     this.#activity = [];
@@ -1274,6 +1361,7 @@ export class NativeClaudeStatusReducer {
     if (toolType === null) {
       return this.#invalid("tool-name-unavailable", this.#unreadableToolDamage(scope, requestId, childId));
     }
+    if (scope === "root") this.#pendingInterrupt = null;
     if (toolType === QUESTION_TOOL_TYPE) {
       return this.#openQuestionRequest(scope, requestId, event, childId);
     }
@@ -1587,6 +1675,7 @@ export class NativeClaudeStatusReducer {
 
   #clearObservations(): void {
     this.#rootPrompt = null;
+    this.#pendingInterrupt = null;
     this.#busy = null;
     this.#activity = [];
     this.#blockingQuestion = null;
@@ -1731,6 +1820,7 @@ function sessionlessDamage(
     case "UserPromptSubmit":
     case "Stop":
     case "StopFailure":
+    case "Interrupt":
       return root ? { foreground: true, holes: [] } : NO_DAMAGE;
     case "SessionEnd":
       return root ? UNATTRIBUTABLE : NO_DAMAGE;

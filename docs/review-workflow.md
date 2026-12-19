@@ -530,6 +530,20 @@ reviewer selections.
 
 ### Snapshot-failure fallback
 
+Each review checkpoint has one elapsed time budget, **five seconds** by
+default. Set `reviewCaptureTimeoutMs` at the top level of the configuration
+to change it. Enumeration, ignore rules, reading content, integrity checks and
+publication share that budget. If it expires, capture stops, waits for pending
+work and cleanup to settle, and warns that capture timed out. No partial or
+late result becomes a baseline. This is a snapshot failure, not user
+cancellation. The deadline does not limit reviewer runtime, execute wave-base
+capture or isolated worktree creation.
+
+The optional parent checkpoint update after a worker lands uses one budget
+across both the review window and its active exchange. A timeout leaves both
+original checkpoints and evidence offsets intact. It does not undo the landing
+or shorten mandatory ownership, recovery or cleanup checks.
+
 `review.evidence.snapshotFailureFallback` is an independent setting. It is
 **On** when absent; an explicit `false` (**Off**) stays Off and is never
 rewritten.

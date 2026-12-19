@@ -318,6 +318,7 @@ A minimal config using Codex as the reviewer:
 {
   "enabled": true,
   "reviewerTimeoutMs": 600000,
+  "reviewCaptureTimeoutMs": 5000,
   "maxCorrectionCycles": 3,
   "retainBundles": "on-failure",
   "externalAgents": {

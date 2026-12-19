@@ -3836,8 +3836,15 @@
       ]
     },
     "tests/wave-worker-evidence.test.ts": {
-      "triage": "c",
-      "reason": "Actual worker-lifecycle cases skip on win32 (L260-421); GIT_CONFIG NUL is fixture plumbing."
+      "triage": "a",
+      "reason": "Exercise real wave-base capture, worktree creation and landing with an expired review budget and native Git checkout line endings. POSIX-only worker fixtures stay in the Linux suite.",
+      "nativeCases": ["#1200 an already-expired review budget leaves wave base, worktree creation, execution and landing untouched"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^#1200 an already-expired review budget leaves wave base, worktree creation, execution and landing untouched$"]
+        }
+      ]
     },
     "tests/wave-worker-lifecycle.test.ts": {
       "triage": "a",

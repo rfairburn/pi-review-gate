@@ -1278,6 +1278,11 @@ jobs:
           --test-name-pattern="^slow raw enumeration stops at the deadline and reads nothing afterwards$"
           --test-name-pattern="^a raw deadline that passes synchronously after enumeration stops before the next content read$"
           dist-test/tests/review-checkpoint-capture-deadline.test.js
+      - name: Windows wave capture and landing remain independent of review expiry
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^#1200 an already-expired review budget leaves wave base, worktree creation, execution and landing untouched$"
+          dist-test/tests/wave-worker-evidence.test.js
       - name: Windows exact source identity regressions (Node 24)
         run: node --test dist-test/tests/wave-source-identity.test.js
       # Wave ownership live-reader and wrong-owner regressions: both cases

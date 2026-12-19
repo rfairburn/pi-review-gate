@@ -1001,6 +1001,7 @@ test("#1200 an already-expired review budget leaves wave base, worktree creation
     const result = await executeWave({ cwd: source, tasks: [{ ...task, reviewEvidencePolicy: worktreePolicy(true) }], config: cfg, artifactDir: join(root, "artifacts"), waveId: "budget-zero" });
     assert.equal(result.taskResults[0]!.status, "accepted_with_warnings", result.taskResults[0]!.error);
     assert.equal(result.landing?.status, "landed");
-    assert.equal(readFileSync(join(source, "SCRIPT"), "utf8"), "BUDGET-SCRIPT\n");
+    // The landing uses Git checkout semantics, including native CRLF conversion.
+    assert.match(readFileSync(join(source, "SCRIPT"), "utf8"), /^BUDGET-SCRIPT\r?\n$/);
   } finally { mock.restoreAll(); await rm(root, { recursive: true, force: true }); }
 });

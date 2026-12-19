@@ -911,6 +911,8 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
                   if (state.reviewWindow) rememberReviewCheckpointFailure(state.reviewWindow, detail);
                   freezeReviewWindowConfig(state, config, currentScopedModels);
                 }
+              } else if (timedOut) {
+                await warnPrimaryEvidence(`WARNING: Restart ${reviewCaptureTimeoutDetail(captured)}. Tools only remains active.`);
               } else if (captured.status === "ok") {
                 beginAgentRun(state);
                 setReviewWindowCheckpointBaseline(state, {

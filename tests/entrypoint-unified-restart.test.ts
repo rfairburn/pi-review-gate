@@ -366,7 +366,7 @@ for (const failure of ["quarantine", "fresh save"] as const) {
 
 // #1200: running out of time proves no damage, so a restart capture timeout
 // takes the ordinary initial-capture policy; every other failure still blocks.
-for (const outcome of ["timeout On", "timeout Off", "other failure"] as const) {
+for (const outcome of ["timeout On", "timeout Off", "timeout Tools only", "other failure"] as const) {
   test(`damaged-checkpoint restart capture ${outcome}`, async (t) => {
     const f = await fixture(false);
     try {
@@ -376,7 +376,7 @@ for (const outcome of ["timeout On", "timeout Off", "other failure"] as const) {
       const configPath = process.env.PI_REVIEW_GATE_CONFIG!;
       const saved = JSON.parse(await readFile(configPath, "utf8"));
       await writeFile(configPath, JSON.stringify({ ...saved, reviewCaptureTimeoutMs: 1234,
-        review: { ...saved.review, evidence: { snapshotFailureFallback: outcome !== "timeout Off" } } }));
+        review: { ...saved.review, evidence: { snapshotFailureFallback: outcome !== "timeout Off", primaryToolOnly: outcome === "timeout Tools only" } } }));
       const budgets: unknown[] = [];
       const capture = t.mock.method(checkpoints, "captureReviewCheckpoint", async (...args: Parameters<typeof checkpoints.captureReviewCheckpoint>) => {
         budgets.push(args[2]?.reviewCaptureTimeoutMs);
@@ -390,6 +390,10 @@ for (const outcome of ["timeout On", "timeout Off", "other failure"] as const) {
       if (outcome === "other failure") {
         assert.match(notices, /fresh checkpoint could not be durably captured/);
         await assert.rejects(trigger(resumed.hooks, "before_agent_start", { cwd: f.cwd }, resumed.ctx), /fresh checkpoint restart failed/);
+        return;
+      }
+      if (outcome === "timeout Tools only") {
+        assert.match(notices, /timed out after 1234 ms\. Tools only remains active/);
         return;
       }
       assert.match(notices, /Cause: baseline capture failed \(capture_timeout\): Review checkpoint capture timed out after 1234 ms/);

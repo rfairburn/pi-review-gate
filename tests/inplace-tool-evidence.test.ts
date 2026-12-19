@@ -1679,6 +1679,21 @@ test("#1200 in-place after and recovery captures each get a fresh budget, and a 
   assert.equal(JSON.parse(await readFile(join(f.artifactDir, "snapshot-recovery", "baseline.json"), "utf8")).toolOnlyHistory, true);
 });
 
+test("#1200 a continuation discloses a timed-out pre-turn probe without replacing the launch basis", async t => {
+  const f = await fixture(t, { toolOnly: false, fallback: true });
+  const launch = await runInplaceLifecycle(f.input);
+  const before = await readFile(join(f.artifactDir, "baseline.json"));
+  assert.equal(launch.status, "reviewed", launch.error);
+  f.input.config.reviewCaptureTimeoutMs = 600;
+  const original = capture.createWorkspaceSnapshot;
+  let calls = 0;
+  t.mock.method(capture, "createWorkspaceSnapshot", (cwd: string, options: capture.SnapshotOptions) =>
+    ++calls === 1 ? hangUntilAborted(options) : original(cwd, options));
+  await runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue" } });
+  assert.match(f.warnings.join("\n"), /timed out after 600 ms\. The pre-turn workspace delta is unknown/);
+  assert.deepEqual(await readFile(join(f.artifactDir, "baseline.json")), before);
+});
+
 test("#1200 in-place cancellation and blocking failures stay distinct from an expired budget", async (t) => {
   for (const fallback of [false, true]) {
     const cancelled = await fixture(t, { toolOnly: false, fallback });

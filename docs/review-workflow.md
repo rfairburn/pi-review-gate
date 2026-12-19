@@ -544,6 +544,13 @@ across both the review window and its active exchange. A timeout leaves both
 original checkpoints and evidence offsets intact. It does not undo the landing
 or shorten mandatory ownership, recovery or cleanup checks.
 
+For in-place workers, the budget limits acquisition, not total startup time.
+After capture settles, the worker saves the selected outcome to `baseline.json`
+before execution. A successful capture saves the snapshot. A timeout saves
+only a small record identifying Tools only (fallback On) or review disabled
+(fallback Off). This mandatory recovery write is outside the budget. A failed
+write still blocks dispatch: a continuation must know how the task started.
+
 `review.evidence.snapshotFailureFallback` is an independent setting. It is
 **On** when absent; an explicit `false` (**Off**) stays Off and is never
 rewritten.

@@ -35,6 +35,21 @@ test("one monotonic deadline spans synchronous phases without a timer turn", asy
   assert.equal(reachedPublication, false);
 });
 
+test("a nested workspace read observes the earlier enclosing deadline synchronously", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  let continued = false;
+  await assert.rejects(withReviewCaptureDeadline(500, undefined, async outer => {
+    now = 400;
+    await withReviewCaptureDeadline(500, outer, async inner => {
+      now = 501;
+      checkReviewCaptureSignal(inner);
+      continued = true;
+    });
+  }), /timed out after 500 ms/);
+  assert.equal(continued, false);
+});
+
 test("capture preserves caller cancellation and permits long safe-integer budgets", async () => {
   const parent = new AbortController();
   const reason = new Error("cancelled by caller");

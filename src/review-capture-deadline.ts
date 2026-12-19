@@ -56,6 +56,9 @@ export function startReviewCaptureDeadline(timeoutMs?: number, signal?: AbortSig
   const controller = new AbortController();
   const cancel = () => controller.abort(signal?.reason);
   const check = () => {
+    // A nested snapshot must also observe its enclosing acquisition's clock
+    // during synchronous loops, when neither timer can run.
+    if (signal) checks.get(signal)?.();
     if (!controller.signal.aborted && performance.now() >= end) {
       controller.abort(new ReviewCaptureTimeoutError(budget));
     }

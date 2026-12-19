@@ -12,6 +12,7 @@ const OWNED_NATIVE_TOOL_NAMES = new Set([
 
 /** One correlated nested tool call (pi id `<parent tool call id>/<n>`). */
 interface NestedCallRecord {
+  executionEnded?: true;
   id: string;
   parentToolCallId: string;
   name: string;
@@ -41,6 +42,7 @@ type AnnouncedNestedCall = Pick<NestedCallRecord, "id" | "name"> & { fingerprint
 type NestedLineageCause = "unrooted" | "blocked" | "settled";
 
 interface ToolCallMember {
+  executionEnded?: true;
   id?: string;
   name: string;
   input?: Record<string, unknown>;
@@ -403,6 +405,7 @@ export class NativeToolCallPreflight {
    */
   private resolveNestedLineage(
     parentToolCallId: string,
+    forOverride = false,
   ): { ok: true } | { ok: false; cause: NestedLineageCause } {
     const group = this.currentGroup;
     if (!group) return { ok: false, cause: "unrooted" };
@@ -411,6 +414,7 @@ export class NativeToolCallPreflight {
     for (;;) {
       const record = this.nestedById.get(callerId);
       if (!record) break;
+      if (forOverride && record.executionEnded) return { ok: false, cause: "settled" };
       if (record.admission === "blocked") return { ok: false, cause: "blocked" };
       if (record.outcome === "success" || record.outcome === "error") return { ok: false, cause: "settled" };
       // A nested parent must itself be live execution evidence.
@@ -421,6 +425,7 @@ export class NativeToolCallPreflight {
     }
     const root = group.members.find((member) => member.id === callerId);
     if (!root) return { ok: false, cause: "unrooted" };
+    if (forOverride && root.executionEnded) return { ok: false, cause: "settled" };
     if (root.admission !== "allowed") {
       return { ok: false, cause: root.admission === "blocked" ? "blocked" : "unrooted" };
     }
@@ -429,19 +434,17 @@ export class NativeToolCallPreflight {
     return { ok: true };
   }
 
-  /** Walk Pi's recorded parent links, not a prefix guess on opaque root IDs. */
-  *nestedDescendants(parentId: string): Iterable<string> {
-    const remaining = [parentId];
-    const visited = new Set(remaining);
-    while (remaining.length) {
-      const parent = remaining.pop()!;
-      for (const { id } of this.nestedCallsByParent.get(parent) ?? []) {
-        if (visited.has(id) || this.nestedById.get(id)?.parentToolCallId !== parent) continue;
-        visited.add(id);
-        remaining.push(id);
-        yield id;
-      }
-    }
+  /** Execution can end during evidence capture, before the audit even starts.
+   * Remember this on the existing batch record, independently of result status. */
+  noteExecutionEnd(id: string): void {
+    const call = this.membersById.get(id) ?? this.nestedById.get(id);
+    if (call) call.executionEnded = true;
+  }
+
+  canOverride(id: string): boolean {
+    const call = this.membersById.get(id) ?? this.nestedById.get(id);
+    if (!call || call.executionEnded || call.admission !== "allowed") return false;
+    return !("parentToolCallId" in call) || this.resolveNestedLineage(call.parentToolCallId, true).ok;
   }
 
   private nestedCallsIssuedBy(parentToolCallId: string): Array<AnnouncedNestedCall | NestedCallRecord> {

@@ -100,10 +100,10 @@ export class ToolProtectionOverrideQueue {
   }
 
   /** An ended native invocation can no longer be released. */
-  retire(callId: string | undefined): void {
-    if (!callId) return;
-    const entry = this.pending.find(item => item.callId === callId);
-    if (entry) this.settle(entry, false);
+  retireInactive(isLive: (callId: string) => boolean): void {
+    for (const entry of [...this.pending]) {
+      if (entry.callId && !isLive(entry.callId)) this.settle(entry, false);
+    }
   }
 
   /** Keep every pending call blocked and close the modal. */

@@ -510,13 +510,10 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   registerHook(pi, "tool_execution_end", (...args) => {
     const id = extractToolCallId(args);
     if (!id) return;
-    overrides.retire(id);
     // Pi cancels outstanding nested calls when the script ends. Its child
     // signal isn't exposed to tool_call hooks, which may still be awaiting us.
-    for (const child of nativeToolPreflight.nestedDescendants(id)) {
-      toolProtection.retirePendingOverride(child);
-      overrides.retire(child);
-    }
+    nativeToolPreflight.noteExecutionEnd(id);
+    overrides.retireInactive(callId => nativeToolPreflight.canOverride(callId));
   });
   let checkpointRestartBlocked: string | undefined;
   const reviewCancellation = createReviewCancellationCoordinator();
@@ -1308,20 +1305,22 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     // confirmed auditor timeout is recorded as a refusal that started nothing, so
     // it spends no repeated-use allowance while every other refusal stays as it
     // was (#557).
+    const callId = extractToolCallId(args);
     let allowedOnce = false;
     let protectionDecision = await toolProtection.admitToolCall(args,
       config.toolProtection?.allowOverrides === true ? async proposal => {
         const ctx = extractContext(args);
         const settings = config.toolProtection;
         if (!sessionActive || callEpoch !== sessionEpoch || !contextIsInteractiveTui(ctx)
-          || !settings?.allowOverrides) return false;
-        const approved = await overrides.request(ctx, proposal, settings.overrideTimeoutMs, extractSignal(args), extractToolCallId(args));
+          || !settings?.allowOverrides || !callId || !nativeToolPreflight.canOverride(callId)) return false;
+        const approved = await overrides.request(ctx, proposal, settings.overrideTimeoutMs, extractSignal(args), callId);
         allowedOnce = approved && sessionActive && callEpoch === sessionEpoch;
         return allowedOnce;
       } : undefined);
     // A live permission may have been withdrawn during the audit or prompt.
     // Do not repeat the stateful duplicate preflight or spend another admission.
-    if (!protectionDecision && allowedOnce && !deferredTools.toolCallAllowed(name, nested)) {
+    if (!protectionDecision && allowedOnce && (!callId || !nativeToolPreflight.canOverride(callId)
+      || !deferredTools.toolCallAllowed(name, nested))) {
       protectionDecision = nativeToolAuthorizationBlock(name, nested, deferredTools.primaryRoleDenialReason(name, nested));
     }
     if (protectionDecision) {

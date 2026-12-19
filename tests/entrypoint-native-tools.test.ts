@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 import { activate } from "../src/index";
+import { ToolProtectionCoordinator } from "../src/tool-protection/coordinator";
 import { RESEARCH_ALLOWED_TOOLS } from "../src/execution/tool";
 import { EXECUTOR_TOOL_CATALOG_ENV, createExecutorToolCatalog } from "../src/execution/tool-catalog";
 import {
@@ -759,6 +760,38 @@ for (const interruption of ["permission withdrawn", "execution ended"] as const)
     }
   });
 }
+
+test("#1129: ending a script between preflight and audit suppresses the child's prompt", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-review-ended-before-audit-"));
+  const runtime = new NativeToolRuntime(cwd, nativeDefinitions(), ["read", "codemode"]);
+  try {
+    await writeConfig(cwd, { toolProtection: {
+      level: "aligned", auditor: { source: "external", id: "unavailable" }, allowOverrides: true,
+      scope: "selected", toolNames: ["read"],
+    } });
+    Object.assign(runtime.context, { mode: "tui", getSystemPrompt: () => "Read a file." });
+    const prompt = t.mock.fn(async () => undefined);
+    Object.assign(runtime.context.ui, { custom: prompt });
+    await activate(runtime.pi);
+    await startSession(runtime);
+    assert.equal(await submitModelCall(runtime, "codemode", "script", { code: "return tools.read({path:'a'})" }), undefined);
+    // Deliver the end at the last possible point after evidence capture but
+    // before the coordinator has registered the child in its pending map.
+    const { admitToolCall } = ToolProtectionCoordinator.prototype;
+    const admission = t.mock.method(ToolProtectionCoordinator.prototype, "admitToolCall",
+      async function(this: ToolProtectionCoordinator, ...args: Parameters<typeof admitToolCall>) {
+        await runtime.fire("tool_execution_end", { toolCallId: "script", toolName: "codemode" }, runtime.context);
+        return admitToolCall.apply(this, args);
+      });
+    const result = await submitNestedCall(runtime, "script", "read", "script/1", { path: "a" });
+    assert.equal(admission.mock.callCount(), 1);
+    assert.equal(result?.block, true);
+    assert.equal(prompt.mock.callCount(), 0);
+  } finally {
+    await runtime.fire("session_shutdown", runtime.context);
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
 
 test("#1129: ending a script retires its held descendants but not a live sibling script's denial", { timeout: 5000 }, async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-review-retire-script-"));

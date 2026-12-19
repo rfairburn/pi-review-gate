@@ -246,20 +246,6 @@ test("an execution ending during audit cannot be offered afterwards", async () =
   assert.equal(prompts, 0);
 });
 
-test("an ended script's still-auditing child never enters the operator queue", async () => {
-  const host = harness([async () => {
-    host.coordinator.retirePendingOverride("code/1");
-    return FAIL;
-  }]);
-  let prompts = 0;
-  const result = await host.coordinator.admitToolCall(call("code/1", undefined, { parent: "code" }), async () => {
-    prompts++;
-    return true;
-  });
-  assert.equal(result?.block, true);
-  assert.equal(prompts, 0);
-});
-
 test("a changed invocation cannot be released using the original preflight", async () => {
   const input = { command: "original" };
   const host = harness([async () => { input.command = "different"; return FAIL; }]);

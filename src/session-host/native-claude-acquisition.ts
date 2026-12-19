@@ -5909,8 +5909,10 @@ function queuedPromptId(row: Record<string, unknown>, turn: Pick<InterruptProbe,
  * rootness, position, `promptId`, and `rowSource` are read, never content.
  *
  * A root prompt row of another prompt is newer only when it follows one of the
- * interrupted prompt's own rows, or starts at or past the turn's own floor. A later
- * row of the interrupted prompt cancels it: that other row was injected mid-turn.
+ * interrupted prompt's own rows, or starts at or past the turn's own floor. Rows the
+ * interrupted turn flushes later never cancel it: a message consumed mid-turn is an
+ * attachment, so such a row always starts a turn. Only a local command's row, which
+ * starts none, is cancelled by a later row of the interrupted prompt.
  * Model rows carry no prompt id and belong to the prompt row they follow.
  */
 function scanInterruptedTurn(
@@ -5921,6 +5923,7 @@ function scanInterruptedTurn(
   let ownSeen = false;
   let unplaced = false;
   let newer: { readonly newerPromptId: string | null } | null = null;
+  let localCommand = false;
   for (const record of window.records) {
     const start = offset;
     offset += Buffer.byteLength(record, "utf8") + 1;
@@ -5941,14 +5944,16 @@ function scanInterruptedTurn(
     if (readToken(parsed.promptId) === probe.promptId) {
       ownSeen = true;
       unplaced = false;
-      newer = null;
+      localCommand = false;
     } else if (row === "prompt" && parsed.rowSource !== "harness") {
       if (ownSeen || (probe.floor !== null && start >= probe.floor)) {
-        newer ??= { newerPromptId: queuedPromptId(parsed, probe) };
+        if (parsed.rowSource === "local") localCommand = true;
+        else newer ??= { newerPromptId: queuedPromptId(parsed, probe) };
       } else unplaced = true;
     }
   }
   if (newer !== null) return newer;
+  if (localCommand) return { newerPromptId: null };
   return unplaced && probe.floor === null ? null : "idle";
 }
 

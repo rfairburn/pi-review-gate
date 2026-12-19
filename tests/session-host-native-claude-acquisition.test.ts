@@ -8750,6 +8750,22 @@ test("interrupt: a queued prompt that started without its own prompt hook stays 
   h.controller.dispose();
 });
 
+test("interrupt: late rows of the interrupted turn never hide a prompt that already started", async () => {
+  for (const queued of [true, false]) {
+    const h = await createHarness();
+    await beginTurn(h, "prompt-1");
+    await h.append(promptRow("prompt-1"));
+    if (queued) h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+    await h.append(promptRow("prompt-2") + interruptRow("prompt-1"));
+    const before = h.snapshots.length;
+    interrupt(h, "prompt-1");
+    await settle();
+    assert.equal(h.latest().busy, queued ? true : null);
+    assert.ok(h.snapshots.slice(before).every((snapshot) => snapshot.busy !== false), "never idle");
+    h.controller.dispose();
+  }
+});
+
 test("interrupt: the turn's own rows flushed after the hook keep the row idle", async () => {
   // Observed live: idle was published, then these late rows withdrew it to unknown.
   const received: NativeClaudeWatchHandlers[] = [];

@@ -787,9 +787,10 @@ Genuine holes in the ledger withdraw exactly as described below.
 - An **interrupted turn** sends `Interrupt` instead of `Stop`. The event must name
   this run's root session and the interrupted prompt. The observer checks the
   bound transcript for newer work. With none, the card shows `Claude idle`; when a
-  queued message starts instead, it shows running (Claude may write that message
-  just after the event, so `idle` can appear briefly first); if the file cannot be
-  read or decided, the foreground is `unknown`. A
+  message the host saw being queued starts instead, it shows running (Claude may
+  write that message just after the event, so `idle` can appear briefly first); if
+  the newer work is unexplained or the file cannot be read, the foreground is
+  `unknown`. A
   delayed event cannot clear a newer turn, and late hooks of the interrupted
   prompt cannot revive it. Background counts and a subagent's pending question
   are unchanged. Interrupting an automatic review is never a pass: the review

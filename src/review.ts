@@ -3282,7 +3282,7 @@ interface UnavailableEvidence {
  * The queue entry itself establishes unavailability; only the reason label
  * is recovered from the producer's fixed diagnostic prefix. */
 function queuedEvidenceFailure(detail: string): ReviewEvidenceFailure {
-  if (/^advance(?:GitCheckpoint|RawReviewCheckpoint) /.test(detail)) {
+  if (/^advance(?:GitCheckpoint|RawReviewCheckpoint|ReviewCheckpoint) /.test(detail)) {
     return { operation: "parent_checkpoint_advance",
       reason: boundedEvidenceReason(/^\S+ refused \(([^()]*)\)/.exec(detail)?.[1], "advance_failed") };
   }

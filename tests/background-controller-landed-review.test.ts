@@ -1661,10 +1661,55 @@ test("one post-landing deadline discards both late and earlier composites withou
     assert.equal(f.releases.length, 2);
     assert.equal(releaseCount(f.releases, f.windowOld), 0);
     assert.equal(releaseCount(f.releases, f.exchangeOld), 0);
+    t.mock.restoreAll();
+    const script = await writeLandingExecutorScript(f.root, [{ sentinel: "ADVANCE_TIMEOUT", file: "landed.txt" }]);
+    for (const snapshotFailureFallback of [false, true]) {
+      const settled = await runReview({
+        cwd: f.root, before: f.window.baseline!, window: f.window, request: "review the parent contribution",
+        config: { ...executionConfig(script, {}, { passingReviewer: true }), retainBundles: "never" },
+        evidence: f.window.evidence, evidencePolicy: { scope: "primary", toolOnly: false, snapshotFailureFallback },
+        checkpointScope: f.state.checkpointScope, queuedCheckpointFailure: f.handoffs[0]!.detail,
+        requireNewToolActivity: true, allowInitialContextOnlyFallback: true,
+      });
+      assert.match(settled.evidenceCoverageNotice ?? "", /parent_checkpoint_advance: capture_timeout/);
+      if (snapshotFailureFallback) assert.equal(settled.evidenceMethod, "tool-only-fallback");
+      else assert.equal(settled.noReviewReason, "snapshot_evidence_unavailable");
+    }
   } finally {
     checkpoints.advanceRawReviewCheckpoint = advance;
     await f.restore();
   }
+});
+
+test("a legacy post-landing deadline preserves the snapshot but does not mask a racing error", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "prg-legacy-advance-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = normalizeConfig({ reviewCaptureTimeoutMs: 400 });
+  const { state, baseline } = await armParentReviewWindow(root, config);
+  const window = state.reviewWindow!;
+  const original = window.baseline;
+  const handoffs: string[] = [];
+  const ledger = new ParentCheckpointLedger({
+    config: () => config, state: () => state, cwd: () => root,
+    associationsSnapshot: () => { throw new Error("unexpected save"); },
+    addActivityContext: () => {},
+    onReviewCheckpointAdvanceFailure: (_, detail) => { handoffs.push(detail); },
+  });
+  let now = 0;
+  let fail = false;
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(require("../src/capture"), "createWorkspaceSnapshot", async () => {
+    now += 500;
+    if (fail) throw new Error("independent failure");
+    return baseline;
+  });
+  const advance = () => ledger.checkpointParent(window.id, original, baseline, root, ["file.txt"], {}, { reviewed: true });
+  await advance();
+  assert.equal(window.baseline, original);
+  assert.match(handoffs[0]!, /advanceReviewCheckpoint refused \(capture_timeout\)/);
+  fail = true;
+  await assert.rejects(advance(), /independent failure/);
+  assert.equal(handoffs.length, 1);
 });
 
 test("the ledger hands the still-current window to onReviewCheckpointAdvanceFailure exactly once, releasing only its own composite", async () => {

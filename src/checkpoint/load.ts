@@ -184,11 +184,12 @@ export async function loadGitCheckpoint(
             detail: truncateDetail(`checkpoint record is ${opened.size} bytes, above the ${loadCap}-byte load cap; refusing to buffer an over-sized record`),
           };
         }
-        bytes = await handle.readFile();
+        bytes = await handle.readFile({ signal: spec.signal });
       } finally {
         await handle.close().catch(() => undefined);
       }
     } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") throwIfAborted(spec.signal);
       if (fsCodeOf(error) === "ENOENT") {
         return { status: "failed", reason: "checkpoint_data_missing", detail: `durable checkpoint record is missing: ${recordPath}` };
       }

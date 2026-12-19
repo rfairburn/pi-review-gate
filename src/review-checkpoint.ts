@@ -2146,7 +2146,8 @@ export async function loadReviewCheckpoint(root: string, descriptor: ReviewCheck
     let bytes: Buffer;
     try {
       if (!fileHandleIdentity(s, await readRecord(handle.stat()))) throw new RawCheckpointDamage("record raced");
-      bytes = await readRecord(handle.readFile());
+      bytes = await readRecord(handle.readFile({ signal: options.signal }));
+      checkAbort(options);
       if (!fileHandleIdentity(s, await readRecord(handle.stat())) || bytes.length !== s.size) throw new RawCheckpointDamage("record raced");
     } finally { await handle.close(); }
     if (!identity(s, await readRecord(lstat(path))) || sha(bytes) !== raw.digest) throw new RawCheckpointDamage("record digest/identity mismatch");

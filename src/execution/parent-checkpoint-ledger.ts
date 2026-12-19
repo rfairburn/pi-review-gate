@@ -31,7 +31,7 @@ import {
   type ReviewGateConfig,
 } from "../config";
 import { createWorkspaceSnapshot, type FileSnapshot, type WorkspaceSnapshot } from "../capture";
-import { checkReviewCaptureSignal, ReviewCaptureTimeoutError, startReviewCaptureDeadline, withReviewCaptureDeadline } from "../review-capture-deadline";
+import { checkReviewCaptureSignal, ReviewCaptureTimeoutError, startReviewCaptureDeadline } from "../review-capture-deadline";
 import {
   activeExchangeBaseline,
   checkpointReviewWindow,
@@ -473,22 +473,26 @@ export class ParentCheckpointLedger {
       const config = env.config();
       const priorWindow = window.baseline;
       const priorExchange = window.activeExchange?.baseline;
+      const deadline = startReviewCaptureDeadline(config.reviewCaptureTimeoutMs);
+      const { signal } = deadline;
       try {
-        const next = await withReviewCaptureDeadline(config.reviewCaptureTimeoutMs, undefined, async signal => {
-          const after = await createWorkspaceSnapshot(sourceRoot, {
-            maxFileBytes: config.maxFileBytes, maxSnapshotBytes: config.maxSnapshotBytes,
-            reuseUnchangedFrom: before, signal,
-          });
-          checkReviewCaptureSignal(signal);
-          if (env.state().reviewWindow?.id !== reviewWindowId) return;
-          const accumulated = snapshotOfReviewBaseline(activeExchangeBaseline(env.state()));
-          return accumulated && selectiveCheckpoint(accumulated, taskBaseline.snapshot, before, after, landedPaths, sourceRoot, signal);
+        const after = await createWorkspaceSnapshot(sourceRoot, {
+          maxFileBytes: config.maxFileBytes, maxSnapshotBytes: config.maxSnapshotBytes,
+          reuseUnchangedFrom: before, signal,
         });
-        if (next && env.state().reviewWindow?.id === reviewWindowId) checkpointReviewWindow(env.state(), next);
+        checkReviewCaptureSignal(signal);
+        if (env.state().reviewWindow?.id !== reviewWindowId) return;
+        const accumulated = snapshotOfReviewBaseline(activeExchangeBaseline(env.state()));
+        if (!accumulated) return;
+        const next = selectiveCheckpoint(accumulated, taskBaseline.snapshot, before, after, landedPaths, sourceRoot, signal);
+        checkReviewCaptureSignal(signal);
+        checkpointReviewWindow(env.state(), next);
       } catch (error) {
-        if (!(error instanceof ReviewCaptureTimeoutError)) throw error;
-        this.reportReviewEvidenceAdvanceFailure(faultContext, window, priorWindow, priorExchange, error.message);
-        return;
+        if (!(signal.reason instanceof ReviewCaptureTimeoutError) || (error !== signal.reason && !(error instanceof Error && error.name === "AbortError"))) throw error;
+        this.reportReviewEvidenceAdvanceFailure(faultContext, window, priorWindow, priorExchange,
+          `advanceReviewCheckpoint refused (capture_timeout): ${signal.reason.message}`);
+      } finally {
+        deadline.dispose();
       }
       return;
     }
@@ -508,7 +512,8 @@ export class ParentCheckpointLedger {
     const deadline = startReviewCaptureDeadline(env.config().reviewCaptureTimeoutMs);
     const expired = () => {
       if (!deadline.expired()) return false;
-      this.reportReviewEvidenceAdvanceFailure(faultContext, window, oldWindow, oldExchange, messageOf(deadline.signal.reason));
+      this.reportReviewEvidenceAdvanceFailure(faultContext, window, oldWindow, oldExchange,
+        `advanceReviewCheckpoint refused (capture_timeout): ${messageOf(deadline.signal.reason)}`);
       return true;
     };
     try {
@@ -544,7 +549,7 @@ export class ParentCheckpointLedger {
         if (old.descriptor.kind === "raw" && await reviewCheckpointWorkspaceRoot(sourceRoot, old.descriptor) !== old.descriptor.root) {
           throw new Error("Parent raw checkpoint belongs to a different workspace.");
         }
-        if (expired()) return;
+        if ((advanced.ok || advanced.aborted) && expired()) return;
         if (!advanced.ok) {
           // #803: the review-evidence advance is optional bookkeeping, never a
           // landing or conflict-clearance gate. Abandon the whole optional
@@ -680,7 +685,7 @@ export class ParentCheckpointLedger {
     checkpointId: string,
     context: BackgroundFaultContext,
     signal: AbortSignal,
-  ): Promise<{ ok: true; descriptor: ReviewCheckpointDescriptor } | { ok: false; detail: string }> {
+  ): Promise<{ ok: true; descriptor: ReviewCheckpointDescriptor } | { ok: false; detail: string; aborted?: boolean }> {
     if (old.descriptor.kind === "git") {
       // Root resolution is an independent precondition, so it stays outside the
       // advance boundary. The selector paths are already repository-relative,
@@ -720,7 +725,7 @@ export class ParentCheckpointLedger {
         if (GIT_OWNERSHIP_REASONS.has(advanced.reason) && advanced.verification !== "composite") {
           throw new Error(`Parent Git checkpoint ownership validation failed: ${detail}`);
         }
-        return { ok: false, detail };
+        return { ok: false, detail, aborted: advanced.reason === "aborted" };
       }
       return { ok: true, descriptor: { kind: "git", checkpoint: advanced.value.descriptor } };
     }
@@ -754,7 +759,7 @@ export class ParentCheckpointLedger {
     if (advanced.verification === "original-owner") {
       throw new Error(`Parent raw checkpoint ownership validation failed: ${advanced.detail ?? advanced.reason}`);
     }
-    return { ok: false, detail };
+    return { ok: false, detail, aborted: advanced.reason === "aborted" };
   }
 
   /** A missing sidecar acknowledgement leaks conservatively; it must not

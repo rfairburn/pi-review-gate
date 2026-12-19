@@ -76,12 +76,14 @@ export type SidebarThemeRole =
    * semantic roles because one status row can carry two independent facts:
    * an idle agent waiting for input is not the same as a running agent that
    * happens to have no pending input. A role paints only the value word
-   * (`running`, `idle`, `none`, `unknown`); the harness label has its own roles
-   * below, and the `input ` label word, the generic `agent ` label, and the
-   * separator stay on the neutral pane canvas.
+   * (`running`, `bg work`, `idle`, `none`, `unknown`); the harness label has its
+   * own roles below, and the `input ` label word, the generic `agent ` label, and
+   * the separator stay on the neutral pane canvas.
    */
   | "statusStarting"
   | "statusRunning"
+  /** Background-only work beside a foreground at rest (#1180): `bg work`. */
+  | "statusBackground"
   | "statusWaiting"
   | "statusIdle"
   | "statusUnknown"
@@ -215,6 +217,8 @@ const SHARED_ROLE_COLOURS: Readonly<Record<SidebarThemeRole, SidebarRoleColour>>
   secondary: { token: "muted", bold: false },
   statusStarting: { token: "mdLink", bold: true },
   statusRunning: { token: "success", bold: true },
+  // Bold blue in BOTH appearances, unlike Light's unbolded `starting`.
+  statusBackground: { token: "mdLink", bold: true },
   statusWaiting: { token: "warning", bold: true },
   statusIdle: { token: "muted", bold: false },
   statusUnknown: { token: "dim", bold: false },

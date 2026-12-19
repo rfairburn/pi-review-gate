@@ -28,6 +28,8 @@ import {
 } from "./launch";
 import {
   MAX_NATIVE_CLI_ARGS,
+  PI_SESSION_NAME_UNAVAILABLE_LABEL,
+  PI_SESSION_STARTING_LABEL,
   isNativeCliBackend,
   isNativeCliTargetId,
   resolveSessionBackend,
@@ -5380,7 +5382,7 @@ export class InstanceManager {
 			: validateNativeCliTarget(options.nativeCliTarget);
 		const label = isNativeCliBackend(backend)
 			? sessionBackendDisplayLabel(backend)
-			: (options?.label === undefined ? "(session starting)" : validateLabel(options.label));
+			: (options?.label === undefined ? PI_SESSION_STARTING_LABEL : validateLabel(options.label));
 		const workspace = options?.workspace;
 		if (typeof workspace !== "string" || workspace === "") {
 			throw new Error("session-host: create requires an explicit workspace directory");
@@ -15023,14 +15025,14 @@ async #ensureNativeReviewDirectoryAsync(
 			if (next === null) {
 				record.nativeSession = null;
 				record.currentNativeSessionFile = undefined;
-				record.label = "(session name unavailable)";
+				record.label = PI_SESSION_NAME_UNAVAILABLE_LABEL;
 			} else if (next !== undefined) {
 				const { currentFile, ...nextSession } = next;
 				if (previous && (nextSession.epoch < previous.epoch
 					|| (nextSession.sessionId !== previous.sessionId && nextSession.epoch <= previous.epoch))) {
 					record.nativeSession = null;
 					record.currentNativeSessionFile = undefined;
-					record.label = "(session name unavailable)";
+					record.label = PI_SESSION_NAME_UNAVAILABLE_LABEL;
 				} else {
 					// Never forget positive saved evidence for the SAME current binding.
 					if (previous?.sessionId === nextSession.sessionId && previous.persistence === "saved") nextSession.persistence = "saved";
@@ -15055,7 +15057,7 @@ async #ensureNativeReviewDirectoryAsync(
 			} else {
 				record.nativeSession = null;
 				record.currentNativeSessionFile = undefined;
-				record.label = "(session name unavailable)";
+				record.label = PI_SESSION_NAME_UNAVAILABLE_LABEL;
 			}
 		} else {
 			// An older reporter cannot refresh current-file authority. Keep prior
@@ -15214,7 +15216,7 @@ async #ensureNativeReviewDirectoryAsync(
 		record.activity = [];
 		record.nativeSession = null;
 		record.currentNativeSessionFile = undefined;
-		record.label = "(session name unavailable)";
+		record.label = PI_SESSION_NAME_UNAVAILABLE_LABEL;
 		this.#safeChanged(record.id);
 	}
 

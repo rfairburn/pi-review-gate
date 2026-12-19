@@ -48,6 +48,7 @@
 
     <!-- Agent activity and input observation -->
     <string name="activity_running">Agent running</string>
+    <string name="activity_background_work">Agent bg work</string>
     <string name="activity_waiting">Agent waiting</string>
     <string name="activity_idle">Agent idle</string>
     <string name="activity_unknown">Agent state unknown</string>

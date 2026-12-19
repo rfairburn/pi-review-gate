@@ -60,6 +60,7 @@ import {
   frameHeaderMatches,
   isSidebarFocusedFrame,
   parseRosterFrame,
+  rosterTitleFor,
   selectedRosterEntry,
   SIDEBAR_COLUMNS,
   sidebarPaneLines,
@@ -553,15 +554,15 @@ function selectedRosterLabel(frame: string): string | undefined {
 }
 
 /**
- * The complete, frozen public stop confirmation for one exact native title: the
- * header, the frozen target title, the full warning, and both confirm/cancel
+ * The complete, frozen public stop confirmation for one observed native caption:
+ * the header, the frozen target's card title for that caption, the full warning, and both confirm/cancel
  * hints must all be drawn. A partial repaint never authorizes a stop.
  */
-export function hasPosixStopConfirmation(frame: string, title: string): boolean {
+export function hasPosixStopConfirmation(frame: string, displayName: string): boolean {
   const pane = sidebarPaneLines(frame, SIDEBAR_COLUMNS).slice(1);
   const warning = pane.slice(2, -1).join(" ").replace(/\s+/gu, " ").trim();
   return pane[0]?.trim() === "Stop session?"
-    && pane[1]?.trim() === title
+    && pane[1]?.trim() === rosterTitleFor(displayName)
     && warning === "Stopping will stop its active turn, questions, background tasks, and shells"
     && pane.at(-1)?.trim() === "enter/y = stop | esc/n = cancel";
 }
@@ -1127,7 +1128,7 @@ export class PosixLauncherPtyDriver {
   async moveRosterTo(label: string): Promise<void> {
     await this.ensureSidebarFocus();
     for (let presses = 0; presses < 8; presses += 1) {
-      if (selectedRosterLabel(this.currentText()) === label) return;
+      if (selectedRosterLabel(this.currentText()) === rosterTitleFor(label)) return;
       const beforeLabel = selectedRosterLabel(this.currentText());
       assert.ok(beforeLabel, "actual public Main sidebar exposes a selected row");
       const before = this.frameRevision;
@@ -1135,7 +1136,7 @@ export class PosixLauncherPtyDriver {
       await this.waitFrame((frame) => selectedRosterLabel(frame) !== beforeLabel,
         "sidebar selection advances", before);
     }
-    assert.equal(selectedRosterLabel(this.currentText()), label, "actual launcher Main sidebar selected the requested row");
+    assert.equal(selectedRosterLabel(this.currentText()), rosterTitleFor(label), "actual launcher Main sidebar selected the requested row");
   }
 
   async createNativeSession(workspace: string): Promise<PosixOwnedSession> {
@@ -1235,7 +1236,7 @@ export class PosixLauncherPtyDriver {
     const displayName: string = rawDisplayName;
     // A successful New submission activates the created child as the Main
     // input owner without a second host-row Enter; the sidebar stays visible.
-    await this.waitFrame((frame) => selectedRosterLabel(frame) === displayName
+    await this.waitFrame((frame) => selectedRosterLabel(frame) === rosterTitleFor(displayName)
       && frameHeaderMatches(frame, displayName) && isCompleteMainFocusedRoster(frame),
     "the new native row is the active Main input owner with a complete Main-focused frame");
     this.focus = "main";
@@ -1276,7 +1277,7 @@ export class PosixLauncherPtyDriver {
     await this.ensureSidebarFocus();
     await this.moveRosterTo(session.displayName);
     const selected = selectedRosterEntry(this.currentText(), SIDEBAR_COLUMNS);
-    if (selected === undefined || selected.kind !== "native" || selected.title !== session.displayName) {
+    if (selected === undefined || selected.kind !== "native" || selected.title !== rosterTitleFor(session.displayName)) {
       throw new Error("the exact selected native row is required before requesting a stop");
     }
     assert.ok(isSidebarFocusedFrame(this.currentText(), SIDEBAR_COLUMNS),

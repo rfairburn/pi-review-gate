@@ -819,10 +819,17 @@ private fun SessionCard(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                StatusValueChip(
-                    lifecycleChipText(row.metadata.lifecycle, row.metadata.exitCode, roles.lifecycle?.style(theme)),
-                )
-                AgentChip(row.agentActivity, row.harness, roles.agent?.style(theme), theme)
+                val startingHarness = row.startingHarness
+                if (startingHarness != null) {
+                    // A starting row has no agent value yet, so its harness names the
+                    // lifecycle value instead of drawing "Starting" beside "No agent".
+                    StatusValueChip(startingChipText(startingHarness, roles.lifecycle?.style(theme), theme))
+                } else {
+                    StatusValueChip(
+                        lifecycleChipText(row.metadata.lifecycle, row.metadata.exitCode, roles.lifecycle?.style(theme)),
+                    )
+                    AgentChip(row.agentActivity, row.harness, roles.agent?.style(theme), theme)
+                }
                 // Like the desktop card, input status is shown only for a starting or
                 // alive row; the observation itself stays in the expanded details.
                 if (row.metadata.lifecycle == RosterLifecycle.STARTING || row.metadata.lifecycle == RosterLifecycle.ALIVE) {
@@ -951,6 +958,19 @@ private fun lifecycleChipText(lifecycle: RosterLifecycle, exitCode: Double?, sty
     return sessionStatusChipText(null, if (exitCode != null) "$base ${exitCode.toInt()}" else base, style)
 }
 
+/** The [harness] name in its own color. */
+private fun harnessName(harness: SessionBackend, theme: SessionStatusTheme): AnnotatedString =
+    AnnotatedString(harness.displayLabel, sessionStatusSpanStyle(harness.nameStyle(theme)))
+
+/** Starting on a known harness: its name in its own color, then the painted starting value. */
+@Composable
+private fun startingChipText(
+    harness: SessionBackend,
+    style: SessionStatusStyle?,
+    theme: SessionStatusTheme,
+): AnnotatedString =
+    sessionStatusChipText(harnessName(harness, theme), stringResource(R.string.session_card_value_starting), style)
+
 /**
  * The agent chip: the [harness] name in its own color, or a neutral "Agent" when the
  * harness is unknown, then the painted observed value. A longer harness name takes its
@@ -967,8 +987,7 @@ private fun AgentChip(
     if (harness == null || activity == null) {
         StatusValueChip(neutral)
     } else {
-        val name = AnnotatedString(harness.displayLabel, sessionStatusSpanStyle(harness.nameStyle(theme)))
-        StatusValueChip(agentChipText(name, activity, style), noWiderThan = neutral)
+        StatusValueChip(agentChipText(harnessName(harness, theme), activity, style), noWiderThan = neutral)
     }
 }
 
@@ -977,6 +996,8 @@ private fun AgentChip(
 private fun agentChipText(agent: CharSequence, activity: AgentActivity?, style: SessionStatusStyle?): AnnotatedString {
     return when (activity) {
         AgentActivity.RUNNING -> sessionStatusChipText(agent, stringResource(R.string.session_card_value_running), style)
+        AgentActivity.BACKGROUND_WORK ->
+            sessionStatusChipText(agent, stringResource(R.string.session_card_value_background_work), style)
         AgentActivity.WAITING -> sessionStatusChipText(agent, stringResource(R.string.session_card_value_waiting), style)
         AgentActivity.IDLE -> sessionStatusChipText(agent, stringResource(R.string.session_card_value_idle), style)
         AgentActivity.UNKNOWN -> sessionStatusChipText(

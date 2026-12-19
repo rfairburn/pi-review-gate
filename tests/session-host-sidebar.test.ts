@@ -2834,7 +2834,7 @@ test("truthful card status: observed/unknown agent and input state below the tit
   // No conflation: exited/error rows never claim agent or input state.
   assert.equal(statusFor("gone"), "  exited (code 3)");
   assert.equal(statusFor("err"), "  error (code 1)");
-  assert.equal(statusFor("warm"), "  starting | input none");
+  assert.equal(statusFor("warm"), "  Pi starting | input none");
 
   // Agent and input facts stay independently painted: the harness label takes
   // its own identity colour and each observed VALUE its status colour, while the
@@ -2936,8 +2936,8 @@ test("activity-intent counts are honest: observed integers shown, anything else 
   // 6 expanded cards (25 rows) + 3 action rows fit at 40x40.
   const texts = rosterView(harness.controller, 40, 40).texts;
   const known = cardIndex(texts, "Known");
-  // Observed activity intent keeps the row running, never idle.
-  assert.equal(texts[known + 1]?.trimEnd(), "> Pi running | input none");
+  // Observed activity intent beside a foreground at rest is background-only work, never idle.
+  assert.equal(texts[known + 1]?.trimEnd(), "> Pi bg work | input none");
   assert.equal(texts[known + 2]?.trimEnd(), "  bg tasks 2 | shells 0", "an observed zero is shown as zero");
   assert.equal(texts[known + 3]?.trimEnd(), "    compiling");
   assert.equal(texts[known + 4]?.trimEnd(), "    tests");

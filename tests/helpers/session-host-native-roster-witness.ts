@@ -178,12 +178,12 @@ const HEADER_PATTERN = /^\s*Sessions \((\d+)\)\s*$/u;
  * `unknown` — a different fact, never zero, never rest — and it is admitted
  * literally: `n/a`, `NA`, `N/A (…)` or any other annotation stays no parse.
  *
- * A live row's first cell is labeled with its harness name, or with the generic
- * `agent` when a remote owner's channel could not report one. Only a `Claude` row
- * may draw the separator as `| `: the renderer reclaims that one cell when the
+ * A starting or live row's first cell is labeled with its harness name, or with
+ * the generic `agent` when a remote owner's channel could not report one. Only a
+ * `Claude` row may draw the separator as `| `: the renderer reclaims that one cell when the
  * row would not otherwise fit its pane (#1132).
  */
-const STATUS_PATTERN = /^(?:starting \| input (?:pending|none|unknown|N\/A)|(?:(?:agent|Pi|Codex|Claude) (?:running|waiting|idle|unknown|N\/A) \| |Claude (?:running|waiting|idle|unknown|N\/A)\| )input (?:pending|none|unknown|N\/A)|exited(?: \(code -?\d+\))?|error(?: \(code -?\d+\))?)$/u;
+const STATUS_PATTERN = /^(?:(?:(?:agent|Pi|Codex|Claude) (?:starting|running|bg work|waiting|idle|unknown|N\/A) \| |Claude (?:starting|running|bg work|waiting|idle|unknown|N\/A)\| )input (?:pending|none|unknown|N\/A)|exited(?: \(code -?\d+\))?|error(?: \(code -?\d+\))?)$/u;
 /**
  * The two independently labeled count cells the shared card formatter emits.
  * There is no combined-unknown alternative: both `bg tasks` and `shells` are
@@ -601,6 +601,21 @@ export function renderedTitleMatches(rendered: string | undefined, canonical: st
 }
 
 /**
+ * The card title the renderer draws for one observed Pi caption (#841): Pi's
+ * empty-conversation caption is not a title, so that card is named by its
+ * harness. Cards only: the outer header still draws the caption itself, so header
+ * witnesses keep matching it exactly.
+ */
+export function rosterTitleFor(displayName: string): string {
+  return displayName === "(no messages)" ? "Pi" : displayName;
+}
+
+/** True when a rendered (possibly clipped) CARD title belongs to one observed caption. */
+export function rosterTitleMatches(rendered: string | undefined, displayName: string): boolean {
+  return renderedTitleMatches(rendered, rosterTitleFor(displayName));
+}
+
+/**
  * Maps a complete rendered roster to its real navigation order. Native cards
  * must correlate one-to-one with owned session labels; action entries come
  * only from the parsed frame, including an optional final settings row.
@@ -617,7 +632,7 @@ export function rosterNavigationTargets(
       targets.push({ position: entry.position, label: entry.label });
       continue;
     }
-    const owners = owned.filter((session) => renderedTitleMatches(entry.title, session.displayName));
+    const owners = owned.filter((session) => rosterTitleMatches(entry.title, session.displayName));
     if (owners.length !== 1 || matched.has(owners[0]!)) return undefined;
     matched.add(owners[0]!);
     targets.push({ position: entry.position, label: owners[0]!.rowProbe });

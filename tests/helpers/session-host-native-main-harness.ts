@@ -65,6 +65,7 @@ import {
   rosterNavigationDirection,
   rosterNavigationTargets as parseRosterNavigationTargets,
   renderedTitleMatches,
+  rosterTitleMatches,
   selectedRosterCard,
   selectedRosterEntry,
   sidebarPaneLines,
@@ -2386,7 +2387,7 @@ export class MainPtyDriver {
     if (selected === undefined) return false;
     const matches = this.sessions().filter((session) => session.rowProbe === label);
     return matches.length === 1 && selected.kind === "native"
-      ? renderedTitleMatches(selected.title, matches[0]!.displayName)
+      ? rosterTitleMatches(selected.title, matches[0]!.displayName)
       : selected.label === label;
   }
 
@@ -2403,12 +2404,12 @@ export class MainPtyDriver {
   }
 
   private selectedCaptionMatches(text: string, displayName: string): boolean {
-    return renderedTitleMatches(this.selectedCardTitle(text), displayName);
+    return rosterTitleMatches(this.selectedCardTitle(text), displayName);
   }
 
   private rosterHasCaption(text: string, displayName: string): boolean {
     return parseRosterFrame(text, this.sidebarColumnCount()).cards
-      .some((card) => renderedTitleMatches(card.title, displayName));
+      .some((card) => rosterTitleMatches(card.title, displayName));
   }
 
   /** True only for a fully drawn roster; a partial repaint is never usable. */
@@ -2445,7 +2446,7 @@ export class MainPtyDriver {
     if (selected === undefined) return false;
     const matches = this.sessions().filter((session) => session.rowProbe === label);
     if (matches.length === 1 && selected.kind === "native") {
-      return renderedTitleMatches(selected.title, matches[0]!.displayName);
+      return rosterTitleMatches(selected.title, matches[0]!.displayName);
     }
     return selected.label === label;
   }
@@ -3125,7 +3126,7 @@ export class MainPtyDriver {
       // partial roster) never authorizes the baseline either.
       const selected = selectedRosterEntry(text, sidebarColumns);
       return selected !== undefined && selected.kind === "native"
-        && renderedTitleMatches(selected.title, session.displayName);
+        && rosterTitleMatches(selected.title, session.displayName);
     };
     await this.waitFrame((text) => exitedCardCensusFence(text, this.sidebarColumnCount()),
     `the exact active owned ${session.rowProbe} row is drawn on a complete roster before its exited-card census`);
@@ -3171,7 +3172,7 @@ export class MainPtyDriver {
       if (countExitedCards(text, sidebarCols) !== alreadyExitedCards + 1) return false;
       const selected = parsed.entries.find((entry) => entry.selected);
       if (selected === undefined || selected.kind !== "native" || selected.status !== "exited (code 0)") return false;
-      if (header !== "(session name unavailable)" && !renderedTitleMatches(selected.title, session.displayName)) return false;
+      if (header !== "(session name unavailable)" && !rosterTitleMatches(selected.title, session.displayName)) return false;
       exitCaption = header;
       return true;
     }, `Main observes one new exited card for the exact active owned ${session.rowProbe} process`, before);

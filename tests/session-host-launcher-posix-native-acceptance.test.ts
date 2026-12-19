@@ -465,18 +465,19 @@ test("the POSIX stop confirmation is complete only when header, frozen title, wa
   ];
   const complete = compose([
     " Stop session? ",
-    " (no messages)",
+    " Pi",
     ...warning,
     "",
     "enter/y = stop | esc/n = cancel",
   ]);
   assert.equal(hasPosixStopConfirmation(complete, "(no messages)"), true);
-  // Wrong frozen title.
+  // Wrong frozen title, including the caption the card no longer draws.
   assert.equal(hasPosixStopConfirmation(complete, "another session"), false);
+  assert.equal(hasPosixStopConfirmation(complete.replace(" Pi", " (no messages)"), "(no messages)"), false);
   // Missing the complete warning.
   const missingWarning = compose([
     " Stop session? ",
-    " (no messages)",
+    " Pi",
     "",
     "enter/y = stop | esc/n = cancel",
   ]);
@@ -484,7 +485,7 @@ test("the POSIX stop confirmation is complete only when header, frozen title, wa
   // Missing the cancel half of the combined footer row.
   const missingCancelHint = compose([
     " Stop session? ",
-    " (no messages)",
+    " Pi",
     ...warning,
     "",
     "enter/y = stop",
@@ -493,7 +494,7 @@ test("the POSIX stop confirmation is complete only when header, frozen title, wa
   // Missing the confirm half of the combined footer row.
   const missingConfirmHint = compose([
     " Stop session? ",
-    " (no messages)",
+    " Pi",
     ...warning,
     "",
     "esc/n = cancel",

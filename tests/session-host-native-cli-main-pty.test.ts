@@ -199,6 +199,7 @@ import {
   nextRosterNavigationTarget,
   parseRosterFrame,
   renderedTitleMatches,
+  rosterTitleMatches,
   rosterCards,
   selectedRosterEntry,
 } from "./helpers/session-host-native-roster-witness";
@@ -780,7 +781,7 @@ function completeRoster(text: string): ParsedRoster | undefined {
  */
 function cardFor(text: string, caption: string): RosterCardEntry | undefined {
   const matches = rosterCards(text, SIDEBAR_COLUMNS)
-    .filter((card) => renderedTitleMatches(card.title, caption));
+    .filter((card) => rosterTitleMatches(card.title, caption));
   return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -797,7 +798,7 @@ function rosterSelectionIs(text: string, expected: string): boolean {
   if (selected === undefined) return false;
   return selected.kind === "action"
     ? selected.label === expected
-    : renderedTitleMatches(selected.title, expected);
+    : rosterTitleMatches(selected.title, expected);
 }
 
 /** How the drawn roster names one entry, for a step message that cannot lie about where it pressed. */
@@ -896,7 +897,7 @@ async function activateHighlightedOnSettledFrame(driver: MainPtyDriver, caption:
     if (nativePaneText(text).length === 0) return false;
     const highlight = selectedRosterEntry(text, SIDEBAR_COLUMNS);
     return highlight !== undefined && highlight.kind === "native"
-      && renderedTitleMatches(highlight.title, caption);
+      && rosterTitleMatches(highlight.title, caption);
   };
   const after = driver.frameRevision;
   driver.pty.write(KEYS.enter);
@@ -1801,7 +1802,7 @@ test("real public Main hosts a real Pi row, a synthetic native CLI fixture, and 
     return !parsed.cards.some((card) => renderedTitleMatches(card.title, "Codex"))
       && parsed.cards.some((card) => renderedTitleMatches(card.title, "Claude")
         && card.status === "exited (code 0)")
-      && parsed.cards.some((card) => renderedTitleMatches(card.title, piSession.displayName));
+      && parsed.cards.some((card) => rosterTitleMatches(card.title, piSession.displayName));
   }, "the confirmed stop removes only its own row: no Codex card remains, while the exited Claude card and the real Pi row are preserved",
   afterStopConfirm);
 

@@ -323,6 +323,8 @@ test("Windows New ownership and draft witnesses require a complete composed fram
   const emptyEditor = compose(mainFocused, nativeRows(rule, "> ", rule));
   assert.equal(isWindowsMainOwnerFrame(emptyEditor, owner), true,
     "the observed owner header, single highlight, complete Main-focused roster, and width-correct bordered empty native editor are a genuine automatic-New ownership witness");
+  assert.equal(isWindowsMainOwnerFrame(emptyEditor.replace(owner, "Pi"), owner), false,
+    "the card's harness title never stands in for the owner header, which keeps the observed caption");
   assert.equal(isWindowsMainOwnerFrame(`${owner}\n${mainFocused.join("\n")}`, owner), false,
     "a composed frame with no native pane is not complete automatic-New ownership evidence");
   assert.equal(isWindowsMainOwnerFrame(`${owner}\n${sidebarFocused.join("\n")}`, owner), false,

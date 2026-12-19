@@ -258,7 +258,7 @@ test("a narrow Claude row reclaims one separator cell and shows the same status 
   }
 });
 
-test("the harness name adds no row, changes no title, and leaves lifecycle-only rows alone", () => {
+test("the harness name adds no row, changes no title, and leaves finished rows alone", () => {
   const draw = (backend?: SessionBackend): string[] => controllerWith({
     items: [
       item({ id: "a", ...(backend === undefined ? {} : { backend }), activity: ["one", "two"] }),
@@ -272,6 +272,7 @@ test("the harness name adds no row, changes no title, and leaves lifecycle-only 
     const drawn = draw(backend);
     assert.equal(drawn.length, pi.length);
     assert.deepEqual(drawn.flatMap((line, index) => line === pi[index] ? [] : [plain(line).trimEnd()]),
-      [`  ${NAMES[backend]} unknown | input none`], "only the live row's status line differs");
+      [`  ${NAMES[backend]} unknown | input none`, `  ${NAMES[backend]} starting | input none`],
+      "only the live and starting rows' status lines differ");
   }
 });

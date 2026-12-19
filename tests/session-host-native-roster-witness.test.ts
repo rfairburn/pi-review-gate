@@ -25,6 +25,7 @@ import {
   nextRosterNavigationTarget,
   parseRosterFrame,
   renderedTitleMatches,
+  rosterTitleMatches,
   rosterActionOrder,
   rosterCards,
   rosterNavigationDirection,
@@ -352,6 +353,25 @@ test("sidebar focus requires every footer action, not a partially updated footer
   assert.equal(isSidebarFocusedFrame(compose([
     HEADER(0), ...ACTIONS, ...hints.filter((hint) => hint !== "space expand"),
   ])), true, "an empty roster has no card expansion hint");
+});
+
+test("a card witness maps only Pi's empty-conversation caption to Pi, and a header witness never does", () => {
+  const caption = "(no messages)";
+  assert.equal(rosterTitleMatches("Pi", caption), true);
+  assert.equal(rosterTitleMatches(caption, caption), false, "the card no longer draws the caption itself");
+  assert.equal(rosterTitleMatches("Codex", caption), false);
+  assert.equal(rosterTitleMatches("Pi", "Canonical title"), false);
+  assert.equal(rosterTitleMatches("Canonical ti...", "Canonical title"), true);
+  assert.equal(rosterTitleMatches(undefined, caption), false);
+  assert.equal(frameHeaderMatches(caption, caption), true);
+  assert.equal(frameHeaderMatches("Pi", caption), false, "Main's header keeps the observed caption");
+  // Navigation still needs exactly one owner per drawn card.
+  const owner = { rowProbe: caption, displayName: caption };
+  const one = parseRosterFrame(compose([HEADER(1), ...expandedCard("Pi", SELECTED_IDLE_STATUS), ...ACTIONS]));
+  assert.equal(rosterNavigationTargets(one, [owner])?.[0]?.label, caption);
+  assert.equal(rosterNavigationTargets(one, [owner, { rowProbe: "other", displayName: caption }]), undefined,
+    "two untitled owners stay ambiguous");
+  assert.equal(rosterNavigationTargets(one, [{ rowProbe: "other", displayName: "Other" }]), undefined);
 });
 
 test("clipped canonical titles match only their own canonical title", () => {
@@ -1151,7 +1171,11 @@ test("the shared witness reads the production renderer's not-applicable card val
 
 test("the shared status and count grammars admit the exact not-applicable forms", () => {
   for (const status of [...underEveryHarnessLabel([
-    `starting | input ${NA}`,
+    `Codex starting | input ${NA}`,
+    "agent starting | input unknown",
+    "Claude starting| input unknown",
+    "Pi bg work | input none",
+    "Claude bg work| input none",
     `agent ${NA} | input ${NA}`,
     `agent unknown | input ${NA}`,
     `agent idle | input ${NA}`,
@@ -1265,6 +1289,9 @@ test("not-applicable lookalikes, half-painted cells, and partial cards stay no p
   ]),
     // The label set is closed, and only `Claude` ever reclaims a separator cell.
     "Gemini idle | input none",
+    "starting | input none",
+    "bg work | input none",
+    "Pi starting| input none",
     "claude idle | input none",
     "agent running| input pending",
     "Pi running| input pending",

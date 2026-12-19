@@ -832,7 +832,7 @@ test("known idle Claude and Codex rows keep Ready beside truthful background cou
       activeTasks: null, activeShells: null, activity: ["Ready"], statusSupport: CODEX_SUPPORT },
   ]);
   const lines = rosterText(harness, 48, 40).split("\n").map((line) => line.trimEnd());
-  assert.ok(lines.includes("  Claude idle | input none"), JSON.stringify(lines));
+  assert.ok(lines.includes("  Claude bg work | input none"), JSON.stringify(lines));
   assert.ok(lines.includes("  bg tasks 1 | shells 1"),
     "the observed counts stay truthful and are never zeroed");
   assert.ok(lines.includes("  Codex idle | input N/A"), JSON.stringify(lines));

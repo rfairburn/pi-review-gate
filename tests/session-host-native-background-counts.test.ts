@@ -171,6 +171,7 @@ import {
   frameHeader,
   parseRosterFrame,
   renderedTitleMatches,
+  rosterTitleMatches,
   rosterCards,
   selectedRosterCard,
   sidebarPaneLines,
@@ -433,7 +434,7 @@ function readJsonl(file: string, hooks?: ActiveJournalTestHooks): Array<Record<s
 
 /** The one complete native card whose rendered title belongs to `label`. */
 function cardFor(text: string, label: string): RosterCardEntry | undefined {
-  const matches = rosterCards(text, SIDEBAR_COLUMNS).filter((card) => renderedTitleMatches(card.title, label));
+  const matches = rosterCards(text, SIDEBAR_COLUMNS).filter((card) => rosterTitleMatches(card.title, label));
   return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -540,7 +541,7 @@ function sidebarRowShapeTokens(text: string, label: string): string {
 function shellSampleFacts(text: string, label: string): string {
   const parsed = parseRosterFrame(text, SIDEBAR_COLUMNS);
   const cards = rosterCards(text, SIDEBAR_COLUMNS);
-  const matches = cards.filter((card) => renderedTitleMatches(card.title, label));
+  const matches = cards.filter((card) => rosterTitleMatches(card.title, label));
   const counts = cardCounts(text, label);
   let outcome: string;
   let bgRow = "none";
@@ -732,7 +733,7 @@ function activatedRowFrame(text: string): boolean {
   const parsed = parseRosterFrame(text, SIDEBAR_COLUMNS);
   if (!parsed.complete || parsed.count !== 1) return false;
   const card = selectedRosterCard(text, SIDEBAR_COLUMNS);
-  if (card === undefined || !renderedTitleMatches(card.title, ROW_LABEL)) return false;
+  if (card === undefined || !rosterTitleMatches(card.title, ROW_LABEL)) return false;
   const footer = sidebarFooterText(text);
   if (footer === undefined) return false;
   if (footer !== "F8 toggle | enter open | esc hide q quit") return false;
@@ -782,7 +783,7 @@ function sidebarOwnedFrame(text: string, expectedTitle: string): boolean {
   const parsed = parseRosterFrame(text, SIDEBAR_COLUMNS);
   if (!parsed.complete || parsed.count !== 1) return false;
   const card = selectedRosterCard(text, SIDEBAR_COLUMNS);
-  if (card === undefined || !renderedTitleMatches(card.title, expectedTitle)) return false;
+  if (card === undefined || !rosterTitleMatches(card.title, expectedTitle)) return false;
   return mainFocusedFooter(text) || sidebarFocusedFooter(text);
 }
 

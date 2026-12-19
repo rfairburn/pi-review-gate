@@ -474,7 +474,7 @@ class ClientApplicationController private constructor(
                 route = ClientRoute.Terminal(TerminalUiState(
                     UiTerminalTarget(target.hostId, target.ownerRunId, target.rowId,
                         runtimeState.selection?.selectionGeneration ?: navigation.wanted()?.epoch ?: previous.target.selectionGeneration),
-                    host?.rows?.firstOrNull { it.hostRunId == target.ownerRunId && it.rowId == target.rowId }?.displayTitle ?: terminalTitle,
+                    host?.rows?.firstOrNull { it.hostRunId == target.ownerRunId && it.rowId == target.rowId }?.terminalTitle ?: terminalTitle,
                     host?.host?.label?.value ?: terminalHostLabel, host?.connection ?: HostConnectionState.DISCONNECTED,
                     host?.roster?.freshness, coverage, runtimeState.terminalInputAdmissionOpen && window?.inputReady() == true,
                     keyboard, extraKeys, modifiers, chooser,
@@ -857,7 +857,7 @@ class ClientApplicationController private constructor(
         terminalRouteActive.set(true)
         owner.retireTerminal()
         runtime.leaveTerminal()
-        terminalTitle = row.displayTitle
+        terminalTitle = row.terminalTitle
         terminalHostLabel = row.hostLabel
         chooser = false; coverage = UiCoverage.NONE; extraKeys = false; modifiers = TerminalModifiers.NONE
         route = ClientRoute.Terminal(TerminalUiState(
@@ -1352,7 +1352,7 @@ class ClientApplicationController private constructor(
         terminalRouteActive.set(true)
         window?.retireTerminal()
         runtime.leaveTerminal()
-        terminalTitle = target.drawnTitle
+        terminalTitle = row.terminalTitle
         terminalHostLabel = row.hostLabel
         chooser = false; coverage = UiCoverage.NONE; extraKeys = false; modifiers = TerminalModifiers.NONE
         route = ClientRoute.Terminal(TerminalUiState(UiTerminalTarget(target.hostId, target.hostRunId, target.rowId, wanted.epoch),

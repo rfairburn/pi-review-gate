@@ -66,7 +66,7 @@ import {
   type SessionRecord,
 } from "./helpers/session-host-native-saved-main-harness";
 
-import { NATIVE_PANE_START, SIDEBAR_COLUMNS, sidebarPaneLines } from "./helpers/session-host-native-roster-witness";
+import { NATIVE_PANE_START, SIDEBAR_COLUMNS, rosterTitleFor, sidebarPaneLines } from "./helpers/session-host-native-roster-witness";
 import { createOwnedDirectory } from "./helpers/session-host-native-windows-harness";
 
 interface ProviderRecord {
@@ -321,7 +321,7 @@ async function submitWorkspaceOnlyNew(
     (record) => record.cwd === workspace && record.displayName === "(no messages)");
   await driver.waitFrame((text) => frameHeader(text) === "(no messages)"
     && isCompleteMainFocus(text)
-    && selectedRosterEntry(text)?.label === "(no messages)",
+    && selectedRosterEntry(text)?.label === rosterTitleFor("(no messages)"),
   "the genuine New completion activates the fresh no-messages row as the Main input owner", beforeSubmit.frameRevision);
   const selected = selectedRosterEntry(driver.currentText());
   assert.ok(selected, "the completed New process is tied to its actual visible highlight");
@@ -1206,7 +1206,7 @@ test("real public Main owns native Saved conversations, duplicate refusal, /new 
     const nativeRows = rows.filter((entry) => entry.kind === "native");
     return text.includes(`Sessions (${nativeRowsBeforeDelete.length - 1})`)
       && nativeRows.length === nativeRowsBeforeDelete.length - 1
-      && nativeRows.some((entry) => entry.label === "(no messages)")
+      && nativeRows.some((entry) => entry.label === rosterTitleFor("(no messages)"))
       && nativeRows.some((entry) => entry.label === savedName)
       && !nativeRows.some((entry) => entryStatus(entry) === "exited (code 0)");
   }, "the real host Delete removes only the already-exited row after its saved conversation has reopened", beforeDelete.frameRevision);

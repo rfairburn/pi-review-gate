@@ -44,6 +44,8 @@ import {
   frameHeaderMatches,
   isSidebarFocusedFrame,
   renderedTitleMatches,
+  rosterTitleFor,
+  rosterTitleMatches,
   selectedRosterEntry,
   sidebarRosterHidden,
   SIDEBAR_COLUMNS,
@@ -797,7 +799,7 @@ export function isWindowsMainOwnerFrame(text: string, displayName: string): bool
 /** Owner header, single highlight, and complete Main-focused footer. */
 function isWindowsOwnerSurface(text: string, displayName: string): boolean {
   return frameHeaderMatches(text, displayName)
-    && renderedTitleMatches(selectedRosterLabel(text), displayName)
+    && rosterTitleMatches(selectedRosterLabel(text), displayName)
     && isCompleteMainFocusedRoster(text);
 }
 
@@ -1460,7 +1462,7 @@ export class WindowsMainPtyDriver {
   async moveRosterTo(label: string): Promise<void> {
     await this.ensureSidebarFocus();
     for (let presses = 0; presses < 8; presses += 1) {
-      if (this.selectedLabel() === label) return;
+      if (this.selectedLabel() === rosterTitleFor(label)) return;
       const beforeLabel = this.selectedLabel();
       assert.ok(beforeLabel, "actual public Main sidebar exposes a selected row");
       const before = this.frameRevision;
@@ -1468,7 +1470,7 @@ export class WindowsMainPtyDriver {
       await this.waitFrame((frame) => selectedRosterLabel(frame) !== beforeLabel,
         `sidebar selection advances from ${beforeLabel}`, before);
     }
-    assert.equal(this.selectedLabel(), label, `actual Main sidebar selected ${label}`);
+    assert.equal(this.selectedLabel(), rosterTitleFor(label), `actual Main sidebar selected ${label}`);
   }
 
   async createNativeSession(workspace: string): Promise<WindowsMainOwnedSession> {
@@ -1577,7 +1579,7 @@ export class WindowsMainPtyDriver {
     assert.ok(Number.isSafeInteger(session.record.pid) && session.record.pid! > 1 && session.record.sessionId,
       "the rename target is an observer-confirmed native session");
     await this.ensureSidebarFocus();
-    assert.ok(renderedTitleMatches(this.selectedLabel(), session.displayName),
+    assert.ok(rosterTitleMatches(this.selectedLabel(), session.displayName),
       "the observed target row is the single highlight for the public Edit key");
     const activeHeader = frameHeader(this.currentText());
     // Is the Edit target itself the active Main owner? An active-owner rename
@@ -1613,7 +1615,7 @@ export class WindowsMainPtyDriver {
     const headerTruthful = (frame: string): boolean => targetWasActiveOwner
       ? frameHeaderMatches(frame, displayName)
       : frameHeader(frame) === activeHeader;
-    await this.waitFrame((frame) => renderedTitleMatches(selectedRosterLabel(frame), displayName) && headerTruthful(frame),
+    await this.waitFrame((frame) => rosterTitleMatches(selectedRosterLabel(frame), displayName) && headerTruthful(frame),
       targetWasActiveOwner
         ? "the renamed active owner reports its new caption as the owner header"
         : "the selected native row renders the new caption while the active owner header is unchanged");

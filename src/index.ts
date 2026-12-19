@@ -506,6 +506,8 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   // A single continuous Pi custom prompt owns the sidebar's native Input
   // contribution for the queue. The executor registration returned above.
   const overrides = new ToolProtectionOverrideQueue();
+  registerHook(pi, "tool_execution_end", (...args) => overrides.retire(extractToolCallId(args)));
+  registerHook(pi, "session_tree", () => overrides.clear());
   let checkpointRestartBlocked: string | undefined;
   const reviewCancellation = createReviewCancellationCoordinator();
   const sessionAbortController = new AbortController();
@@ -1296,15 +1298,22 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     // confirmed auditor timeout is recorded as a refusal that started nothing, so
     // it spends no repeated-use allowance while every other refusal stays as it
     // was (#557).
-    const protectionDecision = await toolProtection.admitToolCall(args,
+    let allowedOnce = false;
+    let protectionDecision = await toolProtection.admitToolCall(args,
       config.toolProtection?.allowOverrides === true ? async proposal => {
         const ctx = extractContext(args);
         const settings = config.toolProtection;
         if (!sessionActive || callEpoch !== sessionEpoch || !contextIsInteractiveTui(ctx)
           || !settings?.allowOverrides) return false;
-        const approved = await overrides.request(ctx, proposal, settings.overrideTimeoutMs, extractSignal(args));
-        return approved && sessionActive && callEpoch === sessionEpoch;
+        const approved = await overrides.request(ctx, proposal, settings.overrideTimeoutMs, extractSignal(args), extractToolCallId(args));
+        allowedOnce = approved && sessionActive && callEpoch === sessionEpoch;
+        return allowedOnce;
       } : undefined);
+    // A live permission may have been withdrawn during the audit or prompt.
+    // Do not repeat the stateful duplicate preflight or spend another admission.
+    if (!protectionDecision && allowedOnce && !deferredTools.toolCallAllowed(name, nested)) {
+      protectionDecision = nativeToolAuthorizationBlock(name, nested, deferredTools.primaryRoleDenialReason(name, nested));
+    }
     if (protectionDecision) {
       if (passResponse && window && callSequence !== undefined) markBlockedPrimaryOperation(window.evidence, callSequence);
       nativeToolPreflight.markPolicyBlocked(

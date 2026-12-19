@@ -724,6 +724,42 @@ for (const role of ["primary", "executor"] as const) {
   });
 }
 
+for (const interruption of ["permission withdrawn", "execution ended"] as const) {
+  test(`#1129: allow once cannot release a held call after ${interruption}`, async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "pi-review-held-read-"));
+    const runtime = new NativeToolRuntime(cwd, nativeDefinitions(), ["read"]);
+    try {
+      await writeConfig(cwd, { toolProtection: {
+        level: "aligned", auditor: { source: "external", id: "unavailable" }, allowOverrides: true,
+      } });
+      Object.assign(runtime.context, { mode: "tui", getSystemPrompt: () => "Read the file." });
+      type Modal = { handleInput(key: string): void };
+      type Factory = (tui: unknown, theme: unknown, keys: unknown, done: (answer: unknown) => void) => Modal;
+      let show!: (modal: Modal) => void;
+      const shown = new Promise<Modal>(resolve => { show = resolve; });
+      Object.assign(runtime.context.ui, {
+        custom: (factory: Factory) => new Promise(resolve => {
+          show(factory({ terminal: { rows: 30 }, requestRender() {} }, {}, {}, resolve));
+        }),
+      });
+      await activate(runtime.pi);
+      await startSession(runtime);
+      const held = submitModelCall(runtime, "read", "held", { path: "file" });
+      const modal = await shown;
+      if (interruption === "permission withdrawn") runtime.setNativeActive("read", false);
+      else await runtime.fire("tool_execution_end", { toolCallId: "held", toolName: "read" }, runtime.context);
+      modal.handleInput("\x18");
+      modal.handleInput("o");
+      const result = await held;
+      assert.equal(result?.block, true);
+      assert.match(result?.reason ?? "", interruption === "permission withdrawn" ? /authorization boundary/ : /Tool protection/);
+    } finally {
+      await runtime.fire("session_shutdown", runtime.context);
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+}
+
 test("#1129: a held codemode edit continues in place without replaying the backup", async t => {
   const agent = process.env.PI_REVIEW_GATE_INSTALLED_AGENT;
   if (!agent) return t.skip("requires the installed Pi runtime pin");

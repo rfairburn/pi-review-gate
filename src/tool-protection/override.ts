@@ -26,6 +26,7 @@ import type { ToolProtectionOverrideProposal } from "./coordinator";
 interface PendingOverride {
   readonly proposal: ToolProtectionOverrideProposal;
   readonly deadline: number;
+  readonly callId: string | undefined;
   readonly resolve: (allowed: boolean) => void;
 }
 
@@ -56,12 +57,13 @@ export class ToolProtectionOverrideQueue {
   private surface: OverrideSurface | undefined;
 
   /** Resolves `true` only when the operator allows this exact call in time. */
-  request(ctx: unknown, proposal: ToolProtectionOverrideProposal, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+  request(ctx: unknown, proposal: ToolProtectionOverrideProposal, timeoutMs: number, signal?: AbortSignal, callId?: string): Promise<boolean> {
     if (signal?.aborted) return Promise.resolve(false);
     return new Promise((resolve) => {
       const abort = () => this.settle(entry, false);
       const entry: PendingOverride = {
         proposal,
+        callId,
         deadline: Date.now() + timeoutMs,
         resolve: allowed => {
           signal?.removeEventListener("abort", abort);
@@ -73,6 +75,13 @@ export class ToolProtectionOverrideQueue {
       if (this.surface) this.surface.refresh();
       else this.open(ctx);
     });
+  }
+
+  /** An ended native invocation can no longer be released. */
+  retire(callId: string | undefined): void {
+    if (!callId) return;
+    const entry = this.pending.find(item => item.callId === callId);
+    if (entry) this.settle(entry, false);
   }
 
   /** Keep every pending call blocked and close the modal. */

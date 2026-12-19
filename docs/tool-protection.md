@@ -204,8 +204,8 @@ the calls it does not stop.
 `/review-settings` → **Tools** → **Tool protection** exposes the controls: the
 shared level, one auditor selection, the audit scope and the exact names
 (toggled in the same searchable tool-name picker as the deny selectors, where
-checked means audited), the audit timeout, one-call overrides and their
-separate timeout, the context budget, and **Debug
+checked means audited), **Decision timeout** for the auditor, **Allow-once
+prompts**, **Allow-once timeout**, the context budget, and **Debug
 audit output**.
 
 - Entering the exact-name scope with no established list checks every tool name the

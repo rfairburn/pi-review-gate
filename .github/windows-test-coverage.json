@@ -581,6 +581,12 @@
         "a Git-loss candidate named by its canonical path stays in-workspace through a symlinked ancestor"
       ]
     },
+    "tests/entrypoint-native-tools.test.ts": {
+      "triage": "a",
+      "reason": "The held-edit regression runs the installed Pi codemode sandbox and launches an external auditor on Windows.",
+      "nativeCases": ["#1129: a held codemode edit continues in place without replaying the backup"],
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": ["^#1129:"], "env": { "PI_REVIEW_GATE_REQUIRE_PI_HOST": "1" } }]
+    },
     "tests/entrypoint-non-git-workspace-warning.test.ts": {
       "triage": "a",
       "reason": "The symlinked-workspace classification case reaches a healthy repository and a malformed-metadata tree through alias directories planted with the shared directory-link helper — a real junction on win32, where unprivileged directory symlink creation reproducibly fails EPERM, verified through lstat and exact realpath — so the physical-location Git verdict, the indeterminate broken-metadata result through the real startup notice path, and the unresolvable-path control are proven with genuine directory links. The file's ShellStart process-group readiness and POSIX signal fixture cases skip on win32 and stay in the Linux full suite.",
@@ -3612,6 +3618,22 @@
     "tests/tool-denial-sandbox-helper.test.ts": {
       "triage": "c",
       "reason": "POSIX mode, 0700 or symlink cases skip on win32 (often together with getuid() === 0)."
+    },
+    "tests/tool-protection-override-admission.test.ts": {
+      "triage": "b",
+      "reason": "Injected auditor replies and operator decisions test portable admission behavior.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
+    },
+    "tests/tool-protection-override-pi-host.test.ts": {
+      "triage": "a",
+      "reason": "Exercises keyboard dispatch through the installed Pi terminal and overlay stack on Windows.",
+      "nativeCases": ["Pi routes the chord and Escape to one continuous prompt"],
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full", "env": { "PI_REVIEW_GATE_REQUIRE_PI_HOST": "1" } }]
+    },
+    "tests/tool-protection-override.test.ts": {
+      "triage": "b",
+      "reason": "Fake clocks and synthetic terminal keystrokes exercise the portable decision queue.",
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
     },
     "tests/tool-protection-pi-host.test.ts": {
       "triage": "b",

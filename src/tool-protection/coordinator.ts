@@ -627,7 +627,7 @@ export interface ToolProtectionCoordinatorOptions {
  * executor); it holds only bounded, current-session runtime state.
  */
 export class ToolProtectionCoordinator {
-  private pending = new Map<string, { token: number; stateKey: string; bindingKey: string }>();
+  private pending = new Map<string, { token: number; stateKey: string; bindingKey: string; retire?: () => void }>();
   private tokens = 0;
   /** Advances on every reset, so a denial held across one is never released. */
   private sessionGeneration = 0;
@@ -851,7 +851,7 @@ export class ToolProtectionCoordinator {
         // An unbindable proposal gets the ordinary admission path only.
       }
     }
-    const denial = await this.evaluateToolCall(args);
+    const denial = await this.evaluateToolCall(args, () => { bound = undefined; });
     if (denial === undefined) return undefined;
     try {
       return await this.settleDenial(args, denial, generation, bound);
@@ -984,7 +984,7 @@ export class ToolProtectionCoordinator {
    * Evaluate one proposal. Returns `undefined` when it may run, or the denial
    * with no refusal effect applied yet; `settleDenial` owns those effects.
    */
-  private async evaluateToolCall(args: unknown[]): Promise<ToolProtectionDenial | undefined> {
+  private async evaluateToolCall(args: unknown[], retire: () => void): Promise<ToolProtectionDenial | undefined> {
     let event: ToolCallShape | undefined;
     try {
       event = readToolCall(args);
@@ -1108,7 +1108,8 @@ export class ToolProtectionCoordinator {
       // snapshot all participate in the pending-admission key.
       const bindingKey = JSON.stringify([stateKey, fingerprint, event.parentToolCallId ?? null, rootId]);
       const token = ++this.tokens;
-      this.pending.set(event.callId, { token, stateKey, bindingKey });
+      this.pending.get(event.callId)?.retire?.();
+      this.pending.set(event.callId, { token, stateKey, bindingKey, retire });
       this.boundPending();
       let result: ProtectionAuditorResult;
       // What the runner's transport actually carried, captured for optional
@@ -1617,6 +1618,7 @@ export class ToolProtectionCoordinator {
     while (this.pending.size > MAX_PENDING_CALLS) {
       const oldest = this.pending.keys().next().value;
       if (oldest === undefined) break;
+      this.pending.get(oldest)?.retire?.();
       this.pending.delete(oldest);
     }
   }
@@ -1701,6 +1703,7 @@ export class ToolProtectionCoordinator {
       this.byCall.delete(callId);
       const nested = typeof event.parentToolCallId === "string" && event.parentToolCallId.length > 0;
       if (!nested) this.byRoot.delete(callId);
+      this.pending.get(callId)?.retire?.();
       this.pending.delete(callId);
     } catch {
       // Lifecycle cleanup must never break a run.

@@ -225,7 +225,7 @@ test("the review hook's provider timeout is the one fixed hour-long constant thi
 
 /** The staged directory name behind each `--plugin-dir`; the status observer always adds its own. */
 function pluginDirNames(args: readonly string[]): string[] {
-  return args.flatMap((arg, index) => arg === "--plugin-dir" ? [path.basename(args[index + 1] ?? "")] : []);
+  return args.flatMap((arg, index) => arg === "--plugin-dir" ? [basename(args[index + 1] ?? "")] : []);
 }
 
 test("a Claude review launch stages one review-only plugin dir and adds exactly one --plugin-dir", async () => {

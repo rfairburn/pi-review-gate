@@ -198,6 +198,7 @@ export async function loadGitCheckpoint(
       return { status: "failed", reason: "checkpoint_record_unreadable", detail: truncateDetail(`cannot read checkpoint record: ${messageOf(error)}`) };
     }
 
+    throwIfAborted(spec.signal);
     // Gate 4a: the stored bytes must be exactly the published ones.
     const actualDigest = createHash("sha256").update(bytes).digest("hex");
     if (actualDigest !== valid.digest) {

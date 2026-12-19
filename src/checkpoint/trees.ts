@@ -9,7 +9,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import { GitCheckpointError, SettledGitRefusal, messageOf } from "./errors";
+import { GitCheckpointError, SettledGitRefusal, messageOf, throwIfAborted } from "./errors";
 import { OID_RE_40, OID_RE_64, SCRATCH_SUBDIR, isPathSelected, isSafeRelativePath, type GitCheckpointObjectFormat, type GitCheckpointRecord } from "./record";
 import { ZERO_OID_SHA1, ZERO_OID_SHA256, runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "./run-git";
 import type { ResolvedRepo } from "./audit";
@@ -268,6 +268,7 @@ export async function lsTreeMap(
   if (out.code !== 0) throw new GitCheckpointError(`ls-tree failed: ${out.stderr}`, "git_failed");
   const map = new Map<string, { mode: string; blob: string }>();
   for (const record of out.stdout.toString("utf8").split("\0")) {
+    throwIfAborted(spec.signal);
     if (!record) continue;
     const tab = record.indexOf("\t");
     if (tab < 0) throw new GitCheckpointError("unparseable ls-tree record", "git_failed");

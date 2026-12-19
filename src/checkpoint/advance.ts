@@ -10,11 +10,11 @@ import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import { GitCheckpointError, messageOf, preserveAdvanceFailure, resultFromError, throwIfAborted, type CheckpointAdvanceResult, type GitCheckpointResult } from "./errors";
+import { GitCheckpointError, isAbortClassified, messageOf, preserveAdvanceFailure, resultFromError, throwIfAborted, type CheckpointAdvanceResult, type GitCheckpointResult } from "./errors";
 import { GIT_CHECKPOINT_DESCRIPTOR_FORMAT, GIT_CHECKPOINT_RECORD_FORMAT, SCRATCH_SUBDIR, assertValidDescriptor, checkpointRefForWindow, decodeGitCheckpointRecord, encodeGitCheckpointRecord, isPathSelected, isSafeRelativePath, isSafeWindowId, sameStatIdentity, statIdentityOf, type GitCheckpointDescriptor, type GitCheckpointRecord, type GitCheckpointUntrackedEntry } from "./record";
 import { DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_UNTRACKED_BYTES, DEFAULT_TIMEOUT_MS, ZERO_OID_SHA1, ZERO_OID_SHA256, runGit, runGitWithInput, type GitRunSpec } from "./run-git";
 import { assertAuditProofStable, auditRepository, resolveRepo, runAfterInitialAuditHook, type ResolvedRepo } from "./audit";
-import { cleanupAfterFailedArm, createPinIfMissing } from "./pin";
+import { cleanupAfterFailedArm, createPinIfMissing, reconcileCancelledPin } from "./pin";
 import { captureDiff, captureUntrackedEntry, listUntrackedPaths, snapshotLiveIndexTree } from "./capture";
 import { assertNoTreePathConflicts, assertNoUntrackedPathConflicts, assertSafeTreePaths, buildArmedTrees, composeSelectedTree, lsTreeMap, writeIndexTree } from "./trees";
 import { assertContainedParents } from "./content";
@@ -155,7 +155,14 @@ export async function advanceGitCheckpoint(
     const ref = checkpointRefForWindow(checkpointId);
     const zeroOid = oldRecord.objectFormat === "sha1" ? ZERO_OID_SHA1 : ZERO_OID_SHA256;
     const pin = await createPinIfMissing(gitPath, repo.root, ref, oldRecord.base, zeroOid, armId, spec);
-    if (pin.status !== "ok") return pin;
+    if (pin.status !== "ok") {
+      // As in arm: a cancelled update-ref may already have published this
+      // generation's pin, so its absence or removal has to be confirmed.
+      if (pin.status !== "failed" || (pin.reason !== "aborted" && pin.reason !== "cleanup_unconfirmed")) return pin;
+      return preserveAdvanceFailure(pin, async () =>
+        await reconcileCancelledPin(gitPath, repo, checkpointId, oldRecord.base, armId, spec) && pin.reason === "aborted"
+          ? undefined : "owned checkpoint pin absence or removal was not confirmed after the cancellation");
+    }
 
     const scratchDir = join(repo.gitDir, SCRATCH_SUBDIR, checkpointId, `arm-${armId}`);
     owned = { repo, armId, base: oldRecord.base, scratchDir };
@@ -258,6 +265,7 @@ export async function advanceGitCheckpoint(
         path,
         options.faultHooks?.beforeUntrackedRead,
         maxUntrackedBytes,
+        spec.signal,
       );
       if (entry.kind === "file") totalUntrackedBytes += entry.size;
       if (totalUntrackedBytes > maxUntrackedBytes) {
@@ -278,6 +286,7 @@ export async function advanceGitCheckpoint(
     const composedWorktreeEntries = await lsTreeMap(gitPath, repo.root, composedWorktreeTree, spec);
     assertSafeTreePaths(composedIndexEntries);
     assertSafeTreePaths(composedWorktreeEntries);
+    throwIfAborted(spec.signal);
     assertNoTreePathConflicts(new Set(composedIndexEntries.keys()), new Set(composedWorktreeEntries.keys()), true);
     assertNoTreePathConflicts(new Set(composedIndexEntries.keys()), untrackedPaths, false);
     assertNoTreePathConflicts(new Set(composedWorktreeEntries.keys()), untrackedPaths, false);
@@ -339,6 +348,7 @@ export async function advanceGitCheckpoint(
       throw new GitCheckpointError("live index or selected worktree paths changed during selective advancement", "capture_inconsistent");
     }
     for (const entry of advancedUntracked) {
+      throwIfAborted(spec.signal);
       const absolute = join(repo.root, ...entry.path.split("/"));
       await assertContainedParents(repo.root, absolute);
       const current = await lstat(absolute).catch((error: unknown) => {
@@ -366,8 +376,16 @@ export async function advanceGitCheckpoint(
     // worktree/index consistency was sampled immediately above.
     const finalAudit = await auditRepository(gitPath, repo.root, spec);
     assertAuditProofStable(initialAuditProof, finalAudit);
+    throwIfAborted(spec.signal);
     publicationUnverified = true;
-    await publishRecordDurable(scratchDir, encoded);
+    try {
+      await publishRecordDurable(scratchDir, encoded, spec.signal);
+    } catch (error) {
+      // Publication aborts only before its rename: no record exists at the arm
+      // path, so the ordinary unpublished-generation cleanup applies.
+      if (isAbortClassified(error)) publicationUnverified = false;
+      throw error;
+    }
     const newDescriptor: GitCheckpointDescriptor = {
       format: GIT_CHECKPOINT_DESCRIPTOR_FORMAT,
       windowId: checkpointId,
@@ -379,7 +397,18 @@ export async function advanceGitCheckpoint(
       digest: createHash("sha256").update(encoded, "utf8").digest("hex"),
     };
     const newLoaded = await loadGitCheckpoint(root, newDescriptor, options);
-    if (newLoaded.status !== "ok") return failed({ ...newLoaded, verification: "composite" });
+    if (newLoaded.status !== "ok") {
+      if (newLoaded.status === "failed" && newLoaded.reason === "aborted") {
+        // The abort says nothing about the record just published. Verify it
+        // uncancelled, so an intact late composite is released, not stranded.
+        const settled = await loadGitCheckpoint(root, newDescriptor, { ...options, signal: undefined });
+        if (settled.status === "ok") {
+          publicationUnverified = false;
+          publishedComposite = newDescriptor;
+        }
+      }
+      return failed({ ...newLoaded, verification: "composite" });
+    }
     publicationUnverified = false;
     publishedComposite = newDescriptor;
     const oldAfterPublish = await loadGitCheckpoint(root, validDescriptor, options);

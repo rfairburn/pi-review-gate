@@ -10,7 +10,7 @@ import { constants } from "node:fs";
 import { lstat, open, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-import { GitCheckpointError, messageOf } from "./errors";
+import { GitCheckpointError, isAbortClassified, messageOf, throwIfAborted } from "./errors";
 
 /**
  * Atomically and durably publish the encoded record as `record.json` inside
@@ -20,24 +20,30 @@ import { GitCheckpointError, messageOf } from "./errors";
  * entry itself is durable. Any step failing throws after removing ONLY this
  * arm's temp file; the caller then runs cleanupAfterFailedArm (pin + this
  * arm's scratch). A crash at any point leaves either no record or the
- * complete one — never a torn file.
+ * complete one — never a torn file. A signal stops publication before the
+ * rename; its abort keeps its own classification.
  */
-export async function publishRecordDurable(scratchDir: string, encoded: string): Promise<void> {
+export async function publishRecordDurable(scratchDir: string, encoded: string, signal?: AbortSignal): Promise<void> {
   const finalPath = join(scratchDir, "record.json");
   const tmpPath = join(scratchDir, `.record.json.tmp-${randomBytes(6).toString("hex")}`);
   let handle;
   try {
+    throwIfAborted(signal);
     handle = await open(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o644);
-    await handle.writeFile(encoded, "utf8");
+    await handle.writeFile(encoded, { encoding: "utf8", signal });
     await handle.sync(); // file contents durable before the rename
     await handle.close();
     handle = undefined;
+    throwIfAborted(signal);
     await rename(tmpPath, finalPath); // atomic replacement within one directory
     await syncDirectory(scratchDir); // directory entry durable
   } catch (error) {
     if (handle !== undefined) await handle.close().catch(() => undefined);
     // Remove only THIS arm's temp file; the caller cleans up pin + scratch.
     await rm(tmpPath, { force: true }).catch(() => undefined);
+    // Only the checks and the signalled write above throw an abort; a genuine
+    // write failure that raced it stays a publication failure.
+    if (signal?.aborted && isAbortClassified(error)) throw error;
     throw new GitCheckpointError(`cannot durably publish checkpoint record: ${messageOf(error)}`, "git_failed");
   }
 }

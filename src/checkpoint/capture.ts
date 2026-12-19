@@ -10,7 +10,7 @@ import { constants, type Stats } from "node:fs";
 import { copyFile, lstat, open, readlink, rm, stat, utimes } from "node:fs/promises";
 import { join } from "node:path";
 
-import { GitCheckpointError, SettledGitIndexCorruption, fsCodeOf, messageOf } from "./errors";
+import { GitCheckpointError, SettledGitIndexCorruption, fsCodeOf, messageOf, throwIfAborted } from "./errors";
 import { OID_RE_40, OID_RE_64, isSafeRelativePath, sameStatIdentity, statIdentityOf, type GitCheckpointUntrackedEntry, type StatIdentity } from "./record";
 import { isSettledGitIndexCorruption, runGit, type GitRunOutput, type GitRunSpec } from "./run-git";
 import type { ResolvedRepo } from "./audit";
@@ -203,6 +203,7 @@ export async function listUntrackedPaths(gitPath: string, root: string, spec: Gi
   }
   const paths = out.stdout.toString("utf8").split("\0").filter((p) => p.length > 0);
   for (const path of paths) {
+    throwIfAborted(spec.signal);
     if (!isSafeRelativePath(path)) {
       const Refusal = isSafeRelativePath(path.replaceAll("\uFFFD", "_")) ? UnrepresentableGitUntrackedPath : GitCheckpointError;
       throw new Refusal(`unsafe untracked path from ls-files: ${JSON.stringify(path)}`, "git_warning");
@@ -249,6 +250,7 @@ export async function captureUntrackedEntry(
   path: string,
   beforeRead?: (absolutePath: string) => void | Promise<void>,
   maxFileBytes?: number,
+  signal?: AbortSignal,
 ): Promise<GitCheckpointUntrackedEntry> {
   const absolute = join(root, ...path.split("/"));
   const parents = await assertUntrackedParents(root, path);
@@ -331,6 +333,7 @@ export async function captureUntrackedEntry(
     bytes = Buffer.alloc(stat.size);
     let offset = 0;
     while (offset < stat.size) {
+      throwIfAborted(signal);
       const length = Math.min(UNTRACKED_READ_CHUNK_BYTES, stat.size - offset);
       const { bytesRead } = await handle.read(bytes, offset, length, offset).catch((error): never => {
         throw untrackedEvidenceAcquisitionError(path, error, "could not read");

@@ -9,7 +9,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
-import { GitCheckpointError, SettledGitIndexCorruption, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
+import { GitCheckpointError, SettledGitIndexCorruption, isCaptureDeadlineExpired, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
 import { GIT_CHECKPOINT_DESCRIPTOR_FORMAT, GIT_CHECKPOINT_RECORD_FORMAT, OID_RE_40, OID_RE_64, SCRATCH_SUBDIR, checkpointRefForWindow, encodeGitCheckpointRecord, isSafeWindowId, type GitCheckpointArmStats, type GitCheckpointDescriptor, type GitCheckpointObjectFormat, type GitCheckpointRecord, type GitCheckpointUntrackedEntry } from "./record";
 import { DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_UNTRACKED_BYTES, DEFAULT_TIMEOUT_MS, ZERO_OID_SHA1, ZERO_OID_SHA256, runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "./run-git";
 import { assertAuditProofStable, auditRepository, resolveRepo, runAfterInitialAuditHook, type ResolvedRepo } from "./audit";
@@ -126,6 +126,10 @@ async function createSyntheticEmptyBaseline(
   return { base, objectFormat };
 }
 
+function isCancelled(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true && !isCaptureDeadlineExpired(signal);
+}
+
 /**
  * Map a failed arm to its fail-closed result.
  *
@@ -152,10 +156,11 @@ function armFailureResult(error: unknown, cleanupConfirmed: boolean, signal: Abo
   // #803 settlement-only provenance, never initial-capture eligibility: an
   // race or format refusal detected from settled reads, with this
   // generation's pin and scratch removal positively confirmed. A failure that
-  // raced this arm's own cancellation never carries it. A record publication
+  // raced this arm's own cancellation never carries it; one that raced only a
+  // capture deadline does. A record publication
   // failure stays unmarked: the shared durable publisher cannot distinguish a
   // write failure from an unconfirmed handle close or temp-file removal.
-  if (result.reason === "aborted" || signal?.aborted) return blocked;
+  if (result.reason === "aborted" || isCancelled(signal)) return blocked;
   if (result.reason === "capture_inconsistent" || result.reason === "untracked_capture_race"
     || result.reason === "unsupported_untracked_entry"
     || error instanceof UnrepresentableGitUntrackedPath
@@ -416,6 +421,7 @@ export async function armGitCheckpoint(
           path,
           options.faultHooks?.beforeUntrackedRead,
           maxUntrackedBytes - totalBytes,
+          spec.signal,
         );
         if (entry.kind === "file" && entry.contentB64 !== undefined) {
           totalBytes += Buffer.byteLength(entry.contentB64, "base64");
@@ -438,7 +444,7 @@ export async function armGitCheckpoint(
     } catch (error) {
       const cleanupConfirmed = await cleanupAfterFailedArm(gitPath, repo, windowId, base, armId, scratchDir, spec);
       const result = armFailureResult(error, cleanupConfirmed, spec.signal);
-      if (cleanupConfirmed && !spec.signal?.aborted) {
+      if (cleanupConfirmed && !isCancelled(spec.signal)) {
         if (finalAudit?.status === "unsupported" && result.status === "unsupported") {
           return { ...result, settledCaptureAuditRefusal: true };
         }
@@ -460,11 +466,12 @@ export async function armGitCheckpoint(
     };
     const encoded = encodeGitCheckpointRecord(record);
     try {
+      throwIfAborted(spec.signal);
       // Atomic durable publication: temp file in this arm's owned scratch
       // dir, file fsync, rename over record.json, directory fsync. A crash
       // at any point leaves either no record or the complete one — never a
       // torn file that load could trust.
-      await publishRecordDurable(scratchDir, encoded);
+      await publishRecordDurable(scratchDir, encoded, spec.signal);
     } catch (error) {
       const cleanupConfirmed = await cleanupAfterFailedArm(gitPath, repo, windowId, base, armId, scratchDir, spec);
       return armFailureResult(error, cleanupConfirmed, spec.signal);

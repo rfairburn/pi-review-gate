@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
+import { DEFAULT_REVIEW_CAPTURE_TIMEOUT_MS } from "./review-capture-deadline";
 import { canonicalStableJson } from "./canonical-json";
 import type { ConfigPathResolution } from "./config-path";
 import { reviewGateConfigCandidates, resolveConfigPathResolution } from "./config-path";
@@ -619,6 +620,7 @@ export interface ReviewGateConfig {
   /** Human hotkey that directly cycles operating modes in canonical order. */
   modeCycleShortcut: string;
   reviewerTimeoutMs: number;
+  reviewCaptureTimeoutMs?: number;
   executorTimeoutMs: number;
   maxCorrectionCycles: number;
   implementationGuidanceAfterCorrectionAttempts: number;
@@ -676,6 +678,7 @@ export const DEFAULT_CONFIG: ReviewGateConfig = {
   operatingMode: DEFAULT_OPERATING_MODE,
   modeCycleShortcut: DEFAULT_MODE_CYCLE_SHORTCUT,
   reviewerTimeoutMs: 600_000,
+  reviewCaptureTimeoutMs: DEFAULT_REVIEW_CAPTURE_TIMEOUT_MS,
   executorTimeoutMs: 1_800_000,
   maxCorrectionCycles: 1,
   implementationGuidanceAfterCorrectionAttempts: 1,
@@ -901,6 +904,7 @@ export function normalizeConfig(value: unknown): ReviewGateConfig {
     operatingMode: normalizeOperatingMode(value.operatingMode),
     modeCycleShortcut: normalizeModeCycleShortcut(value.modeCycleShortcut),
     reviewerTimeoutMs,
+    reviewCaptureTimeoutMs: positiveIntegerOrDefault(value.reviewCaptureTimeoutMs, DEFAULT_REVIEW_CAPTURE_TIMEOUT_MS, "reviewCaptureTimeoutMs"),
     executorTimeoutMs,
     maxCorrectionCycles: nonNegativeIntegerOrDefault(value.maxCorrectionCycles, DEFAULT_CONFIG.maxCorrectionCycles, "maxCorrectionCycles"),
     implementationGuidanceAfterCorrectionAttempts: nonNegativeIntegerOrDefault(

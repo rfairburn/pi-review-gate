@@ -760,6 +760,51 @@ for (const interruption of ["permission withdrawn", "execution ended"] as const)
   });
 }
 
+test("#1129: ending a script retires its held descendants but not a live sibling script's denial", { timeout: 5000 }, async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-review-retire-script-"));
+  const runtime = new NativeToolRuntime(cwd, nativeDefinitions(), ["read", "codemode"]);
+  try {
+    await writeConfig(cwd, { toolProtection: {
+      level: "aligned", auditor: { source: "external", id: "unavailable" }, allowOverrides: true,
+      scope: "selected", toolNames: ["read"],
+    } });
+    type Modal = { handleInput(key: string): void; render(width: number): string[] };
+    type Factory = (tui: unknown, theme: unknown, keys: unknown, done: (answer: unknown) => void) => Modal;
+    let show!: (modal: Modal) => void;
+    const shown = new Promise<Modal>(resolve => { show = resolve; });
+    let redraw!: () => void;
+    const queued = new Promise<void>(resolve => { redraw = resolve; });
+    Object.assign(runtime.context, { mode: "tui", getSystemPrompt: () => "Read two files." });
+    Object.assign(runtime.context.ui, {
+      custom: (factory: Factory) => new Promise(resolve => {
+        show(factory({ terminal: { rows: 30 }, requestRender: redraw }, {}, {}, resolve));
+      }),
+    });
+    await activate(runtime.pi);
+    await startSession(runtime);
+    const scripts = ["code", "other"].map(id => ({ type: "toolCall", id, name: "codemode", arguments: { code: `return tools.read({path:'${id}'})` } }));
+    await runtime.fire("message_end", { message: { role: "assistant", content: scripts } }, runtime.context);
+    for (const { id, name, arguments: input } of scripts) {
+      await runtime.fire("tool_execution_start", { toolCallId: id, toolName: name, args: input }, runtime.context);
+      assert.equal(blockResult(await runtime.fire("tool_call", { toolCallId: id, toolName: name, input }, runtime.context)), undefined);
+    }
+    const ended = submitNestedCall(runtime, "code", "read", "code/1", { path: "code" });
+    const modal = await shown;
+    const live = submitNestedCall(runtime, "other", "read", "other/1", { path: "other" });
+    await queued;
+    assert.match(modal.render(72).join("\n"), /1 of 2/);
+    await runtime.fire("tool_execution_end", { toolCallId: "code", toolName: "codemode" }, runtime.context);
+    assert.equal((await ended)?.block, true);
+    assert.match(modal.render(72).join("\n"), /1 of 1[^]*other/);
+    modal.handleInput("\x18");
+    modal.handleInput("o");
+    assert.equal(await live, undefined);
+  } finally {
+    await runtime.fire("session_shutdown", runtime.context);
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("#1129: a held codemode edit continues in place without replaying the backup", async t => {
   const agent = process.env.PI_REVIEW_GATE_INSTALLED_AGENT;
   if (!agent) return t.skip("requires the installed Pi runtime pin");

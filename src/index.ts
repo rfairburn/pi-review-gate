@@ -507,7 +507,17 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   // contribution for the queue. The executor registration returned above.
   const overrides = new ToolProtectionOverrideQueue();
   registerHook(pi, "session_tree", () => overrides.clear());
-  registerHook(pi, "tool_execution_end", (...args) => overrides.retire(extractToolCallId(args)));
+  registerHook(pi, "tool_execution_end", (...args) => {
+    const id = extractToolCallId(args);
+    if (!id) return;
+    overrides.retire(id);
+    // Pi cancels outstanding nested calls when the script ends. Its child
+    // signal isn't exposed to tool_call hooks, which may still be awaiting us.
+    for (const child of nativeToolPreflight.nestedDescendants(id)) {
+      toolProtection.retirePendingOverride(child);
+      overrides.retire(child);
+    }
+  });
   let checkpointRestartBlocked: string | undefined;
   const reviewCancellation = createReviewCancellationCoordinator();
   const sessionAbortController = new AbortController();

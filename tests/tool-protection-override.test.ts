@@ -306,6 +306,26 @@ test("a pointer gesture aimed at one call never answers the next", async (t) => 
   assert.deepEqual(h.outcomes, { expires: false, b: true, c: true });
 });
 
+test("an intervening expiry does not let a double-click answer a third call", async t => {
+  const h = harness(t);
+  h.deny("a");
+  h.deny("short", {}, 100);
+  h.deny("c");
+  h.text();
+  h.mouse("press", ALLOW);
+  h.mouse("click", ALLOW);
+  await h.tick(200);
+  assert.match(h.text(), /│ c /);
+  h.mouse("press", ALLOW);
+  h.mouse("click", ALLOW);
+  await flush();
+  assert.deepEqual(h.outcomes, { a: true, short: false });
+  h.mouse("press", BLOCK);
+  h.mouse("click", BLOCK);
+  await flush();
+  assert.deepEqual(h.outcomes, { a: true, short: false, c: false });
+});
+
 test("Enter or a click dispatched ahead of an already-due expiry cannot allow the call", async (t) => {
   const h = harness(t);
   for (const [name, answer] of [

@@ -133,7 +133,7 @@ export class ToolProtectionOverrideQueue {
     /** The entry Allow once is selected for; any other head has Keep blocked selected. */
     let allowEntry: PendingOverride | undefined;
     let drawn: DrawnFrame | undefined;
-    let repeatGuard: { entry: PendingOverride; allow: boolean; until: number } | undefined;
+    const blockedUntil = new Map<boolean, number>();
     /** The button a left press landed on, for the click that may complete it. */
     let pressed: { readonly entry: PendingOverride; readonly allow: boolean } | undefined;
 
@@ -165,12 +165,11 @@ export class ToolProtectionOverrideQueue {
       const head = this.pending[0];
       if (!isCurrent() || !head || !drawn || !button) return undefined;
       if (event.type === "press") {
-        const repeat = repeatGuard?.entry === head && repeatGuard.allow === button.allow && Date.now() < repeatGuard.until;
+        const repeat = Date.now() < (blockedUntil.get(button.allow) ?? 0);
         if (drawn.entry === head && !repeat) pressed = { entry: head, allow: button.allow };
       } else if (started?.entry === head && started.allow === button.allow) {
+        blockedUntil.set(button.allow, Date.now() + POINTER_GUARD_MS);
         this.settle(head, button.allow);
-        const next = this.pending[0];
-        if (next) repeatGuard = { entry: next, allow: button.allow, until: Date.now() + POINTER_GUARD_MS };
       }
       return { handled: true, render: false };
     };

@@ -429,6 +429,21 @@ export class NativeToolCallPreflight {
     return { ok: true };
   }
 
+  /** Walk Pi's recorded parent links, not a prefix guess on opaque root IDs. */
+  *nestedDescendants(parentId: string): Iterable<string> {
+    const remaining = [parentId];
+    const visited = new Set(remaining);
+    while (remaining.length) {
+      const parent = remaining.pop()!;
+      for (const { id } of this.nestedCallsByParent.get(parent) ?? []) {
+        if (visited.has(id) || this.nestedById.get(id)?.parentToolCallId !== parent) continue;
+        visited.add(id);
+        remaining.push(id);
+        yield id;
+      }
+    }
+  }
+
   private nestedCallsIssuedBy(parentToolCallId: string): Array<AnnouncedNestedCall | NestedCallRecord> {
     let issued = this.nestedCallsByParent.get(parentToolCallId);
     if (!issued) {

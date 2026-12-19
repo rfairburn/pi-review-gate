@@ -1618,7 +1618,7 @@ export class ToolProtectionCoordinator {
     while (this.pending.size > MAX_PENDING_CALLS) {
       const oldest = this.pending.keys().next().value;
       if (oldest === undefined) break;
-      this.pending.get(oldest)?.retire?.();
+      this.retirePendingOverride(oldest);
       this.pending.delete(oldest);
     }
   }
@@ -1693,6 +1693,11 @@ export class ToolProtectionCoordinator {
     }
   }
 
+  /** An ended invocation cannot acquire an override when its auditor returns. */
+  retirePendingOverride(callId: string): void {
+    this.pending.get(callId)?.retire?.();
+  }
+
   /** Retire annotation/aggregation state on every terminal path, including aborted calls. */
   private retireToolExecution(args: unknown[]): void {
     try {
@@ -1703,7 +1708,7 @@ export class ToolProtectionCoordinator {
       this.byCall.delete(callId);
       const nested = typeof event.parentToolCallId === "string" && event.parentToolCallId.length > 0;
       if (!nested) this.byRoot.delete(callId);
-      this.pending.get(callId)?.retire?.();
+      this.retirePendingOverride(callId);
       this.pending.delete(callId);
     } catch {
       // Lifecycle cleanup must never break a run.

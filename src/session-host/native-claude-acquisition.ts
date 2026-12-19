@@ -3958,6 +3958,7 @@ export class NativeClaudeAcquisitionController {
       : this.#reducer.noteInterruptSuperseded(probe.promptId, outcome?.newerPromptId ?? null);
     // A newer root edge was accepted meanwhile: it owns the foreground now.
     if (decided.outcome !== "applied") return;
+    if (outcome !== null && outcome !== "idle") this.#noteQueuedPromptStarted(outcome.newerPromptId);
     if (outcome === "idle") {
       this.#interruptedTurn = probe;
       this.#compactionPromptSeen = false;
@@ -3975,6 +3976,11 @@ export class NativeClaudeAcquisitionController {
     this.#syncWatcher();
     if (this.#shouldRead()) void this.#readTail();
     this.#emit();
+  }
+
+  /** A queued prompt starts with no prompt hook, so a message queued on it needs its id here. */
+  #noteQueuedPromptStarted(promptId: string | null): void {
+    this.#submittedPrompt = promptId === null ? null : { id: promptId, queued: false };
   }
 
   /** One lstat of the positively bound path, with the closed failure codes. */
@@ -4652,6 +4658,7 @@ export class NativeClaudeAcquisitionController {
           && this.#reducer.noteInterruptSuperseded(this.#interruptedTurn.promptId, scan.queuedPromptId).outcome === "applied") {
           // Positively the queued prompt, not unexplained work: the row keeps running.
           contradicts = false;
+          this.#noteQueuedPromptStarted(scan.queuedPromptId);
           this.#interruptedTurn = null;
           this.#compactionPromptSeen = false;
           this.#foregroundFloor = scannedTo;

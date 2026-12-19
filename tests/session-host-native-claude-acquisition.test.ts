@@ -8750,6 +8750,33 @@ test("interrupt: a queued prompt that started without its own prompt hook stays 
   h.controller.dispose();
 });
 
+test("interrupt: a message queued on an already queued prompt also stays running", async () => {
+  // The second prompt's rows arrive before the hook, then after it.
+  for (const late of [false, true]) {
+    const received: NativeClaudeWatchHandlers[] = [];
+    const h = await createHarness({ watchFile: manualWatch(received) });
+    h.controller.observeOwnedStartup();
+    await beginTurn(h, "prompt-1");
+    await h.append(promptRow("prompt-1"));
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+    if (!late) await h.append(promptRow("prompt-2"));
+    interrupt(h, "prompt-1");
+    if (late) {
+      await waitFor(() => isIdle(h), "idle until the queued prompt appears");
+      await h.append(promptRow("prompt-2"));
+      readNow(received);
+    }
+    await settle();
+    assert.equal(h.latest().busy, true);
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
+    await h.append(promptRow("prompt-3"));
+    interrupt(h, "prompt-2");
+    await settle();
+    assert.equal(h.latest().busy, true, "the third prompt is running");
+    h.controller.dispose();
+  }
+});
+
 test("interrupt: late rows of the interrupted turn never hide a prompt that already started", async () => {
   for (const queued of [true, false]) {
     const h = await createHarness();

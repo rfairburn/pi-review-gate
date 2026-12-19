@@ -514,6 +514,11 @@ attribution and still no executed side effect.
   only this added gate; there is no separate enable toggle. See
   [Tool protection](tool-protection.md) and the raw
   [field reference](configuration.md#tool-protection-fields).
+- **Allow-once prompts** is Off by default. **Allow-once timeout** sets the
+  [per-call decision window](tool-protection.md#allow-once) in seconds (default
+  30), separately from the auditor timeout. Remote Review settings use a
+  versioned payload: both hosts need the new generation (v3) to edit settings
+  across hosts.
 - **Save auditor sessions** is Off by default and controls only whether each
   auditor invocation is also saved as an ordinary Pi session you can browse
   later. Turning it on asks for confirmation first, because it starts writing

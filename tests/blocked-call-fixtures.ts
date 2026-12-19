@@ -42,6 +42,8 @@ export function blockedCallConfig(): ReviewGateConfig {
       maxContextChars: 200_000,
       retainAuditorSessions: false,
       debug: false,
+      allowOverrides: false,
+      overrideTimeoutMs: 30_000,
     },
   } as ReviewGateConfig;
 }

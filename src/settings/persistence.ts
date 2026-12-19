@@ -305,6 +305,8 @@ function applyStagedSelectionFields(parsed: Record<string, unknown>, selection: 
       maxContextChars: staged.maxContextChars,
       retainAuditorSessions: staged.retainAuditorSessions,
       debug: staged.debug,
+      allowOverrides: staged.allowOverrides,
+      overrideTimeoutMs: staged.overrideTimeoutMs,
     };
   }
   parsed.reviewerTimeoutMs = selection.reviewerTimeoutMs;

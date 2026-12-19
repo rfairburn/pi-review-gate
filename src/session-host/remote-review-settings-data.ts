@@ -117,8 +117,12 @@ import { isToolProtectionDiscoveryLoaderExempt, type ToolProtectionConfig } from
  * Review-settings capability carries the matching generation, so a
  * mixed-version pair never negotiates the lane at all instead of failing on
  * load (issue #736).
+ *
+ * Version 3 adds the operator-override fields (`toolProtection.allowOverrides`,
+ * `toolProtection.overrideTimeoutMs`) to the closed `toolProtection` schema of
+ * both payloads, again as required fields (issue #1129).
  */
-export const REMOTE_REVIEW_SETTINGS_DATA_VERSION = 2;
+export const REMOTE_REVIEW_SETTINGS_DATA_VERSION = 3;
 
 /** A rejected/undecodable remote settings payload (never a UI or save result). */
 export class RemoteReviewSettingsDataError extends Error {
@@ -323,6 +327,8 @@ export function projectRemoteReviewSettingsOpening(config: ReviewGateConfig): Re
       maxContextChars: protection.maxContextChars,
       retainAuditorSessions: protection.retainAuditorSessions,
       debug: protection.debug,
+      allowOverrides: protection.allowOverrides,
+      overrideTimeoutMs: protection.overrideTimeoutMs,
     },
     web: {
       enabled: defaults.enabled,
@@ -512,6 +518,8 @@ export function encodeRemoteReviewSettingsSaveIntent(staged: StagedPersistedSave
       maxContextChars: protection.maxContextChars,
       retainAuditorSessions: protection.retainAuditorSessions,
       debug: protection.debug,
+      allowOverrides: protection.allowOverrides,
+      overrideTimeoutMs: protection.overrideTimeoutMs,
     },
   };
   return structuredClone(intent);
@@ -1373,6 +1381,8 @@ function readToolProtection(value: unknown): ToolProtectionConfig {
     "maxContextChars",
     "retainAuditorSessions",
     "debug",
+    "allowOverrides",
+    "overrideTimeoutMs",
   ]);
   if (typeof record.level !== "string") fail("toolProtection.level must be a string");
   const auditor = record.auditor === null
@@ -1390,6 +1400,8 @@ function readToolProtection(value: unknown): ToolProtectionConfig {
   if (typeof record.maxContextChars !== "number") fail("toolProtection.maxContextChars must be a number");
   if (typeof record.retainAuditorSessions !== "boolean") fail("toolProtection.retainAuditorSessions must be a boolean");
   if (typeof record.debug !== "boolean") fail("toolProtection.debug must be a boolean");
+  if (typeof record.allowOverrides !== "boolean") fail("toolProtection.allowOverrides must be a boolean");
+  if (typeof record.overrideTimeoutMs !== "number") fail("toolProtection.overrideTimeoutMs must be a number");
   return {
     level: record.level as ToolProtectionConfig["level"],
     auditor,
@@ -1399,6 +1411,8 @@ function readToolProtection(value: unknown): ToolProtectionConfig {
     maxContextChars: record.maxContextChars,
     retainAuditorSessions: record.retainAuditorSessions,
     debug: record.debug,
+    allowOverrides: record.allowOverrides,
+    overrideTimeoutMs: record.overrideTimeoutMs,
   };
 }
 
@@ -1634,6 +1648,8 @@ function cloneToolProtection(value: ToolProtectionConfig): ToolProtectionConfig 
     maxContextChars: value.maxContextChars,
     retainAuditorSessions: value.retainAuditorSessions,
     debug: value.debug,
+    allowOverrides: value.allowOverrides,
+    overrideTimeoutMs: value.overrideTimeoutMs,
   };
 }
 

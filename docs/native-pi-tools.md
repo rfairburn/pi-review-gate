@@ -330,7 +330,9 @@ dump; a denied call leaves no log line, and an allowed one leaves exactly one.
 The `toolProtection` gate adds one pre-effect decision step at native Pi
 admission for the primary agent and newly launched Pi executors. Direct calls,
 admitted codemode and nested calls, and MCP tool invocations that reach Pi's
-native hooks are audited under the same shared level and auditor. A refusal and
+native hooks are audited under the same shared level and auditor. The optional
+[Allow once prompt](tool-protection.md#allow-once) can release one held call in
+the top-level Pi terminal, including a nested call. Otherwise a refusal and
 an audit error are reported to you and to the acting model; a routine `PASS` or
 `NOT AUDITED` result adds no audit text to what the acting model receives, and
 its audit line is shown to you only when `toolProtection.debug` is On. A PASS

@@ -62,6 +62,8 @@ import {
   PROTECTION_LEVELS,
   TOOL_PROTECTION_CONTEXT_MAX_CHARS,
   TOOL_PROTECTION_CONTEXT_MIN_CHARS,
+  TOOL_PROTECTION_OVERRIDE_TIMEOUT_MAX_MS,
+  TOOL_PROTECTION_OVERRIDE_TIMEOUT_MIN_MS,
   TOOL_PROTECTION_TIMEOUT_MAX_MS,
   TOOL_PROTECTION_TIMEOUT_MIN_MS,
   effectiveToolProtectionSettings,
@@ -191,6 +193,8 @@ export function stagedToolProtectionSettings(config: Pick<ReviewGateConfig, "too
     maxContextChars: settings.maxContextChars,
     retainAuditorSessions: settings.retainAuditorSessions,
     debug: settings.debug,
+    allowOverrides: settings.allowOverrides,
+    overrideTimeoutMs: settings.overrideTimeoutMs,
   };
 }
 
@@ -224,7 +228,9 @@ export function toolProtectionStagedWriteNeeded(raw: unknown, staged: ToolProtec
     || stored.timeoutMs !== staged.timeoutMs
     || stored.maxContextChars !== staged.maxContextChars
     || stored.retainAuditorSessions !== staged.retainAuditorSessions
-    || stored.debug !== staged.debug;
+    || stored.debug !== staged.debug
+    || stored.allowOverrides !== staged.allowOverrides
+    || stored.overrideTimeoutMs !== staged.overrideTimeoutMs;
 }
 
 /** True when the staged block equals the core defaults an absent block yields. */
@@ -236,7 +242,9 @@ function toolProtectionBlockIsDefault(staged: ToolProtectionSettingsState): bool
     && staged.timeoutMs === DEFAULT_TOOL_PROTECTION_CONFIG.timeoutMs
     && staged.maxContextChars === DEFAULT_TOOL_PROTECTION_CONFIG.maxContextChars
     && staged.retainAuditorSessions === DEFAULT_TOOL_PROTECTION_CONFIG.retainAuditorSessions
-    && staged.debug === DEFAULT_TOOL_PROTECTION_CONFIG.debug;
+    && staged.debug === DEFAULT_TOOL_PROTECTION_CONFIG.debug
+    && staged.allowOverrides === DEFAULT_TOOL_PROTECTION_CONFIG.allowOverrides
+    && staged.overrideTimeoutMs === DEFAULT_TOOL_PROTECTION_CONFIG.overrideTimeoutMs;
 }
 
 /** The Tools-row / submenu label for one level, taken from the core profiles. */
@@ -377,6 +385,14 @@ export async function selectToolProtection(
         ? "On — audit diagnostics are shown to you"
         : "Off — only what a call already reports is shown",
     });
+    rows.push({
+      key: "overrides",
+      label: "Allow-once prompts",
+      value: state.allowOverrides
+        ? "On — you can allow a blocked top-level call once"
+        : "Off — blocked calls stay blocked",
+    });
+    rows.push({ key: "overrideTimeout", label: "Allow-once timeout", value: `${formatDuration(state.overrideTimeoutMs)} (entered in seconds)` });
     const aligned = alignedSettingsRows(rows.map((row) => [row.label, row.value] as const));
     const choice = await retainedSelect(ui, {
       title: "Tool protection",
@@ -441,7 +457,12 @@ export async function selectToolProtection(
       continue;
     }
     if (choice === "timeout") {
-      const timeoutMs = await selectDecisionTimeout(ui, state.timeoutMs);
+      const timeoutMs = await selectTimeout(ui, state.timeoutMs, {
+        label: "Decision timeout",
+        minMs: TOOL_PROTECTION_TIMEOUT_MIN_MS,
+        maxMs: TOOL_PROTECTION_TIMEOUT_MAX_MS,
+        meaning: "This deadline bounds one decision; it is not a guarantee that a decision arrives within it.",
+      });
       if (timeoutMs !== undefined) state.timeoutMs = timeoutMs;
       continue;
     }
@@ -477,6 +498,24 @@ export async function selectToolProtection(
       } else {
         state.debug = false;
       }
+      continue;
+    }
+    if (choice === "overrides") {
+      if (!state.allowOverrides) {
+        await notify(ui, "Allow-once prompts staged as On: when tool protection blocks a top-level call, including because the auditor failed, you can allow that one pending call. Allowing it covers only that call, never a later identical one, and bypasses no other permission, guard, or review gate. A call you dismiss or do not answer before the Allow-once timeout stays blocked. Delegated workers are unchanged: their blocked calls stay blocked. Nothing applies until root Escape (this session) or Save/Ctrl+S (disk).",
+          "info");
+      }
+      state.allowOverrides = !state.allowOverrides;
+      continue;
+    }
+    if (choice === "overrideTimeout") {
+      const overrideTimeoutMs = await selectTimeout(ui, state.overrideTimeoutMs, {
+        label: "Allow-once timeout",
+        minMs: TOOL_PROTECTION_OVERRIDE_TIMEOUT_MIN_MS,
+        maxMs: TOOL_PROTECTION_OVERRIDE_TIMEOUT_MAX_MS,
+        meaning: "It counts from the moment each call is blocked; an unanswered call stays blocked.",
+      });
+      if (overrideTimeoutMs !== undefined) state.overrideTimeoutMs = overrideTimeoutMs;
       continue;
     }
   }
@@ -745,20 +784,24 @@ async function selectAuditedToolNames(
   }
 }
 
-async function selectDecisionTimeout(ui: UiContext, currentMs: number): Promise<number | undefined> {
-  const minSeconds = TOOL_PROTECTION_TIMEOUT_MIN_MS / 1000;
-  const maxSeconds = TOOL_PROTECTION_TIMEOUT_MAX_MS / 1000;
+async function selectTimeout(
+  ui: UiContext,
+  currentMs: number,
+  { label, minMs, maxMs, meaning }: { label: string; minMs: number; maxMs: number; meaning: string },
+): Promise<number | undefined> {
+  const minSeconds = minMs / 1000;
+  const maxSeconds = maxMs / 1000;
   const entered = await editSettingText(
     ui,
-    `Decision timeout in SECONDS (${minSeconds}-${maxSeconds} seconds) — stored in milliseconds`,
+    `${label} in SECONDS (${minSeconds}-${maxSeconds} seconds) — stored in milliseconds`,
     String(currentMs / 1000),
     "This UI does not support numeric input.",
   );
   if (entered === undefined) return undefined;
   const seconds = Number(entered.trim());
   const timeoutMs = Number.isFinite(seconds) ? Math.round(seconds * 1000) : Number.NaN;
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < TOOL_PROTECTION_TIMEOUT_MIN_MS || timeoutMs > TOOL_PROTECTION_TIMEOUT_MAX_MS) {
-    await notify(ui, `Enter a number of seconds from ${minSeconds} to ${maxSeconds} (stored in whole milliseconds). This deadline bounds one decision; it is not a guarantee that a decision arrives within it.`, "error");
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < minMs || timeoutMs > maxMs) {
+    await notify(ui, `Enter a number of seconds from ${minSeconds} to ${maxSeconds} (stored in whole milliseconds). ${meaning}`, "error");
     return undefined;
   }
   return timeoutMs;

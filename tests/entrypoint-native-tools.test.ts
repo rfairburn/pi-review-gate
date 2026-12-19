@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 import { activate } from "../src/index";
+import { ToolProtectionCoordinator } from "../src/tool-protection/coordinator";
 import { RESEARCH_ALLOWED_TOOLS } from "../src/execution/tool";
 import { EXECUTOR_TOOL_CATALOG_ENV, createExecutorToolCatalog } from "../src/execution/tool-catalog";
 import {
@@ -691,6 +692,225 @@ test("#1020/#1187: hosted Pi audits direct and scripted SessionSend proposals be
     await runtime.fire("session_shutdown", runtime.context);
   } finally {
     revokeSessionHostSpawnCapability(capability);
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+for (const role of ["primary", "executor"] as const) {
+  test(`#1129: unavailable auditor stays blocked after ${role === "primary" ? "dismissal" : "worker denial without a prompt"}`, async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "pi-review-override-role-"));
+    const runtime = new NativeToolRuntime(cwd, nativeDefinitions(), ["read"]);
+    let prompts = 0;
+    try {
+      await writeConfig(cwd, { toolProtection: {
+        level: "aligned", auditor: { source: "external", id: "unavailable" }, allowOverrides: true,
+      } });
+      if (role === "executor") {
+        process.env.PI_REVIEW_GATE_RUNTIME_ROLE = role;
+        process.env[EXECUTOR_TOOL_CATALOG_ENV] = JSON.stringify(createExecutorToolCatalog(["read"], ["read"]));
+        Object.assign(process.env, piSettlementEnvironment(createPiSettlementBootstrap(cwd, "no-worker-overrides")));
+      }
+      Object.assign(runtime.context, { mode: "tui", getSystemPrompt: () => "Read the file." });
+      Object.assign(runtime.context.ui, { custom: async () => { prompts++; } });
+      await activate(runtime.pi);
+      await startSession(runtime);
+      const decision = await submitModelCall(runtime, "read", "read-once", { path: "file" });
+      assert.equal(decision?.block, true);
+      assert.match(decision?.reason ?? "", /Tool protection: .*unavailable/);
+      assert.equal(prompts, role === "primary" ? 1 : 0);
+    } finally {
+      await runtime.fire("session_shutdown", runtime.context);
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const interruption of ["permission withdrawn", "execution ended"] as const) {
+  test(`#1129: allow once cannot release a held call after ${interruption}`, async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "pi-review-held-read-"));
+    const runtime = new NativeToolRuntime(cwd, nativeDefinitions(), ["read"]);
+    try {
+      await writeConfig(cwd, { toolProtection: {
+        level: "aligned", auditor: { source: "external", id: "unavailable" }, allowOverrides: true,
+      } });
+      Object.assign(runtime.context, { mode: "tui", getSystemPrompt: () => "Read the file." });
+      type Modal = { handleInput(key: string): void };
+      type Factory = (tui: unknown, theme: unknown, keys: unknown, done: (answer: unknown) => void) => Modal;
+      let show!: (modal: Modal) => void;
+      const shown = new Promise<Modal>(resolve => { show = resolve; });
+      Object.assign(runtime.context.ui, {
+        custom: (factory: Factory) => new Promise(resolve => {
+          show(factory({ terminal: { rows: 30 }, requestRender() {} }, {}, {}, resolve));
+        }),
+      });
+      await activate(runtime.pi);
+      await startSession(runtime);
+      const held = submitModelCall(runtime, "read", "held", { path: "file" });
+      const modal = await shown;
+      if (interruption === "permission withdrawn") runtime.setNativeActive("read", false);
+      else await runtime.fire("tool_execution_end", { toolCallId: "held", toolName: "read" }, runtime.context);
+      modal.handleInput("\x18");
+      modal.handleInput("o");
+      const result = await held;
+      assert.equal(result?.block, true);
+      assert.match(result?.reason ?? "", interruption === "permission withdrawn" ? /authorization boundary/ : /Tool protection/);
+    } finally {
+      await runtime.fire("session_shutdown", runtime.context);
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const timing of ["the script before audit", "the child during audit"] as const) {
+  test(`#1129: ending ${timing} suppresses the child's prompt`, async t => {
+    const cwd = await mkdtemp(join(tmpdir(), "pi-review-ended-before-audit-"));
+    const runtime = new NativeToolRuntime(cwd, nativeDefinitions(), ["read", "codemode"]);
+    try {
+      await writeConfig(cwd, { toolProtection: {
+        level: "aligned", auditor: { source: "external", id: "unavailable" }, allowOverrides: true,
+        scope: "selected", toolNames: ["read"],
+      } });
+      Object.assign(runtime.context, { mode: "tui", getSystemPrompt: () => "Read a file." });
+      const prompt = t.mock.fn(async () => undefined);
+      Object.assign(runtime.context.ui, { custom: prompt });
+      await activate(runtime.pi);
+      await startSession(runtime);
+      assert.equal(await submitModelCall(runtime, "codemode", "script", { code: "return tools.read({path:'a'})" }), undefined);
+      const { admitToolCall } = ToolProtectionCoordinator.prototype;
+      const admission = t.mock.method(ToolProtectionCoordinator.prototype, "admitToolCall",
+        async function(this: ToolProtectionCoordinator, ...args: Parameters<typeof admitToolCall>) {
+          if (timing === "the script before audit") {
+            await runtime.fire("tool_execution_end", { toolCallId: "script", toolName: "codemode" }, runtime.context);
+            return admitToolCall.apply(this, args);
+          }
+          const result = admitToolCall.apply(this, args);
+          await runtime.fire("tool_execution_end", { toolCallId: "script/1", toolName: "read", parentToolCallId: "script" }, runtime.context);
+          return result;
+        });
+      const result = await submitNestedCall(runtime, "script", "read", "script/1", { path: "a" });
+      assert.equal(admission.mock.callCount(), 1);
+      assert.equal(result?.block, true);
+      assert.equal(prompt.mock.callCount(), 0);
+    } finally {
+      await runtime.fire("session_shutdown", runtime.context);
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+}
+
+test("#1129: ending a script retires its held descendants but not a live sibling script's denial", { timeout: 5000 }, async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-review-retire-script-"));
+  const runtime = new NativeToolRuntime(cwd, nativeDefinitions(), ["read", "codemode"]);
+  try {
+    await writeConfig(cwd, { toolProtection: {
+      level: "aligned", auditor: { source: "external", id: "unavailable" }, allowOverrides: true,
+      scope: "selected", toolNames: ["read"],
+    } });
+    type Modal = { handleInput(key: string): void; render(width: number): string[] };
+    type Factory = (tui: unknown, theme: unknown, keys: unknown, done: (answer: unknown) => void) => Modal;
+    let show!: (modal: Modal) => void;
+    const shown = new Promise<Modal>(resolve => { show = resolve; });
+    let redraw!: () => void;
+    const queued = new Promise<void>(resolve => { redraw = resolve; });
+    Object.assign(runtime.context, { mode: "tui", getSystemPrompt: () => "Read two files." });
+    Object.assign(runtime.context.ui, {
+      custom: (factory: Factory) => new Promise(resolve => {
+        show(factory({ terminal: { rows: 30 }, requestRender: redraw }, {}, {}, resolve));
+      }),
+    });
+    await activate(runtime.pi);
+    await startSession(runtime);
+    const scripts = ["code", "other"].map(id => ({ type: "toolCall", id, name: "codemode", arguments: { code: `return tools.read({path:'${id}'})` } }));
+    await runtime.fire("message_end", { message: { role: "assistant", content: scripts } }, runtime.context);
+    for (const { id, name, arguments: input } of scripts) {
+      await runtime.fire("tool_execution_start", { toolCallId: id, toolName: name, args: input }, runtime.context);
+      assert.equal(blockResult(await runtime.fire("tool_call", { toolCallId: id, toolName: name, input }, runtime.context)), undefined);
+    }
+    const ended = submitNestedCall(runtime, "code", "read", "code/1", { path: "code" });
+    const modal = await shown;
+    const live = submitNestedCall(runtime, "other", "read", "other/1", { path: "other" });
+    await queued;
+    assert.match(modal.render(72).join("\n"), /1 of 2/);
+    await runtime.fire("tool_execution_end", { toolCallId: "code", toolName: "codemode" }, runtime.context);
+    assert.equal((await ended)?.block, true);
+    assert.match(modal.render(72).join("\n"), /1 of 1[^]*other/);
+    modal.handleInput("\x18");
+    modal.handleInput("o");
+    assert.equal(await live, undefined);
+  } finally {
+    await runtime.fire("session_shutdown", runtime.context);
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("#1129: a held codemode edit continues in place without replaying the backup", async t => {
+  const agent = process.env.PI_REVIEW_GATE_INSTALLED_AGENT;
+  if (!agent) return t.skip("requires the installed Pi runtime pin");
+  const { executeCodemode } = require(join(agent, "dist/extensions/codemode/execute.js"));
+  const cwd = await mkdtemp(join(tmpdir(), "pi-review-held-edit-"));
+  const definitions = [...nativeDefinitions(), { name: "edit" }, { name: "bash" }];
+  const runtime = new NativeToolRuntime(cwd, definitions, definitions.map(tool => tool.name));
+  try {
+    const auditLog = join(cwd, "audit.log");
+    const script = [
+      "process.stdin.resume();",
+      "process.stdin.on('end', () => {",
+      `  require('node:fs').appendFileSync(${JSON.stringify(auditLog)}, 'edit\\n');`,
+      "  process.stdout.write(JSON.stringify({decision:'FAIL', reason:'Outside task scope.'}));",
+      "});",
+    ].join("\n");
+    await writeConfig(cwd, {
+      externalAgents: {
+        auditor: { adapter: "generic-cli", command: process.execPath, review: { args: ["-e", script] } },
+      },
+      toolProtection: {
+        level: "aligned", auditor: { source: "external", id: "auditor" },
+        scope: "selected", toolNames: ["edit"], allowOverrides: true,
+      },
+    });
+    const operations: string[] = [];
+    let prompts = 0;
+    type Modal = { handleInput(key: string): void; render(width: number): string[] };
+    type Factory = (tui: unknown, theme: unknown, keys: unknown, done: (answer: unknown) => void) => Modal;
+    Object.assign(runtime.context, { mode: "tui", getSystemPrompt: () => "Back up, edit, then validate." });
+    Object.assign(runtime.context.ui, {
+      custom: (factory: Factory) => new Promise(resolve => {
+        const modal = factory({ terminal: { rows: 30 }, requestRender() {} }, {}, {}, resolve);
+        prompts++;
+        assert.deepEqual(operations, ["backup"]);
+        assert.match(modal.render(90).join("\n"), /Outside task scope/);
+        modal.handleInput("\x18");
+        modal.handleInput("o");
+      }),
+    });
+    await activate(runtime.pi);
+    await startSession(runtime);
+    const scriptInput = {
+      code: "await tools.bash({command:'backup'}); await tools.edit({path:'file',edits:[]}); return await tools.bash({command:'validate'});",
+    };
+    const parent = await submitModelCall(runtime, "codemode", "code", scriptInput);
+    assert.equal(parent?.block, undefined, parent?.reason);
+    // Run Pi's actual sandbox with inert tools behind the extension's hooks.
+    const output = await executeCodemode("code", scriptInput, undefined, undefined, {
+      tools: ["bash", "edit"].map(name => ({ name, description: name, parameters: { type: "object" } })),
+      sessionManager: { getBranch: () => [] },
+      async executeTool(tool: string, input: Record<string, unknown>) {
+        const id = `code/${operations.length + 1}`;
+        const decision = await submitNestedCall(runtime, "code", tool, id, input);
+        assert.equal(decision?.block, undefined, decision?.reason);
+        operations.push(String(input.command ?? tool));
+        await runtime.fire("tool_result", { toolCallId: id, toolName: tool, parentToolCallId: "code", input, isError: false }, runtime.context);
+        return { toolCall: { id }, result: { content: [{ type: "text", text: "ok" }] }, isError: false };
+      },
+    });
+    assert.match(JSON.stringify(output.content), /Script completed/);
+    assert.deepEqual(operations, ["backup", "edit", "validate"]);
+    assert.equal(prompts, 1);
+    assert.equal(await readFile(auditLog, "utf8"), "edit\n");
+    const result = await runtime.fire("tool_result", { toolCallId: "code", toolName: "codemode", isError: false }, runtime.context);
+    assert.doesNotMatch(JSON.stringify(result), /Outside task scope|was not run/);
+  } finally {
+    await runtime.fire("session_shutdown", runtime.context);
     await rm(cwd, { recursive: true, force: true });
   }
 });

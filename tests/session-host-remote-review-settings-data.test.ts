@@ -188,6 +188,8 @@ function fixture(): ReviewGateConfig {
       maxContextChars: 20_000,
       retainAuditorSessions: true,
       debug: true,
+      allowOverrides: true,
+      overrideTimeoutMs: 45_000,
     },
     web: {
       browserInteractionApproval: "automatically-deny",
@@ -507,7 +509,7 @@ test("encode/decode round-trips menu values and reattaches only owner-held basel
   clientDraft.ui!.subtasksViewExpanded = false;
   clientDraft.youShouldKnow = { enabled: true, completionGuidance: false };
   clientDraft.tools = { topLevelDeny: ["Read"], executorDeny: [] };
-  clientDraft.toolProtection = { ...stagedToolProtectionSettings(clientDraft), debug: false };
+  clientDraft.toolProtection = { ...stagedToolProtectionSettings(clientDraft), debug: false, overrideTimeoutMs: 60_000 };
 
   const staged = stagedSave(opening, clientDraft, operations, { alreadyRunEdited: ["nightly", "forged-unknown-task"] });
   // Retention is staged only when explicitly edited (issue #729).
@@ -613,6 +615,8 @@ test("encode/decode round-trips menu values and reattaches only owner-held basel
   assert.deepEqual(draftConfig.review!.primaryReviewers, selection.primaryReviewers);
   assert.equal(draftConfig.web!.browserVisible, false);
   assert.equal(draftConfig.toolProtection!.debug, false);
+  assert.equal(draftConfig.toolProtection!.allowOverrides, true);
+  assert.equal(draftConfig.toolProtection!.overrideTimeoutMs, 60_000);
 });
 
 test("owner opening ids drive worker identification: edits, renames, deletions, creations, and re-creations", () => {

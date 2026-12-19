@@ -5161,8 +5161,11 @@ export class NativeClaudeAcquisitionController {
     const hadCompactionCoverage = this.#autoCompaction !== null || this.#identity !== null;
     // Losing the read lane does not undo a newer prompt already seen on this binding.
     const compactionPromptSeen = this.#compactionPromptSeen;
+    const interruptedPromptId = this.#interruptProbe?.promptId ?? null;
     this.#retire();
     this.#compactionPromptSeen = compactionPromptSeen;
+    // The turn ended, but the check for newer work can no longer finish.
+    if (interruptedPromptId !== null) this.#reducer.noteInterruptSuperseded(interruptedPromptId, null);
     // An ordinary hook claim may survive a file gap, but must not be carried
     // through compaction until fresh root work or a terminal witness replaces it.
     if (hadCompactionCoverage) this.#autoCompaction = { stage: "gap" };

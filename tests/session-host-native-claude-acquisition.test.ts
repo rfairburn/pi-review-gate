@@ -8890,6 +8890,26 @@ test("interrupt: a transcript that cannot be checked leaves the foreground unkno
   missing.controller.dispose();
 });
 
+test("interrupt: a transcript lane lost during the check leaves the foreground unknown, not running", async () => {
+  let fail = false;
+  const h = await createHarness({
+    watchFile: () => {
+      if (fail) throw new Error("cannot watch");
+      return { close: () => {} };
+    },
+  });
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  await h.append(promptRow("prompt-1"));
+  assert.equal(h.latest().busy, true);
+  fail = true;
+  interrupt(h, "prompt-1");
+  await settle();
+  assert.ok(h.gaps.length > 0, "the lane was lost");
+  assert.equal(h.latest().busy, null);
+  h.controller.dispose();
+});
+
 test("abort: no reported hook failure is mistaken for an abort; each one still withdraws the lane (#819)", async () => {
   // An aborted hook reports nothing, so no failure reason identifies one. Every
   // relay reason (without a refused boundary) and the broker's own refusal is a

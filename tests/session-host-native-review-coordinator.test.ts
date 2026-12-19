@@ -4577,7 +4577,10 @@ test("a Stop that reconciled the window and then hit its deadline still reports 
   // deadline cancelled has already swapped the window's selection. The timeout
   // reply is the only notice the user will ever get for that change, and the next
   // Stop — under unchanged settings — has nothing left to announce.
-  const harness = await createHarness({ liveReviewerDelay: true, reviewerDelayMs: 6_000, deadlineMs: 1_500 });
+  const deadlineMs = 1_500;
+  const harness = await createHarness({ liveReviewerDelay: true, reviewerDelayMs: 6_000, deadlineMs });
+  const requests = ownRequestDeadlines(harness, deadlineMs);
+  const guard = hangGuard("retry after reconciliation deadline", 30_000);
   const agents = harness.config.externalAgents;
   try {
     harness.config = {
@@ -4585,7 +4588,8 @@ test("a Stop that reconciled the window and then hit its deadline still reports 
       externalAgents: {},
       review: { ...harness.config.review!, primaryReviewers: [{ source: "external", id: "gone" }] },
     };
-    await harness.coordinator.onReviewRequest(ups("session-deadline-reconcile"), newAbortSignal().signal);
+    const armed = await guard.watch(requests.start(ups("session-deadline-reconcile")).answer);
+    assert.equal(armed.action, "allow");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     harness.coordinator.noteToolActivity("session-deadline-reconcile", { toolName: "Write" });
     harness.config = {
@@ -4593,7 +4597,12 @@ test("a Stop that reconciled the window and then hit its deadline still reports 
       externalAgents: agents,
       review: { ...harness.config.review!, primaryReviewers: [{ source: "external", id: "fake" }] },
     };
-    const timedOut = await harness.coordinator.onReviewRequest(stop("session-deadline-reconcile"), newAbortSignal().signal);
+    // Expire only the reconciled Stop, after it actually reaches the reviewer.
+    // A slow Git checkout or process launch must not time out the retry too.
+    const first = requests.start(stop("session-deadline-reconcile"));
+    await guard.watch(waitFor(async () => (await harness.calls()) === 1, 20_000));
+    first.fire();
+    const timedOut = await guard.watch(first.answer);
     assert.equal(timedOut.action, "allow");
     assert.match(timedOut.userMessage ?? "", /time limit/);
     assert.match(
@@ -4605,11 +4614,14 @@ test("a Stop that reconciled the window and then hit its deadline still reports 
     // The same window, no new qualifying call, and a fast reviewer from here on.
     assert.ok(harness.setDelay, "the harness exposes a live reviewer delay");
     await harness.setDelay(0);
-    const retry = await harness.coordinator.onReviewRequest(stop("session-deadline-reconcile"), newAbortSignal().signal);
-    assert.equal(retry.action, "block", "the reconciled selection reviewed the pending change");
+    const retry = await guard.watch(requests.start(stop("session-deadline-reconcile")).answer);
+    assert.equal(retry.action, "block", `the reconciled selection reviewed the pending change (${JSON.stringify(retry)})`);
+    assert.equal(await harness.calls(), 2);
     assert.match(retry.userMessage ?? "", /passed/);
     assert.doesNotMatch(retry.userMessage ?? "", /reconciled to the updated reviewer settings/, "the notice is not repeated");
   } finally {
+    requests.releaseAll();
+    guard.done();
     await harness.dispose();
   }
 });

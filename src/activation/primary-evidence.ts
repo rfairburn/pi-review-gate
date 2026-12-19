@@ -84,7 +84,7 @@ export function createPrimaryEvidenceSettings(input: {
       // Typed handling of this capture only; a rejection is a capture outcome.
       let captured: Awaited<ReturnType<typeof captureReviewCheckpoint>> | { status: "rejected"; error: unknown };
       try {
-        captured = await captureReviewCheckpoint(captureCwd, `policy-${randomUUID()}`, captureScope);
+        captured = await captureReviewCheckpoint(captureCwd, `policy-${randomUUID()}`, { ...captureScope, reviewCaptureTimeoutMs: input.config.reviewCaptureTimeoutMs });
       } catch (error) {
         captured = { status: "rejected", error };
       }

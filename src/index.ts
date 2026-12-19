@@ -33,6 +33,7 @@ import {
   type ActiveReviewExchange,
   type ReviewGateState,
 } from "./state";
+import { initialReviewCheckpointFailure, rememberReviewCheckpointFailure, reviewCaptureTimeoutDetail } from "./review-checkpoint-failure";
 import { registerReviewSettings } from "./settings/command";
 import { scopedModelChoices } from "./settings/models";
 import { persistSubtasksViewPreference } from "./settings/persistence";
@@ -64,7 +65,7 @@ import { recoverPendingModelDeliveries, releaseQueuedUserInputs } from "./activa
 import { createReviewTurnCoordinator, isToolError } from "./activation/review-turn";
 import { createPrimaryEvidenceSettings, sendPrimaryEvidenceWarning } from "./activation/primary-evidence";
 import { sendNonGitWorkspaceWarning } from "./activation/non-git-workspace";
-import { capturePrimaryOperationBoundary, markBlockedPrimaryOperation, primaryEvidencePolicy, retainPrimaryToolAfter, settlePrimaryOperationBoundary } from "./review-evidence";
+import { capturePrimaryOperationBoundary, markBlockedPrimaryOperation, latchPrimarySnapshotFallback, primaryEvidencePolicy, retainPrimaryToolAfter, settlePrimaryOperationBoundary, toolReviewBaseline } from "./review-evidence";
 import { registerApplyPatchTool } from "./apply-patch/tool";
 import { registerGitReadTool, type GitReadHost } from "./git-read/tool";
 import { WebToolManager, type PiWebHost } from "./web/tools";
@@ -890,17 +891,39 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
               // Arm immediately on restart, before another turn can edit the
               // workspace; never reuse any verdict or evidence from the old
               // window. before_agent_start will attach its exchange baseline.
-              const captured = await captureReviewCheckpoint(currentCwd, `window-${state.nextReviewWindowId}-${randomUUID()}`, { scope: state.checkpointScope });
-              if (captured.status !== "ok") throw new Error(`checkpoint capture failed (${captured.reason})`);
-              beginAgentRun(state);
-              setReviewWindowCheckpointBaseline(state, {
-                kind: "checkpoint", descriptor: captured.value, cwd: currentCwd, capturedAt: new Date().toISOString(),
+              const captured = await captureReviewCheckpoint(currentCwd, `window-${state.nextReviewWindowId}-${randomUUID()}`, {
+                scope: state.checkpointScope, reviewCaptureTimeoutMs: config.reviewCaptureTimeoutMs,
               });
-              freezeReviewWindowConfig(state, config, currentScopedModels);
+              const timedOut = captured.status !== "ok" && reviewCaptureTimeoutDetail(captured) !== undefined;
+              if (captured.status !== "ok" && !timedOut) throw new Error(`checkpoint capture failed (${captured.reason})`);
+              // A capture that only ran out of time damages nothing, so it takes
+              // the ordinary initial-capture policy instead of blocking the
+              // session. Fallback Off (and configured Tools only) leaves no
+              // window here: the next prompt arms one under that same policy.
+              const policy = primaryEvidencePolicy(config, state);
+              if (timedOut && !policy.toolOnly) {
+                const { detail, warning } = initialReviewCheckpointFailure(captured, policy.snapshotFailureFallback, state.primarySnapshotFallback !== true);
+                await warnPrimaryEvidence(warning, !policy.snapshotFailureFallback);
+                if (policy.snapshotFailureFallback) {
+                  latchPrimarySnapshotFallback(state);
+                  beginAgentRun(state);
+                  setReviewWindowCheckpointBaseline(state, toolReviewBaseline(currentCwd, true));
+                  if (state.reviewWindow) rememberReviewCheckpointFailure(state.reviewWindow, detail);
+                  freezeReviewWindowConfig(state, config, currentScopedModels);
+                }
+              } else if (timedOut) {
+                await warnPrimaryEvidence(`WARNING: Restart ${reviewCaptureTimeoutDetail(captured)}. Tools only remains active.`);
+              } else if (captured.status === "ok") {
+                beginAgentRun(state);
+                setReviewWindowCheckpointBaseline(state, {
+                  kind: "checkpoint", descriptor: captured.value, cwd: currentCwd, capturedAt: new Date().toISOString(),
+                });
+                freezeReviewWindowConfig(state, config, currentScopedModels);
+              }
               if (!await sessionPersistence.saveAndRetire(stateStore)) {
                 throw new Error("fresh checkpoint state was not durably saved");
               }
-              await sendNoticeUnlessItThrows(context ?? pi, "review gate: fresh checkpoint captured; only edits after this reset can receive a new review verdict");
+              if (!timedOut) await sendNoticeUnlessItThrows(context ?? pi, "review gate: fresh checkpoint captured; only edits after this reset can receive a new review verdict");
             } catch (captureError) {
               checkpointRestartBlocked = safeRestoreFailureDiagnostic(captureError);
               stateStore.markUnavailable("fresh checkpoint restart failed");

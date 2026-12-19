@@ -1417,6 +1417,7 @@ export function createNativeReviewCoordinator(
             const result = await captureReviewCheckpoint(deps.workspace, `window-${window?.id ?? 0}-${randomUUID()}`, {
               scope: conversation.scope,
               signal,
+              reviewCaptureTimeoutMs: config.reviewCaptureTimeoutMs,
             });
             if (deps.observeBaselineCapture !== undefined) {
               try {

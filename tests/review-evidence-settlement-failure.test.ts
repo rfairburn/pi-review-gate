@@ -21,6 +21,8 @@ import { compareGitCheckpoints, GitCheckpointError } from "../src/git-checkpoint
 import { SCRATCH_SUBDIR } from "../src/checkpoint/record";
 import * as gitRunner from "../src/checkpoint/run-git";
 import { ReviewEvidenceCaptureFailure, type ReviewEvidencePolicy } from "../src/review-evidence";
+import { recordToolCallEvidence, recordToolResultEvidence } from "../src/evidence";
+import { ReviewCaptureTimeoutError } from "../src/review-capture-deadline";
 import { beginAgentRun, createState, recordReviewerFeedback, type ReviewBaseline, type ReviewWindow } from "../src/state";
 import { fakeNeedsChangesConfig } from "./helpers";
 
@@ -1899,5 +1901,271 @@ test("an initial Primary On fallback after a real capture race names the failed 
     assert.match(notices.join("\n"), /snapshot-failure fallback.*\(settlement_capture: capture_integrity\).*Cause: capturing after-checkpoint failed \(capture_integrity\)/s);
     assert.equal(await reviewerRuns(f), 1);
     if (window.bundleDir) await rm(window.bundleDir, { recursive: true, force: true });
+  });
+});
+
+// #1200: every Primary settlement acquisition carries the configured deadline,
+// and an expired one is disclosed as a timeout under the existing dispositions.
+const CAPTURE_TIMEOUT = {
+  status: "failed" as const, reason: "raw_checkpoint_failed" as const,
+  detail: "Review checkpoint capture timed out after 1234 ms.", evidenceCaptureFailure: true as const,
+};
+for (const fallback of [true, false]) {
+  const mode = fallback ? "On" : "Off";
+  for (const basis of ["raw", "git", "legacy git", "legacy snapshot", "tool recovery"] as const) {
+    test(`a ${basis} settlement capture timeout warns and honors fallback ${mode}`, async (t) => {
+      await fixture(async (f) => {
+        if (basis.endsWith("git")) await gitFixture(f, { "index.ts": "before\n" });
+        else await writeFile(join(f.root, "index.ts"), "before\n");
+        let baseline: ReviewBaseline;
+        if (basis === "raw") baseline = await rawBaseline(f, "timeout");
+        else if (basis === "git") baseline = await gitBaseline(f, "timeout");
+        else if (basis === "legacy git") {
+          const { descriptor, ...rest } = await gitBaseline(f, "timeout");
+          if (descriptor.kind !== "git") throw new Error("expected a Git checkpoint");
+          baseline = { ...rest, kind: "git", descriptor: descriptor.checkpoint };
+        } else if (basis === "legacy snapshot") {
+          baseline = { kind: "snapshot", snapshot: await capture.createWorkspaceSnapshot(f.root, { maxFileBytes: f.config.maxFileBytes, maxSnapshotBytes: f.config.maxSnapshotBytes }) };
+        } else baseline = { kind: "tool", cwd: f.root, capturedAt: new Date().toISOString() };
+        const refs = basis.endsWith("git") ? await pinRefs(f) : undefined;
+        const window = windowWith(f, baseline);
+        await writeFile(join(f.root, "index.ts"), "after\n");
+        const budgets: unknown[] = [];
+        const expire = async (...args: unknown[]) => {
+          budgets.push((args.at(-1) as { reviewCaptureTimeoutMs?: number }).reviewCaptureTimeoutMs);
+          return CAPTURE_TIMEOUT;
+        };
+        if (basis === "legacy snapshot") {
+          t.mock.method(capture, "createWorkspaceSnapshot", async () => { throw new ReviewEvidenceCaptureFailure(CAPTURE_TIMEOUT.detail); });
+        } else t.mock.method(checkpoints, basis === "tool recovery" ? "captureReviewCheckpoint" : "captureReviewAfterCheckpoint", expire);
+        const session = {};
+        const notices: string[] = [];
+        const output = await runReview({ cwd: f.root, request: "review the edit", before: baseline, window,
+          config: { ...f.config, reviewCaptureTimeoutMs: 1234 }, checkpointScope: f.scope, allowInitialContextOnlyFallback: true,
+          evidencePolicy: { ...policy(fallback, "primary"), session }, notify: (message) => { notices.push(message); } });
+        await assertSettled(f, fallback, output, notices, {
+          operation: basis === "tool recovery" ? "settlement_retry" : "settlement_capture", reason: "capture_timeout" }, 0);
+        const warning = notices.find((notice) => notice.startsWith(fallback ? "WARNING: Review evidence method:" : "WARNING: Review disabled:"));
+        assert.match(warning ?? "", /Review checkpoint capture timed out after 1234 ms/);
+        assert.deepEqual(session, fallback ? { primarySnapshotFallback: true } : {});
+        if (basis !== "legacy snapshot") assert.deepEqual(budgets, [1234]);
+        if (refs !== undefined) assert.equal(await pinRefs(f), refs, "the historical pin is neither released nor replaced");
+        if (!fallback) assert.equal(window.baseline, baseline, "Off keeps the pending basis for a retry");
+        if (window.bundleDir) await rm(window.bundleDir, { recursive: true, force: true });
+      });
+    });
+  }
+
+  test(`a timed-out acquisition handoff names the deadline (fallback ${mode})`, async () => {
+    await fixture(async (f) => {
+      await writeFile(join(f.root, "index.ts"), "before\n");
+      const baseline = await rawBaseline(f, "timeout-handoff");
+      const window = windowWith(f, baseline);
+      const notices: string[] = [];
+      const output = await runReview({ cwd: f.root, request: "review the edit", before: baseline, window, config: f.config, checkpointScope: f.scope,
+        evidenceCaptureFailure: new ReviewEvidenceCaptureFailure(CAPTURE_TIMEOUT.detail), allowInitialContextOnlyFallback: true,
+        evidencePolicy: policy(fallback, "primary"), notify: (message) => { notices.push(message); } });
+      await assertSettled(f, fallback, output, notices, { operation: "evidence_acquisition", reason: "capture_timeout" }, 0);
+      assert.match(notices.join("\n"), /Review checkpoint capture timed out after 1234 ms/);
+      if (window.bundleDir) await rm(window.bundleDir, { recursive: true, force: true });
+    });
+  });
+
+  for (const basis of ["raw", "git", "legacy git"] as const) {
+    // Unmocked: the real capture exceeds a deadline it can never meet.
+    test(`a real ${basis} settlement capture past its deadline leaves no checkpoint behind (fallback ${mode})`, async () => {
+      await fixture(async (f) => {
+        if (basis === "raw") await writeFile(join(f.root, "index.ts"), "before\n");
+        else await gitFixture(f, { "index.ts": "before\n" });
+        const checkpoint = await (basis === "raw" ? rawBaseline : gitBaseline)(f, "real-timeout");
+        const { descriptor } = checkpoint;
+        const baseline: ReviewBaseline = basis === "legacy git" && descriptor.kind === "git"
+          ? { kind: "git", descriptor: descriptor.checkpoint, cwd: f.root, capturedAt: checkpoint.capturedAt } : checkpoint;
+        const window = windowWith(f, baseline);
+        const owned = async () => basis === "raw"
+          ? (await storeFiles(f.agentDir)).filter((path) => path.includes("record.")) : await pinRefs(f);
+        const before = await owned();
+        await writeFile(join(f.root, "index.ts"), "after\n");
+        const notices: string[] = [];
+        const output = await runReview({ cwd: f.root, request: "review the edit", before: baseline, window,
+          config: { ...f.config, reviewCaptureTimeoutMs: 1 }, checkpointScope: f.scope, allowInitialContextOnlyFallback: true,
+          evidencePolicy: policy(fallback, "primary"), notify: (message) => { notices.push(message); } });
+        await assertSettled(f, fallback, output, notices, { operation: "settlement_capture", reason: "capture_timeout" }, 0);
+        assert.deepEqual(await owned(), before);
+        if (window.bundleDir) await rm(window.bundleDir, { recursive: true, force: true });
+      });
+    });
+  }
+}
+
+test("a cancellation that lands with a capture timeout stays a cancellation", async (t) => {
+  await fixture(async (f) => {
+    await writeFile(join(f.root, "index.ts"), "before\n");
+    const baseline = await rawBaseline(f, "cancelled-timeout");
+    const window = windowWith(f, baseline);
+    const controller = new AbortController();
+    t.mock.method(checkpoints, "captureReviewAfterCheckpoint", async () => {
+      controller.abort(new Error("user cancelled"));
+      return { status: "failed" as const, reason: "aborted" as const, detail: "Operation cancelled." };
+    });
+    const session = {};
+    const notices: string[] = [];
+    const output = await runReview({ cwd: f.root, request: "review", before: baseline, window, signal: controller.signal,
+      config: { ...f.config, reviewCaptureTimeoutMs: 1234 }, checkpointScope: f.scope,
+      evidencePolicy: { ...policy(true, "primary"), session }, notify: (message) => { notices.push(message); } });
+    assert.equal(output.result?.error, "aborted");
+    assert.equal(output.evidenceFailure, undefined);
+    assert.doesNotMatch(notices.join("\n"), /timed out|fallback|Review disabled/);
+    assert.deepEqual(session, {});
+    assert.equal(window.baseline, baseline);
+    assert.equal(await reviewerRuns(f), 0);
+  });
+});
+
+// #1200: the candidate after-values and the after-checkpoint are one
+// acquisition under one elapsed budget.
+const CANDIDATES = ["one.txt", "two.txt", "three.txt"];
+const BUDGET_MS = 400;
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+/** A window whose own recorded writes make every named file an in-root candidate. */
+async function candidateWindow(f: Fixture, kind: "raw" | "git", id: string) {
+  const files = Object.fromEntries(CANDIDATES.map((name) => [name, "before\n"]));
+  if (kind === "git") await gitFixture(f, files);
+  else for (const name of CANDIDATES) await writeFile(join(f.root, name), files[name]!);
+  const baseline = await (kind === "git" ? gitBaseline : rawBaseline)(f, id);
+  const window = windowWith(f, baseline);
+  const exchangeSequence = window.activeExchange!.sequence;
+  const snapshotOptions = { maxFileBytes: f.config.maxFileBytes, maxSnapshotBytes: f.config.maxSnapshotBytes };
+  for (const name of CANDIDATES) {
+    const write = { toolName: "write", toolInput: { path: name, content: "after\n" } };
+    await recordToolCallEvidence({ state: window.evidence, cwd: f.root, ...write, snapshotOptions, exchangeSequence });
+    await writeFile(join(f.root, name), "after\n");
+    recordToolResultEvidence({ state: window.evidence, ...write, result: { content: [{ type: "text", text: "written" }] }, exchangeSequence });
+  }
+  assert.equal(window.evidence.candidates.size, CANDIDATES.length);
+  const owned = async () => kind === "raw"
+    ? (await storeFiles(f.agentDir)).filter((path) => path.includes("record.")) : await pinRefs(f);
+  return { baseline, window, exchange: window.activeExchange, owned, before: await owned() };
+}
+
+for (const fallback of [true, false]) {
+  const mode = fallback ? "On" : "Off";
+  for (const kind of ["raw", "git"] as const) {
+    // "during": the read itself observes the expiry. "late": the last read
+    // returns a value after it. "shared": the reads alone fit the budget, and so
+    // would the checkpoint alone; only their sum does not.
+    for (const when of ["during", "late", "shared"] as const) {
+      test(`a ${kind} settlement whose candidate reads exhaust the budget (${when}) publishes nothing (fallback ${mode})`, async (t) => {
+        await fixture(async (f) => {
+          const { baseline, window, exchange, owned, before } = await candidateWindow(f, kind, `candidate-${when}`);
+          const realSnapshot = capture.createPathSnapshot, realCapture = checkpoints.captureReviewAfterCheckpoint;
+          let reads = 0, captures = 0, sharedSignal: AbortSignal | undefined;
+          t.mock.method(capture, "createPathSnapshot", async (...args: Parameters<typeof realSnapshot>) => {
+            // Only the settlement's own reads carry its deadline; the fallback's
+            // later tool-evidence reads must behave normally.
+            if (captures > 0) return realSnapshot(...args);
+            reads += 1;
+            sharedSignal ??= args[2].signal;
+            assert.equal(args[2].signal, sharedSignal, "one deadline covers every read");
+            if (when === "during") await sleep(BUDGET_MS + 50);
+            const value = await realSnapshot(...args);
+            if (when === "late" && reads === CANDIDATES.length) await sleep(BUDGET_MS + 50);
+            if (when === "shared" && reads === 1) await sleep(BUDGET_MS * 0.6);
+            return value;
+          });
+          t.mock.method(checkpoints, "captureReviewAfterCheckpoint", async (...args: Parameters<typeof realCapture>) => {
+            captures += 1;
+            assert.equal(args[3]?.signal, sharedSignal, "the checkpoint continues the reads' deadline");
+            if (when === "shared") {
+              assert.equal(sharedSignal!.aborted, false, "the reads alone fit the budget");
+              await sleep(BUDGET_MS * 0.6);
+            }
+            const result = await realCapture(...args);
+            assert.deepEqual(await owned(), before, "no late checkpoint is left published");
+            return result;
+          });
+          const session = {};
+          const notices: string[] = [];
+          const output = await runReview({ cwd: f.root, request: "review the edit", before: baseline, window, evidence: window.evidence,
+            config: { ...f.config, reviewCaptureTimeoutMs: BUDGET_MS }, checkpointScope: f.scope,
+            evidencePolicy: { ...policy(fallback, "primary"), session }, notify: (message) => { notices.push(message); } });
+          assert.equal(reads, when === "during" ? 1 : CANDIDATES.length, "no read starts after the budget expired");
+          assert.equal(captures, 1);
+          await assertSettled(f, fallback, output, notices, { operation: "settlement_capture", reason: "capture_timeout" }, 0);
+          assert.match(notices.join("\n"), new RegExp(`Review checkpoint capture timed out after ${BUDGET_MS} ms`));
+          assert.deepEqual(session, fallback ? { primarySnapshotFallback: true } : {});
+          assert.deepEqual(await owned(), before);
+          assert.equal((await loadReviewCheckpoint(f.root, baseline.descriptor, { scope: f.scope })).status, "ok");
+          if (!fallback) {
+            assert.equal(window.baseline, baseline, "Off keeps the pending basis for a retry");
+            assert.equal(window.activeExchange, exchange);
+          }
+          if (window.bundleDir) await rm(window.bundleDir, { recursive: true, force: true });
+        });
+      });
+    }
+  }
+}
+
+for (const order of ["before the deadline", "after the deadline", "while the expired checkpoint settles"] as const) {
+  test(`a cancellation during candidate reads, ${order}, stays a cancellation`, async (t) => {
+    await fixture(async (f) => {
+      const { baseline, window, exchange, owned, before } = await candidateWindow(f, "raw", "candidate-cancel");
+      const controller = new AbortController();
+      const realSnapshot = capture.createPathSnapshot, realCapture = checkpoints.captureReviewAfterCheckpoint;
+      let reads = 0, captures = 0;
+      t.mock.method(capture, "createPathSnapshot", async (...args: Parameters<typeof realSnapshot>) => {
+        reads += 1;
+        if (order !== "before the deadline") await sleep(BUDGET_MS + 50);
+        try {
+          if (order === "before the deadline") controller.abort("escape");
+          return await realSnapshot(...args);
+        } catch (error) {
+          if (order !== "before the deadline") assert.ok(error instanceof ReviewCaptureTimeoutError);
+          if (order === "after the deadline") controller.abort("escape");
+          throw error;
+        }
+      });
+      t.mock.method(checkpoints, "captureReviewAfterCheckpoint", async (...args: Parameters<typeof realCapture>) => {
+        captures += 1;
+        const result = await realCapture(...args);
+        controller.abort("escape");
+        return result;
+      });
+      const session = {};
+      const notices: string[] = [];
+      const output = await runReview({ cwd: f.root, request: "review", before: baseline, window, evidence: window.evidence, signal: controller.signal,
+        config: { ...f.config, reviewCaptureTimeoutMs: BUDGET_MS }, checkpointScope: f.scope,
+        evidencePolicy: { ...policy(true, "primary"), session }, notify: (message) => { notices.push(message); } });
+      assert.equal(reads, 1);
+      assert.equal(captures, order === "while the expired checkpoint settles" ? 1 : 0);
+      assert.equal(output.result?.error, "aborted");
+      assert.equal(output.evidenceFailure, undefined);
+      assert.doesNotMatch(notices.join("\n"), /timed out|fallback|Review disabled/);
+      assert.deepEqual(session, {});
+      assert.equal(window.baseline, baseline);
+      assert.equal(window.activeExchange, exchange);
+      assert.deepEqual(await owned(), before);
+      assert.equal(await reviewerRuns(f), 0);
+    });
+  });
+}
+
+test("a genuine candidate failure that races a cancellation after the deadline stays visible", async (t) => {
+  await fixture(async (f) => {
+    const { baseline, window, owned, before } = await candidateWindow(f, "raw", "candidate-genuine");
+    const controller = new AbortController();
+    t.mock.method(capture, "createPathSnapshot", async () => {
+      await sleep(BUDGET_MS + 50);
+      controller.abort("escape");
+      throw new Error("fixture candidate failure");
+    });
+    await assert.rejects(runReview({ cwd: f.root, request: "review", before: baseline, window, evidence: window.evidence, signal: controller.signal,
+      config: { ...f.config, reviewCaptureTimeoutMs: BUDGET_MS }, checkpointScope: f.scope, evidencePolicy: policy(true, "primary") }),
+    /fixture candidate failure/);
+    assert.equal(window.baseline, baseline);
+    assert.deepEqual(await owned(), before);
+    assert.equal(await reviewerRuns(f), 0);
   });
 });

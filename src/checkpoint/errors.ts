@@ -2,8 +2,10 @@
  * #233: checkpoint error identity and result mapping (extracted from
  * git-checkpoint.ts). Stable reason classifications, the GitCheckpointError
  * identity every operation throws, and the shared helpers that map thrown
- * values to fail-closed results. Leaf module: no internal imports.
+ * values to fail-closed results. Imports only the leaf capture-deadline module.
  */
+
+import { ReviewCaptureTimeoutError, checkReviewCaptureSignal } from "../review-capture-deadline";
 
 // ── Reasons and results ──────────────────────────────────────────────────────
 
@@ -145,12 +147,33 @@ export async function preserveAdvanceFailure<R>(
   return detail === undefined ? result : { ...result, cleanupUnconfirmed: truncateDetail(detail) };
 }
 
+/** Also observes a capture deadline that passed during synchronous work; a
+ * signal without a deadline behaves exactly like a plain abort check. */
 export function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) throw abortError(signal);
+  if (!signal) return;
+  try { checkReviewCaptureSignal(signal); }
+  catch { throw abortError(signal); }
+}
+
+/** Our own abort error, or the AbortError a signalled file operation rejects with. */
+export function isAbortClassified(error: unknown): boolean {
+  return error instanceof GitCheckpointError ? error.reason === "aborted"
+    : error instanceof Error && error.name === "AbortError";
+}
+
+/** Whether a capture deadline, not a caller's cancellation, stopped this signal. */
+export function isCaptureDeadlineExpired(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true && signal.reason instanceof ReviewCaptureTimeoutError;
 }
 
 function abortError(signal: AbortSignal): Error {
-  if (signal.reason instanceof Error) return signal.reason;
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error && reason.name === "AbortError") return reason;
+  // An expired deadline and an owner's ordinary Error reason (for example a
+  // session shutdown) are cancellations too, abort-classified like any killed
+  // Git child, so owned cleanup and `cleanup_unconfirmed` apply to them alike.
+  // A deadline owner turns its settled outcome into a timeout failure.
+  if (reason instanceof Error) return new GitCheckpointError(reason.message, "aborted");
   const error = new Error("Operation cancelled.");
   error.name = "AbortError";
   return error;

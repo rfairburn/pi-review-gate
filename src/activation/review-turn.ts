@@ -376,7 +376,9 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
     let captureRejection: { error: unknown } | undefined;
     if (!existing) {
       try {
-        captured = await captureReviewCheckpoint(deps.cwd(), `window-${deps.state.reviewWindow?.id ?? 0}-${randomUUID()}`, { scope: deps.state.checkpointScope, signal });
+        captured = await captureReviewCheckpoint(deps.cwd(), `window-${deps.state.reviewWindow?.id ?? 0}-${randomUUID()}`, {
+          scope: deps.state.checkpointScope, signal, reviewCaptureTimeoutMs: deps.config.reviewCaptureTimeoutMs,
+        });
       } catch (error) {
         // Proven cancellation keeps its own identity; nothing is recorded.
         if (signal?.aborted) throw error;

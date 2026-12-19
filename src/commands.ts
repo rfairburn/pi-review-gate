@@ -499,7 +499,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
       let captureFailure: string | undefined;
       if (!policy.toolOnly) {
         try {
-          captured = await captureReviewCheckpoint(reviewCwd, randomUUID(), { ...scope, signal });
+          captured = await captureReviewCheckpoint(reviewCwd, randomUUID(), { ...scope, signal, reviewCaptureTimeoutMs: input.config.reviewCaptureTimeoutMs });
           if (captured.status !== "ok") captureFailure = describeReviewCheckpointFailure("response checkpoint capture", captured);
         } catch (error) {
           if (signal?.aborted) throw error;

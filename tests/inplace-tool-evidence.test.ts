@@ -1600,3 +1600,134 @@ test("required post-work publication stays blocking, while optional cycle public
     assert.equal(result.reviewReport?.aggregate, "pass");
   } finally { setDurableWriteFaultInjectionForTesting(undefined); }
 });
+
+/** A capture that only ever ends when its own signal is aborted. */
+function hangUntilAborted(options: capture.SnapshotOptions): Promise<never> {
+  return new Promise((_resolve, reject) => {
+    const abort = () => reject(options.signal!.reason);
+    if (options.signal!.aborted) abort();
+    else options.signal!.addEventListener("abort", abort, { once: true });
+  });
+}
+
+test("#1200 an in-place launch capture that exceeds its budget never blocks the executor and follows the fallback setting", async (t) => {
+  for (const fallback of [false, true]) {
+    const f = await fixture(t, { toolOnly: false, fallback });
+    f.input.config.reviewCaptureTimeoutMs = 60;
+    const original = capture.createWorkspaceSnapshot;
+    let captures = 0;
+    t.mock.method(capture, "createWorkspaceSnapshot", (cwd: string, options: capture.SnapshotOptions) => {
+      captures++;
+      return hangUntilAborted(options);
+    });
+    const result = await runInplaceLifecycle(f.input);
+    assert.equal(result.status, fallback ? "reviewed" : "unreviewed", result.error);
+    assert.equal(await readFile(join(f.workspaceRoot, "SCRIPT"), "utf8"), scriptContent, "the executor still ran");
+    assert.equal((await f.captured()).length, fallback ? 1 : 0);
+    assert.match(f.warnings[0]!, fallback
+      ? /InPlace snapshot-failure fallback .*launch baseline capture failed \(Review checkpoint capture timed out after 60 ms\.\)/
+      : /InPlace review disabled .*launch baseline capture failed \(Review checkpoint capture timed out after 60 ms\.\)/);
+    const basis = JSON.parse(await readFile(join(f.artifactDir, "baseline.json"), "utf8"));
+    assert.equal(basis.files, undefined, "no partial baseline is published");
+    // Off never retries over unreviewed work; On retries recovery before its review.
+    assert.equal(captures, fallback ? 2 : 1);
+    t.mock.restoreAll();
+    assert.equal(capture.createWorkspaceSnapshot, original);
+  }
+});
+
+test("#1200 in-place after and recovery captures each get a fresh budget, and a late result is never adopted", async (t) => {
+  for (const fallback of [false, true]) {
+    const f = await fixture(t, { toolOnly: false, fallback, verdicts: fallback ? ["needs_changes", "pass"] : ["pass"] });
+    f.input.config.reviewCaptureTimeoutMs = 600;
+    f.setAction(async (request, n) => { if (n < 3) await f.edit(request, `${scriptContent}# revision ${n}\n`); });
+    const original = capture.createWorkspaceSnapshot;
+    let captures = 0;
+    t.mock.method(capture, "createWorkspaceSnapshot", async (cwd: string, options: capture.SnapshotOptions) => {
+      const late = await original(cwd, { ...options, signal: undefined });
+      // The second capture completes, but only after its budget expired.
+      if (++captures === 2) await new Promise((done) => setTimeout(done, 700));
+      return late;
+    });
+    const result = await runInplaceLifecycle(f.input);
+    const basis = JSON.parse(await readFile(join(f.artifactDir, "baseline.json"), "utf8"));
+    assert.ok(Array.isArray(basis.files), "the original launch basis is preserved");
+    assert.equal(f.warnings.length, 1);
+    assert.match(f.warnings[0]!, /after executor turn 1 failed \(Review checkpoint capture timed out after 600 ms\.\)/);
+    if (fallback) {
+      assert.equal(result.status, "reviewed", result.error);
+      assert.deepEqual(result.reviewCycles.map((cycle) => cycle.reviewOutput.evidenceMethod), ["tool-only-fallback", "snapshot"],
+        "the correction captures again with its own budget");
+    } else {
+      assert.equal(result.status, "unreviewed", result.error);
+      assert.deepEqual(await f.captured(), []);
+      const resumed = await runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue" } });
+      assert.equal(resumed.status, "reviewed", resumed.error);
+      assert.equal(resumed.evidenceMethod, "snapshot");
+    }
+    t.mock.restoreAll();
+  }
+  // Launch expiry followed by an available capture: ordinary subsequent-work recovery.
+  const f = await fixture(t, { toolOnly: false, fallback: true });
+  f.input.config.reviewCaptureTimeoutMs = 600;
+  const original = capture.createWorkspaceSnapshot;
+  let captures = 0;
+  t.mock.method(capture, "createWorkspaceSnapshot", (cwd: string, options: capture.SnapshotOptions) =>
+    ++captures === 1 ? hangUntilAborted(options) : original(cwd, options));
+  const recovered = await runInplaceLifecycle(f.input);
+  assert.equal(recovered.reviewCycles[0]!.reviewOutput.evidenceMethod, "tool-only-fallback");
+  assert.equal(JSON.parse(await readFile(join(f.artifactDir, "snapshot-recovery", "baseline.json"), "utf8")).toolOnlyHistory, true);
+});
+
+test("#1200 a continuation discloses a timed-out pre-turn probe without replacing the launch basis", async t => {
+  const f = await fixture(t, { toolOnly: false, fallback: true });
+  const launch = await runInplaceLifecycle(f.input);
+  const before = await readFile(join(f.artifactDir, "baseline.json"));
+  assert.equal(launch.status, "reviewed", launch.error);
+  f.input.config.reviewCaptureTimeoutMs = 600;
+  const original = capture.createWorkspaceSnapshot;
+  let calls = 0;
+  t.mock.method(capture, "createWorkspaceSnapshot", (cwd: string, options: capture.SnapshotOptions) =>
+    ++calls === 1 ? hangUntilAborted(options) : original(cwd, options));
+  await runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue" } });
+  assert.match(f.warnings.join("\n"), /timed out after 600 ms\. The pre-turn workspace delta is unknown/);
+  assert.deepEqual(await readFile(join(f.artifactDir, "baseline.json")), before);
+});
+
+test("#1200 in-place cancellation and blocking failures stay distinct from an expired budget", async (t) => {
+  for (const fallback of [false, true]) {
+    const cancelled = await fixture(t, { toolOnly: false, fallback });
+    const abort = new AbortController(), reason = new Error("cancelled during hanging capture");
+    t.mock.method(capture, "createWorkspaceSnapshot", (cwd: string, options: capture.SnapshotOptions) => {
+      setImmediate(() => abort.abort(reason));
+      return hangUntilAborted(options);
+    });
+    await assert.rejects(runInplaceLifecycle({ ...cancelled.input, signal: abort.signal }), (error) => error === reason);
+    assert.equal(cancelled.requests.length, 0); assert.equal(cancelled.warnings.length, 0);
+    assert.equal(existsSync(join(cancelled.artifactDir, "baseline.json")), false);
+    t.mock.restoreAll();
+
+    // A programmer fault raised after expiry is not laundered into fallback.
+    const faulty = await fixture(t, { toolOnly: false, fallback });
+    faulty.input.config.reviewCaptureTimeoutMs = 30;
+    t.mock.method(capture, "createWorkspaceSnapshot", async () => {
+      await new Promise((done) => setTimeout(done, 60));
+      throw new TypeError("programmer fault after expiry");
+    });
+    await assert.rejects(runInplaceLifecycle(faulty.input), (error: Error) => error instanceof ReviewEvidenceCaptureFailure
+      && error.cause instanceof TypeError);
+    assert.equal(faulty.requests.length, 0); assert.equal(faulty.warnings.length, 0);
+    t.mock.restoreAll();
+
+    // An ordinary I/O failure racing expiry stays eligible under its own reason.
+    const io = await fixture(t, { toolOnly: false, fallback });
+    io.input.config.reviewCaptureTimeoutMs = 30;
+    t.mock.method(capture, "createWorkspaceSnapshot", async () => {
+      await new Promise((done) => setTimeout(done, 60));
+      throw Object.assign(new Error("disk fault"), { code: "EIO" });
+    });
+    assert.equal((await runInplaceLifecycle(io.input)).status, fallback ? "reviewed" : "unreviewed");
+    assert.match(io.warnings[0]!, /launch baseline capture failed \(EIO: disk fault\)/);
+    t.mock.restoreAll();
+  }
+});

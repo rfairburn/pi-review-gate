@@ -331,6 +331,14 @@ review: { activeReviewers: [
   });
 });
 
+test("review capture has a separate positive elapsed budget", () => {
+  assert.equal(normalizeConfig({ reviewerTimeoutMs: 750 }).reviewCaptureTimeoutMs, 5000);
+  assert.equal(normalizeConfig({ reviewCaptureTimeoutMs: 1250 }).reviewCaptureTimeoutMs, 1250);
+  for (const value of [0, -1, 0.5, "5000", null, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => normalizeConfig({ reviewCaptureTimeoutMs: value }), /reviewCaptureTimeoutMs/);
+  }
+});
+
 test("configured timeouts apply to internal models and unoverridden external roles", () => {
   const config = normalizeConfig({
     enabled: true,

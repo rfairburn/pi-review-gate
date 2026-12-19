@@ -3794,6 +3794,7 @@ test("the startup options helper resolves only the own compiled package scripts 
       "jsonl.js",
       "evidence.js",
       "capture.js",
+      "review-capture-deadline.js",
       "redaction.js",
       "apply-patch/envelope.js",
       "apply-patch/paths.js",

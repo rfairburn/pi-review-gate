@@ -16,6 +16,7 @@ import {
   testAgentDir,
 } from "./entrypoint-harness";
 import { rawReviewCheckpointRecordPath } from "../src/review-checkpoint";
+import * as checkpoints from "../src/review-checkpoint";
 
 const exec = promisify(execFile);
 const sessionId = "restart-smoke";
@@ -360,6 +361,49 @@ for (const failure of ["quarantine", "fresh save"] as const) {
       SessionStateStore.prototype.save = save;
       await f.cleanup();
     }
+  });
+}
+
+// #1200: running out of time proves no damage, so a restart capture timeout
+// takes the ordinary initial-capture policy; every other failure still blocks.
+for (const outcome of ["timeout On", "timeout Off", "timeout Tools only", "other failure"] as const) {
+  test(`damaged-checkpoint restart capture ${outcome}`, async (t) => {
+    const f = await fixture(false);
+    try {
+      const { baseline } = await arm(f);
+      if (baseline.kind !== "raw") throw new Error("expected raw");
+      await rm(rawReviewCheckpointRecordPath({ agentDir: testAgentDir, sessionId }, await realpath(f.cwd), baseline));
+      const configPath = process.env.PI_REVIEW_GATE_CONFIG!;
+      const saved = JSON.parse(await readFile(configPath, "utf8"));
+      await writeFile(configPath, JSON.stringify({ ...saved, reviewCaptureTimeoutMs: 1234,
+        review: { ...saved.review, evidence: { snapshotFailureFallback: outcome !== "timeout Off", primaryToolOnly: outcome === "timeout Tools only" } } }));
+      const budgets: unknown[] = [];
+      const capture = t.mock.method(checkpoints, "captureReviewCheckpoint", async (...args: Parameters<typeof checkpoints.captureReviewCheckpoint>) => {
+        budgets.push(args[2]?.reviewCaptureTimeoutMs);
+        return { status: "failed" as const, reason: "raw_checkpoint_failed" as const, evidenceCaptureFailure: true as const,
+          detail: outcome === "other failure" ? "raw review-evidence acquisition failed" : "Review checkpoint capture timed out after 1234 ms." };
+      });
+      const resumed = await activateSession(f, "reload");
+      const notices = resumed.notices.join("\n");
+      assert.deepEqual(budgets, [1234]);
+      assert.doesNotMatch(notices, /fresh checkpoint captured|review gate: passed/);
+      if (outcome === "other failure") {
+        assert.match(notices, /fresh checkpoint could not be durably captured/);
+        await assert.rejects(trigger(resumed.hooks, "before_agent_start", { cwd: f.cwd }, resumed.ctx), /fresh checkpoint restart failed/);
+        return;
+      }
+      if (outcome === "timeout Tools only") {
+        assert.match(notices, /timed out after 1234 ms\. Tools only remains active/);
+        return;
+      }
+      assert.match(notices, /Cause: baseline capture failed \(capture_timeout\): Review checkpoint capture timed out after 1234 ms/);
+      assert.match(notices, outcome === "timeout On" ? /Review evidence method: Tools only \(snapshot-failure fallback\)/ : /Review disabled for this turn/);
+      capture.mock.restore();
+      await trigger(resumed.hooks, "before_agent_start", { cwd: f.cwd }, resumed.ctx);
+      const armed = (await f.store.restore(f.cwd))?.state.reviewWindow?.baseline;
+      if (outcome === "timeout On") assert.ok(armed?.kind === "tool" && armed.fallback, "the session latch applies without a capture retry");
+      else await settle(f, resumed, "reviewed after the Off retry");
+    } finally { await f.cleanup(); }
   });
 }
 

@@ -1205,6 +1205,51 @@ for (const failure of ["rejection", "record publication"] as const) {
   }
 }
 
+// #1200: hosted native rows carry the configured capture deadline at the prompt
+// and at Stop, and disclose an expired one under the shared fallback policy.
+for (const backend of ["claude", "codex"] as const) {
+  for (const point of ["prompt", "Stop"] as const) {
+    for (const fallback of [true, false]) {
+      test(`#1200 ${backend}: a ${point} capture timeout warns and honors fallback ${fallback ? "On" : "Off"}`, async (t) => {
+        const harness = await createHarness({ backend, git: false });
+        const id = "capture-timeout";
+        const send = (request: NativeReviewRequest) => harness.coordinator.onReviewRequest(
+          observationCut(backend, request, "root"), newAbortSignal().signal, true);
+        const budgets: unknown[] = [];
+        const expire = async (...args: unknown[]) => {
+          budgets.push((args.at(-1) as { reviewCaptureTimeoutMs?: number }).reviewCaptureTimeoutMs);
+          return { status: "failed" as const, reason: "raw_checkpoint_failed" as const, evidenceCaptureFailure: true as const,
+            detail: "Review checkpoint capture timed out after 1234 ms." };
+        };
+        try {
+          harness.config = { ...harness.config, reviewCaptureTimeoutMs: 1234,
+            review: { ...harness.config.review!, evidence: { snapshotFailureFallback: fallback } } };
+          const mocked = t.mock.method(reviewCheckpoint, point === "prompt" ? "captureReviewCheckpoint" : "captureReviewAfterCheckpoint", expire);
+          const armed = await send(ups(id));
+          await writeFile(join(harness.workspace, "added.ts"), "new\n", "utf8");
+          harness.coordinator.noteToolObservation(observation(id, "root", "write", "reviewable write"));
+          harness.coordinator.noteToolActivity(id, { toolName: "Write" });
+          const done = await send(stop(id));
+          assert.deepEqual(budgets, [1234]);
+          const warned = point === "prompt" ? armed : done;
+          assert.equal(armed.action, "allow");
+          assert.match(warned.userMessage ?? "", /failed \(capture_timeout\): Review checkpoint capture timed out after 1234 ms/);
+          assert.match(warned.userMessage ?? "", fallback ? /Tools only \(snapshot-failure fallback\).*rest of this session/s : /Review disabled.*fallback is Off/s);
+          assert.equal(await harness.calls(), fallback ? 1 : 0);
+          mocked.mock.restore();
+          if (fallback) {
+            await assertToolMethodBundle((await observationBundle(done)).invocation, "tool-only-fallback");
+          } else if (point === "Stop") {
+            // Off keeps the window: a later Stop retries against the same baseline.
+            assert.match((await send(stop(id))).userMessage ?? "", /passed/);
+            assert.equal(await harness.calls(), 1);
+          }
+        } finally { await harness.dispose(); }
+      });
+    }
+  }
+}
+
 test("#772 phase 2: a cancelled exact prompt does not publish an initial capture failure or latch", async (t) => {
   const harness = await createHarness({ backend: "codex", git: false });
   const id = "cancel-capture-failure";
@@ -4532,7 +4577,10 @@ test("a Stop that reconciled the window and then hit its deadline still reports 
   // deadline cancelled has already swapped the window's selection. The timeout
   // reply is the only notice the user will ever get for that change, and the next
   // Stop — under unchanged settings — has nothing left to announce.
-  const harness = await createHarness({ liveReviewerDelay: true, reviewerDelayMs: 6_000, deadlineMs: 1_500 });
+  const deadlineMs = 1_500;
+  const harness = await createHarness({ liveReviewerDelay: true, reviewerDelayMs: 6_000, deadlineMs });
+  const requests = ownRequestDeadlines(harness, deadlineMs);
+  const guard = hangGuard("retry after reconciliation deadline", 30_000);
   const agents = harness.config.externalAgents;
   try {
     harness.config = {
@@ -4540,7 +4588,8 @@ test("a Stop that reconciled the window and then hit its deadline still reports 
       externalAgents: {},
       review: { ...harness.config.review!, primaryReviewers: [{ source: "external", id: "gone" }] },
     };
-    await harness.coordinator.onReviewRequest(ups("session-deadline-reconcile"), newAbortSignal().signal);
+    const armed = await guard.watch(requests.start(ups("session-deadline-reconcile")).answer);
+    assert.equal(armed.action, "allow");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     harness.coordinator.noteToolActivity("session-deadline-reconcile", { toolName: "Write" });
     harness.config = {
@@ -4548,7 +4597,12 @@ test("a Stop that reconciled the window and then hit its deadline still reports 
       externalAgents: agents,
       review: { ...harness.config.review!, primaryReviewers: [{ source: "external", id: "fake" }] },
     };
-    const timedOut = await harness.coordinator.onReviewRequest(stop("session-deadline-reconcile"), newAbortSignal().signal);
+    // Expire only the reconciled Stop, after it actually reaches the reviewer.
+    // A slow Git checkout or process launch must not time out the retry too.
+    const first = requests.start(stop("session-deadline-reconcile"));
+    await guard.watch(waitFor(async () => (await harness.calls()) === 1, 20_000));
+    first.fire();
+    const timedOut = await guard.watch(first.answer);
     assert.equal(timedOut.action, "allow");
     assert.match(timedOut.userMessage ?? "", /time limit/);
     assert.match(
@@ -4560,11 +4614,14 @@ test("a Stop that reconciled the window and then hit its deadline still reports 
     // The same window, no new qualifying call, and a fast reviewer from here on.
     assert.ok(harness.setDelay, "the harness exposes a live reviewer delay");
     await harness.setDelay(0);
-    const retry = await harness.coordinator.onReviewRequest(stop("session-deadline-reconcile"), newAbortSignal().signal);
-    assert.equal(retry.action, "block", "the reconciled selection reviewed the pending change");
+    const retry = await guard.watch(requests.start(stop("session-deadline-reconcile")).answer);
+    assert.equal(retry.action, "block", `the reconciled selection reviewed the pending change (${JSON.stringify(retry)})`);
+    assert.equal(await harness.calls(), 2);
     assert.match(retry.userMessage ?? "", /passed/);
     assert.doesNotMatch(retry.userMessage ?? "", /reconciled to the updated reviewer settings/, "the notice is not repeated");
   } finally {
+    requests.releaseAll();
+    guard.done();
     await harness.dispose();
   }
 });

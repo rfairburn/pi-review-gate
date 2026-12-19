@@ -16,7 +16,7 @@
  * ancestor such as its `.pi` parent) is itself the selected workspace, capture
  * skips exactly those owned records and nothing else (#461).
  */
-import { execFile, spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes, createHash } from "node:crypto";
 import { constants, lstatSync, realpathSync, type Stats } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rename, rm, rmdir } from "node:fs/promises";
@@ -32,8 +32,10 @@ import {
 import { isMalformedRootGitConfigDiagnostic } from "./checkpoint/audit";
 import type { ReviewEvidenceUnavailableStage } from "./checkpoint/errors";
 import { piAgentDir, type ConfigPathResolution } from "./config-path";
+import { UNTRACKED_READ_CHUNK_BYTES } from "./checkpoint/capture";
 import { isStrictBase64 } from "./checkpoint/record";
-import { preserveAdvanceFailure, type CheckpointAdvanceResult } from "./checkpoint/errors";
+import { isAbortClassified, isCaptureDeadlineExpired, preserveAdvanceFailure, throwIfAborted, type CheckpointAdvanceResult } from "./checkpoint/errors";
+import { ReviewCaptureTimeoutError, withReviewCaptureDeadline } from "./review-capture-deadline";
 import { ReviewEvidenceCaptureFailure } from "./review-evidence";
 
 const exec = promisify(execFile);
@@ -60,7 +62,12 @@ export interface ReviewCheckpointScope {
   readonly agentDir: string;
   readonly sessionId: string;
 }
-export type ReviewCheckpointOptions = GitCheckpointOptions & { scope?: ReviewCheckpointScope };
+export type ReviewCheckpointOptions = GitCheckpointOptions & {
+  scope?: ReviewCheckpointScope;
+  /** Budget for one whole primary capture (default 5000 ms). Read only by the
+   * capture entrypoints; loads, comparisons, advances and releases ignore it. */
+  reviewCaptureTimeoutMs?: number;
+};
 
 export type ReviewCheckpointDescriptor =
   | { kind: "git"; checkpoint: GitCheckpointDescriptor }
@@ -93,8 +100,12 @@ function errorOf(error: unknown): string { return error instanceof Error ? error
  * stays a `raw_checkpoint_failed` the caller must report.
  */
 function failureFromError(error: unknown, options: GitCheckpointOptions): ReviewCheckpointFailure {
-  if (options.signal?.aborted && error instanceof GitCheckpointError && error.reason === "aborted") {
+  if (options.signal?.aborted && isAbortClassified(error)) {
     return { status: "failed", reason: "aborted", detail: errorOf(error) };
+  }
+  // A killed child whose close was never observed is leaked owned state.
+  if (error instanceof GitCheckpointError && error.reason === "cleanup_unconfirmed") {
+    return { status: "failed", reason: "cleanup_unconfirmed", detail: errorOf(error) };
   }
   return fail(errorOf(error));
 }
@@ -123,13 +134,52 @@ function fileHandleIdentity(pathStat: Stats, handleStat: Stats): boolean {
     ? { ...handleStat, dev: 0 } : handleStat);
 }
 function sha(bytes: Buffer): string { return createHash("sha256").update(bytes).digest("hex"); }
-/** Abort-classified cancellation of a raw checkpoint operation. */
-function checkAbort(options: GitCheckpointOptions): void {
-  if (options.signal?.aborted) throw new GitCheckpointError("checkpoint aborted", "aborted");
+/** Abort-classified cancellation of a raw checkpoint operation, including a
+ * capture deadline that passed during synchronous work. */
+function checkAbort(options: Pick<GitCheckpointOptions, "signal">): void {
+  try { throwIfAborted(options.signal); }
+  catch { throw new GitCheckpointError("checkpoint aborted", "aborted"); }
 }
-async function command(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<{ code: number; stdout: string; stderr: string }> {
+/** How long a killed child may take to report close before its settlement is
+ * reported as unconfirmed instead of as an ordinary abort. */
+const KILLED_CHILD_CLOSE_MS = 60_000;
+/** Await one owned child. An abort kills it and is reported only once `closed`
+ * settles, so a stopped capture never leaves its child running behind it. */
+async function settleChild<T>(child: ChildProcess, closed: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return closed;
+  let killed = false;
+  let bound: NodeJS.Timeout | undefined;
+  let giveUp!: (error: Error) => void;
+  const unconfirmed = new Promise<never>((_, reject) => { giveUp = reject; });
+  const closeUnobserved = (): GitCheckpointError => new GitCheckpointError(
+    "git was aborted but its close event was not observed; the owned process may still be live", "cleanup_unconfirmed");
+  const onAbort = (): void => {
+    killed = true;
+    child.kill("SIGKILL");
+    bound = setTimeout(() => giveUp(closeUnobserved()), KILLED_CHILD_CLOSE_MS);
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  if (signal.aborted) onAbort();
   try {
-    const out = await exec("git", args, { cwd, env, timeout: 60_000, maxBuffer: 8 * 1024 * 1024 });
+    const value = await Promise.race([closed, unconfirmed]);
+    if (killed) checkAbort({ signal });
+    return value;
+  } catch (error) {
+    if (!killed || error instanceof RawCaptureCleanupFailure || error instanceof GitCheckpointError) throw error;
+    // An error event from a started child (a failed kill) proves no exit.
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) throw closeUnobserved();
+    checkAbort({ signal });
+    throw error;
+  } finally {
+    clearTimeout(bound);
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+async function command(cwd: string, args: string[], env?: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<{ code: number; stdout: string; stderr: string }> {
+  checkAbort({ signal });
+  try {
+    const running = exec("git", args, { cwd, env, timeout: 60_000, maxBuffer: 8 * 1024 * 1024 });
+    const out = await settleChild(running.child, running, signal);
     return { code: 0, stdout: out.stdout, stderr: out.stderr };
   } catch (error) {
     const e = error as { code?: number; stdout?: string; stderr?: string };
@@ -214,10 +264,11 @@ const OWNER_GENERATION = /^(.+)-([0-9a-f]{32})$/;
  * is a private regular file, qualifies;
  * neighboring and unknown files stay captured. Without this, every capture
  * would copy earlier records (and so itself) into its own record. */
-async function ownedRawRecordPaths(base: string, root: string, files: readonly string[]): Promise<Set<string>> {
+async function ownedRawRecordPaths(base: string, root: string, files: readonly string[], options: GitCheckpointOptions): Promise<Set<string>> {
   const owned = new Set<string>();
   const ownedDirectories = new Map<string, boolean>();
   for (const path of files) {
+    checkAbort(options);
     const parts = relative(base, join(root, path)).split(sep);
     if (parts.length !== 6 || parts[0] !== SESSION_NAMESPACE || !isSafeCheckpointSessionId(parts[1])
       || parts[2] !== CHECKPOINTS_DIRECTORY || !/^[0-9a-f]{32}$/.test(parts[3]!) || parts[5] !== "record.json") continue;
@@ -377,15 +428,16 @@ async function syncChain(store: SessionStore, owned: string): Promise<void> {
 }
 
 /** Durable atomic publication of one private record inside its owned directory. */
-async function publishRecord(owned: string, payload: Buffer, beforeRename?: () => Promise<void>): Promise<void> {
+async function publishRecord(owned: string, payload: Buffer, beforeRename?: () => Promise<void>, signal?: AbortSignal): Promise<void> {
   const tmp = join(owned, "record.tmp");
   const handle = await open(tmp, "wx", 0o600);
-  try { await handle.writeFile(payload); await handle.sync(); }
+  try { await handle.writeFile(payload, { signal }); await handle.sync(); }
   finally {
     try { await closeCaptureHandle(handle); }
     catch (error) { throw new RawRecordWriterUnsettled(errorOf(error)); }
   }
   if (beforeRename !== undefined) await beforeRename();
+  checkAbort({ signal });
   await rename(tmp, join(owned, "record.json"));
   await syncDirectory(owned);
 }
@@ -410,7 +462,7 @@ type GitRoot =
   | { kind: "git"; root: string }
   | { kind: "raw" }
   | { kind: "broken"; localMetadataDamage?: boolean };
-async function gitRoot(root: string, strict = false): Promise<GitRoot> {
+async function gitRoot(root: string, strict = false, signal?: AbortSignal): Promise<GitRoot> {
   const env = gitCheckpointDiscoveryEnv();
   if (strict) {
     // Strict observation must not have Git metadata hidden from it: the caller's
@@ -420,7 +472,7 @@ async function gitRoot(root: string, strict = false): Promise<GitRoot> {
     delete env.GIT_CEILING_DIRECTORIES;
     env.GIT_DISCOVERY_ACROSS_FILESYSTEM = "1";
   }
-  const out = await command(root, ["rev-parse", "--show-toplevel"], env);
+  const out = await command(root, ["rev-parse", "--show-toplevel"], env, signal);
   if (out.code === 0) {
     const top = out.stdout.endsWith("\r\n") ? out.stdout.slice(0, -2)
       : out.stdout.endsWith("\n") ? out.stdout.slice(0, -1)
@@ -473,16 +525,16 @@ async function gitCheckpointRoot(root: string): Promise<string> {
 }
 
 const GIT_OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-async function gitMetadataPath(dir: string, name: string, env: NodeJS.ProcessEnv): Promise<string> {
-  const out = await command(dir, ["rev-parse", "--git-path", name], env);
+async function gitMetadataPath(dir: string, name: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<string> {
+  const out = await command(dir, ["rev-parse", "--git-path", name], env, signal);
   const path = out.stdout.replace(/\r?\n$/, "");
   if (out.code !== 0 || out.stderr.trim() !== "" || !path)
     throw new Error(`cannot locate Git metadata for ${name}`);
   return resolve(dir, path);
 }
 
-async function isDefinitelyMissingRef(dir: string, ref: string, env: NodeJS.ProcessEnv): Promise<boolean> {
-  const exists = await command(dir, ["show-ref", "--exists", ref], env);
+async function isDefinitelyMissingRef(dir: string, ref: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<boolean> {
+  const exists = await command(dir, ["show-ref", "--exists", ref], env, signal);
   if (exists.code !== 129) {
     const detail = exists.stderr.trim();
     return exists.code === 2 && exists.stdout === ""
@@ -490,10 +542,10 @@ async function isDefinitelyMissingRef(dir: string, ref: string, env: NodeJS.Proc
   }
   // Older Git lacks --exists. A loose file or symlink is not absence, even
   // when the legacy ref reader cannot resolve it. A directory can hold child refs.
-  const path = await gitMetadataPath(dir, ref, env);
+  const path = await gitMetadataPath(dir, ref, env, signal);
   try { if (!(await lstat(path)).isDirectory()) return false; }
   catch (error) { if (!isMissing(error)) throw error; }
-  const packed = await command(dir, ["show-ref", "--verify", "--quiet", ref], env);
+  const packed = await command(dir, ["show-ref", "--verify", "--quiet", ref], env, signal);
   return packed.code === 1 && packed.stderr.trim() === "" && packed.stdout === "";
 }
 
@@ -512,16 +564,16 @@ const sameSameRootGitHead = (a: SameRootGitHead, b: SameRootGitHead): boolean =>
 
 /** The verified-unborn form of HEAD: a valid symbolic ref whose direct target is
  * absent, or `undefined` when HEAD is not that. */
-async function verifiedUnbornHeadRef(dir: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
-  const symbolic = await command(dir, ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"], env);
+async function verifiedUnbornHeadRef(dir: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<string | undefined> {
+  const symbolic = await command(dir, ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"], env, signal);
   const text = symbolic.stdout;
   const headRef = text.endsWith("\n") ? text.slice(0, -1) : text;
   const wellFormed = symbolic.code === 0 && symbolic.stderr.trim() === ""
     && headRef.startsWith("refs/") && !headRef.includes("\n") && text === `${headRef}\n`;
   if (!wellFormed) return undefined;
-  const refFormat = await command(dir, ["check-ref-format", headRef], env);
+  const refFormat = await command(dir, ["check-ref-format", headRef], env, signal);
   if (refFormat.code !== 0 || refFormat.stderr.trim() !== "") return undefined;
-  return await isDefinitelyMissingRef(dir, headRef, env) ? headRef : undefined;
+  return await isDefinitelyMissingRef(dir, headRef, env, signal) ? headRef : undefined;
 }
 
 /** Resolve the effective HEAD the way the integrity proof does, WITHOUT its tree
@@ -560,17 +612,17 @@ async function assertSameRootGitEligibility(dir: string, options: ReviewCheckpoi
   checkAbort(options);
   const env = { ...gitCheckpointDiscoveryEnv(), GIT_ALLOW_PROTOCOL: "" };
   let head: SameRootGitHead;
-  const resolved = await command(dir, ["rev-parse", "--verify", "HEAD^{commit}"], env);
+  const resolved = await command(dir, ["rev-parse", "--verify", "HEAD^{commit}"], env, options.signal);
   if (resolved.code === 0) {
     const commit = resolved.stdout.trim();
     if (resolved.stderr.trim() !== "" || !GIT_OBJECT_ID.test(commit))
       throw new RawEvidenceUnavailable("Git HEAD does not name a valid commit; refusing incompatible after-capture", "capture_integrity");
     await assertGitProbe(dir, ["ls-tree", "-r", "-z", `${commit}^{tree}`], env,
-      "Git HEAD tree is missing or unreadable; refusing incompatible after-capture");
+      "Git HEAD tree is missing or unreadable; refusing incompatible after-capture", options.signal);
     head = { kind: "commit", commit };
   } else {
     // Only a valid symbolic HEAD whose direct target is absent is unborn.
-    const headRef = await verifiedUnbornHeadRef(dir, env);
+    const headRef = await verifiedUnbornHeadRef(dir, env, options.signal);
     if (headRef === undefined)
       throw new RawEvidenceUnavailable("Git HEAD is neither a valid commit nor a verified unborn symbolic ref; refusing incompatible after-capture", "capture_integrity");
     head = { kind: "unborn", ref: headRef };
@@ -581,20 +633,20 @@ async function assertSameRootGitEligibility(dir: string, options: ReviewCheckpoi
 }
 
 async function assertRawAfterIndex(dir: string, env: NodeJS.ProcessEnv, options: ReviewCheckpointOptions): Promise<void> {
-  const indexPath = await gitMetadataPath(dir, "index", env);
+  const indexPath = await gitMetadataPath(dir, "index", env, options.signal);
   try {
     if (!(await lstat(indexPath)).isFile())
       throw new RawEvidenceUnavailable("Git index is unreadable or malformed; refusing incompatible after-capture", "capture_integrity");
   } catch (error) { if (isMissing(error)) return; throw error; }
 
-  const objectFormat = await command(dir, ["rev-parse", "--show-object-format"], env);
+  const objectFormat = await command(dir, ["rev-parse", "--show-object-format"], env, options.signal);
   const format = objectFormat.stdout.trim();
   if (objectFormat.code !== 0 || objectFormat.stderr.trim() !== "" || (format !== "sha1" && format !== "sha256"))
     throw new Error("cannot determine Git index object format");
-  const objects = await gitMetadataPath(dir, "objects", env);
+  const objects = await gitMetadataPath(dir, "objects", env, options.signal);
   const scratch = await mkdtemp(join(tmpdir(), "pi-review-gate-index-"));
   try {
-    const init = await command(scratch, ["init", "--bare", "-q", "--template=", `--object-format=${format}`], env);
+    const init = await command(scratch, ["init", "--bare", "-q", "--template=", `--object-format=${format}`], env, options.signal);
     if (init.code !== 0 || init.stderr.trim() !== "") throw new Error("cannot initialize Git index probe");
     const copyProbeIndex = async (source: string, destination: string): Promise<void> => {
       try { await copyFile(source, destination); }
@@ -620,22 +672,23 @@ async function assertRawAfterIndex(dir: string, env: NodeJS.ProcessEnv, options:
     await assertGitProbe(scratch, ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
       "-c", "submodule.recurse=false", "ls-files", "--stage", "-z"],
       { ...env, GIT_DIR: scratch, GIT_OBJECT_DIRECTORY: objects },
-      "Git index is unreadable or malformed; refusing incompatible after-capture");
+      "Git index is unreadable or malformed; refusing incompatible after-capture", options.signal);
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
 /** Check a Git metadata listing without retaining its potentially large stdout. */
-async function assertGitProbe(dir: string, args: string[], env: NodeJS.ProcessEnv, failure: string): Promise<void> {
-  const probe = await new Promise<{ code: number | null; stderr: string; timedOut: boolean }>((resolveProbe, rejectProbe) => {
-    const child = spawn("git", args, {
-      cwd: dir, env, stdio: ["ignore", "ignore", "pipe"],
-    });
+async function assertGitProbe(dir: string, args: string[], env: NodeJS.ProcessEnv, failure: string, signal?: AbortSignal): Promise<void> {
+  checkAbort({ signal });
+  const child = spawn("git", args, {
+    cwd: dir, env, stdio: ["ignore", "ignore", "pipe"],
+  });
+  const probe = await settleChild(child, new Promise<{ code: number | null; stderr: string; timedOut: boolean }>((resolveProbe, rejectProbe) => {
     let stderr = "", timedOut = false;
     const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 60_000);
     child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(0, 2048); });
     child.on("error", (error) => { clearTimeout(timer); rejectProbe(error); });
     child.on("close", (code) => { clearTimeout(timer); resolveProbe({ code, stderr, timedOut }); });
-  });
+  }), signal);
   // A refusal after close means the read-only probe settled. A rejected spawn
   // never reaches this branch, and index scratch cleanup can still override it.
   if (probe.timedOut || probe.code !== 0 || probe.stderr.trim() !== "") {
@@ -649,7 +702,7 @@ async function assertGitProbe(dir: string, args: string[], env: NodeJS.ProcessEn
  * published as an ordinary raw record. */
 async function assertRawAfterGitEligibility(dir: string, options: ReviewCheckpointOptions): Promise<void> {
   checkAbort(options);
-  const strategy = await gitRoot(dir);
+  const strategy = await gitRoot(dir, false, options.signal);
   if (strategy.kind === "broken") {
     const detail = "broken Git metadata; refusing raw fallback";
     if (strategy.localMetadataDamage) throw new RawEvidenceUnavailable(detail, "capture_integrity");
@@ -661,7 +714,7 @@ async function assertRawAfterGitEligibility(dir: string, options: ReviewCheckpoi
     await assertSameRootGitEligibility(dir, options);
     // The metadata probes rediscover the repository independently, so a root
     // that moved during them must be refused before this record can publish.
-    const verified = await gitRoot(dir);
+    const verified = await gitRoot(dir, false, options.signal);
     if (verified.kind !== "git" || verified.root !== dir)
       throw new Error("Git repository changed during raw-after eligibility verification");
   }
@@ -766,10 +819,11 @@ async function observeWorkspaceIdentity(root: string): Promise<WorkspaceIdentity
  * original local workspace identity, bracketed across the entire advance. */
 export async function advanceParentGitReviewCheckpoint(
   root: string, descriptor: GitCheckpointDescriptor, paths: readonly string[], checkpointId: string,
+  options: ReviewCheckpointOptions = {},
 ): ReturnType<typeof advanceGitCheckpoint> {
   const armed = gitDispatchProvenance(descriptor)?.workspace;
   const before = armed?.root === root ? await observeWorkspaceIdentity(root) : undefined;
-  const result = await advanceGitCheckpoint(root, descriptor, paths, checkpointId);
+  const result = await advanceGitCheckpoint(root, descriptor, paths, checkpointId, gitOptions(options));
   if (result.status === "ok" && armed && before && before.dev === armed.dev && before.ino === armed.ino
     && result.value.descriptor.gitDir === join(root, ".git")) {
     const after = await observeWorkspaceIdentity(root);
@@ -814,12 +868,14 @@ export function isGitNoRepositoryDiagnostic(detail: string | undefined): boolean
   return detail !== undefined && NO_REPOSITORY_DIAGNOSTICS.includes(detail.replace(/\r?\n$/u, ""));
 }
 
-export async function reviewCheckpointGitAbsence(root: string): Promise<ReviewCheckpointGitAbsence> {
+export async function reviewCheckpointGitAbsence(root: string, signal?: AbortSignal): Promise<ReviewCheckpointGitAbsence> {
   const dir = await ensureRoot(root);
   try {
-    const { kind } = await gitRoot(dir, true);
+    const { kind } = await gitRoot(dir, true, signal);
     return { root: dir, kind: kind === "raw" ? "absent" : kind === "git" ? "present" : "indeterminate" };
-  } catch {
+  } catch (error) {
+    // Stopping the caller's own probe is not an observation about the root.
+    if (error instanceof GitCheckpointError) throw error;
     return { root: dir, kind: "indeterminate" };
   }
 }
@@ -957,7 +1013,9 @@ async function walk(root: string, path: string, files: string[], ignores: string
   const before = await readDirectory(() => lstat(dir));
   if (!before.isDirectory() || before.isSymbolicLink()) throw new RawCaptureRace(`directory changed: ${path}`);
   const names = path ? await readObservedRawEntry(path, () => readdir(dir)) : await acquireRawEvidence(() => readdir(dir));
+  checkAbort(options);
   for (const name of names.sort()) {
+    checkAbort(options);
     // Ordinary project content named .pi-review-gate stays eligible: owned
     // raw records are recognized only by their exact storage layout (#301).
     if (path === "" && name === ".git") continue;
@@ -974,7 +1032,7 @@ async function walk(root: string, path: string, files: string[], ignores: string
   }
   if (!identity(before, await readDirectory(() => lstat(dir)))) throw new RawCaptureRace(`directory changed during enumeration: ${path}`);
 }
-async function ignoredPaths(root: string, candidates: string[], hasIgnore: boolean, isolateRepository = false): Promise<Set<string>> {
+async function ignoredPaths(root: string, candidates: string[], hasIgnore: boolean, isolateRepository = false, signal?: AbortSignal): Promise<Set<string>> {
   if (!hasIgnore) return new Set();
   // Git's own wildmatch and hierarchy semantics, using an isolated metadata
   // directory, not a .git in the target. The global excludes are enabled only
@@ -991,9 +1049,10 @@ async function ignoredPaths(root: string, candidates: string[], hasIgnore: boole
     // non-Git root's eligible project/global ignore policy.
     const template = join(scratch, "empty-template");
     await mkdir(template);
-    const initCode = await new Promise<number | null>((done, reject) => {
-      const child = spawn("git", ["init", "--bare", "-q", `--template=${template}`, repo],
-        { cwd: root, env: isolateRepository ? gitCheckpointDiscoveryEnv() : process.env, stdio: "ignore" });
+    checkAbort({ signal });
+    const child = spawn("git", ["init", "--bare", "-q", `--template=${template}`, repo],
+      { cwd: root, env: isolateRepository ? gitCheckpointDiscoveryEnv() : process.env, stdio: "ignore" });
+    const initCode = await settleChild(child, new Promise<number | null>((done, reject) => {
       const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
       // A failed spawn has no child; an error from a started child (for
       // example a failed kill) does not prove it closed.
@@ -1004,6 +1063,9 @@ async function ignoredPaths(root: string, candidates: string[], hasIgnore: boole
         reject(new RawCaptureCleanupFailure(`ignore matcher initialization failed before settlement; scratch retained at ${scratch}: ${errorOf(error)}`));
       });
       child.on("close", (code) => { clearTimeout(timer); done(code); });
+    }), signal).catch((error: unknown) => {
+      if (error instanceof GitCheckpointError && error.reason === "cleanup_unconfirmed") initUnconfirmed = true;
+      throw error;
     });
     if (initCode !== 0) throw new Error("cannot initialize ignore matcher");
     const matchEnv = { ...process.env };
@@ -1023,9 +1085,10 @@ async function ignoredPaths(root: string, candidates: string[], hasIgnore: boole
     let batch: string[] = [], length = 0;
     const flush = async (): Promise<void> => {
       if (!batch.length) return;
-      const output = await new Promise<Buffer>((done, reject) => {
-        const child = spawn("git", [`--git-dir=${repo}`, `--work-tree=${root}`, "check-ignore", "--no-index", "-z", "--stdin"],
-          { cwd: root, env: matchEnv, stdio: ["pipe", "pipe", "pipe"] });
+      checkAbort({ signal });
+      const child = spawn("git", [`--git-dir=${repo}`, `--work-tree=${root}`, "check-ignore", "--no-index", "-z", "--stdin"],
+        { cwd: root, env: matchEnv, stdio: ["pipe", "pipe", "pipe"] });
+      const output = await settleChild(child, new Promise<Buffer>((done, reject) => {
         const parts: Buffer[] = [];
         let size = 0, stderr = "";
         const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
@@ -1050,18 +1113,22 @@ async function ignoredPaths(root: string, candidates: string[], hasIgnore: boole
         // Rejected before the killed child's close is observed: settlement
         // is unconfirmed, never an ignore-policy outcome.
         child.stdin.on("error", (error) => {
+          // The abort already killed this child; only its close settles it.
+          if (signal?.aborted) return;
           child.kill("SIGKILL");
           reject(new RawCaptureCleanupFailure(`ignore matcher input failed before settlement: ${errorOf(error)}`));
         });
         child.stdin.end(Buffer.from(batch.join("\0") + "\0"));
-      });
+      }), signal);
       for (const entry of output.toString("utf8").split("\0")) if (entry) {
+        checkAbort({ signal });
         if (!batch.includes(entry)) throw new Error("ignore matcher returned unknown path");
         ignored.add(entry);
       }
       batch = []; length = 0;
     };
     for (const path of candidates) {
+      checkAbort({ signal });
       if (Buffer.byteLength(path) > 1024 * 1024) throw new Error("path exceeds ignore matcher cap");
       if (length + Buffer.byteLength(path) > 1024 * 1024) await flush();
       batch.push(path); length += Buffer.byteLength(path) + 1;
@@ -1102,7 +1169,9 @@ async function rawEntry(root: string, path: string, options: GitCheckpointOption
       const bytes = Buffer.alloc(pre.size);
       let offset = 0;
       while (offset < bytes.length) {
-        const { bytesRead } = await acquireRawEvidence(() => handle.read(bytes, offset, bytes.length - offset, offset));
+        checkAbort(options);
+        const length = Math.min(UNTRACKED_READ_CHUNK_BYTES, bytes.length - offset);
+        const { bytesRead } = await acquireRawEvidence(() => handle.read(bytes, offset, length, offset));
         if (!bytesRead) throw new RawCaptureRace(`short read: ${path}`);
         offset += bytesRead;
       }
@@ -1128,8 +1197,21 @@ async function rawEntry(root: string, path: string, options: GitCheckpointOption
     size: pre.size, mtimeMs: pre.mtimeMs, ctimeMs: pre.ctimeMs, ...(contentB64 === undefined ? { target } : { contentB64 }) };
 }
 
+/** Every concurrent read settles (its handle closed or its close failure known)
+ * before any refusal is chosen, and a cleanup failure wins. */
+async function rawIgnoreEntries(root: string, ignores: readonly string[], options: GitCheckpointOptions): Promise<GitCheckpointUntrackedEntry[]> {
+  const reads = await Promise.allSettled(ignores.map((path) => rawEntry(root, path, options)));
+  for (const read of reads) {
+    if (read.status === "rejected" && read.reason instanceof RawCaptureCleanupFailure) throw read.reason;
+  }
+  return reads.map((read) => {
+    if (read.status === "rejected") throw read.reason;
+    return read.value;
+  });
+}
+
 function gitOptions(options: ReviewCheckpointOptions): GitCheckpointOptions {
-  const { scope: _scope, ...git } = options;
+  const { scope: _scope, reviewCaptureTimeoutMs: _timeout, ...git } = options;
   return git;
 }
 /**
@@ -1328,7 +1410,9 @@ async function captureRawReviewCheckpoint(
   try {
     const scope = validateScope(options.scope);
     const armedBefore = await observeRawWorkspaceIdentity(dir);
+    checkAbort(options);
     const location = await sessionStore(scope, dir, true);
+    checkAbort(options);
     const owner = randomBytes(16).toString("hex");
     owned = join(location.store, `${windowId}-${owner}`);
     await mkdir(owned, { mode: 0o700 });
@@ -1341,19 +1425,10 @@ async function captureRawReviewCheckpoint(
     let acquisitionStage: CaptureStage = "enumeration";
     try {
       await walk(dir, "", files, ignores, options);
-      const ownedRecords = await ownedRawRecordPaths(location.base, dir, files);
+      const ownedRecords = await ownedRawRecordPaths(location.base, dir, files, options);
       acquisitionStage = "ignore-policy";
-      // Every concurrent read settles (its handle closed or its close failure
-      // known) before any refusal is chosen, and a cleanup failure wins.
-      const ignoreReads = await Promise.allSettled(ignores.map((path) => rawEntry(dir, path, options)));
-      for (const read of ignoreReads) {
-        if (read.status === "rejected" && read.reason instanceof RawCaptureCleanupFailure) throw read.reason;
-      }
-      const ignoreEntries = ignoreReads.map((read) => {
-        if (read.status === "rejected") throw read.reason;
-        return read.value;
-      });
-      const excluded = await ignoredPaths(dir, files, ignores.length > 0, beforePublish !== undefined);
+      const ignoreEntries = await rawIgnoreEntries(dir, ignores, options);
+      const excluded = await ignoredPaths(dir, files, ignores.length > 0, beforePublish !== undefined, options.signal);
       const entries: GitCheckpointUntrackedEntry[] = [];
       let bytes = 0;
       acquisitionStage = "content";
@@ -1373,6 +1448,7 @@ async function captureRawReviewCheckpoint(
         if (JSON.stringify(current) !== JSON.stringify(ignoreEntries[i])) throw new Error("ignore rule changed during capture");
       }
       for (const entry of entries) {
+        checkAbort(options);
         const s = await lstat(join(dir, entry.path));
         if (s.dev !== entry.dev || s.ino !== entry.ino || s.mode !== entry.mode || s.size !== entry.size
           || s.mtimeMs !== entry.mtimeMs || s.ctimeMs !== entry.ctimeMs) throw new Error(`entry changed during capture: ${entry.path}`);
@@ -1380,7 +1456,9 @@ async function captureRawReviewCheckpoint(
       const filesAfter: string[] = [], ignoresAfter: string[] = [];
       await walk(dir, "", filesAfter, ignoresAfter, options);
       if (JSON.stringify(filesAfter) !== JSON.stringify(files) || JSON.stringify(ignoresAfter) !== JSON.stringify(ignores)) throw new Error("path enumeration changed during capture");
+      checkAbort(options);
       const payload = rawPayload(scope, dir, windowId, owner, entries);
+      checkAbort(options);
       acquisitionStage = "publication";
       // The raw-after Git transition proof runs inside publication but is
       // never a publication outcome: it keeps its own refusal.
@@ -1388,7 +1466,7 @@ async function captureRawReviewCheckpoint(
         acquisitionStage = "transition";
         await beforePublish();
         acquisitionStage = "publication";
-      }));
+      }), options.signal);
       published = true;
       const descriptor: RawDescriptor = { kind: "raw", format: FORMAT, sessionId: scope.sessionId, root: dir, windowId, owner, digest: sha(payload) };
       // #875: keep a failed live-arm bracket distinct from a restored owner
@@ -1404,7 +1482,10 @@ async function captureRawReviewCheckpoint(
       // Only unambiguous acquisition failures qualify for initial-capture
       // eligibility. Race/identity errors, publication, verification and
       // cleanup failures are never that fallback.
-      if (options.signal?.aborted) throw error;
+      // A real failure that raced only the capture deadline keeps its own
+      // classification; one that raced a cancellation carries none.
+      if (error instanceof GitCheckpointError || isAbortClassified(error)
+        || (options.signal?.aborted && !isCaptureDeadlineExpired(options.signal))) throw error;
       if ((acquisitionStage === "enumeration" || acquisitionStage === "content") && error instanceof RawReviewAcquisitionError) {
         throw new ReviewEvidenceCaptureFailure("raw review-evidence acquisition failed");
       }
@@ -1475,12 +1556,18 @@ async function captureRawReviewCheckpoint(
 export async function captureRawReviewCheckpointAfterGitLoss(
   root: string, windowId: string, before: GitCheckpointDescriptor, options: ReviewCheckpointOptions = {},
 ): Promise<ReviewCheckpointResult<ReviewCheckpointDescriptor>> {
+  return withCaptureDeadline(root, options, (bounded) => captureRawAfterGitLoss(root, windowId, before, bounded));
+}
+
+async function captureRawAfterGitLoss(
+  root: string, windowId: string, before: GitCheckpointDescriptor, options: ReviewCheckpointOptions,
+): Promise<ReviewCheckpointResult<ReviewCheckpointDescriptor>> {
   const armed = locallyArmedGitWorkspace(before);
   if (!armed || !isSafeWindowId(windowId)) return fail("unbound Git-loss replacement capture");
   const assertSameRawWorkspace = async (): Promise<void> => {
     checkAbort(options);
     if (!matchesLocallyArmedGitWorkspace(root, before)) throw new Error("Git-loss workspace identity changed");
-    const absence = await reviewCheckpointGitAbsence(root);
+    const absence = await reviewCheckpointGitAbsence(root, options.signal);
     if (absence.kind !== "absent" || absence.root !== armed.root || !matchesLocallyArmedGitWorkspace(root, before)) {
       throw new Error("Git absence or the armed workspace identity could not be confirmed");
     }
@@ -1510,7 +1597,53 @@ export async function captureRawReviewCheckpointAfterGitLoss(
  * Raw records require the trusted live session scope and are published only
  * in that session's external checkpoint namespace. */
 export async function captureReviewCheckpoint(root: string, windowId: string, options: ReviewCheckpointOptions = {}): Promise<ReviewCheckpointResult<ReviewCheckpointDescriptor>> {
-  return captureReviewCheckpointForBasis(root, windowId, options);
+  return withCaptureDeadline(root, options, (bounded) => captureReviewCheckpointForBasis(root, windowId, bounded));
+}
+
+/**
+ * Run one whole primary capture, from eligibility through publication, inside a
+ * single deadline. It resumes its caller only after the capture settled:
+ * - an expired deadline whose owned cleanup settled is an eligible acquisition
+ *   failure, like any other unreadable evidence;
+ * - a caller's cancellation stays `aborted`, also when it lands while an expired
+ *   capture is still settling;
+ * - a caller's own enclosing capture deadline, shared with the reads that belong
+ *   to this checkpoint, is a deadline and not a cancellation;
+ * - a genuine refusal or an unconfirmed cleanup that raced either one is
+ *   reported as itself, never hidden behind the timeout or the cancellation;
+ * - a record published too late is released before this returns.
+ */
+async function withCaptureDeadline(
+  root: string, options: ReviewCheckpointOptions,
+  capture: (options: ReviewCheckpointOptions) => Promise<ReviewCheckpointResult<ReviewCheckpointDescriptor>>,
+): Promise<ReviewCheckpointResult<ReviewCheckpointDescriptor>> {
+  // The deadline reports only why it stopped, so a settled refusal is kept here.
+  let refusal: Exclude<ReviewCheckpointResult<ReviewCheckpointDescriptor>, { status: "ok" }> | undefined;
+  try {
+    return await withReviewCaptureDeadline<ReviewCheckpointResult<ReviewCheckpointDescriptor>>(
+      options.reviewCaptureTimeoutMs, options.signal,
+      async (signal) => {
+        const bounded = { ...options, signal };
+        const result = await capture(bounded).catch((error: unknown) => failureFromError(error, bounded));
+        if (result.status !== "ok" && result.reason !== "aborted") refusal = result;
+        return result;
+      },
+      async (late) => {
+        if (late.status !== "ok") return;
+        const released = await releaseReviewCheckpoint(root, late.value, { ...options, signal: undefined })
+          .catch((error: unknown) => fail(errorOf(error)));
+        if (released.status === "ok") return;
+        refusal = { status: "failed", reason: "cleanup_unconfirmed",
+          detail: `late review checkpoint release was not confirmed (${released.reason}): ${released.detail ?? "no detail"}` };
+      },
+    );
+  } catch (error) {
+    if (refusal !== undefined) return refusal;
+    if (error instanceof ReviewCaptureTimeoutError && (!options.signal?.aborted || isCaptureDeadlineExpired(options.signal))) {
+      return { ...fail(error.message), evidenceCaptureFailure: true };
+    }
+    return { status: "failed", reason: "aborted", detail: "checkpoint aborted" };
+  }
 }
 
 async function captureReviewCheckpointForBasis(
@@ -1519,7 +1652,7 @@ async function captureReviewCheckpointForBasis(
   try {
     if (!isSafeWindowId(windowId)) return fail("unsafe window id");
     const dir = await ensureRoot(root);
-    const strategy = await gitRoot(dir);
+    const strategy = await gitRoot(dir, false, options.signal);
     if (strategy.kind === "broken") {
       const failure = fail("broken Git metadata; refusing raw fallback");
       // This narrower refusal predates any capture allocation or publication.
@@ -1572,6 +1705,12 @@ async function captureReviewCheckpointForBasis(
 export async function captureReviewAfterCheckpoint(
   root: string, windowId: string, before: ReviewCheckpointDescriptor, options: ReviewCheckpointOptions = {},
 ): Promise<ReviewCheckpointResult<ReviewCheckpointDescriptor>> {
+  return withCaptureDeadline(root, options, (bounded) => captureAfterCheckpoint(root, windowId, before, bounded));
+}
+
+async function captureAfterCheckpoint(
+  root: string, windowId: string, before: ReviewCheckpointDescriptor, options: ReviewCheckpointOptions,
+): Promise<ReviewCheckpointResult<ReviewCheckpointDescriptor>> {
   if (before.kind === "git") return captureReviewCheckpointForBasis(root, windowId, options, before.checkpoint);
   try {
     if (!isSafeWindowId(windowId)) return fail("unsafe window id");
@@ -1605,6 +1744,8 @@ export async function advanceRawReviewCheckpoint(
   // the same descriptor-verifying release path as every other owned record and
   // is never a recursive delete of a path assigned before `mkdir` succeeded.
   let owned: RawDescriptor | undefined;
+  // Our own generation directory while an abort still precedes its record.
+  let abortedUnpublished: string | undefined;
   // The association checks (trusted scope, canonical root, storage chain) run
   // against our own owner; their failures are marked where they happen.
   let checkingAssociation = false;
@@ -1624,6 +1765,13 @@ export async function advanceRawReviewCheckpoint(
     const generation = owned;
     if (!generation) return result;
     return preserveAdvanceFailure(result, async () => {
+      if (abortedUnpublished !== undefined) {
+        // No record exists for the release to verify. Remove only the writer's
+        // temporary file and the then-empty directory, never anything else.
+        await rm(join(abortedUnpublished, "record.tmp"), { force: true });
+        await rmdir(abortedUnpublished);
+        return undefined;
+      }
       const released = await releaseReviewCheckpoint(generation.root, generation, { ...options, signal: undefined });
       return released.status === "ok" ? undefined : `release refused (${released.reason}): ${released.detail ?? "no detail"}`;
     });
@@ -1640,18 +1788,18 @@ export async function advanceRawReviewCheckpoint(
     const scope = validateScope(options.scope);
     const dir = await ensureRoot(root);
     if (dir !== descriptor.root) throw new Error("wrong root");
-    if ((await gitRoot(dir)).kind !== "raw") throw new Error("raw root became a Git repository during advancement");
+    if ((await gitRoot(dir, false, options.signal)).kind !== "raw") throw new Error("raw root became a Git repository during advancement");
     const armed = locallyArmedRawCheckpoints.get(descriptor);
     const before = armed ? await observeRawWorkspaceIdentity(dir) : undefined;
     const location = await sessionStore(scope, dir, false);
     checkingAssociation = false;
     const files: string[] = [], ignores: string[] = [];
     await walk(dir, "", files, ignores, options);
-    const ignoreEntries = await Promise.all(ignores.map((path) => rawEntry(dir, path, options)));
+    const ignoreEntries = await rawIgnoreEntries(dir, ignores, options);
     // Enumerate the entire path set for consistency, but read bytes only for
     // selected eligible entries; unrelated large files never consume the cap.
     const selectedFiles = files.filter((path) => selectedPath(path, selected));
-    const excluded = await ignoredPaths(dir, selectedFiles, ignores.length > 0);
+    const excluded = await ignoredPaths(dir, selectedFiles, ignores.length > 0, false, options.signal);
     const liveEntries: GitCheckpointUntrackedEntry[] = [];
     for (const path of selectedFiles) {
       if (!excluded.has(path)) liveEntries.push(await rawEntry(dir, path, options));
@@ -1661,6 +1809,7 @@ export async function advanceRawReviewCheckpoint(
         throw new Error("ignore rule changed during selected capture");
     }
     for (const entry of liveEntries) {
+      checkAbort(options);
       const s = await lstat(join(dir, entry.path));
       if (s.dev !== entry.dev || s.ino !== entry.ino || s.mode !== entry.mode || s.size !== entry.size
         || s.mtimeMs !== entry.mtimeMs || s.ctimeMs !== entry.ctimeMs) throw new Error(`selected entry changed: ${entry.path}`);
@@ -1675,6 +1824,7 @@ export async function advanceRawReviewCheckpoint(
     ].sort((a, b) => a.path.localeCompare(b.path));
     let bytes = 0;
     for (let i = 0; i < entries.length; i++) {
+      checkAbort(options);
       const path = entries[i]!.path;
       if (i > 0 && (path === entries[i - 1]!.path || path.startsWith(`${entries[i - 1]!.path}/`)))
         throw new Error(`selected paths conflict with retained baseline: ${path}`);
@@ -1688,11 +1838,17 @@ export async function advanceRawReviewCheckpoint(
     const owner = randomBytes(16).toString("hex");
     const payload = rawPayload(scope, dir, checkpointId, owner, entries);
     const result: RawDescriptor = { kind: "raw", format: FORMAT, sessionId: scope.sessionId, root: dir, windowId: checkpointId, owner, digest: sha(payload) };
+    checkAbort(options);
     const directory = join(location.store, `${checkpointId}-${owner}`);
     await mkdir(directory, { mode: 0o700 });
     owned = result;
     await syncChain(location, directory);
-    await publishRecord(directory, payload);
+    try { await publishRecord(directory, payload, undefined, options.signal); }
+    catch (error) {
+      // Publication aborts only before its rename, after its writer closed.
+      if (options.signal?.aborted && isAbortClassified(error)) abortedUnpublished = directory;
+      throw error;
+    }
     const finalOld = await verifyOwner();
     if (finalOld.status !== "ok") return failed(finalOld);
     if (armed !== undefined) {
@@ -1992,7 +2148,8 @@ export async function loadReviewCheckpoint(root: string, descriptor: ReviewCheck
     let bytes: Buffer;
     try {
       if (!fileHandleIdentity(s, await readRecord(handle.stat()))) throw new RawCheckpointDamage("record raced");
-      bytes = await readRecord(handle.readFile());
+      bytes = await readRecord(handle.readFile({ signal: options.signal }));
+      checkAbort(options);
       if (!fileHandleIdentity(s, await readRecord(handle.stat())) || bytes.length !== s.size) throw new RawCheckpointDamage("record raced");
     } finally { await handle.close(); }
     if (!identity(s, await readRecord(lstat(path))) || sha(bytes) !== raw.digest) throw new RawCheckpointDamage("record digest/identity mismatch");
@@ -2012,6 +2169,7 @@ export async function loadReviewCheckpoint(root: string, descriptor: ReviewCheck
     const paths = new Set<string>();
     let size = 0;
     for (const entry of record.entries) {
+      checkAbort(options);
       if (!entry || typeof entry.path !== "string" || !safePath(entry.path) || Buffer.from(entry.path).toString("utf8") !== entry.path
         || paths.has(entry.path)
         || typeof entry.mode !== "number" || !Number.isInteger(entry.mode) || !Number.isFinite(entry.size) || entry.size < 0

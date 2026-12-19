@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
-import { GitCheckpointError, messageOf, resultFromError, truncateDetail, type GitCheckpointResult } from "./errors";
+import { GitCheckpointError, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
 import { isSafeRelativePath } from "./record";
 import { isSettledGitIndexCorruption, runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "./run-git";
 import type { GitCheckpointOptions } from "./types";
@@ -69,10 +69,17 @@ export async function resolveRepo(
   let gitDirOut: GitRunOutput;
   let indexPathOut: GitRunOutput;
   try {
-    [gitDirOut, indexPathOut] = await Promise.all([
+    // Both children settle before either failure is reported: a cancelled
+    // capture must not return while its sibling probe is still closing.
+    const probes = await Promise.allSettled([
       runGit(gitPath, rootAbs, ["rev-parse", "--absolute-git-dir"], spec),
       runGit(gitPath, rootAbs, ["rev-parse", "--git-path", "index"], spec),
     ]);
+    const failures = probes.flatMap((probe) => probe.status === "rejected" ? [probe.reason as unknown] : []);
+    if (failures.length > 0) {
+      throw failures.find((failure) => failure instanceof GitCheckpointError && failure.reason === "cleanup_unconfirmed") ?? failures[0];
+    }
+    [gitDirOut, indexPathOut] = probes.map((probe) => (probe as PromiseFulfilledResult<GitRunOutput>).value) as [GitRunOutput, GitRunOutput];
   } catch (error) {
     return resultFromError(error);
   }
@@ -226,6 +233,7 @@ export async function auditRepository(
   }
   const trackedPaths: Array<{ path: string; mode: string }> = [];
   for (const record of listOut.stdout.toString("utf8").split("\0")) {
+    throwIfAborted(spec.signal);
     if (!record) continue;
     const firstTab = record.indexOf("\t");
     if (firstTab < 0) return { status: "failed", reason: "git_failed", detail: "unparseable ls-files record" };
@@ -298,6 +306,7 @@ export async function auditRepository(
       return { status: "failed", reason: "git_failed", detail: "incomplete git check-attr output" };
     }
     for (let pathIndex = 0; pathIndex < trackedPaths.length; pathIndex += 1) {
+      throwIfAborted(spec.signal);
       const tracked = trackedPaths[pathIndex]!;
       const values: Record<(typeof attributeNames)[number], string> = {
         filter: "",

@@ -867,3 +867,141 @@ for (const primaryToolOnly of [false, true]) for (const worktreeToolOnly of [fal
     assert.equal(captureWorkerReviewEvidencePolicy(settings, "inplace").toolOnly, inplaceToolOnly);
   });
 }
+
+/** Make the review-patch diff hang; every spawned pid is recorded for reaping checks. */
+async function diffHang(root: string) {
+  const original = (await exec("which", ["git"])).stdout.trim();
+  const bin = join(root, "bin"); await mkdir(bin);
+  const marker = join(root, "hang-evidence"), pids = join(root, "hung-pids"); await writeFile(marker, "yes");
+  await writeFile(join(bin, "git"), `#!/bin/sh\nif [ "$1" = diff ] && [ "$2" = --name-only ] && [ "$3" = -z ] && [ "$4" = --no-renames ] && [ -f '${marker}' ]; then echo $$ >> '${pids}'; exec '${process.execPath}' -e "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"; fi\nexec '${original}' "$@"\n`);
+  await chmod(join(bin, "git"), 0o755);
+  process.env.PATH = `${bin}:${process.env.PATH}`;
+  return { marker, hung: async () => (await readFile(pids, "utf8")).trim().split("\n").map(Number) };
+}
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const worktreePolicy = (fallback: boolean) => ({ scope: "worktree" as const, toolOnly: false, snapshotFailureFallback: fallback });
+
+for (const fallback of [false, true]) {
+  test(`#1200 isolated review-patch expiry reaps Git and follows fallback ${fallback ? "On" : "Off"}`, { skip: process.platform === "win32" }, async () => {
+    const f = await fixture(); const oldPath = process.env.PATH;
+    try {
+      const { hung } = await diffHang(f.root);
+      const adapter = installAdapter(async (request, turn) => { if (turn === 1) await observedWrite(request, "TIMED-SCRIPT\n"); });
+      const cfg = config(f.root); cfg.reviewCaptureTimeoutMs = 1_000;
+      const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(fallback) }, config: cfg });
+      assert.equal((await hung()).length, 1);
+      assert.ok((await hung()).every((pid) => !alive(pid)), "a SIGTERM-resistant diff is reaped, not detached");
+      assert.match(result.summary, /candidate_review_patch: capture_timeout; Review checkpoint capture timed out after 1000 ms\)/);
+      if (fallback) {
+        assert.equal(result.status, "accepted_with_warnings", result.error);
+        assert.equal(result.reviewCycles[0]!.reviewOutput.evidenceMethod, "tool-only-fallback");
+        assert.doesNotMatch((await proof(f.root))[0]!.patch, /diff --git/);
+      } else {
+        assert.equal(result.status, "review_error"); assert.equal(adapter.turns(), 1);
+        assert.deepEqual(result.reviewCycles, []); assert.equal(result.acceptedRef, undefined);
+        assert.ok(result.checkpoint?.verified, "the verified candidate is retained");
+        await assert.rejects(readFile(join(f.root, "proof.jsonl"), "utf8"));
+      }
+    } finally { process.env.PATH = oldPath; mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+  });
+
+  test(`#1200 isolated base snapshot expiry never blocks execution and follows fallback ${fallback ? "On" : "Off"}`, async () => {
+    const f = await fixture();
+    try {
+      let captures = 0;
+      mock.method(captureModule, "createWorkspaceSnapshot", (_cwd: string, options: { signal?: AbortSignal }) => {
+        captures++;
+        return new Promise((_done, reject) => options.signal!.addEventListener("abort", () => reject(options.signal!.reason), { once: true }));
+      });
+      const adapter = installAdapter(async (request, turn) => { if (turn === 1) await observedWrite(request, "NO-BASE-SCRIPT\n"); });
+      const cfg = config(f.root); cfg.reviewCaptureTimeoutMs = 60;
+      const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(fallback) }, config: cfg });
+      assert.equal(captures, 1, "no late base snapshot is taken over the executor's work");
+      assert.ok(result.checkpoint?.verified);
+      if (fallback) {
+        assert.equal(result.status, "accepted_with_warnings", result.error);
+        assert.equal(result.reviewCycles[0]!.reviewOutput.evidenceMethod, "tool-only-fallback");
+        assert.match(result.summary, /Worktree review snapshot acquisition failed \(worktree_review_snapshot: capture_timeout; Review checkpoint capture timed out after 60 ms\)/);
+      } else {
+        assert.equal(result.status, "review_error"); assert.equal(adapter.turns(), 1);
+        assert.deepEqual(result.reviewCycles, []); assert.equal(result.acceptedRef, undefined);
+        assert.match(result.error!, /review not run\. The worktree review snapshot could not be acquired \(worktree_review_snapshot: capture_timeout; Review checkpoint capture timed out after 60 ms\) and the snapshot-failure fallback is Off/);
+        await assert.rejects(readFile(join(f.root, "proof.jsonl"), "utf8"));
+      }
+    } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+  });
+}
+
+// Settlement re-captures the worktree after the executor. Off keeps the
+// existing non-landing review_error; On keeps the existing fallback.
+for (const fallback of [false, true]) {
+  test(`#1200 isolated settlement snapshot expiry never lands unreviewed work with fallback ${fallback ? "On" : "Off"}`, async () => {
+    const f = await fixture();
+    try {
+      const original = captureModule.createWorkspaceSnapshot; let captures = 0;
+      mock.method(captureModule, "createWorkspaceSnapshot", (cwd: string, options: Parameters<typeof original>[1]) => ++captures === 1 ? original(cwd, options)
+        : new Promise((_done, reject) => options.signal!.addEventListener("abort", () => reject(options.signal!.reason), { once: true })));
+      installAdapter(async (request, turn) => { if (turn === 1) await observedWrite(request, "SETTLE-SCRIPT\n"); });
+      const messages: string[] = [], warnings: string[] = [];
+      const cfg = config(f.root); cfg.reviewCaptureTimeoutMs = 1_000;
+      const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(fallback) }, config: cfg, onUpdate: (update) => { messages.push(update.message); if (update.reviewEvidenceWarning) warnings.push(update.reviewEvidenceWarning.message); } });
+      assert.equal(result.status, fallback ? "accepted_with_warnings" : "review_error", result.error);
+      assert.ok((fallback ? warnings : messages).some((message) => message.includes("settlement_capture: capture_timeout")), "the live warning names the timeout");
+      assert.match(result.summary, /settlement_capture: capture_timeout/, "the settled outcome names the timeout");
+      if (!fallback) {
+        assert.match(result.error!, /settlement_capture: capture_timeout.*timed out after 1000 ms/);
+        assert.equal(result.acceptedRef, undefined);
+        await assert.rejects(readFile(join(f.root, "proof.jsonl"), "utf8"));
+      }
+    } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+  });
+}
+
+test("#1200 each worker review retry reacquires its patch under a fresh budget", { skip: process.platform === "win32" }, async () => {
+  const f = await fixture(); const oldPath = process.env.PATH;
+  try {
+    const { hung } = await diffHang(f.root);
+    installAdapter(async (request, turn) => { if (turn === 1) await observedWrite(request, "RETRY-SCRIPT\n"); });
+    const cfg = config(f.root); cfg.reviewCaptureTimeoutMs = 1_000;
+    cfg.execution!.retryPolicy = { maxRetries: 1, maxSameIncidentRepeats: 2, baseDelayMs: 0, maxDelayMs: 0, jitter: false };
+    cfg.externalAgents!.reviewer!.review!.env = { PROOF: join(f.root, "proof.jsonl"), REVIEW_ERROR: "1" };
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(true) }, config: cfg });
+    assert.equal(result.status, "review_error"); assert.equal(result.acceptedRef, undefined);
+    assert.equal((await hung()).length, 2, "one acquisition per review attempt");
+    assert.ok((await hung()).every((pid) => !alive(pid)));
+  } finally { process.env.PATH = oldPath; mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("#1200 cancellation during a hanging review patch settles cancelled, never as an expired budget", { skip: process.platform === "win32" }, async () => {
+  for (const reason of [new Error("user cancelled"), null]) {
+    const f = await fixture(); const oldPath = process.env.PATH;
+    try {
+      const { hung } = await diffHang(f.root);
+      installAdapter(async (request) => { await observedWrite(request, "CANCEL-SCRIPT\n"); });
+      const abort = new AbortController(), cfg = config(f.root); cfg.reviewCaptureTimeoutMs = 60_000;
+      const running = runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: worktreePolicy(true) }, config: cfg, signal: abort.signal });
+      const deadline = Date.now() + 20_000;
+      while (!(await hung().then(() => true, () => false))) { assert.ok(Date.now() < deadline); await new Promise((done) => setTimeout(done, 20)); }
+      abort.abort(reason);
+      const result = await running;
+      assert.equal(result.status, "cancelled", result.error); assert.deepEqual(result.reviewCycles, []);
+      assert.ok((await hung()).every((pid) => !alive(pid)));
+    } finally { process.env.PATH = oldPath; mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+  }
+});
+
+test("#1200 an already-expired review budget leaves wave base, worktree creation, execution and landing untouched", async () => {
+  const root = await mkdtemp(join(tmpdir(), "wave-evidence-budget-"));
+  try {
+    const source = join(root, "source"); await mkdir(source);
+    await git(source, "init", "-q"); await writeFile(join(source, "SCRIPT"), "before\n");
+    await git(source, "add", "."); await git(source, "commit", "-qm", "fixture"); await mkdir(join(root, "artifacts"));
+    installAdapter(async (request, turn) => { if (turn === 1) await observedWrite(request, "BUDGET-SCRIPT\n"); });
+    const cfg = config(root); cfg.reviewCaptureTimeoutMs = 0;
+    const result = await executeWave({ cwd: source, tasks: [{ ...task, reviewEvidencePolicy: worktreePolicy(true) }], config: cfg, artifactDir: join(root, "artifacts"), waveId: "budget-zero" });
+    assert.equal(result.taskResults[0]!.status, "accepted_with_warnings", result.taskResults[0]!.error);
+    assert.equal(result.landing?.status, "landed");
+    // The landing uses Git checkout semantics, including native CRLF conversion.
+    assert.match(readFileSync(join(source, "SCRIPT"), "utf8"), /^BUDGET-SCRIPT\r?\n$/);
+  } finally { mock.restoreAll(); await rm(root, { recursive: true, force: true }); }
+});

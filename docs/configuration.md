@@ -81,6 +81,7 @@ described only briefly here is owned by the linked page.
 | `operatingMode` | `"orchestrate"` | Primary assistant posture: `execute`, `orchestrate`, or `plan-research` (see operating modes below). |
 | `modeCycleShortcut` | `"alt+m"` | Human hotkey that cycles this session's live operating mode (session-only; **Save changes** persists the live choice) in the order `execute` → `orchestrate` → `plan-research` → `execute` (see operating modes below). |
 | `reviewerTimeoutMs` | `600000` | Default reviewer timeout (10 minutes). |
+| `reviewCaptureTimeoutMs` | `5000` | Positive integer milliseconds for one complete review checkpoint acquisition. Expiry follows [snapshot-failure fallback](review-workflow.md#snapshot-failure-fallback), independently of the reviewer timeout. Raising it does not extend existing per-command Git limits (30 or 60 seconds, depending on the operation). |
 | `executorTimeoutMs` | `1800000` | Default executor timeout (30 minutes). |
 | `maxCorrectionCycles` | `1` | Correction budget before feedback is classified as deferred. |
 | `implementationGuidanceAfterCorrectionAttempts` | `1` | Threshold that strengthens review requests with concrete implementation guidance (see [Review workflow](review-workflow.md#corrections-guidance-and-the-correction-cap)). |

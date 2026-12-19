@@ -6,6 +6,7 @@ import { runReview, type ReviewRunOutput } from "../../review";
 import { hasPartialReviewerFailure } from "../../review-report";
 import { rememberFinalAssistantSummaryText, recordReviewEvidenceNote } from "../../evidence";
 import { ReviewEvidenceCaptureFailure, evidenceMethodNotice, TOOL_ONLY_HISTORY_NOTICE, TOOLS_ONLY_LABEL, type ReviewEvidenceMethod } from "../../review-evidence";
+import { ReviewCaptureTimeoutError } from "../../review-capture-deadline";
 import { normalizeWorkerReviewEvidencePolicy } from "../review-evidence-policy";
 import type { ExecutorPoolAssignment } from "../executor-pool";
 import { readOperationRecord } from "../operation-record";
@@ -536,6 +537,9 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
         firstTurnDeltaBefore = inPlaceDeltaIdentity(await computeInPlaceAttribution(snapshotBasis, config, signal));
       } catch (error) {
         if (!isInPlaceLiveEvidenceFailure(error) || signal?.aborted) throw error;
+        if (error.cause instanceof ReviewCaptureTimeoutError) {
+          await deliverWarning(`WARNING: InPlace continuation ${taskId}: ${error.cause.message} The pre-turn workspace delta is unknown; only observed writes can establish new work for this turn.`);
+        }
       }
     }
     let resumed: InPlaceWorkerResult;

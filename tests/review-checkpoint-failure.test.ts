@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  clearReviewCheckpointFailure, describeReviewCheckpointFailure, rememberReviewCheckpointFailure, reviewCheckpointFailureFor,
+  clearReviewCheckpointFailure, describeReviewCheckpointFailure, rememberReviewCheckpointFailure, reviewCaptureTimeoutDetail, reviewCheckpointFailureFor,
   snapshotFallbackWarning, snapshotReviewDisabledWarning,
 } from "../src/review-checkpoint-failure";
+import { ReviewEvidenceCaptureFailure } from "../src/review-evidence";
 import type { ReviewWindow } from "../src/state";
 
 // Synthetic credential-shaped value; never a real secret.
@@ -68,4 +69,22 @@ test("the queued window failure is runtime-only and the first unconsumed failure
   assert.equal(JSON.stringify(window), "{}", "nothing is written onto the window record");
   clearReviewCheckpointFailure(window);
   assert.equal(reviewCheckpointFailureFor(window), undefined);
+});
+
+test("only a marked acquisition failure is named as an expired capture deadline", () => {
+  const detail = "Review checkpoint capture timed out after 1234 ms.";
+  const expected = "baseline capture failed (capture_timeout): Review checkpoint capture timed out after 1234 ms";
+  const eligible = { status: "failed", reason: "raw_checkpoint_failed", detail, evidenceCaptureFailure: true };
+  assert.equal(describeReviewCheckpointFailure("baseline capture", eligible), expected);
+  assert.equal(describeReviewCheckpointFailure("baseline capture", new ReviewEvidenceCaptureFailure("wrapped", { cause: new Error(detail) })), expected);
+  for (const warning of [snapshotFallbackWarning(expected), snapshotReviewDisabledWarning(expected)]) assert.ok(warning.includes(expected));
+  // An unmarked or unconfirmed outcome keeps its own reason.
+  for (const other of [
+    { status: "failed", reason: "cleanup_unconfirmed", detail },
+    { status: "failed", reason: "aborted", detail: "Operation cancelled." },
+    { ...eligible, detail: "cannot read timed out after 1234 ms.txt" },
+  ]) {
+    assert.equal(reviewCaptureTimeoutDetail(other), undefined);
+    assert.ok(describeReviewCheckpointFailure("baseline capture", other).startsWith(`baseline capture failed (${other.reason}): `));
+  }
 });

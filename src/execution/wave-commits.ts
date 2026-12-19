@@ -5,7 +5,9 @@ import { promises as fs } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { WaveCaptureResult } from "./wave-repository";
-import { ReviewEvidenceCaptureFailure } from "../review-evidence";
+import { settleReadOnlyChild } from "../capture";
+import { checkReviewCaptureSignal, type ReviewCaptureTimeoutError } from "../review-capture-deadline";
+import { ReviewEvidenceCaptureFailure, withReviewEvidenceDeadline } from "../review-evidence";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 
 // ── review patch types ───────────────────────────────────────────────────────
@@ -24,10 +26,10 @@ export interface CandidateReviewPatch {
   totalBytes: number;
 }
 
-/** The only review-patch acquisition stage proven optional (#803). */
-export type CandidateReviewPatchFailureOperation = "candidate_changed_paths";
+/** The review-patch acquisition stages proven optional (#803, #1200). */
+export type CandidateReviewPatchFailureOperation = "candidate_changed_paths" | "candidate_review_patch";
 /** Bounded, non-sensitive reason for a proven optional acquisition refusal. */
-export type CandidateReviewPatchFailureReason = "output_limit_exceeded" | "buffer_unavailable";
+export type CandidateReviewPatchFailureReason = "output_limit_exceeded" | "buffer_unavailable" | "capture_timeout";
 
 /**
  * Typed optional review-only patch acquisition failure (#803). It remains a
@@ -35,13 +37,14 @@ export type CandidateReviewPatchFailureReason = "output_limit_exceeded" | "buffe
  * the failed operation and a bounded reason. Parent/candidate validation,
  * object integrity, signals, and unknown Git exits are never this type. The
  * child error is deliberately not attached as a cause: it can carry the
- * oversized raw Git output that triggered the refusal.
+ * oversized raw Git output that triggered the refusal. Only an expired capture
+ * budget is attached, whose fixed message names the configured limit.
  */
 export class CandidateReviewPatchAcquisitionFailure extends ReviewEvidenceCaptureFailure {
   readonly operation: CandidateReviewPatchFailureOperation;
   readonly reason: CandidateReviewPatchFailureReason;
-  constructor(operation: CandidateReviewPatchFailureOperation, reason: CandidateReviewPatchFailureReason) {
-    super(`Isolated worktree review-evidence path acquisition failed (${operation}: ${reason}).`);
+  constructor(operation: CandidateReviewPatchFailureOperation, reason: CandidateReviewPatchFailureReason, timeout?: ReviewCaptureTimeoutError) {
+    super(`Isolated worktree review-evidence path acquisition failed (${operation}: ${reason}).`, timeout ? { cause: timeout } : undefined);
     this.name = "CandidateReviewPatchAcquisitionFailure";
     this.operation = operation;
     this.reason = reason;
@@ -932,12 +935,16 @@ export async function createCommitWithParent(
  * deterministic changed paths with NUL-safe Git output, and produces a bounded
  * `git diff --binary --full-index --no-ext-diff --no-renames base candidate`
  * review patch with truncation metadata under maxPatchBytes.
+ *
+ * Only the path and patch acquisition runs under the review capture budget;
+ * the parent validation before it is mandatory identity work.
  */
 export async function buildCandidateReviewPatch(
   repoPath: string,
   baseCommit: string,
   candidateCommit: string,
   maxPatchBytes: number,
+  budget: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<CandidateReviewPatch> {
   if (!Number.isInteger(maxPatchBytes) || maxPatchBytes < 0) {
     throw new Error(`Invalid maxPatchBytes: ${maxPatchBytes}. Must be a finite non-negative integer.`);
@@ -964,11 +971,27 @@ export async function buildCandidateReviewPatch(
     );
   }
 
+  return withReviewEvidenceDeadline(
+    budget.timeoutMs,
+    budget.signal,
+    (signal) => acquireCandidateReviewPatch(repoPath, baseCommit, candidateCommit, maxPatchBytes, signal),
+    (timeout) => new CandidateReviewPatchAcquisitionFailure("candidate_review_patch", "capture_timeout", timeout),
+  );
+}
+
+async function acquireCandidateReviewPatch(
+  repoPath: string,
+  baseCommit: string,
+  candidateCommit: string,
+  maxPatchBytes: number,
+  signal: AbortSignal,
+): Promise<CandidateReviewPatch> {
   // Obtain deterministic changed paths with NUL-safe Git output.
   // Use --no-renames to match the review patch behavior.
   const rawPaths = await gitOutBuffer(
     ["diff", "--name-only", "-z", "--no-renames", baseCommit, candidateCommit],
     repoPath,
+    signal,
   ).catch((error: unknown) => {
     // Only the diff acquisition is eligible, never the parent validation
     // above (or candidate/alias verification at the caller). Signals and
@@ -985,6 +1008,7 @@ export async function buildCandidateReviewPatch(
     .split("\0")
     .filter(Boolean)
     .sort();
+  checkReviewCaptureSignal(signal);
 
   // Build the diff using a streaming collector that bounds the retained patch
   // to maxPatchBytes while counting total bytes (avoids materializing large diffs).
@@ -992,6 +1016,8 @@ export async function buildCandidateReviewPatch(
     ["diff", "--binary", "--full-index", "--no-ext-diff", "--no-renames", baseCommit, candidateCommit],
     repoPath,
     maxPatchBytes,
+    spawn,
+    signal,
   );
 
   if (totalBytes <= maxPatchBytes) {
@@ -1048,13 +1074,18 @@ function utf8SafePrefix(buf: Buffer, maxBytes: number): Buffer {
  * Exported so tests can inject a scripted child (see GitDiffSpawn) and
  * deterministically exercise stdout capture ordering, mirroring the
  * createCommitWithParent spawn seam.
+ *
+ * An aborted `signal` kills the read-only child and still settles on "close",
+ * so the caller never resumes while the diff is running.
  */
 export async function collectGitDiffBounded(
   args: string[],
   cwd: string,
   maxBytes: number,
   spawnGit: GitDiffSpawn = spawn,
+  signal?: AbortSignal,
 ): Promise<{ patch: string; totalBytes: number }> {
+  signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const child = spawnGit("git", args, {
       cwd,
@@ -1068,9 +1099,12 @@ export async function collectGitDiffBounded(
     let totalBytes = 0;
     let done = false;
     let settled = false;
+    const kill = () => { child.kill("SIGKILL"); };
+    signal?.addEventListener("abort", kill, { once: true });
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener("abort", kill);
       reject(error);
     };
 
@@ -1095,14 +1129,17 @@ export async function collectGitDiffBounded(
     // are fully drained, which under load loses the tail of a large diff and
     // silently truncates the review patch. "close" fires only after the
     // process has exited and every stdio stream has ended.
-    child.on("close", (code, signal) => {
+    child.on("close", (code, exitSignal) => {
       if (settled) return;
       settled = true;
-      if (code !== 0 || signal) {
+      signal?.removeEventListener("abort", kill);
+      if (exitSignal && signal?.aborted) {
+        reject(signal.reason);
+      } else if (code !== 0 || exitSignal) {
         // A nonzero Git exit alone cannot distinguish an acquisition problem
         // from missing/corrupt candidate objects. Keep unknown/integrity and
         // signal failures blocking rather than guessing fallback eligibility.
-        reject(new Error(`git ${args.join(" ")} exited with code ${code} signal ${signal}`));
+        reject(new Error(`git ${args.join(" ")} exited with code ${code} signal ${exitSignal}`));
       } else {
         const patch = chunks.length > 0 ? Buffer.concat(chunks).toString("utf8") : "";
         resolve({ patch, totalBytes });
@@ -1112,8 +1149,8 @@ export async function collectGitDiffBounded(
 }
 
 /** Like gitOut but returns raw buffer output (for NUL-safe parsing). */
-async function gitOutBuffer(args: string[], cwd: string): Promise<string> {
-  const { stdout } = await execFileAsync(
+async function gitOutBuffer(args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
+  const { stdout } = await settleReadOnlyChild(execFileAsync(
     "git",
     args,
     {
@@ -1122,8 +1159,9 @@ async function gitOutBuffer(args: string[], cwd: string): Promise<string> {
       timeout: 30_000,
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
+      signal,
     },
-  );
+  ));
   return stdout;
 }
 

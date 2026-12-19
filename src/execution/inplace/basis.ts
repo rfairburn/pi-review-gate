@@ -4,13 +4,15 @@ import { promisify } from "node:util";
 import { resolve } from "node:path";
 import {
   compareSnapshots,
+  settleReadOnlyChild,
   type ChangedFile,
   type FileSnapshot,
   type WorkspaceSnapshot,
 } from "../../capture";
 import type { ReviewGateConfig } from "../../config";
 import type { EvidenceState } from "../../evidence";
-import { acquireReviewWorkspaceSnapshot, isReviewableToolObservation, type ReviewEvidenceMethod } from "../../review-evidence";
+import { ReviewCaptureTimeoutError } from "../../review-capture-deadline";
+import { acquireReviewWorkspaceSnapshot, isReviewableToolObservation, ReviewEvidenceCaptureFailure, withReviewEvidenceDeadline, type ReviewEvidenceMethod } from "../../review-evidence";
 import { InPlaceSnapshotComparisonFailure, isOperationalComparisonFailure } from "./evidence-failure";
 
 // ── launch-time baseline and attribution ─────────────────────────────────────
@@ -88,14 +90,28 @@ export function inPlaceToolIdentity(evidence: EvidenceState): string {
   ]);
 }
 
-async function inPlaceGit(root: string, args: string[]): Promise<string | undefined> {
+async function inPlaceGit(root: string, args: string[], signal: AbortSignal): Promise<string | undefined> {
   const execFileAsync = promisify(execFile);
   try {
-    const { stdout } = await execFileAsync("git", args, { cwd: root, timeout: 30_000, maxBuffer: 8 * 1024 * 1024 });
+    const { stdout } = await settleReadOnlyChild(
+      execFileAsync("git", args, { cwd: root, timeout: 30_000, maxBuffer: 8 * 1024 * 1024, signal }),
+    );
     return stdout.toString().trim();
-  } catch {
+  } catch (error) {
+    // An interrupted probe is not evidence that no repository or HEAD exists.
+    if (signal.aborted) throw error;
     return undefined;
   }
+}
+
+/** One capture budget covers a whole in-place acquisition, Git probes included. */
+function withInPlaceCaptureBudget<T>(
+  config: ReviewGateConfig,
+  signal: AbortSignal | undefined,
+  operation: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  return withReviewEvidenceDeadline(config.reviewCaptureTimeoutMs, signal, operation,
+    (cause) => new ReviewEvidenceCaptureFailure("InPlace review-evidence acquisition timed out.", { cause }));
 }
 
 /**
@@ -109,13 +125,21 @@ export async function createInPlaceBaseline(
   config: ReviewGateConfig,
   signal?: AbortSignal,
 ): Promise<InPlaceBaseline> {
+  return withInPlaceCaptureBudget(config, signal, (captureSignal) => captureInPlaceBaseline(workspaceRoot, config, captureSignal));
+}
+
+async function captureInPlaceBaseline(
+  workspaceRoot: string,
+  config: ReviewGateConfig,
+  signal: AbortSignal,
+): Promise<InPlaceBaseline> {
   const root = resolve(workspaceRoot);
-  const gitTop = await inPlaceGit(root, ["rev-parse", "--show-toplevel"]);
+  const gitTop = await inPlaceGit(root, ["rev-parse", "--show-toplevel"], signal);
   const snapshot = await acquireReviewWorkspaceSnapshot(root, config, signal);
   if (gitTop === undefined) {
     return { workspaceRoot: root, mode: "non_git", capturedAt: new Date().toISOString(), snapshot };
   }
-  const head = await inPlaceGit(root, ["rev-parse", "HEAD"]);
+  const head = await inPlaceGit(root, ["rev-parse", "HEAD"], signal);
   return {
     workspaceRoot: root,
     mode: "git",
@@ -149,6 +173,14 @@ export async function computeInPlaceAttribution(
   config: ReviewGateConfig,
   signal?: AbortSignal,
 ): Promise<InPlaceAttribution> {
+  return withInPlaceCaptureBudget(config, signal, (captureSignal) => captureInPlaceAttribution(baseline, config, captureSignal));
+}
+
+async function captureInPlaceAttribution(
+  baseline: InPlaceBaseline,
+  config: ReviewGateConfig,
+  signal: AbortSignal,
+): Promise<InPlaceAttribution> {
   const snapshotAfter = await acquireReviewWorkspaceSnapshot(baseline.workspaceRoot, config, signal, baseline.snapshot);
   // Identity is verified outside the operational comparison boundary below.
   if (resolve(snapshotAfter.cwd) !== resolve(baseline.workspaceRoot) || resolve(baseline.snapshot.cwd) !== resolve(baseline.workspaceRoot)) {
@@ -161,16 +193,17 @@ export async function computeInPlaceAttribution(
   }
   let changes: ChangedFile[];
   try {
-    changes = compareSnapshots(baseline.snapshot, snapshotAfter);
+    changes = compareSnapshots(baseline.snapshot, snapshotAfter, signal);
   } catch (error) {
-    signal?.throwIfAborted();
+    if (error instanceof ReviewCaptureTimeoutError) throw error;
+    signal.throwIfAborted();
     if (!isOperationalComparisonFailure(error)) throw error;
     throw new InPlaceSnapshotComparisonFailure("Review-evidence workspace snapshot comparison failed.", { cause: error });
   }
   if (baseline.mode !== "git" || baseline.gitHead === undefined) {
     return { baseline, changes, snapshotAfter };
   }
-  const currentHead = await inPlaceGit(baseline.workspaceRoot, ["rev-parse", "HEAD"]);
+  const currentHead = await inPlaceGit(baseline.workspaceRoot, ["rev-parse", "HEAD"], signal);
   return {
     baseline,
     changes,

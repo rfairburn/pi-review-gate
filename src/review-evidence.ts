@@ -6,6 +6,7 @@ import { isWriteObservation, extractCandidatePaths, isObservablePathAddress, isU
 import { expandHomePath } from "./apply-patch/paths";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { redactSensitiveText } from "./redaction";
+import { ReviewCaptureTimeoutError, withReviewCaptureDeadline } from "./review-capture-deadline";
 import type { EvidenceEvent } from "./evidence";
 import type { ReviewBaseline } from "./state";
 
@@ -242,6 +243,46 @@ export function hasCapturedPrimaryActivity(
 /** Raised only by acquisition stages, never baseline verification/comparison/cleanup. */
 export class ReviewEvidenceCaptureFailure extends Error {}
 
+/** True for the interruption itself, not for a genuine failure that raced it. */
+function isCaptureInterruption(error: unknown, signal: AbortSignal): boolean {
+  return signal.aborted && (error === signal.reason || error instanceof ReviewCaptureTimeoutError
+    || (error instanceof Error && error.name === "AbortError"));
+}
+
+/**
+ * Run one optional review-evidence acquisition under one capture budget.
+ * Expiry becomes the typed acquisition failure the existing fallback policy
+ * already handles; the caller's own cancellation stays distinct. The deadline
+ * helper replaces whatever raced an abort with the abort reason, so a genuine
+ * failure is restored here: an identity or programmer error must never become
+ * fallback-eligible (or look like a cancellation) because time also ran out.
+ */
+export async function withReviewEvidenceDeadline<T>(
+  timeoutMs: number | undefined,
+  signal: AbortSignal | undefined,
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeoutFailure: (cause: ReviewCaptureTimeoutError) => ReviewEvidenceCaptureFailure,
+): Promise<T> {
+  let genuine: { error: unknown } | undefined;
+  try {
+    return await withReviewCaptureDeadline(timeoutMs, signal, async (captureSignal) => {
+      try {
+        return await operation(captureSignal);
+      } catch (error) {
+        if (!isCaptureInterruption(error, captureSignal)) genuine = { error };
+        throw error;
+      }
+    });
+  } catch (error) {
+    if (genuine) throw genuine.error;
+    signal?.throwIfAborted();
+    if (error instanceof ReviewCaptureTimeoutError) throw timeoutFailure(error);
+    throw error;
+  }
+}
+
+const SNAPSHOT_ACQUISITION_FAILED = "Review-evidence workspace snapshot acquisition failed.";
+
 /** Validate configuration/root before the acquisition-only failure boundary. */
 export async function acquireReviewWorkspaceSnapshot(
   cwd: string, config: ReviewGateConfig, signal?: AbortSignal, reuseUnchangedFrom?: WorkspaceSnapshot,
@@ -252,19 +293,20 @@ export async function acquireReviewWorkspaceSnapshot(
   }
   if (!(await stat(cwd)).isDirectory()) throw new Error("Review snapshot root is not a directory.");
   if (reuseUnchangedFrom && resolve(reuseUnchangedFrom.cwd) !== resolve(cwd)) throw new Error("Review snapshot basis root mismatch.");
-  try {
-    return await createWorkspaceSnapshot(cwd, {
-      maxFileBytes: config.maxFileBytes, maxSnapshotBytes: config.maxSnapshotBytes, signal, reuseUnchangedFrom,
-    });
-  } catch (error) {
-    if (signal?.aborted) {
-      // Only the capture helper's abort-classified error becomes the owned
-      // signal's reason; a genuine error that raced the abort stays visible.
-      if (error instanceof Error && error.name === "AbortError") signal.throwIfAborted();
-      throw error;
+  return withReviewEvidenceDeadline(config.reviewCaptureTimeoutMs, signal, async (captureSignal) => {
+    try {
+      return await createWorkspaceSnapshot(cwd, {
+        maxFileBytes: config.maxFileBytes, maxSnapshotBytes: config.maxSnapshotBytes, signal: captureSignal, reuseUnchangedFrom,
+      });
+    } catch (error) {
+      // Interruptions, and genuine errors that raced the caller's own abort,
+      // keep their identity for the deadline boundary to classify. An enclosing
+      // budget's expiry is not a cancellation: a racing failure stays eligible.
+      const cancelled = signal?.aborted === true && !(signal.reason instanceof ReviewCaptureTimeoutError);
+      if (cancelled || isCaptureInterruption(error, captureSignal)) throw error;
+      throw new ReviewEvidenceCaptureFailure(SNAPSHOT_ACQUISITION_FAILED, { cause: error });
     }
-    throw new ReviewEvidenceCaptureFailure("Review-evidence workspace snapshot acquisition failed.", { cause: error });
-  }
+  }, (cause) => new ReviewEvidenceCaptureFailure(SNAPSHOT_ACQUISITION_FAILED, { cause }));
 }
 
 /** Call only on an actual capture/arm outcome, never load/compare/cleanup. */

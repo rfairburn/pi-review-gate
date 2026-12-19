@@ -1,11 +1,33 @@
-import { execFile } from "node:child_process";
+import { execFile, type PromiseWithChild } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, type Dirent, type Stats } from "node:fs";
 import { lstat, open, readlink, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { checkReviewCaptureSignal } from "./review-capture-deadline";
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * Await one read-only child. An aborted `execFile` rejects as soon as it has
+ * signalled its child, so the rejection alone does not prove the process is
+ * gone: reap it first, or an interrupted capture would leave work running
+ * against the workspace. Only for commands that write nothing.
+ */
+export async function settleReadOnlyChild<T>(running: PromiseWithChild<T>): Promise<T> {
+  try {
+    return await running;
+  } catch (error) {
+    const { child } = running;
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>((resolveExit) => {
+        child.once("exit", () => resolveExit());
+        child.kill("SIGKILL");
+      });
+    }
+    throw error;
+  }
+}
 
 export interface SnapshotOptions {
   maxFileBytes: number;
@@ -479,11 +501,12 @@ export async function createPathSnapshot(cwd: string, pathLike: string, options:
   };
 }
 
-export function compareSnapshots(before: WorkspaceSnapshot, after: WorkspaceSnapshot): ChangedFile[] {
+export function compareSnapshots(before: WorkspaceSnapshot, after: WorkspaceSnapshot, signal?: AbortSignal): ChangedFile[] {
   const paths = new Set([...before.files.keys(), ...after.files.keys()]);
   const changed: ChangedFile[] = [];
 
   for (const path of [...paths].sort()) {
+    throwIfAborted(signal);
     const oldFile = before.files.get(path);
     const newFile = after.files.get(path);
 
@@ -603,18 +626,18 @@ async function discoverGitFiles(cwd: string, signal?: AbortSignal): Promise<GitD
     // proceed while an owned Git child still holds cwd open, which on Windows
     // keeps the capture directory busy. Sequencing also avoids launching a
     // listing for a cwd that was never a repository.
-    const location = await execFileAsync("git", ["rev-parse", "--show-prefix"], {
+    const location = await settleReadOnlyChild(execFileAsync("git", ["rev-parse", "--show-prefix"], {
       cwd,
       encoding: "buffer",
       maxBuffer: 1024 * 1024,
       signal,
-    });
-    const listing = await execFileAsync("git", ["ls-files", "-co", "--exclude-standard", "-z"], {
+    }));
+    const listing = await settleReadOnlyChild(execFileAsync("git", ["ls-files", "-co", "--exclude-standard", "-z"], {
       cwd,
       encoding: "buffer",
       maxBuffer: 20 * 1024 * 1024,
       signal,
-    });
+    }));
     const { stdout, stderr } = listing;
     const stderrText = stderr.toString("utf8");
     const cwdPrefix = location.stdout.toString("utf8").trim();
@@ -1082,7 +1105,14 @@ async function inspectFileHandle(
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw abortError(signal);
+  if (!signal) return;
+  try {
+    // Clock-aware: synchronous stretches can cross a capture deadline without
+    // ever giving its timer a turn.
+    checkReviewCaptureSignal(signal);
+  } catch {
+    throw abortError(signal);
+  }
 }
 
 function abortError(signal?: AbortSignal): Error {
@@ -1291,11 +1321,11 @@ async function createGitlinkSnapshot(
   // the entry is absent. Every non-abort failure propagates to the caller,
   // which records a typed unreadable-directory omission and a gitlink
   // presence snapshot instead of silently dropping an existing entry.
-  const { stdout } = await execFileAsync(
+  const { stdout } = await settleReadOnlyChild(execFileAsync(
     "git",
     ["ls-files", "--stage", "-z", "--", relativePath],
     { cwd: root, encoding: "buffer", maxBuffer: 1024 * 1024, signal },
-  );
+  ));
   const record = stdout.toString("utf8").split("\0", 1)[0] ?? "";
   const match = record.match(/^160000 ([0-9a-f]{40}|[0-9a-f]{64}) 0\t/);
   if (!match?.[1]) return undefined;
@@ -1305,12 +1335,12 @@ async function createGitlinkSnapshot(
   // current commit when readable so ordinary snapshots detect that state too.
   let gitObjectId = indexObjectId;
   try {
-    const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel", "HEAD"], {
+    const { stdout } = await settleReadOnlyChild(execFileAsync("git", ["rev-parse", "--show-toplevel", "HEAD"], {
       cwd: absolutePath,
       encoding: "utf8",
       maxBuffer: 1024 * 1024,
       signal,
-    });
+    }));
     const lines = stdout.trim().split(/\r?\n/);
     const nestedRoot = lines[0];
     const candidate = lines[1];

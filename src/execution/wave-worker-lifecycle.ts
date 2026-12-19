@@ -64,7 +64,7 @@ import {
   type EvidenceState,
 } from "../evidence";
 import type { ReviewWindow, ReviewBaseline } from "../state";
-import { ReviewEvidenceCaptureFailure, evidenceMethodNotice, TOOLS_ONLY_LABEL, WORKSPACE_CHANGES_LABEL } from "../review-evidence";
+import { ReviewEvidenceCaptureFailure, evidenceMethodNotice, toolReviewBaseline, withReviewEvidenceDeadline, TOOLS_ONLY_LABEL, WORKSPACE_CHANGES_LABEL } from "../review-evidence";
 import {
   createState,
   setReviewWindowBaseline,
@@ -88,6 +88,7 @@ import { persistObservedToolEvidence, restoreObservedToolEvidence } from "./obse
 import { normalizeWorkerReviewEvidencePolicy } from "./review-evidence-policy";
 import type { SubtaskProgressUpdate } from "./types";
 import { createWorkspaceSnapshot, type WorkspaceSnapshot } from "../capture";
+import { ReviewCaptureTimeoutError } from "../review-capture-deadline";
 import {
   createReviewTransmissionMessage,
   type ReviewTransmissionAction,
@@ -384,27 +385,53 @@ export function buildReviewRequest(task: WaveWorkerTask, toolOnly: boolean): str
   return lines.join("\n");
 }
 
-/** Operation and bounded reason of a typed optional review-patch acquisition failure (#803). */
-function reviewPatchFailureDetail(failure: ReviewEvidenceCaptureFailure): { operation: string; reason: string } {
-  return failure instanceof CandidateReviewPatchAcquisitionFailure
-    ? { operation: failure.operation, reason: failure.reason }
-    : { operation: "candidate_review_patch", reason: "acquisition_failed" };
+/**
+ * #1200: the review-only worktree snapshot taken before the executor runs
+ * exceeded its capture budget. Execution proceeds without it, and every review
+ * of this lifecycle follows the admission-pinned fallback policy: work done
+ * since then has no before-state, so it is never captured late. Only expiry is
+ * this type; any other failure of that snapshot stays blocking.
+ */
+class WorktreeReviewSnapshotTimeout extends ReviewEvidenceCaptureFailure {
+  readonly operation = "worktree_review_snapshot";
+  readonly reason = "capture_timeout";
 }
 
 /**
- * #803: a typed optional review-patch acquisition failure with the
+ * Subject, operation and bounded reason of a typed optional review-evidence
+ * acquisition failure (#803). An expired budget also states the configured
+ * limit, using the deadline helper's own fixed, path-free message.
+ */
+function reviewEvidenceFailureDetail(failure: ReviewEvidenceCaptureFailure): { subject: string; operation: string; reason: string } {
+  if (failure.cause instanceof ReviewCaptureTimeoutError
+    && (failure instanceof WorktreeReviewSnapshotTimeout || failure instanceof CandidateReviewPatchAcquisitionFailure)) {
+    return {
+      subject: failure instanceof WorktreeReviewSnapshotTimeout ? "worktree review snapshot" : "candidate review patch",
+      operation: failure.operation,
+      reason: `${failure.reason}; ${failure.cause.message.replace(/\.$/, "")}`,
+    };
+  }
+  return failure instanceof CandidateReviewPatchAcquisitionFailure
+    ? { subject: "candidate review patch", operation: failure.operation, reason: failure.reason }
+    : { subject: "candidate review patch", operation: "candidate_review_patch", reason: "acquisition_failed" };
+}
+
+/**
+ * #803: a typed optional review-evidence acquisition failure with the
  * admission-pinned snapshot-failure fallback Off. No reviewer and no Tools
  * only substitute runs. The lifecycle settles it as a handled, warned,
  * non-landing stop; it is never a review verdict, a review cycle, or a
  * retryable reviewer incident. Module-private: no other path can raise it.
  */
 class IsolatedReviewEvidenceUnavailable extends Error {
+  readonly subject: string;
   readonly operation: string;
   readonly reason: string;
   constructor(failure: ReviewEvidenceCaptureFailure) {
-    const { operation, reason } = reviewPatchFailureDetail(failure);
+    const { subject, operation, reason } = reviewEvidenceFailureDetail(failure);
     super(`Isolated worktree review evidence unavailable (${operation}: ${reason}); snapshot-failure fallback is Off.`);
     this.name = "IsolatedReviewEvidenceUnavailable";
+    this.subject = subject;
     this.operation = operation;
     this.reason = reason;
   }
@@ -423,6 +450,8 @@ async function runCandidateReview(
   worktreeRoot: string,
   artifactDir: string,
   baseSnapshot: WorkspaceSnapshot | ReviewBaseline,
+  /** The review-only base snapshot expired; no before-state exists (#1200). */
+  baseSnapshotFailure: ReviewEvidenceCaptureFailure | undefined,
   maxPatchBytes: number,
   correctionAttemptCount: number,
   /** Announces the numbered review cycle once a review can actually run (#803). */
@@ -446,8 +475,10 @@ async function runCandidateReview(
   let evidenceCaptureFailure: ReviewEvidenceCaptureFailure | undefined;
   if (!policy.toolOnly) {
     try {
+      if (baseSnapshotFailure) throw baseSnapshotFailure;
       const patch = await buildCandidateReviewPatch(
         capture.repositoryPath, capture.baseCommit, candidate.commitSha, maxPatchBytes,
+        { timeoutMs: frozenConfig.reviewCaptureTimeoutMs, signal },
       );
       exactChange = { changedPaths: patch.changedPaths, patch: patch.patch, truncated: patch.truncated, omitted: patch.omitted };
     } catch (error) {
@@ -471,7 +502,7 @@ async function runCandidateReview(
   // The actual acquisition failure that selected fallback, stated with its
   // operation and bounded reason in the worker's own warning (#803).
   const acquisitionFailureNotice = evidenceCaptureFailure
-    ? (({ operation, reason }) => `Candidate review patch acquisition failed (${operation}: ${reason}); no exact candidate patch is supplied.`)(reviewPatchFailureDetail(evidenceCaptureFailure))
+    ? (({ subject, operation, reason }) => `${subject[0]!.toUpperCase()}${subject.slice(1)} acquisition failed (${operation}: ${reason}); no exact candidate patch is supplied.`)(reviewEvidenceFailureDetail(evidenceCaptureFailure))
     : undefined;
 
   let fallbackDisclosed = false;
@@ -943,7 +974,7 @@ async function settleReviewEvidenceUnavailable(input: {
       artifactDir: input.artifactDir,
     };
   }
-  const warning = `WARNING: Isolated worktree task ${taskId}: review not run. The candidate review patch could not be acquired (${input.error.operation}: ${input.error.reason}) and the snapshot-failure fallback is Off, so no reviewer and no ${TOOLS_ONLY_LABEL} substitute ran. The candidate is unreviewed and will not land. Execution finished; the verified candidate ${candidate.commitSha} is retained at recovery checkpoint ${checkpoint.ref}. The task is paused and recoverable.`;
+  const warning = `WARNING: Isolated worktree task ${taskId}: review not run. The ${input.error.subject} could not be acquired (${input.error.operation}: ${input.error.reason}) and the snapshot-failure fallback is Off, so no reviewer and no ${TOOLS_ONLY_LABEL} substitute ran. The candidate is unreviewed and will not land. Execution finished; the verified candidate ${candidate.commitSha} is retained at recovery checkpoint ${checkpoint.ref}. The task is paused and recoverable.`;
   return {
     status: "review_error",
     taskId,
@@ -1057,13 +1088,31 @@ export async function runWaveWorkerLifecycle(
   // this review-only full-root snapshot, not runWaveWorker's mandatory input
   // construction, normalization, durable checkpoint, or landing verification.
   const evidencePolicy = normalizeWorkerReviewEvidencePolicy(task.reviewEvidencePolicy, "worktree");
-  const baseSnapshot: WorkspaceSnapshot | Extract<ReviewBaseline, { kind: "tool" }> = evidencePolicy.toolOnly
-    ? { kind: "tool", cwd: worktree.worktreeRoot, capturedAt: new Date().toISOString() }
-    : await createWorkspaceSnapshot(worktree.worktreeRoot, {
-      maxFileBytes: config.maxFileBytes,
-      maxSnapshotBytes: config.maxSnapshotBytes,
-      signal,
-    });
+  let baseSnapshotFailure: WorktreeReviewSnapshotTimeout | undefined;
+  let baseSnapshot: WorkspaceSnapshot | Extract<ReviewBaseline, { kind: "tool" }>;
+  if (evidencePolicy.toolOnly) {
+    baseSnapshot = toolReviewBaseline(worktree.worktreeRoot, false);
+  } else {
+    // Cancellation here rejects the lifecycle with the interrupted capture's
+    // own AbortError, which the wave reports as an aborted worker.
+    let interrupted: Error | undefined;
+    try {
+      baseSnapshot = await withReviewEvidenceDeadline(config.reviewCaptureTimeoutMs, signal, (captureSignal) =>
+        createWorkspaceSnapshot(worktree.worktreeRoot, {
+          maxFileBytes: config.maxFileBytes,
+          maxSnapshotBytes: config.maxSnapshotBytes,
+          signal: captureSignal,
+        }).catch((error: unknown) => {
+          if (signal?.aborted && error instanceof Error && error.name === "AbortError") interrupted = error;
+          throw error;
+        }), (cause) => new WorktreeReviewSnapshotTimeout("Isolated worktree review snapshot timed out.", { cause }));
+    } catch (error) {
+      if (interrupted) throw interrupted;
+      if (!(error instanceof WorktreeReviewSnapshotTimeout)) throw error;
+      baseSnapshotFailure = error;
+      baseSnapshot = toolReviewBaseline(worktree.worktreeRoot, true);
+    }
+  }
   const { state: reviewState, window } = createWorkerReviewState();
   // #831: this isolated execute lane alone opts into a rolling observed-event
   // ledger. The admission limit stays 200 redacted events; what changes is that
@@ -1509,6 +1558,7 @@ export async function runWaveWorkerLifecycle(
           worktree.worktreeRoot,
           resolvedArtifactDir,
           baseSnapshot,
+          baseSnapshotFailure,
           config.maxPatchBytes,
           correctionCount,
           onReviewReady,
@@ -1783,10 +1833,11 @@ export async function runWaveWorkerLifecycle(
         status: "review_error",
         taskId,
         title: task.title,
-        summary: reviewOutput.result?.summary ?? "Review errored.",
+        // Without a reviewer result, unavailable evidence names its own cause.
+        summary: reviewOutput.result?.summary ?? reviewOutput.evidenceCoverageNotice ?? "Review errored.",
         adapter: currentResult.adapter,
         model: currentResult.model,
-        error: reviewOutput.result?.error ?? reviewOutput.error ?? "review_error",
+        error: reviewOutput.result?.error ?? reviewOutput.error ?? reviewOutput.evidenceCoverageNotice ?? "review_error",
         reviewCycles,
         artifactDir: resolvedArtifactDir,
       };

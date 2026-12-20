@@ -5,10 +5,11 @@
  * and Git-cleaned comparison bytes in a disposable object directory.
  */
 
-import { constants, type Stats } from "node:fs";
+import { constants } from "node:fs";
 import { lstat, mkdtemp, open, rm } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 
+import { handleStatExact, lstatExact, type ExactFileStat } from "../exact-file-stat";
 import { GitCheckpointError, SettledGitRefusal, fsCodeOf, messageOf } from "./errors";
 import { sameStatIdentity, statIdentityOf } from "./record";
 import { runGit, runGitWithInput, type GitRunSpec } from "./run-git";
@@ -60,10 +61,10 @@ export async function readWorktreeFile(
   const handle = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW).catch((error): never => {
     throw new GitCheckpointError(`cannot open ${path} for comparison: ${messageOf(error)}`, "git_failed");
   });
-  let pre: Stats;
+  let pre: ExactFileStat;
   let bytes: Buffer;
   try {
-    pre = await handle.stat();
+    pre = await handleStatExact(handle);
     // Fail before allocating (at the allocation site, so a concurrent grow
     // cannot slip past a caller-side size check): a file over the cap can
     // never be materialized in the bounded review budget.
@@ -99,9 +100,9 @@ export async function readWorktreeFile(
   // Post-read identity check: a concurrent rewrite that preserved the
   // open-time size (grow, truncate+rewrite) would otherwise yield stale
   // bytes with no detectable gap.
-  let post: Stats;
+  let post: ExactFileStat;
   try {
-    post = await lstat(absolute);
+    post = await lstatExact(absolute);
   } catch (error) {
     if (fsCodeOf(error) === "ENOENT") {
       throw new GitCheckpointError(`worktree file ${path} vanished while being read`, "git_failed");

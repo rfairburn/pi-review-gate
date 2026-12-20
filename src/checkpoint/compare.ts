@@ -5,10 +5,10 @@
  * exact untracked deltas.
  */
 
-import { type Stats } from "node:fs";
 import { lstat, readlink } from "node:fs/promises";
 import { join } from "node:path";
 
+import { lstatExact, type ExactFileStat } from "../exact-file-stat";
 import { GitCheckpointError, fsCodeOf, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
 import { decodeGitCheckpointRecord, isSafeRelativePath, sameStatIdentity, statIdentityOf, windowIdFromRef, type GitCheckpointRecord, type GitCheckpointUntrackedEntry } from "./record";
 import { DEFAULT_MAX_UNTRACKED_BYTES, DEFAULT_TIMEOUT_MS, type GitRunSpec } from "./run-git";
@@ -200,7 +200,7 @@ export async function compareToGitCheckpoint(
     // Current-side state for a changed path: exact no-follow capture with
     // pre/post stat identity when content is requested, otherwise kind/mode
     // from the classification stat. Special files are not representable.
-    const currentStateOf = async (path: string, knownStat?: Stats): Promise<GitCheckpointUntrackedState> => {
+    const currentStateOf = async (path: string, knownStat?: ExactFileStat): Promise<GitCheckpointUntrackedState> => {
       if (includeContents) {
         const captured = await captureUntrackedEntry(repo.root, path, options.faultHooks?.beforeUntrackedRead, maxUntrackedBytes);
         if (captured.kind === "file") {
@@ -214,7 +214,7 @@ export async function compareToGitCheckpoint(
         else state.target = captured.target;
         return state;
       }
-      const current = knownStat ?? await lstat(join(repo.root, ...path.split("/"))).catch((error): never => {
+      const current = knownStat ?? await lstatExact(join(repo.root, ...path.split("/"))).catch((error): never => {
         throw untrackedCaptureError(path, error, "could not stat");
       });
       if (current.isSymbolicLink()) return { kind: "symlink", mode: current.mode };
@@ -236,7 +236,7 @@ export async function compareToGitCheckpoint(
       const absolute = join(repo.root, ...path.split("/"));
       let current;
       try {
-        current = await lstat(absolute);
+        current = await lstatExact(absolute);
       } catch (error) {
         // Vanished between listing and stat — treat as removed.
         untrackedRemoved.push(path);

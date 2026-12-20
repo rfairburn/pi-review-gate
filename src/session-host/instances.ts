@@ -3058,7 +3058,7 @@ interface ClaudeMcpContinuity {
 	transcript?: {
 		readonly path: string;
 		readonly since: number;
-		readonly identity?: { readonly dev: number; readonly ino: number };
+		readonly identity?: { readonly dev: bigint; readonly ino: bigint };
 		/** #911 Windows only: the pinned pre-fork witness, the transcript's proved handle identity. */
 		readonly windowsIdentity?: WindowsClaudeTranscriptIdentity;
 	};
@@ -9896,7 +9896,7 @@ async #ensureNativeReviewDirectoryAsync(
 
 	async #pinClaudeMcpTranscript(state: ClaudeMcpContinuity, transcript: NonNullable<ClaudeMcpContinuity["transcript"]>): Promise<void> {
 		try {
-			const stat = await lstatAsync(transcript.path);
+			const stat = await lstatAsync(transcript.path, { bigint: true });
 			if (stat.isFile() && state.transcript === transcript && state.forks.size === 0) {
 				state.transcript = { ...transcript, identity: { dev: stat.dev, ino: stat.ino } };
 			}
@@ -9971,7 +9971,7 @@ async #ensureNativeReviewDirectoryAsync(
 	 * a lane that never pinned reads the same exact bounded window with no expected
 	 * file identity — the read itself opens and verifies the exact file on one handle.
 	 * A pinned read is therefore never retried unpinned, and no read ever carries the
-	 * POSIX numeric identity a Windows handle cannot map onto.
+	 * POSIX `dev`/`ino` identity a Windows handle cannot map onto.
 	 */
 	async #readClaudeMcpWindowsWitness(
 		transcript: NonNullable<ClaudeMcpContinuity["transcript"]>,

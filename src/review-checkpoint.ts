@@ -29,6 +29,7 @@ import {
   gitCheckpointDiscoveryEnv, isSafeWindowId, type GitCheckpointDescriptor, type GitCheckpointOptions,
   type GitCheckpointResult, type GitCheckpointRecord, type GitCheckpointUntrackedEntry,
 } from "./git-checkpoint";
+import { handleStatExact, isStoredFileId, lstatExact, sameFileId, type ExactFileStat } from "./exact-file-stat";
 import { isMalformedRootGitConfigDiagnostic } from "./checkpoint/audit";
 import type { ReviewEvidenceUnavailableStage } from "./checkpoint/errors";
 import { piAgentDir, type ConfigPathResolution } from "./config-path";
@@ -123,11 +124,12 @@ function selectedPath(path: string, selectors: ReadonlySet<string>): boolean {
   }
   return false;
 }
-function identity(a: Stats, b: Stats): boolean {
-  return a.dev === b.dev && a.ino === b.ino && a.mode === b.mode && a.size === b.size
+type EntryIdentity = Pick<ExactFileStat, "dev" | "ino" | "mode" | "size" | "mtimeMs" | "ctimeMs">;
+function identity(a: EntryIdentity, b: EntryIdentity): boolean {
+  return sameFileId(a.dev, b.dev) && sameFileId(a.ino, b.ino) && a.mode === b.mode && a.size === b.size
     && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 }
-function fileHandleIdentity(pathStat: Stats, handleStat: Stats): boolean {
+function fileHandleIdentity(pathStat: EntryIdentity, handleStat: EntryIdentity): boolean {
   // NTFS path lstat can omit the volume ID while fstat reports it. Normalize
   // only that cross-API mismatch; path/path checks and every other field stay strict.
   return identity(pathStat, process.platform === "win32" && pathStat.dev === 0
@@ -1010,7 +1012,7 @@ async function walk(root: string, path: string, files: string[], ignores: string
   const dir = join(root, path);
   const readDirectory = <T>(read: () => Promise<T>): Promise<T> =>
     path ? readObservedRawEntry(path, read) : read();
-  const before = await readDirectory(() => lstat(dir));
+  const before = await readDirectory(() => lstatExact(dir));
   if (!before.isDirectory() || before.isSymbolicLink()) throw new RawCaptureRace(`directory changed: ${path}`);
   const names = path ? await readObservedRawEntry(path, () => readdir(dir)) : await acquireRawEvidence(() => readdir(dir));
   checkAbort(options);
@@ -1030,7 +1032,7 @@ async function walk(root: string, path: string, files: string[], ignores: string
       if (name === ".gitignore" && s.isFile()) ignores.push(rel);
     } else throw new RawCaptureUnrepresentable(`unsupported filesystem entry: ${rel}`);
   }
-  if (!identity(before, await readDirectory(() => lstat(dir)))) throw new RawCaptureRace(`directory changed during enumeration: ${path}`);
+  if (!identity(before, await readDirectory(() => lstatExact(dir)))) throw new RawCaptureRace(`directory changed during enumeration: ${path}`);
 }
 async function ignoredPaths(root: string, candidates: string[], hasIgnore: boolean, isolateRepository = false, signal?: AbortSignal): Promise<Set<string>> {
   if (!hasIgnore) return new Set();
@@ -1147,15 +1149,15 @@ async function ignoredPaths(root: string, candidates: string[], hasIgnore: boole
 async function rawEntry(root: string, path: string, options: GitCheckpointOptions): Promise<GitCheckpointUntrackedEntry> {
   checkAbort(options);
   let parent = root;
-  const parents: Stats[] = [];
+  const parents: ExactFileStat[] = [];
   for (const part of path.split("/").slice(0, -1)) {
     parent = join(parent, part);
-    const s = await readObservedRawEntry(path, () => lstat(parent));
+    const s = await readObservedRawEntry(path, () => lstatExact(parent));
     if (!s.isDirectory() || s.isSymbolicLink()) throw new RawCaptureRace(`parent raced: ${path}`);
     parents.push(s);
   }
   const absolute = join(root, path);
-  const pre = await readObservedRawEntry(path, () => lstat(absolute));
+  const pre = await readObservedRawEntry(path, () => lstatExact(absolute));
   if (!pre.isFile() && !pre.isSymbolicLink()) throw new RawCaptureUnrepresentable(`unsupported entry ${path}`);
   if (pre.size > MAX_BYTES) throw new RawReviewAcquisitionError("raw review-evidence entry exceeds capture cap");
   let contentB64: string | undefined;
@@ -1165,7 +1167,7 @@ async function rawEntry(root: string, path: string, options: GitCheckpointOption
     const handle = await readObservedRawEntry(path, () =>
       open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0)), ["ELOOP", "ENXIO"]);
     try {
-      if (!fileHandleIdentity(pre, await acquireRawEvidence(() => handle.stat()))) throw new RawCaptureRace(`file raced: ${path}`);
+      if (!fileHandleIdentity(pre, await acquireRawEvidence(() => handleStatExact(handle)))) throw new RawCaptureRace(`file raced: ${path}`);
       const bytes = Buffer.alloc(pre.size);
       let offset = 0;
       while (offset < bytes.length) {
@@ -1175,7 +1177,7 @@ async function rawEntry(root: string, path: string, options: GitCheckpointOption
         if (!bytesRead) throw new RawCaptureRace(`short read: ${path}`);
         offset += bytesRead;
       }
-      if (!fileHandleIdentity(pre, await acquireRawEvidence(() => handle.stat()))) throw new RawCaptureRace(`file raced: ${path}`);
+      if (!fileHandleIdentity(pre, await acquireRawEvidence(() => handleStatExact(handle)))) throw new RawCaptureRace(`file raced: ${path}`);
       contentB64 = bytes.toString("base64");
     } finally { await closeCaptureHandle(handle); }
   } else {
@@ -1183,13 +1185,13 @@ async function rawEntry(root: string, path: string, options: GitCheckpointOption
     if (!target || target.includes("\uFFFD") || Buffer.from(target).toString("utf8") !== target)
       throw new RawCaptureUnrepresentable(`unrepresentable symlink: ${path}`);
   }
-  const post = await readObservedRawEntry(path, () => lstat(absolute));
+  const post = await readObservedRawEntry(path, () => lstatExact(absolute));
   if (!identity(pre, post)) throw new RawCaptureRace(`entry raced: ${path}`);
   parent = root;
   let i = 0;
   for (const part of path.split("/").slice(0, -1)) {
     parent = join(parent, part);
-    const s = await readObservedRawEntry(path, () => lstat(parent));
+    const s = await readObservedRawEntry(path, () => lstatExact(parent));
     if (!s.isDirectory() || s.isSymbolicLink() || s.dev !== parents[i]!.dev || s.ino !== parents[i]!.ino || s.mode !== parents[i]!.mode) throw new RawCaptureRace(`parent raced: ${path}`);
     i++;
   }
@@ -1449,9 +1451,7 @@ async function captureRawReviewCheckpoint(
       }
       for (const entry of entries) {
         checkAbort(options);
-        const s = await lstat(join(dir, entry.path));
-        if (s.dev !== entry.dev || s.ino !== entry.ino || s.mode !== entry.mode || s.size !== entry.size
-          || s.mtimeMs !== entry.mtimeMs || s.ctimeMs !== entry.ctimeMs) throw new Error(`entry changed during capture: ${entry.path}`);
+        if (!identity(await lstatExact(join(dir, entry.path)), entry)) throw new Error(`entry changed during capture: ${entry.path}`);
       }
       const filesAfter: string[] = [], ignoresAfter: string[] = [];
       await walk(dir, "", filesAfter, ignoresAfter, options);
@@ -1810,9 +1810,7 @@ export async function advanceRawReviewCheckpoint(
     }
     for (const entry of liveEntries) {
       checkAbort(options);
-      const s = await lstat(join(dir, entry.path));
-      if (s.dev !== entry.dev || s.ino !== entry.ino || s.mode !== entry.mode || s.size !== entry.size
-        || s.mtimeMs !== entry.mtimeMs || s.ctimeMs !== entry.ctimeMs) throw new Error(`selected entry changed: ${entry.path}`);
+      if (!identity(await lstatExact(join(dir, entry.path)), entry)) throw new Error(`selected entry changed: ${entry.path}`);
     }
     const filesAfter: string[] = [], ignoresAfter: string[] = [];
     await walk(dir, "", filesAfter, ignoresAfter, options);
@@ -1900,9 +1898,7 @@ async function rawWorkspaceChangesAgainst(
     for (const path of current) {
       const prior = previous.get(path);
       if (!prior) { changed.add(path); continue; }
-      const s = await lstat(join(dir, path));
-      if (s.dev !== prior.dev || s.ino !== prior.ino || s.mode !== prior.mode || s.size !== prior.size
-        || s.mtimeMs !== prior.mtimeMs || s.ctimeMs !== prior.ctimeMs) changed.add(path);
+      if (!identity(await lstatExact(join(dir, path)), prior)) changed.add(path);
     }
     for (const path of previous.keys()) if (!current.has(path)) changed.add(path);
     const filesAfter: string[] = [], ignoresAfter: string[] = [];
@@ -2173,7 +2169,8 @@ export async function loadReviewCheckpoint(root: string, descriptor: ReviewCheck
       if (!entry || typeof entry.path !== "string" || !safePath(entry.path) || Buffer.from(entry.path).toString("utf8") !== entry.path
         || paths.has(entry.path)
         || typeof entry.mode !== "number" || !Number.isInteger(entry.mode) || !Number.isFinite(entry.size) || entry.size < 0
-        || ![entry.dev, entry.ino, entry.mtimeMs, entry.ctimeMs].every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0)) throw new RawCheckpointDamage("invalid raw entry");
+        || !isStoredFileId(entry.dev) || !isStoredFileId(entry.ino)
+        || ![entry.mtimeMs, entry.ctimeMs].every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0)) throw new RawCheckpointDamage("invalid raw entry");
       paths.add(entry.path);
       if (entry.kind === "file") {
         if ((entry.mode & 0o170000) !== 0o100000 || typeof entry.contentB64 !== "string" || !isStrictBase64(entry.contentB64)

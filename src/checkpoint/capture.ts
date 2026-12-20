@@ -10,6 +10,7 @@ import { constants, type Stats } from "node:fs";
 import { copyFile, lstat, open, readlink, rm, stat, utimes } from "node:fs/promises";
 import { join } from "node:path";
 
+import { handleStatExact, lstatExact, type ExactFileStat } from "../exact-file-stat";
 import { GitCheckpointError, SettledGitIndexCorruption, fsCodeOf, messageOf, throwIfAborted } from "./errors";
 import { OID_RE_40, OID_RE_64, isSafeRelativePath, sameStatIdentity, statIdentityOf, type GitCheckpointUntrackedEntry, type StatIdentity } from "./record";
 import { isSettledGitIndexCorruption, runGit, type GitRunOutput, type GitRunSpec } from "./run-git";
@@ -224,9 +225,9 @@ async function assertUntrackedParents(root: string, path: string, expected?: rea
   let absolute = root;
   for (let i = 0; i < parents.length; i += 1) {
     absolute = join(absolute, parents[i]!);
-    let info: Stats;
+    let info: ExactFileStat;
     try {
-      info = await lstat(absolute);
+      info = await lstatExact(absolute);
     } catch (error) {
       throw untrackedCaptureError(path, error, "could not stat parent of");
     }
@@ -256,7 +257,7 @@ export async function captureUntrackedEntry(
   const parents = await assertUntrackedParents(root, path);
   let pre;
   try {
-    pre = await lstat(absolute);
+    pre = await lstatExact(absolute);
   } catch (error) {
     throw untrackedCaptureError(path, error, "could not stat");
   }
@@ -289,7 +290,7 @@ export async function captureUntrackedEntry(
     // capture race and must fail closed like the regular-file branch.
     let post;
     try {
-      post = await lstat(absolute);
+      post = await lstatExact(absolute);
     } catch (error) {
       throw untrackedCaptureError(path, error, "could not re-stat after reading the symlink target for");
     }
@@ -313,7 +314,7 @@ export async function captureUntrackedEntry(
     throw untrackedEvidenceAcquisitionError(path, error, "could not open");
   });
   try {
-    const stat = await handle.stat();
+    const stat = await handleStatExact(handle);
     const openedIdentity = statIdentityOf(stat);
     // Windows path lstat may report dev=0 while fstat of the same inode
     // reports a volume ID. Keep every other field and the path re-stat check.
@@ -352,7 +353,7 @@ export async function captureUntrackedEntry(
   }
   let post;
   try {
-    post = await lstat(absolute);
+    post = await lstatExact(absolute);
   } catch (error) {
     throw untrackedCaptureError(path, error, "could not re-stat after read");
   }

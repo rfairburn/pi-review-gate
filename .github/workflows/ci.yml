@@ -2911,6 +2911,11 @@ jobs:
           --test-name-pattern="^update_file patches content and preserves mode, BOM, line endings, and trailing newlines$"
           --test-name-pattern="^a directory-cleanup failure is reported without discarding the partial-failure accounting$"
           dist-test/tests/apply-patch.test.js
+      # #1207: real files replaced or swapped on NTFS while every file id is
+      # substituted by one that rounds to the same JavaScript number.
+      - name: Windows file identity beyond 2^53 (native)
+        timeout-minutes: 3
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/windows-file-id-precision.test.js
       - name: removeOwnedScratch rejects a junctioned scratch root (native)
         # The scratch smoke's rejection of a symlinked owned-scratch root,
         # with the rejected link and its target both left in place, is

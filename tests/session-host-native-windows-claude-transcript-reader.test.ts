@@ -470,8 +470,8 @@ test("native: a file identity mismatch or a hard-link alias refuses", NATIVE_TIM
   await transcriptIn(dir, ORDINARY + continuedIn());
   assert.equal(await readClaudeConversationContinuation(query(file, { expectWindowsIdentity: pinned }), { windowsReader: reader }), false);
   assert.equal(await readClaudeConversationContinuation(query(file, { expectWindowsIdentity: { ...pinned, fileId: OTHER_FILE_ID } }), { windowsReader: reader }), false);
-  // Node's numeric dev/ino is never coerced into the handle identity on Windows.
-  const stats = await fs.stat(file);
+  // Node's dev/ino is never coerced into the handle identity on Windows.
+  const stats = await fs.stat(file, { bigint: true });
   assert.equal(await readClaudeConversationContinuation(query(file, { expectIdentity: { dev: stats.dev, ino: stats.ino } }), { windowsReader: reader }), false);
   // A second name for the same file is an alias, not the exact transcript.
   const aliasDir = await canonicalDir();

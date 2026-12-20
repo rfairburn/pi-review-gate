@@ -139,7 +139,7 @@ export const WINDOWS_CLAUDE_TRANSCRIPT_READER_SPAWN_OPTIONS = Object.freeze({
  * not guarantee it unique), plus the creation FILETIME as an extra
  * incarnation check. Compared ordinally as exact strings (decimal serial and
  * time, 32 lowercase hex digits for the id): never coerced through a
- * JavaScript number, and never compared with Node's numeric `dev`/`ino`.
+ * JavaScript number, and never compared with Node's `dev`/`ino`.
  */
 export interface WindowsClaudeTranscriptIdentity {
   readonly volumeSerial: string;

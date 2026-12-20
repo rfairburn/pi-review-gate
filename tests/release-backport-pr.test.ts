@@ -483,6 +483,8 @@ test("main advancing after the branch write still opens the exact pull request w
     // The branch already exists; an ordinary pull request lands on main
     // before GitHub answers the create and before the readback.
     assert.equal(refOf(f.remote, `refs/heads/${BRANCH}`), f.target);
+    // Main also edits the permanent README after the release base.
+    f.advanceMain("changes/README.md", "Permanent fragment guidance; edited on main.\n");
     advanced = f.advanceMain("changes/4-later.md", "### Fixed\n\n- Later.\n");
     const pr = f.pullRecord(42);
     f.state.pulls.push(pr);
@@ -503,6 +505,8 @@ test("main advancing after the branch write still opens the exact pull request w
   assert.equal(git(f.work, "diff-tree", "-r", "--no-renames", "--name-status", advanced, tree), "M\tCHANGELOG.md\nD\tchanges/1-one.md\nD\tchanges/2-two.md");
   assert.equal(git(f.work, "show", `${tree}:changes/3-late.md`), "### Changed\n\n- Late.");
   assert.equal(git(f.work, "show", `${tree}:changes/4-later.md`), "### Fixed\n\n- Later.");
+  assert.equal(git(f.work, "show", `${tree}:changes/README.md`), "Permanent fragment guidance; edited on main.",
+    "the backport merge keeps main's newer README, not the release base's");
   const merge = git(f.work, "commit-tree", tree, "-p", advanced, "-p", f.target, "-m", "merge backport");
   git(f.work, "push", "-q", f.remote, `${merge}:refs/heads/main`);
   f.fetchMain();

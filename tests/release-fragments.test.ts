@@ -404,8 +404,13 @@ test("backporting a README-bearing fold keeps the README and newer pending fragm
     assert.ok(result);
     assert.ok(lsTree(root, result.target).some((l) => l.endsWith("\tchanges/README.md")), "the release commit keeps the README");
     git(root, "tag", "b5", result.target);
-    // Main advances with a late fragment on top of the README-bearing base.
-    const late = commitFiles(root, { "changes/c.md": C }, "late C");
+    // Main advances with a late fragment and a README edit on top of the
+    // README-bearing base: the backport must keep main's newer README bytes,
+    // not the release base's.
+    const editedReadme = `${README_DOCS}\nEdited on main after the release base.\n`;
+    const late = commitFiles(root, { "changes/c.md": C, "changes/README.md": editedReadme }, "late C and README edit");
+    assert.notEqual(blobAt(root, late, "changes/README.md").toString("utf8"), blobAt(root, result.target, "changes/README.md").toString("utf8"),
+      "main's README differs from the released fold's README");
     assert.equal(fragments.verifyLandedBackport({ repoRoot: root, target: result.target, n: 5, main: late }), false);
     const expected = fragments.expectedBackportTree({ repoRoot: root, target: result.target, n: 5, main: late });
     const expectedCommit = commitTree(root, expected.tree, [late], "expected backport");

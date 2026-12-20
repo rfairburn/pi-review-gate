@@ -98,6 +98,7 @@ function buildGitTemplate(): GitTemplate {
   writeFileSync(join(seed, "CHANGELOG.md"), "# Changelog\n\n## [0.1.0-dev.4]\n\n- Prior build.\n\n## Previous builds\n\n- Older work.\n");
   writeFileSync(join(seed, "README.md"), "fixture\n");
   mkdirSync(join(seed, "changes"));
+  writeFileSync(join(seed, "changes", "README.md"), "Permanent fragment guidance; not a fragment.\n");
   writeFileSync(join(seed, "changes", "1-one.md"), "### Fixed\n\n- One.\n");
   writeFileSync(join(seed, "changes", "2-two.md"), "### Added\n\n- Two.\n");
   git(seed, "add", "-A");
@@ -317,6 +318,9 @@ test("opens one exact backport at the published fold whose merge is only the pub
   assert.equal(git(work, "diff-tree", "-r", "--no-renames", "--name-status", later, tree), "M\tCHANGELOG.md\nD\tchanges/1-one.md\nD\tchanges/2-two.md");
   assert.equal(git(work, "show", `${tree}:CHANGELOG.md`), git(work, "show", `${target}:CHANGELOG.md`), "the exact published changelog bytes");
   assert.equal(git(work, "show", `${tree}:changes/3-late.md`), "### Changed\n\n- Late.", "late fragment preserved");
+  assert.equal(git(work, "show", `${tree}:changes/README.md`), "Permanent fragment guidance; not a fragment.", "the permanent README survives the backport byte-identically");
+  assert.equal(git(work, "show", `${target}:changes/README.md`), "Permanent fragment guidance; not a fragment.", "the fold kept the README and never put it in notes or CHANGELOG.md");
+  assert.ok(!git(work, "show", `${tree}:CHANGELOG.md`).includes("Permanent fragment guidance"), "README bytes never enter CHANGELOG.md");
   const merge = git(work, "commit-tree", tree, "-p", later, "-p", head, "-m", "merge backport");
   assert.equal(fragments.verifyLandedBackport({ repoRoot: work, target, n: N, main: merge }), true);
   assert.equal(state.posts.length, 1);

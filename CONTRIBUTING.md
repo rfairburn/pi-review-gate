@@ -90,7 +90,11 @@ description — truthful tests only, never fabricated or placeholder results:
   or in use by another open PR. Once a backport removes a shipped fragment,
   its path can be reused. Ordinary PRs never edit or delete pending fragments
   or edit `CHANGELOG.md` directly.
-  The fragment must be nonempty, valid UTF-8, and
+  The tracked `changes/README.md` is permanent documentation of these rules,
+  not a fragment: its bytes never enter release notes, the release fold and
+  backport keep it, and adding, editing, or deleting it never satisfies the
+  required-fragment rule.
+  Each new fragment must be nonempty, valid UTF-8, and
   plain Markdown that stays inside a build section, so it must not open or
   close a top-level changelog section. Pull request CI first proves the exact
   GitHub synthetic pull request merge and the exact event head, then validates

@@ -39,7 +39,9 @@ paste fabricated or placeholder results.
   docs-only, or maintenance. It is nonempty, valid UTF-8, plain Markdown that
   does not open or close a top-level changelog section. This PR does not edit
   `CHANGELOG.md` or any existing fragment. Every PR adds a fragment; no build
-  number is predicted, and the release fold assigns it to a build.
+  number is predicted, and the release fold assigns it to a build. The
+  permanent `changes/README.md` is documentation, not a fragment: adding or
+  editing it never satisfies this.
 - The only exception is the release workflow's generated changelog backport
   for `bN`. It adds no fragment and must match the verified release exactly.
 

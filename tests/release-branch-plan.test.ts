@@ -119,6 +119,31 @@ test("eligibility validates the pending fragment tree read-only; an invalid tree
   git("checkout", "-q", "main");
 });
 
+test("a changes/ tree holding only the permanent README is no pending fragments for eligibility and planning", async (t) => {
+  const { root, git } = repo(t);
+  const blob = (text: string) => execFileSync("git", ["-C", root, "hash-object", "-w", "--stdin"], { input: text, encoding: "utf8" }).trim();
+  const commitTree = (entries: string) => {
+    const changes = execFileSync("git", ["-C", root, "mktree"], { input: entries, encoding: "utf8" }).trim();
+    const rootEntries = `${git("ls-tree", "HEAD").split("\n").filter((line) => !line.endsWith("\tchanges")).join("\n")}\n040000 tree ${changes}\tchanges\n`;
+    const tree = execFileSync("git", ["-C", root, "mktree"], { input: rootEntries, encoding: "utf8" }).trim();
+    const commit = git("commit-tree", tree, "-p", "HEAD", "-m", "fixture");
+    git("checkout", "-q", "--detach", commit);
+    return commit;
+  };
+  const readme = blob("# Changelog fragments\n\nPermanent guidance; not a fragment.\n");
+  const note = blob("- A pending note.\n");
+  const readmeOnly = commitTree(`100644 blob ${readme}\tREADME.md\n`);
+  const env = { ...trustedEnv(readmeOnly) };
+  assert.deepEqual(releaseEligibility({ repoRoot: root, env }), { pending: false }, "README-only means no pending fragments");
+  const fetchImpl: Fetch = async () => assert.fail("a README-only tree must make no remote requests");
+  assert.deepEqual(await planRelease({ repoRoot: root, env, fetchImpl }), { outcome: "no-change" });
+  // A real fragment next to the README is still exactly one pending fragment.
+  git("checkout", "-q", "main");
+  const withFragment = commitTree(`100644 blob ${readme}\tREADME.md\n100644 blob ${note}\tissue-1-note.md\n`);
+  assert.deepEqual(releaseEligibility({ repoRoot: root, env: { ...trustedEnv(withFragment) } }), { pending: true },
+    "README + fragment still reads as pending");
+});
+
 const BOT = { login: "github-actions[bot]", id: 41898282, type: "Bot" };
 // The detailed record GitHub serves for the canonical merged backport/b<N> bot
 // pull request; tests override single fields to model lookalikes.

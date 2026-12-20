@@ -11,6 +11,14 @@
 //     check compares the tested merge tree with its verified base (the merge's
 //     first parent, proven on the fetched base branch); it does not predict a
 //     build number and never requires a rebase.
+//   - The one permanent exception is `changes/README.md`: the direct `changes/`
+//     entry named exactly `README.md` with regular mode 100644 is repository
+//     documentation, never a fragment. It is never validated as fragment bytes,
+//     never counted as pending, never added to a pull request's fragment
+//     evidence, never satisfies or exempts the required-fragment rule, and its
+//     bytes never enter notes or CHANGELOG.md. Adding, editing, or deleting it
+//     never makes a pull request a backport candidate. Any other spelling,
+//     mode, or type under that path keeps failing the existing entry rules.
 //
 // Release fold (foldRelease / verifyReleaseFold)
 //   - From an exact main commit `base`, the fold inserts one new
@@ -25,7 +33,12 @@
 //     separated by one blank line and the section ends with one blank line
 //     before the prior heading). Exactly the consumed fragment files are
 //     removed; every other tree entry, including modes and subtree identities,
-//     is byte-identical. The prior CHANGELOG.md bytes are preserved verbatim:
+//     is byte-identical. A `changes/` tree holding only the permanent README
+//     means no pending fragments (the fold yields null, exactly like a base
+//     with no `changes/` directory); when fragments are folded and the README
+//     is present, `changes/` survives as a subtree containing only the
+//     byte-identical README, and the entry is removed only when nothing
+//     remains. The prior CHANGELOG.md bytes are preserved verbatim:
 //     historical sections are never re-validated against fragment rules.
 //   - The fold commit is created with Git plumbing only (object writes): the
 //     caller's index, worktree, HEAD, and refs are never touched. Its author,
@@ -46,7 +59,8 @@
 //     request: the exact section bytes inserted into main's CHANGELOG.md and
 //     the original fragment blobs (same mode and content) removed. Fragments
 //     added to main after R's base (a late pull request C) are untouched and go
-//     to a later build.
+//     to a later build, and the permanent README is preserved unchanged along
+//     with them.
 //   - These are pure local whole-tree validators. They grant no review
 //     exception: a backport pull request goes through the normal pull request
 //     checks and review. The shared published-fold verifier checks the
@@ -67,6 +81,14 @@ const RAW_TREE_MODE = "40000";
 // Lowercase ASCII names only: no case-folding or Unicode-normalization
 // ambiguity across filesystems, and Git path order is plain byte order.
 const FRAGMENT_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,95}\.md$/;
+// Permanent documentation directly under `changes/` (issue #1190): Git does
+// not track empty directories, so this README keeps `changes/` present in a
+// fresh checkout after the last pending fragment is folded and backported.
+// Only the direct entry named exactly this, as a regular 100644 blob, is the
+// permanent file; it is never a fragment. Anything else under `changes/` —
+// another spelling, mode, or type — keeps the existing fragment rules.
+const PERMANENT_README_NAME = "README.md";
+const PERMANENT_README_PATH = `${FRAGMENT_DIR}/${PERMANENT_README_NAME}`;
 const MAX_FRAGMENT_BYTES = 16 * 1024;
 const MAX_FRAGMENTS = 500;
 const MAX_REPORTED_PROBLEMS = 20;
@@ -446,6 +468,32 @@ function isValidFragmentName(name) {
   return typeof name === "string" && FRAGMENT_NAME_RE.test(name);
 }
 
+// True for exactly the permanent documentation entry: the direct `changes/`
+// child named `README.md` with regular mode 100644. This is the single
+// shared distinction every path (pending detection, fold, backport, pull
+// request validation) uses to keep the README out of fragment handling.
+function isPermanentReadme(entry) {
+  return entry !== undefined && entry !== null
+    && entry.name === PERMANENT_README_NAME && entry.mode === FRAGMENT_MODE;
+}
+
+// ---------------------------------------------------------------------------
+// Maintainer decision point (issue #1190), isolated for easy removal:
+// lowercase `readme.md` and any other case variant of the permanent README
+// name match FRAGMENT_NAME_RE, so without this rule they would be accepted
+// as ordinary fragments whose blobs collide with `README.md` on
+// case-insensitive filesystems. Such variants are rejected as ambiguous,
+// mirroring inspectRoot's existing case-variant rule for CHANGELOG.md and
+// `changes/`. To revert this decision, delete this function and its call
+// site in fragmentEntryProblems; every other rule is unaffected.
+// ---------------------------------------------------------------------------
+function permanentReadmeCaseVariantProblem(entry, label) {
+  if (entry.name !== PERMANENT_README_NAME && entry.name.toLowerCase() === PERMANENT_README_NAME.toLowerCase()) {
+    return `${label}: ambiguous case-variant of the permanent ${PERMANENT_README_PATH}; use an exact spelling of the name or a fragment name`;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // Root tree inspection
 // ---------------------------------------------------------------------------
@@ -480,6 +528,9 @@ function fragmentEntryProblems(entry) {
   const label = `${FRAGMENT_DIR}/${bounded(entry.name, 100)}`;
   if (entry.mode === RAW_TREE_MODE) return [`${label}: nested directories under ${FRAGMENT_DIR}/ are not fragments`];
   if (entry.mode !== FRAGMENT_MODE) return [`${label}: fragments must be regular 100644 files (mode ${entry.mode})`];
+  // Maintainer decision point (#1190): see permanentReadmeCaseVariantProblem.
+  const caseVariant = permanentReadmeCaseVariantProblem(entry, label);
+  if (caseVariant !== null) return [caseVariant];
   if (!isValidFragmentName(entry.name)) {
     return [`${label}: fragment names must match ${FRAGMENT_NAME_RE.source} (lowercase, directly under ${FRAGMENT_DIR}/, .md)`];
   }
@@ -577,20 +628,28 @@ function assertBuildNumber(n) {
 }
 
 // Validate the root and every pending fragment of `base` exactly as a fold
-// does, without writing any object. Returns null only when the root is valid
-// and has no changes/ entry at all; an empty, malformed, or ambiguous fragment
-// tree fails closed instead of reading as "nothing pending".
+// does, without writing any object. Returns null when the root is valid and
+// has no changes/ entry at all, or when its changes/ tree holds only the
+// permanent README (no pending fragments); an empty, malformed, or ambiguous
+// fragment tree fails closed instead of reading as "nothing pending".
 function collectFragments(ctx, base) {
   const commit = readCommit(ctx, "base", base);
   const inspected = inspectRoot(ctx, commit.tree);
   if (inspected.problems.length > 0) failWithProblems(`base ${base} cannot be folded`, inspected.problems);
   if (!inspected.changesEntry) return null;
-  const { entries } = listFragmentEntries(ctx, inspected.changesEntry);
+  const { tree: changesTree, entries } = listFragmentEntries(ctx, inspected.changesEntry);
   if (entries.length === 0) throw new ReleaseError(`${FRAGMENT_DIR}/ is an empty tree; refusing an ambiguous fold`);
-  if (entries.length > MAX_FRAGMENTS) throw new ReleaseError(`${FRAGMENT_DIR}/ has ${entries.length} entries, more than ${MAX_FRAGMENTS}`);
+  // The permanent README is documentation, not a pending fragment: a tree
+  // holding only it reads exactly like a base with no changes/ entry. The
+  // fragment limit counts actual fragments, never the README.
+  const fragmentEntries = entries.filter((entry) => !isPermanentReadme(entry));
+  if (fragmentEntries.length === 0) return null;
+  if (fragmentEntries.length > MAX_FRAGMENTS) {
+    throw new ReleaseError(`${FRAGMENT_DIR}/ has ${fragmentEntries.length} fragments, more than ${MAX_FRAGMENTS}`);
+  }
   const problems = [];
   const fragments = [];
-  for (const entry of entries) {
+  for (const entry of fragmentEntries) {
     const entryProblems = fragmentEntryProblems(entry);
     if (entryProblems.length > 0) {
       problems.push(...entryProblems);
@@ -602,7 +661,7 @@ function collectFragments(ctx, base) {
   }
   if (problems.length > 0) failWithProblems(`base ${base} has fragments that cannot be folded`, problems);
   fragments.sort((a, b) => Buffer.compare(Buffer.from(a.name, "latin1"), Buffer.from(b.name, "latin1")));
-  return { commit, inspected, fragments };
+  return { commit, inspected, changesTree, entries, fragments };
 }
 
 function computeFold(ctx, base, n) {
@@ -623,10 +682,20 @@ function computeFold(ctx, base, n) {
   const changelogBytes = readBlob(ctx, inspected.changelogEntry.oid);
   const folded = insertSection({ bytes: changelogBytes, insertion, n, notesContent });
   const changelogOid = writeBlob(ctx, folded);
-  const edits = new Map([
-    [inspected.changelogEntry, { oid: changelogOid }],
-    [inspected.changesEntry, { remove: true }],
-  ]);
+  // Remove exactly the consumed fragments. When the permanent README remains,
+  // changes/ survives as a subtree whose only entry is the README, kept
+  // byte-identical (writeTree preserves the raw mode, name, and oid bytes of
+  // untouched entries); the changes entry is removed only when nothing
+  // remains at all.
+  const edits = new Map([[inspected.changelogEntry, { oid: changelogOid }]]);
+  if (collected.entries.some((entry) => isPermanentReadme(entry))) {
+    const subEdits = new Map(
+      collected.entries.filter((entry) => !isPermanentReadme(entry)).map((entry) => [entry, { remove: true }]),
+    );
+    edits.set(inspected.changesEntry, { oid: writeTree(ctx, collected.changesTree, subEdits) });
+  } else {
+    edits.set(inspected.changesEntry, { remove: true });
+  }
   const tree = writeTree(ctx, inspected.root, edits);
   return {
     base,
@@ -643,8 +712,9 @@ function computeFold(ctx, base, n) {
 /**
  * Read-only release eligibility for the exact main commit `base`: the number of
  * pending fragments, after the same root, entry, and byte validation as the
- * fold. Returns 0 only when `base` has no changes/ directory; any invalid
- * pending tree throws. Never writes objects, refs, the index, or the worktree.
+ * fold. Returns 0 when `base` has no changes/ directory, or when its changes/
+ * tree holds only the permanent README; any invalid pending tree throws.
+ * Never writes objects, refs, the index, or the worktree.
  */
 function pendingFragmentCount({ repoRoot, base }) {
   const collected = collectFragments(context(repoRoot), base);
@@ -854,7 +924,10 @@ function validateBackportTree({ repoRoot, target, n, base, tree }) {
  * Compare the tested tree with the verified base. Returns
  * { kind: "ordinary" | "backport-candidate", problems, added }.
  * A change that edits CHANGELOG.md or removes/changes an existing fragment is
- * a backport candidate and is never accepted by ordinary validation.
+ * a backport candidate and is never accepted by ordinary validation. The
+ * permanent changes/README.md is never a fragment here: it is not validated
+ * as fragment bytes, never counted in `added`, and adding, editing, or
+ * deleting it never makes the pull request a backport candidate.
  */
 function validatePullRequestTrees({ repoRoot, base, tested }) {
   const ctx = context(repoRoot);
@@ -874,11 +947,20 @@ function validatePullRequestTrees({ repoRoot, base, tested }) {
   const testedByName = new Map(testedEntries.map((entry) => [entry.name, entry]));
   const baseByName = new Map(baseEntries.map((entry) => [entry.name, entry]));
   for (const entry of baseEntries) {
+    // The permanent README is documentation, not a fragment: adding, editing,
+    // or deleting it never signals a backport.
+    if (isPermanentReadme(entry)) continue;
     const next = testedByName.get(entry.name);
     if (!next || next.mode !== entry.mode || next.oid !== entry.oid) backportCandidate = true;
   }
   const added = [];
+  let fragmentCount = 0;
   for (const entry of testedEntries) {
+    // Skip the permanent README before any fragment rule: it is never
+    // validated as fragment bytes and never counts toward the fragment
+    // requirement or the fragment limit.
+    if (isPermanentReadme(entry)) continue;
+    fragmentCount += 1;
     const entryProblems = fragmentEntryProblems(entry);
     problems.push(...entryProblems);
     if (baseByName.has(entry.name)) continue;
@@ -889,7 +971,7 @@ function validatePullRequestTrees({ repoRoot, base, tested }) {
     }
     added.push(path);
   }
-  if (testedEntries.length > MAX_FRAGMENTS) problems.push(`${FRAGMENT_DIR}/ has more than ${MAX_FRAGMENTS} entries`);
+  if (fragmentCount > MAX_FRAGMENTS) problems.push(`${FRAGMENT_DIR}/ has more than ${MAX_FRAGMENTS} fragments`);
   if (backportCandidate) {
     return { kind: "backport-candidate", problems, added };
   }

@@ -296,6 +296,39 @@ test("an ordinary pull request without a fragment, or with an unsafe fragment, f
   });
 });
 
+test("the permanent changes/README.md never satisfies or breaks the fragment requirement", () => {
+  withRepo((root) => {
+    const base = seed(root);
+    // A README-only PR is an ordinary docs change with no fragment: it fails
+    // with the missing-fragment problem, never as a backport candidate.
+    const readmeHead = commitFiles(root, { "changes/README.md": "# Fragments\n\nGuidance.\n" }, "README only");
+    checkoutMerge(root, base, readmeHead);
+    const only = runCli(root, { event: prEvent(base, readmeHead) });
+    assert.equal(only.status, 1);
+    assert.match(only.stderr, /add a changelog fragment/);
+    assert.doesNotMatch(only.stderr, /backport/);
+    // README plus a valid issue-named fragment passes with only the fragment
+    // counted; the README is not listed as a new fragment.
+    git(root, "reset", "-q", "--hard", base);
+    const bothHead = commitFiles(root, { "changes/README.md": "# Fragments\n\nGuidance.\n", "changes/898-readme-docs.md": C }, "README + fragment");
+    checkoutMerge(root, base, bothHead);
+    const both = runCli(root, { event: prEvent(base, bothHead) });
+    assert.equal(both.status, 0, both.stderr);
+    assert.match(both.stdout, /1 new changelog fragment\(s\) validated against the verified base \(changes\/898-readme-docs\.md\)/);
+    // With the README already on the base, editing only it stays an ordinary
+    // fragmentless change — not a backport candidate.
+    git(root, "reset", "-q", "--hard", base);
+    const readmeBase = commitFiles(root, { "changes/README.md": "# Fragments\n\nGuidance.\n" }, "README lands");
+    git(root, "reset", "-q", "--hard", readmeBase);
+    const editHead = commitFiles(root, { "changes/README.md": "# Fragments\n\nGuidance, edited.\n" }, "README edited");
+    checkoutMerge(root, readmeBase, editHead);
+    const edited = runCli(root, { event: prEvent(readmeBase, editHead) });
+    assert.equal(edited.status, 1);
+    assert.match(edited.stderr, /add a changelog fragment/);
+    assert.doesNotMatch(edited.stderr, /backport/);
+  });
+});
+
 test("editing an existing fragment or CHANGELOG.md is never accepted as an ordinary change", async () => {
   await withRepoAsync(async (root) => {
     const base = seed(root);

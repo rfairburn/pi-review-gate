@@ -3937,7 +3937,7 @@
     },
     "tests/windows-file-id-precision.test.ts": {
       "triage": "a",
-      "reason": "#1207: every filesystem case replaces, swaps, or aliases real files on the native filesystem while the rounded-file-ids helper substitutes distinct exact ids that all round to one JavaScript number, so no case depends on the ids NTFS assigns. The checkpoint and snapshot cases also swap parent directories between files written together, where a tied change time leaves the file id as the only evidence.",
+      "reason": "#1207: the rounded-file-ids helper substitutes distinct exact ids that all round to one JavaScript number, so no case depends on the ids NTFS assigns. The ApplyPatch, checkpoint, and snapshot cases replace real files or swap real directories on the native filesystem; the checkpoint and snapshot comparison cases also have the helper give every file one change time, which leaves the file id as the only evidence. The profiles case uses two independent config files whose ids round together. The last two cases check the stored id form and touch no files.",
       "nativeCases": [
         "ApplyPatch refuses to overwrite a replacement whose id rounds to the original's",
         "raw checkpoint capture refuses a parent directory swapped for one with a rounded id",

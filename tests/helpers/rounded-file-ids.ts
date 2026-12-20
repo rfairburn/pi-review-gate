@@ -15,7 +15,7 @@ import type { BigIntStats, Stats } from "node:fs";
  * therefore sees every file as the same file.
  */
 export const ROUNDED_FILE_ID_BASE = 2n ** 60n;
-/** Near 2^60 doubles are 256 apart below and above, so offsets under 128 round down. */
+/** Doubles are 256 apart just above 2^60, so offsets under 128 round down. */
 const MAX_ROUNDED_IDS = 127;
 const TIED_CHANGE_TIME_MS = 1_700_000_000_000;
 

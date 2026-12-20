@@ -391,7 +391,14 @@ export class NativeReviewObservations {
    * shared run, which alone decides what it makes eligible.
    */
   hasMutationAttempt(cut: Cut, window: ReviewWindow): boolean {
-    return cut.mutationAttempt === true && this.retainsPayload(cut, window);
+    if (!this.retainsPayload(cut, window)) return false;
+    if (cut.mutationAttempt) return true;
+    // A fresh prompt has a new tool map, but a deferred, cancelled or
+    // reviewer-less Stop can leave the same exchange's sealed calls pending.
+    // Count only admitted calls still held for this initial assessment, never
+    // an earlier exchange or an observation that was revoked or discarded.
+    return window.reviewHistory.length === 0 && this.intakeFor(window, cut.interval!.exchange)?.staged
+      .some(event => event.phase === "tool_call" && isReviewableToolObservation(event)) === true;
   }
 
   /** The matched Stop's fragments are still staged, or an invocation already retained them. */

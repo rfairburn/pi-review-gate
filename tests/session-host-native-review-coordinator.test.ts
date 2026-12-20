@@ -1444,12 +1444,40 @@ for (const backend of ["claude", "codex"] as const) {
     }
   });
 
+  for (const method of ["Tools only", "snapshot"] as const) for (const interruption of ["cancelled", "deferred"] as const) {
+    test(`#1210 ${backend}: a ${interruption} ${method} attempt survives a new chat-only prompt`, async () => {
+      const harness = await createHarness({ backend, git: false });
+      const id = "pending-attempt";
+      const send = (request: NativeReviewRequest, turn: string, signal = newAbortSignal().signal) =>
+        harness.coordinator.onReviewRequest(observationCut(backend, request, turn), signal, true);
+      try {
+        if (method === "Tools only") harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+        await send(ups(id), "root");
+        // No activity callback, result or workspace delta can rescue a lost call.
+        harness.coordinator.noteToolObservation(hostedWrite(backend, id, "pending", true));
+        if (interruption === "deferred") harness.background = { state: "running", count: 1 };
+        const cancel = newAbortSignal();
+        const stopping = send(stop(id), "root", cancel.signal);
+        if (interruption === "cancelled") cancel.abort();
+        assert.equal((await stopping).action, "allow");
+        assert.equal(await harness.calls(), 0);
+        harness.background = { state: "idle" };
+        await send(ups(id, "chat only"), "next");
+        const { evidence } = await observationBundle(await send(stop(id), "next"));
+        assert.deepEqual(evidence.events.map(event => [event.phase, event.exchangeSequence]), [["tool_call", 1]]);
+        assert.equal(await harness.calls(), 1);
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
+
   for (const method of ["Tools only", "prompt fallback", "snapshot"] as const) for (const lostResult of [false, true]) {
     test(`#1210 ${backend}: a missing reviewer leaves an eligible ${method} turn pending (${lostResult ? "lost result" : "complete pair"})`, async () => {
       const harness = await createHarness({ backend, git: false });
       const id = "missing-reviewer";
-      const send = (request: NativeReviewRequest) =>
-        harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal, true);
+      const send = (request: NativeReviewRequest, turn = "root") =>
+        harness.coordinator.onReviewRequest(observationCut(backend, request, turn), newAbortSignal().signal, true);
       const agents = harness.config.externalAgents;
       let undo: (() => Promise<void>) | undefined;
       try {
@@ -1464,8 +1492,10 @@ for (const backend of ["claude", "codex"] as const) {
         await undo?.();
         undo = undefined;
         harness.coordinator.noteToolObservation(hostedWrite(backend, id, "write", lostResult));
-        harness.coordinator.noteToolActivity(id, { toolName: "Write" });
-        await writeFile(join(harness.workspace, "index.ts"), "b\n");
+        if (!lostResult) {
+          harness.coordinator.noteToolActivity(id, { toolName: "Write" });
+          await writeFile(join(harness.workspace, "index.ts"), "b\n");
+        }
         const records = await harness.records();
         for (const attempt of [1, 2]) {
           const deferred = await send(stop(id));
@@ -1476,7 +1506,8 @@ for (const backend of ["claude", "codex"] as const) {
         }
         // No new call: only the pending one can earn this review.
         reviewer(true);
-        const { evidence } = await observationBundle(await send(stop(id)));
+        if (lostResult) await send(ups(id, "chat only"), "next");
+        const { evidence } = await observationBundle(await send(stop(id), lostResult ? "next" : "root"));
         assert.equal(await harness.calls(), 1);
         assert.deepEqual(evidence.events.map(({ phase, exchangeSequence }) => [phase, exchangeSequence]),
           lostResult ? [["tool_call", 1]] : [["tool_call", 1], ["tool_result", 1]], "the original exchange was never committed");

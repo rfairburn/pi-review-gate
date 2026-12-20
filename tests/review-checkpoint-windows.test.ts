@@ -148,7 +148,8 @@ async function injected(plan: Plan, run: (events: string[]) => Promise<void>): P
               const previous = stat[plan.statFault];
               // NTFS inode numbers can exceed MAX_SAFE_INTEGER: +1 may round
               // back to the same Number. Prove the injected drift is distinct.
-              stat[plan.statFault] += Math.max(1, Math.abs(previous) * Number.EPSILON * 2);
+              // Whole numbers only: the bigint form cannot carry a fraction.
+              stat[plan.statFault] += Math.max(1, Math.ceil(Math.abs(previous) * Number.EPSILON * 2));
               assert.notEqual(stat[plan.statFault], previous, "stat fault must change the observed value");
             }
           });

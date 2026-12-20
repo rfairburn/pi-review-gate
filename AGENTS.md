@@ -33,6 +33,8 @@ live in the public docs.
   remaining scope stated. Branches are `issue-N/short-slug`; focused commits;
   GitHub PR merges are squash-only. Full policy:
   [CONTRIBUTING.md](CONTRIBUTING.md).
+- Follow [Harness parity](CONTRIBUTING.md#harness-parity): apply the same rules
+  to shared operations across harnesses. Use shared handlers wherever possible.
 - Verification compliance is mandatory, not background reading: follow
   [CONTRIBUTING.md — Verification before opening a PR](CONTRIBUTING.md#verification-before-opening-a-pr).
   Run and cite the checks that actually cover the change

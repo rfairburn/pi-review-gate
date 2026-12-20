@@ -66,6 +66,20 @@ The project has a sole maintainer. An agent may watch merges the maintainer
 authorized and hand findings back to the maintainer. It does not pause, re-run,
 or revert anything automatically.
 
+## Harness parity
+
+Any operation supported by multiple harnesses must follow the same behavioral
+rules and policies across those harnesses. Harness-specific features do not
+need to be replicated elsewhere. **The same facts and settings must lead to
+the same policy decision.**
+For example, whether a review runs, falls back, or continues unreviewed must
+not depend on which harness reported the work.
+
+Use one shared handler wherever possible. Adapters translate provider events
+into common facts and deliver the result. If a provider cannot supply a fact
+or perform an action, represent that limitation explicitly rather than inventing
+evidence or silently giving that harness a different rule.
+
 ## Verification before opening a PR
 
 Run the checks that actually cover your change and cite them in the PR

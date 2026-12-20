@@ -614,7 +614,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         && !pausedForReviewerQuestion
         && !deps.state.reviewsPaused
         && primaryEnabled
-        && (prospectiveWindow.reviewConfig?.enabled ?? deps.config.enabled)
+        && (prospectiveWindow.reviewConfig?.enabled || deps.config.enabled)
       ) ? settlement : undefined;
       // Reviews settle model work, not the live browser. Page scripts and
       // authenticated broker traffic may continue throughout a review.
@@ -770,19 +770,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       // the existing settle semantics.
       const reviewBefore = window.baseline;
       const reviewConfig = window.reviewConfig ?? freezeReviewWindowConfig(deps.state, deps.config, deps.scopedModels());
-      if (!reviewConfig.enabled) {
-        if (deps.config.enabled) {
-          // The gate is enabled but no configured reviewer is currently
-          // resolvable. Fail closed without clearing the preserved window: the
-          // evidence stays open until a reviewer can run.
-          await sendNoticeWhileSessionActive(
-            noticeTarget,
-            "review gate: automatic review deferred because no configured reviewer is currently available; the preserved review window stays open until a reviewer can run; use /review-settings",
-            () => deps.isSessionActive(),
-          );
-          await deps.persist();
-          return;
-        }
+      if (!reviewConfig.enabled && !deps.config.enabled) {
         closeReviewWindow(deps.state, true);
         return;
       }
@@ -936,10 +924,6 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           // #803: the window's queued originating failure settles through the
           // shared typed path inside this owned review lifecycle.
           queuedCheckpointFailure: reviewCheckpointFailureFor(window),
-          // #803: only after this hook's own writer readiness gate above. The
-          // shared core consults it solely for this run's typed first-assessment
-          // fallback; session-latched, pass and correction loops keep their gates.
-          allowInitialContextOnlyFallback: true,
         }).finally(carryUncompletedUsage);
       } catch (error) {
         if (!isCurrentSession()) {
@@ -990,6 +974,15 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           // Newer work owns this window now. Nothing is closed, cleared, or
           // consumed; queued input is released only while this turn still owns
           // review activity.
+          await releaseInputIfOwned();
+          return;
+        }
+        if (output.noReviewReason === "reviewer_unavailable") {
+          await sendNoticeWhileSessionActive(
+            noticeTarget,
+            "review gate: automatic review deferred because no configured reviewer is currently available; the preserved review window stays open until a reviewer can run; use /review-settings",
+            () => deps.isSessionActive(),
+          );
           await releaseInputIfOwned();
           return;
         }

@@ -427,12 +427,19 @@ export class ParentCheckpointLedger {
         // feedback, even when the bounded tool ledger cannot append events.
         // Preserve baseline/offset/causal metadata; fabricate no observations.
         const active = window.activeExchange;
+        if (active && !window.reviewHistory.length) active.landedWork = true;
         if (active && (active.reviewResponseMode === "observation" || active.reviewResponseMode === "deferred")) {
           delete active.reviewResponseMode;
         }
       }
       return;
     }
+    const state = env.state();
+    const window = state.reviewWindow;
+    if (!window || window.id !== reviewWindowId) return;
+    const retainLanding = (): void => {
+      if (window.activeExchange && !window.reviewHistory.length) window.activeExchange.landedWork = true;
+    };
     // #175: with the landed-change review policy on (and automatic primary
     // review on), an UNREVIEWED same-workspace landing keeps its diff in the
     // primary review window's ordinary evidence for the model's normal idle
@@ -449,6 +456,7 @@ export class ParentCheckpointLedger {
       const status = landedReview
         ?? { reviewed: false, uncertain: true, detail: "no review-status evidence supplied for this landing path" };
       if (!status.reviewed) {
+        retainLanding();
         if (status.uncertain) {
           env.addActivityContext(
             faultContext,
@@ -462,14 +470,11 @@ export class ParentCheckpointLedger {
     // A human-resolved conflict has no provable independently reviewed bytes.
     // Marker/resolution content may contain parent edits made while the worker
     // ran; retain that path for primary review even with landed review off.
-    if (conflictResolution) return;
-    const state = env.state();
-    const window = state.reviewWindow;
-    if (!window || window.id !== reviewWindowId) return;
+    if (conflictResolution) return retainLanding();
     if (taskBaseline.kind === "snapshot") {
       // Legacy snapshot windows retain the original pre-task parent-change
       // guard; no snapshot is used as a fallback for a checkpoint window.
-      if (!before || before instanceof Map) return;
+      if (!before || before instanceof Map) return retainLanding();
       const config = env.config();
       const priorWindow = window.baseline;
       const priorExchange = window.activeExchange?.baseline;
@@ -507,7 +512,7 @@ export class ParentCheckpointLedger {
     }
     // A missing/failed landing-boundary guard is not evidence of a clean
     // parent: retain the landing in both owners rather than advancing it.
-    if (!conflictResolution && !(before instanceof Map)) return;
+    if (!conflictResolution && !(before instanceof Map)) return retainLanding();
     const updates = new Map<ReviewCheckpointDescriptor, UnifiedReviewBaseline>();
     const deadline = startReviewCaptureDeadline(env.config().reviewCaptureTimeoutMs);
     const expired = () => {
@@ -524,7 +529,10 @@ export class ParentCheckpointLedger {
         // If another landing replaced this descriptor after task admission,
         // provenance cannot be established: retain every selected path as
         // review evidence instead of advancing it without an ownership guard.
-        if (!preExisting) continue;
+        if (!preExisting) {
+          retainLanding();
+          continue;
+        }
         const eligiblePaths: string[] = [];
         const changedPaths = [...preExisting];
         for (const path of landedPaths) {
@@ -533,6 +541,7 @@ export class ParentCheckpointLedger {
             eligiblePaths.push(path);
           }
         }
+        if (eligiblePaths.length < landedPaths.length) retainLanding();
         if (eligiblePaths.length === 0) continue;
         const checkpointId = `parent-landed-${randomUUID()}`;
         if (expired()) return;
@@ -791,6 +800,9 @@ export class ParentCheckpointLedger {
   ): void {
     this.addCheckpointWarningActivity(context, `Parent review-evidence advance failed: ${detail}. This advance left both prior checkpoint owners and the evidence/event offsets unchanged, did not checkpoint away the landed paths, and established no review success; the landing outcome is unchanged.`);
     if (this.env.state().reviewWindow === window && window.baseline === oldWindow && window.activeExchange?.baseline === oldExchange) {
+      // This path is reached only after a nonempty landing. Retain that
+      // independent fact rather than inferring work from the failure text.
+      if (window.activeExchange) window.activeExchange.landedWork = true;
       try { this.env.onReviewCheckpointAdvanceFailure?.(window, detail); }
       catch { /* best effort; the task activity above already records it */ }
     }

@@ -117,6 +117,8 @@ export interface ReviewWindow {
 }
 
 export interface ActiveReviewExchange {
+  /** A confirmed landing whose paths were not absorbed into the baseline. */
+  landedWork?: true;
   /** Tool activity without retaining discovery arguments or results. */
   discoveryActivity?: true;
   sequence: number;
@@ -132,6 +134,7 @@ export interface ActiveReviewExchange {
 }
 
 export interface ReviewExchangeContext {
+  landedWork?: true;
   discoveryActivity?: true;
   /** Tool-active workspace change awaiting the end of a review pause. */
   pausedToolDelta?: true;
@@ -519,6 +522,7 @@ export function prepareActiveExchangeCompletion(
     workspacePatch: input.workspacePatch,
     sideEffectPatch: input.sideEffectPatch,
     ...(active.discoveryActivity ? { discoveryActivity: true as const } : {}),
+    ...(active.landedWork ? { landedWork: true as const } : {}),
     evidenceEvents: evidenceEventsSince(window.evidence, active.evidenceEventStart),
     assistantSummaries: window.evidence.finalAssistantSummaries.slice(active.assistantSummaryStart),
     userRequests: window.requestHistory.slice(active.requestHistoryStart, requestEnd).map((request) => ({ ...request })),

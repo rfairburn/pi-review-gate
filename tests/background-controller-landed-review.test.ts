@@ -1361,7 +1361,7 @@ test("a raw parent review-evidence advance failure stays a warning: the landing,
       cwd: root, before: windowOwner, window, request: "review the parent contribution",
       config: { ...executionConfig(script, {}, { passingReviewer: true }), retainBundles: "never" },
       evidence: window.evidence, evidencePolicy: { scope: "primary", toolOnly: false, snapshotFailureFallback },
-      checkpointScope, queuedCheckpointFailure, requireNewToolActivity: true, allowInitialContextOnlyFallback: true,
+      checkpointScope, queuedCheckpointFailure, requireNewToolActivity: true,
       notify: (message) => { notices.push(message); },
     });
     const unreviewed = await settleParent(false);
@@ -1669,7 +1669,7 @@ test("one post-landing deadline discards both late and earlier composites withou
         config: { ...executionConfig(script, {}, { passingReviewer: true }), retainBundles: "never" },
         evidence: f.window.evidence, evidencePolicy: { scope: "primary", toolOnly: false, snapshotFailureFallback },
         checkpointScope: f.state.checkpointScope, queuedCheckpointFailure: f.handoffs[0]!.detail,
-        requireNewToolActivity: true, allowInitialContextOnlyFallback: true,
+        requireNewToolActivity: true,
       });
       assert.match(settled.evidenceCoverageNotice ?? "", /parent_checkpoint_advance: capture_timeout/);
       if (snapshotFailureFallback) assert.equal(settled.evidenceMethod, "tool-only-fallback");

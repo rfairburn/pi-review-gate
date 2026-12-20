@@ -57,10 +57,12 @@
  *     supplied as `qualifyingToolActivity`: a native row reports each tool call
  *     by name on the independent activity lane, and #754 counts EVERY reported
  *     call as actual activity — a name is never a read-only exemption and never
- *     a write finding. Activity alone is not a review: the shared run still
- *     needs a real workspace delta or a positive write finding for a snapshot,
- *     and a complete, matching positive observation pair for the Tools methods
- *     (`nativeToolEvidence.qualifyingObservation`). Within a passing review's
+ *     a write finding. Activity alone is not a review. This lane hands over
+ *     scoped facts and the shared run alone decides eligibility (#1210):
+ *     `nativeToolEvidence.mutationAttempt` is a recognized mutation call this
+ *     Stop observed, even if its result was lost, and
+ *     `nativeToolEvidence.qualifyingObservation` is a complete, matching
+ *     positive observation pair. Within a passing review's
  *     own response, structured lanes in both methods also supply
  *     `nativeToolEvidence.qualifyingPassObservation` (#316 under #754): only a
  *     recognized write this Stop observed, whose outcome is unknown, changed,
@@ -87,9 +89,10 @@
  *     its place in the conversation's chain so it can never overlap a later
  *     request's window.
  *   - Routes without capture support keep their existing unavailable Tools only
- *     disclosure and bounded #803 context-only fallback; the latter is never
- *     offered on a capture-capable lane. Both still need independently verified
- *     idle writers before a review. No path invents evidence or a verdict.
+ *     disclosure. They can still convey a mutation call they recognized for a
+ *     window's first assessment (#1210), never a pair. Every route needs
+ *     independently verified idle writers before a review. No path invents
+ *     evidence or a verdict.
  *
  * Two invariants this lane holds itself, because nothing above it would:
  *
@@ -308,19 +311,6 @@ export interface NativeReviewCoordinatorDependencies {
    * answer.
    */
   readonly observeOwnedCheckpointRelease?: (released: boolean) => void | Promise<void>;
-  /**
-   * Focused-test seam for the evidence basis the settlement hands to the shared
-   * run, and for what that settlement asked the shared core to allow with it:
-   * called immediately before `runReview` with whether this request's own
-   * background census was positively observed `idle` (so a writer this row owns
-   * had provably stopped) and whether the run is therefore asked to honor an
-   * initial context-only fallback. Production omits it; it observes only and
-   * changes no census, no run, and no answer.
-   */
-  readonly observeReviewEvidenceBasis?: (facts: {
-    readonly writerCensusIdle: boolean;
-    readonly allowInitialContextOnlyFallback: boolean;
-  }) => void;
   /**
    * Focused-test seam for the settlement's outcome mapping only: called with the
    * completed {@linkcode ReviewRunOutput} immediately before that outcome is
@@ -1290,13 +1280,14 @@ export function createNativeReviewCoordinator(
   }
 
   /**
-   * #803: the context-only snapshot-failure fallback for an unsupported route.
+   * #803: the snapshot-failure fallback for a route without a capture scope.
    *
    * With the fallback On, an eligible capture failure no longer ends the turn
-   * unreviewed: the window is armed on a Tools only basis so its request, its
-   * retained context, and the assistant's own final claims still reach the
-   * configured reviewer, with limited observation coverage disclosed and without
-   * exact-snapshot certification.
+   * unreviewed: the window is armed on a Tools only basis, so a turn with a
+   * recognized mutation call (#1210) still reaches the configured reviewer with
+   * its request, retained context, and the assistant's own final claims, with
+   * limited observation coverage disclosed and without exact-snapshot
+   * certification. A turn without one stays unreviewed and says so at `Stop`.
    *
    * What this deliberately does NOT do:
    *  - it never lets a later prompt capture over this turn: the basis IS the
@@ -1625,7 +1616,7 @@ export function createNativeReviewCoordinator(
     // settings (snapshot and patch limits, timeouts), every captured baseline,
     // evidence event, and completed history entry survive, and a review that
     // already started under the previous object keeps its own reviewers. The
-    // reconciled object is what the no-reviewer check and the run below use.
+    // reconciled object is what the run below uses.
     // This runs BEFORE the background gate on purpose: a `Stop` deferred by
     // running background work, or blocked because that state could not be
     // verified, still notifies the user, so it reports the settings it just picked
@@ -1675,6 +1666,15 @@ export function createNativeReviewCoordinator(
     const unowned = (): NativeReviewVerdict => ({ action: "allow", userMessage: NATIVE_TOOL_SCOPE_UNAVAILABLE_NOTICE });
     if (scopeLost()) return unowned();
     const matched = exactCaptureScope(captureScope) && conversation.observations.matchesStop(observationCut, window);
+    // #1210: a recognized mutation call is this lane's own proof that a tool ran,
+    // even if its result or its separate post-tool activity note never arrived.
+    // A route with no capture scope can still observe one under its own prompt
+    // and Stop identity; it conveys that for the window's first assessment only,
+    // and never for configured Tools only, which that route does not support.
+    const unscopedInitial = !structured && window.reviewHistory.length === 0
+      && !effectiveReviewEvidenceSettings(config).primaryToolOnly;
+    const mutationAttempt = (matched || unscopedInitial)
+      && conversation.observations.hasMutationAttempt(observationCut, window);
     if (conversation.provisionalFallbackTurn !== undefined
       && (!matched || observationCut.turnId !== conversation.provisionalFallbackTurn)) {
       // Only a proved different root turn settles this provisional window as
@@ -1685,13 +1685,13 @@ export function createNativeReviewCoordinator(
     /**
      * #803: whether THIS request's own writer census positively reported `idle`.
      * Only a census that ran and answered idle proves nothing this row started is
-     * still landing, and that proof is what a context-only fallback review is
-     * allowed to rest on: a census that never ran (no qualifying activity), that
-     * deferred, that could not be verified, that never answered, or that lost to
-     * a cancellation establishes nothing and therefore permits nothing.
+     * still landing, and that proof is what every observation fact below is
+     * allowed to rest on: a census that never ran (no reported activity and no
+     * recognized mutation call), that deferred, that could not be verified, that
+     * never answered, or that lost to a cancellation establishes nothing.
      */
     let writerCensusIdle = false;
-    if (qualifying) {
+    if (qualifying || mutationAttempt) {
       // Background gate: reviewing a workspace this row is still changing would
       // certify a state that is not finished. The census is INJECTED and need
       // not honor the broker's signal, so it is raced rather than awaited: a
@@ -1770,20 +1770,6 @@ export function createNativeReviewCoordinator(
     const qualifyingPassObservation = matched && writerCensusIdle
       && conversation.observations.hasQualifyingPassWrite(observationCut, window);
 
-    // K1: the no-reviewer notice belongs to a turn that was going to review. A
-    // non-qualifying turn runs no reviewer either way and settles into one of
-    // runReview's no-review outcomes, so it is never told a reviewer is
-    // missing. The configuration is still resolved because the run below needs
-    // it; every no-review outcome returns before a reviewer is resolved or
-    // launched, so an unresolvable selection cannot turn a quiet turn into a
-    // reviewer failure.
-    const configuredToolsOnly = structured && effectiveReviewEvidenceSettings(captureConfig ?? config).primaryToolOnly;
-    if (qualifying && (!configuredToolsOnly || qualifyingObservation) && !reviewConfig.enabled) {
-      // Enabled gate with no resolvable reviewer: keep the window, its
-      // baseline, and its evidence open so a later turn can still be reviewed.
-      return { action: "allow", userMessage: boundedUserMessage([NO_REVIEWER_NOTICE]) };
-    }
-
     // runReview forwards evidence-method warnings through `notify`; for a
     // native row the verdict's userMessage is the only user channel.
     const notices: string[] = [];
@@ -1835,17 +1821,6 @@ export function createNativeReviewCoordinator(
       // not reach back and change conversation state. Nothing else moves — no
       // verdict, no activity mark, no published baseline.
       let capturedCheckpoint = false;
-      // #803: the only thing this lane asks the shared core to allow beyond the
-      // ordinary run — review a typed actual fallback on this window's FIRST
-      // assessment from the row's claims and retained context even if there are
-      // no structured tool observations. It is asked for ONLY with this request's
-      // writer census positively observed `idle`, so it can never be the way a
-      // context-only review slips past background readiness, and only before
-      // this window has ever recorded a review, which is what "initial" means
-      // here. The shared core decides whether the run it is honoring is an
-      // actual typed fallback; this lane only ever withholds the ask.
-      const allowInitialContextOnlyFallback = !structured && writerCensusIdle && window.reviewHistory.length === 0;
-      deps.observeReviewEvidenceBasis?.({ writerCensusIdle, allowInitialContextOnlyFallback });
       releasePreparedObservations = conversation.observations.prepare(observationCut, window, includeObservations);
       // The shared correction bundle still renders task-origin events when
       // this exchange completes, even if cumulative events are hidden from
@@ -1857,13 +1832,19 @@ export function createNativeReviewCoordinator(
         toolObservationRevision: originContext?.filter((event) => event.candidatePaths.length > 0).length ?? 0,
       };
       const hasDisplayEvents = evidence.events.length > 0 || (originContext?.length ?? 0) > 0;
+      // Scoped facts only: the shared run decides what each one makes eligible.
+      const nativeToolEvidence = {
+        // Past the idle writer gate above, which an attempt always reaches.
+        mutationAttempt,
+        qualifyingObservation, qualifyingPassObservation,
+        // A complete no-op must not supply the pair for a different, unpaired write.
+        qualifyingPassPair: qualifyingObservation && observationCut.passPair === true,
+      };
       const reviewInput: ReviewRunInput = {
         evidencePolicy,
-        ...(structured ? { nativeToolEvidence: {
-          qualifyingObservation, qualifyingPassObservation,
-          // A complete no-op must not supply the pair for a different, unpaired write.
-          qualifyingPassPair: qualifyingObservation && observationCut.passPair === true,
-        } } : {}),
+        // An unscoped route's later responses keep their existing checks: handing
+        // them this record would demand a pair that route cannot prove.
+        ...(structured || mutationAttempt ? { nativeToolEvidence } : {}),
         cwd: deps.workspace,
         checkpointScope: conversation.scope,
         request: `${hasDisplayEvents ? NATIVE_BOUNDED_TOOL_EVIDENCE_NOTE : NATIVE_TOOL_EVIDENCE_NOTE}\n\n${buildRequestContext(state, window, { priorFeedback: "latest" })}`,
@@ -1905,15 +1886,9 @@ export function createNativeReviewCoordinator(
         // makes this window's assessment the typed fallback it is, fallback Off runs
         // no reviewer and captures no substitute — so a turn whose snapshot failed at
         // its prompt is still recognized as a snapshot-failure assessment at its
-        // `Stop`, and the ask below can only be honored for that real assessment.
+        // `Stop`.
         // Absent whenever this window's capture succeeded or was never attempted.
         ...(queuedCheckpointFailure === undefined ? {} : { queuedCheckpointFailure }),
-        // #803: the shared core consults this ONLY when this run's own typed
-        // evidence failure selected the Tools only fallback on this window's first
-        // assessment, and then admits that one assessment on the row's request, its
-        // retained context, and the provider's claims. It is never a substitute for
-        // evidence and never widens an ordinary snapshot run.
-        ...(allowInitialContextOnlyFallback ? { allowInitialContextOnlyFallback: true } : {}),
         // #736 U15: `runReview`'s review-START progress line is dropped here
         // (see `REVIEW_START_PROGRESS_PREFIXES`); everything else it notifies —
         // the evidence-method warnings — still travels with the verdict, which
@@ -2051,6 +2026,13 @@ export function createNativeReviewCoordinator(
           ...notices,
         ]);
         return warned === undefined ? { action: "allow" } : { action: "allow", userMessage: warned };
+      }
+      // The shared run found this turn eligible but no configured reviewer can
+      // run. It left the exchange uncommitted, so nothing is recorded, retired,
+      // latched, or spent here: the window, its evidence, and this turn's
+      // activity stay pending for a later `Stop` that has a reviewer.
+      if (output.noReviewReason === "reviewer_unavailable") {
+        return { action: "allow", userMessage: boundedUserMessage([NO_REVIEWER_NOTICE, ...notices]) };
       }
       /**
        * Render, make deliverable, and only then record one transmission. The
@@ -2201,8 +2183,11 @@ export function createNativeReviewCoordinator(
           ...(pass !== undefined && unattributedChanges ? [unattributedChangesNotice(pass.sequence)] : []),
           // #754: a Tools-only turn of reads or unclassified tools alone stays
           // quiet; only a positive finding it could not review, or loss of
-          // unknown identity, is disclosed as an unreviewed turn.
-          ...(structured && writerCensusIdle && output.evidenceMethod !== "snapshot" && !qualifyingObservation
+          // unknown identity, is disclosed as an unreviewed turn. A route with
+          // no capture scope can never tell which it was (#1210), so its
+          // snapshot-failure turn says so too.
+          ...(writerCensusIdle && !qualifyingObservation
+            && (structured ? output.evidenceMethod !== "snapshot" : output.evidenceMethod === "tool-only-fallback")
             && (!matched || conversation.observations.hasUnreviewedRisk(observationCut, window))
             ? [matched ? NATIVE_TOOL_OBSERVATIONS_UNAVAILABLE_NOTICE : NATIVE_TOOL_SCOPE_UNAVAILABLE_NOTICE] : []),
           ...notices,

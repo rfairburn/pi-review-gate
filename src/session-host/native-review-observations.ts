@@ -118,6 +118,8 @@ interface SeenTool {
   disqualified?: true;
   /** #754: an admitted edge carried a positive write finding (`isReviewableToolObservation`). */
   reviewable?: true;
+  /** #1210: the admitted call edge itself was a recognized mutation, whatever its result. */
+  mutationCall?: true;
   /** #316: an admitted write edge named an observed outside-root candidate. */
   outside?: true;
   /** #316: this tool's own complete admitted pair proved no effect (see {@linkcode provesNoEffect}). */
@@ -138,7 +140,7 @@ interface Interval {
   exactGap: boolean;
   scopedGap: boolean;
   lateGap: boolean;
-  retainedPair?: true;
+  retainedPayload?: true;
   sealedBoundary?: {
     readonly intakeId: symbol;
     readonly start: number;
@@ -166,6 +168,13 @@ interface Cut {
   readonly exactGap: boolean;
   readonly scopedGap: boolean;
   readonly reviewablePair: boolean;
+  /**
+   * #1210, frozen at receipt for a matched Stop: this exchange admitted the call
+   * edge of a recognized mutation. Its result may be lost, failed, or partial:
+   * this says a mutation was attempted, never that it succeeded. Reads, bare or
+   * unclassified commands, result-only edges, and gaps never set it.
+   */
+  readonly mutationAttempt?: true;
   /**
    * #754, frozen at receipt for a matched Stop: an admitted positive write
    * finding (complete or not), or loss whose identity is unknown (an exact,
@@ -263,6 +272,7 @@ export class NativeReviewObservations {
       exactGap: matches && interval.exactGap,
       scopedGap: matches && (interval.scopedGap || interval.lateGap),
       reviewablePair: current.some(paired),
+      ...(current.some((tool) => tool.mutationCall) ? { mutationAttempt: true as const } : {}),
       ...(matches && (interval.exactGap || interval.scopedGap || interval.lateGap || interval.overflow || current.length)
         ? { unreviewedRisk: true as const } : {}),
       ...(passWrites.length ? { passWrite: true as const } : {}),
@@ -328,7 +338,7 @@ export class NativeReviewObservations {
       }
     }
     interval.state = "discarded";
-    interval.retainedPair = undefined;
+    interval.retainedPayload = undefined;
     interval.sealedBoundary = undefined;
     this.gap = true;
   }
@@ -372,9 +382,23 @@ export class NativeReviewObservations {
   }
 
   hasReviewablePair(cut: Cut, window: ReviewWindow): boolean {
-    if (!cut.reviewablePair || !this.matchesStop(cut, window)) return false;
+    return cut.reviewablePair && this.retainsPayload(cut, window);
+  }
+
+  /**
+   * #1210: whether this exact matched Stop holds a recognized mutation call of its
+   * own exchange (see {@linkcode Cut.mutationAttempt}). A scoped fact for the
+   * shared run, which alone decides what it makes eligible.
+   */
+  hasMutationAttempt(cut: Cut, window: ReviewWindow): boolean {
+    return cut.mutationAttempt === true && this.retainsPayload(cut, window);
+  }
+
+  /** The matched Stop's fragments are still staged, or an invocation already retained them. */
+  private retainsPayload(cut: Cut, window: ReviewWindow): boolean {
+    if (!this.matchesStop(cut, window)) return false;
     const interval = cut.interval!;
-    return interval.retainedPair === true || (window.activeExchange === interval.exchange
+    return interval.retainedPayload === true || (window.activeExchange === interval.exchange
       && (this.intakeFor(window, interval.exchange)?.staged.length ?? 0) > 0);
   }
 
@@ -623,7 +647,10 @@ export class NativeReviewObservations {
         return undefined;
       }
       tool.phases |= bit;
-      if (isReviewableToolObservation(copy)) tool.reviewable = true;
+      if (isReviewableToolObservation(copy)) {
+        tool.reviewable = true;
+        if (bit === CALL) tool.mutationCall = true;
+      }
       // Lexical classification of an already admitted spelling; nothing is read.
       if (this.cwd !== undefined && hasObservedOutsideCandidate({ ...copy, sequence: 0 }, this.cwd)) tool.outside = true;
       interval.staged.push(copy);
@@ -661,7 +688,7 @@ export class NativeReviewObservations {
             window.evidence.toolObservationRevision = (window.evidence.toolObservationRevision ?? 0) + 1;
           }
         }
-        if (cut.reviewablePair && boundCut) cut.interval.retainedPair = true;
+        if (boundCut) cut.interval.retainedPayload = true;
         sealed.staged.length = 0;
       } else {
         note("Some observations were withheld because their exchange or independent review eligibility could not be established for this Stop.");
@@ -703,7 +730,7 @@ export class NativeReviewObservations {
         }
         window.evidence.nextSequence = firstSequence;
         window.evidence.toolObservationRevision = firstToolObservationRevision;
-        if (boundCut) cut.interval.retainedPair = undefined;
+        if (boundCut) cut.interval.retainedPayload = undefined;
       }
     };
   }

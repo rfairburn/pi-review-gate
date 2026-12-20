@@ -367,24 +367,31 @@ for (const snapshotFailureFallback of [false, true]) {
     const path = rawReviewCheckpointRecordPath({ agentDir: testAgentDir, sessionId }, await realpath(f.cwd), baseline.descriptor);
     const invalidRecord = "synthetic-invalid-checkpoint-record\n";
     await writeFile(path, invalidRecord);
-    // The edit deliberately has no structured observations. The initial
-    // fallback assesses supplied context, never the record or live bytes as
-    // if either had been observed by a file tool.
+    // This change deliberately has no structured observations, so a fallback
+    // has no reviewable activity to assess (#1210).
     await writeFile(join(f.cwd, "story.txt"), afterTransition);
     await f.settle();
     const warning = f.rt.notices.find((notice) => /warning/i.test(notice) && /verifying baseline/i.test(notice));
     assert.ok(warning, "settlement warns without throwing");
     assert.match(warning, /digest|integrity/i);
     assert.equal(await readFile(path, "utf8"), invalidRecord, "refused evidence is retained, not released or overwritten");
+    await assert.rejects(f.calls(), { code: "ENOENT" });
+    assert.equal(f.rt.sent.length, 0, "no substitute reviewer transmission or pass");
     if (snapshotFailureFallback) {
+      // An observed edit is assessed from its own evidence. The refused record
+      // and the earlier unobserved bytes are never presented as a change.
+      await f.start("edit story with an observed tool");
+      await f.write("observed-edit", "observed.txt", "observed edit\n");
+      await f.settle();
       assert.equal(await f.calls(), "1");
       assert.match(await f.prompt(), /Tools only \(snapshot-failure fallback\)/i);
-      assert.match(await f.prompt(), /No structured tool observations were collected/i);
-      assert.doesNotMatch(await f.patch(1), /original before-state|edit after Git metadata changed|synthetic-invalid-checkpoint-record/);
+      assert.match(await f.patch(1, "side-effect.patch.diff"), /observed edit/);
+      for (const file of ["patch.diff", "side-effect.patch.diff"]) {
+        assert.doesNotMatch(await f.patch(1, file), /original before-state|edit after Git metadata changed|synthetic-invalid-checkpoint-record/);
+      }
+      assert.equal(await readFile(path, "utf8"), invalidRecord, "the later review leaves the refused evidence in place");
     } else {
       assert.match(warning, /no snapshot coverage/i);
-      await assert.rejects(f.calls(), { code: "ENOENT" });
-      assert.equal(f.rt.sent.length, 0, "no substitute reviewer transmission or pass");
     }
   });
 }

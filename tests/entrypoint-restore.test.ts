@@ -877,11 +877,9 @@ review: { activeReviewers: [
       cwd: dir,
       messages: [{ role: "assistant", content: "second assistant summary" }],
     });
-
-    // Fail closed without clearing: the preserved window stays open and the
-    // notice is actionable (counts/labels only).
-    assert.match(resumed.notices.join("\n"), /no configured reviewer is currently available/);
-    assert.doesNotMatch(resumed.notices.join("\n"), /clear or reconcile/);
+    // #1210: no tool ran, so nothing would be reviewed and no reviewer is
+    // missing. The preserved window stays open, never cleared or reviewed.
+    assert.doesNotMatch(resumed.notices.join("\n"), /no configured reviewer is currently available/);
     assert.equal(await readFile(betaInvocations, "utf8").catch(() => "absent"), "absent", "nothing may run without a usable reviewer");
 
     const store = new SessionStateStore({ sessionId: "conversation-a", sessionFile, cwd: dir });
@@ -893,6 +891,23 @@ review: { activeReviewers: [
       /reconcile-evidence/,
     );
     assert.equal(state.state.reviewWindow?.reviewHistory.length, 1);
+
+    // Work that would be reviewed fails closed without clearing: its window
+    // stays open and the notice is actionable (counts/labels only).
+    await trigger(resumed.hooks, "input", { cwd: dir, text: "finish the change", source: "user" }, resumed.ctx);
+    await trigger(resumed.hooks, "before_agent_start", { cwd: dir }, resumed.ctx);
+    await trigger(resumed.hooks, "tool_call", { cwd: dir, toolName: "write", input: { path: "index.ts", content: "v3\n" } }, resumed.ctx);
+    await writeFile(join(dir, "index.ts"), "v3\n", "utf8");
+    await triggerAgentEnd(resumed.hooks, {
+      cwd: dir,
+      messages: [{ role: "assistant", content: "third assistant summary" }],
+    });
+    assert.equal(resumed.notices.filter((notice) => /no configured reviewer is currently available/.test(notice)).length, 1);
+    assert.doesNotMatch(resumed.notices.join("\n"), /clear or reconcile/);
+    assert.equal(await readFile(betaInvocations, "utf8").catch(() => "absent"), "absent", "nothing may run without a usable reviewer");
+    const pending = (await store.restore(dir))?.state.reviewWindow;
+    assert.ok(pending?.baseline, "the eligible work keeps its review basis");
+    assert.ok(pending.evidence.events.some((event) => event.toolName === "write"), "the eligible work's evidence must survive");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

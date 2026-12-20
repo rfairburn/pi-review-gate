@@ -389,9 +389,10 @@ retries, and continuations; later Add tasks capture the then-current live choice
 Applying settings does not intercept or reconfigure in-flight tasks. This guarantee
 is specific to evidence policy; it does not freeze all routing or reviewer settings.
 
-With fallback Off, a review checkpoint failure warns that the affected work
-continues unreviewed without a substitute review. This does not authorize
-landing unreviewed work or waive the independent recovery requirements
+A review checkpoint failure never triggers review by itself. With fallback Off,
+it warns that the affected work continues unreviewed without a substitute
+review. This does not authorize landing unreviewed work or waive the independent
+recovery requirements
 ([details](review-workflow.md#snapshot-failure-fallback)). When On actually
 substitutes current retained tool evidence for unavailable snapshot evidence, a
 prominent warning identifies the originating review context, and the reviewer
@@ -405,8 +406,8 @@ snapshot-preferring worker policy retries capture on later cycles/continuations,
 warning to the worker's implementing model each time, without inventing earlier
 coverage or discarding retained current-work tool evidence. The menu description
 or an optional notice alone is not that warning. Missing structured observations
-do not block degraded review; retained evidence and capture limits remain
-disclosed. See [Review workflow](review-workflow.md#snapshot-failure-fallback)
+do not block degraded review of eligible work; retained evidence and capture
+limits remain disclosed. See [Review workflow](review-workflow.md#snapshot-failure-fallback)
 for the workflow and independent gates. Cleanup failures warn and keep the
 record without changing an otherwise valid review result.
 

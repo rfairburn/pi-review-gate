@@ -39,7 +39,8 @@ import {
   recordToolResultEvidence,
   type EvidenceBundle,
 } from "../src/evidence";
-import type { ReviewRunOutput } from "../src/review";
+import * as reviewCore from "../src/review";
+import type { ReviewRunInput, ReviewRunOutput } from "../src/review";
 import { agentCatalog } from "./helpers";
 import {
   createNativeReviewCoordinator,
@@ -378,15 +379,6 @@ interface HarnessOptions {
    */
   readonly observeOwnedCheckpointRelease?: (released: boolean) => void | Promise<void>;
   /**
-   * Records the evidence basis a settlement hands the shared run and whether it
-   * asked the shared core to allow an initial context-only fallback (see
-   * `NativeReviewCoordinatorDependencies.observeReviewEvidenceBasis`).
-   */
-  readonly observeReviewEvidenceBasis?: (facts: {
-    readonly writerCensusIdle: boolean;
-    readonly allowInitialContextOnlyFallback: boolean;
-  }) => void;
-  /**
    * Maps a completed run output before the settlement maps it (see
    * `NativeReviewCoordinatorDependencies.reviewOutputForTests`).
    */
@@ -543,9 +535,6 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
     ...(options.observeOwnedCheckpointRelease === undefined
       ? {}
       : { observeOwnedCheckpointRelease: options.observeOwnedCheckpointRelease }),
-    ...(options.observeReviewEvidenceBasis === undefined
-      ? {}
-      : { observeReviewEvidenceBasis: options.observeReviewEvidenceBasis }),
     // Always mapped, so `noteActivityDuringNextReview` can fire from inside a
     // settlement; without a caller-supplied mapper this is the identity.
     reviewOutputForTests: (output) => {
@@ -613,6 +602,12 @@ function observation(sessionId: string, turnId: string, toolId: string, label: s
     call: { phase: "tool_call", toolName: "Write", summary: `${label} call`, candidatePaths: ["index.ts"], riskSignals: [] },
     result: { phase: "tool_result", toolName: "Write", summary: `${label} result`, candidatePaths: [], riskSignals: [] },
   };
+}
+
+/** One recognized write as a hosted row reports it: its scoped call/result pair and its separate activity note. */
+function reportWrite(harness: Pick<Harness, "coordinator">, sessionId: string, turnId = "turn-1", label = "recognized write"): void {
+  harness.coordinator.noteToolObservation(observation(sessionId, turnId, label, label));
+  harness.coordinator.noteToolActivity(sessionId, { toolName: "Write" });
 }
 
 async function observationBundle(verdict: NativeReviewVerdict, pass = "0001") {
@@ -1270,30 +1265,228 @@ test("#772 phase 2: a cancelled exact prompt does not publish an initial capture
   } finally { await harness.dispose(); }
 });
 
-test("#772 phase 2: configured Tools only reports a missing reviewer only for a reviewable pair", async () => {
-  const harness = await createHarness({ backend: "claude" });
-  const id = "configured-tools-reviewer-availability";
-  try {
-    harness.config = { ...harness.config, externalAgents: {}, review: { ...harness.config.review!,
-      evidence: { primaryToolOnly: true }, primaryReviewers: [{ source: "external", id: "gone" }] } };
-    for (const turnId of ["call-only", "pair"]) {
-      const send = (request: NativeReviewRequest) => harness.coordinator.onReviewRequest(
-        observationCut("claude", request, turnId), newAbortSignal().signal, true);
-      await send(ups(id));
-      const pair = observation(id, turnId, "write", turnId);
-      harness.coordinator.noteToolObservation(turnId === "pair" ? pair : { ...pair, result: undefined });
-      harness.coordinator.noteToolActivity(id, { toolName: "Write" });
-      const done = await send(stop(id));
-      assert.equal(done.action, "allow");
-      if (turnId === "pair") assert.match(done.userMessage ?? "", /no configured reviewer is currently available/);
-      else {
-        assert.doesNotMatch(done.userMessage ?? "", /no configured reviewer is currently available|reviewer failed/);
-        assert.match(done.userMessage ?? "", /this turn was not reviewed/);
+// ---------------------------------------------------------------------------
+// #1210: each hosted harness hands the shared run the same scoped facts. The
+// shared run alone decides what they make eligible.
+// ---------------------------------------------------------------------------
+
+const turnOf = (observed: NativeReviewToolObservation, turnId = "root"): NativeReviewToolObservation => ({ ...observed, turnId });
+/** A hosted harness's recognized write, optionally with its result lost. */
+function hostedWrite(backend: "claude" | "codex", id: string, toolId: string, lostResult = false): NativeReviewToolObservation {
+  const pair = backend === "claude"
+    ? claudeTool(id, toolId, "Write", { file_path: "index.ts", content: "b\n" },
+      { type: "update", filePath: "index.ts", content: "b\n", structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-a", "+b"] }] })
+    : codexFileChange(id, toolId, ["index.ts"], "completed");
+  return lostResult ? { ...pair, result: undefined, incomplete: true } : pair;
+}
+/** A hosted harness's shell call with no recognized write. */
+function hostedBash(backend: "claude" | "codex", id: string, toolId: string): NativeReviewToolObservation {
+  const adapter = backend === "claude" ? "claude-cli" : "codex-tui";
+  const toolName = backend === "claude" ? "Bash" : "bash";
+  return { sessionId: id, turnId: "root", toolId,
+    call: passEdge(adapter, toolName, toolId, "start", { command: "./tool --sync" }),
+    result: passEdge(adapter, toolName, toolId, "end", backend === "claude" ? "stdout:\nok" : { status: "completed", exitCode: 0 }) };
+}
+
+for (const backend of ["claude", "codex"] as const) {
+  test(`#1210 ${backend}: scoped facts reach the shared run without an eligibility decision`, async (t) => {
+    const harness = await createHarness({ backend, git: false });
+    const facts: Pick<ReviewRunInput, "nativeToolEvidence" | "qualifyingToolActivity">[] = [];
+    t.mock.method(reviewCore, "runReview", async (input: ReviewRunInput): Promise<ReviewRunOutput> => {
+      facts.push({ nativeToolEvidence: input.nativeToolEvidence, qualifyingToolActivity: input.qualifyingToolActivity });
+      return { changed: false, changes: [], noReviewReason: "no_initial_changes", evidenceMethod: "snapshot" };
+    });
+    const none = { mutationAttempt: false, qualifyingObservation: false, qualifyingPassObservation: false, qualifyingPassPair: false };
+    const attempt = { ...none, mutationAttempt: true, qualifyingPassObservation: true };
+    const pair = { ...attempt, qualifyingObservation: true, qualifyingPassPair: true };
+    const cases: readonly [string, (id: string) => readonly NativeReviewToolObservation[], boolean, unknown, (true | "unproved")?][] = [
+      ["nothing", () => [], false, none],
+      ["bare activity", () => [], true, none],
+      ["an unrecognized command", (id) => [hostedBash(backend, id, "bash")], true, none],
+      ["a result with no call", (id) => [{ ...hostedWrite(backend, id, "tail"), call: undefined }], true, none],
+      ["another turn's write", (id) => [turnOf(hostedWrite(backend, id, "other"), "other-turn")], true, none],
+      ["a write with its result lost", (id) => [hostedWrite(backend, id, "lost", true)], true, attempt],
+      ["a lost result with no activity note", (id) => [hostedWrite(backend, id, "quiet", true)], false, attempt],
+      ["a complete write", (id) => [hostedWrite(backend, id, "write")], true, pair],
+      ["a write under an unproved scope", (id) => [hostedWrite(backend, id, "write")], true, none, "unproved"],
+    ];
+    try {
+      for (const [index, [name, observe, active, expected, scope = true]] of cases.entries()) {
+        const id = `facts-${index}`;
+        const send = (request: NativeReviewRequest, captureScope: NativeReviewCaptureScope) =>
+          harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal, captureScope);
+        await send(ups(id), true);
+        for (const observed of observe(id)) harness.coordinator.noteToolObservation(observed);
+        if (active) harness.coordinator.noteToolActivity(id, { toolName: "Bash" });
+        await send(stop(id), scope);
+        assert.deepEqual(facts.splice(0), [{ nativeToolEvidence: expected, qualifyingToolActivity: active }], name);
       }
-      assert.equal(await harness.calls(), 0);
+    } finally {
+      await harness.dispose();
     }
-  } finally { await harness.dispose(); }
-});
+  });
+
+  test(`#1210 ${backend}: a route without a capture scope conveys a recognized call for its first assessment only`, async (t) => {
+    const harness = await createHarness({ backend, git: false });
+    const facts: ReviewRunInput["nativeToolEvidence"][] = [];
+    const realRun = reviewCore.runReview;
+    t.mock.method(reviewCore, "runReview", async (input: ReviewRunInput) => {
+      facts.push(input.nativeToolEvidence);
+      return await realRun(input);
+    });
+    const id = "legacy-route";
+    const send = (request: NativeReviewRequest) =>
+      harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal);
+    try {
+      await harness.setMode("needs_changes");
+      await send(ups(id));
+      harness.coordinator.noteToolObservation(hostedWrite(backend, id, "lost", true));
+      harness.coordinator.noteToolActivity(id, { toolName: "Write" });
+      await writeFile(join(harness.workspace, "index.ts"), "b\n");
+      assert.equal((await send(stop(id))).action, "block");
+      harness.coordinator.noteToolObservation(hostedWrite(backend, id, "fix", true));
+      harness.coordinator.noteToolActivity(id, { toolName: "Write" });
+      await writeFile(join(harness.workspace, "index.ts"), "c\n");
+      assert.equal((await send({ ...stop(id), stopHookActive: true })).action, "block", "its corrections keep their existing checks");
+      assert.deepEqual(facts, [
+        { mutationAttempt: true, qualifyingObservation: false, qualifyingPassObservation: false, qualifyingPassPair: false },
+        undefined,
+      ], "the missing pair is never claimed");
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  for (const method of ["Tools only", "prompt fallback", "Stop fallback", "snapshot"] as const) {
+    test(`#1210 ${backend}: one observed write call with a lost result earns one ${method} review that discloses the gap`, async () => {
+      const harness = await createHarness({ backend, git: false });
+      const id = "lost-result";
+      const send = (request: NativeReviewRequest) =>
+        harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal, true);
+      let undo: (() => Promise<void>) | undefined;
+      try {
+        if (method === "Tools only") {
+          harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+        }
+        if (method === "prompt fallback") undo = await breakCapture(harness);
+        await send(ups(id));
+        if (method === "Stop fallback") undo = await breakCapture(harness);
+        // No post-tool activity note arrives either: the call is all there is.
+        harness.coordinator.noteToolObservation(hostedWrite(backend, id, "lost", true));
+        await writeFile(join(harness.workspace, "index.ts"), "b\n");
+        const { evidence, invocation } = await observationBundle(await send(stop(id)));
+        assert.equal(await harness.calls(), 1);
+        assert.deepEqual(evidence.events.map(({ phase }) => phase), ["tool_call"], "no result is invented");
+        assert.match(evidence.toolObservabilityNotes.join("\n"), /incomplete.*call or result/);
+        if (method !== "snapshot") {
+          await assertToolMethodBundle(invocation, method === "Tools only" ? "tool-only" : "tool-only-fallback");
+          assert.match(await readText(join(invocation, "request.md")), /outcome is unknown; do not assume success/);
+        }
+      } finally {
+        await undo?.();
+        await harness.dispose();
+      }
+    });
+  }
+
+  for (const point of ["configured Tools only", "prompt", "Stop"] as const) {
+    test(`#1210 ${backend}: chat, bare activity, and unrecognized calls earn no review (${point})`, async () => {
+      const harness = await createHarness({ backend, git: false });
+      try {
+        if (point === "configured Tools only") {
+          harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+        }
+        for (const turn of ["chat", "bare activity", "unrecognized command"] as const) {
+          const id = `no-work-${turn.replace(" ", "-")}`;
+          const send = (request: NativeReviewRequest) =>
+            harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal, true);
+          let undo: (() => Promise<void>) | undefined;
+          try {
+            if (point === "prompt") undo = await breakCapture(harness);
+            const armed = await send(ups(id));
+            if (point === "Stop") undo = await breakCapture(harness);
+            if (turn === "unrecognized command") harness.coordinator.noteToolObservation(hostedBash(backend, id, "bash"));
+            if (turn !== "chat") harness.coordinator.noteToolActivity(id, { toolName: "Bash" });
+            const done = await send(stop(id));
+            assert.equal(done.action, "allow", turn);
+            assert.equal(await harness.calls(), 0, turn);
+            assert.doesNotMatch(done.userMessage ?? "", /passed|reviewer failed|no configured reviewer/);
+            if (point === "configured Tools only") assert.deepEqual(done, { action: "allow" }, `${turn} stays quiet`);
+            else assert.match((point === "prompt" ? armed : done).userMessage ?? "", /\(raw_checkpoint_failed\)/, `${turn} still warns`);
+          } finally {
+            await undo?.();
+          }
+        }
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
+
+  test(`#1210 ${backend}: a snapshot delta still needs only reported activity`, async () => {
+    const harness = await createHarness({ backend, git: false });
+    try {
+      for (const active of [false, true]) {
+        const id = `delta-${active}`;
+        const send = (request: NativeReviewRequest) =>
+          harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal, true);
+        await send(ups(id));
+        if (active) {
+          harness.coordinator.noteToolObservation(hostedBash(backend, id, "bash"));
+          harness.coordinator.noteToolActivity(id, { toolName: "Bash" });
+        }
+        await writeFile(join(harness.workspace, "index.ts"), `${id}\n`);
+        assert.equal((await send(stop(id))).action, active ? "block" : "allow");
+        assert.equal(await harness.calls(), active ? 1 : 0);
+      }
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  for (const method of ["Tools only", "prompt fallback", "snapshot"] as const) for (const lostResult of [false, true]) {
+    test(`#1210 ${backend}: a missing reviewer leaves an eligible ${method} turn pending (${lostResult ? "lost result" : "complete pair"})`, async () => {
+      const harness = await createHarness({ backend, git: false });
+      const id = "missing-reviewer";
+      const send = (request: NativeReviewRequest) =>
+        harness.coordinator.onReviewRequest(observationCut(backend, request, "root"), newAbortSignal().signal, true);
+      const agents = harness.config.externalAgents;
+      let undo: (() => Promise<void>) | undefined;
+      try {
+        const reviewer = (present: boolean) => {
+          harness.config = { ...harness.config, externalAgents: present ? agents : {}, review: { ...harness.config.review!,
+            primaryReviewers: [{ source: "external", id: present ? "fake" : "gone" }],
+            ...(method === "Tools only" ? { evidence: { primaryToolOnly: true } } : {}) } };
+        };
+        reviewer(false);
+        if (method === "prompt fallback") undo = await breakCapture(harness);
+        await send(ups(id));
+        await undo?.();
+        undo = undefined;
+        harness.coordinator.noteToolObservation(hostedWrite(backend, id, "write", lostResult));
+        harness.coordinator.noteToolActivity(id, { toolName: "Write" });
+        await writeFile(join(harness.workspace, "index.ts"), "b\n");
+        const records = await harness.records();
+        for (const attempt of [1, 2]) {
+          const deferred = await send(stop(id));
+          assert.equal(deferred.action, "allow", `attempt ${attempt}`);
+          assert.match(deferred.userMessage ?? "", /no configured reviewer is currently available/);
+          assert.doesNotMatch(deferred.userMessage ?? "", /passed|reviewer failed/);
+          assert.deepEqual(await harness.records(), records, "the window keeps exactly the basis it armed");
+        }
+        // No new call: only the pending one can earn this review.
+        reviewer(true);
+        const { evidence } = await observationBundle(await send(stop(id)));
+        assert.equal(await harness.calls(), 1);
+        assert.deepEqual(evidence.events.map(({ phase, exchangeSequence }) => [phase, exchangeSequence]),
+          lostResult ? [["tool_call", 1]] : [["tool_call", 1], ["tool_result", 1]], "the original exchange was never committed");
+      } finally {
+        await undo?.();
+        await harness.dispose();
+      }
+    });
+  }
+}
 
 for (const earlierRetry of [false, true]) {
   test(`#772: census revocation discards only the revoked interval${earlierRetry ? " after an ordinary cancellation" : ""}`, async () => {
@@ -1520,7 +1713,7 @@ for (const point of ["arm", "settlement"] as const) {
   });
 }
 
-for (const scenario of ["read-only", "no tools", "observation only", "call only", "declared incomplete", "gap and duplicate status", "wrong scope", "expired", "unknown writer census"] as const) {
+for (const scenario of ["read-only", "no tools", "gap and duplicate status", "wrong scope", "expired", "unknown writer census"] as const) {
   test(`#772 phase 2: ${scenario} alone cannot authorize a capture-capable Tools only review`, async () => {
     const harness = await createHarness({ backend: "claude", git: false });
     const { coordinator } = harness;
@@ -1538,7 +1731,7 @@ for (const scenario of ["read-only", "no tools", "observation only", "call only"
         coordinator.noteToolObservationGap(id, "root");
         coordinator.noteToolActivity(id, { toolName: "Write" });
       } else if (scenario !== "no tools" && scenario !== "expired") {
-        coordinator.noteToolObservation({ ...pair, ...(scenario === "call only" ? { result: undefined } : {}), incomplete: scenario === "declared incomplete" });
+        coordinator.noteToolObservation(pair);
       }
       if (scenario === "expired") {
         // A different cut discards the open payload; a replayed prompt ID
@@ -1549,7 +1742,7 @@ for (const scenario of ["read-only", "no tools", "observation only", "call only"
         await send(ups(id));
         coordinator.noteToolObservation(pair);
       }
-      if (scenario !== "no tools" && scenario !== "observation only") {
+      if (scenario !== "no tools") {
         coordinator.noteToolActivity(id, { toolName: "Write" });
       }
       if (scenario === "unknown writer census") harness.background = { state: "unknown", detail: "fixture census unknown" };
@@ -2335,13 +2528,14 @@ test("#772: a late queued Stop cannot relabel the exchange opened by an earlier 
   }
 });
 
-test("#772: structured evidence neither triggers review nor keeps a passed window open", async () => {
+test("#772: unrecognized structured evidence neither triggers review nor does a late write keep a passed window open", async () => {
   const harness = await createHarness();
   const session = "session-observed-eligibility";
   const send = (event: NativeReviewRequest, promptId: string) => harness.coordinator.onReviewRequest({ ...event, promptId }, newAbortSignal().signal);
   try {
     await send(ups(session), "nonqualifying");
-    harness.coordinator.noteToolObservation(observation(session, "nonqualifying", "only-structured", "not an activity fact"));
+    harness.coordinator.noteToolObservation({ ...claudeTool(session, "only-structured", "Bash", { command: "./tool --sync" }, "stdout:\nok"),
+      turnId: "nonqualifying" });
     await writeFile(join(harness.workspace, "index.ts"), "not qualified\n");
     assert.equal((await send(stop(session), "nonqualifying")).action, "allow");
     assert.equal(await harness.calls(), 0);
@@ -2399,13 +2593,11 @@ for (const unavailable of ["off", "unreadable", "configured Tools only"] as cons
 // ---------------------------------------------------------------------------
 // #803: the shared core this file runs against
 //
-// The shared core honors the initial context-only ask (`ReviewRunInput
-// .allowInitialContextOnlyFallback`): an eligible snapshot-failure fallback whose
-// writer census was verified idle asks the reviewer to assess the request and the
-// assistant's claims, so an initial fallback turn GENUINELY REVIEWS — exactly once,
-// on the labelled Tools only basis, with its missing coverage disclosed. Every
-// fixture below asserts that landed contract against the real shared settlement;
-// there is no older-core mode and no environment switch.
+// #1210: an eligible snapshot-failure fallback still needs real work. A turn whose
+// own recognized mutation call was observed, with its writers verified idle,
+// GENUINELY REVIEWS exactly once, on the labelled Tools only basis with its missing
+// coverage disclosed. Bare activity, reads, and chat never do. Every fixture below
+// asserts that contract against the real shared settlement.
 // ---------------------------------------------------------------------------
 
 /**
@@ -2420,11 +2612,13 @@ async function assertInitialFallbackPass(harness: Harness, verdict: NativeReview
   assert.equal(await harness.calls(), 1, "exactly one reviewer ran");
   assert.match(verdict.userMessage ?? "", /^review gate: passed/);
   assert.match(verdict.userMessage ?? "", /Tools only \(snapshot-failure fallback\)/);
-  assert.match(verdict.userMessage ?? "", /No structured tool observations were collected/);
+  assert.doesNotMatch(verdict.userMessage ?? "", /No structured tool observations were collected/);
   assert.match(verdict.userMessage ?? "", /NOT certification of an exact workspace snapshot/);
   const pass = join(bundleDirOf(verdict.reason!), "reviews", "0001");
   assert.match(await readText(join(pass, "request.md")), /Tools only \(snapshot-failure fallback\)/);
-  assert.match(await readText(join(pass, "evidence.json")), /I changed index\.ts\./);
+  const evidence = await readText(join(pass, "evidence.json"));
+  assert.match(evidence, /I changed index\.ts\./);
+  assert.match(evidence, /recognized write call/, "the observed write that made the turn eligible");
 }
 
 // ---------------------------------------------------------------------------
@@ -6706,7 +6900,7 @@ test("nothing a cancellation can reach is committed before the verdict is delive
 // baseline capture and the settlement's after-checkpoint capture.
 //
 // Every fixture here asserts that landed contract against the real shared
-// settlement: an eligible fallback whose writer census was verified idle reviews
+// settlement: a fallback turn with a recognized write and verified idle writers reviews
 // the turn once, on a labelled Tools only basis, and a declined fallback runs no
 // reviewer at all. There is no older-core mode and no environment switch.
 // ---------------------------------------------------------------------------
@@ -6729,7 +6923,7 @@ for (const backend of ["claude", "codex"] as const) {
   test(`#803: ${backend} with fallback On at the prompt reviews the turn once on a Tools only basis`, async () => {
     const sessionId = `session-${backend}-fallback-prompt-landed`;
     const harness = await createHarness({ backend, git: false });
-    const wire = (event: NativeReviewRequest): NativeReviewRequest => ({ ...event, backend });
+    const wire = (event: NativeReviewRequest, turnId = "turn-1"): NativeReviewRequest => observationCut(backend, event, turnId);
     let undo: (() => Promise<void>) | undefined;
     try {
       undo = await breakCapture(harness);
@@ -6741,7 +6935,6 @@ for (const backend of ["claude", "codex"] as const) {
       assert.deepEqual(await harness.records(), [], "no checkpoint exists, so none is claimed");
 
       await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-      harness.coordinator.noteToolActivity(sessionId, { toolName: "Write" });
 
       // The filesystem recovers BEFORE the first review. The follow-up prompt of
       // the same window must still arm nothing: a healthy capture available now
@@ -6749,17 +6942,18 @@ for (const backend of ["claude", "codex"] as const) {
       // taken after the edit it would silently exclude.
       await undo();
       undo = undefined;
-      assert.deepEqual(await harness.coordinator.onReviewRequest(wire(ups(sessionId, "and keep it bounded")), newAbortSignal().signal),
+      assert.deepEqual(await harness.coordinator.onReviewRequest(wire(ups(sessionId, "and keep it bounded"), "turn-2"), newAbortSignal().signal),
         { action: "allow" }, "warned once, and the window stays on the basis it armed with");
       assert.deepEqual(await harness.records(), [], "no checkpoint over work this window already began reviewing");
 
-      const settled = await harness.coordinator.onReviewRequest(wire(stop(sessionId, "I changed index.ts.")), newAbortSignal().signal);
+      reportWrite(harness, sessionId, "turn-2");
+      const settled = await harness.coordinator.onReviewRequest(wire(stop(sessionId, "I changed index.ts."), "turn-2"), newAbortSignal().signal);
       await assertInitialFallbackPass(harness, settled);
       assert.deepEqual(await harness.records(), [], "a fallback review captures no checkpoint to certify the turn");
 
       // A following `Stop` with no new qualifying call earns no review at all, so
       // the turn's one genuine review is all this conversation ever gets.
-      const quiet = await harness.coordinator.onReviewRequest(wire(stop(sessionId, "Still the same change.")), newAbortSignal().signal);
+      const quiet = await harness.coordinator.onReviewRequest(wire(stop(sessionId, "Still the same change."), "turn-2"), newAbortSignal().signal);
       assert.equal(await harness.calls(), 1, "the following Stop did not run another reviewer");
       assert.doesNotMatch(quiet.userMessage ?? "", /passed/, "and never re-reports the pass");
       assert.deepEqual(await harness.records(), []);
@@ -6774,7 +6968,7 @@ for (const backend of ["claude", "codex"] as const) {
   test(`#803: ${backend} with fallback On at settlement reviews the turn once on a Tools only basis`, async () => {
     const sessionId = `session-${backend}-fallback-settlement-landed`;
     const harness = await createHarness({ backend, git: false });
-    const wire = (event: NativeReviewRequest): NativeReviewRequest => ({ ...event, backend });
+    const wire = (event: NativeReviewRequest): NativeReviewRequest => observationCut(backend, event, "turn-1");
     let undo: (() => Promise<void>) | undefined;
     try {
       const armed = await harness.coordinator.onReviewRequest(wire(ups(sessionId)), newAbortSignal().signal);
@@ -6786,7 +6980,7 @@ for (const backend of ["claude", "codex"] as const) {
       // after-checkpoint failing, not the prompt's capture.
       undo = await breakCapture(harness);
       await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-      harness.coordinator.noteToolActivity(sessionId, { toolName: "Write" });
+      reportWrite(harness, sessionId);
       const settled = await harness.coordinator.onReviewRequest(wire(stop(sessionId, "I changed index.ts.")), newAbortSignal().signal);
       await assertInitialFallbackPass(harness, settled);
       assert.ok(await exists(baselineRecord), "the window keeps the checkpoint basis it armed with");
@@ -6864,11 +7058,11 @@ test("#803: a pending fallback window keeps its capture-failure marker across an
   let undo: (() => Promise<void>) | undefined;
   try {
     undo = await breakCapture(harness);
-    const armed = await harness.coordinator.onReviewRequest(ups("session-marker-toggle"), newAbortSignal().signal);
+    const armed = await harness.coordinator.onReviewRequest(observationCut("claude", ups("session-marker-toggle"), "turn-1"), newAbortSignal().signal);
     assert.match(armed.userMessage ?? "", /Tools only \(snapshot-failure fallback\)/,
       "the arm armed the fallback the setting asked for");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-marker-toggle", { toolName: "Write" });
+    reportWrite(harness, "session-marker-toggle");
 
     // The setting is switched Off BEFORE the first qualifying `Stop`.
     harness.config = {
@@ -6877,7 +7071,7 @@ test("#803: a pending fallback window keeps its capture-failure marker across an
     };
     for (const attempt of [1, 2]) {
       const stopped = await harness.coordinator.onReviewRequest(
-        stop("session-marker-toggle", "I changed index.ts."),
+        observationCut("claude", stop("session-marker-toggle", "I changed index.ts."), "turn-1"),
         newAbortSignal().signal,
       );
       assert.equal(stopped.action, "allow", `attempt ${attempt}: never blocked`);
@@ -6893,7 +7087,7 @@ test("#803: a pending fallback window keeps its capture-failure marker across an
     await undo();
     undo = undefined;
     const recovered = await harness.coordinator.onReviewRequest(
-      stop("session-marker-toggle", "Still the same change."),
+      observationCut("claude", stop("session-marker-toggle", "Still the same change."), "turn-1"),
       newAbortSignal().signal,
     );
     assert.equal(recovered.action, "allow", "a recovered capture does not close over the pending edit");
@@ -6908,7 +7102,7 @@ test("#803: a pending fallback window keeps its capture-failure marker across an
       review: { ...harness.config.review!, evidence: { snapshotFailureFallback: true } },
     };
     const reviewed = await harness.coordinator.onReviewRequest(
-      stop("session-marker-toggle", "I changed index.ts."),
+      observationCut("claude", stop("session-marker-toggle", "I changed index.ts."), "turn-1"),
       newAbortSignal().signal,
     );
     await assertInitialFallbackPass(harness, reviewed);
@@ -6934,10 +7128,10 @@ test("#803: a fallback hung up after rendering keeps its marker, and the retry s
   try {
     // Arm with capture broken, restore capture, report one qualifying write.
     const undoCapture = await breakCapture(harness);
-    await harness.coordinator.onReviewRequest(ups("session-transmit-hangup"), newAbortSignal().signal);
+    await harness.coordinator.onReviewRequest(observationCut("claude", ups("session-transmit-hangup"), "turn-1"), newAbortSignal().signal);
     await undoCapture();
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-transmit-hangup", { toolName: "Write" });
+    reportWrite(harness, "session-transmit-hangup");
 
     // Abort exactly once, from a one-shot wrapper, AFTER the real render
     // completed: the settlement now sits between the reviewer's verdict and the
@@ -6955,7 +7149,7 @@ test("#803: a fallback hung up after rendering keeps its marker, and the retry s
     });
 
     const first = await harness.coordinator.onReviewRequest(
-      stop("session-transmit-hangup", "I changed index.ts."),
+      observationCut("claude", stop("session-transmit-hangup", "I changed index.ts."), "turn-1"),
       cancelling.signal,
     );
     assert.deepEqual(first, { action: "allow" }, "a hung-up transmission delivers nothing");
@@ -6965,7 +7159,7 @@ test("#803: a fallback hung up after rendering keeps its marker, and the retry s
     // never advanced the watermark, and it still reviews it on the FALLBACK
     // because the window still carries its capture-failure record.
     const second = await harness.coordinator.onReviewRequest(
-      stop("session-transmit-hangup", "I changed index.ts."),
+      observationCut("claude", stop("session-transmit-hangup", "I changed index.ts."), "turn-1"),
       newAbortSignal().signal,
     );
     assert.equal(second.action, "block", "the undelivered review is retried, not retired");
@@ -6995,10 +7189,10 @@ test("#803: a cancelled fallback from a damaged baseline is retried without a po
   const harness = await createHarness({ git: false });
   const session = "session-damaged-fallback-hangup";
   try {
-    await harness.coordinator.onReviewRequest(ups(session), newAbortSignal().signal);
+    await harness.coordinator.onReviewRequest(observationCut("claude", ups(session), "turn-1"), newAbortSignal().signal);
     const damaged = await damageBaselineRecord(harness);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
+    reportWrite(harness, session);
 
     const cancelling = newAbortSignal();
     const realRender = reviewTransmissionPass.renderReviewTransmissionMessage;
@@ -7008,13 +7202,13 @@ test("#803: a cancelled fallback from a damaged baseline is retried without a po
       return rendered;
     });
 
-    const first = await harness.coordinator.onReviewRequest(stop(session, "I changed index.ts."), cancelling.signal);
+    const first = await harness.coordinator.onReviewRequest(observationCut("claude", stop(session, "I changed index.ts."), "turn-1"), cancelling.signal);
     assert.deepEqual(first, { action: "allow" }, "a hung-up transmission delivers nothing");
     assert.equal(await harness.calls(), 1);
 
     // The retry re-discovers the unverifiable baseline — the damaged checkpoint is
     // still the window's basis — and reviews the same interval on the fallback.
-    const retry = await harness.coordinator.onReviewRequest(stop(session, "I changed index.ts."), newAbortSignal().signal);
+    const retry = await harness.coordinator.onReviewRequest(observationCut("claude", stop(session, "I changed index.ts."), "turn-1"), newAbortSignal().signal);
     assert.equal(retry.action, "block", "the undelivered review is retried, not retired");
     assert.match(retry.userMessage ?? "", /^review gate: passed/);
     assert.match(retry.userMessage ?? "", /Tools only \(snapshot-failure fallback\)/);
@@ -7041,13 +7235,13 @@ test("#758: a cancelled Git-loss fallback is retried on the fallback without a p
   const session = "session-git-loss-hangup";
   const moved = join(harness.root, "saved-git-metadata");
   try {
-    await harness.coordinator.onReviewRequest(ups(session), newAbortSignal().signal);
+    await harness.coordinator.onReviewRequest(observationCut("claude", ups(session), "turn-1"), newAbortSignal().signal);
     assert.deepEqual(await harness.records(), [], "a Git workspace pins a checkpoint, it never writes a raw record");
     // The exact live-armed before-state is positively lost: strict discovery
     // proves the repository is gone from this same canonical workspace.
     await rename(join(harness.workspace, ".git"), moved);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
+    reportWrite(harness, session);
 
     const cancelling = newAbortSignal();
     const realRender = reviewTransmissionPass.renderReviewTransmissionMessage;
@@ -7057,7 +7251,7 @@ test("#758: a cancelled Git-loss fallback is retried on the fallback without a p
       return rendered;
     });
 
-    const first = await harness.coordinator.onReviewRequest(stop(session, "I changed index.ts."), cancelling.signal);
+    const first = await harness.coordinator.onReviewRequest(observationCut("claude", stop(session, "I changed index.ts."), "turn-1"), cancelling.signal);
     assert.deepEqual(first, { action: "allow" }, "a hung-up transmission delivers nothing");
     assert.equal(await harness.calls(), 1, "the fallback reviewer ran once");
     assert.deepEqual(await harness.records(), [], "the cancelled run adopted no replacement basis");
@@ -7066,7 +7260,7 @@ test("#758: a cancelled Git-loss fallback is retried on the fallback without a p
     // advanced no watermark — and it reviews it on the FALLBACK, because the
     // window still carries the retained Git checkpoint and re-classifies the same
     // loss instead of recovering a post-edit snapshot.
-    const retry = await harness.coordinator.onReviewRequest(stop(session, "I changed index.ts."), newAbortSignal().signal);
+    const retry = await harness.coordinator.onReviewRequest(observationCut("claude", stop(session, "I changed index.ts."), "turn-1"), newAbortSignal().signal);
     assert.equal(retry.action, "block", "the undelivered review is retried, not retired");
     assert.match(retry.userMessage ?? "", /^review gate: passed/);
     assert.match(retry.userMessage ?? "", /Tools only \(snapshot-failure fallback\)/);
@@ -7096,20 +7290,20 @@ for (const snapshotFailureFallback of [false, true]) {
     const moved = join(harness.root, "saved-git-metadata");
     try {
       harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback } } };
-      await harness.coordinator.onReviewRequest(ups(session), newAbortSignal().signal);
+      await harness.coordinator.onReviewRequest(observationCut("claude", ups(session), "turn-1"), newAbortSignal().signal);
       assert.deepEqual(await harness.records(), [], "a Git workspace pins a checkpoint, it never writes a raw record");
       await rename(join(harness.workspace, ".git"), moved);
       await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-      harness.coordinator.noteToolActivity(session, { toolName: "Write" });
+      reportWrite(harness, session);
 
-      const verdict = await harness.coordinator.onReviewRequest(stop(session, "I changed index.ts."), newAbortSignal().signal);
+      const verdict = await harness.coordinator.onReviewRequest(observationCut("claude", stop(session, "I changed index.ts."), "turn-1"), newAbortSignal().signal);
       const userMessage = verdict.userMessage ?? "";
       const causes = userMessage.split("git_metadata_lost").length - 1;
       assert.equal(causes, 1, `the bounded cause travels exactly once, not ${causes}: ${JSON.stringify(userMessage)}`);
       assert.doesNotMatch(userMessage, /git_metadata_lost.*git_metadata_lost/s, "no notice repeats it either");
 
       if (snapshotFailureFallback) {
-        assert.match(userMessage, /No structured tool observations were collected/,
+        assert.match(userMessage, /missing observations are not proof of no effects|Available observed tool evidence|exact Git before-state is lost/,
           "the Tools-only assessment still says what it could not see");
         assert.doesNotMatch(userMessage, /replacement snapshot|could not be captured|for later work/,
           "a lane that adopted nothing never claims a failed replacement capture or a restriction on later work");
@@ -7160,16 +7354,16 @@ test("#803: a delivered Tools-only fallback does not await releasing the baselin
   try {
     // ONE owned checkpoint for this conversation, so the only descriptor the
     // observer can ever report is the baseline this fallback supersedes.
-    await harness.coordinator.onReviewRequest(ups(session), newAbortSignal().signal);
+    await harness.coordinator.onReviewRequest(observationCut("claude", ups(session), "turn-1"), newAbortSignal().signal);
     const baseline = (await harness.records())[0]!;
     // Damage the LIVE raw baseline: settlement cannot verify it, so this is a real
     // fallback that replaces the window's checkpoint basis.
     await writeFile(baseline, "synthetic damaged checkpoint record\n", "utf8");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity(session, { toolName: "Write" });
+    reportWrite(harness, session);
 
     armed = true;
-    const verdict = await harness.coordinator.onReviewRequest(stop(session, "I changed index.ts."), cancelling.signal);
+    const verdict = await harness.coordinator.onReviewRequest(observationCut("claude", stop(session, "I changed index.ts."), "turn-1"), cancelling.signal);
 
     assert.equal(verdict.action, "block", "the fallback verdict is delivered");
     assert.match(verdict.userMessage ?? "", /^review gate: passed/);
@@ -7208,18 +7402,18 @@ test("#803: a delivered Tools-only fallback does not await releasing the baselin
 async function armRecoveryQueue(harness: Harness): Promise<void> {
   await harness.setMode("needs_changes");
   const undoCapture = await breakCapture(harness);
-  await harness.coordinator.onReviewRequest(ups("session-recovery-stall"), newAbortSignal().signal);
+  await harness.coordinator.onReviewRequest(observationCut("claude", ups("session-recovery-stall"), "turn-1"), newAbortSignal().signal);
   await undoCapture();
   await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-  harness.coordinator.noteToolActivity("session-recovery-stall", { toolName: "Write" });
+  reportWrite(harness, "session-recovery-stall");
   const corrected = await harness.coordinator.onReviewRequest(
-    stop("session-recovery-stall", "I changed index.ts."),
+    observationCut("claude", stop("session-recovery-stall", "I changed index.ts."), "turn-1"),
     newAbortSignal().signal,
   );
   assert.equal(corrected.action, "block", "the fallback review ran and asked for a correction");
   assert.equal((await harness.records()).length, 0, "and it still captured no checkpoint");
   await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
-  harness.coordinator.noteToolActivity("session-recovery-stall", { toolName: "Write" });
+  reportWrite(harness, "session-recovery-stall");
 }
 
 /**
@@ -7377,6 +7571,7 @@ afterEach(async () => {
 async function makeReviewSource(
   backend: "claude" | "codex",
   coordinator: NativeReviewCoordinator,
+  captureScope?: NativeReviewCaptureScope,
 ): Promise<NativeReviewRegistration> {
   // A SHORT invocation-owned socket root. The broker binds
   // `<root>/prg-st-XXXXXX/s.sock`, so every byte of this directory name counts
@@ -7388,7 +7583,8 @@ async function makeReviewSource(
   const broker = await createStatusBroker({ socketRoot: root });
   relayBrokers.push(broker);
   return broker.registerNativeReviewSource(RELAY_INSTANCE, backend, {
-    onReviewRequest: (request, signal) => coordinator.onReviewRequest(request, signal),
+    onReviewRequest: (request, signal) => coordinator.onReviewRequest(request, signal, captureScope),
+    onToolObservation: (observed) => coordinator.noteToolObservation(observed),
   });
 }
 
@@ -7403,7 +7599,7 @@ class ProviderStdout {
 /** Runs one real provider hook: stdin -> the exported relay -> the real broker. */
 async function providerHook(
   bootstrap: NativeReviewBootstrap,
-  event: "UserPromptSubmit" | "Stop",
+  event: "UserPromptSubmit" | "Stop" | "PostToolUse",
   input: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const stdout = new ProviderStdout();
@@ -8485,6 +8681,25 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       assert.ok(evidence.events.some(({ observationId, phase, candidatePaths }) =>
         observationId === "wrapped-write" && phase === "tool_call" && candidatePaths.includes("index.ts")));
     }
+    {
+      // #1210: the provider never completes this write item, and no activity is
+      // reported. Its real started item alone earns the turn's one review.
+      const callsBefore = await reviewerCount();
+      const row = await bind("tools-only-lost-result");
+      server.broadcast("item/started", { threadId: row.threadId, turnId: row.turnId, item: {
+        type: "commandExecution", id: "lost-result", source: "agent", status: "inProgress",
+        command: "/bin/bash -lc 'printf LOST-RESULT > index.ts'",
+      } });
+      await flush();
+      const reviewed = await row.stopOutput(false, false);
+      assert.equal(reviewed.decision, "block", JSON.stringify(reviewed));
+      assert.equal(await reviewerCount(), callsBefore + 1);
+      const { evidence } = await observationBundle({ action: "block", reason: String(reviewed.reason) });
+      assert.deepEqual(evidence.events.map(({ phase, observationId }) => [phase, observationId]), [["tool_call", "lost-result"]]);
+      assert.match(evidence.toolObservabilityNotes.join("\n"), /incomplete.*call or result/);
+      await waitFor(() => gaps.length > 0);
+      assert.deepEqual(gaps.splice(0), [[row.id, row.threadId, row.turnId]], "the relay discloses the lost result in its own scope");
+    }
     await writeFile(modeFile, "needs_changes");
     for (const emptyResult of [false, true]) {
       const callsBefore = await reviewerCount();
@@ -8542,7 +8757,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       const row = await launch(mode);
       assert.equal(bootstraps.has(row.id), mode !== "opted-out");
     }
-    assert.deepEqual(sinkOffered, [...Array(30).fill(true), false, false, false]);
+    assert.deepEqual(sinkOffered, [...Array(31).fill(true), false, false, false]);
   } finally {
     try {
       await manager?.dispose();
@@ -8581,6 +8796,8 @@ for (const backend of ["claude", "codex"] as const) {
           const prompt = await providerHook(registration.bootstrap, "UserPromptSubmit", {
             hook_event_name: "UserPromptSubmit",
             session_id: sessionId,
+            prompt_id: "turn-1",
+            turn_id: "turn-1",
             prompt: "add a retry to upload()",
             transcript_path: "/secret/transcript.jsonl",
           });
@@ -8604,11 +8821,21 @@ for (const backend of ["claude", "codex"] as const) {
           }
 
           await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-          harness.coordinator.noteToolActivity(sessionId, { toolName: "Write" });
+          // #1210: the write's result is lost, so only its call was ever observed.
+          if (backend === "claude") {
+            assert.deepEqual(await providerHook(registration.bootstrap, "PostToolUse", {
+              hook_event_name: "PostToolUse", session_id: sessionId, prompt_id: "turn-1", tool_use_id: "write",
+              tool_name: "Write", tool_input: { file_path: "index.ts", content: "after\n" },
+            }), {});
+          } else {
+            harness.coordinator.noteToolObservation({ ...codexFileChange(sessionId, "write", ["index.ts"], "completed"),
+              turnId: "turn-1", result: undefined });
+          }
 
           const stopOut = await providerHook(registration.bootstrap, "Stop", {
             hook_event_name: "Stop",
             session_id: sessionId,
+            prompt_id: "turn-1",
             turn_id: "turn-1",
             stop_hook_active: false,
             last_assistant_message: "I changed index.ts.",
@@ -8650,7 +8877,7 @@ for (const backend of ["claude", "codex"] as const) {
     test(`#803: a damaged baseline at settlement (${backend}, fallback ${fallback ? "On" : "Off"}) is never trusted or certified, and never loses the record`, async () => {
       const sessionId = `session-${backend}-bad-baseline-${fallback ? "on" : "off"}`;
       const harness = await createHarness({ backend, git: false });
-      const wire = (event: NativeReviewRequest): NativeReviewRequest => ({ ...event, backend });
+      const wire = (event: NativeReviewRequest): NativeReviewRequest => observationCut(backend, event, "turn-1");
       try {
         harness.config = {
           ...harness.config,
@@ -8659,7 +8886,7 @@ for (const backend of ["claude", "codex"] as const) {
         await harness.coordinator.onReviewRequest(wire(ups(sessionId)), newAbortSignal().signal);
         const record = await damageBaselineRecord(harness);
         await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-        harness.coordinator.noteToolActivity(sessionId, { toolName: "Write" });
+        reportWrite(harness, sessionId);
 
         const verdict = await harness.coordinator.onReviewRequest(wire(stop(sessionId)), newAbortSignal().signal);
         // A damaged basis is never TRUSTED: the shared core re-verifies it, finds
@@ -8686,7 +8913,7 @@ for (const backend of ["claude", "codex"] as const) {
             "the pass is labelled by the fallback basis it ran on");
           assert.match(verdict.userMessage ?? "", /Tools only \(snapshot-failure fallback\)/,
             "the verdict names the basis it actually had");
-          assert.match(verdict.userMessage ?? "", /No structured tool observations were collected/,
+          assert.match(verdict.userMessage ?? "", /missing observations are not proof of no effects/,
             "and the coverage that basis lacked");
           assert.match(verdict.userMessage ?? "", /This is NOT certification of an exact workspace snapshot/,
             "and never claims the damaged snapshot as its certification");
@@ -8701,20 +8928,18 @@ for (const backend of ["claude", "codex"] as const) {
 }
 
 /**
- * #803: what the reviewer is actually told on a fallback basis. This route
- * reports no structured writes, so its only fallback review is the window's
- * first assessment (#316 under #754: a passing review's follow-up needs the
- * Stop's own admitted write, which this route can never supply). The
- * settlement leg below is a fallback review that really runs on this base, so
- * the bundle it writes is the evidence for the contract: the request, the
- * provider's claims, the actual Tools only basis and its missing coverage —
- * and no claim of a captured workspace change, which the fallback has none of.
+ * #803: what the reviewer is actually told on a fallback basis. The turn's own
+ * recognized write makes its first assessment eligible (#1210), so the settlement
+ * below is a fallback review that really runs: the bundle it writes is the evidence
+ * for the contract. It holds the request, the provider's claims, the actual Tools
+ * only basis and its missing coverage, and no claim of a captured workspace
+ * change, which the fallback has none of.
  */
 test("#803: the fallback reviewer input carries the request, the claims, and the missing coverage, never a captured change", async () => {
   const harness = await createHarness({ git: false });
   let undo: (() => Promise<void>) | undefined;
   try {
-    const armed = await harness.coordinator.onReviewRequest(ups("session-fallback-input", "add a retry to upload()"), newAbortSignal().signal);
+    const armed = await harness.coordinator.onReviewRequest(observationCut("claude", ups("session-fallback-input", "add a retry to upload()"), "turn-1"), newAbortSignal().signal);
     assert.deepEqual(armed, { action: "allow" }, "the prompt armed a real checkpoint baseline");
     assert.equal((await harness.records()).length, 1);
 
@@ -8724,16 +8949,16 @@ test("#803: the fallback reviewer input carries the request, the claims, and the
     undo = await breakCapture(harness);
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
-    harness.coordinator.noteToolActivity("session-fallback-input", { toolName: "Write" });
-    const fallback = await harness.coordinator.onReviewRequest(stop("session-fallback-input", "I also added a test."), newAbortSignal().signal);
+    reportWrite(harness, "session-fallback-input");
+    const fallback = await harness.coordinator.onReviewRequest(observationCut("claude", stop("session-fallback-input", "I also added a test."), "turn-1"), newAbortSignal().signal);
     assert.equal(fallback.action, "block", "the fallback review ran and was delivered");
     assert.equal(await harness.calls(), 1, "a real reviewer invocation on the fallback basis");
 
     const request = await readText(join(bundleDirOf(fallback.reason!), "reviews", "0001", "request.md"));
     assert.match(request, /Review evidence method: Tools only \(snapshot-failure fallback\)/, "the actual basis, in the reviewer's own input");
-    assert.match(request, /No structured tool observations were collected/, "the missing structured evidence");
+    assert.match(request, /Snapshot evidence was unavailable for this assessment/, "the missing snapshot coverage");
     assert.match(request, /add a retry to upload\(\)/, "the request the reviewer is checking");
-    assert.match(request, /not recorded as structured tool events/, "and why the tool record is empty");
+    assert.match(request, /bounded and best-effort/, "and the limits of the observed tool record");
     assert.doesNotMatch(request, /captured workspace change is the reviewed evidence/gi,
       "a fallback review is never told it has a captured workspace change");
 
@@ -8741,7 +8966,7 @@ test("#803: the fallback reviewer input carries the request, the claims, and the
     const bundleFiles = await walkFiles(join(bundleDirOf(fallback.reason!)));
     const bundleText = (await Promise.all(bundleFiles.map((file) => readText(file).catch(() => "")))).join("\n");
     assert.match(bundleText, /I also added a test\./, "the final assistant claim reaches the reviewer");
-    assert.match(bundleText, /unverified claims/, "and is labelled as a claim");
+    assert.match(bundleText, /prove that the assistant's claims are complete/, "and the observed write never vouches for it");
   } finally {
     await undo?.();
     await harness.dispose();
@@ -8790,44 +9015,37 @@ test("#803: an ephemeral checkpoint release that fails beside a cancelled settle
   }
 });
 
-test("#803: a context-only fallback review is only ever asked for with this request's verified idle writer census", async () => {
-  const asked: { readonly writerCensusIdle: boolean; readonly allowInitialContextOnlyFallback: boolean }[] = [];
-  const harness = await createHarness({ observeReviewEvidenceBasis: (facts) => { asked.push(facts); } });
+test("#1210: only reported activity or this turn's own recognized mutation call runs the writer census", async () => {
+  const harness = await createHarness({ git: false });
+  let censuses = 0;
+  let state: NativeReviewBackgroundState = { state: "running", count: 2 };
+  harness.background = async () => { censuses += 1; return state; };
+  const turn = async (id: string, act: (id: string) => void) => {
+    const send = (request: NativeReviewRequest) =>
+      harness.coordinator.onReviewRequest(observationCut("claude", request, "root"), newAbortSignal().signal, true);
+    await send(ups(id));
+    await writeFile(join(harness.workspace, "index.ts"), `${id}\n`, "utf8");
+    act(id);
+    return await send(stop(id));
+  };
+  const callOnly = (id: string) => harness.coordinator.noteToolObservation({ ...observation(id, "root", "write", "write"), result: undefined });
   try {
-    // Idle census, a reported qualifying call, first assessment: the only
-    // combination this lane ever asks with.
-    await harness.coordinator.onReviewRequest(ups("session-census-idle"), newAbortSignal().signal);
-    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-census-idle", { toolName: "Write" });
-    await harness.coordinator.onReviewRequest(stop("session-census-idle"), newAbortSignal().signal);
-    assert.deepEqual(asked.at(-1), { writerCensusIdle: true, allowInitialContextOnlyFallback: true });
+    assert.deepEqual(await turn("census-quiet", () => undefined), { action: "allow" });
+    assert.deepEqual(await turn("census-read", (id) => harness.coordinator.noteToolObservation(
+      claudeTool(id, "read", "Read", { file_path: "index.ts" }, { type: "text", file: { filePath: "index.ts", content: "a\n" } }))),
+    { action: "allow" });
+    assert.equal(censuses, 0, "neither silence nor an unreported read consults the background state");
 
-    // Running: the turn is deferred before any run, so nothing is asked for.
-    harness.background = { state: "running", count: 2 };
-    await harness.coordinator.onReviewRequest(ups("session-census-running"), newAbortSignal().signal);
-    await writeFile(join(harness.workspace, "running.ts"), "r\n", "utf8");
-    harness.coordinator.noteToolActivity("session-census-running", { toolName: "Write" });
-    const deferred = await harness.coordinator.onReviewRequest(stop("session-census-running"), newAbortSignal().signal);
-    assert.match(deferred.userMessage ?? "", /background task\(s\) remain active/);
-    assert.deepEqual(asked.slice(1), [], "a deferred turn never asks for a context-only review");
-
-    // Unverifiable: blocked, and again nothing asked for.
-    harness.background = { state: "unknown", detail: "synthetic census failure" };
-    await harness.coordinator.onReviewRequest(ups("session-census-unknown"), newAbortSignal().signal);
-    await writeFile(join(harness.workspace, "unknown.ts"), "u\n", "utf8");
-    harness.coordinator.noteToolActivity("session-census-unknown", { toolName: "Write" });
-    const blocked = await harness.coordinator.onReviewRequest(stop("session-census-unknown"), newAbortSignal().signal);
-    assert.match(blocked.userMessage ?? "", /background state could not be verified/);
-    assert.deepEqual(asked.slice(1), []);
-
-    // No qualifying activity: the census never runs at all, so the answer is no
-    // — an ordinary zero-activity turn keeps its ordinary no-review scope.
-    harness.background = { state: "running", count: 1 };
-    await harness.coordinator.onReviewRequest(ups("session-census-quiet"), newAbortSignal().signal);
-    await writeFile(join(harness.workspace, "quiet.ts"), "q\n", "utf8");
-    await harness.coordinator.onReviewRequest(stop("session-census-quiet"), newAbortSignal().signal);
-    assert.deepEqual(asked.at(-1), { writerCensusIdle: false, allowInitialContextOnlyFallback: false },
-      "a zero-activity turn runs no census and asks for nothing, whatever the real background state is");
+    const active = await turn("census-activity", (id) => harness.coordinator.noteToolActivity(id, { toolName: "Bash" }));
+    assert.match(active.userMessage ?? "", /deferred while 2 background task\(s\) remain active/);
+    const running = await turn("census-call", callOnly);
+    assert.match(running.userMessage ?? "", /deferred while 2 background task\(s\) remain active/,
+      "a recognized call reaches the gate with no post-tool activity note");
+    state = { state: "unknown", detail: "synthetic census failure" };
+    const unknown = await turn("census-unknown", callOnly);
+    assert.match(unknown.userMessage ?? "", /background state could not be verified/);
+    assert.equal(censuses, 3);
+    assert.equal(await harness.calls(), 0, "no reviewer runs past an unverified writer");
   } finally {
     await harness.dispose();
   }

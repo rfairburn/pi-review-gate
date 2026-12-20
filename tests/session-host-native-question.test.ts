@@ -1690,6 +1690,9 @@ test("native Pi fullscreen: the compact shared popup scrolls by keyboard over th
   writeFileSync(join(stateDir, "turn-script.json"), JSON.stringify({
     steps: [
       { toolCalls: [{
+        // Earn the deferred-review notice used as the final scroll marker.
+        toolName: "write", arguments: { path: "popup-fixture.txt", content: "fixture\n" },
+      }, {
         toolName: "YouShouldKnow",
         arguments: { title: POPUP_NOTICE_TITLE, body: POPUP_NOTICE_BODY, context: POPUP_NOTICE_CONTEXT },
       }] },

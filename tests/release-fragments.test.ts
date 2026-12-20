@@ -152,9 +152,7 @@ test("a fold with the permanent README releases only fragments and keeps the REA
     const strip = (lines: string[]) => lines.filter((l) => !/\t(CHANGELOG\.md|changes(\/.*)?)$/.test(l));
     assert.deepEqual(strip(lsTree(root, fold.target)), strip(lsTree(root, base)), "every other entry stays untouched");
     assert.deepEqual(fragments.verifyReleaseFold({ repoRoot: root, base, target: fold.target, n: 5 }), { notesSha256: fold.notesSha256 });
-    // Releasing the README away (nothing else remains) removes the whole tree:
-    // an ordinary PR deleting only the README is a docs change, but a fold
-    // over a README-less fragment base still drops changes/ entirely.
+    // Without the README, folding the last fragment removes changes/ entirely, as before.
     git(root, "reset", "-q", "--hard", base);
     const noReadme = commitFiles(root, { "changes/README.md": null }, "README removed");
     const plainFold = fragments.foldRelease({ repoRoot: root, base: noReadme, n: 5 });

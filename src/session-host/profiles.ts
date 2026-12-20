@@ -460,7 +460,9 @@ function validatedConfigEntry(agentDir: string, filename: string): MutableConfig
     );
   }
   try {
-    const stats = fstatSync(handle);
+    // Exact ids: NTFS file ids exceed 2^53, and two rounded ones could report
+    // independent files as aliases.
+    const stats = fstatSync(handle, { bigint: true });
     if (!stats.isFile()) {
       throw new Error(
         `session-host: config file ${path} is present but is not a regular file; ` +

@@ -23,6 +23,7 @@ import {
   MAX_NATIVE_JSONL_WINDOW_BYTES,
   readNativeJsonlTail,
 } from "../src/session-host/native-jsonl-tail";
+import { roundFileIds } from "./helpers/rounded-file-ids";
 
 const dirs: string[] = [];
 
@@ -71,8 +72,8 @@ test("returns only complete records and reports the scanned offset", async () =>
   assert.equal(read.droppedLeadingPartial, false);
   assert.equal(read.skippedBefore, false);
   assert.equal(read.oversizedLines, 0);
-  assert.equal(typeof read.identity.ino, "number");
-  assert.equal(typeof read.identity.dev, "number");
+  assert.equal(typeof read.identity.ino, "bigint");
+  assert.equal(typeof read.identity.dev, "bigint");
 });
 
 test("leaves a partial trailing record unread and resumable", async () => {
@@ -188,7 +189,22 @@ test("a record with invalid UTF-8 bytes fails the read instead of decoding silen
 
 test("refuses an identity change rather than reading a replacement file", async () => {
   const file = await tempFile(line({ type: "user" }));
-  const read = await readNativeJsonlTail({ path: file, from: 0, expectIdentity: { dev: 999_999, ino: 888_888 } });
+  const read = await readNativeJsonlTail({ path: file, from: 0, expectIdentity: { dev: 999_999n, ino: 888_888n } });
+  assert.deepEqual(read, { ok: false, reason: "identity-changed" });
+});
+
+test("tells apart two files whose ids round to the same JavaScript number", async (t) => {
+  t.after(roundFileIds());
+  const original = await tempFile(line({ type: "user" }));
+  const replacement = await tempFile(line({ type: "assistant" }));
+  const bound = await readNativeJsonlTail({ path: original, from: 0 });
+  const other = await readNativeJsonlTail({ path: replacement, from: 0 });
+  assert.ok(bound.ok && other.ok);
+  assert.equal(Number(bound.identity.ino), Number(other.identity.ino), "fixture: both ids round to one number");
+  assert.notEqual(bound.identity.ino, other.identity.ino);
+  const same = await readNativeJsonlTail({ path: original, from: 0, expectIdentity: bound.identity });
+  assert.equal(same.ok, true, "an exact id still matches its own file");
+  const read = await readNativeJsonlTail({ path: replacement, from: 0, expectIdentity: bound.identity });
   assert.deepEqual(read, { ok: false, reason: "identity-changed" });
 });
 

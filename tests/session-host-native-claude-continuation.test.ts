@@ -12,7 +12,7 @@
  * unreadable input is plainly false without touching the file.
  *
  * This is the POSIX reader contract. On native Windows the same question is
- * answered through the exact native handle reader instead (numeric identity is
+ * answered through the exact native handle reader instead (a `dev`/`ino` identity is
  * refused there, and fixture paths must be canonical), which
  * session-host-native-windows-claude-transcript-reader covers on a real
  * Windows runner; every case here skips on Windows by design.
@@ -270,9 +270,9 @@ test("absent, directory, and symlinked transcripts are false", async () => {
 
 test("an expected file identity must still match the opened file", async () => {
   const file = await transcript(ORDINARY + continuedIn());
-  const stats = await fs.stat(file);
+  const stats = await fs.stat(file, { bigint: true });
   assert.equal(await readClaudeConversationContinuation(query(file, { expectIdentity: { dev: stats.dev, ino: stats.ino } })), true);
-  assert.equal(await readClaudeConversationContinuation(query(file, { expectIdentity: { dev: stats.dev, ino: stats.ino + 1 } })), false);
+  assert.equal(await readClaudeConversationContinuation(query(file, { expectIdentity: { dev: stats.dev, ino: stats.ino + 1n } })), false);
 });
 
 test("reading changes nothing in the transcript or its directory", async () => {
@@ -412,9 +412,9 @@ test("a non-regular handle from the single open is refused without reading", { s
 
 test("expectIdentity is compared on the same handle that would be read", { skip: !fsConstants.O_NONBLOCK }, async (t) => {
   const file = await transcript(ORDINARY + continuedIn());
-  const spy = spyOpens(t, (state) => fakeHandle(state, { isFile: () => true, dev: 7, ino: 9, size: 4096 }));
+  const spy = spyOpens(t, (state) => fakeHandle(state, { isFile: () => true, dev: 7n, ino: 9n, size: 4096n }));
   const { state } = spy;
-  assert.equal(await readClaudeConversationContinuation(query(file, { expectIdentity: { dev: 7, ino: 8 } })), false);
+  assert.equal(await readClaudeConversationContinuation(query(file, { expectIdentity: { dev: 7n, ino: 8n } })), false);
   assert.equal(spy.opens.length, 1);
   assert.equal(state.readCalls, 0);
   assert.equal(state.closed, true);

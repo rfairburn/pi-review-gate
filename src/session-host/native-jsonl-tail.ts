@@ -54,10 +54,14 @@ export const MAX_NATIVE_JSONL_LINE_BYTES = 256 * 1024;
  */
 export const MAX_NATIVE_CLAUDE_JSONL_LINE_BYTES = MAX_NATIVE_JSONL_WINDOW_BYTES;
 
-/** Stable file identity for one open: a replacement changes at least one field. */
+/**
+ * Stable file identity for one open: a replacement changes at least one field.
+ * Both are exact 64-bit values: NTFS file ids exceed 2^53, where two different
+ * files can round to the same JavaScript number.
+ */
 export interface NativeJsonlFileIdentity {
-  readonly dev: number;
-  readonly ino: number;
+  readonly dev: bigint;
+  readonly ino: bigint;
 }
 
 /**
@@ -99,8 +103,8 @@ export interface NativeJsonlTailOptions {
 export interface NativeJsonlTailSuccess {
   readonly ok: true;
   /** Modification metadata from the same handle and observation as fileSize. */
-  readonly mtimeMs: number;
-  readonly ctimeMs: number;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
   /** Identity of the file actually read. */
   readonly identity: NativeJsonlFileIdentity;
   /** File size observed under that same handle. */
@@ -192,14 +196,14 @@ export async function readNativeJsonlTail(options: NativeJsonlTailOptions): Prom
     // Do not follow a swapped symlink or wait on a swapped FIFO before stat.
     handle = await fsPromises.open(options.path,
       fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
-    const stats = await handle.stat();
+    const stats = await handle.stat({ bigint: true });
     if (!stats.isFile()) return fail("not-a-regular-file");
     const identity: NativeJsonlFileIdentity = { dev: stats.dev, ino: stats.ino };
     if (options.expectIdentity !== undefined
       && (options.expectIdentity.dev !== identity.dev || options.expectIdentity.ino !== identity.ino)) {
       return fail("identity-changed");
     }
-    const fileSize = stats.size;
+    const fileSize = Number(stats.size);
     options.onFileSize?.(identity, fileSize);
     if (fileSize < options.from) return fail("truncated");
 
@@ -233,8 +237,8 @@ export async function readNativeJsonlTail(options: NativeJsonlTailOptions): Prom
       if (firstSeparator < 0) {
         return complete({
           ok: true,
-          mtimeMs: stats.mtimeMs,
-          ctimeMs: stats.ctimeMs,
+          mtimeNs: stats.mtimeNs,
+          ctimeNs: stats.ctimeNs,
           identity,
           fileSize,
           windowStart,
@@ -275,8 +279,8 @@ export async function readNativeJsonlTail(options: NativeJsonlTailOptions): Prom
     // `consumed` is exactly the offset the caller may resume from.
     return complete({
       ok: true,
-      mtimeMs: stats.mtimeMs,
-      ctimeMs: stats.ctimeMs,
+      mtimeNs: stats.mtimeNs,
+      ctimeNs: stats.ctimeNs,
       identity,
       fileSize,
       windowStart,

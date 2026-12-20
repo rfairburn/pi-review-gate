@@ -57,8 +57,8 @@
  * holds it, and unwritable while read), and the bounded tail, its boundary
  * byte, and the 128-bit identity and unchanged size/last-write rechecks all
  * come from that one handle. The framing rules and
- * the record decision below are unchanged. Node's numeric `dev`/`ino` cannot be
- * mapped exactly onto that handle's identity, so a numeric `expectIdentity` is
+ * the record decision below are unchanged. Node's `dev`/`ino` cannot be
+ * mapped exactly onto that handle's 128-bit identity, so an `expectIdentity` is
  * refused there; the Windows fence is `expectWindowsIdentity`, taken from a held
  * handle by {@link proveClaudeTranscriptWindowsIdentity}. No trusted System32
  * Windows PowerShell 5.1 or helper environment means no proof: false.
@@ -308,7 +308,7 @@ async function readWindowsTranscriptTail(
  * Native Windows binding-time identity of the exact transcript, taken from a
  * held, fully proved handle (the same path proofs as the read; no content is
  * read), or undefined. Undefined on every other platform, where the caller's
- * existing numeric identity applies unchanged.
+ * existing `dev`/`ino` identity applies unchanged.
  */
 export async function proveClaudeTranscriptWindowsIdentity(
   query: { readonly transcriptPath: string; readonly fromSessionId: string },
@@ -346,7 +346,7 @@ export async function readClaudeConversationContinuation(
 
     let records: readonly string[] | null;
     if (process.platform === "win32") {
-      // A numeric identity cannot be mapped exactly onto the handle's identity.
+      // A `dev`/`ino` identity cannot be mapped exactly onto the handle's identity.
       if (expectIdentity !== undefined) return false;
       records = await readWindowsTranscriptTail(transcriptPath, expectWindowsIdentity,
         dependencies.windowsReader ?? hostWindowsTranscriptReader());

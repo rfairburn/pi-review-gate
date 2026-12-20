@@ -2083,7 +2083,7 @@
     },
     "tests/session-host-native-claude-continuation.test.ts": {
       "triage": "c",
-      "reason": "POSIX reader contract (one no-follow, nonblocking Node open and numeric dev/ino identity); every case skips on win32 by design. Native Windows reads go through the exact handle reader, covered by session-host-native-windows-claude-transcript-reader (alpha)."
+      "reason": "POSIX reader contract (one no-follow, nonblocking Node open and exact dev/ino identity); every case skips on win32 by design. Native Windows reads go through the exact handle reader, covered by session-host-native-windows-claude-transcript-reader (alpha)."
     },
     "tests/session-host-native-claude-daemon-attach.test.ts": {
       "triage": "a",
@@ -3934,6 +3934,29 @@
     "tests/windows-powershell-discovery.test.ts": {
       "triage": "b",
       "reason": "Injected where/existence-check seams for findWindowsExecutable and findWindowsPowerShell."
+    },
+    "tests/windows-file-id-precision.test.ts": {
+      "triage": "a",
+      "reason": "#1207: the rounded-file-ids helper substitutes distinct exact ids that all round to one JavaScript number, so no case depends on the ids NTFS assigns. The ApplyPatch, checkpoint, and snapshot cases replace real files or swap real directories on the native filesystem; the checkpoint and snapshot comparison cases also have the helper give every file one change time, which leaves the file id as the only evidence. The profiles case uses two independent config files whose ids round together. The last two cases check the stored id form and touch no files.",
+      "nativeCases": [
+        "ApplyPatch refuses to overwrite a replacement whose id rounds to the original's",
+        "raw checkpoint capture refuses a parent directory swapped for one with a rounded id",
+        "profiles with independent config files are admitted when their ids round to one number",
+        "a raw checkpoint reports a replacement whose id rounds to the original's",
+        "a Git checkpoint reports an untracked replacement whose id rounds to the original's",
+        "snapshot reuse re-reads a replacement whose id rounds to the original's",
+        "a raw checkpoint reports files behind a swapped parent directory",
+        "a Git checkpoint reports untracked files behind a swapped parent directory",
+        "snapshot reuse re-reads files behind a swapped parent directory",
+        "stored ids stay exact through JSON, and ids an earlier version rounded still match",
+        "an id with the top bit set, which Node reports as negative, is stored unsigned and exact"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ]
     }
   }
 }

@@ -66,6 +66,7 @@ import {
 import { NativeClaudeStatusReducer } from "../src/session-host/native-claude-status";
 import type { NativeStatusObservation } from "../src/session-host/native-status";
 import { MAX_NATIVE_SESSION_NAME_LENGTH } from "../src/session-host/protocol";
+import { roundFileIds } from "./helpers/rounded-file-ids";
 
 const SESSION = "11111111-1111-4111-8111-111111111111";
 const OTHER_SESSION = "22222222-2222-4222-8222-222222222222";
@@ -1581,7 +1582,7 @@ test("truncation of the bound transcript withdraws instead of producing Ready", 
   h.controller.dispose();
 });
 
-test("replacing the bound transcript file is a gap, not a witness", async () => {
+test("replacing the bound transcript file is a gap, not a witness", async (t) => {
   // Windows cannot rename onto a destination the tail reader still holds open,
   // and with the real watch a callback-triggered read can open the path at any
   // moment, so the single rename below could land as an EPERM race. Windows
@@ -1590,16 +1591,17 @@ test("replacing the bound transcript file is a gap, not a witness", async () => 
   // reader, so nothing holds the path across the single rename, and the empty
   // gap list after that drain shows the original file's identity was accepted
   // (the armed tail read passes expectIdentity, so a settled read with a
-  // mismatched handle would have reported a gap here). The lstat precondition
-  // shows the replacement is distinguishable by the same numeric dev/ino
-  // comparison the reader makes, so the only gap the second read can report
-  // for this rename is `replaced`. The PostToolUse below stays the bounded
+  // mismatched handle would have reported a gap here). On every platform the
+  // two files get exact ids that round to one JavaScript number, so the result
+  // never depends on which ids the filesystem assigned, and the only gap the
+  // second read can report for this rename is `replaced`. The PostToolUse below stays the bounded
   // second chance that finds the gap — nothing drives the manual watch after
   // the rename — and the second drain settles that read and pins the reported
   // gap, so a timeout can no longer stand in for an unnamed cause. POSIX
   // keeps the real watch and its timing untouched.
   const windows = process.platform === "win32";
   const received: NativeClaudeWatchHandlers[] = [];
+  t.after(roundFileIds());
   const h = await createHarness(windows ? { watchFile: manualWatch(received) } : {});
   const opens = windows ? observeOpens() : null;
   try {
@@ -1615,17 +1617,6 @@ test("replacing the bound transcript file is a gap, not a witness", async () => 
 
     const replacement = path.join(h.dir, "replacement.jsonl");
     await fs.writeFile(replacement, summaryRow(), "utf8");
-    if (opens) {
-      // The tail reader compares numeric stats.dev/stats.ino of the opened
-      // handle with the bound identity; NTFS file ids can exceed 2^53 and
-      // round to the same JS number, which would make the replacement look
-      // like the original file. Fail fast and name that cause here rather
-      // than reporting a different gap or timing out later.
-      const before = await fs.lstat(h.transcript);
-      const next = await fs.lstat(replacement);
-      assert.ok(before.dev !== next.dev || before.ino !== next.ino,
-        "fixture precondition: the replacement is distinguishable by the reader's number identity");
-    }
     await fs.rename(replacement, h.transcript);
     // A non-work event is the bounded second chance after a lost watch callback.
     h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "tool-b" });
@@ -2854,7 +2845,10 @@ test("#812: watcher replacement must not silently skip an unread record", async 
   }
 });
 
-test("a transcript gap withdraws only the claim it supported, keeping the hook census", async () => {
+test("a transcript gap withdraws only the claim it supported, keeping the hook census", async (t) => {
+  // The replacement's exact id rounds to the original's JavaScript number, so
+  // this never depends on which ids the filesystem assigned (#1207).
+  t.after(roundFileIds());
   const received: NativeClaudeWatchHandlers[] = [];
   const h = await createHarness({ watchFile: manualWatch(received) });
   const opens = observeOpens();

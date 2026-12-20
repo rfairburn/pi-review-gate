@@ -10,6 +10,7 @@
 import { createHash } from "node:crypto";
 import { isAbsolute, join } from "node:path";
 
+import { isStoredFileId, sameFileId, type FileId } from "../exact-file-stat";
 import { isStrictBase64 } from "../base64";
 import { GitCheckpointError } from "./errors";
 
@@ -43,8 +44,8 @@ export interface GitCheckpointUntrackedEntry {
   /** Full st_mode at capture time. */
   mode: number;
   /** Stat identity fields for cheap re-verification at comparison time. */
-  dev: number;
-  ino: number;
+  dev: FileId;
+  ino: FileId;
   size: number;
   mtimeMs: number;
   ctimeMs: number;
@@ -157,21 +158,21 @@ export function isPathSelected(path: string, selectors: ReadonlySet<string>): bo
 
 /** Stat identity used to prove a captured entry is still the same entry. */
 export interface StatIdentity {
-  dev: number;
-  ino: number;
+  dev: FileId;
+  ino: FileId;
   size: number;
   mtimeMs: number;
   ctimeMs: number;
   mode: number;
 }
 
-export function statIdentityOf(stat: { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number; mode: number }): StatIdentity {
+export function statIdentityOf(stat: { dev: FileId; ino: FileId; size: number; mtimeMs: number; ctimeMs: number; mode: number }): StatIdentity {
   return { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, mode: stat.mode };
 }
 
 export function sameStatIdentity(actual: StatIdentity, expected: StatIdentity): boolean {
-  return actual.dev === expected.dev
-    && actual.ino === expected.ino
+  return sameFileId(actual.dev, expected.dev)
+    && sameFileId(actual.ino, expected.ino)
     && actual.size === expected.size
     && actual.mtimeMs === expected.mtimeMs
     && actual.ctimeMs === expected.ctimeMs
@@ -344,7 +345,10 @@ export function decodeGitCheckpointRecord(json: string): GitCheckpointRecord {
     if (typeof mode !== "number" || !Number.isInteger(mode) || mode < 0 || mode > 0o7777777) {
       return malformed(`invalid untracked mode for ${entry.path}`);
     }
-    for (const field of ["dev", "ino", "size", "mtimeMs", "ctimeMs"] as const) {
+    const { dev, ino } = entry;
+    if (!isStoredFileId(dev)) return malformed(`invalid dev for ${entry.path}`);
+    if (!isStoredFileId(ino)) return malformed(`invalid ino for ${entry.path}`);
+    for (const field of ["size", "mtimeMs", "ctimeMs"] as const) {
       const v = entry[field];
       if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return malformed(`invalid ${field} for ${entry.path}`);
     }
@@ -352,8 +356,8 @@ export function decodeGitCheckpointRecord(json: string): GitCheckpointRecord {
       path: entry.path,
       kind: "file",
       mode,
-      dev: entry.dev as number,
-      ino: entry.ino as number,
+      dev,
+      ino,
       size: entry.size as number,
       mtimeMs: entry.mtimeMs as number,
       ctimeMs: entry.ctimeMs as number,

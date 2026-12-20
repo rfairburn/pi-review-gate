@@ -7,9 +7,10 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { lstat, mkdir, realpath, rm } from "node:fs/promises";
+import { mkdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 
+import { lstatExact } from "../exact-file-stat";
 import { GitCheckpointError, isAbortClassified, messageOf, preserveAdvanceFailure, resultFromError, throwIfAborted, type CheckpointAdvanceResult, type GitCheckpointResult } from "./errors";
 import { GIT_CHECKPOINT_DESCRIPTOR_FORMAT, GIT_CHECKPOINT_RECORD_FORMAT, SCRATCH_SUBDIR, assertValidDescriptor, checkpointRefForWindow, decodeGitCheckpointRecord, encodeGitCheckpointRecord, isPathSelected, isSafeRelativePath, isSafeWindowId, sameStatIdentity, statIdentityOf, type GitCheckpointDescriptor, type GitCheckpointRecord, type GitCheckpointUntrackedEntry } from "./record";
 import { DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_UNTRACKED_BYTES, DEFAULT_TIMEOUT_MS, ZERO_OID_SHA1, ZERO_OID_SHA256, runGit, runGitWithInput, type GitRunSpec } from "./run-git";
@@ -351,7 +352,7 @@ export async function advanceGitCheckpoint(
       throwIfAborted(spec.signal);
       const absolute = join(repo.root, ...entry.path.split("/"));
       await assertContainedParents(repo.root, absolute);
-      const current = await lstat(absolute).catch((error: unknown) => {
+      const current = await lstatExact(absolute).catch((error: unknown) => {
         throw new GitCheckpointError(`selected untracked path ${entry.path} changed during advancement: ${messageOf(error)}`, "untracked_capture_race");
       });
       if (!sameStatIdentity(statIdentityOf(current), statIdentityOf(entry))) {

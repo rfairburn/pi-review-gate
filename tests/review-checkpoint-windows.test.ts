@@ -68,6 +68,28 @@ function targetPermissionStat<T extends { mode: number; uid: number }>(stat: T, 
   return stat;
 }
 
+type RawStat = Awaited<ReturnType<typeof fsp.lstat>>;
+/**
+ * The plans above model Node's number-valued stat. Production asks for the bigint
+ * form where it compares file ids, so carry every modelled change over to it.
+ */
+async function modelledStat(read: (options?: { bigint: true }) => Promise<any>, options: { bigint?: boolean } | undefined,
+  model: (stat: RawStat) => void): Promise<any> {
+  const stat = await read();
+  const observed = { ...stat };
+  model(stat);
+  if (!options?.bigint) return stat;
+  const exact = await read({ bigint: true });
+  for (const field of ["dev", "ino", "mode", "uid", "gid", "size"] as const) {
+    if (stat[field] !== observed[field]) exact[field] += BigInt(stat[field] - observed[field]);
+  }
+  for (const field of ["mtime", "ctime"] as const) {
+    const drift = stat[`${field}Ms`] - observed[`${field}Ms`];
+    if (drift !== 0) exact[`${field}Ns`] += BigInt(Math.round(drift * 1e6));
+  }
+  return exact;
+}
+
 // Wrap the production fs/promises binding, not a replacement checkpoint
 // implementation. Directory handles are simulated on every host; file I/O,
 // publication, reload, and cleanup use real disposable filesystem fixtures.
@@ -94,13 +116,13 @@ async function injected(plan: Plan, run: (events: string[]) => Promise<void>): P
     return plan.modelTargetPermissions === false ? stat : targetPermissionStat(stat, host, targetPlatform, owned(path));
   };
   Object.defineProperty(process, "platform", { ...platform, value: targetPlatform });
-  fsp.lstat = async (...args: any[]) => {
-    const stat = surface(await realLstat(...args), args[0]);
-    if (!stat.isFile() || !plan.windowsDeviceMismatch) return stat;
-    if (basename(String(args[0])) === "sample.txt") samplePathStats++;
-    stat.dev = plan.pathDeviceChanges && samplePathStats === 3 ? 1 : (plan.pathDeviceId ?? 0);
-    return stat;
-  };
+  fsp.lstat = async (path: string, options?: { bigint?: boolean }) =>
+    modelledStat((form) => realLstat(path, form), options, (stat) => {
+      surface(stat, path);
+      if (!stat.isFile() || !plan.windowsDeviceMismatch) return;
+      if (basename(path) === "sample.txt") samplePathStats++;
+      stat.dev = plan.pathDeviceChanges && samplePathStats === 3 ? 1 : (plan.pathDeviceId ?? 0);
+    });
   fsp.open = async (path: string, flags: string | number, mode?: number) => {
     if ((await realLstat(path).catch(() => undefined))?.isDirectory()) {
       const index = ++directories;
@@ -119,18 +141,18 @@ async function injected(plan: Plan, run: (events: string[]) => Promise<void>): P
       let stats = 0;
       return new Proxy(handle, {
         get(target, key) {
-          if (key === "stat") return async () => {
-            const stat = surface(await target.stat(), path);
+          if (key === "stat") return async (options?: { bigint?: boolean }) => modelledStat((form) => target.stat(form), options, (stat) => {
+            surface(stat, path);
             if (plan.windowsDeviceMismatch) stat.dev = HANDLE_DEVICE_ID;
             if (plan.statFault && ++stats === (plan.statFaultAt ?? 1)) {
               const previous = stat[plan.statFault];
               // NTFS inode numbers can exceed MAX_SAFE_INTEGER: +1 may round
               // back to the same Number. Prove the injected drift is distinct.
-              stat[plan.statFault] += Math.max(1, Math.abs(previous) * Number.EPSILON * 2);
+              // Whole numbers only: the bigint form cannot carry a fraction.
+              stat[plan.statFault] += Math.max(1, Math.ceil(Math.abs(previous) * Number.EPSILON * 2));
               assert.notEqual(stat[plan.statFault], previous, "stat fault must change the observed value");
             }
-            return stat;
-          };
+          });
           const value = Reflect.get(target, key, target);
           return typeof value === "function" ? value.bind(target) : value;
         },

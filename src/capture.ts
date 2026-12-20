@@ -1,9 +1,10 @@
 import { execFile, type PromiseWithChild } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants, type Dirent, type Stats } from "node:fs";
-import { lstat, open, readlink, readdir, realpath } from "node:fs/promises";
+import { constants, type Dirent } from "node:fs";
+import { open, readlink, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { handleStatExact, lstatExact, type ExactFileStat, type FileId } from "./exact-file-stat";
 import { checkReviewCaptureSignal } from "./review-capture-deadline";
 
 const execFileAsync = promisify(execFile);
@@ -113,8 +114,8 @@ export interface FileSnapshot {
   size: number;
   mtimeMs: number;
   ctimeMs?: number;
-  dev?: number;
-  ino?: number;
+  dev?: FileId;
+  ino?: FileId;
   mode?: number;
   entryType?: "file" | "symlink" | "gitlink";
   linkTarget?: string;
@@ -190,9 +191,9 @@ export async function createWorkspaceSnapshot(cwd: string, options: SnapshotOpti
     throwIfAborted(options.signal);
     const absolutePath = resolve(root, relativePath);
     try {
-      let fileStat: Stats;
+      let fileStat: ExactFileStat;
       try {
-        fileStat = await lstat(absolutePath);
+        fileStat = await lstatExact(absolutePath);
       } catch (error) {
         throwIfAborted(options.signal);
         omissionsTruncated = recordSnapshotOmission(omissions, omissionsTruncated, "file", relativePath, error);
@@ -391,10 +392,10 @@ export async function createPathSnapshot(cwd: string, pathLike: string, options:
   const absolutePath = isAbsolute(pathLike) ? resolve(pathLike) : resolve(root, pathLike);
   const relativePath = pathLabel(root, absolutePath);
 
-  let fileStat: Stats | undefined;
+  let fileStat: ExactFileStat | undefined;
   let lstatError: unknown;
   try {
-    fileStat = await lstat(absolutePath);
+    fileStat = await lstatExact(absolutePath);
   } catch (error) {
     throwIfAborted(options.signal);
     lstatError = error;
@@ -855,7 +856,7 @@ function markUnreadableDirectorySentinel(omissions: SnapshotOmission[]): void {
 function unreadableSnapshot(
   relativePath: string,
   absolutePath: string,
-  stat?: Stats,
+  stat?: ExactFileStat,
   entryType: "file" | "symlink" | "gitlink" = "file",
 ): FileSnapshot {
   return {
@@ -889,7 +890,7 @@ async function inspectFile(
   path: string,
   retainTextContent: boolean,
   signal?: AbortSignal,
-  expectedStat?: Stats,
+  expectedStat?: ExactFileStat,
   workspaceRoot?: string,
 ): Promise<InspectedFile> {
   throwIfAborted(signal);
@@ -901,7 +902,7 @@ async function inspectFile(
   const noFollow = process.platform === "win32" ? 0 : constants.O_NOFOLLOW;
   const handle = await open(path, constants.O_RDONLY | noFollow);
   try {
-    const openedStat = await handle.stat();
+    const openedStat = await handleStatExact(handle);
     if (
       !openedStat.isFile()
       || (expectedStat !== undefined && !sameCaptureStat(openedStat, expectedStat))
@@ -909,7 +910,7 @@ async function inspectFile(
       throw captureRaceError("workspace entry changed during capture");
     }
     const inspected = await inspectFileHandle(handle, retainTextContent, signal, expectedStat?.size);
-    if (expectedStat !== undefined && !sameCaptureStat(await handle.stat(), expectedStat)) {
+    if (expectedStat !== undefined && !sameCaptureStat(await handleStatExact(handle), expectedStat)) {
       throw captureRaceError("workspace entry changed during capture");
     }
     return inspected;
@@ -944,7 +945,7 @@ function captureRaceError(message: string): Error {
 }
 
 /** Stable identity across capture: the entry read must be the entry lstat'd. */
-function sameCaptureStat(actual: Stats, expected: Stats): boolean {
+function sameCaptureStat(actual: ExactFileStat, expected: ExactFileStat): boolean {
   return actual.dev === expected.dev
     && actual.ino === expected.ino
     && actual.size === expected.size
@@ -961,7 +962,7 @@ function sameCaptureStat(actual: Stats, expected: Stats): boolean {
  * than implied (also excluding symlink/gitlink transitions), and absolutePath
  * equality keeps a mismatched root from ever contributing a record.
  */
-function reusableIdentityMatches(reusable: FileSnapshot, stat: Stats, absolutePath: string): boolean {
+function reusableIdentityMatches(reusable: FileSnapshot, stat: ExactFileStat, absolutePath: string): boolean {
   return reusable.exists
     // An unreadable record has no verified hash; re-inspect it so a transient
     // read failure cannot become sticky across chained captures.
@@ -992,7 +993,7 @@ function reusableIdentityMatches(reusable: FileSnapshot, stat: Stats, absolutePa
 async function verifyReusableEntry(
   root: string,
   path: string,
-  expectedStat: Stats,
+  expectedStat: ExactFileStat,
   signal?: AbortSignal,
   afterOpenStat?: () => void | Promise<void>,
 ): Promise<void> {
@@ -1001,13 +1002,13 @@ async function verifyReusableEntry(
   const noFollow = process.platform === "win32" ? 0 : constants.O_NOFOLLOW;
   const handle = await open(path, constants.O_RDONLY | noFollow);
   try {
-    const openedStat = await handle.stat();
+    const openedStat = await handleStatExact(handle);
     if (!openedStat.isFile() || !sameCaptureStat(openedStat, expectedStat)) {
       throw captureRaceError("workspace entry changed during capture");
     }
     if (afterOpenStat) await afterOpenStat();
     throwIfAborted(signal);
-    const finalStat = await handle.stat();
+    const finalStat = await handleStatExact(handle);
     throwIfAborted(signal);
     if (!finalStat.isFile() || !sameCaptureStat(finalStat, expectedStat)) {
       throw captureRaceError("workspace entry changed during capture");
@@ -1274,7 +1275,7 @@ function isPathWithin(root: string, candidate: string): boolean {
 function symlinkSnapshot(
   relativePath: string,
   absolutePath: string,
-  fileStat: Stats,
+  fileStat: ExactFileStat,
   linkTarget: string,
 ): FileSnapshot {
   return {
@@ -1313,7 +1314,7 @@ async function createGitlinkSnapshot(
   root: string,
   relativePath: string,
   absolutePath: string,
-  fileStat: Stats,
+  fileStat: ExactFileStat,
   signal?: AbortSignal,
 ): Promise<FileSnapshot | undefined> {
   // Only reachable for entries Git itself listed (git mode) or after lstat

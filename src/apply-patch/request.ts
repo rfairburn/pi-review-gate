@@ -22,6 +22,7 @@
 /// reports the accumulated delta truthfully instead of pretending otherwise.
 
 import { randomUUID } from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import { chmod, lstat, link, mkdir, readFile, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type { ChangedFile } from "../capture";
@@ -74,11 +75,25 @@ const MAX_REQUESTED_DIFF_CHARS = 4_000;
 const MAX_FINAL_DIFF_BYTES = 8_000;
 const MAX_DELETE_SOURCE_BYTES = 262_144;
 
+/**
+ * Exact identity fields. A replacement can keep the size, mode, and mtime, so
+ * the file id alone may decide; NTFS ids exceed 2^53 and lose precision as
+ * JavaScript numbers.
+ */
 interface FileIdentity {
-  ino: number;
+  ino: bigint;
   mode: number;
   size: number;
-  mtimeMs: number;
+  mtimeNs: bigint;
+}
+
+function fileIdentityOf(stats: BigIntStats): FileIdentity {
+  return { ino: stats.ino, mode: Number(stats.mode), size: Number(stats.size), mtimeNs: stats.mtimeNs };
+}
+
+function sameFileIdentity(actual: FileIdentity, expected: FileIdentity): boolean {
+  return actual.ino === expected.ino && actual.size === expected.size
+    && actual.mtimeNs === expected.mtimeNs && actual.mode === expected.mode;
 }
 
 interface SourceState {
@@ -254,7 +269,7 @@ async function prepareOperation(
 
 async function readSource(rootLexical: string, path: string, field: string): Promise<SourceState> {
   const resolved = await resolveTargetPath(rootLexical, path, field);
-  let stats = await lstat(resolved.absolute).catch((error: unknown) => {
+  let stats = await lstat(resolved.absolute, { bigint: true }).catch((error: unknown) => {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT") throw new Error(`${path} does not exist; only create_file may add a new file`);
     if (code === "ENOTDIR") throw new Error(`${path} cannot exist because an intermediate path component is not a directory`);
@@ -270,13 +285,13 @@ async function readSource(rootLexical: string, path: string, field: string): Pro
     // Remember the link's own identity before following it: a removal
     // operation unlinks this named entry, so it must be able to verify at
     // commit time that it is still removing the very link that was validated.
-    linkIdentity = { ino: stats.ino, mode: stats.mode, size: stats.size, mtimeMs: stats.mtimeMs };
+    linkIdentity = fileIdentityOf(stats);
     target = await realpath(resolved.absolute).catch((error: unknown) => {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT") throw new Error(`${path} is a dangling symlink; its target does not exist`);
       throw new Error(`${path}: ${messageOf(error)}`);
     });
-    stats = await lstat(target).catch((error: unknown) => {
+    stats = await lstat(target, { bigint: true }).catch((error: unknown) => {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT") throw new Error(`${path} does not exist; only create_file may add a new file`);
       throw new Error(`${path}: ${messageOf(error)}`);
@@ -300,7 +315,7 @@ async function readSource(rootLexical: string, path: string, field: string): Pro
     resolved,
     target,
     ...(linkIdentity !== undefined ? { linkIdentity } : {}),
-    identity: { ino: stats.ino, mode: stats.mode, size: stats.size, mtimeMs: stats.mtimeMs },
+    identity: fileIdentityOf(stats),
     originalBytes,
     body,
     hadBom,
@@ -491,14 +506,13 @@ async function commitOperation(
 async function revalidateSource(source: SourceState, display: string): Promise<void> {
   let stats;
   try {
-    stats = await lstat(source.target);
+    stats = await lstat(source.target, { bigint: true });
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT") throw new Error(`${display} no longer exists; refusing to continue`);
     throw new Error(`${display}: ${messageOf(error)}`);
   }
-  const identity = source.identity;
-  if (stats.ino !== identity.ino || stats.size !== identity.size || stats.mtimeMs !== identity.mtimeMs || stats.mode !== identity.mode) {
+  if (!sameFileIdentity(fileIdentityOf(stats), source.identity)) {
     throw new Error(`${display} changed after validation; refusing to overwrite concurrent edits`);
   }
 }
@@ -516,7 +530,7 @@ async function revalidateNamedLink(source: SourceState, display: string): Promis
   if (source.linkIdentity === undefined) return;
   let stats;
   try {
-    stats = await lstat(source.resolved.absolute);
+    stats = await lstat(source.resolved.absolute, { bigint: true });
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT") throw new Error(`${display} no longer exists; refusing to continue`);
@@ -525,8 +539,7 @@ async function revalidateNamedLink(source: SourceState, display: string): Promis
   if (!stats.isSymbolicLink()) {
     throw new Error(`${display} was replaced with a non-symlink after validation; refusing to remove the replacement`);
   }
-  const identity = source.linkIdentity;
-  if (stats.ino !== identity.ino || stats.size !== identity.size || stats.mtimeMs !== identity.mtimeMs || stats.mode !== identity.mode) {
+  if (!sameFileIdentity(fileIdentityOf(stats), source.linkIdentity)) {
     throw new Error(`${display} was replaced after validation; refusing to remove the replacement`);
   }
   // Inode reuse can in principle hand a fresh link the same identity fields,

@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  appendFileSync, mkdirSync, mkdtempSync, existsSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync,
+  appendFileSync, mkdirSync, mkdtempSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
@@ -24,6 +24,7 @@ import {
   type EolDeclineReason,
   type LandingEolBatch,
 } from "../src/execution/landing-eol-batch.js";
+import { roundFileIds } from "./helpers/rounded-file-ids";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
 
 const NO_EOL: CheckoutEolConfig = { autocrlf: "", eol: "" };
@@ -1389,6 +1390,35 @@ test("an attribute change between Git probes cannot authorize conversion", async
       shim.stop();
     }
     assert.equal(git(src.root, ["check-attr", "filter", "--", "file.txt"]).stdout.trim(), "file.txt: filter: marker");
+  }
+});
+
+test("a rule file swapped for one whose id rounds to the original's is not evidence", async (t) => {
+  const src = source(t, { attrs: CRLF_RULE, files: LF_FILE });
+  const rules = join(src.root, ".gitattributes");
+  const incoming = join(src.root, ".git", "incoming");
+  const size = lstatSync(rules).size;
+  writeFileSync(incoming, "#".repeat(size - 1) + "\n");
+  const fsp = require("node:fs/promises") as typeof import("node:fs/promises");
+  const restoreIds = roundFileIds();
+  const open = fsp.open;
+  let swapped = false;
+  // Land the swap between the path stat and the open of the same rule file.
+  fsp.open = async (path, ...rest) => {
+    if (!swapped && String(path).endsWith(".gitattributes")) {
+      swapped = true;
+      renameSync(incoming, rules);
+    }
+    return open(path, ...rest);
+  };
+  try {
+    const { canonicalOid, reason } = await cleanOne(openBatch(t, src), "file.txt", CONTENT.crlf);
+    assert.ok(swapped, "fixture: the swap landed before the open");
+    assert.equal(canonicalOid, null);
+    assert.equal(reason, "attr-evidence-incomplete");
+  } finally {
+    fsp.open = open;
+    restoreIds();
   }
 });
 

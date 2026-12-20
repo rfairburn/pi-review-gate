@@ -80,7 +80,7 @@ export async function syncLooseGitObject(objectsDir: string, oid: string, requir
   const objectPath = join(shard, oid.slice(2));
   let before;
   try {
-    before = await lstat(objectPath);
+    before = await lstat(objectPath, { bigint: true });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       if (required) throw new Error("new synthetic checkpoint commit is missing from loose object storage");
@@ -92,11 +92,13 @@ export async function syncLooseGitObject(objectsDir: string, oid: string, requir
 
   const handle = await open(objectPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
-    const opened = await handle.stat();
+    // No change time backs this comparison, so ids stay exact: NTFS file ids
+    // above 2^53 could otherwise round to the same number.
+    const opened = await handle.stat({ bigint: true });
     // On Windows, path lstat can report dev=0 while fstat identifies the
     // volume. Normalize only that path-stat zero; all other identity fields
     // and nonzero device comparisons remain strict.
-    const openedDev = process.platform === "win32" && before.dev === 0 ? before.dev : opened.dev;
+    const openedDev = process.platform === "win32" && before.dev === 0n ? before.dev : opened.dev;
     if (!opened.isFile() || openedDev !== before.dev || opened.ino !== before.ino || opened.size !== before.size) {
       throw new Error("Git loose object changed while syncing its durability");
     }

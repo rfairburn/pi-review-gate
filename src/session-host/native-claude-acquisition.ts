@@ -367,7 +367,7 @@
  * failure of the lane itself withdraws everything the lane supported.
  */
 
-import { lstatSync, realpathSync, statSync, watch, type Stats } from "node:fs";
+import { lstatSync, realpathSync, statSync, watch, type BigIntStats } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 
 import { isRecord } from "../record-guard";
@@ -713,7 +713,14 @@ interface ActiveWatch {
   readonly handle: NativeClaudeFileWatch;
 }
 
-type VerifiedWatchEnd = Pick<NativeJsonlTailSuccess, "identity" | "fileSize" | "mtimeMs" | "ctimeMs">;
+type VerifiedWatchEnd = Pick<NativeJsonlTailSuccess, "identity" | "fileSize" | "mtimeNs" | "ctimeNs">;
+
+/** One path observation of the bound transcript, comparable with an opened handle's. */
+interface BoundTranscriptStat extends NativeJsonlFileIdentity {
+  readonly size: number;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+}
 
 /**
  * One pending corroboration of a fresh root `SessionStart`: the ONE read of the
@@ -1097,8 +1104,8 @@ export class NativeClaudeAcquisitionController {
    * title.
    */
   #titleSource: {
-    readonly dev: number;
-    readonly ino: number;
+    readonly dev: bigint;
+    readonly ino: bigint;
     customOffset: number;
     aiOffset: number;
   } | null = null;
@@ -2376,7 +2383,7 @@ export class NativeClaudeAcquisitionController {
    * Whether the outstanding `Stop` obligation was incurred by this exact file. Only
    * that file's coverage can settle it, and only its own boundaries may cancel it.
    */
-  #ceilingOwedByName(dev: number, ino: number): boolean {
+  #ceilingOwedByName(dev: bigint, ino: bigint): boolean {
     const owed = this.#titleCeilingIdentity;
     return this.#titleCeilingThrough !== 0
       && owed !== null && owed.dev === dev && owed.ino === ino;
@@ -3984,23 +3991,24 @@ export class NativeClaudeAcquisitionController {
   }
 
   /** One lstat of the positively bound path, with the closed failure codes. */
-  #statBound(): { readonly stats: Stats } | { readonly gap: NativeClaudeAcquisitionGapReason } {
+  #statBound(): { readonly stats: BoundTranscriptStat } | { readonly gap: NativeClaudeAcquisitionGapReason } {
     const path = this.#transcriptPath;
     if (path === null) return { gap: "unbound-transcript" };
-    let stats: Stats | undefined;
+    let stats: BigIntStats | undefined;
     try {
-      stats = lstatSync(path, { throwIfNoEntry: false });
+      stats = lstatSync(path, { bigint: true, throwIfNoEntry: false });
     } catch {
       return { gap: "unreadable" };
     }
     if (stats === undefined) return { gap: "unavailable" };
     if (stats.isSymbolicLink()) return { gap: "symlink" };
     if (!stats.isFile()) return { gap: "not-a-regular-file" };
-    return { stats };
+    const { dev, ino, size, mtimeNs, ctimeNs } = stats;
+    return { stats: { dev, ino, size: Number(size), mtimeNs, ctimeNs } };
   }
 
   /** Compaction cannot establish a new file identity or rebase an unread cursor. */
-  #compactionFile(atLeast: number): { readonly stats: Stats } | { readonly gap: NativeClaudeAcquisitionGapReason } {
+  #compactionFile(atLeast: number): { readonly stats: BoundTranscriptStat } | { readonly gap: NativeClaudeAcquisitionGapReason } {
     const bound = this.#statBound();
     if ("gap" in bound) return bound;
     const identity = this.#identity;
@@ -4193,7 +4201,7 @@ export class NativeClaudeAcquisitionController {
     const unchanged = (): boolean => {
       const bound = this.#statBound();
       return "stats" in bound && bound.stats.dev === end.identity.dev && bound.stats.ino === end.identity.ino
-        && bound.stats.size === end.fileSize && bound.stats.mtimeMs === end.mtimeMs && bound.stats.ctimeMs === end.ctimeMs;
+        && bound.stats.size === end.fileSize && bound.stats.mtimeNs === end.mtimeNs && bound.stats.ctimeNs === end.ctimeNs;
     };
     if (!unchanged()) return false;
     this.#watchRebound = true;
@@ -4391,8 +4399,8 @@ export class NativeClaudeAcquisitionController {
           readIdentity = result.identity;
           if (compactionFor === null && result.boundaryAtWindowStart && result.scannedToIsRecordBoundary
             && !result.droppedLeadingPartial && !result.trailingPartial && result.scannedTo === result.fileSize) {
-            const { identity, fileSize, mtimeMs, ctimeMs } = result;
-            verifiedWatchEnd = { identity, fileSize, mtimeMs, ctimeMs };
+            const { identity, fileSize, mtimeNs, ctimeNs } = result;
+            verifiedWatchEnd = { identity, fileSize, mtimeNs, ctimeNs };
           }
         }
       }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { PathLike, Stats } from "node:fs";
+import type { PathLike } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -7,15 +7,21 @@ import { syncLooseGitObject } from "../src/checkpoint/durability";
 
 const fsPromises = require("node:fs/promises") as typeof import("node:fs/promises");
 type FakeStat = {
-  dev: number;
-  ino: number;
-  size: number;
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
   isFile(): boolean;
   isSymbolicLink(): boolean;
 };
 
-function fakeStat(dev: number, ino = 17, size = 23, file = true): FakeStat {
-  return { dev, ino, size, isFile: () => file, isSymbolicLink: () => false };
+function fakeStat(dev: number, ino: number | bigint = 17, size = 23, file = true): FakeStat {
+  return { dev: BigInt(dev), ino: BigInt(ino), size: BigInt(size), isFile: () => file, isSymbolicLink: () => false };
+}
+
+/** What Node returns for the requested stat form: numbers round, bigints do not. */
+function statForm(stat: FakeStat, options?: { bigint?: boolean }): unknown {
+  return options?.bigint ? stat
+    : { ...stat, dev: Number(stat.dev), ino: Number(stat.ino), size: Number(stat.size) };
 }
 
 /** Run the real durability validation against mocked path/open stats and platform. */
@@ -32,7 +38,7 @@ async function withMockedLooseObject(
   const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
 
   const fileHandle = {
-    stat: async () => openedStat as unknown as Stats,
+    stat: async (options?: { bigint?: boolean }) => statForm(openedStat, options),
     sync: async () => undefined,
     close: async () => undefined,
   } as unknown as FileHandle;
@@ -45,9 +51,9 @@ async function withMockedLooseObject(
     Object.defineProperty(process, "platform", { ...platformDescriptor, value: platform });
     Object.defineProperty(fsPromises, "lstat", {
       ...lstatDescriptor,
-      value: async (path: PathLike) => {
+      value: async (path: PathLike, options?: { bigint?: boolean }) => {
         assert.equal(String(path), objectPath);
-        return pathStat as unknown as Stats;
+        return statForm(pathStat, options);
       },
     });
     Object.defineProperty(fsPromises, "open", {
@@ -70,6 +76,7 @@ test("syncLooseGitObject rejects Windows device and other identity drift", async
   const driftCases: Array<[string, FakeStat, FakeStat]> = [
     ["nonzero device", fakeStat(5), fakeStat(6)],
     ["inode", fakeStat(5, 17), fakeStat(5, 18)],
+    ["inode beyond 2^53", fakeStat(5, 2n ** 60n + 1n), fakeStat(5, 2n ** 60n + 2n)],
     ["size", fakeStat(5, 17, 23), fakeStat(5, 17, 24)],
     ["file type", fakeStat(5), fakeStat(5, 17, 23, false)],
   ];

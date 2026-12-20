@@ -23,7 +23,7 @@ import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import type { Stats } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -165,7 +165,7 @@ function blobId(bytes: Buffer, format: "sha1" | "sha256"): string {
  * id, and whether it carries a NUL byte. Everything needed to trust a rendering,
  * established in a single bounded pass.
  */
-async function scanFile(path: string, format: "sha1" | "sha256", expected?: Stats):
+async function scanFile(path: string, format: "sha1" | "sha256", expected?: BigIntStats):
   Promise<{ ok: true; size: number; oid: string; nul: boolean } | { ok: false }> {
   let handle;
   try {
@@ -174,15 +174,17 @@ async function scanFile(path: string, format: "sha1" | "sha256", expected?: Stat
     return { ok: false };
   }
   try {
-    const info = await handle.stat();
+    // Exact ids: rounding NTFS file ids above 2^53 could hide a substituted file.
+    const info = await handle.stat({ bigint: true });
     if (!info.isFile()) return { ok: false };
     if (expected && (info.dev !== expected.dev || info.ino !== expected.ino || info.size !== expected.size)) return { ok: false };
-    const hash = createHash(format).update(`blob ${info.size}\0`);
+    const size = Number(info.size);
+    const hash = createHash(format).update(`blob ${size}\0`);
     const buffer = Buffer.alloc(CHUNK);
     let read = 0;
     let nul = false;
-    while (read < info.size) {
-      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, info.size - read), read);
+    while (read < size) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - read), read);
       if (bytesRead === 0) return { ok: false };
       read += bytesRead;
       const piece = buffer.subarray(0, bytesRead);
@@ -190,7 +192,7 @@ async function scanFile(path: string, format: "sha1" | "sha256", expected?: Stat
       if (!nul && piece.includes(0)) nul = true;
     }
     if ((await handle.read(buffer, 0, 1, read)).bytesRead !== 0) return { ok: false };
-    return { ok: true, size: info.size, oid: hash.digest("hex"), nul };
+    return { ok: true, size, oid: hash.digest("hex"), nul };
   } catch {
     return { ok: false };
   } finally {
@@ -230,7 +232,7 @@ async function worktreeBlobOid(root: string, relPath: string, format: "sha1" | "
   const target = isAbsolute(relPath) ? relPath : join(root, relPath);
   let info;
   try {
-    info = await lstat(target);
+    info = await lstat(target, { bigint: true });
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : "unreadable";
   }

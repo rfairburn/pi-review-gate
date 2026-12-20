@@ -18,7 +18,7 @@ import { captureWorkerReviewEvidencePolicy } from "../src/execution/review-evide
 import { effectiveReviewEvidenceSettings } from "../src/config";
 import { MAX_OBSERVED_TOOL_EVENTS, recordObservedToolEventEvidence } from "../src/evidence";
 import { ParentCheckpointLedger } from "../src/execution/parent-checkpoint-ledger";
-import { runReview } from "../src/review";
+import { collectPausedReviewExchange, runReview } from "../src/review";
 import { renderSubtaskEventCollapsed, setPiTuiHost } from "../src/message-expansion";
 
 const captureModule = require("../src/capture") as typeof import("../src/capture");
@@ -98,6 +98,32 @@ async function observedWrite(request: ExecutorRequest, content: string) {
 async function proof(root: string): Promise<Array<{ prompt: string; md: string; evidence: { events: unknown[]; toolObservationsTruncated?: boolean; requiresReview?: boolean; externalObservationRevision?: number; candidates: Array<{ path: string; baseline?: string; afterSnapshot?: { content?: string } }> }; request: string; patch: string }>> {
   return (await readFile(join(root, "proof.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
 }
+
+test("automatic Tools only retains a confirmed unreviewed landing across a pause without fabricating tool calls", async () => {
+  const f = await fixture();
+  try {
+    const cfg = config(f.root, { primaryReviewers: [{ source: "external", id: "reviewer" }], reviewLandedChanges: true, evidence: { primaryToolOnly: true } });
+    const state = createState();
+    beginAgentRun(state);
+    setReviewWindowCheckpointBaseline(state, { kind: "tool", cwd: f.source, capturedAt: new Date().toISOString() });
+    const window = state.reviewWindow!;
+    const ledger = new ParentCheckpointLedger({ config: () => cfg, state: () => state, cwd: () => f.source,
+      associationsSnapshot: () => { throw new Error("Tool bases must not compose checkpoint owners."); }, addActivityContext: () => {},
+    });
+    await writeFile(join(f.source, "LANDED"), "unreviewed landing content\n");
+    await ledger.checkpointParent(window.id, window.baseline, undefined, f.source, ["LANDED"], { taskId: "landing-task" }, { reviewed: false, detail: "unreviewed" });
+    const input = { cwd: f.source, config: cfg, evidence: window.evidence, window };
+    await collectPausedReviewExchange(input);
+    assert.equal(window.activeExchange, undefined);
+    beginAgentRun(state);
+    const result = await runReview({ ...input, request: "Review the landing", before: window.baseline!, requireNewToolActivity: true });
+    assert.equal(result.result?.verdict, "pass");
+    assert.match(result.evidenceCoverageNotice ?? "", /No structured tool observations/);
+    assert.deepEqual(window.evidence.events, []);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
 
 for (const scenario of [
   { mode: "observation", reviewed: false, includeLanded: true, assess: true },

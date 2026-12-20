@@ -1118,6 +1118,8 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
     // native agent-loop turns, no credentials or external model requests.
     writeFileSync(join(root, "provider", "turn-script.json"), JSON.stringify({ steps: [
       { toolCalls: [
+        // Earn the deferred-review frame used for mouse coordinates below.
+        { toolName: "write", arguments: { path: "clipboard-fixture.txt", content: "fixture\n" } },
         { toolName: "YouShouldKnow", arguments: { title: "Clipboard proof notice", body: "VISIBLE466-A αβ café\n\nVISIBLE466-B 雪 end" } },
         { toolName: "AskUserQuestion", arguments: { question: "VISIBLE466-Q αβ café\n\nVISIBLE466-R 雪 end", choices: ["Safe fixture choice"] } },
       ] }, { text: "ASSISTANT466-A αβ café\nASSISTANT466-B 雪 end" },

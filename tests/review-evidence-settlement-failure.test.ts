@@ -637,18 +637,20 @@ for (const fallback of [true, false]) {
 test("Primary On fallback: a failure alone starts no review; a caller-proven writer allows a context-only initial review", async () => {
   await fixture(async (f) => {
     await writeFile(join(f.root, "index.ts"), "before\n");
-    for (const qualifyingToolActivity of [false, true]) {
-      const baseline = await rawBaseline(f, `primary-${qualifyingToolActivity}`);
+    for (const [qualifyingToolActivity, mutationAttempt] of [[false, false], [true, false], [false, true]] as const) {
+      const baseline = await rawBaseline(f, `primary-${qualifyingToolActivity}-${mutationAttempt}`);
       await damage(f, baseline.descriptor);
       const notices: string[] = [];
       const output = await runReview({ cwd: f.root, request: "native turn", before: baseline, config: f.config, window: windowWith(f, baseline),
         checkpointScope: f.scope, evidencePolicy: policy(true, "primary"), requireNewToolActivity: true, qualifyingToolActivity,
+        nativeToolEvidence: { mutationAttempt, qualifyingObservation: false },
         notify: (message) => { notices.push(message); } });
       assert.equal(output.evidenceMethod, "tool-only-fallback");
       assert.match(notices.join("\n"), /snapshot-failure fallback.*\(baseline_verification: raw_checkpoint_failed\)/s);
       assert.doesNotMatch(notices.join("\n"), /could not be captured/, "the warning names the failed operation");
-      if (qualifyingToolActivity) {
+      if (mutationAttempt) {
         assert.equal(output.result?.verdict, "needs_changes", "the caller's proven writer fact admits the initial review");
+        assert.match(output.evidenceCoverageNotice ?? "", /No structured tool observations/);
       } else {
         assert.equal(output.changed, false);
         assert.equal(output.noReviewReason, "no_initial_changes", "an evidence failure is not reviewable activity");
@@ -675,7 +677,7 @@ test("paused fallback with distinct window and exchange baselines keeps the cumu
   });
 });
 
-test("a later session-latched Tools only turn with a caller-proven writer and no observations still needs reviewable evidence", async () => {
+test("a later session-latched Tools only turn with bare tool activity still needs reviewable evidence", async () => {
   await fixture(async (f) => {
     const basis: ReviewBaseline = { kind: "tool", cwd: f.root, capturedAt: new Date().toISOString(), fallback: true };
     const output = await runReview({ cwd: f.root, request: "latched native turn", before: basis, config: f.config, window: windowWith(f, basis),
@@ -749,33 +751,35 @@ test("an explicit initial Primary fallback assessment runs without observations 
   });
 });
 
-test("allowInitialContextOnlyFallback admits only this run's typed first-assessment fallback past both automatic gates", async () => {
+test("automatic fallback requires independent mutation evidence and discloses absent observations", async () => {
   await fixture(async (f) => {
     await writeFile(join(f.root, "index.ts"), "before\n");
     const automatic = { requireNewToolActivity: true as const, checkpointScope: f.scope, config: f.config, cwd: f.root, request: "automatic" };
-    // Without the opt-in, a Pi automatic fallback with no observations still stops.
+    // A capture failure is not a mutation.
     const plain = await rawBaseline(f, "opt-in-absent");
     await damage(f, plain.descriptor);
     const without = await runReview({ ...automatic, before: plain, window: windowWith(f, plain), evidencePolicy: primaryOn() });
     assert.equal(without.noReviewReason, "no_initial_changes");
     assert.equal(await reviewerRuns(f), 0);
-    // After the caller's own writer gate, the opt-in admits that first assessment.
+    // The same failure can use independently established work without event details.
     const opted = await rawBaseline(f, "opt-in-present");
     await damage(f, opted.descriptor);
     const optedWindow = windowWith(f, opted);
-    const admitted = await runReview({ ...automatic, before: opted, window: optedWindow, evidencePolicy: primaryOn(), allowInitialContextOnlyFallback: true });
+    optedWindow.activeExchange!.landedWork = true;
+    const admitted = await runReview({ ...automatic, before: opted, window: optedWindow, evidencePolicy: primaryOn() });
+    assert.match(admitted.evidenceCoverageNotice ?? "", /No structured tool observations/);
     assert.equal(admitted.evidenceMethod, "tool-only-fallback");
     assert.equal(admitted.result?.verdict, "needs_changes");
     assert.equal(await reviewerRuns(f), 1);
     if (optedWindow.bundleDir) await rm(optedWindow.bundleDir, { recursive: true, force: true });
     // Ineligible: a later session-latched turn with no failure in this assessment.
     const latched: ReviewBaseline = { kind: "tool", cwd: f.root, capturedAt: new Date().toISOString(), fallback: true };
-    const latchedRun = await runReview({ ...automatic, before: latched, window: windowWith(f, latched), allowInitialContextOnlyFallback: true,
+    const latchedRun = await runReview({ ...automatic, before: latched, window: windowWith(f, latched),
       evidencePolicy: { toolOnly: true, snapshotFailureFallback: true, scope: "primary", sessionFallback: true } });
     assert.equal(latchedRun.changed, false);
     // Ineligible: an ordinary successful snapshot with no changes.
     const intact = await rawBaseline(f, "opt-in-snapshot");
-    const snapshotRun = await runReview({ ...automatic, before: intact, window: windowWith(f, intact), evidencePolicy: primaryOn(), allowInitialContextOnlyFallback: true });
+    const snapshotRun = await runReview({ ...automatic, before: intact, window: windowWith(f, intact), evidencePolicy: primaryOn() });
     assert.equal(snapshotRun.evidenceMethod, "snapshot");
     assert.equal(snapshotRun.noReviewReason, "no_initial_changes");
     // Ineligible: not the window's first assessment.
@@ -788,7 +792,7 @@ test("allowInitialContextOnlyFallback admits only this run's typed first-assessm
     laterWindow.activeExchange!.baseline = laterBase;
     recordReviewerFeedback(state, { result: { reviewerId: "gate", verdict: "pass", summary: "earlier pass", findings: [] },
       source: "automatic", disposition: "sent_for_observation", reviewSequence: 1 });
-    const laterRun = await runReview({ ...automatic, before: laterBase, window: laterWindow, evidencePolicy: primaryOn(), allowInitialContextOnlyFallback: true });
+    const laterRun = await runReview({ ...automatic, before: laterBase, window: laterWindow, evidencePolicy: primaryOn() });
     assert.equal(laterRun.changed, false);
     assert.equal(laterRun.result, undefined);
     assert.equal(await reviewerRuns(f), 1, "no ineligible run launched a reviewer");
@@ -1941,7 +1945,7 @@ for (const fallback of [true, false]) {
         const session = {};
         const notices: string[] = [];
         const output = await runReview({ cwd: f.root, request: "review the edit", before: baseline, window,
-          config: { ...f.config, reviewCaptureTimeoutMs: 1234 }, checkpointScope: f.scope, allowInitialContextOnlyFallback: true,
+          config: { ...f.config, reviewCaptureTimeoutMs: 1234 }, checkpointScope: f.scope,
           evidencePolicy: { ...policy(fallback, "primary"), session }, notify: (message) => { notices.push(message); } });
         await assertSettled(f, fallback, output, notices, {
           operation: basis === "tool recovery" ? "settlement_retry" : "settlement_capture", reason: "capture_timeout" }, 0);
@@ -1963,7 +1967,7 @@ for (const fallback of [true, false]) {
       const window = windowWith(f, baseline);
       const notices: string[] = [];
       const output = await runReview({ cwd: f.root, request: "review the edit", before: baseline, window, config: f.config, checkpointScope: f.scope,
-        evidenceCaptureFailure: new ReviewEvidenceCaptureFailure(CAPTURE_TIMEOUT.detail), allowInitialContextOnlyFallback: true,
+        evidenceCaptureFailure: new ReviewEvidenceCaptureFailure(CAPTURE_TIMEOUT.detail),
         evidencePolicy: policy(fallback, "primary"), notify: (message) => { notices.push(message); } });
       await assertSettled(f, fallback, output, notices, { operation: "evidence_acquisition", reason: "capture_timeout" }, 0);
       assert.match(notices.join("\n"), /Review checkpoint capture timed out after 1234 ms/);
@@ -1988,7 +1992,7 @@ for (const fallback of [true, false]) {
         await writeFile(join(f.root, "index.ts"), "after\n");
         const notices: string[] = [];
         const output = await runReview({ cwd: f.root, request: "review the edit", before: baseline, window,
-          config: { ...f.config, reviewCaptureTimeoutMs: 1 }, checkpointScope: f.scope, allowInitialContextOnlyFallback: true,
+          config: { ...f.config, reviewCaptureTimeoutMs: 1 }, checkpointScope: f.scope,
           evidencePolicy: policy(fallback, "primary"), notify: (message) => { notices.push(message); } });
         await assertSettled(f, fallback, output, notices, { operation: "settlement_capture", reason: "capture_timeout" }, 0);
         assert.deepEqual(await owned(), before);

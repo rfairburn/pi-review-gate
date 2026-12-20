@@ -122,40 +122,18 @@ export interface ReviewRunInput {
   /** InPlace same-pass response only: caller established fresh captured
    * activity. Allows review of a return to the launch state, not snapshot drift. */
   capturedPassActivity?: boolean;
-  /**
-   * #736: a caller that records no review evidence of its own (the native
-   * automatic-review lane reports a tool call only as a name plus a read-only
-   * flag) supplies the activity fact directly. Present, it REPLACES both
-   * evidence-derived facts the automatic Primary gates use —
-   * {@linkcode hasNewQualifyingToolCall} for the `requireNewToolActivity`
-   * check and the captured pass-response activity. Absent (every Pi caller)
-   * both stay evidence-derived.
-   *
-   * #754: under snapshot evidence it means only that tools were actually
-   * active in this exchange. It qualifies together with an actual exchange
-   * delta or a positive write observation in the completed exchange, never on
-   * a tool category alone. Tools methods additionally require
-   * {@linkcode ReviewRunInput.nativeToolEvidence}'s qualifying observation.
-   */
+  /** Caller-supplied activity since the previous review. Activity can
+   * qualify a new snapshot delta but does not itself identify a mutation.
+   * When absent, the shared gate uses the exchange's evidence directly. */
   qualifyingToolActivity?: boolean;
-  /** Capture-capable native callers only. Tools methods additionally require a
-   * complete reviewable observation in the held scope. A fallback hands this
-   * caller a private tool response basis to commit with its delivered verdict. */
+  /** Initial mutation attempts need not have a result. Follow-ups keep
+   * their existing pair and pass-response checks. */
   nativeToolEvidence?: {
+    readonly mutationAttempt?: boolean;
     readonly qualifyingObservation: boolean;
     readonly qualifyingPassObservation?: boolean;
     readonly qualifyingPassPair?: boolean;
   };
-  /**
-   * #803: trusted automatic-caller opt-in, set only after the outer Primary or
-   * native coordinator has independently confirmed writer settlement. It is
-   * consulted ONLY when this run's own typed evidence failure selected the
-   * Tools only fallback on the window's first assessment, and then admits that
-   * one context-only assessment past the #465 change gate and the #461 activity
-   * gate even without structured observations. Ordinary snapshot runs, later
-   * session-latched turns, pass and correction responses never consult it.
-   */
-  allowInitialContextOnlyFallback?: boolean;
   /**
    * #803 Primary owners only: the window's queued originating checkpoint
    * failure (arm, settings transition or response capture), exactly as the
@@ -241,7 +219,7 @@ export interface ReviewRunOutput {
    * its basis, or the session had stopped reviewing the window. No reviewer ran,
    * nothing was completed or written, and `changed` stays true because no change
    * state was established. */
-  noReviewReason?: "no_initial_changes" | "unchanged_review_response" | "unchanged_deferred_response" | "no_new_tool_activity" | "no_new_reviewable_activity" | "snapshot_evidence_unavailable" | "git_loss_gap_without_review" | "git_loss_adoption_deferred" | "superseded_by_newer_run" | "window_changed_while_waiting";
+  noReviewReason?: "reviewer_unavailable" | "no_initial_changes" | "unchanged_review_response" | "unchanged_deferred_response" | "no_new_tool_activity" | "no_new_reviewable_activity" | "snapshot_evidence_unavailable" | "git_loss_gap_without_review" | "git_loss_adoption_deferred" | "superseded_by_newer_run" | "window_changed_while_waiting";
   /** The typed evidence failure behind a fallback or unreviewed outcome (#803). */
   evidenceFailure?: ReviewEvidenceFailure;
   /** This settlement handled the supplied `queuedCheckpointFailure` (#803). */
@@ -611,6 +589,7 @@ async function runReviewCore(input: ReviewRunInput): Promise<ReviewRunOutput> {
   }
   try {
     const output = await runReviewSettled(input, settled, requireSettlementOwner);
+    if (output.noReviewReason === "reviewer_unavailable") return output;
     return { ...output, evidenceMethod: settled.evidenceMethod, evidenceCoverageNotice: settled.evidenceCoverageNotice,
       ...(settled.evidenceFailure ? { evidenceFailure: settled.evidenceFailure } : {}),
       ...(settled.queuedFailureHandled ? { queuedCheckpointFailureHandled: true as const } : {}) };
@@ -660,7 +639,11 @@ function ownsNativeReviewSettlement(input: ReviewRunInput): boolean {
 async function runReviewSettled(
   input: ReviewRunInput, settled: SettledBaseline, requireSettlementOwner: (checkBasis: boolean) => void,
 ): Promise<ReviewRunOutput> {
+  // Stage unavailable automatic runs too: testing eligibility must not
+  // consume an exchange that still needs a reviewer.
+  const unavailable = input.requireNewToolActivity === true && !input.config.enabled;
   const stageNative = ownsNativeReviewSettlement(input);
+  const stageExchange = stageNative || unavailable;
   const correctionAttemptCount = input.correctionAttemptCount ?? 0;
   const guidanceEscalation = buildGuidanceEscalation(input.config, correctionAttemptCount);
   const workspaceChanges = settled.workspaceChanges;
@@ -717,8 +700,8 @@ async function runReviewSettled(
   // is therefore prepared, never appended, until the ownership recheck below:
   // a provisional completion must never reach the session sidecar.
   const pendingGap = stagedGap && input.window ? prepareActiveExchangeCompletion(input.window, exchangeInput) : undefined;
-  const pendingNative = stageNative && input.window && !stagedGap ? prepareActiveExchangeCompletion(input.window, exchangeInput) : undefined;
-  const completedExchange = stagedGap ? pendingGap?.exchange : stageNative ? pendingNative?.exchange
+  const pendingExchange = stageExchange && input.window && !stagedGap ? prepareActiveExchangeCompletion(input.window, exchangeInput) : undefined;
+  const completedExchange = stagedGap ? pendingGap?.exchange : stageExchange ? pendingExchange?.exchange
     : input.window ? completeActiveExchange(input.window, exchangeInput) : undefined;
   const prospectiveExchanges = () => stageNative && completedExchange
     ? [...input.window!.exchanges, completedExchange] : input.window?.exchanges;
@@ -736,7 +719,7 @@ async function runReviewSettled(
     settled.checkGapExchangeBeforeCompletion?.();
     input.signal?.throwIfAborted();
     publish?.();
-    pendingNative?.commit();
+    pendingExchange?.commit();
     commitStagedGap();
     settled.promoteBaseline?.();
   };
@@ -783,7 +766,8 @@ async function runReviewSettled(
   const deltaActivity = exchangeDelta && exchangeToolActive;
   // Snapshot Primary: a known write is reviewable work even with no content
   // delta. Tools only already counts positive observations above.
-  const positiveSnapshotWork = primaryScope && settled.evidenceMethod === "snapshot" && positiveExchangeWrite;
+  const positiveSnapshotWork = primaryScope && settled.evidenceMethod === "snapshot"
+    && (positiveExchangeWrite || (!input.window?.reviewHistory.length && input.nativeToolEvidence?.mutationAttempt === true));
   const exchangeHasReviewableChanges = outsideOperation || exchangeWorkspaceChanges.length > 0 || exchangeSplit.sideEffectChanges.length > 0 || hasExactChanges || retainedObservationNeedsReview || observedToolWork || positiveSnapshotWork;
   const syncUnreviewedExchangeArtifacts = async (): Promise<void> => {
     if (input.window?.bundleDir) {
@@ -813,8 +797,8 @@ async function runReviewSettled(
   const callerQualifyingToolActivity = input.qualifyingToolActivity !== undefined || nativeTools !== undefined;
   // #754: under snapshot evidence the caller's fact means only that tools were
   // actually active; it qualifies with an actual exchange delta or a positive
-  // write observation, never on a tool category. Tools methods still require
-  // the caller's complete qualifying observation.
+  // write observation, never on a tool category. Tools follow-ups keep
+  // their complete-observation requirement.
   // A requested correction is an independent validation reason even if
   // addressing it left the tree unchanged. It still needs tool activity.
   const correctionActivity = settled.evidenceMethod === "snapshot" && exchangeToolActive
@@ -879,6 +863,7 @@ async function runReviewSettled(
       } else commitNative();
       return settledExchangeOf(output);
     }
+    pendingExchange?.commit();
     if (syncArtifacts) await syncUnreviewedExchangeArtifacts();
     throwIfPreInvocationRecoveryCancelled();
     completeStagedGap();
@@ -932,28 +917,31 @@ async function runReviewSettled(
   // read-only/unknown observations are not work. Primary Tools only review
   // needs retained changes, a positive write observation (#754), or an
   // outstanding correction — the same no-change rule snapshots apply.
-  // #803: only this assessment's own typed evidence failure on the window's
-  // first assessment can admit a context-only fallback; a session-latched
-  // turn carries no such failure, and pass/correction responses are not first
-  // assessments. Nothing is fabricated as an observation. An explicit review
-  // runs; an automatic one needs the caller's proven writer fact or its
-  // post-writer-gate opt-in. The response-loop guards above stay unchanged.
-  const initialFallbackAssessment = settled.evidenceFailure !== undefined && !isCorrectionValidation
-    && (input.window?.reviewHistory.length ?? 0) === 0;
-  const optInInitialFallback = initialFallbackAssessment && nativeTools === undefined && input.allowInitialContextOnlyFallback === true;
-  const initialFallbackAdmitted = initialFallbackAssessment
-    && (input.requireNewToolActivity !== true || qualifyingToolActivity || optInInitialFallback);
+  const initial = !isCorrectionValidation && lastReview === undefined;
+  // Evidence selection never establishes work. A confirmed landing or an
+  // attributed write call can survive loss of the detailed observations.
+  const landedWork = initial && (completedExchange?.landedWork || input.window?.exchanges.some(exchange => exchange.landedWork));
+  const mutationAttempt = initial && (landedWork || (callerQualifyingToolActivity
+    ? input.nativeToolEvidence?.mutationAttempt ?? (exchangeToolActive && positiveExchangeWrite)
+    : hasNewQualifyingToolCall(input.window)));
+  const explicitFallback = initial && input.requireNewToolActivity !== true && settled.evidenceFailure !== undefined;
   if (settled.primaryToolChangeGate && changes.length === 0 && sideEffectChanges.length === 0 && !isCorrectionValidation && !capturedPassActivity
-    && input.evidence?.requiresReview !== true && !initialFallbackAdmitted && !(input.evidence?.events ?? []).some(isReviewableToolObservation)) {
+    && input.evidence?.requiresReview !== true && !explicitFallback && !mutationAttempt && !(input.evidence?.events ?? []).some(isReviewableToolObservation)) {
     return completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_initial_changes" });
   }
   // #461: idle drift alone does not start review. Keep the window and any
   // unresolved feedback open for later work.
-  if (input.requireNewToolActivity === true && !capturedPassActivity && !optInInitialFallback
-    && !(callerQualifyingToolActivity
+  const activity = initial
+    ? mutationAttempt || deltaActivity
+    : callerQualifyingToolActivity
       ? qualifyingToolActivity
-      : hasNewQualifyingToolCall(input.window) || deltaActivity || correctionActivity)) {
+      : hasNewQualifyingToolCall(input.window) || deltaActivity || correctionActivity;
+  if (input.requireNewToolActivity === true && !capturedPassActivity && !activity) {
     return await completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_new_tool_activity" }, true);
+  }
+  if (unavailable) {
+    await settled.cancelSettlement?.();
+    return { changed: false, changes, noReviewReason: "reviewer_unavailable" };
   }
   if (settled.reviewMethodNotice) {
     try {
@@ -1174,6 +1162,22 @@ async function runReviewSettled(
   });
 }
 
+/** Detect missing results, not successful writes. A result cannot cover a
+ * later call, a different exchange or target, or multiple attempts. */
+function hasUnansweredMutation(events: readonly EvidenceEvent[]): boolean {
+  const results = new Map<string, number>();
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]!;
+    // Native result events carry the call identity, not the input paths.
+    const key = JSON.stringify([event.exchangeSequence, event.adapter, event.toolName, event.observationId ?? event.candidatePaths]);
+    const remaining = results.get(key) ?? 0;
+    if (event.phase === "tool_result") results.set(key, remaining + 1);
+    else if (remaining) results.set(key, remaining - 1);
+    else if (isReviewableToolObservation(event)) return true;
+  }
+  return false;
+}
+
 /**
  * #461: whether a positive write call ({@linkcode isReviewableToolObservation};
  * results are not calls) was recorded since the window's last
@@ -1183,7 +1187,7 @@ async function runReviewSettled(
  * unattributed retained event establishes no new call: the window stays open.
  */
 function hasNewQualifyingToolCall(window: ReviewWindow | undefined): boolean {
-  if (!window) return true;
+  if (!window) return false;
   // #758: the watermark is the last recorded review. A forward-only gap keeps its
   // observations in history as evidence of the interval it never assessed; they
   // still establish qualifying activity for the review that has to cover it.
@@ -2252,6 +2256,9 @@ async function settleReviewEvidence(
     // every later turn.
     const sessionTransition = fallback && primarySessionLatchDue() && local.noSessionLatch !== true;
     if (!input.evidence?.events.length) coverageNotice = [coverageNotice, "No structured tool observations were collected for this assessment; supplied summaries and context are claims, not verified actions or evidence of no effects."].filter(Boolean).join(" ");
+    else if (policy.scope === "primary" && hasUnansweredMutation(input.evidence.events)) {
+      coverageNotice = [coverageNotice, "A mutation attempt has no matching tool result. Its outcome is unknown; do not assume success."].filter(Boolean).join(" ");
+    }
     // A native fallback that had to REPLACE an unverifiable basis must not change
     // what a retry sees until the verdict is deliverable. The old checkpoint is
     // never reviewed, so the fresh tool basis is still returned as this run's

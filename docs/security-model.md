@@ -1178,16 +1178,17 @@ substitute review or a passing result. This does not authorize isolated work to
 land unreviewed where a review is required. Cleanup failure warns without
 invalidating valid evidence or releasing an unverified record.
 
-On uses retained current tool evidence where supported, including an initial
-failed review with no structured observations. It never trusts missing, corrupt,
+On uses retained current tool evidence for eligible reviews where supported. An
+initial review without detailed observations needs independent evidence of a
+change and discloses the gap. Fallback never trusts missing, corrupt,
 or mismatched records or re-baselines over already-completed work. Every actual
 fallback requires a prominent warning with the failed operation and a truthful
 **Tools only (snapshot-failure fallback)** label for the reviewer, not just a
 settings description, log entry, or optional notice. It never claims snapshot
 coverage. A Primary evidence warning is local to the user only: it is never
-model input and never triggers a model turn. A checkpoint failure alone does
-not restart a review-response loop. In Pi, Primary fallback normally makes Primary
-act as Tools only for the rest of the session without capture retries. This runtime
+model input and never triggers a model turn. A checkpoint failure alone
+neither starts a review nor restarts a review-response loop. In Pi, Primary
+fallback normally makes Primary act as Tools only for the rest of the session without capture retries. This runtime
 state is never written to configuration; `/review-clear` or a new session ends it. Worker
 fallback warnings also reach the worker's implementing model, and
 snapshot-preferring captured worker policy retries capture on later
@@ -1217,8 +1218,8 @@ without attributing an independent generator's `REPORT` additions to the agent;
 those report additions alone do not retrigger tool-only review after a pass
 without new observed changes. But adapter omissions, retention bounds, and
 concurrent writers limit attribution, and binary executors expose no structured
-tool events. Missing/unavailable observations must not block degraded review:
-show collected evidence, disclose adapter/capture limits, and permit assessment
+tool events. Missing/unavailable observations must not block degraded
+review of eligible work: show collected evidence, disclose adapter/capture limits, and permit assessment
 of clearly provenance-labelled claims/context. Missing observations are not
 proof of clean work or no effects. Neither a tool-only pass nor a snapshot pass
 attests to every external effect. InPlace review remains post-hoc and never

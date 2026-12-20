@@ -207,6 +207,20 @@ arguments, unsupported options and evidence truncation alone do not qualify.
 Neither `gh pr checks 123 --watch` nor `rg pattern src | head -20` requests a
 review. Classification neither runs the command nor authorizes it.
 
+Primary Pi and hosted Claude Code and Codex rows share these eligibility rules:
+
+- Tool activity, a tool name, a read or an unknown command is not by itself
+  evidence of a change.
+- An identified write attempt can qualify even when its matching result is
+  missing, including under **Tools only**. The reviewer is told the result is
+  missing; the write is never assumed to have succeeded.
+- A snapshot failure warns but never triggers review by itself. A chat-only
+  turn with no pending eligible work or correction runs no reviewer, even when
+  its snapshot fails.
+- Reviewer availability matters only for eligible work. When no configured
+  reviewer is available, that work stays pending with a notice. A turn with
+  nothing to review gets no missing-reviewer notice.
+
 An observed outside-root mutation can warrant review without a workspace
 diff, both initially and after a pass. Reviewers see the bounded operation
 evidence, not a claim that the target is a submitted workspace change or
@@ -306,11 +320,12 @@ the host's answer. Then:
   that work settles, the configured primary reviewers review the accumulated
   change since the baseline. If snapshot evidence fails at settlement, On allows a
   Tools-only fallback with explicit coverage limits; Off warns and does not
-  run a substitute reviewer. Both Tools methods on a capture-capable route
-  need a matching, complete reviewable tool observation in addition to the
-  activity and background checks. Only routes without capture support retain
-  the initial context-only fallback. A failure alone does not restart an
-  existing review-response loop.
+  run a substitute reviewer. **Tools only** and the fallback still need
+  evidence of a change in addition to the activity and background checks. An
+  identified write attempt is enough; a missing result is disclosed. An initial
+  fallback review without detailed observations needs independent evidence of a
+  change and tells the reviewer what is missing. A failure alone neither starts
+  a review nor restarts an existing review-response loop.
 - A `pass` continues the turn once with the passing transmission, so the model
   sees the confirmation, as it does in Pi. `needs_changes` continues the turn
   with the reviewer's findings as a correction, under the same
@@ -346,8 +361,8 @@ id, and failure outcome, because diagnostic text can carry executor or
 transport detail. `SessionHosts` keeps host
 ids and kinds from its structured result, never saved labels. Subtask
 transcripts, worker output, and review bundles are never copied. A managed call is always recorded as partial
-evidence, so it never by itself satisfies the **Tools only** requirement for a
-complete reviewable observation. Third-party MCP tools,
+evidence and does not by itself identify a workspace write, so it never
+qualifies a turn for review on its own. Third-party MCP tools,
 other unsupported tools such as `ToolSearch`, `Skill`, and agent tools, and any
 payload the hooks could not retain are marked "payload not captured". The
 bundle lists those calls and tells the reviewer that a named but uncaptured
@@ -370,9 +385,9 @@ reviewer is resolved against the host's Pi model scope when one is configured
 (`--models` or `enabledModels`), as in Pi; with no
 scope configured Pi resolves no model at all, so no `pi` reviewer resolves. A
 reviewer configured in `externalAgents` still resolves without a Pi model scope;
-when nothing resolves, a turn that would otherwise be reviewed gets the same
-"no configured reviewer is currently available" notice a Pi session gets, and a
-turn that earns no review stays quiet.
+when nothing resolves, a turn that would otherwise be reviewed stays pending and
+gets the same "no configured reviewer is currently available" notice a Pi
+session gets. A turn that earns no review stays quiet.
 Reviewer changes in **Review** settings apply to an open window by its next
 reviewed `Stop`.
 
@@ -497,16 +512,16 @@ of a change or a passing verdict.
 Automatic Primary tool-only review, including snapshot-failure fallback, needs
 reviewable change evidence: retained changed content, a recognized write
 operation or an outstanding correction requirement. Neither the evidence
-method, an assistant summary, an ambiguous command nor truncation alone runs
-a reviewer. Explicit requests and reviewer questions keep their existing
-requirements.
+method, a snapshot failure, an assistant summary, an ambiguous command nor
+truncation alone runs a reviewer. Explicit requests and reviewer questions keep
+their existing requirements.
 
 This is a narrower evidence basis, not perfect authorship or universal
 side-effect coverage. Adapter events can be missing, unsupported, bounded, or
 truncated; `run-as-binary` supplies no structured tool events. Missing or
-unavailable observations must not block review: present as much retained
-evidence as collected, disclose adapter and capture limits, and let the reviewer
-assess clearly provenance-labelled claims and context without promoting them to
+unavailable observations must not block review of eligible work: present as much
+retained evidence as collected, disclose adapter and capture limits, and let the
+reviewer assess clearly provenance-labelled claims and context without promoting them to
 observations. Missing observations are not proof of clean work or no effects.
 Shell commands and observations are not a verified diff of every effect they may
 cause. Snapshot omissions and tool observation limits remain explicit, and a
@@ -560,17 +575,17 @@ checkpoint evidence. A damaged or mismatched record is not evidence: it is
 neither used nor deleted without ownership proof. A later capture cannot replace
 the original before-state for work that already happened.
 
-With fallback **On**, a review that supports Tools only uses the retained
-observations and supplied context instead. It is labelled **Tools only
-(snapshot-failure fallback)** and identifies missing snapshot coverage. This
-includes an initial review with no structured observations; the reviewer is
-told that summaries and supplied context are claims, not verified actions or
-evidence that nothing happened. A capture-capable hosted native row instead
-requires a matching, complete reviewable tool observation, as described under
-[automatic review of hosted native sessions](#automatic-review-of-hosted-native-sessions).
-A checkpoint failure by itself does not start
-another review in a response loop, override an unresolved finding, or establish
-that background writers have stopped.
+With fallback **On**, an eligible review that supports Tools only uses the
+retained observations and supplied context instead. It is labelled **Tools only
+(snapshot-failure fallback)** and identifies missing snapshot coverage. An
+initial automatic review can run without detailed observations only when
+independent evidence shows a change. The reviewer is told that observations are
+missing and that summaries and supplied context are claims, not verified actions
+or evidence that nothing happened. Primary Pi and hosted native rows follow the
+same [automatic review trigger](#automatic-review-trigger).
+A checkpoint failure by itself does not start a review, including on a chat-only
+turn or in a response loop. It does not override an unresolved finding or
+establish that background writers have stopped.
 
 With fallback **Off**, a prominent warning names the failed operation and its
 reason and says the affected interval was not reviewed. Work can continue
@@ -674,8 +689,8 @@ harness to be available and authenticated; menu-only checks need no model call.
    failure, compare fallback Off (warning and unreviewed continuation) with On (tool-only review plus the
    actual origin-correct warning and reviewer disclosure). Include a first
    Primary and first InPlace baseline failure before work. For Primary, verify
-   the warning is local only (no model turn), a later no-change or read-only response
-   runs no reviewer, and later turns make no capture attempt until
+   the warning is local only (no model turn), a chat-only, no-change or read-only
+   response runs no reviewer, and later turns make no capture attempt until
    `/review-clear` or a new session. For workers, restore capture and verify
    later cycles/continuations retry snapshots without losing retained tool
    evidence or inventing earlier coverage; each repeated actual worker fallback

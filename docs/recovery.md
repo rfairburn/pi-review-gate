@@ -170,7 +170,8 @@ file, or cwd never silently adopts them.
 The optional `review.evidence.snapshotFailureFallback` setting defaults **On**;
 an explicit `false` stays Off. If capture, verification, comparison, or
 advancement leaves review checkpoint evidence unavailable, On allows a
-**Tools only (snapshot-failure fallback)** assessment where supported. A
+**Tools only (snapshot-failure fallback)** assessment of eligible work where
+supported. The failure itself never makes a turn eligible. A
 prominent warning names the failed operation and reason; the reviewer sees
 the retained tool evidence and disclosed lack of snapshot coverage. With
 fallback Off, the warning reports the work unreviewed; no Tools only substitute
@@ -198,8 +199,8 @@ or discard retained current-work tool evidence. Missing/unavailable structured
 observations do not block degraded review: show as much retained evidence as
 collected, disclose adapter/capture limits, and permit assessment of clearly
 provenance-labelled claims/context. Absence of observations is not proof of
-clean work or no effects. A checkpoint failure alone never restarts a
-review-response loop.
+clean work or no effects. A checkpoint failure alone never starts a review or
+restarts a review-response loop.
 
 The following remain governed by their ordinary fail-closed rules, not fallback:
 

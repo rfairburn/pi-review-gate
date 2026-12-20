@@ -2272,10 +2272,9 @@ for (const shape of ["single", "cumulative"] as const) {
 // Git arm. An eligible over-budget capture with fallback On is a LOCAL warning
 // only; empty and read-only turns invoke no reviewer and no model turn, and
 // Tools only applies for the rest of the session without capture retries.
-// #803: the arm failure is queued for that window's first settlement, which is
-// its one typed context-only fallback assessment (no repeated warning). Later
-// session-latched empty/read-only turns carry no failure and keep #461.
-test("real arm over budget with fallback On: one local warning; the initial turn gets one context-only fallback assessment; later empty/read-only turns run no reviewer; edits still review", async () => {
+// #1210: the arm failure itself is not reviewable work, so the window's first
+// settlement is held to the same trigger as every later session-latched turn.
+test("real arm over budget with fallback On: one local warning; initial and later empty/read-only turns run no reviewer; edits still review", async () => {
   const f = await fixture({ snapshotFailureFallback: true }, true, indexTestConfig.maxCorrectionCycles as number, async (stage, owned) => {
     if (stage === "beforeActivation") await initGitRepo(join(owned.root, "workspace"), { SCRIPT: "BEFORE_SCRIPT\n" });
   });
@@ -2313,12 +2312,9 @@ test("real arm over budget with fallback On: one local warning; the initial turn
     assert.match(f.warnings[0]!, /rest of this session; snapshot capture is not retried/);
     assert.doesNotMatch(f.warnings[0]!, REVIEWER_PROSE);
     await f.end();
-    assert.equal(await readFile(f.calls, "utf8"), "1", "one typed initial fallback assessment");
-    const initialPrompt = await readFile(f.prompt, "utf8");
-    assert.match(initialPrompt, /Tools only \(snapshot-failure fallback\)/);
-    assert.match(initialPrompt, /checkpoint_capture: untracked_too_large/);
-    assert.match(initialPrompt, /No structured tool observations were collected/);
-    assert.equal(f.rt.sent.length, 1, "only that assessment's review transmission");
+    await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/, "a chat-only turn is not reviewed because its snapshot failed (#1210)");
+    assert.equal(f.rt.sent.length, 0, "no review transmission");
+    assert.equal(f.warnings.length, 1, "settlement repeats no warning");
     assert.deepEqual(f.modelInputs, [], "no custom/system model message or triggered turn");
     // A later, merely session-latched empty turn and a read-only turn.
     await f.start("explain the build again");
@@ -2328,13 +2324,13 @@ test("real arm over budget with fallback On: one local warning; the initial turn
     await trigger(f.rt.hooks, "tool_result", { toolName: "read", input: { path: "SCRIPT" }, result: { content: [{ type: "text", text: "BEFORE_SCRIPT" }] } }, f.rt.ctx);
     await trigger(f.rt.hooks, "tool_result", { toolName: "read", input: { path: "MISSING" }, isError: true, result: { content: [{ type: "text", text: "ENOENT" }] } }, f.rt.ctx);
     await f.end();
-    assert.equal(await readFile(f.calls, "utf8"), "1", "later latched turns obey #461");
-    assert.equal(f.rt.sent.length, 1);
+    await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/, "later latched turns obey #461");
+    assert.equal(f.rt.sent.length, 0);
     // An actual edit reviews retained tool bytes with truthful fallback labels.
     await f.start("change SCRIPT");
     await f.writeScript("REAL_ARM_EDIT\n");
     await f.end();
-    assert.equal(await readFile(f.calls, "utf8"), "2");
+    assert.equal(await readFile(f.calls, "utf8"), "1");
     const editMessage = f.rt.sent.at(-1)!.message;
     assert.match(editMessage, /Tools only \(snapshot-failure fallback\)/);
     assert.match(editMessage, /NOT certification of an exact workspace snapshot/);
@@ -2396,11 +2392,9 @@ for (const outcome of ["success", "refail"] as const) {
         assert.ok(baseline?.kind === "tool" && baseline.fallback);
         assert.equal(fallbackWarnings().length, 2, "a re-failure warns once more");
         await f.end();
-        // #803: the re-failed window's first settlement is its one typed
-        // context-only fallback assessment; later latched turns obey #461.
-        assert.equal(await readFile(f.calls, "utf8"), "2");
-        assert.match(await readFile(f.prompt, "utf8"), /No structured tool observations were collected/);
-        assert.equal(fallbackWarnings().length, 2, "the assessment repeats no warning");
+        // #1210: a re-failed capture on a chat-only turn warns but is not work.
+        assert.equal(await readFile(f.calls, "utf8"), "1");
+        assert.equal(fallbackWarnings().length, 2, "settlement repeats no warning");
         for (const text of ["question three", "question four"]) { await f.start(text); await f.end(); }
         assert.equal(attempts.mock.callCount(), 2, "back to Tools only for the session; no retry loop");
         assert.equal(fallbackWarnings().length, 2);
@@ -2408,7 +2402,7 @@ for (const outcome of ["success", "refail"] as const) {
         await f.writeScript("TOOLS_ONLY_AFTER_REFAIL\n");
         await f.end();
         assert.match(f.rt.sent.at(-1)!.message, /Tools only \(snapshot-failure fallback\)/);
-        assert.equal(await readFile(f.calls, "utf8"), "3");
+        assert.equal(await readFile(f.calls, "utf8"), "2");
       }
       assert.equal(await readFile(f.configPath, "utf8"), diskBefore, "saved defaults are unchanged");
       assert.deepEqual(f.modelInputs, []);
@@ -2622,3 +2616,206 @@ for (const fallback of [true, false]) {
     } finally { await f.dispose(); }
   });
 }
+
+type ToolActivity = { toolName: string; input: Record<string, unknown> };
+/** #1210: tool activity that is not, on its own, a recognized mutation. */
+const NON_MUTATING_ACTIVITY: Record<"bash" | "read" | "unknown", ToolActivity> = {
+  bash: { toolName: "bash", input: { command: "fixture-update status" } },
+  read: { toolName: "read", input: { path: "SCRIPT" } },
+  unknown: { toolName: "FixtureUnknownTool", input: { topic: "status" } },
+};
+/** One settled call through the real Primary evidence hooks. `effect` stands for
+ * whatever reached the workspace while the call was running. */
+async function settledCall(f: Awaited<ReturnType<typeof fixture>>, toolCallId: string, call: ToolActivity, effect?: () => Promise<void>): Promise<void> {
+  await trigger(f.rt.hooks, "tool_call", { toolCallId, ...call }, f.rt.ctx);
+  await effect?.();
+  await trigger(f.rt.hooks, "tool_result", { toolCallId, ...call, result: { content: [{ type: "text", text: "ok" }] } }, f.rt.ctx);
+}
+async function assertUnreviewed(f: Awaited<ReturnType<typeof fixture>>, message: string): Promise<void> {
+  await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/, message);
+  assert.equal(f.rt.sent.length, 0, `${message}: no review transmission`);
+  assert.deepEqual(f.modelInputs, [], `${message}: no model input`);
+  assert.doesNotMatch(f.rt.notices.join("\n"), /review gate: (passed|reviewer failed)/, `${message}: no invented outcome`);
+}
+
+// #1210: a failed initial snapshot is a reason to warn, never a reason to review.
+// Each case needs its own session: the failure belongs to that first window.
+for (const activity of ["chat-only", "bash", "read", "unknown"] as const) {
+  test(`#1210 initial snapshot failure with fallback On: ${activity} turn warns but starts no review; a later edit is reviewed`, async () => {
+    const f = await fixture({ snapshotFailureFallback: true });
+    try {
+      mock.method(checkpoints, "captureReviewCheckpoint", async () => ({
+        status: "failed" as const, reason: "untracked_too_large" as const, detail: "injected eligible failure", evidenceCaptureFailure: true as const,
+      }));
+      await f.start("explain the build");
+      if (activity !== "chat-only") await settledCall(f, "initial-activity", NON_MUTATING_ACTIVITY[activity]);
+      await f.end();
+      assert.equal(f.warnings.length, 1, "the capture failure is still disclosed exactly once");
+      assert.match(f.warnings[0]!, /^WARNING: Review evidence method: Tools only \(snapshot-failure fallback\)/);
+      assert.match(f.warnings[0]!, /Cause: baseline capture failed \(untracked_too_large\)/);
+      await assertUnreviewed(f, `${activity} turn`);
+      await f.start("change SCRIPT");
+      await f.writeScript("EDIT_AFTER_QUIET_TURN\n");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "1");
+      assert.match(f.rt.sent[0]!.message, /Tools only \(snapshot-failure fallback\)/);
+      assert.equal(f.warnings.length, 1);
+    } finally { await f.dispose(); }
+  });
+}
+
+for (const activity of ["bash", "read", "unknown"] as const) {
+  test(`#1210 Tools + workspace changes: ${activity} activity qualifies only with a new workspace delta`, async () => {
+    const f = await fixture();
+    try {
+      await f.start("look around");
+      await settledCall(f, "without-delta", NON_MUTATING_ACTIVITY[activity]);
+      await f.end();
+      await assertUnreviewed(f, `${activity} without a delta`);
+      await f.start("look around again");
+      await settledCall(f, "with-delta", NON_MUTATING_ACTIVITY[activity], () => writeFile(join(f.cwd, "SCRIPT"), "NEW_DELTA\n"));
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "1", "a new delta in a tool-active turn is reviewed");
+      const message = f.rt.sent[0]!.message;
+      assert.match(message, /Review evidence method: Tools \+ workspace changes/);
+      assert.match(await readFile(join(extractBundleDir(message, 1), "reviews/0001/patch.diff"), "utf8"), /-BEFORE_SCRIPT\n\+NEW_DELTA/);
+      assert.deepEqual(f.warnings, []);
+    } finally { await f.dispose(); }
+  });
+}
+
+/** #1210: the reviewer is told that a call's result was never observed. Matches
+ * the fact, not one phrasing; the generic Tools only notice does not satisfy it. */
+const UNOBSERVED_RESULT_DISCLOSURE = /\b(?:no|without(?: an?)?|missing)(?: (?:matching|corresponding|recorded|captured|observed|tool|call))* results?\b|\bresults?\b[^.\n]{0,60}\b(?:not|never) (?:observed|captured|recorded|received|available)|\boutcomes?\b[^.\n]{0,60}\b(?:unknown|indeterminate|unconfirmed|unverified|not (?:observed|captured|recorded|established|confirmed|known))/i;
+/** Only the material for this review: the fixed reviewer policy text precedes it. */
+async function reviewMaterial(f: Awaited<ReturnType<typeof fixture>>): Promise<string> {
+  const prompt = await readFile(f.prompt, "utf8");
+  const start = prompt.indexOf("User request context:");
+  assert.ok(start >= 0, "the reviewer prompt carries its request context");
+  return prompt.slice(start);
+}
+const MUTATION_ATTEMPTS: Record<"write" | "redirect", ToolActivity> = {
+  write: { toolName: "write", input: { path: "SCRIPT", content: "ATTEMPTED_CONTENT\n" } },
+  redirect: { toolName: "bash", input: { command: "fixture-update > SCRIPT" } },
+};
+for (const mode of ["configured", "fallback"] as const) for (const attempt of ["write", "redirect"] as const) {
+  const arm = async (): Promise<Awaited<ReturnType<typeof fixture>>> => {
+    const f = await fixture(mode === "configured" ? { primaryToolOnly: true } : { snapshotFailureFallback: true });
+    if (mode === "fallback") mock.method(checkpoints, "captureReviewCheckpoint", async () => ({
+      status: "failed" as const, reason: "untracked_too_large" as const, evidenceCaptureFailure: true as const,
+    }));
+    return f;
+  };
+  test(`#1210 ${mode} Tools only: a ${attempt} attempt with no matching result is reviewed without claiming it succeeded`, async () => {
+    const f = await arm();
+    try {
+      await f.start();
+      await trigger(f.rt.hooks, "tool_call", { toolCallId: "unpaired-attempt", ...MUTATION_ATTEMPTS[attempt] }, f.rt.ctx);
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "1", "the recognized attempt qualifies");
+      const message = f.rt.sent[0]!.message;
+      assert.match(message, mode === "configured" ? /Review evidence method: Tools only\./ : /Review evidence method: Tools only \(snapshot-failure fallback\)\./);
+      assert.match(message, /missing observations are not proof of no effects/);
+      const review = join(extractBundleDir(message, 1), "reviews/0001");
+      assert.equal(JSON.parse(await readFile(join(review, "metadata.json"), "utf8")).exactSnapshotReviewed, false);
+      const events = (await f.restored())!.state.reviewWindow!.exchanges.flatMap((exchange) => exchange.evidenceEvents);
+      assert.deepEqual(events.map((event) => event.phase), ["tool_call"], "no result is invented for the attempt");
+      const material = await reviewMaterial(f);
+      assert.match(material, /SCRIPT/, "the attempted target is shown");
+      assert.doesNotMatch(material, /tool_result|outcome success|\bsucceeded\b|completed successfully/i);
+      for (const patch of ["patch.diff", "side-effect.patch.diff"]) {
+        assert.doesNotMatch(await readFile(join(review, patch), "utf8"), /ATTEMPTED_CONTENT/, "an attempt is not presented as a change");
+      }
+      assert.equal(await readFile(join(f.cwd, "SCRIPT"), "utf8"), "BEFORE_SCRIPT\n");
+    } finally { await f.dispose(); }
+  });
+  test(`#1210 ${mode} Tools only: the reviewer is told a ${attempt} attempt has no observed result, and a completed write carries no such limit`, async () => {
+    const f = await arm();
+    try {
+      await f.start();
+      await trigger(f.rt.hooks, "tool_call", { toolCallId: "unpaired-attempt", ...MUTATION_ATTEMPTS[attempt] }, f.rt.ctx);
+      await f.end();
+      assert.match(await reviewMaterial(f), UNOBSERVED_RESULT_DISCLOSURE);
+    } finally { await f.dispose(); }
+    const completed = await arm();
+    try {
+      await completed.start();
+      await completed.writeScript("COMPLETED_WRITE\n");
+      await completed.end();
+      assert.equal(await readFile(completed.calls, "utf8"), "1");
+      assert.doesNotMatch(await reviewMaterial(completed), UNOBSERVED_RESULT_DISCLOSURE);
+    } finally { await completed.dispose(); }
+  });
+}
+
+/** The only selected reviewer cannot be resolved; `fake` stays configured so a
+ * test can select it in-session. */
+const withMissingReviewer: FixtureSetupProbe = async (stage, { root }) => {
+  if (stage !== "beforeActivation") return;
+  const path = join(root, "config.json");
+  const config = JSON.parse(await readFile(path, "utf8"));
+  config.review.primaryReviewers = [{ source: "external", id: "gone" }];
+  await writeFile(path, JSON.stringify(config));
+};
+const missingReviewerNotices = (f: Awaited<ReturnType<typeof fixture>>): string[] =>
+  f.rt.notices.filter((notice) => /no configured reviewer is currently available/.test(notice));
+
+for (const primaryToolOnly of [false, true]) {
+  test(`#1210 missing reviewer under ${primaryToolOnly ? "Tools only" : "Tools + workspace changes"}: quiet turns stay silent; eligible work gets one notice and stays pending until a reviewer can run`, async () => {
+    const f = await fixture({ primaryToolOnly }, true, undefined, withMissingReviewer);
+    try {
+      for (const activity of ["chat-only", "bash", "read", "unknown"] as const) {
+        await f.start(`quiet ${activity}`);
+        if (activity !== "chat-only") await settledCall(f, `quiet-${activity}`, NON_MUTATING_ACTIVITY[activity]);
+        await f.end();
+        assert.deepEqual(missingReviewerNotices(f), [], `${activity}: the turn would not be reviewed, so no reviewer is missing`);
+        await assertUnreviewed(f, `quiet ${activity} turn`);
+      }
+      await f.start("ELIGIBLE_REQUEST");
+      await f.writeScript("PENDING_WORK\n");
+      await f.end();
+      assert.equal(missingReviewerNotices(f).length, 1, "eligible work reports the missing reviewer once");
+      assert.match(missingReviewerNotices(f)[0]!, /\/review-settings/);
+      await assertUnreviewed(f, "no reviewer can run");
+      const pending = (await f.restored())!.state.reviewWindow!;
+      assert.equal(pending.baseline?.kind, primaryToolOnly ? "tool" : "checkpoint");
+      assert.equal(pending.reviewHistory.length, 0, "no verdict is recorded");
+      assert.ok(pending.evidence.events.some((event) => event.toolName === "write" && event.phase === "tool_call"), "the work's evidence is kept");
+      // Selecting a usable reviewer lets the next eligible turn review both.
+      await f.settings(["Reviewers", "Primary reviewers", "gone", "fake", "Back", "Back", "Save changes"]);
+      await f.start("FOLLOW_UP_REQUEST");
+      await f.writeScript("FOLLOW_UP_WORK\n");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "1");
+      assert.equal(missingReviewerNotices(f).length, 1);
+      const review = join(extractBundleDir(f.rt.sent[0]!.message, 1), "reviews/0001");
+      const request = await readFile(join(review, "request.md"), "utf8");
+      assert.match(request, /ELIGIBLE_REQUEST/);
+      assert.match(request, /FOLLOW_UP_REQUEST/);
+      assert.match(await readFile(join(review, primaryToolOnly ? "side-effect.patch.diff" : "patch.diff"), "utf8"), /-BEFORE_SCRIPT\n\+FOLLOW_UP_WORK/,
+        "the review compares against the pending work's original basis");
+    } finally { await f.dispose(); }
+  });
+}
+
+test("#1210 missing reviewer after an initial snapshot failure: a chat-only turn shows only the snapshot warning", async () => {
+  const f = await fixture({ snapshotFailureFallback: true }, true, undefined, withMissingReviewer);
+  try {
+    mock.method(checkpoints, "captureReviewCheckpoint", async () => ({
+      status: "failed" as const, reason: "untracked_too_large" as const, evidenceCaptureFailure: true as const,
+    }));
+    await f.start("explain the build");
+    await f.end();
+    assert.equal(f.warnings.length, 1);
+    assert.match(f.warnings[0]!, /Tools only \(snapshot-failure fallback\)/);
+    assert.deepEqual(missingReviewerNotices(f), []);
+    await assertUnreviewed(f, "chat-only turn");
+    await f.start();
+    await f.writeScript("PENDING_FALLBACK_WORK\n");
+    await f.end();
+    assert.equal(missingReviewerNotices(f).length, 1);
+    const pending = (await f.restored())!.state.reviewWindow!;
+    assert.ok(pending.baseline?.kind === "tool" && pending.baseline.fallback);
+    assert.ok(pending.evidence.events.some((event) => event.toolName === "write"));
+  } finally { await f.dispose(); }
+});

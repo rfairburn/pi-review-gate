@@ -31,10 +31,12 @@ told.
   for Primary, isolated worktree, and InPlace review. Separate
   snapshot-failure fallback defaults **On**; when used, Primary shows one local
   warning and stays Tools only for the session (until `/review-clear` or a new
-  session), while workers warn and retry per cycle. Workers pin evidence policy
-  at firing/queue admission; missing observations permit degraded review with
-  disclosed limits, never proof of no effects. These controls preserve bounded
-  tool observations and read-only inspection, never replacing durability gates.
+  session), while workers warn and retry per cycle. A snapshot failure never
+  triggers review by itself. Workers pin evidence policy at firing/queue
+  admission; missing observations do not block eligible reviews, which disclose
+  the limits and never treat them as proof of no effects. These controls
+  preserve bounded tool observations and read-only inspection, never replacing
+  durability gates.
 - **Multiple reviewers** — parallel reviewers over one evidence bundle with a
   simple gate: any `needs_changes` verdict requires changes; a completed pass
   survives another reviewer's infrastructure error; mixed results are
@@ -373,7 +375,8 @@ With automatic primary review enabled and usable reviewers selected:
 1. An agent turn completes and is appended to the review window's evidence bundle as a
    numbered exchange (by default, workspace diff, side effects, tool evidence,
    summary, usage; **Tools only** selections disclose their narrower basis).
-2. The configured reviewer or reviewers run read-only against the bundle — Codex
+2. If there are [eligible changes](docs/review-workflow.md#automatic-review-trigger),
+   the configured reviewer or reviewers run read-only against the bundle — Codex
    in its read-only sandbox, Claude and Pi with explicit read-only tool
    allowlists, a fresh CLI session per pass.
 3. Reviewer output is parsed strictly; the gate classifies the result (`pass`,

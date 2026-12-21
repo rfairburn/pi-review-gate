@@ -342,9 +342,17 @@ function fakeReviewerAgent(modeFile: string, callsFile: string, delayMs = 0, del
   };
 }
 
+interface RecoveryOptions {
+  readonly agentDir: string;
+  readonly verified: (sessionId: string) => boolean;
+}
+
 interface HarnessOptions {
   readonly git?: boolean;
   readonly backend?: "claude" | "codex";
+  /** Reuse an existing workspace for a coordinator recreation. */
+  readonly workspace?: string;
+  readonly recovery?: RecoveryOptions;
   readonly reviewerDelayMs?: number;
   /** Read the fake reviewer's delay from a file this test can rewrite. */
   readonly liveReviewerDelay?: boolean;
@@ -429,18 +437,18 @@ interface Harness {
 
 async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
   const root = await makeRoot("harness");
-  const workspace = join(root, "workspace");
+  const workspace = options.workspace ?? join(root, "workspace");
   const agentDir = join(root, "agent");
   const modeFile = join(root, "mode");
   const callsFile = join(root, "calls");
   const delayFile = options.liveReviewerDelay === true ? join(root, "delay") : undefined;
-  if (!options.missingWorkspace) {
+  if (!options.missingWorkspace && options.workspace === undefined) {
     await mkdir(workspace);
     await writeFile(join(workspace, "index.ts"), "before\n", "utf8");
   }
   if (options.unusableAgentDir) await writeFile(agentDir, "not a directory\n", "utf8");
   else await mkdir(agentDir, { recursive: true });
-  if (options.git) {
+  if (options.git && options.workspace === undefined) {
     await exec("git", ["init", "-q", "-b", "main"], workspace);
     await exec("git", ["add", "-A"], workspace);
     await exec("git", ["commit", "-qm", "base"], workspace);
@@ -546,6 +554,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
     },
     ...(options.scopedModels === undefined ? {} : { scopedModels: options.scopedModels }),
     ...(options.admittedPiCommand === undefined ? {} : { admittedPiCommand: options.admittedPiCommand }),
+    ...(options.recovery === undefined ? {} : { recovery: options.recovery }),
   });
   return harness;
 }
@@ -10310,4 +10319,385 @@ for (const fallback of [true, false]) {
       await harness.dispose();
     }
   });
+}
+
+// ---------------------------------------------------------------------------
+// #1217: hosted end-to-end recovery regressions
+//
+// A coordinator is recreated with a different disposable checkpointAgentDir
+// but the same recovery.agentDir. These fixtures use the real coordinator,
+// checkpoint store, reviewer invocation, and bundles; nothing mocks recovery.
+// ---------------------------------------------------------------------------
+
+/** An existing private canonical disposable directory, separate from any workspace. */
+async function makeRecoveryAgentDir(label: string): Promise<string> {
+  const root = await makeRoot(`recovery-${label}`);
+  const agentDir = join(root, "agent");
+  await mkdir(agentDir, { mode: 0o700 });
+  if (process.platform !== "win32") await fs.promises.chmod(agentDir, 0o700);
+  return await fs.promises.realpath(agentDir);
+}
+
+function withProvider(backend: "claude" | "codex", request: NativeReviewRequest): NativeReviewRequest {
+  return { ...request, backend };
+}
+
+function recoverySender(harness: Harness, backend: "claude" | "codex") {
+  return (request: NativeReviewRequest, turnId = "root") =>
+    harness.coordinator.onReviewRequest(observationCut(backend, request, turnId), newAbortSignal().signal, true);
+}
+
+function noteRecoveryWrite(harness: Harness, backend: "claude" | "codex", sessionId: string, toolId: string, turnId = "root"): void {
+  harness.coordinator.noteToolObservation(turnOf(hostedWrite(backend, sessionId, toolId), turnId));
+  harness.coordinator.noteToolActivity(sessionId, { toolName: "Write" });
+}
+
+for (const backend of ["claude", "codex"] as const) {
+  test(`#1217 ${backend}: verified recovery preserves request, findings, history, evidence, cycles and snapshot`, async () => {
+    const sessionId = `session-recovery-${backend}`;
+    const recoveryDir = await makeRecoveryAgentDir(`restart-${backend}`);
+    const recovery: RecoveryOptions = {
+      agentDir: recoveryDir,
+      verified: (id) => id === sessionId,
+    };
+    let first: Harness | undefined;
+    let second: Harness | undefined;
+    try {
+      first = await createHarness({ backend, recovery, git: false });
+      first.config = { ...first.config, maxCorrectionCycles: 1 };
+      await first.setMode("needs_changes");
+      const sendFirst = recoverySender(first, backend);
+      assert.deepEqual(await sendFirst(withProvider(backend, ups(sessionId, "ORIGINAL-RECOVERY-REQUEST"))), { action: "allow" });
+      noteRecoveryWrite(first, backend, sessionId, "first-recovery-write");
+      await writeFile(join(first.workspace, "index.ts"), "first recovery change\n", "utf8");
+      const firstVerdict = await sendFirst(withProvider(backend, stop(sessionId, "FIRST-RECOVERY-SUMMARY")));
+      assert.equal(firstVerdict.action, "block");
+      assert.match(firstVerdict.userMessage ?? "", /^review gate: changes requested \(/);
+      assert.match(firstVerdict.reason ?? "", /missing test/);
+      assert.equal(await first.calls(), 1);
+
+      const workspace = first.workspace;
+      const oldCheckpointAgentDir = first.agentDir;
+      await first.dispose();
+      first = undefined;
+      await rm(oldCheckpointAgentDir, { recursive: true, force: true });
+
+      second = await createHarness({ backend, workspace, recovery, git: false });
+      second.config = { ...second.config, maxCorrectionCycles: 1 };
+      await second.setMode("needs_changes");
+      const sendSecond = recoverySender(second, backend);
+      const resumed = await sendSecond(withProvider(backend, ups(sessionId, "RESUME-RECOVERY-REQUEST")), "next");
+      assert.deepEqual(resumed, { action: "allow" });
+      noteRecoveryWrite(second, backend, sessionId, "second-recovery-write", "next");
+      await writeFile(join(workspace, "index.ts"), "second recovery change\n", "utf8");
+      const verdict = await sendSecond(withProvider(backend, stop(sessionId, "SECOND-RECOVERY-SUMMARY")), "next");
+
+      assert.equal(verdict.action, "block");
+      assert.match(verdict.userMessage ?? "", /correction cap reached/,
+        "the recovered correction cycle is preserved, so maxCorrectionCycles=1 is already spent");
+      assert.equal(await second.calls(), 1, "a real reviewer ran after the restart");
+
+      // The restored window continues its sequence: this is review 2.
+      const bundle = await observationBundle(verdict, "0002");
+      const request = await readText(join(bundle.invocation, "request.md"));
+      assert.match(request, /ORIGINAL-RECOVERY-REQUEST/, "the original request survived");
+      assert.match(request, /RESUME-RECOVERY-REQUEST/, "and the new prompt joined the same window");
+      assert.match(request, /Historical prior review feedback from this same review window/);
+      assert.match(request, /Review 1 \(automatic; needs_changes; feedback sent for correction\):/);
+      assert.match(request, /blocking index\.ts: missing test add coverage/, "the prior findings survived");
+      assert.equal(bundle.evidence.events.filter((event) => event.observationId === "first-recovery-write").length, 2,
+        "the first turn's retained evidence survived");
+      assert.equal(bundle.evidence.events.filter((event) => event.observationId === "second-recovery-write").length, 2,
+        "and the new turn's evidence reaches the reviewer");
+      const patch = await readText(join(bundle.invocation, "patch.diff"));
+      assert.match(patch, /-before/);
+      assert.match(patch, /\+second recovery change/);
+      assert.doesNotMatch(patch, /-first recovery change/,
+        "the original pre-turn snapshot is still the comparison basis, not the first review's after-checkpoint");
+    } finally {
+      await first?.dispose();
+      await second?.dispose();
+    }
+  });
+
+  test(`#1217 ${backend}: verified recovery keeps a pending Tools only write reviewable after restart`, async () => {
+    const sessionId = `session-recovery-tools-${backend}`;
+    const recoveryDir = await makeRecoveryAgentDir(`tools-${backend}`);
+    const recovery: RecoveryOptions = {
+      agentDir: recoveryDir,
+      verified: (id) => id === sessionId,
+    };
+    let first: Harness | undefined;
+    let second: Harness | undefined;
+    try {
+      first = await createHarness({ backend, recovery, git: false });
+      first.config = { ...first.config, review: { ...first.config.review!, evidence: { primaryToolOnly: true } } };
+      await first.setMode("pass");
+      const sendFirst = recoverySender(first, backend);
+      assert.deepEqual(await sendFirst(withProvider(backend, ups(sessionId, "TOOLS-ONLY-PENDING-REQUEST"))), { action: "allow" });
+      noteRecoveryWrite(first, backend, sessionId, "pending-tools-write");
+      const workspace = first.workspace;
+      const oldCheckpointAgentDir = first.agentDir;
+      await first.dispose();
+      first = undefined;
+      await rm(oldCheckpointAgentDir, { recursive: true, force: true });
+
+      second = await createHarness({ backend, workspace, recovery, git: false });
+      second.config = { ...second.config, review: { ...second.config.review!, evidence: { primaryToolOnly: true } } };
+      await second.setMode("pass");
+      const sendSecond = recoverySender(second, backend);
+      const verdict = await sendSecond(withProvider(backend, stop(sessionId, "TOOLS-ONLY-DONE")));
+
+      assert.equal(verdict.action, "block", "the pending write was reviewed after the restart");
+      assert.match(verdict.userMessage ?? "", /^review gate: passed/);
+      assert.equal(await second.calls(), 1);
+      const bundle = await observationBundle(verdict);
+      await assertToolMethodBundle(bundle.invocation, "tool-only");
+      assert.match(await readText(join(bundle.invocation, "request.md")), /TOOLS-ONLY-PENDING-REQUEST/);
+      assert.deepEqual(
+        bundle.evidence.events.map(({ observationId, phase }) => [observationId, phase]),
+        [["pending-tools-write", "tool_call"], ["pending-tools-write", "tool_result"]],
+        "the pending Tools only write survived the restart",
+      );
+    } finally {
+      await first?.dispose();
+      await second?.dispose();
+    }
+  });
+}
+
+for (const backend of ["claude", "codex"] as const) {
+  test(`#1217 ${backend}: verified recovery does not hand a window to a distinct session`, async () => {
+    const originalSession = `session-recovery-original-${backend}`;
+    const distinctSession = `session-recovery-distinct-${backend}`;
+    const recoveryDir = await makeRecoveryAgentDir(`distinct-session-${backend}`);
+    const recovery: RecoveryOptions = { agentDir: recoveryDir, verified: () => true };
+    let first: Harness | undefined;
+    let second: Harness | undefined;
+    try {
+      first = await createHarness({ backend, recovery, git: false });
+      first.config = { ...first.config, maxCorrectionCycles: 1 };
+      await first.setMode("needs_changes");
+      const sendFirst = recoverySender(first, backend);
+      assert.deepEqual(await sendFirst(withProvider(backend, ups(originalSession, "ORIGINAL-SESSION-REQUEST"))), { action: "allow" });
+      noteRecoveryWrite(first, backend, originalSession, "original-session-write");
+      await writeFile(join(first.workspace, "index.ts"), "original session change\n", "utf8");
+      const blocked = await sendFirst(withProvider(backend, stop(originalSession)));
+      assert.equal(blocked.action, "block");
+      assert.match(blocked.reason ?? "", /missing test/);
+      const workspace = first.workspace;
+      const oldCheckpointAgentDir = first.agentDir;
+      await first.dispose();
+      first = undefined;
+      await rm(oldCheckpointAgentDir, { recursive: true, force: true });
+
+      second = await createHarness({ backend, workspace, recovery, git: false });
+      second.config = { ...second.config, maxCorrectionCycles: 1 };
+      await second.setMode("needs_changes");
+      const sendSecond = recoverySender(second, backend);
+      assert.deepEqual(await sendSecond(withProvider(backend, ups(distinctSession, "DISTINCT-SESSION-REQUEST"))), { action: "allow" });
+      noteRecoveryWrite(second, backend, distinctSession, "distinct-session-write");
+      await writeFile(join(workspace, "index.ts"), "distinct session change\n", "utf8");
+      const verdict = await sendSecond(withProvider(backend, stop(distinctSession)));
+
+      assert.equal(verdict.action, "block");
+      assert.match(verdict.userMessage ?? "", /^review gate: changes requested \(/,
+        "a fresh window has a fresh correction budget");
+      assert.doesNotMatch(verdict.userMessage ?? "", /correction cap reached/);
+      assert.equal(await second.calls(), 1);
+      const bundle = await observationBundle(verdict);
+      const request = await readText(join(bundle.invocation, "request.md"));
+      assert.match(request, /DISTINCT-SESSION-REQUEST/);
+      assert.doesNotMatch(request, /ORIGINAL-SESSION-REQUEST/);
+      assert.doesNotMatch(request, /Historical prior review feedback/);
+      assert.doesNotMatch(request, /missing test/);
+      assert.equal(bundle.evidence.events.filter((event) => event.observationId === "original-session-write").length, 0);
+      assert.equal(bundle.evidence.events.filter((event) => event.observationId === "distinct-session-write").length, 2);
+      const patch = await readText(join(bundle.invocation, "patch.diff"));
+      assert.match(patch, /-original session change/);
+      assert.match(patch, /\+distinct session change/);
+      assert.doesNotMatch(patch, /-before/);
+    } finally {
+      await first?.dispose();
+      await second?.dispose();
+    }
+  });
+
+  test(`#1217 ${backend}: verified recovery does not hand a window to a distinct workspace`, async () => {
+    const sessionId = `session-recovery-workspace-${backend}`;
+    const recoveryDir = await makeRecoveryAgentDir(`distinct-workspace-${backend}`);
+    const recovery: RecoveryOptions = { agentDir: recoveryDir, verified: () => true };
+    let first: Harness | undefined;
+    let second: Harness | undefined;
+    try {
+      first = await createHarness({ backend, recovery, git: false });
+      first.config = { ...first.config, maxCorrectionCycles: 1 };
+      await first.setMode("needs_changes");
+      const sendFirst = recoverySender(first, backend);
+      assert.deepEqual(await sendFirst(withProvider(backend, ups(sessionId, "ORIGINAL-WORKSPACE-REQUEST"))), { action: "allow" });
+      noteRecoveryWrite(first, backend, sessionId, "original-workspace-write");
+      await writeFile(join(first.workspace, "index.ts"), "original workspace change\n", "utf8");
+      const blocked = await sendFirst(withProvider(backend, stop(sessionId)));
+      assert.equal(blocked.action, "block");
+      const oldCheckpointAgentDir = first.agentDir;
+      await first.dispose();
+      first = undefined;
+      await rm(oldCheckpointAgentDir, { recursive: true, force: true });
+
+      second = await createHarness({ backend, recovery, git: false });
+      second.config = { ...second.config, maxCorrectionCycles: 1 };
+      await second.setMode("needs_changes");
+      const sendSecond = recoverySender(second, backend);
+      // No prompt in this workspace yet: the saved window belongs to another root.
+      assert.deepEqual(await sendSecond(withProvider(backend, stop(sessionId)), "stray"), { action: "allow" });
+      assert.equal(await second.calls(), 0, "a distinct workspace inherits no saved window");
+
+      await writeFile(join(second.workspace, "index.ts"), "workspace two before\n", "utf8");
+      assert.deepEqual(await sendSecond(withProvider(backend, ups(sessionId, "DISTINCT-WORKSPACE-REQUEST"))), { action: "allow" });
+      noteRecoveryWrite(second, backend, sessionId, "distinct-workspace-write");
+      await writeFile(join(second.workspace, "index.ts"), "workspace two after\n", "utf8");
+      const verdict = await sendSecond(withProvider(backend, stop(sessionId)));
+
+      assert.equal(verdict.action, "block");
+      assert.match(verdict.userMessage ?? "", /^review gate: changes requested \(/,
+        "the new workspace opens a fresh window with a fresh correction budget");
+      assert.doesNotMatch(verdict.userMessage ?? "", /correction cap reached/);
+      assert.equal(await second.calls(), 1);
+      const bundle = await observationBundle(verdict);
+      const request = await readText(join(bundle.invocation, "request.md"));
+      assert.match(request, /DISTINCT-WORKSPACE-REQUEST/);
+      assert.doesNotMatch(request, /ORIGINAL-WORKSPACE-REQUEST/);
+      assert.doesNotMatch(request, /Historical prior review feedback/);
+      assert.doesNotMatch(request, /missing test/);
+      assert.equal(bundle.evidence.events.filter((event) => event.observationId === "original-workspace-write").length, 0);
+      assert.equal(bundle.evidence.events.filter((event) => event.observationId === "distinct-workspace-write").length, 2);
+      const patch = await readText(join(bundle.invocation, "patch.diff"));
+      assert.match(patch, /-workspace two before/);
+      assert.match(patch, /\+workspace two after/);
+      assert.doesNotMatch(patch, /original workspace change/);
+    } finally {
+      await first?.dispose();
+      await second?.dispose();
+    }
+  });
+
+  test(`#1217 ${backend}: recovery ignores a saved window when verified() rejects the session`, async () => {
+    const sessionId = `session-recovery-unverified-${backend}`;
+    const recoveryDir = await makeRecoveryAgentDir(`unverified-${backend}`);
+    const accepted: RecoveryOptions = { agentDir: recoveryDir, verified: (id) => id === sessionId };
+    let first: Harness | undefined;
+    let second: Harness | undefined;
+    try {
+      first = await createHarness({ backend, recovery: accepted, git: false });
+      first.config = { ...first.config, maxCorrectionCycles: 1 };
+      await first.setMode("needs_changes");
+      const sendFirst = recoverySender(first, backend);
+      assert.deepEqual(await sendFirst(withProvider(backend, ups(sessionId, "VERIFIED-SAVED-REQUEST"))), { action: "allow" });
+      noteRecoveryWrite(first, backend, sessionId, "verified-saved-write");
+      await writeFile(join(first.workspace, "index.ts"), "verified saved change\n", "utf8");
+      const blocked = await sendFirst(withProvider(backend, stop(sessionId)));
+      assert.equal(blocked.action, "block");
+      const workspace = first.workspace;
+      const oldCheckpointAgentDir = first.agentDir;
+      await first.dispose();
+      first = undefined;
+      await rm(oldCheckpointAgentDir, { recursive: true, force: true });
+
+      let verified = false;
+      second = await createHarness({ backend, workspace, git: false, recovery: { agentDir: recoveryDir, verified: () => verified } });
+      await second.setMode("needs_changes");
+      const sendSecond = recoverySender(second, backend);
+      for (const hook of [stop(sessionId), ups(sessionId, "UNVERIFIED-REQUEST")]) {
+        const refused = await sendSecond(withProvider(backend, hook), "stray");
+        assert.equal(refused.action, "allow");
+        assert.match(refused.userMessage ?? "", /could not be verified/);
+        assert.doesNotMatch(JSON.stringify(refused), /VERIFIED-SAVED-REQUEST|missing test/);
+      }
+      assert.equal(await second.calls(), 0);
+      verified = true;
+      await sendSecond(withProvider(backend, ups(sessionId, "VERIFIED-RESUME")), "next");
+      noteRecoveryWrite(second, backend, sessionId, "verified-write", "next");
+      await writeFile(join(workspace, "index.ts"), "verified next change\n", "utf8");
+      const verdict = await sendSecond(withProvider(backend, stop(sessionId)), "next");
+      assert.equal(verdict.action, "block");
+      assert.match(verdict.userMessage ?? "", /correction cap reached/);
+      const bundle = await observationBundle(verdict, "0002");
+      const request = await readText(join(bundle.invocation, "request.md"));
+      assert.match(request, /VERIFIED-SAVED-REQUEST/);
+      assert.doesNotMatch(request, /UNVERIFIED-REQUEST/);
+    } finally {
+      await first?.dispose();
+      await second?.dispose();
+    }
+  });
+}
+
+for (const backend of ["claude", "codex"] as const) {
+  for (const fallback of [true, false]) {
+    test(`#1217 ${backend}: recovery after a damaged saved raw checkpoint follows fallback ${fallback ? "On" : "Off"}`, async () => {
+      const sessionId = `session-recovery-damaged-${backend}-${fallback ? "on" : "off"}`;
+      const recoveryDir = await makeRecoveryAgentDir(`damaged-${backend}-${fallback ? "on" : "off"}`);
+      const recovery: RecoveryOptions = {
+        agentDir: recoveryDir,
+        verified: (id) => id === sessionId,
+      };
+      let first: Harness | undefined;
+      let second: Harness | undefined;
+      try {
+        first = await createHarness({ backend, recovery, git: false });
+        first.config = { ...first.config, review: { ...first.config.review!, evidence: { snapshotFailureFallback: fallback } } };
+        await first.setMode("pass");
+        const sendFirst = (request: NativeReviewRequest, turnId = "turn-1") =>
+          first!.coordinator.onReviewRequest(observationCut(backend, request, turnId), newAbortSignal().signal);
+        assert.deepEqual(await sendFirst(withProvider(backend, ups(sessionId, "DAMAGED-RECOVERY-REQUEST"))), { action: "allow" });
+        assert.equal((await checkpointRecords(recoveryDir)).length, 1, "the armed window owns a real raw baseline");
+        const workspace = first.workspace;
+        const oldCheckpointAgentDir = first.agentDir;
+        await first.dispose();
+        first = undefined;
+        await rm(oldCheckpointAgentDir, { recursive: true, force: true });
+
+        const savedRecords = await checkpointRecords(recoveryDir);
+        assert.ok(savedRecords.length > 0,
+          `expected saved raw record(s) under ${join(recoveryDir, "session-host")}`);
+        for (const record of savedRecords) {
+          await writeFile(record, "synthetic damaged recovery raw checkpoint\n", "utf8");
+        }
+
+        second = await createHarness({ backend, workspace, recovery, git: false });
+        second.config = { ...second.config, review: { ...second.config.review!, evidence: { snapshotFailureFallback: fallback } } };
+        await second.setMode("pass");
+        const sendSecond = (request: NativeReviewRequest, turnId = "turn-2") =>
+          second!.coordinator.onReviewRequest(observationCut(backend, request, turnId), newAbortSignal().signal);
+        const resumed = await sendSecond(withProvider(backend, ups(sessionId, "DAMAGED-RECOVERY-RESUMED")), "turn-2");
+        assert.equal(resumed.action, "allow");
+        assert.match(resumed.userMessage ?? "", /saved checkpoint could not be verified/);
+        noteRecoveryWrite(second, backend, sessionId, "damaged-recovery-write", "turn-2");
+        await writeFile(join(workspace, "index.ts"), "damaged recovery change\n", "utf8");
+        const verdict = await sendSecond(withProvider(backend, stop(sessionId, "DAMAGED-RECOVERY-SUMMARY")), "turn-2");
+
+        if (fallback) {
+          assert.equal(await second.calls(), 1, "fallback On reviews the pending turn on a Tools only basis");
+          assert.equal(verdict.action, "block");
+          assert.match(verdict.userMessage ?? "", /^review gate: passed/);
+          assert.match(verdict.userMessage ?? "", /Tools only \(snapshot-failure fallback\)/);
+          assert.match(verdict.userMessage ?? "", /verifying baseline failed \(raw_checkpoint_failed\)/);
+          const bundle = await observationBundle(verdict);
+          await assertToolMethodBundle(bundle.invocation, "tool-only-fallback");
+          assert.match(await readText(join(bundle.invocation, "request.md")), /DAMAGED-RECOVERY-REQUEST/);
+          assert.equal(bundle.evidence.events.filter((event) => event.observationId === "damaged-recovery-write").length, 2);
+        } else {
+          assert.equal(await second.calls(), 0, "fallback Off runs no reviewer");
+          assert.equal(verdict.action, "allow");
+          assert.doesNotMatch(verdict.userMessage ?? "", /passed/);
+          assert.match(verdict.userMessage ?? "", /Review disabled/);
+          assert.match(verdict.userMessage ?? "", /baseline_verification failed \(raw_checkpoint_failed\)/);
+          assert.match(verdict.userMessage ?? "", /its changes stay pending for a later Stop/);
+        }
+      } finally {
+        await first?.dispose();
+        await second?.dispose();
+      }
+    });
+  }
 }

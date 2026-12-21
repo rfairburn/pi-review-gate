@@ -132,6 +132,13 @@ default; the explicit `inPlace: true` exception for a checkpoint staging or
 verification failure is owned by
 [Delegated execution](delegated-execution.md#steering-continuation-and-failure-handling).
 
+Pi and [hosted primary reviews](review-workflow.md#automatic-review-of-hosted-native-sessions)
+restore pending windows separately from any execution recovery. They keep the
+correction count and, when recorded, the window's original correction limit.
+An unavailable checkpoint does not erase pending findings. The
+[review evidence failure policy](#review-evidence-failure-and-fallback) applies
+only after the review state and its conversation and workspace match.
+
 Restored review windows reconcile to the current reviewer configuration. The
 persisted sidecar records which review settings produced it; when those settings
 changed before the reload, the window continues with the currently configured

@@ -133,8 +133,8 @@ content. Only the current record format is accepted: a persisted review window
 that references an earlier non-Git checkpoint format fails restore closed rather
 than being migrated. Records are located from the agent directory resolved when
 the session starts; if that directory changes between restarts, the earlier
-record is reported as damaged and review starts fresh from the current
-workspace.
+record may be unavailable. A pending primary review keeps the original
+reference and follows the [snapshot failure policy](#snapshot-failure-fallback).
 
 #### A workspace that contains the checkpoint store
 
@@ -190,11 +190,11 @@ re-review changes that already passed.
 
 At cutover, an active pre-checkpoint review window starts fresh with the
 existing workspace edits as its new baseline; no earlier verdict is migrated or
-represented as a pass on the new window. If a new checkpoint is damaged or
-cannot be verified, its evidence is preserved and the user is notified. Review
-starts fresh from the current workspace as baseline rather than claiming that
-edits under the damaged checkpoint passed. A fresh baseline cannot retroactively
-certify those earlier edits.
+represented as a pass on the new window. This legacy cutover does not apply
+to a current pending primary review whose checkpoint cannot be verified.
+The gate warns and retains the obligation. For eligible work, fallback On
+allows a disclosed Tools only review; Off leaves it unreviewed. Neither
+setting permits treating a fresh capture as the original before-state.
 
 ### Automatic review trigger
 
@@ -476,11 +476,21 @@ next available hook reply in the same conversation. That notice is for the
 user, not a prompt to the model. There may be no such reply if the session
 ends. A hook reply is not an acknowledgement that the provider displayed it.
 
-**Session lifetime.** A review window belongs to one provider conversation and
-lives only in the host's memory. It never survives the provider's `/new`,
-`/clear`, or `/resume`, nor a relaunch of the row; each of those starts a new
-window. Switching a toggle Off stops review from the next hook on; switching it
-On takes effect at the row's next launch.
+**Session lifetime.** Resuming the same verified provider conversation in the
+same workspace restores its pending primary review, even after host restart.
+A different conversation, provider or workspace never inherits it by reusing
+a sidebar slot. The host stores the review sidecar and raw checkpoints under
+`session-host/primary-review-<digest>/` in the agent directory, separately
+from managed execution recovery. Git checkpoints retain their original pins.
+
+The next review keeps the request, collected evidence, baseline references,
+findings and remaining correction budget. Restart does not count as a pass,
+confirm delivery of feedback or authorize another correction. Tool events
+are saved asynchronously; a crash can lose observations not yet written.
+A saved window cannot establish what ran while the host was down. If the
+host cannot verify the saved state or its owner, it reports the gap rather
+than replacing the window. Switching a toggle Off stops review from the
+next hook on; switching it On takes effect at the row's next launch.
 
 **Corrections stay subject to native approvals.** A correction is a model turn
 like any other, so the provider's own permission and approval rules still apply

@@ -242,6 +242,8 @@ interface PersistedSessionState {
   cwd: string;
   savedAt: string;
   integritySha256: string;
+  /** Adapter intake is committed atomically with the exchange it belongs to. */
+  primaryIntake?: unknown;
   /**
    * Digest of the reviewer selection that produced the persisted state. Older
    * sidecars predate the field; reconciliation reports their saved selection
@@ -375,6 +377,8 @@ interface PersistedEvidenceState {
 }
 
 export interface RestoredSessionState {
+  primaryIntake?: unknown;
+  unavailableCheckpointReason?: string;
   revision: number;
   state: ReviewGateState;
   execution: ExecutionAssociationsSnapshot;
@@ -434,6 +438,7 @@ export class SessionStateStore {
     state: ReviewGateState,
     execution: ExecutionAssociationsSnapshot,
     reviewConfig?: ReviewGateConfig,
+    primaryIntake?: unknown,
   ): Promise<boolean> {
     if (this.unavailableReason !== undefined) return false;
     const revision = ++this.revision;
@@ -446,6 +451,7 @@ export class SessionStateStore {
       savedAt: new Date().toISOString(),
       reviewerSelectionDigest: reviewConfig ? reviewerSelectionDigest(reviewConfig) : undefined,
       state: serializeState(state),
+      primaryIntake,
       execution: cloneExecutionAssociations(execution),
     };
     const canonicalUnsigned = JSON.parse(JSON.stringify(unsigned)) as Omit<PersistedSessionState, "integritySha256">;
@@ -484,6 +490,7 @@ export class SessionStateStore {
   async restore(
     currentCwd: string,
     checkpointScope: ReviewCheckpointScope | undefined = { agentDir: piAgentDir(process.env), sessionId: this.identity.sessionId },
+    options: { retainPrimaryReview?: boolean } = {},
   ): Promise<RestoredSessionState | undefined> {
     let text: string;
     try {
@@ -547,7 +554,15 @@ export class SessionStateStore {
     // recoverable failure can never mask another descriptor's or record's
     // non-recoverable (schema, binding, session, workspace) failure.
     let damagedCheckpointReason: string | undefined;
-    const failures = await verifyCheckpointBaselines(state, checkpointScope);
+    // A verified session document can still refer to unavailable evidence.
+    // Keep the original descriptors for normal settlement (which verifies them
+    // again); never convert an unavailable comparison into a fresh before-state.
+    // This exception is for primary review only, not question or execution state.
+    const retain = !preCutover && options.retainPrimaryReview && state.reviewWindow !== undefined;
+    const primaryFailures = retain
+      ? await verifyCheckpointBaselines({ ...state, lastQuestionWindow: undefined }, checkpointScope) : [];
+    const failures = await verifyCheckpointBaselines(retain ? { ...state, reviewWindow: undefined } : state, checkpointScope);
+    if (retain && failures.length) throw failures[0];
     if (failures.length > 0) {
       if (preCutover) throw failures[0];
       for (const failure of failures) {
@@ -569,6 +584,8 @@ export class SessionStateStore {
     this.revision = parsed.revision;
     return {
       revision: parsed.revision,
+      ...(primaryFailures.length ? { unavailableCheckpointReason: primaryFailures[0]!.reason } : {}),
+      ...(parsed.primaryIntake !== undefined && !preCutover ? { primaryIntake: parsed.primaryIntake } : {}),
       state,
       execution: cloneExecutionAssociations(parsed.execution),
       reviewerSelectionDigest: cutover || damagedCheckpointReason ? undefined : parsed.reviewerSelectionDigest,

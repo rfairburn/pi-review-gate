@@ -845,8 +845,7 @@ async function runReviewSettled(
   const capturedIn = (exchange: ReviewExchangeContext): boolean => {
     // A landing can move the display offset past the response's own write,
     // too. The operation gate scopes retained calls by exchange sequence.
-    const events = interruptedPassResponse && exchange === completedExchange
-      ? input.evidence?.events ?? exchange.evidenceEvents : exchange.evidenceEvents;
+    const events = exchange === completedExchange ? input.evidence?.events ?? exchange.evidenceEvents : exchange.evidenceEvents;
     return hasCapturedPrimaryActivity(input.evidence, events, input.cwd,
       settled.evidenceRoot ?? input.cwd, exchange.sequence);
   };

@@ -384,7 +384,7 @@ review: { activeReviewers: [
   }
 });
 
-for (const activity of ["queued generator", "steered generator", "response write", "unanswered response write"] as const) {
+for (const activity of ["queued generator", "steered generator", "response write", "unanswered response write", "settled response write", "settled unanswered response write"] as const) {
   test(`#1211 a checkpoint advance cannot hide work (${activity})`, async () => {
     const queued = activity === "queued generator";
     const write = activity.endsWith("write");
@@ -410,10 +410,10 @@ for (const activity of ["queued generator", "steered generator", "response write
       await recordToolCallEvidence({ state: window.evidence, cwd, toolName: write ? "write" : "bash",
         toolInput: write ? { path: file, content: "generated\n" } : { command: "fixture-generator" },
         exchangeSequence: active.sequence, snapshotOptions });
-      if (activity !== "unanswered response write") await writeFile(file, "generated\n");
+      if (!activity.includes("unanswered")) await writeFile(file, "generated\n");
       // An unrelated landing advances the offsets but leaves this path unabsorbed.
       if (!queued) checkpointReviewWindow(state, before);
-      rememberUserRequest(state, "chat");
+      if (!activity.startsWith("settled")) rememberUserRequest(state, "chat");
       const output = await runReview({ cwd, before, window, evidence: window.evidence, request: "review", config: baseConfig,
         requireNewToolActivity: true });
       assert.equal(output.result?.verdict, "needs_changes", output.noReviewReason);

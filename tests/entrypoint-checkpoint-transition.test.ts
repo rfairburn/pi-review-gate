@@ -2433,7 +2433,9 @@ test("/review-now never resets the correction budget or capped continuation of a
   const review = f.rt.commands.get("review-now")?.("", f.rt.pi);
   assert.ok(review, "the manual review command exists");
   await waitForFile(f.started);
-  await f.start("a newer turn arms a newer exchange");
+  // Arm a newer automatic turn. A genuine prompt would itself renew the
+  // budget, obscuring whether the stale manual verdict changed it.
+  await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
   await writeFile(f.release, "");
   await review;
 

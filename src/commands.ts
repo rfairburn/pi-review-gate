@@ -393,7 +393,6 @@ export function registerCommands(input: RegisterCommandsInput): void {
           // mutations stay synchronous with the recording: no await opens here.
           if (details.disposition === "sent_for_correction") {
             window.correctionCycles = 0;
-            window.lastCappedFollowUp = undefined;
           }
           baselineHandedOff = window.activeExchange?.baseline === output.reviewedBaseline;
           responseExchange = window.activeExchange;

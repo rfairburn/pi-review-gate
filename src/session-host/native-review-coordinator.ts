@@ -2108,9 +2108,6 @@ export function createNativeReviewCoordinator(
         // needs no explicit clear: the record is keyed by the window object in a
         // WeakMap, so a closed window's record goes with it.
         if (output.queuedCheckpointFailureHandled) clearReviewCheckpointFailure(window);
-        // A newer delivered review supersedes the old cap. Only the cap
-        // branch below installs a new continuation marker.
-        window.lastCappedFollowUp = undefined;
         // U6: this is the ONLY place the watermark advances — a verdict is now
         // recorded in `window.reviewHistory`, so this turn's activity is spent.
         // Every path that records no verdict leaves `mark` where it is.

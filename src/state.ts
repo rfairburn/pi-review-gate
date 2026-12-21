@@ -702,6 +702,9 @@ export function recordReviewerFeedbackAndArmExchange(
   recordReviewerFeedback(state, input);
   armReviewResponseExchange(state, input.reviewedBaseline);
   const window = state.reviewWindow;
+  // A new recorded verdict supersedes any earlier cap, including when a
+  // manual review passes. Only an actual cap installs a fresh marker.
+  if (window) window.lastCappedFollowUp = undefined;
   const basis = window?.baseline;
   if (window && input.snapshotCompared && input.result.verdict === "pass"
     && basis?.kind === "checkpoint" && basis.descriptor.kind === "raw") {

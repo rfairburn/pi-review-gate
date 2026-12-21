@@ -1084,6 +1084,17 @@ test("continueCappedCorrection changes nothing without capped feedback", () => {
   assert.deepEqual(window, before);
 });
 
+test("a manual pass supersedes the old cap before the pass response settles", () => {
+  const { state, window, retained } = cappedState();
+  recordReviewerFeedbackAndArmExchange(state, {
+    source: "manual", disposition: "sent_for_observation", reviewedBaseline: retained,
+    result: { reviewerId: "reviewer", verdict: "pass", summary: "Fixed", findings: [] },
+  });
+  assert.equal(continueCappedCorrection(state, normalizeConfig({})), undefined);
+  assert.equal(window.correctionCycles, 2);
+  assert.equal(window.reviewHistory[0]?.disposition, "sent_at_cap");
+});
+
 test("continueCappedCorrection restores the capped authorization when arming fails", () => {
   const { state, window } = cappedState();
   const before = structuredClone(window);

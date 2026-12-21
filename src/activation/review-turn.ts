@@ -1154,9 +1154,6 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
             return undefined;
           }
           recordReviewTransmissionPass(details);
-          // Only a new cap below can authorize continuation. In particular,
-          // repeated no-progress feedback is deferred, not a renewable cap.
-          window.lastCappedFollowUp = undefined;
           responseExchange = window.activeExchange;
           onRecorded?.();
           // The new after descriptor is reachable from state; save before

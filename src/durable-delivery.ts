@@ -75,10 +75,13 @@ export async function dispatchModelDelivery(input: {
   try {
     await input.persist();
   } catch (error) {
-    // No transport call yet. A later shutdown save must not turn this failed
-    // claim into an ambiguous dispatch.
-    input.delivery.status = "queued";
-    input.delivery.dispatchStartedAt = undefined;
+    // No transport call yet. Only requeue feedback whose original exchange
+    // recovery can reauthorize. Preserve the prior fail-closed behavior for
+    // manual commands and other messages without a durable ownership fence.
+    if (input.delivery.kind === "review_transmission" && input.delivery.reviewContext) {
+      input.delivery.status = "queued";
+      input.delivery.dispatchStartedAt = undefined;
+    }
     throw error;
   }
   // Persisting `dispatching` yields. Nothing has been handed to the transport

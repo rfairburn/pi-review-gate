@@ -4,11 +4,23 @@ import { dispatchModelDelivery, queueModelDelivery } from "../src/durable-delive
 import { createState } from "../src/state";
 
 test("#1218 a failed claim save leaves feedback queued for a later shutdown save", async () => {
-  const delivery = queueModelDelivery(createState(), { kind: "review_transmission", channel: "follow_up", message: "feedback" });
+  const delivery = queueModelDelivery(createState(), { kind: "review_transmission", channel: "follow_up", message: "feedback",
+    reviewContext: { windowId: 1, exchangeSequence: 2 } });
   await assert.rejects(dispatchModelDelivery({ delivery, persist: async () => { throw new Error("save failed"); },
     deliver: async () => assert.fail("no dispatch before a successful claim") }), /save failed/);
   assert.equal(delivery.status, "queued");
   assert.equal(delivery.dispatchStartedAt, undefined);
+});
+
+test("#1218 a failed claim cannot requeue manual feedback without a durable review identity", async () => {
+  for (const kind of ["review_transmission", "review_authorization"] as const) {
+    const delivery = queueModelDelivery(createState(), { kind, channel: "follow_up", message: "feedback" });
+    await assert.rejects(dispatchModelDelivery({ delivery, persist: async () => { throw new Error("save failed"); },
+      deliver: async () => assert.fail("no dispatch before a successful claim") }), /save failed/);
+    assert.equal(delivery.status, "dispatching");
+    await assert.rejects(dispatchModelDelivery({ delivery, persist: () => {},
+      deliver: async () => assert.fail("cannot replay unscoped feedback") }), /uncertain prior dispatch/);
+  }
 });
 
 test("durable deliveries persist queued, dispatching, delivered, and uncertain transitions", async () => {

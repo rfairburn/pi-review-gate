@@ -3707,7 +3707,8 @@ export class NativeClaudeAcquisitionController {
       promptId,
     };
     if (this.#identity === null) this.#identity = identity;
-    if (compaction === null && !this.#continuousMembership) {
+    // A scan that carries membership across compaction already reads these rows.
+    if (!this.#continuousMembership) {
       void this.#readAgentEndsBelowBarrier(identity, stat.stats.size);
     }
     this.#noteCompactionSize(identity, stat.stats.size);

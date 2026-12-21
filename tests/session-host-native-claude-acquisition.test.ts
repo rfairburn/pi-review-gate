@@ -6041,6 +6041,27 @@ test("#1231 an end record still unread when the root Stop lands is not lost", as
   }
 });
 
+test("#1231 an unread end record survives a root Stop after auto-compaction", async () => {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(received) });
+  h.controller.observeOwnedStartup();
+  h.hook("SessionStart", { source: "startup" });
+  h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+  h.hook("PreToolUse", { prompt_id: "prompt-1", tool_name: "Read", tool_use_id: "read-1" });
+  await settle();
+  h.hook("PreCompact", { trigger: "auto" });
+  h.hook("SessionStart", { source: "compact" });
+  await settle();
+  childHook(h, "SubagentStart", AGENT_A);
+  assert.equal(countsOf(h.latest()).tasks, 1);
+  await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(AGENT_A, "killed", "tool-a") }));
+  const from = h.snapshots.length;
+  h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+  await waitFor(() => countsOf(h.latest()).tasks === 0, "the end below the barrier is read");
+  for (const snapshot of h.snapshots.slice(from)) assert.notEqual(countsOf(snapshot).tasks, null);
+  h.controller.dispose();
+});
+
 test("#1231 a stopped background shell leaves the count and never makes it unknown", async () => {
   const h = await createHarness();
   h.controller.observeOwnedStartup();

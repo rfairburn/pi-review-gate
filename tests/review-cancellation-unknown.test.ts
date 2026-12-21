@@ -75,7 +75,10 @@ for (const path of ["automatic", "review-now", "ask-reviewer"] as const) {
       const cancel = commands.get("review-cancel")!.handler("", ctx);
       fail(failure);
       await cancel;
-      assert.equal(await pending, failure, "original artifact failure still propagates");
+      if (path === "automatic") {
+        assert.equal(await pending, undefined);
+        assert.match(notices.join("\n"), /automatic review failed.*not reviewed/);
+      } else assert.equal(await pending, failure, "original artifact failure still propagates");
       assert.equal(notices.filter((message) => message.includes("cancelled;")).length, 1);
       assert.match(notices.join("\n"), /cancelled; reviewer process termination unconfirmed; cleanup uncertain/);
       assert.doesNotMatch(notices.join("\n"), /reviewer processes stopped|private invocation artifact error/);

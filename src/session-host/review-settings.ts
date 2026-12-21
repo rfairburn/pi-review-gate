@@ -7,8 +7,11 @@
  * metadata-only {@link loadReviewSettingsChoices} catalog. Every open re-reads
  * the disk; nothing is cached between opens, and no Main startup config, live
  * session config, pending delta, scheduler runtime, or `onSaved` callback is
- * consulted or touched. A Save writes the disk only; the saved result is
- * dropped and running sessions keep their own effective settings.
+ * consulted or touched. A Save writes the disk only: running Pi sessions keep
+ * their own effective settings. A confirmed Save that changed the Primary
+ * evidence method is also signalled once to the host
+ * ({@link LocalReviewSettingsDependencies.onPrimaryEvidenceMethodSaved}), which
+ * tells its live Claude Code and Codex review lanes (#1215).
  *
  * Path resolution matches the child-native loading of managed sessions:
  * `loadConfig` over the Main startup environment snapshot (whose explicit
@@ -44,7 +47,7 @@
 import { lstatSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { PI_AGENT_DIR_ENV, REVIEW_GATE_CONFIG_FILENAME } from "../config-path";
-import { loadConfig, normalizeConfig, type ReviewGateConfig } from "../config";
+import { effectiveReviewEvidenceSettings, loadConfig, normalizeConfig, type ReviewGateConfig } from "../config";
 import { runPersistedReviewSettings, type PersistedReviewSettingsInput } from "../settings/command";
 import type { UiContext } from "../settings/ui";
 import { configResolutionForEnv, DEFAULT_REVIEW_GATE_CONFIG_JSON, ensureNativeReviewGateConfig } from "./profiles";
@@ -74,6 +77,32 @@ export interface LocalReviewSettingsInput extends OwnedReviewSettingsInput {
 /** Hermetic test seams. */
 export interface LocalReviewSettingsDependencies {
   loadChoices?: (input: ReviewSettingsCatalogInput) => Promise<ReviewSettingsCatalog>;
+  /**
+   * #1215: the owning host's signal, called once after a CONFIRMED Save on this
+   * host whose configured Primary evidence method differs from the opening. It
+   * is never awaited, so no running reviewer can hold a Save, and it is never
+   * called for a Cancel, a failed or unconfirmed write, or any other setting.
+   */
+  onPrimaryEvidenceMethodSaved?: (saved: ReviewGateConfig) => void;
+}
+
+/**
+ * Signal one confirmed Save when it changed the configured Primary evidence
+ * method. `openingToolOnly` is the opening's configured preference, never a
+ * session's snapshot-failure fallback. A throwing listener is contained: the
+ * file is already written, so the Save's own result stands.
+ */
+export function signalPrimaryEvidenceMethodSaved(
+  openingToolOnly: boolean,
+  saved: ReviewGateConfig,
+  listener: LocalReviewSettingsDependencies["onPrimaryEvidenceMethodSaved"],
+): void {
+  if (listener === undefined || effectiveReviewEvidenceSettings(saved).primaryToolOnly === openingToolOnly) return;
+  try {
+    listener(saved);
+  } catch {
+    // The confirmed Save is not undone or misreported by a failing listener.
+  }
 }
 
 /** Open the LOCAL review settings once. Never rejects: failures become UI errors. */
@@ -195,9 +224,11 @@ async function openOnce(
   }
   const { config, configPath, catalog, beforePersist } = opening;
   const target = resolve(configPath);
+  // Only Pi keeps its settings: hosted Claude Code and Codex review lanes
+  // re-read this file, which the Save receipt says in full.
   const targetNotice = beforePersist
-    ? `Editing LOCAL review-gate settings for this host. No config exists yet; showing defaults. Save creates ${target}; Cancel leaves it absent. Running sessions are not changed.`
-    : `Editing LOCAL review-gate settings for this host: ${target}. Saving changes this file for every session that loads it; running sessions are not changed.`;
+    ? `Editing LOCAL review-gate settings for this host. No config exists yet; showing defaults. Save creates ${target}; Cancel leaves it absent. Running Pi sessions are not changed.`
+    : `Editing LOCAL review-gate settings for this host: ${target}. Saving changes this file for every session that loads it; running Pi sessions are not changed.`;
   // The LOCAL target is the base section of the whole open: a host without the
   // section-help port receives it as the same first (guarded) info notice as
   // before; the sidebar keeps it as the notice every screen outside a deeper
@@ -224,8 +255,9 @@ async function openOnce(
 
     ui.cwd = input.cwd;
     const tools = catalog.tools;
-    // Drop any saved config: the next open re-reads the disk. Only the
-    // explicit target switch needs to cross back to the picker controller.
+    const openingToolOnly = effectiveReviewEvidenceSettings(config).primaryToolOnly;
+    // Keep no saved config: the next open re-reads the disk. Only the explicit
+    // target switch needs to cross back to the picker controller.
     const outcome = await runPersistedReviewSettings({
       config,
       configPath,
@@ -236,6 +268,9 @@ async function openOnce(
       ...(beforePersist ? { beforePersist } : {}),
       ...(targetControl === undefined ? {} : { targetControl }),
     });
+    if (outcome.kind === "saved") {
+      signalPrimaryEvidenceMethodSaved(openingToolOnly, outcome.config, dependencies.onPrimaryEvidenceMethodSaved);
+    }
     return outcome.kind === "switched";
   });
 }

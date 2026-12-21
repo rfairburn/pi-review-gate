@@ -21,6 +21,7 @@ import {
 } from "../config";
 import { OPERATING_MODE_LABELS } from "../operating-mode";
 import { registerHook, sendNotice } from "../pi";
+import { TOOLS_ONLY_LABEL, WORKSPACE_CHANGES_LABEL } from "../review-evidence";
 import { publishForegroundEscape } from "../foreground-escape";
 import { abortActiveNativeEditorField } from "../native-editor-bridge";
 import { createMenuActionFence, retainedSelect, type MenuCustomFactory, type SettingsSaveControl } from "./menu";
@@ -316,6 +317,14 @@ export interface PersistedReviewSettingsInput {
 }
 
 /**
+ * #1215: what a confirmed disk-only Save of the Primary evidence method means
+ * for reviews already in progress on the edited host. Live Pi sessions are not
+ * part of it.
+ */
+const PRIMARY_TOOLS_ONLY_SAVED = `WARNING: Review settings saved. Primary / top-level evidence is now ${TOOLS_ONLY_LABEL}: automatic review in running Claude Code and Codex sessions on the edited host resets its collected evidence and exchanges. Outstanding findings are kept, and a review already running keeps the input it captured.`;
+const PRIMARY_WORKSPACE_CHANGES_SAVED = `Review settings saved. Primary / top-level evidence is now ${WORKSPACE_CHANGES_LABEL}: automatic review in running Claude Code and Codex sessions on the edited host keeps its collected evidence. Snapshot coverage starts only after a new baseline is established. A running reviewer keeps its original inputs.`;
+
+/**
  * Result of the disk-only settings transaction: `saved` carries the config the
  * Save wrote (as normalized by the persistence boundary); `discarded` means
  * root Escape or Cancel ended the run and nothing was validated, copied, or
@@ -332,8 +341,9 @@ export type PersistedReviewSettingsOutcome =
  * same staged menu, section handlers, validation, image preparation, and
  * persistence guards as /review-settings, without any live-session effect.
  * Root Escape and Cancel discard; Save and Ctrl+S persist to `configPath`.
- * Running sessions are untouched — only configs loaded from disk afterwards
- * see the saved result. A persistence failure follows the shared Save policy
+ * This transaction touches no running session: only configs read from disk
+ * afterwards see the saved result. (Automatic review in hosted Claude Code and
+ * Codex sessions does read them from disk while it runs.) A persistence failure follows the shared Save policy
  * (an external-worker conflict keeps the menu open with an error notice; any
  * other failure rejects). A caller that supplies a target control can end the
  * run with the distinct `switched` outcome instead, as described on
@@ -1304,12 +1314,21 @@ async function runSettingsMenu(
         continue;
       }
       // Issue #653: the disk-only Save ends here — no live install, no
-      // onSaved, and no pending-delta bookkeeping. Running sessions keep their
-      // own effective settings; configs loaded from disk afterwards see this.
-      await notify(input.ui, "Review settings saved to disk. Running sessions keep their current settings; newly launched sessions use the saved settings.", "info");
+      // onSaved, and no pending-delta bookkeeping. Running Pi sessions keep their
+      // own effective settings; configs read from disk afterwards see this.
+      await notify(input.ui, "Review settings saved to disk. Running Pi sessions keep their current settings; automatic review in running Claude Code and Codex sessions, and newly launched sessions, use the saved settings.", "info");
       for (const warning of result.warnings) await notify(input.ui, warning, "warning");
       for (const warning of result.scheduleDisableWarnings) await notify(input.ui, warning, "warning");
       for (const warning of result.toolProtectionWarnings) await notify(input.ui, warning, "warning");
+      // #1215: last, and carrying this save's other warnings, because the Settings
+      // menu keeps only a finished open's last notice. Compared from the staged
+      // selection: a remote owner returns no config.
+      const toolsOnly = stagedSave.selection.evidence?.primaryToolOnly;
+      if (toolsOnly !== undefined && toolsOnly !== effectiveReviewEvidenceSettings(input.config).primaryToolOnly) {
+        const carried = [...result.warnings, ...result.scheduleDisableWarnings, ...result.toolProtectionWarnings];
+        const receipt = toolsOnly ? PRIMARY_TOOLS_ONLY_SAVED : PRIMARY_WORKSPACE_CHANGES_SAVED;
+        await notify(input.ui, [receipt, ...carried].join(" "), toolsOnly || carried.length > 0 ? "warning" : "info");
+      }
       return { kind: "saved", config: result.config };
     }
     const staged = await prepareStagedApply();

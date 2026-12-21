@@ -129,7 +129,7 @@ interface Host {
   workspace: string;
   catalogs: ReviewSettingsCatalog[];
   catalogInputs: ReviewSettingsCatalogInput[];
-  open(steps: Step[], overrides?: { env?: NodeJS.ProcessEnv; loadChoices?: (input: ReviewSettingsCatalogInput) => Promise<ReviewSettingsCatalog> }): Promise<Scripted>;
+  open(steps: Step[], overrides?: { env?: NodeJS.ProcessEnv; onPrimaryEvidenceMethodSaved?: (saved: ReviewGateConfig) => void; loadChoices?: (input: ReviewSettingsCatalogInput) => Promise<ReviewSettingsCatalog> }): Promise<Scripted>;
 }
 
 function host(t: TestContext): Host {
@@ -169,6 +169,7 @@ function host(t: TestContext): Host {
           catalogs.push(catalog);
           return catalog;
         }),
+        onPrimaryEvidenceMethodSaved: overrides.onPrimaryEvidenceMethodSaved,
       });
       assert.equal(scripted.remaining(), 0, "every scripted step was consumed");
       return scripted;
@@ -453,3 +454,70 @@ test("integration: the real catalog builder over a fake public SDK feeds the sha
   const names = input.getToolChoices?.().map((entry) => entry.name) ?? [];
   assert.ok(names.includes("read") && names.includes("tool_search"));
 });
+
+/** Reviewers → Evidence methods → toggle these rows → back to the root. */
+const evidenceSteps = (...rows: string[]): Step[] => ["Reviewers", "Evidence methods", ...rows, undefined, undefined];
+
+for (const [from, to] of [[false, true], [true, false]] as const) {
+  test(`#1215 a confirmed Save signals Primary Tools only ${from} → ${to} once, with the saved config and a last receipt`, async (t) => {
+    const h = host(t);
+    write(h.canonical, { ...DISK_A, review: { evidence: { primaryToolOnly: from } } });
+    const parent = liveParent();
+    resetSpies();
+    const signals: ReviewGateConfig[] = [];
+    const scripted = await h.open([...evidenceSteps("Primary / top-level"), "Save changes"], {
+      onPrimaryEvidenceMethodSaved: (saved) => {
+        assert.equal(JSON.parse(readFileSync(h.canonical, "utf8")).review.evidence.primaryToolOnly, to, "the file was written first");
+        signals.push(saved);
+        throw new Error("a failing listener must not fail the Save");
+      },
+    });
+    assertNoErrors(scripted.notices);
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0]!.review?.evidence?.primaryToolOnly, to);
+    const receipt = scripted.notices.at(-1)!;
+    assert.equal(receipt.kind, to ? "warning" : "info");
+    assert.match(receipt.message, to ? /^WARNING: Review settings saved\..*Tools only.*Outstanding findings are kept/ : /^Review settings saved\..*keeps its collected evidence/);
+    assertNoLiveEffects(parent);
+  });
+}
+
+test("#1215 Cancel, root Escape, other settings, a toggle back, and a failed write signal nothing", async (t) => {
+  const h = host(t);
+  let signals = 0;
+  const onPrimaryEvidenceMethodSaved = () => { signals += 1; };
+  const primary = "Primary / top-level";
+  for (const steps of [
+    [...evidenceSteps(primary), "Cancel"],
+    [...evidenceSteps(primary), undefined],
+    [...evidenceSteps(primary, primary), "Save changes"],
+    [...evidenceSteps("Isolated worktree", "InPlace", "Snapshot-failure fallback"), "Save changes"],
+    [...TOGGLE_NOTICES, "Save changes"],
+  ] as Step[][]) {
+    write(h.canonical, DISK_A);
+    const scripted = await h.open(steps, { onPrimaryEvidenceMethodSaved });
+    assertNoErrors(scripted.notices);
+    assert.ok(!scripted.notices.some(({ message }) => message.includes("evidence is now")), "no evidence receipt either");
+  }
+  write(h.canonical, DISK_A);
+  const failed = await h.open([...evidenceSteps(primary), { before: () => { write(h.canonical, "{ not json"); }, then: "Save changes" }],
+    { onPrimaryEvidenceMethodSaved });
+  assert.ok(failed.notices.some(({ kind }) => kind === "error"), "the write really failed");
+  assert.equal(signals, 0);
+});
+
+for (const [from, to] of [[false, true], [true, false]] as const) {
+  test(`#1215 the last receipt of Primary Tools only ${from} → ${to} still carries the same Save's other warnings`, async (t) => {
+    const h = host(t);
+    write(h.canonical, { ...DISK_A, review: { evidence: { primaryToolOnly: from } }, toolProtection: {
+      level: "dangerous", auditor: { source: "external", id: "gone" }, scope: "selected", toolNames: ["bash"],
+    } });
+    const scripted = await h.open([...evidenceSteps("Primary / top-level"), "Save changes"]);
+    assertNoErrors(scripted.notices);
+    const last = scripted.notices.at(-1)!;
+    assert.equal(last.kind, "warning", "a carried warning keeps its rank in either direction");
+    assert.match(last.message, to ? /evidence is now Tools only/ : /evidence is now Tools \+ workspace changes/);
+    assert.match(last.message, /Protected calls stay blocked until you choose an available auditor/);
+    assert.match(last.message, /Every other tool is NOT AUDITED/);
+  });
+}

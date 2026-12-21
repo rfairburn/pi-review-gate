@@ -39,7 +39,6 @@ import {
   type InstanceStatusUpdate,
   type NativeCliLaunch,
   type NativeInstanceView,
-  type NativeReviewLaneOwner,
   type ShutdownResult,
   type StatusRegistrar,
 } from "./instances";
@@ -249,7 +248,7 @@ import {
   CLAUDE_RESTORE_WAIT_DEADLINE_MS, CLAUDE_RESTORE_WAIT_INTERVAL_MS, createNativeCliLauncher, listNativeCliNewSessionTargets,
 } from "./native-cli-launch";
 import { createNativeStatusObserverFactory } from "./native-observer-factory";
-import { createNativeReviewLaneOwner } from "./native-review-lane-owner";
+import { createNativeReviewLaneOwner, type HostNativeReviewLaneOwner } from "./native-review-lane-owner";
 import {
   createNativeManagedHostLane,
   NATIVE_MANAGED_HOST_LANE_SUPPORTED_PLATFORMS,
@@ -279,7 +278,7 @@ import {
   type NativeCliBackend,
   type SessionBackend,
 } from "./session-backend";
-import { loadConfig } from "../config";
+import { loadConfig, type ReviewGateConfig } from "../config";
 import { createDestinationHostKeyOccupancy } from "../host-keybindings";
 import { managedConfigOverrideWarning, resolveManagedConfigOverride, type ManagedConfigOverrideRelativeResolution } from "./startup-config-override";
 import {
@@ -1906,6 +1905,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let observer: MainObserver | undefined;
   let writer: MainWriter | undefined;
   let sidebar: SidebarController | undefined;
+  /** This host's one review lane owner, once its manager is composed (#736). */
+  let nativeReviewLane: HostNativeReviewLaneOwner | undefined;
   let peerCoordinator: MainPeerCoordinator | undefined;
   let peerUiSnapshot: PeerUiSnapshot | undefined;
   let peerNetworkSettled = true;
@@ -1983,9 +1984,10 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    */
   let remoteInputEpoch = 0;
   /**
-   * The ONE brief remote-input notice shown when no sidebar pane is drawn to
-   * carry the sidebar's own notice slot. Set and replaced by the same fixed
-   * messages; no per-input history, and no focus or overlay change.
+   * The ONE brief notice shown when no sidebar pane is drawn to carry the
+   * sidebar's own notice slot: the fixed remote-input messages, and a saved
+   * evidence method's lane warnings (#1215). Each replaces the last; no history,
+   * and no focus or overlay change.
    */
   let remoteInputNotice: string | undefined;
   /** Truthful display status of the deliberately selected remote stream. */
@@ -2892,6 +2894,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         cwd: snapshot.startupCwd,
       }, {
         loadChoices: dependencies.loadReviewSettingsChoices,
+        onPrimaryEvidenceMethodSaved: handlePrimaryEvidenceMethodSaved,
         // Remote Edit-settings occupancy is the DESTINATION Pi's own resolved
         // bindings (its install's defaults plus its native keybindings.json),
         // not this host's request-side bindings and not a copied table. The
@@ -5095,6 +5098,25 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     remoteInputNotice = message;
     sidebar?.showError(message);
     scheduleRedraw();
+  }
+
+  /**
+   * #1215: a confirmed Save on THIS host, from its own editor or a paired one,
+   * changed the Primary evidence method. Every live review lane hears it now; the
+   * Save never waits for them. Their warnings go to this host's own notice slot
+   * only (the sidebar, or the header while no sidebar pane is drawn), never into
+   * a session's input or a model's context.
+   */
+  function handlePrimaryEvidenceMethodSaved(saved: ReviewGateConfig): void {
+    const warnings = new Set<string>();
+    nativeReviewLane?.notifyEvidenceSettings(saved, (reported) => {
+      for (const warning of reported) warnings.add(warning);
+      if (shutdownRequested) return;
+      // The slot is bounded, so the count leads: sessions that warned alike share
+      // one line, and a cut list still says how many there were.
+      const text = [...warnings].join(" ");
+      showRemoteInputNotice(warnings.size > 1 ? `${warnings.size} review evidence warnings: ${text}` : text);
+    });
   }
 
   /**
@@ -11270,7 +11292,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
               cwd: snapshot.startupCwd,
               ui,
             };
-            const catalog = { loadChoices: dependencies.loadReviewSettingsChoices };
+            const catalog = {
+              loadChoices: dependencies.loadReviewSettingsChoices,
+              onPrimaryEvidenceMethodSaved: handlePrimaryEvidenceMethodSaved,
+            };
             // Existing injected Local-only opener is a test seam, not an owner route.
             if (dependencies.openLocalReviewSettings !== undefined) {
               return dependencies.openLocalReviewSettings(localInput);
@@ -11587,7 +11612,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     // resolution. The owner then decides per row, from a FRESH read of the saved
     // Review settings at that row's arm, so a row whose backend switch (or the
     // master switch) is Off keeps the launch it had before this feature existed.
-    let nativeReviewLane: NativeReviewLaneOwner | undefined;
     if (nativeHookRegistrar !== undefined && hostState !== undefined
       && typeof sessionSetup.nativeAgentDir === "string" && sessionSetup.nativeAgentDir !== "") {
       const reviewCapable: Partial<NativeReviewStatusBroker> = nativeHookRegistrar;

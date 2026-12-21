@@ -59,9 +59,13 @@
  * bounded list were disabled). A task the requester disabled itself is never
  * part of it, and a save that is refused, refused after publication, or
  * unclassifiable carries no receipt at all.
+ *
+ * A confirmed save that changed the Primary evidence method also signals this
+ * owner's own host (#1215). That signal is local to this process: the answer to
+ * the requester is the same with or without it.
  */
 import { randomBytes } from "node:crypto";
-import type { ReviewGateConfig } from "../config";
+import { effectiveReviewEvidenceSettings, type ReviewGateConfig } from "../config";
 import { findOccupiedHostBindings, type HostKeybindingCheck } from "../host-keybindings";
 import { isRecord } from "../record-guard";
 import type { ScopedModelChoice } from "../settings/models";
@@ -85,6 +89,7 @@ import {
 } from "./remote-review-settings-data";
 import {
   loadOwnedReviewSettings,
+  signalPrimaryEvidenceMethodSaved,
   type LocalReviewSettingsDependencies,
   type OwnedReviewSettingsInput,
 } from "./review-settings";
@@ -352,6 +357,7 @@ export function createOwnerReviewSettingsHandler(
     // config before the shared write's own final checks, so a later refusal is
     // not proof that the destination is unchanged.
     let initializerRan = false;
+    const openingToolOnly = effectiveReviewEvidenceSettings(retained.config).primaryToolOnly;
     let result: PersistedSaveResult;
     try {
       // The shared persisted-save backend owns validation, the strict on-disk
@@ -391,6 +397,9 @@ export function createOwnerReviewSettingsHandler(
       // Retire exactly this token: replaying the confirmed save cannot apply it
       // a second time, and a later load issues a new one.
       retire(retained);
+      // Before the authorization re-read: this owner's file did change, even if
+      // the requester may no longer be told so.
+      signalPrimaryEvidenceMethodSaved(openingToolOnly, result.config, dependencies.onPrimaryEvidenceMethodSaved);
       if (!isStillAuthorized(stillAuthorized)) return { kind: "unknown" };
       // Positive confirmation carries exactly what the shared disable rule
       // auto-disabled during THIS save: bounded stable identities only, never a

@@ -5595,7 +5595,9 @@ function readMembershipTransition(
       if (status !== null
         && SETTLED_TASK_STATUSES.has(status)
         && isValidNativeClaudeBackgroundMemberId(attachment.taskId)) {
-        return { settle: attachment.taskId, kind: null, end: settledTaskEnd(status) };
+        // This attachment can restate an older status, so it never ends an agent
+        // by itself the way the queue's own stop or failure record does.
+        return { settle: attachment.taskId, kind: null };
       }
       if (isValidNativeClaudeBackgroundMemberId(attachment.taskId)
         && activeMemberIds.has(attachment.taskId)) return null;

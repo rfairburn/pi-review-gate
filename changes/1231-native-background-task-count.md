@@ -7,4 +7,4 @@
 
   - Agents that are stopped or that fail also leave the count. Claude Code
     reports no turn end for them, so they used to stay counted.
-  - Stopping an agent no longer turns the task and shell counts `unknown`.
+  - Stopping an agent or a background shell no longer turns the task and shell counts `unknown`.

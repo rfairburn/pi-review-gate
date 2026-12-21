@@ -5982,6 +5982,35 @@ test("#1231 a stopped agent leaves the count at once and never makes it unknown"
   h.controller.dispose();
 });
 
+test("#1231 a result that beats the stop record does not keep a stopped agent", async () => {
+  const h = await createHarness();
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  childHook(h, "SubagentStart", AGENT_A);
+  const tool = { tool_name: "Bash", tool_use_id: "interrupted" };
+  childHook(h, "PreToolUse", AGENT_A, tool);
+  const stopped = h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(AGENT_A, "killed", "tool-a") }));
+  childHook(h, "PostToolUse", AGENT_A, tool);
+  await stopped;
+  await waitFor(() => countsOf(h.latest()).tasks === 0, "the stopped agent leaves the count");
+  h.controller.dispose();
+});
+
+test("#1231 a stopped background shell leaves the count and never makes it unknown", async () => {
+  const h = await createHarness();
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  h.hook("PostToolUse", {
+    prompt_id: "prompt-1", tool_name: "Bash", tool_use_id: "launch-shell",
+    background_started: { id: SHELL_1, kind: "shell" },
+  });
+  const from = h.snapshots.length;
+  await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(SHELL_1, "killed", "launch-shell") }));
+  await waitFor(() => countsOf(h.latest()).shells === 0, "the stopped shell leaves the count");
+  for (const status of h.snapshots.slice(from)) assert.equal(countsOf(status).tasks, 0);
+  h.controller.dispose();
+});
+
 // A failed agent gets a child `StopFailure`, never a `SubagentStop` (#1231).
 test("#1231 a failed agent leaves the count without a SubagentStop, but not while its own work runs", async () => {
   const h = await createHarness();

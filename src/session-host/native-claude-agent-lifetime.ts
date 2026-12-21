@@ -22,7 +22,7 @@
  * its owned work settling and its execution resuming. Inside the window the
  * sub-state is diagnostic and never changes whether it is counted.
  *
- * The actual end is a conjunction, scoped to ONE execution window, and every
+ * The actual end of a finished agent is a conjunction, scoped to ONE execution window, and every
  * conjunct is a positive native edge rather than an absence:
  * - the agent's turn ended at a boundary whose own payload showed it owned
  *   NOTHING still running or pending. The boundary payload lists the ending
@@ -32,6 +32,7 @@
  *   session-wide and an agent's end has never required the rest of the session
  *   to be empty.
  * - the agent's OWN completion was recorded as terminal in the same window.
+ *
  * Two records need no separate boundary, because the provider sends none: a STOPPED
  * agent's own record is its actual end whatever it still owned, and a FAILED
  * agent's record is also its turn's end, so it leaves once it owns nothing still
@@ -46,7 +47,7 @@
  * - It claims no end from an agent's turn boundary alone. A turn that ends while
  *   the agent still owns running or pending work is a PARK, not a death, and a
  *   genuinely blocking question or a `pending` owned member keeps the agent live.
- * - It claims no end from a completion record alone, and never treats a
+ * - It claims no end from a finished-task completion record alone, and never treats a
  *   historical completed record as alive: only an execution edge creates an
  *   agent, and retention of finished work is not liveness.
  * - It requires no delivery to the root, no empty session-wide snapshot, and no
@@ -483,11 +484,11 @@ export class NativeClaudeAgentLifetime {
    * request that ended the turn; such a result must not discard the boundary, or
    * the agent's completion has nothing to pair with and it is counted forever.
    *
-   * `requestObserved` says this run saw that exact request's `PreToolUse`. Every
-   * admitted request opens a new window, so if the current window has already
-   * ended, an observed request predates its boundary. This holds for a closed
-   * window too: the late result cannot reopen an ended agent. Without the request,
-   * or with no boundary standing, the result is an execution edge as before.
+   * `requestObserved` says this run saw that exact request's `PreToolUse`, which
+   * already opened its window. Its result therefore never moves a trusted window:
+   * not the boundary, not the floor a stop record is fenced against, and not a
+   * closed window. An untrusted agent is different: any edge of its own is what
+   * restores it, so the result still counts there, as it does without the request.
    */
   observeAgentResult(
     scopeToken: unknown,
@@ -497,7 +498,7 @@ export class NativeClaudeAgentLifetime {
   ): NativeClaudeAgentLifetimeOutcome {
     const refused = this.#fence(scopeToken);
     if (refused !== null) return refused;
-    if (requestObserved && this.#known(agentId)?.turnEnded === true) return this.#outcome(false, "no-change");
+    if (requestObserved && this.#known(agentId)?.trusted === true) return this.#outcome(false, "no-change");
     return this.#edge(scopeToken, agentId, false, mark);
   }
 

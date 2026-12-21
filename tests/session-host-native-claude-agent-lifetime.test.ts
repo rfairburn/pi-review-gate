@@ -676,3 +676,55 @@ test("an established end names the identity that ended, and no other", () => {
   retired.retireScope(SCOPE);
   assert.equal(retired.identityCoverageIsUncertain(), false);
 });
+
+test("#1231 the result of an observed request moves only an agent whose evidence has a gap", () => {
+  const at = (offset: number) => ({ sourceToken: "root-src", offset });
+
+  // Result after the boundary: the boundary stands, and the completion ends A.
+  const late = new NativeClaudeAgentLifetime();
+  late.observeAgentStart(SCOPE, AGENT_A, at(0));
+  late.observeAgentActivity(SCOPE, AGENT_A, at(10));
+  late.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A], at(20));
+  assert.equal(late.observeAgentResult(SCOPE, AGENT_A, true, at(30)).changed, false);
+  assert.deepEqual(late.observeSettled(SCOPE, AGENT_A, at(25)).endedIds, [AGENT_A]);
+  assert.deepEqual(late.observeAgentResult(SCOPE, AGENT_A, true, at(40)).liveIds, [], "a closed window stays closed");
+
+  // A boundary that could not be placed leaves A unresolved; its result restores it.
+  const gapped = new NativeClaudeAgentLifetime();
+  gapped.observeAgentStart(SCOPE, AGENT_A, at(0));
+  gapped.observeAgentActivity(SCOPE, AGENT_A, null);
+  gapped.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A], null);
+  assert.equal(gapped.hasUnresolvedCounted(), true);
+  assert.deepEqual(gapped.observeAgentResult(SCOPE, AGENT_A, true, at(30)).liveIds, [AGENT_A]);
+  assert.equal(gapped.hasUnresolvedCounted(), false);
+
+  // Without its request, a result is still newer execution evidence.
+  const unlinked = new NativeClaudeAgentLifetime();
+  unlinked.observeAgentStart(SCOPE, AGENT_A, at(0));
+  unlinked.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A], at(20));
+  assert.equal(unlinked.observeAgentResult(SCOPE, AGENT_A, false, at(30)).reason, "execution-edge");
+});
+
+test("#1231 stopped and failed agents end without a turn boundary, inside their own window only", () => {
+  const at = (offset: number) => ({ sourceToken: "root-src", offset });
+  const start = (): NativeClaudeAgentLifetime => {
+    const lifetime = new NativeClaudeAgentLifetime();
+    lifetime.observeAgentStart(SCOPE, AGENT_A, at(10));
+    return lifetime;
+  };
+
+  // A stop record keeps ending A even when its last result was read first.
+  const stopped = start();
+  stopped.observeAgentActivity(SCOPE, AGENT_A, at(20));
+  stopped.observeAgentResult(SCOPE, AGENT_A, true, at(40));
+  assert.deepEqual(stopped.observeSettled(SCOPE, AGENT_A, at(30), "stopped").endedIds, [AGENT_A]);
+
+  const owning = start();
+  owning.observeOwnership(SCOPE, AGENT_A, SHELL_B, at(20));
+  assert.deepEqual(owning.observeSettled(SCOPE, AGENT_A, at(30), "failed").endedIds, [], "its shell still runs");
+  assert.deepEqual(owning.observeSettled(SCOPE, SHELL_B, at(40)).endedIds, [AGENT_A]);
+
+  for (const end of ["stopped", "failed"] as const) {
+    assert.deepEqual(start().observeSettled(SCOPE, AGENT_A, at(5), end).endedIds, [], "an older record ends nothing");
+  }
+});

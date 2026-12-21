@@ -10353,6 +10353,59 @@ function noteRecoveryWrite(harness: Harness, backend: "claude" | "codex", sessio
 }
 
 for (const backend of ["claude", "codex"] as const) {
+  for (const kind of ["activity", "observation", "interruption", "existing directory", "unsafe directory"] as const) {
+    test(`#1217 ${backend}: review recovery with ${kind} ${kind.endsWith("directory") ? "permissions" : "during a proof gap"}`, async (t) => {
+      const id = `recovery-gap-${backend}`;
+      const agentDir = await makeRecoveryAgentDir(id);
+      let verified = true;
+      if (kind.endsWith("directory")) {
+        if (process.platform === "win32") return t.skip("POSIX directory modes");
+        await mkdir(join(agentDir, "session-host"));
+        await fs.promises.chmod(join(agentDir, "session-host"), kind === "existing directory" ? 0o755 : 0o777);
+      }
+      const harness = await createHarness({ backend, recovery: { agentDir, verified: () => verified } });
+      try {
+        const send = recoverySender(harness, backend);
+        await harness.setMode("needs_changes");
+        const armed = await send(withProvider(backend, ups(id, "keep this request")));
+        if (kind === "unsafe directory") {
+          assert.match(armed.userMessage ?? "", /reviewing this run only/);
+          assert.deepEqual(await walkFiles(agentDir), []);
+        } else assert.deepEqual(armed, { action: "allow" });
+        verified = kind !== "activity" && kind !== "observation";
+        if (kind === "observation") {
+          noteRecoveryWrite(harness, backend, id, "during-gap");
+          harness.coordinator.noteToolObservationGap(id, "root");
+        } else {
+          harness.coordinator.noteToolActivity(id, { toolName: "Bash" });
+          await writeFile(join(harness.workspace, "index.ts"), "changed while running\n");
+        }
+        verified = true;
+        if (kind === "interruption") {
+          harness.background = async () => {
+            if (await harness.calls()) verified = false;
+            return { state: "idle" };
+          };
+        }
+        const result = await send(withProvider(backend, stop(id)));
+        if (kind === "interruption") {
+          assert.equal(result.action, "allow");
+          assert.match(result.userMessage ?? "", /interrupted; no verdict was recorded/);
+          harness.background = { state: "idle" };
+          verified = true;
+          assert.equal((await send(withProvider(backend, stop(id)))).action, "block");
+        } else {
+          assert.equal(result.action, "block");
+          if (kind === "observation") {
+            const { evidence } = await observationBundle(result);
+            assert.equal(evidence.events.filter(event => event.observationId === "during-gap").length, 2);
+            assert.ok(evidence.toolObservabilityNotes.length);
+          }
+        }
+      } finally { await harness.dispose(); }
+    });
+  }
+
   test(`#1217 ${backend}: verified recovery preserves request, findings, history, evidence, cycles and snapshot`, async () => {
     const sessionId = `session-recovery-${backend}`;
     const recoveryDir = await makeRecoveryAgentDir(`restart-${backend}`);

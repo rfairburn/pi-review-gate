@@ -489,7 +489,9 @@ confirm delivery of feedback or authorize another correction. Tool events
 are saved asynchronously; a crash can lose observations not yet written.
 A saved window cannot establish what ran while the host was down. If the
 host cannot verify the saved state or its owner, it reports the gap rather
-than replacing the window. Switching a toggle Off stops review from the
+than replacing the window. If the recovery directory itself is unavailable,
+the host warns and reviews only the current run using temporary storage. It
+cannot certify earlier work. Switching a toggle Off stops review from the
 next hook on; switching it On takes effect at the row's next launch.
 
 **Corrections stay subject to native approvals.** A correction is a model turn

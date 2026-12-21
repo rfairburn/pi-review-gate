@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { SessionStateStore } from "../session-state";
 import { createSessionHostStateDirectoryAsync, sessionHostStateDir } from "./roster-store";
@@ -13,12 +13,24 @@ export interface NativeReviewRecovery {
 // lanes within it must not independently advance the same sidecar revision.
 const owners = new Map<string, symbol>();
 
-async function privateDirectory(path: string): Promise<void> {
+export class ReviewDirectoryUnavailable extends Error {}
+
+async function reviewDirectory(path: string, shared: boolean): Promise<void> {
+  // As for the live lane, a failed platform creator may still leave an
+  // ordinary directory usable. Inspect the result, never repair permissions.
   const creation = await createSessionHostStateDirectoryAsync(path);
-  if (creation.outcome !== "created-protected" && creation.outcome !== "existing") throw new Error("review storage unavailable");
+  if (creation.outcome === "failed") {
+    await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw new ReviewDirectoryUnavailable();
+    });
+  }
   const stat = await lstat(path);
+  // The shared roster directory may be searchable. Only the conversation
+  // leaf holds review data, and it must be private.
   if (!stat.isDirectory() || await realpath(path) !== path || (process.platform !== "win32"
-    && (stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0))) throw new Error("unsafe review storage");
+    && (stat.uid !== process.getuid?.() || (stat.mode & (shared ? 0o022 : 0o077)) !== 0))) {
+    throw new ReviewDirectoryUnavailable();
+  }
 }
 
 /** Raw records and the sidecar share a stable root outside the per-run
@@ -33,8 +45,8 @@ export async function acquireReviewStore(recovery: NativeReviewRecovery, backend
   owners.set(agentDir, token);
   const release = () => { if (owners.get(agentDir) === token) owners.delete(agentDir); };
   try {
-    await privateDirectory(root);
-    await privateDirectory(agentDir);
+    await reviewDirectory(root, true);
+    await reviewDirectory(agentDir, false);
     const store = new SessionStateStore({ sessionFile: join(agentDir, "primary"), sessionId, cwd });
     const stat = await lstat(store.path).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;

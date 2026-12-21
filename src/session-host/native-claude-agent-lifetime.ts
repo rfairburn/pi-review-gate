@@ -32,6 +32,11 @@
  *   session-wide and an agent's end has never required the rest of the session
  *   to be empty.
  * - the agent's OWN completion was recorded as terminal in the same window.
+ * Two records need no separate boundary, because the provider sends none: a STOPPED
+ * agent's own record is its actual end whatever it still owned, and a FAILED
+ * agent's record is also its turn's end, so it leaves once it owns nothing still
+ * running. Both are fenced to the same window.
+ *
  * A newer positive execution edge supersedes the window: its candidate boundary
  * and its completion evidence are discarded and a fresh window opens, so a
  * completion belonging to an earlier turn can never close a later one, and an id
@@ -230,6 +235,12 @@ export type NativeClaudeAgentLifetimeGapWidth =
  *   hole ends with the conversation it belonged to.
  */
 export type NativeClaudeAgentLifetimeBoundary = "retire" | "fresh-census";
+
+/**
+ * How the provider's terminal record says a task ended. `finished` still needs the
+ * agent's own turn boundary; `failed` and `stopped` agents never get one.
+ */
+export type NativeClaudeAgentEnd = "finished" | "failed" | "stopped";
 
 /** No operation closed a window, so no identity ended. */
 const NO_ENDED_IDS: readonly string[] = Object.freeze([]);
@@ -465,6 +476,32 @@ export class NativeClaudeAgentLifetime {
   }
 
   /**
+   * Record the result of a child tool request.
+   *
+   * A result reports on work its request already started, so it is only as new as
+   * that request. The provider can deliver `SubagentStop` before the result of the
+   * request that ended the turn; such a result must not discard the boundary, or
+   * the agent's completion has nothing to pair with and it is counted forever.
+   *
+   * `requestObserved` says this run saw that exact request's `PreToolUse`. Every
+   * admitted request opens a new window, so if the current window has already
+   * ended, an observed request predates its boundary. This holds for a closed
+   * window too: the late result cannot reopen an ended agent. Without the request,
+   * or with no boundary standing, the result is an execution edge as before.
+   */
+  observeAgentResult(
+    scopeToken: unknown,
+    agentId: unknown,
+    requestObserved: boolean,
+    mark: NativeClaudeAgentLifetimeMark | null,
+  ): NativeClaudeAgentLifetimeOutcome {
+    const refused = this.#fence(scopeToken);
+    if (refused !== null) return refused;
+    if (requestObserved && this.#known(agentId)?.turnEnded === true) return this.#outcome(false, "no-change");
+    return this.#edge(scopeToken, agentId, false, mark);
+  }
+
+  /**
    * Record that a known agent positively launched background work. This is
    * simultaneously an execution edge (the launch result IS the agent's own tool
    * edge) and the only way ownership enters this projection.
@@ -547,12 +584,14 @@ export class NativeClaudeAgentLifetime {
    * positively identified source. A completion written before a resumed window
    * opened was produced by an earlier turn however late it is consumed, so
    * consumption time is never treated as emission time, and an unfenceable record
-   * closes nothing.
+   * closes nothing. `end` says how the task ended: a stopped or failed agent needs no
+   * separate turn boundary, under the same position fence.
    */
   observeSettled(
     scopeToken: unknown,
     memberId: unknown,
     mark: NativeClaudeAgentLifetimeMark | null,
+    end: NativeClaudeAgentEnd = "finished",
   ): NativeClaudeAgentLifetimeOutcome {
     const refused = this.#fence(scopeToken);
     if (refused !== null) return refused;
@@ -560,7 +599,16 @@ export class NativeClaudeAgentLifetime {
     let changed = false;
     const ended: string[] = [];
     const own = this.#agents.get(memberId);
-    if (own !== undefined && own.counted && own.completionSeq === 0 && this.#admitsCompletion(own, mark)) {
+    if (end !== "finished" && own !== undefined && own.counted && own.trusted && this.#admitsCompletion(own, mark)) {
+      changed = true;
+      // The turn is over too, so a late result of its last request cannot reopen it.
+      own.turnEnded = true;
+      own.boundaryUnreadable = false;
+      own.boundarySeq = ++this.#seq;
+      own.completionSeq = ++this.#seq;
+      if (end === "stopped") this.#close(own, ended);
+      else this.#closeIfEnded(own, ended);
+    } else if (own !== undefined && own.counted && own.completionSeq === 0 && this.#admitsCompletion(own, mark)) {
       own.completionSeq = ++this.#seq;
       changed = true;
       this.#closeIfEnded(own, ended);
@@ -738,6 +786,12 @@ export class NativeClaudeAgentLifetime {
     if (!record.turnEnded) return false;
     if (record.owned.size > 0) return false;
     if (record.boundarySeq === 0 || record.completionSeq === 0) return false;
+    this.#close(record, ended);
+    return true;
+  }
+
+  /** Stop counting an agent whose actual end is established. */
+  #close(record: AgentRecord, ended: string[]): void {
     record.counted = false;
     record.owned.clear();
     ended.push(record.id);
@@ -751,7 +805,6 @@ export class NativeClaudeAgentLifetime {
         break;
       }
     }
-    return true;
   }
 
   #dropEnded(id: string): void {

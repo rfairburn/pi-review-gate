@@ -5884,6 +5884,125 @@ test("one live agent is one task from its start through park, wake, and its own 
   h.controller.dispose();
 });
 
+// Claude 2.1.353 ends a background agent's turn with a `SubagentHandback` call whose
+// result is delivered AFTER `SubagentStop` (#1231).
+test("#1231 repeated background agents count 0, 2, 1, 0 when the last tool result trails SubagentStop", async () => {
+  for (const settleFirst of [false, true]) {
+    const h = await createHarness();
+    h.controller.observeOwnedStartup();
+    await beginTurn(h, "prompt-1");
+    const seen: ReturnType<typeof countsOf>[] = [];
+    const read = () => { seen.push(countsOf(h.latest())); return seen[seen.length - 1]; };
+    const from = h.snapshots.length;
+    const finish = async (id: string, others: readonly string[], left: number) => {
+      const tool = { tool_name: "SubagentHandback", tool_use_id: `handback-${id}` };
+      childHook(h, "PreToolUse", id, tool);
+      childHook(h, "SubagentStop", id, {
+        background_counts: { tasks: 1 + others.length, shells: 0 },
+        background_members: [id, ...others].map((member) => ({ id: member, kind: "task" })),
+      });
+      if (!settleFirst) childHook(h, "PostToolUse", id, tool);
+      await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(id, "completed", `tool-${id}`) }));
+      await waitFor(() => countsOf(h.latest()).tasks === left, `${id} leaves the count`);
+      if (settleFirst) childHook(h, "PostToolUse", id, tool);
+      assert.deepEqual(read(), { tasks: left, shells: 0 });
+    };
+    for (const cycle of ["one", "two", "three"]) {
+      const a = `agent-a-${cycle}`;
+      const b = `agent-b-${cycle}`;
+      assert.deepEqual(read(), { tasks: 0, shells: 0 }, "nothing carries over");
+      for (const id of [a, b]) {
+        childHook(h, "SubagentStart", id);
+        h.hook("PostToolUse", {
+          prompt_id: "prompt-1", tool_name: "Agent", tool_use_id: `launch-${id}`,
+          background_started: { id, kind: "task" },
+        });
+      }
+      assert.deepEqual(read(), { tasks: 2, shells: 0 });
+      await finish(a, [b], 1);
+      await finish(b, [], 0);
+    }
+    for (const status of h.snapshots.slice(from)) {
+      assert.notEqual(countsOf(status).tasks, null, "never unknown in between");
+      assert.notEqual(countsOf(status).shells, null, "never unknown in between");
+    }
+    h.controller.dispose();
+  }
+});
+
+test("#1231 a request issued after the turn boundary still reopens the agent", async () => {
+  const h = await createHarness();
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  childHook(h, "SubagentStart", AGENT_A);
+  childHook(h, "SubagentStop", AGENT_A, {
+    background_counts: { tasks: 1, shells: 0 },
+    background_members: [{ id: AGENT_A, kind: "task" }],
+  });
+  const tool = { tool_name: "Bash", tool_use_id: "after-boundary" };
+  childHook(h, "PreToolUse", AGENT_A, tool);
+  childHook(h, "PostToolUse", AGENT_A, tool);
+  await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(AGENT_A, "completed", "tool-a") }));
+  await settle();
+  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 }, "newer work needs its own boundary");
+  h.controller.dispose();
+});
+
+// A stopped agent is recorded as `killed` and never gets a `SubagentStop` (#1231).
+test("#1231 a stopped agent leaves the count at once and never makes it unknown", async () => {
+  const h = await createHarness();
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  const from = h.snapshots.length;
+  for (const id of [AGENT_A, "agent-b"]) {
+    childHook(h, "SubagentStart", id);
+    h.hook("PostToolUse", {
+      prompt_id: "prompt-1", tool_name: "Agent", tool_use_id: `launch-${id}`,
+      background_started: { id, kind: "task" },
+    });
+  }
+  h.hook("PostToolUse", {
+    prompt_id: "prompt-1", tool_name: "Bash", tool_use_id: "launch-shell",
+    background_started: { id: SHELL_1, kind: "shell" },
+  });
+  const tool = { tool_name: "Bash", tool_use_id: "interrupted" };
+  childHook(h, "PreToolUse", AGENT_A, tool);
+  assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 1 });
+  await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(AGENT_A, "killed", "tool-a") }));
+  await waitFor(() => countsOf(h.latest()).tasks === 1, "the stopped agent leaves the count");
+  childHook(h, "PostToolUse", AGENT_A, tool);
+  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 }, "a late result does not bring it back");
+  for (const status of h.snapshots.slice(from)) {
+    assert.notEqual(countsOf(status).tasks, null);
+    assert.notEqual(countsOf(status).shells, null);
+  }
+  // A stopped agent that is resumed counts again.
+  childHook(h, "SubagentStart", AGENT_A);
+  assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 1 });
+  h.controller.dispose();
+});
+
+// A failed agent gets a child `StopFailure`, never a `SubagentStop` (#1231).
+test("#1231 a failed agent leaves the count without a SubagentStop, but not while its own work runs", async () => {
+  const h = await createHarness();
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  for (const id of [AGENT_A, "agent-b"]) childHook(h, "SubagentStart", id);
+  childHook(h, "PostToolUse", "agent-b", {
+    tool_name: "Bash", tool_use_id: CHILD_TOOL_USE, background_started: { id: SHELL_1, kind: "shell" },
+  });
+  assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 1 });
+  await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(AGENT_A, "failed", "tool-a") }));
+  await waitFor(() => countsOf(h.latest()).tasks === 1, "the failed agent leaves the count");
+  await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope("agent-b", "failed", "tool-b") }));
+  await settle();
+  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 }, "agent-b still owns a running shell");
+  await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(SHELL_1, "completed", CHILD_TOOL_USE) }));
+  await waitFor(() => countsOf(h.latest()).shells === 0, "the shell settles");
+  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
+  h.controller.dispose();
+});
+
 test("an agent ends on its own child evidence even while no root turn ever returns", async () => {
   // The observed panel-open trace: exactly one root `Stop` exists (the root's
   // initial turn), and after that the root is never woken again — A's two

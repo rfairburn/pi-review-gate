@@ -479,6 +479,10 @@ function realHarness(scratch: Scratch, onEvent?: (event: ManagedNativeEvent) => 
       ...(request.claudeInboxCompatibility === true
         ? { claudeInboxCompatibility: Object.freeze({ compatibility: "verified", version: SUPPORTED_CLAUDE }) }
         : {}),
+      ...(request.nativeReview === undefined ? {} : {
+        nativeReview: { review: "prepared", backend, route: "claude-plugin-dir", args: ["--plugin-dir", "/synthetic/plugin"], environment: {},
+          lease: { root: "/synthetic/review", cleanup: async () => ({ removed: ["/synthetic/review"], preserved: [] }) } },
+      }),
       ...(request.nativeMcp === undefined ? {} : mcpMode === "unavailable" ? {
         nativeMcp: { mcp: "unavailable", backend, reason: "artifact-path-unprotected" } as unknown as NativeMcpLaunchOutcome,
       } : {

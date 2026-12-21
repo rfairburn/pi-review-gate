@@ -267,7 +267,8 @@ parent where supported. If the provider cannot wake it, prompt it to process
 the results and finish the work. The next eligible turn checks readiness again.
 
 An inbox send or accepted steer alone does not prove that the parent processed
-a managed subtask result. If a hosted session still lists an outstanding result,
+a managed subtask result. If a session still lists an outstanding result (for
+example, after Escape discarded a queued Pi notification),
 ask the assistant to use `SubtasksInspect` on that task ID and finish the work.
 This gives it the result without resending an uncertain notification.
 

@@ -109,6 +109,7 @@ export interface WakeDeliveryEnv {
  */
 interface ReviewWakeReceipt {
   readonly executionId: string | undefined;
+  readonly revision: number | undefined;
   readonly taskId: string;
   readonly state: BackgroundTaskState;
   readonly content: string;
@@ -172,7 +173,22 @@ export class WakeDelivery {
    * nothing, and a response never clears an outcome that is still queued.
    */
   observeReviewResponse(message: unknown): void {
-    if (!isRecord(message) || message.role !== "assistant") return;
+    if (!isRecord(message)) return;
+    // Escape/dequeue can discard a steer without ever injecting it. A completed
+    // inspection in the transcript is another way to supply the same result.
+    // A prior read, failed tool, or unrelated prompt does not settle the debt.
+    if (message.role === "toolResult" && message.toolName === "SubtasksInspect" && message.isError === false) {
+      const details = message.details;
+      if (!isRecord(details) || details.action !== "inspect" || !Array.isArray(details.tasks)
+        || typeof details.revision !== "number" || !Number.isSafeInteger(details.revision)) return;
+      for (const receipt of this.reviewWakes) {
+        if (receipt.executionId !== undefined && receipt.executionId === details.executionId
+          && receipt.revision !== undefined && details.revision >= receipt.revision
+          && details.tasks.some(task => isRecord(task) && task.taskId === receipt.taskId)) receipt.injected = true;
+      }
+      return;
+    }
+    if (message.role !== "assistant") return;
     const stopReason = message.stopReason;
     if (stopReason !== "stop" && stopReason !== "toolUse" && stopReason !== "length") return;
     this.reviewWakes = this.reviewWakes.filter((receipt) => !receipt.injected);
@@ -407,7 +423,7 @@ export class WakeDelivery {
     // #1214: record the receipt before sending, because a host may inject the
     // message, and even finish the response, inside the synchronous call.
     const receipt: ReviewWakeReceipt | undefined = isActionableWakeKind(kind)
-      ? { executionId: eventOwner?.executionId, taskId: eventTask.taskId, state: eventTask.state, content: deliveredContent, injected: false }
+      ? { executionId: eventOwner?.executionId, revision: eventOwner?.revision, taskId: eventTask.taskId, state: eventTask.state, content: deliveredContent, injected: false }
       : undefined;
     if (receipt) this.reviewWakes.push(receipt);
     try {

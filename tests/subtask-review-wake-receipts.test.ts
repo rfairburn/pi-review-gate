@@ -86,6 +86,28 @@ test("later responses and unrelated guidance never consume a completion that was
   assert.equal(h.sent.length, 1, "nothing is re-sent");
 });
 
+test("a dequeued completion can be recovered by inspecting its result and finishing a response", async () => {
+  const task = taskOf("a");
+  const h = harness([task]);
+  await h.wakes.wake(task, "completion", "Task a landed.");
+  // Escape removed the queued message before message_start.
+  h.wakes.observeReviewResponse(response("aborted"));
+  const details = { action: "inspect", executionId: "exec-1", revision: 1, tasks: [task] };
+  const result = { role: "toolResult", toolName: "SubtasksInspect", isError: false, details };
+  for (const other of [{ ...result, isError: true }, { ...result, details: { ...details, revision: 0 } },
+    { ...result, details: { ...details, tasks: [taskOf("b")] } }, { ...result, details: { ...details, executionId: "other" } }]) {
+    h.wakes.observeReviewResponse(other);
+    h.wakes.observeReviewResponse(response("stop"));
+    assert.deepEqual(h.wakes.pendingReviewWakes(), ["a"]);
+  }
+  h.wakes.observeReviewResponse(result);
+  h.wakes.observeReviewResponse(response("aborted"));
+  assert.deepEqual(h.wakes.pendingReviewWakes(), ["a"]);
+  h.wakes.observeReviewResponse(response("stop"));
+  assert.deepEqual(h.wakes.pendingReviewWakes(), []);
+  assert.equal(h.sent.length, 1);
+});
+
 test("only the exact custom message proves injection", async () => {
   const task = taskOf("a");
   const h = harness([task]);

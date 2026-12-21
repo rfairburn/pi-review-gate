@@ -186,6 +186,7 @@ test("finished subtasks still owe a parent continuation and prevent duplicate sh
   f.results.shift();
   await f.turn();
   assert.match(f.notices.at(-1)!, /process subtask results \(task-b\)/);
+  assert.match(f.notices.at(-1)!, /SubtasksInspect/);
   assert.equal(f.runs.length, 0);
   f.results.shift();
   await f.turn();

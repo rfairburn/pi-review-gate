@@ -21,7 +21,7 @@ export function nameBlockers(names: readonly string[]): string {
  * another turn, or admit a review because the active count just reached zero. */
 export function withPendingResults(work: ReviewReadiness, results: readonly string[]): ReviewReadiness {
   if (!results.length) return work;
-  const pending = `the parent still needs to process subtask results (${nameBlockers(results)})`;
+  const pending = `the parent still needs to process subtask results (${nameBlockers(results)}). If a notification is missing, ask the assistant to inspect the named subtasks with SubtasksInspect and finish the work`;
   if (work.state === "unknown") return { ...work, detail: `${work.detail}; ${pending}` };
   if (work.state === "idle") return { ...work, state: "running", count: results.length, detail: pending };
   return { ...work, count: work.count + results.length,

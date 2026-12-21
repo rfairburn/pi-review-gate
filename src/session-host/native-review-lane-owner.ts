@@ -339,10 +339,7 @@ export function createNativeReviewLaneOwner(
             const work = await nativeReviewLaneCombinedBackgroundState(
               backend, request, input.backgroundCensus, input.managedTaskCensus, input.managedTaskRevision);
             const tasks = input.pendingTaskResults?.(request.sessionId) ?? [];
-            if (!tasks.length) return work;
-            const pending = withPendingResults(work, tasks);
-            return pending.state === "idle" ? pending : { ...pending,
-              detail: `${pending.detail}. If a notification is missing, ask the assistant to inspect the named subtasks with SubtasksInspect and finish the work` };
+            return withPendingResults(work, tasks);
           },
           admittedPiCommand,
           ...(scopedModels === undefined ? {} : { scopedModels }),

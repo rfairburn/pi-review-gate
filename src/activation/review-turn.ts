@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { effectiveReviewSettings, type ReviewGateConfig } from "../config";
 import { createCorrectionFeedbackMarker, isRepeatedNoProgressFeedback } from "../correction-feedback";
 import { rememberFinalAssistantSummary } from "../evidence";
-import { primaryEvidencePolicy, evidenceMethodNotice, isReviewableToolObservation, latchPrimarySnapshotFallback, toolReviewBaseline } from "../review-evidence";
+import { closePrimaryOperationBoundary, primaryEvidencePolicy, evidenceMethodNotice, isReviewableToolObservation, latchPrimarySnapshotFallback, toolReviewBaseline } from "../review-evidence";
 import { clearReviewCheckpointFailure, describeReviewCheckpointFailure, initialReviewCheckpointFailure, isLocalReviewWarning, rememberReviewCheckpointFailure, reviewCheckpointFailureFor } from "../review-checkpoint-failure";
 import { BackgroundProcessReadiness } from "../background-process-readiness";
 import { type BackgroundShellController, type BackgroundShellLifecycleEvent } from "../background-shell";
@@ -340,6 +340,8 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
     deps.observeCwd(args);
     deps.syncExecutionContext(args);
     await deps.applyPendingEvidenceSettings?.();
+    const prior = deps.state.reviewWindow;
+    if (prior?.activeExchange) closePrimaryOperationBoundary(prior.evidence, prior.activeExchange.sequence);
     beginAgentRun(deps.state);
     if (activeExchangeHasBaseline(deps.state)) return "armed";
     const armingWindow = deps.state.reviewWindow;

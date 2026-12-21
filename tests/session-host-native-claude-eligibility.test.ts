@@ -415,11 +415,11 @@ function write(id: string, filePath: string, content: string): ToolCall {
   return { id, name: "Write", input: { file_path: filePath, content }, response: { type: "create", filePath, content } };
 }
 
-/** #316: an update whose actually returned patch is empty, so the provider proves an identical rewrite. */
+/** Returned before and after text, not the empty patch, proves an identical update. */
 function identicalRewrite(id: string, filePath: string, content: string): ToolCall {
   return {
     id, name: "Write", input: { file_path: filePath, content },
-    response: { type: "update", filePath, content, structuredPatch: [], userModified: false },
+    response: { type: "update", filePath, originalFile: content, content, structuredPatch: [], userModified: false },
   };
 }
 

@@ -180,6 +180,21 @@ test("#465 known read-only observations are not reviewable Primary tool work; mu
   assert.equal(isReviewableToolObservation(event("read", { riskSignals: ["apply_patch_mutation"] })), true);
 });
 
+test("#1211 an interrupted Pi write cannot borrow a later result in the same exchange", async () => {
+  const { createEvidenceState } = await import("../src/evidence");
+  const { closePrimaryOperationBoundary, unansweredMutations } = await import("../src/review-evidence");
+  const evidence = createEvidenceState();
+  const edge = { toolName: "write", summary: "", exchangeSequence: 1, candidatePaths: ["target"] };
+  evidence.events.push({ ...edge, phase: "tool_call", sequence: 1, riskSignals: [] });
+  closePrimaryOperationBoundary(evidence, 1);
+  evidence.events.push({ ...edge, phase: "tool_result", sequence: 2, riskSignals: [] },
+    { ...edge, phase: "tool_call", sequence: 3, riskSignals: [] },
+    { ...edge, phase: "tool_result", sequence: 4, riskSignals: [] });
+  closePrimaryOperationBoundary(evidence, 1);
+  assert.deepEqual([...unansweredMutations(evidence.events)].map(call => call.sequence), [1]);
+  assert.equal(evidence.reviewEvidenceNotes?.length, 1);
+});
+
 test("#465 session fallback acts as Tools only only while fallback is On and never alters configuration", async () => {
   const { primaryEvidencePolicy } = await import("../src/review-evidence");
   const on = normalizeConfig({ review: { evidence: { snapshotFailureFallback: true } } });

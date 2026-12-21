@@ -842,13 +842,13 @@ for (const primaryToolOnly of [false, true]) test(`#316: a same-pass write needs
     readonly observe: (id: string) => readonly NativeReviewToolObservation[];
   };
   const cases: readonly Case[] = [
-    { name: "a complete no-op cannot supply a pair for an unpaired write", expected: !primaryToolOnly,
+    { name: "a complete no-op cannot supply a pair for an unpaired write", expected: true,
       observe: (id) => [
-        claudeTool(id, "w-noop", "Write", write("a\n"), { type: "update", filePath: "index.ts", structuredPatch: [] }),
+        claudeTool(id, "w-noop", "Write", write("a\n"), { type: "update", contentUnchanged: true, filePath: "index.ts", structuredPatch: [] }),
         { sessionId: id, turnId: "root", toolId: "w-unpaired",
           call: passEdge("claude-cli", "Write", "w-unpaired", "start", write("b\n")), incomplete: true },
       ] },
-    { name: "unknown-outcome write call only, path-free", expected: !primaryToolOnly,
+    { name: "unknown-outcome write call only, path-free", expected: true,
       observe: (id) => [{ sessionId: id, turnId: "root", toolId: "w-call-only",
         call: { phase: "tool_call", toolName: "Write", adapter: "claude-cli", observationId: "w-call-only",
           summary: "(no input captured)", candidatePaths: [], riskSignals: [] },
@@ -859,16 +859,22 @@ for (const primaryToolOnly of [false, true]) test(`#316: a same-pass write needs
     { name: "created file (an empty patch is not an unchanged update)", expected: true,
       observe: (id) => [claudeTool(id, "w-create", "Write", { file_path: "new.ts", content: "n\n" },
         { type: "create", filePath: "new.ts", content: "n\n", structuredPatch: [] })] },
+    { name: "empty patch without a comparison", expected: true,
+      observe: id => [claudeTool(id, "w-no-diff", "Write", write("b\n"),
+        { type: "update", filePath: "index.ts", content: "b\n", structuredPatch: [] })] },
+    { name: "changed text with omitted diff", expected: true,
+      observe: id => [claudeTool(id, "w-different", "Write", write("b\n"),
+        { type: "update", filePath: "index.ts", content: "b\n", contentUnchanged: false, structuredPatch: [] })] },
     { name: "proved identical rewrite", expected: false,
-      observe: (id) => [claudeTool(id, "w-same", "Write", write("a\n"), { type: "update", filePath: "index.ts", content: "a\n", structuredPatch: [] })] },
+      observe: (id) => [claudeTool(id, "w-same", "Write", write("a\n"), { type: "update", contentUnchanged: true, filePath: "index.ts", content: "a\n", structuredPatch: [] })] },
     { name: "proved identical rewrite with a sibling read and workspace drift", expected: false, drift: true,
       observe: (id) => [
-        claudeTool(id, "w-same-sib", "Write", write("a\n"), { type: "update", filePath: "index.ts", content: "a\n", structuredPatch: [] }),
+        claudeTool(id, "w-same-sib", "Write", write("a\n"), { type: "update", contentUnchanged: true, filePath: "index.ts", content: "a\n", structuredPatch: [] }),
         claudeTool(id, "r-sib", "Read", { file_path: "index.ts" }, { type: "text", file: { filePath: "index.ts", content: "a\n" } }),
       ] },
-    { name: "an incomplete observation cannot prove an identical rewrite", expected: !primaryToolOnly,
+    { name: "an incomplete observation cannot prove an identical rewrite", expected: true,
       observe: (id) => [claudeTool(id, "w-same-partial", "Write", write("a\n"),
-        { type: "update", filePath: "index.ts", content: "a\n", structuredPatch: [] }, { incomplete: true })] },
+        { type: "update", contentUnchanged: true, filePath: "index.ts", content: "a\n", structuredPatch: [] }, { incomplete: true })] },
     { name: "failed edit with confirmed unchanged text", expected: false,
       observe: (id) => [claudeTool(id, "e-noop", "Edit", { file_path: "index.ts" },
         { filePath: "index.ts", oldString: "a", newString: "a" }, { isError: true })] },
@@ -880,7 +886,7 @@ for (const primaryToolOnly of [false, true]) test(`#316: a same-pass write needs
         { filePath: "index.ts", oldString: "password=[REDACTED]", newString: "password=[REDACTED]" })] },
     { name: "observed outside write even when proved identical", expected: true,
       observe: (id) => [claudeTool(id, "w-outside", "Write", { file_path: outside, content: "o\n" },
-        { type: "update", filePath: outside, content: "o\n", structuredPatch: [] })] },
+        { type: "update", contentUnchanged: true, filePath: outside, content: "o\n", structuredPatch: [] })] },
     { name: "Codex fileChange with paths and status only", expected: true,
       observe: (id) => [codexFileChange(id, "c-done", ["index.ts"], "completed")] },
     { name: "Codex fileChange status alone never proves a no-op", expected: true,
@@ -1296,9 +1302,9 @@ for (const backend of ["claude", "codex"] as const) {
       facts.push({ nativeToolEvidence: input.nativeToolEvidence, qualifyingToolActivity: input.qualifyingToolActivity });
       return { changed: false, changes: [], noReviewReason: "no_initial_changes", evidenceMethod: "snapshot" };
     });
-    const none = { mutationAttempt: false, qualifyingObservation: false, qualifyingPassObservation: false, qualifyingPassPair: false };
+    const none = { mutationAttempt: false, qualifyingObservation: false, qualifyingPassObservation: false };
     const attempt = { ...none, mutationAttempt: true, qualifyingPassObservation: true };
-    const pair = { ...attempt, qualifyingObservation: true, qualifyingPassPair: true };
+    const pair = { ...attempt, qualifyingObservation: true };
     const cases: readonly [string, (id: string) => readonly NativeReviewToolObservation[], boolean, unknown, (true | "unproved")?][] = [
       ["nothing", () => [], false, none],
       ["bare activity", () => [], true, none],
@@ -1349,7 +1355,7 @@ for (const backend of ["claude", "codex"] as const) {
       await writeFile(join(harness.workspace, "index.ts"), "c\n");
       assert.equal((await send({ ...stop(id), stopHookActive: true })).action, "block", "its corrections keep their existing checks");
       assert.deepEqual(facts, [
-        { mutationAttempt: true, qualifyingObservation: false, qualifyingPassObservation: false, qualifyingPassPair: false },
+        { mutationAttempt: true, qualifyingObservation: false, qualifyingPassObservation: false },
         undefined,
       ], "the missing pair is never claimed");
     } finally {
@@ -1519,6 +1525,269 @@ for (const backend of ["claude", "codex"] as const) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// #1211: interrupted, cancelled and failed hosted work keeps its own scope.
+// ---------------------------------------------------------------------------
+
+for (const backend of ["claude", "codex"] as const) for (const method of ["Tools only", "snapshot"] as const) {
+  const open = async (options: HarnessOptions = {}) => {
+    const harness = await createHarness({ backend, git: false, ...options });
+    if (method === "Tools only") {
+      harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+    }
+    const id = "attributed";
+    return {
+      harness, id,
+      send: (request: NativeReviewRequest, turn: string, signal = newAbortSignal().signal) =>
+        harness.coordinator.onReviewRequest(observationCut(backend, request, turn), signal, true),
+      note: (observed: NativeReviewToolObservation, turn: string, active = true) => {
+        harness.coordinator.noteToolObservation(turnOf(observed, turn));
+        if (active) harness.coordinator.noteToolActivity(id, { toolName: observed.call?.toolName ?? "Write" });
+      },
+    };
+  };
+  const edges = (evidence: EvidenceBundle) => evidence.events.map(event => [event.phase, event.observationId, event.exchangeSequence]);
+
+  for (const outcome of ["lost result", "failed result", "complete pair"] as const) {
+    test(`#1211 ${backend} ${method}: a turn that ended without Stop keeps its ${outcome} write for the next prompt's review`, async () => {
+      const { harness, id, send, note } = await open();
+      try {
+        await send(ups(id), "root");
+        const write = hostedWrite(backend, id, "w", outcome === "lost result");
+        const observed = outcome !== "failed result" ? write
+          : { ...write, result: { ...write.result!, isError: true, summary: "error: interrupted" } };
+        // The lost call's post-tool activity note never arrives either.
+        note(observed, "root", outcome !== "lost result");
+        await send(ups(id, "chat only"), "next");
+        // Neither the old turn's late result nor a reused id in this turn completes that call.
+        const tail = { ...hostedWrite(backend, id, "w"), call: undefined };
+        note(tail, "root", false);
+        if (outcome === "lost result") note(tail, "next", false);
+        const { evidence, invocation } = await observationBundle(await send(stop(id), "next"));
+        assert.deepEqual(edges(evidence), outcome === "lost result" ? [["tool_call", "w", 1]]
+          : [["tool_call", "w", 1], ["tool_result", "w", 1]]);
+        assert.match(evidence.toolObservabilityNotes.join("\n"), /ended without a matching Stop/);
+        const request = await readText(join(invocation, "request.md"));
+        if (method === "Tools only" && outcome === "lost result") assert.match(request, /outcome is unknown; do not assume success/);
+        else assert.doesNotMatch(request, /outcome is unknown/);
+        assert.deepEqual(await send({ ...stop(id), stopHookActive: true }, "next"), { action: "allow" });
+        assert.equal(await harness.calls(), 1, "one obligation, one review");
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
+
+  test(`#1211 ${backend} ${method}: a reused tool id in a later turn stays a separate call`, async () => {
+    const { harness, id, send, note } = await open();
+    try {
+      await send(ups(id), "root");
+      note(hostedWrite(backend, id, "w", true), "root");
+      await send(ups(id, "try again"), "next");
+      const again = hostedWrite(backend, id, "w");
+      // Out of order: the later turn's result precedes its own call.
+      note({ ...again, call: undefined }, "next", false);
+      note({ ...again, result: undefined }, "next");
+      const { evidence } = await observationBundle(await send(stop(id), "next"));
+      assert.deepEqual(edges(evidence), [["tool_call", "w", 1], ["tool_call", "w", 1]], "both outcomes stay unknown");
+      assert.match(evidence.toolObservabilityNotes.join("\n"), /incomplete.*call or result/);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  test(`#1211 ${backend} ${method}: an interrupted correction's write is still reviewed after a chat prompt`, async () => {
+    const { harness, id, send, note } = await open();
+    try {
+      await harness.setMode("needs_changes");
+      await send(ups(id), "root");
+      note(hostedWrite(backend, id, "first"), "root");
+      await writeFile(join(harness.workspace, "index.ts"), "b\n");
+      await observationBundle(await send(stop(id), "root"));
+      note(hostedWrite(backend, id, "fix"), "root");
+      await writeFile(join(harness.workspace, "index.ts"), "c\n");
+      await harness.setMode("pass");
+      await send(ups(id, "chat only"), "next");
+      const { evidence } = await observationBundle(await send(stop(id), "next"), "0002");
+      assert.deepEqual(edges(evidence).slice(-2), [["tool_call", "fix", 2], ["tool_result", "fix", 2]]);
+      assert.equal(await harness.calls(), 2);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  for (const lostResult of [false, true]) for (const followUp of ["chat", "read"] as const) {
+    test(`#1211 ${backend} ${method}: a reviewer cancelled after it started is retried after a ${followUp} prompt (${lostResult ? "lost result" : "complete pair"})`, async () => {
+      const { harness, id, send, note } = await open({ liveReviewerDelay: true, reviewerDelayMs: 10_000 });
+      try {
+        await send(ups(id), "root");
+        note(hostedWrite(backend, id, "w", lostResult), "root", !lostResult);
+        if (!lostResult) await writeFile(join(harness.workspace, "index.ts"), "b\n");
+        const cancel = newAbortSignal();
+        const stopping = send(stop(id), "root", cancel.signal);
+        await waitFor(async () => await harness.calls() === 1);
+        cancel.abort();
+        assert.deepEqual(await stopping, { action: "allow" }, "a cancelled review is never a pass");
+        await harness.setDelay!(0);
+        // A Stop that owns no turn here can neither start nor spend the retry.
+        await send(ups(id, "still there?"), "foreign");
+        assert.equal((await send(stop(id), "unmatched")).action, "allow");
+        assert.equal(await harness.calls(), 1);
+        await send(ups(id, "just a question"), "next");
+        if (followUp === "read") note(hostedBash(backend, id, "r"), "next");
+        const { evidence } = await observationBundle(await send(stop(id), "next"), "0002");
+        assert.deepEqual(edges(evidence).slice(0, lostResult ? 1 : 2),
+          lostResult ? [["tool_call", "w", 1]] : [["tool_call", "w", 1], ["tool_result", "w", 1]]);
+        assert.ok(evidence.events.slice(lostResult ? 1 : 2).every(event => event.observationId === "r" && event.exchangeSequence !== 1));
+        assert.deepEqual(await send({ ...stop(id), stopHookActive: true }, "next"), { action: "allow" });
+        assert.equal(await harness.calls(), 2, "the recorded retry spends the obligation");
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
+
+  for (const active of [false, true]) test(`#1211 ${backend} ${method}: an unmatched Stop cannot spend an interrupted write (${active ? "activity reported" : "no activity"})`, async () => {
+    const { harness, id, send, note } = await open();
+    try {
+      await send(ups(id), "root");
+      note(hostedWrite(backend, id, "w", true), "root", active);
+      const unmatched = await send(stop(id), "unmatched");
+      assert.equal(unmatched.action, "allow");
+      assert.match(unmatched.userMessage ?? "", /not reviewed/);
+      assert.equal(await harness.calls(), 0);
+      await send(ups(id, "chat only"), "next");
+      const { evidence } = await observationBundle(await send(stop(id), "next"));
+      assert.deepEqual(edges(evidence), [["tool_call", "w", 1]]);
+      assert.equal(await harness.calls(), 1);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  for (const interrupted of [false, true]) {
+    test(`#1211 ${backend} ${method}: a post-pass write with a lost result earns one more review${interrupted ? " after its turn is interrupted" : ""}`, async () => {
+      const { harness, id, send, note } = await open();
+      try {
+        await send(ups(id), "root");
+        note(hostedWrite(backend, id, "first"), "root");
+        await writeFile(join(harness.workspace, "index.ts"), "b\n");
+        await observationBundle(await send(stop(id), "root"));
+        note(hostedWrite(backend, id, "after", true), "root", false);
+        if (interrupted) await send(ups(id, "chat only"), "next");
+        const { evidence } = await observationBundle(await send(interrupted ? stop(id) : { ...stop(id), stopHookActive: true },
+          interrupted ? "next" : "root"), "0002");
+        assert.deepEqual(edges(evidence).slice(-1), [["tool_call", "after", 2]]);
+        assert.equal(await harness.calls(), 2);
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
+
+  // Only Claude reports a result that can prove an identical rewrite.
+  if (backend === "claude") for (const next of ["chat", "settled then chat", "its own shell change"] as const) {
+    test(`#1211 claude ${method}: an identical rewrite after a pass earns no review by itself (then ${next})`, async () => {
+      const { harness, id, send, note } = await open();
+      try {
+        await send(ups(id), "root");
+        note(hostedWrite(backend, id, "first"), "root");
+        await writeFile(join(harness.workspace, "index.ts"), "b\n");
+        await observationBundle(await send(stop(id), "root"));
+        note(claudeTool(id, "same", "Write", { file_path: "index.ts", content: "b\n" },
+          { type: "update", filePath: "index.ts", content: "b\n", contentUnchanged: true, structuredPatch: [] }), "root");
+        if (next === "settled then chat") assert.equal((await send({ ...stop(id), stopHookActive: true }, "root")).action, "allow");
+        await send(ups(id, "new prompt"), "next");
+        if (next === "its own shell change") {
+          note(hostedBash(backend, id, "shell"), "next");
+          await writeFile(join(harness.workspace, "index.ts"), "c\n");
+        }
+        const answered = await send(stop(id), "next");
+        const newDelta = next === "its own shell change" && method === "snapshot";
+        assert.equal(answered.action, newDelta ? "block" : "allow", answered.userMessage);
+        assert.equal(await harness.calls(), newDelta ? 2 : 1);
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
+
+  test(`#1211 ${backend} ${method}: interrupted user-requested generator work after a pass keeps its own activity`, async () => {
+    const { harness, id, send, note } = await open();
+    try {
+      await send(ups(id), "root");
+      note(hostedWrite(backend, id, "first"), "root");
+      await writeFile(join(harness.workspace, "index.ts"), "b\n");
+      await observationBundle(await send(stop(id), "root"));
+      await harness.coordinator.onReviewRequest(observationCut(backend, ups(id, "run the generator"), "root"),
+        newAbortSignal().signal, { signal: newAbortSignal().signal, isLive: () => true });
+      note(hostedBash(backend, id, "generator"), "root");
+      await writeFile(join(harness.workspace, "index.ts"), "generated\n");
+      await send(ups(id, "chat only"), "next");
+      assert.equal((await send(stop(id), "next")).action, method === "snapshot" ? "block" : "allow");
+      assert.equal(await harness.calls(), method === "snapshot" ? 2 : 1);
+    } finally { await harness.dispose(); }
+  });
+
+  test(`#1211 ${backend} ${method}: an interrupted post-pass read does not assign drift to the next chat`, async () => {
+    const { harness, id, send, note } = await open();
+    try {
+      await send(ups(id), "root");
+      note(hostedWrite(backend, id, "first"), "root");
+      await writeFile(join(harness.workspace, "index.ts"), "b\n");
+      await observationBundle(await send(stop(id), "root"));
+      note(hostedBash(backend, id, "read"), "root");
+      await send(ups(id, "chat only"), "next");
+      await writeFile(join(harness.workspace, "index.ts"), "sibling\n");
+      assert.equal((await send(stop(id), "next")).action, "allow");
+      assert.equal(await harness.calls(), 1);
+    } finally { await harness.dispose(); }
+  });
+
+  test(`#1211 ${backend} ${method}: drift beside a read or a result with no call never rearms a pass`, async () => {
+    const { harness, id, send, note } = await open();
+    try {
+      await send(ups(id), "root");
+      note(hostedWrite(backend, id, "first"), "root");
+      await writeFile(join(harness.workspace, "index.ts"), "b\n");
+      await observationBundle(await send(stop(id), "root"));
+      note(hostedBash(backend, id, "read"), "root");
+      note({ ...observation(id, "root", "orphan", "orphan"), call: undefined }, "root");
+      await writeFile(join(harness.workspace, "index.ts"), "someone else\n");
+      assert.equal((await send({ ...stop(id), stopHookActive: true }, "root")).action, "allow");
+      await send(ups(id, "read only"), "next");
+      note(hostedBash(backend, id, "later-read"), "next");
+      assert.equal((await send(stop(id), "next")).action, "allow");
+      assert.equal(await harness.calls(), 1);
+      await send(ups(id, "edit"), "edit");
+      note(hostedWrite(backend, id, "own-write"), "edit");
+      await writeFile(join(harness.workspace, "index.ts"), "own change\n");
+      assert.equal((await send(stop(id), "edit")).action, "block");
+      assert.equal(await harness.calls(), 2);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  test(`#1211 ${backend} ${method}: a later read cannot adopt an idle turn's drift`, async () => {
+    const { harness, id, send, note } = await open();
+    try {
+      await send(ups(id, "chat only"), "root");
+      await writeFile(join(harness.workspace, "index.ts"), "someone else\n");
+      assert.equal((await send(stop(id), "root")).action, "allow");
+      await send(ups(id, "read it"), "next");
+      note(hostedBash(backend, id, "read"), "next");
+      assert.equal((await send(stop(id), "next")).action, "allow");
+      await send(ups(id, "chat only again"), "third");
+      await writeFile(join(harness.workspace, "index.ts"), "more external drift\n");
+      assert.equal((await send(stop(id), "third")).action, "allow");
+      assert.equal(await harness.calls(), 0);
+    } finally {
+      await harness.dispose();
+    }
+  });
+}
+
 for (const earlierRetry of [false, true]) {
   test(`#772: census revocation discards only the revoked interval${earlierRetry ? " after an ordinary cancellation" : ""}`, async () => {
     const harness = await createHarness({ backend: "codex", git: false });
@@ -1685,7 +1954,7 @@ test("#772: steering revoked before its queue slot cannot append to the successo
   } finally { await harness.dispose(); }
 });
 
-test("#772 phase 2: a call-only post-pass exchange stays pending without a new Tools only review", async () => {
+test("#772 phase 2: a call-only post-pass exchange earns its own Tools only review with an unknown outcome", async () => {
   const harness = await createHarness({ backend: "claude" });
   const id = "tools-post-pass-gap";
   const send = (request: NativeReviewRequest, turnId = "root") => harness.coordinator.onReviewRequest(
@@ -1701,18 +1970,15 @@ test("#772 phase 2: a call-only post-pass exchange stays pending without a new T
     note("root", "reviewed write");
     const first = await observationBundle(await send(stop(id)));
     note("root", "incomplete follow-up", true);
-    const gap = await send({ ...stop(id), stopHookActive: true });
-    assert.equal(gap.action, "allow");
-    assert.match(gap.userMessage ?? "", /this turn was not reviewed/);
-    assert.equal(await harness.calls(), 1, "a partial pair cannot invoke a reviewer");
+    const gap = await observationBundle(await send({ ...stop(id), stopHookActive: true }), "0002");
+    assert.equal(gap.root, first.root, "the prior pass's window was not retired");
+    assert.match(await readText(join(gap.invocation, "request.md")), /outcome is unknown; do not assume success/);
     const events = JSON.parse(await readText(join(first.root, "exchanges", "0002", "tool-events.json")));
     assert.deepEqual(events.map((event: { summary: string }) => event.summary), ["incomplete follow-up call"]);
     await send(ups(id, "new follow-up"), "next");
     note("next", "qualified follow-up");
-    const next = await observationBundle(await send(stop(id), "next"), "0002");
-    assert.equal(next.root, first.root, "the prior pass and pending exchange were not retired");
-    assert.match(JSON.stringify(next.evidence.events), /incomplete follow-up call/);
-    assert.equal(await harness.calls(), 2);
+    await observationBundle(await send(stop(id), "next"), "0003");
+    assert.equal(await harness.calls(), 3);
   } finally { await harness.dispose(); }
 });
 
@@ -2510,8 +2776,8 @@ test("#772: a flag-less root Stop replay cannot claim reopened response observat
   const turn = "root-turn";
   // Exact capture scope, so a replay that DID claim the reopened response
   // interval would carry that interval's admitted write and rearm review.
-  const send = (event: NativeReviewRequest) =>
-    harness.coordinator.onReviewRequest(observationCut("codex", event, turn), newAbortSignal().signal, true);
+  const send = (event: NativeReviewRequest, turnId = turn) =>
+    harness.coordinator.onReviewRequest(observationCut("codex", event, turnId), newAbortSignal().signal, true);
   const rootStop = stop(session);
   try {
     await send(ups(session));
@@ -2529,9 +2795,16 @@ test("#772: a flag-less root Stop replay cannot claim reopened response observat
     // activity and drift alone no longer rearm the legacy snapshot review.
     const second = await send(rootStop);
     assert.equal(second.action, "allow", "the flag-less replay claimed no response observation");
-    assert.match(second.userMessage ?? "", /Unattributed changes were detected after review 1 passed/,
+    assert.match(second.userMessage ?? "", /this turn was not reviewed/,
       "the unreviewed post-pass change is disclosed, not certified");
     assert.equal(await harness.calls(), 1, "no reviewer ran on an unclaimed observation");
+
+    // #1211: the replay did not spend that write either. Its own exchange still owes it.
+    await send(ups(session, "chat only"), "next");
+    const owed = await observationBundle(await send(stop(session), "next"), "0002");
+    assert.deepEqual(owed.evidence.events.slice(-2).map((event) => [event.exchangeSequence, event.summary]),
+      [[2, "unclaimed response call"], [2, "unclaimed response result"]]);
+    assert.equal(await harness.calls(), 2);
   } finally {
     await harness.dispose();
   }
@@ -4086,6 +4359,7 @@ test("a workspace change with no reported call completes its exchange and keeps 
     // completed the exchange it settled. Had it left the exchange active, this
     // prompt would have joined it and the bundle would list exchange 1 alone.
     await harness.coordinator.onReviewRequest(ups("session-quiet-open", "the second request"), newAbortSignal().signal);
+    await writeFile(join(harness.workspace, "index.ts"), "after, then this turn's own change\n", "utf8");
     harness.coordinator.noteToolActivity("session-quiet-open", { toolName: "Write" });
     const reviewed = await harness.coordinator.onReviewRequest(stop("session-quiet-open"), newAbortSignal().signal);
     assert.equal(reviewed.action, "block");
@@ -4113,7 +4387,11 @@ test("a workspace change with no reported tool activity at all never reaches a r
     assert.equal(harness.coordinator.activityTracked, false, "nothing was ever reported");
     assert.equal(await harness.calls(), 0, "no reviewer ever ran");
 
-    // The pending change is not lost: the first qualifying call earns its review.
+    // Activity alone does not adopt that idle drift (#1211); a change made since does.
+    harness.coordinator.noteToolActivity("session-never-reported", { toolName: "Read" });
+    assert.equal((await harness.coordinator.onReviewRequest(stop("session-never-reported"), newAbortSignal().signal)).action, "allow");
+    assert.equal(await harness.calls(), 0);
+    await writeFile(join(harness.workspace, "index.ts"), "after, then changed again\n", "utf8");
     harness.coordinator.noteToolActivity("session-never-reported", { toolName: "Write" });
     assert.equal((await harness.coordinator.onReviewRequest(stop("session-never-reported"), newAbortSignal().signal)).action, "block");
     assert.equal(await harness.calls(), 1);
@@ -4772,6 +5050,7 @@ test("a reconcile notice a quiet Stop could not carry is said once by the next r
 
     // The next qualifying `Stop` of the SAME window runs the review the reconciled
     // selection makes possible, and carries the notice this window still owed.
+    await writeFile(join(harness.workspace, "index.ts"), "after, with a reported change\n", "utf8");
     harness.coordinator.noteToolActivity("session-pending-reconcile", { toolName: "Write" });
     const reviewed = await harness.coordinator.onReviewRequest(stop("session-pending-reconcile"), newAbortSignal().signal);
     assert.equal(reviewed.action, "block");
@@ -8263,7 +8542,9 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       assert.equal(metadata.exactSnapshotReviewed, true);
       assert.match(await readText(join(invocation, "patch.diff")), /^\+current workspace contents$/m);
       assert.deepEqual(evidence.events.map(({ observationId, phase }) => [observationId, phase]),
-        [["current-tool", "tool_call"], ["current-tool", "tool_result"]]);
+        [["older-tool", "tool_call"], ["older-tool", "tool_result"], ["current-tool", "tool_call"], ["current-tool", "tool_result"]],
+        "T1 ended without its Stop, so its own pair stays owed beside T2's");
+      assert.match(evidence.toolObservabilityNotes.join("\n"), /ended without a matching Stop/);
       assert.match(JSON.stringify(evidence.events), /CURRENT-TURN-TOOL/);
       assert.deepEqual(JSON.parse(await readText(join(bundle, "exchanges", "0001", "tool-events.json"))), evidence.events);
       assert.deepEqual(evidence.finalAssistantSummaries, ["CURRENT-TURN-SUMMARY"]);

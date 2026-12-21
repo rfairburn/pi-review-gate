@@ -16,6 +16,7 @@ import { collectPausedReviewExchange, runAskReviewer, runReview } from "../src/r
 import { SessionStateStore } from "../src/session-state";
 import {
   beginAgentRun,
+  checkpointReviewWindow,
   createState,
   freezeReviewWindowConfig,
   reconcileWindowReviewerSelection,
@@ -382,6 +383,80 @@ review: { activeReviewers: [
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+for (const activity of ["queued generator", "steered generator", "response write", "unanswered response write", "settled response write", "settled unanswered response write"] as const) {
+  test(`#1211 a checkpoint advance cannot hide work (${activity})`, async () => {
+    const queued = activity === "queued generator";
+    const write = activity.endsWith("write");
+    const cwd = await mkdtemp(join(tmpdir(), "review-advanced-attribution-"));
+    try {
+      const file = join(cwd, "index.ts");
+      const snapshotOptions = { maxFileBytes: baseConfig.maxFileBytes, maxSnapshotBytes: baseConfig.maxSnapshotBytes };
+      await writeFile(file, "reviewed\n");
+      const before = await createWorkspaceSnapshot(cwd, snapshotOptions);
+      const state = createState();
+      setReviewWindowBaseline(state, before);
+      const window = state.reviewWindow!;
+      recordReviewerFeedback(state, { source: "automatic", disposition: "sent_for_observation",
+        result: { reviewerId: "first", verdict: "pass", summary: "passed", findings: [] } });
+      if (queued) rememberUserRequest(state, "run generator");
+      beginAgentRun(state);
+      const active = window.activeExchange!;
+      if (queued) checkpointReviewWindow(state, before);
+      else if (!write) {
+        active.discoveryActivity = true;
+        rememberUserRequest(state, "run generator");
+      }
+      await recordToolCallEvidence({ state: window.evidence, cwd, toolName: write ? "write" : "bash",
+        toolInput: write ? { path: file, content: "generated\n" } : { command: "fixture-generator" },
+        exchangeSequence: active.sequence, snapshotOptions });
+      if (!activity.includes("unanswered")) await writeFile(file, "generated\n");
+      // An unrelated landing advances the offsets but leaves this path unabsorbed.
+      if (!queued) checkpointReviewWindow(state, before);
+      if (!activity.startsWith("settled")) rememberUserRequest(state, "chat");
+      const output = await runReview({ cwd, before, window, evidence: window.evidence, request: "review", config: baseConfig,
+        requireNewToolActivity: true });
+      assert.equal(output.result?.verdict, "needs_changes", output.noReviewReason);
+    } finally { await rm(cwd, { recursive: true, force: true }); }
+  });
+}
+
+for (const source of ["recorded", "reported"] as const) {
+  test(`#1211 ${source} activity: a read cannot claim an idle delta; an unreviewed tool-active delta survives retry`, async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "review-delta-attribution-"));
+    try {
+      const file = join(cwd, "index.ts");
+      const snapshotOptions = { maxFileBytes: baseConfig.maxFileBytes, maxSnapshotBytes: baseConfig.maxSnapshotBytes };
+      await writeFile(file, "before\n");
+      const before = await createWorkspaceSnapshot(cwd, snapshotOptions);
+      const state = createState();
+      const settle = async (read: boolean, abort = false) => {
+        beginAgentRun(state);
+        setReviewWindowBaseline(state, before);
+        const window = state.reviewWindow!;
+        if (read && source === "recorded") await recordToolCallEvidence({
+          state: window.evidence, cwd, toolName: "read", toolInput: { path: file }, snapshotOptions,
+          exchangeSequence: window.activeExchange!.sequence,
+        });
+        const controller = new AbortController();
+        return runReview({ cwd, before, window, evidence: window.evidence, request: "inspect", config: baseConfig,
+          requireNewToolActivity: true, signal: controller.signal,
+          ...(source === "reported" ? { qualifyingToolActivity: read } : {}),
+          onInvocationPrepared: () => { if (abort) controller.abort(); },
+        });
+      };
+      await writeFile(file, "idle drift\n");
+      assert.equal((await settle(false)).noReviewReason, "no_new_tool_activity");
+      assert.equal((await settle(true)).noReviewReason, "no_new_tool_activity", "the idle change was already visible");
+      await writeFile(file, "new delta\n");
+      assert.equal((await settle(true, true)).result?.error, "aborted");
+      assert.equal(state.reviewWindow!.reviewHistory.length, 0);
+      assert.equal((await settle(false)).result?.verdict, "needs_changes", "an aborted assessment did not spend the new delta");
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+}
 
 test("parallel reviewers cannot inspect in-flight sibling outputs or runtime sessions", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-reviewer-isolation-"));

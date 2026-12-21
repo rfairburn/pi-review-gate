@@ -117,6 +117,11 @@ export interface ReviewWindow {
 }
 
 export interface ActiveReviewExchange {
+  /** Unlike the request history offset, this survives a checkpoint advance. */
+  passResponseUserJoined?: true;
+  /** A subsequent prompt arrived before a tool-active pass response settled. */
+  interruptedPassNextSequence?: number;
+  subsequentDiscoveryActivity?: true;
   /** A confirmed landing whose paths were not absorbed into the baseline. */
   landedWork?: true;
   /** Tool activity without retaining discovery arguments or results. */
@@ -134,6 +139,15 @@ export interface ActiveReviewExchange {
 }
 
 export interface ReviewExchangeContext {
+  /** Window-relative change identity survives both a different response
+   * baseline and sidecar persistence that strips file contents. */
+  windowChangeDigest?: string;
+  quietPassResponse?: true;
+  /** Hosted tool count at settlement, separate from the verdict watermark. */
+  reportedActivity?: number;
+  /** History length when an automatic assessment became due. Only a
+   * recorded review spends it, not completing the exchange or starting a reviewer. */
+  reviewDueAtHistoryLength?: number;
   landedWork?: true;
   discoveryActivity?: true;
   /** Tool-active workspace change awaiting the end of a review pause. */
@@ -236,6 +250,16 @@ export function createState(): ReviewGateState {
 
 function appendUserRequest(state: ReviewGateState, text: string): void {
   const window = state.reviewWindow ?? openReviewWindow(state);
+  // The first new request ends the automatic response's own activity, even
+  // when it steers a running turn. A subsequent interruption cannot move it.
+  const active = window.activeExchange;
+  if (active?.causedByReviewVerdict === "pass" && !active.passResponseUserJoined) {
+    active.passResponseUserJoined = true;
+    if (active.requestHistoryStart === window.requestHistory.length && (active.discoveryActivity
+      || window.evidence.events.some(event => event.exchangeSequence === active.sequence && event.phase === "tool_call"))) {
+      active.interruptedPassNextSequence = window.evidence.nextSequence;
+    }
+  }
   if (window.requestHistory.length === 0) {
     window.requestHistory.push({
       sequence: 1,
@@ -273,6 +297,8 @@ export function beginAgentRun(state: ReviewGateState): "new" | "continuation" {
       evidenceEventStart: armEvidenceExchangeWindow(window.evidence),
       assistantSummaryStart: window.evidence.finalAssistantSummaries.length,
       requestHistoryStart: window.nextExchangeRequestIndex,
+      ...(feedback?.verdict === "pass" && window.requestHistory.length > window.nextExchangeRequestIndex
+        ? { passResponseUserJoined: true as const } : {}),
       causedByReviewSequence: feedback?.sequence,
       causedByReviewVerdict: feedback?.verdict,
       reviewResponseMode: feedback ? reviewResponseMode(feedback.disposition) : undefined,
@@ -542,6 +568,10 @@ export function prepareActiveExchangeCompletion(
       return exchange;
     },
   };
+}
+
+export function hasPendingReviewActivity(window: ReviewWindow): boolean {
+  return window.exchanges.some(exchange => exchange.reviewDueAtHistoryLength === window.reviewHistory.length);
 }
 
 export function hasUnresolvedReview(window: ReviewWindow | undefined): boolean {

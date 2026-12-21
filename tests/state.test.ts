@@ -889,6 +889,25 @@ test("correction attempt count survives correction-cap budget resets", () => {
 // boundary; consumers that require a snapshot narrow explicitly and fail
 // closed on the Git variant instead of comparing against a synthetic one.
 
+test("#1211 checkpoint advance cannot move the first user boundary past the user's generator", () => {
+  for (const priorRead of [false, true]) {
+    const state = createState();
+    beginAgentRun(state);
+    const window = state.reviewWindow!;
+    const active = window.activeExchange!;
+    active.causedByReviewVerdict = "pass";
+    if (priorRead) active.discoveryActivity = true;
+    rememberUserRequest(state, "delegate then run the generator");
+    const first = active.interruptedPassNextSequence;
+    assert.equal(first, priorRead ? window.evidence.nextSequence : undefined);
+    checkpointReviewWindow(state, typedTestSnapshot);
+    window.evidence.events.push({ sequence: window.evidence.nextSequence++, exchangeSequence: active.sequence,
+      phase: "tool_call", toolName: "bash", summary: "generator", candidatePaths: [], riskSignals: [] });
+    rememberUserRequest(state, "chat");
+    assert.equal(active.interruptedPassNextSequence, first);
+  }
+});
+
 const typedTestSnapshot = {
   cwd: "/tmp/project",
   capturedAt: "2026-08-19T00:00:00.000Z",

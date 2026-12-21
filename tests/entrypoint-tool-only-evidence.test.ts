@@ -29,7 +29,7 @@ import { DEFAULT_MAX_UNTRACKED_BYTES } from "../src/checkpoint/run-git";
 import { ScheduledTaskRuntime } from "../src/scheduling/dispatcher";
 import { getSchedulerRuntime, resetSchedulerRuntimeForTests } from "../src/scheduling/runtime";
 import { agentCatalog } from "./helpers";
-import { countingPassReviewerWithPromptDump, createSessionRuntime, extractBundleDir, indexTestConfig, invokeNativeToolCall, reviewToolRegistry, testAgentDir, trigger, triggerAgentEnd } from "./entrypoint-harness";
+import { countingPassReviewerWithPromptDump, createSessionRuntime, extractBundleDir, indexTestConfig, invokeNativeToolCall, reviewToolRegistry, testAgentDir, trigger, triggerAgentEnd, waitForFile } from "./entrypoint-harness";
 
 /** Reviewer-directed evidence prose that must not appear in local user warnings (#465). */
 const REVIEWER_PROSE = /supplied claims|claims\/context|NOT certification|Unobserved external edits|missing observations are not proof/i;
@@ -2817,5 +2817,240 @@ test("#1210 missing reviewer after an initial snapshot failure: a chat-only turn
     const pending = (await f.restored())!.state.reviewWindow!;
     assert.ok(pending.baseline?.kind === "tool" && pending.baseline.fallback);
     assert.ok(pending.evidence.events.some((event) => event.toolName === "write"));
+  } finally { await f.dispose(); }
+});
+
+/** The selected reviewer follows `reviewer-mode` in the fixture root: "hang"
+ * waits for cancellation, anything else passes.
+ * `calls` counts attempts and `prompt` holds only the latest one. */
+const withControlledReviewer: FixtureSetupProbe = async (stage, { root }) => {
+  if (stage !== "beforeActivation") return;
+  const path = join(root, "config.json");
+  const config = JSON.parse(await readFile(path, "utf8"));
+  config.externalAgents.fake.review.args = ["-e", [
+    "const fs=require('node:fs');const read=(p,d)=>fs.existsSync(p)?fs.readFileSync(p,'utf8'):d;",
+    `const mode=read(${JSON.stringify(join(root, "reviewer-mode"))},'pass'),calls=${JSON.stringify(join(root, "calls"))};`,
+    "let prompt='';process.stdin.on('data',(chunk)=>{prompt+=chunk;});process.stdin.on('end',()=>{",
+    `fs.writeFileSync(${JSON.stringify(join(root, "prompt"))},prompt);fs.writeFileSync(calls,String(Number(read(calls,'0'))+1));`,
+    `if(mode==='hang'){fs.writeFileSync(${JSON.stringify(join(root, "hanging"))},'ready');setInterval(()=>{},1000);return;}`,
+    "process.stdout.write(JSON.stringify({verdict:'pass',summary:'reviewed',findings:[]}));});",
+  ].join("")];
+  await writeFile(path, JSON.stringify(config));
+};
+const reviewerMode = (f: Awaited<ReturnType<typeof fixture>>, mode: "hang" | "pass"): Promise<void> =>
+  writeFile(join(f.root, "reviewer-mode"), mode);
+const evidenceModes = [["Tools + workspace changes", false], ["Tools only", true]] as const;
+const INTERRUPTED_WRITE: ToolActivity = { toolName: "write", input: { path: "SCRIPT", content: "INTERRUPTED_CONTENT\n" } };
+const NEXT_WRITE: ToolActivity = { toolName: "write", input: { path: "SCRIPT", content: "NEXT_CONTENT\n" } };
+/** A write starts and its result never arrives. An aborted run still settles;
+ * otherwise the next prompt is the first event after the call. */
+async function interruptWrite(f: Awaited<ReturnType<typeof fixture>>, ending: "aborted run" | "no completion event"): Promise<void> {
+  // Exercise admission, then interrupt before the result hook, not a policy block.
+  const interrupted = new Error("interrupted after admission");
+  await assert.rejects(invokeNativeToolCall(f.rt.hooks, {
+    name: "write", execute: async () => { throw interrupted; },
+  }, "interrupted-write", INTERRUPTED_WRITE.input, f.rt.ctx), error => error === interrupted);
+  if (ending === "aborted run") {
+    await triggerAgentEnd(f.rt.hooks, { cwd: f.cwd, messages: [], signal: AbortSignal.abort() }, f.rt.ctx);
+  }
+}
+async function settledNextWrite(f: Awaited<ReturnType<typeof fixture>>): Promise<void> {
+  const result = await invokeNativeToolCall(f.rt.hooks, { name: "write", execute: async () => {
+    await writeFile(join(f.cwd, "SCRIPT"), "NEXT_CONTENT\n");
+  } }, "next-write", NEXT_WRITE.input, f.rt.ctx);
+  assert.notEqual(result.isError, true);
+}
+
+for (const [label, primaryToolOnly] of evidenceModes) {
+  for (const [ending, next] of [["no completion event", "chat"], ["aborted run", "chat"], ["no completion event", "same-target write"]] as const) {
+    test(`#1211 ${label}: a write interrupted (${ending}) stays pending through the next ${next} prompt with its own attribution`, async () => {
+      const f = await fixture({ primaryToolOnly }, true, undefined, withControlledReviewer);
+      try {
+        await f.start("ORIGINAL_REQUEST");
+        await interruptWrite(f, ending);
+        await assertUnreviewed(f, "an interruption is not a review");
+        await f.start("NEXT_REQUEST");
+        if (next !== "chat") await settledNextWrite(f);
+        await f.end();
+        assert.equal(await readFile(f.calls, "utf8"), "1", "the interrupted write is still reviewable work");
+        const window = (await f.restored())!.state.reviewWindow!;
+        const owner = window.exchanges.find((exchange) => exchange.evidenceEvents.some((event) => /INTERRUPTED_CONTENT/.test(event.summary)));
+        assert.ok(owner, "the interrupted call is retained");
+        assert.equal(owner.userRequests[0]?.text, "ORIGINAL_REQUEST", "it stays with the request that made it");
+        assert.equal(owner.evidenceEvents[0]!.exchangeSequence, 1, "it keeps its original exchange");
+        const events = window.evidence.events;
+        assert.deepEqual(events.map((event) => event.phase), next === "chat" ? ["tool_call"] : ["tool_call", "tool_call", "tool_result"],
+          "no completion is invented");
+        if (next !== "chat") {
+          assert.match(events[2]!.summary, /next-write/, "the only result belongs to the next turn's own call");
+          assert.doesNotMatch(events[2]!.summary, /interrupted-write|INTERRUPTED_CONTENT/);
+        }
+        const request = await readFile(join(extractBundleDir(f.rt.sent[0]!.message, 1), "reviews/0001/request.md"), "utf8");
+        assert.match(request, /ORIGINAL_REQUEST/);
+        assert.match(request, /NEXT_REQUEST/);
+      } finally { await f.dispose(); }
+    });
+  }
+  for (const next of ["chat", "same-target write"] as const) {
+    test(`#1211 ${label}: after an interruption and a ${next} prompt, the reviewer is told the write's result is missing`, async () => {
+      const f = await fixture({ primaryToolOnly }, true, undefined, withControlledReviewer);
+      try {
+        await f.start("ORIGINAL_REQUEST");
+        await interruptWrite(f, "no completion event");
+        await f.start("NEXT_REQUEST");
+        if (next !== "chat") await settledNextWrite(f);
+        await f.end();
+        assert.equal(await readFile(f.calls, "utf8"), "1");
+        const material = await reviewMaterial(f);
+        assert.match(material, /INTERRUPTED_CONTENT/, "the attempt itself is shown");
+        assert.match(material, UNOBSERVED_RESULT_DISCLOSURE, "the next turn's result does not stand in for the missing one");
+      } finally { await f.dispose(); }
+    });
+  }
+  for (const interrupted of [true, false]) test(`#1211 ${label}: an identical rewrite in ${interrupted ? "an interrupted" : "a settled"} pass response stays quiet`, async () => {
+    const f = await fixture({ primaryToolOnly }, true, undefined, withControlledReviewer);
+    try {
+      await f.start("ORIGINAL_REQUEST");
+      // Write another file first so duplicate-call protection does not
+      // refuse the identical rewrite before its operation can run.
+      const first = await invokeNativeToolCall(f.rt.hooks, {
+        name: "write", execute: async () => writeFile(join(f.cwd, "OTHER"), "first\n"),
+      }, "first", { path: "OTHER", content: "first\n" }, f.rt.ctx);
+      assert.notEqual(first.isError, true);
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "1");
+      await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+      await f.writeScript("BEFORE_SCRIPT\n");
+      if (!interrupted) await f.end();
+      await f.start("NEXT_REQUEST");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "1");
+    } finally { await f.dispose(); }
+  });
+  test(`#1211 ${label}: interrupted user-requested generator work after a pass keeps its own activity`, async () => {
+    const f = await fixture({ primaryToolOnly }, true, undefined, withControlledReviewer);
+    try {
+      await f.start("original");
+      await f.writeScript("first\n");
+      await f.end();
+      await f.start("run the generator");
+      await settledCall(f, "generator", NON_MUTATING_ACTIVITY.bash, () => writeFile(join(f.cwd, "SCRIPT"), "generated\n"));
+      await triggerAgentEnd(f.rt.hooks, { cwd: f.cwd, messages: [], signal: AbortSignal.abort() }, f.rt.ctx);
+      await f.start("chat");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), primaryToolOnly ? "1" : "2");
+    } finally { await f.dispose(); }
+  });
+  test(`#1211 ${label}: an interrupted post-pass read does not assign drift to the next chat`, async () => {
+    const f = await fixture({ primaryToolOnly }, true, undefined, withControlledReviewer);
+    try {
+      await f.start("original");
+      await f.writeScript("first\n");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "1");
+      await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+      await settledCall(f, "read", NON_MUTATING_ACTIVITY.read);
+      await triggerAgentEnd(f.rt.hooks, { cwd: f.cwd, messages: [], signal: AbortSignal.abort() }, f.rt.ctx);
+      await writeFile(join(f.cwd, "SCRIPT"), "sibling\n");
+      await f.start("chat");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "1");
+    } finally { await f.dispose(); }
+  });
+  test(`#1211 ${label}: cancelling a post-pass review leaves the new write pending`, async () => {
+    const f = await fixture({ primaryToolOnly }, true, undefined, withControlledReviewer);
+    try {
+      await f.start("original");
+      await f.writeScript("first\n");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "1");
+      await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+      await f.writeScript("second\n");
+      await reviewerMode(f, "hang");
+      const pending = f.end();
+      await waitForFile(join(f.root, "hanging"));
+      await f.commands.get("review-cancel")!("", f.rt.ctx);
+      await pending;
+      assert.equal(await readFile(f.calls, "utf8"), "2");
+      await reviewerMode(f, "pass");
+      await f.start("chat");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "3");
+    } finally { await f.dispose(); }
+  });
+  test(`#1211 ${label}: a write interrupted while answering a pass is reviewed after the next prompt, not covered by that pass`, async () => {
+    const f = await fixture({ primaryToolOnly }, true, undefined, withControlledReviewer);
+    try {
+      await f.start("ORIGINAL_REQUEST");
+      await f.writeScript("REVIEWED_CONTENT\n");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "1");
+      await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+      await interruptWrite(f, "aborted run");
+      assert.equal((await f.restored())!.state.reviewWindow!.reviewHistory.length, 1, "the interruption records no verdict");
+      await f.start("NEXT_REQUEST");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "2");
+      assert.match(await reviewMaterial(f), /INTERRUPTED_CONTENT/);
+    } finally { await f.dispose(); }
+  });
+}
+
+// An unknown command qualifies only through its workspace delta, so it applies
+// to snapshots; a recognized write also qualifies under Tools only.
+const CANCELLED_REVIEW_CASES = [
+  ["Tools + workspace changes", false, "an unknown command's delta", "chat"],
+  ["Tools + workspace changes", false, "an unknown command's delta", "read"],
+  ["Tools + workspace changes", false, "a write", "chat"],
+  ["Tools only", true, "a write", "chat"],
+] as const;
+for (const [label, primaryToolOnly, work, retry] of CANCELLED_REVIEW_CASES) {
+  test(`#1211 ${label}: a cancelled review of ${work} leaves it pending for the next ${retry} prompt`, async () => {
+    const f = await fixture({ primaryToolOnly }, true, undefined, withControlledReviewer);
+    try {
+      await f.start("ORIGINAL_REQUEST");
+      if (work === "a write") await f.writeScript("PENDING_WORK\n");
+      else await settledCall(f, "pending-work", NON_MUTATING_ACTIVITY.bash,
+        () => writeFile(join(f.cwd, "SCRIPT"), "PENDING_WORK\n"));
+      await reviewerMode(f, "hang");
+      const settled = f.end();
+      await waitForFile(f.calls);
+      await f.commands.get("review-cancel")!("", f.rt.ctx);
+      await settled;
+      assert.match(f.rt.notices.join("\n"), /review gate: review cancelled; reviewer processes stopped/);
+      assert.deepEqual((await f.restored())!.state.reviewWindow!.reviewHistory, [], "a cancellation records no verdict");
+      assert.equal(await readFile(f.calls, "utf8"), "1");
+      assert.doesNotMatch(f.rt.notices.join("\n"), /review gate: passed/);
+      await reviewerMode(f, "pass");
+      await f.start("RETRY_REQUEST");
+      if (retry === "read") await settledCall(f, "retry-read", NON_MUTATING_ACTIVITY.read);
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "2", "work without a verdict is still owed a review");
+      const window = (await f.restored())!.state.reviewWindow!;
+      assert.equal(window.reviewHistory.at(-1)!.verdict, "pass");
+      const review = join(extractBundleDir(f.rt.sent.at(-1)!.message, 2), "reviews/0002");
+      assert.match(await readFile(join(review, primaryToolOnly ? "side-effect.patch.diff" : "patch.diff"), "utf8"), /-BEFORE_SCRIPT\n\+PENDING_WORK/);
+      const request = await readFile(join(review, "request.md"), "utf8");
+      assert.match(request, /ORIGINAL_REQUEST/);
+      assert.match(request, /RETRY_REQUEST/);
+    } finally { await f.dispose(); }
+  });
+}
+
+test("#1211 Tools + workspace changes: drift from an idle turn is not attributed to the next turn's read", async () => {
+  const f = await fixture();
+  try {
+    // Drift during a chat-only turn keeps the window and its original baseline.
+    await f.start("chat");
+    await writeFile(join(f.cwd, "SCRIPT"), "DRIFT_DURING_CHAT\n");
+    await f.end();
+    await f.start("look around");
+    await settledCall(f, "read-after-drift", NON_MUTATING_ACTIVITY.read);
+    await f.end();
+    await assertUnreviewed(f, "a read after another writer's drift");
+    await f.start("change SCRIPT");
+    await f.writeScript("OWN_EDIT\n");
+    await f.end();
+    assert.equal(await readFile(f.calls, "utf8"), "1", "a genuine edit is still reviewed");
   } finally { await f.dispose(); }
 });

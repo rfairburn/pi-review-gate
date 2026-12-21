@@ -814,7 +814,14 @@ function projectClaudeToolObservation(
     // discriminator must not turn an opaque string into reviewable content.
     lost();
   } else if (fields.output) {
-    result = selectFields(fields.output, response, lost);
+    const selected = selectFields(fields.output, response, lost);
+    // An empty patch can also mean the provider omitted the diff. Compare
+    // returned text before redaction, without forwarding the old file.
+    if (toolName === "Write" && selected?.type === "update" && typeof selected.content === "string"
+      && isRecord(response) && typeof response.originalFile === "string") {
+      selected.contentUnchanged = response.originalFile === selected.content;
+    }
+    result = selected;
     if (isRecord(response) && (response.truncated === true || response.countIsComplete === false)) lost();
   }
 

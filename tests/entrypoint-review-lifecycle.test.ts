@@ -2448,7 +2448,7 @@ async function primaryToolPrerequisiteSession(root: string, primaryToolOnly = fa
 const POST_PASS_UNATTRIBUTED_WARNING = /WARNING: review gate: Unattributed changes were detected after review 1 passed\. They could not be attributed to the running model and were not subject to further review\./;
 const RETIRED_POST_PASS_WARNING_LANGUAGE = /passed only its earlier captured evidence|not certified as unchanged or fully reviewed|best effort: missing, unsupported or incomplete observations/;
 
-const SAME_PASS_SCENARIOS = ["sibling", "process", "call-only", "candidate-call-only", "completed-noop", "failed-local", "checkpoint", "restored", "unchanged", "already-reviewed", "read-only", "missing", "unsupported", "incomplete"] as const;
+const SAME_PASS_SCENARIOS = ["sibling", "process", "call-only", "candidate-call-only", "completed-noop", "failed-local", "checkpoint", "restored", "unchanged", "already-reviewed", "read-only", "sibling-read", "missing", "unsupported", "incomplete"] as const;
 type SamePassScenario = typeof SAME_PASS_SCENARIOS[number];
 // Only a recognized write whose outcome remains indeterminate re-arms
 // these confirmations: no workspace drift or confirmed no-op can do so.
@@ -2473,7 +2473,7 @@ async function samePassResponse(
   }
   if (scenario === "unsupported") await s.call("unknown", {});
   if (scenario === "incomplete") await s.call("write", { path: "x".repeat(100000) });
-  if (scenario === "read-only") await s.call("read", { path: join(f.ws, "index.ts") });
+  if (scenario === "read-only" || scenario === "sibling-read") await s.call("read", { path: join(f.ws, "index.ts") });
   if (scenario === "already-reviewed") {
     await s.call("write", { path: join(f.ws, "index.ts") });
     await f.edit("reviewed implementation\n");
@@ -2485,7 +2485,7 @@ async function samePassResponse(
     await writeFile(join(checkpointDir, "state"), "runtime checkpoint churn\n");
   } else if (scenario === "restored") await f.edit("before\n");
   else if (scenario === "process") execFileSync(process.execPath, ["-e", "require('node:fs').writeFileSync('index.ts','unattributed process edit\\n')"], { cwd: f.ws, timeout: 5000 });
-  else if (scenario === "sibling" || scenario === "call-only" || scenario === "candidate-call-only" || scenario === "completed-noop") await f.edit("unattributed shared-root edit\n");
+  else if (scenario === "sibling" || scenario === "sibling-read" || scenario === "call-only" || scenario === "candidate-call-only" || scenario === "completed-noop") await f.edit("unattributed shared-root edit\n");
   else if (scenario !== "unchanged" && scenario !== "already-reviewed" && scenario !== "read-only") {
     await writeFile(join(f.ws, "REPORT"), "sibling/process change\n");
   }
@@ -2680,6 +2680,42 @@ test("#461 a latched truncation flag never rearms automatic Primary review; a ne
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("#1211 a read after resume cannot claim an idle turn's drift", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-gate-idle-resume-"));
+  try {
+    const f = await primaryToolPrerequisiteSession(root);
+    const first = await f.open("startup");
+    try {
+      await first.turn(() => f.edit("external drift\n"));
+      assert.equal(await f.reviews(), 0);
+    } finally { await first.close(); }
+    const resumed = await f.open("resume");
+    try {
+      await resumed.turn(() => resumed.call("read", { path: join(f.ws, "index.ts") }));
+      assert.equal(await f.reviews(), 0);
+    } finally { await resumed.close(); }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("#1211 a read after a settled pass response cannot claim its sibling drift", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-gate-pass-drift-"));
+  try {
+    const f = await primaryToolPrerequisiteSession(root);
+    const s = await f.open("startup");
+    try {
+      await s.turn(async () => {
+        await s.call("write", { path: "index.ts" });
+        await f.edit("reviewed implementation\n");
+      });
+      assert.equal(await f.reviews(), 1);
+      await s.respond(() => samePassResponse(f, s, "sibling-read"));
+      assert.match(s.notices.join("\n"), POST_PASS_UNATTRIBUTED_WARNING);
+      await s.turn(() => s.call("read", { path: join(f.ws, "index.ts") }));
+      assert.equal(await f.reviews(), 1);
+    } finally { await s.close(); }
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test("#461 restored legacy unattributed calls arm only their unreviewed paused exchange, never a later review", async () => {

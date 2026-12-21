@@ -24,6 +24,7 @@ import {
   closeReviewWindow,
   createState,
   freezeReviewWindowConfig,
+  hasPendingReviewActivity,
   keepsForwardOnlyRawBasis,
   reconcileRestoredReviewWindows,
   reconcileWindowReviewerSelection,
@@ -1129,6 +1130,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     const lastReview = window?.reviewHistory.at(-1);
     const response = window?.exchanges.at(-1);
     if (text.trim() && window && !window.activeExchange && lastReview?.verdict === "pass"
+      && !hasPendingReviewActivity(window)
       && response?.causedByReviewSequence === lastReview.sequence && response.reviewResponseMode === "observation"
       // A Git-loss gap's response exchange has the same pass-loop shape, but its
       // interval was never measured and the window sits on the forward-only
@@ -1263,7 +1265,10 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     const toolArgs = extractToolArgs(args);
     const window = state.reviewWindow;
     const recordCall = shouldRecordToolCallEvidence(name);
-    if (window?.activeExchange && !recordCall) window.activeExchange.discoveryActivity = true;
+    if (window?.activeExchange && !recordCall) {
+      window.activeExchange.discoveryActivity = true;
+      if (window.activeExchange.interruptedPassNextSequence !== undefined) window.activeExchange.subsequentDiscoveryActivity = true;
+    }
     let callSequence: number | undefined;
     const passResponse = isPrimaryPassResponseExchange(window?.activeExchange);
     if (window && recordCall) {

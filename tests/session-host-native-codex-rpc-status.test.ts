@@ -14,6 +14,7 @@ import test from "node:test";
 import {
   NATIVE_CODEX_RPC_ACTIVITY_READY,
   NATIVE_CODEX_RPC_ACTIVITY_WORKING,
+  NATIVE_CODEX_RPC_MAX_BACKGROUND_READ_ATTEMPTS,
   NATIVE_CODEX_RPC_MAX_DEPARTURE_RESTARTS,
   NATIVE_CODEX_RPC_STATUS_SUPPORT,
   NativeCodexRpcStatusObserver,
@@ -2698,11 +2699,12 @@ test("the public surface is observation-only: no control call is reachable", () 
     "dispose",
     "observeAsyncInput",
     "observeToolActivity",
+    "readBackground",
     "rebind",
     "refresh",
     "start",
     "supersedeCensus",
-  ], "the only callable behavior is start, a coalesced refresh or supersede, a rebinding, and the caller's tool-type and async-input merges");
+  ], "the only callable behavior is start, a coalesced refresh or supersede, a read of its own census, a rebinding, and the caller's tool-type and async-input merges");
   assert.deepEqual(accessors, [
     "censusInFlight",
     "connected",
@@ -4138,3 +4140,187 @@ for (const withdrawal of ["systemError", "notLoaded", "thread/closed"] as const)
     }
   });
 }
+
+/* ------------------------------------------------- on-demand background reads */
+
+const IDLE_FAMILY: Partial<FakeCodexServerOptions> = {
+  threads: [
+    { id: ROOT, parentThreadId: null, status: idleStatus, sourceKind: "cli", cwd: "/owned/worktree" },
+    { id: CHILD_DONE, parentThreadId: ROOT, status: idleStatus, sourceKind: "subAgentThreadSpawn" },
+  ],
+  loadedIds: [ROOT, CHILD_DONE],
+};
+
+/** Change one thread's status and tell the client, as the provider does. */
+function changeStatus(h: Harness, threadId: string, active: boolean): void {
+  h.server.setStatus(threadId, active ? activeStatus() : idleStatus);
+  h.server.broadcast("thread/status/changed", {
+    threadId, status: active ? { type: "active", activeFlags: [] } : { type: "idle" },
+  });
+}
+
+const countsRead = ({ tasks, shells }: { tasks: number | null; shells: number | null }) => ({ tasks, shells });
+
+test("#1214 a background read never answers from the published zero", async () => {
+  const h = await startHarness(IDLE_FAMILY);
+  try {
+    const before = await h.observer.readBackground();
+    assert.deepEqual(countsRead(before), { tasks: 0, shells: 0 });
+    // The child resumes and a terminal starts, and no edge reaches this client.
+    h.server.setStatus(CHILD_DONE, activeStatus());
+    h.server.setBackgroundTerminals(ROOT, [{ processId: "proc-1" }]);
+    await settle(20);
+    assert.equal(h.latest().activeTasks, 0, "the row still shows the stale zero");
+    assert.equal(h.latest().activeShells, 0);
+
+    const read = await h.observer.readBackground();
+    assert.deepEqual(countsRead(read), { tasks: 1, shells: 1 }, "the read took its own census");
+    assert.notEqual(read.revision, before.revision);
+  } finally {
+    await h.close();
+  }
+});
+
+test("#1214 a census already running when the read is asked for cannot answer it", async () => {
+  const h = await startHarness(IDLE_FAMILY, { limits: { requestTimeoutMs: 300 } });
+  try {
+    const hold = holdFirst(h.server, "thread/backgroundTerminals/list");
+    h.observer.refresh();
+    await h.scheduler.advance(2_500);
+    await waitUntil(hold.held);
+    assert.equal(h.observer.censusInFlight, true, "this census has already tallied the idle child");
+    h.server.setStatus(CHILD_DONE, activeStatus());
+    let answered = false;
+    const pending = h.observer.readBackground().then((read) => { answered = true; return read; });
+    await settle(30);
+    assert.equal(answered, false, "a slow census keeps the caller waiting instead of answering zero");
+    assert.deepEqual(countsRead(await pending), { tasks: 1, shells: 0 }, "the following census answers, with no timer advanced");
+  } finally {
+    await h.close();
+  }
+});
+
+test("#1214 a failed census answers unknown, and so do a lost connection and a disposed observer", async () => {
+  const h = await startHarness(IDLE_FAMILY, { limits: { requestTimeoutMs: 300 } });
+  try {
+    h.server.onRequest = (method) => method === "thread/list" ? "ignore" : undefined;
+    assert.equal((await h.observer.readBackground()).tasks, null, "an unanswered listing is not zero");
+    h.server.onRequest = (method) => method === "thread/backgroundTerminals/list" ? "ignore" : undefined;
+    assert.equal((await h.observer.readBackground()).shells, null, "an unanswered terminal page is not zero");
+    h.server.onRequest = null;
+    const before = await h.observer.readBackground();
+    assert.deepEqual(countsRead(before), { tasks: 0, shells: 0 });
+
+    const hold = holdFirst(h.server, "thread/backgroundTerminals/list");
+    const cut = h.observer.readBackground();
+    await waitUntil(hold.held);
+    h.server.dropClientConnections();
+    const lost = await cut;
+    assert.deepEqual(countsRead(lost), { tasks: null, shells: null });
+    assert.notEqual(lost.revision, before.revision, "work could have started unseen");
+    assert.deepEqual(countsRead(await h.observer.readBackground()), { tasks: null, shells: null }, "nothing is connected");
+
+    h.observer.dispose();
+    assert.deepEqual(countsRead(await h.observer.readBackground()), { tasks: null, shells: null });
+  } finally {
+    await h.close();
+  }
+});
+
+test("#1214 disposal releases a read whose census is still running", async () => {
+  const h = await startHarness(IDLE_FAMILY);
+  try {
+    const hold = holdFirst(h.server, "thread/list");
+    const pending = h.observer.readBackground();
+    await waitUntil(hold.held);
+    h.observer.dispose();
+    assert.deepEqual(countsRead(await pending), { tasks: null, shells: null });
+  } finally {
+    await h.close();
+  }
+});
+
+test("#1214 a zero that raced a child's turn is read again, and the turn moves the revision", async () => {
+  const h = await startHarness(IDLE_FAMILY);
+  try {
+    const before = await h.observer.readBackground();
+    let raced = false;
+    h.server.onRequest = (method) => {
+      if (method === "thread/backgroundTerminals/list" && !raced) {
+        raced = true;
+        // The child was already tallied as idle; it runs a whole turn right here.
+        changeStatus(h, CHILD_DONE, true);
+        changeStatus(h, CHILD_DONE, false);
+      }
+      return undefined;
+    };
+    const from = h.requests("thread/backgroundTerminals/list");
+    const read = await h.observer.readBackground();
+    assert.equal(raced, true);
+    assert.deepEqual(countsRead(read), { tasks: 0, shells: 0 });
+    assert.ok(h.requests("thread/backgroundTerminals/list") > from + 1, "the raced zero did not answer");
+    assert.notEqual(read.revision, before.revision, "idle on both sides, but a turn ran in between");
+  } finally {
+    await h.close();
+  }
+});
+
+test("#1214 a lineage that never holds still answers unknown after a bounded number of reads", async () => {
+  const h = await startHarness(IDLE_FAMILY);
+  try {
+    h.server.onRequest = (method) => {
+      if (method === "thread/backgroundTerminals/list") {
+        changeStatus(h, CHILD_DONE, true);
+        changeStatus(h, CHILD_DONE, false);
+      }
+      return undefined;
+    };
+    const from = h.requests("thread/read");
+    assert.deepEqual(countsRead(await h.observer.readBackground()), { tasks: null, shells: null });
+    assert.ok(h.requests("thread/read") - from >= NATIVE_CODEX_RPC_MAX_BACKGROUND_READ_ATTEMPTS);
+  } finally {
+    await h.close();
+  }
+});
+
+test("#1214 only a start or resume moves the revision, however often it is read", async () => {
+  const h = await startHarness(IDLE_FAMILY);
+  try {
+    const revision = async (): Promise<number> => (await h.observer.readBackground()).revision;
+    let last = await revision();
+    const same = async (what: string): Promise<void> => assert.equal(await revision(), last, what);
+    const moved = async (what: string): Promise<void> => {
+      const next = await revision();
+      assert.notEqual(next, last, what);
+      last = next;
+    };
+    await same("a re-read");
+    await same("another re-read");
+    changeStatus(h, CHILD_DONE, true);
+    changeStatus(h, CHILD_DONE, false);
+    await settle(25);
+    await moved("a child ran a whole turn between two idle reads");
+    await same("a re-read after it");
+    changeStatus(h, CHILD_DONE, true);
+    await settle(25);
+    await moved("the child resumed");
+    await same("it is still the same turn");
+    changeStatus(h, CHILD_DONE, false);
+    await settle(25);
+    await same("a turn end is not a start");
+    h.server.setBackgroundTerminals(ROOT, [{ processId: "proc-1" }]);
+    await moved("a new terminal");
+    h.server.setBackgroundTerminals(ROOT, [{ processId: "proc-2" }]);
+    await moved("a replacement terminal, with the count unchanged");
+    h.server.setBackgroundTerminals(ROOT, []);
+    await same("a terminal end is not a start");
+    // Another root's work is not this row's.
+    h.server.setThread({ id: UNRELATED_ROOT, parentThreadId: null, status: idleStatus, sourceKind: "cli" });
+    h.server.setLoaded(UNRELATED_ROOT, true);
+    changeStatus(h, UNRELATED_ROOT, true);
+    await settle(25);
+    await same("an unrelated root");
+  } finally {
+    await h.close();
+  }
+});

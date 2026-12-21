@@ -1911,3 +1911,57 @@ test("retirement reports no title, and nothing can follow it", async () => {
     }
   }
 });
+
+test("#1214 a review read asks the bound root's own fresh census, and only for that root", async () => {
+  const h = await startHarness({
+    threads: [POPULATION[0]!, { ...POPULATION[1]!, status: idleStatus }],
+  });
+  try {
+    const read = (sessionId = ROOT) => h.consumer.readReviewBackground!({ sessionId });
+    assert.equal(await read(), undefined, "nothing is bound before the capability");
+    bindFreshRoot(h.facts);
+    h.deliverCap();
+    await until(() => h.observations.some((o) => o.activeTasks === 0), "the first census");
+
+    const idle = await read();
+    assert.deepEqual({ tasks: idle?.tasks, shells: idle?.shells }, { tasks: 0, shells: 0 });
+    assert.equal((await read())?.revision, idle?.revision, "a repeated read is not a change");
+    assert.equal(await read("another-root"), undefined, "another conversation is never answered from this one");
+
+    h.server.setStatus(CHILD, activeStatus());
+    const running = await read();
+    assert.equal(running?.tasks, 1, "the child resumed with no edge, and the read found it");
+    assert.notEqual(running?.revision, idle?.revision);
+  } finally {
+    await h.close();
+  }
+});
+
+test("#1214 a binding withdrawn or retired during a review read answers nothing", async () => {
+  for (const how of ["withdraw", "dispose"] as const) {
+    const h = await startHarness();
+    try {
+      bindFreshRoot(h.facts);
+      h.deliverCap();
+      await until(() => h.observations.some((o) => o.activeTasks !== null), "the first census");
+      let held = false;
+      h.server.onRequest = (method) => {
+        if (method !== "thread/list") return undefined;
+        held = true;
+        return "ignore";
+      };
+      const pending = h.consumer.readReviewBackground!({ sessionId: ROOT });
+      await until(() => held, "the read's own census");
+      if (how === "dispose") h.consumer.dispose();
+      else {
+        h.facts.observe(Object.freeze({
+          kind: "generation-closed", connectionId: CONNECTION, sequence: 9, reason: "client-closed",
+        } as NativeCodexTuiRelayMetadataEvent));
+      }
+      assert.equal(await pending, undefined, how);
+      assert.equal(await h.consumer.readReviewBackground!({ sessionId: ROOT }), undefined, `${how}: and stays so`);
+    } finally {
+      await h.close();
+    }
+  }
+});

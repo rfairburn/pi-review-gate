@@ -311,6 +311,22 @@ export class NativeClaudeAgentLifetime {
    * but a boundary that starts the run's agent census over clears it.
    */
   #unattributableIdentityGap = false;
+  #startRevision = 0;
+  #identityGaps = 0;
+
+  /** How many holes the lane that names agents has had. Compared, never published. */
+  get identityGaps(): number {
+    return this.#identityGaps;
+  }
+
+  /**
+   * Advances when an agent starts or resumes, or when the lane that would have
+   * shown a start was lost. A running agent's further tool calls, its turn ends,
+   * and its actual end never move it.
+   */
+  get startRevision(): number {
+    return this.#startRevision;
+  }
 
   /**
    * The counted set this projection may publish as exact, in first-seen order.
@@ -381,7 +397,11 @@ export class NativeClaudeAgentLifetime {
     // The hole is a fact about the projection's coverage whether or not a counted
     // agent's state moved: with nothing counted yet, an agent can still have
     // started inside the hole unseen.
-    if (width === "identity-lane") this.#unattributableIdentityGap = true;
+    if (width === "identity-lane") {
+      this.#unattributableIdentityGap = true;
+      this.#identityGaps += 1;
+      this.#startRevision += 1;
+    }
     let changed = false;
     for (const record of this.#agents.values()) {
       if (!record.counted || !record.trusted) continue;
@@ -559,6 +579,9 @@ export class NativeClaudeAgentLifetime {
     // evidence describes a turn this observer can no longer place. A clean window
     // that already has its floor keeps its evidence, since a boundary is not newer
     // execution work.
+    //
+    // A second boundary in one window means a turn whose start this run never saw.
+    if (record.turnEnded) this.#startRevision += 1;
     if (!record.trusted || record.windowFloor === null) this.#openWindow(record, mark);
     record.turnEnded = true;
     record.boundaryUnreadable = inFlight === null;
@@ -724,6 +747,7 @@ export class NativeClaudeAgentLifetime {
         windowFloor: mark,
         trusted: mark !== null,
       });
+      this.#startRevision += 1;
       return this.#outcome(true, "established");
     }
     if (!existing.counted) {
@@ -732,8 +756,10 @@ export class NativeClaudeAgentLifetime {
       this.#dropEnded(id);
       this.#openWindow(existing, mark);
       existing.counted = true;
+      this.#startRevision += 1;
       return this.#outcome(true, "reopened");
     }
+    if (existing.turnEnded || !existing.trusted) this.#startRevision += 1;
     this.#openWindow(existing, mark);
     return this.#outcome(true, "execution-edge");
   }

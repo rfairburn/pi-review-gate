@@ -231,6 +231,7 @@ import {
 } from "./native-managed-owner-custody";
 import { nativeManagedOwnerRestoreNotice } from "./native-managed-owner-restore";
 import { formatManagedPrompt } from "./native-managed-prompt";
+import { ManagedReviewContinuations } from "./native-review-continuations";
 import { readOrCreateNativeMcpServerName, type NativeMcpServerNameResult } from "./native-mcp-server-name";
 import type { NativeMcpCallToolResult, NativeMcpToolDescriptor } from "./native-mcp-stdio";
 import type { NativeWorkerToolPolicyDependencies } from "./native-worker-tool-policy";
@@ -900,7 +901,10 @@ function trackRunActivity(
     if (handoff !== undefined || retiring || run.signal.aborted || source === undefined) return CONTRIBUTION_UNKNOWN;
     let result: HostActivityCensusRead;
     try {
+      const before = source.reviewActivityRevision?.();
       result = await source.read();
+      if (result.status === "complete" && result.count === 0 && source.reviewActivityRevision
+        && (before === undefined || before !== source.reviewActivityRevision())) return CONTRIBUTION_UNKNOWN;
     } catch {
       return CONTRIBUTION_UNKNOWN;
     }
@@ -1068,7 +1072,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     let tail: Promise<unknown> = Promise.resolve();
     const health = healthFor("claude", rowId, slotId);
     const loss = (): NativeCallbackSenderLoss => senderLoss(inbox, rowId, "no-sender");
-    const deliver = async (event: ManagedNativeEvent): Promise<void> => {
+    const deliver = async (event: ManagedNativeEvent, receipt: ReturnType<ManagedReviewContinuations["expect"]>): Promise<void> => {
       const kind = eventKindOf(event);
       if (!runCurrent(run) || slotOf(rowId) !== slotId) {
         health.noteStale({ reason: "run-not-current" }, kind);
@@ -1099,6 +1103,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         throw new Error(`session-host: the Claude inbox refused the send (${result.reason}); nothing was sent`);
       }
       if (result.disposition === "unknown") {
+        receipt?.uncertain();
         health.noteUncertain({ reason: `inbox-unknown-${result.reason}` }, kind);
         throw new Error(`session-host: the Claude inbox send outcome is unknown (${result.reason}); it is not resent`);
       }
@@ -1111,7 +1116,11 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     };
     return Object.freeze({
       sink: (event: ManagedNativeEvent): Promise<void> => {
-        const attempt = tail.then(() => deliver(event));
+        const receipt = ManagedReviewContinuations.forRun(run)?.expect(event);
+        const attempt = tail.then(() => deliver(event, receipt)).catch(error => {
+          receipt?.failed();
+          throw error;
+        });
         tail = attempt.catch(() => undefined);
         return attempt;
       },
@@ -1140,7 +1149,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     let pinned: NativeCodexCallbackSender | undefined;
     const health = healthFor("codex", rowId, slotId);
     const loss = (): NativeCallbackSenderLoss => senderLoss(callback, rowId, "no-sender");
-    const deliver = async (event: ManagedNativeEvent): Promise<void> => {
+    const deliver = async (event: ManagedNativeEvent, receipt: ReturnType<ManagedReviewContinuations["expect"]>): Promise<void> => {
       if (event.customType !== "pi-review-subtask-event" && event.customType !== "pi-review-subtask-watch") {
         throw new Error("session-host: a Codex run receives canonical managed events only; nothing was sent");
       }
@@ -1179,19 +1188,27 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         throw new Error(`session-host: the Codex callback was not delivered (${reason}); nothing is pending`);
       }
       if (result.delivery === "unknown") {
+        receipt?.uncertain();
         health.noteUncertain({ reason: "delivery-unknown" }, kind);
         throw new Error("session-host: the Codex callback outcome is unknown; it is not resent");
       }
       // `sent-unconfirmed` (an accepted steer) or `turn-started` (our queued row
       // started a turn): never a read receipt, placement, or acknowledgment. A
       // reply for a withdrawn sender cannot restore this hold's channel.
+      if (result.route === "composed" && result.outcome.route === "idle-queue" && result.outcome.idle.kind === "started") {
+        receipt?.placed(result.outcome.idle.turnId);
+      }
       if (runCurrent(run) && slotOf(rowId) === slotId && currentCodexSender(callback, rowId, conversationId) === sender) {
         health.noteSent();
       }
     };
     return Object.freeze({
       sink: (event: ManagedNativeEvent): Promise<void> => {
-        const attempt = tail.then(() => deliver(event));
+        const receipt = ManagedReviewContinuations.forRun(run)?.expect(event);
+        const attempt = tail.then(() => deliver(event, receipt)).catch(error => {
+          receipt?.failed();
+          throw error;
+        });
         tail = attempt.catch(() => undefined);
         return attempt;
       },
@@ -1358,7 +1375,11 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     async callTool(context: NativeMcpLaneContext, call: NativeMcpLaneToolCall): Promise<NativeMcpCallToolResult | undefined> {
       const binding = holdFor(context);
       if (binding === undefined || !await ready(binding.hold, context)) return undefined;
-      return binding.hold.delegate.callTool(ownerContext(context, binding), call);
+      const inspected = context.run && call.name === "SubtasksInspect" && call.arguments.evidence === undefined
+        ? ManagedReviewContinuations.forRun(context.run)?.inspecting(call.arguments.taskId) : undefined;
+      const result = await binding.hold.delegate.callTool(ownerContext(context, binding), call);
+      if (inspected && result && !result.isError && contextCurrent(context)) inspected();
+      return result;
     },
     // #682: only the run's EXISTING hold answers (nothing is acquired here), and
     // only while the context is current and its runtime row still resolves to

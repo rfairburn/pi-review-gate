@@ -391,6 +391,7 @@ import {
   type NativeClaudeBackgroundCoverage,
   type NativeClaudeBackgroundKind,
 } from "./native-claude-background";
+import type { NativeReviewBackgroundReading, NativeReviewBackgroundRequest } from "./instances";
 import {
   classifyNativeClaudeStopSummary,
   isNativeClaudeFreshStartSource,
@@ -1266,6 +1267,15 @@ export class NativeClaudeAcquisitionController {
   // one identity never repairs an unread window or another member's gap.
   readonly #pendingLaunches = new Set<string>();
   readonly #ambiguousEvents = new Set<string>();
+  /**
+   * The identity lane's hole count when this run last applied a complete root
+   * snapshot. A later hole could hide an agent started since that snapshot.
+   */
+  #identityGapsAtSnapshot = 0;
+  /** Counts conversation boundaries, which drop what this run was tracking. */
+  #scopeRevision = 0;
+  /** The latest transcript read that actually started. */
+  #tailRead: Promise<void> = Promise.resolve();
 
   #watcher: ActiveWatch | null = null;
   /**
@@ -2782,6 +2792,7 @@ export class NativeClaudeAcquisitionController {
       && (this.#ledger.snapshot().members.length > 0 || this.#agents.liveIds().length > 0
         || this.#pendingLaunches.size > 0);
     if (this.#continuousMembership) return;
+    this.#scopeRevision += 1;
     this.#snapshotCounts = null;
     const coverage = this.#ledger.coverage();
     // The LIVE-AGENT overlay is part of this run's census exactly as a ledger
@@ -2997,6 +3008,7 @@ export class NativeClaudeAcquisitionController {
     if (members !== null) {
       this.#ensureLedgerScope();
       this.#ledger.replaceFullRootMembers(this.#ledgerScope, members);
+      this.#identityGapsAtSnapshot = this.#agents.identityGaps;
       this.#pendingLaunches.clear();
       this.#ambiguousEvents.clear();
       this.#snapshotCounts = null;
@@ -3558,6 +3570,85 @@ export class NativeClaudeAcquisitionController {
       taskIds.add(id);
     }
     return { tasks: taskIds.size, shells };
+  }
+
+  /**
+   * This run's background work for one review request.
+   *
+   * The request's own list is the provider's in-flight census when it was sent. It
+   * never lists an agent that is parked, waiting to be woken, or finished but not
+   * yet collected; it is already old when work started after it was sent; and it
+   * does not change while a caller keeps re-reading it. So it never outranks what
+   * this run positively holds: the answer is the distinct union of the list, minus
+   * what this run saw end, with every member, pending launch, and live agent this
+   * run holds now. An id in more than one of them counts once.
+   *
+   * An empty union is idle only while nothing could have been missed: a known agent
+   * this run lost track of, or a hole that opened after the last complete snapshot,
+   * makes its side unknown. `undefined` is returned only before this run has bound
+   * any conversation, so there is no evidence to weigh against the list. A retired
+   * run, or one now on another conversation, is unknown.
+   */
+  async readReviewBackground(
+    request: NativeReviewBackgroundRequest,
+  ): Promise<NativeReviewBackgroundReading | undefined> {
+    const listed = request.backgroundTasks;
+    const foreign: NativeReviewBackgroundReading = {
+      tasks: null, shells: null, detail: "this session's conversation is no longer the one being reviewed",
+    };
+    const current = (): boolean => !this.#disposed && request.sessionId === this.#sessionId;
+    if (!this.#disposed && this.#sessionId === null) return undefined;
+    if (listed === undefined || !current()) return foreign;
+    // An end is only ever read from the transcript, so read what is already there.
+    // The second pass covers a read that was already running when this one asked.
+    if (this.#shouldRead()) {
+      void this.#readTail();
+      for (let pass = 0; pass < 2; pass += 1) {
+        const read = this.#tailRead;
+        await read.catch(() => undefined);
+        if (this.#tailRead === read) break;
+      }
+      if (!current()) return foreign;
+    }
+
+    const tasks = new Set<string>();
+    const shells = new Set<string>();
+    const add = (id: string, kind: NativeClaudeBackgroundKind): void => {
+      if (!tasks.has(id) && !shells.has(id)) (kind === "shell" ? shells : tasks).add(id);
+    };
+    for (const member of this.#ledger.snapshot().members) add(member.id, member.kind);
+    for (const member of listed) if (!this.#hasEnded(member.id)) add(member.id, member.kind);
+    for (const id of this.#pendingLaunches) add(id, "task");
+    const inFlight = tasks.size + shells.size;
+    const trusted = new Set(this.#agents.liveIds());
+    let unresolved = false;
+    for (const agent of this.#agents.snapshot().agents) {
+      if (tasks.has(agent.id) || shells.has(agent.id)) continue;
+      if (trusted.has(agent.id)) tasks.add(agent.id);
+      else unresolved = true;
+    }
+    const running = tasks.size + shells.size;
+    const lost = this.#ledger.lostCoverage();
+    const tasksUnproved = running === 0 && (unresolved || lost.tasks || this.#ambiguousEvents.size > 0
+      || this.#agents.identityGaps !== this.#identityGapsAtSnapshot);
+    const shellsUnproved = running === 0 && lost.shells;
+    const waiting = running - inFlight;
+    return {
+      tasks: tasksUnproved ? null : tasks.size,
+      shells: shellsUnproved ? null : shells.size,
+      revision: `${this.#ledgerScope}:${this.#scopeRevision + this.#ledger.startRevision + this.#agents.startRevision}`,
+      ...(tasksUnproved || shellsUnproved
+        ? { detail: "background work this session started may still be active, but its state could not be confirmed" }
+        : waiting > 0
+          ? { detail: `${waiting} agent(s) are waiting to continue or have not been collected yet` }
+          : {}),
+    };
+  }
+
+  /** True when this run positively saw this id end and does not hold it active again. */
+  #hasEnded(id: string): boolean {
+    if (this.#agents.knowsAgent(id)) return !this.#agents.snapshot().agents.some((agent) => agent.id === id);
+    return this.#ledger.hasFinished(this.#ledgerScope, id);
   }
 
   // --- reading: terminal witness and published-state monitoring -------------
@@ -4315,7 +4406,14 @@ export class NativeClaudeAcquisitionController {
    * The result is applied only while the arm and generation it started under are
    * still current, and a read queued behind this one is always drained.
    */
-  async #readTail(): Promise<void> {
+  #readTail(): Promise<void> {
+    const joined = this.#reading;
+    const read = this.#readTailOnce();
+    if (!joined && this.#reading) this.#tailRead = read;
+    return read;
+  }
+
+  async #readTailOnce(): Promise<void> {
     if (this.#disposed || !this.#shouldRead()) return;
     const path = this.#transcriptPath;
     if (path === null) return;

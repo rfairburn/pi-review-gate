@@ -39,7 +39,11 @@
  */
 
 import { effectiveReviewSettings, type ReviewGateConfig } from "../config";
-import type { NativeReviewCoordinatorHandle, NativeReviewLaneOwner } from "./instances";
+import type {
+  NativeReviewBackgroundReading,
+  NativeReviewCoordinatorHandle,
+  NativeReviewLaneOwner,
+} from "./instances";
 import {
   createNativeReviewCoordinator,
   type NativeReviewBackgroundState,
@@ -47,6 +51,7 @@ import {
   type NativeReviewCoordinatorDependencies,
 } from "./native-review-coordinator";
 import type { NativeReviewRequest } from "./native-review-hook-protocol";
+import { withPendingResults } from "../review-readiness";
 import {
   readPersistedReviewGateSnapshot,
   type PersistedReviewGateSnapshot,
@@ -63,61 +68,88 @@ import {
 export const NATIVE_REVIEW_CODEX_BACKGROUND_DETAIL
   = "this row's background task and shell census is not available";
 
+/** Claude's own list was usable, but this run's observer could not confirm it. */
+export const NATIVE_REVIEW_CLAUDE_BACKGROUND_DETAIL
+  = "this row's background agents could not be confirmed";
+
 /** Absent `backgroundTasks` is never read as "nothing is running". */
 export const NATIVE_REVIEW_NO_BACKGROUND_DETAIL
   = "the provider reported no background task set for this turn";
 
-/** One owned Codex row's background census: `null` on a side means not observed. */
-export interface NativeReviewBackgroundCensus {
-  readonly tasks: number | null;
-  readonly shells: number | null;
-}
+/** One row's provider background work: `null` on a side means not proved. */
+export type NativeReviewBackgroundCensus = NativeReviewBackgroundReading;
 
 /**
- * The row's PROVIDER background state, from the ONE fact each provider actually
- * reports. This is one side of what a lane answers: the lane combines it with the
- * session's managed-task census in
+ * The state this lane answers with, plus the version of the facts behind it.
+ *
+ * `revision` changes when background work starts or resumes, so two reads with the
+ * same revision had no start in between, even if both were idle. It is only ever
+ * compared for equality, and is absent when no source could state one.
+ */
+export type NativeReviewLaneBackgroundState = NativeReviewBackgroundState & {
+  readonly revision?: string | number;
+  readonly detail?: string;
+};
+
+/**
+ * The row's PROVIDER background state. This is one side of what a lane answers:
+ * the lane combines it with the session's managed-task census in
  * {@linkcode nativeReviewLaneCombinedBackgroundState}.
  *
- * Claude: the `backgroundTasks` membership projection on its own hook request
- * (the same projection the observe-only lane derives from the same array).
+ * Claude: the `backgroundTasks` membership projection on its own hook request,
+ * reconciled by the run's observer with the agents it knows are still alive.
  * - absent -> `unknown`: the provider omitted the array, or an active entry
  *   carried no usable id. Never a shortened view, and never "idle".
- * - `[]` -> `idle`: a positively observed empty in-flight set.
- * - non-empty -> `running` with the count, which the coordinator turns into a
- *   deferral that says how many tasks are still in flight.
+ * - the observer has facts for this conversation -> those counts decide. They
+ *   already include the array, each id once. The array alone is not enough: it
+ *   never lists an agent that is parked or waiting to continue.
+ * - the observer has none (`undefined`) -> the array alone: `[]` is `idle`, and
+ *   anything else is `running` with its length.
  *
- * Codex: the row's own owned-route census (background tasks and background
- * shells the read-only backend connection observed for the current run). Both
- * sides observed -> `running` with their sum when non-zero, else `idle`; any
- * side unobserved, a census reader that is absent, throws, or answers a value
+ * Codex: the row's own owned-route census, read for this request.
+ *
+ * For both, a side the census could not prove, a reader that throws, or a value
  * that is not a non-negative integer -> `unknown`. Never a guessed idle.
  */
 export function nativeReviewLaneBackgroundState(
   backend: NativeReviewCoordinatorBackend,
   request: NativeReviewRequest,
-  census?: () => NativeReviewBackgroundCensus,
-): NativeReviewBackgroundState {
-  if (backend !== "claude") {
-    let observed: NativeReviewBackgroundCensus | undefined;
-    try {
-      observed = census?.();
-    } catch {
-      observed = undefined;
-    }
-    const count = (value: unknown): number | undefined =>
-      typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-    const tasks = count(observed?.tasks);
-    const shells = count(observed?.shells);
-    if (tasks === undefined || shells === undefined) {
-      return { state: "unknown", detail: NATIVE_REVIEW_CODEX_BACKGROUND_DETAIL };
-    }
-    return tasks + shells > 0 ? { state: "running", count: tasks + shells } : { state: "idle" };
+  census?: () => NativeReviewBackgroundCensus | undefined,
+): NativeReviewLaneBackgroundState {
+  const listed = request.backgroundTasks;
+  if (backend === "claude" && listed === undefined) {
+    return { state: "unknown", detail: NATIVE_REVIEW_NO_BACKGROUND_DETAIL };
   }
-  const tasks = request.backgroundTasks;
-  if (tasks === undefined) return { state: "unknown", detail: NATIVE_REVIEW_NO_BACKGROUND_DETAIL };
-  if (tasks.length === 0) return { state: "idle" };
-  return { state: "running", count: tasks.length };
+  let observed: NativeReviewBackgroundCensus | undefined;
+  try {
+    observed = census?.();
+  } catch {
+    observed = { tasks: null, shells: null };
+  }
+  if (backend === "claude" && observed === undefined) {
+    const count = listed?.length ?? 0;
+    return count === 0 ? { state: "idle" } : { state: "running", count };
+  }
+  const count = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  const tasks = count(observed?.tasks);
+  const shells = count(observed?.shells);
+  const version = observed?.revision === undefined ? {} : { revision: observed.revision };
+  if (tasks === undefined || shells === undefined || !Number.isSafeInteger(tasks + shells)) {
+    return {
+      state: "unknown",
+      detail: observed?.detail
+        ?? (backend === "claude" ? NATIVE_REVIEW_CLAUDE_BACKGROUND_DETAIL : NATIVE_REVIEW_CODEX_BACKGROUND_DETAIL),
+      ...version,
+    };
+  }
+  if (tasks + shells === 0) return { state: "idle", ...version };
+  return {
+    state: "running",
+    count: tasks + shells,
+    ...(observed?.detail === undefined ? {} : { detail: observed.detail }),
+    ...version,
+  };
 }
 
 /**
@@ -150,28 +182,56 @@ export type NativeReviewManagedTaskCensus = (sessionId: string) => Promise<numbe
  *
  * The managed census is always asked with `request.sessionId` and nothing
  * else, so one session's managed work never answers for another's.
+ *
+ * Both sides are read for this call; nothing is kept between calls. When either
+ * side states a version, the answer carries both as one `revision`. The managed
+ * version is read before the managed count, so a task that starts in between
+ * changes the next read's revision even if it has already finished by then.
  */
 export async function nativeReviewLaneCombinedBackgroundState(
   backend: NativeReviewCoordinatorBackend,
   request: NativeReviewRequest,
-  census?: () => NativeReviewBackgroundCensus,
+  census?: (request: NativeReviewRequest) => NativeReviewBackgroundCensus | undefined
+    | Promise<NativeReviewBackgroundCensus | undefined>,
   managedTaskCensus?: NativeReviewManagedTaskCensus,
-): Promise<NativeReviewBackgroundState> {
-  const provider = nativeReviewLaneBackgroundState(backend, request, census);
+  managedTaskRevision?: (sessionId: string) => string | undefined,
+): Promise<NativeReviewLaneBackgroundState> {
+  let observed: NativeReviewBackgroundCensus | undefined;
+  try {
+    observed = await census?.(request);
+  } catch {
+    observed = { tasks: null, shells: null };
+  }
+  const provider = nativeReviewLaneBackgroundState(backend, request, () => observed);
+  let managedRevision: string | undefined;
+  try {
+    managedRevision = managedTaskRevision?.(request.sessionId);
+  } catch {
+    managedRevision = undefined;
+  }
+  const version = provider.revision === undefined && managedRevision === undefined
+    ? {}
+    : { revision: JSON.stringify([provider.revision ?? null, managedRevision ?? null]) };
   let managed: unknown;
   try {
     managed = typeof managedTaskCensus === "function" ? await managedTaskCensus(request.sessionId) : undefined;
   } catch {
     managed = undefined;
   }
-  if (provider.state === "unknown") return provider;
+  if (provider.state === "unknown") return { ...provider, ...version };
   if (typeof managed !== "number" || !Number.isSafeInteger(managed) || managed < 0) {
-    return { state: "unknown", detail: NATIVE_REVIEW_MANAGED_TASK_DETAIL };
+    return { state: "unknown", detail: NATIVE_REVIEW_MANAGED_TASK_DETAIL, ...version };
   }
   const providerCount = provider.state === "running" ? provider.count : 0;
   const total = providerCount + managed;
-  if (!Number.isSafeInteger(total)) return { state: "unknown", detail: NATIVE_REVIEW_MANAGED_TASK_DETAIL };
-  return total > 0 ? { state: "running", count: total } : { state: "idle" };
+  if (!Number.isSafeInteger(total)) return { state: "unknown", detail: NATIVE_REVIEW_MANAGED_TASK_DETAIL, ...version };
+  if (total === 0) return { state: "idle", ...version };
+  return {
+    state: "running",
+    count: total,
+    ...(provider.detail === undefined ? {} : { detail: provider.detail }),
+    ...version,
+  };
 }
 
 export interface NativeReviewLaneOwnerDependencies {
@@ -275,9 +335,12 @@ export function createNativeReviewLaneOwner(
           readConfig,
           // The provider's own state and this exact session's managed tasks,
           // re-read at every request; either side unknown blocks the review.
-          backgroundState: (request) =>
-            nativeReviewLaneCombinedBackgroundState(
-              backend, request, input.backgroundCensus, input.managedTaskCensus),
+          backgroundState: async (request) => {
+            const work = await nativeReviewLaneCombinedBackgroundState(
+              backend, request, input.backgroundCensus, input.managedTaskCensus, input.managedTaskRevision);
+            const tasks = input.pendingTaskResults?.(request.sessionId) ?? [];
+            return withPendingResults(work, tasks);
+          },
           admittedPiCommand,
           ...(scopedModels === undefined ? {} : { scopedModels }),
         });

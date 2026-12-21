@@ -1,5 +1,6 @@
 import { automaticReviewEnabled, resolveReviewers, reviewerDisplayLabel, type ReviewGateConfig } from "./config";
 import { join } from "node:path";
+import { nameBlockers } from "./review-readiness";
 import { removeTransientWindowBundle } from "./bundle";
 import { randomUUID } from "node:crypto";
 import { captureReviewCheckpoint, loadReviewCheckpoint, releaseReviewCheckpoint } from "./review-checkpoint";
@@ -52,6 +53,29 @@ export interface RegisterCommandsInput {
    * Absent, the host tracks no background writers.
    */
   backgroundWriterReadiness?: () => { running: readonly string[]; unverifiable: readonly string[] };
+  /**
+   * #1214: named active work, split by whether it can change the workspace, and
+   * a revision that advances when work starts. A manual review never waits for
+   * it: it warns, and keeps its window open while a writer could still add
+   * changes to it.
+   */
+  workspaceActivity?: () => ActiveWork & { revision: string };
+}
+
+interface ActiveWork { writers: readonly string[]; readOnly: readonly string[] }
+
+function manualReviewActivityNotice({ writers, readOnly }: ActiveWork): string | undefined {
+  if (writers.length === 0 && readOnly.length === 0) return undefined;
+  const research = readOnly.length > 0
+    ? `Read-only research is still running (${nameBlockers(readOnly)}); it does not change the workspace, but its findings are not part of this review.`
+    : undefined;
+  return [
+    "WARNING: review gate: /review-now is reviewing the workspace as it is now while background or agent work is active.",
+    ...(writers.length > 0
+      ? [`This work can still change the workspace: ${nameBlockers(writers)}. The result covers only the captured state; use /review-now again after the work finishes to review later changes.`]
+      : []),
+    ...(research ? [research] : []),
+  ].join(" ");
 }
 
 export function registerCommands(input: RegisterCommandsInput): void {
@@ -211,7 +235,10 @@ export function registerCommands(input: RegisterCommandsInput): void {
       // settlement itself completed, this is what the verdict is bound to.
       const boundExchange = window.activeExchange;
       const boundExchangeCount = window.exchanges.length;
+      const activityAtStart = input.workspaceActivity?.();
       try {
+        const activityNotice = activityAtStart && manualReviewActivityNotice(activityAtStart);
+        if (activityNotice) await sendCommandNotice(ctx, activityNotice);
         output = await runReview({
           evidencePolicy: primaryEvidencePolicy(input.config, input.state),
           // #758: this is a supported Pi Primary flow, so a proven loss of the
@@ -336,6 +363,21 @@ export function registerCommands(input: RegisterCommandsInput): void {
         if (keepsForwardOnlyRawBasis(window, input.cwd())) {
           await sendCommandNotice(ctx, "review gate: /review-now found no changes; the review window and its file-snapshot replacement basis are kept because the lost Git interval has no snapshot coverage yet");
         } else {
+          // #1214: work that was active at the capture, or started since, can
+          // still write into this window. Closing it would retire the only
+          // before-state those later changes can be compared with.
+          const workspaceMayChange = (): boolean => {
+            const activity = input.workspaceActivity?.();
+            return activity !== undefined && activityAtStart !== undefined
+              && (activityAtStart.writers.length > 0 || activity.writers.length > 0
+                || activity.revision !== activityAtStart.revision);
+          };
+          if (workspaceMayChange()) {
+            await sendCommandNotice(ctx, "review gate: no changes detected yet; the review window stays open because active work can still change the workspace");
+            if (!ownsWindow()) { await reportDetachedWindow(); return; }
+            await input.releaseQueuedUserInputs?.();
+            return;
+          }
           await sendCommandNotice(ctx, "review gate: no changes detected");
           // The notice is an await boundary, and closing is a state mutation: a
           // window the session no longer reviews is never closed here.
@@ -344,7 +386,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
           // settle: newer work armed or completed an exchange in the meantime, so
           // closing would retire an interval this run never reviewed.
           if (!ownsSettledExchange()) { await reportStaleExchange(); return; }
-          closeReviewWindow(input.state, true);
+          if (!workspaceMayChange()) closeReviewWindow(input.state, true);
         }
         await input.releaseQueuedUserInputs?.();
         return;

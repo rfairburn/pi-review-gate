@@ -8,6 +8,10 @@
  * Issue #222 launch-notice gate (awaited before any send) → explicit native
  * event sink, pi message, or notify fallback.
  *
+ * It also keeps the process-local receipts of actionable outcomes sent to Pi
+ * (#1214), which the review gate reads to hold automatic review until the
+ * session has processed them.
+ *
  * It owns no durable or admission state: the controller keeps command
  * admission (the identity/active-membership checks in watch()), every
  * authoritative group/task record, and pass live read projections in instead
@@ -98,6 +102,21 @@ export interface WakeDeliveryEnv {
 }
 
 /**
+ * #1214: one actionable outcome handed to Pi and not yet proved processed.
+ * Pi's `sendMessage` returns void and the payload carries no receipt id, so the
+ * message's own identity fields and exact content are what an injected custom
+ * message is matched on.
+ */
+interface ReviewWakeReceipt {
+  readonly executionId: string | undefined;
+  readonly revision: number | undefined;
+  readonly taskId: string;
+  readonly state: BackgroundTaskState;
+  readonly content: string;
+  injected: boolean;
+}
+
+/**
  * Wake, watch, and launch-notice delivery. The controller delegates its
  * public watch()/wake() names here after its own admission/fence checks;
  * every timer and pending inspection lives in this module.
@@ -115,8 +134,70 @@ export class WakeDelivery {
   readonly watches = new Map<string, { timer: ReturnType<typeof setTimeout>; subscription: BackgroundWatchSubscription }>();
   pendingWatchInspections: BackgroundInspection[] = [];
   watchDeliveryTimer?: ReturnType<typeof setTimeout>;
+  /** #1214: outstanding Pi completion/failure sends, in send order. */
+  private reviewWakes: ReviewWakeReceipt[] = [];
 
   constructor(private readonly env: WakeDeliveryEnv) {}
+
+  /**
+   * #1214: task ids whose completion or failure was sent to Pi but not yet
+   * proved processed, deduplicated in send order. A wake still waiting ahead
+   * of its send (fault seam, launch notice) has no receipt yet, and outcomes
+   * confirmed by a tool result or delivered through the native sink or the
+   * notify fallback never get one.
+   */
+  pendingReviewWakes(): readonly string[] {
+    return [...new Set(this.reviewWakes.map((receipt) => receipt.taskId))];
+  }
+
+  /**
+   * #1214: record that Pi injected a tracked outcome into the transcript
+   * (`message_start`). This proves injection, not processing. One injected
+   * message advances exactly one receipt.
+   */
+  observeReviewWake(message: unknown): void {
+    if (!isRecord(message) || message.role !== "custom" || message.customType !== "pi-review-subtask-event") return;
+    const details = message.details;
+    if (!isRecord(details)) return;
+    const receipt = this.reviewWakes.find((candidate) => !candidate.injected
+      && candidate.taskId === details.taskId
+      && candidate.executionId === details.executionId
+      && candidate.state === details.state
+      && candidate.content === message.content);
+    if (receipt) receipt.injected = true;
+  }
+
+  /**
+   * #1214: a normally finished assistant response (`message_end`) processed
+   * every outcome injected before it. An aborted or failed response proves
+   * nothing, and a response never clears an outcome that is still queued.
+   */
+  observeReviewResponse(message: unknown): void {
+    if (!isRecord(message)) return;
+    // Escape/dequeue can discard a steer without ever injecting it. A completed
+    // inspection in the transcript is another way to supply the same result.
+    // A prior read, failed tool, or unrelated prompt does not settle the debt.
+    if (message.role === "toolResult" && message.toolName === "SubtasksInspect" && message.isError === false) {
+      const details = message.details;
+      if (!isRecord(details) || details.action !== "inspect" || !Array.isArray(details.tasks)
+        || typeof details.revision !== "number" || !Number.isSafeInteger(details.revision)) return;
+      for (const receipt of this.reviewWakes) {
+        if (receipt.executionId !== undefined && receipt.executionId === details.executionId
+          && receipt.revision !== undefined && details.revision >= receipt.revision
+          && details.tasks.some(task => isRecord(task) && task.taskId === receipt.taskId)) receipt.injected = true;
+      }
+      return;
+    }
+    if (message.role !== "assistant") return;
+    const stopReason = message.stopReason;
+    if (stopReason !== "stop" && stopReason !== "toolUse" && stopReason !== "length") return;
+    this.reviewWakes = this.reviewWakes.filter((receipt) => !receipt.injected);
+  }
+
+  /** #1214: drop every receipt when the owning Pi session changes. */
+  clearReviewWakes(): void {
+    this.reviewWakes = [];
+  }
 
   setLaunchNoticeGate(executionId: string, gate: Promise<void>): void {
     const prior = this.launchNoticeGates.get(executionId);
@@ -339,6 +420,12 @@ export class WakeDelivery {
       await env.notify?.(deliveredContent);
       return;
     }
+    // #1214: record the receipt before sending, because a host may inject the
+    // message, and even finish the response, inside the synchronous call.
+    const receipt: ReviewWakeReceipt | undefined = isActionableWakeKind(kind)
+      ? { executionId: eventOwner?.executionId, revision: eventOwner?.revision, taskId: eventTask.taskId, state: eventTask.state, content: deliveredContent, injected: false }
+      : undefined;
+    if (receipt) this.reviewWakes.push(receipt);
     try {
       pi.sendMessage({
         customType: "pi-review-subtask-event",
@@ -347,6 +434,11 @@ export class WakeDelivery {
         details: { executionId: eventOwner?.executionId, taskId: eventTask.taskId, state: eventTask.state, diagnostic },
       }, delivery);
     } catch (error) {
+      // A send refused before injection queued nothing. One that injected and
+      // then threw did reach the transcript, so its receipt still stands.
+      if (receipt && !receipt.injected) {
+        this.reviewWakes = this.reviewWakes.filter((candidate) => candidate !== receipt);
+      }
       await env.notify?.(`review gate: task notification could not be delivered: ${messageOf(error)}`);
     }
   }

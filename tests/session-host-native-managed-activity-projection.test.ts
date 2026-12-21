@@ -1113,3 +1113,49 @@ test("#824 real owner: a review lane counts real Start and Add work fresh, then 
   }
   await untilAsync(() => census(CONVERSATION_A), (value) => value === 0, "settled work holds no managed work");
 });
+
+test("#1214 a review lane's managed version moves when managed work starts or stops being known, never on a re-read", async (t) => {
+  let manager: InstanceManager | undefined;
+  let drain: (() => Promise<unknown>) | undefined;
+  const fakes = fakeOwners();
+  const root = ownedRoot(t, async () => {
+    await manager?.dispose();
+    fakes.releaseAll();
+    await drain?.();
+  });
+  const h = harness(root, { testHooks: { createOwner: fakes.createOwner } }, (value) => { manager = value; }, (value) => { drain = value; }, { review: true });
+  const id = await h.create();
+  const input = h.reviewCreates.find((created) => created.rowId === id);
+  const revision = (conversation = CONVERSATION_A): string => input!.managedTaskRevision!(conversation);
+  assert.equal(revision(), "0", "nothing has started");
+  const observer = h.observers.get(id);
+  assert.equal(observer?.emit({ busy: false, pendingInput: false, activeTasks: 0, activeShells: 0, support: ALL_SUPPORTED }).accepted, true);
+  assert.equal(observer?.emitConversationIdentity?.(CONVERSATION_A), true);
+  assert.equal(revision(), "0", "binding a lane is not a start");
+
+  const listed = h.call(id);
+  await until(() => fakes.owners.length, (n) => n === 1, "the hold");
+  const census = fakes.owners[0]!.census;
+  fakes.owners[0]!.releasePrepare();
+  await listed;
+  const publish = async (count: number | null): Promise<string> => {
+    census.set(count);
+    await until(() => h.row(id).activeTasks, (value) => value === count, `the row publishes ${count}`);
+    return revision();
+  };
+  const idle = await publish(0);
+  assert.equal(await publish(0), idle);
+  assert.equal(await h.reviewCensus(id)(CONVERSATION_A), 0);
+  assert.equal(revision(), idle, "a census read is not a start");
+  const started = await publish(1);
+  assert.notEqual(started, idle);
+  census.settle();
+  await until(() => census.reads, (n) => n > 0, "the settling read");
+  assert.equal(revision(), started, "a save in flight is not a start");
+  assert.equal(await publish(1), started, "the same work, published again");
+  assert.equal(await publish(0), started, "an end is not a start");
+  assert.notEqual(await publish(2), started);
+  const known = revision();
+  assert.notEqual(await publish(null), known, "a start could now be missed");
+  assert.equal(revision(CONVERSATION_B), "0", "another conversation's version never moves with this one");
+});

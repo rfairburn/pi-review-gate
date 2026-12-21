@@ -328,6 +328,13 @@ async function scenarioRealWork() {
       // settles only after the adapter observed reviewer process exit.
       await lab.host.trigger("input", { cwd: lab.workspace, text: "review the synthetic change", source: "user" }, lab.ctx);
       await lab.host.trigger("before_agent_start", { cwd: lab.workspace }, lab.ctx);
+      // A zero shell count is not a receipt. Model Pi draining both actual
+      // exit messages into the turn before the assistant responds.
+      const exits = lab.host.sent.filter(({ message }) => message?.customType === "pi-review-bg-shell" && message.details?.kind === "exit");
+      assert.equal(exits.length, 2);
+      for (const { message } of exits) {
+        await lab.host.trigger("message_start", { type: "message_start", message: { ...message, role: "custom" } }, lab.ctx);
+      }
       // Automatic review requires agent tool activity: deliver the agent's
       // write tool hooks around the actual write.
       const write = { toolCallId: "synthetic-412-write", toolName: "write", input: { path: "reviewed.txt", content: "synthetic reviewed change\n" } };
@@ -335,6 +342,7 @@ async function scenarioRealWork() {
       writeFileSync(join(lab.workspace, "reviewed.txt"), "synthetic reviewed change\n", "utf8");
       await lab.host.trigger("tool_result", { ...write, result: { content: [{ type: "text", text: "Wrote reviewed.txt" }] }, isError: false }, lab.ctx);
       await lab.host.trigger("agent_start", { type: "agent_start" }, lab.ctx);
+      await lab.host.trigger("message_end", { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [] } }, lab.ctx);
       lab.isIdle = () => true;
       await lab.host.trigger("agent_end", { type: "agent_end", cwd: lab.workspace }, lab.ctx);
       await lab.host.trigger("agent_settled", { type: "agent_settled", cwd: lab.workspace }, lab.ctx);

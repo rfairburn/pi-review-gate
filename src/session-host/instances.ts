@@ -131,6 +131,7 @@ import type {
 } from "./native-review-hook-protocol";
 import { parseNativeReviewBootstrap, restrictClaudeReviewManagedEvidence } from "./native-review-hook-protocol";
 import type { NativeReviewCaptureScope } from "./native-review-coordinator";
+import { ManagedReviewContinuations } from "./native-review-continuations";
 import type {
 	NativeReviewHookArtifactLease,
 	NativeReviewHookLaunchOutcome,
@@ -1564,12 +1565,16 @@ export interface NativeReviewLaneOwner {
 		readonly workspace: string;
 		readonly checkpointAgentDir: string;
 		/**
-		 * This exact run's CURRENT owned background census, read at call time: the
-		 * same ownership pair (owned tasks, owned shells) the row's stop/idle gate
-		 * reads, each `null` when unknown. Once this run is no longer the row's current
-		 * run, both are `null`. It never refreshes anything and never throws.
+		 * This exact run's provider background work for one review request, asked of
+		 * the run's own observer at call time
+		 * ({@linkcode NativeStatusObserver.readReviewBackground}); never the row's
+		 * published counts. `undefined` means the observer has no facts for that
+		 * conversation yet. Once this run is no longer the row's current run, including
+		 * when that happens during the read, both sides are `null`. It never rejects.
 		 */
-		readonly backgroundCensus?: () => { readonly tasks: number | null; readonly shells: number | null };
+		readonly backgroundCensus?: (
+			request: NativeReviewBackgroundRequest,
+		) => NativeReviewBackgroundReading | undefined | Promise<NativeReviewBackgroundReading | undefined>;
 		/**
 		 * #824: a FRESH read of the managed task census (Subtasks Start/Add work) of
 		 * exactly this run's native MCP lane scope bound to `sessionId`, taken at call
@@ -1589,7 +1594,37 @@ export interface NativeReviewLaneOwner {
 		 * It never rejects and never refreshes or changes anything.
 		 */
 		readonly managedTaskCensus?: (sessionId: string) => Promise<number | null>;
+		/**
+		 * The version of this run's managed work for `sessionId`, from the activity its
+		 * lane owner publishes: it changes when the managed count rises or stops being
+		 * known, and never because the census was read again. One task replacing another
+		 * without the published count moving is not visible here. Read it BEFORE the
+		 * census, so a start in between shows up at the next read.
+		 */
+		readonly managedTaskRevision?: (sessionId: string) => string;
+		readonly pendingTaskResults?: (sessionId: string) => readonly string[];
 	}): NativeReviewCoordinatorHandle | undefined;
+}
+
+/** What a run's observer needs to answer for one review request. */
+export interface NativeReviewBackgroundRequest {
+	readonly sessionId: string;
+	/** The provider's own in-flight list on this request, when it sent one (Claude). */
+	readonly backgroundTasks?: NativeReviewRequest["backgroundTasks"];
+}
+
+/** One run's provider background work, as its observer can prove it now. */
+export interface NativeReviewBackgroundReading {
+	/** `null` when the count is not proved. */
+	readonly tasks: number | null;
+	readonly shells: number | null;
+	/**
+	 * Changes when background work starts or resumes, or when a gap means a start
+	 * could have been missed. A re-read of unchanged work never changes it.
+	 */
+	readonly revision?: string;
+	/** One line of host-written context: what is running, or why a side is `null`. */
+	readonly detail?: string;
 }
 
 /**
@@ -1888,6 +1923,12 @@ export interface NativeStatusObserver {
 		/** The idle callback route: also require positive provider idle and no pending input. */
 		requireIdle: boolean,
 	): boolean;
+	/**
+	 * Optional: this run's background work for one review request, established now
+	 * for exactly that conversation. `undefined` only when this source cannot answer at
+	 * all; evidence it had and lost is a `null` side. It publishes nothing by itself.
+	 */
+	readReviewBackground?(request: NativeReviewBackgroundRequest): Promise<NativeReviewBackgroundReading | undefined>;
 	/** Retire this observer. Idempotent; it never signals or waits on the child. */
 	dispose(): void;
 }
@@ -4783,6 +4824,12 @@ export class InstanceManager {
 	readonly #nativeMcpLane?: NativeMcpLaneOwner;
 	/** #682: the lane owner's managed activity projection, or absent (rows stay native-only). */
 	readonly #nativeMcpLaneActivity?: NativeMcpLaneActivity;
+	/**
+	 * How often each lane run's published managed work rose or stopped being known,
+	 * beside its last published count (`null` for unknown). Compared, never counted.
+	 */
+	readonly #nativeMcpLaneStarts = new WeakMap<NativeMcpLaneRunScope, { readonly sequence: number; count: number; active: number | null }>();
+	#nativeMcpLaneStartsSequence = 0;
 	#nativeMcpLaneActivityUnsubscribe?: () => void;
 	/** #682: the owner's private copy of the pre-proof discovery catalog, or absent (pre-proof list refused). */
 	readonly #nativeMcpPreProofTools?: readonly NativeMcpToolDescriptor[];
@@ -8794,18 +8841,23 @@ export class InstanceManager {
 				backend,
 				workspace: record.workspace,
 				checkpointAgentDir: checkpoint.path,
-				backgroundCensus: () => {
-					if (run.retired || record.nativeStatusRun !== run || this.#records.get(record.id) !== record) {
+				backgroundCensus: async (request) => {
+					const observer = run.observer;
+					const owned = (): boolean => !run.retired && record.nativeStatusRun === run
+						&& run.observer === observer && this.#records.get(record.id) === record;
+					if (!owned()) return { tasks: null, shells: null };
+					try {
+						const reading = await observer?.readReviewBackground?.(request);
+						return owned() ? reading : { tasks: null, shells: null };
+					} catch {
 						return { tasks: null, shells: null };
 					}
-					// The provider-observed counts of this row's own background subtasks
-					// and shells (what the sidebar shows), never the host's ownership
-					// pair: native observations carry no ownership count, so that pair
-					// is always unknown for a Codex row.
-					return { tasks: record.activeTasks, shells: record.activeShells };
 				},
 				managedTaskCensus: (sessionId: string): Promise<number | null> =>
 					this.#nativeReviewManagedTaskCensus(record, run, sessionId),
+				managedTaskRevision: (sessionId: string): string =>
+					this.#nativeReviewManagedTaskRevision(run, sessionId),
+				pendingTaskResults: sessionId => this.#reviewContinuations(run, sessionId)?.tasks ?? [],
 			});
 		} catch {
 			handle = undefined;
@@ -8947,6 +8999,7 @@ export class InstanceManager {
 								|| conflictsWithTurn?.(turn, pending) === true;
 						}
 					}
+					if (!signal.aborted) this.#reviewContinuations(run, request.sessionId)?.observe(request);
 					return handle.onReviewRequest(request, signal, captureScope, conflictsWithLiveTurn);
 				},
 				...(backend === "claude" ? {
@@ -10914,9 +10967,49 @@ async #ensureNativeReviewDirectoryAsync(
 		}
 	}
 
+	/**
+	 * The version beside {@linkcode #nativeReviewManagedTaskCensus}. A run with no
+	 * lane, no proved call, or no work so far is always `"0"`, so binding a lane is
+	 * not a change; only managed work appearing on it is.
+	 */
+	#nativeReviewManagedTaskRevision(run: OwnedNativeStatusRun, sessionId: string): string {
+		const lane = run.mcpLane;
+		const runScope = lane?.scope?.runScope;
+		if (lane === undefined || runScope === undefined
+			|| (lane.scope?.conversationId !== sessionId && lane.claudeContinuity?.providerId !== sessionId)) return "0";
+		const starts = this.#nativeMcpLaneStarts.get(runScope);
+		const version = starts === undefined || starts.count === 0 ? "0" : `${starts.sequence}:${starts.count}`;
+		const outcomes = ManagedReviewContinuations.forRun(runScope)?.revision;
+		return outcomes ? `${version}:${outcomes}` : version;
+	}
+
+	#reviewContinuations(run: OwnedNativeStatusRun, sessionId: string): ManagedReviewContinuations | undefined {
+		const lane = run.mcpLane;
+		const scope = lane?.scope;
+		if (!scope?.runScope || scope.runScope.signal.aborted || (scope.conversationId !== sessionId
+			&& lane?.claudeContinuity?.providerId !== sessionId)) return undefined;
+		return ManagedReviewContinuations.forRun(scope.runScope);
+	}
+
+	/** Advance one lane run's version when its published managed work rose, or stopped being known. */
+	#noteNativeMcpLaneStarts(run: NativeMcpLaneRunScope): void {
+		const activity = this.#nativeMcpLaneActivity;
+		if (activity === undefined) return;
+		let starts = this.#nativeMcpLaneStarts.get(run);
+		if (starts === undefined) {
+			starts = { sequence: ++this.#nativeMcpLaneStartsSequence, count: 0, active: 0 };
+			this.#nativeMcpLaneStarts.set(run, starts);
+		}
+		const contribution = readNativeMcpLaneContribution(activity, run);
+		const active = contribution.status === "unknown" ? null : contribution.status === "known" ? contribution.count : 0;
+		if (active === null ? starts.active !== null : active > (starts.active ?? 0)) starts.count += 1;
+		starts.active = active;
+	}
+
 	/** #682: redraw the one row whose current lane run is `run`; nothing else changes. */
 	#nativeMcpLaneActivityChanged(run: NativeMcpLaneRunScope): void {
 		if (this.#disposed) return;
+		this.#noteNativeMcpLaneStarts(run);
 		for (const record of this.#records.values()) {
 			if (record.nativeStatusRun?.mcpLane?.scope?.runScope === run) {
 				this.#safeChanged(record.id);
@@ -10959,6 +11052,7 @@ async #ensureNativeReviewDirectoryAsync(
 				!signal.aborted && this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope),
 		});
 		scope.runScope = runScope;
+		if (run.reviewLane && !run.reviewLane.retired) ManagedReviewContinuations.attach(runScope);
 		return runScope;
 	}
 

@@ -348,6 +348,28 @@ export class NativeClaudeBackgroundLedger {
   #members = new Map<string, NativeClaudeBackgroundMember>();
   /** Recently settled ids, oldest first, so a late start cannot resurrect. */
   #settled: string[] = [];
+  /** The settled ids whose own end was observed, not only their absence from a snapshot. */
+  readonly #finished = new Set<string>();
+  /** True from a coverage hole until the next complete snapshot; never for a scope only just adopted. */
+  #coverageLost = false;
+  #startRevision = 0;
+
+  /**
+   * Advances when a member starts, or when evidence shows a start was or may have
+   * been missed. Settles and re-listings of members already held never move it.
+   */
+  get startRevision(): number {
+    return this.#startRevision;
+  }
+
+  /**
+   * The categories whose coverage broke after it was last stated, and is still
+   * broken. Unlike {@link coverage}, a scope that has simply had no snapshot yet
+   * is not a loss.
+   */
+  lostCoverage(): { readonly tasks: boolean; readonly shells: boolean } {
+    return { tasks: this.#coverageLost && !this.#knownTasks, shells: this.#coverageLost && !this.#knownShells };
+  }
 
   /** Current reading as one complete snapshot. */
   snapshot(): NativeClaudeBackgroundSnapshot {
@@ -401,9 +423,11 @@ export class NativeClaudeBackgroundLedger {
     this.#scopeToken = scopeToken;
     this.#members.clear();
     this.#settled = [];
+    this.#finished.clear();
     this.#knownTasks = true;
     this.#knownShells = true;
     this.#needsResync = false;
+    this.#coverageLost = false;
     return { outcome: "applied", reason: "fresh-owned-run", counts: { tasks: 0, shells: 0 } };
   }
 
@@ -423,9 +447,11 @@ export class NativeClaudeBackgroundLedger {
     this.#scopeToken = scopeToken;
     this.#members.clear();
     this.#settled = [];
+    this.#finished.clear();
     this.#knownTasks = false;
     this.#knownShells = false;
     this.#needsResync = true;
+    this.#coverageLost = false;
     return { outcome: "tracked", reason: "root-session-adopted", counts: null };
   }
 
@@ -455,6 +481,7 @@ export class NativeClaudeBackgroundLedger {
       return this.#withdraw("capacity", [member.kind]);
     }
     this.#members.set(id, { id, kind: member.kind });
+    this.#startRevision += 1;
     if (!this.#allKindsKnown()) return { outcome: "tracked", reason: "launch-observed", counts: null };
     return { outcome: "applied", reason: "launch-observed", counts: this.counts() as NativeClaudeBackgroundCounts };
   }
@@ -483,6 +510,7 @@ export class NativeClaudeBackgroundLedger {
       // the census, but never discard the finished-work evidence — an
       // unremembered id here is exactly the resurrection the contract forbids.
       this.#rememberSettled(id);
+      this.#finished.add(id);
       return this.#withdraw("settle-unobserved");
     }
     this.#members.delete(id);
@@ -491,6 +519,7 @@ export class NativeClaudeBackgroundLedger {
     // costs one id's late-edge protection, not the census, so the outcome names it
     // and the counts stay published.
     const evicted = this.#rememberSettled(id);
+    this.#finished.add(id);
     if (!this.#allKindsKnown()) return { outcome: "tracked", reason: "settle-observed", counts: null };
     return {
       outcome: "applied",
@@ -523,6 +552,14 @@ export class NativeClaudeBackgroundLedger {
   }
 
   /**
+   * {@link hasSettled}, but only for an id whose own end was observed. An id a
+   * snapshot merely stopped listing answers `false`.
+   */
+  hasFinished(scopeToken: unknown, id: unknown): boolean {
+    return this.hasSettled(scopeToken, id) && this.#finished.has(id as string);
+  }
+
+  /**
    * Replace the whole active set from one validated complete root membership
    * snapshot. This is the resync path: it establishes exact counts (including a
    * real `0`/`0` empty snapshot), clears the resync requirement, and outranks
@@ -545,6 +582,7 @@ export class NativeClaudeBackgroundLedger {
     const parsed = readNativeClaudeBackgroundMembers({ background_members: members });
     if (parsed === null) return this.#withdraw("malformed-snapshot");
     const present = new Set(parsed.map((member) => member.id));
+    if (parsed.some((member) => !this.#members.has(member.id))) this.#startRevision += 1;
     // Members the snapshot no longer lists settled somewhere since the last
     // complete observation, so they earn the same delayed-edge protection.
     const dropped = [...this.#members.keys()].filter((id) => !present.has(id));
@@ -559,9 +597,12 @@ export class NativeClaudeBackgroundLedger {
       : kept;
     this.#members.clear();
     for (const member of parsed) this.#members.set(member.id, member);
+    const settledNow = new Set(this.#settled);
+    for (const id of this.#finished) if (!settledNow.has(id)) this.#finished.delete(id);
     this.#knownTasks = true;
     this.#knownShells = true;
     this.#needsResync = false;
+    this.#coverageLost = false;
     const counts = countNativeClaudeBackgroundMembers(this.#members.values());
     return {
       outcome: "applied",
@@ -605,9 +646,11 @@ export class NativeClaudeBackgroundLedger {
     this.#scopeToken = null;
     this.#members.clear();
     this.#settled = [];
+    this.#finished.clear();
     this.#knownTasks = false;
     this.#knownShells = false;
     this.#needsResync = false;
+    this.#coverageLost = false;
     return this.snapshot();
   }
 
@@ -634,9 +677,14 @@ export class NativeClaudeBackgroundLedger {
     kinds?: readonly NativeClaudeBackgroundKind[],
   ): NativeClaudeBackgroundOutcome {
     const affected = withdrawableKinds(kinds);
+    // A repeated report of a hole already open says nothing new. An unmatched
+    // settle or an untracked launch is itself a start this ledger did not record.
+    if (reason === "settle-unobserved" || reason === "capacity"
+      || (affected.tasks && this.#knownTasks) || (affected.shells && this.#knownShells)) this.#startRevision += 1;
     if (affected.tasks) this.#knownTasks = false;
     if (affected.shells) this.#knownShells = false;
     this.#needsResync = true;
+    this.#coverageLost = true;
     return { outcome: "invalid", reason, counts: null };
   }
 
@@ -648,7 +696,7 @@ export class NativeClaudeBackgroundLedger {
    */
   #rememberSettled(id: string): boolean {
     const overflowed = this.#settled.length >= MAX_NATIVE_CLAUDE_BACKGROUND_TOMBSTONES;
-    if (overflowed) this.#settled.shift();
+    if (overflowed) this.#finished.delete(this.#settled.shift() as string);
     this.#settled.push(id);
     return overflowed;
   }

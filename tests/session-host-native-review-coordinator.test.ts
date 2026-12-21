@@ -4219,6 +4219,9 @@ test("a reviewer that produces no verdict allows the turn with a reviewer-failed
   }
 });
 
+/** What every #1214 deferral promises: a later turn, never an automatic wake. */
+const BACKGROUND_RESUME = /remains pending\. It resumes at the end of a later turn .* If no turn starts on its own, prompt the assistant/;
+
 test("background work defers the review, and unverifiable background state blocks it", async () => {
   const harness = await createHarness();
   const agents = harness.config.externalAgents;
@@ -4247,6 +4250,7 @@ test("background work defers the review, and unverifiable background state block
     const deferred = await harness.coordinator.onReviewRequest(stop("session-background"), newAbortSignal().signal);
     assert.equal(deferred.action, "allow");
     assert.match(deferred.userMessage ?? "", /deferred while 2 background task\(s\) remain active/);
+    assert.match(deferred.userMessage ?? "", BACKGROUND_RESUME, "a deferral says when the review resumes");
     assert.match(
       deferred.userMessage ?? "",
       /review gate: 1 review window\(s\) reconciled to the updated reviewer settings \(1 configured reviewer\(s\)\); preserved evidence and history are unchanged/,
@@ -4257,6 +4261,7 @@ test("background work defers the review, and unverifiable background state block
     const blocked = await harness.coordinator.onReviewRequest(stop("session-background"), newAbortSignal().signal);
     assert.equal(blocked.action, "allow");
     assert.match(blocked.userMessage ?? "", /background state could not be verified: the row's task list was unreadable/);
+    assert.match(blocked.userMessage ?? "", BACKGROUND_RESUME);
     assert.doesNotMatch(blocked.userMessage ?? "", /reconciled to the updated reviewer settings/, "the reconciliation is reported once");
 
     assert.equal(await harness.calls(), 0, "neither deferral nor a block launches a reviewer");
@@ -4268,6 +4273,158 @@ test("background work defers the review, and unverifiable background state block
     assert.equal(settled.action, "block");
     assert.match(settled.userMessage ?? "", /passed/, "the reconciled selection is what reviewed the change");
     assert.doesNotMatch(settled.userMessage ?? "", /reconciled to the updated reviewer settings/, "and the notice is not repeated");
+  } finally {
+    await harness.dispose();
+  }
+});
+
+// #1214: one automatic review reads the live background state until its verdict
+// is recorded, so work that lands after the first idle answer still counts.
+const readinessLosses: { name: string; lost: NativeReviewBackgroundState; settled: NativeReviewBackgroundState; notice: RegExp }[] = [
+  { name: "a writer starts", lost: { state: "running", count: 1 }, settled: { state: "idle", revision: 1 },
+    notice: /deferred while 1 background task\(s\) remain active/ },
+  { name: "the census becomes unreadable", lost: { state: "unknown", detail: "census went away" }, settled: { state: "idle", revision: 1 },
+    notice: /could not be verified: census went away/ },
+  // The writer already finished: both answers say idle, but the work was new.
+  { name: "a writer starts and finishes", lost: { state: "idle", revision: 2 }, settled: { state: "idle", revision: 2 },
+    notice: /blocked because background state could not be verified/ },
+];
+for (const point of ["before the capture", "during the comparison", "while the reviewer runs", "while the verdict is rendered"] as const) {
+  for (const { name, lost, settled, notice } of readinessLosses) {
+    test(`#1214: when ${name} ${point}, the review is discarded and retried exactly once`, async (t) => {
+      let state: NativeReviewBackgroundState = { state: "idle", revision: 1 };
+      let reads = 0;
+      let comparing = false;
+      const lose = () => { state = lost; };
+      const harness = await createHarness({
+        git: false,
+        liveReviewerDelay: true,
+        reviewerDelayMs: point === "while the reviewer runs" ? 400 : 0,
+        observeCheckpointComparison: () => { if (point === "during the comparison" && !comparing) { comparing = true; lose(); } },
+      });
+      const id = "readiness-lost";
+      const send = (request: NativeReviewRequest) =>
+        harness.coordinator.onReviewRequest(observationCut("claude", request, "turn-1"), newAbortSignal().signal, true);
+      harness.background = async () => {
+        reads += 1;
+        const answer = state;
+        if (point === "before the capture" && reads === 1) lose();
+        return answer;
+      };
+      if (point === "while the verdict is rendered") {
+        const realRender = reviewTransmissionPass.renderReviewTransmissionMessage;
+        let rendered = false;
+        t.mock.method(reviewTransmissionPass, "renderReviewTransmissionMessage", async (...args: Parameters<typeof realRender>) => {
+          const text = await realRender(...args);
+          if (!rendered) { rendered = true; lose(); }
+          return text;
+        });
+      }
+      try {
+        await harness.setMode("needs_changes");
+        await send(ups(id));
+        const baseline = await harness.records();
+        assert.equal(baseline.length, 1);
+        reportWrite(harness, id);
+        await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+
+        const stopping = send(stop(id));
+        if (point === "while the reviewer runs") {
+          await waitFor(async () => await harness.calls() === 1);
+          lose();
+        }
+        const stale = await stopping;
+        assert.equal(stale.action, "allow", "a stale verdict is never delivered");
+        assert.equal(stale.reason, undefined);
+        assert.match(stale.userMessage ?? "", notice);
+        assert.match(stale.userMessage ?? "", BACKGROUND_RESUME);
+        assert.doesNotMatch(stale.userMessage ?? "", /changes requested|passed/);
+        const launched = point === "before the capture" || point === "during the comparison" ? 0 : 1;
+        assert.equal(await harness.calls(), launched);
+        assert.deepEqual(await harness.records(), baseline, "the window keeps its basis, and the stale capture is released");
+
+        // No new tool call: the review is owed, not earned again. Had the stale
+        // verdict been recorded, this would be a second pass or a repeated-feedback stop.
+        state = settled;
+        await harness.setDelay!(0);
+        const retried = await send(stop(id));
+        // A reviewer that ran and was discarded keeps its own numbered pass.
+        const { evidence } = await observationBundle(retried, point === "while the reviewer runs" ? "0002" : "0001");
+        assert.match(retried.userMessage ?? "", /^review gate: changes requested \(/);
+        assert.deepEqual(evidence.events.map((event) => event.summary), ["recognized write call", "recognized write result"]);
+        assert.equal(await harness.calls(), launched + 1);
+
+        const quiet = await send({ ...stop(id), stopHookActive: true });
+        assert.equal(quiet.action, "allow");
+        assert.equal(await harness.calls(), launched + 1, "the recorded verdict spent the owed review");
+      } finally {
+        await harness.dispose();
+      }
+      assert.deepEqual(await harness.records(), []);
+    });
+  }
+}
+
+test("#1214: a background completion turn resumes a review that went stale, exactly once", async () => {
+  const harness = await createHarness({ git: false, liveReviewerDelay: true, reviewerDelayMs: 400 });
+  const id = "completion-wake";
+  const send = (request: NativeReviewRequest, turn: string) =>
+    harness.coordinator.onReviewRequest(observationCut("claude", request, turn), newAbortSignal().signal, true);
+  try {
+    await send(ups(id), "turn-1");
+    reportWrite(harness, id);
+    await writeFile(join(harness.workspace, "index.ts"), "partial\n", "utf8");
+    const stopping = send(stop(id), "turn-1");
+    await waitFor(async () => await harness.calls() === 1);
+    harness.background = { state: "running", count: 1 };
+    assert.match((await stopping).userMessage ?? "", /deferred while 1 background task\(s\) remain active/);
+
+    // An unrelated turn ends while the work is still running: still pending.
+    await send(ups(id, "how is it going?"), "turn-2");
+    assert.match((await send(stop(id), "turn-2")).userMessage ?? "", /deferred while 1 background task\(s\) remain active/);
+    assert.equal(await harness.calls(), 1);
+
+    await writeFile(join(harness.workspace, "index.ts"), "finished\n", "utf8");
+    harness.background = { state: "idle" };
+    await harness.setDelay!(0);
+    await send(ups(id, "<task-notification>done</task-notification>"), "turn-3");
+    const resumed = await send(stop(id), "turn-3");
+    const { invocation, evidence } = await observationBundle(resumed, "0002");
+    assert.match(resumed.userMessage ?? "", /passed/);
+    assert.match(await readText(join(invocation, "patch.diff")), /\+finished/, "the finished workspace is what was reviewed");
+    assert.ok(evidence.events.some((event) => event.summary === "recognized write call"), "the original evidence survives");
+    assert.equal(await harness.calls(), 2);
+
+    assert.equal((await send({ ...stop(id), stopHookActive: true }, "turn-3")).action, "allow");
+    assert.equal(await harness.calls(), 2, "one completed review, never two");
+    assert.deepEqual(await harness.records(), [], "and its window closed");
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("#1214: cancelling a held readiness recheck answers quietly and keeps the review pending", async () => {
+  const harness = await createHarness({ git: false });
+  const id = "recheck-cancelled";
+  let reads = 0;
+  harness.background = () => {
+    reads += 1;
+    return reads === 1 ? Promise.resolve({ state: "idle" }) : new Promise<NativeReviewBackgroundState>(() => undefined);
+  };
+  try {
+    await harness.coordinator.onReviewRequest(ups(id), newAbortSignal().signal);
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity(id, { toolName: "Write" });
+    const cancel = newAbortSignal();
+    const stopping = harness.coordinator.onReviewRequest(stop(id), cancel.signal);
+    await waitFor(() => reads === 2);
+    cancel.abort();
+    assert.deepEqual(await within("the cancelled Stop", 5_000, stopping), { action: "allow" }, "a cancellation is not a deferral");
+    assert.equal(await harness.calls(), 0);
+
+    harness.background = { state: "idle" };
+    assert.equal((await harness.coordinator.onReviewRequest(stop(id), newAbortSignal().signal)).action, "block");
+    assert.equal(await harness.calls(), 1);
   } finally {
     await harness.dispose();
   }

@@ -92,6 +92,12 @@
  *     provider must not be held behind one, while the cancelled settlement keeps
  *     its place in the conversation's chain so it can never overlap a later
  *     request's window.
+ *   - Background readiness is one admission attempt per assessment (#1214): a
+ *     shared controller reads the live background state before the review, and
+ *     the shared run and this module's transmission boundary read it again. Work
+ *     that starts, changes, or becomes unverifiable at any point invalidates the
+ *     whole attempt. Its result is discarded unrecorded, and the window, its
+ *     basis, and its unspent activity stay pending for a later `Stop`.
  *   - Routes without capture support keep their existing unavailable Tools only
  *     disclosure. They can still convey a mutation call they recognized for a
  *     window's first assessment (#1210), never a pair. Every route needs
@@ -142,6 +148,7 @@ import {
   type ReviewRunInput,
   type ReviewRunOutput,
 } from "../review";
+import { ReviewReadinessController, type ReviewReadiness } from "../review-readiness";
 import {
   clearReviewCheckpointFailure,
   describeReviewCheckpointFailure,
@@ -234,12 +241,10 @@ export type NativeReviewCoordinatorBackend = "claude" | "codex";
  * The row's background work, as the host can actually see it. `idle` is a
  * positive observation that nothing is in flight; `running` defers the review;
  * `unknown` blocks it, because reviewing while work this row started is still
- * landing would review a workspace that is not finished.
+ * landing would review a workspace that is not finished. A changed `revision`
+ * means work ran between two idle observations.
  */
-export type NativeReviewBackgroundState =
-  | { readonly state: "idle" }
-  | { readonly state: "running"; readonly count: number }
-  | { readonly state: "unknown"; readonly detail: string };
+export type NativeReviewBackgroundState = ReviewReadiness;
 
 /**
  * One completed tool call the provider reported for this row's conversation.
@@ -258,7 +263,11 @@ export interface NativeReviewCoordinatorDependencies {
   readonly checkpointAgentDir: string;
   /** Current Review configuration, or undefined when it cannot be read. */
   readConfig(): ReviewGateConfig | undefined;
-  /** Background state for the row, consulted only at settlement. */
+  /**
+   * Live background state for the row. One automatic review reads it repeatedly,
+   * from settlement until its verdict is recorded (#1214), so an answer must
+   * never be a fact cached from the `Stop` that started the review.
+   */
   backgroundState(request: NativeReviewRequest): Promise<NativeReviewBackgroundState>;
   /** Host-admitted Pi executable for canonical Pi model reviewers. */
   readonly admittedPiCommand?: string;
@@ -659,6 +668,14 @@ const NATIVE_CONTINUATION_GUIDANCE
 const NATIVE_CAP_CONTINUATION_GUIDANCE
   = "Prompt the assistant again to resume automatic correction with a fresh correction budget,"
     + " or turn this provider's automatic review Off in Review settings to continue unreviewed.";
+/**
+ * #1214: what resumes a review that background work deferred. Nothing here wakes
+ * the provider: some background work starts a turn when it finishes and some
+ * does not, and this lane cannot tell which, so it promises only a later turn.
+ */
+const NATIVE_BACKGROUND_RESUME_GUIDANCE
+  = "It resumes at the end of a later turn once background work is confirmed finished."
+    + " If no turn starts on its own, prompt the assistant to continue.";
 /**
  * #736 U4: Pi's notice that an automatic review was skipped while earlier
  * requested changes are still unresolved, minus its `/review-now` sentence — a
@@ -1683,50 +1700,26 @@ export function createNativeReviewCoordinator(
      * never answered, or that lost to a cancellation establishes nothing.
      */
     let writerCensusIdle = false;
+    /** #1214: absent for a turn that owes no assessment, which reads no census. */
+    let readiness: ReviewReadinessController | undefined;
     // #1211: an assessment that became due but was never recorded (a cancelled
     // reviewer, an undelivered verdict) is still owed, whatever this turn did.
     const reviewPending = hasPendingReviewActivity(window);
     if (qualifying || mutationAttempt || reviewPending) {
       // Background gate: reviewing a workspace this row is still changing would
-      // certify a state that is not finished. The census is INJECTED and need
-      // not honor the broker's signal, so it is raced rather than awaited: a
-      // host that never answers must not hold this conversation's serialized
-      // chain — later requests would queue behind it and dispose would wait
-      // forever on a checkpoint it owns.
+      // certify a state that is not finished. The controller races the injected
+      // census against this request's cancellation, so a host that never answers
+      // cannot hold this conversation's serialized chain or dispose. It lives for
+      // this one assessment: once work invalidates it, only a later `Stop` may
+      // review.
       if (signal.aborted) return { action: "allow" };
-      let cancelBackground!: () => void;
-      const cancelled = new Promise<undefined>((resolve) => {
-        cancelBackground = () => resolve(undefined);
-      });
-      signal.addEventListener("abort", cancelBackground, { once: true });
-      // Detached so a census that rejects AFTER the race settled is never an
-      // unhandled rejection in the host process.
-      const census = Promise.resolve().then(() => deps.backgroundState(request));
-      census.catch(() => undefined);
-      let background: NativeReviewBackgroundState | undefined;
-      try {
-        background = await Promise.race([census, cancelled]);
-      } catch (error) {
-        background = { state: "unknown", detail: closedReason(error) };
-      } finally {
-        signal.removeEventListener("abort", cancelBackground);
-      }
+      readiness = new ReviewReadinessController(() => deps.backgroundState(request), signal);
+      const ready = await readiness.check();
       // A census that never answered is not a verified idle state, and nothing
       // this turn produced has been reviewed: allow, and review no workspace.
-      if (signal.aborted || background === undefined) return { action: "allow" };
+      if (signal.aborted) return { action: "allow" };
       if (scopeLost()) return unowned();
-      if (background.state === "unknown") {
-        return {
-          action: "allow",
-          userMessage: boundedUserMessage([`review gate: automatic review blocked because background state could not be verified: ${noticeText(background.detail)}`]),
-        };
-      }
-      if (background.state === "running") {
-        return {
-          action: "allow",
-          userMessage: boundedUserMessage([`review gate: automatic review deferred while ${background.count} background task(s) remain active`]),
-        };
-      }
+      if (!ready) return { action: "allow", userMessage: boundedUserMessage([readiness.notice(NATIVE_BACKGROUND_RESUME_GUIDANCE)]) };
       // Only this line proves it: `idle` is a positive observation that nothing
       // this row owns is in flight, and every earlier return above left the flag
       // false on purpose.
@@ -1852,6 +1845,7 @@ export function createNativeReviewCoordinator(
         correctionAttemptCount,
         window,
         signal,
+        ...(readiness === undefined ? {} : { readiness }),
         // Ownership also makes the shared run stage the exchange, which an
         // unowned mutation needs so that no outcome short of a review commits it.
         preserveUnmatchedExchange: unownedMutation,
@@ -1970,6 +1964,14 @@ export function createNativeReviewCoordinator(
         return { action: "allow" };
       }
 
+      const backgroundNotice = (): string | undefined => readiness?.notice(NATIVE_BACKGROUND_RESUME_GUIDANCE);
+      // #1214: background work invalidated this assessment inside the shared run,
+      // which reports no change state and no verdict. Nothing is recorded,
+      // retired, latched, or spent, so a later `Stop` still owes this review.
+      if (output.noReviewReason === "background_deferred") {
+        return { action: "allow", userMessage: boundedUserMessage([backgroundNotice(), ...notices]) };
+      }
+
       // Also recognize successful snapshot evidence from a non-checkpoint basis,
       // which reports no checkpoint comparison to observe.
       if (output.evidenceMethod === "snapshot") conversation.captureFailureNoticed = false;
@@ -2038,6 +2040,7 @@ export function createNativeReviewCoordinator(
       if (output.noReviewReason === "reviewer_unavailable") {
         return { action: "allow", userMessage: boundedUserMessage([NO_REVIEWER_NOTICE, ...notices]) };
       }
+      let backgroundDeferred = false;
       /**
        * Render, make deliverable, and only then record one transmission. The
        * inline limit and the control-character rule are enforced on the
@@ -2063,7 +2066,21 @@ export function createNativeReviewCoordinator(
           if (window.activeExchange?.baseline !== output.reviewedBaseline) await output.releaseReviewedBaseline?.();
           throw error;
         }
+        // #1214: the last await before the commit. Rendering yields, so work that
+        // started since the shared run's own check makes this verdict stale.
+        const stillReady = readiness === undefined || await readiness.check();
         if (signal.aborted || scopeLost()) {
+          if (window.activeExchange?.baseline !== output.reviewedBaseline) await output.releaseReviewedBaseline?.();
+          return undefined;
+        }
+        if (!stillReady) {
+          // The run already completed its exchange, so the assessment must still
+          // be marked due there: with no verdict recorded, that mark is what makes
+          // the next matched `Stop` retry it without any new tool call.
+          if (output.settledExchange && !hasPendingReviewActivity(window)) {
+            output.settledExchange.reviewDueAtHistoryLength = window.reviewHistory.length;
+          }
+          backgroundDeferred = true;
           if (window.activeExchange?.baseline !== output.reviewedBaseline) await output.releaseReviewedBaseline?.();
           return undefined;
         }
@@ -2203,7 +2220,9 @@ export function createNativeReviewCoordinator(
 
       const notice = (base: string): string | undefined => boundedUserMessage([base, ...notices]);
       /** A transmission that could not be delivered re-arms nothing; continue. */
-      const hungUp = (): NativeReviewVerdict => ({ action: "allow" });
+      const hungUp = (): NativeReviewVerdict => backgroundDeferred
+        ? { action: "allow", userMessage: boundedUserMessage([backgroundNotice(), ...notices]) }
+        : { action: "allow" };
 
       if (output.result?.verdict === "pass") {
         const transmission = await transmit("sent_for_observation", "passed");

@@ -251,6 +251,33 @@ does not prove that the agent caused every captured change. InPlace specifics,
 including the run-as-binary final pass response, are in
 [Delegated execution](delegated-execution.md#in-place-subtask-kind).
 
+### Waiting for background work
+
+A turn ending is an opportunity to check readiness, not proof that the work is
+finished. Pi, hosted Claude Code and hosted Codex keep automatic review pending
+while tracked work is active or readiness cannot be verified. This includes
+research results the parent still needs to process and changes waiting to land.
+The review window keeps its baseline, evidence and outstanding findings.
+
+For example, if a subagent starts a build and waits, neither the parent stopping
+nor the build exiting means the change is ready. The subagent can still act on
+the build result, and the parent can still act on the subagent's response.
+Review runs after those turns settle. Completion notifications can resume the
+parent where supported. If the provider cannot wake it, prompt it to process
+the results and finish the work. The next eligible turn checks readiness again.
+
+An inbox send or accepted steer alone does not prove that the parent processed
+a managed subtask result. If a session still lists an outstanding result (for
+example, after Escape discarded a queued Pi notification),
+ask the assistant to use `SubtasksInspect` on that task ID and finish the work.
+This gives it the result without resending an uncertain notification.
+
+The gate rechecks before capturing the workspace, before invoking reviewers and
+before accepting their assessment. If tracked work resumes, an outdated result
+does not count as a verdict. No fixed delay or cached idle count can establish
+readiness. These checks depend on what the host can observe; they do not detect
+arbitrary external editors or untracked detached processes.
+
 ### Passing-review confirmations and follow-ups
 
 Within the **same passing-review confirmation/follow-up loop**, Primary,
@@ -323,9 +350,11 @@ the host's answer. Then:
   [automatic review trigger](#automatic-review-trigger): the row must have reported
   tool activity since the preceding review. A Claude `Bash` label or Codex
   command category counts as activity, not evidence of a write. The host checks
-  the conversation's managed subtasks
-  alongside Claude Code's background tasks or Codex's background tasks and
-  shells. While any are active, a notice explains the deferral. No reviewer
+  the conversation's managed subtasks alongside the provider's own work.
+  An empty Claude Code task list does not override a known live agent waiting
+  to resume. Codex checks its tasks and shells afresh instead of trusting
+  the last displayed counts. While any are active, a notice explains the
+  [deferral](#waiting-for-background-work). No reviewer
   runs, and the baseline and pending changes stay in the review window. If
   the host cannot verify either count, it blocks review with a notice rather
   than assuming the work is finished. At the first eligible `Stop` after all
@@ -1018,8 +1047,11 @@ cancel.
   already-retained bundles remain governed by that policy. Reviewer sessions are
   never reused between passes. If a review is currently running, cancel it first
   and then run `/review-clear`.
-- `/review-now` reruns the configured reviewer or reviewers against the active
-  review window's baseline and evidence. Its complete result is transmitted to
+- `/review-now` requests an immediate review of the current state against the
+  active window's baseline and evidence. It warns about active background work
+  rather than waiting for it to finish. The workspace can still change; later
+  changes remain eligible for automatic review. This does not bypass evidence
+  checks. Its complete result is transmitted to
   the implementing model. A pass closes only after the implementing model
   responds without changing the reviewed state.
 - `/review-pause` suppresses automatic and explicitly requested reviewer runs

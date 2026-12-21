@@ -611,6 +611,14 @@ export class ExecutionToolManager {
     return this.controller.reviewReadiness();
   }
 
+  reviewActivityRevision(): number | undefined {
+    return this.controller.reviewActivityRevision();
+  }
+
+  pendingReviewWakes(): readonly string[] { return this.controller.pendingReviewWakes(); }
+  observeReviewWake(message: unknown): void { this.controller.observeReviewWake(message); }
+  observeReviewResponse(message: unknown): void { this.controller.observeReviewResponse(message); }
+
   /**
    * Issue #26: dispatch one scheduled entry through the ordinary subtask
    * start path. Reuses the same parent-authorization capture as

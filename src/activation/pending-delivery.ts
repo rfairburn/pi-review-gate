@@ -1,3 +1,4 @@
+import { lstat } from "node:fs/promises";
 import { dispatchModelDelivery, isNotificationDeliveryKind, queueModelDelivery, reconcileDeliveryReceipt } from "../durable-delivery";
 import { sendFollowUp, sendNotice, sendSteeringPrompt } from "../pi";
 import type { PendingModelDelivery } from "../state";
@@ -113,6 +114,13 @@ export async function recoverPendingModelDeliveries(input: {
     // live path would have refused it.
     const reviewContext = delivery.reviewContext;
     try {
+      // Normal shutdown removes temporary bundles. Keep the original delivery
+      // identity, but use the sidecar alone when there is no receipt directory.
+      const bundle = delivery.invocationDir && await lstat(delivery.invocationDir).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      });
+      if (!input.isSessionActive()) return;
       await dispatchModelDelivery({
         delivery,
         ...(reviewContext !== undefined
@@ -120,7 +128,7 @@ export async function recoverPendingModelDeliveries(input: {
               && input.ownsDeliveryContext?.(reviewContext) === true }
           : {}),
         persist: input.persist,
-        deliver: () => delivery.invocationDir && delivery.action
+        deliver: () => bundle && delivery.invocationDir && delivery.action
           ? deliverReviewTransmission({
               invocationDir: delivery.invocationDir,
               action: delivery.action,

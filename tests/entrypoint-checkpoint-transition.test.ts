@@ -2807,8 +2807,8 @@ test("a restored automatic transmission whose response exchange is still live is
   assert.equal(resumed.sent.length, 1, "the still-owned feedback is steered once");
   const after = await f.restore();
   const recovered = (after?.pendingModelDeliveries ?? []).find((entry) => entry.kind === "review_transmission");
-  assert.notEqual(recovered?.status, "cancelled",
-    "and the still-owned record is authorized, never cancelled as stale");
+  assert.equal(recovered?.status, "delivered", "the sidecar records handoff after shutdown removed the bundle");
+  assert.doesNotMatch(resumed.notices.join("\n"), /could not be recovered|is uncertain/);
 
   await trigger(resumed.hooks, "session_shutdown", { type: "session_shutdown", reason: "quit" }, resumed.ctx);
 });

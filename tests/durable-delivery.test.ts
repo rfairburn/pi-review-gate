@@ -3,6 +3,14 @@ import test from "node:test";
 import { dispatchModelDelivery, queueModelDelivery } from "../src/durable-delivery";
 import { createState } from "../src/state";
 
+test("#1218 a failed claim save leaves feedback queued for a later shutdown save", async () => {
+  const delivery = queueModelDelivery(createState(), { kind: "review_transmission", channel: "follow_up", message: "feedback" });
+  await assert.rejects(dispatchModelDelivery({ delivery, persist: async () => { throw new Error("save failed"); },
+    deliver: async () => assert.fail("no dispatch before a successful claim") }), /save failed/);
+  assert.equal(delivery.status, "queued");
+  assert.equal(delivery.dispatchStartedAt, undefined);
+});
+
 test("durable deliveries persist queued, dispatching, delivered, and uncertain transitions", async () => {
   const state = createState();
   const delivery = queueModelDelivery(state, {

@@ -72,7 +72,15 @@ export async function dispatchModelDelivery(input: {
     throw new Error(`Delivery ${input.delivery.deliveryId} has an uncertain prior dispatch and cannot be duplicated automatically.`);
   }
   beginDeliveryAttempt(input.delivery);
-  await input.persist();
+  try {
+    await input.persist();
+  } catch (error) {
+    // No transport call yet. A later shutdown save must not turn this failed
+    // claim into an ambiguous dispatch.
+    input.delivery.status = "queued";
+    input.delivery.dispatchStartedAt = undefined;
+    throw error;
+  }
   // Persisting `dispatching` yields. Nothing has been handed to the transport
   // yet, so a caller that lost its context in that window cancels the record —
   // never an `uncertain` dispatch, and never a send.

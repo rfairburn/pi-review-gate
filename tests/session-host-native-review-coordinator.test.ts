@@ -7590,6 +7590,31 @@ for (const backend of ["claude", "codex"] as const) {
     }
   });
 
+  test(`#1216 ${backend}: a deadline after recording distinguishes the verdict from delivery`, async (t) => {
+    const deadlineMs = 20_000;
+    const harness = await createHarness({ backend, deadlineMs });
+    let deadline: ControlledDeadline | undefined;
+    try {
+      await harness.setMode("needs_changes");
+      const send = await armed(harness, `late-timeout-${backend}`);
+      const real = reviewTransmissionPass.recordReviewTransmissionPass;
+      t.mock.method(reviewTransmissionPass, "recordReviewTransmissionPass", (...args: Parameters<typeof real>) => {
+        const recorded = real(...args);
+        queueMicrotask(() => deadline!.fire());
+        return recorded;
+      });
+      const request = takeOverRequestDeadline(deadlineMs, () => send("stop", "turn-1"));
+      deadline = request.deadline;
+      const reply = await request.result;
+      assert.equal(reply.action, "allow");
+      assert.match(reply.userMessage ?? "", /time limit.*verdict was recorded.*not delivered/);
+      assert.doesNotMatch(reply.userMessage ?? "", /not reviewed|stay pending/);
+    } finally {
+      deadline?.release();
+      await harness.dispose();
+    }
+  });
+
   test(`#1216 ${backend}: a hang-up after the verdict was recorded never claims none was`, async (t) => {
     const harness = await createHarness({ backend });
     try {

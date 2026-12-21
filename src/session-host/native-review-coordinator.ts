@@ -2744,7 +2744,7 @@ export function createNativeReviewCoordinator(
         reported = !signal.aborted;
         answerDeadline?.(deliverable(signal, {
           action: "allow",
-          userMessage: boundedUserMessage([automaticReviewFailureNotice({ kind, phase })]),
+          userMessage: boundedUserMessage([automaticReviewFailureNotice({ kind, phase, recorded: attempt.recorded })]),
         }, reconciled.notice, owner));
       }, deadlineMs);
       // Never a reason for the host process to stay alive, and never a handle

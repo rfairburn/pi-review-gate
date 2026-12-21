@@ -39,6 +39,7 @@ export function automaticReviewFailureNotice(input: AutomaticReviewFailure): str
   const prompt = input.phase === "prompt";
   switch (input.kind) {
     case "timeout":
+      if (input.recorded) return "review gate: automatic review hit its time limit after the verdict was recorded; feedback was not delivered on this hook";
       return prompt
         ? "review gate: automatic review could not prepare this turn in time; this turn will not be reviewed"
         : "review gate: automatic review hit its time limit and was cancelled; this turn was not reviewed and its changes stay pending for a later turn";

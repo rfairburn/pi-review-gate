@@ -15,6 +15,63 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.400]
+
+- Optionally allow one blocked tool call in the top-level Pi terminal, even
+  when the auditor fails. Use clickable buttons, arrow keys and Enter, or
+  shortcuts. Each denial has its own countdown. Approving a nested call
+  continues the script without replaying earlier work.
+
+- Return a hosted Claude session to `idle` when its turn is interrupted.
+
+  Pressing Escape could leave the sidebar showing `running`, or `unknown` after
+  an interrupted automatic review, until the next turn finished. The host now
+  uses Claude Code's `Interrupt` hook.
+
+  - A queued message that starts right after the interruption shows `running`,
+    and a delayed event cannot clear a newer turn.
+  - Background counts and a subagent's pending question are kept. An interrupted
+    review is still not a pass.
+  - This needs Claude Code 2.1.335 or later. Older builds start and behave as
+    before.
+
+- Track a permanent `changes/README.md` with the naming and writing rules
+  for changelog fragments, so `changes/` survives a fresh checkout after
+  the last pending fragment is folded and its removal backported. Release
+  detection now treats a directory holding only that exact regular file as
+  having no pending fragments, fold and backport keep the README
+  byte-identically alongside newer pending fragments, and its bytes never
+  enter release notes or `CHANGELOG.md`. The required pull request fragment
+  rule is unchanged: adding or editing the README alone never satisfies it
+  and never makes a pull request a backport candidate, and invalid entries —
+  including a non-regular README or a case-variant spelling like
+  `readme.md` — are still rejected.
+
+- Always notice when a Claude transcript is replaced on Windows.
+
+  Windows file ids can be larger than JavaScript numbers hold exactly, so two
+  different files could look like the same one. The transcript reader now
+  compares exact ids, and so do the other checks that could miss a different
+  file:
+
+  - ApplyPatch, before it overwrites or removes a file that another program
+    replaced in the meantime.
+  - Review checkpoints and workspace snapshots, for example when a folder is
+    swapped for another one. Checkpoints saved by earlier builds still work,
+    but an earlier build can't read a new one that contains a large id.
+  - Line-ending checks when subtask changes land.
+  - Session profiles, which could wrongly refuse two independent config files
+    as the same file.
+
+- Pi, Claude Code and Codex now check for reviewable work before reporting
+  a missing reviewer. A failed snapshot alone no longer triggers automatic
+  review. Tools only can review a known write attempt without a result and
+  tells the reviewer when the outcome is unknown.
+
+- Require consistent behavior for operations shared across harnesses. The
+  contribution policy recommends shared handlers without requiring every
+  harness to offer the same features.
+
 ## [0.1.0-dev.399]
 
 - Report every completed SessionSend handoff in one plain sentence, without

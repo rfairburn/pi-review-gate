@@ -358,6 +358,9 @@ model and reasoning choices, then keeps edits in a local draft. Only an explicit
 Ctrl+S) writes the selected host's config. Cancel, root Escape, and close discard the draft;
 switching hosts asks before discarding a changed draft. New sessions on the destination load
 the saved settings. Running Pi sessions keep their effective configuration and pending work.
+Local Reviewers shows whether existing hosted sessions have review hooks.
+Remote saves explain when relaunch is required without using the viewer's own
+session state or sending the destination's session inventory to the viewer.
 The host applies a changed Primary evidence method to open Claude Code and Codex review
 windows without changing a running reviewer's inputs. No hidden Pi session or remote UI is opened.
 Coverage, exit semantics, tool-inventory limits, and boundaries are owned by

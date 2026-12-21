@@ -22,6 +22,7 @@
  */
 
 import assert from "node:assert/strict";
+import { trackNativeReviewHandoff } from "../src/session-host/native-review-handoff";
 import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -915,6 +916,32 @@ test("provider stdin selection projects the prompt only for `UserPromptSubmit`",
 // ---------------------------------------------------------------------------
 // Live broker lane
 // ---------------------------------------------------------------------------
+
+for (const backend of ["claude", "codex"] as const) {
+  test(`#1218 ${backend}: only a completed provider stdout write acknowledges the exact block`, async () => {
+    const broker = await makeBroker();
+    const recorded = recordingReview();
+    const outcomes: string[] = [];
+    recorded.respond = async () => {
+      const verdict = { action: "block" as const, reason: "apply findings" };
+      trackNativeReviewHandoff(verdict, result => outcomes.push(result));
+      return verdict;
+    };
+    const { bootstrap } = broker.registerNativeReviewSource(INSTANCE_REVIEW, backend, recorded.handlers);
+    for (const failed of [true, false]) {
+      let complete: ((error?: Error | null) => void) | undefined;
+      const stdout = new Writable({ write(_chunk, _encoding, callback) { complete = callback; } });
+      const result = await runNativeReviewHookRelay({ event: "Stop", stdin: relayStdin(STOP_INPUT), stdout,
+        env: { [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: JSON.stringify(bootstrap) } });
+      assert.equal(result.status, "block");
+      assert.ok(complete);
+      assert.equal(outcomes.length, failed ? 0 : 1, "a returned hook answer isn't a receipt");
+      complete(failed ? new Error("EPIPE") : undefined);
+      await waitFor(() => reviewLaneCounts(broker).inFlight === 0, "receipt settled and slot returned");
+      assert.deepEqual(outcomes, failed ? ["uncertain"] : ["uncertain", "handed-off"]);
+    }
+  });
+}
 
 test("an authenticated request is held, answered exactly once, and the socket ends", async () => {
   const broker = await makeBroker();

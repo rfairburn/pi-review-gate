@@ -1,42 +1,34 @@
-import { dispatchModelDelivery, isNotificationDeliveryKind, queueModelDelivery } from "../durable-delivery";
+import { lstat } from "node:fs/promises";
+import { dispatchModelDelivery, isNotificationDeliveryKind, queueModelDelivery, reconcileDeliveryReceipt } from "../durable-delivery";
 import { sendFollowUp, sendNotice, sendSteeringPrompt } from "../pi";
-import { type ReviewRunOutput } from "../review";
 import type { PendingModelDelivery } from "../state";
 import { deliverReviewTransmission, hasReviewDeliveryReceipt, type ReviewTransmissionAction } from "../transmission";
 import { continueCappedCorrection, pendingCapSequence, rememberUserRequest, type ReviewGateState } from "../state";
 import type { ReviewGateConfig } from "../config";
 import { boundDeliveryDiagnostic, sendNoticeWhileSessionActive } from "./diagnostics";
 
+export function queueAutomaticTransmission(state: ReviewGateState, invocationDir: string,
+  action: ReviewTransmissionAction, message: string, reviewContext?: PendingModelDelivery["reviewContext"]): PendingModelDelivery {
+  return queueModelDelivery(state, {
+    kind: "review_transmission", channel: "follow_up", invocationDir, action, message,
+    ...(reviewContext ? { reviewContext } : {}),
+  });
+}
+
 export async function deliverAutomaticTransmission(
   pi: unknown,
   noticeTarget: unknown,
-  state: ReviewGateState,
-  output: ReviewRunOutput,
-  action: ReviewTransmissionAction,
-  message: string,
+  delivery: PendingModelDelivery,
   isSessionActive: () => boolean,
   persist: () => boolean | Promise<boolean>,
   /** Ownership of the review context that produced this transmission, rechecked
-   * before the record is queued and again inside the dispatch after the
+   * before the dispatch and again inside the dispatch after the
    * `dispatching` persist yields. A stale automatic review cancels its own record
    * instead of steering the model with obsolete feedback. */
   canDeliver?: () => boolean,
-  /** The review context this guarded transmission belongs to, persisted with the
-   * record. A transport failure can leave the record `queued` across a restart,
-   * where no callback survives; recovery re-checks this identity instead. */
-  reviewContext?: NonNullable<PendingModelDelivery["reviewContext"]>,
 ): Promise<void> {
-  if (!output.invocationDir || canDeliver?.() === false) return;
-  const delivery = queueModelDelivery(state, {
-    kind: "review_transmission",
-    channel: "follow_up",
-    invocationDir: output.invocationDir,
-    action,
-    message,
-    ...(reviewContext ? { reviewContext } : {}),
-  });
-  await persist();
-  if (!isSessionActive()) return;
+  const { invocationDir, action, message } = delivery;
+  if (!invocationDir || !action || canDeliver?.() === false || !isSessionActive()) return;
   // dispatchModelDelivery mutates the in-memory status to uncertain before
   // awaiting persistence, so only a persist that resolves while the record is
   // uncertain proves this dispatch durably established the uncertain state.
@@ -54,7 +46,7 @@ export async function deliverAutomaticTransmission(
         if (persisted && delivery.status === "uncertain") durablyUncertain = true;
       },
       deliver: () => deliverReviewTransmission({
-        invocationDir: output.invocationDir!,
+        invocationDir,
         action,
         message,
         idempotencyKey: delivery.deliveryId,
@@ -99,16 +91,13 @@ export async function recoverPendingModelDeliveries(input: {
       await input.notify(`review gate: pending delivery ${delivery.deliveryId} has an unrecognized kind and was not sent automatically; inspect ${delivery.invocationDir ?? "the resumed session"}`);
       continue;
     }
-    if (delivery.invocationDir && await hasReviewDeliveryReceipt(delivery.invocationDir, delivery.deliveryId)) {
-      delivery.status = "delivered";
-      delivery.deliveredAt ??= new Date().toISOString();
-      delivery.diagnostic = undefined;
+    const confirmed = !!delivery.invocationDir && await hasReviewDeliveryReceipt(delivery.invocationDir, delivery.deliveryId);
+    reconcileDeliveryReceipt(delivery, confirmed);
+    if (confirmed) {
       await input.persist();
       continue;
     }
-    if (delivery.status === "dispatching" || delivery.status === "uncertain") {
-      delivery.status = "uncertain";
-      delivery.diagnostic ??= "The prior application ended after dispatch began but before a durable acknowledgement was found.";
+    if (delivery.status === "uncertain") {
       await input.persist();
       await input.notify(`review gate: delivery ${delivery.deliveryId} is uncertain and was not duplicated automatically; inspect ${delivery.invocationDir ?? "the resumed session"}`);
       continue;
@@ -125,6 +114,13 @@ export async function recoverPendingModelDeliveries(input: {
     // live path would have refused it.
     const reviewContext = delivery.reviewContext;
     try {
+      // Normal shutdown removes temporary bundles. Keep the original delivery
+      // identity, but use the sidecar alone when there is no receipt directory.
+      const bundle = delivery.invocationDir && await lstat(delivery.invocationDir).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      });
+      if (!input.isSessionActive()) return;
       await dispatchModelDelivery({
         delivery,
         ...(reviewContext !== undefined
@@ -132,7 +128,7 @@ export async function recoverPendingModelDeliveries(input: {
               && input.ownsDeliveryContext?.(reviewContext) === true }
           : {}),
         persist: input.persist,
-        deliver: () => delivery.invocationDir && delivery.action
+        deliver: () => bundle && delivery.invocationDir && delivery.action
           ? deliverReviewTransmission({
               invocationDir: delivery.invocationDir,
               action: delivery.action,

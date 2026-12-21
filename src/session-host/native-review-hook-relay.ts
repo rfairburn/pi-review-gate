@@ -87,6 +87,7 @@
  * are unchanged.
  */
 
+import { createHash } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
 import { isAbsolute } from "node:path";
 import { MAX_OBSERVED_CONTENT_CHARS, projectObservedToolEvidence } from "../evidence";
@@ -546,7 +547,7 @@ type StdinReadResult =
  */
 type ExchangeResult =
   | { readonly failure: NativeReviewUnavailableReason }
-  | { readonly frame: NativeReviewServerFrame }
+  | { readonly frame: NativeReviewServerFrame; readonly acknowledge?: (error?: Error | null) => void }
   | { readonly abandoned: true };
 
 /**
@@ -1053,6 +1054,20 @@ function exchange(
       } catch {
         frame = undefined;
       }
+      if (frame?.type === "native_review_response" && frame.action === "block") {
+        // Only successful stdout completion acknowledges transport handoff.
+        // The broker bounds the remaining socket lifetime; never wait on a
+        // second answer, nor keep a child alive for a lost receipt.
+        socket.on("error", () => socket.destroy());
+        socket.unref();
+        const digest = createHash("sha256").update(received.subarray(0, newline + 1)).digest();
+        finish({ frame, acknowledge(error) {
+          if (error || socket.destroyed || !socket.writable) return void socket.destroy();
+          socket.ref();
+          socket.end(digest, () => socket.destroy());
+        } }, false);
+        return;
+      }
       finish(frame === undefined ? { failure: "response-invalid" } : { frame }, true);
     };
     const onError = (): void => finish({ failure: "unreachable" }, true);
@@ -1200,7 +1215,7 @@ export async function runNativeReviewHookRelay(
     if (frame.type === "native_review_error") {
       return emit(options, { status: "unavailable", reason: frame.code }, providerStdoutFor(frame));
     }
-    return emit(options, { status: frame.action }, providerStdoutFor(frame));
+    return emit(options, { status: frame.action }, providerStdoutFor(frame), answered.acknowledge);
   } catch {
     // No provider text, token, or path is ever included in an outcome, and a
     // relay's own unexpected failure is never a block.
@@ -1236,12 +1251,15 @@ function emit(
   options: NativeReviewHookRelayOptions,
   outcome: NativeReviewHookRelayOutcome,
   stdoutText: string,
+  acknowledge?: (error?: Error | null) => void,
 ): NativeReviewHookRelayOutcome {
   const stream = options.stdout ?? process.stdout;
   guardStdout(stream);
   try {
-    if (stdoutText.length > 0) stream.write(stdoutText);
+    if (acknowledge) stream.write(stdoutText, acknowledge);
+    else if (stdoutText.length > 0) stream.write(stdoutText);
   } catch {
+    acknowledge?.(new Error("stdout failed"));
     // A provider stdout that fails synchronously is the same closed pipe: the
     // provider sees no decision, which is the same as an unavailable review.
   }

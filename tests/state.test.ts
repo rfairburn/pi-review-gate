@@ -230,7 +230,7 @@ test("buildRequestContext preserves user guidance and prior capped reviewer feed
   assert.match(context, /Initial user request:\nupdate sample-client-alpha release bits/);
   assert.match(context, /Additional user guidance during the same review window:/);
   assert.match(context, /2\. the -geolite2 needs to go back for sample-client-beta/);
-  assert.match(context, /complete feedback transmitted to the implementing model with correction deferred at the cap/);
+  assert.match(context, /feedback prepared with correction deferred at the cap/);
   assert.match(context, /Historical prior review feedback/);
   assert.match(context, /Do not assume they remain unresolved/);
   assert.match(context, /A guard is missing/);

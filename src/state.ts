@@ -211,7 +211,9 @@ export interface ReviewGateState {
 export interface PendingModelDelivery {
   deliveryId: string;
   kind: "review_transmission" | "review_authorization" | "reviewer_answer" | "queued_user_input";
-  channel: "follow_up" | "steer";
+  channel: "follow_up" | "steer" | "stop_hook";
+  /** Provider-owned Stop identity. Absence never authorizes a recovered send. */
+  hookTurn?: string;
   message: string;
   status: "queued" | "dispatching" | "delivered" | "uncertain" | "cancelled";
   invocationDir?: string;
@@ -937,16 +939,16 @@ function renderUserRequestContext(window: ReviewWindow): string[] {
 
 function formatDisposition(disposition: ReviewFeedbackDisposition): string {
   if (disposition === "sent_for_observation") {
-    return "complete passing review transmitted to the implementing model";
+    return "passing review prepared for the implementing model";
   }
   if (disposition === "sent_at_cap") {
-    return "complete feedback transmitted to the implementing model with correction deferred at the cap";
+    return "feedback prepared with correction deferred at the cap";
   }
   if (disposition === "sent_review_error") {
-    return "review failure details transmitted to the implementing model";
+    return "review failure details prepared for the implementing model";
   }
   if (disposition === "sent_for_correction") {
-    return "feedback sent for correction";
+    return "feedback prepared for correction";
   }
   if (disposition === "held_then_sent") {
     return "feedback held at the correction cap, then sent for correction";

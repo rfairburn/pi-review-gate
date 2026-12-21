@@ -19,12 +19,12 @@ import { join } from "node:path";
 import { createReviewTurnCoordinator } from "../src/activation/review-turn";
 import {
   deliverAutomaticTransmission,
+  queueAutomaticTransmission,
   recoverPendingModelDeliveries,
   releaseQueuedUserInputs,
 } from "../src/activation/pending-delivery";
 import { modelDeliveryId, queueModelDelivery } from "../src/durable-delivery";
 import { createReviewCancellationCoordinator } from "../src/review-cancellation";
-import type { ReviewRunOutput } from "../src/review";
 import { createState, rememberUserRequest } from "../src/state";
 import { writeReviewDeliveryReceipt } from "../src/transmission";
 import { fakeNeedsChangesConfig } from "./helpers";
@@ -67,10 +67,7 @@ test("an automatic review transmission steers, preserving its durable identity a
     await deliverAutomaticTransmission(
       pi,
       pi,
-      state,
-      { invocationDir } as unknown as ReviewRunOutput,
-      "passed",
-      message,
+      queueAutomaticTransmission(state, invocationDir, "passed", message),
       () => true,
       async () => true,
     );
@@ -153,8 +150,10 @@ test("recovered pending notifications steer while held user input stays held (#4
       kind: "review_authorization", channel: "follow_up", message: authorizationMessage,
     }));
 
-    // A second recovery is idempotent: the receipt suppresses the transmission
-    // and nothing already delivered is sent again.
+    // Crash after receipt publication but before the session save. Recovery
+    // must read the receipt rather than trust a terminal status in memory.
+    transmission.status = "dispatching";
+    transmission.deliveredAt = undefined;
     await recoverPendingModelDeliveries({
       pi,
       state,
@@ -163,6 +162,7 @@ test("recovered pending notifications steer while held user input stays held (#4
       notify: async (message) => { notices.push(message); },
     });
     assert.equal(sent.length, 2);
+    assert.equal(transmission.status, "delivered");
   });
 });
 

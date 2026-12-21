@@ -139,6 +139,8 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { removeReviewBundle, removeTransientWindowBundle } from "../bundle";
@@ -188,6 +190,8 @@ import {
 } from "../review-transmission-pass";
 import { isSessionPeerPrompt } from "./session-peer";
 import { isManagedPrompt } from "./native-managed-prompt";
+import { beginDeliveryAttempt, queueModelDelivery, reconcileDeliveryReceipt } from "../durable-delivery";
+import { trackNativeReviewHandoff } from "./native-review-handoff";
 import { replaceReviewGateState, reviewCheckpointDescriptorIdentity, reviewerSelectionDigest } from "../session-state";
 import { acquireReviewStore, ReviewDirectoryUnavailable, type NativeReviewRecovery, type NativeReviewStore } from "./native-review-recovery";
 import {
@@ -207,6 +211,7 @@ import {
   rememberUserRequest,
   setReviewWindowCheckpointBaseline,
   type ActiveReviewExchange,
+  type PendingModelDelivery,
   type ReviewGateState,
   type ReviewWindow,
 } from "../state";
@@ -529,6 +534,7 @@ interface Conversation {
 /** #1216: what one request knows about its own review attempt, filled in as it
  * runs and read when its reply is composed. */
 interface ReviewAttempt {
+  delivery?: PendingModelDelivery;
   /** Automatic review was On and this request had something to arm or settle. */
   started: boolean;
   /** A verdict was committed to review history, whether or not it was delivered. */
@@ -841,14 +847,12 @@ const OVERSIZED_REASON_HEADLINE: Record<ReviewTransmissionAction, string> = {
  * BEFORE the reviewer's feedback is recorded: a host must never arm a response
  * exchange for a correction it cannot actually deliver.
  */
-function nativeBlockReason(rendered: string, output: ReviewRunOutput, action: ReviewTransmissionAction): string {
-  const normalized = noticeText(rendered);
-  if (Buffer.byteLength(normalized, "utf8") <= MAX_NATIVE_REVIEW_REASON_BYTES) return normalized;
+function overflowReason(invocationDir: string | undefined, action: ReviewTransmissionAction): string {
   const headline = OVERSIZED_REASON_HEADLINE[action];
   // This pass's own transmission, never the shared window directory: at the
   // correction cap that directory holds several passes whose actions conflict.
-  const pointer = output.invocationDir
-    ? ` Read the complete immutable transmission at ${noticeText(join(output.invocationDir, "implementing-model-transmission.md"))}.`
+  const pointer = invocationDir
+    ? ` Read the complete immutable transmission at ${noticeText(join(invocationDir, "implementing-model-transmission.md"))}.`
     : " Read the complete immutable transmission for this pass in this host's review bundle directory.";
   const room = MAX_NATIVE_REVIEW_REASON_BYTES - Buffer.byteLength(headline, "utf8") - 1;
   return `${headline}${boundedText(pointer, Math.max(0, room))}`;
@@ -1038,6 +1042,7 @@ export function createNativeReviewCoordinator(
         window.bundleDir = undefined;
         c.observations.restore(window, saved.observations);
         replaceReviewGateState(c.state, restored.state);
+        for (const delivery of c.state.pendingModelDeliveries) reconcileDeliveryReceipt(delivery, false);
         c.mark = saved.mark;
         toolActivity.set(c.sessionId, saved.activity + activityCount(c.sessionId));
         activityTracked ||= saved.tracked;
@@ -1059,6 +1064,11 @@ export function createNativeReviewCoordinator(
         trackOwners(c);
         c.protectedOwners = references(c);
         c.durableWindow = true;
+      } else if (restored) {
+        // A retired window cannot authorize a send, but it can still owe a
+        // disclosure if the host exited before returning the next notice.
+        c.state.pendingModelDeliveries = restored.state.pendingModelDeliveries.filter(d => d.status === "uncertain");
+        c.durableWindow = c.state.pendingModelDeliveries.length > 0;
       }
       c.storage = storage;
       c.scope = c.state.checkpointScope = storage.scope;
@@ -1081,7 +1091,7 @@ export function createNativeReviewCoordinator(
       const pinned = references(c);
       if (!await c.storage.store.save(c.state, { waveRoots: [], bundles: [] }, config, window && intake(c, window))) return false;
       c.protectedOwners = pinned;
-      c.durableWindow = !!window;
+      c.durableWindow = !!window || c.state.pendingModelDeliveries.some(d => d.status === "uncertain");
       return true;
     } catch { return false; }
   }
@@ -2317,7 +2327,8 @@ export function createNativeReviewCoordinator(
           if (window.activeExchange?.baseline !== output.reviewedBaseline) await output.releaseReviewedBaseline?.();
           return undefined;
         }
-        const reason = nativeBlockReason(rendered, output, action);
+        const message = noticeText(rendered);
+        const reason = Buffer.byteLength(message) <= MAX_NATIVE_REVIEW_REASON_BYTES ? message : overflowReason(output.invocationDir, action);
         // #803: the shared core STAGES a replacement Tools-only basis for a
         // fallback that had to discard an unverifiable checkpoint basis, precisely
         // so this boundary is the moment it becomes visible. Committing it earlier
@@ -2344,6 +2355,18 @@ export function createNativeReviewCoordinator(
         }
         recordReviewTransmissionPass({ state, output, source: "automatic", disposition });
         attempt.recorded = true;
+        if (conversation.storage && window.activeExchange) {
+          // Only the latest response exchange can own a Stop. A newer verdict
+          // supersedes its predecessor, not an ever-growing archive of messages.
+          const undisclosed = state.pendingModelDeliveries.find(d => d.status === "uncertain");
+          state.pendingModelDeliveries.length = 0;
+          attempt.delivery = queueModelDelivery(state, {
+            kind: "review_transmission", channel: "stop_hook", action, message,
+            hookTurn: matched ? observationCut.turnId : undefined,
+            reviewContext: { windowId: window.id, exchangeSequence: window.activeExchange.sequence },
+          });
+          if (undisclosed) state.pendingModelDeliveries.push(undisclosed);
+        }
         if ((structured ? matched : !evidencePolicy.toolOnly) && window.activeExchange?.baseline) recordResponse(window, window.activeExchange);
         stageFallbackLatch();
         // #803: this is the lane's commit boundary, and the only place its
@@ -2491,10 +2514,7 @@ export function createNativeReviewCoordinator(
           };
         }
 
-        // Built before the transmission, committed only after one: a marker or
-        // a cycle count recorded for feedback the model never received would
-        // make the next turn answer a correction that never happened, or reach
-        // the cap without any correction having been delivered.
+        // Charge the recorded verdict once, never again on delivery recovery.
         const correctionMarker = createCorrectionFeedbackMarker({
           result: output.result,
           changes: output.changes,
@@ -2515,7 +2535,7 @@ export function createNativeReviewCoordinator(
             reason: transmission,
             userMessage: notice([
               `review gate: changes requested, automatic correction cap reached (${formatTokenUsage(output.result.usage)})`,
-              "Complete reviewer feedback was transmitted to the implementing model, but automatic correction is deferred.",
+              "Reviewer feedback is ready for the implementing model, but automatic correction is deferred.",
               NATIVE_CAP_CONTINUATION_GUIDANCE,
             ].join("\n")),
           };
@@ -2766,7 +2786,11 @@ export function createNativeReviewCoordinator(
     // successor takes ownership while the hook waits for its serialized slot.
     const deferredStop = unmatchedStop && (historicalTurn !== undefined || conflictsWithLiveTurn !== undefined)
       ? conversation.observations.deferUnmatchedStop() : undefined;
-    const observationCut = steeringCut ?? deferredStop?.receipt ?? conversation.observations.cut(request.event,
+    const prior = conversation.state.pendingModelDeliveries[0];
+    const retryCut = prior?.status === "queued" && request.event === "Stop" && turnId !== undefined
+      && turnId === prior.hookTurn && exactCaptureScope(captureScope)
+      ? conversation.observations.preservePrompt(turnId, conversation.state.reviewWindow) : undefined;
+    const observationCut = steeringCut ?? retryCut ?? deferredStop?.receipt ?? conversation.observations.cut(request.event,
       unmatchedStop ? undefined : turnId, request.stopHookActive);
     if (request.event === "UserPromptSubmit") noteInterruptedResponse(conversation, steeringCut !== undefined);
     let skippedBoundary = false;
@@ -2959,7 +2983,14 @@ export function createNativeReviewCoordinator(
       const recordPrompt = commitPrompt;
       commitPrompt = undefined;
       const continuation = !disposed && !conversation.closed && !scopeRevoked ? recordPrompt?.() : undefined;
-      if (controller.signal.aborted) return interruptedAnswer(verdict, false);
+      if (controller.signal.aborted) {
+        // Even if the relay left, the recorded verdict owns the response
+        // interval needed to prove a later retry belongs to this exact turn.
+        if (attempt.delivery && response && !scopeRevoked && response.window === conversation.state.reviewWindow) {
+          conversation.observations.openResponse(observationCut, response.window, response.exchange);
+        }
+        return interruptedAnswer(verdict, false);
+      }
       if (scopeRevoked) {
         abandonObservationPrompt();
         return deliverable(controller.signal, { action: "allow",
@@ -3095,6 +3126,34 @@ export function createNativeReviewCoordinator(
           if (controller.signal.aborted || lostBoundary()) return { action: "allow" };
           commitPrompt = undefined;
         }
+        const delivery = conversation.state.pendingModelDeliveries[0];
+        if (delivery?.status === "uncertain" || delivery?.status === "dispatching") {
+          reconcileDeliveryReceipt(delivery, false);
+          // Keep the record through settlement and both saves. An interrupted
+          // hook must not silently consume a pending disclosure.
+        } else if (delivery?.status === "queued") {
+          const window = conversation.state.reviewWindow;
+          const context = delivery.reviewContext;
+          if (retryCut && prior === delivery && window && context?.windowId === window.id && delivery.action
+            && context.exchangeSequence === window.activeExchange?.sequence && exactCaptureScope(captureScope)) {
+            attempt.recorded = true;
+            let reason = delivery.message;
+            if (Buffer.byteLength(reason) > MAX_NATIVE_REVIEW_REASON_BYTES) {
+              // The original bundle was transient. Never dereference a saved
+              // path or send the provider a pointer to a deleted transmission.
+              const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-"));
+              conversation.state.ownedBundleDirs.add(dir);
+              await writeFile(join(dir, "implementing-model-transmission.md"), reason, { flag: "wx", mode: 0o600 });
+              reason = overflowReason(dir, delivery.action);
+            }
+            attempt.delivery = delivery;
+            return { action: "block", reason, userMessage: "review gate: recovered pending review feedback; original evidence paths may have expired" };
+          }
+          if (request.event === "UserPromptSubmit" || !window || window.id !== context?.windowId
+            || window.activeExchange?.sequence !== context.exchangeSequence) delivery.status = "cancelled";
+          conversation.recoveryNotice = boundedUserMessage([conversation.recoveryNotice,
+            "review gate: earlier feedback was not sent; this hook could not verify its original review and turn."]);
+        }
         if (request.event === "UserPromptSubmit") {
           if (conversation.provisionalFallbackTurn !== undefined && captureScope === "provisional"
             && observationCut.turnId !== undefined && observationCut.turnId !== conversation.provisionalFallbackTurn) {
@@ -3115,7 +3174,7 @@ export function createNativeReviewCoordinator(
             rememberUserRequest(conversation.state, request.prompt);
             // #736 U16: a hosted row has no slash commands, so the user's next
             // prompt into a capped window is `/review-continue`. The follow-up is
-            // not re-sent: the cap transmission already delivered that feedback.
+            // not re-sent: authorization is separate from feedback handoff.
             // Only the notice travels, on an allow.
             return continueCappedCorrection(conversation.state, options)?.notice;
           };
@@ -3169,6 +3228,19 @@ export function createNativeReviewCoordinator(
       }).then(async (verdict): Promise<NativeReviewVerdict> => {
         if (!conversation.storage || conversation.closed) return verdict;
         const saved = await persist(conversation);
+        const delivery = attempt.delivery;
+        // Publish the claim before exposing feedback to the broker. Both saves
+        // yield, so apply the same cancellation and identity fences after both.
+        if (delivery && verdict.action === "block" && saved && !controller.signal.aborted && !lostBoundary() && !conversation.closed) {
+          beginDeliveryAttempt(delivery);
+          const claimed = await persist(conversation);
+          if (!claimed || controller.signal.aborted || lostBoundary() || conversation.closed || disposed || reported
+            || (typeof captureScope === "object" && !exactCaptureScope(captureScope))) {
+            delivery.status = "queued";
+            delivery.dispatchStartedAt = undefined;
+            if (claimed && !await persist(conversation, conversation.closed)) conversation.recoveryNotice = SAVE_NOTICE;
+          }
+        }
         if (conversation.closed || disposed || reported) return { action: "allow" };
         if (lostBoundary() && !identityLost) return { action: "allow" };
         if (signal.aborted) {
@@ -3181,6 +3253,25 @@ export function createNativeReviewCoordinator(
           ? "review gate: conversation identity was lost after recording the review; feedback was not delivered on this hook"
           : automaticReviewFailureNotice({ kind: "interrupted", phase })) };
         if (controller.signal.aborted) return verdict.action === "allow" ? verdict : { action: "allow" };
+        if (delivery && verdict.action === "block" && typeof captureScope === "object" && !exactCaptureScope(captureScope)) return { action: "allow" };
+        const pending = conversation.state.pendingModelDeliveries;
+        if (pending.some(d => d.status === "uncertain")) {
+          verdict = { ...verdict, userMessage: boundedUserMessage([
+            "review gate: earlier feedback handoff is uncertain; it will not be replayed. Check the prior review before continuing.", verdict.userMessage]) };
+          conversation.state.pendingModelDeliveries = pending.filter(d => d.status !== "uncertain");
+          saveActivity(conversation);
+        }
+        if (delivery && verdict.action === "block") {
+          if (delivery.status !== "dispatching") return { action: "allow", userMessage: boundedUserMessage([
+            SAVE_NOTICE, "Review feedback was not sent.", verdict.userMessage]) };
+          trackNativeReviewHandoff(verdict, outcome => {
+            if (conversation.state.pendingModelDeliveries[0] !== delivery) return;
+            if (outcome === "not-written") delivery.status = "queued";
+            else reconcileDeliveryReceipt(delivery, outcome === "handed-off");
+            if (delivery.status === "delivered") delivery.message = "";
+            saveActivity(conversation);
+          });
+        }
         return saved ? verdict : { ...verdict, userMessage: boundedUserMessage([SAVE_NOTICE, verdict.userMessage]) };
       });
 

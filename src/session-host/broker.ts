@@ -326,6 +326,7 @@ import {
   type NativeReviewToolObservation,
   type NativeReviewVerdict,
 } from "./native-review-hook-protocol";
+import { takeNativeReviewHandoff, type Handoff } from "./native-review-handoff";
 import type { NativeMcpToolEndpoint } from "./native-mcp-stdio";
 import { isNativeCliBackend, type NativeCliBackend } from "./session-backend";
 
@@ -1103,6 +1104,7 @@ interface NativeReviewSourceRecord {
 
 /** Post-authentication state of one held native review connection. */
 interface NativeReviewConnectionState {
+  receipt?: { expected: Buffer; settle: Handoff };
   readonly record: NativeReviewSourceRecord;
   /** Aborted when the socket closes WHILE the host is still reviewing. */
   readonly controller: AbortController;
@@ -2816,7 +2818,14 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       // provider hook ends its write side it can no longer receive a verdict,
       // so the host's in-flight review is aborted now rather than left running
       // for an answer nobody can read.
-      if (conn.review !== undefined) this.#destroyConnection(conn);
+      if (conn.review !== undefined) {
+        const receipt = conn.review.receipt;
+        if (receipt && receipt.expected.equals(conn.buffered)) {
+          conn.review.receipt = undefined;
+          receipt.settle("handed-off");
+        }
+        this.#destroyConnection(conn);
+      }
     });
     socket.on("error", () => {
       this.#destroyConnection(conn);
@@ -2860,9 +2869,13 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       return;
     }
     if (conn.review !== undefined) {
-      // An authenticated native review connection carries exactly one request
-      // line and then only ever reads its answer: any further byte is a protocol
-      // violation, and it never re-enters Pi/hook/MCP framing.
+      // Only a tracked answer permits trailing bytes: its fixed-size digest
+      // followed by EOF, never another request. Reject excess before buffering.
+      const receipt = conn.review.receipt;
+      if (receipt && conn.buffered.length + chunk.length <= receipt.expected.length) {
+        conn.buffered = Buffer.concat([conn.buffered, chunk]);
+        return;
+      }
       this.#destroyConnection(conn);
       return;
     }
@@ -3812,7 +3825,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     // replies and descriptors outside every limit. When the socket is already gone
     // there is no reply left to drain, so the slot returns now.
     entry.handlerSettled = true;
+    const settle = outcome.settled === "value" ? takeNativeReviewHandoff(outcome.verdict) : undefined;
     if (entry.closed || conn.destroyed || conn.superseded || entry.record.released) {
+      settle?.("not-written");
       this.#releaseNativeReviewSlot(entry);
       return;
     }
@@ -3831,6 +3846,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       verdict = undefined;
     }
     if (verdict === undefined) {
+      settle?.("not-written");
       this.#answerNativeReview(conn, entry, { version: 1, type: "native_review_error", code: "failed" });
       return;
     }
@@ -3840,7 +3856,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       action: verdict.action,
       ...(verdict.reason === undefined ? {} : { reason: verdict.reason }),
       ...(verdict.userMessage === undefined ? {} : { userMessage: verdict.userMessage }),
-    });
+    }, settle);
   }
 
   /** Writes this connection's ONE answer frame and ends it. Never a second frame. */
@@ -3848,6 +3864,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     conn: ConnectionState,
     entry: NativeReviewConnectionState,
     frame: NativeReviewServerFrame,
+    settle?: Handoff,
   ): void {
     if (entry.answered || conn.destroyed || conn.superseded) return;
     entry.answered = true;
@@ -3855,6 +3872,8 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     try {
       encoded = encodeNativeReviewServerFrame(frame);
     } catch {
+      settle?.("not-written");
+      settle = undefined;
       // A verdict that cannot fit its own bound is a failed review, never a
       // truncated frame and never a block.
       try {
@@ -3874,9 +3893,10 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
         conn.socket.write(encoded, () => this.#destroyConnection(conn));
         return;
       }
-      // `end` flushes the single answer frame and then closes this held socket;
-      // no request data is echoed and no further frame is accepted.
-      conn.socket.end(encoded);
+      if (settle) {
+        entry.receipt = { expected: createHash("sha256").update(encoded).digest(), settle };
+        conn.socket.write(encoded);
+      } else conn.socket.end(encoded);
     } catch {
       this.#destroyConnection(conn);
       return;
@@ -3910,6 +3930,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     const entry = conn.review;
     if (!entry || entry.closed) return;
     entry.closed = true;
+    entry.receipt?.settle("uncertain");
     if (!entry.slotted) return;
     if (entry.handlerSettled) this.#releaseNativeReviewSlot(entry);
     else if (!entry.controller.signal.aborted) abortQuietly(entry.controller);

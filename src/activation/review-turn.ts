@@ -19,7 +19,7 @@ import { collectPausedReviewExchange, ReviewerQuestionSupersededError, runReview
 import { captureReviewCheckpoint, releaseReviewCheckpoint } from "../review-checkpoint";
 import { nameBlockers, ReviewReadinessController, withPendingResults, type ReviewReadiness } from "../review-readiness";
 import { type ReviewCancellationCoordinator } from "../review-cancellation";
-import { buildReviewAuthorizationMessage, type ReviewTransmissionAction } from "../transmission";
+import { buildReviewAuthorizationMessage } from "../transmission";
 import { recordReviewTransmissionPass, renderReviewTransmissionMessage, type ReviewTransmissionPass } from "../review-transmission-pass";
 import {
   activeExchangeHasBaseline,
@@ -32,13 +32,14 @@ import {
   keepsForwardOnlyRawBasis,
   rememberUserRequest,
   setReviewWindowCheckpointBaseline,
+  type PendingModelDelivery,
   type ReviewGateState,
   type ReviewWindow,
 } from "../state";
 import { combineTokenUsage, extractPiUsageFromMessages, formatTokenUsage, type TokenUsage } from "../usage";
 import { findTriggeringCustomMessage, type ScheduledOrchestratorTurnTracker } from "../scheduling/orchestrator-turn";
 import { sendNoticeUnlessItThrows, sendNoticeWhileSessionActive } from "./diagnostics";
-import { deliverAutomaticTransmission, releaseQueuedUserInputs } from "./pending-delivery";
+import { deliverAutomaticTransmission, queueAutomaticTransmission, releaseQueuedUserInputs } from "./pending-delivery";
 import { automaticReviewFailureNotice, reviewerFailureNotice } from "../review-failure";
 import { createReviewAbortController, type ReviewAbortHandle } from "./review-abort";
 import { beginOwnedReviewActivity, endOwnedReviewActivity, registerReviewActivitySource } from "./review-activity";
@@ -1299,7 +1300,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         && deps.state.reviewWindow === window && window.activeExchange === responseExchange;
       const transmit = async (
         details: ReviewTransmissionPass, onRecorded?: () => void,
-      ): Promise<string | undefined> => {
+      ): Promise<PendingModelDelivery | undefined> => {
         try {
           const message = await renderReviewTransmissionMessage(details);
           const ready = await readiness.check();
@@ -1330,6 +1331,11 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           recorded = true;
           responseExchange = window.activeExchange;
           onRecorded?.();
+          // Publish the pending message with the verdict, not after the UI notice.
+          const queued = output.invocationDir && responseExchange
+            ? queueAutomaticTransmission(deps.state, output.invocationDir, details.action, message,
+              { windowId: window.id, exchangeSequence: responseExchange.sequence })
+            : undefined;
           // The new after descriptor is reachable from state; save before
           // retiring the previous response baseline. On save failure retain both.
           await deps.persist();
@@ -1343,7 +1349,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
             await releaseInputIfOwned();
             return undefined;
           }
-          return message;
+          return queued;
         } catch (error) {
           // A transmission that fails before recording feedback never hands off
           // the after descriptor. Once reachable from state, retain on any save
@@ -1352,12 +1358,9 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           throw error;
         }
       };
-      const deliver = (action: ReviewTransmissionAction, message: string): Promise<void> =>
-        deliverAutomaticTransmission(deps.pi, noticeTarget, deps.state, output, action, message,
-          isCurrentSession, deps.persistAutomaticDelivery, ownsResponseExchange,
-          responseExchange !== undefined
-            ? { windowId: window.id, exchangeSequence: responseExchange.sequence }
-            : undefined);
+      const deliver = (delivery: PendingModelDelivery): Promise<void> =>
+        deliverAutomaticTransmission(deps.pi, noticeTarget, delivery,
+          isCurrentSession, deps.persistAutomaticDelivery, ownsResponseExchange);
       if (output.result?.verdict === "pass") {
         const transmission = await transmit({
           state: deps.state,
@@ -1372,7 +1375,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           `review gate: ${output.result.error === "partial_reviewer_error" ? "passed with reviewer warnings" : "passed"} (${formatTokenUsage(output.result.usage)})${output.evidenceMethod && output.evidenceMethod !== "snapshot" ? ` — ${evidenceMethodNotice(output.evidenceMethod)}` : ""}`,
           () => deps.isSessionActive(),
         );
-        await deliver("passed", transmission);
+        await deliver(transmission);
         await releaseInputIfOwned();
         return;
       }
@@ -1401,7 +1404,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
             ].join("\n"),
             () => deps.isSessionActive(),
           );
-          await deliver("deferred", transmission);
+          await deliver(transmission);
           await releaseInputIfOwned();
           return;
         }
@@ -1433,12 +1436,12 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
             noticeTarget,
             [
               `review gate: changes requested, automatic correction cap reached (${formatTokenUsage(output.result.usage)})`,
-              "Complete reviewer feedback was transmitted to the implementing model, but automatic correction is deferred.",
+              "Reviewer feedback is queued for the implementing model, but automatic correction is deferred.",
               `Prompt again or use /review-continue to authorize another ${reviewConfig.maxCorrectionCycles} automatic correction cycle(s). Use /review-clear to start over.`,
             ].join("\n"),
             () => deps.isSessionActive(),
           );
-          await deliver("deferred", deferredTransmission);
+          await deliver(deferredTransmission);
           await releaseInputIfOwned();
           return;
         }
@@ -1458,7 +1461,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           `review gate: changes requested (${formatTokenUsage(output.result.usage)})`,
           () => deps.isSessionActive(),
         );
-        await deliver("correction_required", transmission);
+        await deliver(transmission);
         await releaseInputIfOwned();
         return;
       }
@@ -1473,7 +1476,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           action: "review_error",
         });
         if (transmission === undefined) return;
-        await deliver("review_error", transmission);
+        await deliver(transmission);
       }
       await sendNoticeWhileSessionActive(noticeTarget, failed, () => deps.isSessionActive());
       await releaseInputIfOwned();

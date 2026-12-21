@@ -22,7 +22,7 @@
  *
  * Wire shape (newline-delimited JSON, every field closed and strictly typed):
  *
- * - relay -> broker, the ONE and only client line, authenticated by this
+ * - relay -> broker, the ONE and only request line, authenticated by this
  *   family's own strict decoder (never inside Pi hello/status semantics):
  *   `native_review_request` {instanceId, generation, backend, token, event,
  *   sessionId, turnId?, promptId?, stopHookActive?, backgroundTasks?,
@@ -37,6 +37,9 @@
  * - broker -> relay, exactly one frame per authenticated request:
  *   `native_review_response` {action:"allow"|"block", reason?, userMessage?}
  *   or `native_review_error` {code:"busy"|"unavailable"|"failed"}.
+ * - After writing a block to provider stdout, the relay returns the raw SHA-256
+ *   digest of that exact answer line (including newline) and EOF. Only a broker
+ *   tracking that handoff waits for the receipt. It is not another request.
  *
  * The connection is HELD open between those two frames — that is the family's
  * whole point — so the broker aborts the handler's signal when the socket

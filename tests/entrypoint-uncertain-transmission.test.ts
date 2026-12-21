@@ -3,6 +3,7 @@
 // fail-closed persistence failures, shutdown races, and in-session notice
 // deduplication against pre-existing uncertain records.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
@@ -35,6 +36,7 @@ async function deliveryFailure(t: TestContext, settle: () => Promise<unknown>): 
 async function createUncertainTransmissionHarness(input: {
   dir: string;
   sessionFile: string;
+  onNotice?: (message: string) => void;
   diagnostic?: string;
   beforeThrow?: () => void | Promise<void>;
 }): Promise<{
@@ -95,7 +97,7 @@ review: { activeReviewers: [
     const ctx = {
       cwd: input.dir,
       ui: {
-        notify(message: string) { notices.push(message); },
+        notify(message: string) { notices.push(message); input.onNotice?.(message); },
       },
       sessionManager: {
         getSessionId: () => sessionId,
@@ -115,10 +117,14 @@ test("a throwing automatic transmission is durably uncertain and surfaced once i
   await writeFile(sessionFile, "", "utf8");
 
   try {
+    let atNotice = "";
     const { mkRuntime } = await createUncertainTransmissionHarness({
       dir,
       sessionFile,
       diagnostic: "transport unavailable: the follow-up channel rejected the review transmission",
+      onNotice(message) {
+        if (message.includes("review gate: passed")) atNotice = readFileSync(`${sessionFile}.pi-review-gate-state.json`, "utf8");
+      },
     });
 
     // First session: the automatic review passes and the follow-up transport
@@ -134,6 +140,10 @@ test("a throwing automatic transmission is durably uncertain and surfaced once i
     await trigger(first.hooks, "agent_end", { cwd: dir }, first.ctx);
     await trigger(first.hooks, "agent_settled", { cwd: dir }, first.ctx);
 
+    const queued = JSON.parse(atNotice).state;
+    assert.equal(queued.reviewWindow.reviewHistory.length, 1);
+    assert.equal(queued.pendingModelDeliveries[0].status, "queued");
+    assert.equal(queued.pendingModelDeliveries[0].message, first.followUps[0]?.message);
     assert.equal(first.followUps.length, 1, "the transport was attempted exactly once");
     const uncertainNotices = first.notices.filter((notice) => notice.includes("is uncertain"));
     assert.equal(uncertainNotices.length, 1, "exactly one in-session uncertain notice");

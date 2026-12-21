@@ -176,7 +176,7 @@ review: { activeReviewers: [
     assert.match(noticeText, /automatic correction cap reached/);
     assert.ok(statuses.some(([, text]) => text?.includes("reviewing changes")));
     assert.deepEqual(statuses.at(-1), ["review-gate", undefined]);
-    assert.match(noticeText, /Complete reviewer feedback was transmitted to the implementing model/);
+    assert.match(noticeText, /Reviewer feedback is queued for the implementing model/);
     assert.match(noticeText, /Prompt again or use \/review-continue to authorize/);
     assert.doesNotMatch(noticeText, /missing guard/);
     assert.equal(followUps.length, 1);
@@ -2230,7 +2230,7 @@ test("a passing multi-model review discloses every result and reviews changes ma
           "const sawHistory=input.includes('Complete individual reviewer results delivered to the implementing model:')",
           `&&input.includes(${JSON.stringify(peerSummary)})`,
           `&&input.includes(${JSON.stringify(`${id} approved with useful observation`)})`,
-          "&&input.includes('complete passing review transmitted to the implementing model');",
+          "&&input.includes('passing review prepared for the implementing model');",
           "process.stdout.write(JSON.stringify(sawHistory",
           `?{verdict:'pass',summary:${JSON.stringify(`${id} saw the complete prior pass`)},findings:[]}`,
           `:{verdict:'needs_changes',summary:${JSON.stringify(`${id} did not see complete prior reviewer results`)},findings:[{severity:'blocking',file:'session',line:null,issue:'prior multi-model pass was hidden',recommendation:'deliver every prior reviewer result'}]}));`,

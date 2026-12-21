@@ -1208,7 +1208,7 @@ externalAgents: {
           "const ok=s.includes('is the capped finding still valid?')",
           "&& s.includes('change index with the existing API')",
           "&& s.includes('capped-window-tool-evidence')",
-          "&& s.includes('complete feedback transmitted to the implementing model with correction deferred at the cap')",
+          "&& s.includes('feedback prepared with correction deferred at the cap')",
           "&& s.includes('The existing API path is missing a guard.')",
           "&& s.includes('Review found blocking issues. Add the missing guard.')",
           "&& s.includes('-before')",

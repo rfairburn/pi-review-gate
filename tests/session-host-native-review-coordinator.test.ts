@@ -60,6 +60,7 @@ import {
   type NativeReviewVerdict,
   sanitizeNativeReviewProviderInput,
 } from "../src/session-host/native-review-hook-protocol";
+import { TOOL_ONLY_HISTORY_NOTICE } from "../src/review-evidence";
 import { formatSessionPeerMessage, isSessionPeerEnvelope, sessionPeerHostId, type SessionPeerEnvelope } from "../src/session-host/session-peer";
 import { NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS } from "../src/session-host/native-review-hook-launch-prep";
 import { NATIVE_REVIEW_HOOK_RELAY_DEADLINE_MS } from "../src/session-host/native-review-hook-relay";
@@ -1204,6 +1205,313 @@ for (const failure of ["rejection", "record publication"] as const) {
       }
     });
   }
+}
+
+// ---------------------------------------------------------------------------
+// #1215: an explicit Primary evidence-method change applies to the open window.
+// ---------------------------------------------------------------------------
+
+const METHOD_RESET = /WARNING: Primary evidence method changed: Tools \+ workspace changes → Tools only\. CURRENT Primary collected evidence was RESET; outstanding reviewer findings, correction requirements and pending deliveries remain in force/g;
+const METHOD_REBASE = /Primary evidence method changed: Tools only → Tools \+ workspace changes\. Existing tool evidence was retained and a NEW snapshot baseline established/g;
+const occurrences = (messages: readonly (string | undefined)[], pattern: RegExp): number =>
+  (messages.join("\n").match(pattern) ?? []).length;
+
+function selectEvidence(harness: Harness, evidence: NonNullable<ReviewGateConfig["review"]>["evidence"]): void {
+  harness.config = { ...harness.config, review: { ...harness.config.review!, evidence } };
+}
+
+async function saveEvidenceSettings(harness: Harness): Promise<readonly string[]> {
+  return harness.coordinator.onEvidenceSettingsSaved(harness.config);
+}
+
+const eventCalls = (evidence: EvidenceBundle): string[] =>
+  evidence.events.filter(({ phase }) => phase === "tool_call").map(({ summary }) => summary);
+const changedPaths = async (invocation: string): Promise<string[]> =>
+  (JSON.parse(await readText(join(invocation, "changed-files.json"))) as { path: string }[]).map(({ path }) => path).sort();
+
+for (const backend of ["claude", "codex"] as const) {
+  const sender = (harness: Harness) => (request: NativeReviewRequest, turnId = "root") =>
+    harness.coordinator.onReviewRequest(observationCut(backend, request, turnId), newAbortSignal().signal, true);
+  const correctionStop = (id: string) => ({ ...stop(id), stopHookActive: true });
+
+  /** One reviewed turn with an outstanding finding, and a correction that has already reported work. */
+  async function openCorrection(harness: Harness, id: string) {
+    const send = sender(harness);
+    await harness.setMode("needs_changes");
+    assert.deepEqual(await send(ups(id)), { action: "allow" });
+    reportWrite(harness, id, "root", "initial");
+    await writeFile(join(harness.workspace, "initial.ts"), "initial\n", "utf8");
+    const blocked = await send(stop(id));
+    assert.match(blocked.userMessage ?? "", /changes requested/);
+    const first = await observationBundle(blocked);
+    assert.deepEqual(eventCalls(first.evidence), ["initial call"]);
+    reportWrite(harness, id, "root", "before change");
+    await writeFile(join(harness.workspace, "before-change.ts"), "before change\n", "utf8");
+    return { send, first, firstEvidence: await readText(join(first.invocation, "evidence.json")) };
+  }
+
+  /** The next assessment continues the same window: its direction, finding, numbering and prior artifacts. */
+  async function assertSameWindow(opened: Pick<Awaited<ReturnType<typeof openCorrection>>, "first" | "firstEvidence">,
+    next: Awaited<ReturnType<typeof observationBundle>>) {
+    assert.equal(next.root, opened.first.root, "no new review window was needed");
+    const request = await readText(join(next.invocation, "request.md"));
+    assert.match(request, /Review window: 1\n/);
+    assert.match(request, /add a retry to upload\(\)/, "the accepted direction is kept");
+    assert.match(request, /Review [12] \(automatic; needs_changes;/, "the review history is kept");
+    assert.match(request, /blocking index\.ts: missing test add coverage/, "the outstanding finding is kept");
+    assert.equal(await readText(join(opened.first.invocation, "evidence.json")), opened.firstEvidence, "a finished review is never rewritten");
+  }
+
+  for (const detectedBy of ["host save", "next prompt"] as const) {
+    /** Apply the change already written to the live configuration, returning its user notices and the turn that continues. */
+    const apply = async (harness: Harness, id: string, send: ReturnType<typeof sender>) => {
+      if (detectedBy === "host save") return { notices: await saveEvidenceSettings(harness), turn: "root", stopping: correctionStop(id) };
+      const prompted = await send(ups(id, "continue the correction"), "next");
+      assert.equal(prompted.action, "allow");
+      assert.equal(prompted.reason, undefined, "the notice is for the user only");
+      return { notices: [prompted.userMessage ?? ""], turn: "next", stopping: stop(id) };
+    };
+
+    test(`#1215 ${backend}: a change to Tools only (${detectedBy}) resets the open correction's evidence and keeps its obligations`, async () => {
+      const harness = await createHarness({ backend, git: false });
+      const id = "method-reset";
+      try {
+        harness.config = { ...harness.config, maxCorrectionCycles: 1 };
+        const opened = await openCorrection(harness, id);
+        const { send } = opened;
+        selectEvidence(harness, { primaryToolOnly: true });
+        const { notices, turn, stopping } = await apply(harness, id, send);
+        assert.equal(occurrences(notices, METHOD_RESET), 1, "the reset is disclosed when it applies");
+        assert.equal(await harness.calls(), 1, "changing the method starts no reviewer");
+
+        // Work after the change belongs to the same window and is still observed.
+        reportWrite(harness, id, turn, "after change");
+        const corrected = await send(stopping, turn);
+        assert.equal(await harness.calls(), 2);
+        const second = await observationBundle(corrected, "0002");
+        await assertToolMethodBundle(second.invocation, "tool-only");
+        assert.deepEqual(second.evidence.events.map(({ summary }) => summary), ["after change call", "after change result"],
+          "neither the reviewed nor the unreviewed earlier evidence survives the reset");
+        await assertSameWindow(opened, second);
+        assert.match(corrected.userMessage ?? "", /automatic correction cap reached/, "the spent correction budget is kept");
+        assert.equal(occurrences([corrected.userMessage, corrected.reason], METHOD_RESET), 0, "the change is disclosed once, never to the model");
+        if (detectedBy === "host save") assert.deepEqual(await saveEvidenceSettings(harness), [], "an unchanged save transitions nothing");
+      } finally {
+        await harness.dispose();
+      }
+      assert.deepEqual(await harness.records(), [], "the replaced snapshot stays owned until it is released");
+    });
+
+    test(`#1215 ${backend}: a change to workspace snapshots (${detectedBy}) keeps tool observations and covers later work only`, async () => {
+      const harness = await createHarness({ backend, git: false });
+      const id = "method-rebase";
+      try {
+        selectEvidence(harness, { primaryToolOnly: true });
+        const opened = await openCorrection(harness, id);
+        const { send } = opened;
+        await assertToolMethodBundle(opened.first.invocation, "tool-only");
+        assert.deepEqual(await harness.records(), []);
+
+        selectEvidence(harness, { primaryToolOnly: false });
+        const { notices, turn, stopping } = await apply(harness, id, send);
+        assert.equal(occurrences(notices, METHOD_REBASE), 1);
+        assert.equal(occurrences(notices, METHOD_RESET), 0);
+        assert.equal((await harness.records()).length, 1, "the new basis is captured when the change applies");
+        assert.equal(await harness.calls(), 1);
+
+        reportWrite(harness, id, turn, "after change");
+        await writeFile(join(harness.workspace, "after-change.ts"), "after change\n", "utf8");
+        const corrected = await send(stopping, turn);
+        assert.equal(await harness.calls(), 2);
+        const second = await observationBundle(corrected, "0002");
+        const metadata = JSON.parse(await readText(join(second.invocation, "metadata.json")));
+        assert.equal(metadata.evidenceMethod, "snapshot");
+        assert.equal(metadata.evidenceCoverageNotice, TOOL_ONLY_HISTORY_NOTICE, "no retrospective snapshot coverage is claimed");
+        assert.deepEqual(await changedPaths(second.invocation), ["after-change.ts"]);
+        assert.doesNotMatch(await readText(join(second.invocation, "patch.diff")), /initial\.ts|before-change\.ts/);
+        assert.deepEqual(eventCalls(second.evidence), ["initial call", "before change call", "after change call"]);
+        await assertSameWindow(opened, second);
+        assert.equal(occurrences([corrected.userMessage, corrected.reason], METHOD_REBASE), 0);
+      } finally {
+        await harness.dispose();
+      }
+      assert.deepEqual(await harness.records(), []);
+    });
+  }
+
+  test(`#1215 ${backend}: a Stop that first sees an outside change to Tools only never reviews the reset evidence`, async () => {
+    const harness = await createHarness({ backend, git: false });
+    const id = "stop-detects-change";
+    try {
+      const opened = await openCorrection(harness, id);
+      const { send } = opened;
+      selectEvidence(harness, { primaryToolOnly: true });
+      const detected = await send(correctionStop(id));
+      assert.equal(occurrences([detected.userMessage], METHOD_RESET), 1);
+      assert.equal(detected.action, "allow");
+      assert.equal(await harness.calls(), 1, "nothing collected after the reset is left to assess");
+
+      const prompted = await send(ups(id, "continue the correction"), "next");
+      assert.equal(occurrences([prompted.userMessage], METHOD_RESET), 0, "one change is applied and disclosed once");
+      reportWrite(harness, id, "next", "after change");
+      const second = await observationBundle(await send(stop(id), "next"), "0002");
+      await assertToolMethodBundle(second.invocation, "tool-only");
+      assert.deepEqual(eventCalls(second.evidence), ["after change call"]);
+      await assertSameWindow(opened, second);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  test(`#1215 ${backend}: a running reviewer keeps its captured input and the change applies to the correction it requests`, async (t) => {
+    const harness = await createHarness({ backend, git: false });
+    const id = "change-during-review";
+    const send = sender(harness);
+    const guard = hangGuard("a method change during a review");
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    // The real run stays unsettled until the save has been issued.
+    const realRun = reviewCore.runReview;
+    const mocked = t.mock.method(reviewCore, "runReview", async (input: ReviewRunInput) => {
+      const output = await realRun(input);
+      await held;
+      return output;
+    });
+    try {
+      await harness.setMode("needs_changes");
+      await send(ups(id));
+      reportWrite(harness, id, "root", "initial");
+      await writeFile(join(harness.workspace, "initial.ts"), "initial\n", "utf8");
+      const reviewing = send(stop(id));
+      await waitFor(async () => await harness.calls() === 1);
+      selectEvidence(harness, { primaryToolOnly: true });
+      // The save may answer now or after the review: either way it is disclosed once.
+      const saving = saveEvidenceSettings(harness).then((notices) => ({ notices }), (error: unknown) => ({ error }));
+      release();
+      const blocked = await guard.watch(reviewing);
+      const saved = await guard.watch(saving);
+      if ("error" in saved) throw saved.error;
+      mocked.mock.restore();
+
+      assert.match(blocked.userMessage ?? "", /changes requested/, "the running review still settles");
+      const first = await observationBundle(blocked);
+      const metadata = JSON.parse(await readText(join(first.invocation, "metadata.json")));
+      assert.equal(metadata.evidenceMethod, "snapshot");
+      assert.deepEqual(eventCalls(first.evidence), ["initial call"]);
+      assert.deepEqual(await changedPaths(first.invocation), ["initial.ts"]);
+      const firstEvidence = await readText(join(first.invocation, "evidence.json"));
+
+      reportWrite(harness, id, "root", "after change");
+      const corrected = await send(correctionStop(id));
+      const second = await observationBundle(corrected, "0002");
+      await assertToolMethodBundle(second.invocation, "tool-only");
+      assert.deepEqual(eventCalls(second.evidence), ["after change call"], "the correction's own work is not lost to the deferred reset");
+      await assertSameWindow({ first, firstEvidence }, second);
+      assert.equal(occurrences([...saved.notices, blocked.userMessage, corrected.userMessage], METHOD_RESET), 1);
+      assert.equal(await harness.calls(), 2);
+    } finally {
+      release();
+      guard.done();
+      await harness.dispose();
+    }
+  });
+
+  test(`#1215 ${backend}: a superseded settings capture releases its checkpoint without changing the next conversation`, async () => {
+    const hold = captureHold();
+    const harness = await createHarness({ backend, git: false, observeBaselineCapture: hold.seam });
+    const guard = hangGuard("superseding a settings capture");
+    try {
+      const send = sender(harness);
+      selectEvidence(harness, { primaryToolOnly: true });
+      await send(ups("original"));
+      hold.arm();
+      selectEvidence(harness, { primaryToolOnly: false });
+      const saving = saveEvidenceSettings(harness).catch(() => []);
+      await waitFor(() => hold.held() === 1);
+      selectEvidence(harness, { primaryToolOnly: true });
+      await guard.watch(send(ups("replacement")));
+      assert.deepEqual(await guard.watch(saving), []);
+      hold.release();
+      await waitFor(async () => (await harness.records()).length === 0);
+      reportWrite(harness, "replacement", "root", "replacement");
+      const reviewed = await observationBundle(await send(stop("replacement")));
+      await assertToolMethodBundle(reviewed.invocation, "tool-only");
+      assert.deepEqual(eventCalls(reviewed.evidence), ["replacement call"]);
+    } finally {
+      hold.release();
+      guard.done();
+      await harness.dispose();
+    }
+  });
+
+  for (const snapshotFailureFallback of [true, false]) {
+    test(`#1215 ${backend}: failed prospective capture respects fallback ${snapshotFailureFallback}`, async () => {
+      const harness = await createHarness({ backend, git: false });
+      const id = "failed-rebase";
+      let undo: (() => Promise<void>) | undefined;
+      try {
+        selectEvidence(harness, { primaryToolOnly: true });
+        const send = sender(harness);
+        await send(ups(id));
+        reportWrite(harness, id, "root", "retained");
+        undo = await breakCapture(harness);
+        selectEvidence(harness, { primaryToolOnly: false, snapshotFailureFallback });
+        const warning = (await saveEvidenceSettings(harness)).join("\n");
+        assert.match(warning, snapshotFailureFallback ? /rest of this session/ : /fallback is Off/);
+        assert.doesNotMatch(warning, /RESET|review-clear/);
+        await undo();
+        undo = undefined;
+        assert.deepEqual(await saveEvidenceSettings(harness), []);
+        const result = await send(stop(id));
+        if (snapshotFailureFallback) {
+          const reviewed = await observationBundle(result);
+          await assertToolMethodBundle(reviewed.invocation, "tool-only-fallback");
+          assert.deepEqual(eventCalls(reviewed.evidence), ["retained call"]);
+        } else {
+          assert.equal(result.action, "allow");
+          assert.equal(await harness.calls(), 0);
+          assert.match(result.userMessage ?? "", /not reviewed|disabled/i);
+        }
+      } finally {
+        await undo?.();
+        await harness.dispose();
+      }
+    });
+  }
+
+  test(`#1215 ${backend}: an automatic snapshot-failure fallback never resets the open correction's evidence`, async () => {
+    const harness = await createHarness({ backend, git: false });
+    const id = "fallback-is-not-a-change";
+    let undo: (() => Promise<void>) | undefined;
+    try {
+      const opened = await openCorrection(harness, id);
+      const { send } = opened;
+      undo = await breakCapture(harness);
+      const fallback = await send(correctionStop(id));
+      const second = await observationBundle(fallback, "0002");
+      await assertToolMethodBundle(second.invocation, "tool-only-fallback");
+      assert.deepEqual(eventCalls(second.evidence), ["initial call", "before change call"]);
+      await assertSameWindow(opened, second);
+      assert.match(fallback.userMessage ?? "", /rest of this session/);
+      await undo();
+      undo = undefined;
+
+      // Neither the next hook nor a save mistakes the session fallback for a selection.
+      const prompted = await send(ups(id, "continue the correction"), "next");
+      reportWrite(harness, id, "next", "after fallback");
+      const later = await send(stop(id), "next");
+      const third = await observationBundle(later, "0003");
+      await assertToolMethodBundle(third.invocation, "tool-only-fallback");
+      // A correction bundle shows the first and latest exchanges; the one between keeps its own record.
+      assert.deepEqual(eventCalls(third.evidence), ["initial call", "after fallback call"]);
+      assert.match(await readText(join(third.root, "exchanges", "0002", "tool-events.json")), /before change result/);
+      assert.equal(occurrences([fallback.userMessage, prompted.userMessage, later.userMessage], METHOD_RESET), 0);
+      assert.deepEqual(await saveEvidenceSettings(harness), []);
+    } finally {
+      await undo?.();
+      await harness.dispose();
+    }
+  });
 }
 
 // #1200: hosted native rows carry the configured capture deadline at the prompt
@@ -3803,10 +4111,14 @@ test("switching to configured Tools only after arming is not a snapshot failure"
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     harness.coordinator.noteToolActivity(id, { toolName: "Write" });
     harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
-    assert.deepEqual(await harness.coordinator.onReviewRequest(stop(id), newAbortSignal().signal), { action: "allow" },
-      "quiet, as it was before the fallback existed: no snapshot failed, so nothing warns about one");
+    const stopped = await harness.coordinator.onReviewRequest(stop(id), newAbortSignal().signal);
+    assert.equal(stopped.action, "allow");
+    // #1215: the Stop that first sees the outside change applies and discloses the explicit reset.
+    assert.equal(occurrences([stopped.userMessage], METHOD_RESET), 1);
+    assert.doesNotMatch(stopped.userMessage ?? "", /snapshot-failure fallback|could not be captured|capture failed/,
+      "no snapshot failed, so nothing warns about one");
     assert.equal(await harness.calls(), 0);
-    assert.deepEqual(await harness.records(), [], "and the completed window closed rather than being kept open under a fallback label");
+    assert.deepEqual(await harness.records(), [], "the replaced checkpoint is released");
   } finally {
     await harness.dispose();
   }

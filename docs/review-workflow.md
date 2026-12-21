@@ -354,6 +354,10 @@ the host's answer. Then:
   feedback sent and resets the correction budget, with a notice to the user.
   The repeated-no-progress rule still applies, and prompting after that kind
   of deferral does not reset the budget.
+  The gate excludes marked managed notifications and peer messages. Claude
+  Code can also fire `UserPromptSubmit` for automation, such as a scheduled
+  prompt. If the provider reports it exactly like typed input, the gate cannot
+  distinguish it from your prompt and it can renew the budget.
 
 **Review evidence.** The reviewer sees the user's prompt, the provider's final
 answer, and the evidence the host could establish. The staged Claude Code
@@ -878,12 +882,21 @@ threshold escalation while retaining the normal implementation-ready prompt.
 
 Reaching the automatic correction cap does not hide reviewer information. The
 complete pass is transmitted with correction classified as deferred.
-`/review-continue` authorizes the last capped feedback for correction and resets
-the correction counter using a compact authorization message that references the
-already-delivered pass instead of repeating its reviewer results, so the
-configured correction budget is available again. Reaching the cap does not
-accept or checkpoint the changes. Normal user guidance also remains in the same
-unresolved window unless that window later passes.
+Your next prompt in that capped top-level window, such as “Fix the remaining
+issue”, authorizes correction in Pi, hosted Claude Code and hosted Codex. The
+window keeps its findings and evidence and gets its full configured correction
+budget again. Reaching the cap does not accept or checkpoint the changes.
+
+In Pi, `/review-continue` does the same without new instructions. It sends a
+compact authorization referencing the already-delivered pass. To discard the
+window and start over instead, use `/review-clear`. The hosted Claude Code and
+Codex interfaces do not offer these Pi commands.
+
+The gate does not renew the budget for input it can identify as a background
+notification, subtask completion or model-generated follow-up. Pi uses
+interactive prompts, not extension or RPC input, for this decision. A prompt
+does not reset a separate deferral for repeated feedback with no progress.
+Subtasks still stop at their own cap.
 
 If you send normal guidance while the reviewer is still running, the extension
 holds that input locally until the review finishes. When the reviewer requests

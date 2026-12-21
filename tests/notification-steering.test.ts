@@ -221,6 +221,32 @@ test("an unrecognized persisted delivery kind is preserved and never sent or ack
   });
 });
 
+test("#1212 held input resumes only the cap it was submitted into, without an extra model turn", async () => {
+  for (const prompt of ["current", "earlier", "unmarked", "intervening-error"] as const) {
+    const resumes = prompt === "current" || prompt === "intervening-error";
+    const state = createState();
+    rememberUserRequest(state, "initial task");
+    const window = state.reviewWindow!;
+    window.correctionCycles = 2;
+    window.lastCappedFollowUp = "authorization";
+    window.reviewHistory.push({ sequence: 2, disposition: "sent_at_cap", source: "automatic", verdict: "needs_changes", reviewerResults: [] });
+    const { pi, sent, notices } = recordingPi();
+    const message = "Fix the remaining issue";
+    state.queuedUserInputsDuringReview.push(message);
+    queueModelDelivery(state, { kind: "queued_user_input", channel: "follow_up", message,
+      ...(prompt === "unmarked" ? {} : { cappedUserPrompt: { windowId: window.id, reviewSequence: resumes ? 2 : 1 } }),
+    });
+    if (prompt === "intervening-error") {
+      window.reviewHistory.push({ sequence: 3, disposition: "sent_review_error", source: "automatic", verdict: "error", reviewerResults: [] });
+    }
+    await releaseQueuedUserInputs(pi, state, () => true, () => {}, fakeNeedsChangesConfig());
+    assert.deepEqual(sent.map(item => item.message), [message]);
+    assert.equal(window.correctionCycles, resumes ? 0 : 2);
+    assert.equal(window.reviewHistory[0]!.disposition, resumes ? "held_then_sent" : "sent_at_cap");
+    assert.equal(notices.some(line => line.includes("correction budget reset")), resumes);
+  }
+});
+
 test("releasing genuine review-held user input keeps the follow-up admission (#452)", async () => {
   const state = createState();
   const { pi, sent } = recordingPi();

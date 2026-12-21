@@ -29,7 +29,7 @@ import { DEFAULT_MAX_UNTRACKED_BYTES } from "../src/checkpoint/run-git";
 import { ScheduledTaskRuntime } from "../src/scheduling/dispatcher";
 import { getSchedulerRuntime, resetSchedulerRuntimeForTests } from "../src/scheduling/runtime";
 import { agentCatalog } from "./helpers";
-import { countingPassReviewerWithPromptDump, createSessionRuntime, extractBundleDir, indexTestConfig, invokeNativeToolCall, reviewToolRegistry, testAgentDir, trigger, triggerAgentEnd, waitForFile } from "./entrypoint-harness";
+import { countingPassReviewerWithPromptDump, createSessionRuntime, extractBundleDir, indexTestConfig, invokeNativeToolCall, reviewToolRegistry, testAgentDir, trigger, triggerAgentEnd, triggerResults, waitForFile } from "./entrypoint-harness";
 
 /** Reviewer-directed evidence prose that must not appear in local user warnings (#465). */
 const REVIEWER_PROSE = /supplied claims|claims\/context|NOT certification|Unobserved external edits|missing observations are not proof/i;
@@ -2020,6 +2020,197 @@ test("capped continuation after a session fallback stays Tools only without retr
     assert.match(f.rt.sent.at(-1)!.message, /Tools only \(snapshot-failure fallback\)/);
     assert.equal(retries.mock.callCount(), 0);
     assert.deepEqual(f.modelInputs, []);
+  } finally { await f.dispose(); }
+});
+
+// #1212: at the correction cap the user's next prompt continues the correction,
+// exactly as /review-continue does. These cases observe what each later review
+// does with the correction, never how the continuation reaches the model.
+const CAP_CYCLES = 2;
+const CAPPED_PROMPT = "Fix the remaining issue";
+const CONTINUED_FEEDBACK = "feedback held at the correction cap, then sent for correction";
+const FULL_BUDGET = [...Array<string>(CAP_CYCLES).fill("correction"), "deferred"];
+
+/** Drive the real automatic path to its cap; every review reports a new numbered finding. */
+async function cappedSession(onReview?: (f: Awaited<ReturnType<typeof fixture>>, review: number) => Promise<void>) {
+  const f = await fixture({}, true, CAP_CYCLES);
+  const reviews: string[] = [];
+  let edits = 0;
+  /** One edit and settlement in the current run: what the review did with its findings. */
+  const correct = async () => {
+    const [sent, reviewed] = [f.rt.sent.length, reviews.length];
+    await f.writeScript(`CAPPED_EDIT_${++edits}\n`);
+    await f.end();
+    assert.equal(reviews.length, reviewed + 1, "the correction is reviewed exactly once");
+    const transmission = f.rt.sent.slice(sent).map((entry) => entry.message).join("\n");
+    assert.match(transmission, new RegExp(`FINDING_${reviews.length}\\b`));
+    return /Action: Review found blocking issues/.test(transmission) ? "correction"
+      : /automatic correction is deferred/.test(transmission) ? "deferred" : transmission;
+  };
+  const userRun = () => trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd, messageType: "user" }, f.rt.ctx);
+  /** Correct in the current run, then in automatic runs, until correction stops. */
+  const correctUntilStopped = async () => {
+    const outcomes = [await correct()];
+    while (outcomes.at(-1) === "correction" && outcomes.length < 2 * FULL_BUDGET.length) {
+      await userRun();
+      outcomes.push(await correct());
+    }
+    return outcomes;
+  };
+  try {
+    mock.method(GenericCliAdapter.prototype, "run", async (request: ModelAdapterRequest): Promise<ReviewResult> => {
+      reviews.push(request.prompt);
+      const review = reviews.length;
+      await onReview?.(f, review);
+      return { reviewerId: request.id, verdict: "needs_changes", summary: `SUMMARY_${review}`,
+        findings: [{ severity: "blocking", file: "SCRIPT", line: 1, issue: `FINDING_${review}`, recommendation: "correct it" }] };
+    });
+    await f.start("ORIGINAL_REQUEST");
+    assert.deepEqual(await correctUntilStopped(), FULL_BUDGET, "automatic correction stops at the cap");
+    assert.equal(f.rt.notices.filter((notice) => /automatic correction cap reached/.test(notice)).length, 1);
+    return { f, reviews, correctUntilStopped, userRun };
+  } catch (error) {
+    await f.dispose();
+    throw error;
+  }
+}
+
+/** The later review still judges the original work against the outstanding findings. */
+function assertOutstandingContext(prompt: string) {
+  assert.match(prompt, /ORIGINAL_REQUEST/);
+  assert.match(prompt, new RegExp(`FINDING_${FULL_BUDGET.length}\\b`), "the capped finding stays outstanding");
+  assert.match(prompt, /-BEFORE_SCRIPT/, "the original baseline is kept");
+  assert.ok(prompt.includes(CONTINUED_FEEDBACK), "the capped feedback is recorded as sent for correction");
+}
+
+for (const source of ["interactive", "user"] as const) {
+  test(`#1212 the next ${source} prompt after the cap resumes correction with a full budget`, async () => {
+    const { f, reviews, correctUntilStopped, userRun } = await cappedSession();
+    try {
+      // The capped transmission starts its own run, which stops without corrections.
+      await trigger(f.rt.hooks, "input", { cwd: f.cwd, source: "extension", text: f.rt.sent.at(-1)!.message }, f.rt.ctx);
+      await userRun();
+      await f.end();
+      assert.equal(reviews.length, FULL_BUDGET.length);
+
+      await trigger(f.rt.hooks, "input", { cwd: f.cwd, source, text: CAPPED_PROMPT }, f.rt.ctx);
+      await userRun();
+      assert.equal(reviews.length, FULL_BUDGET.length, "the prompt itself starts no review");
+      assert.deepEqual(await correctUntilStopped(), FULL_BUDGET, "the whole window budget is available again");
+      const continued = reviews[FULL_BUDGET.length]!;
+      assertOutstandingContext(continued);
+      assert.ok(continued.includes(CAPPED_PROMPT), "the reviewer sees the new instruction");
+    } finally { await f.dispose(); }
+  });
+}
+
+test("#1212 /review-continue after the cap resumes the same correction without new instructions", async () => {
+  const { f, reviews, correctUntilStopped, userRun } = await cappedSession();
+  try {
+    await f.commands.get("review-continue")!("", f.rt.ctx);
+    await userRun();
+    assert.deepEqual(await correctUntilStopped(), FULL_BUDGET);
+    const continued = reviews[FULL_BUDGET.length]!;
+    assertOutstandingContext(continued);
+    assert.doesNotMatch(continued, /Additional user guidance/);
+  } finally { await f.dispose(); }
+});
+
+test("#1212 /review-clear after the cap starts over instead of continuing the correction", async () => {
+  const { f, reviews, correctUntilStopped } = await cappedSession();
+  try {
+    await f.commands.get("review-clear")!("", f.rt.ctx);
+    await f.start(CAPPED_PROMPT);
+    assert.deepEqual(await correctUntilStopped(), FULL_BUDGET);
+    const fresh = reviews[FULL_BUDGET.length]!;
+    assert.ok(fresh.includes(CAPPED_PROMPT));
+    assert.doesNotMatch(fresh, /ORIGINAL_REQUEST|FINDING_\d|-BEFORE_SCRIPT/);
+    assert.match(fresh, new RegExp(`-CAPPED_EDIT_${FULL_BUDGET.length}\\b`), "the baseline is the workspace at the clear");
+  } finally { await f.dispose(); }
+});
+
+// A run nobody typed is never the user's decision to continue, even when its
+// text matches what a user would say.
+for (const [activity, customType] of [
+  ["a background shell notification", "pi-review-bg-shell"],
+  ["a background-ready wake", "pi-review-background-ready"],
+  ["a subtask completion", "pi-review-subtask-event"],
+  ["a model-generated follow-up", undefined],
+] as const) {
+  test(`#1212 ${activity} after the cap does not authorize more correction`, async () => {
+    const { f, reviews, correctUntilStopped, userRun } = await cappedSession();
+    try {
+      if (customType) {
+        // Pi 1.2 order for an idle triggering custom message.
+        const message = { role: "custom", customType, content: CAPPED_PROMPT, display: true };
+        await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd, messageType: "custom", message }, f.rt.ctx);
+        await trigger(f.rt.hooks, "agent_start", { type: "agent_start" }, f.rt.ctx);
+        await trigger(f.rt.hooks, "message_start", { type: "message_start", message }, f.rt.ctx);
+      } else {
+        await trigger(f.rt.hooks, "input", { cwd: f.cwd, source: "extension", text: CAPPED_PROMPT }, f.rt.ctx);
+        await userRun();
+      }
+      assert.deepEqual(await correctUntilStopped(), ["deferred"], "the exhausted budget stays exhausted");
+      assert.ok(!reviews.at(-1)!.includes(CONTINUED_FEEDBACK));
+    } finally { await f.dispose(); }
+  });
+}
+
+// Input typed during a settlement is held, then resent by the extension. Only
+// input typed once the cap was reached can answer it.
+for (const moment of ["after", "before"] as const) {
+  test(`#1212 user input held from just ${moment} the cap ${moment === "after" ? "resumes" : "does not resume"} correction`, async () => {
+    const held: Array<Promise<unknown[]>> = [];
+    const hold = (f: Awaited<ReturnType<typeof fixture>>) => {
+      held.push(triggerResults(f.rt.hooks, "input", { cwd: f.cwd, source: "interactive", text: CAPPED_PROMPT }, f.rt.ctx));
+    };
+    const { f, correctUntilStopped, userRun } = await cappedSession(async (owned, review) => {
+      if (review !== FULL_BUDGET.length) return;
+      if (moment === "before") return hold(owned);
+      const notify = owned.rt.ctx.ui.notify as (message: string, type?: unknown) => unknown;
+      owned.rt.ctx.ui.notify = ((message: string, type?: unknown) => {
+        const result = notify(message, type);
+        if (/automatic correction cap reached/.test(message)) hold(owned);
+        return result;
+      }) as typeof owned.rt.ctx.ui.notify;
+    });
+    try {
+      assert.deepEqual(await Promise.all(held), [[{ action: "handled" }]], "the input was held by the settlement");
+      assert.equal(f.rt.sent.filter((entry) => entry.message === CAPPED_PROMPT).length, 1, "and released once");
+      await trigger(f.rt.hooks, "input", { cwd: f.cwd, source: "extension", text: CAPPED_PROMPT }, f.rt.ctx);
+      await userRun();
+      assert.deepEqual(await correctUntilStopped(), moment === "after" ? FULL_BUDGET : ["deferred"]);
+    } finally { await f.dispose(); }
+  });
+}
+
+test("#1212 a repeated no-progress stop is not a cap: the next prompt keeps the spent budget", async () => {
+  const f = await fixture({}, true, 1);
+  try {
+    let reviews = 0;
+    mock.method(GenericCliAdapter.prototype, "run", async (request: ModelAdapterRequest): Promise<ReviewResult> => {
+      reviews++;
+      return { reviewerId: request.id, verdict: "needs_changes", summary: "SAME", findings: [
+        { severity: "blocking", file: "SCRIPT", line: 1, issue: "SAME_FINDING", recommendation: "correct it" }] };
+    });
+    const capNotices = () => f.rt.notices.filter((notice) => /automatic correction cap reached/.test(notice)).length;
+    await f.start();
+    await f.writeScript("FIRST_EDIT\n");
+    await f.end();
+    // Reading alone earns the correction a review but shows no progress.
+    await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+    await trigger(f.rt.hooks, "tool_call", { toolCallId: "discovery", toolName: "read", input: { path: "SCRIPT" } }, f.rt.ctx);
+    await f.end();
+    assert.equal(reviews, 2);
+    assert.match(f.rt.notices.join("\n"), /repeated changes requested with no new correction evidence/);
+    assert.equal(capNotices(), 0);
+
+    await f.start(CAPPED_PROMPT);
+    await f.writeScript("SECOND_EDIT\n");
+    await f.end();
+    assert.equal(reviews, 3);
+    assert.equal(capNotices(), 1, "the one spent cycle still counts toward the cap");
+    assert.match(f.rt.sent.at(-1)!.message, /automatic correction is deferred/);
   } finally { await f.dispose(); }
 });
 

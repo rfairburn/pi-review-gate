@@ -383,8 +383,9 @@ With automatic primary review enabled and usable reviewers selected:
    `pass_with_warnings`, `needs_changes`, errors) and transmits every reviewer
    result to the implementing model.
 4. Corrections consume the configured `maxCorrectionCycles` budget; reaching the
-   cap defers — it never hides reviewer information — and `/review-continue` can
-   authorize another round.
+   cap pauses automatic corrections without hiding findings. Your next prompt
+   renews the top-level budget. In Pi, `/review-continue` resumes without new
+   instructions and `/review-clear` starts over.
 
 The full lifecycle, including commands (`/review-now`, `/review-cancel`,
 `/review-pause`, `/ask-reviewer`, …), cancellation, and bundle layout, is owned

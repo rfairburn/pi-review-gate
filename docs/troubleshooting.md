@@ -108,7 +108,8 @@ owns the underlying behavior.
   never accepted through repair. See
   [Review workflow](review-workflow.md#reviewer-execution).
 - **The correction cap was reached.** The complete pass is transmitted with correction
-  classified as deferred; use `/review-continue` to authorize another correction round.
+  classified as deferred. Prompt again to resume top-level corrections. In Pi,
+  `/review-continue` resumes without new instructions; `/review-clear` starts over.
   See [Review workflow](review-workflow.md#corrections-guidance-and-the-correction-cap).
 - **Queued review inputs appear after a restart.** Queued inputs are never
   reordered automatically: use `/review-now` to finish the review and release

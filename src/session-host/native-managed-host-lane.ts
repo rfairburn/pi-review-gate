@@ -126,6 +126,10 @@
  * not-delivered or unknown attempt is a sink failure, never retried, and
  * there is no PTY, approval-reply, or `turn/start` fallback.
  *
+ * Both sinks tag the event content with one reserved first line
+ * ({@linkcode formatManagedPrompt}), so a notification that the provider reports
+ * through UserPromptSubmit can be told apart from a user prompt.
+ *
  * Watch. Given either accessor, the lane's fixed `deliveryTools` catalog is
  * the canonical Watch metadata ({@linkcode nativeManagedHostLaneDeliveryTools}),
  * which the instance manager appends to metadata-only discovery only for a run
@@ -226,6 +230,7 @@ import {
   type NativeManagedOwnerHold,
 } from "./native-managed-owner-custody";
 import { nativeManagedOwnerRestoreNotice } from "./native-managed-owner-restore";
+import { formatManagedPrompt } from "./native-managed-prompt";
 import { readOrCreateNativeMcpServerName, type NativeMcpServerNameResult } from "./native-mcp-server-name";
 import type { NativeMcpCallToolResult, NativeMcpToolDescriptor } from "./native-mcp-stdio";
 import type { NativeWorkerToolPolicyDependencies } from "./native-worker-tool-policy";
@@ -1087,7 +1092,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       }
       // The sender was proved current: record it (never a recovery by itself).
       health.arm();
-      const result = await sendClaudeInboxMessage(sender.capability, event.content, { signal: run.signal });
+      const result = await sendClaudeInboxMessage(sender.capability, formatManagedPrompt(event.content), { signal: run.signal });
       if (result.disposition === "refused") {
         if (runCurrent(run)) health.noteUndelivered({ reason: `inbox-refused-${result.reason}` }, kind, "failed");
         else health.noteStale({ reason: `inbox-refused-${result.reason}` }, kind);
@@ -1160,7 +1165,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       health.arm();
       const result = await sender.deliver({
         clientUserMessageId: `pi-managed-${randomUUID()}`,
-        text: event.content,
+        text: formatManagedPrompt(event.content),
         signal: run.signal,
       });
       if (result.delivery === "not-delivered") {

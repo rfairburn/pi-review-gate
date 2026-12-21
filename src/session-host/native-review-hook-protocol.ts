@@ -783,7 +783,11 @@ export function sanitizeNativeReviewProviderInput(
     // an over-cap or malformed one is a closed failure rather than a silent
     // drop, so a truncated request is never reviewed as if it were complete.
     if (!isBoundedPrompt(prompt)) return { ok: false, reason: "input-invalid" };
-    selection.prompt = prompt;
+    // A child prompt is not top-level user guidance. Still validate
+    // its payload and admit the review event, just as for an absent prompt.
+    const root = backend === "claude" ? isClaudeReviewRootPayload(value)
+      : value.agent_id == null || (typeof value.agent_id === "string" && !value.agent_id.trim());
+    if (root) selection.prompt = prompt;
   }
 
   const cwd = value.cwd;

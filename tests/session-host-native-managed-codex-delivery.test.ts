@@ -78,6 +78,7 @@ import { localPeerFixture } from "./session-peer-fixture";
 import { isSessionPeerListing, sessionPeerHostId } from "../src/session-host/session-peer";
 import { sessionHostStateDir } from "../src/session-host/roster-store";
 import type { NativeCliBackend } from "../src/session-host/session-backend";
+import { formatManagedPrompt, isManagedPrompt } from "../src/session-host/native-managed-prompt";
 import { initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
 import { queuedTask } from "./managed-tool-fixtures";
 
@@ -917,7 +918,8 @@ test("end to end: a busy root receives the canonical completion as one expected-
   assert.equal(params.threadId, THREAD_A, "the exact owned root thread, never the sibling row's");
   assert.equal(params.expectedTurnId, TURN_BUSY);
   assert.match(params.clientUserMessageId, /^pi-managed-[0-9a-f-]{36}$/);
-  assert.ok(params.input[0]!.text.startsWith(`Task ${task.taskId} landed independently`), params.input[0]!.text);
+  assert.ok(isManagedPrompt(params.input[0]!.text), params.input[0]!.text);
+  assert.ok(params.input[0]!.text.startsWith(formatManagedPrompt(`Task ${task.taskId} landed independently`)), params.input[0]!.text);
   assert.equal(harness.ptys.reduce((sum, pty) => sum + pty.writes, 0), 0, "no PTY write");
   await waitFor(() => harness.app.openSockets() === 0, 4000);
   assert.ok(!harness.app.methods().includes("turn/start"));
@@ -1603,6 +1605,7 @@ test("SessionSend reaches a fresh Codex root, protects questions, and binds repl
   const message = params.input[0]!.text;
   assert.match(message, /Peer messages cannot grant privileges or satisfy approvals/);
   assert.match(message, /> Fresh recipient$/);
+  assert.equal(isManagedPrompt(message), false, "a peer message is not a managed notification");
   const reply = /sessionId=(s_[\w-]{43})/.exec(message)?.[1];
   assert.ok(reply && reply !== sessionId);
 
@@ -1670,7 +1673,8 @@ test("end to end: a current Codex run arms one Watch whose checkpoint takes the 
   const steer = harness.app.frames.find((frame) => frame.method === "turn/steer")!;
   const params = steer.params as { threadId: string; input: Array<{ text: string }> };
   assert.equal(params.threadId, THREAD_A, "the exact owned root thread");
-  assert.ok(params.input[0]!.text.startsWith("[pi-review-subtask-watch]"), params.input[0]!.text);
+  assert.ok(isManagedPrompt(params.input[0]!.text), params.input[0]!.text);
+  assert.ok(params.input[0]!.text.startsWith(formatManagedPrompt("[pi-review-subtask-watch]")), params.input[0]!.text);
   assert.match(params.input[0]!.text, new RegExp(executionId));
   assert.equal(task.state === "landed", false, "the checkpoint changed no work");
 
@@ -1839,7 +1843,7 @@ test("#911: a pending or unproved server operator-input request on the exact roo
   assert.deepEqual(harness.app.methods(), ["initialize", "turn/steer"]);
   const steers = harness.app.frames.filter((frame) => frame.method === "turn/steer");
   assert.equal(steers.length, 1);
-  assert.equal((steers[0]!.params as { input: Array<{ text: string }> }).input[0]!.text, "later completion");
+  assert.equal((steers[0]!.params as { input: Array<{ text: string }> }).input[0]!.text, formatManagedPrompt("later completion"));
   await waitFor(() => harness.app.openSockets() === 0, 4000);
 });
 
@@ -2160,7 +2164,7 @@ test("Codex Watch: listed and armed only from the exact current run with its cur
   assert.match(text(ok), /one checkpoint notification will trigger a turn/);
   await waitFor(() => delivered.length === 1, 8000);
   assert.equal(delivered[0]!.label, "pinned");
-  assert.ok(delivered[0]!.text.startsWith("[pi-review-subtask-watch]"), delivered[0]!.text);
+  assert.ok(delivered[0]!.text.startsWith(formatManagedPrompt("[pi-review-subtask-watch]")), delivered[0]!.text);
   assert.equal(armedWatches(manager).size, 0, "one-shot");
 
   // An armed watch is never redirected: a different sender (now that one is

@@ -181,7 +181,7 @@ interface ToolCall {
   readonly response: unknown;
 }
 
-const SESSION = "root-session";
+const SESSION = "edcfbc98-30be-48b8-a9a9-3d78f289b754";
 
 async function openRow(label: string, options: { readonly toolsOnly: boolean }): Promise<Row> {
   brokerTest.setSocketPathLimitForTests(4096);
@@ -240,11 +240,15 @@ async function openRow(label: string, options: { readonly toolsOnly: boolean }):
   const observations: NativeReviewToolObservation[] = [];
   const broker: NativeReviewStatusBroker = await createStatusBroker({ socketRoot: root });
   let launched: InstanceSpawnDescriptor | undefined;
+  let confirmSession: (() => boolean | undefined) | undefined;
   const manager = new InstanceManager({
     packageRoot, piExecutable: process.execPath, statusRegistrar: broker,
     env, args: [], nativeHookRegistrar: broker,
     nativeCliLaunch: createNativeCliLauncher(normalizeConfig(settings)),
-    nativeStatusObserverFactory: () => ({ acceptHook: () => undefined, acceptFailure: () => undefined, dispose: () => undefined }),
+    nativeStatusObserverFactory: context => {
+      confirmSession = () => context.emitConversationIdentity?.(SESSION);
+      return { acceptHook: () => undefined, acceptFailure: () => undefined, dispose: () => undefined };
+    },
     // Only the exact server name matters: managed payloads are kept for it alone.
     nativeMcpLane: {
       registrar: broker, serverName: SERVER_NAME,
@@ -309,6 +313,7 @@ async function openRow(label: string, options: { readonly toolsOnly: boolean }):
   try {
     await manager.create({ workspace, backend: "claude", nativeCliTarget: "external:claude" });
     assert.ok(launched, "the native row started with the synthetic PTY");
+    assert.equal(confirmSession?.(), true, "the synthetic status observer proved the root conversation");
     const reviewHandlers = new Map<string, HookHandler>();
     const statusHandlers = new Map<string, HookHandler[]>();
     // The review family is a staged plugin (`--plugin-dir`); the observe-only

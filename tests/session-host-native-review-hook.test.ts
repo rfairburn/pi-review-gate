@@ -2792,12 +2792,16 @@ test("#961: a prompt queued into a busy Claude turn keeps the turn's evidence, a
     SystemRoot: process.env.SystemRoot,
   };
   const serverName = `pi_review_gate_${"0123456789abcdef".repeat(2)}`;
+  let confirmSession: ((id: string) => boolean) | undefined;
   let launched: InstanceSpawnDescriptor | undefined;
   const manager = new InstanceManager({
     packageRoot, piExecutable: process.execPath, statusRegistrar: broker,
     env, args: [], nativeHookRegistrar: broker,
     nativeCliLaunch: createNativeCliLauncher(normalizeConfig(settings)),
-    nativeStatusObserverFactory: () => ({ acceptHook: () => undefined, acceptFailure: () => undefined, dispose: () => undefined }),
+    nativeStatusObserverFactory: context => {
+      confirmSession = context.emitConversationIdentity;
+      return { acceptHook: () => undefined, acceptFailure: () => undefined, dispose: () => undefined };
+    },
     // Only the exact server name matters here; no MCP call is ever made.
     nativeMcpLane: {
       registrar: broker, serverName,
@@ -2834,7 +2838,8 @@ test("#961: a prompt queued into a busy Claude turn keeps the turn's evidence, a
       assert.equal(child.stderr, "");
       return child.stdout;
     }
-    const scope = { session_id: "root-session", prompt_id: "prompt_Queued-1" };
+    const scope = { session_id: crypto.randomUUID(), prompt_id: "prompt_Queued-1" };
+    assert.equal(confirmSession?.(scope.session_id), true);
     const post = (tool_use_id: string, tool_name: string, extra: Record<string, unknown>, failed = false) => hook({
       ...scope, hook_event_name: failed ? "PostToolUseFailure" : "PostToolUse", tool_use_id, tool_name,
       transcript_path: "/private/provider-transcript.jsonl", ...extra,
@@ -2985,13 +2990,15 @@ test("#772: staged Claude hooks reach the manager's own review bundle with exact
   };
   let launched: InstanceSpawnDescriptor | undefined;
   const statusEvents: NativeHookEvent[] = [];
+  let confirmSession: ((id: string) => boolean) | undefined;
   const manager = new InstanceManager({
     packageRoot, piExecutable: process.execPath, statusRegistrar: broker,
     env, args: [], nativeHookRegistrar: broker,
     nativeCliLaunch: createNativeCliLauncher(normalizeConfig(settings)),
-    nativeStatusObserverFactory: () => ({
-      acceptHook: (event) => statusEvents.push(event), acceptFailure: () => undefined, dispose: () => undefined,
-    }),
+    nativeStatusObserverFactory: context => {
+      confirmSession = context.emitConversationIdentity;
+      return { acceptHook: (event) => statusEvents.push(event), acceptFailure: () => undefined, dispose: () => undefined };
+    },
     nativeReviewLane: createNativeReviewLaneOwner({
       settings: { env: { ...env, PI_REVIEW_GATE_CONFIG: settingsPath }, agentDir, resolvedHomeDir: home },
       admittedPiCommand: process.execPath,
@@ -3031,8 +3038,8 @@ test("#772: staged Claude hooks reach the manager's own review bundle with exact
       assert.equal(child.stderr, "");
       return child.stdout;
     }
-    const scope = { session_id: "root-session", prompt_id: "prompt_One-2", turn_id: "not-the-claude-cut", agent_type: "reviewer" };
-    const foreign = { ...scope, session_id: "foreign-session" };
+    const scope = { session_id: crypto.randomUUID(), prompt_id: "prompt_One-2", turn_id: "not-the-claude-cut", agent_type: "reviewer" };
+    const foreign = { ...scope, session_id: crypto.randomUUID() };
     const failure = {
       ...CLAUDE_BASH_POST, ...scope, hook_event_name: "PostToolUseFailure", tool_use_id: "toolu_failed_root",
       error: "fixture failed\npassword=local-failure-secret",
@@ -3073,6 +3080,7 @@ test("#772: staged Claude hooks reach the manager's own review bundle with exact
       assert.deepEqual(ack.frame, { version: 1, type: "native_hook_ack", accepted: true });
     }
 
+    assert.equal(confirmSession?.(foreign.session_id), true);
     await prompt(foreign, "Foreign fixture request.");
     assert.equal(await hook(foreignMarker), "");
     await activity(foreign, foreignMarker.tool_use_id);
@@ -3086,6 +3094,7 @@ test("#772: staged Claude hooks reach the manager's own review bundle with exact
     }), "", "the foreign window's unchanged confirmation closes quietly");
 
     const rootPrompt = "Check the root fixture and report its failure.";
+    assert.equal(confirmSession?.(scope.session_id), true);
     await prompt(scope, rootPrompt);
     for (const input of [foreignMarker, { ...foreignMarker, ...scope, prompt_id: scope.prompt_id.toLowerCase() }]) {
       // The staged CLI is silent even when delivery fails, so use the real
@@ -3146,7 +3155,8 @@ test("#772: staged Claude hooks reach the manager's own review bundle with exact
     const reviewerCount = () => fs.readFileSync(reviewerPids, "utf8").trim().split("\n").length;
     for (const [point, fallback] of [["configured", true], ["arm", true], ["arm", false], ["settlement", true], ["settlement", false]] as const) {
       const label = `${point}-${fallback}`;
-      const cut = { ...scope, session_id: `claude-${label}`, prompt_id: `prompt-${label}` };
+      const cut = { ...scope, session_id: crypto.randomUUID(), prompt_id: `prompt-${label}` };
+      assert.equal(confirmSession?.(cut.session_id), true);
       fs.writeFileSync(settingsPath, JSON.stringify({ ...settings, review: { ...settings.review, evidence: {
         primaryToolOnly: point === "configured", snapshotFailureFallback: fallback,
       } } }));

@@ -85,9 +85,9 @@ export interface SessionPersistence {
 
 export function createSessionPersistence(deps: SessionPersistenceDependencies): SessionPersistence {
   let stateStore: SessionStateStore | undefined;
-  // Only verified, durably written owners enter this ledger. Retain failed
-  // releases for retry by this writer's later saves; a quarantined/damaged
-  // restore never enters it.
+  // The ledger tracks durable references, including a pending review's
+  // unavailable checkpoint. Release independently verifies ownership; a
+  // refusal stays for retry. Quarantined state never enters this ledger.
   let durableOwners = new Map<string, Owner>();
   let ownerSaveTail = Promise.resolve();
   let latestSavedOwners = new Map<string, Owner>();

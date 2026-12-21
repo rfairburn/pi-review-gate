@@ -36,7 +36,7 @@ import {
   type ActiveReviewExchange,
   type ReviewGateState,
 } from "./state";
-import { initialReviewCheckpointFailure, rememberReviewCheckpointFailure, reviewCaptureTimeoutDetail } from "./review-checkpoint-failure";
+import { initialReviewCheckpointFailure, rememberReviewCheckpointFailure, restoredCheckpointWarning, reviewCaptureTimeoutDetail } from "./review-checkpoint-failure";
 import { registerReviewSettings } from "./settings/command";
 import { scopedModelChoices } from "./settings/models";
 import { persistSubtasksViewPreference } from "./settings/persistence";
@@ -877,7 +877,10 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
         await prepareNativeSessionStorage(context, stateStore.identity);
         if (sessionEpoch !== restoreSessionEpoch) return;
         preparingStorage = false;
-        const restored = await stateStore.restore(currentCwd, state.checkpointScope);
+        // An authentic pending Primary review survives an unverifiable checkpoint
+        // with its descriptors intact. The store still cuts over the remaining
+        // damage (a closed question window), where no pending work is rebaselined.
+        const restored = await stateStore.restore(currentCwd, state.checkpointScope, { retainPrimaryReview: true });
         if (restored) {
           if (restored.reviewCutover === "damaged_checkpoint") {
             // Preserve the authentic prior review and its damaged record/pin
@@ -906,6 +909,17 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
             await sendNotice(context ?? pi, `review gate: review settings changed since the persisted state; reconciled ${reconciliation.windows} review window(s) with the current configuration (${reconciliation.reviewers} configured reviewer(s)); preserved evidence and history are unchanged`);
           }
           restoredRevision = restored.revision;
+          if (restored.unavailableCheckpointReason !== undefined) {
+            // Nothing is captured, latched or queued here: the next review
+            // verifies the retained descriptors itself and owns the outcome.
+            const policy = primaryEvidencePolicy(config, state);
+            try {
+              await warnPrimaryEvidence(restoredCheckpointWarning(restored.unavailableCheckpointReason, policy));
+            } catch {
+              // A failed notice must not discard the restored review; settlement
+              // discloses the same checkpoint failure again.
+            }
+          }
           if (restored.reviewCutover === "damaged_checkpoint") {
             damagedReviewRestart = true;
             try {

@@ -38,9 +38,8 @@
  *
  * What differs because a native row is not a Pi session, stated plainly:
  *
- *   - State is in-memory only. Nothing is persisted or restored, so a host
- *     restart loses windows; every descriptor and bundle this module owns is
- *     released at `dispose()` instead.
+ *   - Verified conversations use the shared session sidecar plus native turn
+ *     intake. A lane without a recovery owner remains run-local.
  *   - There is no manual surface (`/review-now`, `/review-continue`,
  *     `/review-clear`, `/ask-reviewer`) and no terminal Escape or
  *     `/review-cancel` path, so a deferral that Pi would follow up on just
@@ -161,6 +160,7 @@ import {
   clearReviewCheckpointFailure,
   initialReviewCheckpointFailure,
   rememberReviewCheckpointFailure,
+  restoredCheckpointWarning,
   reviewCheckpointFailureFor,
 } from "../review-checkpoint-failure";
 import {
@@ -188,7 +188,8 @@ import {
 } from "../review-transmission-pass";
 import { isSessionPeerPrompt } from "./session-peer";
 import { isManagedPrompt } from "./native-managed-prompt";
-import { reviewCheckpointDescriptorIdentity, reviewerSelectionDigest } from "../session-state";
+import { replaceReviewGateState, reviewCheckpointDescriptorIdentity, reviewerSelectionDigest } from "../session-state";
+import { acquireReviewStore, ReviewDirectoryUnavailable, type NativeReviewRecovery, type NativeReviewStore } from "./native-review-recovery";
 import {
   activeExchangeHasBaseline,
   beginAgentRun,
@@ -201,6 +202,7 @@ import {
   hasPendingReviewActivity,
   hasUnresolvedReview,
   ownedReviewCheckpointDescriptors,
+  reconcileRestoredReviewWindows,
   reconcileWindowReviewerSelection,
   rememberUserRequest,
   setReviewWindowCheckpointBaseline,
@@ -268,6 +270,7 @@ export interface NativeReviewCoordinatorDependencies {
   readonly workspace: string;
   /** Host agent-data directory that locates raw (non-Git) checkpoint records. */
   readonly checkpointAgentDir: string;
+  readonly recovery?: NativeReviewRecovery;
   /** Current Review configuration, or undefined when it cannot be read. */
   readConfig(): ReviewGateConfig | undefined;
   /** Owner-local, confirmed method saves, including saves from remote editors. */
@@ -435,7 +438,15 @@ type ReviewDisabledReason = "tools_only" | "capture" | "aborted";
 /** One conversation's review state, owned entirely by this module. */
 interface Conversation {
   readonly sessionId: string;
-  readonly scope: ReviewCheckpointScope;
+  scope: ReviewCheckpointScope;
+  openingStore?: Promise<void>;
+  runLocal?: boolean;
+  storage?: NativeReviewStore;
+  protectedOwners?: Set<string>;
+  savingActivity?: boolean;
+  detachedActivity?: number;
+  durableWindow?: boolean;
+  recoveryNotice?: string;
   readonly state: ReviewGateState;
   readonly observations: NativeReviewObservations;
   /** The reviewer's materialized config omits `review.evidence`. Keep the
@@ -531,6 +542,7 @@ const UNSAFE_SESSION_NOTICE
   = "review gate: automatic review is unavailable for this conversation";
 const UNREADABLE_CONFIG_NOTICE
   = "review gate: automatic review is unavailable because the Review configuration could not be read; this turn was not reviewed";
+const SAVE_NOTICE = "review gate: automatic review state could not be saved; recovery is not confirmed";
 const SUPERSEDED_NOTICE
   = "review gate: the previous conversation's automatic review window closed without reviewing its latest changes";
 const NO_REVIEWER_NOTICE
@@ -966,6 +978,125 @@ export function createNativeReviewCoordinator(
 
   const activityCount = (sessionId: string): number => toolActivity.get(sessionId) ?? 0;
 
+  function intake(c: Conversation, window: ReviewWindow) {
+    return {
+      version: 1, mark: c.mark, activity: c.detachedActivity ?? activityCount(c.sessionId), tracked: activityTracked,
+      structured: c.captureWindow?.window === window, toolOnly: configuredToolOnly(c, window),
+      captureFailed: reviewCheckpointFailureFor(window) !== undefined, provisional: c.provisionalFallbackTurn,
+      disabled: c.reviewDisabled?.window === window ? c.reviewDisabled.reason : undefined,
+      interrupted: c.interruptedResponse && c.interruptedResponse.exchange === window.activeExchange
+        ? c.interruptedResponse.activity : undefined,
+      observations: c.observations.snapshot(window),
+      turns: [...observationScopes].map(key => JSON.parse(key) as [string, string])
+        .filter(([id]) => id === c.sessionId).map(([, turn]) => turn),
+      failures: [...c.owedFailures], methodNotice: c.pendingMethodNotice,
+    };
+  }
+
+  function references(c: Conversation): Set<string> {
+    return new Set(ownedReviewCheckpointDescriptors(c.state)
+      .map(owner => reviewCheckpointDescriptorIdentity(owner.cwd, owner.descriptor)));
+  }
+
+  async function recover(c: Conversation, recovery: NativeReviewRecovery): Promise<void> {
+    let storage: NativeReviewStore;
+    try {
+      storage = await acquireReviewStore(recovery, deps.backend, c.sessionId, deps.workspace);
+    } catch (error) {
+      // Unusable storage is not an identity mismatch or an invalid sidecar.
+      // Keep the original per-run review path, without adopting or writing
+      // anything in the unavailable store.
+      if (!(error instanceof ReviewDirectoryUnavailable)) throw error;
+      c.runLocal = true;
+      c.recoveryNotice = "review gate: review recovery storage unavailable; reviewing this run only, without coverage of earlier work";
+      return;
+    }
+    try {
+      const restored = storage.restored;
+      const window = restored?.state.reviewWindow;
+      if (c.closed || disposed) throw new Error("review owner closed");
+      if (restored && window) {
+        const saved = restored.primaryIntake as ReturnType<typeof intake>;
+        if (saved?.version !== 1 || !Number.isSafeInteger(saved.mark) || !Number.isSafeInteger(saved.activity)
+          || saved.mark < 0 || saved.activity < saved.mark || !Array.isArray(saved.turns)
+          || saved.turns.length > MAX_NATIVE_OBSERVATION_SCOPES || !saved.turns.every(isNativeObservationId)
+          || typeof saved.structured !== "boolean" || typeof saved.toolOnly !== "boolean"
+          || typeof saved.tracked !== "boolean" || typeof saved.captureFailed !== "boolean"
+          || (saved.methodNotice !== undefined && typeof saved.methodNotice !== "string")
+          || (saved.provisional !== undefined && !isNativeObservationId(saved.provisional))
+          || (saved.disabled !== undefined && !["tools_only", "capture", "aborted"].includes(saved.disabled))
+          || (saved.interrupted !== undefined && !Number.isSafeInteger(saved.interrupted))
+          || !Array.isArray(saved.failures) || saved.failures.length > 5 || !saved.failures.every(entry => Array.isArray(entry)
+            && ["failure", "timeout", "cancelled", "interrupted", "disconnected"].includes(entry[0]) && typeof entry[1] === "string")) {
+          throw new Error("invalid review intake");
+        }
+        const config = deps.readConfig();
+        if (!config || !recovery.verified(c.sessionId)) throw new Error("review cannot resume");
+        const reconciliation = reconcileRestoredReviewWindows(restored.state, restored, config, reviewerScope());
+        // Bundle paths are temporary, not durable ownership. Re-render retained
+        // exchanges into a new bundle rather than publishing into a stale slot.
+        window.bundleDir = undefined;
+        c.observations.restore(window, saved.observations);
+        replaceReviewGateState(c.state, restored.state);
+        c.mark = saved.mark;
+        toolActivity.set(c.sessionId, saved.activity + activityCount(c.sessionId));
+        activityTracked ||= saved.tracked;
+        if (saved.structured) c.captureWindow = { window, config: { review: { evidence: { primaryToolOnly: saved.toolOnly } } } };
+        else c.unscopedToolOnly = saved.toolOnly;
+        if (saved.captureFailed) rememberReviewCheckpointFailure(window, "capturing baseline failed before restart (snapshot unavailable)");
+        if (saved.disabled) c.reviewDisabled = { window, reason: saved.disabled };
+        if (saved.interrupted !== undefined && window.activeExchange) {
+          c.interruptedResponse = { exchange: window.activeExchange, activity: saved.interrupted };
+        }
+        c.provisionalFallbackTurn = saved.provisional;
+        for (const turn of saved.turns) observationScopes.add(JSON.stringify([c.sessionId, turn]));
+        for (const [kind, notice] of saved.failures) c.owedFailures.set(kind, notice);
+        c.pendingMethodNotice = saved.methodNotice;
+        if (reconciliation.configurationChanged) c.pendingReconcileNotice = { window, notice: reconcileNoticeText(reconciliation.reviewers) };
+        if (restored.unavailableCheckpointReason) {
+          c.recoveryNotice = restoredCheckpointWarning(restored.unavailableCheckpointReason, primaryEvidencePolicy(config, c.state));
+        }
+        trackOwners(c);
+        c.protectedOwners = references(c);
+        c.durableWindow = true;
+      }
+      c.storage = storage;
+      c.scope = c.state.checkpointScope = storage.scope;
+    } catch (error) {
+      storage.release();
+      throw error;
+    }
+  }
+
+  /** Only called at stable chain boundaries, never with temporarily promoted
+   * observations. Keep the last published checkpoint set pinned until commit. */
+  async function persist(c: Conversation, drainingAdmittedActivity = false): Promise<boolean> {
+    if (!c.storage) return true;
+    const window = c.state.reviewWindow;
+    if (!window && !c.durableWindow) return true;
+    if (!drainingAdmittedActivity && !deps.recovery?.verified(c.sessionId)) return false;
+    try {
+      const config = window?.reviewConfig ?? (window ? deps.readConfig() : undefined);
+      if (window && !config) return false;
+      const pinned = references(c);
+      if (!await c.storage.store.save(c.state, { waveRoots: [], bundles: [] }, config, window && intake(c, window))) return false;
+      c.protectedOwners = pinned;
+      c.durableWindow = !!window;
+      return true;
+    } catch { return false; }
+  }
+
+  function saveActivity(c: Conversation | undefined): void {
+    if (!c?.storage || c.savingActivity || c.closed || !deps.recovery?.verified(c.sessionId)) return;
+    c.savingActivity = true;
+    c.chain = c.chain.then(async () => {
+      c.savingActivity = false;
+      // Manager retirement revokes the provider proof before dispose drains
+      // this chain. The lease still owns this already-admitted batch only.
+      if (!await persist(c, c.closed)) c.recoveryNotice = SAVE_NOTICE;
+    });
+  }
+
   function openConversation(sessionId: string): Conversation {
     const state = createState();
     const scope: ReviewCheckpointScope = { agentDir: deps.checkpointAgentDir, sessionId };
@@ -1060,6 +1191,7 @@ export function createNativeReviewCoordinator(
       warn: async message => { notices.push(message); },
     });
     await apply();
+    if (conversation.storage && !await persist(conversation)) notices.push(SAVE_NOTICE);
     await retireUnreachableOwners(conversation);
     return notices;
   }
@@ -1104,14 +1236,13 @@ export function createNativeReviewCoordinator(
    * never repeats that I/O after it has already recorded its verdict.
    */
   async function retireUnreachableOwners(conversation: Conversation): Promise<void> {
-    const reachable = new Set(ownedReviewCheckpointDescriptors(conversation.state)
-      .map((owner) => reviewCheckpointDescriptorIdentity(owner.cwd, owner.descriptor)));
+    const reachable = references(conversation);
     for (const [identity, owner] of [...conversation.owners]) {
       // #803 (review): a descriptor whose release was already REFUSED is still
       // owned, but it is never retried from the settlement path — that retry is
       // extra post-verdict I/O which can outlive the request's own deadline and
       // answer a recorded verdict with the unreviewed allow a cancellation gives.
-      if (reachable.has(identity) || owner.refused === true) continue;
+      if (reachable.has(identity) || conversation.protectedOwners?.has(identity) || owner.refused === true) continue;
       // #803 (review pass 4): a fallback that replaced the window's checkpoint
       // basis is committed WITH its transmission, and releasing the record it
       // superseded is not part of delivering that verdict. Skip it here, and
@@ -1228,6 +1359,7 @@ export function createNativeReviewCoordinator(
         recordCleanupFailure("remove a temporary review bundle", closedReason(error));
       }
       closeReviewWindow(state);
+      if (!endConversation && conversation.storage && !await persist(conversation)) conversation.recoveryNotice = SAVE_NOTICE;
       // A retained bundle outlives its window, as in Pi, whose retained
       // bundles are removed only at session end: here, when the conversation
       // itself ends (superseded or disposed), never when one window closes.
@@ -1254,7 +1386,7 @@ export function createNativeReviewCoordinator(
         // a window close gets ONE attempt at a record; once that failed, the
         // next window's close skips it, so a fresh window never pays for an old
         // refusal. Conversation shutdown is the final attempt and skips nothing.
-        if (!endConversation && owner.refusedOnWindowClose === true) continue;
+        if (conversation.protectedOwners?.has(identity) || (!endConversation && owner.refusedOnWindowClose === true)) continue;
         if (await releaseOwned(conversation, owner, "release a review checkpoint")) {
           conversation.owners.delete(identity);
         } else if (!endConversation) {
@@ -1304,18 +1436,22 @@ export function createNativeReviewCoordinator(
    */
   function supersedeConversation(conversation: Conversation): void {
     conversation.closed = true;
-    conversation.observations.close(true);
+    if (!conversation.storage) conversation.observations.close(true);
     if (conversations.get(conversation.sessionId) === conversation) conversations.delete(conversation.sessionId);
-    if (conversation.state.reviewWindow?.baseline !== undefined) pendingDisclosure = SUPERSEDED_NOTICE;
+    if (conversation.state.reviewWindow?.baseline !== undefined) pendingDisclosure = conversation.durableWindow
+      ? "review gate: the previous conversation's pending review was retained separately" : SUPERSEDED_NOTICE;
     for (const controller of conversation.controllers) {
       controller.abort(new Error("review gate: the conversation changed"));
     }
     const release = conversation.chain
       .catch(() => undefined)
-      .then(() => releaseConversation(conversation))
+      .then(() => detach(conversation))
       .catch(() => undefined);
     pendingReleases.add(release);
     void release.then(() => pendingReleases.delete(release));
+    // A pending save drains against the retiring generation's own count.
+    // An immediate return to this session must not add the old count twice.
+    conversation.detachedActivity = activityCount(conversation.sessionId);
     toolActivity.delete(conversation.sessionId);
   }
 
@@ -2508,6 +2644,10 @@ export function createNativeReviewCoordinator(
     owner?: { readonly conversation: Conversation; readonly settles: boolean },
   ): NativeReviewVerdict {
     if (disposed || signal.aborted) return verdict;
+    if (owner?.conversation.recoveryNotice) {
+      verdict = { ...verdict, userMessage: boundedUserMessage([owner.conversation.recoveryNotice, verdict.userMessage]) };
+      owner.conversation.recoveryNotice = undefined;
+    }
     const methodNotice = owner?.conversation.pendingMethodNotice;
     if (owner && methodNotice) {
       verdict = { ...verdict, userMessage: boundedUserMessage([methodNotice, verdict.userMessage]) };
@@ -2558,6 +2698,7 @@ export function createNativeReviewCoordinator(
     signal: AbortSignal,
     captureScope: NativeReviewCaptureScope | undefined,
     conflictsWithLiveTurn: ((protectedTurn?: string, pending?: boolean) => boolean) | undefined,
+    deadlineMs = deps.deadlineMs ?? NATIVE_REVIEW_DEADLINE_MS,
   ): Promise<NativeReviewVerdict> {
     const requestTurn = request.backend === deps.backend
       ? (deps.backend === "claude" ? request.promptId : request.turnId)
@@ -2629,8 +2770,10 @@ export function createNativeReviewCoordinator(
       unmatchedStop ? undefined : turnId, request.stopHookActive);
     if (request.event === "UserPromptSubmit") noteInterruptedResponse(conversation, steeringCut !== undefined);
     let skippedBoundary = false;
+    let identityLost = false;
     const lostBoundary = (): boolean => skippedBoundary ||= observationCut.opening?.superseded === true
-      || conflictsWithBoundary?.() === true;
+      || conflictsWithBoundary?.() === true
+      || (identityLost = conversation.durableWindow === true && !deps.recovery?.verified(conversation.sessionId));
     let commitPrompt: (() => string | undefined) | undefined;
     let pendingCaptureWindow: Conversation["captureWindow"];
     let armedPrompt: ReviewWindow | undefined;
@@ -2691,7 +2834,6 @@ export function createNativeReviewCoordinator(
     // the SAME path a hang-up takes: runReview's signal aborts, the window keeps
     // its baseline, and this turn's qualifying activity is NOT spent, so the next
     // `Stop` re-reviews the very same change.
-    const deadlineMs = deps.deadlineMs ?? NATIVE_REVIEW_DEADLINE_MS;
     let deadlineTimer: NodeJS.Timeout | undefined;
     let answerDeadline: ((verdict: NativeReviewVerdict) => void) | undefined;
     /** #1216: the deadline already told this request's own hook the outcome. */
@@ -2733,7 +2875,7 @@ export function createNativeReviewCoordinator(
         // The provider is still holding this connection open for exactly one
         // answer, and the deadline is this host's own promise that it gets one —
         // delivered now, whether or not the cancelled work ever finishes.
-        if (disposed || conversation.closed || lostBoundary()) {
+        if (disposed || conversation.closed || (lostBoundary() && !identityLost)) {
           answerDeadline?.({ action: "allow" });
           return;
         }
@@ -3010,8 +3152,10 @@ export function createNativeReviewCoordinator(
             stopSummary = { window, index, exchangeCount: window.exchanges.length };
           }
         }
+        if (conversation.storage && !await persist(conversation)) conversation.recoveryNotice = SAVE_NOTICE;
+        if (controller.signal.aborted || lostBoundary()) return { action: "allow" };
         return await settleConversation(conversation, request, config, controller.signal, reconciled, observationCut, captureScope,
-          conflictsWithBoundary === undefined ? undefined : lostBoundary, (window, exchange) => { response = { window, exchange }; },
+          conflictsWithBoundary === undefined && !conversation.storage ? undefined : lostBoundary, (window, exchange) => { response = { window, exchange }; },
           () => { latchAtDelivery = true; }, window => { skippedRebase = window; }, attempt);
       })
       .then(finish)
@@ -3022,6 +3166,22 @@ export function createNativeReviewCoordinator(
           ...(phase === "prompt" ? { retryAt: "a later turn" as const } : {}) });
         if (!isProvenCancellation(controller.signal, error)) attempt.failure = notice;
         return finish({ action: "allow", userMessage: boundedUserMessage([notice]) });
+      }).then(async (verdict): Promise<NativeReviewVerdict> => {
+        if (!conversation.storage || conversation.closed) return verdict;
+        const saved = await persist(conversation);
+        if (conversation.closed || disposed || reported) return { action: "allow" };
+        if (lostBoundary() && !identityLost) return { action: "allow" };
+        if (signal.aborted) {
+          if (attempt.started && !conversation.owedFailures.has("disconnected") && !attempt.failure) {
+            oweFailure(conversation, "disconnected", automaticReviewFailureNotice({ kind: "disconnected", phase }));
+          }
+          return { action: "allow" };
+        }
+        if (identityLost) return { action: "allow", userMessage: attempt.failure ?? (attempt.recorded
+          ? "review gate: conversation identity was lost after recording the review; feedback was not delivered on this hook"
+          : automaticReviewFailureNotice({ kind: "interrupted", phase })) };
+        if (controller.signal.aborted) return verdict.action === "allow" ? verdict : { action: "allow" };
+        return saved ? verdict : { ...verdict, userMessage: boundedUserMessage([SAVE_NOTICE, verdict.userMessage]) };
       });
 
     // The chain carries the settled verdict so a second request for this
@@ -3043,6 +3203,41 @@ export function createNativeReviewCoordinator(
     return deadlineAnswer === undefined ? run : Promise.race([run, deadlineAnswer]);
   }
 
+  /** Identity and record verification happen before the first synchronous turn
+   * cut. Charge that work against the same held-hook deadline as settlement. */
+  async function resumeRequest(c: Conversation, recovery: NativeReviewRecovery, request: NativeObservationRequest,
+    signal: AbortSignal, captureScope: NativeReviewCaptureScope | undefined,
+    conflicts: Parameters<typeof handleRequest>[4]): Promise<NativeReviewVerdict> {
+    const budget = deps.deadlineMs ?? NATIVE_REVIEW_DEADLINE_MS;
+    const end = performance.now() + budget;
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<false>(resolve => {
+      if (budget > 0) timer = setTimeout(() => resolve(false), budget).unref();
+    });
+    try {
+      c.openingStore ??= recover(c, recovery).finally(() => { c.openingStore = undefined; });
+      const ready = await Promise.race([c.openingStore.then(() => true), timeout]);
+      if (c.closed || disposed || signal.aborted) return { action: "allow" };
+      const remaining = budget > 0 ? end - performance.now() : budget;
+      if (!ready || (budget > 0 && remaining <= 0)) return { action: "allow",
+        userMessage: automaticReviewFailureNotice({ kind: "timeout", phase: request.event === "Stop" ? "review" : "prompt" }) };
+      if (c.durableWindow && !recovery.verified(c.sessionId)) throw new Error("review identity lost");
+      return handleRequest(c, request, signal, captureScope, conflicts, remaining);
+    } catch {
+      return { action: "allow", userMessage: "review gate: conversation or saved review could not be verified; this turn was not reviewed. Recovery will be retried on the next hook." };
+    } finally { clearTimeout(timer); }
+  }
+
+  async function detach(c: Conversation): Promise<void> {
+    await c.openingStore?.catch(() => undefined);
+    try {
+      c.observations.close(true);
+      await releaseConversation(c);
+    } finally {
+      c.storage?.release();
+    }
+  }
+
   const unsubscribeEvidenceSettings = deps.subscribeEvidenceSettings?.(onEvidenceSettingsSaved);
   return {
     onEvidenceSettingsSaved,
@@ -3058,6 +3253,10 @@ export function createNativeReviewCoordinator(
           disposedNoticed = true;
           return Promise.resolve(deliverable(signal, { action: "allow", userMessage: boundedUserMessage([DISPOSED_NOTICE]) }));
         }
+        if (currentSessionId !== undefined && currentSessionId !== request.sessionId
+          && deps.recovery?.verified(currentSessionId) && !deps.recovery.verified(request.sessionId)) {
+          return Promise.resolve({ action: "allow", userMessage: "review gate: hook did not match the active provider conversation; this turn was not reviewed" });
+        }
         retirePreviousConversation(request.sessionId);
         // A conversation id is a directory name here (raw checkpoint store), so
         // an unsafe one never captures and never opens a window at all.
@@ -3071,7 +3270,13 @@ export function createNativeReviewCoordinator(
           unsafeSessionNoticed = true;
           return Promise.resolve(deliverable(signal, { action: "allow", userMessage: boundedUserMessage([UNSAFE_SESSION_NOTICE]) }));
         }
-        return handleRequest(route(request.sessionId), request, signal, captureScope, conflictsWithLiveTurn);
+        const c = route(request.sessionId);
+        if (deps.recovery && !c.storage && !c.runLocal) {
+          return resumeRequest(c, deps.recovery, request, signal, captureScope, conflictsWithLiveTurn);
+        }
+        if (c.durableWindow && !deps.recovery?.verified(c.sessionId)) return Promise.resolve({ action: "allow",
+          userMessage: "review gate: conversation identity is unconfirmed; the pending review was not resumed" });
+        return handleRequest(c, request, signal, captureScope, conflictsWithLiveTurn);
       } catch (error) {
         return Promise.resolve({
           action: "allow",
@@ -3086,12 +3291,16 @@ export function createNativeReviewCoordinator(
       if (disposed || currentSessionId === undefined || observation.sessionId !== currentSessionId) return;
       const conversation = conversations.get(currentSessionId);
       if (conversation === undefined || conversation.closed) return;
+      // Provider status can temporarily lose proof before a matching event
+      // restores it. Keep intake on this exact live conversation; publication
+      // and review still require proof, and no other conversation can use it.
       // readConfig synchronously reads and validates persisted settings. Keep it
       // at the held boundaries, not on the high-frequency observation path:
       // Off/unreadable retires the window before the next Stop can promote it.
       const unclaimedTurn = isNativeObservationId(observation.turnId)
         && !observationScopes.has(JSON.stringify([currentSessionId, observation.turnId]));
       conversation.observations.note(conversation.state.reviewWindow, observation, unclaimedTurn);
+      saveActivity(conversation);
     },
 
     noteToolObservationGap(sessionId, turnId) {
@@ -3100,12 +3309,15 @@ export function createNativeReviewCoordinator(
       const conversation = conversations.get(currentSessionId);
       if (conversation === undefined || conversation.closed) return;
       conversation.observations.noteGap(conversation.state.reviewWindow, turnId);
+      saveActivity(conversation);
     },
 
     noteToolActivity(sessionId) {
       activityTracked = true;
       if (disposed) return;
+      const conversation = conversations.get(sessionId);
       toolActivity.set(sessionId, (toolActivity.get(sessionId) ?? 0) + 1);
+      saveActivity(conversation);
     },
 
     get activityTracked(): boolean {
@@ -3120,7 +3332,7 @@ export function createNativeReviewCoordinator(
       const owned = [...conversations.values()];
       for (const conversation of owned) {
         conversation.closed = true;
-        conversation.observations.close(true);
+        if (!conversation.storage) conversation.observations.close(true);
       }
       conversations.clear();
       // Every in-flight review settles on its own chain before its artifacts go.
@@ -3128,7 +3340,7 @@ export function createNativeReviewCoordinator(
       let unreviewedConversations = 0;
       for (const conversation of owned) {
         if (conversation.state.reviewWindow?.baseline) unreviewedConversations += 1;
-        await releaseConversation(conversation);
+        await detach(conversation);
       }
       // A superseded conversation's release may still be in flight; it owns
       // descriptors too, and nothing this module created is left behind.

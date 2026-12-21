@@ -9,7 +9,12 @@ import test from "node:test";
 import type { WorkspaceSnapshot } from "../src/capture";
 import { materializeReviewConfig, normalizeConfig, unresolvedReviewerSelectionsFor, type ReviewGateConfig } from "../src/config";
 import { queueModelDelivery } from "../src/durable-delivery";
-import { createEvidenceState } from "../src/evidence";
+import {
+  createEvidenceState,
+  EVIDENCE_TEXT_TRUNCATION_MARKER,
+  MAX_OBSERVABILITY_NOTES,
+  recordToolEventObservability,
+} from "../src/evidence";
 import { armGitCheckpoint } from "../src/git-checkpoint";
 import { captureReviewCheckpoint, rawReviewCheckpointRecordPath } from "../src/review-checkpoint";
 import { testCheckpointScope, withTestAgentDir } from "./checkpoint-scope-helpers";
@@ -19,6 +24,7 @@ import {
   reviewerSelectionDigest,
   SESSION_STATE_ENTRY_TYPE,
   SESSION_STATE_QUARANTINE_MARKER,
+  SessionStateConversationMismatchError,
   SessionStateCwdMismatchError,
   SessionStateGitBaselineError,
   SessionStateCheckpointBaselineError,
@@ -43,9 +49,12 @@ test("subtask notification preference does not change execution configuration id
 });
 import {
   beginAgentRun,
+  continueCappedCorrection,
   createState,
   freezeReviewWindowConfig,
   reconcileRestoredReviewWindows,
+  reconcileWindowReviewerSelection,
+  recordReviewerFeedback,
   rememberUserRequest,
   setReviewWindowBaseline,
   setReviewWindowCheckpointBaseline,
@@ -1775,3 +1784,181 @@ test("unified Git checkpoint requires its pinned ref; pre-cutover verdict and de
     assert.deepEqual(fresh.execution.waveRoots, ["execution-root"]);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+function correctionBudgetConfig(maxCorrectionCycles: number, reviewer = "one"): ReviewGateConfig {
+  const agent = { adapter: "generic-cli" as const, command: process.execPath, args: [], review: {} };
+  return normalizeConfig({
+    enabled: true,
+    maxCorrectionCycles,
+    externalAgents: { one: agent, two: agent },
+    review: { activeReviewers: [{ source: "external", id: reviewer }] },
+  });
+}
+
+/** An open Tools-only window: the basis Pi and hosted sessions share without a checkpoint. */
+function openToolWindow(root: string) {
+  const state = createState();
+  rememberUserRequest(state, "implement the durable change");
+  beginAgentRun(state);
+  setReviewWindowCheckpointBaseline(state, { kind: "tool", cwd: root, capturedAt: "2026-08-16T00:00:00.000Z" });
+  return state;
+}
+
+const NO_ASSOCIATIONS = { waveRoots: [], bundles: [] };
+
+async function withSidecarRoot(run: (root: string, sessionFile: string) => Promise<void>): Promise<void> {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-window-fields-"));
+  try {
+    const sessionFile = join(root, "conversation.jsonl");
+    await writeFile(sessionFile, "", "utf8");
+    await run(root, sessionFile);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+for (const adapter of ["pi", "claude", "codex"]) {
+  test(`tool observability survives save and restore for a ${adapter} window`, async () => withSidecarRoot(async (root, sessionFile) => {
+    const state = openToolWindow(root);
+    const evidence = state.reviewWindow!.evidence;
+    recordToolEventObservability(evidence, adapter, { mode: "structured", description: "Some tool results are not observable." });
+    evidence.toolObservationsTruncated = true;
+    evidence.toolObservationRevision = 7;
+    const notes = [...evidence.toolObservabilityNotes!];
+    const config = freezeReviewWindowConfig(state, correctionBudgetConfig(2));
+    const store = new SessionStateStore({ sessionId: `${adapter}-conversation`, sessionFile, cwd: root });
+    await store.save(state, NO_ASSOCIATIONS, config);
+
+    const first = await store.restore(root);
+    // A second save proves the restored form is itself persisted, not only the original.
+    await store.save(first!.state, NO_ASSOCIATIONS, config);
+    for (const restored of [first, await store.restore(root)]) {
+      const actual = restored!.state.reviewWindow!.evidence;
+      assert.deepEqual(actual.toolObservabilityNotes, notes);
+      assert.equal(actual.toolObservationsTruncated, true);
+      assert.equal(actual.toolObservationRevision, 7);
+    }
+  }));
+}
+
+test("persisted tool observability notes are bounded on save and on restore", async () => withSidecarRoot(async (root, sessionFile) => {
+  const state = openToolWindow(root);
+  const oversized = ["x".repeat(5000), ...Array.from({ length: MAX_OBSERVABILITY_NOTES + 5 }, (_, index) => `note ${index}`)];
+  const expected = [`${"x".repeat(1000)}${EVIDENCE_TEXT_TRUNCATION_MARKER}`, ...oversized.slice(1, MAX_OBSERVABILITY_NOTES)];
+  state.reviewWindow!.evidence.toolObservabilityNotes = oversized;
+  const store = new SessionStateStore({ sessionId: "conversation-a", sessionFile, cwd: root });
+  await store.save(state, NO_ASSOCIATIONS, correctionBudgetConfig(2));
+  const raw = JSON.parse(await readFile(store.path, "utf8"));
+  assert.deepEqual(raw.state.reviewWindow.evidence.toolObservabilityNotes, expected);
+  // Bounding an already bounded note changes nothing.
+  assert.deepEqual((await store.restore(root))!.state.reviewWindow!.evidence.toolObservabilityNotes, expected);
+
+  raw.state.reviewWindow.evidence.toolObservabilityNotes = [42, ...oversized];
+  signSidecarForTest(raw);
+  await writeFile(store.path, JSON.stringify(raw));
+  assert.deepEqual((await store.restore(root))!.state.reviewWindow!.evidence.toolObservabilityNotes, expected);
+}));
+
+test("an open window keeps its original correction budget and findings across restarts with changed settings", async () => withSidecarRoot(async (root, sessionFile) => {
+  const state = openToolWindow(root);
+  const original = freezeReviewWindowConfig(state, correctionBudgetConfig(2));
+  recordReviewerFeedback(state, {
+    result: {
+      reviewerId: "one", verdict: "needs_changes", summary: "blocking",
+      findings: [{ severity: "blocking", file: "a.ts", line: 1, issue: "broken", recommendation: "fix it" }],
+    },
+    source: "automatic",
+    disposition: "sent_for_correction",
+  });
+  state.reviewWindow!.correctionCycles = 1;
+  const history = structuredClone(state.reviewWindow!.reviewHistory);
+  const identity = { sessionId: "conversation-a", sessionFile, cwd: root };
+  await new SessionStateStore(identity).save(state, NO_ASSOCIATIONS, original);
+
+  // Raised, then lowered to zero, with a different reviewer: only the selection follows settings.
+  let last = state;
+  for (const live of [correctionBudgetConfig(9, "two"), correctionBudgetConfig(0, "two")]) {
+    const store = new SessionStateStore(identity);
+    const restored = (await store.restore(root))!;
+    // A save before reconciliation must not drop the cap either.
+    await store.save(restored.state, NO_ASSOCIATIONS, live);
+    const reloaded = (await store.restore(root))!;
+    reconcileRestoredReviewWindows(reloaded.state, reloaded, live);
+    const window = reloaded.state.reviewWindow!;
+    assert.equal(window.reviewConfig!.maxCorrectionCycles, 2);
+    assert.equal(window.correctionCycles, 1);
+    assert.deepEqual(window.reviewConfig!.review?.activeReviewers, [{ source: "external", id: "two" }]);
+    assert.deepEqual(window.reviewHistory, history);
+    assert.notEqual(live.maxCorrectionCycles, 2, "the live configuration is not mutated");
+    reconcileWindowReviewerSelection(window, correctionBudgetConfig(5));
+    assert.equal(window.reviewConfig!.maxCorrectionCycles, 2, "an in-session selection change keeps the cap too");
+    await store.save(reloaded.state, NO_ASSOCIATIONS, window.reviewConfig);
+    last = reloaded.state;
+  }
+
+  last.reviewWindow!.lastCappedFollowUp = "continue";
+  assert.match(continueCappedCorrection(last, correctionBudgetConfig(9))!.notice, /reset to 2$/);
+
+  // The budget belongs to the window: the next one takes the live setting.
+  last.reviewWindow = undefined;
+  rememberUserRequest(last, "next task");
+  assert.equal(freezeReviewWindowConfig(last, correctionBudgetConfig(9)).maxCorrectionCycles, 9);
+}));
+
+test("another conversation or workspace never inherits a window's correction budget", async () => withSidecarRoot(async (root, sessionFile) => {
+  const state = openToolWindow(root);
+  const config = freezeReviewWindowConfig(state, correctionBudgetConfig(2));
+  const owner = new SessionStateStore({ sessionId: "conversation-a", sessionFile, cwd: root });
+  await owner.save(state, NO_ASSOCIATIONS, config);
+
+  const otherFile = join(root, "other.jsonl");
+  const other = new SessionStateStore({ sessionId: "conversation-b", sessionFile: otherFile, cwd: root });
+  assert.equal(await other.restore(root), undefined);
+  await writeFile(other.path, await readFile(owner.path, "utf8"));
+  await assert.rejects(other.restore(root), SessionStateConversationMismatchError);
+  await assert.rejects(owner.restore(join(root, "elsewhere")), SessionStateCwdMismatchError);
+}));
+
+test("sidecars without the window observability and budget fields restore onto current settings", async () => withSidecarRoot(async (root, sessionFile) => {
+  const state = openToolWindow(root);
+  state.reviewWindow!.correctionCycles = 1;
+  const store = new SessionStateStore({ sessionId: "conversation-a", sessionFile, cwd: root });
+  await store.save(state, NO_ASSOCIATIONS, freezeReviewWindowConfig(state, correctionBudgetConfig(2)));
+  const raw = JSON.parse(await readFile(store.path, "utf8"));
+  assert.equal(raw.state.reviewWindow.maxCorrectionCycles, 2);
+  for (const field of ["toolObservabilityNotes", "toolObservationsTruncated", "toolObservationRevision"]) {
+    assert.equal(field in raw.state.reviewWindow.evidence, false, `${field} is omitted at its default`);
+  }
+  delete raw.state.reviewWindow.maxCorrectionCycles;
+  signSidecarForTest(raw);
+  await writeFile(store.path, JSON.stringify(raw));
+
+  const restored = (await store.restore(root))!;
+  reconcileRestoredReviewWindows(restored.state, restored, correctionBudgetConfig(4));
+  const window = restored.state.reviewWindow!;
+  assert.equal(window.reviewConfig!.maxCorrectionCycles, 4);
+  assert.equal(window.correctionCycles, 1);
+  assert.deepEqual(
+    [window.evidence.toolObservabilityNotes, window.evidence.toolObservationsTruncated, window.evidence.toolObservationRevision],
+    [undefined, undefined, undefined],
+  );
+}));
+
+test("a malformed correction budget or observation revision fails closed and preserves the sidecar", async () => withSidecarRoot(async (root, sessionFile) => {
+  const state = openToolWindow(root);
+  const store = new SessionStateStore({ sessionId: "conversation-a", sessionFile, cwd: root });
+  await store.save(state, NO_ASSOCIATIONS, freezeReviewWindowConfig(state, correctionBudgetConfig(2)));
+  const valid = await readFile(store.path, "utf8");
+  for (const value of [-1, 1.5, "2", null]) {
+    for (const target of ["window", "evidence"]) {
+      const raw = JSON.parse(valid);
+      if (target === "window") raw.state.reviewWindow.maxCorrectionCycles = value;
+      else raw.state.reviewWindow.evidence.toolObservationRevision = value;
+      signSidecarForTest(raw);
+      const text = JSON.stringify(raw);
+      await writeFile(store.path, text);
+      await assert.rejects(store.restore(root), SessionStateInvalidStateError, `${target}: ${String(value)}`);
+      assert.equal(await readFile(store.path, "utf8"), text);
+    }
+  }
+}));

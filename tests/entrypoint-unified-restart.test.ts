@@ -30,10 +30,26 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return (await exec("git", args, { cwd, env: { ...gitEnv, GIT_CEILING_DIRECTORIES: process.env.GIT_CEILING_DIRECTORIES } })).stdout;
 }
 
+const FINDING = "ORIGINAL_UNRESOLVED_FINDING";
+/** The pass reviewer's prompt dump and call count, with a blocking verdict. */
+function needsChangesReviewer(callsPath: string, promptPath: string) {
+  const reviewer = countingPassReviewerWithPromptDump("fake", callsPath, promptPath);
+  const [flag, script] = reviewer.review.args as [string, string];
+  const blocking = script.replace(/JSON\.stringify\(\{verdict:'pass'.*?findings:\[\]\}\)/, `JSON.stringify(${JSON.stringify({
+    verdict: "needs_changes", summary: "fix required",
+    findings: [{ severity: "blocking", file: "work.txt", line: null, issue: FINDING, recommendation: "correct it" }],
+  })})`);
+  assert.notEqual(blocking, script);
+  return { ...reviewer, review: { ...reviewer.review, args: [flag, blocking] } };
+}
+
 // Everything created by this fixture stays in the compiled test's ignored
 // directory. A fresh activate() and new hook map model process restart without
 // replacing the persistent Pi session identity or reusing in-memory state.
-async function fixture(gitRoot: boolean, nestedCwd = false) {
+async function fixture(gitRoot: boolean, nestedCwd = false, options: {
+  evidence?: { snapshotFailureFallback: boolean; primaryToolOnly?: boolean };
+  needsChanges?: boolean; maxCorrectionCycles?: number;
+} = {}) {
   const root = await mkdtemp(join(__dirname, "unified-restart-smoke-"));
   const priorCeiling = process.env.GIT_CEILING_DIRECTORIES;
   process.env.GIT_CEILING_DIRECTORIES = root;
@@ -51,11 +67,14 @@ async function fixture(gitRoot: boolean, nestedCwd = false) {
   await writeFile(configPath, JSON.stringify({
     ...indexTestConfig,
     retainBundles: "always",
-    externalAgents: agentCatalog(countingPassReviewerWithPromptDump("fake", callsPath, promptPath, nestedCwd ? reviewerCwdPath : undefined)),
+    ...(options.maxCorrectionCycles === undefined ? {} : { maxCorrectionCycles: options.maxCorrectionCycles }),
+    externalAgents: agentCatalog(options.needsChanges ? needsChangesReviewer(callsPath, promptPath)
+      : countingPassReviewerWithPromptDump("fake", callsPath, promptPath, nestedCwd ? reviewerCwdPath : undefined)),
     review: {
       primaryReviewers: [{ source: "external", id: "fake" }],
       subtaskReviewers: [{ source: "external", id: "fake" }],
       primaryEnabled: true,
+      ...(options.evidence ? { evidence: options.evidence } : {}),
     },
   }));
   process.env.PI_REVIEW_GATE_CONFIG = configPath;
@@ -130,6 +149,59 @@ async function settle(f: Fixture, rt: Awaited<ReturnType<typeof activateSession>
   assert.match(prompt, /loose\.bin/);
   assert.doesNotMatch(prompt, /untouched clean tracked/);
   return window;
+}
+
+type Runtime = Awaited<ReturnType<typeof activateSession>>;
+type CheckpointDescriptor = Awaited<ReturnType<typeof arm>>["baseline"];
+
+const calls = (f: Fixture): Promise<string> => readFile(f.callsPath, "utf8").catch(() => "missing");
+const quarantined = async (f: Fixture): Promise<string[]> =>
+  (await readdir(join(f.root, "session"))).filter((name) => name.includes(SESSION_STATE_QUARANTINE_MARKER));
+/** Read saved state as a restarted Pi session does. */
+const retained = (f: Fixture) => f.store.restore(f.cwd, undefined, { retainPrimaryReview: true });
+
+/** One write observed by the real tool hooks. */
+async function observedWrite(f: Fixture, rt: Runtime, toolCallId: string, content: string): Promise<void> {
+  const input = { path: "work.txt", content };
+  await trigger(rt.hooks, "tool_call", { cwd: f.cwd, toolName: "write", toolCallId, input }, rt.ctx);
+  await writeFile(join(f.cwd, "work.txt"), content);
+  await trigger(rt.hooks, "tool_result", { cwd: f.cwd, toolName: "write", toolCallId, input,
+    result: { content: [{ type: "text", text: "written" }] } }, rt.ctx);
+}
+const turnEnd = (f: Fixture) => ({ cwd: f.cwd, messages: [{ role: "assistant", content: "edited work" }] });
+
+/** Damage one checkpoint's owned evidence; returns the record that must never be released or rewritten. */
+async function damageCheckpoint(f: Fixture, baseline: CheckpointDescriptor, damage: "corrupt" | "missing"): Promise<string | undefined> {
+  if (baseline.kind === "raw") {
+    const record = rawReviewCheckpointRecordPath({ agentDir: testAgentDir, sessionId }, await realpath(f.cwd), baseline);
+    if (damage === "missing") await rm(record);
+    else await writeFile(record, "corrupt owned record");
+    return record;
+  }
+  if (damage === "missing") {
+    await git(f.cwd, "update-ref", "-d", baseline.checkpoint.ref);
+    return undefined;
+  }
+  const record = join(baseline.checkpoint.gitDir, "pi-review-gate", "checkpoints", baseline.checkpoint.windowId, `arm-${baseline.checkpoint.armId}`, "record.json");
+  await writeFile(record, "corrupt owned record");
+  return record;
+}
+
+/** Edit the saved sidecar and re-sign it, as an authentic earlier save. */
+async function rewriteSidecar(f: Fixture, change: (state: any) => void): Promise<string> {
+  const saved = JSON.parse(await readFile(f.store.path, "utf8"));
+  change(saved.state);
+  const { integritySha256: _hash, ...unsigned } = saved;
+  saved.integritySha256 = createHash("sha256").update(stableJsonForTest(unsigned)).digest("hex");
+  const text = `${JSON.stringify(saved)}\n`;
+  await writeFile(f.store.path, text);
+  return text;
+}
+/** A closed review kept only for reviewer questions: no pending Primary work,
+ * so its checkpoint damage keeps the store's fresh-start cutover. */
+function closeForQuestions(state: any): void {
+  state.lastQuestionWindow = state.reviewWindow;
+  delete state.reviewWindow;
 }
 
 for (const kind of ["git", "raw"] as const) {
@@ -236,62 +308,239 @@ test("nested Git cwd restores its selected Pi root and reviews frozen repository
   } finally { await f.cleanup(); }
 });
 
+for (const kind of ["raw", "git"] as const) for (const damage of ["corrupt", "missing"] as const) for (const fallback of ["On", "Off"] as const) {
+  test(`${kind}: ${damage} checkpoint keeps the pending review across restarts; fallback ${fallback} settles it`, async (t) => {
+    const f = await fixture(kind === "git", false, { evidence: { snapshotFailureFallback: fallback === "On" } });
+    try {
+      const { rt, baseline } = await arm(f);
+      assert.equal(baseline.kind, kind);
+      await observedWrite(f, rt, "before-restart", "edit already present before restart\n");
+      // The run ended but the process stopped before its settlement review.
+      await trigger(rt.hooks, "agent_end", turnEnd(f), rt.ctx);
+      await rewriteSidecar(f, (state) => state.pendingModelDeliveries.push({
+        deliveryId: "queued-before-restart", kind: "review_authorization", channel: "follow_up",
+        message: "queued before restart", status: "queued", createdAt: "old",
+      }));
+      const before = (await f.store.restore(f.cwd))!.state.reviewWindow!;
+      assert.ok(before.evidence.events.length > 0);
+      const record = await damageCheckpoint(f, baseline, damage);
+
+      const capture = t.mock.method(checkpoints, "captureReviewCheckpoint");
+      const release = t.mock.method(checkpoints, "releaseReviewCheckpoint");
+      let resumed!: Runtime;
+      // Restoring changes nothing, so a second restart finds the same review.
+      for (const restart of [1, 2]) {
+        resumed = await activateSession(f, "reload");
+        const notices = resumed.notices.join("\n");
+        assert.match(notices, /WARNING: review gate: the pending review's saved checkpoint could not be verified after restart \([a-z_]+\)/);
+        assert.match(notices, fallback === "On" ? /fallback reviews the observed tool evidence with Tools only/ : /stays unreviewed because the snapshot-failure fallback is Off/);
+        assert.match(notices, /restored conversation state revision/);
+        assert.doesNotMatch(notices, /previous review cannot resume|fresh checkpoint|review gate: passed/);
+        assert.deepEqual(await quarantined(f), []);
+        const saved = (await retained(f))!;
+        assert.ok(saved.unavailableCheckpointReason);
+        assert.deepEqual(saved.state.reviewWindow!.baseline, before.baseline);
+        assert.deepEqual(saved.state.reviewWindow!.activeExchange, before.activeExchange);
+        assert.deepEqual(saved.state.reviewWindow!.evidence, before.evidence);
+        assert.deepEqual(saved.state.reviewWindow!.reviewHistory, []);
+        assert.equal(saved.state.pendingModelDeliveries.find((d) => d.deliveryId === "queued-before-restart")?.status, "delivered");
+        assert.equal(resumed.sent.length, restart === 1 ? 1 : 0, "an independent queued delivery is sent exactly once");
+      }
+      await trigger(resumed.hooks, "before_agent_start", { cwd: f.cwd }, resumed.ctx);
+      assert.equal(await calls(f), "missing");
+      await triggerAgentEnd(resumed.hooks, turnEnd(f), resumed.ctx);
+
+      assert.equal(capture.mock.callCount(), 0, "no checkpoint is captured over the pending work");
+      const notices = resumed.notices.join("\n");
+      assert.match(notices, /Cause: verifying baseline failed/);
+      const window = (await retained(f))!.state.reviewWindow!;
+      if (fallback === "On") {
+        assert.equal(await calls(f), "1");
+        const prompt = await readFile(f.promptPath, "utf8");
+        assert.match(prompt, /Tools only \(snapshot-failure fallback\)/);
+        assert.match(prompt, /edit already present before restart/, "work from before the restart is reviewed");
+        assert.equal(window.id, before.id);
+        assert.equal(window.reviewHistory.length, 1);
+        assert.ok(window.baseline?.kind === "tool" && window.baseline.fallback, "the failed record is never the response basis");
+      } else {
+        assert.equal(await calls(f), "missing");
+        assert.match(notices, /not be reviewed or reported as reviewed|no snapshot coverage/i);
+        assert.doesNotMatch(notices, /review gate: passed/);
+        assert.deepEqual(window.baseline, before.baseline);
+        assert.deepEqual(window.reviewHistory, [], "unreviewed work records no verdict");
+        assert.ok(window.evidence.events.length >= before.evidence.events.length);
+        assert.equal(release.mock.callCount(), 0);
+      }
+      if (record) assert.equal(await readFile(record, "utf8").catch(() => "missing"),
+        damage === "missing" ? "missing" : "corrupt owned record", "the damaged record is left in place");
+    } finally { await f.cleanup(); }
+  });
+}
+
+test("configured Tools only reviews restored evidence, and a failed restart warning never discards the review", async (t) => {
+  const f = await fixture(false, false, { evidence: { snapshotFailureFallback: true } });
+  try {
+    const { rt, baseline } = await arm(f);
+    await observedWrite(f, rt, "before-restart", "edit already present before restart\n");
+    await trigger(rt.hooks, "agent_end", turnEnd(f), rt.ctx);
+    const before = (await f.store.restore(f.cwd))!.state.reviewWindow!;
+    await damageCheckpoint(f, baseline, "missing");
+    const configPath = process.env.PI_REVIEW_GATE_CONFIG!;
+    const config = JSON.parse(await readFile(configPath, "utf8"));
+    config.review.evidence.primaryToolOnly = true;
+    await writeFile(configPath, JSON.stringify(config));
+    const capture = t.mock.method(checkpoints, "captureReviewCheckpoint");
+
+    const resumed = createSessionRuntime(sessionId, f.sessionFile, f.cwd);
+    let warning: string | undefined;
+    resumed.ctx.ui.notify = (message: string) => {
+      if (/saved checkpoint could not be verified/.test(message)) {
+        warning = message;
+        throw new Error("injected notifier failure");
+      }
+      return resumed.notices.push(message);
+    };
+    await activate(resumed.pi);
+    await trigger(resumed.hooks, "session_start", { type: "session_start", reason: "reload" }, resumed.ctx);
+    assert.match(warning ?? "", /Tools only is active, so the next review uses the observed tool evidence instead/);
+    assert.match(resumed.notices.join("\n"), /restored conversation state revision/);
+    assert.deepEqual((await retained(f))!.state.reviewWindow!.baseline, before.baseline);
+
+    await trigger(resumed.hooks, "before_agent_start", { cwd: f.cwd }, resumed.ctx);
+    await triggerAgentEnd(resumed.hooks, turnEnd(f), resumed.ctx);
+    assert.equal(capture.mock.callCount(), 0);
+    assert.equal(await calls(f), "1");
+    assert.match(await readFile(f.promptPath, "utf8"), /edit already present before restart/);
+    assert.equal((await retained(f))!.state.reviewWindow!.baseline?.kind, "tool");
+  } finally { await f.cleanup(); }
+});
+
+for (const fallback of ["On", "Off"] as const) {
+  test(`restart after requested changes keeps the original finding and correction budget; fallback ${fallback}`, async (t) => {
+    const f = await fixture(false, false, { needsChanges: true, maxCorrectionCycles: 1, evidence: { snapshotFailureFallback: fallback === "On" } });
+    try {
+      const { rt, baseline } = await arm(f);
+      await observedWrite(f, rt, "first", "first attempt\n");
+      await triggerAgentEnd(rt.hooks, turnEnd(f), rt.ctx);
+      assert.equal(await calls(f), "1");
+      const before = (await f.store.restore(f.cwd))!.state.reviewWindow!;
+      assert.equal(before.reviewHistory[0]!.verdict, "needs_changes");
+      assert.equal(before.correctionCycles, 1);
+      assert.notDeepEqual(before.activeExchange!.baseline, before.baseline, "the response has its own intact checkpoint");
+      await damageCheckpoint(f, baseline, "missing");
+
+      const capture = t.mock.method(checkpoints, "captureReviewCheckpoint");
+      const resumed = await activateSession(f, "reload");
+      const restored = (await retained(f))!.state.reviewWindow!;
+      assert.deepEqual(restored.reviewHistory, before.reviewHistory);
+      assert.equal(restored.correctionCycles, 1);
+      assert.deepEqual(restored.baseline, before.baseline);
+      assert.deepEqual(restored.activeExchange, before.activeExchange);
+      await trigger(resumed.hooks, "before_agent_start", { cwd: f.cwd }, resumed.ctx);
+      await observedWrite(f, resumed, "correction", "second attempt\n");
+      await writeFile(f.promptPath, "");
+      await triggerAgentEnd(resumed.hooks, turnEnd(f), resumed.ctx);
+
+      assert.equal(capture.mock.callCount(), 0);
+      const after = (await retained(f))!.state.reviewWindow!;
+      assert.equal(after.id, before.id);
+      assert.deepEqual(after.reviewHistory[0], before.reviewHistory[0]);
+      assert.equal(after.correctionCycles, 1);
+      if (fallback === "On") {
+        assert.equal(await calls(f), "2");
+        const prompt = await readFile(f.promptPath, "utf8");
+        assert.match(prompt, new RegExp(FINDING));
+        assert.match(prompt, /second attempt/);
+        assert.equal(after.reviewHistory.length, 2);
+        assert.equal(after.reviewHistory[1]!.disposition, "sent_at_cap", "the restart grants no extra correction");
+        assert.ok(after.lastCappedFollowUp);
+      } else {
+        assert.equal(await calls(f), "1");
+        assert.equal(after.reviewHistory.length, 1, "the finding stays unresolved");
+        assert.deepEqual(after.baseline, before.baseline);
+      }
+      assert.doesNotMatch(resumed.notices.join("\n"), /review gate: passed/);
+    } finally { await f.cleanup(); }
+  });
+}
+
+for (const mismatch of ["workspace", "conversation"] as const) {
+  test(`a different ${mismatch} inherits nothing from a pending review with a damaged checkpoint`, async () => {
+    const f = await fixture(false, false, { needsChanges: true });
+    try {
+      const { rt, baseline } = await arm(f);
+      await observedWrite(f, rt, "first", "first attempt\n");
+      await triggerAgentEnd(rt.hooks, turnEnd(f), rt.ctx);
+      await damageCheckpoint(f, baseline, "missing");
+      const sidecar = await readFile(f.store.path, "utf8");
+      const cwd = mismatch === "workspace" ? join(f.root, "other") : f.cwd;
+      await mkdir(cwd, { recursive: true });
+      await writeFile(join(cwd, "work.txt"), "other baseline\n");
+
+      const other = createSessionRuntime(mismatch === "conversation" ? "another-conversation" : sessionId, f.sessionFile, cwd);
+      await activate(other.pi);
+      await trigger(other.hooks, "session_start", { type: "session_start", reason: "startup" }, other.ctx);
+      const notices = other.notices.join("\n");
+      assert.match(notices, mismatch === "workspace" ? /belongs to a different working directory/ : /persisted conversation state was not restored/);
+      assert.doesNotMatch(notices, /pending review's saved checkpoint/);
+      assert.equal(other.sent.length, 0);
+      const kept = mismatch === "workspace" ? join(f.root, "session", (await quarantined(f))[0]!) : f.store.path;
+      assert.equal(await readFile(kept, "utf8"), sidecar, "the original review stays preserved");
+
+      await writeFile(f.promptPath, "");
+      await trigger(other.hooks, "input", { cwd, source: "user", text: "unrelated request" }, other.ctx);
+      await trigger(other.hooks, "before_agent_start", { cwd }, other.ctx);
+      await observedWrite({ ...f, cwd }, other, "other", "other edit\n");
+      await triggerAgentEnd(other.hooks, turnEnd({ ...f, cwd }), other.ctx);
+      assert.equal(await calls(f), "2", "the new session reviews its own work");
+      const prompt = await readFile(f.promptPath, "utf8");
+      assert.match(prompt, /other edit/);
+      assert.doesNotMatch(prompt, new RegExp(`${FINDING}|first attempt|edit work and binary only`));
+    } finally { await f.cleanup(); }
+  });
+}
+
 for (const [kind, damage] of [
-  ["raw", "corrupt record"], ["raw", "missing record"],
-  ["git", "corrupt record"], ["git", "missing pin"],
+  ["raw", "corrupt"], ["raw", "missing"], ["git", "corrupt"], ["git", "missing"],
 ] as const) {
-  test(`${kind}: ${damage} preserves old evidence and reviews only edits after fresh restart capture`, async () => {
+  test(`${kind}: ${damage} closed question checkpoint preserves old evidence and reviews only edits after fresh restart capture`, async () => {
     const f = await fixture(kind === "git");
     try {
       const { baseline } = await arm(f);
       assert.equal(baseline.kind, kind);
       // The authenticated old review has a queued pass that must never be
       // replayed after its checkpoint is lost.
-      const old = JSON.parse(await readFile(f.store.path, "utf8"));
-      old.state.reviewWindow.reviewHistory.push({
-        sequence: 1, source: "automatic", disposition: "sent_for_observation",
-        verdict: "pass", reviewerResults: [],
+      const sidecar = await rewriteSidecar(f, (state) => {
+        state.reviewWindow.reviewHistory.push({
+          sequence: 1, source: "automatic", disposition: "sent_for_observation",
+          verdict: "pass", reviewerResults: [],
+        });
+        state.pendingModelDeliveries.push({
+          deliveryId: "old-pass", kind: "review_authorization", channel: "follow_up",
+          message: "stale old pass", status: "queued", createdAt: "old",
+        });
+        closeForQuestions(state);
       });
-      old.state.pendingModelDeliveries.push({
-        deliveryId: "old-pass", kind: "review_authorization", channel: "follow_up",
-        message: "stale old pass", status: "queued", createdAt: "old",
-      });
-      const { integritySha256: _hash, ...unsigned } = old;
-      old.integritySha256 = createHash("sha256").update(stableJsonForTest(unsigned)).digest("hex");
-      const sidecar = `${JSON.stringify(old)}\n`;
-      await writeFile(f.store.path, sidecar);
       await writeFile(join(f.cwd, "work.txt"), "edit already present before restart\n");
-      let damagedRecord: string | undefined;
-      if (baseline.kind === "raw") {
-        const record = rawReviewCheckpointRecordPath({ agentDir: testAgentDir, sessionId }, await realpath(f.cwd), baseline);
-        damagedRecord = record;
-        if (damage === "missing record") await rm(record);
-        else await writeFile(record, "corrupt owned record");
-      } else if (baseline.kind === "git") {
-        if (damage === "missing pin") await git(f.cwd, "update-ref", "-d", baseline.checkpoint.ref);
-        else {
-          damagedRecord = join(baseline.checkpoint.gitDir, "pi-review-gate", "checkpoints", baseline.checkpoint.windowId, `arm-${baseline.checkpoint.armId}`, "record.json");
-          await writeFile(damagedRecord, "corrupt owned record");
-        }
-      }
+      const damagedRecord = await damageCheckpoint(f, baseline, damage);
       const resumed = await activateSession(f, "reload");
       assert.match(resumed.notices.join("\n"), /previous review cannot resume/);
       assert.match(resumed.notices.join("\n"), /Already-present edits become the new baseline/);
       assert.doesNotMatch(resumed.notices.join("\n"), /review gate: passed/);
       assert.equal(resumed.sent.length, 0, "old queued authorization cannot be delivered");
-      const preserved = (await readdir(join(f.root, "session"))).filter((name) => name.includes(SESSION_STATE_QUARANTINE_MARKER));
+      const preserved = await quarantined(f);
       assert.equal(preserved.length, 1);
       assert.equal(await readFile(join(f.root, "session", preserved[0]!), "utf8"), sidecar);
       if (damagedRecord) {
         assert.equal(await readFile(damagedRecord, "utf8").catch(() => "missing"),
-          damage === "missing record" ? "missing" : "corrupt owned record", "old owned record was not released");
+          damage === "missing" ? "missing" : "corrupt owned record", "old owned record was not released");
       }
       const fresh = (await f.store.restore(f.cwd))?.state;
       assert.equal(fresh?.pendingModelDeliveries.find((d) => d.deliveryId === "old-pass")?.status, "cancelled");
       assert.equal(fresh?.reviewWindow?.reviewHistory.length, 0);
       assert.equal(fresh?.reviewWindow?.baseline?.kind, "checkpoint");
       assert.notDeepEqual(fresh?.reviewWindow?.baseline?.kind === "checkpoint" ? fresh.reviewWindow.baseline.descriptor : undefined, baseline);
-      assert.equal(await readFile(f.callsPath, "utf8").catch(() => "missing"), "missing");
+      assert.equal(await calls(f), "missing");
       await trigger(resumed.hooks, "before_agent_start", { cwd: f.cwd }, resumed.ctx);
       const window = await settle(f, resumed, "post-reset reviewed edit");
       assert.doesNotMatch(window.exchanges.at(-1)?.workspacePatch ?? "", /\+edit already present before restart/);
@@ -302,17 +551,15 @@ for (const [kind, damage] of [
 }
 
 for (const failure of ["quarantine", "fresh save"] as const) {
-  test(`${failure} failure blocks both agent settlement and manual review after checkpoint damage`, async () => {
+  test(`${failure} failure blocks both agent settlement and manual review after closed question checkpoint damage`, async () => {
     const f = await fixture(false);
     const quarantine = SessionStateStore.prototype.quarantine;
     const save = SessionStateStore.prototype.save;
     try {
       const { baseline } = await arm(f);
       assert.equal(baseline.kind, "raw");
-      const original = await readFile(f.store.path, "utf8");
-      if (baseline.kind !== "raw") return;
-      const record = rawReviewCheckpointRecordPath({ agentDir: testAgentDir, sessionId }, await realpath(f.cwd), baseline);
-      await rm(record);
+      const original = await rewriteSidecar(f, closeForQuestions);
+      await damageCheckpoint(f, baseline, "missing");
       if (failure === "quarantine") {
         SessionStateStore.prototype.quarantine = async function () {
           if (this.path === f.store.path) throw Object.assign(new Error("injected quarantine failure"), { code: "EIO" });
@@ -367,12 +614,12 @@ for (const failure of ["quarantine", "fresh save"] as const) {
 // #1200: running out of time proves no damage, so a restart capture timeout
 // takes the ordinary initial-capture policy; every other failure still blocks.
 for (const outcome of ["timeout On", "timeout Off", "timeout Tools only", "other failure"] as const) {
-  test(`damaged-checkpoint restart capture ${outcome}`, async (t) => {
+  test(`damaged closed question checkpoint restart capture ${outcome}`, async (t) => {
     const f = await fixture(false);
     try {
       const { baseline } = await arm(f);
-      if (baseline.kind !== "raw") throw new Error("expected raw");
-      await rm(rawReviewCheckpointRecordPath({ agentDir: testAgentDir, sessionId }, await realpath(f.cwd), baseline));
+      await rewriteSidecar(f, closeForQuestions);
+      await damageCheckpoint(f, baseline, "missing");
       const configPath = process.env.PI_REVIEW_GATE_CONFIG!;
       const saved = JSON.parse(await readFile(configPath, "utf8"));
       await writeFile(configPath, JSON.stringify({ ...saved, reviewCaptureTimeoutMs: 1234,

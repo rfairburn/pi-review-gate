@@ -114,6 +114,10 @@ export interface ReviewWindow {
   retainBundleAfterClose: boolean;
   nextExchangeRequestIndex: number;
   reviewConfig?: ReviewGateConfig;
+  /** Correction cap this window was frozen with before a restart. The next
+   * freeze applies it over the live setting, so the window keeps the budget
+   * its earlier corrections were counted against. */
+  restoredMaxCorrectionCycles?: number;
 }
 
 export interface ActiveReviewExchange {
@@ -413,6 +417,7 @@ function freezeWindowConfig(window: ReviewWindow, config: ReviewGateConfig, scop
     frozenReviewerSelection(config, resolution),
     automaticReviewEnabled(config, scopedModels),
   );
+  if (window.restoredMaxCorrectionCycles !== undefined) frozen.maxCorrectionCycles = window.restoredMaxCorrectionCycles;
   rememberUnresolvedReviewerSelections(frozen, resolution.unknownIds);
   rememberDuplicateReviewerSelections(frozen, resolution.duplicateEnabledIds);
   window.reviewConfig = frozen;
@@ -462,7 +467,10 @@ export interface RestoredReviewConfigReconciliation {
  * Reconcile restored review windows onto the current reviewer configuration.
  *
  * Persisted windows never carry their frozen reviewer configuration; they are
- * re-frozen against the live settings here. When the persisted digest differs
+ * re-frozen against the live settings here. The one frozen setting they do
+ * carry is the correction cap, which stays in force over the live setting so a
+ * restart neither extends nor shortens the window's remaining budget; sidecars
+ * without it fall back to the live setting. When the persisted digest differs
  * from the reconciled one, the settings changed between save and restore: the
  * preserved baseline, evidence, and completed history are kept untouched and
  * reviewed with the current configuration instead of being blocked or

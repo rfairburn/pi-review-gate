@@ -41,6 +41,7 @@ import {
   type NativeCodexCallbackSender,
   type NativeMcpLaneContext,
   type NativeMcpLaneRunScope,
+  type NativeReviewLaneOwner,
   type NativeStatusObserver,
   type NativeStatusObserverContext,
   type OwnedCodexBackendFactory,
@@ -570,6 +571,8 @@ async function realHarness(
     readonly codexContinuity?: true;
     /** Use the production owned-status observer (its own workspace-validating root reads). */
     readonly realObserver?: true;
+    /** Arm a review lane beside the others, handing its inputs to the test. */
+    readonly review?: (input: Parameters<NativeReviewLaneOwner["create"]>[0]) => void;
   } = {},
 ): Promise<Harness> {
   const packageRoot = join(scratch.root, "package");
@@ -710,6 +713,10 @@ async function realHarness(
         env: { PATH: "/synthetic/bin", HOME: scratch.home },
         cwd: launchRequest.workspace,
         ...(nativeMcp === undefined ? {} : { nativeMcp }),
+        ...(launchRequest.nativeReview === undefined ? {} : { nativeReview: {
+          review: "prepared", backend, route: "codex-owned-backend-config", args: [], environment: {},
+          lease: { root: "/synthetic/review-root", cleanup: async () => ({ removed: [], preserved: [] }) },
+        } }),
         ...(backend === "codex" ? { ownedCodex: ownedPlan(launchRequest.workspace) } : {}),
         // Answers whatever the test chose, so the manager's OWN validation is
         // what keeps an unsupported or declined receipt from authorizing a sender.
@@ -741,7 +748,17 @@ async function realHarness(
         bootstrap: { version: 1, socketPath: `/synthetic/native/${instanceId}.sock`, generation: randomUUID(), instanceId, backend, token: randomBytes(32).toString("hex") },
         release: () => undefined,
       }),
+      ...(options.review === undefined ? {} : {
+        registerNativeReviewSource: (instanceId: string, backend: NativeCliBackend) => ({
+          bootstrap: { version: 1 as const, socketPath: `/synthetic/native/${instanceId}.sock`, generation: randomUUID(), instanceId, backend, token: randomBytes(32).toString("hex") },
+          release: () => undefined,
+        }),
+      }),
     },
+    ...(options.review === undefined ? {} : { nativeReviewLane: { create: (input: Parameters<NativeReviewLaneOwner["create"]>[0]) => {
+      options.review!(input);
+      return { onReviewRequest: async () => ({ action: "allow" as const }), noteToolActivity: () => undefined, dispose: async () => undefined };
+    } } }),
     nativeStatusObserverFactory: (context) => {
       observers.set(context.rowId, context);
       if (options.realObserver === true) return realObservers(context);
@@ -1058,6 +1075,38 @@ test("an exact idle TUI reconnect after an attested complete close re-proves no 
   }
   assert.equal(h.ptys.reduce((sum, pty) => sum + pty.writes, 0), 0, "no PTY write");
   assert.deepEqual(h.sinkCalls, [{ kind: "completion", outcome: "sent" }], "never replayed");
+});
+
+test("#1217 the production Codex observer proves review recovery only for the current root in this workspace, and re-proves it after a reconnect", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  writeLandingSettings(scratch);
+  const reviews: Parameters<NativeReviewLaneOwner["create"]>[0][] = [];
+  const h = await realHarness(scratch, {
+    codexContinuity: true, realRelay: true, realObserver: true, review: (input) => { reviews.push(input); },
+  });
+  const row = await h.createCodex(undefined);
+  const recovery = reviews[0]!.recovery!;
+  const ready = await row.lease.relayed!.readiness;
+  assert.equal(recovery.verified(THREAD_A), false, "no root yet");
+  const first = await genuineTui(scratch, ready, row.lease.token);
+  await first.rpc(1, "initialize", GENUINE_TUI_INITIALIZE);
+  await first.rpc(2, "thread/start", {});
+  await first.rpc(3, "turn/start", { threadId: THREAD_A, input: [] });
+  h.app.notifyTui("turn/completed", { threadId: THREAD_A, turn: { id: TURN_BUSY, status: "completed", items: [] } });
+  await waitFor(() => recovery.verified(THREAD_A), 8000);
+  assert.equal(recovery.verified(THREAD_B), false);
+
+  const closed = once(first.tui, "close", { signal: AbortSignal.timeout(4000) });
+  first.tui.close();
+  await closed;
+  await waitFor(() => !recovery.verified(THREAD_A), 4000);
+  assert.equal(h.manager.readNativeConversationIdentity(row.id)?.conversationId, THREAD_A, "the kept restart id alone proves nothing");
+  h.app.anchorTurn = { id: TURN_BUSY, status: "completed" };
+  const second = await genuineTui(scratch, ready, row.lease.token);
+  await second.rpc(1, "initialize", GENUINE_TUI_INITIALIZE);
+  await second.rpc(5, "thread/resume", { threadId: THREAD_A, excludeTurns: true, initialTurnsPage: null });
+  await second.rpc(6, "thread/turns/list", { threadId: THREAD_A, limit: 5, sortDirection: "desc", cursor: RESUME_CURSOR, itemsView: "notLoaded" });
+  await waitFor(() => recovery.verified(THREAD_A), 8000);
 });
 
 /** The negative reconnects: Ready may recover, but nothing is ever delivered. */

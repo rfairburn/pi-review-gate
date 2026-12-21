@@ -943,6 +943,26 @@ for (const backend of ["claude", "codex"] as const) {
   });
 }
 
+test("#1218 a wrong, partial or oversized receipt cannot confirm a handed-off block", async () => {
+  const broker = await makeBroker();
+  const recorded = recordingReview();
+  const outcomes: string[] = [];
+  recorded.respond = async () => {
+    const verdict = { action: "block" as const, reason: "review findings" };
+    trackNativeReviewHandoff(verdict, result => outcomes.push(result));
+    return verdict;
+  };
+  const { bootstrap } = broker.registerNativeReviewSource(INSTANCE_REVIEW, "claude", recorded.handlers);
+  for (const size of [31, 32, 33]) {
+    const socket = await connect(broker.socketPath);
+    socket.once("data", () => socket.end(Buffer.alloc(size)));
+    socket.write(encodeNativeReviewRequestFrame(reviewRequestFrame(bootstrap)));
+    await waitForClose(socket, "the malformed receipt was refused");
+    await waitFor(() => reviewLaneCounts(broker).inFlight === 0, "receipt slot released");
+  }
+  assert.deepEqual(outcomes, ["uncertain", "uncertain", "uncertain"]);
+});
+
 test("an authenticated request is held, answered exactly once, and the socket ends", async () => {
   const broker = await makeBroker();
   const recorded = recordingReview();

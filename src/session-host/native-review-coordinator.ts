@@ -139,6 +139,8 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { removeReviewBundle, removeTransientWindowBundle } from "../bundle";
@@ -845,14 +847,12 @@ const OVERSIZED_REASON_HEADLINE: Record<ReviewTransmissionAction, string> = {
  * BEFORE the reviewer's feedback is recorded: a host must never arm a response
  * exchange for a correction it cannot actually deliver.
  */
-function nativeBlockReason(rendered: string, output: ReviewRunOutput, action: ReviewTransmissionAction): string {
-  const normalized = noticeText(rendered);
-  if (Buffer.byteLength(normalized, "utf8") <= MAX_NATIVE_REVIEW_REASON_BYTES) return normalized;
+function overflowReason(invocationDir: string | undefined, action: ReviewTransmissionAction): string {
   const headline = OVERSIZED_REASON_HEADLINE[action];
   // This pass's own transmission, never the shared window directory: at the
   // correction cap that directory holds several passes whose actions conflict.
-  const pointer = output.invocationDir
-    ? ` Read the complete immutable transmission at ${noticeText(join(output.invocationDir, "implementing-model-transmission.md"))}.`
+  const pointer = invocationDir
+    ? ` Read the complete immutable transmission at ${noticeText(join(invocationDir, "implementing-model-transmission.md"))}.`
     : " Read the complete immutable transmission for this pass in this host's review bundle directory.";
   const room = MAX_NATIVE_REVIEW_REASON_BYTES - Buffer.byteLength(headline, "utf8") - 1;
   return `${headline}${boundedText(pointer, Math.max(0, room))}`;
@@ -2322,7 +2322,8 @@ export function createNativeReviewCoordinator(
           if (window.activeExchange?.baseline !== output.reviewedBaseline) await output.releaseReviewedBaseline?.();
           return undefined;
         }
-        const reason = nativeBlockReason(rendered, output, action);
+        const message = noticeText(rendered);
+        const reason = Buffer.byteLength(message) <= MAX_NATIVE_REVIEW_REASON_BYTES ? message : overflowReason(output.invocationDir, action);
         // #803: the shared core STAGES a replacement Tools-only basis for a
         // fallback that had to discard an unverifiable checkpoint basis, precisely
         // so this boundary is the moment it becomes visible. Committing it earlier
@@ -2354,7 +2355,7 @@ export function createNativeReviewCoordinator(
           // supersedes its predecessor, not an ever-growing archive of messages.
           state.pendingModelDeliveries.length = 0;
           attempt.delivery = queueModelDelivery(state, {
-            kind: "review_transmission", channel: "stop_hook", action, message: reason,
+            kind: "review_transmission", channel: "stop_hook", action, message,
             hookTurn: matched ? observationCut.turnId : undefined,
             reviewContext: { windowId: window.id, exchangeSequence: window.activeExchange.sequence },
           });
@@ -3120,11 +3121,20 @@ export function createNativeReviewCoordinator(
         } else if (delivery?.status === "queued") {
           const window = conversation.state.reviewWindow;
           const context = delivery.reviewContext;
-          if (retryCut && prior === delivery && window && context?.windowId === window.id
+          if (retryCut && prior === delivery && window && context?.windowId === window.id && delivery.action
             && context.exchangeSequence === window.activeExchange?.sequence && exactCaptureScope(captureScope)) {
-            attempt.delivery = delivery;
             attempt.recorded = true;
-            return { action: "block", reason: delivery.message, userMessage: "review gate: recovered pending review feedback" };
+            let reason = delivery.message;
+            if (Buffer.byteLength(reason) > MAX_NATIVE_REVIEW_REASON_BYTES) {
+              // The original bundle was transient. Never dereference a saved
+              // path or send the provider a pointer to a deleted transmission.
+              const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-"));
+              conversation.state.ownedBundleDirs.add(dir);
+              await writeFile(join(dir, "implementing-model-transmission.md"), reason, { flag: "wx", mode: 0o600 });
+              reason = overflowReason(dir, delivery.action);
+            }
+            attempt.delivery = delivery;
+            return { action: "block", reason, userMessage: "review gate: recovered pending review feedback; original evidence paths may have expired" };
           }
           if (request.event === "UserPromptSubmit" || !window || window.id !== context?.windowId
             || window.activeExchange?.sequence !== context.exchangeSequence) delivery.status = "cancelled";
@@ -3206,27 +3216,16 @@ export function createNativeReviewCoordinator(
         if (!conversation.storage || conversation.closed) return verdict;
         const saved = await persist(conversation);
         const delivery = attempt.delivery;
-        if (delivery && verdict.action === "block" && !controller.signal.aborted && !lostBoundary() && !conversation.closed) {
-          // This is the same write-ahead boundary as Pi. A failed claim must
-          // not leave a recoverable queued copy of a message we actually sent.
-          if (saved) beginDeliveryAttempt(delivery);
-          const claimed = saved && await persist(conversation);
+        // Publish the claim before exposing feedback to the broker. Both saves
+        // yield, so apply the same cancellation and identity fences after both.
+        if (delivery && verdict.action === "block" && saved && !controller.signal.aborted && !lostBoundary() && !conversation.closed) {
+          beginDeliveryAttempt(delivery);
+          const claimed = await persist(conversation);
           if (!claimed || controller.signal.aborted || lostBoundary() || conversation.closed || disposed || reported
             || (typeof captureScope === "object" && !exactCaptureScope(captureScope))) {
             delivery.status = "queued";
             if (claimed) saveActivity(conversation);
-            if (!claimed && !controller.signal.aborted) return { action: "allow", userMessage: boundedUserMessage([
-              SAVE_NOTICE, "Review feedback was not sent.", verdict.userMessage]) };
-            return { action: "allow" };
           }
-          trackNativeReviewHandoff(verdict, outcome => {
-            if (conversation.state.pendingModelDeliveries[0] !== delivery) return;
-            if (outcome === "not-written") delivery.status = "queued";
-            else reconcileDeliveryReceipt(delivery, outcome === "handed-off");
-            if (delivery.status === "delivered") delivery.message = "";
-            saveActivity(conversation);
-          });
-          return verdict;
         }
         if (conversation.closed || disposed || reported) return { action: "allow" };
         if (lostBoundary() && !identityLost) return { action: "allow" };
@@ -3240,6 +3239,18 @@ export function createNativeReviewCoordinator(
           ? "review gate: conversation identity was lost after recording the review; feedback was not delivered on this hook"
           : automaticReviewFailureNotice({ kind: "interrupted", phase })) };
         if (controller.signal.aborted) return verdict.action === "allow" ? verdict : { action: "allow" };
+        if (delivery && verdict.action === "block") {
+          if (typeof captureScope === "object" && !exactCaptureScope(captureScope)) return { action: "allow" };
+          if (delivery.status !== "dispatching") return { action: "allow", userMessage: boundedUserMessage([
+            SAVE_NOTICE, "Review feedback was not sent.", verdict.userMessage]) };
+          trackNativeReviewHandoff(verdict, outcome => {
+            if (conversation.state.pendingModelDeliveries[0] !== delivery) return;
+            if (outcome === "not-written") delivery.status = "queued";
+            else reconcileDeliveryReceipt(delivery, outcome === "handed-off");
+            if (delivery.status === "delivered") delivery.message = "";
+            saveActivity(conversation);
+          });
+        }
         return saved ? verdict : { ...verdict, userMessage: boundedUserMessage([SAVE_NOTICE, verdict.userMessage]) };
       });
 

@@ -14,6 +14,7 @@
  */
 
 import assert from "node:assert/strict";
+import { SessionStateStore } from "../src/session-state";
 import { takeNativeReviewHandoff } from "../src/session-host/native-review-handoff";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
@@ -10407,14 +10408,46 @@ for (const backend of ["claude", "codex"] as const) {
     });
   }
 
-  for (const outcome of ["not-written", "handed-off", "uncertain", "crash", "other-turn"] as const) {
+  test(`#1218 ${backend}: a failed dispatch save leaves the original queued message recoverable`, async t => {
+    const id = `unsent-${backend}`;
+    const recovery = { agentDir: await makeRecoveryAgentDir(id), verified: (key: string) => key === id };
+    const first = await createHarness({ backend, recovery, git: false });
+    const save = SessionStateStore.prototype.save;
+    let queued: string | undefined;
+    const mock = t.mock.method(SessionStateStore.prototype, "save", async function (this: SessionStateStore, ...args: Parameters<typeof save>) {
+      const pending = args[0].pendingModelDeliveries[0];
+      if (pending?.status === "dispatching") return false;
+      if (pending?.status === "queued") queued = pending.message;
+      return save.apply(this, args);
+    });
+    try {
+      const send = recoverySender(first, backend);
+      await first.setMode("needs_changes");
+      await send(ups(id, "test the change"));
+      noteRecoveryWrite(first, backend, id, "write");
+      await writeFile(join(first.workspace, "index.ts"), "changed\n");
+      const verdict = await send(stop(id));
+      assert.equal(verdict.action, "allow");
+      assert.match(verdict.userMessage ?? "", /feedback was not sent/);
+      assert.ok(queued);
+    } finally { mock.mock.restore(); await first.dispose(); }
+    const next = await createHarness({ backend, recovery, workspace: first.workspace, git: false });
+    try {
+      const resumed = await recoverySender(next, backend)(stop(id));
+      assert.equal(resumed.reason, queued);
+      assert.equal(await next.calls(), 0);
+      takeNativeReviewHandoff(resumed)!("handed-off");
+    } finally { await next.dispose(); }
+  });
+
+  for (const outcome of ["not-written", "handed-off", "uncertain", "crash", "other-turn", "oversized"] as const) {
     test(`#1218 ${backend}: restart after ${outcome} does not repeat a review or misroute feedback`, async () => {
       const id = `delivery-${backend}-${outcome}`;
       const recovery = { agentDir: await makeRecoveryAgentDir(id), verified: (key: string) => key === id };
       const first = await createHarness({ backend, recovery, git: false });
       let verdict: NativeReviewVerdict;
       try {
-        await first.setMode("needs_changes");
+        await first.setMode(outcome === "oversized" ? "needs_changes_oversized" : "needs_changes");
         const send = recoverySender(first, backend);
         await send(ups(id, "fix coverage"));
         noteRecoveryWrite(first, backend, id, "write");
@@ -10424,15 +10457,20 @@ for (const backend of ["claude", "codex"] as const) {
         const settle = takeNativeReviewHandoff(verdict);
         assert.ok(settle);
         assert.equal(takeNativeReviewHandoff(verdict), undefined);
-        if (outcome !== "crash") settle(outcome === "other-turn" ? "not-written" : outcome);
+        if (outcome !== "crash") settle(outcome === "other-turn" || outcome === "oversized" ? "not-written" : outcome);
       } finally { await first.dispose(); }
       const next = await createHarness({ backend, recovery, workspace: first.workspace, git: false });
       try {
         const send = recoverySender(next, backend);
         const resumed = await send(outcome === "other-turn" ? ups(id, "new request") : stop(id), outcome === "other-turn" ? "new" : "root");
-        if (outcome === "not-written") {
+        if (outcome === "not-written" || outcome === "oversized") {
           assert.equal(resumed.action, "block");
-          assert.equal(resumed.reason, verdict.reason);
+          if (outcome === "oversized") {
+            assert.notEqual(resumed.reason, verdict.reason);
+            const path = resumed.reason?.match(/transmission at (.+?implementing-model-transmission\.md)/)?.[1];
+            assert.ok(path);
+            assert.ok(Buffer.byteLength(await readText(path)) > MAX_NATIVE_REVIEW_REASON_BYTES);
+          } else assert.equal(resumed.reason, verdict.reason);
           takeNativeReviewHandoff(resumed)!("handed-off");
         } else {
           assert.equal(resumed.action, "allow");

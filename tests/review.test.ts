@@ -16,6 +16,7 @@ import { collectPausedReviewExchange, runAskReviewer, runReview } from "../src/r
 import { SessionStateStore } from "../src/session-state";
 import {
   beginAgentRun,
+  checkpointReviewWindow,
   createState,
   freezeReviewWindowConfig,
   reconcileWindowReviewerSelection,
@@ -382,6 +383,40 @@ review: { activeReviewers: [
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+for (const queued of [false, true]) {
+  test(`#1211 a checkpoint advance cannot hide user generator work (${queued ? "queued" : "steered"})`, async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "review-advanced-attribution-"));
+    try {
+      const file = join(cwd, "index.ts");
+      const snapshotOptions = { maxFileBytes: baseConfig.maxFileBytes, maxSnapshotBytes: baseConfig.maxSnapshotBytes };
+      await writeFile(file, "reviewed\n");
+      const before = await createWorkspaceSnapshot(cwd, snapshotOptions);
+      const state = createState();
+      setReviewWindowBaseline(state, before);
+      const window = state.reviewWindow!;
+      recordReviewerFeedback(state, { source: "automatic", disposition: "sent_for_observation",
+        result: { reviewerId: "first", verdict: "pass", summary: "passed", findings: [] } });
+      if (queued) rememberUserRequest(state, "run generator");
+      beginAgentRun(state);
+      const active = window.activeExchange!;
+      if (queued) checkpointReviewWindow(state, before);
+      else {
+        active.discoveryActivity = true;
+        rememberUserRequest(state, "run generator");
+      }
+      await recordToolCallEvidence({ state: window.evidence, cwd, toolName: "bash", toolInput: { command: "fixture-generator" },
+        exchangeSequence: active.sequence, snapshotOptions });
+      await writeFile(file, "generated\n");
+      // An unrelated landing advances the offsets but leaves this path unabsorbed.
+      if (!queued) checkpointReviewWindow(state, before);
+      rememberUserRequest(state, "chat");
+      const output = await runReview({ cwd, before, window, evidence: window.evidence, request: "review", config: baseConfig,
+        requireNewToolActivity: true });
+      assert.equal(output.result?.verdict, "needs_changes", output.noReviewReason);
+    } finally { await rm(cwd, { recursive: true, force: true }); }
+  });
+}
 
 for (const source of ["recorded", "reported"] as const) {
   test(`#1211 ${source} activity: a read cannot claim an idle delta; an unreviewed tool-active delta survives retry`, async () => {

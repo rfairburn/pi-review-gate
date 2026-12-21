@@ -297,6 +297,8 @@ export function beginAgentRun(state: ReviewGateState): "new" | "continuation" {
       evidenceEventStart: armEvidenceExchangeWindow(window.evidence),
       assistantSummaryStart: window.evidence.finalAssistantSummaries.length,
       requestHistoryStart: window.nextExchangeRequestIndex,
+      ...(feedback?.verdict === "pass" && window.requestHistory.length > window.nextExchangeRequestIndex
+        ? { passResponseUserJoined: true as const } : {}),
       causedByReviewSequence: feedback?.sequence,
       causedByReviewVerdict: feedback?.verdict,
       reviewResponseMode: feedback ? reviewResponseMode(feedback.disposition) : undefined,

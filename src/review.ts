@@ -779,18 +779,22 @@ async function runReviewSettled(
   // A caller that records no evidence of its own (the native lane) supplies the
   // actual tool-activity fact; every other caller derives it from the events
   // this exchange observed.
+  // A landing can advance the exchange's display slice past a user's tool
+  // call without absorbing the file it changed. Keep the original exchange
+  // and first-request boundaries when consulting the retained evidence.
+  const userToolActivity = input.nativeToolEvidence?.subsequentActivity ?? (userJoined && (subsequentDiscovery
+    || input.window?.evidence.events.some(event => event.phase === "tool_call" && event.exchangeSequence === exchangeSequence
+      && (interruptedAt === undefined || event.sequence >= interruptedAt))));
   const exchangeToolActive = input.qualifyingToolActivity !== undefined
     ? input.qualifyingToolActivity === true
-    : completedExchange?.discoveryActivity === true || (completedExchange?.evidenceEvents.length ?? 0) > 0;
+    : userToolActivity === true || completedExchange?.discoveryActivity === true || (completedExchange?.evidenceEvents.length ?? 0) > 0;
   // Since-verdict activity still governs retries and corrections. A fresh
   // workspace delta needs activity in this exchange, not a previous read.
   const deltaActivity = exchangeDelta && exchangeToolActive && (input.reportedActivity === undefined
     || previousExchange?.reportedActivity !== input.reportedActivity);
   // A later prompt's tools can independently qualify a snapshot delta. With
   // Tools only, a read cannot borrow an interrupted rewrite's completed pair.
-  const freshDelta = deltaActivity && (input.nativeToolEvidence?.subsequentActivity
-    ?? subsequentDiscovery ?? (interruptedAt !== undefined && completedExchange?.evidenceEvents.some(event =>
-      event.phase === "tool_call" && event.sequence >= interruptedAt)));
+  const freshDelta = deltaActivity && userToolActivity;
   // Snapshot Primary: a known write is reviewable work even with no content
   // delta. Tools only already counts positive observations above.
   const positiveSnapshotWork = primaryScope && settled.evidenceMethod === "snapshot"

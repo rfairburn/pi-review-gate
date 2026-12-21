@@ -35,7 +35,11 @@ import { startReviewCaptureDeadline } from "./review-capture-deadline";
 import { isLostLocalGitReviewCheckpoint } from "./review-checkpoint-transition";
 import { acquireReviewWorkspaceSnapshot, unansweredMutations, primaryEvidencePolicy, evidenceMethodNotice, ephemeralCheckpointReleaseWarning, retainedToolChanges, isEligibleReviewCaptureFailure, isReviewableToolObservation, latchPrimarySnapshotFallback, primaryFallbackUserWarning, primarySessionFallbackNotice, toolReviewBaseline, hasCapturedPrimaryActivity, hasObservedOutsideCandidate, ReviewEvidenceCaptureFailure, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_WARNING, TOOLS_ONLY_LABEL, TOOL_ONLY_HISTORY_NOTICE, type ReviewEvidencePolicy, type ReviewEvidenceMethod } from "./review-evidence";
 
+import type { ReviewReadinessController } from "./review-readiness";
+
 export interface ReviewRunInput {
+  /** Automatic top-level review only. Manual review deliberately samples now. */
+  readiness?: ReviewReadinessController;
   evidencePolicy?: ReviewEvidencePolicy;
   /** Trusted acquisition-only handoff when a worker captures review evidence before this call.
    * Never pass construction, checkpoint, integrity, cleanup, cancellation or reviewer failures. */
@@ -228,7 +232,7 @@ export interface ReviewRunOutput {
    * its basis, or the session had stopped reviewing the window. No reviewer ran,
    * nothing was completed or written, and `changed` stays true because no change
    * state was established. */
-  noReviewReason?: "reviewer_unavailable" | "no_initial_changes" | "unchanged_review_response" | "unchanged_deferred_response" | "no_new_tool_activity" | "no_new_reviewable_activity" | "snapshot_evidence_unavailable" | "git_loss_gap_without_review" | "git_loss_adoption_deferred" | "superseded_by_newer_run" | "window_changed_while_waiting";
+  noReviewReason?: "background_deferred" | "reviewer_unavailable" | "no_initial_changes" | "unchanged_review_response" | "unchanged_deferred_response" | "no_new_tool_activity" | "no_new_reviewable_activity" | "snapshot_evidence_unavailable" | "git_loss_gap_without_review" | "git_loss_adoption_deferred" | "superseded_by_newer_run" | "window_changed_while_waiting";
   /** The typed evidence failure behind a fallback or unreviewed outcome (#803). */
   evidenceFailure?: ReviewEvidenceFailure;
   /** This settlement handled the supplied `queuedCheckpointFailure` (#803). */
@@ -463,6 +467,11 @@ export async function runReview(input: ReviewRunInput): Promise<ReviewRunOutput>
   }
 }
 
+function backgroundDeferred(input: ReviewRunInput): ReviewRunOutput {
+  return input.signal?.aborted ? cancelledReviewOutput()
+    : { changed: false, changes: [], noReviewReason: "background_deferred" };
+}
+
 async function runReviewCore(input: ReviewRunInput): Promise<ReviewRunOutput> {
   const validationError = input.changeIdentity !== undefined ? validateChangeIdentity(input.changeIdentity) : undefined;
   if (validationError) {
@@ -552,6 +561,12 @@ async function runReviewCore(input: ReviewRunInput): Promise<ReviewRunOutput> {
   };
   let settlement: SettledBaseline | UnavailableEvidence;
   try {
+    // Window ownership and evidence draining can both have waited since
+    // settlement. Never start the after-capture on the original idle sample.
+    if (input.readiness) {
+      if (!await input.readiness.check()) return backgroundDeferred(input);
+      requireSettlementOwner(true);
+    }
     // `adoptReplacementBaseline`: only this review run owns the window's
     // comparison boundary, so only it may move that boundary forward after a
     // proven Git before-state loss, and only where a Pi Primary flow opted in.
@@ -598,6 +613,7 @@ async function runReviewCore(input: ReviewRunInput): Promise<ReviewRunOutput> {
   }
   try {
     const output = await runReviewSettled(input, settled, requireSettlementOwner);
+    if (output.noReviewReason === "background_deferred") return output;
     if (output.noReviewReason === "reviewer_unavailable") return output;
     return { ...output, evidenceMethod: settled.evidenceMethod, evidenceCoverageNotice: settled.evidenceCoverageNotice,
       ...(settled.evidenceFailure ? { evidenceFailure: settled.evidenceFailure } : {}),
@@ -692,6 +708,12 @@ async function runReviewSettled(
   // Every settlement owns the exchange generation it bound for the same reason:
   // the comparison, the evidence pass, and a fallback's mandatory warning all
   // awaited. Only a snapshot settlement must still hold its original basis.
+  // A writer can invalidate the capture itself, even when the comparison
+  // appears empty. Leave the exchange open in that case.
+  if (input.readiness && !await input.readiness.check()) {
+    await settled.cancelSettlement?.();
+    return backgroundDeferred(input);
+  }
   requireSettlementOwner(settled.evidenceMethod === "snapshot");
   settled.checkGapExchangeBeforeCompletion?.();
   const stagedGap = settled.checkGapExchangeBeforeCompletion !== undefined;
@@ -1172,6 +1194,7 @@ async function runReviewSettled(
       signal: input.signal,
       reviewSequence,
       kind: "review",
+      readiness: input.readiness,
       notify: input.notify,
       onUpdate: input.onUpdate,
       admittedPiCommand: input.admittedPiCommand,
@@ -1181,6 +1204,10 @@ async function runReviewSettled(
   } finally {
     preparing = false;
     stage?.discard();
+  }
+  if (input.readiness?.deferred && !input.signal?.aborted) {
+    await settled.cancelSettlement?.();
+    return backgroundDeferred(input);
   }
   if (invocation.aborted) {
     return published ? abortedReviewOutput(changes, bundle.dir, invocation.result) : cancelledReviewOutput();
@@ -1621,6 +1648,7 @@ async function executeReviewerInvocation(input: {
   kind: "review" | "reviewer question";
   /** Native only: publish on first authorized entry, then check every launch. */
   nativeAuthorization?: { authorize(): boolean; published(): boolean };
+  readiness?: ReviewReadinessController;
   notify?: (message: string) => void | Promise<void>;
   onUpdate?: (message: string) => void;
   /** Launch-only admitted Pi executable; see {@link ReviewRunInput.admittedPiCommand}. */
@@ -1659,6 +1687,7 @@ async function executeReviewerInvocation(input: {
       window: input.window,
       signal: input.signal,
       authorize,
+      readiness: input.readiness,
       deleteNativeSession: input.config.deleteSpawnedPiSessionsOnCleanup === true,
       admittedPiCommand: input.admittedPiCommand,
       onUpdate: (message) => input.onUpdate?.(`${label} · ${message}`),
@@ -1679,7 +1708,10 @@ async function executeReviewerInvocation(input: {
   if (input.nativeAuthorization?.published() === false) {
     return { aborted: true, result: abortedResult(stagedResults), bundleRetained: false };
   }
-  if (prepared.length !== stagedReviewers.length || reviewWasAborted(input.signal, stagedResults)) {
+  // Do not publish a stale pass (or stale correction) as a finished review.
+  // The exchange's due marker remains live until a real verdict is recorded.
+  const invalidated = input.readiness && !await input.readiness.check() && input.readiness.deferred;
+  if (invalidated || prepared.length !== stagedReviewers.length || reviewWasAborted(input.signal, stagedResults)) {
     const result = abortedResult(stagedResults);
     await cleanupStagedReviewers(prepared);
     await recordCanceledInvocation(
@@ -1690,6 +1722,7 @@ async function executeReviewerInvocation(input: {
       input.kind,
       input.signal,
       result,
+      invalidated,
     );
     return { aborted: true, result, bundleRetained: false };
   }
@@ -1782,6 +1815,7 @@ async function runSingleReviewer(input: {
   window?: ReviewWindow;
   signal?: AbortSignal;
   authorize?: () => boolean;
+  readiness?: ReviewReadinessController;
   /** Opt-in: delete this pass's own native Pi session once it is finished with it. */
   deleteNativeSession?: boolean;
   /** Launch-only admitted Pi executable; never written into the reviewer config. */
@@ -1790,7 +1824,7 @@ async function runSingleReviewer(input: {
 }): Promise<StagedReviewerResult | undefined> {
   const finalReviewerDir = join(input.invocationDir, "reviewers", safePathSegment(input.reviewer.id));
   const reviewerDir = await mkdtemp(join(tmpdir(), "pi-review-gate-reviewer-"));
-  if (input.authorize && !input.authorize()) {
+  if ((input.readiness && !await input.readiness.check()) || (input.authorize && !input.authorize())) {
     await rm(reviewerDir, { recursive: true, force: true });
     return undefined;
   }
@@ -2045,12 +2079,15 @@ async function recordCanceledInvocation(
   kind: "review" | "reviewer question",
   signal: AbortSignal | undefined,
   result: ReviewResult,
+  invalidated = false,
 ): Promise<void> {
   await rm(invocationDir, { recursive: true, force: true });
   await mkdir(invocationDir, { recursive: true });
   const canceledAt = new Date().toISOString();
-  const canceledBy = signal?.reason === "escape" || signal?.reason === "manual" ? "user" : "session";
-  const summary = canceledBy === "user"
+  const canceledBy = invalidated ? "background" : signal?.reason === "escape" || signal?.reason === "manual" ? "user" : "session";
+  const summary = invalidated
+    ? "Automatic review was deferred because background readiness changed or could not be verified. No verdict was recorded."
+    : canceledBy === "user"
     ? `A ${kind} would have been run here but was canceled by the user.`
     : `A ${kind} would have been run here but was canceled with the active session.`;
   await Promise.all([

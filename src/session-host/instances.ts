@@ -729,6 +729,19 @@ export interface NativeViewerInputRequest {
 }
 
 /**
+ * #1219: one live hosted native session's review hook fact, owner-private and for
+ * review settings presentation only (see {@linkcode InstanceManager.nativeReviewHooks}).
+ * It carries no row id, label, path, or conversation.
+ */
+export interface NativeReviewHookFact {
+	readonly backend: "claude" | "codex";
+	/** This run's current lane holds its launch's own backend-specific prepared receipt. */
+	readonly prepared: boolean;
+	/** Prepared, and this live lane actually received an authenticated review request. */
+	readonly observed: boolean;
+}
+
+/**
  * One native copy this exact viewer's own input caused. It travels to that viewer's
  * bound sink and to nobody else: never the owner's local clipboard callback, never
  * another viewer, never a broadcast.
@@ -2920,6 +2933,8 @@ interface OwnedNativeReviewLane {
 	captureLifetime?: AbortController;
 	/** This lane's launch staged the private Claude observation hooks. */
 	claudeEvidencePrepared?: true;
+	/** Presentation only; not authority to review. */
+	reviewRequestObserved?: true;
 	/** True once retirement began: no later request, activity note, or second dispose. */
 	retired: boolean;
 }
@@ -7885,6 +7900,25 @@ export class InstanceManager {
 		return Object.freeze({ conversationId: record.nativeConversationId, label });
 	}
 
+	/** Owner-only snapshot for Review settings. Staging is not evidence of
+	 * provider trust: count a prepared lane as observed only after a request
+	 * reaches this run. Never query the provider or disk for presentation. */
+	nativeReviewHooks(): readonly NativeReviewHookFact[] {
+		const facts: NativeReviewHookFact[] = [];
+		for (const record of this.#records.values()) {
+			const backend = record.backend;
+			if (backend !== "claude" && backend !== "codex") continue;
+			if (record.lifecycle !== "alive" || record.pty === undefined || record.ptyExited) continue;
+			const run = record.nativeStatusRun;
+			const lane = run !== undefined && !run.retired && run.backend === backend ? run.reviewLane : undefined;
+			const prepared = lane !== undefined && !lane.retired && lane.registration !== undefined
+				&& (backend === "claude" ? lane.claudeEvidencePrepared === true : lane.codexEvidencePrepared === true);
+			const observed = prepared && lane.reviewRequestObserved === true;
+			facts.push(Object.freeze({ backend, prepared, observed }));
+		}
+		return Object.freeze(facts);
+	}
+
 	/** Owner-only SessionSpawn outcome evidence: settlement cannot undo a possible native thread creation. */
 	mayHaveCreatedNamedCodexThread(instanceId: string): boolean {
 		return this.#records.get(instanceId)?.nativeNamedStartupMayHaveCreatedThread === true;
@@ -8952,6 +8986,9 @@ export class InstanceManager {
 						|| run.reviewLane !== lane || this.#records.get(record.id) !== record) {
 						return Promise.reject(new Error("session-host: this run's native review lane is retired"));
 					}
+					// #1219: this exact live lane has now received an authenticated review
+					// request of its own. Presentation-only; nothing here reads it.
+					lane.reviewRequestObserved = true;
 					let captureScope: NativeReviewCaptureScope | undefined;
 					let conflictsWithLiveTurn: ((protectedTurn?: string, pending?: boolean) => boolean) | undefined;
 					const ownsCapture = () => run.activated === true && run.captureGeneration === record.nativeStatusObserverGeneration

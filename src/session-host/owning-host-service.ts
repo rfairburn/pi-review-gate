@@ -123,6 +123,10 @@ export type OwningHostManager = Pick<InstanceManager,
   // The owner-private verified Claude title read is optional the same way: without
   // it a Claude slot simply remembers no title fallback.
   | "readVerifiedClaudeTitle"
+  // #1219: the owner-private live review hook facts are optional the same way, for
+  // review settings presentation only: a manager without them reports no live
+  // hosted review hook, never an inferred one.
+  | "nativeReviewHooks"
   | "mayHaveCreatedNamedCodexThread" | "sessionPeerTarget">> & {
   // Local and peer Codex Edit share the manager's one single-use admission.
   openOwnedCodexNameEdit?(instanceId: string, expectedSelection?: string): NativeCodexNameEdit | undefined;

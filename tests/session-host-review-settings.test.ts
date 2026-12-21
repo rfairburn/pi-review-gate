@@ -129,7 +129,7 @@ interface Host {
   workspace: string;
   catalogs: ReviewSettingsCatalog[];
   catalogInputs: ReviewSettingsCatalogInput[];
-  open(steps: Step[], overrides?: { env?: NodeJS.ProcessEnv; onPrimaryEvidenceMethodSaved?: (saved: ReviewGateConfig) => void; loadChoices?: (input: ReviewSettingsCatalogInput) => Promise<ReviewSettingsCatalog> }): Promise<Scripted>;
+  open(steps: Step[], overrides?: { env?: NodeJS.ProcessEnv; nativeReviewHooks?: PersistedReviewSettingsInput["nativeReviewHooks"]; onPrimaryEvidenceMethodSaved?: (saved: ReviewGateConfig) => void; loadChoices?: (input: ReviewSettingsCatalogInput) => Promise<ReviewSettingsCatalog> }): Promise<Scripted>;
 }
 
 function host(t: TestContext): Host {
@@ -169,6 +169,7 @@ function host(t: TestContext): Host {
           catalogs.push(catalog);
           return catalog;
         }),
+        nativeReviewHooks: overrides.nativeReviewHooks,
         onPrimaryEvidenceMethodSaved: overrides.onPrimaryEvidenceMethodSaved,
       });
       assert.equal(scripted.remaining(), 0, "every scripted step was consumed");
@@ -453,6 +454,40 @@ test("integration: the real catalog builder over a fake public SDK feeds the sha
   assert.deepEqual(input.scoped.map((choice) => choice.model), ["acme/deep"]);
   const names = input.getToolChoices?.().map((entry) => entry.name) ?? [];
   assert.ok(names.includes("read") && names.includes("tool_search"));
+});
+
+test("#1219 a saved switch alone never establishes active review", async t => {
+  const h = host(t);
+  for (const enabled of [false, true]) {
+    write(h.canonical, { ...DISK_A, enabled, review: { primaryReviewers: [] } });
+    const saved = await h.open(["Reviewers", "Automatic primary review (Claude Code)", undefined, "Save changes"], {
+      nativeReviewHooks: () => [{ backend: "claude", prepared: true, observed: true }],
+    });
+    assertNoErrors(saved.notices);
+    const message = saved.notices.at(-1)!.message;
+    assert.match(message, enabled ? /no primary reviewers selected/ : /disabled by master setting/);
+    assert.doesNotMatch(message, /active from/);
+  }
+});
+
+test("#1219 local settings distinguish running sessions, unconfirmed hooks and relaunch on save and reopen", async t => {
+  const h = host(t);
+  write(h.canonical, { ...DISK_A, review: { primaryReviewers: [{ source: "pi", model: "acme/deep" }] } });
+  const nativeReviewHooks = () => [
+    { backend: "claude", prepared: true, observed: true },
+    { backend: "claude", prepared: false, observed: false },
+    { backend: "codex", prepared: true, observed: false },
+  ] as const;
+  const toggles = ["Reviewers", "Automatic primary review (Claude Code)", "Automatic primary review (Codex)", undefined];
+  const saved = await h.open([...toggles, "Save changes"], { nativeReviewHooks });
+  assertNoErrors(saved.notices);
+  const message = saved.notices.at(-1)!.message;
+  assert.match(message, /Claude Code: On saved — relaunch required \(1\), active from the next hook \(1\)/);
+  assert.match(message, /Codex: On saved — awaiting first review hook \(1\)/);
+  const reopened = await h.open(["Reviewers", undefined, "Cancel"], { nativeReviewHooks });
+  assert.ok(reopened.notices.some(note => note.message.includes("relaunch required (1)")));
+  const disabled = await h.open([...toggles, "Save changes"], { nativeReviewHooks });
+  assert.match(disabled.notices.at(-1)!.message, /Claude Code: disabled from the next hook.*Codex: disabled from the next hook/);
 });
 
 /** Reviewers → Evidence methods → toggle these rows → back to the root. */

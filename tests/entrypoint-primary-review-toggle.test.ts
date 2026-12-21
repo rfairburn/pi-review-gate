@@ -239,6 +239,26 @@ test("primary off: turns settle without reviewers and the accumulated window ser
   }
 });
 
+test("#1219 Pi enables automatic review in the running session without relaunch", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-review-primary-enable-"));
+  const rt = createToggleRuntime(dir);
+  try {
+    await writeToggleConfig(dir, { primaryReviewers: FAKE_PRIMARY, subtaskReviewers: FAKE_PRIMARY, primaryEnabled: false });
+    await activate(rt.pi, testActivation());
+    await runReviewSettings(rt, [
+      rootReviewersRow("primary off · subtask 1/1 selected · auto"),
+      reviewSettingsRow("Automatic primary review (Pi)", "Off"), "Back", "Save changes",
+    ]);
+    assert.match(rt.notices.join("\n"), /Pi: active in this session/);
+    await runTurn(rt, dir, "make the change", { name: "index.ts", content: "changed\n" });
+    assert.equal(await readFile(join(dir, "reviewer-invocations.txt"), "utf8"), "1");
+    assert.equal(rt.followUps.length, 1);
+  } finally {
+    await trigger(rt.hooks, "session_shutdown", { type: "session_shutdown", reason: "quit" }, rt.ctx);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("primary on: automatic review keeps its existing settlement behavior", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-primary-on-"));
   try {

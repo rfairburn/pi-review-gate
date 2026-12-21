@@ -454,6 +454,18 @@ test("a confirmed save renders one retained, bounded auto-disable notice", async
   assert.equal(bounded.includes("and 6 more"), true);
 });
 
+test("#1219 remote toggle receipts explain relaunch without claiming the destination has live hooks", async () => {
+  const run = scripted(["Reviewers", "Automatic primary review (Codex)", "Automatic primary review (Claude Code)",
+    "Evidence methods", "Primary / top-level", undefined, undefined, "Save changes"]);
+  await openRemoteReviewSettings({ label: "studio-mac", ui: run.ui,
+    load: async () => loadResult(loadPayload()), save: async () => SAVE_ACCEPTED });
+  const last = noticesText(run).at(-1)!;
+  assert.match(last, /evidence is now Tools \+ workspace changes/);
+  assert.match(last, /Claude Code: disabled from the next hook/);
+  assert.match(last, /Codex: On saved.*relaunch required for sessions without review hooks/);
+  assert.doesNotMatch(last, /active from/);
+});
+
 test("#1215 a remote evidence change keeps the auto-disable notice in the one the sidebar retains", async () => {
   const run = scripted(["Reviewers", "Evidence methods", "Primary / top-level", undefined, undefined, "Save changes"]);
   await openRemoteReviewSettings({

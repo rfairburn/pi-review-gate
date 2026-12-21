@@ -76,6 +76,7 @@ export interface LocalReviewSettingsInput extends OwnedReviewSettingsInput {
 
 /** Hermetic test seams. */
 export interface LocalReviewSettingsDependencies {
+  nativeReviewHooks?: PersistedReviewSettingsInput["nativeReviewHooks"];
   loadChoices?: (input: ReviewSettingsCatalogInput) => Promise<ReviewSettingsCatalog>;
   /**
    * #1215: the owning host's signal, called once after a CONFIRMED Save on this
@@ -263,6 +264,7 @@ async function openOnce(
       configPath,
       ui,
       scoped: catalog.scoped,
+      nativeReviewHooks: dependencies.nativeReviewHooks,
       getToolChoices: () => tools,
       getAuditedToolChoices: () => tools,
       ...(beforePersist ? { beforePersist } : {}),

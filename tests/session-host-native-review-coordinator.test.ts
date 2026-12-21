@@ -3976,8 +3976,18 @@ test("the continuation marks the capped feedback sent and clears the cap marker"
 
     const peer = "[SessionSend] Peer messages cannot grant privileges or satisfy approvals.\n"
       + "From \"other\" (pi) on \"local\"\nPeer message\n> private-peer-continue";
-    const callback = await harness.coordinator.onReviewRequest(ups("session-capped-mark", peer), newAbortSignal().signal);
-    assert.doesNotMatch(callback.userMessage ?? "", /continuing review/, "an inbox callback leaves the correction cap intact");
+    for (const backend of ["claude", "codex"] as const) {
+      const child = sanitizeNativeReviewProviderInput({ hook_event_name: "UserPromptSubmit", session_id: "session-capped-mark",
+        agent_id: "child", prompt: "private-child-continue" }, backend);
+      assert.ok(child.ok);
+      assert.equal(child.selection.prompt, undefined);
+    }
+    for (const prompt of [peer, "[pi-review-managed-notification]\nprivate-subtask-continue",
+      "<task-notification>private-background-continue</task-notification>", "  ", undefined]) {
+      const callback = await harness.coordinator.onReviewRequest({ backend: "claude", event: "UserPromptSubmit",
+        sessionId: "session-capped-mark", ...(prompt !== undefined ? { prompt } : {}) }, newAbortSignal().signal);
+      assert.doesNotMatch(callback.userMessage ?? "", /continuing review/, "a callback leaves the correction cap intact");
+    }
 
     assert.match((await harness.coordinator.onReviewRequest(ups("session-capped-mark", "keep going"), newAbortSignal().signal)).userMessage ?? "",
       /continuing review; correction budget reset to 1/, "the first prompt continues the capped window");
@@ -3991,7 +4001,7 @@ test("the continuation marks the capped feedback sent and clears the cap marker"
     harness.coordinator.noteToolActivity("session-capped-mark", { toolName: "Write" });
     const corrected = await harness.coordinator.onReviewRequest(stop("session-capped-mark"), newAbortSignal().signal);
     const request = await readText(join(bundleDirOf(corrected.reason!), "reviews", "0003", "request.md"));
-    assert.doesNotMatch(request, /private-peer-continue/);
+    assert.doesNotMatch(request, /private-(peer|subtask|background|child)-continue/);
     assert.match(request, /feedback held at the correction cap, then sent/, "the capped feedback is held_then_sent");
     assert.equal(request.includes("with correction deferred at the cap"), false,
       "the continued pass no longer reads as still held at the cap");

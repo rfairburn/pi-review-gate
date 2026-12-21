@@ -173,19 +173,19 @@ import {
   renderReviewTransmissionMessage,
 } from "../review-transmission-pass";
 import { isSessionPeerPrompt } from "./session-peer";
+import { isManagedPrompt } from "./native-managed-prompt";
 import { reviewCheckpointDescriptorIdentity, reviewerSelectionDigest } from "../session-state";
 import {
   activeExchangeHasBaseline,
-  armReviewResponseExchange,
   beginAgentRun,
   buildRequestContext,
   closeReviewWindow,
+  continueCappedCorrection,
   createState,
   freezeReviewWindowConfig,
   getCorrectionAttemptCount,
   hasPendingReviewActivity,
   hasUnresolvedReview,
-  markCappedFeedbackSent,
   ownedReviewCheckpointDescriptors,
   reconcileWindowReviewerSelection,
   rememberUserRequest,
@@ -631,6 +631,15 @@ const NATIVE_BOUNDED_TOOL_EVIDENCE_NOTE
     + " Missing events or phases are not evidence that no actions or effects occurred, and the tool record does not"
     + " establish an exact workspace snapshot or prove that the assistant's claims are complete."
     + " See the evidence-method and coverage disclosures for this assessment.";
+
+function isUserGuidance(request: NativeReviewRequest): request is NativeReviewRequest & { prompt: string } {
+  const prompt = request.prompt?.trimStart();
+  // UserPromptSubmit also carries provider notifications. Reserved headers
+  // can only withhold authorization; they never authenticate a sender.
+  return !!prompt && !isSessionPeerPrompt(prompt) && !isManagedPrompt(prompt)
+    && !(request.backend === "claude" && prompt.startsWith("<task-notification>"));
+}
+
 /** The prompt-side counterpart: setup, not review, ran out of time. */
 const PROMPT_DEADLINE_NOTICE
   = "review gate: automatic review could not prepare this turn in time; this turn will not be reviewed";
@@ -1275,8 +1284,8 @@ export function createNativeReviewCoordinator(
   function abandonUnarmedPrompt(conversation: Conversation, request: NativeReviewRequest): void {
     // #736 R-fix: recorded first, whatever the settings turn out to say. Gated on
     // an existing baseline so this never opens a window that was never opened.
-    if (conversation.state.reviewWindow?.baseline !== undefined && !isSessionPeerPrompt(request.prompt)) {
-      rememberUserRequest(conversation.state, request.prompt ?? "");
+    if (conversation.state.reviewWindow?.baseline !== undefined && isUserGuidance(request)) {
+      rememberUserRequest(conversation.state, request.prompt);
     }
     let config: ReviewGateConfig | undefined;
     try {
@@ -1548,47 +1557,6 @@ export function createNativeReviewCoordinator(
     if (existing === undefined) conversation.mark = activityCount(conversation.sessionId);
     if (captured?.status === "ok") conversation.captureFailureNoticed = false;
     return undefined;
-  }
-
-  /**
-   * #736 U16: Pi's `/review-continue` for a hosted native row, which has no
-   * slash commands. A cap deferral left `window.lastCappedFollowUp` set and
-   * `correctionCycles` at the cap, so every later needs_changes was deferred
-   * again and automatic correction never resumed. Here the user's NEXT prompt
-   * into that same window IS the continuation: the capped feedback is marked
-   * sent, the marker is cleared, and the budget is reset, so the arm that
-   * follows runs a fresh correction cycle against a fresh exchange basis.
-   *
-   * Only a cap deferral ever sets `lastCappedFollowUp` — a repeated-no-progress
-   * deferral does not — so only the capped correction resumes, exactly as in Pi.
-   * The feedback text is never re-sent: the cap transmission already delivered
-   * it, and this is a user-only notice on an allow, never a block.
-   *
-   * Returns the notice for the prompt's verdict, or undefined when the window
-   * holds no capped feedback and this prompt changes nothing.
-   */
-  function continueCappedCorrection(
-    conversation: Conversation,
-    config: ReviewGateConfig,
-  ): string | undefined {
-    const window = conversation.state.reviewWindow;
-    if (!window?.lastCappedFollowUp) return undefined;
-    // The window's OWN frozen budget, so the reset is the budget the reviews of
-    // this window were measured against, not whatever settings say now.
-    const maxCorrectionCycles = (window.reviewConfig ?? config).maxCorrectionCycles;
-    markCappedFeedbackSent(conversation.state);
-    window.lastCappedFollowUp = undefined;
-    window.correctionCycles = 0;
-    // The cap transmission already armed this window's response exchange, and
-    // it armed it as a DEFERRED response — which is what lets a later turn with
-    // no net workspace change settle quietly instead of proving the resumed
-    // correction. The prompt arm below returns early for an exchange that
-    // already has a baseline, so the mode is refreshed HERE: re-arming against
-    // the exchange's own retained baseline re-reads the feedback the line above
-    // just marked sent, and the exchange becomes a correction response.
-    const retained = window.activeExchange?.baseline ?? window.baseline;
-    if (retained !== undefined) armReviewResponseExchange(conversation.state, retained);
-    return `review gate: continuing review; correction budget reset to ${maxCorrectionCycles}`;
   }
 
   /**
@@ -2799,10 +2767,13 @@ export function createNativeReviewCoordinator(
           const recordPrompt = () => {
             // Provider callbacks still arm review. They are neither human
             // guidance in the bundle nor authorization to resume correction.
-            if (isSessionPeerPrompt(request.prompt)) return undefined;
-            rememberUserRequest(conversation.state, request.prompt ?? "");
-            // #736 U16: a prompt into a capped window is `/review-continue`.
-            return continueCappedCorrection(conversation, options);
+            if (!isUserGuidance(request)) return undefined;
+            rememberUserRequest(conversation.state, request.prompt);
+            // #736 U16: a hosted row has no slash commands, so the user's next
+            // prompt into a capped window is `/review-continue`. The follow-up is
+            // not re-sent: the cap transmission already delivered that feedback.
+            // Only the notice travels, on an allow.
+            return continueCappedCorrection(conversation.state, options)?.notice;
           };
           // A guarded Codex arm can be replaced while awaiting publication.
           // Commit its text and any capped continuation only on an owned finish.

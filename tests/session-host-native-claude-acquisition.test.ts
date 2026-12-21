@@ -11773,3 +11773,213 @@ test("#682: a same-session transcript rebind is reported, synchronously, before 
   h.hook("PreToolUse", { tool_name: tool, tool_use_id: "toolu_c", transcript_path: other });
   assert.deepEqual(events.slice(3), ["tool:toolu_c"], "the same transcript again is no rebind");
 });
+
+// ---------------------------------------------------------------------------
+// #1214: this run's background work for one review request
+// ---------------------------------------------------------------------------
+
+type ListedMember = { readonly id: string; readonly kind: "task" | "shell" };
+const reviewRead = (h: Harness, listed: readonly ListedMember[] | undefined, sessionId = SESSION) =>
+  h.controller.readReviewBackground({ sessionId, ...(listed === undefined ? {} : { backgroundTasks: listed }) });
+
+/** A run whose agent A ended its turn on its own shell, which has since finished. */
+async function runWithWaitingAgent(): Promise<Harness> {
+  const h = await createHarness();
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  childHook(h, "SubagentStart", AGENT_A);
+  childHook(h, "PostToolUse", AGENT_A, {
+    tool_name: "Bash", tool_use_id: CHILD_TOOL_USE, background_started: { id: SHELL_1, kind: "shell" },
+  });
+  childHook(h, "SubagentStop", AGENT_A, {
+    background_counts: { tasks: 1, shells: 1 },
+    background_members: [{ id: AGENT_A, kind: "task" }, { id: SHELL_1, kind: "shell" }],
+  });
+  await h.append(queueOperationRow("enqueue", {
+    content: taskNotificationEnvelope(SHELL_1, "completed", CHILD_TOOL_USE),
+  }));
+  await waitFor(() => countsOf(h.latest()).shells === 0, "the shell settles");
+  return h;
+}
+
+test("#1214 an empty provider list does not hide an agent that is waiting to continue", async () => {
+  const h = await runWithWaitingAgent();
+  // The provider's own list is empty: A is neither running nor finished.
+  h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+  const listed: readonly ListedMember[] = [];
+  const waiting = await reviewRead(h, listed);
+  assert.deepEqual({ tasks: waiting?.tasks, shells: waiting?.shells }, { tasks: 1, shells: 0 });
+  assert.match(waiting?.detail ?? "", /1 agent\(s\) are waiting to continue/);
+  assert.equal((await reviewRead(h, listed))?.revision, waiting?.revision, "a repeated read is not a change");
+
+  // A wakes, runs, and finishes, while the same request is still being decided.
+  childHook(h, "SubagentStart", AGENT_A);
+  const resumed = await reviewRead(h, listed);
+  assert.equal(resumed?.tasks, 1);
+  assert.notEqual(resumed?.revision, waiting?.revision, "a resume is a change");
+  childHook(h, "SubagentStop", AGENT_A, {
+    background_counts: { tasks: 0, shells: 0 }, background_members: [{ id: AGENT_A, kind: "task" }],
+  });
+  await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(AGENT_A, "completed", "tool-a") }));
+  // No wait here: the read itself takes in the completion already on disk.
+  const done = await reviewRead(h, listed);
+  assert.deepEqual({ tasks: done?.tasks, shells: done?.shells, detail: done?.detail },
+    { tasks: 0, shells: 0, detail: undefined }, "actual idle stays idle");
+  assert.equal(done?.revision, resumed?.revision, "an end is not a start");
+  h.controller.dispose();
+});
+
+test("#1214 an agent that is both listed and live is one task, and leaves the list when it ends", async () => {
+  const h = await createHarness();
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  childHook(h, "SubagentStart", AGENT_A);
+  h.hook("PostToolUse", {
+    prompt_id: "prompt-1", tool_name: "Agent", tool_use_id: "launch-a", background_started: { id: AGENT_A, kind: "task" },
+  });
+  const listed: readonly ListedMember[] = [{ id: AGENT_A, kind: "task" }, { id: SHELL_1, kind: "shell" }];
+  h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 1 }, background_members: listed });
+  const first = await reviewRead(h, listed);
+  assert.deepEqual({ tasks: first?.tasks, shells: first?.shells }, { tasks: 1, shells: 1 });
+
+  // Its further tool calls are the same work.
+  childHook(h, "PreToolUse", AGENT_A, { tool_name: "Read", tool_use_id: "read-1" });
+  childHook(h, "PostToolUse", AGENT_A, { tool_name: "Read", tool_use_id: "read-1" });
+  assert.equal((await reviewRead(h, listed))?.revision, first?.revision);
+
+  await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(SHELL_1, "completed", "tool-b") }));
+  const after = await reviewRead(h, listed);
+  assert.deepEqual({ tasks: after?.tasks, shells: after?.shells }, { tasks: 1, shells: 0 },
+    "the request's list is old; what ended since then no longer counts");
+  h.controller.dispose();
+});
+
+test("#1214 an agent that started and finished between two idle reads moves the revision", async () => {
+  const h = await createHarness();
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  const listed: readonly ListedMember[] = [];
+  h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+  const before = await reviewRead(h, listed);
+  assert.deepEqual({ tasks: before?.tasks, shells: before?.shells }, { tasks: 0, shells: 0 });
+  childHook(h, "SubagentStart", AGENT_D);
+  childHook(h, "SubagentStop", AGENT_D, {
+    background_counts: { tasks: 0, shells: 0 }, background_members: [{ id: AGENT_D, kind: "task" }],
+  });
+  await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(AGENT_D, "completed", "tool-d") }));
+  const after = await reviewRead(h, listed);
+  assert.deepEqual({ tasks: after?.tasks, shells: after?.shells }, { tasks: 0, shells: 0 });
+  assert.notEqual(after?.revision, before?.revision);
+  h.controller.dispose();
+});
+
+test("#1214 work that began after an empty Stop list, but before its first read, is not hidden by that list", async () => {
+  // The list was sent first; then each kind of live evidence arrived, and only then the first read.
+  const cases: readonly [string, (h: Harness) => Promise<void>, { tasks: number; shells: number }][] = [
+    ["shell", async (h) => {
+      h.hook("PostToolUse", { tool_name: "Bash", tool_use_id: "tool-late", background_started: { id: SHELL_1, kind: "shell" } });
+    }, { tasks: 0, shells: 1 }],
+    ["agent start", async (h) => { childHook(h, "SubagentStart", AGENT_D); }, { tasks: 1, shells: 0 }],
+    ["launched agent", async (h) => {
+      h.hook("PostToolUse", { tool_name: "Agent", tool_use_id: "launch-d", background_started: { id: AGENT_D, kind: "task" } });
+    }, { tasks: 1, shells: 0 }],
+  ];
+  for (const [label, start, expected] of cases) {
+    for (const stopObserved of [true, false]) {
+      const h = await createHarness();
+      h.controller.observeOwnedStartup();
+      await beginTurn(h, "prompt-1");
+      const listed: readonly ListedMember[] = [];
+      // This run's own Stop hook may still be on its way when the review asks.
+      if (stopObserved) {
+        h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+      }
+      await start(h);
+      const first = await reviewRead(h, listed);
+      assert.deepEqual({ tasks: first?.tasks, shells: first?.shells }, expected, `${label}, stop observed ${stopObserved}`);
+      const again = await reviewRead(h, listed);
+      assert.deepEqual(again, first, "and the same on every later read of that list");
+      h.controller.dispose();
+    }
+  }
+});
+
+test("#1214 a listed shell that ended before the first read is over, whichever arrived first", async () => {
+  for (const endFirst of [false, true]) {
+    const h = await createHarness();
+    h.controller.observeOwnedStartup();
+    await beginTurn(h, "prompt-1");
+    h.hook("PostToolUse", { tool_name: "Bash", tool_use_id: "tool-b", background_started: { id: SHELL_1, kind: "shell" } });
+    const listed: readonly ListedMember[] = [{ id: SHELL_1, kind: "shell" }];
+    const end = () => h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(SHELL_1, "completed", "tool-b") }));
+    if (endFirst) {
+      await end();
+      await waitFor(() => countsOf(h.latest()).shells === 0, "the shell settles before this run's own Stop hook");
+    } else {
+      h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 1 }, background_members: listed });
+      await end();
+    }
+    const read = await reviewRead(h, listed);
+    assert.deepEqual({ tasks: read?.tasks, shells: read?.shells }, { tasks: 0, shells: 0 }, `end first: ${endFirst}`);
+    h.controller.dispose();
+  }
+});
+
+test("#1214 a list that names a shell an older snapshot had dropped is running, not ended", async () => {
+  const h = await createHarness();
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  h.hook("PostToolUse", { tool_name: "Bash", tool_use_id: "tool-b", background_started: { id: SHELL_1, kind: "shell" } });
+  h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+  // Its end was never seen: only its absence from that snapshot was.
+  const read = await reviewRead(h, [{ id: SHELL_1, kind: "shell" }]);
+  assert.deepEqual({ tasks: read?.tasks, shells: read?.shells }, { tasks: 0, shells: 1 });
+  h.controller.dispose();
+});
+
+test("#1214 evidence lost after an empty Stop makes that list unknown until a newer complete Stop", async () => {
+  const h = await createHarness();
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  const listed: readonly ListedMember[] = [];
+  const stop = () => h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+  stop();
+  const before = await reviewRead(h, listed);
+  assert.deepEqual({ tasks: before?.tasks, shells: before?.shells }, { tasks: 0, shells: 0 });
+  h.controller.acceptFailure({ backend: "claude", reason: "input-malformed" });
+  for (const which of ["re-read", "first read of an equal list"]) {
+    const lost = await reviewRead(h, which === "re-read" ? listed : []);
+    assert.deepEqual({ tasks: lost?.tasks, shells: lost?.shells }, { tasks: null, shells: null }, which);
+    assert.notEqual(lost?.revision, before?.revision);
+    assert.match(lost?.detail ?? "", /could not be confirmed/);
+  }
+  stop();
+  const after = await reviewRead(h, []);
+  assert.deepEqual({ tasks: after?.tasks, shells: after?.shells }, { tasks: 0, shells: 0 }, "the newer list covers the gap");
+  h.controller.dispose();
+});
+
+test("#1214 the read answers only its own conversation, and a lost agent is unknown rather than idle", async () => {
+  const h = await createHarness();
+  h.controller.observeOwnedStartup();
+  assert.equal(await reviewRead(h, []), undefined, "no conversation is known yet");
+  await beginTurn(h, "prompt-1");
+  const unknown = { tasks: null, shells: null };
+  const other = await reviewRead(h, [], OTHER_SESSION);
+  assert.deepEqual({ tasks: other?.tasks, shells: other?.shells }, unknown, "an old list never stands for another conversation");
+
+  childHook(h, "SubagentStart", AGENT_A);
+  h.controller.acceptFailure({ backend: "claude", reason: "input-malformed" });
+  await settle();
+  h.hook("Stop", { background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+  const lost = await reviewRead(h, []);
+  assert.equal(lost?.tasks, null, "A may have parked or ended while nothing was observed");
+  assert.match(lost?.detail ?? "", /could not be confirmed/);
+
+  // Retired while a read is under way, and after it: never the list's own idle.
+  const during = reviewRead(h, []);
+  h.controller.dispose();
+  for (const read of [await during, await reviewRead(h, [])]) {
+    assert.deepEqual({ tasks: read?.tasks, shells: read?.shells }, unknown);
+  }
+});

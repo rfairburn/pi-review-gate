@@ -151,6 +151,8 @@
 
 import type {
   NativeOwnedCodexBackendObservationSource,
+  NativeReviewBackgroundReading,
+  NativeReviewBackgroundRequest,
   NativeStatusObserver,
 } from "./instances";
 import type { NativeHookEvent, NativeHookFailure } from "./native-hook-protocol";
@@ -450,6 +452,32 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
       && threadId === this.#validatedRootId && threadId === this.#acceptedIdentity
       && connectionId === this.#boundConnectionId && selection === this.#boundSelection
       && (requireIdle !== true || (rpc.rootTurnActive === false && rpc.snapshot.pendingInput === false));
+  }
+
+  /**
+   * The bound root's background census for one review decision, from a census that
+   * started after this call. The published counts never answer it. Undefined when
+   * the request names another conversation, or the binding this read started on was
+   * withdrawn, replaced, or reconnected before it landed.
+   */
+  async readReviewBackground(
+    request: NativeReviewBackgroundRequest,
+  ): Promise<NativeReviewBackgroundReading | undefined> {
+    const rpc = this.#rpc;
+    const source = this.#source;
+    const epoch = this.#epoch;
+    const current = (): boolean => !this.#disposed && !this.#retired && !this.#withdrawn && !this.#reconnecting
+      && rpc !== undefined && this.#rpc === rpc && this.#epoch === epoch
+      && this.#boundRootThreadId === request.sessionId;
+    if (rpc === undefined || source === undefined || !current()) return undefined;
+    const read = await rpc.readBackground();
+    if (!current()) return undefined;
+    return {
+      tasks: read.tasks,
+      shells: read.shells,
+      // The epoch covers a replaced observer, whose own count restarts.
+      revision: `codex:${source.leaseId}:${epoch}:${read.revision}`,
+    };
   }
 
   /* ------------------------------------------------------------- hook lane */

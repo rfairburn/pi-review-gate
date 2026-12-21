@@ -39,6 +39,7 @@ import {
   type NativeCliLaunchDescriptor,
   type NativeMcpLaneContext,
   type NativeMcpLaneRunScope,
+  type NativeReviewLaneOwner,
   type NativeStatusObserver,
   type NativeStatusObserverContext,
 } from "../src/session-host/instances";
@@ -61,6 +62,7 @@ import { nativeHookMonotonicMs, type NativeHookEvent } from "../src/session-host
 import { createNativeStatusObserver } from "../src/session-host/native-observer-factory";
 import type { NativeMcpLaunchOutcome } from "../src/session-host/native-mcp-launch-prep";
 import { formatManagedPrompt, isManagedPrompt } from "../src/session-host/native-managed-prompt";
+import type { NativeReviewSourceHandlers } from "../src/session-host/broker";
 import type { NativeMcpToolEndpoint } from "../src/session-host/native-mcp-stdio";
 import { localPeerFixture } from "./session-peer-fixture";
 import { isSessionPeerListing } from "../src/session-host/session-peer";
@@ -351,7 +353,8 @@ interface Harness {
 
 /** Real manager + real lane, wired the way Main wires them. `onEvent` observes each
  *  canonical event exactly as the lane's real sink receives it, without changing it. */
-function realHarness(scratch: Scratch, onEvent?: (event: ManagedNativeEvent) => void, messaging: boolean | "liveObserver" = false): Harness {
+function realHarness(scratch: Scratch, onEvent?: (event: ManagedNativeEvent) => void, messaging: boolean | "liveObserver" = false,
+  review?: { sources: Map<string, NativeReviewSourceHandlers>; inputs: Map<string, Parameters<NativeReviewLaneOwner["create"]>[0]> }): Harness {
   const packageRoot = join(scratch.root, "package");
   mkdirSync(join(packageRoot, "dist", "src", "session-host"), { recursive: true });
   for (const file of ["index.js", "session-host/reporter.js", "session-host/bootstrap-preload.js"]) {
@@ -490,7 +493,20 @@ function realHarness(scratch: Scratch, onEvent?: (event: ManagedNativeEvent) => 
         } as unknown as NativeMcpLaunchOutcome,
       }),
     } as NativeCliLaunchDescriptor),
+    nativeReviewLane: review && {
+      create(input) {
+        review.inputs.set(input.rowId, input);
+        return { onReviewRequest: async () => ({ action: "allow" }), noteToolActivity() {}, async dispose() {} };
+      },
+    },
     nativeHookRegistrar: {
+      registerNativeReviewSource(instanceId, backend, handlers) {
+        review!.sources.set(instanceId, handlers);
+        return {
+          bootstrap: { version: 1, socketPath: `/synthetic/review/${instanceId}.sock`, generation: randomUUID(), instanceId, backend, token: randomBytes(32).toString("hex") },
+          release() {},
+        };
+      },
       registerNativeHookSource: (instanceId, backend, handlers) => (hookHandlers.set(instanceId, handlers), {
         bootstrap: { version: 1, socketPath: `/synthetic/native/${instanceId}.sock`, generation: randomUUID(), instanceId, backend, token: randomBytes(32).toString("hex") },
         release: () => undefined,
@@ -748,7 +764,9 @@ test("end to end: an admitted Claude task's canonical completion reaches only it
   const scratch = ownedScratch(t);
   await initGitRepo(scratch.workspace);
   writeLandingSettings(scratch, true);
-  const harness = realHarness(scratch);
+  const sources = new Map<string, NativeReviewSourceHandlers>();
+  const inputs = new Map<string, Parameters<NativeReviewLaneOwner["create"]>[0]>();
+  const harness = realHarness(scratch, undefined, false, { sources, inputs });
   const inboxA = await listenInbox(scratch, "a");
   const inboxB = await listenInbox(scratch, "b");
 
@@ -806,6 +824,16 @@ test("end to end: an admitted Claude task's canonical completion reaches only it
   assert.ok(isManagedPrompt(message.content), message.content);
   assert.ok(message.content.startsWith(formatManagedPrompt(`Task ${task.taskId} landed independently`)), message.content);
   assert.match(message.content, /All requested task outputs have landed/);
+
+  const pending = () => inputs.get(rowA)!.pendingTaskResults!(SESSION_A);
+  assert.deepEqual(pending(), [task.taskId], "the inbox send did not finish the parent turn");
+  assert.deepEqual(inputs.get(rowB)!.pendingTaskResults!(SESSION_B), []);
+  const requestTurn = { backend: "claude", sessionId: SESSION_A, promptId: "completion" } as const;
+  const source = sources.get(rowA)!;
+  await source.onReviewRequest({ ...requestTurn, event: "UserPromptSubmit", prompt: message.content }, request().signal);
+  assert.deepEqual(pending(), [task.taskId]);
+  await source.onReviewRequest({ ...requestTurn, event: "Stop", backgroundTasks: [] }, request().signal);
+  assert.deepEqual(pending(), []);
 
   // Inspect stays canonical after the delivery.
   const inspected = await endpoint.callTool({ name: "SubtasksInspect", arguments: { taskId: task.taskId }, signal: request().signal });

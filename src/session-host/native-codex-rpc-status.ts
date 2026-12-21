@@ -204,6 +204,34 @@ export const NATIVE_CODEX_RPC_STATUS_SUPPORT: NativeStatusSupportMap = Object.fr
  */
 export const NATIVE_CODEX_RPC_MAX_DEPARTURE_RESTARTS = 2;
 
+/**
+ * How many censuses in a row one {@link NativeCodexRpcStatusObserver.readBackground}
+ * may lose to lineage changes before it answers unknown. Each attempt is a complete
+ * census whose every request is already bounded, so no timer is needed.
+ */
+export const NATIVE_CODEX_RPC_MAX_BACKGROUND_READ_ATTEMPTS = 6;
+
+/**
+ * One background census read on demand. A `null` side was not established by a
+ * complete census that started at or after the request.
+ */
+export interface NativeCodexBackgroundRead {
+  readonly tasks: number | null;
+  readonly shells: number | null;
+  /**
+   * Advances when owned background work starts or resumes, or when a lost
+   * connection means a start could have been missed. A plain re-read of unchanged
+   * work never moves it. Comparable only within one observer.
+   */
+  readonly revision: number;
+}
+
+/** One caller waiting for a census that starts after its request. */
+interface PendingBackgroundRead {
+  attempts: number;
+  readonly finish: (tasks: number | null, shells: number | null) => void;
+}
+
 /** Activity line for a positively observed idle root. */
 export const NATIVE_CODEX_RPC_ACTIVITY_READY = "Ready";
 /** Activity line for a positively observed active root with no tool type yet. */
@@ -668,7 +696,7 @@ export interface NativeCodexLiveNameProof {
 /**
  * Read-only observer of one owned native Codex endpoint.
  *
- * Lifecycle and observation surface: `start`, `refresh`, `rebind`, `observeToolActivity`,
+ * Lifecycle and observation surface: `start`, `refresh`, `readBackground`, `rebind`, `observeToolActivity`,
  * `observeAsyncInput`, `supersedeCensus`, `dispose`, and read-only getters. There is no method that sends a provider
  * request the census does not need, no control call, and no raw frame path.
  */
@@ -826,6 +854,25 @@ export class NativeCodexRpcStatusObserver {
    */
   #rootDeleted = false;
 
+  /** Callers waiting for a census that has not started yet, or is still running. */
+  readonly #backgroundReads = new Set<PendingBackgroundRead>();
+  /** See {@link NativeCodexBackgroundRead.revision}. */
+  #backgroundRevision = 0;
+  /**
+   * Counts lineage edges (an owned descendant's start or status change). A census
+   * that saw one while it ran may have tallied the older state, so it cannot
+   * prove a zero to a waiting caller.
+   */
+  #lineageEdgeSeq = 0;
+  /**
+   * What the revision is compared against: the loaded owned descendants ever seen,
+   * the ones last known active, and the terminals of the last complete listing.
+   * `null` until this connection's first complete census sets the baseline.
+   */
+  #knownLineage: Set<string> | null = null;
+  readonly #activeLineage = new Set<string>();
+  #knownTerminals: ReadonlySet<string> | null = null;
+
   constructor(options: NativeCodexRpcStatusObserverOptions) {
     const rootThreadId = boundedText(options.rootThreadId, 256);
     const generation = boundedText(options.generation, 256);
@@ -932,6 +979,91 @@ export class NativeCodexRpcStatusObserver {
    */
   refresh(): void {
     this.#requestRefresh();
+  }
+
+  /**
+   * Read the owned background counts from a census that STARTS after this call.
+   * The last committed counts, and a census already running, never answer it.
+   *
+   * It forces that census past the cooldown but publishes nothing by itself. A
+   * census superseded mid-walk, or a zero that raced a lineage edge, is replaced
+   * by another one; a failed census, a lost or replaced binding, or too many
+   * replacements answers `null`. Never rejects.
+   */
+  readBackground(): Promise<NativeCodexBackgroundRead> {
+    return new Promise((resolve) => {
+      const read: PendingBackgroundRead = {
+        attempts: 0,
+        finish: (tasks, shells) => {
+          if (!this.#backgroundReads.delete(read)) return;
+          resolve({ tasks, shells, revision: this.#backgroundRevision });
+        },
+      };
+      this.#backgroundReads.add(read);
+      if (this.#disposed || !this.#connected) read.finish(null, null);
+      else this.#requestRefresh(true);
+    });
+  }
+
+  /** The current binding or connection is gone: no waiting caller can be answered from it. */
+  #loseBackgroundEvidence(): void {
+    if (this.#knownLineage !== null || this.#knownTerminals !== null) this.#backgroundRevision += 1;
+    this.#knownLineage = null;
+    this.#activeLineage.clear();
+    this.#knownTerminals = null;
+    for (const read of [...this.#backgroundReads]) read.finish(null, null);
+  }
+
+  #ownsDescendant(threadId: string): boolean {
+    return this.#descendants.has(threadId) || this.#knownLineage?.has(threadId) === true
+      || this.#ancestry.get(threadId) === "descendant";
+  }
+
+  /** One provider edge about an owned descendant: a start, or a status change. */
+  #noteLineageEdge(threadId: string, status: NativeCodexThreadStatus, started: boolean): void {
+    this.#lineageEdgeSeq += 1;
+    const isNew = started && this.#knownLineage !== null && !this.#knownLineage.has(threadId);
+    if (started) this.#knownLineage?.add(threadId);
+    const active = isActiveNativeCodexDescendantStatus(status);
+    if (isNew || (active && !this.#activeLineage.has(threadId))) this.#backgroundRevision += 1;
+    if (active) this.#activeLineage.add(threadId);
+    else this.#activeLineage.delete(threadId);
+  }
+
+  /**
+   * Compare one committed census with the previous one. An axis whose listing did
+   * not complete is left alone. The first complete census is the baseline, not a
+   * change. A census that raced a lineage edge is not compared: the edge itself was
+   * counted, and the next census brings the next comparison.
+   */
+  #noteCommittedLineage(
+    descendants: ReadonlyMap<string, NativeCodexThreadRow> | null,
+    terminals: ReadonlySet<string> | null,
+  ): void {
+    let started = false;
+    if (descendants !== null) {
+      const baseline = this.#knownLineage === null;
+      const known = this.#knownLineage ??= new Set<string>();
+      const active = new Set<string>();
+      for (const [id, row] of descendants) {
+        if (row.status.kind === "notLoaded") continue;
+        if (!known.has(id)) {
+          known.add(id);
+          if (!baseline) started = true;
+        }
+        if (!isActiveNativeCodexDescendantStatus(row.status)) continue;
+        active.add(id);
+        if (!baseline && !this.#activeLineage.has(id)) started = true;
+      }
+      this.#activeLineage.clear();
+      for (const id of active) this.#activeLineage.add(id);
+    }
+    if (terminals !== null) {
+      const known = this.#knownTerminals;
+      if (known !== null && [...terminals].some((id) => !known.has(id))) started = true;
+      this.#knownTerminals = new Set(terminals);
+    }
+    if (started) this.#backgroundRevision += 1;
   }
 
   #proveLiveNameScope(): void {
@@ -1117,6 +1249,7 @@ export class NativeCodexRpcStatusObserver {
     this.#queued = false;
     this.#forceQueued = false;
     this.#currentCensus = null;
+    this.#loseBackgroundEvidence();
     this.#withdrawLiveNameScope();
     this.#rootValidated = false;
     this.#rootContradicted = false;
@@ -1240,6 +1373,7 @@ export class NativeCodexRpcStatusObserver {
     // A real failure withdraws every axis: a stale number must never be
     // republished as fresh, and it must never be laundered into a zero. A
     // workspace proof belongs to the connection that made it.
+    this.#loseBackgroundEvidence();
     this.#withdrawLiveNameScope();
     this.#rootValidated = false;
     this.#rootContradicted = false;
@@ -1298,6 +1432,9 @@ export class NativeCodexRpcStatusObserver {
           this.#requestRefresh();
           return;
         }
+        if (this.#ownsDescendant(notification.threadId)) {
+          this.#noteLineageEdge(notification.threadId, notification.status, false);
+        }
         if (!this.#descendants.has(notification.threadId)) {
           // A broadcast for a thread outside the bound lineage is not this row's
           // evidence, and must not churn the census. A walk that happens to be
@@ -1323,6 +1460,10 @@ export class NativeCodexRpcStatusObserver {
           this.#noteRootStatus(row.status, "edge");
           this.#requestRefresh();
           return;
+        }
+        if (row.parentThreadId === this.#rootThreadId || this.#ownsDescendant(row.threadId)
+          || (row.parentThreadId !== null && this.#ownsDescendant(row.parentThreadId))) {
+          this.#noteLineageEdge(row.threadId, row.status, true);
         }
         if (row.parentThreadId === this.#rootThreadId || this.#descendants.has(row.threadId)
           || this.#ancestry.get(row.threadId) === "descendant") {
@@ -1381,6 +1522,7 @@ export class NativeCodexRpcStatusObserver {
           this.#requestRefresh();
           return;
         }
+        this.#activeLineage.delete(id);
         if (!this.#descendants.delete(id) && this.#walk?.rows.has(id) !== true) return;
         this.#invalidateWalk();
         this.#requestRefresh();
@@ -1510,6 +1652,7 @@ export class NativeCodexRpcStatusObserver {
 
   /** Retire everything the current binding proved, without reconnecting. */
   #retireObservation(): void {
+    this.#loseBackgroundEvidence();
     this.#withdrawLiveNameScope();
     this.#rootValidated = false;
     this.#rootContradicted = false;
@@ -1570,6 +1713,8 @@ export class NativeCodexRpcStatusObserver {
   #afterCensus(): void {
     this.#inFlight = false;
     if (this.#disposed) return;
+    // A caller this census could not answer is owed the next one now.
+    if (this.#backgroundReads.size > 0) this.#forceQueued = true;
     // Only a request that actually arrived during the walk schedules a trailing
     // census, so an idle row leaves no timer running at all. A forced request
     // (connect or rebind) runs next, because the caller is waiting on it.
@@ -1665,6 +1810,9 @@ export class NativeCodexRpcStatusObserver {
     const seq = this.#connectionSeq;
     const walk = createCensusWalk(rootThreadId);
     this.#walk = walk;
+    // Exactly the callers this census started after; a later one waits for the next.
+    const backgroundReads = [...this.#backgroundReads];
+    const lineageEdgeSeqAtStart = this.#lineageEdgeSeq;
     const stale = (): boolean => this.#disposed
       || !this.#connected
       || seq !== this.#connectionSeq
@@ -1946,10 +2094,27 @@ export class NativeCodexRpcStatusObserver {
       // root unknown, and an unknown commit proves nothing, so the fence stays.
       if (rootKnownByOwnRead && this.#rootEdgeSeq === rootEdgeSeqAtRead) this.#firstStartStale = false;
       this.#suppressPublish = false;
+      const raced = this.#lineageEdgeSeq !== lineageEdgeSeqAtStart;
+      if (scopeProven && !raced) {
+        this.#noteCommittedLineage(
+          nextTasks === null ? null : descendants,
+          nextShells === null ? null : walk.processes,
+        );
+      }
+      // Only a zero can authorize anything, so only a zero has to be free of a race.
+      if (!raced || this.#tasks !== 0 || this.#shells !== 0) {
+        for (const read of backgroundReads) read.finish(this.#tasks, this.#shells);
+      }
       this.#publish();
     } finally {
       if (this.#walk === walk) this.#walk = null;
       this.#suppressPublish = false;
+      const bindingLost = this.#disposed || seq !== this.#connectionSeq
+        || this.#generation !== generation || this.#rootThreadId !== rootThreadId;
+      for (const read of backgroundReads) {
+        read.attempts += 1;
+        if (bindingLost || read.attempts >= NATIVE_CODEX_RPC_MAX_BACKGROUND_READ_ATTEMPTS) read.finish(null, null);
+      }
       if (seq === this.#connectionSeq && !this.#disposed) this.#afterCensus();
       else this.#inFlight = false;
     }

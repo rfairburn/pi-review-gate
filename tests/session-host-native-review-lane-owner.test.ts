@@ -31,12 +31,14 @@ import type { NativeReviewCoordinatorHandle, NativeReviewLaneOwner } from "../sr
 import type { NativeHookBackgroundMember } from "../src/session-host/native-hook-protocol";
 import type { NativeReviewRequest } from "../src/session-host/native-review-hook-protocol";
 import {
+  NATIVE_REVIEW_CLAUDE_BACKGROUND_DETAIL,
   NATIVE_REVIEW_CODEX_BACKGROUND_DETAIL,
   NATIVE_REVIEW_MANAGED_TASK_DETAIL,
   NATIVE_REVIEW_NO_BACKGROUND_DETAIL,
   createNativeReviewLaneOwner,
   nativeReviewLaneBackgroundState,
   nativeReviewLaneCombinedBackgroundState,
+  type NativeReviewBackgroundCensus,
   type NativeReviewManagedTaskCensus,
 } from "../src/session-host/native-review-lane-owner";
 import type { PersistedReviewGateSource } from "../src/session-host/persisted-review-gate-snapshot";
@@ -424,9 +426,11 @@ test("Codex reads its owned census: both sides observed decide, anything else is
   }
   assert.deepEqual(nativeReviewLaneBackgroundState("codex", request(), () => { throw new Error("census gone"); }), unknown,
     "a throwing census reader is contained and read as unknown");
-  // Both unknown details are bounded single-line notice text: the coordinator
+  // The unknown details are bounded single-line notice text: the coordinator
   // folds them into a verdict's userMessage, which the transport bounds.
-  for (const detail of [NATIVE_REVIEW_NO_BACKGROUND_DETAIL, NATIVE_REVIEW_CODEX_BACKGROUND_DETAIL]) {
+  for (const detail of [
+    NATIVE_REVIEW_NO_BACKGROUND_DETAIL, NATIVE_REVIEW_CODEX_BACKGROUND_DETAIL, NATIVE_REVIEW_CLAUDE_BACKGROUND_DETAIL,
+  ]) {
     assert.ok(detail.length > 0 && detail.length < 200);
     assert.equal(/[\r\n\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(detail), false);
   }
@@ -550,6 +554,67 @@ test("#824 an armed lane asks the managed census for exactly the request's sessi
   }
 });
 
+// ---------------------------------------------------------------------------
+// #1214: the observer's own facts for one request, and the version behind them
+// ---------------------------------------------------------------------------
+
+test("#1214 a Claude row's observer facts decide over its request list, and are never added to it", () => {
+  const listed = request([{ id: "agent-a", kind: "task" }]);
+  const read = (census: () => NativeReviewBackgroundCensus | undefined, from = request([])) =>
+    nativeReviewLaneBackgroundState("claude", from, census);
+  assert.deepEqual(read(() => ({ tasks: 1, shells: 0, detail: "1 agent(s) are waiting", revision: "r1" })),
+    { state: "running", count: 1, detail: "1 agent(s) are waiting", revision: "r1" }, "[] with a waiting agent is not idle");
+  assert.deepEqual(read(() => ({ tasks: 1, shells: 0 }), listed), { state: "running", count: 1 }, "one agent is one task");
+  assert.deepEqual(read(() => ({ tasks: 0, shells: 0 })), { state: "idle" });
+  assert.deepEqual(read(() => undefined), { state: "idle" }, "an observer without facts leaves the provider's list");
+  assert.deepEqual(read(() => undefined, listed), { state: "running", count: 1 });
+  assert.deepEqual(read(() => ({ tasks: null, shells: 0, detail: "lost track" })), { state: "unknown", detail: "lost track" });
+  assert.deepEqual(read(() => { throw new Error("observer gone"); }),
+    { state: "unknown", detail: NATIVE_REVIEW_CLAUDE_BACKGROUND_DETAIL });
+  assert.deepEqual(read(() => ({ tasks: 0, shells: 0 }), request()),
+    { state: "unknown", detail: NATIVE_REVIEW_NO_BACKGROUND_DETAIL }, "an absent list stays unknown");
+});
+
+test("#1214 each read asks the observer about its own request and combines both versions", async () => {
+  const stop = request([]);
+  const asked: NativeReviewRequest[] = [];
+  let provider = "p1";
+  let managed = "m1";
+  let count = 0;
+  const read = () => nativeReviewLaneCombinedBackgroundState("claude", stop, async (seen) => {
+    asked.push(seen);
+    return { tasks: 0, shells: 0, revision: provider };
+  }, async () => count, () => managed);
+  const first = await read();
+  assert.equal(first.state, "idle");
+  assert.equal((await read()).revision, first.revision, "unchanged facts keep one version");
+  provider = "p2";
+  const second = await read();
+  assert.notEqual(second.revision, first.revision);
+  managed = "m2";
+  assert.notEqual((await read()).revision, second.revision);
+  assert.ok(asked.length === 4 && asked.every((seen) => seen === stop), "the exact request travels every time");
+
+  // Work that starts and ends inside one read must show up at the next one, so the
+  // version is taken before the count.
+  managed = "m3";
+  const racing = await nativeReviewLaneCombinedBackgroundState("claude", stop, undefined, async () => {
+    managed = "m4";
+    return 0;
+  }, () => managed);
+  assert.notEqual((await nativeReviewLaneCombinedBackgroundState("claude", stop, undefined, async () => 0, () => managed)).revision,
+    racing.revision);
+
+  // A rejecting observer, or an unknown side, never becomes idle.
+  const failed = await nativeReviewLaneCombinedBackgroundState("claude", stop, async () => { throw new Error("gone"); },
+    async () => 0, () => managed);
+  assert.equal(failed.state, "unknown");
+  count = Number.NaN;
+  const unknown = await read();
+  assert.equal(unknown.state, "unknown");
+  assert.equal(unknown.detail, NATIVE_REVIEW_MANAGED_TASK_DETAIL);
+});
+
 /**
  * A real owner and the REAL coordinator it constructs, reviewing through a fake
  * external CLI reviewer that records every call and the review input it read.
@@ -603,7 +668,8 @@ async function createLifecycleLane(backend: "claude" | "codex") {
     backend,
     workspace,
     checkpointAgentDir: checkpoint,
-    backgroundCensus: () => state.provider,
+    // Claude's own request list decides here: this row's observer has nothing to add.
+    backgroundCensus: async () => backend === "claude" ? undefined : state.provider,
     managedTaskCensus: async (sessionId) => {
       state.asked.push(sessionId);
       if (state.managedThrows) throw new Error("managed census rejected");

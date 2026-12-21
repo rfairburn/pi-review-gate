@@ -117,6 +117,7 @@ class RecordingPiRegistrar implements StatusRegistrar {
 class SpyObserver implements NativeStatusObserver {
   readonly hooks: NativeHookEvent[] = [];
   disposed = false;
+  readReviewBackground?: NativeStatusObserver["readReviewBackground"];
   constructor(readonly context: NativeStatusObserverContext) {}
   acceptHook(event: NativeHookEvent): void { this.hooks.push(event); }
   acceptFailure(): void { /* unused */ }
@@ -229,7 +230,7 @@ interface Harness {
   observers: Map<string, SpyObserver>;
   spawned: SpyPty[];
   providerCalls: NativeCliLaunchRequest[];
-  creates: { rowId: string; backend: NativeCliBackend; workspace: string; checkpointAgentDir: string }[];
+  creates: Parameters<NativeReviewLaneOwner["create"]>[0][];
   handles: SpyReviewHandle[];
   leases: SpyReviewLease[];
   reviewOutcome: "prepared" | "unavailable" | "silent";
@@ -536,17 +537,45 @@ test("a Codex row arms its lane and gains the option with the host's stable hook
   });
 });
 
-test("a Codex lane's background census is the row's observed active task and shell counts", async () => {
-  // Live acceptance: reading the host's ownership pair left every Codex Stop
-  // "unknown", because native observations carry no ownership count.
-  await withHarness("codex-census", async (harness) => {
+test("#1214 a lane's background census asks this run's own observer about each request, never the row's published counts", async () => {
+  await withHarness("observer-census", async (harness) => {
+    for (const [index, id] of [await createCodex(harness), await createClaude(harness)].entries()) {
+      const census = harness.creates[index]!.backgroundCensus!;
+      const observer = harness.observers.get(id)!;
+      const request = { sessionId: "session-1", backgroundTasks: [] };
+      const asked: unknown[] = [];
+      observer.context.emit({ busy: false, activeTasks: 0, activeShells: 0 });
+      assert.equal(await census(request), undefined, "a published zero never answers for an observer that cannot");
+      observer.readReviewBackground = async (seen) => {
+        asked.push(seen);
+        return { tasks: 1, shells: 2, revision: "r1" };
+      };
+      assert.deepEqual(await census(request), { tasks: 1, shells: 2, revision: "r1" });
+      await census(request);
+      assert.ok(asked.length === 2 && asked.every((seen) => seen === request), "asked again for every read");
+      observer.readReviewBackground = async () => { throw new Error("synthetic observer failure"); };
+      assert.deepEqual(await census(request), { tasks: null, shells: null });
+      assert.equal(harness.creates[index]!.managedTaskRevision!("session-1"), "0", "no managed lane, no managed starts");
+    }
+  });
+});
+
+test("#1214 a run retired during its observer's read answers unknown, not the read's zero", async () => {
+  await withHarness("observer-census-retired", async (harness) => {
     const id = await createCodex(harness);
-    const census = (harness.creates[0] as unknown as { backgroundCensus: () => { tasks: number | null; shells: number | null } }).backgroundCensus;
-    assert.deepEqual(census(), { tasks: null, shells: null }, "nothing observed yet is unknown");
-    harness.observers.get(id)!.context.emit({ busy: true, activeTasks: 1, activeShells: 2 });
-    assert.deepEqual(census(), { tasks: 1, shells: 2 });
-    harness.observers.get(id)!.context.emit({ busy: false, activeTasks: 0, activeShells: 0 });
-    assert.deepEqual(census(), { tasks: 0, shells: 0 }, "read fresh, as the sidebar shows it");
+    const census = harness.creates[0]!.backgroundCensus!;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    harness.observers.get(id)!.readReviewBackground = async () => {
+      await gate;
+      return { tasks: 0, shells: 0 };
+    };
+    const pending = census({ sessionId: "session-1" });
+    harness.spawned[0]!.emitExit(0);
+    await until(() => harness.handles[0]!.disposeCount === 1, "the lane retired with the run");
+    release();
+    assert.deepEqual(await pending, { tasks: null, shells: null });
+    assert.deepEqual(await census({ sessionId: "session-1" }), { tasks: null, shells: null });
   });
 });
 

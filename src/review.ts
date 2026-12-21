@@ -3677,7 +3677,7 @@ function isCaptureAbort(signal: AbortSignal | undefined, error: unknown): boolea
  * enough and no message text is ever matched, so a genuine Git, integrity, or
  * other checkpoint failure that merely raced the same abort stays visible.
  */
-function isProvenCancellation(signal: AbortSignal | undefined, cause: unknown): boolean {
+export function isProvenCancellation(signal: AbortSignal | undefined, cause: unknown): boolean {
   if (!signal?.aborted) return false;
   // The settle layer's own marker is only ever constructed by
   // `settleCheckpointFailure`/`settleGitFailure` after this same proof.

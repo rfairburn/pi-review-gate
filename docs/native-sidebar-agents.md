@@ -1104,8 +1104,11 @@ formatter. The background row always names both categories independently
 (`bg tasks unknown | shells unknown`). The task figure combines the provider's
 native tasks with managed work for that exact conversation when the managed lane
 has a census (for example, two native tasks plus one managed task is `bg tasks 3`).
-If either applicable count is unknown, the total is unknown. Shell counts and
-stop authority are unchanged. An unobserved field is never rendered as a zero
+If either applicable count is unknown, the total is unknown. While a
+conversation's first managed subtask is being set up, the row keeps the count it
+already showed until the managed count is read, and shows `unknown` only if that
+count cannot be read or an earlier run of the row has not handed its work back.
+Shell counts and stop authority are unchanged. An unobserved field is never rendered as a zero
 or as rest, and a displayed foreground rest never grants idle-only stop authority.
 The one automatic Claude restoration that is waiting for Claude to close its
 conversation replaces that card's status line with `waiting to restore` and adds

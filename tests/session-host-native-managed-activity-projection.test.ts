@@ -461,16 +461,17 @@ test("the owning native row shows native + managed census (2+1=3); unknown on ei
   assert.equal(observer.emitConversationIdentity?.(CONVERSATION_A), true);
   assert.equal(h.row(id).activeTasks, 2, "a bound lane without a hold is still native-only");
 
-  // The first proved call acquires the hold: restore pending is unknown, never zero.
+  // The first proved call acquires the hold. Setting it up is not a loss: the row
+  // keeps its count until the first read lands (#1231).
   h.changes.length = 0;
   const listed = h.call(id);
   await until(() => fakes.owners.length, (n) => n === 1, "the hold constructed its owner");
-  assert.deepEqual(counts(h.row(id)), { activeTasks: null, activeShells: 1, backgroundTasks: null, backgroundShells: null });
+  assert.deepEqual(counts(h.row(id)), { activeTasks: 2, activeShells: 1, backgroundTasks: null, backgroundShells: null });
   assert.ok(h.changes.includes(id), "acquiring the hold redraws the owning row");
   const [owner] = fakes.owners;
   assert.equal(owner?.options.identity.rowId, id);
 
-  // Census incomplete after restore: still unknown.
+  // Census incomplete after restore: the count cannot be read, so now it is unknown.
   owner!.releasePrepare();
   await listed;
   await until(() => owner!.census.reads, (n) => n >= 1, "the first census read ran");
@@ -520,7 +521,7 @@ test("the owning native row shows native + managed census (2+1=3); unknown on ei
   await until(() => h.row(id).activeTasks, (value) => value === null, "an incomplete census after a known count");
 });
 
-test("a settling census keeps the row's last known managed count; unknown stays unknown; real failure and retirement still blank", async (t) => {
+test("a settling census keeps the row's last known count, also before the first managed count; unknown stays unknown; real failure and retirement still blank", async (t) => {
   let manager: InstanceManager | undefined;
   let drain: (() => Promise<unknown>) | undefined;
   const fakes = fakeOwners();
@@ -539,13 +540,14 @@ test("a settling census keeps the row's last known managed count; unknown stays 
   await until(() => fakes.owners.length, (n) => n === 1, "hold");
   const [owner] = fakes.owners;
 
-  // Before any proved count, a settling read never invents one (nor a zero).
+  // Before the first count, a settling read is still synchronizing: the row keeps
+  // the count it showed and goes straight to the managed total (#1231).
   owner!.census.value = { status: "settling" };
   owner!.releasePrepare();
   await call;
   await until(() => owner!.census.reads, (n) => n >= 1, "the first census read ran");
   for (let index = 0; index < 5; index += 1) await turn();
-  assert.equal(h.row(id).activeTasks, null, "settling before any count stays unknown, never zero");
+  assert.equal(h.row(id).activeTasks, 2, "settling before the first count keeps the row's count");
 
   owner!.census.set(1);
   await until(() => h.row(id).activeTasks, (value) => value === 3, "native 2 + managed 1");

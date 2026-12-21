@@ -7,4 +7,8 @@
 
   - Agents that are stopped or that fail also leave the count. Claude Code
     reports no turn end for them, so they used to stay counted.
-  - Stopping an agent or a background shell no longer turns the task and shell counts `unknown`.
+  - Stopping an agent or a background shell no longer turns the task and shell
+    counts `unknown`.
+  - Starting a session's first managed subtask no longer shows `unknown` while
+    its owner is set up. The last count stays until the new one is read, and
+    `unknown` appears only if it cannot be read.

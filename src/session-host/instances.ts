@@ -1760,9 +1760,10 @@ export interface NativeMcpLaneOwner {
  * currently knows it from its controller's canonical census.
  *
  * - `none`: this run holds no managed work the owner could still account for
- *   (never held, or every handoff completed cleanly); the row stays native-only.
+ *   (never held, or every handoff completed cleanly), or its first read is still
+ *   on the way; the row stays native-only.
  * - `unknown`: managed work may exist but its count is not proved right now
- *   (restore pending, census incomplete, or a handoff unresolved or failed). The
+ *   (restore failed, census incomplete, or a handoff unresolved or failed). The
  *   row's combined task count is unknown, never zero.
  * - `known`: a verified census count for this exact run.
  */

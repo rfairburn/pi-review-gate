@@ -167,8 +167,11 @@
  * A ready, non-retiring run keeps its last published count during a refresh,
  * including a `settling` read (the owner's own pending save or admission,
  * which signals again when it settles; never a count, never zero).
- * An unsuperseded incomplete read makes it `unknown`, as do pending preparation,
- * an absent census, or retirement with its handoff still under way. A ready
+ * While its preparation or first read is pending, a run keeps the `none` the row
+ * showed before the hold, unless an earlier run of the slot has not handed its
+ * work back cleanly, which is `unknown`.
+ * An unsuperseded incomplete read makes it `unknown`, as do an absent census or
+ * retirement with its handoff still under way. A ready
  * run's clean handoff is `none` (its work
  * was handed back to the durable store); a failed one stays `unknown`. A transition notifies with the exact run object,
  * so the manager redraws only the row whose current run it is. Nothing here
@@ -769,6 +772,7 @@ function censusOfManager(manager: unknown): HostActivityCensus | undefined {
 function trackRunActivity(
   run: NativeMcpLaneRunScope,
   hold: NativeManagedOwnerHold,
+  predecessorUnresolved: boolean,
   changed: () => void,
   onPrepared: (result: NativeManagedOwnerCustodyPrepareResult) => void,
 ): RunActivity {
@@ -779,19 +783,25 @@ function trackRunActivity(
   let retiring = run.signal.aborted;
   let census: HostActivityCensus | undefined;
   let unsubscribe: (() => void) | undefined;
-  let reading: NativeMcpLaneActivityContribution = CONTRIBUTION_UNKNOWN;
-  let current: NativeMcpLaneActivityContribution = CONTRIBUTION_UNKNOWN;
+  /**
+   * Until the first read lands, the display keeps what the row showed before the
+   * hold: no managed contribution. Work an earlier run has not handed back is
+   * known to be unaccounted for, so then it starts unknown.
+   */
+  let reading: NativeMcpLaneActivityContribution = predecessorUnresolved ? CONTRIBUTION_UNKNOWN : CONTRIBUTION_NONE;
   let reads = false;
   let dirty = false;
 
   const compute = (): NativeMcpLaneActivityContribution => {
     // A not-ready preparation stays unknown for good, even after a clean custody
     // settlement: that settlement never proved the restore found no work.
-    if (preparation !== "ready") return CONTRIBUTION_UNKNOWN;
-    if (handoff === "clean") return CONTRIBUTION_NONE;
-    if (handoff !== undefined || retiring || census === undefined) return CONTRIBUTION_UNKNOWN;
+    if (preparation === "not-ready") return CONTRIBUTION_UNKNOWN;
+    if (preparation === "ready" && handoff === "clean") return CONTRIBUTION_NONE;
+    if (handoff !== undefined || retiring) return CONTRIBUTION_UNKNOWN;
+    if (preparation === "ready" && census === undefined) return CONTRIBUTION_UNKNOWN;
     return reading;
   };
+  let current = compute();
   const publish = (): void => {
     const next = compute();
     if (sameContribution(next, current)) return;
@@ -973,6 +983,8 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
   const codexCallback = bindCodexCallback(input.codexCallback);
   /** Each held run's managed contribution, keyed by the exact run object. */
   const runActivity = new WeakMap<NativeMcpLaneRunScope, RunActivity>();
+  /** Holds per slot whose handoff has not completed cleanly, so a successor knows work may be outstanding. */
+  const unresolvedHolds = new Map<string, number>();
   const activityListeners = new Set<(run: NativeMcpLaneRunScope) => void>();
   const activityChanged = (run: NativeMcpLaneRunScope): void => {
     for (const listener of [...activityListeners]) {
@@ -1237,7 +1249,15 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     }
     const binding: Binding = Object.freeze({ rowId, slotId, hold, ...(delivery === undefined ? {} : { delivery }) });
     holds.set(run, binding);
-    runActivity.set(run, trackRunActivity(run, hold, () => activityChanged(run), (result) => {
+    const unresolved = unresolvedHolds.get(slotId) ?? 0;
+    unresolvedHolds.set(slotId, unresolved + 1);
+    void hold.handoff.then((outcome) => {
+      if (outcome !== "clean") return;
+      const left = (unresolvedHolds.get(slotId) ?? 1) - 1;
+      if (left > 0) unresolvedHolds.set(slotId, left);
+      else unresolvedHolds.delete(slotId);
+    }, () => undefined);
+    runActivity.set(run, trackRunActivity(run, hold, unresolved > 0, () => activityChanged(run), (result) => {
       if (onRestoreNotice === undefined || !runCurrent(run) || slotOf(rowId) !== slotId) return;
       try {
         if (result.status === "ready" && result.diagnostic !== undefined) {
@@ -1249,7 +1269,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         // A visible notice is observational; it never gates restore or calls.
       }
     }));
-    // The run's contribution moved from none (no hold) to unknown (preparing).
+    // The run is held now; its contribution may differ from none (no hold).
     activityChanged(run);
     return binding;
   };

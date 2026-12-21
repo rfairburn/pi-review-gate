@@ -11,4 +11,5 @@
     counts `unknown`.
   - Starting a session's first managed subtask no longer shows `unknown` while
     its owner is set up. The last count stays until the new one is read, and
-    `unknown` appears only if it cannot be read.
+    `unknown` appears only if it cannot be read or an earlier run has not handed
+    its work back.

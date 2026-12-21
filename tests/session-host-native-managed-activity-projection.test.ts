@@ -890,6 +890,41 @@ test("exact-run isolation on one durable slot and conversation: a successor neve
   for (let index = 0; index < 10; index += 1) await turn();
   assert.deepEqual([h.row(predecessor).activeTasks, h.row(successor).activeTasks], [2, 5],
     "a retired predecessor census never reaches either row");
+
+  // Once every earlier hold handed off cleanly, a new hold on the slot keeps the
+  // row's count while it is set up (#1231).
+  const holdRow = async (nativeCount: number, conversation: string, ownerCount: number) => {
+    const id = await h.create();
+    const observer = h.observers.get(id);
+    assert.ok(observer);
+    assert.equal(observer.emit({ busy: false, pendingInput: false, activeTasks: nativeCount, activeShells: 0, support: ALL_SUPPORTED }).accepted, true);
+    assert.equal(observer.emitConversationIdentity?.(conversation), true);
+    const call = h.call(id);
+    await until(() => fakes.owners.length, (n) => n === ownerCount, `hold ${ownerCount}`);
+    return { id, observer, call, owner: fakes.owners[ownerCount - 1]! };
+  };
+  assert.equal(successorObserver.emitConversationIdentity?.(CONVERSATION_C), true);
+  second!.releaseShutdown("ok");
+  await until(() => h.row(successor).activeTasks, (value) => value === 1, "successor native-only after its clean handoff");
+  const third = await holdRow(2, CONVERSATION_A, 3);
+  assert.equal(h.row(third.id).activeTasks, 2, "a clean slot does not blank a new hold's row");
+  third.owner.releasePrepare();
+  await third.call;
+  third.owner.census.set(1);
+  await until(() => h.row(third.id).activeTasks, (value) => value === 3, "third native 2 + managed 1");
+
+  // After a failed handoff the slot's outstanding work is unaccounted for, so
+  // another conversation starts unknown and then shows its own count.
+  assert.equal(third.observer.emitConversationIdentity?.(CONVERSATION_C), true);
+  third.owner.releaseShutdown("reject");
+  for (let index = 0; index < 10; index += 1) await turn();
+  assert.equal(h.row(third.id).activeTasks, null, "a failed handoff stays unknown");
+  const fourth = await holdRow(1, CONVERSATION_B, 4);
+  assert.equal(h.row(fourth.id).activeTasks, null, "a slot with a failed handoff starts unknown");
+  fourth.owner.releasePrepare();
+  await fourth.call;
+  fourth.owner.census.set(2);
+  await until(() => h.row(fourth.id).activeTasks, (value) => value === 3, "fourth native 1 + its own managed 2");
 });
 
 /** Wait (bounded) until an asynchronous read satisfies the predicate. */

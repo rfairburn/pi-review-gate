@@ -371,7 +371,7 @@ how many times a row was visited or toggled:
 
 | Effective Primary transition | Effect |
 | --- | --- |
-| Tools + workspace changes → Tools only | Clears accumulated Primary review evidence and starts a new Tools only evidence window. A prominent warning identifies the actual reset; earlier work is not certified by resetting. |
+| Tools + workspace changes → Tools only | Clears collected evidence and exchanges with a prominent warning. The open review keeps its direction, history, findings, correction obligations and pending deliveries. Earlier work is not certified by resetting. |
 | Tools only → Tools + workspace changes | Retains accumulated evidence and establishes a new snapshot baseline for subsequent capture, without inventing earlier snapshot coverage. |
 | Unchanged | No evidence reset. |
 
@@ -714,12 +714,17 @@ and **Save changes**/Ctrl+S still persists and applies.
 
 Saved values are what **new Pi instances on the selected host** load at their own startup — a
 sidebar **New session** or a `SessionSpawn` child, another workspace included. The saved file is the
-child's default, never a running parent's live in-memory settings. Nothing already running is
-reconfigured or restarted: every running instance, delegated executor, and reviewer keeps its
+child's default, never a running parent's live in-memory settings. The sidebar does not restart
+sessions. Each running Pi instance, delegated executor and reviewer keeps its
 **current effective configuration** — including session-only values an earlier root Escape
 applied — plus its active review and pending work. Explicit launch arguments and each session's
 role and authorization boundaries are unchanged, reading the saved defaults grants nothing, and
 native **Claude Code** and **Codex CLI** rows keep reading their own provider configuration.
+
+The host itself manages [automatic review of native sessions](review-workflow.md#automatic-review-of-hosted-native-sessions).
+Saving a different Primary evidence method applies the [transition above](#evidence-methods)
+to open Claude Code and Codex review windows on the selected host. A running reviewer
+finishes with its original inputs before its window changes.
 
 ### Scope and boundaries
 

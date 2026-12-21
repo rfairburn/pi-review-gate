@@ -2927,6 +2927,20 @@ for (const [label, primaryToolOnly] of evidenceModes) {
       assert.equal(await readFile(f.calls, "utf8"), "1");
     } finally { await f.dispose(); }
   });
+  test(`#1211 ${label}: interrupted user-requested generator work after a pass keeps its own activity`, async () => {
+    const f = await fixture({ primaryToolOnly }, true, undefined, withControlledReviewer);
+    try {
+      await f.start("original");
+      await f.writeScript("first\n");
+      await f.end();
+      await f.start("run the generator");
+      await settledCall(f, "generator", NON_MUTATING_ACTIVITY.bash, () => writeFile(join(f.cwd, "SCRIPT"), "generated\n"));
+      await triggerAgentEnd(f.rt.hooks, { cwd: f.cwd, messages: [], signal: AbortSignal.abort() }, f.rt.ctx);
+      await f.start("chat");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), primaryToolOnly ? "1" : "2");
+    } finally { await f.dispose(); }
+  });
   test(`#1211 ${label}: an interrupted post-pass read does not assign drift to the next chat`, async () => {
     const f = await fixture({ primaryToolOnly }, true, undefined, withControlledReviewer);
     try {

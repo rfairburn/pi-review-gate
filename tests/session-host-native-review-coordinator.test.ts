@@ -1712,6 +1712,23 @@ for (const backend of ["claude", "codex"] as const) for (const method of ["Tools
     });
   }
 
+  test(`#1211 ${backend} ${method}: interrupted user-requested generator work after a pass keeps its own activity`, async () => {
+    const { harness, id, send, note } = await open();
+    try {
+      await send(ups(id), "root");
+      note(hostedWrite(backend, id, "first"), "root");
+      await writeFile(join(harness.workspace, "index.ts"), "b\n");
+      await observationBundle(await send(stop(id), "root"));
+      await harness.coordinator.onReviewRequest(observationCut(backend, ups(id, "run the generator"), "root"),
+        newAbortSignal().signal, { signal: newAbortSignal().signal, isLive: () => true });
+      note(hostedBash(backend, id, "generator"), "root");
+      await writeFile(join(harness.workspace, "index.ts"), "generated\n");
+      await send(ups(id, "chat only"), "next");
+      assert.equal((await send(stop(id), "next")).action, method === "snapshot" ? "block" : "allow");
+      assert.equal(await harness.calls(), method === "snapshot" ? 2 : 1);
+    } finally { await harness.dispose(); }
+  });
+
   test(`#1211 ${backend} ${method}: an interrupted post-pass read does not assign drift to the next chat`, async () => {
     const { harness, id, send, note } = await open();
     try {

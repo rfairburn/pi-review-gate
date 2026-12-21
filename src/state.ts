@@ -248,6 +248,14 @@ export function createState(): ReviewGateState {
 
 function appendUserRequest(state: ReviewGateState, text: string): void {
   const window = state.reviewWindow ?? openReviewWindow(state);
+  // The first new request ends the automatic response's own activity, even
+  // when it steers a running turn. A subsequent interruption cannot move it.
+  const active = window.activeExchange;
+  if (active?.causedByReviewVerdict === "pass" && active.requestHistoryStart === window.requestHistory.length
+    && (active.discoveryActivity || window.evidence.events.some(event =>
+      event.exchangeSequence === active.sequence && event.phase === "tool_call"))) {
+    active.interruptedPassNextSequence = window.evidence.nextSequence;
+  }
   if (window.requestHistory.length === 0) {
     window.requestHistory.push({
       sequence: 1,

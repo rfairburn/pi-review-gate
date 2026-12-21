@@ -946,12 +946,14 @@ export function createNativeReviewCoordinator(
     }
   }
 
-  /** Record a just-interrupted review response once, before later work can report. */
-  function noteInterruptedResponse(conversation: Conversation): void {
+  /** Sample at the first user request, including steering within the same turn.
+   * A later interruption must not absorb the user's activity into the response. */
+  function noteInterruptedResponse(conversation: Conversation, steering: boolean): void {
     const window = conversation.state.reviewWindow;
     const exchange = window?.activeExchange;
-    if (!window || !exchange || conversation.interruptedResponse?.exchange === exchange
-      || !conversation.observations.holdsInterruptedResponse(window)) return;
+    if (!window || exchange?.causedByReviewVerdict !== "pass" || conversation.interruptedResponse?.exchange === exchange
+      || exchange.requestHistoryStart !== window.requestHistory.length
+      || (!steering && !conversation.observations.holdsInterruptedResponse(window))) return;
     conversation.interruptedResponse = { exchange, activity: activityCount(conversation.sessionId) };
   }
 
@@ -2528,7 +2530,7 @@ export function createNativeReviewCoordinator(
       ? conversation.observations.deferUnmatchedStop() : undefined;
     const observationCut = steeringCut ?? deferredStop?.receipt ?? conversation.observations.cut(request.event,
       unmatchedStop ? undefined : turnId, request.stopHookActive);
-    noteInterruptedResponse(conversation);
+    if (request.event === "UserPromptSubmit") noteInterruptedResponse(conversation, steeringCut !== undefined);
     let skippedBoundary = false;
     const lostBoundary = (): boolean => skippedBoundary ||= observationCut.opening?.superseded === true
       || conflictsWithBoundary?.() === true;
@@ -2726,7 +2728,6 @@ export function createNativeReviewCoordinator(
           return { action: "allow" };
         }
         deferredStop?.admit();
-        noteInterruptedResponse(conversation);
         if (controller.signal.aborted) {
           // This request's own deadline (or a hang-up) was answered from
           // `deadlineAnswer` or by the broker, and the provider already moved on.

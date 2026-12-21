@@ -341,14 +341,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
     deps.syncExecutionContext(args);
     await deps.applyPendingEvidenceSettings?.();
     const prior = deps.state.reviewWindow;
-    if (prior?.activeExchange) {
-      const active = prior.activeExchange;
-      closePrimaryOperationBoundary(prior.evidence, active.sequence);
-      if (active.causedByReviewVerdict === "pass" && (active.discoveryActivity || prior.evidence.events.some(event =>
-        event.exchangeSequence === active.sequence && event.phase === "tool_call"))) {
-        active.interruptedPassNextSequence ??= prior.evidence.nextSequence;
-      }
-    }
+    if (prior?.activeExchange) closePrimaryOperationBoundary(prior.evidence, prior.activeExchange.sequence);
     beginAgentRun(deps.state);
     if (activeExchangeHasBaseline(deps.state)) return "armed";
     const armingWindow = deps.state.reviewWindow;

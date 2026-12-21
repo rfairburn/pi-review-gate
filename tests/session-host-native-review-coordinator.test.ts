@@ -10441,7 +10441,7 @@ for (const backend of ["claude", "codex"] as const) {
   });
 
   for (const outcome of ["not-written", "handed-off", "uncertain", "crash", "other-turn", "oversized"] as const) {
-    test(`#1218 ${backend}: restart after ${outcome} does not repeat a review or misroute feedback`, async () => {
+    test(`#1218 ${backend}: restart after ${outcome} does not repeat a review or misroute feedback`, async t => {
       const id = `delivery-${backend}-${outcome}`;
       const recovery = { agentDir: await makeRecoveryAgentDir(id), verified: (key: string) => key === id };
       const first = await createHarness({ backend, recovery, git: false });
@@ -10459,6 +10459,22 @@ for (const backend of ["claude", "codex"] as const) {
         assert.equal(takeNativeReviewHandoff(verdict), undefined);
         if (outcome !== "crash") settle(outcome === "other-turn" || outcome === "oversized" ? "not-written" : outcome);
       } finally { await first.dispose(); }
+      if (outcome === "crash") {
+        // Interrupt the next hook after its pre-review sidecar publication.
+        // A second restart still owes the original handoff disclosure.
+        const interrupted = await createHarness({ backend, recovery, workspace: first.workspace, git: false });
+        const stopSignal = newAbortSignal();
+        const save = SessionStateStore.prototype.save;
+        const mock = t.mock.method(SessionStateStore.prototype, "save", async function (this: SessionStateStore, ...args: Parameters<typeof save>) {
+          const saved = await save.apply(this, args);
+          stopSignal.abort();
+          return saved;
+        });
+        try {
+          await interrupted.coordinator.onReviewRequest(observationCut(backend, stop(id), "root"), stopSignal.signal, true);
+          assert.ok(stopSignal.signal.aborted);
+        } finally { mock.mock.restore(); await interrupted.dispose(); }
+      }
       const next = await createHarness({ backend, recovery, workspace: first.workspace, git: false });
       try {
         const send = recoverySender(next, backend);

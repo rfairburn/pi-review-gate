@@ -1064,6 +1064,11 @@ export function createNativeReviewCoordinator(
         trackOwners(c);
         c.protectedOwners = references(c);
         c.durableWindow = true;
+      } else if (restored) {
+        // A retired window cannot authorize a send, but it can still owe a
+        // disclosure if the host exited before returning the next notice.
+        c.state.pendingModelDeliveries = restored.state.pendingModelDeliveries.filter(d => d.status === "uncertain");
+        c.durableWindow = c.state.pendingModelDeliveries.length > 0;
       }
       c.storage = storage;
       c.scope = c.state.checkpointScope = storage.scope;
@@ -1086,7 +1091,7 @@ export function createNativeReviewCoordinator(
       const pinned = references(c);
       if (!await c.storage.store.save(c.state, { waveRoots: [], bundles: [] }, config, window && intake(c, window))) return false;
       c.protectedOwners = pinned;
-      c.durableWindow = !!window;
+      c.durableWindow = !!window || c.state.pendingModelDeliveries.some(d => d.status === "uncertain");
       return true;
     } catch { return false; }
   }
@@ -2353,12 +2358,14 @@ export function createNativeReviewCoordinator(
         if (conversation.storage && window.activeExchange) {
           // Only the latest response exchange can own a Stop. A newer verdict
           // supersedes its predecessor, not an ever-growing archive of messages.
+          const undisclosed = state.pendingModelDeliveries.find(d => d.status === "uncertain");
           state.pendingModelDeliveries.length = 0;
           attempt.delivery = queueModelDelivery(state, {
             kind: "review_transmission", channel: "stop_hook", action, message,
             hookTurn: matched ? observationCut.turnId : undefined,
             reviewContext: { windowId: window.id, exchangeSequence: window.activeExchange.sequence },
           });
+          if (undisclosed) state.pendingModelDeliveries.push(undisclosed);
         }
         if ((structured ? matched : !evidencePolicy.toolOnly) && window.activeExchange?.baseline) recordResponse(window, window.activeExchange);
         stageFallbackLatch();
@@ -2976,7 +2983,14 @@ export function createNativeReviewCoordinator(
       const recordPrompt = commitPrompt;
       commitPrompt = undefined;
       const continuation = !disposed && !conversation.closed && !scopeRevoked ? recordPrompt?.() : undefined;
-      if (controller.signal.aborted) return interruptedAnswer(verdict, false);
+      if (controller.signal.aborted) {
+        // Even if the relay left, the recorded verdict owns the response
+        // interval needed to prove a later retry belongs to this exact turn.
+        if (attempt.delivery && response && !scopeRevoked && response.window === conversation.state.reviewWindow) {
+          conversation.observations.openResponse(observationCut, response.window, response.exchange);
+        }
+        return interruptedAnswer(verdict, false);
+      }
       if (scopeRevoked) {
         abandonObservationPrompt();
         return deliverable(controller.signal, { action: "allow",
@@ -3115,9 +3129,8 @@ export function createNativeReviewCoordinator(
         const delivery = conversation.state.pendingModelDeliveries[0];
         if (delivery?.status === "uncertain" || delivery?.status === "dispatching") {
           reconcileDeliveryReceipt(delivery, false);
-          conversation.recoveryNotice = boundedUserMessage([conversation.recoveryNotice,
-            "review gate: earlier feedback handoff is uncertain; it will not be replayed. Check the prior review before continuing."]);
-          conversation.state.pendingModelDeliveries.length = 0;
+          // Keep the record through settlement and both saves. An interrupted
+          // hook must not silently consume a pending disclosure.
         } else if (delivery?.status === "queued") {
           const window = conversation.state.reviewWindow;
           const context = delivery.reviewContext;
@@ -3224,7 +3237,8 @@ export function createNativeReviewCoordinator(
           if (!claimed || controller.signal.aborted || lostBoundary() || conversation.closed || disposed || reported
             || (typeof captureScope === "object" && !exactCaptureScope(captureScope))) {
             delivery.status = "queued";
-            if (claimed) saveActivity(conversation);
+            delivery.dispatchStartedAt = undefined;
+            if (claimed && !await persist(conversation, conversation.closed)) conversation.recoveryNotice = SAVE_NOTICE;
           }
         }
         if (conversation.closed || disposed || reported) return { action: "allow" };
@@ -3239,8 +3253,15 @@ export function createNativeReviewCoordinator(
           ? "review gate: conversation identity was lost after recording the review; feedback was not delivered on this hook"
           : automaticReviewFailureNotice({ kind: "interrupted", phase })) };
         if (controller.signal.aborted) return verdict.action === "allow" ? verdict : { action: "allow" };
+        if (delivery && verdict.action === "block" && typeof captureScope === "object" && !exactCaptureScope(captureScope)) return { action: "allow" };
+        const pending = conversation.state.pendingModelDeliveries;
+        if (pending.some(d => d.status === "uncertain")) {
+          verdict = { ...verdict, userMessage: boundedUserMessage([
+            "review gate: earlier feedback handoff is uncertain; it will not be replayed. Check the prior review before continuing.", verdict.userMessage]) };
+          conversation.state.pendingModelDeliveries = pending.filter(d => d.status !== "uncertain");
+          saveActivity(conversation);
+        }
         if (delivery && verdict.action === "block") {
-          if (typeof captureScope === "object" && !exactCaptureScope(captureScope)) return { action: "allow" };
           if (delivery.status !== "dispatching") return { action: "allow", userMessage: boundedUserMessage([
             SAVE_NOTICE, "Review feedback was not sent.", verdict.userMessage]) };
           trackNativeReviewHandoff(verdict, outcome => {

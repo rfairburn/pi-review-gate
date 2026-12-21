@@ -983,7 +983,8 @@ records only when the latest correction evidence requires it.
 
 Automatic feedback is queued with the verdict, then marked in flight before
 dispatch. Pi records handoff to its messaging API (`delivery.json` in the
-invocation bundle). On hosted Claude Code and Codex, the relay acknowledges
+invocation bundle, or the session state alone if the bundle was removed
+before recovery). On hosted Claude Code and Codex, the relay acknowledges
 the exact response on the same connection after its write to the provider's
 stdout pipe succeeds. The host saves that result in the conversation state,
 not the temporary bundle. Neither confirms that a model read or acted on it.
@@ -996,8 +997,9 @@ not the temporary bundle. Neither confirms that a model read or acted on it.
   dispatch without a durable receipt, delivery is uncertain. The gate reports
   that uncertainty at the next available opportunity and does not automatically
   replay the feedback. Check the review before requesting further work.
-- A failed save cannot guarantee recovery. Hosted review without recovery
-  storage remains run-local.
+- A failed save cannot guarantee recovery. If the host cannot save a queued
+  message or its dispatch attempt, it withholds that feedback on this hook.
+  Hosted review without recovery storage remains run-local.
 
 ## Reviewer status and telemetry
 

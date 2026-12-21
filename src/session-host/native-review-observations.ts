@@ -1,5 +1,6 @@
 import {
   isBoundedEvidenceText,
+  MAX_OBSERVABILITY_NOTES,
   MAX_OBSERVED_CONTENT_CHARS,
   MAX_OBSERVED_PATH_LENGTH,
   MAX_OBSERVED_PATHS_PER_EVENT,
@@ -216,6 +217,106 @@ interface Cut {
   };
 }
 
+/** #1217: `live` means the exchange was the window's own active one, not only its number. */
+interface SavedExchange {
+  readonly sequence: number;
+  readonly live: boolean;
+}
+
+/**
+ * #1217: the JSON form of one conversation's pending evidence. It holds facts
+ * only: a cut, a symbol, or an object identity means nothing in another
+ * process, so {@linkcode NativeReviewObservations.restore} creates fresh ones.
+ */
+interface SavedObservations {
+  readonly version: 1;
+  readonly gap: boolean;
+  readonly earlyToolsOverflow: boolean;
+  readonly earlyTools: readonly { readonly turnId: string; readonly toolId: string }[];
+  readonly interval?: Pick<Interval, "turnId" | "response" | "rollingPayload" | "staged" | "state" | "incomplete"
+    | "overflow" | "exactGap" | "scopedGap" | "lateGap" | "retainedPayload"> & {
+    readonly exchange: SavedExchange;
+    readonly tools: readonly (SeenTool & { readonly id: string })[];
+    readonly boundary?: Omit<NonNullable<Interval["sealedBoundary"]>, "intakeId">;
+  };
+  readonly sealed?: Omit<SealedIntake, "id" | "window" | "exchange"> & { readonly exchange: SavedExchange };
+  /** The latest prompt's own fence. Without `toolIds` it shares the interval's tools. */
+  readonly opening?: {
+    readonly turnId: string;
+    readonly toolIds?: readonly string[];
+    readonly exactGap: boolean;
+    readonly ambiguousGap: boolean;
+  };
+}
+
+function savedCheck(valid: boolean): asserts valid {
+  if (!valid) throw new Error("Saved hosted review observations are invalid.");
+}
+
+function savedRecord(value: unknown): Record<string, unknown> {
+  savedCheck(isRecord(value));
+  return value;
+}
+
+function savedBoolean(value: unknown): boolean {
+  savedCheck(typeof value === "boolean");
+  return value;
+}
+
+/** An optional marker is absent or `true`, never `false`. */
+function savedMark<K extends string>(from: Record<string, unknown>, key: K): { [P in K]?: true } {
+  savedCheck(from[key] === undefined || from[key] === true);
+  return (from[key] === true ? { [key]: true } : {}) as { [P in K]?: true };
+}
+
+function savedInteger(value: unknown, minimum: number, maximum: number): number {
+  savedCheck(typeof value === "number" && Number.isSafeInteger(value) && value >= minimum && value <= maximum);
+  return value;
+}
+
+function savedId(value: unknown): string {
+  savedCheck(isNativeObservationId(value));
+  return value;
+}
+
+function savedList<T>(value: unknown, limit: number, read: (item: unknown) => T): T[] {
+  savedCheck(Array.isArray(value) && value.length <= limit);
+  return Array.from(value as unknown[], read);
+}
+
+function savedFragment(value: unknown): Fragment {
+  const event = savedRecord(value);
+  savedCheck(event.phase === "tool_call" || event.phase === "tool_result");
+  const copy = copyFragment(event as unknown as Fragment, event.phase);
+  savedCheck(copy !== undefined);
+  return copy;
+}
+
+function savedFacts(value: unknown): PendingFacts {
+  const facts = savedRecord(value);
+  return { mutation: savedBoolean(facts.mutation), pair: savedBoolean(facts.pair), passWrite: savedBoolean(facts.passWrite) };
+}
+
+function savedTools(value: unknown, exchangeSequence: number): Map<string, SeenTool> {
+  const entries = savedList(value, MAX_NATIVE_TURN_TOOL_IDS, (item): [string, SeenTool] => {
+    const saved = savedRecord(item);
+    const tool: SeenTool = {
+      ...(saved.exchangeSequence === undefined ? {} : { exchangeSequence: savedInteger(saved.exchangeSequence, 1, exchangeSequence) }),
+      phases: savedInteger(saved.phases, 0, CALL | RESULT),
+      ...savedMark(saved, "disqualified"), ...savedMark(saved, "reviewable"), ...savedMark(saved, "mutationCall"),
+      ...savedMark(saved, "outside"), ...savedMark(saved, "unchanged"),
+    };
+    // A fact cannot name an edge this identity never admitted.
+    savedCheck((!tool.mutationCall || (tool.reviewable === true && (tool.phases & CALL) !== 0))
+      && ((!tool.reviewable && !tool.outside) || tool.phases !== 0)
+      && (!tool.unchanged || tool.phases === (CALL | RESULT)));
+    return [savedId(saved.id), tool];
+  });
+  const tools = new Map(entries);
+  savedCheck(tools.size === entries.length);
+  return tools;
+}
+
 /** One conversation's observation admission, never a router or an eligibility source. */
 export class NativeReviewObservations {
   private interval?: Interval;
@@ -227,6 +328,8 @@ export class NativeReviewObservations {
   /** IDs only, retained across windows until the turn is claimed or the conversation ends. */
   private readonly earlyTools = new Map<string, { turnId: string; toolId: string }>();
   private earlyToolsOverflow = false;
+  /** An invocation temporarily holds the sealed batch in the window's own evidence. */
+  private promoting = false;
 
   /** Resolves observed target spellings for outside-root classification only;
    * it is never read. Omitted, no target is classified as outside. */
@@ -609,6 +712,161 @@ export class NativeReviewObservations {
     this.gap = false;
   }
 
+  /**
+   * #1217: this window's pending evidence as JSON data, sharing nothing with the
+   * live state and changing none of it. While a prepared invocation holds the
+   * sealed batch in the window's evidence there is no single home to save, so
+   * that call throws; it is valid again once the invocation's release has run.
+   */
+  snapshot(window: ReviewWindow): unknown {
+    if (this.promoting) throw new Error("Hosted review observations cannot be saved while a review holds them.");
+    const savedExchange = (exchange: ActiveReviewExchange): SavedExchange =>
+      ({ sequence: exchange.sequence, live: exchange === window.activeExchange });
+    const interval = this.interval?.window === window ? this.interval : undefined;
+    const sealed = this.sealed?.window === window ? this.sealed : undefined;
+    const opening = this.latest?.opening;
+    const boundary = interval?.state === "sealed" && interval.sealedBoundary !== undefined
+      && interval.sealedBoundary.intakeId === sealed?.id ? interval.sealedBoundary : undefined;
+    const saved: SavedObservations = {
+      version: 1,
+      // Another window's turn cannot be rebound here, and a prompt still arming
+      // ends with its process: neither has a later boundary to carry its loss.
+      gap: this.gap || interval !== this.interval
+        || (opening?.pending === true && (opening.exactGap || opening.ambiguousGap)),
+      earlyToolsOverflow: this.earlyToolsOverflow,
+      earlyTools: [...this.earlyTools.values()],
+      ...(interval === undefined ? {} : { interval: {
+        exchange: savedExchange(interval.exchange), turnId: interval.turnId, state: interval.state,
+        response: interval.response, rollingPayload: interval.rollingPayload,
+        tools: [...interval.tools].map(([id, tool]) => ({ id, ...tool })), staged: interval.staged,
+        incomplete: interval.incomplete, overflow: interval.overflow,
+        exactGap: interval.exactGap, scopedGap: interval.scopedGap, lateGap: interval.lateGap,
+        ...(interval.retainedPayload ? { retainedPayload: true as const } : {}),
+        ...(boundary === undefined ? {} : { boundary: {
+          start: boundary.start, incomplete: boundary.incomplete, overflow: boundary.overflow, owed: boundary.owed,
+          ...(boundary.provisionalNotes === undefined ? {} : { provisionalNotes: boundary.provisionalNotes }),
+        } }),
+      } }),
+      ...(sealed === undefined ? {} : { sealed: {
+        exchange: savedExchange(sealed.exchange), staged: sealed.staged, incomplete: sealed.incomplete,
+        overflow: sealed.overflow, interrupted: sealed.interrupted, owed: sealed.owed,
+        ...(sealed.interruptedResponse ? { interruptedResponse: true as const } : {}),
+      } }),
+      ...(opening === undefined || this.latest?.turnId === undefined ? {} : { opening: {
+        turnId: this.latest.turnId, exactGap: opening.exactGap, ambiguousGap: opening.ambiguousGap,
+        ...(opening.tools === interval?.tools ? {} : { toolIds: [...opening.tools.keys()] }),
+      } }),
+    };
+    return structuredClone(saved);
+  }
+
+  /**
+   * #1217: replace this conversation's pending evidence with a saved one, bound
+   * to the restored window and its exchange. The caller has already proved the
+   * same conversation and workspace. Everything is validated first, so data that
+   * is malformed, over a limit, or saved for another exchange throws and leaves
+   * the current state untouched. Nothing is completed or paired here: an open
+   * turn stays open until its own Stop or the next boundary.
+   */
+  restore(window: ReviewWindow, value: unknown): void {
+    const saved = savedRecord(value);
+    savedCheck(saved.version === 1);
+    const gap = savedBoolean(saved.gap);
+    const earlyToolsOverflow = savedBoolean(saved.earlyToolsOverflow);
+    const early = savedList(saved.earlyTools, MAX_OBSERVED_TOOL_EVENTS, (item) => {
+      const { turnId, toolId } = savedRecord(item);
+      return { turnId: savedId(turnId), toolId: savedId(toolId) };
+    });
+    const earlyTools = new Map(early.map((entry) => [JSON.stringify([entry.turnId, entry.toolId]), entry]));
+    savedCheck(earlyTools.size === early.length);
+
+    const active = window.activeExchange;
+    const ended = new Map<number, ActiveReviewExchange>();
+    const exchangeOf = (item: unknown): ActiveReviewExchange => {
+      const exchange = savedRecord(item);
+      const sequence = savedInteger(exchange.sequence, 1, window.nextExchangeSequence - 1);
+      savedCheck(savedBoolean(exchange.live) === (sequence === active?.sequence));
+      if (sequence === active?.sequence) return active;
+      // Already ended: only its number and its difference from the live exchange still matter.
+      const stub = ended.get(sequence) ?? { sequence, startedAt: window.startedAt, evidenceEventStart: 0,
+        assistantSummaryStart: 0, requestHistoryStart: 0 };
+      ended.set(sequence, stub);
+      return stub;
+    };
+
+    let sealed: SealedIntake | undefined;
+    if (saved.sealed !== undefined) {
+      const from = savedRecord(saved.sealed);
+      sealed = {
+        id: Symbol(), window, exchange: exchangeOf(from.exchange),
+        staged: savedList(from.staged, MAX_OBSERVED_TOOL_EVENTS, savedFragment),
+        incomplete: savedBoolean(from.incomplete), overflow: savedBoolean(from.overflow),
+        interrupted: savedBoolean(from.interrupted), ...savedMark(from, "interruptedResponse"), owed: savedFacts(from.owed),
+      };
+      savedCheck(!sealed.interruptedResponse || sealed.interrupted);
+    }
+
+    let interval: Interval | undefined;
+    if (saved.interval !== undefined) {
+      const from = savedRecord(saved.interval);
+      const { state } = from;
+      savedCheck(state === "open" || state === "sealed" || state === "discarded");
+      const exchange = exchangeOf(from.exchange);
+      interval = {
+        window, exchange, turnId: savedId(from.turnId), state, tools: savedTools(from.tools, exchange.sequence),
+        response: savedBoolean(from.response), rollingPayload: savedBoolean(from.rollingPayload),
+        staged: savedList(from.staged, MAX_OBSERVED_TOOL_EVENTS - (sealed?.staged.length ?? 0), savedFragment),
+        incomplete: savedBoolean(from.incomplete), overflow: savedBoolean(from.overflow),
+        exactGap: savedBoolean(from.exactGap), scopedGap: savedBoolean(from.scopedGap), lateGap: savedBoolean(from.lateGap),
+        ...savedMark(from, "retainedPayload"),
+      };
+      // Only an open turn still stages; its cut moved everything to the sealed batch.
+      savedCheck(state === "open" || interval.staged.length === 0);
+      if (from.boundary !== undefined) {
+        savedCheck(state === "sealed" && sealed !== undefined && sealed.exchange === exchange);
+        const boundary = savedRecord(from.boundary);
+        interval.sealedBoundary = {
+          intakeId: sealed.id, start: savedInteger(boundary.start, 0, sealed.staged.length),
+          incomplete: savedBoolean(boundary.incomplete), overflow: savedBoolean(boundary.overflow), owed: savedFacts(boundary.owed),
+          ...(boundary.provisionalNotes === undefined ? {} : {
+            provisionalNotes: savedList(boundary.provisionalNotes, MAX_OBSERVABILITY_NOTES, (note) => {
+              savedCheck(isBoundedEvidenceText(note, 1000));
+              return note;
+            }),
+          }),
+        };
+      }
+    }
+
+    let latest: Cut | undefined;
+    if (saved.opening !== undefined) {
+      const from = savedRecord(saved.opening);
+      const turnId = savedId(from.turnId);
+      let tools: Map<string, SeenTool>;
+      if (from.toolIds === undefined) {
+        savedCheck(interval !== undefined && interval.turnId === turnId);
+        tools = interval.tools;
+      } else {
+        const ids = savedList(from.toolIds, MAX_NATIVE_TURN_TOOL_IDS, savedId);
+        tools = new Map(ids.map((id) => [id, { phases: 0 }]));
+        savedCheck(tools.size === ids.length);
+      }
+      // The request that was arming this prompt ended with its process. Keep its
+      // fence, but never a pending claim that nothing is left to settle.
+      latest = { turnId, gap, exactGap: false, scopedGap: false, reviewablePair: false,
+        opening: { tools, pending: false, exactGap: savedBoolean(from.exactGap), ambiguousGap: savedBoolean(from.ambiguousGap) } };
+    }
+
+    this.gap = gap;
+    this.earlyToolsOverflow = earlyToolsOverflow;
+    this.earlyTools.clear();
+    for (const [key, entry] of earlyTools) this.earlyTools.set(key, entry);
+    this.sealed = sealed;
+    this.interval = interval;
+    this.latest = latest;
+    this.promoting = false;
+  }
+
   noteGap(window: ReviewWindow | undefined, turnId: string | undefined): void {
     const interval = this.interval;
     const cut = this.latest;
@@ -767,6 +1025,7 @@ export class NativeReviewObservations {
         }
         if (boundCut) cut.interval.retainedPayload = true;
         sealed.staged.length = 0;
+        this.promoting = true;
       } else {
         note("Some observations were withheld because their exchange or independent review eligibility could not be established for this Stop.");
       }
@@ -791,6 +1050,7 @@ export class NativeReviewObservations {
     const notes = window.evidence.toolObservabilityNotes;
     const scopedNoteCount = (notes?.length ?? 0) - scopedNoteStart;
     return () => {
+      if (promoted > 0) this.promoting = false;
       // Only the invocation's immutable copy keeps these scope-specific notes.
       if (scopedNoteCount > 0) notes?.splice(scopedNoteStart, scopedNoteCount);
       if (!sealed) return;

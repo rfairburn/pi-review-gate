@@ -12,8 +12,17 @@
  * never trigger a fresh fallback by itself.
  */
 import { redactSensitiveText } from "./redaction";
-import { primarySessionFallbackNotice, PRIMARY_TOOLS_ONLY_USER_NOTE, TOOLS_ONLY_LABEL } from "./review-evidence";
+import { primarySessionFallbackNotice, PRIMARY_TOOLS_ONLY_USER_NOTE, TOOLS_ONLY_LABEL, type ReviewEvidencePolicy } from "./review-evidence";
 import type { ReviewWindow } from "./state";
+
+export function restoredCheckpointWarning(reason: string, policy: ReviewEvidencePolicy): string {
+  const next = policy.toolOnly
+    ? "Tools only is active, so the next review uses the observed tool evidence instead."
+    : policy.snapshotFailureFallback
+      ? "The next eligible review verifies the checkpoint again; if still unavailable, the snapshot-failure fallback reviews the observed tool evidence with Tools only where supported."
+      : "The next review verifies the checkpoint again; if it is still unavailable, this work stays unreviewed because the snapshot-failure fallback is Off.";
+  return `WARNING: review gate: the pending review's saved checkpoint could not be verified after restart (${reason}). The review was restored with its original baseline, evidence, findings and correction budget. No new baseline was captured, and edits already present are not treated as reviewed. ${next}`;
+}
 
 const MAX_OPERATION_CHARS = 80;
 const MAX_REASON_CHARS = 64;

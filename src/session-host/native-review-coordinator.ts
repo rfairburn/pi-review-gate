@@ -160,6 +160,7 @@ import {
   clearReviewCheckpointFailure,
   initialReviewCheckpointFailure,
   rememberReviewCheckpointFailure,
+  restoredCheckpointWarning,
   reviewCheckpointFailureFor,
 } from "../review-checkpoint-failure";
 import {
@@ -979,7 +980,7 @@ export function createNativeReviewCoordinator(
     return {
       version: 1, mark: c.mark, activity: activityCount(c.sessionId), tracked: activityTracked,
       structured: c.captureWindow?.window === window, toolOnly: configuredToolOnly(c, window),
-      failure: reviewCheckpointFailureFor(window), provisional: c.provisionalFallbackTurn,
+      captureFailed: reviewCheckpointFailureFor(window) !== undefined, provisional: c.provisionalFallbackTurn,
       disabled: c.reviewDisabled?.window === window ? c.reviewDisabled.reason : undefined,
       interrupted: c.interruptedResponse && c.interruptedResponse.exchange === window.activeExchange
         ? c.interruptedResponse.activity : undefined,
@@ -1007,7 +1008,7 @@ export function createNativeReviewCoordinator(
           || saved.mark < 0 || saved.activity < saved.mark || !Array.isArray(saved.turns)
           || saved.turns.length > MAX_NATIVE_OBSERVATION_SCOPES || !saved.turns.every(isNativeObservationId)
           || typeof saved.structured !== "boolean" || typeof saved.toolOnly !== "boolean"
-          || typeof saved.tracked !== "boolean" || (saved.failure !== undefined && typeof saved.failure !== "string")
+          || typeof saved.tracked !== "boolean" || typeof saved.captureFailed !== "boolean"
           || (saved.methodNotice !== undefined && typeof saved.methodNotice !== "string")
           || (saved.provisional !== undefined && !isNativeObservationId(saved.provisional))
           || (saved.disabled !== undefined && !["tools_only", "capture", "aborted"].includes(saved.disabled))
@@ -1029,7 +1030,7 @@ export function createNativeReviewCoordinator(
         activityTracked ||= saved.tracked;
         if (saved.structured) c.captureWindow = { window, config: { review: { evidence: { primaryToolOnly: saved.toolOnly } } } };
         else c.unscopedToolOnly = saved.toolOnly;
-        if (saved.failure) rememberReviewCheckpointFailure(window, saved.failure);
+        if (saved.captureFailed) rememberReviewCheckpointFailure(window, "capturing baseline failed before restart (snapshot unavailable)");
         if (saved.disabled) c.reviewDisabled = { window, reason: saved.disabled };
         if (saved.interrupted !== undefined && window.activeExchange) {
           c.interruptedResponse = { exchange: window.activeExchange, activity: saved.interrupted };
@@ -1039,7 +1040,9 @@ export function createNativeReviewCoordinator(
         for (const [kind, notice] of saved.failures) c.owedFailures.set(kind, notice);
         c.pendingMethodNotice = saved.methodNotice;
         if (reconciliation.configurationChanged) c.pendingReconcileNotice = { window, notice: reconcileNoticeText(reconciliation.reviewers) };
-        if (restored.unavailableCheckpointReason) c.recoveryNotice = `review gate: saved checkpoint could not be verified (${restored.unavailableCheckpointReason}); pending work retained without assuming snapshot coverage`;
+        if (restored.unavailableCheckpointReason) {
+          c.recoveryNotice = restoredCheckpointWarning(restored.unavailableCheckpointReason, primaryEvidencePolicy(config, c.state));
+        }
         trackOwners(c);
         c.protectedOwners = references(c);
         c.durableWindow = true;

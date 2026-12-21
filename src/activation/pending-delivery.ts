@@ -3,7 +3,7 @@ import { sendFollowUp, sendNotice, sendSteeringPrompt } from "../pi";
 import { type ReviewRunOutput } from "../review";
 import type { PendingModelDelivery } from "../state";
 import { deliverReviewTransmission, hasReviewDeliveryReceipt, type ReviewTransmissionAction } from "../transmission";
-import { continueCappedCorrection, rememberUserRequest, type ReviewGateState } from "../state";
+import { continueCappedCorrection, pendingCapSequence, rememberUserRequest, type ReviewGateState } from "../state";
 import type { ReviewGateConfig } from "../config";
 import { boundDeliveryDiagnostic, sendNoticeWhileSessionActive } from "./diagnostics";
 
@@ -219,7 +219,7 @@ export async function releaseQueuedUserInputs(
       // message queued before the cap or an uncertain replay cannot.
       const cap = delivery.cappedUserPrompt;
       const continuation = config && delivery.status === "queued" && cap && state.reviewWindow?.id === cap.windowId
-        && state.reviewWindow.reviewHistory.at(-1)?.sequence === cap.reviewSequence
+        && pendingCapSequence(state.reviewWindow) === cap.reviewSequence
         ? continueCappedCorrection(state, config) : undefined;
       const delivered = await dispatchModelDelivery({
         delivery,

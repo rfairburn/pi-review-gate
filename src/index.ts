@@ -26,6 +26,7 @@ import {
   createState,
   freezeReviewWindowConfig,
   hasPendingReviewActivity,
+  pendingCapSequence,
   keepsForwardOnlyRawBasis,
   reconcileRestoredReviewWindows,
   reconcileWindowReviewerSelection,
@@ -1121,13 +1122,13 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     const window = state.reviewWindow;
     if ((state.reviewInProgress || reviewTurn.isSettlementInputHoldActive()) && text.trim()) {
       const queued = text.trim();
-      const cap = userPrompt && window?.lastCappedFollowUp ? window.reviewHistory.at(-1) : undefined;
+      const reviewSequence = userPrompt ? pendingCapSequence(window) : undefined;
       state.queuedUserInputsDuringReview.push(queued);
       const deliverySequence = state.pendingModelDeliveries.filter((delivery) => delivery.kind === "queued_user_input").length + 1;
       queueModelDelivery(state, {
         deliveryId: `queued-user-input:${state.reviewWindow?.id ?? "window"}:${deliverySequence}`,
         kind: "queued_user_input",
-        ...(cap && window ? { cappedUserPrompt: { windowId: window.id, reviewSequence: cap.sequence } } : {}),
+        ...(reviewSequence !== undefined && window ? { cappedUserPrompt: { windowId: window.id, reviewSequence } } : {}),
         channel: "follow_up",
         message: queued,
       });

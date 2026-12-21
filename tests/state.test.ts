@@ -12,6 +12,8 @@ import {
   freezeReviewWindowConfig,
   getReviewerQuestionWindow,
   getCorrectionAttemptCount,
+  hasUnresolvedReview,
+  pendingCapSequence,
   markCappedFeedbackSent,
   ownedReviewCheckpointDescriptors,
   reconcileRestoredReviewWindows,
@@ -1083,6 +1085,35 @@ test("continueCappedCorrection changes nothing without capped feedback", () => {
   assert.equal(continueCappedCorrection(state, normalizeConfig({}), toolBaseline("response")), undefined);
   assert.deepEqual(window, before);
 });
+
+for (const source of ["automatic", "manual"] as const) {
+  test(`#1212 ${source} reviewer errors preserve the capped correction and its findings`, () => {
+    const { state, window, retained } = cappedState();
+    const sequence = pendingCapSequence(window);
+    assert.equal(sequence, window.reviewHistory[0]!.sequence);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      recordReviewerFeedbackAndArmExchange(state, {
+        source, disposition: "sent_review_error", reviewedBaseline: retained,
+        result: { reviewerId: "reviewer", verdict: "error", summary: "Reviewer failed", findings: [] },
+      });
+      assert.equal(pendingCapSequence(window), sequence);
+      assert.equal(window.correctionCycles, 2);
+      assert.ok(hasUnresolvedReview(window));
+    }
+    const response = source === "manual" ? toolBaseline("command") : undefined;
+    const resumed = continueCappedCorrection(state, normalizeConfig({}), response);
+    assert.equal(resumed?.feedback?.sequence, sequence);
+    assert.equal(pendingCapSequence(window), undefined);
+    assert.equal(window.correctionCycles, 0);
+    assert.equal(window.activeExchange?.reviewResponseMode, "correction");
+    assert.equal(window.activeExchange?.causedByReviewSequence, sequence);
+    assert.equal(window.activeExchange?.baseline, response ?? retained);
+    assert.equal(window.reviewHistory.at(-1)?.disposition, "sent_review_error");
+    const request = buildRequestContext(state, window, { priorFeedback: "latest" });
+    assert.match(request, /A guard is missing/);
+    assert.match(request, /Reviewer failed/);
+  });
+}
 
 test("a manual pass supersedes the old cap before the pass response settles", () => {
   const { state, window, retained } = cappedState();

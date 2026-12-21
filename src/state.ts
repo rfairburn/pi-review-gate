@@ -367,7 +367,8 @@ export function setReviewWindowBaseline(state: ReviewGateState, baseline: Worksp
  * it on the exchange is what transfers ownership of its pin to the persisted
  * window state (a later lifecycle slice owns save-before-release).
  */
-export function armReviewResponseExchange(state: ReviewGateState, reviewedBaseline: WorkspaceSnapshot | ReviewBaseline): void {
+export function armReviewResponseExchange(state: ReviewGateState, reviewedBaseline: WorkspaceSnapshot | ReviewBaseline,
+  authorizedFeedback?: ReviewFeedbackContext): void {
   beginAgentRun(state);
   const window = state.reviewWindow;
   const active = state.reviewWindow?.activeExchange;
@@ -377,7 +378,7 @@ export function armReviewResponseExchange(state: ReviewGateState, reviewedBaseli
   const baseline = isReviewBaseline(reviewedBaseline) ? reviewedBaseline : snapshotReviewBaseline(reviewedBaseline);
   assertNoMixedBaselineKind(window, baseline, "armReviewResponseExchange");
   active.baseline ??= baseline;
-  const feedback = [...window.reviewHistory].reverse().find((item) => reviewResponseMode(item.disposition) !== undefined);
+  const feedback = authorizedFeedback ?? [...window.reviewHistory].reverse().find((item) => reviewResponseMode(item.disposition) !== undefined);
   if (feedback) {
     active.causedByReviewSequence = feedback.sequence;
     active.causedByReviewVerdict = feedback.verdict;
@@ -578,11 +579,27 @@ export function hasPendingReviewActivity(window: ReviewWindow): boolean {
   return window.exchanges.some(exchange => exchange.reviewDueAtHistoryLength === window.reviewHistory.length);
 }
 
+// An intervening reviewer error reports no decision on the capped findings.
+// Keep the original sequence for held prompts and the resumed correction.
+function capBehindErrors(window: ReviewWindow): ReviewFeedbackContext | undefined {
+  for (let i = window.reviewHistory.length - 1; i >= 0; i--) {
+    const item = window.reviewHistory[i]!;
+    if (item.verdict === "error") continue;
+    return item.disposition === "held_then_sent" || (item.disposition === "sent_at_cap" && window.lastCappedFollowUp)
+      ? item : undefined;
+  }
+  return undefined;
+}
+
+export function pendingCapSequence(window: ReviewWindow | undefined): number | undefined {
+  return window?.lastCappedFollowUp ? capBehindErrors(window)?.sequence : undefined;
+}
+
 export function hasUnresolvedReview(window: ReviewWindow | undefined): boolean {
   if (!window) {
     return false;
   }
-  return window.reviewHistory.at(-1)?.verdict === "needs_changes";
+  return window.reviewHistory.at(-1)?.verdict === "needs_changes" || capBehindErrors(window) !== undefined;
 }
 
 /** Keep the same-root replacement until a recorded snapshot pass retires its
@@ -702,9 +719,9 @@ export function recordReviewerFeedbackAndArmExchange(
   recordReviewerFeedback(state, input);
   armReviewResponseExchange(state, input.reviewedBaseline);
   const window = state.reviewWindow;
-  // A new recorded verdict supersedes any earlier cap, including when a
-  // manual review passes. Only an actual cap installs a fresh marker.
-  if (window) window.lastCappedFollowUp = undefined;
+  // A pass or new findings supersede an earlier cap. A reviewer failure
+  // cannot resolve those findings or consume the user's continuation.
+  if (window && input.result.verdict !== "error") window.lastCappedFollowUp = undefined;
   const basis = window?.baseline;
   if (window && input.snapshotCompared && input.result.verdict === "pass"
     && basis?.kind === "checkpoint" && basis.descriptor.kind === "raw") {
@@ -765,7 +782,7 @@ export function continueCappedCorrection(
     // The cap transmission armed this exchange as a deferred response. Arming
     // again re-reads the feedback just marked sent and refreshes that mode.
     const basis = responseBaseline ?? window.activeExchange?.baseline ?? window.baseline;
-    if (basis !== undefined) armReviewResponseExchange(state, basis);
+    if (basis !== undefined) armReviewResponseExchange(state, basis, feedback);
     if (responseBaseline !== undefined) {
       if (!window.activeExchange) throw new Error("review gate: response exchange was not armed");
       // Arming keeps a basis the exchange already holds; the authorized
@@ -809,6 +826,10 @@ export function buildRequestContext(
     const feedbackHistory = options.priorFeedback === "latest"
       ? window.reviewHistory.slice(-1)
       : window.reviewHistory;
+    if (options.priorFeedback === "latest" && feedbackHistory[0]?.verdict === "error") {
+      const cap = capBehindErrors(window);
+      if (cap) feedbackHistory.unshift(cap);
+    }
     for (const feedback of feedbackHistory) {
       lines.push(
         "",

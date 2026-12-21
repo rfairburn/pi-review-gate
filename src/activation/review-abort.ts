@@ -1,7 +1,8 @@
 import { isEscapeTerminalInput, onTerminalInput, sendNotice } from "../pi";
 import { routeForegroundEscape } from "../foreground-escape";
 import type { ReviewResult } from "../schema";
-import { reviewCancellationMessage, type ActiveReviewCancellation, type ReviewCancelReason, type ReviewCancellationCoordinator } from "../review-cancellation";
+import type { ActiveReviewCancellation, ReviewCancelReason, ReviewCancellationCoordinator } from "../review-cancellation";
+import { automaticReviewFailureNotice } from "../review-failure";
 import { type ReviewGateState } from "../state";
 
 type ReviewAbortReason = "parent" | "escape" | "manual" | "session_shutdown";
@@ -58,7 +59,7 @@ export function createReviewAbortController(input: {
     if (!cancellationNotice) {
       cancellationNotice = input.settled.then(async () => {
         if (!input.isSessionActive()) return;
-        await sendNotice(input.noticeTarget, reviewCancellationMessage("review", input.getResult?.()));
+        await sendNotice(input.noticeTarget, automaticReviewFailureNotice({ kind: "cancelled", result: input.getResult?.() }));
       }).catch(() => undefined);
     }
     return cancellationNotice;

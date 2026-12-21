@@ -590,7 +590,8 @@ for (const reason of ["aborted", "checkpoint_digest_mismatch", "capture_inconsis
       await f.start();
       await f.writeScript("MUST_STAY_PENDING\n");
       mock.method(checkpoints, "captureReviewAfterCheckpoint", async () => ({ status: "failed" as const, reason }));
-      await assert.rejects(f.end(), /capturing after-checkpoint failed/);
+      await f.end();
+      assert.match(f.rt.notices.join("\n"), /automatic review failed.*capturing after-checkpoint failed.*not reviewed/);
       await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/);
       assert.doesNotMatch(f.rt.notices.join("\n"), /Tools only \(snapshot-failure fallback\)/);
       assert.equal((await f.restored())!.state.reviewWindow!.baseline?.kind, "checkpoint");
@@ -917,6 +918,36 @@ for (const enabled of [true, false]) {
   });
 }
 
+for (const error of ["timeout", "aborted"] as const) {
+  test(`#1216 automatic reviewer ${error} is not a hook deadline or explicit user cancellation`, async () => {
+    const f = await fixture({ snapshotFailureFallback: true });
+    try {
+      await f.start();
+      await f.writeScript("PENDING\n");
+      let timeoutMs: number | undefined;
+      mock.method(GenericCliAdapter.prototype, "run", async (request: ModelAdapterRequest): Promise<ReviewResult> => {
+        timeoutMs = request.timeoutMs;
+        return { reviewerId: request.id, verdict: "error", summary: `reviewer ${error}`, findings: [], error };
+      });
+      await f.end();
+      assert.equal(timeoutMs, 15000, "the configured reviewer budget reached the adapter");
+      const notices = f.rt.notices.join("\n");
+      assert.doesNotMatch(notices, /review cancelled|hit its time limit|snapshot-failure fallback|review gate: passed/);
+      const state = (await f.restored())!.state;
+      assert.equal(state.reviewInProgress, false);
+      if (error === "timeout") {
+        assert.match(notices, /reviewer failed .*reviewer timed out/);
+        assert.equal(state.reviewWindow!.reviewHistory.at(-1)?.verdict, "error");
+        assert.match(f.rt.sent.at(-1)!.message, /reviewer timeout/);
+      } else {
+        assert.match(notices, /automatic review was interrupted/);
+        assert.equal(state.reviewWindow!.reviewHistory.length, 0);
+        assert.equal(f.rt.sent.length, 0);
+      }
+    } finally { await f.dispose(); }
+  });
+}
+
 test("fallback cannot rescue a reviewer error; a damaged existing baseline is never trusted as fallback basis", async () => {
   const f = await fixture({ snapshotFailureFallback: true });
   try {
@@ -1080,7 +1111,8 @@ test("a rejecting review-disabled warning keeps the queued failure and does not 
       }
       return notify(message, type);
     }) as unknown as typeof f.rt.ctx.ui.notify;
-    await assert.rejects(f.end(), /injected warning transport failure/);
+    await f.end();
+    assert.match(f.rt.notices.join("\n"), /automatic review failed.*injected warning transport failure.*not reviewed/);
     f.rt.ctx.ui.notify = notify as typeof f.rt.ctx.ui.notify;
     assert.equal(rejected, 1);
     assert.ok(checkpointFailures.reviewCheckpointFailureFor(window), "the failure stays queued");
@@ -1816,7 +1848,13 @@ for (const stage of ["persist", "warning"] as const) {
       await assert.rejects(f.writeScript("BLOCKED_NEW_TOOL\n"), /injected transition/);
       assert.equal(await readFile(join(f.cwd, "SCRIPT"), "utf8"), issuedInput.content);
       await assert.rejects(trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx), /injected transition/);
-      await assert.rejects(f.end(), /injected transition/);
+      // agent_end persists turn bookkeeping separately from the automatic
+      // review boundary. Its failed write must still be refused.
+      const ended = trigger(f.rt.hooks, "agent_end", { cwd: f.cwd }, f.rt.ctx);
+      if (stage === "persist") await assert.rejects(ended, /injected transition persist failure/);
+      else await ended;
+      await trigger(f.rt.hooks, "agent_settled", { cwd: f.cwd }, f.rt.ctx);
+      assert.match(f.rt.notices.join("\n"), /automatic review failed.*injected transition.*not reviewed/);
       assert.equal(await readFile(f.calls, "utf8"), "1", "no review may run before mandatory completion succeeds");
       assert.equal(f.warnings.filter((notice) => notice.includes("collected evidence was RESET")).length, 0);
       fail = false;

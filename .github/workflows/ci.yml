@@ -2589,7 +2589,7 @@ jobs:
         timeout-minutes: 5
         run: >-
           node scripts/test-scratch.cjs -- node --test
-          --test-name-pattern="^a failing uncertain-state persist rejects agent_settled without emitting the uncertainty notice$"
+          --test-name-pattern="^a failing uncertain-state persist reports a settlement failure without claiming durable uncertainty$"
           dist-test/tests/entrypoint-uncertain-transmission.test.js
       - name: Git-loss deferral with a tracked background writer (native)
         # The two manual-review cases that defer a proven Git-loss adoption

@@ -79,7 +79,12 @@
  *     signal when the row's socket closes, and `dispose()` aborts in-flight
  *     reviews. An aborted review keeps its baseline so the next `Stop`
  *     re-reviews, and returns `allow` because the relay is gone and nothing can
- *     be delivered.
+ *     be delivered. A hang-up proves only that the connection ended, never that
+ *     the user cancelled (#1216): the conversation keeps one bounded notice of
+ *     it, or of a genuine failure that raced it, for its next deliverable reply.
+ *     Losing the turn's own capture scope while its hook is still connected is
+ *     reported as an interruption on that hook. A superseded conversation and a
+ *     disposed host keep their own disclosures.
  *   - Every request also carries an OVERALL deadline a little inside the
  *     provider's own hook timeout (see `deadlineMs`). A review that outlives the
  *     hook answering it would starve this conversation's serialized queue and
@@ -142,17 +147,18 @@ import { effectiveReviewEvidenceSettings, effectiveReviewSettings, resolveReview
 import { createCorrectionFeedbackMarker, isRepeatedNoProgressFeedback } from "../correction-feedback";
 import { rememberFinalAssistantSummaryText } from "../evidence";
 import {
+  isProvenCancellation,
   raceNativeDetachedWork,
   runReview,
   type ReviewEvidenceFailure,
   type ReviewRunInput,
   type ReviewRunOutput,
 } from "../review";
+import { automaticReviewFailureNotice, reviewerFailureNotice, type AutomaticReviewFailure } from "../review-failure";
 import { ReviewReadinessController, type ReviewReadiness } from "../review-readiness";
 import { createPrimaryEvidenceSettings } from "../primary-evidence-settings";
 import {
   clearReviewCheckpointFailure,
-  describeReviewCheckpointFailure,
   initialReviewCheckpointFailure,
   rememberReviewCheckpointFailure,
   reviewCheckpointFailureFor,
@@ -479,6 +485,13 @@ interface Conversation {
    */
   pendingReconcileNotice?: { readonly window: ReviewWindow; readonly notice: string };
   /**
+   * #1216: unreviewed outcomes whose own hook could not carry them, for this
+   * conversation's next deliverable reply. One line per kind, the latest winning,
+   * so it stays bounded. Never lane-wide: another conversation must not be told
+   * about this one's review. It is disclosure only and changes no pending work.
+   */
+  readonly owedFailures: Map<AutomaticReviewFailure["kind"], string>;
+  /**
    * The window whose prompt arm failed to attach a baseline, mirroring Pi's
    * `reviewDisabledWindow`: a later arm of THAT window never captures, so work
    * the failed turn left unreviewed can never be certified by a later baseline.
@@ -500,6 +513,17 @@ interface Conversation {
    * behind forever. This ledger is what makes the last owner explicit.
    */
   readonly owners: Map<string, OwnedDescriptor>;
+}
+
+/** #1216: what one request knows about its own review attempt, filled in as it
+ * runs and read when its reply is composed. */
+interface ReviewAttempt {
+  /** Automatic review was On and this request had something to arm or settle. */
+  started: boolean;
+  /** A verdict was committed to review history, whether or not it was delivered. */
+  recorded: boolean;
+  /** The notice for a genuine failure, kept even if a cancellation raced it. */
+  failure?: string;
 }
 
 /** Notices the host shows the user; the row has no other user channel. */
@@ -600,14 +624,6 @@ function isReviewStartProgress(message: string): boolean {
  */
 const MAX_CONFIG_UNREADABLE_WARNED_SESSIONS = 64;
 
-/**
- * The ONE thing a timed-out review says beyond a plain cancellation: the wait
- * is over, the turn was NOT reviewed, and the change is still pending, so the
- * next turn of this conversation still earns a review.
- */
-const DEADLINE_NOTICE
-  = "review gate: automatic review hit its time limit and was cancelled; this turn was not reviewed"
-    + " and its changes stay pending for a later turn";
 /** Eligible capture failure with the fallback Off, at the prompt: Pi's warning,
  * minus its Tools only advice, and with the retry boundary this row actually
  * has — a window whose capture failed stays disabled, so the retry belongs to
@@ -658,9 +674,6 @@ function isUserGuidance(request: NativeReviewRequest): request is NativeReviewRe
     && !(request.backend === "claude" && prompt.startsWith("<task-notification>"));
 }
 
-/** The prompt-side counterpart: setup, not review, ran out of time. */
-const PROMPT_DEADLINE_NOTICE
-  = "review gate: automatic review could not prepare this turn in time; this turn will not be reviewed";
 /**
  * A native row has no `/review-continue`, `/review-now`, or `/review-clear`, so
  * every deferral has to say what the user can actually do here.
@@ -968,6 +981,7 @@ export function createNativeReviewCoordinator(
       controllers: new Set(),
       closed: false,
       mark: activityCount(sessionId),
+      owedFailures: new Map(),
       owners: new Map(),
     };
     conversations.set(sessionId, conversation);
@@ -1396,14 +1410,24 @@ export function createNativeReviewCoordinator(
    * time neither un-asks the question nor closes the armed window — the next
    * `Stop` reviews it under whatever settings exist then. A window with no baseline
    * is never shown to a reviewer, and it closes at its own `Stop`, so its prompt
-   * text stays unrecorded, as it was.
+   * text stays unrecorded, as it was. Answers whether automatic review is On.
    */
-  function abandonUnarmedPrompt(conversation: Conversation, request: NativeReviewRequest): void {
+  function abandonUnarmedPrompt(conversation: Conversation, request: NativeReviewRequest): boolean {
     // #736 R-fix: recorded first, whatever the settings turn out to say. Gated on
     // an existing baseline so this never opens a window that was never opened.
     if (conversation.state.reviewWindow?.baseline !== undefined && isUserGuidance(request)) {
       rememberUserRequest(conversation.state, request.prompt);
     }
+    // Off, or unreadable settings, never arm a window a later prompt could
+    // capture into, so there is nothing to protect.
+    if (!cancelledReviewEnabled()) return false;
+    beginAgentRun(conversation.state);
+    disableWindow(conversation, "aborted");
+    return true;
+  }
+
+  /** Whether automatic review is On, read in a cancelled request's own slot. */
+  function cancelledReviewEnabled(): boolean {
     let config: ReviewGateConfig | undefined;
     try {
       config = deps.readConfig();
@@ -1411,17 +1435,13 @@ export function createNativeReviewCoordinator(
       config = undefined;
     }
     // #736 U19: this is the OTHER read of the same lane-wide settings document,
-    // and it runs in this prompt's serialized slot even though the prompt itself
+    // and it runs in this request's serialized slot even though the request itself
     // was cancelled. Reading the settings successfully here ends the current
     // unreadable stretch just as it does anywhere else, so a settings document
     // that breaks again before the next live request is a NEW failure and warns.
     // A failed read consumes nothing: this path shows no notice.
     if (config !== undefined) configUnreadableWarned.clear();
-    // Off, or unreadable settings, never arm a window a later prompt could
-    // capture into, so there is nothing to protect.
-    if (config === undefined || !primaryReviewEnabled(config)) return;
-    beginAgentRun(conversation.state);
-    disableWindow(conversation, "aborted");
+    return config !== undefined && primaryReviewEnabled(config);
   }
 
   /**
@@ -1667,6 +1687,7 @@ export function createNativeReviewCoordinator(
     recordResponse: (window: ReviewWindow, exchange: ActiveReviewExchange) => void,
     onFallback: () => void,
     onSkippedRebase: (window: ReviewWindow) => void,
+    attempt: ReviewAttempt,
   ): Promise<NativeReviewVerdict> {
     const state = conversation.state;
     const window = state.reviewWindow;
@@ -1873,6 +1894,9 @@ export function createNativeReviewCoordinator(
     try {
       state.reviewInProgress = true;
       let output: ReviewRunOutput;
+      // #1216: the shared run throws when it no longer owns the window. That is
+      // the cancellation's own consequence, not a second, genuine failure.
+      let ownershipDenied = false;
       // #736 U14: whether THIS run acquired a real after-checkpoint, recorded
       // locally and applied in the `finally` below. The reset belongs to a
       // successful CAPTURE, not to a completed review: a run that compared the
@@ -1922,7 +1946,11 @@ export function createNativeReviewCoordinator(
         // unowned mutation needs so that no outcome short of a review commits it.
         preserveUnmatchedExchange: unownedMutation,
         ...(typeof captureScope !== "object" && conflictsWithBoundary === undefined && !unownedMutation ? {} : {
-          ownsReviewWindow: () => !signal.aborted && !scopeLost() && state.reviewWindow === window,
+          ownsReviewWindow: () => {
+            const owns = !signal.aborted && !scopeLost() && state.reviewWindow === window;
+            if (!owns) ownershipDenied = true;
+            return owns;
+          },
         }),
         ...(deps.admittedPiCommand === undefined ? {} : { admittedPiCommand: deps.admittedPiCommand }),
         ...(deps.observeBaselineVerification === undefined
@@ -1983,38 +2011,27 @@ export function createNativeReviewCoordinator(
       try {
         output = await runReview(reviewInput);
       } catch (error) {
-        if (signal.aborted) {
-          // The row hung up (or dispose ran): nothing can be delivered, so the
-          // baseline and window survive for the next Stop to re-review.
-          return { action: "allow" };
+        // A capture failure that still REACHES this lane is one the shared run
+        // did not settle: its own typed evidence failures become the fallback or
+        // the handled `snapshot_evidence_unavailable` stop below. Either way the
+        // window, its baseline, its exchange, and the activity watermark stay put,
+        // so the next `Stop` retries even with no new tool call (U6/A4).
+        const genuine = error instanceof ReviewEvidenceCaptureFailure
+          || (!isProvenCancellation(signal, error) && !ownershipDenied);
+        if (genuine) {
+          attempt.failure = automaticReviewFailureNotice({
+            kind: "failure", phase: "review", error, snapshotFailureFallback: evidencePolicy.snapshotFailureFallback,
+          });
         }
+        // The row hung up, its turn ended, or dispose ran. The reply is composed
+        // in `finish`, which keeps a genuine failure that raced it (#1216).
+        if (signal.aborted) return { action: "allow" };
         if (scopeLost()) return unowned();
-        if (error instanceof ReviewEvidenceCaptureFailure) {
-          // The shared settlement routes its own typed evidence failures into the
-          // fallback (fallback On) or the handled `snapshot_evidence_unavailable`
-          // stop above (fallback Off), so a capture failure that still REACHES this
-          // lane is one the shared run did not settle. It is disclosed the same way
-          // either way, because the run raised it rather than dispositioning it.
-          // Like the arm-time failure it mirrors, the turn continues unreviewed: the
-          // window, its baseline and its exchange stay open, and the activity
-          // watermark stays put (so the next `Stop` retries the comparison even with
-          // no new tool call, per U6/A4). A settlement's OUTCOME is always stated —
-          // never silenced by a prompt warning this conversation already spent — and
-          // its retry boundary is a later `Stop` of this still-open window, not a
-          // recapture by the next prompt.
-          return {
-            action: "allow",
-            userMessage: boundedUserMessage([
-              evidencePolicy.snapshotFailureFallback ? NATIVE_EVIDENCE_STOP_NOTICE : NATIVE_EVIDENCE_STOP_OFF_NOTICE,
-              describeReviewCheckpointFailure("snapshot evidence capture", error),
-            ]),
-          };
-        }
         return {
           action: "allow",
           userMessage: boundedUserMessage([
-            `review gate: automatic review failed (${closedReason(error)}); this turn was not reviewed`,
-            ...notices,
+            attempt.failure ?? automaticReviewFailureNotice({ kind: "failure", phase: "review", error }),
+            ...(error instanceof ReviewEvidenceCaptureFailure ? [] : notices),
           ]),
         };
       } finally {
@@ -2033,7 +2050,11 @@ export function createNativeReviewCoordinator(
         // An after-checkpoint this run handed off was never recorded as
         // reviewed; nothing else can reach it, so it is released, not kept.
         if (window.activeExchange?.baseline !== output.reviewedBaseline) await output.releaseReviewedBaseline?.();
-        return { action: "allow" };
+        if (signal.aborted || scopeLost()) return { action: "allow" };
+        // #1216: aborted, but not by this request. Nothing proves who ended it.
+        return { action: "allow", userMessage: boundedUserMessage([
+          automaticReviewFailureNotice({ kind: "interrupted", phase: "review" }), ...notices,
+        ]) };
       }
 
       const backgroundNotice = (): string | undefined => readiness?.notice(NATIVE_BACKGROUND_RESUME_GUIDANCE);
@@ -2186,6 +2207,7 @@ export function createNativeReviewCoordinator(
           conversation.owners.set(identity, owner);
         }
         recordReviewTransmissionPass({ state, output, source: "automatic", disposition });
+        attempt.recorded = true;
         if ((structured ? matched : !evidencePolicy.toolOnly) && window.activeExchange?.baseline) recordResponse(window, window.activeExchange);
         stageFallbackLatch();
         // #803: this is the lane's commit boundary, and the only place its
@@ -2373,7 +2395,7 @@ export function createNativeReviewCoordinator(
         };
       }
 
-      const failed = `review gate: reviewer failed (${formatTokenUsage(output.result?.usage)})`;
+      const failed = reviewerFailureNotice(output);
       if (output.result) {
         const transmission = await transmit("sent_review_error", "review_error");
         if (transmission === undefined) return hungUp();
@@ -2424,6 +2446,11 @@ export function createNativeReviewCoordinator(
     return pending.notice;
   }
 
+  /** #1216: keep one unreviewed outcome for this conversation's next reply. */
+  function oweFailure(conversation: Conversation, kind: AutomaticReviewFailure["kind"], notice: string): void {
+    conversation.owedFailures.set(kind, noticeText(`Earlier review attempt: ${notice}`).trim());
+  }
+
   /**
    * Attach a pending disclosure and this request's reconciliation notice to a
    * verdict that can actually deliver it. A request that is already cancelled
@@ -2465,6 +2492,9 @@ export function createNativeReviewCoordinator(
    * #736 R-fix (review pass 2): both owed lines are composed BEFORE the ordinary
    * message is shortened, and their bytes are reserved out of the transport's
    * bound first, so neither can be trimmed out of the very reply that spent it.
+   *
+   * #1216: this conversation's own owed failures travel the same way, after the
+   * reply's own message and even on a quiet allow, and clear only once shown.
    */
   function deliverable(
     signal: AbortSignal,
@@ -2487,13 +2517,14 @@ export function createNativeReviewCoordinator(
     const disclosure = pendingDisclosure;
     const cleanups = pendingCleanupLines();
     const overflow = pendingCleanupOverflow > 0 ? cleanupOverflowNotice(pendingCleanupOverflow) : undefined;
-    if (disclosure === undefined && cleanups.length === 0 && (verdict.userMessage === undefined || notice === undefined)) return verdict;
+    const owed = owner === undefined ? [] : [...owner.conversation.owedFailures];
+    if (disclosure === undefined && cleanups.length === 0 && owed.length === 0 && (verdict.userMessage === undefined || notice === undefined)) return verdict;
     pendingDisclosure = undefined;
     const message = boundedUserMessage([disclosure, verdict.userMessage]);
     // A verdict with no message of its own never carries the reconcile notice
-    // alone; a cleanup line makes the answer non-quiet, so both may travel.
-    const carried = message === undefined && cleanups.length === 0 ? undefined : notice;
-    const suffix = boundedUserMessage([...cleanups, carried]);
+    // alone; a cleanup or owed line makes the answer non-quiet, so both may travel.
+    const carried = message === undefined && cleanups.length === 0 && owed.length === 0 ? undefined : notice;
+    const suffix = boundedUserMessage([...owed.map(([, line]) => line), ...cleanups, carried]);
     const room = MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES
       - (suffix === undefined ? 0 : Buffer.byteLength(suffix, "utf8") + 1);
     const head = message === undefined || suffix === undefined ? undefined : boundedText(message, Math.max(0, room));
@@ -2509,6 +2540,7 @@ export function createNativeReviewCoordinator(
       pendingCleanupNotices = pendingCleanupNotices.filter((line) => !userMessage.includes(line));
       if (overflow !== undefined && userMessage.includes(overflow)) pendingCleanupOverflow = 0;
     }
+    for (const [kind, line] of owed) if (userMessage?.includes(line)) owner?.conversation.owedFailures.delete(kind);
     if (carried !== undefined
       && userMessage?.includes(carried) === true
       && owner?.conversation.pendingReconcileNotice?.notice === carried) {
@@ -2610,11 +2642,34 @@ export function createNativeReviewCoordinator(
     // derived controller instead. The reason object is carried through so a
     // cancellation stays PROVEN to runReview rather than merely observed.
     const controller = new AbortController();
-    const relayAbort = (): void => controller.abort(signal.reason);
-    if (signal.aborted) controller.abort(signal.reason);
+    const phase = request.event === "UserPromptSubmit" ? "prompt" : "review";
+    const attempt: ReviewAttempt = { started: false, recorded: false };
+    /**
+     * #1216: what ended this request first, and whether it still owned its
+     * conversation then. A successor that starts while the cancelled work winds
+     * down must not hide the loss, and a request that was already foreign must
+     * not report one. Supersession and disposal abort without setting this: they
+     * have their own disclosures.
+     */
+    let interruption: { readonly kind: "disconnected" | "interrupted" | "timeout"; readonly owned: boolean } | undefined;
+    const interrupt = (kind: NonNullable<typeof interruption>["kind"], reason: unknown): void => {
+      if (interruption === undefined) {
+        let owned = false;
+        try {
+          // Not `lostBoundary`, which would latch what is only a sample here.
+          owned = !skippedBoundary && observationCut.opening?.superseded !== true && conflictsWithBoundary?.() !== true;
+        } catch {
+          // An abort listener must never throw into the host; unproved is unowned.
+        }
+        interruption = { kind, owned };
+      }
+      controller.abort(reason);
+    };
+    const relayAbort = (): void => interrupt("disconnected", signal.reason);
+    if (signal.aborted) relayAbort();
     else signal.addEventListener("abort", relayAbort, { once: true });
     const turnSignal = typeof captureScope === "object" ? captureScope.signal : undefined;
-    const revokeScope = (): void => controller.abort(turnSignal?.reason);
+    const revokeScope = (): void => interrupt("interrupted", turnSignal?.reason);
     if (turnSignal?.aborted) revokeScope();
     else turnSignal?.addEventListener("abort", revokeScope, { once: true });
     const abandonObservationPrompt = (): void => {
@@ -2639,6 +2694,8 @@ export function createNativeReviewCoordinator(
     const deadlineMs = deps.deadlineMs ?? NATIVE_REVIEW_DEADLINE_MS;
     let deadlineTimer: NodeJS.Timeout | undefined;
     let answerDeadline: ((verdict: NativeReviewVerdict) => void) | undefined;
+    /** #1216: the deadline already told this request's own hook the outcome. */
+    let reported = false;
     /**
      * #736 U8: the reconcile notice this request's settlement computed, if it got
      * that far. A `Stop` that reconciled its window and then stalled past this
@@ -2672,17 +2729,22 @@ export function createNativeReviewCoordinator(
     if (deadlineMs > 0) {
       deadlineTimer = setTimeout(() => {
         deadlineTimer = undefined;
-        controller.abort(new Error("review gate: automatic review exceeded its time limit"));
+        interrupt("timeout", new Error("review gate: automatic review exceeded its time limit"));
         // The provider is still holding this connection open for exactly one
         // answer, and the deadline is this host's own promise that it gets one —
         // delivered now, whether or not the cancelled work ever finishes.
-        if (lostBoundary()) {
+        if (disposed || conversation.closed || lostBoundary()) {
           answerDeadline?.({ action: "allow" });
           return;
         }
+        // A turn that already ended keeps that cause, even if its cancelled work
+        // then ran out the clock. A dead hook is told nothing here; its own
+        // settlement still owes the conversation the disconnect.
+        const kind = interruption?.kind === "interrupted" && !attempt.recorded ? "interrupted" : "timeout";
+        reported = !signal.aborted;
         answerDeadline?.(deliverable(signal, {
           action: "allow",
-          userMessage: boundedUserMessage([request.event === "UserPromptSubmit" ? PROMPT_DEADLINE_NOTICE : DEADLINE_NOTICE]),
+          userMessage: boundedUserMessage([automaticReviewFailureNotice({ kind, phase, recorded: attempt.recorded })]),
         }, reconciled.notice, owner));
       }, deadlineMs);
       // Never a reason for the host process to stay alive, and never a handle
@@ -2705,7 +2767,26 @@ export function createNativeReviewCoordinator(
      * `finish`, after its own cancellation check.
      */
     let configUnreadable = false;
+    /** The snapshot-failure setting this request read, for a failure it reports. */
+    let fallback: boolean | undefined;
     let stopSummary: { window: ReviewWindow; index: number; exchangeCount: number } | undefined;
+    /** #1216: the reply of an aborted request, which may owe the outcome instead. */
+    const interruptedAnswer = (verdict: NativeReviewVerdict, stale: boolean): NativeReviewVerdict => {
+      const quiet: NativeReviewVerdict = { action: "allow" };
+      if (disposed || conversation.closed || reported || !attempt.started
+        || interruption === undefined || !interruption.owned) return quiet;
+      const live = !signal.aborted && !stale;
+      // The verdict stands even though its feedback cannot travel any more; only
+      // its own line may describe it, never a claim that nothing was recorded.
+      if (attempt.recorded && live) {
+        return deliverable(signal, { ...quiet, userMessage: verdict.userMessage }, reconciled.notice, owner);
+      }
+      const kind = attempt.failure !== undefined ? "failure" : attempt.recorded ? "disconnected" : interruption.kind;
+      const notice = attempt.failure ?? automaticReviewFailureNotice({ kind, phase });
+      if (live) return deliverable(signal, { ...quiet, userMessage: boundedUserMessage([notice]) }, reconciled.notice, owner);
+      oweFailure(conversation, kind, notice);
+      return quiet;
+    };
     const finish = (verdict: NativeReviewVerdict): NativeReviewVerdict => {
       const stale = lostBoundary();
       const scopeRevoked = typeof captureScope === "object" && !exactCaptureScope(captureScope);
@@ -2727,7 +2808,7 @@ export function createNativeReviewCoordinator(
       // committing step below re-checks the aborted signal first.
       if (stale) {
         if (request.event === "UserPromptSubmit") conversation.observations.abandonPrompt(observationCut);
-        return { action: "allow" };
+        return controller.signal.aborted ? interruptedAnswer(verdict, true) : { action: "allow" };
       }
       if (!disposed && !conversation.closed && pendingCaptureWindow !== undefined
         && pendingCaptureWindow.window === conversation.state.reviewWindow) {
@@ -2736,10 +2817,11 @@ export function createNativeReviewCoordinator(
       const recordPrompt = commitPrompt;
       commitPrompt = undefined;
       const continuation = !disposed && !conversation.closed && !scopeRevoked ? recordPrompt?.() : undefined;
-      if (controller.signal.aborted) return { action: "allow" };
+      if (controller.signal.aborted) return interruptedAnswer(verdict, false);
       if (scopeRevoked) {
         abandonObservationPrompt();
-        return deliverable(controller.signal, { action: "allow", userMessage: NATIVE_TOOL_SCOPE_UNAVAILABLE_NOTICE }, reconciled.notice, owner);
+        return deliverable(controller.signal, { action: "allow",
+          userMessage: boundedUserMessage([attempt.failure ?? NATIVE_TOOL_SCOPE_UNAVAILABLE_NOTICE]) }, reconciled.notice, owner);
       }
       if (request.event === "UserPromptSubmit") {
         if (continuation !== undefined) verdict = {
@@ -2806,10 +2888,11 @@ export function createNativeReviewCoordinator(
           // later settlement can still retry its review. Neither changes the reply
           // the deadline already sent.
           if (request.event === "UserPromptSubmit") {
-            abandonUnarmedPrompt(conversation, request);
+            attempt.started = abandonUnarmedPrompt(conversation, request);
           } else {
             const window = conversation.state.reviewWindow;
-            if (window && !window.baseline) await retireWindow(conversation);
+            if (window?.baseline) attempt.started = cancelledReviewEnabled();
+            else if (window) await retireWindow(conversation);
           }
           return { action: "allow" };
         }
@@ -2847,9 +2930,12 @@ export function createNativeReviewCoordinator(
           // release is deliberately not memoized for this path: the toggle
           // can come back On, and the next window this conversation opens
           // owns artifacts that still have to be releasable.
+          conversation.owedFailures.clear();
           if (conversation.state.reviewWindow) await retireWindow(conversation);
           return { action: "allow" };
         }
+        fallback = effectiveReviewEvidenceSettings(config).snapshotFailureFallback;
+        attempt.started = request.event === "UserPromptSubmit" || conversation.state.reviewWindow?.baseline !== undefined;
         // Changes made outside this owner have no save signal. Apply them at
         // the first hook that observes the new preference, even on a Stop.
         const armed = conversation.state.reviewWindow;
@@ -2926,15 +3012,17 @@ export function createNativeReviewCoordinator(
         }
         return await settleConversation(conversation, request, config, controller.signal, reconciled, observationCut, captureScope,
           conflictsWithBoundary === undefined ? undefined : lostBoundary, (window, exchange) => { response = { window, exchange }; },
-          () => { latchAtDelivery = true; }, window => { skippedRebase = window; });
+          () => { latchAtDelivery = true; }, window => { skippedRebase = window; }, attempt);
       })
       .then(finish)
-      .catch((error: unknown) => finish({
+      .catch((error: unknown) => {
         // Never throw at the broker: an unreviewed turn is always the
         // provider's to continue.
-        action: "allow",
-        userMessage: boundedUserMessage([`review gate: automatic review failed (${closedReason(error)}); this turn was not reviewed`]),
-      }));
+        const notice = automaticReviewFailureNotice({ kind: "failure", phase, error, recorded: attempt.recorded, snapshotFailureFallback: fallback,
+          ...(phase === "prompt" ? { retryAt: "a later turn" as const } : {}) });
+        if (!isProvenCancellation(controller.signal, error)) attempt.failure = notice;
+        return finish({ action: "allow", userMessage: boundedUserMessage([notice]) });
+      });
 
     // The chain carries the settled verdict so a second request for this
     // conversation cannot observe half-applied window state, and so a
@@ -2987,7 +3075,9 @@ export function createNativeReviewCoordinator(
       } catch (error) {
         return Promise.resolve({
           action: "allow",
-          userMessage: boundedUserMessage([`review gate: automatic review failed (${closedReason(error)}); this turn was not reviewed`]),
+          userMessage: boundedUserMessage([automaticReviewFailureNotice({
+            kind: "failure", phase: request.event === "UserPromptSubmit" ? "prompt" : "review", error,
+          })]),
         });
       }
     },

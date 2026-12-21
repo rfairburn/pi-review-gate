@@ -1417,7 +1417,8 @@ review: { activeReviewers: [
     // persistSessionState() await inside the agent_settled review path rejects.
     await rm(sessionDir, { recursive: true, force: true });
     const reviewPromise = trigger(hooks, "agent_settled", { cwd: dir, ui: pi.ui });
-    await assert.rejects(reviewPromise);
+    await reviewPromise;
+    assert.match(notices.join("\n"), /automatic review failed.*not reviewed/);
 
     // The terminal-input listener and coordinator handle were cleaned up, the
     // reviewer never started, and neither session shutdown nor /review-cancel

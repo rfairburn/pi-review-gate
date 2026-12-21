@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import * as deliveries from "../src/activation/pending-delivery";
 import { activate } from "../src/index";
 import { normalizeConfig } from "../src/config";
 import { freezeReviewWindowConfig } from "../src/state";
@@ -17,6 +18,20 @@ import {
   trigger,
   testActivation,
 } from "./entrypoint-harness";
+// The delivery layer must still reject; the automatic hook now reports that
+// failure locally instead of leaking it to the extension runner.
+async function deliveryFailure(t: TestContext, settle: () => Promise<unknown>): Promise<unknown> {
+  const original = deliveries.deliverAutomaticTransmission;
+  let cause: unknown;
+  const spy = t.mock.method(deliveries, "deliverAutomaticTransmission", async (...args: Parameters<typeof original>) => {
+    try { return await original(...args); }
+    catch (error) { cause = error; throw error; }
+  });
+  try { await settle(); } finally { spy.mock.restore(); }
+  assert.ok(cause instanceof Error, "the delivery itself failed closed");
+  return cause;
+}
+
 async function createUncertainTransmissionHarness(input: {
   dir: string;
   sessionFile: string;
@@ -186,7 +201,7 @@ test("uncertain transmission notices bound long transport diagnostics with visib
   }
 });
 
-test("a failing uncertain-state persist rejects agent_settled without emitting the uncertainty notice", async () => {
+test("a failing uncertain-state persist reports a settlement failure without claiming durable uncertainty", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-uncertain-persist-"));
   const sessionFile = join(dir, "uncertain-persist-conversation.jsonl");
   await writeFile(sessionFile, "", "utf8");
@@ -204,7 +219,7 @@ test("a failing uncertain-state persist rejects agent_settled without emitting t
     // fails: the follow-up channel first makes the state directory read-only
     // (POSIX) or the existing sidecar read-only (Windows) so the
     // uncertain-state save cannot become durable. The exception must keep
-    // propagating (agent_settled rejects) and no uncertainty notice may be
+    // propagating to the automatic settlement boundary and no uncertainty notice may be
     // emitted, because no durable uncertain transition was established.
     const { mkRuntime } = await createUncertainTransmissionHarness({
       dir,
@@ -228,33 +243,16 @@ test("a failing uncertain-state persist rejects agent_settled without emitting t
     await trigger(runtime.hooks, "tool_call", { cwd: dir, toolName: "write", input: { path: join(dir, "index.ts") } }, runtime.ctx);
     await writeFile(join(dir, "index.ts"), "after\n", "utf8");
     await trigger(runtime.hooks, "agent_end", { cwd: dir }, runtime.ctx);
-    const agentSettled = trigger(runtime.hooks, "agent_settled", { cwd: dir }, runtime.ctx);
+    const failure = await deliveryFailure(t, () => trigger(runtime.hooks, "agent_settled", { cwd: dir }, runtime.ctx)) as NodeJS.ErrnoException & { dest?: string };
     if (windows) {
-      await assert.rejects(
-        agentSettled,
-        (error: unknown) => {
-          // The failed atomic replacement surfaces as the real rename
-          // errno: EPERM at the rename commit point, dest exactly the
-          // sidecar, and source this save's owned temp file.
-          const failure = error as NodeJS.ErrnoException & { dest?: string };
-          assert.equal(failure.code, "EPERM", "the read-only sidecar refused the rename");
-          assert.equal(failure.syscall, "rename", "the failure is the rename commit point");
-          assert.equal(failure.dest, statePath, "the refused rename destination is exactly the sidecar");
-          assert.ok(
-            (failure.path ?? "").startsWith(`${statePath}.tmp.`),
-            "the refused rename source is this save's owned temp file",
-          );
-          return true;
-        },
-        "agent_settled must reject when the uncertain transition never became durable",
-      );
+      assert.equal(failure.code, "EPERM");
+      assert.equal(failure.syscall, "rename");
+      assert.equal(failure.dest, statePath);
+      assert.ok((failure.path ?? "").startsWith(`${statePath}.tmp.`));
     } else {
-      await assert.rejects(
-        agentSettled,
-        /EACCES|permission denied/,
-        "agent_settled must reject when the uncertain transition never became durable",
-      );
+      assert.match(failure.message, /EACCES|permission denied/);
     }
+    assert.match(runtime.notices.join("\n"), /recorded in memory, but automatic settlement failed/);
 
     assert.equal(
       runtime.notices.filter((notice) => notice.includes("is uncertain")).length,
@@ -279,7 +277,7 @@ test("a failing uncertain-state persist rejects agent_settled without emitting t
   }
 });
 
-test("shutdown before uncertain-state persistence does not masquerade as a durable uncertainty", async () => {
+test("shutdown before uncertain-state persistence does not masquerade as a durable uncertainty", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-uncertain-shutdown-"));
   const sessionFile = join(dir, "uncertain-shutdown-conversation.jsonl");
   await writeFile(sessionFile, "", "utf8");
@@ -290,7 +288,7 @@ test("shutdown before uncertain-state persistence does not masquerade as a durab
     // shutdown hook force-persists the record as `dispatching`, and every
     // persistence after that is a silent no-op. The transport then throws and
     // the uncertain transition never becomes durable, so the exception must
-    // propagate (agent_settled rejects) with no uncertainty notice.
+    // reach the automatic settlement boundary with no uncertainty notice.
     const { mkRuntime } = await createUncertainTransmissionHarness({
       dir,
       sessionFile,
@@ -314,11 +312,8 @@ test("shutdown before uncertain-state persistence does not masquerade as a durab
     await writeFile(join(dir, "index.ts"), "after\n", "utf8");
     await trigger(runtime.hooks, "agent_end", { cwd: dir }, runtime.ctx);
 
-    await assert.rejects(
-      trigger(runtime.hooks, "agent_settled", { cwd: dir }, runtime.ctx),
-      /transport unavailable during shutdown/,
-      "agent_settled must reject when the uncertain transition was never durably saved",
-    );
+    const cause = await deliveryFailure(t, () => trigger(runtime.hooks, "agent_settled", { cwd: dir }, runtime.ctx));
+    assert.match(String(cause), /transport unavailable during shutdown/);
     assert.equal(
       runtime.notices.filter((notice) => notice.includes("is uncertain")).length,
       0,
@@ -339,7 +334,7 @@ test("shutdown before uncertain-state persistence does not masquerade as a durab
   }
 });
 
-test("a pre-existing uncertain delivery record cannot duplicate the in-session notice", async () => {
+test("a pre-existing uncertain delivery record cannot duplicate the in-session notice", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-uncertain-dedupe-"));
   const sessionFile = join(dir, "dedupe-conversation.jsonl");
   await writeFile(sessionFile, "", "utf8");
@@ -397,11 +392,8 @@ test("a pre-existing uncertain delivery record cannot duplicate the in-session n
     await trigger(second.hooks, "tool_call", { cwd: dir, toolName: "write", input: { path: join(dir, "index.ts") } }, second.ctx);
     await writeFile(join(dir, "index.ts"), "after again\n", "utf8");
     await trigger(second.hooks, "agent_end", { cwd: dir }, second.ctx);
-    await assert.rejects(
-      trigger(second.hooks, "agent_settled", { cwd: dir }, second.ctx),
-      /uncertain prior dispatch/,
-      "a pre-existing uncertain record is not masked as fresh transport uncertainty",
-    );
+    const cause = await deliveryFailure(t, () => trigger(second.hooks, "agent_settled", { cwd: dir }, second.ctx));
+    assert.match(String(cause), /uncertain prior dispatch/);
 
     assert.equal(second.followUps.length, 0, "no duplicate transmission was sent");
     const uncertainNotices = second.notices.filter((notice) => notice.includes("is uncertain"));

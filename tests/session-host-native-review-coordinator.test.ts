@@ -60,7 +60,7 @@ import {
   type NativeReviewVerdict,
   sanitizeNativeReviewProviderInput,
 } from "../src/session-host/native-review-hook-protocol";
-import { TOOL_ONLY_HISTORY_NOTICE } from "../src/review-evidence";
+import { ReviewEvidenceCaptureFailure, TOOL_ONLY_HISTORY_NOTICE } from "../src/review-evidence";
 import { formatSessionPeerMessage, isSessionPeerEnvelope, sessionPeerHostId, type SessionPeerEnvelope } from "../src/session-host/session-peer";
 import { NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS } from "../src/session-host/native-review-hook-launch-prep";
 import { NATIVE_REVIEW_HOOK_RELAY_DEADLINE_MS } from "../src/session-host/native-review-hook-relay";
@@ -603,6 +603,15 @@ function observation(sessionId: string, turnId: string, toolId: string, label: s
     call: { phase: "tool_call", toolName: "Write", summary: `${label} call`, candidatePaths: ["index.ts"], riskSignals: [] },
     result: { phase: "tool_result", toolName: "Write", summary: `${label} result`, candidatePaths: [], riskSignals: [] },
   };
+}
+
+/** An allow whose only message is this conversation's owed hook disconnect. */
+function assertOwedDisconnect(verdict: NativeReviewVerdict, phase: "prompt" | "review"): void {
+  assert.equal(verdict.action, "allow");
+  assert.match(verdict.userMessage ?? "", phase === "prompt"
+    ? /^Earlier review attempt: .*hook disconnected during turn preparation/
+    : /^Earlier review attempt: .*hook disconnected during automatic review/);
+  assert.equal((verdict.userMessage ?? "").split("\n").length, 1, "and nothing else");
 }
 
 /** One recognized write as a hosted row reports it: its scoped call/result pair and its separate activity note. */
@@ -1610,7 +1619,10 @@ test("#772 phase 2: a cancelled exact prompt does not publish an initial capture
       fence.abort();
       throw new Error("capture rejection after scope loss");
     });
-    assert.deepEqual(await send(ups(id), "root", { signal: fence.signal, isLive: () => !fence.signal.aborted }), { action: "allow" });
+    const cancelled = await send(ups(id), "root", { signal: fence.signal, isLive: () => !fence.signal.aborted });
+    assert.equal(cancelled.action, "allow");
+    assert.match(cancelled.userMessage ?? "", /preparation was interrupted/, "the hook is still connected, so it hears why");
+    assert.doesNotMatch(cancelled.userMessage ?? "", /capture|WARNING/, "but never an initial capture failure");
     capture.mock.restore();
     assert.deepEqual(await send(stop(id), "root", "unproved"), { action: "allow" });
     assert.deepEqual(await send(ups(id), "next", "provisional"), { action: "allow" });
@@ -3005,7 +3017,7 @@ test("#772: a cancelled Stop before its slot preserves sealed evidence across a 
     cancel.abort(); // The matching cut ran synchronously, but its chained handler did not.
     const arming = send(ups(session, "follow-up in the same window"), "fresh");
     assert.deepEqual(await stopping, { action: "allow" });
-    assert.deepEqual(await arming, { action: "allow" });
+    assertOwedDisconnect(await arming, "review");
     assert.equal(await harness.calls(), 0);
 
     harness.coordinator.noteToolObservation(observation(session, "original", "late", "late original"));
@@ -3041,7 +3053,7 @@ test("#961: after a cancelled Stop, a fresh prompt's payload evicts identities f
     cancel.abort(); // The matching cut sealed the full ledger, but its chained handler did not run.
     const arming = send(ups(session, "follow-up in the same window"), "fresh");
     assert.deepEqual(await stopping, { action: "allow" });
-    assert.deepEqual(await arming, { action: "allow" });
+    assertOwedDisconnect(await arming, "review");
 
     harness.coordinator.noteToolObservation(observation(session, "fresh", "tool", "fresh prompt"));
     const { evidence } = await observationBundle(await send(stop(session), "fresh"));
@@ -4045,7 +4057,7 @@ test("requests cancelled while queued still take their slots and leave the next 
     // The lost turn's work is what no later baseline may cover.
     await writeFile(join(harness.workspace, "index.ts"), "written by the lost turn\n", "utf8");
     harness.coordinator.noteToolActivity("session-lost-slot", { toolName: "Write" });
-    assert.deepEqual(await between, { action: "allow" });
+    assertOwedDisconnect(await between, "prompt");
     assert.deepEqual(await harness.records(), [], "no baseline is captured over the unreviewed turn");
 
     // The cancelled Stop takes its slot too. A window with no baseline holds
@@ -6944,7 +6956,7 @@ test("a capture whose publish was cancelled is released, not made the next basel
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     harness.coordinator.noteToolActivity("session-publish-cancel", { toolName: "Write" });
     const stopped = await guard.watch(harness.coordinator.onReviewRequest(stop("session-publish-cancel"), newAbortSignal().signal));
-    assert.deepEqual(stopped, { action: "allow" });
+    assertOwedDisconnect(stopped, "prompt");
     assert.equal(await harness.calls(), 0, "the cancelled capture never became a baseline");
   } finally {
     releaseGate();
@@ -7398,6 +7410,301 @@ test("an undeliverable request never consumes the one-time closure disclosure", 
 });
 
 // ---------------------------------------------------------------------------
+// #1216: a hosted review that ends without a verdict says so truthfully, once,
+// and only to its own conversation.
+// ---------------------------------------------------------------------------
+
+for (const backend of ["claude", "codex"] as const) {
+  const live: NativeReviewCaptureScope = backend === "claude" ? true : { signal: new AbortController().signal, isLive: () => true };
+  const sender = (harness: Harness, id: string) => (event: "prompt" | "stop", turn: string,
+    signal = newAbortSignal().signal, scope: NativeReviewCaptureScope = live, conflicts?: () => boolean) =>
+    harness.coordinator.onReviewRequest(observationCut(backend, event === "prompt" ? ups(id) : stop(id), turn), signal, scope, conflicts);
+  /** Arm one turn and leave it one reviewable write. */
+  const armed = async (harness: Harness, id: string): Promise<ReturnType<typeof sender>> => {
+    const send = sender(harness, id);
+    assert.deepEqual(await send("prompt", "turn-1"), { action: "allow" });
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    reportWrite(harness, id);
+    return send;
+  };
+
+  test(`#1216 ${backend}: a hook disconnect is owed to the same conversation, shown once, and keeps the review pending`, async () => {
+    const harness = await createHarness({ backend, liveReviewerDelay: true, reviewerDelayMs: 10_000 });
+    const id = `disconnect-${backend}`;
+    try {
+      const send = await armed(harness, id);
+      const hook = newAbortSignal();
+      const running = send("stop", "turn-1", hook.signal);
+      await waitFor(async () => await harness.calls() === 1, 20_000);
+      hook.abort();
+      assert.deepEqual(await running, { action: "allow" }, "the dead hook is not a channel");
+      const dead = newAbortSignal();
+      dead.abort();
+      assert.deepEqual(await send("stop", "turn-1", dead.signal), { action: "allow" }, "and neither is a second dead one");
+
+      const told = await send("prompt", "turn-2");
+      assertOwedDisconnect(told, "review");
+      assert.doesNotMatch(told.userMessage ?? "", /cancel|time limit|passed/i, "a hang-up proves no user cancellation, timeout, or pass");
+      assert.deepEqual(await send("prompt", "turn-3"), { action: "allow" }, "said once");
+
+      await harness.setDelay!(0);
+      const retry = await send("stop", "turn-3");
+      assert.equal(retry.action, "block", "the unreviewed write was still pending");
+      assert.match(retry.userMessage ?? "", /^review gate: passed \(/);
+      assert.doesNotMatch(retry.userMessage ?? "", /disconnected/);
+      assert.equal(await harness.calls(), 2);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  test(`#1216 ${backend}: a reported timeout is not reported again as a disconnect`, async () => {
+    const deadlineMs = 1_500;
+    const harness = await createHarness({ backend, liveReviewerDelay: true, reviewerDelayMs: 10_000, deadlineMs });
+    const id = `timeout-${backend}`;
+    const guard = hangGuard("timeout then hang-up", 30_000);
+    let deadline: ControlledDeadline | undefined;
+    try {
+      const send = await armed(harness, id);
+      const hook = newAbortSignal();
+      const request = takeOverRequestDeadline(deadlineMs, () => send("stop", "turn-1", hook.signal));
+      deadline = request.deadline;
+      await guard.watch(waitFor(async () => await harness.calls() === 1, 20_000));
+      deadline.fire();
+      const timedOut = await guard.watch(request.result);
+      hook.abort();
+      assert.match(timedOut.userMessage ?? "", /hit its time limit and was cancelled; this turn was not reviewed/);
+      assert.doesNotMatch(timedOut.userMessage ?? "", /disconnected|interrupted/);
+      assert.deepEqual(await guard.watch(send("prompt", "turn-2")), { action: "allow" }, "the outcome was already told");
+    } finally {
+      deadline?.release();
+      guard.done();
+      await harness.dispose();
+    }
+  });
+
+  test(`#1216 ${backend}: another conversation never hears about this one's lost hook`, async () => {
+    const harness = await createHarness({ backend });
+    try {
+      const send = await armed(harness, `foreign-${backend}`);
+      const dead = newAbortSignal();
+      dead.abort();
+      await send("stop", "turn-1", dead.signal);
+      const other = await sender(harness, `other-${backend}`)("prompt", "turn-9");
+      assert.match(other.userMessage ?? "", /previous conversation's automatic review window closed/, "supersession keeps its own notice");
+      assert.doesNotMatch(other.userMessage ?? "", /disconnected|Earlier review attempt/);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  test(`#1216 ${backend}: turning automatic review Off drops an owed notice`, async () => {
+    const harness = await createHarness({ backend });
+    const on = harness.config;
+    try {
+      const send = await armed(harness, `off-${backend}`);
+      const dead = newAbortSignal();
+      dead.abort();
+      await send("stop", "turn-1", dead.signal);
+      harness.config = { ...on, review: { ...on.review!, primaryClaudeCodeEnabled: false, primaryCodexEnabled: false } };
+      assert.deepEqual(await send("prompt", "turn-2"), { action: "allow" });
+      harness.config = on;
+      assert.deepEqual(await send("prompt", "turn-3"), { action: "allow" });
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  const secret = "ghp_" + "a1B2".repeat(9);
+  const races: readonly [string, (input: ReviewRunInput) => unknown, RegExp, boolean?][] = [
+    ["an unexpected failure", () => new Error(`bundle store exploded token=${secret}`), /automatic review failed \(bundle store exploded/],
+    ["a typed evidence failure", () => new ReviewEvidenceCaptureFailure("evidence read exploded"),
+      /could not be captured; this turn was not reviewed[^]*snapshot evidence capture failed \(rejected\): evidence read exploded/],
+    ["a typed evidence failure with fallback Off", () => new ReviewEvidenceCaptureFailure("evidence read exploded"),
+      /fallback is Off\. This turn was not reviewed[^]*evidence read exploded/, false],
+    ["the cancellation itself", (input) => input.signal!.reason, /hook disconnected during automatic review/],
+  ];
+  for (const [label, failure, expected, snapshotFailureFallback] of races) {
+    test(`#1216 ${backend}: ${label} racing a hang-up is reported without a pass or model-visible detail`, async (t) => {
+      const harness = await createHarness({ backend });
+      try {
+        if (snapshotFailureFallback !== undefined) {
+          harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback } } };
+        }
+        const send = await armed(harness, `race-${backend}`);
+        const hook = newAbortSignal();
+        const run = t.mock.method(reviewCore, "runReview", async (input: ReviewRunInput): Promise<ReviewRunOutput> => {
+          hook.abort();
+          throw failure(input);
+        });
+        assert.deepEqual(await send("stop", "turn-1", hook.signal), { action: "allow" });
+        run.mock.restore();
+
+        const retry = await send("stop", "turn-1");
+        assert.equal(retry.action, "block", "the failed attempt recorded nothing and spent nothing");
+        const [headline, ...owed] = (retry.userMessage ?? "").split("\n");
+        assert.match(headline ?? "", /^review gate: passed \(/, "the retry's own verdict stays first");
+        assert.match(owed.join("\n"), /^Earlier review attempt: /);
+        assert.match(owed.join("\n"), expected);
+        assert.equal((retry.userMessage ?? "").includes(secret), false, "credentials are redacted");
+        const request = await readText(join(bundleDirOf(retry.reason!), "reviews", "0001", "request.md"));
+        for (const text of [retry.reason!, request]) assert.doesNotMatch(text, /exploded|Earlier review attempt/, "user channel only");
+        assert.doesNotMatch((await send("prompt", "turn-2")).userMessage ?? "", /Earlier review attempt/, "said once");
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
+
+  test(`#1216 ${backend}: a typed evidence failure on a live hook is reported there and retried`, async (t) => {
+    const harness = await createHarness({ backend });
+    try {
+      const send = await armed(harness, `live-failure-${backend}`);
+      const run = t.mock.method(reviewCore, "runReview", async () => { throw new ReviewEvidenceCaptureFailure("evidence read exploded"); });
+      const failed = await send("stop", "turn-1");
+      run.mock.restore();
+      assert.equal(failed.action, "allow");
+      assert.match(failed.userMessage ?? "", /^WARNING: the workspace snapshot could not be captured; this turn was not reviewed[^]*evidence read exploded/);
+      const retry = await send("stop", "turn-1");
+      assert.equal(retry.action, "block");
+      assert.doesNotMatch(retry.userMessage ?? "", /exploded/, "already told");
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  test(`#1216 ${backend}: an aborted run nobody here cancelled is an interruption, not a user cancellation`, async () => {
+    let abortRun = true;
+    const harness = await createHarness({ backend, reviewOutputForTests: (output) => abortRun
+      ? { ...output, result: { ...output.result!, verdict: "error", error: "aborted" } } : output });
+    try {
+      const send = await armed(harness, `unexplained-${backend}`);
+      const interrupted = await send("stop", "turn-1");
+      assert.equal(interrupted.action, "allow");
+      assert.match(interrupted.userMessage ?? "", /automatic review was interrupted; no verdict was recorded/);
+      assert.doesNotMatch(interrupted.userMessage ?? "", /cancelled|disconnected|passed/);
+      abortRun = false;
+      assert.equal((await send("stop", "turn-1")).action, "block", "still pending");
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  test(`#1216 ${backend}: a deadline after recording distinguishes the verdict from delivery`, async (t) => {
+    const deadlineMs = 20_000;
+    const harness = await createHarness({ backend, deadlineMs });
+    let deadline: ControlledDeadline | undefined;
+    try {
+      await harness.setMode("needs_changes");
+      const send = await armed(harness, `late-timeout-${backend}`);
+      const real = reviewTransmissionPass.recordReviewTransmissionPass;
+      t.mock.method(reviewTransmissionPass, "recordReviewTransmissionPass", (...args: Parameters<typeof real>) => {
+        const recorded = real(...args);
+        queueMicrotask(() => deadline!.fire());
+        return recorded;
+      });
+      const request = takeOverRequestDeadline(deadlineMs, () => send("stop", "turn-1"));
+      deadline = request.deadline;
+      const reply = await request.result;
+      assert.equal(reply.action, "allow");
+      assert.match(reply.userMessage ?? "", /time limit.*verdict was recorded.*not delivered/);
+      assert.doesNotMatch(reply.userMessage ?? "", /not reviewed|stay pending/);
+    } finally {
+      deadline?.release();
+      await harness.dispose();
+    }
+  });
+
+  test(`#1216 ${backend}: a hang-up after the verdict was recorded never claims none was`, async (t) => {
+    const harness = await createHarness({ backend });
+    try {
+      await harness.setMode("needs_changes");
+      const send = await armed(harness, `recorded-${backend}`);
+      const hook = newAbortSignal();
+      const real = reviewTransmissionPass.recordReviewTransmissionPass;
+      const record = t.mock.method(reviewTransmissionPass, "recordReviewTransmissionPass", (...args: Parameters<typeof real>) => {
+        const recorded = real(...args);
+        hook.abort();
+        return recorded;
+      });
+      assert.deepEqual(await send("stop", "turn-1", hook.signal), { action: "allow" });
+      record.mock.restore();
+      const told = await send("prompt", "turn-2");
+      assertOwedDisconnect(told, "review");
+      assert.doesNotMatch(told.userMessage ?? "", /no verdict was recorded|not reviewed/);
+    } finally {
+      await harness.dispose();
+    }
+  });
+}
+
+test("#1216 codex: a turn that ends while its hook is connected is told it was interrupted", async () => {
+  const harness = await createHarness({ backend: "codex", liveReviewerDelay: true, reviewerDelayMs: 10_000 });
+  const id = "revoked-live";
+  const send = (event: NativeReviewRequest, turn: string, fence: AbortSignal, conflicts?: () => boolean) => harness.coordinator.onReviewRequest(
+    observationCut("codex", event, turn), newAbortSignal().signal, { signal: fence, isLive: () => !fence.aborted }, conflicts);
+  try {
+    const first = newAbortSignal();
+    await send(ups(id), "turn-1", first.signal);
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    reportWrite(harness, id);
+    const running = send(stop(id), "turn-1", first.signal);
+    await waitFor(async () => await harness.calls() === 1, 20_000);
+    first.abort();
+    const interrupted = await running;
+    assert.equal(interrupted.action, "allow");
+    assert.match(interrupted.userMessage ?? "", /^review gate: automatic review was interrupted; no verdict was recorded$/);
+
+    // The same loss, but a successor turn takes over before the work winds down:
+    // the stale hook stays quiet and the conversation's next reply says it.
+    const second = newAbortSignal();
+    let successor = false;
+    assert.deepEqual(await send(ups(id), "turn-2", second.signal), { action: "allow" }, "already told on its own hook");
+    const stale = send(stop(id), "turn-2", second.signal, () => successor);
+    await waitFor(async () => await harness.calls() === 2, 20_000);
+    second.abort();
+    successor = true;
+    assert.deepEqual(await stale, { action: "allow" });
+    const third = newAbortSignal();
+    const told = await send(ups(id), "turn-3", third.signal);
+    assert.match(told.userMessage ?? "", /^Earlier review attempt: review gate: automatic review was interrupted/);
+
+    await harness.setDelay!(0);
+    const reviewed = await send(stop(id), "turn-3", third.signal);
+    assert.equal(reviewed.action, "block", "no interruption spent the pending write");
+    assert.match(reviewed.userMessage ?? "", /passed/);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("#1216 codex: a verdict recorded before its turn ended keeps its own outcome", async (t) => {
+  const harness = await createHarness({ backend: "codex" });
+  const id = "revoked-recorded";
+  const fence = newAbortSignal();
+  const send = (event: NativeReviewRequest) => harness.coordinator.onReviewRequest(observationCut("codex", event, "turn-1"),
+    newAbortSignal().signal, { signal: fence.signal, isLive: () => !fence.signal.aborted });
+  try {
+    await harness.setMode("needs_changes");
+    await send(ups(id));
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    reportWrite(harness, id);
+    const real = reviewTransmissionPass.recordReviewTransmissionPass;
+    t.mock.method(reviewTransmissionPass, "recordReviewTransmissionPass", (...args: Parameters<typeof real>) => {
+      const recorded = real(...args);
+      fence.abort();
+      return recorded;
+    });
+    const verdict = await send(stop(id));
+    assert.equal(verdict.action, "allow", "an ended turn cannot be asked for a correction");
+    assert.match(verdict.userMessage ?? "", /^review gate: changes requested \(/);
+    assert.doesNotMatch(verdict.userMessage ?? "", /interrupted|no verdict/);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Reopened windows, cancellation commits, and an injected census that stalls
 // ---------------------------------------------------------------------------
 
@@ -7685,7 +7992,7 @@ test("nothing a cancellation can reach is committed before the verdict is delive
   // silently spends a correction the model never received.
   const source = await readText(join(process.cwd(), "src", "session-host", "native-review-coordinator.ts"));
   const start = source.indexOf("const transmit = async (");
-  const end = source.indexOf("const failed = `review gate: reviewer failed");
+  const end = source.indexOf("const failed = reviewerFailureNotice(output);");
   assert.ok(start > 0 && end > start, "the settlement's transmission helper is present");
   const body = source.slice(start, end);
 

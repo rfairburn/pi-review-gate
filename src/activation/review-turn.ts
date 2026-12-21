@@ -39,6 +39,7 @@ import { combineTokenUsage, extractPiUsageFromMessages, formatTokenUsage, type T
 import { findTriggeringCustomMessage, type ScheduledOrchestratorTurnTracker } from "../scheduling/orchestrator-turn";
 import { sendNoticeUnlessItThrows, sendNoticeWhileSessionActive } from "./diagnostics";
 import { deliverAutomaticTransmission, releaseQueuedUserInputs } from "./pending-delivery";
+import { automaticReviewFailureNotice, reviewerFailureNotice } from "../review-failure";
 import { createReviewAbortController, type ReviewAbortHandle } from "./review-abort";
 import { beginOwnedReviewActivity, endOwnedReviewActivity, registerReviewActivitySource } from "./review-activity";
 
@@ -666,6 +667,9 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
   const onAgentSettled = async (args: unknown[], isCurrentSession = deps.isSessionActive): Promise<void> => {
     // #1079: captured before any await, so a run armed after this point is newer.
     const settlementRunGeneration = agentRunGeneration;
+    const noticeTarget = extractContext(args) ?? deps.pi;
+    let recorded = false;
+    let reviewControl: ReviewAbortHandle | undefined;
     // Ownership belongs to this actual run, not replaceable session metadata.
     let ownedReviewToken: string | undefined;
     /**
@@ -716,7 +720,6 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       pendingSettlementPausedForQuestion = false;
       agentRunActive = false;
       deps.observeCwd(args);
-      const noticeTarget = extractContext(args) ?? deps.pi;
       if (deps.checkpointRestartBlocked()) {
         await sendNoticeUnlessItThrows(noticeTarget,
           `review gate: review blocked (${deps.checkpointRestartBlocked()}); repair and restart before review`);
@@ -930,7 +933,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         describe: () => "the automatic review",
         getResult: () => output?.result,
       });
-      activeReviewAbort = reviewAbort;
+      reviewControl = activeReviewAbort = reviewAbort;
       try {
         // Finish any already-mutated transition whose persistence/warning failed.
         // New policy mutations are deferred while this review owns the window.
@@ -1196,9 +1199,13 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       if (cancelled) {
         // Nothing records the handed-off after descriptor on this exit.
         await output.releaseReviewedBaseline?.();
-        if (reviewAbort.getReason() === "escape" || reviewAbort.getReason() === "manual") {
-          await reviewAbort.notifyCancellation();
+        if (reviewAbort.getReason() !== "escape" && reviewAbort.getReason() !== "manual") {
+          // A reviewer returning aborted is not proof that the user cancelled.
+          if (isCurrentSession()) await sendNoticeUnlessItThrows(noticeTarget, automaticReviewFailureNotice({ kind: "interrupted" }));
+          await releaseInputIfOwned();
+          return;
         }
+        await reviewAbort.notifyCancellation();
         if (!ownsReviewActivity()) return;
         deps.state.reviewInProgress = false;
         // Count the queued user inputs that are deliberately dropped with this
@@ -1320,6 +1327,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
             return undefined;
           }
           recordReviewTransmissionPass(details);
+          recorded = true;
           responseExchange = window.activeExchange;
           onRecorded?.();
           // The new after descriptor is reachable from state; save before
@@ -1455,7 +1463,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         return;
       }
 
-      const failed = `review gate: reviewer failed (${formatTokenUsage(output.result?.usage)})`;
+      const failed = reviewerFailureNotice(output);
       if (output.result) {
         const transmission = await transmit({
           state: deps.state,
@@ -1469,10 +1477,25 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       }
       await sendNoticeWhileSessionActive(noticeTarget, failed, () => deps.isSessionActive());
       await releaseInputIfOwned();
+    } catch (error) {
+      // Last boundary for the automatic hook only. A genuine error racing
+      // cancellation is still a failure; never turn it into a cancellation,
+      // retry delivery, or certify work here.
+      if (!isCurrentSession()) return;
+      const notice = automaticReviewFailureNotice({
+        kind: "failure", recorded, retryAt: "a later turn",
+        snapshotFailureFallback: primaryEvidencePolicy(deps.config).snapshotFailureFallback,
+        error: reviewControl?.signal.aborted ? new Error("failure during cancellation") : error,
+      });
+      await sendNoticeUnlessItThrows(noticeTarget, notice);
     } finally {
       if (agentSettlementInputHold === settlement) agentSettlementInputHold = undefined;
+      if (ownsReviewActivity()) deps.state.reviewInProgress = false;
       try {
         if (isCurrentSession()) await deps.persist();
+      } catch {
+        if (isCurrentSession()) await sendNoticeUnlessItThrows(noticeTarget,
+          "review gate: automatic review state could not be saved; recovery is not confirmed");
       } finally {
         // Reset/rebind or a queued-input release cannot substitute for this
         // asynchronous review's settlement, including failure/inactive exits.

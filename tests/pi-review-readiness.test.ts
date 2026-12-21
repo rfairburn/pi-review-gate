@@ -131,6 +131,22 @@ function assertStillPending(f: ReturnType<typeof fixture>) {
   assert.doesNotMatch(f.notices.join("\n"), /review gate: passed/);
 }
 
+test("#1216 a rendering failure releases only the unpublished review and permits retry", async (t) => {
+  const f = fixture(t);
+  const baseline = f.window.baseline;
+  f.duringRender(() => { throw new Error("cannot render feedback"); });
+  await f.turn();
+  assertStillPending(f);
+  assert.equal(f.window.baseline, baseline);
+  assert.equal(f.released(), 1);
+  assert.equal(f.state.reviewActivityToken, undefined);
+  assert.match(f.notices.join("\n"), /automatic review failed .*cannot render feedback.*not reviewed/);
+  f.duringRender(() => {});
+  await f.turn();
+  assert.equal(f.window.reviewHistory.length, 1);
+  assert.equal(f.window.reviewHistory[0]?.verdict, "pass");
+});
+
 test("automatic review waits for shells, landings and research, names them, and then reviews once", async (t) => {
   const f = fixture(t);
   f.shell.start("job1", "unit tests\nsecond line");

@@ -1027,3 +1027,57 @@ test("the save envelope is exactly one opening token plus one decoded intent", (
     assert.equal(isRemoteReviewSettingsSaveEnvelope(value), false, `${JSON.stringify(value)} must be refused`);
   }
 });
+
+test("#1215 only a confirmed remote save of a changed Primary evidence method signals this owner", async () => {
+  const config = ownerConfig();
+  const { owner: fixture, cleanup } = await owner({ config });
+  try {
+    const signals: (boolean | undefined)[] = [];
+    let backend: PersistedSaveBackend = localPersistedSaveBackend;
+    const handler = createOwnerReviewSettingsHandler(fixture.input, {
+      loadChoices: async () => catalog(),
+      backend: { saveStaged: (staged) => backend.saveStaged(staged) },
+      onPrimaryEvidenceMethodSaved: (saved) => {
+        signals.push(saved.review?.evidence?.primaryToolOnly);
+        throw new Error("a failing listener must not change the answer");
+      },
+    });
+    const send = async (edit: (intent: ReturnType<typeof intentFor>) => void, guard: OwnerReviewSettingsGuard = ALWAYS) => {
+      const opened = loadEnvelope(await handler(loadRequest("peer-a", "run-1"), ALWAYS));
+      const intent = intentFor(normalizeConfig(JSON.parse(fileText(fixture.configPath))));
+      edit(intent);
+      return handler(saveRequest("peer-a", "run-1", saveEnvelope(opened.openingId, intent)), guard);
+    };
+    const primary = (value: boolean) => (intent: ReturnType<typeof intentFor>) => { intent.evidence.primaryToolOnly = value; };
+
+    assert.deepEqual(await send((intent) => { intent.maxWorkers = 5; intent.evidence.worktreeToolOnly = true; }), { kind: "accepted" });
+    assert.deepEqual(signals, [], "another setting is no evidence method change");
+
+    assert.deepEqual(await send(primary(true)), { kind: "accepted" }, "the wire answer is unchanged by a throwing listener");
+    assert.deepEqual(signals, [true]);
+    assert.deepEqual(await send(primary(true)), { kind: "accepted" });
+    assert.deepEqual(signals, [true], "an unchanged method is not signalled again");
+    assert.deepEqual(await send(primary(false)), { kind: "accepted" });
+    assert.deepEqual(signals, [true, false]);
+
+    assert.equal(refuseReason(await send(primary(true), () => false)), "policy");
+    backend = { saveStaged: async () => { throw new Error("unclassified"); } };
+    assert.deepEqual(await send(primary(true)), { kind: "unknown" });
+    backend = { saveStaged: async (staged) => ({ kind: "invalid", scheduledTasks: staged.selection.scheduledTasks, error: "no" }) };
+    assert.equal(refuseReason(await send(primary(true))), "invalid-draft");
+    assert.deepEqual(signals, [true, false], "a refused or unconfirmed save signals nothing");
+
+    // Authorization lost after the commit hides the result from the requester,
+    // but this owner's file did change.
+    let committed = false;
+    backend = { saveStaged: async (staged) => {
+      const result = await localPersistedSaveBackend.saveStaged(staged);
+      committed = true;
+      return result;
+    } };
+    assert.deepEqual(await send(primary(true), () => !committed), { kind: "unknown" });
+    assert.deepEqual(signals, [true, false, true]);
+  } finally {
+    await cleanup();
+  }
+});

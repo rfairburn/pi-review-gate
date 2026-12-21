@@ -569,8 +569,8 @@ function staleNotice(label: string): string {
 
 function targetNotice(label: string, firstUse: boolean): string {
   return firstUse
-    ? `Editing REMOTE review-gate settings for ${label}. No config exists there yet; showing defaults. Save creates it; Cancel leaves it absent. Running sessions on ${label} are not changed.`
-    : `Editing REMOTE review-gate settings for ${label}. Saving changes that host's configuration; running sessions are not changed.`;
+    ? `Editing REMOTE review-gate settings for ${label}. No config exists there yet; showing defaults. Save creates it; Cancel leaves it absent. Running Pi sessions on ${label} are not changed.`
+    : `Editing REMOTE review-gate settings for ${label}. Saving changes that host's configuration; running Pi sessions are not changed.`;
 }
 
 function noticeCodeMessage(label: string, code: RemoteReviewSettingsNoticeCode): string {

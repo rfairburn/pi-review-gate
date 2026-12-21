@@ -357,8 +357,9 @@ The same sidebar editor reads the selected host's saved `/review-settings` value
 model and reasoning choices, then keeps edits in a local draft. Only an explicit **Save** (or
 Ctrl+S) writes the selected host's config. Cancel, root Escape, and close discard the draft;
 switching hosts asks before discarding a changed draft. New sessions on the destination load
-the saved settings; running sessions keep their effective configuration, active review, and
-pending work. No hidden Pi session or remote UI is opened.
+the saved settings. Running Pi sessions keep their effective configuration and pending work.
+The host applies a changed Primary evidence method to open Claude Code and Codex review
+windows without changing a running reviewer's inputs. No hidden Pi session or remote UI is opened.
 Coverage, exit semantics, tool-inventory limits, and boundaries are owned by
 [Sidebar review-gate settings](settings.md#sidebar-review-gate-settings-disk-only).
 
@@ -1734,8 +1735,9 @@ policy; Enter toggles it), each with its saved on/off value; see
 **Allow remote configuration of review settings** is a separate owner policy, Off by default.
 When On, any normally authenticated connected peer can read and save the values in the
 [Review settings editor](settings.md#sidebar-review-gate-settings-disk-only), including saved
-scheduled instructions and Browser permissions for future sessions. It does not expose Network
-settings or change trust, peer grants, separate host permissions, or running sessions. Turn it
+scheduled instructions and Browser permissions for future sessions. A saved Primary evidence
+method change also applies to the owner's open native review windows. This policy does not
+expose Network settings or change trust, peer grants or separate host permissions. Turn it
 Off before reverting to a build that predates this setting: older builds may refuse the saved
 Network preferences document when it contains the On field.
 Like the other toggles, Enter or a click acts only on the state the drawn row

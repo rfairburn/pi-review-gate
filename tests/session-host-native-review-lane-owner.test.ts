@@ -27,7 +27,7 @@ import type {
   NativeReviewCoordinator,
 } from "../src/session-host/native-review-coordinator";
 import { createNativeReviewCoordinator } from "../src/session-host/native-review-coordinator";
-import type { NativeReviewCoordinatorHandle, NativeReviewLaneOwner } from "../src/session-host/instances";
+import type { NativeReviewCoordinatorHandle } from "../src/session-host/instances";
 import type { NativeHookBackgroundMember } from "../src/session-host/native-hook-protocol";
 import type { NativeReviewRequest } from "../src/session-host/native-review-hook-protocol";
 import {
@@ -35,10 +35,13 @@ import {
   NATIVE_REVIEW_CODEX_BACKGROUND_DETAIL,
   NATIVE_REVIEW_MANAGED_TASK_DETAIL,
   NATIVE_REVIEW_NO_BACKGROUND_DETAIL,
+  NATIVE_REVIEW_EVIDENCE_SETTINGS_UNCONFIRMED,
   createNativeReviewLaneOwner,
   nativeReviewLaneBackgroundState,
   nativeReviewLaneCombinedBackgroundState,
+  type HostNativeReviewLaneOwner,
   type NativeReviewBackgroundCensus,
+  type NativeReviewEvidenceSettingsListener,
   type NativeReviewManagedTaskCensus,
 } from "../src/session-host/native-review-lane-owner";
 import type { PersistedReviewGateSource } from "../src/session-host/persisted-review-gate-snapshot";
@@ -56,7 +59,7 @@ interface LaneHarness {
   readonly root: string;
   readonly settingsPath: string;
   readonly source: PersistedReviewGateSource;
-  readonly owner: NativeReviewLaneOwner;
+  readonly owner: HostNativeReviewLaneOwner;
   /** Every coordinator the owner constructed, in order, with the deps it got. */
   readonly arms: { readonly deps: NativeReviewCoordinatorDependencies; readonly handle: NativeReviewCoordinatorHandle }[];
   writeSettings(value: unknown): Promise<void>;
@@ -777,4 +780,64 @@ test("createNativeReviewCoordinator is the production default the seam replaces"
   // The seam is a seam, not a second path: the owner's default is the real
   // factory this suite also drives directly above.
   assert.equal(typeof createNativeReviewCoordinator, "function");
+});
+
+/** The additive coordinator dependency this owner supplies (#1215). */
+type EvidenceSettingsDependency = { subscribeEvidenceSettings(listener: NativeReviewEvidenceSettingsListener): () => void };
+
+test("#1215 a saved evidence method reaches every live lane at once; none holds the others, and a disposed lane hears nothing", async () => {
+  const listeners = new Map<string, NativeReviewEvidenceSettingsListener>();
+  const heard: string[] = [];
+  const lane = await createLaneHarness({
+    initial: settings(true, true),
+    createCoordinator: (deps) => {
+      const unsubscribe = (deps as NativeReviewCoordinatorDependencies & EvidenceSettingsDependency)
+        .subscribeEvidenceSettings(async (config) => {
+          heard.push(deps.workspace);
+          return await listeners.get(deps.workspace)!(config);
+        });
+      return { onReviewRequest: async () => ({ action: "allow" }), noteToolActivity: () => undefined,
+        dispose: async () => { unsubscribe(); } };
+    },
+  });
+  const arm = (workspace: string) => lane.owner.create({ ...CLAUDE_ARM, workspace })!;
+  let finishReview!: (warnings: readonly string[]) => void;
+  const configs: ReviewGateConfig[] = [];
+  listeners.set("/reviewing", () => new Promise((resolve) => { finishReview = resolve; }));
+  listeners.set("/idle", async (config) => { configs.push(config); return ["idle reset"]; });
+  listeners.set("/quiet", async () => []);
+  listeners.set("/throws", () => { throw new Error("private detail"); });
+  listeners.set("/malformed", async () => undefined as never);
+  const handles = ["/reviewing", "/idle", "/quiet", "/throws", "/malformed"].map(arm);
+
+  const saved = { enabled: true } as ReviewGateConfig;
+  const reports: (readonly string[])[] = [];
+  lane.owner.notifyEvidenceSettings(saved, (warnings) => { reports.push(warnings); throw new Error("a failing sink is contained"); });
+  assert.deepEqual(heard, ["/reviewing", "/idle", "/quiet", "/throws", "/malformed"], "every lane heard it before the call returned");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(configs[0], saved);
+  assert.deepEqual(reports.map(([first]) => first).sort(), [NATIVE_REVIEW_EVIDENCE_SETTINGS_UNCONFIRMED,
+    NATIVE_REVIEW_EVIDENCE_SETTINGS_UNCONFIRMED, "idle reset"].sort(), "a quiet lane reports nothing and a failed one says so, without its error text");
+  finishReview(["reviewing lane applied later"]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(reports.at(-1), ["reviewing lane applied later"]);
+
+  for (const handle of handles) await handle.dispose();
+  heard.length = 0;
+  lane.owner.notifyEvidenceSettings(saved, () => assert.fail("no live lane is left"));
+  assert.deepEqual(heard, []);
+});
+
+test("#1215 a factory that subscribes and then throws leaves no listener behind", async () => {
+  const lane = await createLaneHarness({
+    initial: settings(true, true),
+    createCoordinator: (deps) => {
+      (deps as NativeReviewCoordinatorDependencies & EvidenceSettingsDependency)
+        .subscribeEvidenceSettings(async () => assert.fail("a failed arm must not be told"));
+      throw new Error("the coordinator could not be constructed");
+    },
+  });
+  assert.equal(lane.owner.create(CLAUDE_ARM), undefined);
+  lane.owner.notifyEvidenceSettings({} as ReviewGateConfig, () => assert.fail("a failed arm must not report"));
+  await new Promise((resolve) => setImmediate(resolve));
 });

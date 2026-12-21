@@ -580,6 +580,21 @@ export class NativeReviewObservations {
     if (!this.intakeFor(window, window.activeExchange)) this.sealed = undefined;
   }
 
+  /** An explicit Tools-only reset discards payload and pending eligibility,
+   * not the provider turn. Keep identity tombstones: a late result from before
+   * the reset cannot resurrect that call or pair with a new observation. */
+  resetEvidence(): void {
+    this.sealed = undefined;
+    this.gap = false;
+    const interval = this.interval;
+    if (!interval) return;
+    interval.staged.length = 0;
+    for (const [id, tool] of interval.tools) interval.tools.set(id, { phases: tool.phases });
+    interval.retainedPayload = undefined;
+    interval.sealedBoundary = undefined;
+    interval.incomplete = interval.overflow = interval.exactGap = interval.scopedGap = interval.lateGap = false;
+  }
+
   close(endConversation = false): void {
     this.sealed = undefined;
     if (this.interval) this.interval.staged.length = 0;

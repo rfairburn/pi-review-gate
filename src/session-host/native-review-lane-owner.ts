@@ -36,6 +36,11 @@
  *   composed into the launch command before the child exists, so a row that
  *   started with the switch Off has no hook to answer a review request; arming
  *   one later could only ever be a registration with no way to be asked.
+ *
+ * A saved change of the Primary evidence method additionally reaches every live
+ * lane at once (#1215). Each coordinator subscribes while it is created and
+ * unsubscribes when it is disposed; what a lane does with the saved config, and
+ * whether it warns, is the coordinator's decision. This module only fans out.
  */
 
 import { effectiveReviewSettings, type ReviewGateConfig } from "../config";
@@ -234,6 +239,23 @@ export async function nativeReviewLaneCombinedBackgroundState(
   };
 }
 
+/** One live lane's reaction to a saved evidence method: the warnings to show. */
+export type NativeReviewEvidenceSettingsListener = (config: ReviewGateConfig) => Promise<readonly string[]>;
+
+/** Shown when a live lane fails to answer; it claims neither a reset nor none. */
+export const NATIVE_REVIEW_EVIDENCE_SETTINGS_UNCONFIRMED
+  = "WARNING: The review evidence method was saved, but a running Claude Code or Codex session did not confirm the change.";
+
+/** The host's lane owner plus its one owner-side settings signal. */
+export interface HostNativeReviewLaneOwner extends NativeReviewLaneOwner {
+  /**
+   * Hand a confirmed saved config to every live lane now. Returns before any
+   * lane settles, so a running reviewer never holds a Save. `report` is called
+   * once per lane that has something to show, as that lane settles.
+   */
+  notifyEvidenceSettings(config: ReviewGateConfig, report: (warnings: readonly string[]) => void): void;
+}
+
 export interface NativeReviewLaneOwnerDependencies {
   /**
    * The host's own persisted-settings source: its startup environment snapshot,
@@ -285,7 +307,7 @@ function backendReviewEnabled(config: ReviewGateConfig, backend: NativeReviewCoo
  */
 export function createNativeReviewLaneOwner(
   deps: NativeReviewLaneOwnerDependencies,
-): NativeReviewLaneOwner {
+): HostNativeReviewLaneOwner {
   const settings: PersistedReviewGateSource = Object.freeze({
     env: Object.freeze({ ...deps.settings.env }),
     agentDir: deps.settings.agentDir,
@@ -314,9 +336,30 @@ export function createNativeReviewLaneOwner(
     return snapshot.status === "available" ? snapshot.config : undefined;
   };
 
+  // One entry per live subscription, in arm order. A fresh object per call keeps
+  // two lanes that pass the same function independent.
+  const evidenceSubscriptions = new Set<{ readonly listener: NativeReviewEvidenceSettingsListener }>();
+
   return {
+    notifyEvidenceSettings(config, report) {
+      const deliver = (warnings: readonly string[]): void => {
+        if (warnings.length === 0) return;
+        try { report(warnings); } catch { /* A failing notice sink changes no lane. */ }
+      };
+      for (const { listener } of [...evidenceSubscriptions]) {
+        // The async wrapper runs the listener now and contains a synchronous throw.
+        void (async () => await listener(config))().then(deliver)
+          .catch(() => deliver([NATIVE_REVIEW_EVIDENCE_SETTINGS_UNCONFIRMED]));
+      }
+    },
     create(input) {
       const backend: NativeReviewCoordinatorBackend = input.backend;
+      let unsubscribeArm: (() => void) | undefined;
+      const subscribeEvidenceSettings = (listener: NativeReviewEvidenceSettingsListener): (() => void) => {
+        const subscription = { listener };
+        evidenceSubscriptions.add(subscription);
+        return unsubscribeArm = () => { evidenceSubscriptions.delete(subscription); };
+      };
       // The WHOLE arm is contained, by this owner's own contract and not by the
       // manager's outer guard: a settings read that throws, a settings document
       // this build cannot interpret, and a coordinator factory that throws are
@@ -328,7 +371,9 @@ export function createNativeReviewLaneOwner(
         const snapshot = readSnapshot(settings);
         if (snapshot.status !== "available") return undefined;
         if (!backendReviewEnabled(snapshot.config, backend)) return undefined;
-        return createCoordinator({
+        const coordinatorDependencies: NativeReviewCoordinatorDependencies & {
+          readonly subscribeEvidenceSettings: typeof subscribeEvidenceSettings;
+        } = {
           backend,
           workspace: input.workspace,
           checkpointAgentDir: input.checkpointAgentDir,
@@ -343,8 +388,12 @@ export function createNativeReviewLaneOwner(
           },
           admittedPiCommand,
           ...(scopedModels === undefined ? {} : { scopedModels }),
-        });
+          subscribeEvidenceSettings,
+        };
+        return createCoordinator(coordinatorDependencies);
       } catch {
+        // A factory that subscribed and then threw left no lane to unsubscribe.
+        unsubscribeArm?.();
         return undefined;
       }
     },

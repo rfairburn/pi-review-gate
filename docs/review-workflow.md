@@ -425,7 +425,8 @@ joins the open review window instead of discarding the turn's observations.
 changes, and is unavailable where capture support or scope cannot be proved.
 An eligible fallback on a proved capture route uses Tools only for the rest of
 that conversation while fallback remains On, without changing saved settings.
-A delivered correction continues in the same evidence mode. A configured `pi`
+A delivered correction continues in the same evidence mode unless you change
+the Primary method. A configured `pi`
 reviewer is resolved against the host's Pi model scope when one is configured
 (`--models` or `enabledModels`), as in Pi; with no
 scope configured Pi resolves no model at all, so no `pi` reviewer resolves. A
@@ -434,7 +435,12 @@ when nothing resolves, a turn that would otherwise be reviewed stays pending and
 gets the same "no configured reviewer is currently available" notice a Pi
 session gets. A turn that earns no review stays quiet.
 Reviewer changes in **Review** settings apply to an open window by its next
-reviewed `Stop`.
+reviewed `Stop`. Saving a different **Primary evidence method** in the
+owning host's sidebar applies to open review windows without waiting for
+another prompt. This includes a remote save on that host. Edits made outside
+the host are detected at the next prompt or `Stop` that reads the settings.
+An assessment already in progress keeps its inputs; the change applies when
+that assessment settles, before the next one.
 
 **When a turn ends unreviewed.** The host cannot hold a turn the provider has
 already ended. A turn ends without review when:
@@ -574,9 +580,12 @@ tool-only pass does not attest that unseen files, network/API effects, or
 concurrent writers were reviewed. InPlace review stays post-hoc: it cannot
 prevent or roll back writes or external effects.
 
-Applying Primary **Tools + workspace changes → Tools only** resets the current
-Primary evidence window with a prominent warning; the reset is not approval of
-earlier edits. **Tools only → Tools + workspace changes** retains accumulated
+Applying Primary **Tools + workspace changes → Tools only** resets the collected
+evidence and exchanges with a prominent warning. The review window keeps its
+request, accepted direction, prior review history, outstanding findings,
+correction obligations and pending deliveries. The reset is not approval of
+earlier edits. Automatic snapshot-failure fallback never performs this reset.
+**Tools only → Tools + workspace changes** retains accumulated
 evidence and takes a new snapshot baseline, so it does not reconstruct earlier
 snapshot coverage. Unchanged settings, other-scope edits, navigation, and Cancel
 do not reset Primary evidence. Workers capture the applicable evidence and

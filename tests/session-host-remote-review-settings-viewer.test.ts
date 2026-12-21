@@ -454,6 +454,24 @@ test("a confirmed save renders one retained, bounded auto-disable notice", async
   assert.equal(bounded.includes("and 6 more"), true);
 });
 
+test("#1215 a remote evidence change keeps the auto-disable notice in the one the sidebar retains", async () => {
+  const run = scripted(["Reviewers", "Evidence methods", "Primary / top-level", undefined, undefined, "Save changes"]);
+  await openRemoteReviewSettings({
+    label: "studio-mac",
+    ui: run.ui,
+    load: async () => loadResult(loadPayload()),
+    save: async () => ({
+      kind: "owner-result",
+      outcome: { kind: "accepted", receipt: { disabledTaskIds: ["task-1a2b3c4d"], additionalDisabledCount: 0 } },
+    }),
+  });
+  const last = noticesText(run).at(-1)!;
+  assert.equal(run.notices.at(-1)!.type, "warning", "the carried warning outranks the reverse change's plain receipt");
+  // The fixture opens on Tools only.
+  assert.match(last, /evidence is now Tools \+ workspace changes/);
+  assert.match(last, /Scheduled task "Nightly" will not run/);
+});
+
 test("no auto-disable notice is rendered unless the owner positively accepted the save", async () => {
   const cases: Array<{ name: string; result: PeerReviewSettingsResult<PeerReviewSettingsSaveOutcome> }> = [
     {

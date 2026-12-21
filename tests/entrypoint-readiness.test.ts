@@ -506,11 +506,12 @@ test("a ShellStart job that starts while a real reviewer runs discards its pass 
     await trigger(hooks, "before_agent_start", { cwd: dir });
     const shellStart = tools.get("ShellStart")!;
     // A qualifying tool call makes this turn reviewable; the job is gone before it settles.
-    await invokeNativeToolCall(hooks, shellStart, "edit", { command: "echo after > index.ts", wake_on: { exit: false } }, { cwd: dir, hasUI: false });
-    await writeFile(join(dir, "index.ts"), "after\n", "utf8");
+    const target = join(dir, "index.ts").replaceAll("'", "'\\''");
+    await invokeNativeToolCall(hooks, shellStart, "edit", { command: `echo after > '${target}'`, wake_on: { exit: false } }, { cwd: dir, hasUI: false });
     const jobs = async () => ((await tools.get("ShellList")!.execute("list", {}, undefined, undefined, { hasUI: false })).details as { jobs?: Array<{ status?: string }> }).jobs ?? [];
     const deadline = Date.now() + 8000;
     while ((await jobs()).some((job) => job.status === "running") && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(await readFile(join(dir, "index.ts"), "utf8"), "after\n");
     await trigger(hooks, "agent_end", { cwd: dir, messages: [{ role: "assistant", content: "done" }] });
     const settlement = trigger(hooks, "agent_settled", { cwd: dir });
     await waitForFile(started);

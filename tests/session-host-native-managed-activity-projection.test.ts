@@ -461,16 +461,17 @@ test("the owning native row shows native + managed census (2+1=3); unknown on ei
   assert.equal(observer.emitConversationIdentity?.(CONVERSATION_A), true);
   assert.equal(h.row(id).activeTasks, 2, "a bound lane without a hold is still native-only");
 
-  // The first proved call acquires the hold: restore pending is unknown, never zero.
+  // The first proved call acquires the hold. Setting it up is not a loss: the row
+  // keeps its count until the first read lands (#1231).
   h.changes.length = 0;
   const listed = h.call(id);
   await until(() => fakes.owners.length, (n) => n === 1, "the hold constructed its owner");
-  assert.deepEqual(counts(h.row(id)), { activeTasks: null, activeShells: 1, backgroundTasks: null, backgroundShells: null });
+  assert.deepEqual(counts(h.row(id)), { activeTasks: 2, activeShells: 1, backgroundTasks: null, backgroundShells: null });
   assert.ok(h.changes.includes(id), "acquiring the hold redraws the owning row");
   const [owner] = fakes.owners;
   assert.equal(owner?.options.identity.rowId, id);
 
-  // Census incomplete after restore: still unknown.
+  // Census incomplete after restore: the count cannot be read, so now it is unknown.
   owner!.releasePrepare();
   await listed;
   await until(() => owner!.census.reads, (n) => n >= 1, "the first census read ran");
@@ -520,7 +521,7 @@ test("the owning native row shows native + managed census (2+1=3); unknown on ei
   await until(() => h.row(id).activeTasks, (value) => value === null, "an incomplete census after a known count");
 });
 
-test("a settling census keeps the row's last known managed count; unknown stays unknown; real failure and retirement still blank", async (t) => {
+test("a settling census keeps the row's last known count, also before the first managed count; unknown stays unknown; real failure and retirement still blank", async (t) => {
   let manager: InstanceManager | undefined;
   let drain: (() => Promise<unknown>) | undefined;
   const fakes = fakeOwners();
@@ -539,13 +540,14 @@ test("a settling census keeps the row's last known managed count; unknown stays 
   await until(() => fakes.owners.length, (n) => n === 1, "hold");
   const [owner] = fakes.owners;
 
-  // Before any proved count, a settling read never invents one (nor a zero).
+  // Before the first count, a settling read is still synchronizing: the row keeps
+  // the count it showed and goes straight to the managed total (#1231).
   owner!.census.value = { status: "settling" };
   owner!.releasePrepare();
   await call;
   await until(() => owner!.census.reads, (n) => n >= 1, "the first census read ran");
   for (let index = 0; index < 5; index += 1) await turn();
-  assert.equal(h.row(id).activeTasks, null, "settling before any count stays unknown, never zero");
+  assert.equal(h.row(id).activeTasks, 2, "settling before the first count keeps the row's count");
 
   owner!.census.set(1);
   await until(() => h.row(id).activeTasks, (value) => value === 3, "native 2 + managed 1");
@@ -888,6 +890,41 @@ test("exact-run isolation on one durable slot and conversation: a successor neve
   for (let index = 0; index < 10; index += 1) await turn();
   assert.deepEqual([h.row(predecessor).activeTasks, h.row(successor).activeTasks], [2, 5],
     "a retired predecessor census never reaches either row");
+
+  // Once every earlier hold handed off cleanly, a new hold on the slot keeps the
+  // row's count while it is set up (#1231).
+  const holdRow = async (nativeCount: number, conversation: string, ownerCount: number) => {
+    const id = await h.create();
+    const observer = h.observers.get(id);
+    assert.ok(observer);
+    assert.equal(observer.emit({ busy: false, pendingInput: false, activeTasks: nativeCount, activeShells: 0, support: ALL_SUPPORTED }).accepted, true);
+    assert.equal(observer.emitConversationIdentity?.(conversation), true);
+    const call = h.call(id);
+    await until(() => fakes.owners.length, (n) => n === ownerCount, `hold ${ownerCount}`);
+    return { id, observer, call, owner: fakes.owners[ownerCount - 1]! };
+  };
+  assert.equal(successorObserver.emitConversationIdentity?.(CONVERSATION_C), true);
+  second!.releaseShutdown("ok");
+  await until(() => h.row(successor).activeTasks, (value) => value === 1, "successor native-only after its clean handoff");
+  const third = await holdRow(2, CONVERSATION_A, 3);
+  assert.equal(h.row(third.id).activeTasks, 2, "a clean slot does not blank a new hold's row");
+  third.owner.releasePrepare();
+  await third.call;
+  third.owner.census.set(1);
+  await until(() => h.row(third.id).activeTasks, (value) => value === 3, "third native 2 + managed 1");
+
+  // After a failed handoff the slot's outstanding work is unaccounted for, so
+  // another conversation starts unknown and then shows its own count.
+  assert.equal(third.observer.emitConversationIdentity?.(CONVERSATION_C), true);
+  third.owner.releaseShutdown("reject");
+  for (let index = 0; index < 10; index += 1) await turn();
+  assert.equal(h.row(third.id).activeTasks, null, "a failed handoff stays unknown");
+  const fourth = await holdRow(1, CONVERSATION_B, 4);
+  assert.equal(h.row(fourth.id).activeTasks, null, "a slot with a failed handoff starts unknown");
+  fourth.owner.releasePrepare();
+  await fourth.call;
+  fourth.owner.census.set(2);
+  await until(() => h.row(fourth.id).activeTasks, (value) => value === 3, "fourth native 1 + its own managed 2");
 });
 
 /** Wait (bounded) until an asynchronous read satisfies the predicate. */

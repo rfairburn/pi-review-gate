@@ -155,7 +155,8 @@
  *      background shell an agent launched stays a shell and is never added to
  *      tasks. Only an exact ledger census takes part in that union; a
  *      last-reported totals snapshot stays the provider's own number. An agent
- *      leaves the count only on a positively established actual end — its turn
+ *      leaves the count only on a positively established actual end — the
+ *      provider's record that it was stopped or failed, or its turn
  *      boundary showing it owned nothing still running or pending, and its own
  *      terminal completion recorded in that same execution window — never on a
  *      snapshot omission, a turn boundary alone, a root question, or the rest of
@@ -374,6 +375,7 @@ import { isRecord } from "../record-guard";
 import { isNativeConversationId } from "./native-conversation";
 import {
   NativeClaudeAgentLifetime,
+  type NativeClaudeAgentEnd,
   type NativeClaudeAgentLifetimeBoundary,
   type NativeClaudeAgentLifetimeMark,
   type NativeClaudeAgentLifetimeOutcome,
@@ -629,9 +631,9 @@ interface WindowScan {
    * notification text crosses. Each carries the byte offset its record starts at,
    * so an AGENT's own completion can be fenced against the execution window that
    * produced it; a member's own end needs no such fence because settling is
-   * monotone.
+   * monotone. `end` says how the task ended.
    */
-  readonly settlements: readonly { readonly id: string; readonly offset: number }[];
+  readonly settlements: readonly { readonly id: string; readonly offset: number; readonly end: NativeClaudeAgentEnd }[];
   /**
    * True when a membership transition could not be resolved to one member this
    * ledger tracks — the census changed, but not in a way that can be counted.
@@ -840,7 +842,15 @@ const NEW_ROOT_WORK_EVENTS: ReadonlySet<string> = new Set(["UserPromptSubmit", "
  * these settle a tracked member; anything else the provider reports about a live
  * task is not evidence that membership ended.
  */
-const SETTLED_TASK_STATUSES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
+const SETTLED_TASK_STATUSES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled", "killed"]);
+
+/**
+ * How a settled task ended. Claude sends no `SubagentStop` for an agent that was
+ * stopped (`killed`) or that failed, so for those this record is also the turn end.
+ */
+function settledTaskEnd(status: string): NativeClaudeAgentEnd {
+  return status === "killed" ? "stopped" : status === "failed" ? "failed" : "finished";
+}
 
 /**
  * The provider's own queue operations. An `enqueue` of a task notification is the
@@ -876,6 +886,11 @@ const MAX_SETTLEMENTS_PER_WINDOW = 64;
  * request's deduplication and nothing else, and it never caps what may be alive.
  */
 const MAX_SEEN_CHILD_REQUEST_KEYS = 4096;
+
+/** Key of one child-scoped tool edge in the bounded seen-request memory. */
+function childRequestKey(agentId: string, hookEventName: string, toolUseId: string | null, launchId = ""): string {
+  return `${agentId}\u0000${hookEventName}\u0000${toolUseId ?? ""}\u0000${launchId}`;
+}
 
 /**
  * Private per-run ledger scope tokens. One controller observes exactly one owned
@@ -3032,8 +3047,10 @@ export class NativeClaudeAcquisitionController {
    *   is what puts a live agent into the counted set. It is not a census member
    *   claim: the provider's own in-flight snapshot, when it carries one, remains
    *   the authority on the ledger.
-   * - a child `PreToolUse`/`PostToolUse` is a further execution edge for an
-   *   identity already known, and reopens an id whose window had closed.
+   * - a child `PreToolUse` is a further execution edge for an identity already
+   *   known, and reopens an id whose window had closed. A `PostToolUse` is one only
+   *   when its request was not observed, the agent's evidence has a gap, or it
+   *   launched background work; otherwise it is no newer than its request.
    * - a child `PostToolUse` whose own result positively launched background work
    *   is BOTH an execution edge and the only proof that this agent owns that
    *   member. The launched member then joins the run's census exactly like a
@@ -3089,9 +3106,13 @@ export class NativeClaudeAcquisitionController {
       // dropped BEFORE anything is admitted, so replay cannot resurrect an ended
       // agent or hand it ownership of a member that ended long ago.
       if (!this.#unseenChildRequest(event, agentId)) return;
-      if (!this.#agents.observeAgentActivity(this.#ledgerScope, agentId, mark).changed) return;
       const launch = readNativeClaudeBackgroundLaunch(event);
-      if (launch === null) return;
+      if (launch === null) {
+        // This result may land after the turn boundary its own request preceded.
+        this.#agents.observeAgentResult(this.#ledgerScope, agentId, this.#sawChildRequest(event, agentId), mark);
+        return;
+      }
+      if (!this.#agents.observeAgentActivity(this.#ledgerScope, agentId, mark).changed) return;
       // The agent is known and this is this run's own conversation, so the member
       // it launched is this session's member: a child's background shell is a
       // shell of this run, not somebody else's. It enters the census on the same
@@ -3147,7 +3168,7 @@ export class NativeClaudeAcquisitionController {
     const launchId = toolUseId === null
       ? readNativeClaudeBackgroundLaunch(event)?.id ?? ""
       : "";
-    const key = `${agentId}\u0000${event.hook_event_name}\u0000${toolUseId ?? ""}\u0000${launchId}`;
+    const key = childRequestKey(agentId, event.hook_event_name, toolUseId, launchId);
     if (this.#seenChildRequests.has(key)) return false;
     this.#seenChildRequests.add(key);
     if (event.hook_event_name === "PostToolUse" && toolUseId !== null) {
@@ -3159,6 +3180,12 @@ export class NativeClaudeAcquisitionController {
       this.#seenChildRequests.delete(oldest.value);
     }
     return true;
+  }
+
+  /** True when this result's own `PreToolUse` was observed. Without a request id, nothing links them. */
+  #sawChildRequest(event: NativeHookEvent, agentId: string): boolean {
+    const toolUseId = readToken((event as { tool_use_id?: unknown }).tool_use_id);
+    return toolUseId !== null && this.#seenChildRequests.has(childRequestKey(agentId, "PreToolUse", toolUseId));
   }
 
   /**
@@ -3680,8 +3707,68 @@ export class NativeClaudeAcquisitionController {
       promptId,
     };
     if (this.#identity === null) this.#identity = identity;
+    // A scan that carries membership across compaction already reads these rows.
+    if (!this.#continuousMembership) {
+      void this.#readAgentEndsBelowBarrier(identity, stat.stats.size);
+    }
     this.#noteCompactionSize(identity, stat.stats.size);
     this.#offerBytesBelowBarrierToTitleLane(stat.stats.size, identity);
+  }
+
+  /**
+   * Read the agent ends a root `Stop` barrier would skip.
+   *
+   * The terminal read starts at the barrier, and the `Stop` census replaces the
+   * ledger, so rows below it matter to neither. An agent's own lifetime is
+   * different: the census does not end an agent, so an end record written just
+   * before `Stop` and not read yet would be lost and the agent counted forever.
+   *
+   * This read only ends agents, under the lifetime's own position fence. It moves
+   * no cursor and no other axis, and if it cannot read it changes nothing.
+   */
+  async #readAgentEndsBelowBarrier(identity: NativeJsonlFileIdentity, barrier: number): Promise<void> {
+    const from = this.#cursor ?? 0;
+    const sessionId = this.#sessionId;
+    if (from >= barrier || this.#agents.snapshot().agents.length === 0) return;
+    if (this.#identity?.dev !== identity.dev || this.#identity.ino !== identity.ino) return;
+    let result: Awaited<ReturnType<typeof readNativeJsonlTail>>;
+    try {
+      result = await readNativeJsonlTail({
+        path: this.#transcriptPath ?? "",
+        from,
+        maxBytes: this.#maxTailBytes,
+        maxLineBytes: this.#maxLineBytes,
+        expectIdentity: identity,
+      });
+    } catch {
+      return;
+    }
+    // Later turns do not make an end untrue, so only the file and conversation are re-checked.
+    if (!result.ok || result.oversizedLines > 0 || this.#disposed || sessionId !== this.#sessionId
+      || this.#identity?.dev !== identity.dev || this.#identity.ino !== identity.ino) return;
+    let offset = result.scannedTo
+      - result.records.reduce((bytes, record) => bytes + Buffer.byteLength(record, "utf8") + 1, 0);
+    let changed = false;
+    for (const record of result.records) {
+      const recordStart = offset;
+      offset += Buffer.byteLength(record, "utf8") + 1;
+      if (recordStart >= barrier) break;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(record);
+      } catch {
+        continue;
+      }
+      if (!isRecord(parsed)) continue;
+      const row = readMembershipTransition(parsed, new Set(), sessionId, () => false);
+      if (row === null || row.settle === null) continue;
+      const outcome = this.#agents.observeSettled(
+        this.#ledgerScope, row.settle, this.#markAt(identity, recordStart), row.end,
+      );
+      this.#noteAgentEnds(outcome);
+      changed ||= outcome.changed;
+    }
+    if (changed) this.#emit();
   }
 
   /**
@@ -4543,7 +4630,7 @@ export class NativeClaudeAcquisitionController {
             const settledId = entry.id;
             if (carried && armedFor?.hasCensus && entry.offset < armedFor.byteOffset) {
               this.#noteAgentEnds(this.#agents.observeSettled(
-                this.#ledgerScope, settledId, this.#markAt(readIdentity, entry.offset),
+                this.#ledgerScope, settledId, this.#markAt(readIdentity, entry.offset), entry.end,
               ));
               continue;
             }
@@ -4590,6 +4677,7 @@ export class NativeClaudeAcquisitionController {
               this.#ledgerScope,
               settledId,
               this.#markAt(readIdentity, entry.offset),
+              entry.end,
             ));
           }
           // A delivery restating a settlement earlier in this window is judged only
@@ -4809,7 +4897,7 @@ export class NativeClaudeAcquisitionController {
     const unresolvedKinds: NativeClaudeBackgroundKind[] = [];
     const pendingLaunches = new Set<string>();
     const ambiguousEvents = new Set<string>();
-    const settlements: { id: string; offset: number }[] = [];
+    const settlements: { id: string; offset: number; end: NativeClaudeAgentEnd }[] = [];
     // A delivery that follows its own settlement in one window is the same fact a
     // later window would see as already settled. Only an id settled by an EARLIER
     // row qualifies, and the delivery is resolved after that settlement at commit.
@@ -4896,7 +4984,7 @@ export class NativeClaudeAcquisitionController {
           // older one is fenced out of the current window while the newer one is
           // the evidence that ends it. Keeping both is safe because settling a
           // member is monotone — the second application is a no-op.
-          settlements.push({ id: membership.settle, offset: recordStart });
+          settlements.push({ id: membership.settle, offset: recordStart, end: membership.end ?? "finished" });
           if (!lifetimeOnly) settledEarlier.add(membership.settle);
         }
       }
@@ -5510,7 +5598,7 @@ function readRootConversationTitle(
  *   A `dequeue`, a foreign or unattributable session, and any payload without the
  *   envelope claim nothing at all.
  * - a `task_status` attachment names the provider's own task id and a closed
- *   status. One of `completed`, `failed`, or `cancelled` names the member that
+ *   status. One of `completed`, `failed`, `cancelled`, or `killed` names the member that
  *   ended, which is what settles it exactly. A still-live status for a member
  *   this census already holds confirms that census and changes nothing.
  * - a `queued_command` attachment whose origin is a settled background run proves
@@ -5569,6 +5657,8 @@ function readMembershipTransition(
       if (status !== null
         && SETTLED_TASK_STATUSES.has(status)
         && isValidNativeClaudeBackgroundMemberId(attachment.taskId)) {
+        // This attachment can restate an older status, so it never ends an agent
+        // by itself the way the queue's own stop or failure record does.
         return { settle: attachment.taskId, kind: null };
       }
       if (isValidNativeClaudeBackgroundMemberId(attachment.taskId)
@@ -5643,7 +5733,7 @@ function readQueuedTaskCompletion(
   if (!SETTLED_TASK_STATUSES.has(status)) return { settle: null, kind: null };
   const taskId = readEnvelopeTag(envelope, TASK_NOTIFICATION_ID_TAG);
   if (taskId === null || !isValidNativeClaudeBackgroundMemberId(taskId)) return { settle: null, kind: null };
-  return { settle: taskId, kind: null };
+  return { settle: taskId, kind: null, end: settledTaskEnd(status) };
 }
 
 /**
@@ -5683,6 +5773,7 @@ function readQueuedDeliveryTaskId(attachment: Record<string, unknown>): string |
 
 interface MembershipTransition {
   readonly settle: string | null;
+  readonly end?: NativeClaudeAgentEnd;
   readonly kind: NativeClaudeBackgroundKind | null;
   readonly launch?: string;
   readonly event?: string;

@@ -671,6 +671,7 @@ async function runReviewSettled(
   const exchangeSequence = input.window?.activeExchange?.sequence;
   const reviewResponseMode = input.window?.activeExchange?.reviewResponseMode;
   const interruptedAt = input.window?.activeExchange?.interruptedPassNextSequence;
+  const userJoined = input.window?.activeExchange?.passResponseUserJoined;
   const subsequentDiscovery = input.window?.activeExchange?.subsequentDiscoveryActivity;
   const interruptedPassResponse = input.nativeToolEvidence?.interruptedPassResponse || interruptedAt !== undefined;
   const exchangeWorkspaceChanges = settled.exchangeWorkspaceChanges;
@@ -815,7 +816,7 @@ async function runReviewSettled(
     && responseExchange?.causedByReviewSequence === lastReview.sequence
     && responseExchange.causedByReviewVerdict === "pass"
     && responseExchange.reviewResponseMode === "observation"
-    && (responseExchange.userRequests.length === 0 || (interruptedPassResponse && !freshDelta));
+    && ((!userJoined && responseExchange.userRequests.length === 0) || (interruptedPassResponse && !freshDelta));
   // #736: a caller that cannot record tool evidence passes its own
   // qualifying-activity fact, and it replaces the evidence-derived one here and
   // at the #461 gate below. Absent, both stay evidence-derived.

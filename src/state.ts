@@ -117,6 +117,8 @@ export interface ReviewWindow {
 }
 
 export interface ActiveReviewExchange {
+  /** Unlike the request history offset, this survives a checkpoint advance. */
+  passResponseUserJoined?: true;
   /** A subsequent prompt arrived before a tool-active pass response settled. */
   interruptedPassNextSequence?: number;
   subsequentDiscoveryActivity?: true;
@@ -251,10 +253,12 @@ function appendUserRequest(state: ReviewGateState, text: string): void {
   // The first new request ends the automatic response's own activity, even
   // when it steers a running turn. A subsequent interruption cannot move it.
   const active = window.activeExchange;
-  if (active?.causedByReviewVerdict === "pass" && active.requestHistoryStart === window.requestHistory.length
-    && (active.discoveryActivity || window.evidence.events.some(event =>
-      event.exchangeSequence === active.sequence && event.phase === "tool_call"))) {
-    active.interruptedPassNextSequence = window.evidence.nextSequence;
+  if (active?.causedByReviewVerdict === "pass" && !active.passResponseUserJoined) {
+    active.passResponseUserJoined = true;
+    if (active.requestHistoryStart === window.requestHistory.length && (active.discoveryActivity
+      || window.evidence.events.some(event => event.exchangeSequence === active.sequence && event.phase === "tool_call"))) {
+      active.interruptedPassNextSequence = window.evidence.nextSequence;
+    }
   }
   if (window.requestHistory.length === 0) {
     window.requestHistory.push({

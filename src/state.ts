@@ -136,6 +136,9 @@ export interface ActiveReviewExchange {
 }
 
 export interface ReviewExchangeContext {
+  /** A quiet pass response compares against the reviewed after-state. Keep
+   * its window-relative comparison too, without retaining a second patch. */
+  quietPassWindowDigest?: string;
   /** History length when an automatic assessment became due. Only a
    * recorded review spends it, not completing the exchange or starting a reviewer. */
   reviewDueAtHistoryLength?: number;

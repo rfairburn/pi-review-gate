@@ -6,6 +6,7 @@ import { basename, dirname, join, relative, resolve, isAbsolute, sep } from "nod
 import { resolveReviewers, reviewerConfigFingerprint, reviewerDisplayLabel, reviewerDisplayLabels, unresolvedReviewerSelectionsFor, type DeciderConfig, type ReviewGateConfig } from "./config";
 import { createReviewerQuestionBundle, createReviewBundle, removeReviewBundle, stageNativeReviewBundle, syncNativeReviewWindowArtifacts, syncReviewWindowArtifacts, type ReviewBundle, type ReviewBundleInput } from "./bundle";
 import { isDeepStrictEqual } from "node:util";
+import { createHash } from "node:crypto";
 import { BINARY_SAMPLE_BYTES, looksBinary, compareFileSnapshots, compareSnapshots, createPathSnapshot, type ChangedFile, type FileSnapshot, type SnapshotOmission, type WorkspaceSnapshot } from "./capture";
 import { RAW_CHECKPOINT_DAMAGE_PREFIX, captureRawReviewCheckpointAfterGitLoss, captureReviewAfterCheckpoint, captureReviewCheckpoint, compareReviewCheckpoints, loadReviewCheckpoint, locallyArmedGitWorkspace, matchesLocallyArmedGitWorkspace, releaseReviewCheckpoint, reviewCheckpointGitAbsenceSync, reviewCheckpointWorkspaceRoot, type ReviewCheckpointDescriptor, type ReviewCheckpointChange, type ReviewCheckpointScope, type ReviewCheckpointState } from "./review-checkpoint";
 import { buildUnifiedPatch, type PatchBuildResult } from "./diff";
@@ -764,7 +765,9 @@ async function runReviewSettled(
   const exchangeDelta = settled.evidenceMethod === "snapshot"
     && (exchangeSplit.sideEffectChanges.length > 0 || (exchangeWorkspaceChanges.length > 0
       && (previousExchange?.causedByReviewSequence !== completedExchange?.causedByReviewSequence
-        || !isDeepStrictEqual(previousExchange?.workspaceChanges, exchangeWorkspaceChanges))));
+        || (previousExchange?.quietPassWindowDigest !== undefined
+          ? previousExchange.quietPassWindowDigest !== windowChangeDigest(workspaceChanges)
+          : !isDeepStrictEqual(previousExchange?.workspaceChanges, exchangeWorkspaceChanges)))));
   // A caller that records no evidence of its own (the native lane) supplies the
   // actual tool-activity fact; every other caller derives it from the events
   // this exchange observed.
@@ -909,6 +912,12 @@ async function runReviewSettled(
     return output;
   };
   if (!retry && input.requireNewToolActivity === true && passResponse && !capturedPassActivity) {
+    // A later user exchange reuses the window baseline, not this response's
+    // reviewed after-state. Compare like with like while retaining the actual
+    // response delta for notices and explicit review.
+    if (completedExchange && settled.evidenceMethod === "snapshot" && !completedExchange.activityCutoff) {
+      completedExchange.quietPassWindowDigest = windowChangeDigest(workspaceChanges);
+    }
     return await completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_new_reviewable_activity" }, true);
   }
   if (!retry && (reviewResponseMode === "observation" || reviewResponseMode === "deferred") && !exchangeHasReviewableChanges && !capturedPassActivity) {
@@ -1199,11 +1208,17 @@ function hasNewQualifyingToolCall(window: ReviewWindow | undefined): boolean {
   const isCall = (event: EvidenceEvent): boolean => event.phase === "tool_call" && isReviewableToolObservation(event);
   const earlier = new Set<number>();
   for (const exchange of window.exchanges) {
-    if (exchange.causedByReviewSequence !== lastReview) earlier.add(exchange.sequence);
+    if (exchange.causedByReviewSequence !== lastReview || exchange.quietPassWindowDigest !== undefined) earlier.add(exchange.sequence);
     else if (exchange.evidenceEvents.some(isCall) || exchange.pausedToolDelta) return true;
   }
   return window.evidence.events.some((event) => isCall(event)
     && event.exchangeSequence !== undefined && !earlier.has(event.exchangeSequence));
+}
+
+function windowChangeDigest(changes: readonly ChangedFile[]): string {
+  const hash = createHash("sha256");
+  for (const change of changes) hash.update(JSON.stringify(change));
+  return hash.digest("hex");
 }
 
 /** Paused-exchange outcome when its review evidence is unavailable with the

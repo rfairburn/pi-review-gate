@@ -2907,7 +2907,7 @@ for (const [label, primaryToolOnly] of evidenceModes) {
       } finally { await f.dispose(); }
     });
   }
-  test(`#1211 ${label}: an identical rewrite in an interrupted pass response stays quiet`, async () => {
+  for (const interrupted of [true, false]) test(`#1211 ${label}: an identical rewrite in ${interrupted ? "an interrupted" : "a settled"} pass response stays quiet`, async () => {
     const f = await fixture({ primaryToolOnly }, true, undefined, withControlledReviewer);
     try {
       await f.start("ORIGINAL_REQUEST");
@@ -2921,6 +2921,7 @@ for (const [label, primaryToolOnly] of evidenceModes) {
       assert.equal(await readFile(f.calls, "utf8"), "1");
       await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
       await f.writeScript("BEFORE_SCRIPT\n");
+      if (!interrupted) await f.end();
       await f.start("NEXT_REQUEST");
       await f.end();
       assert.equal(await readFile(f.calls, "utf8"), "1");

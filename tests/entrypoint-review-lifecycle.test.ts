@@ -2682,6 +2682,25 @@ test("#461 a latched truncation flag never rearms automatic Primary review; a ne
   }
 });
 
+test("#1211 a read after a settled pass response cannot claim its sibling drift", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-gate-pass-drift-"));
+  try {
+    const f = await primaryToolPrerequisiteSession(root);
+    const s = await f.open("startup");
+    try {
+      await s.turn(async () => {
+        await s.call("write", { path: "index.ts" });
+        await f.edit("reviewed implementation\n");
+      });
+      assert.equal(await f.reviews(), 1);
+      await s.respond(() => samePassResponse(f, s, "sibling-read"));
+      assert.match(s.notices.join("\n"), POST_PASS_UNATTRIBUTED_WARNING);
+      await s.turn(() => s.call("read", { path: join(f.ws, "index.ts") }));
+      assert.equal(await f.reviews(), 1);
+    } finally { await s.close(); }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test("#461 restored legacy unattributed calls arm only their unreviewed paused exchange, never a later review", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-gate-tool-prerequisite-legacy-"));
   try {

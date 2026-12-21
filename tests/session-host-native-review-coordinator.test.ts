@@ -1686,8 +1686,8 @@ for (const backend of ["claude", "codex"] as const) for (const method of ["Tools
   }
 
   // Only Claude reports a result that can prove an identical rewrite.
-  if (backend === "claude") for (const next of ["chat", "its own shell change"] as const) {
-    test(`#1211 claude ${method}: an identical rewrite interrupted after a pass earns no review by itself (then ${next})`, async () => {
+  if (backend === "claude") for (const next of ["chat", "settled then chat", "its own shell change"] as const) {
+    test(`#1211 claude ${method}: an identical rewrite after a pass earns no review by itself (then ${next})`, async () => {
       const { harness, id, send, note } = await open();
       try {
         await send(ups(id), "root");
@@ -1696,13 +1696,14 @@ for (const backend of ["claude", "codex"] as const) for (const method of ["Tools
         await observationBundle(await send(stop(id), "root"));
         note(claudeTool(id, "same", "Write", { file_path: "index.ts", content: "b\n" },
           { type: "update", filePath: "index.ts", content: "b\n", contentUnchanged: true, structuredPatch: [] }), "root");
+        if (next === "settled then chat") assert.equal((await send({ ...stop(id), stopHookActive: true }, "root")).action, "allow");
         await send(ups(id, "new prompt"), "next");
-        if (next !== "chat") {
+        if (next === "its own shell change") {
           note(hostedBash(backend, id, "shell"), "next");
           await writeFile(join(harness.workspace, "index.ts"), "c\n");
         }
         const answered = await send(stop(id), "next");
-        const newDelta = next !== "chat" && method === "snapshot";
+        const newDelta = next === "its own shell change" && method === "snapshot";
         assert.equal(answered.action, newDelta ? "block" : "allow", answered.userMessage);
         assert.equal(await harness.calls(), newDelta ? 2 : 1);
       } finally {
@@ -1722,7 +1723,15 @@ for (const backend of ["claude", "codex"] as const) for (const method of ["Tools
       note({ ...observation(id, "root", "orphan", "orphan"), call: undefined }, "root");
       await writeFile(join(harness.workspace, "index.ts"), "someone else\n");
       assert.equal((await send({ ...stop(id), stopHookActive: true }, "root")).action, "allow");
+      await send(ups(id, "read only"), "next");
+      note(hostedBash(backend, id, "later-read"), "next");
+      assert.equal((await send(stop(id), "next")).action, "allow");
       assert.equal(await harness.calls(), 1);
+      await send(ups(id, "edit"), "edit");
+      note(hostedWrite(backend, id, "own-write"), "edit");
+      await writeFile(join(harness.workspace, "index.ts"), "own change\n");
+      assert.equal((await send(stop(id), "edit")).action, "block");
+      assert.equal(await harness.calls(), 2);
     } finally {
       await harness.dispose();
     }

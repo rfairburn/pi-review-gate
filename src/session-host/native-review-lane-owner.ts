@@ -388,6 +388,8 @@ export function createNativeReviewLaneOwner(
           },
           admittedPiCommand,
           ...(scopedModels === undefined ? {} : { scopedModels }),
+          // #1217: the manager's live conversation proof, forwarded as it is.
+          ...(input.recovery === undefined ? {} : { recovery: input.recovery }),
           subscribeEvidenceSettings,
         };
         return createCoordinator(coordinatorDependencies);

@@ -46,6 +46,9 @@ import {
 } from "../src/session-host/native-review-lane-owner";
 import type { PersistedReviewGateSource } from "../src/session-host/persisted-review-gate-snapshot";
 
+import { acquireReviewStore } from "../src/session-host/native-review-recovery";
+import { createState } from "../src/state";
+
 const PI_FILE = "/synthetic/pi/dist/cli.js";
 
 const ownedRoots: string[] = [];
@@ -53,6 +56,37 @@ const ownedRoots: string[] = [];
 afterEach(async () => {
   const roots = ownedRoots.splice(0);
   for (const root of roots) await rm(root, { recursive: true, force: true });
+});
+
+test("#1217 only one verified lane can recover a saved provider conversation and workspace", async () => {
+  const agentDir = await mkdtemp(join(tmpdir(), "native-review-identity-"));
+  ownedRoots.push(agentDir);
+  const workspace = join(agentDir, "workspace");
+  await mkdir(workspace);
+  let verified = true;
+  const acquire = (backend = "claude", id = "conversation", cwd = workspace) =>
+    acquireReviewStore({ agentDir, verified: () => verified }, backend, id, cwd);
+  const first = await acquire();
+  try {
+    await first.store.save(createState(), { waveRoots: [], bundles: [] }, undefined, { mark: 7 });
+    await assert.rejects(acquire(), /already owned/);
+    for (const other of [await acquire("codex"), await acquire("claude", "different"), await acquire("claude", "conversation", agentDir)]) {
+      assert.equal(other.restored, undefined);
+      other.release();
+    }
+  } finally { first.release(); }
+  verified = false;
+  await assert.rejects(acquire(), /unverified/);
+  verified = true;
+  const reopened = await acquire();
+  assert.deepEqual(reopened.restored?.primaryIntake, { mark: 7 });
+  reopened.release();
+  const original = JSON.parse(await readFile(first.store.path, "utf8"));
+  original.primaryIntake.mark = 8;
+  const corrupted = JSON.stringify(original);
+  await writeFile(first.store.path, corrupted);
+  await assert.rejects(acquire(), /integrity/i);
+  assert.equal(await readFile(first.store.path, "utf8"), corrupted);
 });
 
 interface LaneHarness {
@@ -293,6 +327,22 @@ test("an armed lane gets this row's facts and this host's one admitted Pi execut
     assert.ok(codex);
     assert.equal(lane.arms[1]!.deps.backend, "codex");
     assert.equal(lane.arms[1]!.deps.admittedPiCommand, PI_FILE);
+  } finally {
+    await lane.dispose();
+  }
+});
+
+test("#1217 the manager's conversation proof reaches the coordinator unchanged, and is absent when the manager has none", async () => {
+  const lane = await createLaneHarness({ initial: settings(true, true) });
+  try {
+    const recovery = { agentDir: "/row/agent", verified: (sessionId: string) => sessionId === "session-1" };
+    lane.owner.create({ ...CLAUDE_ARM, recovery });
+    lane.owner.create({ ...CODEX_ARM, recovery });
+    lane.owner.create(CLAUDE_ARM);
+    const seen = lane.arms.map(({ deps }) => deps as { readonly recovery?: unknown });
+    assert.equal(seen[0]!.recovery, recovery);
+    assert.equal(seen[1]!.recovery, recovery);
+    assert.equal("recovery" in seen[2]!, false);
   } finally {
     await lane.dispose();
   }

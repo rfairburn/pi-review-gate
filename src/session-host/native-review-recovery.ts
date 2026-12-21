@@ -1,0 +1,57 @@
+import { createHash } from "node:crypto";
+import { lstat, realpath } from "node:fs/promises";
+import { join } from "node:path";
+import { SessionStateStore } from "../session-state";
+import { createSessionHostStateDirectoryAsync, sessionHostStateDir } from "./roster-store";
+
+export interface NativeReviewRecovery {
+  readonly agentDir: string;
+  readonly verified: (sessionId: string) => boolean;
+}
+
+// The roster owner excludes other hosts in this agent directory. Two live
+// lanes within it must not independently advance the same sidecar revision.
+const owners = new Map<string, symbol>();
+
+async function privateDirectory(path: string): Promise<void> {
+  const creation = await createSessionHostStateDirectoryAsync(path);
+  if (creation.outcome !== "created-protected" && creation.outcome !== "existing") throw new Error("review storage unavailable");
+  const stat = await lstat(path);
+  if (!stat.isDirectory() || await realpath(path) !== path || (process.platform !== "win32"
+    && (stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0))) throw new Error("unsafe review storage");
+}
+
+/** Raw records and the sidecar share a stable root outside the per-run
+ * directory. No path, checkpoint namespace or owner comes from saved data. */
+export async function acquireReviewStore(recovery: NativeReviewRecovery, backend: string, sessionId: string, workspace: string) {
+  const cwd = await realpath(workspace);
+  const root = sessionHostStateDir(await realpath(recovery.agentDir));
+  const key = createHash("sha256").update(JSON.stringify([backend, sessionId, cwd])).digest("hex");
+  const agentDir = join(root, `primary-review-${key}`);
+  if (owners.has(agentDir)) throw new Error("review already owned");
+  const token = Symbol();
+  owners.set(agentDir, token);
+  const release = () => { if (owners.get(agentDir) === token) owners.delete(agentDir); };
+  try {
+    await privateDirectory(root);
+    await privateDirectory(agentDir);
+    const store = new SessionStateStore({ sessionFile: join(agentDir, "primary"), sessionId, cwd });
+    const stat = await lstat(store.path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error("unsafe review state");
+    const scope = { agentDir, sessionId };
+    // A provisional prompt may arm new work, but cannot read a previous
+    // conversation's request, findings or baseline on the strength of its ID.
+    if (stat && !recovery.verified(sessionId)) throw new Error("unverified review identity");
+    const restored = stat ? await store.restore(cwd, scope, { retainPrimaryReview: true }) : undefined;
+    if (stat && (!restored || !recovery.verified(sessionId))) throw new Error("review ownership lost");
+    return { scope, store, restored, release };
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+export type NativeReviewStore = Awaited<ReturnType<typeof acquireReviewStore>>;

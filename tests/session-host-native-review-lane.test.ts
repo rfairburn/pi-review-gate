@@ -36,6 +36,9 @@ import {
   type NativeStatusObserverContext,
   type StatusRegistrar,
 } from "../src/session-host/instances";
+import type { OwnedCodexBackendLease } from "../src/session-host/native-codex-backend";
+import type { NativeCodexTuiRootFactsSnapshot } from "../src/session-host/native-codex-tui-root-facts";
+import { createNativeStatusObserverFactory } from "../src/session-host/native-observer-factory";
 import type {
   NativeHookSourceHandlers,
   NativeReviewRegistration,
@@ -255,6 +258,10 @@ interface HarnessOptions {
    * staged files are still adopted and released exactly once.
    */
   gateProvider?: boolean;
+  /** Extra descriptor fields the fake provider answers with. */
+  descriptor?: (backend: NativeCliBackend, request: NativeCliLaunchRequest) => object;
+  /** Extra manager options, such as another observer factory. */
+  manager?: Partial<InstanceManagerOptions>;
 }
 
 function makeHarness(label: string, options: HarnessOptions = {}): Harness {
@@ -331,6 +338,7 @@ function makeHarness(label: string, options: HarnessOptions = {}): Harness {
       env: { PATH: "/synthetic/bin", HOME: home },
       cwd: request.workspace,
       ...(nativeReview === undefined ? {} : { nativeReview }),
+      ...options.descriptor?.(backend, request),
     } as NativeCliLaunchDescriptor;
     if (options.gateProvider === true) {
       return new Promise<NativeCliLaunchDescriptor>((resolve) => {
@@ -359,6 +367,7 @@ function makeHarness(label: string, options: HarnessOptions = {}): Harness {
       return pty;
     },
     ...(options.reviewLane === "off" ? {} : { nativeReviewLane: { create: (input) => create?.(input) } }),
+    ...options.manager,
   };
   let manager: InstanceManager;
   try {
@@ -596,6 +605,191 @@ test("#824 both native backends' lanes receive an exact managed task census; no 
     for (const census of censuses) {
       assert.equal(await census!("0f8fad5b-d9cb-469f-a165-70867728950e"), null, "a retired run is unknown, never zero");
     }
+  });
+});
+
+const UUID_B = "5b2c3d4e-6f70-4b8c-9dae-1f2a3b4c5d6e";
+
+test("#1217 a Claude lane's recovery proof is its real observer's live conversation in this workspace, with no MCP lane", async () => {
+  await withHarness("recovery-claude", async (harness) => {
+    const id = await createClaude(harness);
+    const recovery = harness.creates[0]!.recovery!;
+    assert.equal(recovery.agentDir, realpathSync(harness.agentDir), "the durable agent directory, not the disposable checkpoint");
+    const send = (event: Record<string, unknown>): void => harness.registrar.hookHandlers.get(id)!.onEvent(hook(event));
+    const start = (session: string, source: string, cwd: string): void =>
+      send({ hook_event_name: "SessionStart", session_id: session, source, cwd });
+    assert.equal(recovery.verified(UUID_A), false, "nothing is proved before the provider names a conversation");
+    send({ hook_event_name: "PostToolUse", session_id: UUID_B, tool_name: "Edit", tool_use_id: "t-0" });
+    assert.equal(recovery.verified(UUID_B), false, "a hook that only claims an id proves nothing");
+    start(UUID_A, "startup", harness.workspace);
+    assert.equal(recovery.verified(UUID_A), true);
+    assert.equal(recovery.verified(UUID_B), false, "another conversation is never this one");
+    assert.equal(recovery.verified(""), false);
+    assert.equal(recovery.verified(undefined as never), false);
+
+    send({ hook_event_name: "SessionEnd", session_id: UUID_A, reason: "clear" });
+    assert.equal(recovery.verified(UUID_A), false, "the replaced conversation is gone at once");
+    start(UUID_B, "clear", harness.workspace);
+    assert.equal(recovery.verified(UUID_B), true);
+    assert.equal(recovery.verified(UUID_A), false, "the reused row does not carry the earlier conversation");
+
+    send({ hook_event_name: "SessionEnd", session_id: UUID_B, reason: "other" });
+    assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B, "the restart id is kept");
+    assert.equal(recovery.verified(UUID_B), false, "but an ended session is not live proof");
+    start(UUID_A, "resume", harness.workspace);
+    assert.equal(recovery.verified(UUID_A), true);
+    start(UUID_B, "resume", harness.root);
+    assert.equal(recovery.verified(UUID_B), false, "the same provider in another workspace proves nothing here");
+    assert.equal(recovery.verified(UUID_A), false);
+    start(UUID_A, "resume", harness.workspace);
+    assert.equal(recovery.verified(UUID_A), true);
+
+    harness.spawned[0]!.emitExit(0);
+    assert.equal(recovery.verified(UUID_A), false, "an exited run is stale");
+  }, { manager: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
+});
+
+test("#1217 a restored Claude row is unverified until its own provider resumes the saved conversation, and a retired run stays unverified", async () => {
+  await withHarness("recovery-restore", async (harness) => {
+    const restore = (): Promise<string> => harness.manager.create({
+      workspace: harness.workspace, backend: "claude", nativeResumeConversationId: UUID_A,
+    } as CreateInstanceOptions);
+    const resume = (id: string): void => harness.registrar.hookHandlers.get(id)!.onEvent(
+      hook({ hook_event_name: "SessionStart", session_id: UUID_A, source: "resume", cwd: harness.workspace }));
+    const first = await restore();
+    const before = harness.creates[0]!.recovery!;
+    assert.equal(harness.manager.readNativeConversationIdentity(first)?.conversationId, UUID_A);
+    assert.equal(before.verified(UUID_A), false, "the saved id is intent, not proof");
+    resume(first);
+    assert.equal(before.verified(UUID_A), true);
+
+    harness.spawned[0]!.emitExit(0);
+    const second = await restore();
+    resume(second);
+    assert.equal(harness.creates[1]!.recovery!.verified(UUID_A), true, "the replacement run proves the conversation itself");
+    assert.equal(before.verified(UUID_A), false, "the old run's proof never revives");
+    await harness.manager.dispose();
+    assert.equal(harness.creates[1]!.recovery!.verified(UUID_A), false);
+  }, { manager: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
+});
+
+test("#1217 a run whose review lane was dropped by its launch verifies nothing", async () => {
+  await withHarness("recovery-dropped", async (harness) => {
+    const id = await createClaude(harness);
+    assert.equal(harness.observers.get(id)!.context.emitConversationIdentity!(UUID_A), true);
+    assert.equal(harness.manager.hasProvedNativeConversation(id), true, "the row itself is unaffected");
+    assert.equal(harness.creates[0]!.recovery!.verified(UUID_A), false);
+  }, { reviewOutcome: "unavailable" });
+});
+
+test("#1217 an attached Claude job's saved route is not proof until its daemon confirms the job", async () => {
+  const launchId = "ab".repeat(16);
+  const connection = {};
+  let live = false;
+  await withHarness("recovery-attached", async (harness) => {
+    const id = await harness.manager.create({
+      workspace: harness.workspace, backend: "claude", nativeResumeConversationId: UUID_A, claudeAttachLaunchId: launchId,
+    } as CreateInstanceOptions);
+    const recovery = harness.creates[0]!.recovery!;
+    assert.equal(harness.manager.list().find((row) => row.id === id)?.lifecycle, "alive");
+    await settleMany();
+    assert.equal(recovery.verified(UUID_A), false, "the route alone names the conversation");
+    live = true;
+    await until(() => recovery.verified(UUID_A), "the daemon confirmed the exact job");
+    assert.equal(recovery.verified(UUID_B), false);
+  }, {
+    descriptor: () => ({ claudeAttachRouting: {
+      launchId, conversationId: UUID_A, attached: true, reviewPrepared: true,
+      refresh: async () => live ? "idle" : undefined, publish: async () => true,
+    } }),
+    manager: {
+      nativeStatusObserverFactory: createNativeStatusObserverFactory(),
+      claudeAttachSlot: () => "slot-1",
+      nativeMcpLane: {
+        registrar: {
+          registerNativeMcpSource: (instanceId, backend) => ({
+            bootstrap: {
+              version: 1, type: "native_mcp_bootstrap", socketPath: `/synthetic/native-mcp/${instanceId}.sock`,
+              generation: randomUUID(), instanceId, backend, token: randomBytes(32).toString("hex"),
+            },
+            release: () => undefined,
+            liveConnection: () => connection,
+          }),
+        },
+        serverName: `pi_review_gate_${"a1".repeat(16)}`,
+        delegate: { listTools: async () => [], callTool: async () => { throw new Error("unused"); } },
+        claudeContinuity: true,
+      },
+    },
+  });
+});
+
+test("#1217 a Codex lane's recovery proof needs the relay's current root and its observer's workspace proof", async () => {
+  let snapshot: NativeCodexTuiRootFactsSnapshot = { phase: "candidate", connectionId: "c-1", candidateThreadId: UUID_A };
+  let proved = "";
+  let stopRequested = false;
+  let settle!: (value: unknown) => void;
+  await withHarness("recovery-codex", async (harness) => {
+    const id = await createCodex(harness);
+    assert.equal(harness.manager.list().find((row) => row.id === id)?.lifecycle, "alive");
+    const recovery = harness.creates[0]!.recovery!;
+    const observer = harness.observers.get(id)!;
+    (observer as NativeStatusObserver).readOwnedCodexWorkspaceProof = (_source, thread, connection, selection) =>
+      `${thread}|${connection}|${selection}` === proved;
+    proved = `${UUID_A}|c-1|0`;
+    assert.equal(recovery.verified(UUID_A), false, "a selected root is not an accepted identity");
+    assert.equal(observer.context.emitConversationIdentity!(UUID_A), true);
+    assert.equal(recovery.verified(UUID_A), true, "a resumed root is proved before its first turn binds");
+    snapshot = { phase: "bound", connectionId: "c-1", rootThreadId: UUID_A };
+    assert.equal(recovery.verified(UUID_A), true);
+    assert.equal(recovery.verified(UUID_B), false);
+
+    proved = "";
+    assert.equal(recovery.verified(UUID_A), false, "the workspace proof was lost");
+    proved = `${UUID_A}|c-1|0`;
+    for (const lost of [
+      { phase: "reconnecting", connectionId: "c-1" },
+      { phase: "withdrawn", withdrawal: "generation-closed" },
+      { phase: "bound", rootThreadId: UUID_A },
+      { phase: "bound", connectionId: "c-2", rootThreadId: UUID_A },
+      { phase: "bound", connectionId: "c-1", rootThreadId: UUID_A, selection: 1 },
+      { phase: "bound", connectionId: "c-1", rootThreadId: UUID_B },
+    ] as NativeCodexTuiRootFactsSnapshot[]) {
+      snapshot = lost;
+      assert.equal(recovery.verified(UUID_A), false, JSON.stringify(lost));
+      assert.equal(recovery.verified(UUID_B), false, JSON.stringify(lost));
+    }
+    snapshot = { phase: "bound", connectionId: "c-1", rootThreadId: UUID_A };
+    assert.equal(recovery.verified(UUID_A), true, "the kept identity is proved again on the same root");
+    (observer as NativeStatusObserver).readOwnedCodexWorkspaceProof = () => { throw new Error("synthetic"); };
+    assert.equal(recovery.verified(UUID_A), false, "a throwing proof is no proof");
+    (observer as NativeStatusObserver).readOwnedCodexWorkspaceProof = () => true;
+    assert.equal(recovery.verified(UUID_A), true);
+    stopRequested = true;
+    assert.equal(recovery.verified(UUID_A), false, "a stopping backend proves nothing");
+    settle({ status: "settled", child: "exited", code: 0, signal: null, stdout: "ended", stderr: "ended" });
+  }, {
+    descriptor: (_backend, request) => ({ ownedCodex: {
+      backendEnv: {},
+      renderBackend: () => ({ file: "/synthetic/bin/codex", args: [], env: {}, cwd: request.workspace }),
+      renderTui: () => ({ file: "/synthetic/bin/codex", args: [], env: {}, cwd: request.workspace }),
+    } }),
+    manager: {
+      ownedCodexBackendFactory: ({ identity }) => ({
+        identity,
+        readiness: Promise.resolve({
+          endpoint: "ws://127.0.0.1:1",
+          readObserverBearer: () => "synthetic-bearer",
+          createTuiConnection: () => ({ endpoint: "ws://127.0.0.1:1", args: [], env: {} }),
+          tuiRootFacts: { current: () => snapshot, watch: () => () => undefined },
+        }),
+        settlement: new Promise((resolve) => { settle = resolve; }),
+        status: () => ({
+          identity, phase: stopRequested ? "stopping" : "ready", ready: true, stopRequested, exitObserved: false, settled: false,
+        }),
+        requestStop: () => { stopRequested = true; },
+      }) as unknown as OwnedCodexBackendLease,
+    },
   });
 });
 

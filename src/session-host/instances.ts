@@ -1603,6 +1603,18 @@ export interface NativeReviewLaneOwner {
 		 */
 		readonly managedTaskRevision?: (sessionId: string) => string;
 		readonly pendingTaskResults?: (sessionId: string) => readonly string[];
+		/**
+		 * #1217: what a coordinator needs to keep a conversation's review record
+		 * across a restart. `agentDir` is the canonical agent directory, never this
+		 * lane's disposable `checkpointAgentDir`.
+		 *
+		 * `verified(sessionId)` says whether this exact run has proved, and still holds
+		 * live, that provider conversation in this row's workspace. It is read at call
+		 * time, may be asked at any moment (not only during a review request), needs no
+		 * MCP lane, and never throws. A saved or expected id is not proof, and `false`
+		 * only means "not proved now".
+		 */
+		readonly recovery?: { readonly agentDir: string; readonly verified: (sessionId: string) => boolean };
 	}): NativeReviewCoordinatorHandle | undefined;
 }
 
@@ -2859,6 +2871,12 @@ interface OwnedNativeStatusRun {
 	activated: boolean;
 	/** True once this run's staged artifacts were released (or none existed). */
 	artifactsReleased: boolean;
+	/**
+	 * #1217: the Claude conversation whose own ordinary root `SessionEnd` arrived. The
+	 * observer keeps that id as the restart identity, so the row still holds it; an
+	 * identity accepted later clears this. Only review recovery reads it.
+	 */
+	endedClaudeConversationId?: string;
 }
 
 /**
@@ -7134,6 +7152,11 @@ export class InstanceManager {
 			// its conversation: neither the lane nor the observer may act on it.
 			return;
 		}
+		if (event.backend === "claude" && event.hook_event_name === "SessionEnd" && event.agent_id === undefined
+			&& event.reason !== "clear" && event.reason !== "resume" && event.session_id === record.nativeConversationId) {
+			// The observer itself decides a `clear`/`resume` end (it may be a stale one).
+			run.endedClaudeConversationId = event.session_id;
+		}
 		const clearPhase = lane !== undefined && continuity === undefined && event.backend === "claude"
 			? this.#beforeNativeMcpClaudeHook(record, run, lane, event)
 			: undefined;
@@ -7468,6 +7491,7 @@ export class InstanceManager {
 		const firstProof = record.nativeConversationConfirmed !== true;
 		record.nativeConversationConfirmed = true;
 		record.nativeConversationLive = true;
+		run.endedClaudeConversationId = undefined;
 		// The MCP lane binds once to this run's first accepted proof and is revoked by
 		// any different one (#682); it never follows a conversation change, except the
 		// exact successor of a proved Claude `/clear` or `/resume`, or (#839) an owned Codex
@@ -8835,11 +8859,14 @@ export class InstanceManager {
 			return false;
 		}
 		let handle: NativeReviewCoordinatorHandle | undefined;
+		const workspace = record.workspace;
+		// The chain starts at the canonical agent directory.
+		const agentDir = checkpoint.chain[0]?.path;
 		try {
 			handle = owner.create({
 				rowId: record.id,
 				backend,
-				workspace: record.workspace,
+				workspace,
 				checkpointAgentDir: checkpoint.path,
 				backgroundCensus: async (request) => {
 					const observer = run.observer;
@@ -8858,6 +8885,11 @@ export class InstanceManager {
 				managedTaskRevision: (sessionId: string): string =>
 					this.#nativeReviewManagedTaskRevision(run, sessionId),
 				pendingTaskResults: sessionId => this.#reviewContinuations(run, sessionId)?.tasks ?? [],
+				...(agentDir === undefined ? {} : { recovery: {
+					agentDir,
+					verified: (sessionId: string): boolean =>
+						this.#nativeReviewConversationVerified(record, run, workspace, sessionId),
+				} }),
 			});
 		} catch {
 			handle = undefined;
@@ -10920,6 +10952,45 @@ async #ensureNativeReviewDirectoryAsync(
 		if (contribution.status !== "known" || native === null) return null;
 		const combined = native + contribution.count;
 		return Number.isSafeInteger(combined) ? combined : null;
+	}
+
+	/**
+	 * #1217: whether this run currently holds live provider proof of `sessionId` in
+	 * the workspace its review lane was armed for (see `NativeReviewLaneOwner.create`).
+	 *
+	 * Both observers accept an identity only after matching the provider's own
+	 * workspace: Claude from its authenticated root `SessionStart`, Codex from its own
+	 * root read. An attached Claude job's first identity comes from its saved route
+	 * instead, so it also needs the daemon's confirmation. Codex keeps its accepted id
+	 * across a dropped connection, so its relay's current root and its observer's
+	 * current workspace proof must both still name it.
+	 */
+	#nativeReviewConversationVerified(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		workspace: string,
+		sessionId: string,
+	): boolean {
+		try {
+			const pty = run.capturePty;
+			if (run.retired || !run.activated || record.nativeStatusRun !== run || record.backend !== run.backend
+				|| run.reviewLane === undefined || run.reviewLane.retired
+				|| run.capture === undefined || pty === undefined
+				|| record.nativeCliIncarnation !== run.captureIncarnation
+				|| record.nativeStatusObserverGeneration !== run.captureGeneration
+				|| !this.#nativeCliInputAdmissible(record, pty)
+				|| record.workspace !== workspace) return false;
+			if (!isNativeConversationId(sessionId) || record.nativeConversationId !== sessionId
+				|| record.nativeConversationLive !== true || !this.hasProvedNativeConversation(record.id)) return false;
+			if (run.backend === "claude") return run.endedClaudeConversationId !== sessionId;
+			const resource = record.nativeCodexBackend;
+			if (resource === undefined || !nativeMcpOwnedBackendLive(resource)) return false;
+			const root = nativeCodexRootSelection(resource);
+			return root?.connectionId !== undefined && root.threadId === sessionId
+				&& this.#codexRecoveredWorkspaceProved(run, resource, sessionId, root.connectionId, root.selection, false);
+		} catch {
+			return false;
+		}
 	}
 
 	/**

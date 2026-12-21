@@ -439,6 +439,7 @@ interface Conversation {
    * window to it. Remember the choice even if a later capture fails. */
   unscopedToolOnly?: boolean;
   pendingMethodNotice?: string;
+  pendingMethodSave?: symbol;
   /** An arm-time fallback whose Codex turn has not yet been proved. */
   provisionalFallbackTurn?: string;
   /** This conversation's serialized request chain; never shared across ids. */
@@ -1055,10 +1056,12 @@ export function createNativeReviewCoordinator(
     const controller = new AbortController();
     conversation.controllers.add(controller);
     inFlight.add(controller);
-    // Queue even an apparent no-op: a previous save may still be capturing
-    // the opposite basis. Never change the inputs of a running reviewer.
+    // Compare only the last selection waiting behind an assessment, as Pi
+    // does. A toggle back before settlement must not cause a transient reset.
+    const save = conversation.pendingMethodSave = Symbol();
     const operation = conversation.chain.then(async () => {
-      if (controller.signal.aborted) return [];
+      if (controller.signal.aborted || conversation.pendingMethodSave !== save) return [];
+      conversation.pendingMethodSave = undefined;
       return applyEvidenceMethod(conversation, config, controller.signal);
     }).finally(() => {
       conversation.controllers.delete(controller);
@@ -1663,6 +1666,7 @@ export function createNativeReviewCoordinator(
     conflictsWithBoundary: (() => boolean) | undefined,
     recordResponse: (window: ReviewWindow, exchange: ActiveReviewExchange) => void,
     onFallback: () => void,
+    onSkippedRebase: (window: ReviewWindow) => void,
   ): Promise<NativeReviewVerdict> {
     const state = conversation.state;
     const window = state.reviewWindow;
@@ -1803,7 +1807,7 @@ export function createNativeReviewCoordinator(
     // settlement latched the session for subsequent windows.
     const session: PrimaryEvidenceSession = { primarySnapshotFallback: state.primarySnapshotFallback };
     const evidencePolicy = !structured ? primaryEvidencePolicy(config)
-      : window.baseline.kind === "tool" ? primaryEvidencePolicy(captureConfig ?? config, session)
+      : window.baseline.kind === "tool" ? primaryEvidencePolicy(window.baseline.fallback ? captureConfig ?? config : config, session)
       : {
         ...primaryEvidencePolicy(captureConfig ?? config),
         // Keep the armed method and basis; a new checkpoint failure is decided
@@ -2086,6 +2090,10 @@ export function createNativeReviewCoordinator(
       // only the future can be described, and never to a completed turn this row
       // failed to review.
       if (evidenceUnavailable) {
+        // A failed prospective capture with fallback Off skips one assessment.
+        // Consume only its diagnostic at delivery, not the pending tool work.
+        if (output.queuedCheckpointFailureHandled && window.baseline.kind === "tool" && !window.baseline.fallback
+          && !evidencePolicy.toolOnly && (!structured || matched)) onSkippedRebase(window);
         if (structured) return { action: "allow", userMessage: boundedUserMessage([
           ...notices, "This turn stays pending for a later Stop.",
         ]) };
@@ -2596,6 +2604,7 @@ export function createNativeReviewCoordinator(
     let armedPrompt: ReviewWindow | undefined;
     let pendingFallbackArm: { window: ReviewWindow; commit: () => void } | undefined;
     let latchAtDelivery = false;
+    let skippedRebase: ReviewWindow | undefined;
     let response: { window: ReviewWindow; exchange: ActiveReviewExchange } | undefined;
     // The broker's signal ends when the row hangs up; dispose aborts the
     // derived controller instead. The reason object is carried through so a
@@ -2752,6 +2761,7 @@ export function createNativeReviewCoordinator(
           abandonObservationPrompt();
         }
       } else {
+        if (skippedRebase && skippedRebase === conversation.state.reviewWindow) clearReviewCheckpointFailure(skippedRebase);
         if (latchAtDelivery && exactCaptureScope(captureScope)) {
           latchPrimarySnapshotFallback(conversation.state);
           conversation.provisionalFallbackTurn = undefined;
@@ -2844,9 +2854,18 @@ export function createNativeReviewCoordinator(
         // the first hook that observes the new preference, even on a Stop.
         const armed = conversation.state.reviewWindow;
         if (armed?.baseline && configuredToolOnly(conversation, armed) !== effectiveReviewEvidenceSettings(config).primaryToolOnly) {
+          // If capture or release is cancelled before ordinary prompt arming,
+          // finish still records owned guidance, without authorizing a correction.
+          if (request.event === "UserPromptSubmit" && isUserGuidance(request)) {
+            commitPrompt = () => {
+              rememberUserRequest(conversation.state, request.prompt);
+              return undefined;
+            };
+          }
           const messages = await applyEvidenceMethod(conversation, config, controller.signal, lostBoundary);
           conversation.pendingMethodNotice = boundedUserMessage([conversation.pendingMethodNotice, ...messages]);
           if (controller.signal.aborted || lostBoundary()) return { action: "allow" };
+          commitPrompt = undefined;
         }
         if (request.event === "UserPromptSubmit") {
           if (conversation.provisionalFallbackTurn !== undefined && captureScope === "provisional"
@@ -2907,7 +2926,7 @@ export function createNativeReviewCoordinator(
         }
         return await settleConversation(conversation, request, config, controller.signal, reconciled, observationCut, captureScope,
           conflictsWithBoundary === undefined ? undefined : lostBoundary, (window, exchange) => { response = { window, exchange }; },
-          () => { latchAtDelivery = true; });
+          () => { latchAtDelivery = true; }, window => { skippedRebase = window; });
       })
       .then(finish)
       .catch((error: unknown) => finish({

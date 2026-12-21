@@ -1363,58 +1363,94 @@ for (const backend of ["claude", "codex"] as const) {
     }
   });
 
-  test(`#1215 ${backend}: a running reviewer keeps its captured input and the change applies to the correction it requests`, async (t) => {
-    const harness = await createHarness({ backend, git: false });
-    const id = "change-during-review";
-    const send = sender(harness);
-    const guard = hangGuard("a method change during a review");
-    let release!: () => void;
-    const held = new Promise<void>((resolve) => { release = resolve; });
-    // The real run stays unsettled until the save has been issued.
-    const realRun = reviewCore.runReview;
-    const mocked = t.mock.method(reviewCore, "runReview", async (input: ReviewRunInput) => {
-      const output = await realRun(input);
-      await held;
-      return output;
-    });
+  test(`#1215 ${backend}: cancelled rebase keeps the prompt as guidance`, async () => {
+    const hold = captureHold();
+    const harness = await createHarness({ backend, git: false, observeBaselineCapture: hold.seam });
+    const id = "cancel-rebase";
     try {
-      await harness.setMode("needs_changes");
+      selectEvidence(harness, { primaryToolOnly: true });
+      const send = sender(harness);
       await send(ups(id));
       reportWrite(harness, id, "root", "initial");
-      await writeFile(join(harness.workspace, "initial.ts"), "initial\n", "utf8");
-      const reviewing = send(stop(id));
-      await waitFor(async () => await harness.calls() === 1);
-      selectEvidence(harness, { primaryToolOnly: true });
-      // The save may answer now or after the review: either way it is disclosed once.
-      const saving = saveEvidenceSettings(harness).then((notices) => ({ notices }), (error: unknown) => ({ error }));
-      release();
-      const blocked = await guard.watch(reviewing);
-      const saved = await guard.watch(saving);
-      if ("error" in saved) throw saved.error;
-      mocked.mock.restore();
-
-      assert.match(blocked.userMessage ?? "", /changes requested/, "the running review still settles");
-      const first = await observationBundle(blocked);
-      const metadata = JSON.parse(await readText(join(first.invocation, "metadata.json")));
-      assert.equal(metadata.evidenceMethod, "snapshot");
-      assert.deepEqual(eventCalls(first.evidence), ["initial call"]);
-      assert.deepEqual(await changedPaths(first.invocation), ["initial.ts"]);
-      const firstEvidence = await readText(join(first.invocation, "evidence.json"));
-
-      reportWrite(harness, id, "root", "after change");
-      const corrected = await send(correctionStop(id));
-      const second = await observationBundle(corrected, "0002");
-      await assertToolMethodBundle(second.invocation, "tool-only");
-      assert.deepEqual(eventCalls(second.evidence), ["after change call"], "the correction's own work is not lost to the deferred reset");
-      await assertSameWindow({ first, firstEvidence }, second);
-      assert.equal(occurrences([...saved.notices, blocked.userMessage, corrected.userMessage], METHOD_RESET), 1);
-      assert.equal(await harness.calls(), 2);
+      selectEvidence(harness, { primaryToolOnly: false });
+      hold.arm();
+      const abort = newAbortSignal();
+      const pending = harness.coordinator.onReviewRequest(observationCut(backend, ups(id, "also cap the retry"), "next"), abort.signal, true);
+      await waitFor(() => hold.held() === 1);
+      abort.abort();
+      hold.release();
+      await pending;
+      await send(ups(id, "continue"), "later");
+      reportWrite(harness, id, "later", "new");
+      await writeFile(join(harness.workspace, "new.ts"), "new");
+      const reviewed = await observationBundle(await send(stop(id), "later"));
+      assert.match(await readText(join(reviewed.invocation, "request.md")), /also cap the retry/);
     } finally {
-      release();
-      guard.done();
+      hold.release();
       await harness.dispose();
     }
   });
+
+  for (const revert of [false, true]) {
+    test(`#1215 ${backend}: a running reviewer keeps its captured input (revert: ${revert})`, async (t) => {
+      const harness = await createHarness({ backend, git: false });
+      const id = "change-during-review";
+      const send = sender(harness);
+      const guard = hangGuard("a method change during a review");
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      // The real run stays unsettled until the save has been issued.
+      const realRun = reviewCore.runReview;
+      const mocked = t.mock.method(reviewCore, "runReview", async (input: ReviewRunInput) => {
+        const output = await realRun(input);
+        await held;
+        return output;
+      });
+      try {
+        await harness.setMode("needs_changes");
+        await send(ups(id));
+        reportWrite(harness, id, "root", "initial");
+        await writeFile(join(harness.workspace, "initial.ts"), "initial\n", "utf8");
+        const reviewing = send(stop(id));
+        await waitFor(async () => await harness.calls() === 1);
+        selectEvidence(harness, { primaryToolOnly: true });
+        // The save may answer now or after the review: either way it is disclosed once.
+        const saving = saveEvidenceSettings(harness).then((notices) => ({ notices }), (error: unknown) => ({ error }));
+        if (revert) selectEvidence(harness, { primaryToolOnly: false });
+        const reverted = revert ? saveEvidenceSettings(harness) : undefined;
+        release();
+        const blocked = await guard.watch(reviewing);
+        const saved = await guard.watch(saving);
+        if ("error" in saved) throw saved.error;
+        if (reverted) {
+          assert.deepEqual(await guard.watch(reverted), []);
+          assert.deepEqual(saved.notices, []);
+        }
+        mocked.mock.restore();
+
+        assert.match(blocked.userMessage ?? "", /changes requested/, "the running review still settles");
+        const first = await observationBundle(blocked);
+        const metadata = JSON.parse(await readText(join(first.invocation, "metadata.json")));
+        assert.equal(metadata.evidenceMethod, "snapshot");
+        assert.deepEqual(eventCalls(first.evidence), ["initial call"]);
+        assert.deepEqual(await changedPaths(first.invocation), ["initial.ts"]);
+        const firstEvidence = await readText(join(first.invocation, "evidence.json"));
+
+        reportWrite(harness, id, "root", "after change");
+        const corrected = await send(correctionStop(id));
+        const second = await observationBundle(corrected, "0002");
+        if (!revert) await assertToolMethodBundle(second.invocation, "tool-only");
+        assert.deepEqual(eventCalls(second.evidence), revert ? ["initial call", "after change call"] : ["after change call"]);
+        await assertSameWindow({ first, firstEvidence }, second);
+        assert.equal(occurrences([...saved.notices, blocked.userMessage, corrected.userMessage], METHOD_RESET), revert ? 0 : 1);
+        assert.equal(await harness.calls(), 2);
+      } finally {
+        release();
+        guard.done();
+        await harness.dispose();
+      }
+    });
+  }
 
   test(`#1215 ${backend}: a superseded settings capture releases its checkpoint without changing the next conversation`, async () => {
     const hold = captureHold();
@@ -1471,6 +1507,10 @@ for (const backend of ["claude", "codex"] as const) {
           assert.equal(result.action, "allow");
           assert.equal(await harness.calls(), 0);
           assert.match(result.userMessage ?? "", /not reviewed|disabled/i);
+          await send(ups(id, "try again"), "next");
+          reportWrite(harness, id, "next", "later");
+          const retry = await observationBundle(await send(stop(id), "next"));
+          assert.deepEqual(eventCalls(retry.evidence), ["retained call", "later call"]);
         }
       } finally {
         await undo?.();

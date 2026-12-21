@@ -7,6 +7,7 @@ import {
   checkpointReviewWindow,
   clearReviewState,
   closeReviewWindow,
+  continueCappedCorrection,
   createState,
   freezeReviewWindowConfig,
   getReviewerQuestionWindow,
@@ -17,10 +18,12 @@ import {
   reconcileWindowReviewerSelection,
   recordAcceptedReviewerQuestion,
   recordReviewerFeedback,
+  recordReviewerFeedbackAndArmExchange,
   rememberUserRequest,
   setReviewWindowBaseline,
   setReviewWindowCheckpointBaseline,
   snapshotOfReviewBaseline,
+  type ReviewBaseline,
 } from "../src/state";
 import { duplicateReviewerSelectionsFor, materializeReviewConfig, normalizeConfig, resolveReviewers, unresolvedReviewerSelectionsFor } from "../src/config";
 import { reviewerSelectionDigest } from "../src/session-state";
@@ -231,7 +234,7 @@ test("buildRequestContext preserves user guidance and prior capped reviewer feed
   assert.match(context, /A guard is missing/);
 
   markCappedFeedbackSent(state);
-  assert.match(buildRequestContext(state), /feedback held at the correction cap, then sent by \/review-continue/);
+  assert.match(buildRequestContext(state), /feedback held at the correction cap, then sent for correction/);
 });
 
 test("buildRequestContext can focus correction prompts on only the latest prior review", () => {
@@ -1009,4 +1012,87 @@ test("snapshot-input mutation helpers refuse to layer over a Git baseline", () =
     () => armReviewResponseExchange(state2, typedTestSnapshot),
     /armReviewResponseExchange.*refusing to mix baseline kinds/,
   );
+});
+
+const toolBaseline = (capturedAt: string): ReviewBaseline => ({ kind: "tool", cwd: "/tmp/project", capturedAt });
+
+/** A window whose latest review was deferred at a cap of two correction cycles. */
+function cappedState() {
+  const state = createState();
+  rememberUserRequest(state, "implement the authorized task");
+  beginAgentRun(state);
+  const window = state.reviewWindow!;
+  window.baseline = toolBaseline("window");
+  freezeReviewWindowConfig(state, normalizeConfig({ maxCorrectionCycles: 2 }));
+  const retained = toolBaseline("reviewed");
+  recordReviewerFeedbackAndArmExchange(state, {
+    source: "automatic",
+    disposition: "sent_at_cap",
+    reviewedBaseline: retained,
+    result: { reviewerId: "reviewer", verdict: "needs_changes", summary: "A guard is missing.", findings: [] },
+  });
+  window.correctionCycles = 2;
+  window.lastCappedFollowUp = "capped feedback";
+  assert.equal(window.activeExchange!.reviewResponseMode, "deferred");
+  return { state, window, retained };
+}
+
+test("continueCappedCorrection resumes on the retained basis with the frozen budget, once", () => {
+  const { state, window, retained } = cappedState();
+  const exchange = window.activeExchange;
+  const live = normalizeConfig({ maxCorrectionCycles: 7 });
+
+  const continued = continueCappedCorrection(state, live);
+
+  assert.equal(continued?.followUp, "capped feedback");
+  assert.equal(continued?.notice, "review gate: continuing review; correction budget reset to 2");
+  assert.equal(continued?.feedback, window.reviewHistory.at(-1));
+  assert.equal(continued?.feedback?.disposition, "held_then_sent");
+  assert.equal(window.lastCappedFollowUp, undefined);
+  assert.equal(window.correctionCycles, 0);
+  assert.equal(window.activeExchange, exchange);
+  assert.equal(exchange!.baseline, retained);
+  assert.equal(exchange!.reviewResponseMode, "correction");
+
+  window.correctionCycles = 1;
+  assert.equal(continueCappedCorrection(state, live), undefined);
+  assert.equal(window.correctionCycles, 1, "a consumed cap never renews the budget again");
+});
+
+test("continueCappedCorrection rebases the active exchange onto a supplied response basis", () => {
+  const { state, window } = cappedState();
+  const windowBasis = window.baseline;
+  const response = toolBaseline("response");
+
+  assert.ok(continueCappedCorrection(state, normalizeConfig({}), response));
+
+  assert.equal(window.activeExchange!.baseline, response);
+  assert.equal(window.activeExchange!.reviewResponseMode, "correction");
+  assert.equal(window.baseline, windowBasis, "the window keeps its original basis");
+});
+
+test("continueCappedCorrection changes nothing without capped feedback", () => {
+  const empty = createState();
+  assert.equal(continueCappedCorrection(empty, normalizeConfig({})), undefined);
+  assert.equal(empty.reviewWindow, undefined, "no window is opened");
+
+  // A repeated-no-progress deferral is also sent_at_cap, but holds no marker.
+  const { state, window } = cappedState();
+  window.lastCappedFollowUp = undefined;
+  const before = structuredClone(window);
+  assert.equal(continueCappedCorrection(state, normalizeConfig({}), toolBaseline("response")), undefined);
+  assert.deepEqual(window, before);
+});
+
+test("continueCappedCorrection restores the capped authorization when arming fails", () => {
+  const { state, window } = cappedState();
+  const before = structuredClone(window);
+
+  assert.throws(
+    () => continueCappedCorrection(state, normalizeConfig({}), { kind: "snapshot", snapshot: typedTestSnapshot }),
+    /armReviewResponseExchange.*refusing to mix baseline kinds/,
+  );
+  assert.deepEqual(window, before);
+
+  assert.ok(continueCappedCorrection(state, normalizeConfig({}), toolBaseline("retry")), "a retry can still continue");
 });

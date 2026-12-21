@@ -177,7 +177,7 @@ review: { activeReviewers: [
     assert.ok(statuses.some(([, text]) => text?.includes("reviewing changes")));
     assert.deepEqual(statuses.at(-1), ["review-gate", undefined]);
     assert.match(noticeText, /Complete reviewer feedback was transmitted to the implementing model/);
-    assert.match(noticeText, /Use \/review-continue to authorize/);
+    assert.match(noticeText, /Prompt again or use \/review-continue to authorize/);
     assert.doesNotMatch(noticeText, /missing guard/);
     assert.equal(followUps.length, 1);
     assert.match(followUps[0] ?? "", /missing guard/);
@@ -1919,7 +1919,7 @@ externalAgents: {
           "&& input.includes('old-capped-evidence')",
           "&& input.includes('first capped summary')",
           "&& input.includes('missing guard')",
-          "&& input.includes('complete feedback transmitted to the implementing model with correction deferred at the cap')",
+          "&& input.includes('feedback held at the correction cap, then sent for correction')",
           "&& input.includes('Initial user request:')",
           "&& input.includes('change index')",
           "&& input.includes('Additional user guidance during the same review window:')",

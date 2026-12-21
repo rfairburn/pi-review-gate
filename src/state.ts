@@ -220,6 +220,10 @@ export interface PendingModelDelivery {
    * live ownership callback cannot survive a restart, so a recovered dispatch
    * re-checks this identity against the restored window before anything is sent. */
   reviewContext?: { windowId: number; exchangeSequence: number };
+  /** The capped review a genuine user prompt answers when that prompt is held
+   * after the cap. Release may resume correction only while the same window
+   * still holds this review's capped feedback. */
+  cappedUserPrompt?: { windowId: number; reviewSequence: number };
 }
 
 export interface UserRequestContext {
@@ -724,6 +728,60 @@ export function markCappedFeedbackSent(
   return feedback;
 }
 
+/**
+ * Resume a top-level correction that was deferred at its cap: the capped
+ * feedback becomes sent, the marker is consumed, the correction budget starts
+ * over, and the response exchange becomes a correction response. The caller
+ * must already have established genuine user authorization; automated input and
+ * subtask caps never reach this. Only a cap deferral sets `lastCappedFollowUp`,
+ * so a repeated-no-progress deferral resumes nothing here.
+ *
+ * Without `responseBaseline` the exchange keeps its own retained basis. With
+ * one, the exchange is rebased onto it. If arming fails, the authorization is
+ * undone so a retry can still continue, and the error is rethrown; the caller
+ * owns any checkpoint it captured that never entered window state.
+ *
+ * Returns undefined, changing nothing, when no capped feedback is held.
+ */
+export function continueCappedCorrection(
+  state: ReviewGateState,
+  config: ReviewGateConfig,
+  responseBaseline?: ReviewBaseline,
+): { followUp: string; notice: string; feedback: ReviewFeedbackContext | undefined } | undefined {
+  const window = state.reviewWindow;
+  const followUp = window?.lastCappedFollowUp;
+  if (!window || !followUp) return undefined;
+  // The window's own frozen budget is what its reviews were measured against,
+  // not whatever settings say now.
+  const { maxCorrectionCycles } = window.reviewConfig ?? config;
+  const previousCycles = window.correctionCycles;
+  const feedback = markCappedFeedbackSent(state);
+  window.lastCappedFollowUp = undefined;
+  window.correctionCycles = 0;
+  try {
+    // The cap transmission armed this exchange as a deferred response. Arming
+    // again re-reads the feedback just marked sent and refreshes that mode.
+    const basis = responseBaseline ?? window.activeExchange?.baseline ?? window.baseline;
+    if (basis !== undefined) armReviewResponseExchange(state, basis);
+    if (responseBaseline !== undefined) {
+      if (!window.activeExchange) throw new Error("review gate: response exchange was not armed");
+      // Arming keeps a basis the exchange already holds; the authorized
+      // response is measured from the newly supplied one instead.
+      window.activeExchange.baseline = responseBaseline;
+    }
+  } catch (error) {
+    if (feedback) feedback.disposition = "sent_at_cap";
+    window.lastCappedFollowUp = followUp;
+    window.correctionCycles = previousCycles;
+    throw error;
+  }
+  return {
+    followUp,
+    notice: `review gate: continuing review; correction budget reset to ${maxCorrectionCycles}`,
+    feedback,
+  };
+}
+
 export function buildRequestContext(
   state: ReviewGateState,
   window = state.reviewWindow,
@@ -859,7 +917,7 @@ function formatDisposition(disposition: ReviewFeedbackDisposition): string {
     return "feedback sent for correction";
   }
   if (disposition === "held_then_sent") {
-    return "feedback held at the correction cap, then sent by /review-continue";
+    return "feedback held at the correction cap, then sent for correction";
   }
   return "reported without automatic correction";
 }

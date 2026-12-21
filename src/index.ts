@@ -22,6 +22,7 @@ import { createReviewCancellationCoordinator } from "./review-cancellation";
 import {
   beginAgentRun,
   closeReviewWindow,
+  continueCappedCorrection,
   createState,
   freezeReviewWindowConfig,
   hasPendingReviewActivity,
@@ -1109,24 +1110,30 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
 
   registerHook(pi, "input", async (...args) => {
     currentCwd = extractCwd(args, currentCwd);
-    if (extractInputSource(args) === "extension") {
+    const source = extractInputSource(args);
+    if (source === "extension") {
       return;
     }
     const text = extractInputText(args);
+    // Pi reports interactive input as `interactive` (`user` on legacy hosts).
+    // RPC and extension-originated messages alone do not prove user direction.
+    const userPrompt = (source === "interactive" || source === "user") && !!text.trim();
+    const window = state.reviewWindow;
     if ((state.reviewInProgress || reviewTurn.isSettlementInputHoldActive()) && text.trim()) {
       const queued = text.trim();
+      const cap = userPrompt && window?.lastCappedFollowUp ? window.reviewHistory.at(-1) : undefined;
       state.queuedUserInputsDuringReview.push(queued);
       const deliverySequence = state.pendingModelDeliveries.filter((delivery) => delivery.kind === "queued_user_input").length + 1;
       queueModelDelivery(state, {
         deliveryId: `queued-user-input:${state.reviewWindow?.id ?? "window"}:${deliverySequence}`,
         kind: "queued_user_input",
+        ...(cap && window ? { cappedUserPrompt: { windowId: window.id, reviewSequence: cap.sequence } } : {}),
         channel: "follow_up",
         message: queued,
       });
       await sessionPersistence.persist();
       return { action: "handled" };
     }
-    const window = state.reviewWindow;
     const lastReview = window?.reviewHistory.at(-1);
     const response = window?.exchanges.at(-1);
     if (text.trim() && window && !window.activeExchange && lastReview?.verdict === "pass"
@@ -1142,8 +1149,12 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     }
     const expiredQuestionWindow = state.reviewWindow ? undefined : state.lastQuestionWindow;
     rememberUserRequest(state, text);
+    const continuation = userPrompt ? continueCappedCorrection(state, config) : undefined;
     await removeTransientWindowBundle(expiredQuestionWindow);
     await sessionPersistence.persist();
+    if (continuation && sessionActive && state.reviewWindow === window) {
+      await sendNoticeUnlessItThrows(extractContext(args) ?? pi, continuation.notice);
+    }
     return undefined;
   });
 
@@ -1443,7 +1454,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     // and the activity it would clear, to it.
     releaseQueuedUserInputs: async () => {
       if (state.reviewActivityToken !== undefined) return;
-      await releaseQueuedUserInputs(pi, state, () => sessionActive, () => sessionPersistence.persist());
+      await releaseQueuedUserInputs(pi, state, () => sessionActive, () => sessionPersistence.persist(), config);
     },
     // The coordinator question-pause preparation (verbatim move): it holds
     // the settlement input hold, steers the model to pause, and waits for

@@ -5,12 +5,11 @@ import { randomUUID } from "node:crypto";
 import { captureReviewCheckpoint, loadReviewCheckpoint, releaseReviewCheckpoint } from "./review-checkpoint";
 import {
   buildRequestContext,
-  armReviewResponseExchange,
+  continueCappedCorrection,
   clearReviewState,
   closeReviewWindow,
   getCorrectionAttemptCount,
   getReviewerQuestionWindow,
-  markCappedFeedbackSent,
   keepsForwardOnlyRawBasis,
   recordAcceptedReviewerQuestion,
   recordReviewerFeedbackAndArmExchange,
@@ -578,31 +577,19 @@ export function registerCommands(input: RegisterCommandsInput): void {
         window.baseline = responseBaseline;
         if (window.activeExchange) window.activeExchange.baseline = responseBaseline;
       }
-      const oldCycles = window.correctionCycles;
-      const feedback = markCappedFeedbackSent(input.state);
-      window.lastCappedFollowUp = undefined;
-      window.correctionCycles = 0;
+      let continuation;
       try {
-        armReviewResponseExchange(input.state, responseBaseline);
-        if (!window.activeExchange) throw new Error("review gate: response exchange was not armed");
-        // A capped review can already hold the previous after-checkpoint.
-        // Rebase the authorized response at this new capture, before saving.
-        window.activeExchange.baseline = responseBaseline;
+        continuation = continueCappedCorrection(input.state, reviewConfig, responseBaseline);
+        if (!continuation) throw new Error("review gate: continuation window changed during capture");
       } catch (error) {
-        if (window.activeExchange?.baseline !== responseBaseline) {
-          // Arming did not retain the descriptor: undo the authorization
-          // mutation so a retry can still send the capped feedback.
-          if (feedback) feedback.disposition = "sent_at_cap";
-          window.lastCappedFollowUp = followUp;
-          window.correctionCycles = oldCycles;
-          // Release directly only a capture that never entered window state;
-          // a recovered window basis still references it for the writer.
-          if (window.baseline !== responseBaseline && input.state.reviewWindow?.baseline !== responseBaseline) {
-            await releaseUnusedResponse("orphan response checkpoint release after arming failure");
-          }
+        // A recovered basis already in window state belongs to the writer.
+        if (window.activeExchange?.baseline !== responseBaseline && window.baseline !== responseBaseline
+          && input.state.reviewWindow?.baseline !== responseBaseline) {
+          await releaseUnusedResponse("orphan response checkpoint release after arming failure");
         }
         throw error;
       }
+      const { feedback, notice } = continuation;
       // Queue the originating failure on this authorized window for the shared
       // later settlement: disclosed with fallback On, skipped with fallback Off.
       if (captureFailure) rememberReviewCheckpointFailure(window, captureFailure);
@@ -610,7 +597,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
       // save): retirement belongs to the serialized persistence writer, even
       // when the exchange later changes or this save fails.
       await input.onStateChanged?.();
-      await sendCommandNotice(ctx, `review gate: continuing review; correction budget reset to ${reviewConfig.maxCorrectionCycles}`);
+      await sendCommandNotice(ctx, notice);
       await deliverDurableCommandMessage(input, {
         kind: "review_authorization",
         channel: "follow_up",
@@ -620,7 +607,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
         } : {}),
         // #465: the evidence notice was delivered as a local user warning only;
         // reviewer provenance stays in later review transmissions.
-        message: followUp,
+        message: continuation.followUp,
       }, isSessionActive);
     },
   });

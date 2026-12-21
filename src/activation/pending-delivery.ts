@@ -3,7 +3,8 @@ import { sendFollowUp, sendNotice, sendSteeringPrompt } from "../pi";
 import { type ReviewRunOutput } from "../review";
 import type { PendingModelDelivery } from "../state";
 import { deliverReviewTransmission, hasReviewDeliveryReceipt, type ReviewTransmissionAction } from "../transmission";
-import { rememberUserRequest, type ReviewGateState } from "../state";
+import { continueCappedCorrection, rememberUserRequest, type ReviewGateState } from "../state";
+import type { ReviewGateConfig } from "../config";
 import { boundDeliveryDiagnostic, sendNoticeWhileSessionActive } from "./diagnostics";
 
 export async function deliverAutomaticTransmission(
@@ -191,6 +192,7 @@ export async function releaseQueuedUserInputs(
   state: ReviewGateState,
   isSessionActive: () => boolean,
   persist: () => void | Promise<void>,
+  config?: ReviewGateConfig,
 ): Promise<void> {
   state.reviewInProgress = false;
   // Queue delivery changes metadata, not the lifetime of an in-flight review.
@@ -213,6 +215,12 @@ export async function releaseQueuedUserInputs(
     if (!isSessionActive()) return;
     rememberUserRequest(state, delivery.message);
     try {
+      // Only a prompt received into this exact cap can authorize it. A
+      // message queued before the cap or an uncertain replay cannot.
+      const cap = delivery.cappedUserPrompt;
+      const continuation = config && delivery.status === "queued" && cap && state.reviewWindow?.id === cap.windowId
+        && state.reviewWindow.reviewHistory.at(-1)?.sequence === cap.reviewSequence
+        ? continueCappedCorrection(state, config) : undefined;
       const delivered = await dispatchModelDelivery({
         delivery,
         persist,
@@ -222,6 +230,7 @@ export async function releaseQueuedUserInputs(
       const index = state.queuedUserInputsDuringReview.indexOf(delivery.message);
       if (index >= 0) state.queuedUserInputsDuringReview.splice(index, 1);
       await persist();
+      if (continuation && isSessionActive()) await sendNotice(pi, continuation.notice);
     } catch {
       return;
     }

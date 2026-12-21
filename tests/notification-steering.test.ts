@@ -221,6 +221,28 @@ test("an unrecognized persisted delivery kind is preserved and never sent or ack
   });
 });
 
+test("#1212 held input resumes only the cap it was submitted into, without an extra model turn", async () => {
+  for (const prompt of ["current", "earlier", "unmarked"] as const) {
+    const state = createState();
+    rememberUserRequest(state, "initial task");
+    const window = state.reviewWindow!;
+    window.correctionCycles = 2;
+    window.lastCappedFollowUp = "authorization";
+    window.reviewHistory.push({ sequence: 2, disposition: "sent_at_cap", source: "automatic", verdict: "needs_changes", reviewerResults: [] });
+    const { pi, sent, notices } = recordingPi();
+    const message = "Fix the remaining issue";
+    state.queuedUserInputsDuringReview.push(message);
+    queueModelDelivery(state, { kind: "queued_user_input", channel: "follow_up", message,
+      ...(prompt === "unmarked" ? {} : { cappedUserPrompt: { windowId: window.id, reviewSequence: prompt === "current" ? 2 : 1 } }),
+    });
+    await releaseQueuedUserInputs(pi, state, () => true, () => {}, fakeNeedsChangesConfig());
+    assert.deepEqual(sent.map(item => item.message), [message]);
+    assert.equal(window.correctionCycles, prompt === "current" ? 0 : 2);
+    assert.equal(window.reviewHistory[0]!.disposition, prompt === "current" ? "held_then_sent" : "sent_at_cap");
+    assert.equal(notices.some(line => line.includes("correction budget reset")), prompt === "current");
+  }
+});
+
 test("releasing genuine review-held user input keeps the follow-up admission (#452)", async () => {
   const state = createState();
   const { pi, sent } = recordingPi();

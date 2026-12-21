@@ -579,7 +579,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       && deps.state.reviewActivityToken === ownedReviewToken;
     const releaseInputIfOwned = async (): Promise<void> => {
       if (ownsReviewActivity()) {
-        await releaseQueuedUserInputs(deps.pi, deps.state, isCurrentSession, () => deps.persist());
+        await releaseQueuedUserInputs(deps.pi, deps.state, isCurrentSession, () => deps.persist(), deps.config);
       }
     };
     try {
@@ -1154,6 +1154,9 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
             return undefined;
           }
           recordReviewTransmissionPass(details);
+          // Only a new cap below can authorize continuation. In particular,
+          // repeated no-progress feedback is deferred, not a renewable cap.
+          window.lastCappedFollowUp = undefined;
           responseExchange = window.activeExchange;
           onRecorded?.();
           // The new after descriptor is reachable from state; save before
@@ -1260,7 +1263,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
             [
               `review gate: changes requested, automatic correction cap reached (${formatTokenUsage(output.result.usage)})`,
               "Complete reviewer feedback was transmitted to the implementing model, but automatic correction is deferred.",
-              `Use /review-continue to authorize another ${reviewConfig.maxCorrectionCycles} automatic correction cycle(s).`,
+              `Prompt again or use /review-continue to authorize another ${reviewConfig.maxCorrectionCycles} automatic correction cycle(s). Use /review-clear to start over.`,
             ].join("\n"),
             () => deps.isSessionActive(),
           );
@@ -1276,7 +1279,6 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           action: "correction_required",
         }, () => {
           window.lastCorrectionFeedback = correctionFeedback;
-          window.lastCappedFollowUp = undefined;
           window.correctionCycles += 1;
         });
         if (transmission === undefined) return;

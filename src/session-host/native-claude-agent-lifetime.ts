@@ -609,7 +609,7 @@ export class NativeClaudeAgentLifetime {
       own.completionSeq = ++this.#seq;
       if (end === "stopped") this.#close(own, ended);
       else this.#closeIfEnded(own, ended);
-    } else if (own !== undefined && own.counted && own.completionSeq === 0 && this.#admitsCompletion(own, mark)) {
+    } else if (own !== undefined && own.counted && this.#admitsCompletion(own, mark)) {
       own.completionSeq = ++this.#seq;
       changed = true;
       this.#closeIfEnded(own, ended);

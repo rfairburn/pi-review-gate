@@ -5983,17 +5983,62 @@ test("#1231 a stopped agent leaves the count at once and never makes it unknown"
 });
 
 test("#1231 a result that beats the stop record does not keep a stopped agent", async () => {
-  const h = await createHarness();
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(received) });
   h.controller.observeOwnedStartup();
   await beginTurn(h, "prompt-1");
   childHook(h, "SubagentStart", AGENT_A);
   const tool = { tool_name: "Bash", tool_use_id: "interrupted" };
   childHook(h, "PreToolUse", AGENT_A, tool);
-  const stopped = h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(AGENT_A, "killed", "tool-a") }));
+  await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(AGENT_A, "killed", "tool-a") }));
   childHook(h, "PostToolUse", AGENT_A, tool);
-  await stopped;
+  readNow(received);
   await waitFor(() => countsOf(h.latest()).tasks === 0, "the stopped agent leaves the count");
   h.controller.dispose();
+});
+
+test("#1231 a restated stop never ends an agent that has resumed", async () => {
+  const h = await createHarness();
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  childHook(h, "SubagentStart", AGENT_A);
+  await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(AGENT_A, "killed", "tool-a") }));
+  await waitFor(() => countsOf(h.latest()).tasks === 0, "the stopped agent leaves the count");
+  childHook(h, "SubagentStart", AGENT_A);
+  await h.append(jsonRow({
+    type: "attachment", sessionId: SESSION,
+    attachment: { type: "task_status", taskId: AGENT_A, status: "killed" },
+  }));
+  await settle();
+  assert.equal(countsOf(h.latest()).tasks, 1, "the resumed agent is alive");
+  // The restated row must not use up the resumed turn's own completion either.
+  childHook(h, "SubagentStop", AGENT_A, {
+    background_counts: { tasks: 1, shells: 0 }, background_members: [{ id: AGENT_A, kind: "task" }],
+  });
+  await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(AGENT_A, "completed", "tool-a2") }));
+  await waitFor(() => countsOf(h.latest()).tasks === 0, "its own completion ends it");
+  h.controller.dispose();
+});
+
+test("#1231 an end record still unread when the root Stop lands is not lost", async () => {
+  for (const status of ["completed", "killed", "failed"]) {
+    const received: NativeClaudeWatchHandlers[] = [];
+    const h = await createHarness({ watchFile: manualWatch(received) });
+    h.controller.observeOwnedStartup();
+    await beginTurn(h, "prompt-1");
+    childHook(h, "SubagentStart", AGENT_A);
+    if (status === "completed") {
+      childHook(h, "SubagentStop", AGENT_A, {
+        background_counts: { tasks: 1, shells: 0 }, background_members: [{ id: AGENT_A, kind: "task" }],
+      });
+    }
+    await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(AGENT_A, status, "tool-a") }));
+    const from = h.snapshots.length;
+    h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+    await waitFor(() => countsOf(h.latest()).tasks === 0, `${status} is read below the Stop barrier`);
+    for (const snapshot of h.snapshots.slice(from)) assert.notEqual(countsOf(snapshot).tasks, null);
+    h.controller.dispose();
+  }
 });
 
 test("#1231 a stopped background shell leaves the count and never makes it unknown", async () => {

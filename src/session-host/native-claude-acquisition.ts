@@ -3047,8 +3047,10 @@ export class NativeClaudeAcquisitionController {
    *   is what puts a live agent into the counted set. It is not a census member
    *   claim: the provider's own in-flight snapshot, when it carries one, remains
    *   the authority on the ledger.
-   * - a child `PreToolUse`/`PostToolUse` is a further execution edge for an
-   *   identity already known, and reopens an id whose window had closed.
+   * - a child `PreToolUse` is a further execution edge for an identity already
+   *   known, and reopens an id whose window had closed. A `PostToolUse` is one only
+   *   when its request was not observed, the agent's evidence has a gap, or it
+   *   launched background work; otherwise it is no newer than its request.
    * - a child `PostToolUse` whose own result positively launched background work
    *   is BOTH an execution edge and the only proof that this agent owns that
    *   member. The launched member then joins the run's census exactly like a
@@ -3705,8 +3707,67 @@ export class NativeClaudeAcquisitionController {
       promptId,
     };
     if (this.#identity === null) this.#identity = identity;
+    if (compaction === null && !this.#continuousMembership) {
+      void this.#readAgentEndsBelowBarrier(identity, stat.stats.size);
+    }
     this.#noteCompactionSize(identity, stat.stats.size);
     this.#offerBytesBelowBarrierToTitleLane(stat.stats.size, identity);
+  }
+
+  /**
+   * Read the agent ends a root `Stop` barrier would skip.
+   *
+   * The terminal read starts at the barrier, and the `Stop` census replaces the
+   * ledger, so rows below it matter to neither. An agent's own lifetime is
+   * different: the census does not end an agent, so an end record written just
+   * before `Stop` and not read yet would be lost and the agent counted forever.
+   *
+   * This read only ends agents, under the lifetime's own position fence. It moves
+   * no cursor and no other axis, and if it cannot read it changes nothing.
+   */
+  async #readAgentEndsBelowBarrier(identity: NativeJsonlFileIdentity, barrier: number): Promise<void> {
+    const from = this.#cursor ?? 0;
+    const sessionId = this.#sessionId;
+    if (from >= barrier || this.#agents.snapshot().agents.length === 0) return;
+    if (this.#identity?.dev !== identity.dev || this.#identity.ino !== identity.ino) return;
+    let result: Awaited<ReturnType<typeof readNativeJsonlTail>>;
+    try {
+      result = await readNativeJsonlTail({
+        path: this.#transcriptPath ?? "",
+        from,
+        maxBytes: this.#maxTailBytes,
+        maxLineBytes: this.#maxLineBytes,
+        expectIdentity: identity,
+      });
+    } catch {
+      return;
+    }
+    // Later turns do not make an end untrue, so only the file and conversation are re-checked.
+    if (!result.ok || result.oversizedLines > 0 || this.#disposed || sessionId !== this.#sessionId
+      || this.#identity?.dev !== identity.dev || this.#identity.ino !== identity.ino) return;
+    let offset = result.scannedTo
+      - result.records.reduce((bytes, record) => bytes + Buffer.byteLength(record, "utf8") + 1, 0);
+    let changed = false;
+    for (const record of result.records) {
+      const recordStart = offset;
+      offset += Buffer.byteLength(record, "utf8") + 1;
+      if (recordStart >= barrier) break;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(record);
+      } catch {
+        continue;
+      }
+      if (!isRecord(parsed)) continue;
+      const row = readMembershipTransition(parsed, new Set(), sessionId, () => false);
+      if (row === null || row.settle === null) continue;
+      const outcome = this.#agents.observeSettled(
+        this.#ledgerScope, row.settle, this.#markAt(identity, recordStart), row.end,
+      );
+      this.#noteAgentEnds(outcome);
+      changed ||= outcome.changed;
+    }
+    if (changed) this.#emit();
   }
 
   /**

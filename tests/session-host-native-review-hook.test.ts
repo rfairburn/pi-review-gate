@@ -2728,6 +2728,13 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     assert.deepEqual(observations.at(-1)?.call?.candidatePaths, shared.candidatePaths, command);
     assert.deepEqual(observations.at(-1)?.call?.riskSignals, shared.riskSignals, command);
   }
+  for (const [id, originalFile, unchanged] of [["same", "new notes", true], ["different", "private-before", false], ["unknown", null, undefined]] as const) {
+    await post("PostToolUse", { ...write, tool_use_id: `write-${id}`,
+      tool_response: { type: "update", filePath: "/workspace/notes.txt", content: "new notes", originalFile, structuredPatch: [], contentUnchanged: true } });
+    const detail = observations.at(-1)!.result!.detail!;
+    assert.equal(JSON.parse(detail).contentUnchanged, unchanged, "derive equality only from the returned before and after text");
+    assert.doesNotMatch(detail, /originalFile|private-before/);
+  }
   assert.equal(children.size, 0, "every relay process and its stdio settled");
   assert.equal(recorded.requests.length, 0);
   assert.equal(observer.events.length, 0);

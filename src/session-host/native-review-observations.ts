@@ -73,11 +73,10 @@ const REDACTION_MARKER = "[REDACTED]";
 
 /**
  * #316/#754: whether one complete, admitted Claude direct-edit pair PROVES its
- * operation left the file unchanged: an
- * actually returned empty `structuredPatch` for an update of an existing file
- * (an identical rewrite), or actually returned equal before/after text where no
- * patch was returned. Only the provider's returned result is consulted, never
- * the requested input: a missing, empty, unparsable, or redacted result proves
+ * operation left the file unchanged. An empty patch by itself can also
+ * indicate an omitted diff. Only the returned comparison or equal returned
+ * before/after text counts, never the requested input. A missing, empty,
+ * unparsable, or redacted result proves
  * nothing, and an actual difference is always a change. Anything that is not
  * proof leaves the outcome indeterminate, which keeps a recognized write
  * eligible. Pure: no filesystem access and no new capture.
@@ -101,10 +100,8 @@ function provesNoEffect(call: Fragment, result: Fragment): boolean {
   if (texts && before !== after) return false;
   if (Object.hasOwn(output, "structuredPatch")) {
     if (!Array.isArray(output.structuredPatch) || output.structuredPatch.length > 0) return false;
-    // A newly created file also reports an empty patch: only an update of an
-    // existing file proves an identical rewrite.
-    return call.toolName === "Write" ? output.type === "update" : !notebook;
   }
+  if (call.toolName === "Write") return output.type === "update" && output.contentUnchanged === true;
   if (!texts) return false;
   return notebook ? output.edit_mode === "replace" && output.error === undefined : call.toolName === "Edit";
 }
@@ -146,9 +143,22 @@ interface Interval {
     readonly start: number;
     readonly incomplete: boolean;
     readonly overflow: boolean;
+    readonly owed: PendingFacts;
     provisionalNotes?: string[];
   };
 }
+
+/** What the observations staged in one intake can still earn, whichever turn's
+ * Stop finally carries them. Each fact was decided within its own turn. */
+interface PendingFacts {
+  /** A recognized mutation call, whatever its result. */
+  readonly mutation: boolean;
+  /** A complete reviewable pair. */
+  readonly pair: boolean;
+  /** A recognized mutation call that may rearm a pass (see {@linkcode Cut.passWrite}). */
+  readonly passWrite: boolean;
+}
+const NOTHING_OWED: PendingFacts = { mutation: false, pair: false, passWrite: false };
 
 interface SealedIntake {
   readonly id: symbol;
@@ -157,6 +167,11 @@ interface SealedIntake {
   readonly staged: Fragment[];
   incomplete: boolean;
   overflow: boolean;
+  /** #1211: a turn in this exchange ended without its own Stop. */
+  interrupted: boolean;
+  /** #1211: an interrupted turn was a review's own response and held a recognized mutation. */
+  interruptedResponse?: true;
+  owed: PendingFacts;
 }
 
 interface Cut {
@@ -184,14 +199,13 @@ interface Cut {
   readonly unreviewedRisk?: true;
   /**
    * #316 under #754, frozen at receipt for a matched Stop: an admitted
-   * recognized write in this exchange that either named an observed
+   * recognized write call in this exchange that either named an observed
    * outside-root target or was not proved to be a no-op by its own complete
-   * result ({@linkcode shouldRearmAfterPass}). Indeterminate outcomes stay
-   * eligible. Reads, unknown commands, identity/status-only edges, missing or
-   * lost observations, and workspace drift never set it.
+   * result ({@linkcode shouldRearmAfterPass}). Indeterminate outcomes, a lost
+   * result included, stay eligible. Reads, unknown commands, results without
+   * their call, missing observations, and workspace drift never set it.
    */
   readonly passWrite?: true;
-  readonly passPair?: true;
   /** ID-only replay protection and payload-free loss while a known prompt is arming. */
   readonly opening?: {
     readonly tools: Map<string, SeenTool>;
@@ -237,46 +251,43 @@ export class NativeReviewObservations {
     const interval = this.interval;
     const matches = event === "Stop" && interval !== undefined && interval.turnId === turnId && interval.state !== "discarded"
       && (!interval.response || stopHookActive === true);
+    const current = interval === undefined ? [] : [...interval.tools.values()].filter(tool =>
+      tool.exchangeSequence === interval.exchange.sequence && tool.reviewable);
+    const paired = (tool: SeenTool) => tool.phases === (CALL | RESULT) && !tool.disqualified;
+    const own: PendingFacts = {
+      mutation: current.some((tool) => tool.mutationCall),
+      pair: current.some(paired),
+      passWrite: current.some(tool => shouldRearmAfterPass(tool.mutationCall === true, tool.outside === true,
+        tool.unchanged === true && paired(tool))),
+    };
     if (interval?.state === "open") {
-      interval.state = matches ? "sealed" : "discarded";
+      const live = interval.window.activeExchange === interval.exchange;
       if (matches) {
-        const sealed = this.intakeFor(interval.window, interval.exchange) ?? {
-          id: Symbol(), window: interval.window, exchange: interval.exchange, staged: [], incomplete: false, overflow: false,
-        };
-        interval.sealedBoundary = {
-          intakeId: sealed.id, start: sealed.staged.length, incomplete: sealed.incomplete, overflow: sealed.overflow,
-        };
-        sealed.incomplete ||= interval.incomplete || [...interval.tools.values()].some((tool) =>
-          tool.exchangeSequence === interval.exchange.sequence && tool.phases !== (CALL | RESULT));
-        sealed.overflow ||= interval.overflow;
-        sealed.staged.push(...interval.staged);
-        interval.staged.length = 0;
-        this.sealed = sealed;
+        this.seal(interval, own, false);
       } else {
-        this.gap = true;
+        // #1211: the turn ended without its Stop. What it already admitted keeps
+        // its own exchange and stays owed; only what it lost is unattributable.
+        if (live && interval.staged.length) this.seal(interval, own, true);
+        else this.gap = true;
+        if (interval.exactGap || interval.scopedGap || interval.lateGap) this.gap = true;
         interval.staged.length = 0;
       }
+      interval.state = matches ? "sealed" : "discarded";
     } else if (!matches && interval !== undefined) {
       // The earlier matching cut still owns its sealed intake if it is queued,
       // but no new cut can claim it after an intervening mismatched boundary.
       this.gap = true;
       this.interval = undefined;
     }
-    const current = matches ? [...interval.tools.values()].filter(tool =>
-      tool.exchangeSequence === interval.exchange.sequence && tool.reviewable) : [];
-    const paired = (tool: SeenTool) => tool.phases === (CALL | RESULT) && !tool.disqualified;
-    const passWrites = current.filter(tool => shouldRearmAfterPass(true, tool.outside === true,
-      tool.unchanged === true && paired(tool)));
     const cut: Cut = {
       turnId, interval: matches ? interval : undefined, gap: this.gap,
       exactGap: matches && interval.exactGap,
       scopedGap: matches && (interval.scopedGap || interval.lateGap),
-      reviewablePair: current.some(paired),
-      ...(current.some((tool) => tool.mutationCall) ? { mutationAttempt: true as const } : {}),
+      reviewablePair: matches && own.pair,
+      ...(matches && own.mutation ? { mutationAttempt: true as const } : {}),
       ...(matches && (interval.exactGap || interval.scopedGap || interval.lateGap || interval.overflow || current.length)
         ? { unreviewedRisk: true as const } : {}),
-      ...(passWrites.length ? { passWrite: true as const } : {}),
-      ...(passWrites.some(paired) ? { passPair: true as const } : {}),
+      ...(matches && own.passWrite ? { passWrite: true as const } : {}),
       ...(event === "UserPromptSubmit" && turnId !== undefined
         ? { opening: { tools: new Map<string, SeenTool>(), pending: true, exactGap: false, ambiguousGap: false } } : {}),
     };
@@ -284,6 +295,28 @@ export class NativeReviewObservations {
     // queued, before any reviewer note can carry the gap.
     this.latest = cut;
     return cut;
+  }
+
+  /** Move one interval's admitted batch into its exchange's intake. */
+  private seal(interval: Interval, own: PendingFacts, interrupted: boolean): void {
+    const sealed = this.intakeFor(interval.window, interval.exchange) ?? {
+      id: Symbol(), window: interval.window, exchange: interval.exchange, staged: [], incomplete: false, overflow: false,
+      interrupted: false, owed: NOTHING_OWED,
+    };
+    if (!interrupted) interval.sealedBoundary = {
+      intakeId: sealed.id, start: sealed.staged.length, incomplete: sealed.incomplete, overflow: sealed.overflow,
+      owed: sealed.owed,
+    };
+    sealed.interrupted ||= interrupted;
+    if (interrupted && interval.response && own.mutation) sealed.interruptedResponse = true;
+    sealed.incomplete ||= interval.incomplete || [...interval.tools.values()].some((tool) =>
+      tool.exchangeSequence === interval.exchange.sequence && tool.phases !== (CALL | RESULT));
+    sealed.overflow ||= interval.overflow;
+    sealed.owed = { mutation: sealed.owed.mutation || own.mutation, pair: sealed.owed.pair || own.pair,
+      passWrite: sealed.owed.passWrite || own.passWrite };
+    sealed.staged.push(...interval.staged);
+    interval.staged.length = 0;
+    this.sealed = sealed;
   }
 
   /** A pending prompt owns its opening even before its interval can be armed. */
@@ -330,6 +363,7 @@ export class NativeReviewObservations {
     intake.staged.splice(boundary.start);
     intake.incomplete = boundary.incomplete;
     intake.overflow = boundary.overflow;
+    intake.owed = boundary.owed;
     const notes = interval.window.evidence.toolObservabilityNotes;
     if (notes && boundary.provisionalNotes) {
       for (const note of boundary.provisionalNotes) {
@@ -368,21 +402,20 @@ export class NativeReviewObservations {
    * a turn of reads or unclassified tools alone answers false.
    */
   hasUnreviewedRisk(cut: Cut, window: ReviewWindow): boolean {
-    return cut.unreviewedRisk === true && this.matchesStop(cut, window);
+    return this.matchesStop(cut, window) && (cut.unreviewedRisk === true || this.owed(cut, window).mutation);
   }
 
   /**
    * #316 under #754: whether this exact matched Stop observed a write that may
    * rearm review after a passing verdict (see {@linkcode Cut.passWrite}). The
-   * shared run consults it only within that pass's own response; it is never
-   * a substitute for activity or for a complete reviewable pair.
+   * shared run consults it only after that pass.
    */
   hasQualifyingPassWrite(cut: Cut, window: ReviewWindow): boolean {
-    return cut.passWrite === true && this.matchesStop(cut, window);
+    return this.matchesStop(cut, window) && (cut.passWrite === true || this.owed(cut, window).passWrite);
   }
 
   hasReviewablePair(cut: Cut, window: ReviewWindow): boolean {
-    return cut.reviewablePair && this.retainsPayload(cut, window);
+    return this.retainsPayload(cut, window) && (cut.reviewablePair || this.owed(cut, window).pair);
   }
 
   /**
@@ -391,14 +424,27 @@ export class NativeReviewObservations {
    * shared run, which alone decides what it makes eligible.
    */
   hasMutationAttempt(cut: Cut, window: ReviewWindow): boolean {
-    if (!this.retainsPayload(cut, window)) return false;
-    if (cut.mutationAttempt) return true;
-    // A fresh prompt has a new tool map, but a deferred, cancelled or
-    // reviewer-less Stop can leave the same exchange's sealed calls pending.
-    // Count only admitted calls still held for this initial assessment, never
-    // an earlier exchange or an observation that was revoked or discarded.
-    return window.reviewHistory.length === 0 && this.intakeFor(window, cut.interval!.exchange)?.staged
-      .some(event => event.phase === "tool_call" && isReviewableToolObservation(event)) === true;
+    // A fresh prompt has a new tool map, but an interrupted turn or a deferred,
+    // cancelled or reviewer-less Stop can leave the same exchange's calls pending.
+    return this.retainsPayload(cut, window) && (cut.mutationAttempt === true || this.owed(cut, window).mutation);
+  }
+
+  /** #1211: whether this window's live exchange still holds a recognized mutation
+   * call that no Stop has carried into a review. */
+  holdsPendingMutation(window: ReviewWindow): boolean {
+    return this.intakeFor(window, window.activeExchange)?.owed.mutation === true;
+  }
+
+  /** #1211: whether this window's live exchange holds a mutation from a review
+   * response that was interrupted before its Stop. */
+  holdsInterruptedResponse(window: ReviewWindow): boolean {
+    return this.intakeFor(window, window.activeExchange)?.interruptedResponse === true;
+  }
+
+  /** Facts of this exact exchange's held intake, never an earlier exchange or a
+   * revoked observation. */
+  private owed(cut: Cut, window: ReviewWindow): PendingFacts {
+    return this.intakeFor(window, cut.interval?.exchange)?.owed ?? NOTHING_OWED;
   }
 
   /** The matched Stop's fragments are still staged, or an invocation already retained them. */
@@ -644,6 +690,12 @@ export class NativeReviewObservations {
         interval.incomplete = true;
         return undefined;
       }
+      // #1211: a bare result under an earlier turn's call identity must not complete that call.
+      if (bit === RESULT && !(tool.phases & CALL) && pending?.staged.some((event) => event.phase === "tool_call"
+        && event.toolName === copy.toolName && event.observationId === copy.observationId)) {
+        interval.incomplete = true;
+        return undefined;
+      }
       // #961: an identity-only edge never displaces captured payload. It gets
       // no room of its own, and a payload edge first evicts an older identity.
       // Re-read the sealed intake's size per edge: an eviction can shrink it.
@@ -682,6 +734,9 @@ export class NativeReviewObservations {
     const gapDescription = "Observations crossed an unmatched or closed boundary and were omitted; their scope or order could not be established.";
     const incompleteDescription = "Some observations were incomplete, lacked a matching call or result, or could not be paired in this exchange.";
     if (cut.gap) note(gapDescription);
+    if (matched && sealed.interrupted) {
+      note("A turn ended without a matching Stop. Its admitted observations are retained; a call without a result has an unknown outcome and is not paired with a later turn's results.");
+    }
     const start = window.evidence.events.length;
     const firstSequence = window.evidence.nextSequence;
     const firstToolObservationRevision = window.evidence.toolObservationRevision;

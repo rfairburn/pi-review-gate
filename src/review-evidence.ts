@@ -2,7 +2,7 @@ import { effectiveReviewEvidenceSettings, type ReviewGateConfig } from "./config
 import { compareFileSnapshots, createPathSnapshot, createWorkspaceSnapshot, withoutSnapshotContent, type FileSnapshot, type WorkspaceSnapshot, type ChangedFile } from "./capture";
 import { stat } from "node:fs/promises";
 import { realpathSync } from "node:fs";
-import { isWriteObservation, extractCandidatePaths, isObservablePathAddress, isUsableObservedPathIdentity, type EvidenceState } from "./evidence";
+import { isWriteObservation, extractCandidatePaths, isObservablePathAddress, isUsableObservedPathIdentity, recordReviewEvidenceNote, type EvidenceState } from "./evidence";
 import { expandHomePath } from "./apply-patch/paths";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { redactSensitiveText } from "./redaction";
@@ -107,6 +107,20 @@ export function evidenceMethodNotice(method: ReviewEvidenceMethod): string {
 
 export const isReviewableToolObservation = isWriteObservation;
 
+/** Results cannot cover a later call, an interrupted turn or multiple attempts. */
+export function* unansweredMutations(events: readonly EvidenceEvent[]): Generator<EvidenceEvent> {
+  const results = new Map<string, number>();
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]!;
+    // Native result events carry the call identity, not the input paths.
+    const key = JSON.stringify([event.exchangeSequence, event.adapter, event.toolName, event.observationId ?? event.candidatePaths]);
+    const remaining = results.get(key) ?? 0;
+    if (event.phase === "tool_result") results.set(key, remaining + 1);
+    else if (remaining && !event.riskSignals.includes("interrupted_before_result")) results.set(key, remaining - 1);
+    else if (isReviewableToolObservation(event)) yield event;
+  }
+}
+
 /** Resolve one observed spelling against the session cwd and decide whether it
  * lies outside the review root. Resolution and review scope are deliberately
  * separate: a subdirectory cwd can still resolve inside an enclosing repository
@@ -156,6 +170,19 @@ interface PrimaryOperationBoundaries {
   blockedCalls: Set<number>;
 }
 const primaryOperationBoundaries = new WeakMap<EvidenceState, PrimaryOperationBoundaries>();
+
+/** A new Pi run may reuse an exchange that never settled. Its results must
+ * not complete the preceding run's calls, even when a tool ID is reused. */
+export function closePrimaryOperationBoundary(state: EvidenceState, exchange: number): void {
+  const boundaries = primaryOperationBoundaries.get(state);
+  boundaries?.prestates.clear();
+  for (const call of unansweredMutations(state.events)) {
+    if (call.exchangeSequence !== exchange || call.adapter || boundaries?.blockedCalls.has(call.sequence)
+      || call.riskSignals.includes("interrupted_before_result")) continue;
+    call.riskSignals.push("interrupted_before_result");
+    recordReviewEvidenceNote(state, `Earlier turn interrupted: mutation attempt #${call.sequence} has no matching tool result. Its outcome is unknown.`);
+  }
+}
 
 function primaryBoundaryState(state: EvidenceState): PrimaryOperationBoundaries {
   let boundaries = primaryOperationBoundaries.get(state);

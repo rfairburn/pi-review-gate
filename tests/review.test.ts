@@ -383,6 +383,43 @@ review: { activeReviewers: [
   }
 });
 
+for (const source of ["recorded", "reported"] as const) {
+  test(`#1211 ${source} activity: a read cannot claim an idle delta; an unreviewed tool-active delta survives retry`, async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "review-delta-attribution-"));
+    try {
+      const file = join(cwd, "index.ts");
+      const snapshotOptions = { maxFileBytes: baseConfig.maxFileBytes, maxSnapshotBytes: baseConfig.maxSnapshotBytes };
+      await writeFile(file, "before\n");
+      const before = await createWorkspaceSnapshot(cwd, snapshotOptions);
+      const state = createState();
+      const settle = async (read: boolean, abort = false) => {
+        beginAgentRun(state);
+        setReviewWindowBaseline(state, before);
+        const window = state.reviewWindow!;
+        if (read && source === "recorded") await recordToolCallEvidence({
+          state: window.evidence, cwd, toolName: "read", toolInput: { path: file }, snapshotOptions,
+          exchangeSequence: window.activeExchange!.sequence,
+        });
+        const controller = new AbortController();
+        return runReview({ cwd, before, window, evidence: window.evidence, request: "inspect", config: baseConfig,
+          requireNewToolActivity: true, signal: controller.signal,
+          ...(source === "reported" ? { qualifyingToolActivity: read } : {}),
+          onInvocationPrepared: () => { if (abort) controller.abort(); },
+        });
+      };
+      await writeFile(file, "idle drift\n");
+      assert.equal((await settle(false)).noReviewReason, "no_new_tool_activity");
+      assert.equal((await settle(true)).noReviewReason, "no_new_tool_activity", "the idle change was already visible");
+      await writeFile(file, "new delta\n");
+      assert.equal((await settle(true, true)).result?.error, "aborted");
+      assert.equal(state.reviewWindow!.reviewHistory.length, 0);
+      assert.equal((await settle(false)).result?.verdict, "needs_changes", "an aborted assessment did not spend the new delta");
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+}
+
 test("parallel reviewers cannot inspect in-flight sibling outputs or runtime sessions", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-reviewer-isolation-"));
   let bundleDir: string | undefined;

@@ -62,13 +62,17 @@
  *     `nativeToolEvidence.mutationAttempt` is a recognized mutation call this
  *     Stop observed, even if its result was lost, and
  *     `nativeToolEvidence.qualifyingObservation` is a complete, matching
- *     positive observation pair. Within a passing review's
- *     own response, structured lanes in both methods also supply
+ *     positive observation pair. After a passing review, structured lanes in
+ *     both methods also supply
  *     `nativeToolEvidence.qualifyingPassObservation` (#316 under #754): only a
- *     recognized write this Stop observed, whose outcome is unknown, changed,
+ *     recognized write call, whose outcome is unknown, changed,
  *     or named an outside target, rearms review — never drift, a read, a
- *     status-only edge, or a proved no-op. Observations never create
- *     activity. Zero reported activity is never a review, and a turn that does
+ *     result without its call, or a proved no-op. A turn that ended without its
+ *     Stop leaves these facts with its exchange (#1211): the next matched Stop
+ *     carries them under their original scope, discloses the gap, and never
+ *     pairs them with that later turn's results. An assessment that became due
+ *     but was never recorded is handed over as `pendingReviewActivity`.
+ *     Observations never create activity. Zero reported activity is never a review, and a turn that does
  *     not qualify still settles through `runReview`, which returns the
  *     no-review outcome and decides whether the window closes.
  *   - Cancellation is the provider hanging up: the broker aborts the handler's
@@ -179,6 +183,7 @@ import {
   createState,
   freezeReviewWindowConfig,
   getCorrectionAttemptCount,
+  hasPendingReviewActivity,
   hasUnresolvedReview,
   markCappedFeedbackSent,
   ownedReviewCheckpointDescriptors,
@@ -463,6 +468,9 @@ interface Conversation {
    * baseline) the next window arms normally. Runtime-only, like Pi's.
    */
   reviewDisabled?: { readonly window: ReviewWindow; readonly reason: ReviewDisabledReason };
+  /** #1211: the exchange whose review response was interrupted, and the activity
+   * count then. Anything reported since is the new prompt's own work. */
+  interruptedResponse?: { readonly exchange: ActiveReviewExchange; readonly activity: number };
   /** Memoized artifact release, so dispose and supersede never double-free. */
   release?: Promise<void>;
   /**
@@ -936,6 +944,15 @@ export function createNativeReviewCoordinator(
     for (const owner of ownedReviewCheckpointDescriptors(conversation.state)) {
       conversation.owners.set(reviewCheckpointDescriptorIdentity(owner.cwd, owner.descriptor), owner);
     }
+  }
+
+  /** Record a just-interrupted review response once, before later work can report. */
+  function noteInterruptedResponse(conversation: Conversation): void {
+    const window = conversation.state.reviewWindow;
+    const exchange = window?.activeExchange;
+    if (!window || !exchange || conversation.interruptedResponse?.exchange === exchange
+      || !conversation.observations.holdsInterruptedResponse(window)) return;
+    conversation.interruptedResponse = { exchange, activity: activityCount(conversation.sessionId) };
   }
 
   /**
@@ -1682,16 +1699,24 @@ export function createNativeReviewCoordinator(
       if (exactCaptureScope(captureScope) && observationCut.turnId !== conversation.provisionalFallbackTurn) await retireWindow(conversation);
       return { action: "allow", userMessage: NATIVE_TOOL_SCOPE_UNAVAILABLE_NOTICE };
     }
+    // #1211: an interrupted turn's write is owed to a matched Stop. A Stop that
+    // cannot own it may still review a workspace change on its own, but it never
+    // completes the exchange without a review: that would drop the call.
+    const unownedMutation = structured && !matched && conversation.observations.holdsPendingMutation(window);
+    if (unownedMutation && (window.baseline.kind === "tool" || !qualifying)) return unowned();
     /**
      * #803: whether THIS request's own writer census positively reported `idle`.
      * Only a census that ran and answered idle proves nothing this row started is
      * still landing, and that proof is what every observation fact below is
-     * allowed to rest on: a census that never ran (no reported activity and no
-     * recognized mutation call), that deferred, that could not be verified, that
+     * allowed to rest on: a census that never ran (no reported activity, no
+     * recognized mutation call, and no owed assessment), that deferred, that could not be verified, that
      * never answered, or that lost to a cancellation establishes nothing.
      */
     let writerCensusIdle = false;
-    if (qualifying || mutationAttempt) {
+    // #1211: an assessment that became due but was never recorded (a cancelled
+    // reviewer, an undelivered verdict) is still owed, whatever this turn did.
+    const reviewPending = hasPendingReviewActivity(window);
+    if (qualifying || mutationAttempt || reviewPending) {
       // Background gate: reviewing a workspace this row is still changing would
       // certify a state that is not finished. The census is INJECTED and need
       // not honor the broker's signal, so it is raced rather than awaited: a
@@ -1760,13 +1785,12 @@ export function createNativeReviewCoordinator(
       if (structured && matched && !signal.aborted && !scopeLost() && session.primarySnapshotFallback) onFallback();
     };
     const qualifyingObservation = matched && writerCensusIdle && conversation.observations.hasReviewablePair(observationCut, window);
-    // #316 under #754: the special same-pass fact, from this exact Stop's own
+    // #316 under #754: the special post-pass fact, from this exchange's
     // admitted observations only — a recognized write whose outcome is unknown,
     // a real change, or an observed outside write. A proved no-op, a read, an
     // unknown command, a status-only edge, missing evidence, and any workspace
-    // drift never set it. The shared run consults it only within a passing
-    // review's own response, together with ordinary activity and (for Tools
-    // methods) the complete pair above; it never captures anything new.
+    // drift never set it. The shared run consults it only after a passing
+    // review; it never captures anything new.
     const qualifyingPassObservation = matched && writerCensusIdle
       && conversation.observations.hasQualifyingPassWrite(observationCut, window);
 
@@ -1784,6 +1808,10 @@ export function createNativeReviewCoordinator(
       && responseBasis?.causedByReviewSequence === lastReview.sequence
       && responseBasis.causedByReviewVerdict === "pass" && responseBasis.reviewResponseMode === "observation"
       && (active ? window.requestHistory.length === active.requestHistoryStart : lastExchange?.userRequests.length === 0);
+    // Keep the interrupted response separate from activity on the new prompt.
+    const interruptedPassResponse = matched && active !== undefined && lastReview?.verdict === "pass"
+      && active.causedByReviewSequence === lastReview.sequence && active.reviewResponseMode === "observation"
+      && conversation.interruptedResponse?.exchange === active;
     const correctionAttemptCount = getCorrectionAttemptCount(window);
     const validatingCorrection = hasUnresolvedReview(window) || correctionAttemptCount > 0;
     const queuedCheckpointFailure = reviewCheckpointFailureFor(window);
@@ -1837,8 +1865,8 @@ export function createNativeReviewCoordinator(
         // Past the idle writer gate above, which an attempt always reaches.
         mutationAttempt,
         qualifyingObservation, qualifyingPassObservation,
-        // A complete no-op must not supply the pair for a different, unpaired write.
-        qualifyingPassPair: qualifyingObservation && observationCut.passPair === true,
+        ...(interruptedPassResponse ? { interruptedPassResponse: true as const,
+          subsequentActivity: conversation.interruptedResponse!.activity !== settledActivity } : {}),
       };
       const reviewInput: ReviewRunInput = {
         evidencePolicy,
@@ -1854,7 +1882,10 @@ export function createNativeReviewCoordinator(
         correctionAttemptCount,
         window,
         signal,
-        ...(typeof captureScope !== "object" && conflictsWithBoundary === undefined ? {} : {
+        // Ownership also makes the shared run stage the exchange, which an
+        // unowned mutation needs so that no outcome short of a review commits it.
+        preserveUnmatchedExchange: unownedMutation,
+        ...(typeof captureScope !== "object" && conflictsWithBoundary === undefined && !unownedMutation ? {} : {
           ownsReviewWindow: () => !signal.aborted && !scopeLost() && state.reviewWindow === window,
         }),
         ...(deps.admittedPiCommand === undefined ? {} : { admittedPiCommand: deps.admittedPiCommand }),
@@ -1881,6 +1912,8 @@ export function createNativeReviewCoordinator(
         // #736: the separate name/flag activity gate remains authoritative.
         requireNewToolActivity: true,
         qualifyingToolActivity: qualifying,
+        // #1211: only this row's own matched boundary may retry an owed assessment.
+        pendingReviewActivity: reviewPending && writerCensusIdle && (!structured || matched),
         // #803: the arm-time capture failure this window recorded. The shared
         // settlement settles it before its ordinary Tools only branch — fallback On
         // makes this window's assessment the typed fallback it is, fallback Off runs
@@ -2146,7 +2179,9 @@ export function createNativeReviewCoordinator(
         // that would put a user notice in front of the model.
         const unresolvedFeedback = output.noReviewReason === "no_new_tool_activity" && hasUnresolvedReview(window);
         const pass = output.noReviewReason === "no_new_reviewable_activity" ? window.reviewHistory.at(-1) : undefined;
-        const passExchange = output.noReviewReason === "no_new_reviewable_activity" ? window.exchanges.at(-1) : undefined;
+        // A preserved exchange (#1211) was not completed: the last one listed is an earlier turn's.
+        const passExchange = output.noReviewReason === "no_new_reviewable_activity" && !unownedMutation
+          ? window.exchanges.at(-1) : undefined;
         // The exchange delta is the post-pass comparison, never the window's
         // cumulative workspace diff: an unchanged confirmation is not itself a
         // new safety problem, so it stays quiet.
@@ -2163,6 +2198,8 @@ export function createNativeReviewCoordinator(
         const unresolved = output.noReviewReason === "unchanged_deferred_response"
           || output.noReviewReason === "no_new_tool_activity"
           || newerActivity
+          || unownedMutation
+          || hasPendingReviewActivity(window)
           || hasUnresolvedReview(window);
         const keepWindow = unresolved
           || (output.noReviewReason === "no_new_reviewable_activity" && !passExchangeIsUnchanged);
@@ -2189,6 +2226,7 @@ export function createNativeReviewCoordinator(
           ...(writerCensusIdle && !qualifyingObservation
             && (structured ? output.evidenceMethod !== "snapshot" : output.evidenceMethod === "tool-only-fallback")
             && (!matched || conversation.observations.hasUnreviewedRisk(observationCut, window))
+            || unownedMutation
             ? [matched ? NATIVE_TOOL_OBSERVATIONS_UNAVAILABLE_NOTICE : NATIVE_TOOL_SCOPE_UNAVAILABLE_NOTICE] : []),
           ...notices,
         ]);
@@ -2489,6 +2527,7 @@ export function createNativeReviewCoordinator(
       ? conversation.observations.deferUnmatchedStop() : undefined;
     const observationCut = steeringCut ?? deferredStop?.receipt ?? conversation.observations.cut(request.event,
       unmatchedStop ? undefined : turnId, request.stopHookActive);
+    noteInterruptedResponse(conversation);
     let skippedBoundary = false;
     const lostBoundary = (): boolean => skippedBoundary ||= observationCut.opening?.superseded === true
       || conflictsWithBoundary?.() === true;
@@ -2686,6 +2725,7 @@ export function createNativeReviewCoordinator(
           return { action: "allow" };
         }
         deferredStop?.admit();
+        noteInterruptedResponse(conversation);
         if (controller.signal.aborted) {
           // This request's own deadline (or a hang-up) was answered from
           // `deadlineAnswer` or by the broker, and the provider already moved on.

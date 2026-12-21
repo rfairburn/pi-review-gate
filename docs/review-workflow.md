@@ -229,8 +229,17 @@ qualify just because it is outside the workspace.
 
 For new work with **Tools + workspace changes**, a captured workspace delta during
 a tool-active turn can independently trigger review, including when the command
-is unknown. The delta can include work from other writers. Idle turns do not
-gain a new trigger. With **Tools only**, an indirect write such as one inside
+is unknown. The delta can include work from other writers. If an idle turn
+already saw the same change, a later read does not make it new. An assessment
+that was due but ended without a recorded verdict stays pending. A retry
+reviews the original work, not the read that happened to follow it.
+
+When a new prompt interrupts an unfinished turn, the gate keeps mutation
+observations it can attribute to the earlier turn and identifies gaps. A
+later turn's result cannot complete the interrupted call. Neither cancellation
+nor missing evidence counts as a pass.
+
+With **Tools only**, an indirect write such as one inside
 an unfamiliar script can go undetected. When a review is skipped, earlier
 requested changes stay unresolved (Primary points to
 `/review-now`); nothing is silently accepted. Missing or truncated call
@@ -255,8 +264,11 @@ existing operation-specific evidence establishes that an in-workspace write
 changed nothing, including an identical rewrite or a failed no-op, it does
 not rearm review. An actual edit or observed outside-workspace write still
 qualifies. Native tool status alone is not a write observation; a reported
-write target is not proof of a content change. Existing evidence admission
-requirements still apply.
+write target is not proof of a content change. An empty patch alone does not
+prove a no-op. For example, Claude Code may omit a diff; the gate can compare
+the original and updated text returned by `Write` without retaining the old
+text. A Codex file-change status without comparable before-and-after evidence
+leaves the outcome unknown.
 
 Workspace-only drift, including churn confined to
 `.pi-review-gate/checkpoints/`, keeps the identifiable prior pass. Primary emits

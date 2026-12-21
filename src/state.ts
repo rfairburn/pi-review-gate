@@ -117,6 +117,8 @@ export interface ReviewWindow {
 }
 
 export interface ActiveReviewExchange {
+  /** A subsequent prompt arrived before a pass response's write settled. */
+  interruptedPassNextSequence?: number;
   /** A confirmed landing whose paths were not absorbed into the baseline. */
   landedWork?: true;
   /** Tool activity without retaining discovery arguments or results. */
@@ -134,6 +136,9 @@ export interface ActiveReviewExchange {
 }
 
 export interface ReviewExchangeContext {
+  /** History length when an automatic assessment became due. Only a
+   * recorded review spends it, not completing the exchange or starting a reviewer. */
+  reviewDueAtHistoryLength?: number;
   landedWork?: true;
   discoveryActivity?: true;
   /** Tool-active workspace change awaiting the end of a review pause. */
@@ -542,6 +547,10 @@ export function prepareActiveExchangeCompletion(
       return exchange;
     },
   };
+}
+
+export function hasPendingReviewActivity(window: ReviewWindow): boolean {
+  return window.exchanges.some(exchange => exchange.reviewDueAtHistoryLength === window.reviewHistory.length);
 }
 
 export function hasUnresolvedReview(window: ReviewWindow | undefined): boolean {

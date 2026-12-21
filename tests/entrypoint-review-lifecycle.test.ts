@@ -2448,7 +2448,7 @@ async function primaryToolPrerequisiteSession(root: string, primaryToolOnly = fa
 const POST_PASS_UNATTRIBUTED_WARNING = /WARNING: review gate: Unattributed changes were detected after review 1 passed\. They could not be attributed to the running model and were not subject to further review\./;
 const RETIRED_POST_PASS_WARNING_LANGUAGE = /passed only its earlier captured evidence|not certified as unchanged or fully reviewed|best effort: missing, unsupported or incomplete observations/;
 
-const SAME_PASS_SCENARIOS = ["sibling", "process", "call-only", "candidate-call-only", "completed-noop", "failed-local", "checkpoint", "restored", "unchanged", "already-reviewed", "read-only", "missing", "unsupported", "incomplete"] as const;
+const SAME_PASS_SCENARIOS = ["sibling", "process", "call-only", "candidate-call-only", "completed-noop", "failed-local", "checkpoint", "restored", "unchanged", "already-reviewed", "read-only", "sibling-read", "missing", "unsupported", "incomplete"] as const;
 type SamePassScenario = typeof SAME_PASS_SCENARIOS[number];
 // Only a recognized write whose outcome remains indeterminate re-arms
 // these confirmations: no workspace drift or confirmed no-op can do so.
@@ -2473,7 +2473,7 @@ async function samePassResponse(
   }
   if (scenario === "unsupported") await s.call("unknown", {});
   if (scenario === "incomplete") await s.call("write", { path: "x".repeat(100000) });
-  if (scenario === "read-only") await s.call("read", { path: join(f.ws, "index.ts") });
+  if (scenario === "read-only" || scenario === "sibling-read") await s.call("read", { path: join(f.ws, "index.ts") });
   if (scenario === "already-reviewed") {
     await s.call("write", { path: join(f.ws, "index.ts") });
     await f.edit("reviewed implementation\n");
@@ -2485,7 +2485,7 @@ async function samePassResponse(
     await writeFile(join(checkpointDir, "state"), "runtime checkpoint churn\n");
   } else if (scenario === "restored") await f.edit("before\n");
   else if (scenario === "process") execFileSync(process.execPath, ["-e", "require('node:fs').writeFileSync('index.ts','unattributed process edit\\n')"], { cwd: f.ws, timeout: 5000 });
-  else if (scenario === "sibling" || scenario === "call-only" || scenario === "candidate-call-only" || scenario === "completed-noop") await f.edit("unattributed shared-root edit\n");
+  else if (scenario === "sibling" || scenario === "sibling-read" || scenario === "call-only" || scenario === "candidate-call-only" || scenario === "completed-noop") await f.edit("unattributed shared-root edit\n");
   else if (scenario !== "unchanged" && scenario !== "already-reviewed" && scenario !== "read-only") {
     await writeFile(join(f.ws, "REPORT"), "sibling/process change\n");
   }

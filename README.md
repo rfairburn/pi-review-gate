@@ -372,7 +372,9 @@ ownership contract is in
 
 With automatic primary review enabled and usable reviewers selected:
 
-1. An agent turn completes and is appended to the review window's evidence bundle as a
+1. When a turn ends, automatic review [waits for tracked work and follow-up turns](docs/review-workflow.md#waiting-for-background-work).
+   Pi's `/review-now` instead reviews the current state immediately and warns about active work.
+   The completed turn is appended to the review window's evidence bundle as a
    numbered exchange (by default, workspace diff, side effects, tool evidence,
    summary, usage; **Tools only** selections disclose their narrower basis).
 2. If there are [eligible changes](docs/review-workflow.md#automatic-review-trigger),

@@ -1404,8 +1404,9 @@ execution and research subtasks: automatic review of the primary orchestrator is
 deferred while any job is alive or any task is queued, capturing, running,
 reviewing, accepted, waiting to land, or landing. Normal task completion and
 failure notifications steer at Pi's next supported boundary rather than waiting
-for the current turn's natural stop; only after no background task remains
-active may that turn enter automatic review.
+for the current turn's natural stop. The parent must also finish processing
+expected results before [automatic review](review-workflow.md#waiting-for-background-work).
+An explicit `/review-now` instead reviews the current state without waiting.
 
 ## Background shell tools
 

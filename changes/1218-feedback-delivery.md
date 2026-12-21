@@ -1,0 +1,1 @@
+- Track automatic review feedback across restarts in Pi, Claude Code and Codex. Recover unsent feedback only in its original review context, avoid duplicate handoffs and report uncertain delivery without replaying it. (#1218)

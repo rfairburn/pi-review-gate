@@ -975,14 +975,29 @@ after it in the same order you typed it.
 
 ## Transmission
 
-Each completed review pass stores `implementing-model-transmission.md`, its
-structured JSON envelope, and additive `delivery.json` receipts recording
-exactly what the implementing model was told and whether the transmission
-required correction, reported a pass, deferred action, or disclosed a review
-error. Later reviewers start with the immediately preceding record and consult
-older records only when the latest correction evidence requires it. The envelope
-contains the gate verdict and the individual reviewer results; no unsent
-aggregate result is persisted.
+`implementing-model-transmission.md` and its JSON envelope record the prepared
+message, gate verdict and individual reviewer results. A review record describes
+the intended correction, pass, deferral or error response, **not** a receipt.
+Later reviewers start with the immediately preceding record and consult older
+records only when the latest correction evidence requires it.
+
+Automatic feedback is queued with the verdict, then marked in flight before
+dispatch. Pi records handoff to its messaging API (`delivery.json` in the
+invocation bundle). On hosted Claude Code and Codex, the relay acknowledges
+the exact response on the same connection after its write to the provider's
+stdout pipe succeeds. The host saves that result in the conversation state,
+not the temporary bundle. Neither confirms that a model read or acted on it.
+
+- Unsent feedback can resume only in its original review context. A hosted
+  retry needs a verified Stop for the same prompt or turn and exchange. It
+  reuses the message without running another review or charging another cycle.
+  A new prompt is not a destination for old feedback.
+- Confirmed handoffs are not repeated. If a connection or process dies during
+  dispatch without a durable receipt, delivery is uncertain. The gate reports
+  that uncertainty at the next available opportunity and does not automatically
+  replay the feedback. Check the review before requesting further work.
+- A failed save cannot guarantee recovery. Hosted review without recovery
+  storage remains run-local.
 
 ## Reviewer status and telemetry
 

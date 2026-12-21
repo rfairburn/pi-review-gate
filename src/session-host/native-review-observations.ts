@@ -169,7 +169,7 @@ interface SealedIntake {
   overflow: boolean;
   /** #1211: a turn in this exchange ended without its own Stop. */
   interrupted: boolean;
-  /** #1211: an interrupted turn was a review's own response and held a recognized mutation. */
+  /** #1211: an interrupted turn was a review's own response. */
   interruptedResponse?: true;
   owed: PendingFacts;
 }
@@ -267,7 +267,7 @@ export class NativeReviewObservations {
       } else {
         // #1211: the turn ended without its Stop. What it already admitted keeps
         // its own exchange and stays owed; only what it lost is unattributable.
-        if (live && interval.staged.length) this.seal(interval, own, true);
+        if (live && (interval.staged.length || interval.response)) this.seal(interval, own, true);
         else this.gap = true;
         if (interval.exactGap || interval.scopedGap || interval.lateGap) this.gap = true;
         interval.staged.length = 0;
@@ -308,7 +308,7 @@ export class NativeReviewObservations {
       owed: sealed.owed,
     };
     sealed.interrupted ||= interrupted;
-    if (interrupted && interval.response && own.mutation) sealed.interruptedResponse = true;
+    if (interrupted && interval.response) sealed.interruptedResponse = true;
     sealed.incomplete ||= interval.incomplete || [...interval.tools.values()].some((tool) =>
       tool.exchangeSequence === interval.exchange.sequence && tool.phases !== (CALL | RESULT));
     sealed.overflow ||= interval.overflow;
@@ -435,7 +435,7 @@ export class NativeReviewObservations {
     return this.intakeFor(window, window.activeExchange)?.owed.mutation === true;
   }
 
-  /** #1211: whether this window's live exchange holds a mutation from a review
+  /** #1211: whether this window's live exchange holds activity from a review
    * response that was interrupted before its Stop. */
   holdsInterruptedResponse(window: ReviewWindow): boolean {
     return this.intakeFor(window, window.activeExchange)?.interruptedResponse === true;

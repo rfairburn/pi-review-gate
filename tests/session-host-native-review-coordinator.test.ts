@@ -1712,6 +1712,21 @@ for (const backend of ["claude", "codex"] as const) for (const method of ["Tools
     });
   }
 
+  test(`#1211 ${backend} ${method}: an interrupted post-pass read does not assign drift to the next chat`, async () => {
+    const { harness, id, send, note } = await open();
+    try {
+      await send(ups(id), "root");
+      note(hostedWrite(backend, id, "first"), "root");
+      await writeFile(join(harness.workspace, "index.ts"), "b\n");
+      await observationBundle(await send(stop(id), "root"));
+      note(hostedBash(backend, id, "read"), "root");
+      await send(ups(id, "chat only"), "next");
+      await writeFile(join(harness.workspace, "index.ts"), "sibling\n");
+      assert.equal((await send(stop(id), "next")).action, "allow");
+      assert.equal(await harness.calls(), 1);
+    } finally { await harness.dispose(); }
+  });
+
   test(`#1211 ${backend} ${method}: drift beside a read or a result with no call never rearms a pass`, async () => {
     const { harness, id, send, note } = await open();
     try {

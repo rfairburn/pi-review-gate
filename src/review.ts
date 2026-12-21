@@ -671,6 +671,7 @@ async function runReviewSettled(
   const exchangeSequence = input.window?.activeExchange?.sequence;
   const reviewResponseMode = input.window?.activeExchange?.reviewResponseMode;
   const interruptedAt = input.window?.activeExchange?.interruptedPassNextSequence;
+  const subsequentDiscovery = input.window?.activeExchange?.subsequentDiscoveryActivity;
   const interruptedPassResponse = input.nativeToolEvidence?.interruptedPassResponse || interruptedAt !== undefined;
   const exchangeWorkspaceChanges = settled.exchangeWorkspaceChanges;
   const exchangeEvidenceChanges = settled.evidenceMethod !== "snapshot"
@@ -787,7 +788,7 @@ async function runReviewSettled(
   // A later prompt's tools can independently qualify a snapshot delta. With
   // Tools only, a read cannot borrow an interrupted rewrite's completed pair.
   const freshDelta = deltaActivity && (input.nativeToolEvidence?.subsequentActivity
-    ?? (interruptedAt !== undefined && completedExchange?.evidenceEvents.some(event =>
+    ?? subsequentDiscovery ?? (interruptedAt !== undefined && completedExchange?.evidenceEvents.some(event =>
       event.phase === "tool_call" && event.sequence >= interruptedAt)));
   // Snapshot Primary: a known write is reviewable work even with no content
   // delta. Tools only already counts positive observations above.

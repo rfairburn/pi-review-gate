@@ -2927,6 +2927,22 @@ for (const [label, primaryToolOnly] of evidenceModes) {
       assert.equal(await readFile(f.calls, "utf8"), "1");
     } finally { await f.dispose(); }
   });
+  test(`#1211 ${label}: an interrupted post-pass read does not assign drift to the next chat`, async () => {
+    const f = await fixture({ primaryToolOnly }, true, undefined, withControlledReviewer);
+    try {
+      await f.start("original");
+      await f.writeScript("first\n");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "1");
+      await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+      await settledCall(f, "read", NON_MUTATING_ACTIVITY.read);
+      await triggerAgentEnd(f.rt.hooks, { cwd: f.cwd, messages: [], signal: AbortSignal.abort() }, f.rt.ctx);
+      await writeFile(join(f.cwd, "SCRIPT"), "sibling\n");
+      await f.start("chat");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "1");
+    } finally { await f.dispose(); }
+  });
   test(`#1211 ${label}: cancelling a post-pass review leaves the new write pending`, async () => {
     const f = await fixture({ primaryToolOnly }, true, undefined, withControlledReviewer);
     try {

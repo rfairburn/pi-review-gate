@@ -117,8 +117,9 @@ export interface ReviewWindow {
 }
 
 export interface ActiveReviewExchange {
-  /** A subsequent prompt arrived before a pass response's write settled. */
+  /** A subsequent prompt arrived before a tool-active pass response settled. */
   interruptedPassNextSequence?: number;
+  subsequentDiscoveryActivity?: true;
   /** A confirmed landing whose paths were not absorbed into the baseline. */
   landedWork?: true;
   /** Tool activity without retaining discovery arguments or results. */

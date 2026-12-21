@@ -1265,7 +1265,10 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     const toolArgs = extractToolArgs(args);
     const window = state.reviewWindow;
     const recordCall = shouldRecordToolCallEvidence(name);
-    if (window?.activeExchange && !recordCall) window.activeExchange.discoveryActivity = true;
+    if (window?.activeExchange && !recordCall) {
+      window.activeExchange.discoveryActivity = true;
+      if (window.activeExchange.interruptedPassNextSequence !== undefined) window.activeExchange.subsequentDiscoveryActivity = true;
+    }
     let callSequence: number | undefined;
     const passResponse = isPrimaryPassResponseExchange(window?.activeExchange);
     if (window && recordCall) {

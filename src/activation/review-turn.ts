@@ -344,8 +344,8 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
     if (prior?.activeExchange) {
       const active = prior.activeExchange;
       closePrimaryOperationBoundary(prior.evidence, active.sequence);
-      if (active.causedByReviewVerdict === "pass" && prior.evidence.events.some(event =>
-        event.exchangeSequence === active.sequence && event.phase === "tool_call" && isReviewableToolObservation(event))) {
+      if (active.causedByReviewVerdict === "pass" && (active.discoveryActivity || prior.evidence.events.some(event =>
+        event.exchangeSequence === active.sequence && event.phase === "tool_call"))) {
         active.interruptedPassNextSequence ??= prior.evidence.nextSequence;
       }
     }

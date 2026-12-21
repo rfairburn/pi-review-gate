@@ -315,6 +315,20 @@ or new-window reviews, `needs_changes` corrections, existing capture/integrity f
 manual review commands, or isolated `execute` review and landing. It adds no setting,
 cap, serialization, storage relocation, or requirement to make a no-op tool call.
 
+### When automatic review fails
+
+An unexpected error while preparing or settling an automatic review is not a
+verdict. The gate reports the failure without approving the work or clearing
+outstanding findings. If Pi already recorded feedback in memory before a
+later save or delivery failed, the notice distinguishes that from a review
+that never reached a verdict. Check the review state and delivery before
+resending anything. A failed save does not prove durable delivery.
+
+The reviewer's configured timeout still applies. A reviewer that times out
+returns a reviewer error, not a user cancellation or an excuse to switch
+evidence methods. Snapshot capture has its own budget and fallback policy.
+The provider hook deadline below applies only to hosted review, not to Pi.
+
 ## Automatic review of hosted native sessions
 
 A hosted native Claude Code or Codex sidebar row can opt in to automatic review
@@ -328,8 +342,8 @@ this feature: no hook, marker, artifact, or argument is added. Managed subtasks,
 delegated execution, and the provider's own approvals are unchanged either way.
 
 This is automatic review, not an enforced gate. The provider still decides when
-a turn ends; the cases in which a turn ends without review are listed below, and
-each one is reported as not reviewed, never as a pass.
+a turn ends. An unreviewed turn never counts as a pass. If the provider never
+sends a hook, the host cannot report an outcome for a request it never saw.
 
 **How one turn is reviewed.** When a row starts with its toggle On, the host
 arms two blocking command hooks for that launch only: `UserPromptSubmit` and
@@ -455,6 +469,12 @@ already ended. A turn ends without review when:
 - the provider's own policy withholds the hooks (for example Claude Code's
   `disableAllHooks`, sideload or workspace-trust policy, or an untrusted Codex
   hook).
+
+If a review hook disconnects while waiting, the host cannot tell from that
+alone whether the user cancelled. It reports the interruption through the
+next available hook reply in the same conversation. That notice is for the
+user, not a prompt to the model. There may be no such reply if the session
+ends. A hook reply is not an acknowledgement that the provider displayed it.
 
 **Session lifetime.** A review window belongs to one provider conversation and
 lives only in the host's memory. It never survives the provider's `/new`,

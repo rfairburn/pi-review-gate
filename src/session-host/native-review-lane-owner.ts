@@ -32,7 +32,7 @@
  *   re-reads the same persisted file on EVERY request, so the next `Stop` of a
  *   row whose switch (or the master switch) went Off answers allow with no
  *   reviewer and closes its window, releasing its checkpoint.
- * - **On mid-run does nothing until the next launch.** The provider's hook is
+ * - **On resumes an armed lane on its next request.** Otherwise the hook is
  *   composed into the launch command before the child exists, so a row that
  *   started with the switch Off has no hook to answer a review request; arming
  *   one later could only ever be a registration with no way to be asked.
@@ -43,7 +43,7 @@
  * whether it warns, is the coordinator's decision. This module only fans out.
  */
 
-import { effectiveReviewSettings, type ReviewGateConfig } from "../config";
+import { automaticPrimaryReviewEnabled, type ReviewGateConfig } from "../config";
 import type {
   NativeReviewBackgroundReading,
   NativeReviewCoordinatorHandle,
@@ -290,16 +290,6 @@ export interface NativeReviewLaneOwnerDependencies {
   };
 }
 
-/** True only when the persisted settings positively opt this backend in. */
-function backendReviewEnabled(config: ReviewGateConfig, backend: NativeReviewCoordinatorBackend): boolean {
-  // The master Review switch wins over both per-row switches, and a per-row
-  // switch answers only for its own backend. Anything that is not exactly true
-  // — absent, false, or a value normalization could not produce — is Off.
-  if (config.enabled !== true) return false;
-  const settings = effectiveReviewSettings(config);
-  return (backend === "claude" ? settings.primaryClaudeCodeEnabled : settings.primaryCodexEnabled) === true;
-}
-
 /**
  * Build the host's lane owner. It binds the host's facts once (so a later
  * mutation of the caller's environment object changes nothing) and answers
@@ -370,7 +360,7 @@ export function createNativeReviewLaneOwner(
         // switch is what it is now, or this row gets nothing.
         const snapshot = readSnapshot(settings);
         if (snapshot.status !== "available") return undefined;
-        if (!backendReviewEnabled(snapshot.config, backend)) return undefined;
+        if (!automaticPrimaryReviewEnabled(snapshot.config, backend)) return undefined;
         const coordinatorDependencies: NativeReviewCoordinatorDependencies & {
           readonly subscribeEvidenceSettings: typeof subscribeEvidenceSettings;
         } = {

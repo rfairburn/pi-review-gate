@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { effectiveReviewSettings, type ReviewGateConfig } from "../config";
+import { automaticPrimaryReviewEnabled, type ReviewGateConfig } from "../config";
 import { createCorrectionFeedbackMarker, isRepeatedNoProgressFeedback } from "../correction-feedback";
 import { rememberFinalAssistantSummary } from "../evidence";
 import { closePrimaryOperationBoundary, primaryEvidencePolicy, evidenceMethodNotice, isReviewableToolObservation, latchPrimarySnapshotFallback, toolReviewBaseline } from "../review-evidence";
@@ -733,14 +733,13 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       // the master setting. The hold must track whether an automatic review
       // will actually run, so queued user input is never stranded behind a
       // review that was switched off.
-      const primaryEnabled = effectiveReviewSettings(deps.config).primaryEnabled;
+      const primaryEnabled = automaticPrimaryReviewEnabled(deps.config, "pi");
       agentSettlementInputHold = (
         prospectiveWindow?.baseline
         && !runAborted
         && !pausedForReviewerQuestion
         && !deps.state.reviewsPaused
         && primaryEnabled
-        && (prospectiveWindow.reviewConfig?.enabled || deps.config.enabled)
       ) ? settlement : undefined;
       // Reviews settle model work, not the live browser. Page scripts and
       // authenticated broker traffic may continue throughout a review.

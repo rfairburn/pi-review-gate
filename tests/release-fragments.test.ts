@@ -32,6 +32,7 @@ interface FragmentsModule {
   validateFragmentBytes(bytes: Buffer): string[];
   validatePullRequestTrees(o: { repoRoot: string; base: string; tested: string }): { kind: string; problems: string[]; added: string[] };
   detectBackportBuild(o: { repoRoot: string; base: string; tested: string }): number;
+  pendingFragmentCount(o: { repoRoot: string; base: string }): number;
 }
 
 const fragments = loadReleaseModule<FragmentsModule>("fragments.cjs");
@@ -40,6 +41,9 @@ const changelog = loadReleaseModule<ChangelogModule>("changelog.cjs");
 const A = "### Fixed\n\n- **Alpha (Refs #1):** First change.\n";
 const B = "### Changed\n\n- Beta change with `a < b` in code.\n\n```text\n## not a heading inside a fence\n<summary>raw</summary>\n```\n";
 const C = "### Added\n\n- Gamma arrived late.\n";
+// Content of the permanent changes/README.md documentation file. Any text works;
+// it must never be read as fragment bytes, so nothing here is fragment-shaped.
+const README_DOCS = "# Changelog fragments\n\nPermanent naming and writing guidance; not a fragment.\n";
 
 function section(n: number, ...bodies: string[]): string {
   return `## [0.1.0-dev.${n}]\n\n${bodies.join("\n")}\n`;
@@ -102,6 +106,58 @@ test("a base without fragments folds to null", () => {
   withRepo((root) => {
     const base = baseRepo(root);
     assert.equal(fragments.foldRelease({ repoRoot: root, base, n: 5 }), null);
+  });
+});
+
+test("a changes/ tree holding only the permanent README means no pending fragments", () => {
+  withRepo((root) => {
+    baseRepo(root);
+    const readmeOnly = commitFiles(root, { "changes/README.md": README_DOCS }, "README only");
+    assert.equal(fragments.pendingFragmentCount({ repoRoot: root, base: readmeOnly }), 0,
+      "the README is documentation, not a pending fragment");
+    assert.equal(fragments.foldRelease({ repoRoot: root, base: readmeOnly, n: 5 }), null,
+      "a README-only base folds to null, exactly like a base with no changes/ directory");
+    // The README must be the exact regular-file spelling: other modes are not
+    // the permanent file and never read as "nothing pending".
+    const nonRegular: Array<[string, { exec: string } | { symlink: string }]> = [
+      ["executable", { exec: README_DOCS }],
+      ["symlink", { symlink: "../README.md" }],
+    ];
+    for (const [label, spec] of nonRegular) {
+      git(root, "reset", "-q", "--hard", readmeOnly);
+      const notPermanent = commitFiles(root, { "changes/README.md": spec }, `README ${label}`);
+      assert.throws(() => fragments.pendingFragmentCount({ repoRoot: root, base: notPermanent }), /regular 100644/, label);
+      assert.throws(() => fragments.foldRelease({ repoRoot: root, base: notPermanent, n: 5 }), /regular 100644/, label);
+      git(root, "reset", "-q", "--hard", readmeOnly);
+    }
+  });
+});
+
+test("a fold with the permanent README releases only fragments and keeps the README byte-identical", () => {
+  withRepo((root) => {
+    baseRepo(root);
+    const base = commitFiles(root, { "changes/README.md": README_DOCS, "changes/7-note.md": A }, "README + fragment");
+    assert.equal(fragments.pendingFragmentCount({ repoRoot: root, base }), 1, "only the real fragment is pending");
+    const before = checkoutState(root);
+    const fold = fragments.foldRelease({ repoRoot: root, base, n: 5 });
+    assert.ok(fold);
+    assert.equal(checkoutState(root), before, "the fold still never touches the checkout");
+    assert.equal(fold.notesSha256, sha256(A.slice(0, -1)), "README bytes never enter notesSha256");
+    const folded = blobAt(root, fold.target, "CHANGELOG.md").toString("utf8");
+    assert.equal(folded, insertBefore(BASE_CHANGELOG, "## [0.1.0-dev.4]", section(5, A)), "notes contain only the fragment");
+    assert.ok(!folded.includes("Permanent naming"), "the README text never reaches CHANGELOG.md");
+    const readmeLines = (commit: string) => lsTree(root, commit).filter((l) => l.endsWith("\tchanges/README.md"));
+    assert.deepEqual(readmeLines(fold.target), readmeLines(base), "changes/ survives with the byte-identical README entry (mode, oid, name)");
+    assert.ok(!lsTree(root, fold.target).some((l) => l.endsWith("\tchanges/7-note.md")), "the consumed fragment is removed");
+    const strip = (lines: string[]) => lines.filter((l) => !/\t(CHANGELOG\.md|changes(\/.*)?)$/.test(l));
+    assert.deepEqual(strip(lsTree(root, fold.target)), strip(lsTree(root, base)), "every other entry stays untouched");
+    assert.deepEqual(fragments.verifyReleaseFold({ repoRoot: root, base, target: fold.target, n: 5 }), { notesSha256: fold.notesSha256 });
+    // Without the README, folding the last fragment removes changes/ entirely, as before.
+    git(root, "reset", "-q", "--hard", base);
+    const noReadme = commitFiles(root, { "changes/README.md": null }, "README removed");
+    const plainFold = fragments.foldRelease({ repoRoot: root, base: noReadme, n: 5 });
+    assert.ok(plainFold);
+    assert.ok(!lsTree(root, plainFold.target).some((l) => /\tchanges(\/|$)/.test(l)), "with no README and no fragments, changes/ is removed");
   });
 });
 
@@ -179,10 +235,15 @@ test("verifyReleaseFold rejects wrong parents, extra edits, and mode changes", (
 test("fold fails closed on ambiguous paths, modes, markup, and numbering", () => {
   const cases: Array<[string, Record<string, unknown>, RegExp, number?]> = [
     ["nested directory", { "changes/sub/x.md": A }, /nested directories/],
-    ["uppercase name", { "changes/README.md": A }, /fragment names must match/],
+    ["uppercase name", { "changes/NOTES.md": A }, /fragment names must match/],
     ["non-markdown", { "changes/note.txt": A }, /fragment names must match/],
     ["executable fragment", { "changes/x.md": { exec: A } }, /regular 100644/],
     ["symlink fragment", { "changes/x.md": { symlink: "../README.md" } }, /regular 100644/],
+    // The permanent README exception is only the exact regular 100644 file.
+    ["executable permanent-name README", { "changes/README.md": { exec: README_DOCS } }, /regular 100644/],
+    ["symlink permanent-name README", { "changes/README.md": { symlink: "../README.md" } }, /regular 100644/],
+    ["directory named README.md", { "changes/README.md/x.md": A }, /nested directories/],
+    ["case-variant of the permanent README", { "changes/readme.md": A }, /ambiguous case-variant/],
     ["case-variant directory", { "Changes/x.md": A, "changes/y.md": A }, /case-variant/],
     ["level-two heading", { "changes/x.md": "## Sneaky\n\n- note\n" }, /level-one and level-two/],
     ["legacy Unreleased heading", { "changes/x.md": "- note\n\n##[Unreleased]\n" }, /reserved changelog heading/],
@@ -333,6 +394,47 @@ test("A/B release with late C: backport tree is exact, leaves C, and the next fo
   });
 });
 
+test("backporting a README-bearing fold keeps the README and newer pending fragments", () => {
+  withRepo((root) => {
+    baseRepo(root);
+    const base = commitFiles(root, { "changes/README.md": README_DOCS, "changes/a.md": A, "changes/b.md": B }, "A, B, README");
+    const result = fragments.foldRelease({ repoRoot: root, base, n: 5 });
+    assert.ok(result);
+    assert.ok(lsTree(root, result.target).some((l) => l.endsWith("\tchanges/README.md")), "the release commit keeps the README");
+    git(root, "tag", "b5", result.target);
+    // Main advances with a late fragment and a README edit on top of the
+    // README-bearing base: the backport must keep main's newer README bytes,
+    // not the release base's.
+    const editedReadme = `${README_DOCS}\nEdited on main after the release base.\n`;
+    const late = commitFiles(root, { "changes/c.md": C, "changes/README.md": editedReadme }, "late C and README edit");
+    assert.notEqual(blobAt(root, late, "changes/README.md").toString("utf8"), blobAt(root, result.target, "changes/README.md").toString("utf8"),
+      "main's README differs from the released fold's README");
+    assert.equal(fragments.verifyLandedBackport({ repoRoot: root, target: result.target, n: 5, main: late }), false);
+    const expected = fragments.expectedBackportTree({ repoRoot: root, target: result.target, n: 5, main: late });
+    const expectedCommit = commitTree(root, expected.tree, [late], "expected backport");
+    const changesOf = (commit: string) => lsTree(root, commit).filter((l) => /\tchanges\/[^/]+$/.test(l)).sort();
+    assert.deepEqual(
+      changesOf(expectedCommit),
+      changesOf(late).filter((l) => /\tchanges\/(README\.md|c\.md)$/.test(l)),
+      "the README and late C both survive the backport byte-identically; only consumed fragments go",
+    );
+    assert.deepEqual(
+      fragments.validateBackportTree({ repoRoot: root, target: result.target, n: 5, base: late, tree: expected.tree }),
+      { notesSha256: result.notesSha256 },
+    );
+    const head = commitTree(root, expected.tree, [late], "Backport b5 changelog");
+    git(root, "update-ref", "refs/heads/main", head);
+    assert.equal(fragments.verifyLandedBackport({ repoRoot: root, target: result.target, n: 5, main: head }), true);
+    assert.equal(fragments.pendingFragmentCount({ repoRoot: root, base: head }), 1, "README + late C means one pending fragment");
+    // After the backport the README still rides through the next fold of C.
+    const next = fragments.foldRelease({ repoRoot: root, base: head, n: 6 });
+    assert.ok(next);
+    assert.equal(next.notesSha256, sha256(C.slice(0, -1)));
+    assert.deepEqual(lsTree(root, next.target).filter((l) => /\tchanges\//.test(l)), changesOf(head).filter((l) => l.endsWith("\tchanges/README.md")),
+      "the next fold removes C and keeps the README as the only changes/ entry");
+  });
+});
+
 test("preflight is blocked while a backport stays open on a newer main and passes after it merges without history edits", () => {
   withRepo((root) => {
     baseRepo(root);
@@ -437,6 +539,73 @@ test("ordinary pull request validation compares the tested tree with the event b
     })();
     assert.throws(() => fragments.detectBackportBuild({ repoRoot: root, base, tested: directEdit }), /direct CHANGELOG\.md edits/);
     git(root, "reset", "-q", "--hard", base);
+    assert.equal(gitBuffer(root, ["status", "--porcelain"]).length, 0);
+  });
+});
+
+test("the permanent README is never a fragment in ordinary pull request validation", () => {
+  withRepo((root) => {
+    const base = baseRepo(root);
+    const readmeBase = commitFiles(root, { "changes/README.md": README_DOCS }, "README lands");
+    const checkFrom = (from: string, files: Record<string, unknown>, message: string) => {
+      git(root, "reset", "-q", "--hard", from);
+      const tested = commitFiles(root, files as Record<string, string>, message);
+      return fragments.validatePullRequestTrees({ repoRoot: root, base: from, tested });
+    };
+    // Adding the README where none exists is an ordinary docs change: never
+    // counted in `added`, so it cannot satisfy the required-fragment rule.
+    const added = checkFrom(base, { "changes/README.md": README_DOCS }, "pr adds README");
+    assert.equal(added.kind, "ordinary");
+    assert.deepEqual(added.added, []);
+    assert.match(added.problems.join("\n"), /add a changelog fragment/);
+    // Editing only the README is ordinary too — never a backport candidate,
+    // and the README bytes are never validated as fragment content.
+    const edited = checkFrom(readmeBase, { "changes/README.md": `${README_DOCS}## Deeper heading with - raw text\n` }, "pr edits README");
+    assert.equal(edited.kind, "ordinary");
+    assert.deepEqual(edited.added, []);
+    assert.match(edited.problems.join("\n"), /add a changelog fragment/);
+    // Deleting only the README likewise stays ordinary.
+    const deleted = checkFrom(readmeBase, { "changes/README.md": null }, "pr deletes README");
+    assert.equal(deleted.kind, "ordinary");
+    assert.deepEqual(deleted.added, []);
+    assert.match(deleted.problems.join("\n"), /add a changelog fragment/);
+    // README plus a valid issue-named fragment passes counting only the fragment.
+    assert.deepEqual(checkFrom(readmeBase, { "changes/7-note.md": B }, "pr with fragment"), {
+      kind: "ordinary", problems: [], added: ["changes/7-note.md"],
+    });
+    // Invalid README spellings and shapes are still rejected exactly as any
+    // other unexpected entry, and never read as the permanent file. Case
+    // variants are built with plumbing (like the duplicate-entry regression)
+    // because a case-insensitive filesystem cannot materialize two names at
+    // once through the worktree.
+    const badCases: Array<[string, Record<string, unknown>, RegExp]> = [
+      ["executable README", { "changes/README.md": { exec: README_DOCS } }, /regular 100644/],
+      ["symlinked README", { "changes/README.md": { symlink: "../README.md" } }, /regular 100644/],
+      ["README directory", { "changes/README.md/x.md": A }, /nested directories/],
+      ["uppercase fragment still rejected", { "changes/NOTES.md": B }, /fragment names must match/],
+    ];
+    for (const [label, files, pattern] of badCases) {
+      const from = label === "README directory" ? base : readmeBase;
+      const result = checkFrom(from, files, `pr ${label}`);
+      assert.match(result.problems.join("\n"), pattern, label);
+      assert.equal(result.kind, "ordinary", label);
+      assert.deepEqual(result.added, [], label);
+    }
+    for (const variant of ["readme.md", "Readme.md", "rEADME.MD"]) {
+      const readmeOid = git(root, "rev-parse", `${readmeBase}:changes/README.md`);
+      const variantOid = gitBuffer(root, ["hash-object", "-w", "--stdin"], A).toString("utf8").trim();
+      const changesRaw = rawTree(root, [["100644", "README.md", readmeOid], ["100644", variant, variantOid]]);
+      const rootRaw = rawTree(root, [
+        ["100644", "CHANGELOG.md", git(root, "rev-parse", `${readmeBase}:CHANGELOG.md`)],
+        ["40000", "changes", changesRaw],
+      ]);
+      const tested = commitTree(root, rootRaw, [readmeBase], `README case variant ${variant}`);
+      const result = fragments.validatePullRequestTrees({ repoRoot: root, base: readmeBase, tested });
+      assert.match(result.problems.join("\n"), /ambiguous case-variant/, variant);
+      assert.equal(result.kind, "ordinary", variant);
+      assert.deepEqual(result.added, [], variant);
+    }
+    git(root, "reset", "-q", "--hard", readmeBase);
     assert.equal(gitBuffer(root, ["status", "--porcelain"]).length, 0);
   });
 });

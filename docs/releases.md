@@ -42,7 +42,9 @@ Each run first passes through a read-only eligibility stage
 (`contents: read`) on the exact event commit. It validates the
 pending fragment tree with the same rules as the fold, so a malformed,
 ambiguous, or empty `changes/` tree fails the run instead of reading as
-"nothing pending". With no pending fragments, the run ends there, after
+"nothing pending". The tracked `changes/README.md` is permanent documentation,
+not a fragment: a directory holding only it means no pending fragments.
+With no pending fragments, the run ends there, after
 "No pending changelog fragments; ending before inventory, branch, CI, tag, or
 release.": the write-grant inventory, preflight, release branch, release CI,
 tag, and release are all skipped.
@@ -167,9 +169,11 @@ of the exact folded release commit in the same release run attempt (see
 - **Fold:** the release commit is the frozen `main` commit plus one
   deterministic commit. That commit moves every pending `changes/<name>.md`
   fragment into a new `## [0.1.0-dev.N]` section of `CHANGELOG.md` and removes
-  those fragment files. Folding the same base and number always produces the
-  same commit, and the branch job re-folds and refuses any difference from the
-  plan.
+  those fragment files. The permanent `changes/README.md` is documentation, not
+  a fragment: when it is present the fold keeps it and `changes/` stays in the
+  release commit, and its bytes never enter the notes.
+  Folding the same base and number always produces the same commit, and the
+  branch job re-folds and refuses any difference from the plan.
 - **Branch push:** the release branch job (`contents: write`) pushes the
   folded commit to its new release branch, create-only, without
   following tags. The token stays out of URLs, arguments, persistent
@@ -457,7 +461,9 @@ into a freshly fetched `main`, then opens a `github-actions[bot]` pull request
 from `backport/bN` at the immutable release commit. The PR adds the exact
 released changelog section and deletes only the fragments that shipped in
 `bN`. Fragments merged during or after the release remain pending. The job
-does not overwrite an existing branch.
+does not overwrite an existing branch. The backport keeps the permanent
+`changes/README.md` byte-identically, so `changes/` survives in fresh
+checkouts after the last fragment has shipped.
 
 Ordinary PRs cannot edit `CHANGELOG.md` or delete existing fragments. For the
 bot's backport, PR CI checks the author and branch, verifies the published

@@ -14,6 +14,7 @@
  */
 
 import assert from "node:assert/strict";
+import { takeNativeReviewHandoff } from "../src/session-host/native-review-handoff";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -10406,6 +10407,44 @@ for (const backend of ["claude", "codex"] as const) {
     });
   }
 
+  for (const outcome of ["not-written", "handed-off", "uncertain", "crash", "other-turn"] as const) {
+    test(`#1218 ${backend}: restart after ${outcome} does not repeat a review or misroute feedback`, async () => {
+      const id = `delivery-${backend}-${outcome}`;
+      const recovery = { agentDir: await makeRecoveryAgentDir(id), verified: (key: string) => key === id };
+      const first = await createHarness({ backend, recovery, git: false });
+      let verdict: NativeReviewVerdict;
+      try {
+        await first.setMode("needs_changes");
+        const send = recoverySender(first, backend);
+        await send(ups(id, "fix coverage"));
+        noteRecoveryWrite(first, backend, id, "write");
+        await writeFile(join(first.workspace, "index.ts"), "change\n");
+        verdict = await send(stop(id));
+        assert.equal(verdict.action, "block");
+        const settle = takeNativeReviewHandoff(verdict);
+        assert.ok(settle);
+        assert.equal(takeNativeReviewHandoff(verdict), undefined);
+        if (outcome !== "crash") settle(outcome === "other-turn" ? "not-written" : outcome);
+      } finally { await first.dispose(); }
+      const next = await createHarness({ backend, recovery, workspace: first.workspace, git: false });
+      try {
+        const send = recoverySender(next, backend);
+        const resumed = await send(outcome === "other-turn" ? ups(id, "new request") : stop(id), outcome === "other-turn" ? "new" : "root");
+        if (outcome === "not-written") {
+          assert.equal(resumed.action, "block");
+          assert.equal(resumed.reason, verdict.reason);
+          takeNativeReviewHandoff(resumed)!("handed-off");
+        } else {
+          assert.equal(resumed.action, "allow");
+          assert.equal(resumed.reason, undefined);
+          if (outcome === "other-turn") assert.match(resumed.userMessage ?? "", /not sent/);
+          else assert.equal(resumed.userMessage?.includes("handoff is uncertain") ?? false, outcome !== "handed-off");
+        }
+        assert.equal(await next.calls(), 0);
+      } finally { await next.dispose(); }
+    });
+  }
+
   test(`#1217 ${backend}: verified recovery preserves request, findings, history, evidence, cycles and snapshot`, async () => {
     const sessionId = `session-recovery-${backend}`;
     const recoveryDir = await makeRecoveryAgentDir(`restart-${backend}`);
@@ -10427,6 +10466,7 @@ for (const backend of ["claude", "codex"] as const) {
       assert.equal(firstVerdict.action, "block");
       assert.match(firstVerdict.userMessage ?? "", /^review gate: changes requested \(/);
       assert.match(firstVerdict.reason ?? "", /missing test/);
+      takeNativeReviewHandoff(firstVerdict)!("handed-off");
       assert.equal(await first.calls(), 1);
 
       const workspace = first.workspace;
@@ -10456,7 +10496,7 @@ for (const backend of ["claude", "codex"] as const) {
       assert.match(request, /ORIGINAL-RECOVERY-REQUEST/, "the original request survived");
       assert.match(request, /RESUME-RECOVERY-REQUEST/, "and the new prompt joined the same window");
       assert.match(request, /Historical prior review feedback from this same review window/);
-      assert.match(request, /Review 1 \(automatic; needs_changes; feedback sent for correction\):/);
+      assert.match(request, /Review 1 \(automatic; needs_changes; feedback prepared for correction\):/);
       assert.match(request, /blocking index\.ts: missing test add coverage/, "the prior findings survived");
       assert.equal(bundle.evidence.events.filter((event) => event.observationId === "first-recovery-write").length, 2,
         "the first turn's retained evidence survived");

@@ -1912,6 +1912,7 @@ export function createNativeReviewCoordinator(
         // #736: the separate name/flag activity gate remains authoritative.
         requireNewToolActivity: true,
         qualifyingToolActivity: qualifying,
+        reportedActivity: settledActivity,
         // #1211: only this row's own matched boundary may retry an owed assessment.
         pendingReviewActivity: reviewPending && writerCensusIdle && (!structured || matched),
         // #803: the arm-time capture failure this window recorded. The shared

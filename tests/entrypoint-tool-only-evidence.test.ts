@@ -2832,7 +2832,7 @@ const withControlledReviewer: FixtureSetupProbe = async (stage, { root }) => {
     `const mode=read(${JSON.stringify(join(root, "reviewer-mode"))},'pass'),calls=${JSON.stringify(join(root, "calls"))};`,
     "let prompt='';process.stdin.on('data',(chunk)=>{prompt+=chunk;});process.stdin.on('end',()=>{",
     `fs.writeFileSync(${JSON.stringify(join(root, "prompt"))},prompt);fs.writeFileSync(calls,String(Number(read(calls,'0'))+1));`,
-    "if(mode==='hang'){setInterval(()=>{},1000);return;}",
+    `if(mode==='hang'){fs.writeFileSync(${JSON.stringify(join(root, "hanging"))},'ready');setInterval(()=>{},1000);return;}`,
     "process.stdout.write(JSON.stringify({verdict:'pass',summary:'reviewed',findings:[]}));});",
   ].join("")];
   await writeFile(path, JSON.stringify(config));
@@ -2925,6 +2925,27 @@ for (const [label, primaryToolOnly] of evidenceModes) {
       await f.start("NEXT_REQUEST");
       await f.end();
       assert.equal(await readFile(f.calls, "utf8"), "1");
+    } finally { await f.dispose(); }
+  });
+  test(`#1211 ${label}: cancelling a post-pass review leaves the new write pending`, async () => {
+    const f = await fixture({ primaryToolOnly }, true, undefined, withControlledReviewer);
+    try {
+      await f.start("original");
+      await f.writeScript("first\n");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "1");
+      await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+      await f.writeScript("second\n");
+      await reviewerMode(f, "hang");
+      const pending = f.end();
+      await waitForFile(join(f.root, "hanging"));
+      await f.commands.get("review-cancel")!("", f.rt.ctx);
+      await pending;
+      assert.equal(await readFile(f.calls, "utf8"), "2");
+      await reviewerMode(f, "pass");
+      await f.start("chat");
+      await f.end();
+      assert.equal(await readFile(f.calls, "utf8"), "3");
     } finally { await f.dispose(); }
   });
   test(`#1211 ${label}: a write interrupted while answering a pass is reviewed after the next prompt, not covered by that pass`, async () => {

@@ -1746,6 +1746,9 @@ for (const backend of ["claude", "codex"] as const) for (const method of ["Tools
       await send(ups(id, "read it"), "next");
       note(hostedBash(backend, id, "read"), "next");
       assert.equal((await send(stop(id), "next")).action, "allow");
+      await send(ups(id, "chat only again"), "third");
+      await writeFile(join(harness.workspace, "index.ts"), "more external drift\n");
+      assert.equal((await send(stop(id), "third")).action, "allow");
       assert.equal(await harness.calls(), 0);
     } finally {
       await harness.dispose();

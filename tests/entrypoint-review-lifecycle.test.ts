@@ -2682,6 +2682,23 @@ test("#461 a latched truncation flag never rearms automatic Primary review; a ne
   }
 });
 
+test("#1211 a read after resume cannot claim an idle turn's drift", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-gate-idle-resume-"));
+  try {
+    const f = await primaryToolPrerequisiteSession(root);
+    const first = await f.open("startup");
+    try {
+      await first.turn(() => f.edit("external drift\n"));
+      assert.equal(await f.reviews(), 0);
+    } finally { await first.close(); }
+    const resumed = await f.open("resume");
+    try {
+      await resumed.turn(() => resumed.call("read", { path: join(f.ws, "index.ts") }));
+      assert.equal(await f.reviews(), 0);
+    } finally { await resumed.close(); }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test("#1211 a read after a settled pass response cannot claim its sibling drift", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-gate-pass-drift-"));
   try {

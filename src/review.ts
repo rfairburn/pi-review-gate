@@ -127,6 +127,8 @@ export interface ReviewRunInput {
    * qualify a new snapshot delta but does not itself identify a mutation.
    * When absent, the shared gate uses the exchange's evidence directly. */
   qualifyingToolActivity?: boolean;
+  /** Cumulative hosted tool count, sampled before review. */
+  reportedActivity?: number;
   /** A hosted caller can withhold a pending retry at an unmatched boundary. */
   pendingReviewActivity?: boolean;
   /** An unmatched Stop may review independent workspace work but cannot
@@ -712,6 +714,10 @@ async function runReviewSettled(
   const pendingExchange = stageExchange && input.window && !stagedGap ? prepareActiveExchangeCompletion(input.window, exchangeInput) : undefined;
   const completedExchange = stagedGap ? pendingGap?.exchange : stageExchange ? pendingExchange?.exchange
     : input.window ? completeActiveExchange(input.window, exchangeInput) : undefined;
+  if (completedExchange) {
+    if (input.reportedActivity !== undefined) completedExchange.reportedActivity = input.reportedActivity;
+    if (settled.evidenceMethod === "snapshot") completedExchange.windowChangeDigest = windowChangeDigest(workspaceChanges);
+  }
   const prospectiveExchanges = () => stageNative && completedExchange
     ? [...input.window!.exchanges, completedExchange] : input.window?.exchanges;
   const commitStagedGap = (): void => {
@@ -765,8 +771,8 @@ async function runReviewSettled(
   const exchangeDelta = settled.evidenceMethod === "snapshot"
     && (exchangeSplit.sideEffectChanges.length > 0 || (exchangeWorkspaceChanges.length > 0
       && (previousExchange?.causedByReviewSequence !== completedExchange?.causedByReviewSequence
-        || (previousExchange?.quietPassWindowDigest !== undefined
-          ? previousExchange.quietPassWindowDigest !== windowChangeDigest(workspaceChanges)
+        || (previousExchange?.windowChangeDigest !== undefined && completedExchange
+          ? previousExchange.windowChangeDigest !== completedExchange.windowChangeDigest
           : !isDeepStrictEqual(previousExchange?.workspaceChanges, exchangeWorkspaceChanges)))));
   // A caller that records no evidence of its own (the native lane) supplies the
   // actual tool-activity fact; every other caller derives it from the events
@@ -774,7 +780,10 @@ async function runReviewSettled(
   const exchangeToolActive = input.qualifyingToolActivity !== undefined
     ? input.qualifyingToolActivity === true
     : completedExchange?.discoveryActivity === true || (completedExchange?.evidenceEvents.length ?? 0) > 0;
-  const deltaActivity = exchangeDelta && exchangeToolActive;
+  // Since-verdict activity still governs retries and corrections. A fresh
+  // workspace delta needs activity in this exchange, not a previous read.
+  const deltaActivity = exchangeDelta && exchangeToolActive && (input.reportedActivity === undefined
+    || previousExchange?.reportedActivity !== input.reportedActivity);
   // A later prompt's tools can independently qualify a snapshot delta. With
   // Tools only, a read cannot borrow an interrupted rewrite's completed pair.
   const freshDelta = deltaActivity && (input.nativeToolEvidence?.subsequentActivity
@@ -822,7 +831,7 @@ async function runReviewSettled(
   const qualifyingToolActivity = input.qualifyingToolActivity === true
     && (nativeTools !== undefined
       ? nativeTools.qualifyingObservation
-      : settled.evidenceMethod !== "snapshot" || exchangeDelta || positiveExchangeWrite || correctionActivity);
+      : settled.evidenceMethod !== "snapshot" || deltaActivity || positiveExchangeWrite || correctionActivity);
   // #758: what makes tool activity qualifying is the last real review, never the
   // kind of checkpoint the window happens to carry. Installing, replacing, or
   // combining Git and raw before-states moves evidence boundaries only; it must
@@ -916,7 +925,7 @@ async function runReviewSettled(
     // reviewed after-state. Compare like with like while retaining the actual
     // response delta for notices and explicit review.
     if (completedExchange && settled.evidenceMethod === "snapshot" && !completedExchange.activityCutoff) {
-      completedExchange.quietPassWindowDigest = windowChangeDigest(workspaceChanges);
+      completedExchange.quietPassResponse = true;
     }
     return await completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_new_reviewable_activity" }, true);
   }
@@ -1208,7 +1217,7 @@ function hasNewQualifyingToolCall(window: ReviewWindow | undefined): boolean {
   const isCall = (event: EvidenceEvent): boolean => event.phase === "tool_call" && isReviewableToolObservation(event);
   const earlier = new Set<number>();
   for (const exchange of window.exchanges) {
-    if (exchange.causedByReviewSequence !== lastReview || exchange.quietPassWindowDigest !== undefined) earlier.add(exchange.sequence);
+    if (exchange.causedByReviewSequence !== lastReview || exchange.quietPassResponse) earlier.add(exchange.sequence);
     else if (exchange.evidenceEvents.some(isCall) || exchange.pausedToolDelta) return true;
   }
   return window.evidence.events.some((event) => isCall(event)
@@ -1348,9 +1357,11 @@ async function collectPausedReviewExchangeCore(input: PausedExchangeInput): Prom
             : "",
           actingUsage: combineTokenUsage(input.takeCarriedUsage?.(), input.actingUsage),
         });
+        if (completed && settled.evidenceMethod === "snapshot") completed.windowChangeDigest = windowChangeDigest(settled.workspaceChanges);
         if (completed && settled.evidenceMethod === "snapshot" && settled.workspaceChanges.length
           && (completed.discoveryActivity || completed.evidenceEvents.some(event => event.phase === "tool_call"))
-          && !isDeepStrictEqual(previous?.workspaceChanges, settled.workspaceChanges)) {
+          && (previous?.windowChangeDigest !== undefined ? previous.windowChangeDigest !== completed.windowChangeDigest
+            : !isDeepStrictEqual(previous?.workspaceChanges, settled.workspaceChanges))) {
           completed.pausedToolDelta = true;
         }
         if (input.window.bundleDir) {

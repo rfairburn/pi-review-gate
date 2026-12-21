@@ -24,6 +24,7 @@ import {
   closeReviewWindow,
   createState,
   freezeReviewWindowConfig,
+  hasPendingReviewActivity,
   keepsForwardOnlyRawBasis,
   reconcileRestoredReviewWindows,
   reconcileWindowReviewerSelection,
@@ -1129,6 +1130,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     const lastReview = window?.reviewHistory.at(-1);
     const response = window?.exchanges.at(-1);
     if (text.trim() && window && !window.activeExchange && lastReview?.verdict === "pass"
+      && !hasPendingReviewActivity(window)
       && response?.causedByReviewSequence === lastReview.sequence && response.reviewResponseMode === "observation"
       // A Git-loss gap's response exchange has the same pass-loop shape, but its
       // interval was never measured and the window sits on the forward-only

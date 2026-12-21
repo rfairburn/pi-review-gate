@@ -10,7 +10,7 @@ import {
   type DeciderConfig,
   type ReviewGateConfig,
 } from "./config";
-import { MAX_REVIEW_EVIDENCE_NOTES } from "./evidence";
+import { EVIDENCE_TEXT_TRUNCATION_MARKER, MAX_OBSERVABILITY_NOTES, MAX_REVIEW_EVIDENCE_NOTES } from "./evidence";
 import type { EvidenceCandidate, EvidenceState } from "./evidence";
 import type { ReattachmentBundle } from "./execution/operation-record";
 import { decodeGitCheckpointDescriptor, GIT_CHECKPOINT_DESCRIPTOR_FORMAT, isSafeWindowId } from "./git-checkpoint";
@@ -32,6 +32,8 @@ const SNAPSHOT_REFERENCE_FORMAT = "pi-review-gate-workspace-snapshot";
 const SNAPSHOT_REFERENCE_VERSION = 1;
 const GIT_CHECKPOINT_REFERENCE_FORMAT = "pi-review-gate-git-checkpoint";
 const GIT_CHECKPOINT_REFERENCE_VERSION = 1;
+/** Matches the length bound the evidence recorder applies to each observability note. */
+const MAX_OBSERVABILITY_NOTE_CHARS = 1000;
 
 /** Marker embedded in every quarantine sibling name; unique per quarantine. */
 export const SESSION_STATE_QUARANTINE_MARKER = ".quarantine-";
@@ -269,6 +271,9 @@ interface PersistedReviewWindow {
   startedAt: string;
   requestHistory: ReviewWindow["requestHistory"];
   correctionCycles: number;
+  /** Correction cap frozen with the window. Absent in older sidecars and in
+   * windows saved before their configuration was frozen. */
+  maxCorrectionCycles?: number;
   lastCappedFollowUp?: string;
   lastCorrectionFeedback?: ReviewWindow["lastCorrectionFeedback"];
   baseline?: PersistedBaseline;
@@ -374,6 +379,11 @@ interface PersistedEvidenceState {
    * redacted and bounded; a persisted document is still treated as untrusted. */
   reviewEvidenceNotes?: string[];
   reviewEvidenceNotesTruncated?: true;
+  /** Tool-event coverage limits and the mutation-observation count. Absent in
+   * older sidecars, and omitted while still at their empty defaults. */
+  toolObservabilityNotes?: string[];
+  toolObservationsTruncated?: true;
+  toolObservationRevision?: number;
 }
 
 export interface RestoredSessionState {
@@ -793,6 +803,8 @@ function serializeWindow(window: ReviewWindow): PersistedReviewWindow {
     startedAt: window.startedAt,
     requestHistory: window.requestHistory.map((entry) => ({ ...entry })),
     correctionCycles: window.correctionCycles,
+    // A restored window saved again before it is re-frozen keeps its cap.
+    maxCorrectionCycles: window.reviewConfig?.maxCorrectionCycles ?? window.restoredMaxCorrectionCycles,
     lastCappedFollowUp: window.lastCappedFollowUp,
     lastCorrectionFeedback: window.lastCorrectionFeedback ? { ...window.lastCorrectionFeedback } : undefined,
     baseline,
@@ -849,6 +861,7 @@ function deserializeWindow(window: PersistedReviewWindow): ReviewWindow {
     startedAt: window.startedAt,
     requestHistory: window.requestHistory.map((entry) => ({ ...entry })),
     correctionCycles: window.correctionCycles,
+    ...(window.maxCorrectionCycles !== undefined ? { restoredMaxCorrectionCycles: window.maxCorrectionCycles } : {}),
     lastCappedFollowUp: window.lastCappedFollowUp,
     lastCorrectionFeedback: window.lastCorrectionFeedback ? { ...window.lastCorrectionFeedback } : undefined,
     baseline,
@@ -1014,7 +1027,22 @@ function serializeEvidence(evidence: EvidenceState): PersistedEvidenceState {
       ? { reviewEvidenceNotes: evidence.reviewEvidenceNotes.slice(-MAX_REVIEW_EVIDENCE_NOTES) }
       : {}),
     ...(evidence.reviewEvidenceNotesTruncated ? { reviewEvidenceNotesTruncated: true as const } : {}),
+    ...(evidence.toolObservabilityNotes?.length
+      ? { toolObservabilityNotes: boundObservabilityNotes(evidence.toolObservabilityNotes) }
+      : {}),
+    ...(evidence.toolObservationsTruncated ? { toolObservationsTruncated: true as const } : {}),
+    ...(evidence.toolObservationRevision ? { toolObservationRevision: evidence.toolObservationRevision } : {}),
   };
+}
+
+/** Keep the earliest notes, as the evidence recorder does at its limit. */
+function boundObservabilityNotes(notes: readonly unknown[]): string[] {
+  return notes
+    .filter((note): note is string => typeof note === "string")
+    .slice(0, MAX_OBSERVABILITY_NOTES)
+    .map((note) => note.length <= MAX_OBSERVABILITY_NOTE_CHARS
+      ? note
+      : `${note.slice(0, MAX_OBSERVABILITY_NOTE_CHARS)}${EVIDENCE_TEXT_TRUNCATION_MARKER}`);
 }
 
 function deserializeEvidence(evidence: PersistedEvidenceState): EvidenceState {
@@ -1040,6 +1068,11 @@ function deserializeEvidence(evidence: PersistedEvidenceState): EvidenceState {
         }
       : {}),
     ...(evidence.reviewEvidenceNotesTruncated === true ? { reviewEvidenceNotesTruncated: true as const } : {}),
+    ...(Array.isArray(evidence.toolObservabilityNotes) && evidence.toolObservabilityNotes.length > 0
+      ? { toolObservabilityNotes: boundObservabilityNotes(evidence.toolObservabilityNotes) }
+      : {}),
+    ...(evidence.toolObservationsTruncated === true ? { toolObservationsTruncated: true as const } : {}),
+    ...(evidence.toolObservationRevision !== undefined ? { toolObservationRevision: evidence.toolObservationRevision } : {}),
   };
 }
 
@@ -1123,6 +1156,10 @@ function isValidPersistedReviewWindow(value: unknown, version: 1 | 2 | 3 | 4): b
   // The Git-loss forward-only snapshot boundary is an exchange sequence number.
   if (value.forwardOnlyGap !== undefined && (typeof value.forwardOnlyGap !== "number"
     || !Number.isSafeInteger(value.forwardOnlyGap) || value.forwardOnlyGap < 0)) return false;
+  // Never guess a correction budget or an observation count from a malformed value.
+  if (value.maxCorrectionCycles !== undefined && !isNonNegativeSafeInteger(value.maxCorrectionCycles)) return false;
+  if (isRecord(value.evidence) && value.evidence.toolObservationRevision !== undefined
+    && !isNonNegativeSafeInteger(value.evidence.toolObservationRevision)) return false;
   if (value.baseline !== undefined && !isPersistedBaseline(value.baseline, version)) return false;
   if (version === SESSION_STATE_VERSION && (typeof value.baselineArmed !== "boolean"
     || (value.baselineArmed && value.baseline === undefined)
@@ -1318,6 +1355,10 @@ function callString(target: Record<string, unknown>, name: string): string | und
 
 function isMissing(error: unknown): boolean {
   return isRecord(error) && error.code === "ENOENT";
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isRecord(value: unknown): value is Record<string, any> {

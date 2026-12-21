@@ -842,9 +842,14 @@ async function runReviewSettled(
   // kind of checkpoint the window happens to carry. Installing, replacing, or
   // combining Git and raw before-states moves evidence boundaries only; it must
   // not spend or age a qualifying write that is still waiting since that review.
-  const capturedIn = (exchange: ReviewExchangeContext): boolean =>
-    hasCapturedPrimaryActivity(input.evidence, exchange.evidenceEvents, input.cwd,
+  const capturedIn = (exchange: ReviewExchangeContext): boolean => {
+    // A landing can move the display offset past the response's own write,
+    // too. The operation gate scopes retained calls by exchange sequence.
+    const events = interruptedPassResponse && exchange === completedExchange
+      ? input.evidence?.events ?? exchange.evidenceEvents : exchange.evidenceEvents;
+    return hasCapturedPrimaryActivity(input.evidence, events, input.cwd,
       settled.evidenceRoot ?? input.cwd, exchange.sequence);
+  };
   // #758: a forward-only raw window keeps the interval it never assessed. When a
   // newer observation exchange is armed on the same actual pass, the shortcut must
   // not lose that interval's captured write — but it is consulted only when this

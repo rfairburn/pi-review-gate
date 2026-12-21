@@ -384,8 +384,10 @@ review: { activeReviewers: [
   }
 });
 
-for (const queued of [false, true]) {
-  test(`#1211 a checkpoint advance cannot hide user generator work (${queued ? "queued" : "steered"})`, async () => {
+for (const activity of ["queued generator", "steered generator", "response write", "unanswered response write"] as const) {
+  test(`#1211 a checkpoint advance cannot hide work (${activity})`, async () => {
+    const queued = activity === "queued generator";
+    const write = activity.endsWith("write");
     const cwd = await mkdtemp(join(tmpdir(), "review-advanced-attribution-"));
     try {
       const file = join(cwd, "index.ts");
@@ -401,13 +403,14 @@ for (const queued of [false, true]) {
       beginAgentRun(state);
       const active = window.activeExchange!;
       if (queued) checkpointReviewWindow(state, before);
-      else {
+      else if (!write) {
         active.discoveryActivity = true;
         rememberUserRequest(state, "run generator");
       }
-      await recordToolCallEvidence({ state: window.evidence, cwd, toolName: "bash", toolInput: { command: "fixture-generator" },
+      await recordToolCallEvidence({ state: window.evidence, cwd, toolName: write ? "write" : "bash",
+        toolInput: write ? { path: file, content: "generated\n" } : { command: "fixture-generator" },
         exchangeSequence: active.sequence, snapshotOptions });
-      await writeFile(file, "generated\n");
+      if (activity !== "unanswered response write") await writeFile(file, "generated\n");
       // An unrelated landing advances the offsets but leaves this path unabsorbed.
       if (!queued) checkpointReviewWindow(state, before);
       rememberUserRequest(state, "chat");

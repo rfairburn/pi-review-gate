@@ -232,6 +232,8 @@ test("unreviewed landed diffs stay in the primary review window across ordinary 
 
     // Continued landing: the settled task's follow-up work also stays in the
     // same ordinary window evidence.
+    await waitFor(() => controller.reviewActivityRevision() !== undefined, 30_000);
+    const beforeContinuation = controller.reviewActivityRevision();
     const deadline = Date.now() + 30_000;
     for (;;) {
       try {
@@ -249,6 +251,9 @@ test("unreviewed landed diffs stay in the primary review window across ordinary 
       }
     }
     await waitFor(() => controller.inspect(started.executionId, taskId).tasks[0]?.state === "landed", 30_000);
+    await waitFor(() => controller.reviewActivityRevision() !== undefined, 30_000);
+    assert.notEqual(controller.reviewActivityRevision(), beforeContinuation,
+      "the next idle observation must reveal a complete intervening continuation and landing");
     assert.deepEqual(
       await windowDiffPaths(state, root, config),
       ["continued.txt", "first.txt", "parent.txt"],

@@ -12,6 +12,7 @@ import {
   executionToolNames,
   indexTestConfig,
   invokeNativeToolCall,
+  releaseGatedCountingPassReviewer,
   trigger,
   triggerAgentEnd,
   waitForCondition,
@@ -209,7 +210,14 @@ review: { activeReviewers: [
     await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 100));
     assert.equal(messages.filter((message) => message.customType === "pi-review-background-ready").length, 0);
 
+    // The exit wake starts the next turn: Pi injects it, and the completed
+    // response proves the model received it (#1214 waits for exactly that).
     await trigger(hooks, "before_agent_start", { cwd: dir });
+    const exitWake = messages.find((message) => message.customType === "pi-review-bg-shell") as { details?: { id?: string } };
+    await trigger(hooks, "message_start", {
+      message: { role: "custom", customType: "pi-review-bg-shell", content: "exit wake", display: true, details: { id: exitWake.details?.id, kind: "exit" } },
+    });
+    await trigger(hooks, "message_end", { message: { role: "assistant", content: "verified", stopReason: "stop" } });
     await triggerAgentEnd(hooks, { cwd: dir, messages: [{ role: "assistant", content: "verified background output" }] });
     assert.equal(await readFile(invocationMarker, "utf8"), "invoked");
   } finally {
@@ -462,6 +470,68 @@ review: { activeReviewers: [
   } finally {
     reapAll();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a ShellStart job that starts while a real reviewer runs discards its pass until the job is done (#1214)", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-mid-review-start-"));
+  const marker = (name: string) => join(dir, "..", `${dir.split("/").at(-1)}-${name}`);
+  const [count, started, release, emitted] = ["count", "started", "release", "emitted"].map(marker) as [string, string, string, string];
+  try {
+    await writeFile(join(dir, "index.ts"), "before\n", "utf8");
+    const configPath = join(dir, "review-gate.json");
+    const { id, ...reviewer } = releaseGatedCountingPassReviewer("gated", count, started, release, emitted);
+    await writeFile(configPath, JSON.stringify({
+      ...indexTestConfig,
+      externalAgents: { [id]: reviewer },
+      review: { activeReviewers: [{ source: "external", id }] },
+    }), "utf8");
+    process.env.PI_REVIEW_GATE_CONFIG = configPath;
+    delete process.env.PI_REVIEW_GATE_DISABLED;
+
+    const hooks = new Map<string, Array<(...args: unknown[]) => unknown>>();
+    const tools = new Map<string, { name: string; execute: (...args: any[]) => Promise<Record<string, unknown>> }>();
+    const notices: string[] = [];
+    const messages: Array<{ customType?: unknown }> = [];
+    const pi = {
+      on(name: string, handler: (...args: unknown[]) => unknown) { hooks.set(name, [...(hooks.get(name) ?? []), handler]); },
+      registerTool(tool: { name: string; execute: (...args: any[]) => Promise<Record<string, unknown>> }) { tools.set(tool.name, tool); },
+      registerCommand() {},
+      notify(message: string) { notices.push(message); },
+      sendMessage(message: { customType?: unknown }) { messages.push(message); },
+      sendUserMessage() {},
+    };
+    await activateNativeReadinessHost(pi, hooks, dir, "ShellStart");
+    await trigger(hooks, "input", { cwd: dir, text: "change index", source: "user" });
+    await trigger(hooks, "before_agent_start", { cwd: dir });
+    const shellStart = tools.get("ShellStart")!;
+    // A qualifying tool call makes this turn reviewable; the job is gone before it settles.
+    await invokeNativeToolCall(hooks, shellStart, "edit", { command: "echo after > index.ts", wake_on: { exit: false } }, { cwd: dir, hasUI: false });
+    await writeFile(join(dir, "index.ts"), "after\n", "utf8");
+    const jobs = async () => ((await tools.get("ShellList")!.execute("list", {}, undefined, undefined, { hasUI: false })).details as { jobs?: Array<{ status?: string }> }).jobs ?? [];
+    const deadline = Date.now() + 8000;
+    while ((await jobs()).some((job) => job.status === "running") && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    await trigger(hooks, "agent_end", { cwd: dir, messages: [{ role: "assistant", content: "done" }] });
+    const settlement = trigger(hooks, "agent_settled", { cwd: dir });
+    await waitForFile(started);
+    const late = await invokeNativeToolCall(hooks, shellStart, "mid-review", { command: "sleep 0.6", label: "late-writer", wake_on: { exit: false } }, { cwd: dir, hasUI: false });
+    assert.match(JSON.stringify(late.content), /Started/, "the mid-review job really started");
+    await writeFile(release, "go", "utf8");
+    await settlement;
+    assert.equal(await readFile(count, "utf8"), "1");
+    assert.doesNotMatch(notices.join("\n"), /review gate: passed/, "the stale pass is not reported");
+    assert.match(notices.join("\n"), /automatic review deferred while .*late-writer/);
+
+    await waitForCondition(() => messages.filter((message) => message.customType === "pi-review-background-ready").length === 1);
+    await trigger(hooks, "before_agent_start", { cwd: dir });
+    await triggerAgentEnd(hooks, { cwd: dir, messages: [{ role: "assistant", content: "checked the late writer" }] });
+    assert.equal(await readFile(count, "utf8"), "2", "the original work is reviewed again without a new edit");
+    assert.match(notices.join("\n"), /review gate: passed/);
+    await trigger(hooks, "session_shutdown", { cwd: dir });
+  } finally {
+    reapAll();
+    await rm(dir, { recursive: true, force: true });
+    await Promise.all([count, started, release, emitted].map((path) => rm(path, { force: true })));
   }
 });
 

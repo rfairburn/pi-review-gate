@@ -17,6 +17,7 @@ import {
 } from "../pi";
 import { collectPausedReviewExchange, ReviewerQuestionSupersededError, runReview, type PausedExchangeInput, type PausedExchangeOutcome, type ReviewRunOutput } from "../review";
 import { captureReviewCheckpoint, releaseReviewCheckpoint } from "../review-checkpoint";
+import { nameBlockers, ReviewReadinessController, withPendingResults, type ReviewReadiness } from "../review-readiness";
 import { type ReviewCancellationCoordinator } from "../review-cancellation";
 import { buildReviewAuthorizationMessage, type ReviewTransmissionAction } from "../transmission";
 import { recordReviewTransmissionPass, renderReviewTransmissionMessage, type ReviewTransmissionPass } from "../review-transmission-pass";
@@ -54,6 +55,16 @@ const orchestratorBackgroundCompletionPrompt = [
   "Inspect the completed results and workspace, address any failure, and finish the original request when current background readiness permits.",
   "Do not claim success from process exit alone; verify the requested outcome before completing this turn.",
 ].join(" ");
+
+/** #1214: a job started and stopped while a review was running, so nothing else resumes the session. */
+const orchestratorBackgroundChangedPrompt = [
+  "[pi-review-background-ready] Background work changed while automatic review was running, so that review was discarded without a verdict. That work is now idle.",
+  "Re-check ShellList because a newer job may have started after this event was queued.",
+  "Inspect the completed results and workspace, address any failure, and finish the original request. Automatic review runs again when this turn ends.",
+].join(" ");
+
+/** #1214: a notification can be lost, and a user-interrupted task sends none. */
+const missingWakeGuidance = "Task and shell notifications normally resume this session, and readiness is checked again when that turn ends. If none arrives after the work stops, send a message to continue or use /review-now to review the current workspace.";
 
 /** Live background-subtask readiness rows as reported by the execution manager. */
 interface ExecutionReadinessTask {
@@ -97,6 +108,13 @@ export interface ReviewTurnDependencies {
   /** Live background-shell controller binding (undefined on hosts without it). */
   backgroundShell: () => BackgroundShellController | undefined;
   reviewReadiness: () => ReadonlyArray<ExecutionReadinessTask>;
+  /**
+   * #1214: advances whenever subtask work is admitted, so a task that started
+   * and finished between two checks is still seen. Undefined means an admission
+   * is in progress. Hosts without the counter omit the method.
+   */
+  reviewActivityRevision?: () => number | undefined;
+  pendingReviewWakes?: () => readonly string[];
   /** Reassert the captured deferred-tool authorization boundary. */
   reapplyDeferredTools: () => void;
   cancellation: ReviewCancellationCoordinator;
@@ -118,6 +136,8 @@ export interface ReviewTurnCoordinator {
   /** Fallback ShellStart readiness observation when no shell controller exists. */
   observeBackgroundToolResult(toolName: string, result: unknown): void;
   currentBackgroundReadiness(): ReviewTurnBackgroundReadiness;
+  /** #1214: active work for a manual review's warning; `readOnly` cannot change the workspace. */
+  workspaceActivity(): { writers: string[]; readOnly: string[]; revision: string };
   /** Construction-time background-lifecycle subscription (exact original slot). */
   attachBackgroundLifecycle(): void;
   /** Session-start background-state reset and guarded re-subscription. */
@@ -242,6 +262,111 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
     return { revision: snapshot.revision, running: snapshot.running, unverifiable: [] as string[] };
   };
 
+  const pendingShellExitWakes = () => deps.backgroundShell()?.pendingExitWakes() ?? [];
+  const pendingTaskWakes = () => deps.pendingReviewWakes?.() ?? [];
+
+  const activityRevision = (background: ReviewTurnBackgroundReadiness): string =>
+    `${background.revision}:${deps.reviewActivityRevision ? deps.reviewActivityRevision() ?? "pending" : "none"}:${agentRunGeneration}`;
+
+  /** #1214: the Pi facts one automatic review is admitted and re-checked against. */
+  const currentWork = (): ReviewReadiness => {
+    const background = currentBackgroundReadiness();
+    const tasks = deps.reviewReadiness();
+    const exitWakes = pendingShellExitWakes();
+    const revision = activityRevision(background);
+    if (background.unverifiable.length > 0) {
+      return { state: "unknown", detail: `ShellStart readiness: ${nameBlockers(background.unverifiable)}`, revision };
+    }
+    const blockers = [
+      background.running.length > 0
+        ? `${background.running.length} background process group(s) remain active (${nameBlockers(background.running.map((job) => `${job.id}: ${job.label}`))})`
+        : undefined,
+      tasks.length > 0
+        ? `${tasks.length} background subtask(s) remain active (${nameBlockers(tasks.map((task) => `${task.taskId}: ${task.kind} · ${task.title} [${task.state}]`))})`
+        : undefined,
+      exitWakes.length > 0
+        ? `${exitWakes.length} finished background job(s) still have an exit notification the model has not received (${nameBlockers(exitWakes.map((job) => `${job.id}: ${job.label}`))})`
+        : undefined,
+      // A wake that lands during a review starts a run on the same window.
+      // That run can edit files, and its own settlement reviews the result.
+      agentRunActive ? "a newer agent turn is still running" : undefined,
+    ].filter((value): value is string => value !== undefined);
+    if (blockers.length > 0) {
+      return {
+        state: "running",
+        count: background.running.length + tasks.length + exitWakes.length + (agentRunActive ? 1 : 0),
+        detail: blockers.join(" and "),
+        revision,
+      };
+    }
+    if (deps.reviewActivityRevision && deps.reviewActivityRevision() === undefined) {
+      return { state: "unknown", detail: "a background subtask is still being admitted or finishing its notification", revision };
+    }
+    return { state: "idle", revision };
+  };
+
+  const observeReviewReadiness = () => withPendingResults(currentWork(), pendingTaskWakes());
+
+  const workspaceActivity = (): { writers: string[]; readOnly: string[]; revision: string } => {
+    const background = currentBackgroundReadiness();
+    const tasks = deps.reviewReadiness();
+    const describe = (task: ExecutionReadinessTask): string => `${task.kind} subtask ${task.taskId}: ${task.title} [${task.state}]`;
+    return {
+      writers: [
+        ...background.running.map((job) => `shell job ${job.id}: ${job.label}`),
+        ...background.unverifiable.map((detail) => `unverified shell job: ${detail}`),
+        ...tasks.filter((task) => task.kind !== "research").map(describe),
+        ...pendingTaskWakes().map(id => `pending continuation for subtask ${id}`),
+        ...pendingShellExitWakes().map(job => `pending continuation for shell job ${job.id}`),
+        ...(deps.reviewActivityRevision && deps.reviewActivityRevision() === undefined
+          ? ["a background subtask that is starting or finishing"] : []),
+        ...(agentRunActive ? ["the current agent turn"] : []),
+      ],
+      readOnly: tasks.filter((task) => task.kind === "research").map(describe),
+      revision: activityRevision(background),
+    };
+  };
+
+  const sendBackgroundReady = async (noticeTarget: unknown, prompt: string): Promise<void> => {
+    if (await sendTriggeredFollowUp(deps.pi, prompt)) return;
+    await sendNotice(noticeTarget, "review gate: background work completed, but the orchestrator could not be resumed automatically; review remains deferred until the next turn");
+  };
+
+  /**
+   * #1214: make sure a review discarded after admission is resumed once. Runs
+   * after reviewInProgress is cleared and samples synchronously, so a job that
+   * settles later reaches the ordinary lifecycle wake and one that already
+   * settled is resumed here.
+   */
+  const resumeDiscardedReview = async (input: {
+    noticeTarget: unknown;
+    window: ReviewWindow;
+    shellRevision: number;
+    runGeneration: number;
+    releasedInput: boolean;
+  }): Promise<void> => {
+    const background = currentBackgroundReadiness();
+    if (background.running.length > 0) {
+      backgroundReviewDeferred = true;
+      if (!deps.backgroundShell()) scheduleBackgroundCompletion(input.noticeTarget);
+      return;
+    }
+    // Subtasks and pending shell exits send their own notification, released
+    // user input starts a turn, and an active run settles into its own review.
+    if (background.unverifiable.length > 0 || deps.reviewReadiness().length > 0
+      || pendingShellExitWakes().length > 0 || pendingTaskWakes().length > 0 || agentRunActive || input.releasedInput) return;
+    if (agentRunGeneration !== input.runGeneration) {
+      // A newer run that already settled reviews the exchange it shares. When
+      // this review completed that exchange first, nothing else covers it.
+      if (input.window.activeExchange) return;
+    } else if (background.revision === input.shellRevision) return;
+    if (!deps.backgroundShell()) {
+      scheduleBackgroundCompletion(input.noticeTarget);
+      return;
+    }
+    await sendBackgroundReady(input.noticeTarget, orchestratorBackgroundChangedPrompt);
+  };
+
   const scheduleBackgroundCompletion = (noticeTarget: unknown) => {
     if (backgroundCompletionMonitor) return;
     const generation = backgroundMonitorGeneration;
@@ -260,7 +385,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         );
         return;
       }
-      if (deps.reviewReadiness().length > 0) return;
+      if (deps.reviewReadiness().length > 0 || pendingTaskWakes().length > 0) return;
       const idleRevision = readiness.revision;
       await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 250));
       const confirmed = currentBackgroundReadiness();
@@ -275,12 +400,9 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         // real readiness, review-window, and transaction eligibility gate it.
         || deps.state.reviewInProgress
         || !deps.state.reviewWindow
-        || deps.reviewReadiness().length > 0
+        || deps.reviewReadiness().length > 0 || pendingTaskWakes().length > 0
       ) return;
-      const delivered = await sendTriggeredFollowUp(deps.pi, orchestratorBackgroundCompletionPrompt);
-      if (!delivered) {
-        await sendNotice(noticeTarget, "review gate: background work completed, but the orchestrator could not be resumed automatically; review remains deferred until the next turn");
-      }
+      await sendBackgroundReady(noticeTarget, orchestratorBackgroundCompletionPrompt);
     })().finally(() => {
       backgroundCompletionMonitor = undefined;
     });
@@ -305,11 +427,9 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         if (!deps.isSessionActive() || pendingNativeCompletionRevision !== revision) return;
         const current = deps.backgroundShell()?.snapshot();
         if (!current || current.revision !== revision || current.running.length > 0) return;
-        if (!deps.state.reviewWindow || deps.state.reviewInProgress || deps.reviewReadiness().length > 0) return;
-        const delivered = await sendTriggeredFollowUp(deps.pi, orchestratorBackgroundCompletionPrompt);
-        if (!delivered) {
-          await sendNotice(deps.pi, "review gate: background work completed, but the orchestrator could not be resumed automatically; review remains deferred until the next turn");
-        }
+        if (!deps.state.reviewWindow || deps.state.reviewInProgress || deps.reviewReadiness().length > 0
+          || pendingTaskWakes().length > 0 || pendingShellExitWakes().length > 0) return;
+        await sendBackgroundReady(deps.pi, orchestratorBackgroundCompletionPrompt);
       })();
     });
   };
@@ -730,36 +850,23 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         await deps.persist();
         return;
       }
-      const backgroundReadiness = currentBackgroundReadiness();
-      const executionReadiness = deps.reviewReadiness();
-      if (backgroundReadiness.unverifiable.length > 0) {
-        await sendNotice(
-          noticeTarget,
-          `review gate: automatic review blocked because ShellStart background readiness could not be verified: ${backgroundReadiness.unverifiable.join("; ")}`,
-        );
-        await deps.persist();
-        return;
-      }
-      if (backgroundReadiness.running.length > 0 || executionReadiness.length > 0) {
-        if (backgroundReadiness.running.length > 0) backgroundReviewDeferred = true;
-        const blockers = [
-          backgroundReadiness.running.length > 0
-            ? `${backgroundReadiness.running.length} background process group(s) remain active (${backgroundReadiness.running.map((job) => `${job.id}: ${job.label}`).join(", ")})`
-            : undefined,
-          executionReadiness.length > 0
-            ? `${executionReadiness.length} background subtask(s) remain active (${executionReadiness.map((task) => `${task.taskId}: ${task.kind} · ${task.title} [${task.state}]`).join(", ")})`
-            : undefined,
-        ].filter((value): value is string => Boolean(value));
-        await sendNotice(
-          noticeTarget,
-          `review gate: automatic review deferred while ${blockers.join(" and ")}`,
-        );
-        if (backgroundReadiness.running.length > 0 && !deps.backgroundShell()) {
+      // #1214: one readiness observation covers this whole review attempt. Work
+      // that starts later, even if it stops again, invalidates the attempt.
+      const readiness = new ReviewReadinessController(observeReviewReadiness);
+      const admittedBackground = currentBackgroundReadiness();
+      // Set before the check yields, so a job that settles meanwhile still wakes.
+      if (admittedBackground.running.length > 0) backgroundReviewDeferred = true;
+      const ready = await readiness.check();
+      if (!isCurrentSession()) return;
+      if (!ready) {
+        await sendNotice(noticeTarget, readiness.notice(missingWakeGuidance));
+        if (admittedBackground.running.length > 0 && !deps.backgroundShell()) {
           scheduleBackgroundCompletion(noticeTarget);
         }
         await deps.persist();
         return;
       }
+      if (deps.state.reviewWindow !== window) return;
       backgroundReviewDeferred = false;
       pendingNativeCompletionRevision = undefined;
       if (!window.baseline) {
@@ -878,9 +985,11 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       const carryUncompletedUsage = (): void => {
         if (isCurrentSession()) carryUsageFor(boundExchange, window, combineTokenUsage(takenUsage, actingUsage));
       };
+      const queuedCheckpointFailure = reviewCheckpointFailureFor(window);
       try {
         output = await runReview({
           evidencePolicy: reviewEvidencePolicy,
+          readiness,
           // #758: automatic Primary settlement is a supported Pi Primary flow,
           // so a proven loss of the window's live-armed Git before-state may
           // settle as the bounded forward-only gap. Other callers, including the
@@ -925,7 +1034,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           requireNewToolActivity: true,
           // #803: the window's queued originating failure settles through the
           // shared typed path inside this owned review lifecycle.
-          queuedCheckpointFailure: reviewCheckpointFailureFor(window),
+          queuedCheckpointFailure,
         }).finally(carryUncompletedUsage);
       } catch (error) {
         if (!isCurrentSession()) {
@@ -967,6 +1076,49 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         && (settledExchange === undefined
           ? window.activeExchange === boundExchange && window.exchanges.length === boundCount
           : window.activeExchange === undefined && window.exchanges.at(-1) === settledExchange);
+      /**
+       * #1214: drop this attempt without a verdict. The window, its evidence and
+       * its due marker are untouched, so the next settlement reviews the same
+       * work against a fresh capture.
+       */
+      const discardForBackground = async (notify = true): Promise<void> => {
+        await output?.releaseReviewedBaseline?.();
+        if (!isCurrentSession()) return;
+        const releasedInput = deps.state.queuedUserInputsDuringReview.length > 0;
+        await releaseInputIfOwned();
+        if (!isCurrentSession() || deps.state.reviewWindow !== window) return;
+        // The retried review must disclose this window's evidence gap again.
+        if (queuedCheckpointFailure !== undefined) rememberReviewCheckpointFailure(window, queuedCheckpointFailure);
+        await resumeDiscardedReview({
+          noticeTarget, window, releasedInput,
+          shellRevision: admittedBackground.revision,
+          runGeneration: settlementRunGeneration,
+        });
+        if (notify) {
+          // A newer turn that armed its own exchange is reviewed when it settles.
+          await sendNoticeWhileSessionActive(noticeTarget, window.nextExchangeSequence !== boundNextSequence
+            ? "review gate: automatic review result was not recorded because its exchange changed"
+            : readiness.notice(missingWakeGuidance), () => deps.isSessionActive());
+        }
+      };
+      // An unchanged outcome closes the window, so it needs the same live check
+      // as a verdict. Outcomes that never compared the workspace keep their own
+      // reporting below and change nothing.
+      const comparedWorkspace = output.noReviewReason !== "superseded_by_newer_run"
+        && output.noReviewReason !== "window_changed_while_waiting"
+        && output.noReviewReason !== "snapshot_evidence_unavailable"
+        && output.noReviewReason !== "git_loss_gap_without_review"
+        && output.noReviewReason !== "git_loss_adoption_deferred";
+      // An outcome whose exchange was already replaced keeps its own guards below.
+      if (!cancelled && (output.noReviewReason === "background_deferred"
+        || (comparedWorkspace && ownsSettledExchange() && !await readiness.check()))) {
+        await discardForBackground();
+        return;
+      }
+      if (!isCurrentSession()) {
+        await output.releaseReviewedBaseline?.();
+        return;
+      }
       // #803: only a non-cancelled outcome that handled the queued originating
       // failure consumes it; a cancellation or failure keeps it queued.
       if (output.queuedCheckpointFailureHandled && !cancelled && ownsSettledExchange()) clearReviewCheckpointFailure(window);
@@ -1122,6 +1274,11 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         // unmeasured interval is not an unchanged response. Keep the window,
         // its obligations and any forward-only basis open; queued user input is
         // released.
+        if (output.noReviewReason === "git_loss_adoption_deferred") {
+          // The settlement already named the tracked work; only arm the resume.
+          await discardForBackground(false);
+          return;
+        }
         await releaseInputIfOwned();
         return;
       }
@@ -1138,7 +1295,16 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       ): Promise<string | undefined> => {
         try {
           const message = await renderReviewTransmissionMessage(details);
-          // Rendering is the await. Everything after it is synchronous: the
+          const ready = await readiness.check();
+          if (!ready && ownsSettledExchange()) {
+            await discardForBackground();
+            return undefined;
+          }
+          if (!isCurrentSession()) {
+            await details.output.releaseReviewedBaseline?.();
+            return undefined;
+          }
+          // The readiness check is the last await. Everything after it is synchronous: the
           // exchange check, the recording, and the caller's correction
           // bookkeeping commit together, or nothing changes at all.
           if (!ownsSettledExchange()) {
@@ -1353,6 +1519,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       orchestratorBackgroundReadiness.observeToolResult(toolName, result, isToolError(result));
     },
     currentBackgroundReadiness,
+    workspaceActivity,
     attachBackgroundLifecycle() {
       const shell = deps.backgroundShell();
       unsubscribeBackgroundLifecycle = shell ? shell.subscribe(handleBackgroundLifecycle) : undefined;

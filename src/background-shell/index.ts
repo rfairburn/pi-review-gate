@@ -116,6 +116,12 @@ export interface BackgroundShellLifecycleEvent {
 export interface BackgroundShellController {
   snapshot(): BackgroundShellLifecycleSnapshot;
   subscribe(listener: (event: BackgroundShellLifecycleEvent) => void): () => void;
+  /**
+   * #1214: settled jobs whose exit notification no completed model response has
+   * consumed yet, including those a recovery turn was just requested for. A turn
+   * is still expected for each, so automatic review waits.
+   */
+  pendingExitWakes(): BackgroundShellJobSnapshot[];
   /** Fail-closed liveness check keyed by the exact submitted ShellStart call. */
   startLiveness(fingerprint: string): StartLiveness;
 }
@@ -570,8 +576,20 @@ function publishLifecycle(
   }
 }
 
+/** #1214: jobs whose exit wake the last settlement requested a recovery turn
+ *  for. Their receipts are cleared by that request, so this keeps the expected
+ *  turn visible until a response consumes it or the next settlement replaces it. */
+const recoveringExitWakes = new Map<string, BackgroundShellJobSnapshot>();
+
 const controller: BackgroundShellController = {
   snapshot: lifecycleSnapshot,
+  pendingExitWakes() {
+    const pending = new Map(recoveringExitWakes);
+    for (const job of jobs.values()) {
+      if (job.exitWakeState) pending.set(job.id, jobSnapshot(job));
+    }
+    return [...pending.values()];
+  },
   subscribe(listener) {
     lifecycleListeners.add(listener);
     return () => lifecycleListeners.delete(listener);
@@ -843,6 +861,7 @@ function consumeInjectedExitWakes(event: unknown): void {
   if (!message || message.role !== "assistant") return;
   const stopReason = message.stopReason;
   if (stopReason !== "stop" && stopReason !== "toolUse" && stopReason !== "length") return;
+  recoveringExitWakes.clear();
   for (const job of jobs.values()) {
     if (job.exitWakeState !== "injected") continue;
     job.exitWakeState = undefined;
@@ -866,13 +885,13 @@ function consumeInjectedExitWakes(event: unknown): void {
  *  recovery and a refused or canceled recovery never retries the same exit
  *  wake. One trigger per settlement services every outstanding job. */
 function resendUnobservedExitWakes(pi: BackgroundShellHost): void {
-  let needsResume = false;
+  recoveringExitWakes.clear();
   for (const job of jobs.values()) {
     if (!job.exitWakeState) continue;
     job.exitWakeState = undefined;
-    needsResume = true;
+    recoveringExitWakes.set(job.id, jobSnapshot(job));
   }
-  if (!needsResume) return;
+  if (recoveringExitWakes.size === 0) return;
   try {
     // The completion remains in Pi's queue; resume drainage, not delivery of a
     // second copy. Never clear queues containing unrelated messages.
@@ -882,6 +901,7 @@ function resendUnobservedExitWakes(pi: BackgroundShellHost): void {
       display: false,
     }, { deliverAs: "followUp", triggerTurn: true });
   } catch {
+    recoveringExitWakes.clear(); // no turn was requested, so none is expected
     // The session may be shutting down; the job's final state stays readable
     // through ShellList/ShellLog, which is the documented floor, not the promise.
   }
@@ -1264,6 +1284,7 @@ export function reapAll(): void {
   // Acknowledgement watchers deliberately survive: see acknowledgementTimers.
   sessionGeneration += 1;
   jobs.clear();
+  recoveringExitWakes.clear();
   if (stallTimer) {
     clearInterval(stallTimer);
     stallTimer = null;

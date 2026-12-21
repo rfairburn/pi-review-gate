@@ -466,6 +466,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   registerHook(pi, "message_end", (...args) => {
     const event = args[0];
     const message = typeof event === "object" && event !== null ? (event as { message?: unknown }).message : undefined;
+    executionTools?.observeReviewResponse(message);
     const replacement = deferredTools.clarifyPrimaryDenialResult(message);
     return replacement === undefined ? undefined : { message: replacement };
   });
@@ -646,6 +647,8 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     persistAutomaticDelivery: () => sessionPersistence.persistAutomaticDelivery(),
     backgroundShell: () => backgroundShellController,
     reviewReadiness: () => executionTools.reviewReadiness(),
+    reviewActivityRevision: () => executionTools.reviewActivityRevision(),
+    pendingReviewWakes: () => executionTools.pendingReviewWakes(),
     reapplyDeferredTools: () => deferredTools.reapply(),
     cancellation: reviewCancellation,
     orchestratorTurns: orchestratorTurnTracker,
@@ -1214,7 +1217,10 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     // scheduled occurrence on the host's exact message_start, re-asserts the
     // review baseline and deferred-tool authorization before that message's
     // model request, and fails closed on any arming error.
-    messageStart: registerObservabilityHook("message_start", (...args: unknown[]) => reviewTurn.onMessageStart(args)),
+    messageStart: registerObservabilityHook("message_start", (...args: unknown[]) => {
+      executionTools.observeReviewWake((args[0] as { message?: unknown } | undefined)?.message);
+      return reviewTurn.onMessageStart(args);
+    }),
   };
   /**
    * Issue #222 (corrected): the review gate's run-arming for normal user
@@ -1476,6 +1482,7 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
         unverifiable: background.unverifiable,
       };
     },
+    workspaceActivity: () => reviewTurn.workspaceActivity(),
   });
 
   registerReviewSettings({

@@ -510,6 +510,8 @@ export type HostActivityCensusRead =
  * same lifecycle/readiness/intent signals the Pi registry receives.
  */
 export interface HostActivityCensus {
+  /** Review-only fence; a terminal task can still be preparing its wake. */
+  reviewActivityRevision?(): number | undefined;
   /** Run the canonical census now (read-only); fail closed to incomplete. */
   read(): Promise<HostActivityCensusRead>;
   /**
@@ -1137,6 +1139,7 @@ export class BackgroundExecutionController {
       const source = createHostActivitySource();
       this.ownedActivity = source.handle;
       this.hostActivity = {
+        reviewActivityRevision: () => this.reviewActivityRevision(),
         read: () => this.readHostActivityCensus(),
         subscribe: (listener) => source.subscribe(listener),
       };
@@ -3781,6 +3784,20 @@ export class BackgroundExecutionController {
     return this.wakes.armWatch(group.executionId, afterMs);
   }
 
+  /** Pair the Pi readiness rows with the same generation used by the host
+   * census. An admission can already own work before its first row appears;
+   * a force merge can land even though the task's row is terminal. */
+  reviewActivityRevision(): number | undefined {
+    if (this.ownerTransitionInFlight() || this.shuttingDown || this.startAdmissions > 0
+      || this.recoveryAdmissions > 0 || this.continuationAdmissions.size > 0
+      || this.pendingForceMerges.size > 0 || this.runtimes.size > 0) return undefined;
+    return this.censusRevision;
+  }
+
+  pendingReviewWakes(): readonly string[] { return this.wakes.pendingReviewWakes(); }
+  observeReviewWake(message: unknown): void { this.wakes.observeReviewWake(message); }
+  observeReviewResponse(message: unknown): void { this.wakes.observeReviewResponse(message); }
+
   reviewReadiness(): BackgroundReviewReadinessTask[] {
     // Review pass 4: readiness checks run repeatedly during orchestration —
     // read the controller-wide active-task index instead of traversing every
@@ -5690,6 +5707,7 @@ export class BackgroundExecutionController {
   }
 
   async shutdown(): Promise<void> {
+    this.wakes.clearReviewWakes();
     this.shuttingDown = true;
     this.wakes.clearWatches();
     // Quiesce force-merges that are waiting for source workspace access so
@@ -5951,6 +5969,7 @@ export class BackgroundExecutionController {
         // Issue #222: no pending launch-notice gate survives detach; a later
         // session's notifications are never held behind this session's notice.
         this.wakes.clearLaunchNoticeGates();
+        this.wakes.clearReviewWakes();
         this.recentActivity = [];
         this.active = 0;
         this.shuttingDown = false;

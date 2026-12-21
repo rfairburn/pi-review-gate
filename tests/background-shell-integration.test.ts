@@ -1073,6 +1073,45 @@ describe("exit-wake delivery failure (#281)", () => {
     expect(sent.filter((message) => message.customType === "pi-review-bg-shell").length).toBe(1);
   });
 
+  it("reports an exit wake as pending until a response consumes it, including through its recovery turn (#1214)", async () => {
+    let refuse = false;
+    const { sent, handlers, call, controller } = wireHost((message) => {
+      if (refuse && message.customType === "pi-review-bg-shell-resume") throw new Error("refused");
+    });
+    const labels = () => controller.pendingExitWakes().map((job) => job.label);
+    handlers.agent_start?.();
+    const started = await call("ShellStart", { command: "echo done; exit 0", label: "pending-one" });
+    const id = textOf(started).match(/as (job\d+)/)![1]!;
+    expect(await until(() => sent.length === 1)).toBe(true);
+    expect(labels()).toEqual(["pending-one"]);
+    handlers.agent_settled?.(); // aborted run: a recovery turn is requested
+    expect(labels()).toEqual(["pending-one"]);
+    handlers.message_start?.(injectionEvent(id));
+    handlers.message_end?.(assistantResponseEvent("stop"));
+    expect(labels()).toEqual([]);
+
+    // A recovery turn that never starts cannot hold review past the next settlement.
+    await call("ShellStart", { command: "echo done; exit 0", label: "pending-two" });
+    expect(await until(() => labels().length === 1)).toBe(true);
+    handlers.agent_settled?.();
+    expect(labels()).toEqual(["pending-two"]);
+    handlers.agent_settled?.();
+    expect(labels()).toEqual([]);
+
+    // A refused recovery request promises no turn, and a session change drops all.
+    await call("ShellStart", { command: "echo done; exit 0", label: "pending-three" });
+    expect(await until(() => labels().length === 1)).toBe(true);
+    refuse = true;
+    handlers.agent_settled?.();
+    expect(labels()).toEqual([]);
+    refuse = false;
+    await call("ShellStart", { command: "echo done; exit 0", label: "pending-four" });
+    expect(await until(() => labels().length === 1)).toBe(true);
+    handlers.agent_settled?.();
+    reapAll();
+    expect(labels()).toEqual([]);
+  });
+
   it("resumes an unobserved exit wake sent while idle at the next settlement", async () => {
     const { sent, handlers, call } = wireHost(() => undefined);
     // No agent_start: the session is idle; the wake takes the triggerTurn path

@@ -35,6 +35,7 @@ import {
   acquireNativeEditorField,
   editTextWithNativeEditor,
   NATIVE_EDITOR_FIELD_HINT,
+  observeChatSubmissions,
   setNativeEditorHost,
   setNativeEditorHostEntryProvider as setNativeEditorHostEntryProviderForTest,
 } from "../src/native-editor-bridge";
@@ -68,6 +69,33 @@ import type { FakeBridgeEditor } from "./bridge-fakes";
 // ---------------------------------------------------------------------------
 // Wiring tier: prefill, keys, settle, ownership, draft survival, fail closed
 // ---------------------------------------------------------------------------
+
+test("#1220: only actual chat submits from the current Pi editor signal input, once, without taking over delivery", async () => {
+  const instances: FakeBridgeEditor[] = [];
+  setNativeEditorHost(fakeHost(instances));
+  const { ui, state } = createBridgeUi({ keybindings: fakeKeybindingsManager(), draft: "draft", drivers: [] });
+  let current = true;
+  const seen: string[] = [];
+  await observeChatSubmissions({ ui }, () => current, text => { seen.push(text); });
+  const first = instances[0]!;
+  assert.equal(first.getText(), "draft");
+  first.setText("");
+  for (const text of ["/review-cancel", "!pwd", "  ", "Hello"]) first.onSubmit!(text);
+  assert.deepEqual(state.chatSubmits, ["/review-cancel", "!pwd", "  ", "Hello"]);
+  const restore = ui.getEditorComponent!();
+  await observeChatSubmissions({ ui }, () => true, () => assert.fail("replaced an existing factory"));
+  assert.equal(ui.getEditorComponent!(), restore);
+  ui.setEditorComponent!(undefined);
+  first.onSubmit!("detached");
+  ui.setEditorComponent!(restore);
+  await Promise.resolve();
+  first.onSubmit!("old");
+  instances.at(-1)!.onSubmit!("restored");
+  current = false;
+  instances.at(-1)!.onSubmit!("stale");
+  assert.deepEqual(seen, ["Hello", "restored"]);
+  assert.deepEqual(state.chatSubmits.slice(4), ["detached", "old", "restored", "stale"]);
+});
 
 test("prefill applies after the host's draft capture; Enter submits the edited field value", async () => {
   const instances: FakeBridgeEditor[] = [];
@@ -538,6 +566,27 @@ test("exactly one settle: input after submit is ignored; a concurrent open is re
 // ---------------------------------------------------------------------------
 // Real-host integration tier (installed Pi's CustomEditor + pi-tui)
 // ---------------------------------------------------------------------------
+
+test("#1220 real Pi editor: submit reports user input once; newline and clear are not submissions", async t => {
+  const loaded = await loadRealBridgeHost();
+  if (!loaded) return skipOrFail(t, "no installed Pi is resolvable in this environment");
+  setNativeEditorHost(loaded.host);
+  realHostAfter(t);
+  let editor!: FakeBridgeEditor;
+  const { ui, state } = createBridgeUi({ theme: REAL_IDENTITY_THEME,
+    keybindings: createRealKeybindingsManager(loaded.tui), drivers: [],
+    onChange: instance => { editor = instance; return () => {}; } });
+  const seen: string[] = [];
+  await observeChatSubmissions({ ui }, () => true, text => seen.push(text));
+  typeText(editor, "draft");
+  editor.handleInput(SHIFT_ENTER);
+  editor.handleInput(CTRL_C);
+  assert.deepEqual(seen, []);
+  typeText(editor, "request B");
+  editor.handleInput(ENTER);
+  assert.deepEqual(state.chatSubmits, ["request B"]);
+  assert.deepEqual(seen, state.chatSubmits);
+});
 
 test("real host: docs/ + Tab opens the native list, second Tab applies, Enter submits", async (t) => {
   const loaded = await loadRealBridgeHost();

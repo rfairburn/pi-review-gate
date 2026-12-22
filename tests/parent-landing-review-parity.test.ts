@@ -75,7 +75,9 @@ interface Parent {
   release(): Promise<void>;
   until(state: string): Promise<void>;
   setLandedReview(on: boolean): Promise<void>;
-  /** Turn automatic review Off and On again: the next review opens now. */
+  /** Open a new review window mid-task. Hosted rows turn automatic review Off
+   * and On; Pi keeps its window then, so its case replaces the window directly
+   * and covers the shared ledger, not Pi's own settlement. */
   reopen(): Promise<void>;
   /** Settle the parent's next ordinary review; undefined when none ran. */
   settle(): Promise<string[] | undefined>;
@@ -361,20 +363,22 @@ test("an unresolved landing conflict holds the parent review only while landed r
 
 test("a landing is reviewed after a turn without tool calls, in a review opened while its task ran", CASES, async (t) => {
   const cases = HARNESSES.flatMap((harness) => [
-    { harness, scoped: false, reviewLandedChanges: true },
-    { harness, scoped: false, reviewLandedChanges: false },
-    ...(harness === "pi" ? [] : [{ harness, scoped: true, reviewLandedChanges: true }]),
+    { harness, reviewed: false, scoped: false, reviewLandedChanges: true },
+    { harness, reviewed: false, scoped: false, reviewLandedChanges: false },
+    { harness, reviewed: true, scoped: false, reviewLandedChanges: true },
+    ...(harness === "pi" ? [] : [{ harness, reviewed: false, scoped: true, reviewLandedChanges: true }]),
   ]);
-  await Promise.all(cases.map(({ harness, scoped, reviewLandedChanges }) =>
-    t.test(`${harness}: landed review ${reviewLandedChanges ? "On" : "Off"}${scoped ? ", exact capture scope" : ""}`, async (child) => {
-      const parent = await openParent(child, harness, { reviewed: false, reviewLandedChanges, held: true, scoped, quiet: true });
+  await Promise.all(cases.map(({ harness, reviewed, scoped, reviewLandedChanges }) =>
+    t.test(`${harness}: subtask review ${reviewed ? "passed" : "absent"}, landed review ${reviewLandedChanges ? "On" : "Off"}${scoped ? ", exact capture scope" : ""}`, async (child) => {
+      const parent = await openParent(child, harness, { reviewed, reviewLandedChanges, held: true, scoped, quiet: true });
       await parent.start();
       await parent.until("running");
       await parent.reopen();
       assert.equal(await parent.settle(), undefined, "the running subtask holds the review");
       await parent.release();
       await parent.until("landed");
-      assert.deepEqual(await parent.settle(), reviewLandedChanges ? ["worker.txt"] : undefined);
+      // Only an unreviewed landing with the option On starts a review by itself.
+      assert.deepEqual(await parent.settle(), reviewLandedChanges && !reviewed ? ["worker.txt"] : undefined);
     })));
 });
 

@@ -480,12 +480,17 @@ export class ParentCheckpointLedger {
     if (await realpath(sourceRoot) !== await realpath(env.cwd())) return;
     if (!taskBaseline || current.id !== reviewWindowId) {
       // #1209: this window opened after the task started, so the task's parent
-      // provenance cannot advance its baseline. An unreviewed landing is still
-      // work this window owes, even if no later turn calls a tool.
-      if (env.state().reviewWindow !== current
-        || !(conflictResolution || (this.reviewLandedChangesEnabled() && !landedReview?.reviewed))) return;
-      if (current.baseline?.kind === "tool") this.recordToolBasisLanding(current, landedPaths, faultContext, landedReview);
-      else if (current.activeExchange && !current.reviewHistory.length) current.activeExchange.landedWork = true;
+      // provenance cannot advance its baseline: the landing stays in its diff,
+      // reviewed or not. An unreviewed landing is also work this window owes,
+      // even if no later turn calls a tool. A window armed between the file
+      // writes and this step already contains them, and settles unchanged.
+      if (env.state().reviewWindow !== current) return;
+      const unreviewed = this.reviewLandedChangesEnabled() && !landedReview?.reviewed;
+      if (current.baseline?.kind === "tool") {
+        if (unreviewed) this.recordToolBasisLanding(current, landedPaths, faultContext, landedReview);
+      } else if ((unreviewed || conflictResolution) && current.activeExchange && !current.reviewHistory.length) {
+        current.activeExchange.landedWork = true;
+      }
       return;
     }
     if (taskBaseline.kind === "tool") {

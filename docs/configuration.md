@@ -452,6 +452,12 @@ the work lands. While the option is on, an unresolved landing conflict in the
 parent's workspace also holds its review until `SubtasksMarkClean`. Checkpointing
 a landing out of the window is bookkeeping, not a review result.
 
+A landing leaves the window only when the gate can prove which edits were the
+parent's. If the subtask started before the current review opened, for example,
+its files stay in the diff of the parent's next review in every harness, even if
+they were already reviewed or the option is off. Such a landing starts a review
+by itself only when it is unreviewed and the option is on.
+
 **Legacy import.** A config that stores only the legacy `review.activeReviewers`
 single set is imported in memory on every load: the same selections become both
 effective sets (primary and subtask) and both menus display them immediately, while

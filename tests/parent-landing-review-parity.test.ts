@@ -57,6 +57,8 @@ interface Options {
   readonly change?: "shared" | "conflict";
   /** Hold the worker until {@link Parent.release}. */
   readonly held?: boolean;
+  /** Hosted rows only: requests carry a proved exact capture scope. */
+  readonly scoped?: boolean;
   /** No Git repository: raw parent checkpoints. */
   readonly raw?: boolean;
 }
@@ -206,7 +208,7 @@ async function openParent(t: TestContext, harness: Harness, options: Options): P
     const verdict = await coordinator.onReviewRequest({
       backend: harness, event, sessionId, ...id, backgroundTasks: [],
       ...(event === "Stop" ? { lastAssistantMessage: "done" } : { prompt: "make the change" }),
-    } as NativeReviewRequest, new AbortController().signal);
+    } as NativeReviewRequest, new AbortController().signal, options.scoped ? true : undefined);
     if (event === "Stop") turn += 1;
     return verdict.userMessage;
   };
@@ -339,9 +341,14 @@ test("an unresolved landing conflict holds the parent review only while landed r
 });
 
 test("a failed checkpoint advance skips at most one hosted review", CASES, async (t) => {
-  await Promise.all((["claude", "codex"] as const).flatMap((harness) => [true, false].map((snapshotFailureFallback) =>
-    t.test(`${harness}: snapshot fallback ${snapshotFailureFallback ? "On" : "Off"}`, async (child) => {
-      const parent = await openParent(child, harness, { reviewed: true, reviewLandedChanges: false, held: true });
+  const cases = [
+    { snapshotFailureFallback: true, scoped: false },
+    { snapshotFailureFallback: false, scoped: false },
+    { snapshotFailureFallback: false, scoped: true },
+  ];
+  await Promise.all((["claude", "codex"] as const).flatMap((harness) => cases.map(({ snapshotFailureFallback, scoped }) =>
+    t.test(`${harness}: snapshot fallback ${snapshotFailureFallback ? "On" : "Off"}${scoped ? ", exact capture scope" : ""}`, async (child) => {
+      const parent = await openParent(child, harness, { reviewed: true, reviewLandedChanges: false, held: true, scoped });
       const review = { evidence: { snapshotFailureFallback } };
       await parent.edit();
       await parent.start();

@@ -891,3 +891,22 @@ test("#1215 a factory that subscribes and then throws leaves no listener behind"
   lane.owner.notifyEvidenceSettings({} as ReviewGateConfig, () => assert.fail("a failed arm must not report"));
   await new Promise((resolve) => setImmediate(resolve));
 });
+
+test("#1209 an unresolved landing conflict of this conversation holds the review and names its task", async () => {
+  const lane = await createLaneHarness({ initial: settings(true, true) });
+  try {
+    const asked: string[] = [];
+    let conflicts: readonly string[] = ["task-1: worker"];
+    assert.ok(lane.owner.create({ ...CLAUDE_ARM, managedTaskCensus: async () => 0,
+      landingConflicts: (sessionId) => { asked.push(sessionId); return conflicts; } }));
+    const { backgroundState } = lane.arms[0]!.deps;
+    const held = await backgroundState(request([]));
+    assert.ok(held.state === "running" && held.count === 1);
+    assert.match(String((held as { detail?: string }).detail), /task-1: worker.*SubtasksMarkClean/);
+    assert.deepEqual(asked, [request([]).sessionId]);
+    conflicts = [];
+    assert.deepEqual(await backgroundState(request([])), { state: "idle" });
+  } finally {
+    await lane.dispose();
+  }
+});

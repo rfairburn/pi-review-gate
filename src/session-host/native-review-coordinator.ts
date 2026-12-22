@@ -2775,6 +2775,7 @@ export function createNativeReviewCoordinator(
       if (deps.backend === "claude") {
         const window = conversation.state.reviewWindow;
         if (seen && conversation.interruptForPrompt?.(turnId) && window && request.prompt) {
+          conversation.observations.detachQueuedPredecessor(turnId, window);
           conversation.queuedClaude = { previous: turnId, prompt: request.prompt, window, observations: [], overflow: false };
         } else if (canClaim) {
           const previous = conversation.observations.armedTurn();
@@ -3205,6 +3206,7 @@ export function createNativeReviewCoordinator(
           }
           if (successor.overflow) observations.noteGap(successor.window, turnId);
           observationCut = observations.cut("Stop", turnId, request.stopHookActive);
+          if (superseded) observations.detachQueuedPredecessor(turnId, successor.window);
           if (controller.signal.aborted) return { action: "allow" };
         }
         const delivery = conversation.state.pendingModelDeliveries[0];

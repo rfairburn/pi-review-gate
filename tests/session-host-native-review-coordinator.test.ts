@@ -5178,6 +5178,7 @@ for (const primaryToolOnly of [true, false]) for (const confirmed of [true, fals
         return;
       }
       const { invocation, evidence } = await observationBundle(answer, "0002");
+      assert.doesNotMatch(evidence.toolObservabilityNotes.join("\n"), /unmatched or closed boundary/);
       assert.deepEqual(evidence.events.map(e => e.summary), ["write-A call", "write-A result", "write-B call", "write-B result"]);
       const context = await readText(join(invocation, "reviewer-context.md"));
       assert.match(context, /first request A/);
@@ -5214,6 +5215,7 @@ test("#1220 Claude: a third message during successor verification preserves all 
     reportWrite(h, id, "P3", "C");
     await writeFile(join(h.workspace, "index.ts"), "after C\n");
     const { evidence } = await observationBundle(await send(stop(id), "P3"));
+    assert.doesNotMatch(evidence.toolObservabilityNotes.join("\n"), /unmatched or closed boundary/);
     assert.deepEqual(evidence.events.map(e => e.summary), ["A call", "A result", "B call", "B result", "C call", "C result"]);
   } finally { release(false); await h.dispose(); }
 });

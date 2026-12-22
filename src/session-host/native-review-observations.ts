@@ -365,6 +365,15 @@ export class NativeReviewObservations {
     return cut;
   }
 
+  /** A queued Claude prompt is a known boundary, not a missing Stop. Leave
+   * the sealed batch with its owning exchange until the successor is proved. */
+  detachQueuedPredecessor(turnId: string, window: ReviewWindow): void {
+    const prior = this.interval;
+    if (prior?.state !== "sealed" || prior.turnId !== turnId || prior.window !== window) return;
+    this.gap ||= prior.lateGap || prior.scopedGap || prior.exactGap;
+    this.interval = undefined;
+  }
+
   /** Freeze at hook receipt, before any queued or in-flight settlement can yield. */
   cut(event: "UserPromptSubmit" | "Stop", turnId: string | undefined, stopHookActive?: boolean): Cut {
     const interval = this.interval;

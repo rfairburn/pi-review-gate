@@ -455,8 +455,10 @@ a landing out of the window is bookkeeping, not a review result.
 A landing leaves the window only when the gate can prove which edits were the
 parent's. If the subtask started before the current review opened, for example,
 its files stay in the diff of the parent's next review in every harness, even if
-they were already reviewed or the option is off. Such a landing starts a review
-by itself only when it is unreviewed and the option is on.
+they were already reviewed or the option is off. An ordinary landing from
+such an earlier subtask starts a review by itself only when it is unreviewed and
+the option is on. A resolved conflict, or a landing that overlaps a parent edit,
+can also start one.
 
 **Legacy import.** A config that stores only the legacy `review.activeReviewers`
 single set is imported in memory on every load: the same selections become both

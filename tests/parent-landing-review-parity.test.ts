@@ -59,7 +59,7 @@ interface Options {
   readonly held?: boolean;
   /** Hosted rows only: requests carry a proved exact capture scope. */
   readonly scoped?: boolean;
-  /** Pi only: the settling turn made no qualifying tool call. */
+  /** Pi only: a turn qualifies for review only after a parent edit. */
   readonly quiet?: boolean;
   /** No Git repository: raw parent checkpoints. */
   readonly raw?: boolean;
@@ -170,6 +170,7 @@ async function openParent(t: TestContext, harness: Harness, options: Options): P
     const config = normalizeConfig(saved) as ReviewGateConfig;
     const scope = { agentDir, sessionId: "pi-session" };
     const state = Object.assign(createState(), { checkpointScope: scope });
+    let edited = false;
     const arm = async (): Promise<void> => {
       rememberUserRequest(state, "make the change");
       beginAgentRun(state);
@@ -181,7 +182,7 @@ async function openParent(t: TestContext, harness: Harness, options: Options): P
     controller = new BackgroundExecutionController({ config, state, cwd: () => workspace, pi: {} });
     return {
       ...common, controller,
-      edit: (content = "parent\n") => writeFile(join(workspace, "parent.txt"), content),
+      edit: async (content = "parent\n") => { await writeFile(join(workspace, "parent.txt"), content); edited = true; },
       start: async (target) => { await controller!.start([TASK], "execute", target); },
       setLandedReview: async (on) => { config.review = { ...config.review, reviewLandedChanges: on }; },
       reopen: async () => { closeReviewWindow(state); await arm(); },
@@ -191,7 +192,7 @@ async function openParent(t: TestContext, harness: Harness, options: Options): P
         const window = state.reviewWindow!;
         return reviewedPaths(await runReview({
           cwd: workspace, checkpointScope: scope, request: "review", before: window.baseline!, config,
-          evidence: window.evidence, window, requireNewToolActivity: true, qualifyingToolActivity: !options.quiet,
+          evidence: window.evidence, window, requireNewToolActivity: true, qualifyingToolActivity: edited || !options.quiet,
         }));
       },
     };
@@ -379,6 +380,9 @@ test("a landing is reviewed after a turn without tool calls, in a review opened 
       await parent.until("landed");
       // Only an unreviewed landing with the option On starts a review by itself.
       assert.deepEqual(await parent.settle(), reviewLandedChanges && !reviewed ? ["worker.txt"] : undefined);
+      if (reviewLandedChanges && !reviewed) return;
+      await parent.edit();
+      assert.deepEqual(await parent.settle(), ["parent.txt", "worker.txt"], "the parent's edits were not provable, so the landing stays in the diff");
     })));
 });
 

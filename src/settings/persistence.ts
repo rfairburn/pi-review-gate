@@ -65,7 +65,7 @@ export interface ReviewSettingsSelection {
   primaryClaudeCodeEnabled: boolean;
   /** Automatic review of a hosted native Codex row's own top-level changes; independent of `primaryEnabled`. */
   primaryCodexEnabled: boolean;
-  /** Landed-change re-review choice; inactive while Pi automatic primary review is off. */
+  /** Landed-change re-review choice; inactive while the parent provider's automatic primary review is off. */
   reviewLandedChanges: boolean;
   /** Canonical review.evidence methods, independent of review enablement. */
   evidence?: ReviewEvidenceConfig;

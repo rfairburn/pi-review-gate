@@ -157,6 +157,7 @@ import {
 } from "../review";
 import { automaticReviewFailureNotice, reviewerFailureNotice, type AutomaticReviewFailure } from "../review-failure";
 import { ReviewReadinessController, type ReviewReadiness } from "../review-readiness";
+import type { ParentReviewHost } from "../execution/parent-checkpoint-ledger";
 import { createPrimaryEvidenceSettings } from "../primary-evidence-settings";
 import {
   clearReviewCheckpointFailure,
@@ -287,6 +288,12 @@ export interface NativeReviewCoordinatorDependencies {
    * never be a fact cached from the `Stop` that started the review.
    */
   backgroundState(request: NativeReviewRequest): Promise<NativeReviewBackgroundState>;
+  /**
+   * #1209: this conversation's own subtasks and unresolved landing conflicts,
+   * without the provider's other background work. Read at a `Stop` that owes no
+   * assessment, whose window would otherwise close before that work lands.
+   */
+  subtaskState?(request: NativeReviewRequest): Promise<NativeReviewBackgroundState>;
   /** Host-admitted Pi executable for canonical Pi model reviewers. */
   readonly admittedPiCommand?: string;
   readonly now?: () => Date;
@@ -392,6 +399,8 @@ export interface NativeReviewCoordinator {
   noteToolObservation(observation: NativeReviewToolObservation): void;
   /** Private capture-loss signal; never a tool event or activity. */
   noteToolObservationGap(sessionId: string, turnId?: string): void;
+  /** #1209: the live conversation `serves` accepts, as the parent of its managed work. */
+  parentReview(serves: (sessionId: string) => boolean): ParentReviewHost;
   /** True once this row has reported any tool activity at all. */
   readonly activityTracked: boolean;
   dispose(): Promise<{ unreviewedConversations: number }>;
@@ -918,6 +927,9 @@ export function createNativeReviewCoordinator(
   /** #803 (review): owed failures that did not fit, coalesced into one line. */
   let pendingCleanupOverflow = 0;
   let currentSessionId: string | undefined;
+  /** #1209: a reopened conversation never reuses a window id a landing may
+   * still hold from the closed one. */
+  let nextReviewWindowId = 1;
   let activityTracked = false;
   let disposed = false;
   /**
@@ -1114,6 +1126,7 @@ export function createNativeReviewCoordinator(
 
   function openConversation(sessionId: string): Conversation {
     const state = createState();
+    state.nextReviewWindowId = nextReviewWindowId;
     const scope: ReviewCheckpointScope = { agentDir: deps.checkpointAgentDir, sessionId };
     // The scope is the raw (non-Git) checkpoint location for THIS conversation
     // only; a window never carries it to another session id.
@@ -1139,6 +1152,63 @@ export function createNativeReviewCoordinator(
     for (const owner of ownedReviewCheckpointDescriptors(conversation.state)) {
       conversation.owners.set(reviewCheckpointDescriptorIdentity(owner.cwd, owner.descriptor), owner);
     }
+  }
+
+  /**
+   * #1209: let the shared parent-checkpoint ledger maintain this conversation's
+   * window when managed work lands. The chain keeps an advance apart from an
+   * arm, a settlement and a window close, all of which use the same checkpoints.
+   */
+  function parentReview(serves: (sessionId: string) => boolean): ParentReviewHost {
+    // Held for one serialized step, so a conversation switch cannot swap the
+    // state underneath it.
+    let admitted: Conversation | undefined;
+    const live = (): Conversation | undefined => {
+      if (admitted) return admitted;
+      const conversation = disposed || currentSessionId === undefined ? undefined : conversations.get(currentSessionId);
+      return conversation && !conversation.closed && serves(conversation.sessionId) ? conversation : undefined;
+    };
+    return {
+      provider: deps.backend,
+      config: () => {
+        try { return deps.readConfig(); } catch { return undefined; }
+      },
+      state: () => live()?.state,
+      serialize<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+        const conversation = live();
+        if (!conversation) return work();
+        let started = false;
+        const run = conversation.chain.catch(() => undefined).then(async () => {
+          signal?.throwIfAborted();
+          started = true;
+          if (live() !== conversation) return work();
+          trackOwners(conversation);
+          admitted = conversation;
+          try { return await work(); } finally { admitted = undefined; }
+        });
+        conversation.chain = run.catch(() => undefined);
+        if (!signal) return run;
+        // A held Stop can keep the chain for a whole review. An interrupted
+        // task stops waiting; its queued step then does nothing.
+        return new Promise<T>((resolve, reject) => {
+          const cancel = (): void => { if (!started) reject(signal.reason); };
+          if (signal.aborted) cancel();
+          signal.addEventListener("abort", cancel, { once: true });
+          void run.then(resolve, reject).finally(() => signal.removeEventListener("abort", cancel));
+        });
+      },
+      async save() {
+        const conversation = live();
+        if (!conversation) return false;
+        trackOwners(conversation);
+        if (!await persist(conversation)) {
+          conversation.recoveryNotice = SAVE_NOTICE;
+          return false;
+        }
+        await retireUnreachableOwners(conversation);
+        return { saved: true, ownersRetired: true };
+      },
+    };
   }
 
   /** Both a first prompt and a settings change can acquire a prospective
@@ -1458,6 +1528,7 @@ export function createNativeReviewCoordinator(
    */
   function supersedeConversation(conversation: Conversation): void {
     conversation.closed = true;
+    nextReviewWindowId = Math.max(nextReviewWindowId, conversation.state.nextReviewWindowId);
     if (!conversation.storage) conversation.observations.close(true);
     if (conversations.get(conversation.sessionId) === conversation) conversations.delete(conversation.sessionId);
     if (conversation.state.reviewWindow?.baseline !== undefined) pendingDisclosure = conversation.durableWindow
@@ -1950,12 +2021,15 @@ export function createNativeReviewCoordinator(
      * never answered, or that lost to a cancellation establishes nothing.
      */
     let writerCensusIdle = false;
-    /** #1214: absent for a turn that owes no assessment, which reads no census. */
+    /** #1214: absent for a turn that owes no assessment, which reads only its subtasks. */
     let readiness: ReviewReadinessController | undefined;
     // #1211: an assessment that became due but was never recorded (a cancelled
     // reviewer, an undelivered verdict) is still owed, whatever this turn did.
     const reviewPending = hasPendingReviewActivity(window);
-    if (qualifying || mutationAttempt || reviewPending) {
+    // #1209: a retained landing is reviewable work of its own, without a tool call.
+    const landedWork = window.reviewHistory.length === 0
+      && [window.activeExchange, ...window.exchanges].some(exchange => exchange?.landedWork);
+    if (qualifying || mutationAttempt || reviewPending || landedWork) {
       // Background gate: reviewing a workspace this row is still changing would
       // certify a state that is not finished. The controller races the injected
       // census against this request's cancellation, so a host that never answers
@@ -1974,6 +2048,17 @@ export function createNativeReviewCoordinator(
       // this row owns is in flight, and every earlier return above left the flag
       // false on purpose.
       writerCensusIdle = true;
+    } else if (deps.subtaskState !== undefined) {
+      // #1209: closing this window now would move the baseline past a landing
+      // still to come, and nothing would ever review it. Other background work
+      // does not hold a turn that owes no assessment, and an idle answer here
+      // covers subtasks only, so it never sets `writerCensusIdle`.
+      if (signal.aborted) return { action: "allow" };
+      const subtasks = new ReviewReadinessController(() => deps.subtaskState!(request), signal);
+      const settled = await subtasks.check();
+      if (signal.aborted) return { action: "allow" };
+      if (scopeLost()) return unowned();
+      if (!settled) return { action: "allow", userMessage: boundedUserMessage([subtasks.notice(NATIVE_BACKGROUND_RESUME_GUIDANCE)]) };
     }
 
     // The window's frozen selection, now reconciled above, and frozen here on
@@ -2270,7 +2355,10 @@ export function createNativeReviewCoordinator(
       if (evidenceUnavailable) {
         // A failed prospective capture with fallback Off skips one assessment.
         // Consume only its diagnostic at delivery, not the pending tool work.
-        if (output.queuedCheckpointFailureHandled && window.baseline.kind === "tool" && !window.baseline.fallback
+        // #1209: so does a failed advance after a landing. Its window still has
+        // the checkpoint from before the work, so a later Stop can compare it.
+        if (output.queuedCheckpointFailureHandled
+          && (window.baseline.kind === "checkpoint" || (window.baseline.kind === "tool" && !window.baseline.fallback))
           && !evidencePolicy.toolOnly && (!structured || matched)) onSkippedRebase(window);
         if (structured) return { action: "allow", userMessage: boundedUserMessage([
           ...notices, "This turn stays pending for a later Stop.",
@@ -3422,6 +3510,7 @@ export function createNativeReviewCoordinator(
   const unsubscribeEvidenceSettings = deps.subscribeEvidenceSettings?.(onEvidenceSettingsSaved);
   return {
     onEvidenceSettingsSaved,
+    parentReview,
     noteAcceptedUserSteer(sessionId, turnId) {
       if (deps.backend === "codex" && currentSessionId === sessionId) {
         const conversation = conversations.get(sessionId);

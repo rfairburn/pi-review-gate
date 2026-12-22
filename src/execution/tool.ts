@@ -20,6 +20,7 @@ import {
   type HostActivityCensus,
   type ParentCheckpointSaveResult,
 } from "./background-controller";
+import type { ParentReviewHost } from "./parent-checkpoint-ledger";
 import { persistableExecutionAssociations, supersededExecutionRestore, unresolvedExecutionRestoreReferences, type ExecutionRestoreResult } from "./restore-reconciliation";
 import type { ReattachmentBundle } from "./operation-record";
 import type { ManagedNativeEventSink } from "./wake-delivery";
@@ -173,6 +174,8 @@ interface ExecutionToolManagerInput {
   pi: unknown;
   config: ReviewGateConfig;
   state: ReviewGateState;
+  /** #1209: see BackgroundControllerInput.parentReview. */
+  parentReview?: ParentReviewHost;
   cwd: () => string;
   /** Full parent authorization when the top-level active schema is deferred. */
   authorizedTools?: () => string[] | undefined;

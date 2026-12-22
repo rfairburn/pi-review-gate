@@ -259,6 +259,11 @@ while tracked work is active or readiness cannot be verified. This includes
 research results the parent still needs to process and changes waiting to land.
 The review window keeps its baseline, evidence and outstanding findings.
 
+In hosted Claude Code and Codex, a turn that owes no review normally ends
+without checking background work. It still waits for this conversation's own
+running subtasks and unresolved landing conflicts, so a later landing stays in
+the review. Other background work, such as a development server, does not hold it.
+
 For example, if a subagent starts a build and waits, neither the parent stopping
 nor the build exiting means the change is ready. The subagent can still act on
 the build result, and the parent can still act on the subagent's response.
@@ -365,6 +370,9 @@ the host's answer. Then:
   tool activity since the preceding review. A Claude `Bash` label or Codex
   command category counts as activity, not evidence of a write. The host checks
   the conversation's managed subtasks alongside the provider's own work.
+  Subtask work that landed in the row's workspace follows
+  [Landed changes](configuration.md#review-layers-and-the-legacy-activereviewers-import),
+  as in Pi.
   An empty Claude Code task list does not override a known live agent waiting
   to resume. Codex checks its tasks and shells afresh instead of trusting
   the last displayed counts. While any are active, a notice explains the

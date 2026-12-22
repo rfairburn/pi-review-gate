@@ -104,8 +104,8 @@ ordinary extension entry point always does):
   In a narrow pane the three
   provider rows display as **Primary (Pi)**, **Primary (Claude Code)**, and
   **Primary (Codex)**: the same rows with the same states. The landed-changes choice
-  follows the Pi toggle and is inactive while Pi automatic primary review is
-  off.
+  applies to each provider whose automatic primary review is on and is inactive
+  while all three are off.
   Clearing every reviewer for a layer is valid and disables that layer's
   automatic review without disabling delegated execution (a layer with no
   reviewers cannot run one). Each selected internal reviewer has its own

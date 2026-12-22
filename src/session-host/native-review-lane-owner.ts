@@ -56,7 +56,7 @@ import {
   type NativeReviewCoordinatorDependencies,
 } from "./native-review-coordinator";
 import type { NativeReviewRequest } from "./native-review-hook-protocol";
-import { withPendingResults } from "../review-readiness";
+import { withLandingConflicts, withPendingResults } from "../review-readiness";
 import {
   readPersistedReviewGateSnapshot,
   type PersistedReviewGateSnapshot,
@@ -217,14 +217,9 @@ export async function nativeReviewLaneCombinedBackgroundState(
   const version = provider.revision === undefined && managedRevision === undefined
     ? {}
     : { revision: JSON.stringify([provider.revision ?? null, managedRevision ?? null]) };
-  let managed: unknown;
-  try {
-    managed = typeof managedTaskCensus === "function" ? await managedTaskCensus(request.sessionId) : undefined;
-  } catch {
-    managed = undefined;
-  }
+  const managed = await readManagedTaskCount(request.sessionId, managedTaskCensus);
   if (provider.state === "unknown") return { ...provider, ...version };
-  if (typeof managed !== "number" || !Number.isSafeInteger(managed) || managed < 0) {
+  if (managed === undefined) {
     return { state: "unknown", detail: NATIVE_REVIEW_MANAGED_TASK_DETAIL, ...version };
   }
   const providerCount = provider.state === "running" ? provider.count : 0;
@@ -237,6 +232,28 @@ export async function nativeReviewLaneCombinedBackgroundState(
     ...(provider.detail === undefined ? {} : { detail: provider.detail }),
     ...version,
   };
+}
+
+/**
+ * #1209: the managed half of the state above on its own, for a `Stop` that owes
+ * no assessment. A census that is not a count is `unknown`, never idle.
+ */
+export async function nativeReviewLaneSubtaskState(
+  sessionId: string,
+  managedTaskCensus?: NativeReviewManagedTaskCensus,
+): Promise<NativeReviewLaneBackgroundState> {
+  const count = await readManagedTaskCount(sessionId, managedTaskCensus);
+  if (count === undefined) return { state: "unknown", detail: NATIVE_REVIEW_MANAGED_TASK_DETAIL };
+  return count === 0 ? { state: "idle" } : { state: "running", count, detail: `${count} subtask(s) remain active` };
+}
+
+async function readManagedTaskCount(sessionId: string, census?: NativeReviewManagedTaskCensus): Promise<number | undefined> {
+  try {
+    const count = await census?.(sessionId);
+    return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** One live lane's reaction to a saved evidence method: the warnings to show. */
@@ -374,8 +391,12 @@ export function createNativeReviewLaneOwner(
             const work = await nativeReviewLaneCombinedBackgroundState(
               backend, request, input.backgroundCensus, input.managedTaskCensus, input.managedTaskRevision);
             const tasks = input.pendingTaskResults?.(request.sessionId) ?? [];
-            return withPendingResults(work, tasks);
+            return withPendingResults(withLandingConflicts(work, input.landingConflicts?.(request.sessionId) ?? []), tasks);
           },
+          // Reads no provider state: only what can still land or be resolved here.
+          subtaskState: async (request) => withLandingConflicts(
+            await nativeReviewLaneSubtaskState(request.sessionId, input.managedTaskCensus),
+            input.landingConflicts?.(request.sessionId) ?? []),
           admittedPiCommand,
           ...(scopedModels === undefined ? {} : { scopedModels }),
           // #1217: the manager's live conversation proof, forwarded as it is.

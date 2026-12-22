@@ -15,6 +15,8 @@
  * process temp directory, stays under a test-owned root removed after each test.
  */
 import assert from "node:assert/strict";
+import { createState } from "../src/state";
+import { parentReviewForRun } from "../src/session-host/native-parent-review";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -176,6 +178,8 @@ function endpointBroker() {
 
 /** A test-controlled census: a read answers `value` at read time; `signal()` notifies subscribers. */
 class FakeCensus implements HostActivityCensus {
+  conflicts: string[] = [];
+  reviewConflicts(): readonly string[] { return this.conflicts; }
   value: HostActivityCensusRead = { status: "incomplete" };
   reads = 0;
   readonly #listeners = new Set<() => void | Promise<void>>();
@@ -307,6 +311,8 @@ interface Harness {
   reviewCensus(id: string): (sessionId: string) => Promise<number | null>;
 }
 
+const PARENT_STATE = createState();
+
 type ReviewCreateInput = Parameters<NativeReviewLaneOwner["create"]>[0];
 
 function harness(
@@ -314,7 +320,7 @@ function harness(
   laneOverrides: Partial<NativeManagedHostLaneInput>,
   onManager: (manager: InstanceManager) => void,
   onDrain: (drain: () => Promise<unknown>) => void,
-  extra: { readonly review?: boolean } = {},
+  extra: { readonly review?: boolean; readonly reviewLaunched?: boolean } = {},
 ): Harness {
   const { hostBroker, endpoints } = endpointBroker();
   const armed = createNativeManagedHostLane({
@@ -352,6 +358,12 @@ function harness(
         return {
           onReviewRequest: async () => { throw new Error("no review is requested in this test"); },
           noteToolActivity: () => undefined,
+          // #1209: a parent whose state exists only for the conversation it serves.
+          parentReview: (serves) => ({
+            provider: input.backend, config: () => undefined, save: async () => false,
+            serialize: (work) => work(),
+            state: () => input.rowId === reviewCreates[0]?.rowId && serves(CONVERSATION_A) ? PARENT_STATE : undefined,
+          }),
           dispose: async () => undefined,
         };
       },
@@ -369,6 +381,10 @@ function harness(
       args: ["--interactive"],
       env: { PATH: "/synthetic/bin", HOME: root.home },
       cwd: request.workspace,
+      ...(extra.reviewLaunched !== true ? {} : {
+        nativeReview: { review: "prepared", backend, route: "claude-plugin-dir", args: ["--plugin-dir", "/synthetic/plugin"], environment: {},
+          lease: { root: "/synthetic/review", cleanup: async () => ({ removed: ["/synthetic/review"], preserved: [] }) } },
+      }),
       ...(request.nativeMcp === undefined ? {} : {
         nativeMcp: {
           mcp: "prepared",
@@ -1014,6 +1030,45 @@ test("#824 the review lane's managed census is a fresh exact-run, exact-conversa
   // A retired run (the manager disposed) is unknown.
   await manager!.dispose();
   assert.equal(await censusSecond(CONVERSATION_B), null, "a retired run is unknown");
+});
+
+test("#1209 a run's managed owner shares its own review lane's parent, and conflicts reach only its own review", async (t) => {
+  let manager: InstanceManager | undefined;
+  let drain: (() => Promise<unknown>) | undefined;
+  const fakes = fakeOwners();
+  const root = ownedRoot(t, async () => {
+    await manager?.dispose();
+    fakes.releaseAll();
+    await drain?.();
+  });
+  const h = harness(root, { testHooks: { createOwner: fakes.createOwner } }, (value) => { manager = value; }, (value) => { drain = value; }, { review: true, reviewLaunched: true });
+  const first = await h.create();
+  const second = await h.create();
+  for (const [id, conversation] of [[first, CONVERSATION_A], [second, CONVERSATION_B]] as const) {
+    assert.equal(h.observers.get(id)!.emit({ busy: false, pendingInput: false, activeTasks: 0, activeShells: 0, support: ALL_SUPPORTED }).accepted, true);
+    assert.equal(h.observers.get(id)!.emitConversationIdentity?.(conversation), true);
+    const listed = h.call(id);
+    await until(() => fakes.owners.length, (n) => n === (id === first ? 1 : 2), "the hold");
+    fakes.owners.at(-1)!.releasePrepare();
+    await listed;
+  }
+  const [owner, other] = fakes.owners;
+  const parent = parentReviewForRun(owner!.options.run);
+  assert.equal(parent?.provider, "claude");
+  assert.equal(parent.state(), PARENT_STATE);
+  assert.ok(parentReviewForRun(other!.options.run), "every reviewed run has its own parent");
+  assert.notEqual(parentReviewForRun(other!.options.run), parent);
+  assert.equal(parentReviewForRun(other!.options.run)!.state(), undefined, "bound to its own conversation");
+
+  owner!.census.set(0);
+  await until(() => h.row(first).activeTasks, (value) => value === 0, "the row is idle");
+  assert.equal(await h.reviewCensus(first)(CONVERSATION_A), 0);
+  owner!.census.conflicts = ["task-1: worker"];
+  const input = h.reviewCreates.find(({ rowId }) => rowId === first)!;
+  assert.deepEqual(input.landingConflicts?.(CONVERSATION_A), ["task-1: worker"]);
+  assert.deepEqual(input.landingConflicts?.(CONVERSATION_B), []);
+  assert.deepEqual(h.reviewCreates.find(({ rowId }) => rowId === second)!.landingConflicts?.(CONVERSATION_B), []);
+  assert.equal(await h.reviewCensus(first)(CONVERSATION_A), 0, "a conflict is not running work");
 });
 
 test("#824 a failed handoff or a not-ready preparation stays unknown for the review lane", async (t) => {

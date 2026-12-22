@@ -433,7 +433,7 @@ test("saving automatic primary review Off keeps manual review commands usable", 
   assert.deepEqual(resolveReviewers(config, [], "subtask").reviewers.map((r) => r.id), ["one"]);
 });
 
-test("reviewing landed changes is inactive while Pi automatic primary review is off", async () => {
+test("reviewing landed changes is inactive while automatic primary review is off for every provider", async () => {
   const { configPath, config, original } = await splitWorkspace("landed-inactive", {
     enabled: true,
     externalAgents: {
@@ -451,7 +451,7 @@ test("reviewing landed changes is inactive while Pi automatic primary review is 
     "Back",
     undefined,
   ]);
-  assert.ok(runNotes(run).some((note) => note.message.includes("inactive while Pi automatic primary review is off")));
+  assert.ok(runNotes(run).some((note) => note.message.includes("inactive while automatic primary review is off")));
   assert.equal(await readFile(configPath, "utf8"), original);
   assert.equal(effectiveReviewSettings(config).reviewLandedChanges, false);
 
@@ -524,8 +524,8 @@ test("the three per-provider automatic primary review rows toggle independently"
   assert.equal(settings.primaryCodexEnabled, true);
   assert.equal(settings.reviewLandedChanges, false);
 
-  // Turning a native row on does not unlock the landed row: with Pi off it is
-  // still refused, and toggling a native row changes only that row.
+  // The landed row applies to any provider that is on (#1209), so it is refused
+  // only once the last one is off. Toggling a native row changes only that row.
   const nativeOn = await splitWorkspace("per-provider-landed", {
     enabled: true,
     externalAgents: {
@@ -543,12 +543,15 @@ test("the three per-provider automatic primary review rows toggle independently"
     rootReviewersRow("primary off · subtask 1/1 selected · auto"),
     reviewSettingsRow("Automatic primary review (Claude Code)", "On"),
     reviewSettingsRow("Review landed changes", "Off"),
+    reviewSettingsRow("Automatic primary review (Codex)", "On"),
+    reviewSettingsRow("Review landed changes", "On · inactive (automatic primary review is off)"),
+    reviewSettingsRow("Automatic primary review (Codex)", "Off"),
     "Back",
     undefined,
   ]);
   assert.ok(nativeRun.lists[1]!.some((row) => row === reviewSettingsRow("Review landed changes", "Off")));
-  assert.ok(runNotes(nativeRun).some((note) => note.message.includes("inactive while Pi automatic primary review is off")));
-  assert.equal(effectiveReviewSettings(nativeOn.config).reviewLandedChanges, false);
+  assert.ok(runNotes(nativeRun).some((note) => note.message.includes("inactive while automatic primary review is off")));
+  assert.equal(effectiveReviewSettings(nativeOn.config).reviewLandedChanges, true);
   assert.equal(effectiveReviewSettings(nativeOn.config).primaryClaudeCodeEnabled, false);
   assert.equal(effectiveReviewSettings(nativeOn.config).primaryCodexEnabled, true);
   assert.ok(runNotes(nativeRun).some(note => note.message.includes("Hosted sessions unchanged")));
@@ -617,7 +620,7 @@ test("materializeReviewConfig keeps freezing the primary layer for live configs"
 // Issue #653: the sidebar's single-notice section help is host-only. In Pi the
 // Review and Evidence methods sections keep their exact full description as
 // one ordinary info notice on each entry, before the section's first list.
-const NATIVE_REVIEW_HELP = "Automatic primary review is one toggle per provider: Automatic primary review (Pi) covers the primary assistant's own changes (one policy shared by Execute and Orchestrate), while Automatic primary review (Claude Code) and Automatic primary review (Codex) turn on automatic review of a hosted native Claude Code or Codex sidebar row's own top-level changes with the primary reviewer set. The three are independent, the two native ones default Off, and each needs the master Review switch On: sessions launched without review hooks require a relaunch to enable review. Sessions with hooks use saved changes at the next review hook. In a narrow pane these three rows display as Primary (Pi), Primary (Claude Code), and Primary (Codex): the same rows with the same states. Automatic subtask review covers subtask results before ordinary accepted landing. The toggles control automatic review only — /review-now and /ask-reviewer stay available while reviewers remain selected, and a saved Off stops automatic review for that layer once saved. Reviewing landed changes adds only unreviewed subtask landings to the primary review window instead of checkpointing them out; a subtask landing that passed its own review keeps today's checkpoint/bypass and is not redundantly re-reviewed by the primary review. It is inactive while Pi automatic primary review is off. Review timing stays model idle — the landed toggle governs inclusion in the review window, never instant review. Each layer has its own reviewer set from the same reviewer catalog.";
+const NATIVE_REVIEW_HELP = "Automatic primary review is one toggle per provider: Automatic primary review (Pi) covers the primary assistant's own changes (one policy shared by Execute and Orchestrate), while Automatic primary review (Claude Code) and Automatic primary review (Codex) turn on automatic review of a hosted native Claude Code or Codex sidebar row's own top-level changes with the primary reviewer set. The three are independent, the two native ones default Off, and each needs the master Review switch On: sessions launched without review hooks require a relaunch to enable review. Sessions with hooks use saved changes at the next review hook. In a narrow pane these three rows display as Primary (Pi), Primary (Claude Code), and Primary (Codex): the same rows with the same states. Automatic subtask review covers subtask results before ordinary accepted landing. The toggles control automatic review only — /review-now and /ask-reviewer stay available while reviewers remain selected, and a saved Off stops automatic review for that layer once saved. Reviewing landed changes adds only unreviewed subtask landings to the primary review window instead of checkpointing them out; a subtask landing that passed its own review keeps today's checkpoint/bypass and is not redundantly re-reviewed by the primary review. It applies to each provider whose automatic primary review is on, and is inactive while all three are off. Review timing stays model idle — the landed toggle governs inclusion in the review window, never instant review. Each layer has its own reviewer set from the same reviewer catalog.";
 const NATIVE_EVIDENCE_HELP = `Evidence methods only — the three scope choices do not disable review, change operating mode, or select reviewers. Each scope is independent. ${WORKSPACE_CHANGES_LABEL} adds whole-workspace snapshot/diff review evidence; ${TOOLS_ONLY_LABEL} omits that whole-workspace evidence. Both retain bounded tool calls/results, observed file content and per-file tool-observation diffs, task/assistant context, and reviewer read access. Mandatory construction, checkpoint, and landing verification is unchanged. Enter cycles the method. Snapshot-failure fallback defaults On: if review snapshot evidence is unavailable, use ${TOOLS_ONLY_LABEL} with a warning where supported. Off warns that the affected work is unreviewed without a substitute review; it does not permit unreviewed landing. Checkpoint cleanup failures warn without invalidating valid review results. Navigation only stages choices; root Escape applies for the session, Save/Ctrl+S persists, and Cancel discards.`;
 
 test("native /review-settings keeps the exact full Review and Evidence help as one notice per entry", async () => {

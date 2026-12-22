@@ -27,6 +27,7 @@ import { lstat, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import {
+  automaticPrimaryReviewEnabled,
   effectiveReviewSettings,
   type ReviewGateConfig,
 } from "../config";
@@ -85,6 +86,27 @@ export async function acknowledgeOwnerRetiringSave(saveAndRetire: () => Promise<
 }
 
 /**
+ * #1209: the parent conversation that owns the review window landed work can
+ * enter. Pi's is the session the controller already runs in. A hosted Claude
+ * Code or Codex row's belongs to its review coordinator. The ledger applies the
+ * same rules to both; only what is listed here differs by harness.
+ */
+export interface ParentReviewHost {
+  /** Whose automatic-review setting applies. */
+  readonly provider: Parameters<typeof automaticPrimaryReviewEnabled>[1];
+  /** Current settings, or `undefined` when they cannot be read. */
+  config(): ReviewGateConfig | undefined;
+  /** The live review state, or `undefined` when this parent has no review. */
+  state(): ReviewGateState | undefined;
+  /** Run in order with the owner's other uses of the window and its
+   * checkpoints. Never call it again from inside `work`. `signal` cancels only
+   * the wait for a turn. */
+  serialize<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T>;
+  /** Save the advanced window. Called only from inside `serialize`. */
+  save(): Promise<ParentCheckpointSaveResult>;
+}
+
+/**
  * Live environment projections for the parent-checkpoint ledger. Config,
  * state, cwd, and the fault hook are read at each use — never captured — so
  * the ledger cannot freeze scheduled selections or stale review windows.
@@ -92,6 +114,9 @@ export async function acknowledgeOwnerRetiringSave(saveAndRetire: () => Promise<
 export interface ParentCheckpointLedgerEnv {
   config(): ReviewGateConfig;
   state(): ReviewGateState;
+  /** #1209: the hosted parent, for its provider, live policy settings and
+   * order of work. Absent is Pi: its toggle, `config`, and no waiting. */
+  parent?(): Pick<ParentReviewHost, "provider" | "config" | "serialize"> | undefined;
   cwd(): string;
   notify?(message: string): void | Promise<void>;
   /** Only true or a save-and-retirement receipt confirms a durable parent sidecar write. */
@@ -125,16 +150,24 @@ export class ParentCheckpointLedger {
   constructor(private readonly env: ParentCheckpointLedgerEnv) {}
 
   reviewLandedChangesEnabled(): boolean {
-    const config = this.env.config();
-    const review = effectiveReviewSettings(config);
-    return config.enabled && review.primaryEnabled && review.reviewLandedChanges;
+    const parent = this.env.parent?.();
+    const config = parent ? parent.config() : this.env.config();
+    // Unreadable settings never establish that unreviewed work may leave the review.
+    if (!config) return true;
+    return automaticPrimaryReviewEnabled(config, parent?.provider ?? "pi")
+      && effectiveReviewSettings(config).reviewLandedChanges;
+  }
+
+  private serialize<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const parent = this.env.parent?.();
+    return parent ? parent.serialize(work, signal) : work();
   }
 
   /** Guard provenance, not a second parent baseline. At task admission record
    * which paths already differed from EACH verified parent checkpoint. Only
    * path identities are retained; no captured bytes replace checkpoint data. */
-  async preTaskParentChanges(sourceRoot: string): Promise<Map<ReviewCheckpointDescriptor, Set<string>>> {
-    return (await this.parentChangeProvenance(sourceRoot, false)).changes;
+  async preTaskParentChanges(sourceRoot: string, signal?: AbortSignal): Promise<Map<ReviewCheckpointDescriptor, Set<string>>> {
+    return (await this.serialize(() => this.parentChangeProvenance(sourceRoot, false), signal)).changes;
   }
 
   /**
@@ -160,7 +193,7 @@ export class ParentCheckpointLedger {
   async admitFreshTaskParentProvenance(
     sourceRoot: string, signal?: AbortSignal,
   ): Promise<Map<ReviewCheckpointDescriptor, Set<string>> | undefined> {
-    const admission = await this.parentChangeProvenance(sourceRoot, true, signal);
+    const admission = await this.serialize(() => this.parentChangeProvenance(sourceRoot, true, signal), signal);
     return admission.transition ? undefined : admission.changes;
   }
 
@@ -402,9 +435,42 @@ export class ParentCheckpointLedger {
     landedReview?: LandedReviewStatus,
     conflictResolution = false,
   ): Promise<void> {
+    return this.serialize(() => this.checkpointOwnedParent(
+      reviewWindowId, taskBaseline, before, sourceRoot, landedPaths, faultContext, landedReview, conflictResolution));
+  }
+
+  private recordToolBasisLanding(
+    window: ReviewWindow,
+    landedPaths: string[],
+    context: BackgroundFaultContext,
+    landedReview: LandedReviewStatus | undefined,
+  ): void {
+    recordReviewEvidenceNote(window.evidence, `Isolated task ${context.taskId ?? "unknown"} landed without established successful subtask review. Landed paths (landing bookkeeping, not observed tool actions or exact-snapshot certification): ${landedPaths.join(", ")}. ${landedReview?.detail ?? "Review status not supplied."}`);
+    window.evidence.requiresReview = true;
+    // A required landing assessment is not an unchanged response to prior
+    // feedback, even when the bounded tool ledger cannot append events.
+    // Preserve baseline/offset/causal metadata; fabricate no observations.
+    const active = window.activeExchange;
+    if (active && !window.reviewHistory.length) active.landedWork = true;
+    if (active && (active.reviewResponseMode === "observation" || active.reviewResponseMode === "deferred")) {
+      delete active.reviewResponseMode;
+    }
+  }
+
+  private async checkpointOwnedParent(
+    reviewWindowId: number | undefined,
+    taskBaseline: ReviewBaseline | undefined,
+    before: WorkspaceSnapshot | Map<ReviewCheckpointDescriptor, Set<string>> | undefined,
+    sourceRoot: string,
+    landedPaths: string[],
+    faultContext: BackgroundFaultContext,
+    landedReview: LandedReviewStatus | undefined,
+    conflictResolution: boolean,
+  ): Promise<void> {
     const env = this.env;
     await env.faults?.()?.checkpointParent?.(faultContext);
-    if (!taskBaseline || reviewWindowId === undefined || env.state().reviewWindow?.id !== reviewWindowId || landedPaths.length === 0) return;
+    const current = env.state().reviewWindow;
+    if (!current || landedPaths.length === 0) return;
     // #25: the parent review baseline only covers the parent session's own
     // workspace. Snapshot file keys are relative to each snapshot's root, so
     // merging a different target repository's files into this baseline would
@@ -412,6 +478,21 @@ export class ParentCheckpointLedger {
     // A landing into an explicitly selected foreign target therefore never
     // checkpoints the parent; same-directory targets keep current behavior.
     if (await realpath(sourceRoot) !== await realpath(env.cwd())) return;
+    if (!taskBaseline || current.id !== reviewWindowId) {
+      // #1209: this window opened after the task started, so the task's parent
+      // provenance cannot advance its baseline: the landing stays in its diff,
+      // reviewed or not. An unreviewed landing is also work this window owes,
+      // even if no later turn calls a tool. A window armed between the file
+      // writes and this step already contains them, and settles unchanged.
+      if (env.state().reviewWindow !== current) return;
+      const unreviewed = this.reviewLandedChangesEnabled() && !landedReview?.reviewed;
+      if (current.baseline?.kind === "tool") {
+        if (unreviewed) this.recordToolBasisLanding(current, landedPaths, faultContext, landedReview);
+      } else if ((unreviewed || conflictResolution) && current.activeExchange && !current.reviewHistory.length) {
+        current.activeExchange.landedWork = true;
+      }
+      return;
+    }
     if (taskBaseline.kind === "tool") {
       // Tool bases have no filesystem checkpoint to selectively advance. Keep
       // this bookkeeping method-aware without creating a snapshot, fabricating
@@ -421,16 +502,7 @@ export class ParentCheckpointLedger {
       const window = env.state().reviewWindow;
       if (window?.id === reviewWindowId && this.reviewLandedChangesEnabled()
         && !landedReview?.reviewed && window.baseline?.kind === "tool") {
-        recordReviewEvidenceNote(window.evidence, `Isolated task ${faultContext.taskId ?? "unknown"} landed without established successful subtask review. Landed paths (landing bookkeeping, not observed tool actions or exact-snapshot certification): ${landedPaths.join(", ")}. ${landedReview?.detail ?? "Review status not supplied."}`);
-        window.evidence.requiresReview = true;
-        // A required landing assessment is not an unchanged response to prior
-        // feedback, even when the bounded tool ledger cannot append events.
-        // Preserve baseline/offset/causal metadata; fabricate no observations.
-        const active = window.activeExchange;
-        if (active && !window.reviewHistory.length) active.landedWork = true;
-        if (active && (active.reviewResponseMode === "observation" || active.reviewResponseMode === "deferred")) {
-          delete active.reviewResponseMode;
-        }
+        this.recordToolBasisLanding(window, landedPaths, faultContext, landedReview);
       }
       return;
     }
@@ -440,8 +512,8 @@ export class ParentCheckpointLedger {
     const retainLanding = (): void => {
       if (window.activeExchange && !window.reviewHistory.length) window.activeExchange.landedWork = true;
     };
-    // #175: with the landed-change review policy on (and automatic primary
-    // review on), an UNREVIEWED same-workspace landing keeps its diff in the
+    // #175: with the landed-change review policy on (and this parent's
+    // automatic review on), an UNREVIEWED same-workspace landing keeps its diff in the
     // primary review window's ordinary evidence for the model's normal idle
     // settlement (never an immediate or separate review); a landing whose
     // content already carries a successful subtask review is not

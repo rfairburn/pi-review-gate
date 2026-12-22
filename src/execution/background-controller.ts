@@ -99,7 +99,7 @@ import {
   type LandedReviewStatus,
 } from "./force-merge-salvage";
 import { deriveGroupConfig, resolveGroupRoute, withLiveWorkerCapacity } from "./scheduled-group-config";
-import { ParentCheckpointLedger, type ParentCheckpointSaveResult } from "./parent-checkpoint-ledger";
+import { ParentCheckpointLedger, type ParentReviewHost, type ParentCheckpointSaveResult } from "./parent-checkpoint-ledger";
 import { WakeDelivery, type ManagedNativeEventSink } from "./wake-delivery";
 import { SubtaskIndicator } from "./subtask-indicator";
 import { runResearchContinuation, runResearchFresh, researchWorktree } from "./research-task-lifecycle";
@@ -512,6 +512,9 @@ export type HostActivityCensusRead =
 export interface HostActivityCensus {
   /** Review-only fence; a terminal task can still be preparing its wake. */
   reviewActivityRevision?(): number | undefined;
+  /** #1209: tasks whose unresolved landing conflict holds the parent review,
+   * by the same rule as Pi's review readiness. {@link read} never counts them. */
+  reviewConflicts?(): readonly string[];
   /** Run the canonical census now (read-only); fail closed to incomplete. */
   read(): Promise<HostActivityCensusRead>;
   /**
@@ -593,6 +596,9 @@ interface BackgroundControllerInput {
   pi: unknown;
   config: ReviewGateConfig;
   state: ReviewGateState;
+  /** #1209: the parent review of a host that keeps it outside `config`,
+   * `state` and `onAssociationsChanged`. Pi hosts never pass it. */
+  parentReview?: ParentReviewHost;
   cwd: () => string;
   notify?: (message: string) => void | Promise<void>;
   /**
@@ -1140,6 +1146,7 @@ export class BackgroundExecutionController {
       this.ownedActivity = source.handle;
       this.hostActivity = {
         reviewActivityRevision: () => this.reviewActivityRevision(),
+        reviewConflicts: () => this.conflictReviewReadiness().map((task) => `${task.taskId}: ${task.title}`),
         read: () => this.readHostActivityCensus(),
         subscribe: (listener) => source.subscribe(listener),
       };
@@ -1157,11 +1164,13 @@ export class BackgroundExecutionController {
     }
     this.pool = new ExecutorPoolScheduler(resolvedWorkerResources(input.config));
     this.ledger = new ParentCheckpointLedger({
-      config: () => this.input.config,
-      state: () => this.input.state,
+      config: () => this.input.parentReview?.config() ?? this.input.config,
+      state: () => this.parentReviewState(),
+      parent: () => this.input.parentReview,
       cwd: () => this.input.cwd(),
       notify: (message) => this.input.notify?.(message),
-      onAssociationsChanged: (associations) => this.input.onAssociationsChanged?.(associations),
+      onAssociationsChanged: (associations) => this.input.parentReview
+        ? this.input.parentReview.save() : this.input.onAssociationsChanged?.(associations),
       onReviewCheckpointAdvanceFailure: rememberReviewCheckpointFailure,
       associationsSnapshot: () => this.associations(),
       addActivityContext: (context, phase, message) => {
@@ -1295,7 +1304,7 @@ export class BackgroundExecutionController {
       gates: this.caps.gates,
       bookkeeping: this.caps.bookkeeping,
       ledger: this.ledger,
-      state: () => this.input.state,
+      state: () => this.parentReviewState(),
       faults: () => this.input.faults,
     };
     this.indicator = new SubtaskIndicator({
@@ -3821,7 +3830,13 @@ export class BackgroundExecutionController {
     // behavior (conflicted tasks were not readiness blockers); foreign-target
     // gates never put markers in the parent window, and identity-resolution
     // errors fail closed to blocking.
-    if (!this.reviewLandedChangesEnabled()) return readiness;
+    readiness.push(...this.conflictReviewReadiness());
+    return readiness;
+  }
+
+  private conflictReviewReadiness(): BackgroundReviewReadinessTask[] {
+    const readiness: BackgroundReviewReadinessTask[] = [];
+    if (this.conflictGates.size === 0 || !this.reviewLandedChangesEnabled()) return readiness;
     for (const { gate } of this.conflictGates.entries()) {
       if (!sameWorkspaceGate(gate.sourceRoot, this.input.cwd())) continue;
       const group = this.groups.get(gate.executionId);
@@ -5180,8 +5195,8 @@ export class BackgroundExecutionController {
       ...originalCapture, waveId: `${lineage.rootWaveId}-g${generation}`,
       rootWaveId: lineage.rootWaveId, continuationGeneration: generation,
     } : originalCapture;
-    const reviewWindowId = this.input.state.reviewWindow?.id;
-    const parentBaseline = activeExchangeBaseline(this.input.state);
+    const reviewWindowId = this.parentReviewState().reviewWindow?.id;
+    const parentBaseline = activeExchangeBaseline(this.parentReviewState());
     const snapshotBaseline = parentBaseline?.kind === "snapshot" ? parentBaseline.snapshot : undefined;
     const preTaskSnapshot = parentBaseline?.kind === "checkpoint" ? await this.preTaskParentChanges(group.cwd)
       : snapshotBaseline ? await createWorkspaceSnapshot(group.cwd, {
@@ -5574,8 +5589,8 @@ export class BackgroundExecutionController {
       // review-readiness blocker kept the unresolved markers out of review
       // until clearance. Only the post-resolution landed state is exposed.
       if (!this.reviewLandedChangesEnabled()) {
-        const baseline = activeExchangeBaseline(this.input.state);
-        await this.checkpointParent(this.input.state.reviewWindow?.id, baseline,
+        const baseline = activeExchangeBaseline(this.parentReviewState());
+        await this.checkpointParent(this.parentReviewState().reviewWindow?.id, baseline,
           baseline?.kind === "snapshot" ? baseline.snapshot : undefined,
           gate.sourceRoot, gate.paths, { executionId: gate.executionId, taskId: gate.taskId }, { reviewed: true }, true);
       }
@@ -6345,6 +6360,10 @@ export class BackgroundExecutionController {
   private omittedSiblingGateForRoot(sourceRoot: string): BackgroundConflictGate | undefined {
     const key = resolve(sourceRoot);
     return [...this.restoreOmittedSiblingGates.values()].find((gate) => resolve(gate.sourceRoot) === key);
+  }
+
+  private parentReviewState(): ReviewGateState {
+    return this.input.parentReview?.state() ?? this.input.state;
   }
 
   /** #175: the landed-change review policy ledger (./parent-checkpoint-ledger)

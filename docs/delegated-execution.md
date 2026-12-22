@@ -837,7 +837,8 @@ against their window baseline. With `review.reviewLandedChanges` on, a landing
 into the parent session's own workspace that did **not** already complete a
 successful subtask review keeps its diff in the parent's review window as
 ordinary evidence instead of being checkpointed out, reviewed at the primary
-model's normal idle settlement. A landing that already completed a successful
+model's normal idle settlement. These rules are the same for a Pi parent and a
+hosted Claude Code or Codex row with automatic primary review on. A landing that already completed a successful
 subtask review keeps the existing checkpoint/bypass handling. Landings into a
 foreign workspace target never enter the parent review window.
 

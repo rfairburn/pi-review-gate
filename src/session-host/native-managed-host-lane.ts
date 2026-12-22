@@ -912,13 +912,15 @@ function trackRunActivity(
     return contributionOfRead(result);
   };
 
-  return { contribution: () => current, read };
+  return { contribution: () => current, read, conflicts: () => census?.reviewConflicts?.() ?? [] };
 }
 
 /** One held run's managed contribution: its last published value and a fresh read (#824). */
 interface RunActivity {
   contribution(): NativeMcpLaneActivityContribution;
   read(): Promise<NativeMcpLaneActivityContribution>;
+  /** #1209: tasks whose landing conflict holds this conversation's review. */
+  conflicts(): readonly string[];
 }
 
 /**
@@ -1017,6 +1019,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         return CONTRIBUTION_UNKNOWN;
       }
     },
+    landingConflicts: (run: NativeMcpLaneRunScope): readonly string[] => runActivity.get(run)?.conflicts() ?? [],
     subscribe: (listener: (run: NativeMcpLaneRunScope) => void): (() => void) => {
       if (typeof listener !== "function") throw new TypeError("session-host: a lane activity listener must be a function");
       const entry = (run: NativeMcpLaneRunScope): void => listener(run);

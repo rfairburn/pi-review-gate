@@ -227,6 +227,8 @@ function resolveNativeEditorHost(): Promise<NativeEditorHost | undefined> {
 // Chat submission during Pi's agent_settled barrier
 // ---------------------------------------------------------------------------
 
+const chatSubmissionFactories = new WeakSet<NativeEditorFactory>();
+
 /** Pi defers the input hook until settlement returns. Observe the actual chat
  * callback on Pi's own editor instead. Never interpret a key or an empty draft
  * as delivery. A foreign editor, including a temporary field, owns its slot. */
@@ -263,6 +265,7 @@ export async function observeChatSubmissions(
     });
     return editor;
   };
+  chatSubmissionFactories.add(factory);
   try { setEditorComponent(factory); }
   catch { tryRestorePrior(getEditorComponent, setEditorComponent, factory, undefined); }
 }
@@ -800,7 +803,7 @@ function installFieldEditor(
     };
     activeSession = session;
 
-    if (priorFactory !== undefined && !foreignOwnershipNoticed) {
+    if (priorFactory !== undefined && !chatSubmissionFactories.has(priorFactory as NativeEditorFactory) && !foreignOwnershipNoticed) {
       foreignOwnershipNoticed = true;
       ui.notify?.(
         "Another extension currently owns the main editor; this field uses it temporarily and restores it on close.",

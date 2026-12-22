@@ -97,6 +97,21 @@ test("#1220: only actual chat submits from the current Pi editor signal input, o
   assert.deepEqual(state.chatSubmits.slice(4), ["detached", "old", "restored", "stale"]);
 });
 
+test("#1220: a temporary field restores our chat observer without a foreign ownership notice", async () => {
+  setNativeEditorHost(fakeHost([]));
+  const { ui, state } = createBridgeUi({
+    keybindings: fakeKeybindingsManager(), draft: "draft",
+    drivers: [component => component.handleInput?.(ENTER)],
+  });
+  await observeChatSubmissions({ ui }, () => true, () => assert.fail("field submitted as chat"));
+  const observer = ui.getEditorComponent!();
+  assert.ok(observer);
+  const result = await editTextWithNativeEditor(ui, { title: "Field", prefill: "value" });
+  assert.deepEqual(result, { kind: "value", value: "value" });
+  assert.equal(state.slotFactory, observer);
+  assert.deepEqual(state.notices, []);
+});
+
 test("prefill applies after the host's draft capture; Enter submits the edited field value", async () => {
   const instances: FakeBridgeEditor[] = [];
   setNativeEditorHost(fakeHost(instances));

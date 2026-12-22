@@ -673,6 +673,8 @@ interface WindowScan {
   readonly newRootPromptWork: boolean;
   /** The queued prompt this window shows running after an interrupted turn, if any. */
   readonly queuedPromptId: string | null;
+  /** The local command whose rows this window ended in, if any. */
+  readonly localCommand: LocalCommandRun | null;
   /** Root-summary candidates in file order, capped, for the armed read. */
   readonly candidates: readonly TerminalCandidate[];
   /**
@@ -1189,6 +1191,16 @@ export class NativeClaudeAcquisitionController {
   #transcriptPath: string | null = null;
   /** Absolute offset through the last complete record positively scanned. */
   #cursor: number | null = null;
+  /**
+   * A local command whose rows the last committed read ended in, so a read that
+   * lands between its notice and its other rows still recognizes them. Used only by
+   * a read that starts at exactly this offset of the same file.
+   */
+  #localCommandTail: {
+    readonly run: LocalCommandRun;
+    readonly offset: number;
+    readonly identity: NativeJsonlFileIdentity;
+  } | null = null;
   /**
    * The byte offset at which transcript rows begin being able to contradict the
    * FOREGROUND this controller last derived from the hook lane. Every accepted
@@ -4497,6 +4509,7 @@ export class NativeClaudeAcquisitionController {
     // before the await.
     let windowRecords: readonly string[] = [];
     let windowStart = 0;
+    let localCommandAtStart: LocalCommandRun | null = null;
     /**
      * Whether this window covered the file from its first record to its last byte.
      * Only such a window can prove the file holds NO custom title; a later window can
@@ -4566,6 +4579,11 @@ export class NativeClaudeAcquisitionController {
           && !result.skippedBefore
           && !result.droppedLeadingPartial
           && !result.trailingPartial;
+        const tail = this.#localCommandTail;
+        localCommandAtStart = tail !== null && tail.offset === windowStart
+          && tail.identity.dev === result.identity.dev && tail.identity.ino === result.identity.ino
+          ? tail.run
+          : null;
         scan = this.#scanRecords(
           result.records,
           armedFor?.byteOffset ?? null,
@@ -4577,6 +4595,7 @@ export class NativeClaudeAcquisitionController {
           activeMembers,
           knownSettledId,
           windowStart,
+          localCommandAtStart,
         );
         if (scan.malformed > 0) gap = "malformed";
         else {
@@ -4638,6 +4657,7 @@ export class NativeClaudeAcquisitionController {
             membersNow,
             knownSettledId,
             windowStart,
+            localCommandAtStart,
           );
         }
         // The provider's own title rows are an independent fact about THIS
@@ -4862,6 +4882,9 @@ export class NativeClaudeAcquisitionController {
         } else {
           this.#cursor = scannedTo;
           this.#identity = readIdentity;
+          this.#localCommandTail = scan.localCommand === null
+            ? null
+            : { run: scan.localCommand, offset: scannedTo, identity: readIdentity };
           this.#verifiedWatchEnd = verifiedWatchEnd;
           this.#transcriptSeenPath = path;
           // Later scans cannot see a record start below the committed cursor.
@@ -4982,7 +5005,9 @@ export class NativeClaudeAcquisitionController {
     activeMemberIds: ReadonlySet<string>,
     knownSettledId: (id: string) => boolean,
     recordOffset: number,
+    localCommandAtStart: LocalCommandRun | null,
   ): WindowScan {
+    let localCommand = localCommandAtStart;
     let malformed = 0;
     let compactionStage = compaction?.stage ?? null;
     let contradictsCompaction = false;
@@ -5122,7 +5147,12 @@ export class NativeClaudeAcquisitionController {
           else contradictsCompaction = true;
         }
       }
-      const rootRow = classifyRootTurnRow(parsed, sessionId);
+      let rootRow = classifyRootTurnRow(parsed, sessionId);
+      if (rootRow !== "none") {
+        localCommand = followLocalCommand(localCommand, parsed);
+        // `/effort` and the like: recorded as user rows, but no turn runs.
+        if (localCommand !== null) rootRow = "signal";
+      }
       // Only a persisted human PROMPT row or a root `assistant` model row that
       // STARTED AFTER the latest accepted root-work hook is newer FOREGROUND work.
       // A row written earlier belongs to the turn that hook just described, and
@@ -5195,6 +5225,7 @@ export class NativeClaudeAcquisitionController {
       foregroundWork,
       newRootPromptWork,
       queuedPromptId: newerPrompt?.queuedId ?? null,
+      localCommand,
       candidates,
       firstCandidateIndex,
       foregroundWorkAfterCandidate,
@@ -6064,6 +6095,9 @@ function isExactCompactionRoot(row: Record<string, unknown>, sessionId: string |
  * whether the foreground moved, so it must never be the reason a published idle
  * claim, a question census, or an unrelated still-open request is released.
  *
+ * One more kind of row is not a turn: a local command's own. It takes the rows
+ * before it to recognize one, so the scans apply {@link followLocalCommand} on top.
+ *
  * The markers that would make the row somebody else's turn are refused first, so
  * a child, a sidechain, or an unrelated native conversation can neither withdraw
  * this run's published state nor confirm it: `isSidechain`, a non-empty agent id,
@@ -6099,6 +6133,34 @@ function classifyRootTurnRow(
   return "prompt";
 }
 
+/** The provider prompt id shared by the rows of the local command being read. */
+interface LocalCommandRun {
+  readonly promptId: string | null;
+}
+
+/**
+ * Follow one local command (`/effort`, `/model`, `/mcp`) through its persisted root
+ * rows. Returns the command this row belongs to, or null when it belongs to none.
+ *
+ * Claude Code runs such a command itself: no hook fires and no turn starts, yet it
+ * records the command and its output as root `user` rows. Observed in 2.1.354, they
+ * follow a harness `isMeta` notice, share its `promptId`, and are marked
+ * `rowSource: "local"`.
+ *
+ * The `local` marker alone is not enough. A `!` shell command carries it too, and
+ * that one does run in the foreground and can start a turn without a prompt hook.
+ * It has no notice before it, and its output row names a `turnOrigin`. Any row that
+ * does not match exactly keeps its ordinary meaning.
+ */
+function followLocalCommand(run: LocalCommandRun | null, row: Record<string, unknown>): LocalCommandRun | null {
+  if (row.type !== "user") return null;
+  const promptId = readToken(row.promptId);
+  if (row.rowSource === "harness" && row.isMeta === true) return { promptId };
+  return run !== null && row.rowSource === "local" && row.turnOrigin === undefined && promptId === run.promptId
+    ? run
+    : null;
+}
+
 /** Idle, a newer prompt (with a null id when it cannot be shown running), or null: undecidable. */
 type InterruptScan = "idle" | { readonly newerPromptId: string | null };
 
@@ -6131,6 +6193,7 @@ function scanInterruptedTurn(
   let unplaced = false;
   let newer: { readonly newerPromptId: string | null } | null = null;
   let localCommand = false;
+  let localRun: LocalCommandRun | null = null;
   for (const record of window.records) {
     const start = offset;
     offset += Buffer.byteLength(record, "utf8") + 1;
@@ -6148,6 +6211,8 @@ function scanInterruptedTurn(
     }
     const row = parsed.type === "user" ? classifyRootTurnRow(parsed, probe.sessionId) : "none";
     if (row === "none") continue;
+    localRun = followLocalCommand(localRun, parsed);
+    if (localRun !== null) continue;
     if (readToken(parsed.promptId) === probe.promptId) {
       ownSeen = true;
       unplaced = false;

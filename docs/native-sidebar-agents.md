@@ -802,6 +802,14 @@ Genuine holes in the ledger withdraw exactly as described below.
   `Interrupt`, so an interrupted row there keeps its last state, or shows
   `unknown` after an interrupted `Stop`, until the next turn. Neither is guessed
   from the keystroke or from silence.
+- **A local command** such as `/effort`, `/model`, or `/mcp` runs inside Claude
+  Code without starting a turn. Claude sends no hook for it but still records it as
+  user rows in the transcript. The observer recognizes those rows by their markers,
+  never by their text: a harness notice, then rows marked `local` with the same
+  prompt id and no turn origin. They leave the status as it was, so an idle row
+  stays idle, and an `unknown` one is not made idle. A `!` shell command has no such
+  notice and can start a turn, so it still counts as new work, as does any row whose
+  markers do not match.
 - **Automatic compaction** can carry an already-known idle or running foreground
   (and its activity label) through the same root session's `SessionStart(source:
   compact)`. This needs a matching `PreCompact(trigger: auto)` on the same bound

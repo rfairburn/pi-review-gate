@@ -2944,16 +2944,13 @@ host owns its process, so lifecycle and exit are real, and where that row's own
 provider-side observer is armed some further fields become observed too: the
 agent's running/rest state, the current or last tool type, an observed pending
 **question request**, and that provider harness's own
-live task and shell counts — on a Claude Code row a per-run membership set seeded by
-this host's own launch or a complete root snapshot and **updated** by each keyed launch
-and completion edge, the task figure being that set unioned with the run's live agent
-identities (so an empty in-flight census beside one still-live agent reads `1`, not
-`0`), with a last-reported root snapshot standing behind it only while no exact set and
-no live agent contradict it; on a Codex row the provider's own census of that row's
-backend, once the row's own root is positively bound. A count is withdrawn only by what
-can contradict it — a genuine coverage hole, a scope change, or a loss of the lane that
-reported it, category by category when a hole belongs to just one category — and never
-because an ordinary keyed edge moved an exact number. Two answers are
+live task and shell counts — on a Claude Code row the set of work that process is
+known to be running, moved by each start and end and corrected by each complete list
+Claude sends (so an agent that waits for its own work still reads `1`, not `0`); on a
+Codex row the provider's own census of that row's backend, once the row's own root is
+positively bound. A count is withdrawn only by a loss that may have hidden work, one
+count at a time when the loss concerns just one, and never because an ordinary start
+or end moved an exact number. Two answers are
 possible and they are never conflated: an observed value (a `0` only when the
 provider positively reported an empty set) or `unknown` for a value that
 was never observed, failed, or was withdrawn after a gap — never a zero
@@ -4177,7 +4174,7 @@ schema marker `pi-review-gate.session-host.terminal-diagnostics.v1`:
   (`counts-unknown`). They carry only time, session-row identifier, level, the
   fixed message identifier, the backend, which counts changed, and one fixed
   reason code such as `transcript-malformed`, `hook-delivery-refused`, or
-  `monitor-expiry-unconfirmed`. They never include paths, task identifiers,
+  `snapshot-rejected`. They never include paths, task identifiers,
   commands, or output, and they don't raise the terminal warning;
 - `dropped`, `diagnostic-omitted`, and `host-run-end` summary records.
 

@@ -1530,10 +1530,10 @@ test("a withdrawn count is never reconstructed from later activity", async () =>
   h.hook("Stop", { background_counts: { tasks: 2, shells: 1 } });
   assert.equal(h.latest().activeTasks, 2);
 
-  // Proven membership change makes the snapshot unknown...
+  // Totals name no member, so the end of one makes them unknown...
   await h.append(jsonRow({
     type: "attachment",
-    attachment: { type: "task_status", taskId: "b1", taskType: "local_bash", status: "running" },
+    attachment: { type: "task_status", taskId: "b1", taskType: "local_bash", status: "completed" },
   }));
   await waitFor(() => h.latest().activeTasks === null, "the transition should invalidate the snapshot");
 
@@ -1771,10 +1771,7 @@ test("a structured task transition after Ready invalidates the published counts"
 
 test("a task-notification settlement and an async launch edge also invalidate published counts", async () => {
   const rows = [
-    jsonRow({
-      type: "attachment",
-      attachment: { type: "queued_command", origin: { kind: "task-notification", producer: "session-task", runId: "r1" } },
-    }),
+    queueOperationRow("enqueue", { content: taskNotificationEnvelope(TASK_1, "completed", "tool-a") }),
     jsonRow({ type: "user", toolUseResult: { status: "async_launched", agentId: "a1", outputFile: "/x" } }),
   ];
   for (const row of rows) {
@@ -1797,7 +1794,7 @@ test("a task transition observed before the terminal row leaves the counts unkno
   h.hook("Stop", { background_counts: { tasks: 4, shells: 4 } });
   assert.equal(h.latest().activeTasks, 4);
 
-  await h.append(jsonRow({ type: "attachment", attachment: { type: "task_status", taskId: "b2", status: "running" } }));
+  await h.append(jsonRow({ type: "attachment", attachment: { type: "task_status", taskId: "b2", status: "completed" } }));
   await waitFor(() => h.latest().activeTasks === null, "the transition should invalidate before the witness lands");
   await h.append(summaryRow());
   await waitFor(() => h.readySnapshots().length > 0, "the terminal row should still close the turn");
@@ -2199,7 +2196,7 @@ test("no raw transcript content, hook command, stop reason, or task text crosses
     preventedContinuation: false,
   }));
   await waitFor(() => h.latest().busy === null, "the undecidable row should withdraw the foreground");
-  await h.append(jsonRow({ type: "attachment", attachment: { type: "task_status", description: SECRET_TASK_DESCRIPTION } }));
+  await h.append(jsonRow({ type: "attachment", attachment: { type: "task_status", taskId: "b1", status: "completed", description: SECRET_TASK_DESCRIPTION } }));
   await waitFor(() => h.latest().activeTasks === null, "the structured transition should invalidate the snapshot");
 
   // The continued pass ends with its own boundary and its own summary row.
@@ -2438,11 +2435,7 @@ test("invalidation keeps this run's session admission, so a foreign prompt canno
 
   // This run's own boundary is still admissible and still completes.
   h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 1 } });
-  // The census still lands on the axis it can state. The task axis stays withdrawn:
-  // the caller took back every claim, and totals cannot show that an agent which
-  // parked inside the withdrawn span is gone.
-  assert.equal(h.latest().activeShells, 1, "this run's own census still lands");
-  assert.equal(h.latest().activeTasks, null, "an explicit withdrawal is not repaired by totals");
+  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 }, "this run's own census still lands");
   await h.append(summaryRow({ uuid: "summary-after-invalidate" }));
   await waitFor(() => h.readySnapshots().length > 0, "this run's completion must still be observable");
   assert.equal(h.latest().busy, false);
@@ -2463,11 +2456,7 @@ test("a hook-lane failure keeps this run's session admission too", async () => {
 
   h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
   h.hook("Stop", { prompt_id: "prompt-2", background_counts: { tasks: 0, shells: 0 } });
-  // This run's own edges are still admissible and its census still lands on the axis
-  // the provider states. The task axis waits for a boundary that starts the run's
-  // agent census over: the lost lane is the one that names agents.
-  assert.equal(h.latest().activeShells, 0, "this run's own census still lands");
-  assert.equal(h.latest().activeTasks, null, "a lost identity lane is not repaired by totals");
+  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 }, "this run's own census still lands");
   await h.append(summaryRow({ uuid: "summary-after-failure" }));
   await waitFor(() => h.readySnapshots().length > 0, "completion must still be observable after a lane failure");
   assert.equal(h.latest().busy, false);
@@ -3181,7 +3170,7 @@ test("a declined question closes independently while background membership stays
   h.controller.dispose();
 });
 
-test("a child, foreign, or intent-only edge never becomes this run's membership", async () => {
+test("a child's launch is this run's work, and a foreign or intent-only edge never is", async () => {
   const h = await createHarness();
   h.controller.observeOwnedStartup();
   await beginTurn(h, "prompt-1");
@@ -3193,8 +3182,8 @@ test("a child, foreign, or intent-only edge never becomes this run's membership"
   });
   assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
 
-  // A `SubagentStop` snapshot is that child's whole array, never root scope: it
-  // neither replaces the root census nor erases the running shell.
+  // An agent this run has never heard from cannot show its list is newer than the
+  // launch, so its omission ends nothing.
   h.hook("SubagentStop", {
     agent_id: "agent-9",
     background_counts: { tasks: 0, shells: 0 },
@@ -3202,14 +3191,14 @@ test("a child, foreign, or intent-only edge never becomes this run's membership"
   });
   assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
 
-  // A launch inside a child context is not this run's root launch either.
+  // Whoever launches it, the work belongs to this session.
   h.hook("PostToolUse", {
     agent_id: "agent-9",
     tool_name: "Task",
     tool_use_id: "tool-child",
     background_started: { id: TASK_1, kind: "task" },
   });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
 
   // Another native conversation's root census cannot replace or zero this run's.
   h.hook("Stop", {
@@ -3217,12 +3206,12 @@ test("a child, foreign, or intent-only edge never becomes this run's membership"
     background_counts: { tasks: 0, shells: 0 },
     background_members: [],
   });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
 
   // A foreground agent that ran to completion carries no launch projection, so it
   // is not membership, and neither does a tool result that merely looks similar.
   h.hook("PostToolUse", { tool_name: "Task", tool_use_id: "tool-foreground", prompt_id: "prompt-1" });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
 
   // This run's own complete census still resyncs it exactly.
   h.hook("Stop", {
@@ -3234,36 +3223,25 @@ test("a child, foreign, or intent-only edge never becomes this run's membership"
   h.controller.dispose();
 });
 
-test("an unobserved settlement withdraws the census and the next complete snapshot resyncs it", async () => {
+test("the end of work this run never saw start changes no count, and its late launch cannot either", async () => {
   const received: NativeClaudeWatchHandlers[] = [];
-  const h = await createHarness({ watchFile: manualWatch(received) });
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-
-  // A completion for a member this run never launched: its launch edge went
-  // unobserved, so the census has a hole. Unknown — never a 0, never a 1.
-  await h.append(taskStatusRow("bneverlaunched", "completed"));
-  readNow(received);
-  await waitFor(() => h.latest().activeShells === null, "an unobserved settle withdraws the census");
-
-  // Edges alone cannot rebuild a withdrawn census: the launch is tracked, not
-  // published, and no number is invented for the rest of the set.
-  h.hook("PostToolUse", {
-    tool_name: "Bash",
-    tool_use_id: "tool-a",
-    prompt_id: "prompt-1",
-    background_started: { id: SHELL_1, kind: "shell" },
+  const opens = observeOpens();
+  const h = await launchedTaskAndShell(received);
+  const launch = (id: string, kind: "task" | "shell") => h.hook("PostToolUse", {
+    tool_name: "Bash", tool_use_id: `late-${id}`, prompt_id: "prompt-1", background_started: { id, kind },
   });
-  assert.equal(h.latest().activeShells, null);
-
-  // The next complete root census states the whole set, and exactness returns.
-  h.hook("Stop", {
-    prompt_id: "prompt-1",
-    background_counts: { tasks: 0, shells: 1 },
-    background_members: [{ id: SHELL_1, kind: "shell" }],
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
-  h.controller.dispose();
+  try {
+    await h.append(taskStatusRow(SHELL_2, "completed") + monitorRow(TASK_2, EXPIRED));
+    readNow(received);
+    await drainObservedReads(() => opens.of(h.transcript));
+    launch(SHELL_2, "shell");
+    launch(TASK_2, "task");
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
+    assert.deepEqual(h.withdrawals, []);
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+  }
 });
 
 test("a mid-stream observer tracks members but publishes nothing until a complete census", async () => {
@@ -3291,34 +3269,51 @@ test("a mid-stream observer tracks members but publishes nothing until a complet
   h.controller.dispose();
 });
 
-test("a scope boundary with live membership withdraws the census instead of zeroing it", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  h.hook("PostToolUse", {
-    tool_name: "Bash",
-    tool_use_id: "tool-a",
-    prompt_id: "prompt-1",
-    background_started: { id: SHELL_1, kind: "shell" },
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+test("running work survives /clear, /resume, compaction, and a new transcript", async (t) => {
+  const next = (h: Harness) => path.join(h.dir, "next.jsonl");
+  const changes: readonly [string, (h: Harness) => void, string][] = [
+    ["clear", (h) => {
+      h.hook("SessionEnd", { reason: "clear" });
+      h.hook("SessionStart", { source: "clear", session_id: OTHER_SESSION, transcript_path: next(h) });
+    }, OTHER_SESSION],
+    ["resume", (h) => {
+      h.hook("SessionEnd", { reason: "resume" });
+      h.hook("SessionStart", { source: "resume", session_id: OTHER_SESSION, transcript_path: next(h) });
+    }, OTHER_SESSION],
+    ["compact", (h) => h.hook("SessionStart", { source: "compact", transcript_path: next(h) }), SESSION],
+    ["new transcript", (h) => h.hook("PreToolUse", { tool_name: "Read", tool_use_id: "read", prompt_id: "prompt-1",
+      transcript_path: next(h) }), SESSION],
+  ];
+  for (const [name, change, session] of changes) await t.test(name, async () => {
+    const received: NativeClaudeWatchHandlers[] = [];
+    const opens = observeOpens();
+    const h = await launchedTaskAndShell(received);
+    const hook = (event: string, extra: Partial<NativeHookEvent>) =>
+      h.hook(event, { session_id: session, transcript_path: next(h), ...extra });
+    try {
+      hook("SubagentStart", { agent_id: AGENT_A, session_id: SESSION, transcript_path: h.transcript });
+      await fs.writeFile(next(h), "");
+      change(h);
+      assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 1 });
 
-  // A genuinely new conversation in the same process: this observer cannot see
-  // through the boundary, so a live set becomes unknown — never a 0/0 the
-  // provider never stated, and never a claim carried into the new conversation.
-  h.hook("SessionStart", { session_id: OTHER_SESSION });
-  const after = h.latest();
-  assert.equal(after.activeShells, null);
-  assert.equal(after.activeTasks, null);
-
-  // That conversation's own complete census re-anchors the run.
-  h.hook("Stop", {
-    session_id: OTHER_SESSION,
-    background_counts: { tasks: 0, shells: 0 },
-    background_members: [],
+      // The agent's own end is recorded in the new file, in a window opened under the old one.
+      hook("SubagentStop", { agent_id: AGENT_A, background_members: [
+        { id: AGENT_A, kind: "task" }, { id: TASK_1, kind: "task" }, { id: SHELL_1, kind: "shell" }] });
+      await fs.appendFile(next(h), queueOperationRow("enqueue", { sessionId: session,
+        content: taskNotificationEnvelope(AGENT_A, "completed", "agent") })
+        + queueOperationRow("enqueue", { sessionId: session, content: taskNotificationEnvelope(SHELL_1, "completed", "tool") }));
+      readNow(received);
+      await drainObservedReads(() => opens.of(next(h)));
+      assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
+      hook("UserPromptSubmit", { prompt_id: "prompt-2" });
+      hook("Stop", { prompt_id: "prompt-2", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+      assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 }, "and the next list corrects it");
+      assert.deepEqual(h.withdrawals, []);
+    } finally {
+      h.controller.dispose();
+      opens.restore();
+    }
   });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
-  h.controller.dispose();
 });
 
 test("a hook-lane loss withdraws membership that a later census recovers", async () => {
@@ -3338,17 +3333,13 @@ test("a hook-lane loss withdraws membership that a later census recovers", async
   h.controller.acceptFailure({ backend: "claude", reason: "input-too-large" });
   assert.equal(h.latest().activeShells, null);
 
-  // The provider's next complete census rebuilds the SHELL axis exactly, with no
-  // restart. The task axis is a different provider statement and a different hole:
-  // the lost lane is the one that names agents, so an agent that started and parked
-  // inside it is absent from every in-flight census this run will ever be given. It
-  // waits for a boundary that starts this run's agent census over.
+  // The next complete list states both counts exactly again, with no restart.
   h.hook("Stop", {
     prompt_id: "prompt-1",
     background_counts: { tasks: 0, shells: 1 },
     background_members: [{ id: SHELL_1, kind: "shell" }],
   });
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 1 });
+  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
   h.controller.dispose();
 });
 
@@ -3512,8 +3503,7 @@ test("a queued completion settles its member while the question is still open", 
   await settle();
   assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 }, "foreign and envelope-free rows change nothing");
 
-  // A completion for a member this run never launched is a hole, not a number:
-  // unknown, never a zero and never a held count, until a complete census lands.
+  // A completion for a member this run never launched changes no count.
   h.hook("PostToolUse", {
     tool_name: "Task",
     tool_use_id: "tool-b",
@@ -3524,8 +3514,8 @@ test("a queued completion settles its member while the question is still open", 
   await h.append(queueOperationRow("enqueue", {
     content: taskNotificationEnvelope("bzzzzzzzz", "completed", "tool-z"),
   }));
-  await waitFor(() => h.latest().activeTasks === null, "an unobserved member's end withdraws the census");
-  assert.equal(h.latest().activeShells, null);
+  await settle();
+  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
 
   // The provider's own complete root census re-anchors the set exactly.
   h.hook("Stop", {
@@ -3542,37 +3532,42 @@ test("a queued completion settles its member while the question is still open", 
   h.controller.dispose();
 });
 
-test("a queued completion in an unreadable shape withdraws instead of guessing", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  h.hook("PostToolUse", {
-    tool_name: "Bash",
-    tool_use_id: "tool-a",
-    prompt_id: "prompt-1",
-    background_started: { id: SHELL_1, kind: "shell" },
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+test("a queued notice in an unreadable shape says nothing, and a delivery never does", async () => {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const opens = observeOpens();
+  const h = await launchedTaskAndShell(received);
+  const notice = (id: string, status = "completed") => taskNotificationEnvelope(id, status, "tool-a");
+  const read = async (rows: string) => {
+    await h.append(rows);
+    readNow(received);
+    await drainObservedReads(() => opens.of(h.transcript));
+  };
+  try {
+    for (const content of [
+      "<task-notification><status>completed</status></task-notification>",
+      `<task-notification><task-id>${SHELL_1}</task-id><task-id>${TASK_1}</task-id><status>completed</status></task-notification>`,
+      `<task-notification><task-id>${SHELL_1}</task-id><status>completed or so</status></task-notification>`,
+      `<task-notification><task-id>${SHELL_1}</task-id><status>completed</status>`,
+      `<task-notification><task-id>${SHELL_1}</task-id><summary>x</summary><status>completed</status></task-notification>`,
+      `${notice(SHELL_1)}${notice(TASK_1)}`,
+      notice(SHELL_1, "running"),
+      notice(SHELL_1, "pending"),
+    ]) await read(queueOperationRow("enqueue", { content }));
+    // Claude enqueues every notice before it hands one over, and can hand over an old one.
+    for (const content of [notice(SHELL_1), notice("bneverseen"), monitorEvent(TASK_1, EXPIRED), monitorEvent("never", "tick"), "text"]) {
+      await read(queuedCommandDeliveryRow(content));
+    }
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
 
-  for (const content of [
-    // An envelope whose id tag is missing entirely.
-    "<task-notification><status>completed</status></task-notification>",
-    // Two ids in one envelope: which member ended cannot be decided.
-    `<task-notification><task-id>${SHELL_1}</task-id><task-id>${TASK_1}</task-id><status>completed</status></task-notification>`,
-    // A status the provider does not state as ended, in a form nothing can read.
-    `<task-notification><task-id>${SHELL_1}</task-id><status>completed or so</status></task-notification>`,
-  ]) {
-    await h.append(queueOperationRow("enqueue", { content }));
-    await waitFor(() => h.latest().activeShells === null, `an unreadable envelope must withdraw: ${content.slice(0, 24)}`);
-    // The next complete census states the whole set again.
-    h.hook("Stop", {
-      prompt_id: "prompt-1",
-      background_counts: { tasks: 0, shells: 1 },
-      background_members: [{ id: SHELL_1, kind: "shell" }],
-    });
-    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+    // Any status that is not a live one is an end, including ones newer than this test.
+    await read(queueOperationRow("enqueue", { content: notice(SHELL_1, "stopped") })
+      + queueOperationRow("enqueue", { content: notice(TASK_1, "evicted") }));
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
+    assert.deepEqual(h.withdrawals, []);
+  } finally {
+    h.controller.dispose();
+    opens.restore();
   }
-  h.controller.dispose();
 });
 
 /* ------------------------------- coverage, fences, and the paused foreground */
@@ -4177,332 +4172,6 @@ test("a delivery read in the same window as its own settlement keeps the counts 
   }
 });
 
-test("a same-window delivery that the window does not settle first still withdraws both categories", async () => {
-  const unlaunched = "bzzzzzzzz";
-  const enqueue = (id: string): string =>
-    queueOperationRow("enqueue", { content: taskNotificationEnvelope(id, "completed", "tool-x") });
-  const deliver = (id: string): string => queuedCommandDeliveryRow(taskNotificationEnvelope(id, "completed", "tool-x"));
-  const cases: Array<[string, string]> = [
-    ["a delivery written before its own settlement", deliver(SHELL_1) + enqueue(SHELL_1)],
-    ["a delivery of another member the census still counts", enqueue(SHELL_1) + deliver(TASK_1)],
-    ["a delivery of a settlement this run never launched", enqueue(unlaunched) + deliver(unlaunched)],
-  ];
-  for (const [label, rows] of cases) {
-    const received: NativeClaudeWatchHandlers[] = [];
-    const h = await launchedTaskAndShell(received);
-    await h.append(rows);
-    readNow(received);
-    await waitFor(() => h.latest().activeTasks === null, `must withdraw tasks: ${label}`);
-    assert.equal(h.latest().activeShells, null, `must withdraw shells too: ${label}`);
-    await settle();
-    assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null }, `nothing restores it: ${label}`);
-    h.controller.dispose();
-  }
-
-  // An agent this run counts only through its lifetime is not a ledger settlement,
-  // so its delivery is judged exactly as it would be in a later window.
-  const received: NativeClaudeWatchHandlers[] = [];
-  const h = await createHarness({ watchFile: manualWatch(received) });
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  h.hook("SubagentStart", { agent_id: TASK_2 });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
-  await h.append(enqueue(TASK_2) + deliver(TASK_2));
-  readNow(received);
-  await waitFor(() => h.latest().activeTasks === null, "a lifetime-only settlement does not vouch its delivery");
-  assert.equal(h.latest().activeShells, null);
-  h.controller.dispose();
-});
-
-test("an unknown, active, malformed, or ambiguous delivery still withdraws both categories", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  h.hook("PostToolUse", {
-    tool_name: "Task", tool_use_id: "tool-a", prompt_id: "prompt-1",
-    background_started: { id: TASK_1, kind: "task" },
-  });
-  h.hook("PostToolUse", {
-    tool_name: "Bash", tool_use_id: "tool-c", prompt_id: "prompt-1",
-    background_started: { id: SHELL_1, kind: "shell" },
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
-
-  const cases: Array<[string, string]> = [
-    ["an id this run never launched", taskNotificationEnvelope("bzzzzzzzz", "completed", "tool-z")],
-    ["an id this run still counts active", taskNotificationEnvelope(SHELL_1, "completed", "tool-c")],
-    ["a status the provider does not state as ended", taskNotificationEnvelope(TASK_1, "running", "tool-a")],
-    ["an envelope that never closes", `<task-notification><task-id>${TASK_1}</task-id><status>completed</status>`],
-    [
-      "two envelopes in one delivery",
-      taskNotificationEnvelope(TASK_1, "completed", "tool-a") + taskNotificationEnvelope(SHELL_1, "completed", "tool-c"),
-    ],
-    ["no envelope at all", "a queued command with no completion envelope"],
-    ["no readable id", "<task-notification><status>completed</status></task-notification>"],
-    ["an id past the value bound", taskNotificationEnvelope("a".repeat(200), "completed", "tool-a")],
-    [
-      "a payload past the envelope bound",
-      taskNotificationEnvelope(TASK_1, "completed", "tool-a") + "x".repeat(9 * 1024),
-    ],
-  ];
-  for (const [label, prompt] of cases) {
-    await h.append(queuedCommandDeliveryRow(prompt));
-    await waitFor(() => h.latest().activeTasks === null, `must withdraw both categories: ${label}`);
-    assert.equal(h.latest().activeShells, null, `must withdraw both categories: ${label}`);
-    // The provider's own complete root census states the whole set again.
-    h.hook("Stop", {
-      prompt_id: "prompt-1",
-      background_counts: { tasks: 1, shells: 1 },
-      background_members: [{ id: TASK_1, kind: "task" }, { id: SHELL_1, kind: "shell" }],
-    });
-    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 }, `resync restores the exact census: ${label}`);
-  }
-  h.controller.dispose();
-});
-
-test("a malformed delivery naming an already-settled member still withdraws both categories", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  h.hook("PostToolUse", {
-    tool_name: "Task", tool_use_id: "tool-a", prompt_id: "prompt-1",
-    background_started: { id: TASK_1, kind: "task" },
-  });
-  h.hook("PostToolUse", {
-    tool_name: "Bash", tool_use_id: "tool-c", prompt_id: "prompt-1",
-    background_started: { id: SHELL_1, kind: "shell" },
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
-
-  // The task settles on the provider's own structured record, and a shell stays
-  // LIVE. Every payload below names that POSITIVELY SETTLED id: a delivery this
-  // lane cannot read cleanly must still withdraw both categories, because "I could
-  // not read it" is never evidence that nothing changed.
-  await h.append(taskStatusRow(TASK_1, "completed"));
-  await waitFor(() => countsOf(h.latest()).tasks === 0, "the structured record settles the task");
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
-
-  // Only the CLOSED machine metadata decides anything: the two machine tags must
-  // read as one unambiguous terminal identity and status, and the envelope itself
-  // must be exactly one ordered block inside the byte bound. The body around them
-  // is OPAQUE (pinned by the next test), so no case below turns on the markup of a
-  // description or an output path.
-  const cases: Array<[string, string]> = [
-    [
-      "a repeated identity tag: which member ended cannot be decided",
-      `<task-notification><task-id>${TASK_1}</task-id><task-id>${TASK_1}</task-id><status>completed</status></task-notification>`,
-    ],
-    [
-      "a repeated status tag: which status was stated cannot be decided",
-      `<task-notification><task-id>${TASK_1}</task-id><status>completed</status><status>completed</status></task-notification>`,
-    ],
-    [
-      "an identity tag that never closes",
-      `<task-notification><task-id>${TASK_1}<status>completed</status></task-notification>`,
-    ],
-    [
-      "a status tag that never closes",
-      `<task-notification><task-id>${TASK_1}</task-id><status>completed</task-notification>`,
-    ],
-    [
-      "a crossed identity tag whose value never terminates",
-      `<task-notification><task-id>${TASK_1}</status><status>completed</status></task-notification>`,
-    ],
-    [
-      "a crossed status tag whose value is not one opaque token",
-      `<task-notification><task-id>${TASK_1}</task-id><status>completed</task-id></status></task-notification>`,
-    ],
-    ["a stray envelope closing tag behind the envelope", `${taskNotificationEnvelope(TASK_1, "completed", "tool-a")}</task-notification>`],
-    ["a stray envelope closing tag before the envelope", `</task-notification>${taskNotificationEnvelope(TASK_1, "completed", "tool-a")}`],
-    [
-      "two envelopes in one delivery",
-      taskNotificationEnvelope(TASK_1, "completed", "tool-a") + taskNotificationEnvelope(SHELL_1, "completed", "tool-c"),
-    ],
-  ];
-  for (const [label, prompt] of cases) {
-    await h.append(queuedCommandDeliveryRow(prompt));
-    await waitFor(() => h.latest().activeTasks === null, `a malformed delivery must withdraw: ${label}`);
-    assert.equal(h.latest().activeShells, null, `a malformed delivery withdraws both categories: ${label}`);
-    // The provider's complete census states the set again: the task stays settled
-    // because it really ended, and the shell stays live.
-    h.hook("Stop", {
-      prompt_id: "prompt-1",
-      background_counts: { tasks: 0, shells: 1 },
-      background_members: [{ id: SHELL_1, kind: "shell" }],
-    });
-    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 }, `resync keeps the real set: ${label}`);
-  }
-
-  // The CANONICAL restated end of that same settled member stays inert, so the
-  // metadata strictness above costs the actual producer shape nothing.
-  const before = h.snapshots.length;
-  await h.append(queuedCommandDeliveryRow(taskNotificationEnvelope(TASK_1, "completed", "tool-a")));
-  await settle();
-  assert.deepEqual(h.snapshots.slice(before), [], "the canonical restated end still publishes nothing");
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 }, "and still moves no count");
-  assert.deepEqual(h.gaps, [], "none of this is a source gap");
-  h.controller.dispose();
-});
-
-test("a settled member's restated end stays inert however its opaque body is marked up", async () => {
-  const BODY_CANARY = "secret-delivery-body-text-never-read";
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  h.hook("PostToolUse", {
-    tool_name: "Task", tool_use_id: "tool-a", prompt_id: "prompt-1",
-    background_started: { id: TASK_1, kind: "task" },
-  });
-  h.hook("PostToolUse", {
-    tool_name: "Bash", tool_use_id: "tool-c", prompt_id: "prompt-1",
-    background_started: { id: SHELL_1, kind: "shell" },
-  });
-  await h.append(taskStatusRow(TASK_1, "completed"));
-  await waitFor(() => countsOf(h.latest()).tasks === 0, "the structured record settles the task");
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
-
-  // The machine tags are canonical in every case below; only the OPAQUE body
-  // around them varies — repeated, unclosed, custom, or crossed markup of the kind
-  // a description or an output path can legitimately carry. None of that is a
-  // membership fact, so none of it may open a census hole or publish anything.
-  const machine = `<task-id>${TASK_1}</task-id><status>completed</status>`;
-  const bodies: Array<[string, string]> = [
-    ["event markup in a real terminal summary", "<summary><event>output</event></summary>"],
-    ["repeated HTML-like tags", `<summary>${BODY_CANARY} <code>a</code> and <code>b</code> and <code>c</code></summary>`],
-    ["a literal unclosed tag", `<summary>${BODY_CANARY} while writing <b>the report</summary>`],
-    ["custom nested tags", `<output-file><path>${BODY_CANARY}</path><note>anything</note></output-file>`],
-    ["crossed unrelated tags", `<summary><output-file>${BODY_CANARY}</summary></output-file>`],
-    ["a stray duplicate closing tag beside the machine tags", "</status>"],
-  ];
-  for (const [label, body] of bodies) {
-    const before = h.snapshots.length;
-    await h.append(queuedCommandDeliveryRow(`<task-notification>${machine}${body}</task-notification>`));
-    await settle();
-    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 }, `opaque body markup moves nothing: ${label}`);
-    assert.deepEqual(h.snapshots.slice(before), [], `an inert restated end publishes nothing: ${label}`);
-  }
-  assert.deepEqual(h.gaps, [], "none of this is a source gap");
-
-  // The body never crosses into state, however it is marked up.
-  const leaked = JSON.stringify(h.snapshots);
-  for (const secret of [BODY_CANARY, SECRET_OUTPUT_FILE, SECRET_TASK_DESCRIPTION, h.transcript]) {
-    assert.ok(!leaked.includes(secret), `observation surface leaked ${secret}`);
-  }
-
-  // And the positives above did not soften a real metadata failure: the same
-  // settled id with an ambiguous machine tag still withdraws both categories.
-  await h.append(queuedCommandDeliveryRow(
-    `<task-notification><task-id>${TASK_1}</task-id><status>completed</status><status>completed</status></task-notification>`,
-  ));
-  await waitFor(() => h.latest().activeTasks === null, "an ambiguous machine tag still withdraws both categories");
-  assert.equal(h.latest().activeShells, null, "both categories, as an unattributed hole always did");
-  h.hook("Stop", {
-    prompt_id: "prompt-1",
-    background_counts: { tasks: 0, shells: 1 },
-    background_members: [{ id: SHELL_1, kind: "shell" }],
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 }, "the complete census states the set again");
-  h.controller.dispose();
-});
-
-test("a settled member's delivery never becomes a fresh terminal for a resumed agent", async () => {
-  const AGENT_L = "aa0liveagent";
-  const CHILD_TOOL = "21e7310361";
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-
-  // A is live and owns one background shell; its turn ends while the shell runs.
-  h.hook("SubagentStart", { agent_id: AGENT_L });
-  h.hook("Stop", {
-    prompt_id: "prompt-1",
-    background_counts: { tasks: 1, shells: 0 },
-    background_members: [{ id: AGENT_L, kind: "task" }],
-  });
-  h.hook("PostToolUse", {
-    agent_id: AGENT_L, tool_name: "Bash", tool_use_id: CHILD_TOOL,
-    background_started: { id: SHELL_1, kind: "shell" },
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
-  h.hook("SubagentStop", {
-    agent_id: AGENT_L,
-    background_counts: { tasks: 1, shells: 1 },
-    background_members: [{ id: AGENT_L, kind: "task" }, { id: SHELL_1, kind: "shell" }],
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 }, "parking keeps A counted");
-
-  // The shell settles on its own record, A wakes and resumes, and its final clean
-  // boundary lands: one conjunct of an end, still not an end.
-  await h.append(queueOperationRow("enqueue", {
-    content: taskNotificationEnvelope(SHELL_1, "completed", CHILD_TOOL),
-  }));
-  await waitFor(() => countsOf(h.latest()).shells === 0, "the shell settles on its own record");
-  h.hook("SubagentStart", { agent_id: AGENT_L });
-  h.hook("SubagentStop", {
-    agent_id: AGENT_L,
-    background_counts: { tasks: 0, shells: 0 },
-    background_members: [{ id: AGENT_L, kind: "task" }],
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 }, "a clean boundary alone never ends A");
-
-  // A's OWN fresh completion lands in that same execution window: that is its
-  // actual end, and the census goes empty.
-  await h.append(queueOperationRow("enqueue", {
-    content: taskNotificationEnvelope(AGENT_L, "completed", "tool-final"),
-  }));
-  await waitFor(() => countsOf(h.latest()).tasks === 0, "A's own completion closes A");
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
-
-  // A resumes once more and its clean boundary lands again: one live task.
-  h.hook("SubagentStart", { agent_id: AGENT_L });
-  h.hook("SubagentStop", {
-    agent_id: AGENT_L,
-    background_counts: { tasks: 0, shells: 0 },
-    background_members: [{ id: AGENT_L, kind: "task" }],
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 }, "a clean boundary alone never ends A");
-
-  // The provider now delivers A's OLD completion into the root conversation, in
-  // this new window. It restates an end this ledger already applied: it is never
-  // handed to the live-agent lifetime, so A stays live and the count is never a
-  // fabricated zero.
-  const mark = h.snapshots.length;
-  await h.append(queuedCommandDeliveryRow(taskNotificationEnvelope(AGENT_L, "completed", "tool-final")));
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 }, "a delivery is never an agent's fresh completion");
-  assert.deepEqual(h.snapshots.slice(mark), [], "the restated end publishes nothing at all");
-  assert.equal(h.latest().activeShells, 0);
-
-  // The same restated end with OPAQUE markup around its canonical machine tags is
-  // equally inert: body shape never becomes lifetime authority either.
-  await h.append(queuedCommandDeliveryRow(
-    `<task-notification><task-id>${AGENT_L}</task-id><status>completed</status>`
-      + "<summary><code>x</code> and <b>y</summary></task-notification>",
-  ));
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 }, "opaque body markup never ends a live agent either");
-
-  // Once a complete census positively REACTIVATES that identity, the ledger can no
-  // longer claim it is already settled. The same delivery then keeps the existing
-  // unattributable hole for both categories — and still ends nothing.
-  h.hook("Stop", {
-    prompt_id: "prompt-1",
-    background_counts: { tasks: 1, shells: 0 },
-    background_members: [{ id: AGENT_L, kind: "task" }],
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
-  await h.append(queuedCommandDeliveryRow(taskNotificationEnvelope(AGENT_L, "completed", "tool-final")));
-  await waitFor(() => h.latest().activeTasks === null, "a reactivated member's delivery still withdraws");
-  assert.equal(h.latest().activeShells, null, "and it withdraws both, as an unattributed hole always did");
-  h.hook("Stop", {
-    prompt_id: "prompt-1",
-    background_counts: { tasks: 1, shells: 0 },
-    background_members: [{ id: AGENT_L, kind: "task" }],
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 }, "the delivery ended nothing: A is still live");
-  h.controller.dispose();
-});
-
 test("a peer delivery and a queue removal claim nothing, however their payload looks", async () => {
   const h = await createHarness();
   h.controller.observeOwnedStartup();
@@ -4868,47 +4537,12 @@ test("a later hook that first notices the created file still reads its completio
   h.controller.dispose();
 });
 
-test("#720 an ambiguous Monitor event costs only task certainty until authoritative evidence", async (t) => {
-  for (const delivery of [false, true]) await t.test(delivery ? "delivery" : "enqueue", async () => {
-    const watches: NativeClaudeWatchHandlers[] = [];
-    const h = await launchedTaskAndShell(watches);
-    try {
-      const content = `<task-notification><task-id>${TASK_1}</task-id><summary>progress</summary>`
-        + "<event>[Monitor expired after 12s] <status>completed</status></event></task-notification>";
-      await h.append(delivery ? queuedCommandDeliveryRow(content) : queueOperationRow("enqueue", { content }));
-      readNow(watches);
-      await waitFor(() => h.latest().activeTasks === null, "an expiry notice nothing confirms");
-      assert.equal(h.latest().activeShells, 1);
-      await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(SHELL_1, "completed", "tool-c") }));
-      readNow(watches);
-      await waitFor(() => h.latest().activeShells === 0, "the other axis keeps tracking");
-      assert.equal(h.latest().activeTasks, null);
-      if (delivery) {
-        h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 0 },
-          background_members: [{ id: TASK_1, kind: "task" }] });
-        assert.equal(h.latest().activeTasks, 1);
-      } else {
-        await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(TASK_1, "completed", "tool-a") }));
-        readNow(watches);
-        await waitFor(() => h.latest().activeTasks === 0, "a keyed end resolves the outstanding event");
-      }
-    } finally { h.controller.dispose(); }
-  });
-});
-
-/** A Monitor launch result and its status-less reports, in the shapes Claude Code 2.1.354 writes. */
-const MONITOR_START = Date.parse("2026-01-01T00:00:00.000Z");
-const at = (seconds: number): string => new Date(MONITOR_START + seconds * 1000).toISOString();
-function monitorResultRow(id: string, timeoutMs: number, persistent = false): string {
-  return jsonRow({ type: "user", sessionId: SESSION, isSidechain: false, timestamp: at(0),
-    message: { role: "user", content: [{ type: "tool_result", tool_use_id: `launch-${id}`, content: "started" }] },
-    toolUseResult: { taskId: id, timeoutMs, persistent } });
-}
+/** The status-less Monitor reports Claude Code 2.1.354 writes. */
 function monitorEvent(id: string, body: string): string {
   return `<task-notification>\n<task-id>${id}</task-id>\n<summary>Monitor event: "watch"</summary>\n<event>${body}</event>\n</task-notification>`;
 }
-const monitorRow = (id: string, body: string, seconds: number): string =>
-  queueOperationRow("enqueue", { timestamp: at(seconds), content: monitorEvent(id, body) });
+const monitorRow = (id: string, body: string): string =>
+  queueOperationRow("enqueue", { content: monitorEvent(id, body) });
 const STOPPED = "[Monitor stopped — too much output (2 events suppressed over 30s). Restart with a more selective source.]";
 const EXPIRED = "[Monitor expired after 60s with 1 event delivered. Re-arm it if you still need the watch.]";
 
@@ -4924,16 +4558,15 @@ test("#1252 counts stay known through a question, its follow-up, watchdog output
   const question = (event: "PreToolUse" | "PostToolUse", id: string) =>
     h.hook(event, { tool_name: "AskUserQuestion", tool_use_id: id, prompt_id: "prompt-1" });
   try {
-    await read(monitorResultRow(TASK_1, 600_000));
     question("PreToolUse", "question-1");
-    await read(monitorRow(TASK_1, "tick 1", 9));
+    await read(monitorRow(TASK_1, "tick 1"));
     assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 }, "output is not an end");
     assert.equal(h.latest().pendingInput, true);
     await read(queueOperationRow("enqueue", { content: taskNotificationEnvelope(SHELL_1, "completed", "tool-c") }));
     assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 }, "a completion lands while the question is open");
     question("PostToolUse", "question-1");
     question("PreToolUse", "question-2");
-    await read(queuedCommandDeliveryRow(monitorEvent(TASK_1, "tick 1")) + monitorRow(TASK_1, "tick 2", 18));
+    await read(queuedCommandDeliveryRow(monitorEvent(TASK_1, "tick 1")) + monitorRow(TASK_1, "tick 2"));
     assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 }, "and through the follow-up");
     question("PostToolUse", "question-2");
     h.hook("PostToolUse", { tool_name: "TaskStop", tool_use_id: "stop", prompt_id: "prompt-1", background_stopped: TASK_1 });
@@ -4948,42 +4581,54 @@ test("#1252 counts stay known through a question, its follow-up, watchdog output
   }
 });
 
-test("#1252 a Monitor's own expiry ends it only at the time its launch set", async (t) => {
-  const cases: readonly { name: string; launch: string; body: string; seconds: number; tasks: number | null }[] = [
-    { name: "notice on time", launch: monitorResultRow(TASK_1, 60_000), body: EXPIRED, seconds: 59.9, tasks: 0 },
-    { name: "notice after the last output", launch: monitorResultRow(TASK_1, 60_000), body: `last\n${EXPIRED}`, seconds: 60.1, tasks: 0 },
-    { name: "notice recorded late", launch: monitorResultRow(TASK_1, 60_000), body: EXPIRED, seconds: 90, tasks: 0 },
-    { name: "older notice wording", launch: monitorResultRow(TASK_1, 60_000), body: "[Monitor timed out. Re-arm if needed.]", seconds: 60.1, tasks: 0 },
-    { name: "command prints the notice early", launch: monitorResultRow(TASK_1, 60_000), body: EXPIRED, seconds: 9, tasks: null },
-    { name: "command prints the notice, persistent", launch: monitorResultRow(TASK_1, 60_000, true), body: EXPIRED, seconds: 90, tasks: null },
-    { name: "notice without a launch result", launch: "", body: EXPIRED, seconds: 60, tasks: null },
-    { name: "unrecognized report well past expiry", launch: monitorResultRow(TASK_1, 60_000), body: "something else", seconds: 90, tasks: null },
-    { name: "stopped early for too much output", launch: monitorResultRow(TASK_1, 240_000), body: STOPPED, seconds: 31, tasks: null },
-    { name: "stopped for too much output, persistent", launch: monitorResultRow(TASK_1, 60_000, true), body: STOPPED, seconds: 31, tasks: null },
-    { name: "watched socket closed early", launch: monitorResultRow(TASK_1, 240_000), body: "[WebSocket closed: 1000]", seconds: 2, tasks: null },
-    { name: "watched socket failed, after a frame", launch: monitorResultRow(TASK_1, 60_000, true), body: "hello\n[WebSocket error: reset]", seconds: 2, tasks: null },
-    { name: "a notice in unknown words", launch: monitorResultRow(TASK_1, 240_000), body: "[Watch ended: source gone]", seconds: 2, tasks: null },
-    { name: "a bracketed prefix", launch: monitorResultRow(TASK_1, 240_000), body: "[Watchdog] all ok", seconds: 2, tasks: 1 },
-    { name: "a bracketed prefix and suffix", launch: monitorResultRow(TASK_1, 240_000), body: "[Watchdog] queue [3/5]", seconds: 2, tasks: 1 },
-    { name: "a list", launch: monitorResultRow(TASK_1, 240_000), body: "[\"Tick\", 2]", seconds: 2, tasks: 1 },
-    { name: "output that only looks like a notice", launch: monitorResultRow(TASK_1, 60_000), body: "[Monitor 2] heartbeat ok", seconds: 9, tasks: 1 },
-    { name: "unfamiliar notice when due", launch: monitorResultRow(TASK_1, 60_000), body: "[Monitor ended]", seconds: 60, tasks: null },
-    { name: "persistent output at any time", launch: monitorResultRow(TASK_1, 60_000, true), body: "tick", seconds: 9000, tasks: 1 },
-    { name: "output without a launch result", launch: "", body: "tick", seconds: 60, tasks: 1 },
-    { name: "skipped output", launch: monitorResultRow(TASK_1, 60_000), body: "[9 events suppressed — see the output file]", seconds: 9, tasks: 1 },
-    { name: "watched socket closed over a frame too large", launch: monitorResultRow(TASK_1, 240_000), body: "[Dropped 20971520-byte frame (exceeds 1048576); closing]", seconds: 5, tasks: null },
+test("#1252 a Monitor ends on Claude's own last-line notice, and anything else is output", async (t) => {
+  const cases: readonly (readonly [string, string, number])[] = [
+    ["expired", EXPIRED, 0],
+    ["expired after the last output", `last\n${EXPIRED}`, 0],
+    ["timed out", "[Monitor timed out. Re-arm if needed.]", 0],
+    ["too much output", STOPPED, 0],
+    ["stopped", "[Monitor stopped]", 0],
+    ["socket closed", "[WebSocket closed: 1000]", 0],
+    ["socket failed, after a frame", "hello\n[WebSocket error: reset]", 0],
+    ["socket refused", "[WebSocket upgrade rejected: HTTP 403]", 0],
+    ["frame too large", "[Dropped 20971520-byte frame (exceeds 1048576); closing]", 0],
+    ["subscription ended", "[Subscription ended: source gone]", 0],
+    ["plain output", "tick", 1],
+    ["a notice that is not the last line", `${EXPIRED}\nstill here`, 1],
+    ["a notice inside a line", `log: ${EXPIRED}`, 1],
+    ["a status in the output", "tick <status>completed</status>", 1],
+    ["a bracketed prefix", "[Watchdog] all ok", 1],
+    ["a bracketed sentence", "[Watch ended: source gone]", 1],
+    ["a similar prefix", "[Monitor 2] heartbeat ok", 1],
+    ["skipped output", "[9 events suppressed — see the output file]", 1],
+    ["a large batch", "x".repeat(20_000), 1],
+    ["a large batch before the notice", `${"x".repeat(20_000)}\n${EXPIRED}`, 0],
   ];
-  for (const entry of cases) await t.test(entry.name, async () => {
+  for (const [name, body, tasks] of cases) await t.test(name, async () => {
     const watches: NativeClaudeWatchHandlers[] = [];
     const opens = observeOpens();
     const h = await launchedTaskAndShell(watches);
-    try {
-      await h.append(entry.launch + monitorRow(TASK_1, entry.body, entry.seconds));
+    const read = async (rows: string) => {
+      await h.append(rows);
       readNow(watches);
       await drainObservedReads(() => opens.of(h.transcript));
-      assert.deepEqual(countsOf(h.latest()), { tasks: entry.tasks, shells: 1 });
-      assert.deepEqual(h.withdrawals, entry.tasks === null
-        ? [{ tasks: true, shells: false, reason: "monitor-expiry-unconfirmed" }] : []);
+    };
+    try {
+      // The same for a Monitor whose launch this run has not seen yet.
+      await read(monitorRow(TASK_1, body) + monitorRow(TASK_2, body));
+      assert.deepEqual(countsOf(h.latest()), { tasks: tasks * 2, shells: 1 });
+      h.hook("PostToolUse", { tool_name: "Monitor", tool_use_id: "late", prompt_id: "prompt-1",
+        background_started: { id: TASK_2, kind: "task" } });
+      assert.deepEqual(countsOf(h.latest()), { tasks: tasks * 2, shells: 1 }, "its late hook adds nothing");
+      // Output can be recorded after the end.
+      await read(monitorRow(TASK_1, "left over"));
+      assert.deepEqual(countsOf(h.latest()), { tasks: tasks * 2, shells: 1 });
+      // A command can print a notice itself. The next list names the Monitor again.
+      h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
+      h.hook("Stop", { prompt_id: "prompt-2", background_counts: { tasks: 1, shells: 1 },
+        background_members: [{ id: TASK_1, kind: "task" }, { id: SHELL_1, kind: "shell" }] });
+      assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
+      assert.deepEqual(h.withdrawals, []);
     } finally {
       h.controller.dispose();
       opens.restore();
@@ -4991,18 +4636,114 @@ test("#1252 a Monitor's own expiry ends it only at the time its launch set", asy
   });
 });
 
-test("#1252 Monitor output that outruns its launch hook is reconciled by that hook", async () => {
-  const watches: NativeClaudeWatchHandlers[] = [];
-  const h = await launchedTaskAndShell(watches);
+test("#1252 a subagent's Monitor stays counted by its output and leaves on any of its ends", async (t) => {
+  const ends: readonly [string, (h: Harness) => Promise<void> | void][] = [
+    ["its notice", (h) => h.append(monitorRow(TASK_2, EXPIRED))],
+    ["its exit", (h) => h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(TASK_2, "completed", "x") }))],
+    ["its agent's TaskStop", (h) => childHook(h, "PostToolUse", AGENT_A, {
+      tool_name: "TaskStop", tool_use_id: "child-stop", background_stopped: TASK_2 })],
+    ["the root's TaskStop", (h) => h.hook("PostToolUse", {
+      tool_name: "TaskStop", tool_use_id: "root-stop", prompt_id: "prompt-1", background_stopped: TASK_2 })],
+    ["its agent's next list", (h) => childHook(h, "SubagentStop", AGENT_A, { background_members: [{ id: AGENT_A, kind: "task" }] })],
+  ];
+  for (const [name, end] of ends) for (const outputFirst of [false, true]) {
+    await t.test(`${name}, ${outputFirst ? "output" : "hook"} first`, async () => {
+      const watches: NativeClaudeWatchHandlers[] = [];
+      const opens = observeOpens();
+      const h = await createHarness({ watchFile: manualWatch(watches) });
+      const read = async () => { readNow(watches); await drainObservedReads(() => opens.of(h.transcript)); };
+      const launched = () => childHook(h, "PostToolUse", AGENT_A, {
+        tool_name: "Monitor", tool_use_id: CHILD_TOOL_USE, background_started: { id: TASK_2, kind: "task" } });
+      try {
+        h.controller.observeOwnedStartup();
+        await beginTurn(h, "prompt-1");
+        childHook(h, "SubagentStart", AGENT_A);
+        if (!outputFirst) launched();
+        await h.append(monitorRow(TASK_2, "first line"));
+        await read();
+        if (outputFirst) launched();
+        assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 0 });
+        await end(h);
+        await read();
+        assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
+        assert.deepEqual(h.withdrawals, []);
+      } finally {
+        h.controller.dispose();
+        opens.restore();
+      }
+    });
+  }
+});
+
+test("#1252 a complete list from any lane corrects what was known before it, and nothing newer", async () => {
+  const h = await launchedTaskAndShell([]);
+  const list = (agent: string | null, ...ids: string[]) => h.hook(agent === null ? "Stop" : "SubagentStop", {
+    ...(agent === null ? { prompt_id: "prompt-1" } : { agent_id: agent }),
+    background_counts: { tasks: 0, shells: 0 },
+    background_members: ids.map((id) => ({ id, kind: id.startsWith("b") ? "shell" as const : "task" as const })),
+  });
   try {
-    await h.append(monitorRow(TASK_2, "first line", 1));
-    readNow(watches);
-    await waitFor(() => h.latest().activeTasks === null, "a Monitor this run has not seen launched");
-    assert.equal(h.latest().activeShells, 1, "a Monitor is never a shell");
-    assert.deepEqual(h.withdrawals, [{ tasks: true, shells: false, reason: "launch-unconfirmed" }]);
-    h.hook("PostToolUse", { tool_name: "Monitor", tool_use_id: "late", prompt_id: "prompt-1",
-      background_started: { id: TASK_2, kind: "task" } });
-    assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 1 });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
+    childHook(h, "SubagentStart", AGENT_A);
+    // The root's launches came before A's own last hook, so A's list knows about them.
+    list(AGENT_A, AGENT_A, TASK_2, SHELL_1);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 1 }, "TASK_1 ended, TASK_2 was missed");
+
+    // D launches a shell. A list from A or the root may have been built before that.
+    childHook(h, "SubagentStart", AGENT_D);
+    childHook(h, "PostToolUse", AGENT_D, { tool_name: "Bash", tool_use_id: "d-1", background_started: { id: SHELL_2, kind: "shell" } });
+    list(null, AGENT_D, TASK_2, SHELL_1);
+    assert.equal(h.latest().activeShells, 2, "a list that may be older cannot end newer work");
+    // Claude's own side agents have no earlier hook, so theirs can only add.
+    list("agent-side", "bfoundlate");
+    assert.equal(h.latest().activeShells, 3);
+    // By the root's next list all of it is old news.
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+    list(null, AGENT_D);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
+    assert.deepEqual(h.withdrawals, []);
+  } finally { h.controller.dispose(); }
+});
+
+test("#1252 after a lost hook the next complete list makes both counts exact again", async (t) => {
+  const members = [{ id: AGENT_A, kind: "task" as const }, { id: SHELL_1, kind: "shell" as const }];
+  const lists: readonly [string, (h: Harness) => void][] = [
+    ["root", (h) => h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 1 }, background_members: members })],
+    ["subagent", (h) => childHook(h, "SubagentStop", AGENT_A, { background_members: members })],
+  ];
+  for (const [name, list] of lists) await t.test(name, async () => {
+    const h = await launchedTaskAndShell([]);
+    try {
+      childHook(h, "SubagentStart", AGENT_A);
+      childHook(h, "SubagentStart", AGENT_D);
+      h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+      childHook(h, "PreToolUse", AGENT_A, { tool_name: "Read", tool_use_id: "read" });
+      h.controller.acceptFailure({ backend: "claude", reason: "input-malformed" });
+      assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null });
+      list(h);
+      // TASK_1 and D ended somewhere in the hole: neither is listed, and D owns nothing that is.
+      assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
+      // Losing sight of an agent is not its death. Its next hook counts it again.
+      childHook(h, "SubagentStart", AGENT_D);
+      assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 1 });
+    } finally { h.controller.dispose(); }
+  });
+});
+
+test("#1252 an agent whose last hook never arrived leaves at the root's next list", async () => {
+  const h = await launchedTaskAndShell([]);
+  const list = (...ids: string[]) => {
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+    h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: ids.length, shells: 0 },
+      background_members: ids.map((id) => ({ id, kind: "task" as const })) });
+  };
+  try {
+    childHook(h, "SubagentStart", AGENT_A);
+    childHook(h, "SubagentStart", AGENT_D);
+    list(AGENT_A);
+    assert.equal(h.latest().activeTasks, 2, "D may be running in A's foreground, which is never listed");
+    list();
+    assert.equal(h.latest().activeTasks, 0, "nothing is left that could be waiting for it");
   } finally { h.controller.dispose(); }
 });
 
@@ -5042,125 +4783,23 @@ test("#1252 a transcript loss with nothing running keeps exact zeros through a f
   }
 });
 
-test("#1252 a launch whose end may be in the lost part is unknown, never a stale one", async () => {
+test("#1252 a launch whose end was in the lost part counts only until the next list", async () => {
   const watches: NativeClaudeWatchHandlers[] = [];
   const opens = observeOpens();
   const h = await createHarness({ watchFile: manualWatch(watches) });
   try {
     h.controller.observeOwnedStartup();
     await beginTurn(h);
-    h.hook("PreToolUse", { tool_name: "Bash", tool_use_id: "short", prompt_id: "prompt-1" });
     await h.append("{unreadable\n" + taskStatusRow(SHELL_1, "completed"));
     readNow(watches);
     await drainObservedReads(() => opens.of(h.transcript));
     assert.deepEqual(h.gaps, ["malformed"]);
-    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
     h.hook("PostToolUse", { tool_name: "Bash", tool_use_id: "short", prompt_id: "prompt-1",
       background_started: { id: SHELL_1, kind: "shell" } });
-    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: null }, "the late hook cannot revive finished work");
-    assert.deepEqual(h.withdrawals, [{ tasks: false, shells: true, reason: "launch-untracked" }]);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
     h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
     assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
-  } finally {
-    h.controller.dispose();
-    opens.restore();
-  }
-});
-
-test("#1252 after a loss, only requests made once reading resumed are trusted", async () => {
-  const watches: NativeClaudeWatchHandlers[] = [];
-  const opens = observeOpens();
-  const h = await createHarness({ watchFile: manualWatch(watches) });
-  const lose = async () => {
-    await h.append("{unreadable\n");
-    readNow(watches);
-    await drainObservedReads(() => opens.of(h.transcript));
-  };
-  try {
-    h.controller.observeOwnedStartup();
-    await beginTurn(h, "prompt-1");
-    childHook(h, "SubagentStart", AGENT_A);
-    childHook(h, "PreToolUse", AGENT_A, { tool_name: "Bash", tool_use_id: CHILD_TOOL_USE });
-    await lose();
-    childHook(h, "PostToolUse", AGENT_A, { tool_name: "Bash", tool_use_id: CHILD_TOOL_USE,
-      background_started: { id: SHELL_1, kind: "shell" } });
-    assert.equal(h.latest().activeShells, null, "a subagent's launch from before the loss");
-
-    h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
-    h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
-    await lose();
-    h.hook("PreToolUse", { tool_name: "Bash", tool_use_id: "between", prompt_id: "prompt-2" });
-    await lose();
-    h.hook("PostToolUse", { tool_name: "Bash", tool_use_id: "between", prompt_id: "prompt-2",
-      background_started: { id: SHELL_2, kind: "shell" } });
-    assert.equal(h.latest().activeShells, null, "a second loss makes an open request uncertain again");
-  } finally {
-    h.controller.dispose();
-    opens.restore();
-  }
-});
-
-test("#1252 a subagent's Monitor output that outruns its hook is reconciled by that hook", async () => {
-  const watches: NativeClaudeWatchHandlers[] = [];
-  const h = await createHarness({ watchFile: manualWatch(watches) });
-  try {
-    h.controller.observeOwnedStartup();
-    await beginTurn(h, "prompt-1");
-    childHook(h, "SubagentStart", AGENT_A);
-    await h.append(monitorRow(TASK_2, "first line", 1));
-    readNow(watches);
-    await waitFor(() => h.latest().activeTasks === null, "a Monitor this run has not seen launched");
-    childHook(h, "PostToolUse", AGENT_A, { tool_name: "Monitor", tool_use_id: CHILD_TOOL_USE,
-      background_started: { id: TASK_2, kind: "task" } });
-    assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 0 });
-    // Its agent can stop it, or end and take it along, and no record says so.
-    await h.append(monitorRow(TASK_2, "second line", 2));
-    readNow(watches);
-    await waitFor(() => h.latest().activeTasks === null, "output is no proof that it is still running");
-    assert.deepEqual(h.withdrawals.at(-1), { tasks: true, shells: false, reason: "monitor-expiry-unconfirmed" });
-    h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 0 },
-      background_members: [{ id: AGENT_A, kind: "task" }] });
-    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
-  } finally { h.controller.dispose(); }
-});
-
-test("#1252 after a manual compaction only a Monitor the root launched is still known by its output", async () => {
-  const watches: NativeClaudeWatchHandlers[] = [];
-  const opens = observeOpens();
-  const h = await createHarness({ watchFile: manualWatch(watches) });
-  const read = async (rows: string) => {
-    await h.append(rows);
-    readNow(watches);
-    await drainObservedReads(() => opens.of(h.transcript));
-  };
-  const list = (...ids: string[]) => h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: ids.length, shells: 0 },
-    background_members: ids.map((id) => ({ id, kind: "task" as const })) });
-  try {
-    h.controller.observeOwnedStartup();
-    await beginTurn(h);
-    h.hook("PostToolUse", { tool_name: "Monitor", tool_use_id: "watch", prompt_id: "prompt-1",
-      background_started: { id: TASK_1, kind: "task" } });
-    // Printed before the launch's own row, and long before its time.
-    await read(monitorRow(TASK_1, "tick 1", 1) + monitorResultRow(TASK_1, 600_000));
-    assert.equal(h.latest().activeTasks, 1);
-    // An unlisted agent's launch is refused, so only the census names its Monitor.
-    childHook(h, "PostToolUse", "agent-unknown", { tool_name: "Monitor", tool_use_id: CHILD_TOOL_USE,
-      background_started: { id: TASK_2, kind: "task" } });
-    h.hook("SessionStart", { source: "compact" });
-    list(TASK_1);
-    await read("");
-    // More launches than are remembered: ended ones are forgotten first.
-    for (let index = 0; index < 100; index += 1) {
-      h.hook("PostToolUse", { tool_name: "Monitor", tool_use_id: `more-${index}`, prompt_id: "prompt-1",
-        background_started: { id: `m${index}`, kind: "task" } });
-      h.hook("PostToolUse", { tool_name: "TaskStop", tool_use_id: `stop-${index}`, prompt_id: "prompt-1", background_stopped: `m${index}` });
-    }
-    await read(monitorRow(TASK_1, "tick 2", 9));
-    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 }, "the root's Monitor is still running");
-    list(TASK_1, TASK_2);
-    assert.equal(h.latest().activeTasks, 2);
-    await read(monitorRow(TASK_2, "tick", 10));
-    assert.equal(h.latest().activeTasks, null, "nothing would record the end of a subagent's");
+    assert.deepEqual(h.withdrawals, []);
   } finally {
     h.controller.dispose();
     opens.restore();
@@ -5175,17 +4814,12 @@ test("#1252 each withdrawal states one closed reason and the counts it reached",
       { tasks: true, shells: true, reason: "hook-delivery-refused" }],
     ["unreadable record", async (h, watches) => { await h.append("{unreadable\n"); readNow(watches); },
       { tasks: true, shells: true, reason: "transcript-malformed" }],
-    ["end of unknown work", async (h, watches) => { await h.append(taskStatusRow("never-seen", "completed")); readNow(watches); },
-      { tasks: true, shells: true, reason: "unobserved-member" }],
     ["Stop without a census", (h) => h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 0 },
       background_unidentified_kinds: ["shell"] }), { tasks: false, shells: true, reason: "snapshot-incomplete" }],
     ["rejected snapshot", (h) => h.controller.acceptFailure({ backend: "claude", reason: "background-snapshot-rejected",
       rejectedSnapshotBoundary: { hook_event_name: "Stop", session_id: SESSION, prompt_id: "prompt-1", transcript_path: h.transcript } }),
       { tasks: true, shells: true, reason: "snapshot-rejected" }],
-    ["new conversation on a tool result", (h) => h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "read",
-      prompt_id: "prompt-1", transcript_path: `${h.transcript}.next` }),
-      { tasks: true, shells: true, reason: "conversation-changed" }],
-    ["new conversation on a Stop", (h) => h.hook("Stop", { prompt_id: "prompt-1", transcript_path: `${h.transcript}.next` }),
+    ["exit", (h) => h.hook("SessionEnd", { reason: "prompt_input_exit" }),
       { tasks: true, shells: true, reason: "conversation-changed" }],
     ["owner withdrawal", (h) => h.controller.invalidate(), { tasks: true, shells: true, reason: "invalidated" }],
   ];
@@ -5233,53 +4867,6 @@ test("#1252 a withdrawal from exact zeros names what removed the count", async (
   });
 });
 
-test("#1252 a repeated agent completion this run cannot place says so, unless a closer cause does", async () => {
-  for (const [other, reason] of [["", "unidentified-change"],
-    [taskStatusRow("never-seen", "completed"), "unobserved-member"]] as const) {
-    const watches: NativeClaudeWatchHandlers[] = [];
-    const h = await createHarness({ watchFile: manualWatch(watches) });
-    try {
-      h.controller.observeOwnedStartup();
-      await beginTurn(h);
-      childHook(h, "SubagentStart", AGENT_A);
-      assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
-      await h.append(other + taskStatusRow(AGENT_A, "completed")
-        + queuedCommandDeliveryRow(taskNotificationEnvelope(AGENT_A, "completed", "agent-call")));
-      readNow(watches);
-      await waitFor(() => h.withdrawals.length > 0, "the withdrawal is explained");
-      assert.deepEqual(h.withdrawals, [{ tasks: true, shells: true, reason }]);
-    } finally { h.controller.dispose(); }
-  }
-});
-
-test("#1252 a stopped Monitor whose launch was confirmed late is not still running for review", async () => {
-  const watches: NativeClaudeWatchHandlers[] = [];
-  const opens = observeOpens();
-  const h = await createHarness({ watchFile: manualWatch(watches) });
-  const read = async () => { readNow(watches); await drainObservedReads(() => opens.of(h.transcript)); };
-  try {
-    h.controller.observeOwnedStartup();
-    await beginTurn(h);
-    h.hook("PreToolUse", { tool_name: "Monitor", tool_use_id: "watch", prompt_id: "prompt-1" });
-    await h.append("{unreadable\n");
-    await read();
-    await h.append(monitorRow(TASK_1, "first line", 1));
-    await read();
-    assert.equal(h.latest().activeTasks, null);
-    h.hook("PostToolUse", { tool_name: "Monitor", tool_use_id: "watch", prompt_id: "prompt-1",
-      background_started: { id: TASK_1, kind: "task" } });
-    assert.equal((await reviewRead(h, []))?.tasks, 1, "still running");
-    h.hook("PostToolUse", { tool_name: "TaskStop", tool_use_id: "stop", prompt_id: "prompt-1", background_stopped: TASK_1 });
-    assert.equal((await reviewRead(h, []))?.tasks, null, "it ended, but the loss leaves the rest unconfirmed");
-    assert.equal(h.latest().activeTasks, null, "no zero is invented");
-    h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
-    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
-  } finally {
-    h.controller.dispose();
-    opens.restore();
-  }
-});
-
 test("#1252 a watcher failure partway through a local command keeps idle and counts", async () => {
   const watches: NativeClaudeWatchHandlers[] = [];
   const h = await idleAfterTurn(watches);
@@ -5304,9 +4891,8 @@ test("#1252 a watcher failure partway through a local command keeps idle and cou
   }
 });
 
-test("#720 an exact TaskStop settles only its own tracked local member before any census", async () => {
-  const watches: NativeClaudeWatchHandlers[] = [];
-  const h = await launchedTaskAndShell(watches);
+test("#720 an exact TaskStop ends only the local member it names, whoever ran it", async () => {
+  const h = await launchedTaskAndShell([]);
   const launch = (tool_name: string, id: string, kind: "task" | "shell") => h.hook("PostToolUse", {
     tool_name, tool_use_id: `launch-${id}`, prompt_id: "prompt-1", background_started: { id, kind },
   });
@@ -5322,7 +4908,6 @@ test("#720 an exact TaskStop settles only its own tracked local member before an
 
     stop("untracked");
     stop("agent-three");
-    stop(SHELL_1, { agent_id: "agent-three" });
     stop(SHELL_1, { session_id: OTHER_SESSION });
     stop(SHELL_1, { session_id: undefined });
     h.hook("PostToolUse", { tool_name: "TaskStop", tool_use_id: "unconfirmed", prompt_id: "prompt-1" });
@@ -5330,24 +4915,16 @@ test("#720 an exact TaskStop settles only its own tracked local member before an
 
     // The stored kind decides the category: a Monitor is a task.
     stop(SHELL_1);
-    assert.deepEqual(countsOf(h.latest()), { tasks: 3, shells: 1 });
-    const progress = (id: string) => queueOperationRow("enqueue", {
-      content: `<task-notification><task-id>${id}</task-id><event>[Monitor timed out.]</event></task-notification>`,
-    });
-    await h.append(progress(TASK_1) + progress(TASK_2));
-    readNow(watches);
-    await waitFor(() => h.latest().activeTasks === null, "two ambiguous Monitor events");
-    stop(TASK_2);
-    assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 1 }, "the other member's ambiguity stands");
-    stop(TASK_1);
-    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
+    stop(TASK_2, { agent_id: "agent-three" });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 1 });
 
     // Neither a repeated stop nor a replayed launch moves a settled member.
     stop(SHELL_1);
     launch("Bash", SHELL_1, "shell");
     launch("Monitor", TASK_2, "task");
+    launch("Monitor", "untracked", "task");
     stop(SHELL_2);
-    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 0 });
     assert.deepEqual(h.gaps, []);
   } finally { h.controller.dispose(); }
 });
@@ -5371,9 +4948,9 @@ test("#720 a committed Agent launch row reconciles by identity, not by unrelated
     const post = (id: string) => h.hook("PostToolUse", { tool_name: "Agent", prompt_id: "prompt-1", tool_use_id: id,
       background_started: { id, kind: "task" } });
     await h.append(asyncLaunchRow(TASK_1));
-    await waitFor(() => h.latest().activeTasks === null, "unconfirmed launch");
+    await waitFor(() => h.latest().activeTasks === 1, "the persisted launch counts");
     post(TASK_2);
-    assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 0 });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 0 });
     post(TASK_1);
     assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 0 });
     h.hook("SubagentStart", { agent_id: "agent-three" });
@@ -5397,10 +4974,11 @@ test("#720 a late Agent Post cannot resurrect a completed agent with a persisted
       await h.append(asyncLaunchRow(TASK_2));
       readNow(watches);
       await drain();
-      assert.equal(h.latest().activeTasks, startFirst ? 2 : null);
+      assert.equal(h.latest().activeTasks, 2);
       if (!startFirst) start();
       assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 1 });
-      h.hook("SubagentStop", { agent_id: TASK_2, background_members: [] });
+      h.hook("SubagentStop", { agent_id: TASK_2, background_members: [
+        { id: TASK_2, kind: "task" }, { id: TASK_1, kind: "task" }, { id: SHELL_1, kind: "shell" }] });
       await h.append(taskStatusRow(TASK_2, "completed"));
       readNow(watches);
       await drain();
@@ -5432,11 +5010,12 @@ test("#720 an event cannot supply its own end and a late delivery cannot undo a 
   const watches: NativeClaudeWatchHandlers[] = [];
   const h = await launchedTaskAndShell(watches);
   try {
-    const event = `<task-notification><task-id>${TASK_1}</task-id><summary>note</summary><event>[Monitor timed out.]`
+    const event = `<task-notification><task-id>${TASK_1}</task-id><summary>note</summary><event>tick`
       + "<status>completed</status></event></task-notification>";
     await h.append(queueOperationRow("enqueue", { content: event }));
     readNow(watches);
-    await waitFor(() => h.latest().activeTasks === null, "not evidence of exit");
+    await settle();
+    assert.equal(h.latest().activeTasks, 1, "not evidence of exit");
     await h.append(taskStatusRow(TASK_1, "completed"));
     readNow(watches);
     await waitFor(() => h.latest().activeTasks === 0, "actual terminal status");
@@ -5643,15 +5222,9 @@ test("a typed root foreground invalidation taints only its genuinely proven axes
   });
   assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
 
-  // Foreign and child edges still cannot touch this run.
+  // Foreign edges still cannot touch this run.
   const snapshotsBefore = h.snapshots.length;
   h.hook("UserPromptSubmit", { session_id: OTHER_SESSION, prompt_id: "foreign-prompt" });
-  h.hook("PostToolUse", {
-    agent_id: "agent-9",
-    tool_name: "Bash",
-    tool_use_id: "tool-child",
-    background_started: { id: "bneverlaun", kind: "shell" },
-  });
   assert.equal(h.snapshots.length, snapshotsBefore);
   assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
 
@@ -5662,50 +5235,6 @@ test("a typed root foreground invalidation taints only its genuinely proven axes
     background_members: [],
   });
   assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
-  h.controller.dispose();
-});
-
-test("an unresolvable task-side transition leaves an independently known shell census", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  for (const [toolUseId, id] of [["tool-a", SHELL_1], ["tool-b", "b0zzzzzzzz"]] as const) {
-    h.hook("PostToolUse", {
-      tool_name: "Bash",
-      tool_use_id: toolUseId,
-      prompt_id: "prompt-1",
-      background_started: { id, kind: "shell" },
-    });
-  }
-  h.hook("PostToolUse", {
-    tool_name: "Task",
-    tool_use_id: "tool-c",
-    prompt_id: "prompt-1",
-    background_started: { id: TASK_1, kind: "task" },
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 2 });
-
-  // The provider persisted an async agent launch this run's hook lane never
-  // reported. That positively names a TASK-side hole: the shells it says nothing
-  // about keep their exact number.
-  await h.append(asyncLaunchRow("a9z9z9z9z"));
-  await waitFor(() => h.latest().activeTasks === null, "the task category withdraws on its own hole");
-  const after = h.latest();
-  assert.equal(after.activeTasks, null);
-  assert.equal(after.activeShells, 2, "a task-side hole never erases a known shell census");
-  assert.equal(after.busy, true, "nor the foreground the hook lane observed");
-
-  // A complete authoritative census repairs the affected category.
-  h.hook("Stop", {
-    prompt_id: "prompt-1",
-    background_counts: { tasks: 1, shells: 2 },
-    background_members: [
-      { id: SHELL_1, kind: "shell" },
-      { id: "b0zzzzzzzz", kind: "shell" },
-      { id: TASK_1, kind: "task" },
-    ],
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 2 });
   h.controller.dispose();
 });
 
@@ -5786,12 +5315,7 @@ test("a genuine whole-lane loss still withdraws both categories", async () => {
   });
   assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
 
-  // Half the census already unknown from a task-side hole...
-  await h.append(asyncLaunchRow("a9z9z9z9z"));
-  await waitFor(() => h.latest().activeTasks === null, "the task category withdraws first");
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 1 });
-
-  // ...and a real authenticated lane loss still takes everything the lane
+  // A real authenticated lane loss still takes everything the lane
   // supported. Per-category independence never weakens a genuine loss.
   h.controller.acceptFailure({ backend: "claude", reason: "input-too-large" });
   const after = h.latest();
@@ -5800,16 +5324,13 @@ test("a genuine whole-lane loss still withdraws both categories", async () => {
   assert.equal(after.busy, null);
   assert.equal(after.pendingInput, null);
 
-  // The provider's next complete census rebuilds the shell category exactly. The task
-  // category does not come back on it: a whole-lane loss is a hole no agent can be
-  // attributed to, and the agent it may hide is exactly what an in-flight census
-  // leaves out. Independence still holds — one axis is exact beside the other.
+  // The next complete list rebuilds both categories exactly.
   h.hook("Stop", {
     prompt_id: "prompt-1",
     background_counts: { tasks: 0, shells: 1 },
     background_members: [{ id: SHELL_1, kind: "shell" }],
   });
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 1 });
+  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
   h.controller.dispose();
 });
 
@@ -5825,8 +5346,7 @@ test("duplicate, stale, foreign, and child edges never contradict the other cate
       background_started: { id, kind: "shell" },
     });
   }
-  await h.append(asyncLaunchRow("a9z9z9z9z"));
-  await waitFor(() => h.latest().activeTasks === null, "a proven task-side hole opens");
+  h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 2 }, background_unidentified_kinds: ["task"] });
   assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 2 });
 
   // One tracked shell settles exactly; the unknown category stays unknown and the
@@ -5841,8 +5361,8 @@ test("duplicate, stale, foreign, and child edges never contradict the other cate
   await settle();
   assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 1 }, "a duplicate settle opens no hole");
 
-  // A child snapshot, a foreign conversation's census, and a stale-prompt edge are
-  // not this run's membership evidence at all.
+  // The list of an agent this run never heard from, a foreign conversation's census, and a stale-prompt edge end
+  // none of this run's work.
   const snapshotsBefore = h.snapshots.length;
   h.hook("SubagentStop", {
     agent_id: "agent-9",
@@ -5937,14 +5457,14 @@ test("an unreadable tool identity still consumes the launch that same payload st
   });
   assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
 
-  // A child's own launch is not this run's root membership, degraded or not.
+  // A child's own launch is this session's work too.
   h.hook("PostToolUse", {
     tool_name: "Bash",
     tool_use_id: "tool-child",
     agent_id: "agent-9",
     background_started: { id: TASK_1, kind: "task" },
   });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 }, "a child edge never joins the root census");
+  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
   assert.deepEqual(h.gaps, [], "a degraded payload is not a lane loss");
   h.controller.dispose();
 });
@@ -5997,10 +5517,9 @@ test("a confirmed launch clears the last-reported totals of its own category onl
   assert.deepEqual(countsOf(taskFirst.latest()), { tasks: 1, shells: 2 },
     "a task launch never erases an independently known shell census");
 
-  // The same holds for a task-side hole read from the transcript rather than a
-  // hook: the fallback-backed shell number is not collateral.
+  // The same holds for a launch read from the transcript rather than a hook.
   await taskFirst.append(asyncLaunchRow("a9z9z9z9z"));
-  await waitFor(() => taskFirst.latest().activeTasks === null, "the task category withdraws on its own hole");
+  await waitFor(() => taskFirst.latest().activeTasks === 2, "the persisted launch counts");
   assert.equal(taskFirst.latest().activeShells, 2, "and the fallback-backed shells stay published");
   taskFirst.controller.dispose();
 
@@ -6022,7 +5541,7 @@ test("a confirmed launch clears the last-reported totals of its own category onl
   shellFirst.controller.dispose();
 });
 
-test("a partial census never rides a scope boundary as if it were whole", async () => {
+test("a hole in one count crosses a conversation change, and the other count stays exact", async () => {
   const h = await createHarness();
   h.controller.observeOwnedStartup();
   await beginTurn(h, "prompt-1");
@@ -6034,10 +5553,8 @@ test("a partial census never rides a scope boundary as if it were whole", async 
   });
   assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
 
-  // An async launch this run's hook lane never reported: the TASK category loses
-  // its coverage, and only that one.
-  await h.append(asyncLaunchRow("a9z9z9z9z"));
-  await waitFor(() => h.latest().activeTasks === null, "the task category withdraws");
+  // A list with a task the provider did not identify: only the TASK count is unknown.
+  h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 1 }, background_unidentified_kinds: ["task"] });
   assert.equal(h.latest().activeShells, 1);
 
   // The tracked shell settles on its own row, so the member map is now EMPTY and
@@ -6046,12 +5563,10 @@ test("a partial census never rides a scope boundary as if it were whole", async 
   await waitFor(() => h.latest().activeShells === 0, "the tracked shell settles on its own row");
   assert.equal(h.latest().activeTasks, null, "and the task hole is still there");
 
-  // A genuine boundary this observer cannot see through withdraws BOTH categories.
-  // Carrying the surviving exact zero into the new scope would present a hole in
-  // the old one as a census in the new one.
+  // The process keeps its work across /clear, so neither count learns anything.
   h.hook("SessionStart", { session_id: OTHER_SESSION, source: "clear" });
   await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null });
+  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 0 });
   h.controller.dispose();
 });
 
@@ -6067,7 +5582,7 @@ test("a partial census never rides a scope boundary as if it were whole", async 
  * A present-but-unreadable agent identity is malformed scope, not root.
  */
 
-test("a settlement this ledger cannot attribute reaches both categories beside a named one", async () => {
+test("an end no held member explains withdraws last-reported totals, and never an exact count", async () => {
   const received: NativeClaudeWatchHandlers[] = [];
   const h = await createHarness({ watchFile: manualWatch(received) });
   h.controller.observeOwnedStartup();
@@ -6085,14 +5600,13 @@ test("a settlement this ledger cannot attribute reaches both categories beside a
   assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 2 });
 
   // One window carries BOTH the tracked task's own completion and a completion for
-  // an id this run never saw start. The second proves a lost launch nobody can
-  // attribute, so the fallback-backed shells go with the tasks rather than
-  // republishing a number that hole could contradict.
+  // an id this run never saw start. The second may be one of the two shells the totals
+  // counted without naming, so that number goes. The task count is exact and stays.
   await h.append(taskStatusRow(TASK_1, "completed") + taskStatusRow("bzzzzzzzz", "completed"));
   readNow(received);
   await waitFor(
-    () => h.latest().activeTasks === null && h.latest().activeShells === null,
-    "an unattributable settlement reaches both categories",
+    () => h.latest().activeTasks === 0 && h.latest().activeShells === null,
+    "only the unnamed total is withdrawn",
   );
   h.controller.dispose();
 });
@@ -6596,13 +6110,15 @@ test("one agent's end removes only that agent, never a root shell or a sibling",
 
   // A ends cleanly. D never reached a turn boundary and the root shell never
   // settled, so both stay counted, exactly as they were.
-  childHook(h, "SubagentStop", AGENT_A, { background_members: [{ id: AGENT_A, kind: "task" }] });
+  childHook(h, "SubagentStop", AGENT_A, { background_members: [
+    { id: AGENT_A, kind: "task" }, { id: AGENT_D, kind: "task" }, { id: "brootshell", kind: "shell" }] });
   await h.append(taskStatusRow(AGENT_A, "completed"));
   await waitFor(() => countsOf(h.latest()).tasks === 1, "only A leaves the count");
   assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 }, "D and the root shell are untouched");
 
   // D's own end is D's own evidence, and it lands independently.
-  childHook(h, "SubagentStop", AGENT_D, { background_members: [{ id: AGENT_D, kind: "task" }] });
+  childHook(h, "SubagentStop", AGENT_D, { background_members: [
+    { id: AGENT_D, kind: "task" }, { id: "brootshell", kind: "shell" }] });
   await h.append(taskStatusRow(AGENT_D, "cancelled"));
   await waitFor(() => countsOf(h.latest()).tasks === 0, "D closes on its own record");
   assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 }, "the root shell outlives both agents");
@@ -6704,7 +6220,7 @@ test("a delayed or replayed completion for an earlier turn cannot close a resume
   h.controller.dispose();
 });
 
-test("child edges that are not this run's known agent are inert, and never a hole", async () => {
+test("child edges of another conversation are inert, and never a hole", async () => {
   const h = await createHarness();
   h.controller.observeOwnedStartup();
   await beginTurn(h, "prompt-1");
@@ -6717,15 +6233,9 @@ test("child edges that are not this run's known agent are inert, and never a hol
   assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
   const published = h.snapshots.length;
 
-  // An identity this run's own start evidence never named, another native
-  // conversation's child, and a child naming a child transcript are all
-  // unattributable here: they add no agent, erase no census, and open no hole.
+  // Another native conversation's child, a child naming a child transcript, and the
+  // empty list of an agent this run never heard from add nothing and end nothing.
   childHook(h, "SubagentStop", "agent-unknown", { background_members: [] });
-  childHook(h, "PostToolUse", "agent-unknown", {
-    tool_name: "Bash",
-    tool_use_id: "tool-x",
-    background_started: { id: "bneverseen", kind: "shell" },
-  });
   h.hook("SubagentStart", { agent_id: AGENT_A, session_id: OTHER_SESSION });
   h.hook("PostToolUse", {
     agent_id: AGENT_A,
@@ -6807,35 +6317,6 @@ test("a live agent never borrows a withdrawn category, and never loses the other
   assert.deepEqual(countsOf(shellFirst.latest()), { tasks: null, shells: null });
   h.controller.dispose();
   shellFirst.controller.dispose();
-});
-
-test("a scope boundary clears the live agent census it cannot carry across", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  childHook(h, "SubagentStart", AGENT_A);
-  childHook(h, "PostToolUse", AGENT_A, {
-    tool_name: "Bash",
-    tool_use_id: CHILD_TOOL_USE,
-    background_started: { id: SHELL_1, kind: "shell" },
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
-
-  // A brand-new conversation inherits no agent lifetime. Carrying A over would
-  // present a hole in the old scope as a census in the new one.
-  h.hook("SessionStart", { session_id: OTHER_SESSION, source: "clear" });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null });
-
-  // The provider's own complete empty census rebuilds the pair exactly, with no
-  // ghost of the previous conversation's agent.
-  h.hook("Stop", {
-    session_id: OTHER_SESSION,
-    background_counts: { tasks: 0, shells: 0 },
-    background_members: [],
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
-  h.controller.dispose();
 });
 
 /**
@@ -7372,7 +6853,7 @@ test("a totals snapshot is not published beside a live agent it cannot be reconc
   bigger.controller.dispose();
 });
 
-test("a source gap keeps a live agent counted but never restores it as an exact count", async () => {
+test("a lost hook keeps a live agent, and lists decide it", async () => {
   const h = await createHarness();
   h.controller.observeOwnedStartup();
   await beginTurn(h, "prompt-1");
@@ -7385,426 +6866,16 @@ test("a source gap keeps a live agent counted but never restores it as an exact 
   await settle();
   assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null });
 
-  // A complete root census repairs the LEDGER — the provider positively states that
-  // nothing is in flight. It says nothing about an agent this observer stopped
-  // seeing mid-gap, so A is neither deleted nor republished as a stale exact 1.
-  h.hook("Stop", { background_counts: { tasks: 0, shells: 0 }, background_members: [] });
-  await settle();
-  assert.deepEqual(
-    countsOf(h.latest()),
-    { tasks: null, shells: 0 },
-    "a preserved identity across a gap is not an exact live census",
-  );
-
-  // A's own lane arriving again is the agent-specific recovery for A: its lifetime is
-  // observable from here. It is not evidence about an agent this observer never met —
-  // a whole-lane loss names nobody — so the task axis stays withdrawn where an
-  // attributable gap would have recovered on this edge.
-  childHook(h, "SubagentStart", AGENT_A);
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 0 }, "one agent's edge cannot account for an unnamed one");
-
-  // The boundary that does end it is one that positively states a new conversation
-  // began: from there every agent of this run has to arrive on a start edge this
-  // observer actually receives, so the counted set is the whole set again.
-  h.hook("SessionStart", { source: "clear" });
-  await settle();
-  h.hook("Stop", { background_counts: { tasks: 0, shells: 0 }, background_members: [] });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 }, "a positively fresh conversation can be counted again");
-  h.controller.dispose();
-});
-
-test("an exact root census that keys an agent whose OWN lane was lost states the task count without trusting its lifetime", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  // A root shell, so the shell axis can be shown independent of the task axis.
-  h.hook("PostToolUse", {
-    tool_name: "Bash",
-    tool_use_id: "tool-root-shell",
-    background_started: { id: "b9rootshell", kind: "shell" },
-  });
-  childHook(h, "SubagentStart", AGENT_A);
-  childHook(h, "PostToolUse", AGENT_A, {
-    tool_name: "Bash",
-    tool_use_id: CHILD_TOOL_USE,
-    background_started: { id: SHELL_1, kind: "shell" },
-  });
-  const childFile = path.join(h.dir, "agent-child.jsonl");
-  await fs.writeFile(childFile, "", "utf8");
-  childHook(h, "SubagentStop", AGENT_A, {
-    background_members: [{ id: AGENT_A, kind: "task" }, { id: SHELL_1, kind: "shell" }],
-    agent_transcript_path: childFile,
-  });
-  // The bind-time read lands first, so the identity the lane holds is the one the
-  // replacement is measured against.
-  await settle();
-  // A's named child transcript is replaced by a distinct file: a cursor into the
-  // old one says nothing about the new one, so A's OWN evidence is gone. This is
-  // the scoped kind of uncertainty — the identity is positively established, and
-  // every other agent's coverage is intact.
-  const original = await fs.lstat(childFile, { bigint: true });
-  await fs.rename(childFile, path.join(h.dir, "agent-child.retained-original.jsonl"));
-  await fs.writeFile(childFile, "", { encoding: "utf8", flag: "wx" });
-  const replacement = await fs.lstat(childFile, { bigint: true });
-  assert.ok(
-    replacement.dev !== original.dev || replacement.ino !== original.ino,
-    "the fixture really replaced the bound file with a distinct dev/ino",
-  );
-  await h.append(queueOperationRow("remove", { reason: "unrelated" }));
-  await waitFor(() => h.gaps.includes("replaced"), "A's own lane reports its own loss");
-  assert.deepEqual(
-    countsOf(h.latest()),
-    { tasks: null, shells: 2 },
-    "one agent's lost lane costs that agent's exactness, and nothing else",
-  );
-
-  // A complete root census that positively KEYS A as an in-flight task: A is
-  // counted exactly once through that membership whatever its lifetime is, so
-  // the union's size is known immediately. A's lifetime stays unresolved.
-  h.hook("Stop", {
-    background_counts: { tasks: 1, shells: 1 },
-    background_members: [{ id: AGENT_A, kind: "task" }, { id: "b9rootshell", kind: "shell" }],
-  });
-  await settle();
-  assert.deepEqual(
-    countsOf(h.latest()),
-    { tasks: 1, shells: 1 },
-    "a keyed unresolved agent is one exact task, and the shell census stands beside it",
-  );
-
-  // A later complete root census that omits A: an in-flight omission is not A's
-  // death, and A's lifetime is still unresolved, so the axis is unknown again.
-  h.hook("Stop", { background_counts: { tasks: 0, shells: 1 }, background_members: [{ id: "b9rootshell", kind: "shell" }] });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 1 }, "an omission never reads as death");
-
-  // A's own child edge is the agent-specific recovery.
-  childHook(h, "SubagentStart", AGENT_A);
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
-  h.controller.dispose();
-});
-
-test("a census keying every tracked agent still cannot state the task count across a hole no agent can be attributed to", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  // Two tracked agents and one root shell: the census below can key EVERY identity
-  // this run holds, and still be an incomplete list of this run's agents.
-  childHook(h, "SubagentStart", AGENT_A);
-  childHook(h, "SubagentStart", AGENT_D);
-  h.hook("PostToolUse", {
-    tool_name: "Bash",
-    tool_use_id: "tool-root-shell",
-    background_started: { id: "b9rootshell", kind: "shell" },
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 1 });
-
-  // The authenticated lane is lost. Every edge inside the hole is gone, and the
-  // lane that carries `SubagentStart` — the one edge that makes an agent known —
-  // is part of it, so a THIRD agent may have started and parked in there. A parked
-  // agent is absent from every in-flight snapshot the provider ever emits, so no
-  // later census can show that it does not exist.
-  h.controller.acceptFailure({ backend: "claude", reason: "input-malformed" });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null });
-
-  // The first complete root census keys both tracked agents and the shell. That is
-  // a complete list of the agents this observer happens to hold — which is the
-  // claim that is not defensible. The task axis stays unknown; the SHELL axis is a
-  // separate provider statement and recovers immediately, independently.
-  h.hook("Stop", {
-    background_counts: { tasks: 2, shells: 1 },
-    background_members: [
-      { id: AGENT_A, kind: "task" },
-      { id: AGENT_D, kind: "task" },
-      { id: "b9rootshell", kind: "shell" },
-    ],
-  });
-  await settle();
-  assert.deepEqual(
-    countsOf(h.latest()),
-    { tasks: null, shells: 1 },
-    "a keyed census never manufactures a complete agent set",
-  );
-
-  // An empty census is the same claim in the other direction: the provider's
-  // in-flight array excludes parked agents by design.
-  h.hook("Stop", { background_counts: { tasks: 0, shells: 1 }, background_members: [{ id: "b9rootshell", kind: "shell" }] });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 1 }, "an empty in-flight census proves nothing about identity coverage");
-
-  // An unrelated root prompt repairs nothing either: it is not this axis's evidence.
-  h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 1 }, "root-only recovery restores no task count");
-
-  // Each tracked agent's own edge is the shipped AGENT-SPECIFIC recovery, and it is
-  // still applied: every identity this observer holds is resolved again. That is not
-  // the same claim as a complete agent set — an identity never named is untouched by
-  // it — so the task axis stays withdrawn even now, while the shell axis stays
-  // numeric beside it.
-  childHook(h, "SubagentStart", AGENT_A);
-  childHook(h, "SubagentStart", AGENT_D);
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 1 }, "resolved agents are not proof of a complete agent set");
-
-  // Only a boundary that starts this run's agent census from its beginning
-  // restores identity coverage: after it, every agent of the new conversation must
-  // have arrived on its own start edge this observer actually received.
-  h.hook("SessionStart", { source: "clear" });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null }, "the boundary itself withdraws rather than zeroes");
-  h.hook("Stop", {
-    background_counts: { tasks: 1, shells: 1 },
-    background_members: [{ id: AGENT_A, kind: "task" }, { id: "b9rootshell", kind: "shell" }],
-  });
-  await settle();
-  assert.deepEqual(
-    countsOf(h.latest()),
-    { tasks: 1, shells: 1 },
-    "a fresh census over a census this run has watched from its start is exact again",
-  );
-  h.controller.dispose();
-});
-
-test("a hole no agent can be attributed to withdraws tasks even while nothing is tracked", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  h.hook("Stop", { background_counts: { tasks: 0, shells: 0 }, background_members: [] });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 }, "an owned run with nothing running");
-
-  // The identity lane is lost BEFORE any agent was ever tracked. There is no
-  // unresolved agent for a guard to key on, which is exactly why the guard cannot
-  // live in the unresolved-agent branch: what this hole can hide is an agent this
-  // run has no record of at all.
-  h.controller.acceptFailure({ backend: "claude", reason: "input-malformed" });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null }, "the hole itself withdraws both axes");
-
-  // A complete root census now keys everything the provider can list. The shell axis
-  // is that provider statement and recovers at once. The task axis cannot: a parked
-  // agent is precisely what an in-flight census leaves out, so an exact zero over an
-  // empty agent set is still a total over a set this run cannot show is complete.
-  h.hook("Stop", {
-    background_counts: { tasks: 0, shells: 1 },
-    background_members: [{ id: "b9rootshell", kind: "shell" }],
-  });
-  await settle();
-  assert.deepEqual(
-    countsOf(h.latest()),
-    { tasks: null, shells: 1 },
-    "an exact census beside an empty agent set is not a complete agent set",
-  );
-  h.controller.dispose();
-});
-
-test("a same-session compaction carries a hole no agent can be attributed to, and only a positively fresh conversation ends it", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  childHook(h, "SubagentStart", AGENT_A);
-  h.hook("PostToolUse", {
-    tool_name: "Bash",
-    tool_use_id: "tool-root-shell",
-    background_started: { id: "b9rootshell", kind: "shell" },
-  });
-  h.hook("Stop", {
-    background_counts: { tasks: 1, shells: 1 },
-    background_members: [{ id: AGENT_A, kind: "task" }, { id: "b9rootshell", kind: "shell" }],
-  });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 }, "one agent and one shell, both counted");
-
-  // The lane that names agents is lost: a third agent may have started and parked
-  // inside the hole without this run ever learning it existed.
-  h.controller.acceptFailure({ backend: "claude", reason: "input-malformed" });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null });
-
-  // The SAME conversation is compacted in place. This is a real scope boundary: the
-  // agents this observer held belong to the history being rewritten, so they are
-  // retired, and its own fences still apply. But a compaction describes PRIOR
-  // history — it says nothing about whether an agent hidden inside the hole went
-  // away — so the hole is carried, and a census that keys everything afterwards is
-  // still an incomplete list. Only the task axis stays withdrawn; the shell axis is
-  // the provider's own statement and recovers here.
-  h.hook("SessionStart", { source: "compact" });
-  await settle();
-  h.hook("Stop", {
-    background_counts: { tasks: 1, shells: 1 },
-    background_members: [{ id: AGENT_A, kind: "task" }, { id: "b9rootshell", kind: "shell" }],
-  });
-  await settle();
-  assert.deepEqual(
-    countsOf(h.latest()),
-    { tasks: null, shells: 1 },
-    "a compaction retires the agents it held and restores no identity coverage",
-  );
-
-  // The provider's own fresh-start value is different evidence: it positively states
-  // that a new conversation began, whose every agent has to arrive on a start edge
-  // this observer actually receives. Only there does the task axis become statable
-  // again — and it is stated from the census, not guessed.
-  h.hook("SessionStart", { source: "clear" });
-  await settle();
-  h.hook("Stop", {
-    background_counts: { tasks: 1, shells: 1 },
-    background_members: [{ id: AGENT_A, kind: "task" }, { id: "b9rootshell", kind: "shell" }],
-  });
-  await settle();
-  assert.deepEqual(
-    countsOf(h.latest()),
-    { tasks: 1, shells: 1 },
-    "a positively established fresh conversation can be counted again",
-  );
-  h.controller.dispose();
-});
-
-test("a replayed startup for the still-bound session is not a fresh census", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  // The run's own positive fresh start, admitted because nothing was bound yet.
-  h.hook("SessionStart", { source: "startup" });
-  h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
-  childHook(h, "SubagentStart", AGENT_A);
-  h.hook("PostToolUse", {
-    tool_name: "Bash",
-    tool_use_id: "tool-root-shell",
-    background_started: { id: "b9rootshell", kind: "shell" },
-  });
-  h.hook("Stop", {
-    background_counts: { tasks: 1, shells: 1 },
-    background_members: [{ id: AGENT_A, kind: "task" }, { id: "b9rootshell", kind: "shell" }],
-  });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 }, "one agent and one shell, both counted");
-
-  // The lane is lost. The reducer releases its binding; this controller does not
-  // release the conversation it positively proved.
-  h.controller.acceptFailure({ backend: "claude", reason: "input-malformed" });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null });
-
-  // The very same `startup` arrives again, naming the session this run is still
-  // running. It is a replay over a conversation that never changed, not a new
-  // conversation, so it cannot restart the agent census it would otherwise clear.
-  h.hook("SessionStart", { source: "startup" });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null }, "the replay states nothing");
-
-  // The next keyed root snapshot therefore states the shell it names, and still
-  // cannot state the task axis: the agent that may have parked inside the lost lane
-  // is unaccounted for, replay or no replay.
-  h.hook("Stop", {
-    background_counts: { tasks: 1, shells: 1 },
-    background_members: [{ id: AGENT_A, kind: "task" }, { id: "b9rootshell", kind: "shell" }],
-  });
-  await settle();
-  assert.deepEqual(
-    countsOf(h.latest()),
-    { tasks: null, shells: 1 },
-    "a replayed startup restores no identity coverage",
-  );
-
-  // A boundary without a session releases the binding without proving a replacement.
-  // The start this run already ran is still not a new conversation: the retained
-  // binding rejects its replay, while nothing else about the released binding is
-  // used to admit ordinary hooks or restore a count.
-  h.controller.acceptFailure({ backend: "claude", reason: "input-malformed" });
-  h.hook("SessionStart", { session_id: undefined, source: "clear" });
-  h.hook("SessionStart", { source: "startup" });
-  h.hook("Stop", {
-    background_counts: { tasks: 0, shells: 1 },
-    background_members: [{ id: "b9rootshell", kind: "shell" }],
-  });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 1 }, "an unidentified boundary does not make the old startup fresh");
-  h.controller.dispose();
-});
-
-test("a fresh-labeled start that names no session restores no identity coverage", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  childHook(h, "SubagentStart", AGENT_A);
-  h.hook("PostToolUse", {
-    tool_name: "Bash",
-    tool_use_id: "tool-root-shell",
-    background_started: { id: "b9rootshell", kind: "shell" },
-  });
-  h.hook("Stop", {
-    background_counts: { tasks: 1, shells: 1 },
-    background_members: [{ id: AGENT_A, kind: "task" }, { id: "b9rootshell", kind: "shell" }],
-  });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
-
-  h.controller.acceptFailure({ backend: "claude", reason: "input-malformed" });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null });
-
-  // A start carrying the provider's own fresh value but naming no session at all:
-  // there is no conversation behind the label, so it cannot be the proof that a
-  // census began. It retires what was held and carries the hole.
-  h.hook("SessionStart", { session_id: "", source: "clear" });
-  await settle();
-  h.hook("Stop", {
-    background_counts: { tasks: 0, shells: 1 },
-    background_members: [{ id: "b9rootshell", kind: "shell" }],
-  });
-  await settle();
-  assert.deepEqual(
-    countsOf(h.latest()),
-    { tasks: null, shells: 1 },
-    "a fresh label with no identity behind it proves nothing",
-  );
-  h.controller.dispose();
-});
-
-test("an unresolved agent the exact census lists as a shell, or a census that is not exact, keeps tasks unknown", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  childHook(h, "SubagentStart", AGENT_A);
-  h.controller.acceptFailure({ backend: "claude", reason: "input-malformed" });
-  await settle();
-  // Membership positively contradicts the agent identity: unknown, never a guess.
-  h.hook("Stop", { background_counts: { tasks: 0, shells: 1 }, background_members: [{ id: AGENT_A, kind: "shell" }] });
-  await settle();
-  assert.equal(countsOf(h.latest()).tasks, null, "a shell-keyed agent identity is a conflict");
-  h.controller.dispose();
-
-  // Totals alone are not membership: no exact census, no derived count.
-  const totalsOnly = await createHarness();
-  totalsOnly.controller.observeOwnedStartup();
-  await beginTurn(totalsOnly, "prompt-1");
-  childHook(totalsOnly, "SubagentStart", AGENT_A);
-  totalsOnly.controller.acceptFailure({ backend: "claude", reason: "input-malformed" });
-  await settle();
-  totalsOnly.hook("Stop", { background_counts: { tasks: 1, shells: 0 } });
-  await settle();
-  assert.equal(countsOf(totalsOnly.latest()).tasks, null, "a total that could contain the agent proves nothing");
-  totalsOnly.controller.dispose();
-});
-
-test("a scope boundary never clears a lone live agent as an empty census", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  // A live agent and NOTHING in the ledger's own map: the ledger alone would call
-  // this census whole and empty.
+  // A started after the root's last hook, so this first list may be older than A.
+  const list = () => h.hook("Stop", { background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+  list();
+  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
+  // The next one is not, and A is neither listed nor waiting for anything listed.
+  list();
+  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
+  // If A was about to continue, its own hook counts it again.
   childHook(h, "SubagentStart", AGENT_A);
   assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
-
-  h.hook("SessionStart", { session_id: OTHER_SESSION, source: "clear" });
-  await settle();
-  assert.deepEqual(
-    countsOf(h.latest()),
-    { tasks: null, shells: null },
-    "a live agent is part of the census the boundary cannot carry",
-  );
   h.controller.dispose();
 });
 
@@ -8045,7 +7116,7 @@ test("a child transcript record that is not this agent's delivery settles nothin
   h.controller.dispose();
 });
 
-test("a lost child transcript degrades only its own agent's task coverage", async () => {
+test("a lost child transcript costs no count", async () => {
   const h = await createHarness();
   h.controller.observeOwnedStartup();
   await beginTurn(h, "prompt-1");
@@ -8064,7 +7135,8 @@ test("a lost child transcript degrades only its own agent's task coverage", asyn
   const childFile = path.join(h.dir, "agent-child.jsonl");
   await fs.writeFile(childFile, "", "utf8");
   childHook(h, "SubagentStop", AGENT_A, {
-    background_members: [{ id: AGENT_A, kind: "task" }, { id: SHELL_1, kind: "shell" }],
+    background_members: [
+      { id: AGENT_A, kind: "task" }, { id: SHELL_1, kind: "shell" }, { id: "b9rootshell", kind: "shell" }],
     agent_transcript_path: childFile,
   });
   assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 2 });
@@ -8093,13 +7165,13 @@ test("a lost child transcript degrades only its own agent's task coverage", asyn
   await waitFor(() => h.gaps.includes("replaced"), "the child lane reports its own loss");
   assert.deepEqual(
     countsOf(h.latest()),
-    { tasks: null, shells: 2 },
-    "one agent's lost lane costs that agent's exactness, and nothing else",
+    { tasks: 1, shells: 2 },
+    "the agent and its shell are still running as far as this run knows",
   );
   h.controller.dispose();
 });
 
-test("an explicit invalidation is never repaired by an empty in-flight snapshot", async () => {
+test("an explicit invalidation withdraws both counts until lists state them again", async () => {
   const h = await createHarness();
   h.controller.observeOwnedStartup();
   await beginTurn(h, "prompt-1");
@@ -8118,32 +7190,11 @@ test("an explicit invalidation is never repaired by an empty in-flight snapshot"
   await settle();
   assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null });
 
-  // The provider's next complete census says nothing is IN FLIGHT. It repairs the
-  // ledger — the shell is positively gone — and says nothing whatsoever about an
-  // agent the provider excludes from an in-flight array by design. So the shell
-  // axis recovers exactly while the task axis stays unknown.
-  h.hook("Stop", { background_counts: { tasks: 0, shells: 0 }, background_members: [] });
-  await settle();
-  assert.deepEqual(
-    countsOf(h.latest()),
-    { tasks: null, shells: 0 },
-    "a complete census repairs membership, never a lifetime",
-  );
-
-  // A's own edge re-establishes A. It cannot repair the hole the withdrawal opened:
-  // that claim named no agent, so an agent that started and parked inside it is just
-  // as unaccounted for now as it was before, and a task total would be a guess.
-  childHook(h, "SubagentStart", AGENT_A);
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 0 }, "one agent's edge proves one agent");
-
-  // Only a boundary that positively starts this run's agent census over restores the
-  // axis: the provider's own fresh-start value. From there every agent of this run
-  // has to arrive on a start edge this observer receives.
-  h.hook("SessionStart", { source: "clear" });
-  await settle();
-  h.hook("Stop", { background_counts: { tasks: 0, shells: 0 }, background_members: [] });
-  await settle();
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 }, "a positively fresh conversation can be counted again");
+  const list = () => h.hook("Stop", { background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+  list();
+  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 }, "A started after the root's last hook");
+  list();
+  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
   h.controller.dispose();
 });
 
@@ -8166,33 +7217,19 @@ test("deleting an already-read root transcript is lost evidence, not an absent f
   await fs.rm(h.transcript);
   h.hook("Stop", { background_counts: { tasks: 0, shells: 0 }, background_members: [] });
   await waitFor(() => h.gaps.includes("unavailable"), "the vanished transcript is reported");
-  // That Stop's own complete census says no shell is running, so the lost file
-  // strands no shell's end. A's end is stranded: the census never lists a parked
-  // agent, so its omission proves nothing.
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 0 });
-
-  // The provider's next complete in-flight census cannot repair the task axis, and
-  // it re-arms a read of a file that is still not there. The point this
-  // test pins is the one that matters: an empty `background_tasks` array never
-  // resurrects a stale A as an exact task count.
+  // That Stop's own list is newer than anything the lost file could still have said.
+  assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 }, "A started after the root's last hook");
   h.hook("Stop", { background_counts: { tasks: 0, shells: 0 }, background_members: [] });
   await settle();
-  assert.deepEqual(
-    countsOf(h.latest()),
-    { tasks: null, shells: 0 },
-    "a complete in-flight census never republishes a stale agent as an exact count",
-  );
+  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
 
-  // A's own start again cannot be placed in a file that is not there.
-  childHook(h, "SubagentStart", AGENT_A);
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 0 });
   // With the file still gone, the end of a new launch could never be read.
   h.hook("PostToolUse", { tool_name: "Bash", tool_use_id: "tool-later", background_started: { id: SHELL_2, kind: "shell" } });
-  assert.equal(h.latest().activeShells, null, "a launch nothing can watch is not an exact count");
+  await waitFor(() => h.latest().activeShells === null, "a launch nothing can watch is not an exact count");
   h.controller.dispose();
 });
 
-test("a deleted child transcript degrades its agent even when nothing replaces it", async () => {
+test("a deleted child transcript costs no count and no other claim", async () => {
   const h = await createHarness();
   h.controller.observeOwnedStartup();
   await beginTurn(h, "prompt-1");
@@ -8217,7 +7254,8 @@ test("a deleted child transcript degrades its agent even when nothing replaces i
   const childFile = path.join(h.dir, "agent-child.jsonl");
   await fs.writeFile(childFile, "", "utf8");
   childHook(h, "SubagentStop", AGENT_A, {
-    background_members: [{ id: AGENT_A, kind: "task" }, { id: SHELL_1, kind: "shell" }],
+    background_members: [
+      { id: AGENT_A, kind: "task" }, { id: SHELL_1, kind: "shell" }, { id: "b9rootshell", kind: "shell" }],
     agent_transcript_path: childFile,
   });
   // The bind-time read establishes the file's identity: this lane HAS read it.
@@ -8231,8 +7269,8 @@ test("a deleted child transcript degrades its agent even when nothing replaces i
   await waitFor(() => h.gaps.includes("unavailable"), "the deleted child lane reports its loss");
   assert.deepEqual(
     countsOf(h.latest()),
-    { tasks: null, shells: 2 },
-    "only that agent's exactness goes; the known shell census stands",
+    { tasks: 1, shells: 2 },
+    "nothing about the running work was lost",
   );
   assert.equal(
     h.latest().pendingInput,
@@ -11575,8 +10613,8 @@ test("#770 the compact-start census cutoff survives either scan order", async (t
   for (const [name, hookFirst, completionPosition] of [
     ["compact scan before the root hook", false, "before"],
     ["root hook before the compact scan", true, "before"],
-    ["root hook first, with a completion at the compact start", true, "at-start"],
-    ["root hook first, with a completion on a replacement file", true, "replacement"],
+    ["root hook first, with a launch at the compact start", true, "at-start"],
+    ["root hook first, with a launch on a replacement file", true, "replacement"],
   ] as const) {
     await t.test(name, async () => {
       const watches: NativeClaudeWatchHandlers[] = [];
@@ -11592,12 +10630,10 @@ test("#770 the compact-start census cutoff survives either scan order", async (t
         opens.restore();
         opens = observeOpens([h.transcript]);
 
-        const completion = queueOperationRow("enqueue", {
-          content: taskNotificationEnvelope(TASK_1, "completed", "task-1"),
-        });
+        const launch = asyncLaunchRow(TASK_1);
         // Leave these rows unread at the compact start. Reusing the result's
         // request id below makes any replay into the new question census visible.
-        await h.append(rootUserToolResultRow() + (completionPosition === "before" ? completion : ""));
+        await h.append(rootUserToolResultRow() + (completionPosition === "before" ? launch : ""));
         h.hook("PreCompact", { trigger: "auto" });
         const parked = opens.of(h.transcript)[0];
         assert.ok(parked, "PreCompact started a scan of the unread suffix");
@@ -11605,7 +10641,7 @@ test("#770 the compact-start census cutoff survives either scan order", async (t
         h.hook("SessionStart", { source: "compact" });
         assert.deepEqual(h.latest().activity, ["read"], "the matched start preserved foreground");
         assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
-        if (completionPosition === "at-start") await h.append(completion);
+        if (completionPosition === "at-start") await h.append(launch);
 
         const ask = () => h.hook("PreToolUse", {
           prompt_id: "first", tool_name: "AskUserQuestion", tool_use_id: "toolu-root-close",
@@ -11616,7 +10652,7 @@ test("#770 the compact-start census cutoff survives either scan order", async (t
           // can begin below the compact-start size measured on the old file.
           await replaceTranscript(h, priorHistory());
           h.hook("Stop", { prompt_id: "first" });
-          await h.append(completion);
+          await h.append(launch);
         }
         parked.release();
         assert.ok((await drainObservedReads(() => opens.of(h.transcript))) > 1,
@@ -11627,7 +10663,7 @@ test("#770 the compact-start census cutoff survives either scan order", async (t
         }
         assert.deepEqual(countsOf(h.latest()), completionPosition === "before"
           ? { tasks: 0, shells: 0 }
-          : { tasks: null, shells: null }, "only completions below the cutoff on its own file are ignored");
+          : { tasks: 1, shells: 0 }, "only rows below the cutoff on its own file are ignored");
         assert.equal(h.latest().pendingInput, true, "a pre-start result cannot close the post-start question");
 
         await h.append(rootUserToolResultRow());
@@ -12636,7 +11672,7 @@ test("#1214 evidence lost after an empty Stop makes that list unknown until a ne
   h.controller.dispose();
 });
 
-test("#1214 the read answers only its own conversation, and a lost agent is unknown rather than idle", async () => {
+test("#1214 the read answers only its own conversation, and a lost agent is never idle until a list says so", async () => {
   const h = await createHarness();
   h.controller.observeOwnedStartup();
   assert.equal(await reviewRead(h, []), undefined, "no conversation is known yet");
@@ -12650,8 +11686,9 @@ test("#1214 the read answers only its own conversation, and a lost agent is unkn
   await settle();
   h.hook("Stop", { background_counts: { tasks: 0, shells: 0 }, background_members: [] });
   const lost = await reviewRead(h, []);
-  assert.equal(lost?.tasks, null, "A may have parked or ended while nothing was observed");
-  assert.match(lost?.detail ?? "", /could not be confirmed/);
+  assert.equal(lost?.tasks, 1, "A started after the root's last hook, so this list may not know it");
+  h.hook("Stop", { background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+  assert.equal((await reviewRead(h, []))?.tasks, 0);
 
   // Retired while a read is under way, and after it: never the list's own idle.
   const during = reviewRead(h, []);

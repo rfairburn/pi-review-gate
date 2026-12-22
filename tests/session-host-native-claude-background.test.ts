@@ -62,7 +62,7 @@ test("no scope means no claim: edges before any baseline publish nothing", () =>
     reason: "unbound-scope",
     counts: null,
   });
-  assert.deepEqual(ledger.replaceFullRootMembers(SCOPE, []), {
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, []), {
     outcome: "ignored",
     reason: "unbound-scope",
     counts: null,
@@ -186,11 +186,14 @@ test("duplicate and reversed edges are idempotent and never resurrect settled wo
   assert.equal(resurrect.reason, "late-start-after-settle");
   assert.deepEqual(ledger.counts(), { tasks: 0, shells: 0 });
 
-  // Reversed delivery: a settle whose launch edge was lost is a real hole.
-  const gap = ledger.observeSettled(SCOPE, "b11111111");
-  assert.equal(gap.outcome, "invalid");
-  assert.equal(gap.reason, "settle-unobserved");
-  assert.equal(gap.counts, null);
+  // Reversed delivery: work that ended before its launch arrived counts for nothing.
+  assert.deepEqual(ledger.observeSettled(SCOPE, "b11111111"), {
+    outcome: "applied",
+    reason: "settle-unobserved",
+    counts: { tasks: 0, shells: 0 },
+  });
+  assert.equal(ledger.observeStarted(SCOPE, { id: "b11111111", kind: "shell" }).reason, "late-start-after-settle");
+  ledger.noteCoverageGap(SCOPE);
   assert.equal(ledger.snapshot().membershipKnown, false);
   assert.equal(ledger.snapshot().needsResync, true);
   // Edges alone cannot rebuild a withdrawn census.
@@ -202,7 +205,7 @@ test("duplicate and reversed edges are idempotent and never resurrect settled wo
   assert.equal(ledger.counts(), null);
   // Only a complete membership snapshot recovers it, and it outranks the
   // settle memory: the provider states the current set outright.
-  assert.deepEqual(ledger.replaceFullRootMembers(SCOPE, [
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, [
     { id: "b22222222", kind: "shell" },
     { id: SHELL_A, kind: "shell" },
   ]), {
@@ -218,7 +221,7 @@ test("replay protection survives a resync: delayed starts and completions after 
   ledger.observeSettled(SCOPE, SHELL_A);
 
   // An empty root snapshot must not erase the protection A already earned.
-  assert.deepEqual(ledger.replaceFullRootMembers(SCOPE, []), {
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, []), {
     outcome: "applied",
     reason: "root-snapshot-empty",
     counts: { tasks: 0, shells: 0 },
@@ -235,7 +238,7 @@ test("replay protection survives a resync: delayed starts and completions after 
   const other = freshLedger();
   other.observeStarted(SCOPE, { id: SHELL_A, kind: "shell" });
   other.observeStarted(SCOPE, { id: TASK_A, kind: "task" });
-  assert.deepEqual(other.replaceFullRootMembers(SCOPE, [{ id: TASK_A, kind: "task" }]), {
+  assert.deepEqual(other.applyCompleteSnapshot(SCOPE, [{ id: TASK_A, kind: "task" }]), {
     outcome: "applied",
     reason: "root-snapshot-applied",
     counts: { tasks: 1, shells: 0 },
@@ -250,7 +253,7 @@ test("replay protection survives a resync: delayed starts and completions after 
 
   // A snapshot that positively lists an id outranks the memory and reactivates
   // it, and the reactivated id is then settleable normally.
-  assert.deepEqual(other.replaceFullRootMembers(SCOPE, [
+  assert.deepEqual(other.applyCompleteSnapshot(SCOPE, [
     { id: TASK_A, kind: "task" },
     { id: SHELL_A, kind: "shell" },
   ]), {
@@ -267,14 +270,13 @@ test("replay protection survives a resync: delayed starts and completions after 
 
 test("an unobserved launch's completion retains bounded replay protection across resync", () => {
   const ledger = freshLedger();
-  // Reversed delivery: the completion arrives with no launch edge. The census
-  // withdraws, but the finished-work evidence is kept.
+  // Reversed delivery: the completion arrives with no launch edge, and is remembered.
   assert.equal(ledger.observeSettled(SCOPE, SHELL_A).reason, "settle-unobserved");
   assert.equal(ledger.observeSettled(SCOPE, SHELL_A).reason, "duplicate-settle");
   assert.equal(ledger.observeStarted(SCOPE, { id: SHELL_A, kind: "shell" }).reason,
     "late-start-after-settle");
   // A resync must not launder that protection away.
-  assert.deepEqual(ledger.replaceFullRootMembers(SCOPE, []).counts, { tasks: 0, shells: 0 });
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, []).counts, { tasks: 0, shells: 0 });
   assert.equal(ledger.observeStarted(SCOPE, { id: SHELL_A, kind: "shell" }).reason,
     "late-start-after-settle");
   assert.deepEqual(ledger.counts(), { tasks: 0, shells: 0 });
@@ -286,21 +288,20 @@ test("an unobserved launch's completion retains bounded replay protection across
   for (let index = 0; index < MAX_NATIVE_CLAUDE_BACKGROUND_TOMBSTONES; index += 1) {
     assert.equal(bounded.observeSettled(SCOPE, `b${index}`).reason, "settle-unobserved");
   }
-  // One more unobserved completion is still a census hole (that reason stands),
-  // and the bounded memory simply makes room for the newer evidence.
+  // One more makes room for itself, and the counts never stop being exact.
   assert.equal(bounded.observeSettled(SCOPE, "boverflow").reason, "settle-unobserved");
-  assert.equal(bounded.counts(), null);
-  assert.equal(bounded.snapshot().needsResync, true);
+  assert.deepEqual(bounded.counts(), { tasks: 0, shells: 0 });
+  bounded.noteCoverageGap(SCOPE);
   // Edges alone cannot rebuild the census; the provider's whole set can.
   assert.equal(bounded.observeStarted(SCOPE, { id: "bnew00000", kind: "shell" }).outcome, "tracked");
   assert.equal(bounded.counts(), null);
-  assert.deepEqual(bounded.replaceFullRootMembers(SCOPE, [{ id: "bnew00000", kind: "shell" }]), {
+  assert.deepEqual(bounded.applyCompleteSnapshot(SCOPE, [{ id: "bnew00000", kind: "shell" }]), {
     outcome: "applied",
     reason: "root-snapshot-applied",
     counts: { tasks: 0, shells: 1 },
   });
   assert.equal(bounded.snapshot().needsResync, false);
-  assert.deepEqual(bounded.replaceFullRootMembers(SCOPE, []).counts, { tasks: 0, shells: 0 });
+  assert.deepEqual(bounded.applyCompleteSnapshot(SCOPE, []).counts, { tasks: 0, shells: 0 });
 });
 
 test("a complete root membership snapshot replaces membership exactly, including a real empty set", () => {
@@ -309,7 +310,7 @@ test("a complete root membership snapshot replaces membership exactly, including
   ledger.observeStarted(SCOPE, { id: TASK_A, kind: "task" });
 
   // Mixed kinds: the provider's own labels collapse to task/shell counts.
-  assert.deepEqual(ledger.replaceFullRootMembers(SCOPE, [
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, [
     { id: TASK_A, kind: "task" },
     { id: "m77777777", kind: "task" },
     { id: SHELL_A, kind: "shell" },
@@ -319,13 +320,13 @@ test("a complete root membership snapshot replaces membership exactly, including
     counts: { tasks: 2, shells: 1 },
   });
   assert.deepEqual(ledger.snapshot().members, [
+    { id: SHELL_A, kind: "shell" },
     { id: TASK_A, kind: "task" },
     { id: "m77777777", kind: "task" },
-    { id: SHELL_A, kind: "shell" },
   ]);
 
   // The same snapshot again is a consistent, non-claiming repeat.
-  const repeat = ledger.replaceFullRootMembers(SCOPE, [
+  const repeat = ledger.applyCompleteSnapshot(SCOPE, [
     { id: TASK_A, kind: "task" },
     { id: "m77777777", kind: "task" },
     { id: SHELL_A, kind: "shell" },
@@ -333,7 +334,7 @@ test("a complete root membership snapshot replaces membership exactly, including
   assert.deepEqual(repeat.counts, { tasks: 2, shells: 1 });
 
   // An empty array is a positively observed zero, not an absence of data.
-  assert.deepEqual(ledger.replaceFullRootMembers(SCOPE, []), {
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, []), {
     outcome: "applied",
     reason: "root-snapshot-empty",
     counts: { tasks: 0, shells: 0 },
@@ -365,7 +366,7 @@ test("a malformed snapshot withdraws the counts instead of being accepted as emp
     })),
   ];
   for (const snapshot of malformed) {
-    const outcome = ledger.replaceFullRootMembers(SCOPE, snapshot);
+    const outcome = ledger.applyCompleteSnapshot(SCOPE, snapshot);
     assert.equal(outcome.outcome, "invalid", "malformed membership is never accepted as a count");
     assert.equal(outcome.reason, "malformed-snapshot");
     assert.equal(outcome.counts, null);
@@ -374,7 +375,7 @@ test("a malformed snapshot withdraws the counts instead of being accepted as emp
   }
 
   // Recovery is exact once a well-formed complete snapshot arrives.
-  assert.deepEqual(ledger.replaceFullRootMembers(SCOPE, [{ id: TASK_A, kind: "task" }]), {
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, [{ id: TASK_A, kind: "task" }]), {
     outcome: "applied",
     reason: "root-snapshot-applied",
     counts: { tasks: 1, shells: 0 },
@@ -397,12 +398,12 @@ test("member capacity overflow is a closed failure that demands resync, never a 
   assert.equal(ledger.snapshot().needsResync, true);
 
   // A complete snapshot inside the bound rebuilds exact counts.
-  assert.equal(ledger.replaceFullRootMembers(SCOPE, ids.slice(0, 3).map((id) => ({ id, kind: "shell" as const }))).counts
+  assert.equal(ledger.applyCompleteSnapshot(SCOPE, ids.slice(0, 3).map((id) => ({ id, kind: "shell" as const }))).counts
     ?.shells, 3);
-  assert.equal(ledger.replaceFullRootMembers(SCOPE, ids.map((id) => ({ id, kind: "shell" as const }))).reason,
+  assert.equal(ledger.applyCompleteSnapshot(SCOPE, ids.map((id) => ({ id, kind: "shell" as const }))).reason,
     "root-snapshot-applied");
   // A snapshot over the bound is malformed, not silently truncated.
-  assert.equal(ledger.replaceFullRootMembers(SCOPE,
+  assert.equal(ledger.applyCompleteSnapshot(SCOPE,
     Array.from({ length: MAX_NATIVE_CLAUDE_BACKGROUND_MEMBERS + 1 }, (_unused, index) => ({
       id: `b${index}`,
       kind: "shell" as const,
@@ -441,7 +442,7 @@ test("a run keeps exact counts past the settled-id memory bound, and a resync re
   // can land as a member. A complete root snapshot corrects it, so no wrong count
   // is left standing, and the run never needed a restart.
   assert.deepEqual(ledger.observeStarted(SCOPE, { id: ids[0], kind: "shell" }).counts, { tasks: 0, shells: 1 });
-  assert.deepEqual(ledger.replaceFullRootMembers(SCOPE, []).counts, { tasks: 0, shells: 0 });
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, []).counts, { tasks: 0, shells: 0 });
   assert.equal(ledger.snapshot().membershipKnown, true);
 
   // Ordinary live edges keep working exactly afterwards.
@@ -511,7 +512,7 @@ test("hasSettled follows reactivation and the bounded memory's own eviction", ()
   // with the active member the remembered settle is gone: while this ledger
   // believes the member runs, no caller may claim it is already settled.
   assert.deepEqual(
-    ledger.replaceFullRootMembers(SCOPE, [{ id: SHELL_A, kind: "shell" }]).counts,
+    ledger.applyCompleteSnapshot(SCOPE, [{ id: SHELL_A, kind: "shell" }]).counts,
     { tasks: 0, shells: 1 },
   );
   assert.equal(ledger.hasSettled(SCOPE, SHELL_A), false, "a reactivated member is not already settled");
@@ -561,7 +562,7 @@ test("a mid-stream adopted scope tracks members but publishes nothing until a co
     counts: null,
   });
 
-  assert.deepEqual(ledger.replaceFullRootMembers(SCOPE, [{ id: TASK_A, kind: "task" }]), {
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, [{ id: TASK_A, kind: "task" }]), {
     outcome: "applied",
     reason: "root-snapshot-applied",
     counts: { tasks: 1, shells: 0 },
@@ -591,7 +592,7 @@ test("every operation is fenced to its own scope: a retired run cannot mutate a 
     reason: "scope-mismatch",
     counts: { tasks: 0, shells: 0 },
   });
-  assert.deepEqual(ledger.replaceFullRootMembers(SCOPE, [{ id: SHELL_B, kind: "shell" }]), {
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, [{ id: SHELL_B, kind: "shell" }]), {
     outcome: "ignored",
     reason: "scope-mismatch",
     counts: { tasks: 0, shells: 0 },
@@ -641,7 +642,7 @@ test("a genuine coverage gap withdraws counts and only resync restores them", ()
   assert.equal(ledger.snapshot().needsResync, true);
   assert.equal(ledger.counts(), null, "a gap is never relabeled zero or held as a stale count");
 
-  assert.deepEqual(ledger.replaceFullRootMembers(SCOPE, []), {
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, []), {
     outcome: "applied",
     reason: "root-snapshot-empty",
     counts: { tasks: 0, shells: 0 },
@@ -682,13 +683,13 @@ test("malformed edges claim nothing, and ledger state holds no provider content"
     counts: { tasks: 0, shells: 0 },
   });
   // A well-formed id this ledger never started is not malformed input: it is a
-  // settle whose launch edge was lost, so it withdraws the counts.
+  // settle whose launch edge was lost, and it never counted.
   assert.deepEqual(ledger.observeSettled(SCOPE, "b99999999"), {
-    outcome: "invalid",
+    outcome: "applied",
     reason: "settle-unobserved",
-    counts: null,
+    counts: { tasks: 0, shells: 0 },
   });
-  assert.deepEqual(ledger.replaceFullRootMembers(SCOPE, []).counts, { tasks: 0, shells: 0 });
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, []).counts, { tasks: 0, shells: 0 });
   assert.deepEqual(ledger.snapshot().members, []);
 
   ledger.observeStarted(SCOPE, { id: SHELL_A, kind: "shell" });
@@ -789,7 +790,7 @@ test("a category-attributed hole withdraws only that category and keeps the othe
   assert.deepEqual(ledger.coverage(), { tasks: null, shells: 2 });
 
   // Only a complete root membership snapshot repairs BOTH categories.
-  assert.deepEqual(ledger.replaceFullRootMembers(SCOPE, [{ id: SHELL_A, kind: "shell" }]), {
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, [{ id: SHELL_A, kind: "shell" }]), {
     outcome: "applied",
     reason: "root-snapshot-applied",
     counts: { tasks: 0, shells: 1 },
@@ -831,19 +832,26 @@ test("an unattributed hole, an empty kind list, and an unusable one all withdraw
   }
 });
 
-test("a settle whose member kind cannot be proven withdraws both categories", () => {
+test("a snapshot corrects only what was recorded by the revision it is known to be newer than", () => {
   const ledger = freshLedger();
   ledger.observeStarted(SCOPE, { id: SHELL_A, kind: "shell" });
   ledger.observeStarted(SCOPE, { id: TASK_A, kind: "task" });
+  ledger.observeSettled(SCOPE, TASK_A);
+  const known = ledger.revision;
+  ledger.observeStarted(SCOPE, { id: "bnewer", kind: "shell" });
+  ledger.observeStarted(SCOPE, { id: "mbrief", kind: "task" });
+  ledger.observeSettled(SCOPE, "mbrief");
+  ledger.noteCoverageGap(SCOPE);
 
-  // A completion for an id this ledger never started: its launch edge went
-  // unobserved, and nothing about the id says which category it belonged to.
-  assert.deepEqual(ledger.observeSettled(SCOPE, "bneverlaun"), {
-    outcome: "invalid",
-    reason: "settle-unobserved",
-    counts: null,
-  });
-  assert.deepEqual(ledger.coverage(), { tasks: null, shells: null });
+  const starts = ledger.startRevision;
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, [
+    { id: TASK_A, kind: "task" }, { id: "mbrief", kind: "task" }, { id: "aself", kind: "task" },
+  ], known, "aself").counts, { tasks: 1, shells: 1 }, "SHELL_A ended, TASK_A runs again, newer facts stand");
+  assert.deepEqual(ledger.snapshot().members.map((member) => member.id).sort(), [TASK_A, "bnewer"].sort());
+  assert.equal(ledger.startRevision, starts + 1);
+  assert.equal(ledger.observeStarted(SCOPE, { id: SHELL_A, kind: "shell" }).reason, "late-start-after-settle");
+  // The next one is newer than all of it.
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, [], ledger.revision).counts, { tasks: 0, shells: 0 });
 });
 
 test("a duplicate or foreign settle never touches the other category", () => {
@@ -884,7 +892,7 @@ test("scope retirement and a mid-stream adopt still withdraw the whole pair", ()
   adopted.adoptRootSession(SCOPE);
   adopted.observeStarted(SCOPE, { id: SHELL_A, kind: "shell" });
   assert.deepEqual(adopted.coverage(), { tasks: null, shells: null });
-  assert.deepEqual(adopted.replaceFullRootMembers(SCOPE, [{ id: SHELL_A, kind: "shell" }]).counts,
+  assert.deepEqual(adopted.applyCompleteSnapshot(SCOPE, [{ id: SHELL_A, kind: "shell" }]).counts,
     { tasks: 0, shells: 1 });
 });
 
@@ -933,7 +941,7 @@ test("capacity overflow withdraws the overflowing member's own category, in both
 
   // A complete root snapshot repairs both categories, as for any other hole.
   assert.deepEqual(
-    inverse.replaceFullRootMembers(SCOPE, [
+    inverse.applyCompleteSnapshot(SCOPE, [
       { id: memberIds("b", 2)[0], kind: "shell" },
       { id: TASK_A, kind: "task" },
     ]).counts,

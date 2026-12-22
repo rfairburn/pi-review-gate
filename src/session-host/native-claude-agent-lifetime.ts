@@ -17,10 +17,12 @@
  *
  * So this projection owns the identity/lifetime question and nothing else. An
  * agent enters the counted set on its first positive execution edge and leaves it
- * ONLY on a positively established actual end. Nothing else removes it: not a
- * turn boundary, not a snapshot that stops listing it, not the interval between
- * its owned work settling and its execution resuming. Inside the window the
- * sub-state is diagnostic and never changes whether it is counted.
+ * on a positively established actual end, or when a complete list shows that
+ * nothing it could be waiting for is running ({@link
+ * NativeClaudeAgentLifetime.reconcile}). A turn boundary, a snapshot that merely
+ * stops listing it, and the interval between its owned work settling and its
+ * execution resuming do not remove it. Inside the window the sub-state is
+ * diagnostic and never changes whether it is counted.
  *
  * The actual end of a finished agent is a conjunction, scoped to ONE execution window, and every
  * conjunct is a positive native edge rather than an absence:
@@ -66,33 +68,11 @@
  *   authority anywhere, and it never reports a Pi/host background task.
  *
  * Scope discipline mirrors the ledger's: every operation names the caller's
- * scope token, an operation for any other (or for no) scope mutates nothing, and
- * a scope boundary clears the census outright rather than carrying agents across
- * a conversation this observer cannot see through.
- */
-
-/**
- * Two different uncertainties live in this projection, and they do not license
- * the same conclusions:
- *
- * - A KNOWN agent's lifetime crosses a gap ({@link
- *   NativeClaudeAgentLifetime.observeAgentGap}): the identity is positively
- *   established, only its state is unobservable. A caller that can positively key
- *   that identity in a fresh exact census counts it through that membership and
- *   still states an exact total.
- * - The projection's own identity lane has a hole no agent can be attributed to
- *   ({@link NativeClaudeAgentLifetime.noteCoverageGap} with the `identity-lane`
- *   width): the edge that MAKES an identity known went unobserved, so an agent
- *   this projection has never heard of may exist right now — parked, and absent
- *   from every in-flight snapshot by design. Keying every identity this projection
- *   DOES hold is then not completeness, and no total over them is defensible.
- *   {@link NativeClaudeAgentLifetime.identityCoverageIsUncertain} states that
- *   second condition, and nothing short of a boundary that starts this run's agent
- *   census from its beginning ({@link NativeClaudeAgentLifetime.clearAgents} with
- *   the `fresh-census` boundary, or {@link NativeClaudeAgentLifetime.retireScope})
- *   restores it: a keyed or empty snapshot, an agent's own resumed edge, a boundary
- *   that only retires the agents it still holds, and any unrelated transition all
- *   say nothing about an identity that was never named.
+ * scope token, and an operation for any other (or for no) scope mutates nothing.
+ * Agents belong to the process, so a new conversation keeps them ({@link
+ * NativeClaudeAgentLifetime.rebindSource}); only the end of the process clears them.
+ * A gap in the evidence never ends an agent and never hides one: it stays counted
+ * until its own next edge or the next complete list.
  */
 
 import {
@@ -205,43 +185,13 @@ export interface NativeClaudeAgentLifetimeOutcome {
 export const MAX_NATIVE_CLAUDE_AGENT_ENDED_MEMORY = 1024;
 
 /**
- * Which of this projection's sources of evidence a whole-projection hole covers.
- * The widths differ in what they can hide, so the caller states one.
- *
- * - `identity-lane` — the lane that carries every agent's identity edge (the
- *   provider's `SubagentStart`) went unobservable. An agent may have started and
- *   parked inside the hole without this projection ever learning it existed.
- * - `completion-source` — only the file an agent's own terminal completion is
- *   read from was lost. Identity edges still arrive on the surviving lane, so
- *   every identity this run holds is still the whole set it holds; what is
- *   stranded is each counted agent's own end.
- */
-export type NativeClaudeAgentLifetimeGapWidth =
-  | "identity-lane"
-  | "completion-source";
-
-/**
- * What a scope boundary means for the projection's identity coverage. Retiring the
- * agents it still holds and restoring the certainty that the set is COMPLETE are
- * different facts, and only one of them is entailed by a boundary.
- *
- * - `retire` — a boundary this observer cannot see through (a conversation ended,
- *   a rebound transcript, a source it describes as a resumed or compacted history).
- *   The tracked agents belong to the conversation being replaced and are dropped,
- *   but an agent that was hidden inside an earlier hole is no more accounted for
- *   here than it was before: the gap is CARRIED.
- * - `fresh-census` — a boundary that positively states a brand-new conversation
- *   began (the provider's own `startup`/`clear`). Every agent of what follows has
- *   to arrive on a start edge this projection actually receives, so the identity
- *   hole ends with the conversation it belonged to.
- */
-export type NativeClaudeAgentLifetimeBoundary = "retire" | "fresh-census";
-
-/**
  * How the provider's terminal record says a task ended. `finished` still needs the
  * agent's own turn boundary; `failed` and `stopped` agents never get one.
  */
 export type NativeClaudeAgentEnd = "finished" | "failed" | "stopped";
+
+/** The floor of a window opened under an earlier file: every record read now is newer. */
+const REBOUND_SOURCE: NativeClaudeAgentLifetimeMark = Object.freeze({ sourceToken: "rebound", offset: 0 });
 
 /** No operation closed a window, so no identity ended. */
 const NO_ENDED_IDS: readonly string[] = Object.freeze([]);
@@ -283,12 +233,12 @@ interface AgentRecord {
    */
   windowFloor: NativeClaudeAgentLifetimeMark | null;
   /**
-   * False while this agent's lifetime crosses an evidence gap this observer cannot
-   * see through. Its identity and counted state are PRESERVED — a gap is not a
-   * death — but it is not offered as part of an exact live census, so the count
-   * publishes unknown instead of a number a lost transition could contradict.
+   * False while this agent's lifetime crosses an evidence gap. It stays counted, and
+   * the next complete list may end it even if its turn still looks open.
    */
   trusted: boolean;
+  /** Sequence of the last evidence about this agent, for {@link NativeClaudeAgentLifetime.reconcile}. */
+  touched: number;
 }
 
 /**
@@ -303,113 +253,39 @@ export class NativeClaudeAgentLifetime {
   readonly #agents = new Map<string, AgentRecord>();
   /** Ended ids, oldest first, bounded: the reopen memory. */
   #ended: string[] = [];
-  /**
-   * True while a hole this projection cannot attribute to ANY identity stands:
-   * the lane that carries `SubagentStart` — the one edge that makes an agent
-   * known — went unobservable, so an agent may exist that this projection has
-   * never heard of. A per-agent gap never sets it (that agent is known); nothing
-   * but a boundary that starts the run's agent census over clears it.
-   */
-  #unattributableIdentityGap = false;
   #startRevision = 0;
-  #identityGaps = 0;
 
-  /** How many holes the lane that names agents has had. Compared, never published. */
-  get identityGaps(): number {
-    return this.#identityGaps;
+  /** This projection's own clock. A reading says later which evidence a list must know about. */
+  get revision(): number {
+    return this.#seq;
   }
 
   /**
-   * Advances when an agent starts or resumes, or when the lane that would have
-   * shown a start was lost. A running agent's further tool calls, its turn ends,
+   * Advances when an agent starts or resumes. A running agent's further tool calls, its turn ends,
    * and its actual end never move it.
    */
   get startRevision(): number {
     return this.#startRevision;
   }
 
-  /**
-   * The counted set this projection may publish as exact, in first-seen order.
-   * Empty means positively none. An agent whose lifetime crosses an evidence gap
-   * is deliberately absent here while it stays counted — see
-   * {@link NativeClaudeAgentLifetime.hasUnresolvedCounted} — because a gap is not
-   * a death and must not silently shrink the census either.
-   */
+  /** Every counted agent, in first-seen order. Empty means none is known. */
   liveIds(): readonly string[] {
-    const ids: string[] = [];
-    for (const record of this.#agents.values()) {
-      if (record.counted && record.trusted) ids.push(record.id);
-    }
-    return ids;
+    return [...this.#agents.values()].filter((record) => record.counted).map((record) => record.id);
   }
 
   /**
-   * True while at least one counted agent's lifetime crosses a gap this observer
-   * cannot see through. Its identity and its counted state are preserved, but no
-   * exact live census can be stated until that agent's own evidence resumes, so
-   * the caller must publish unknown for that axis rather than a number a lost
-   * transition could contradict.
+   * Mark every counted agent uncertain: a loss of the hook lane or of the source an
+   * agent's completion is read from. Nothing here ends or forgets an agent. Its next
+   * own edge, or the next complete list, settles it.
    */
-  hasUnresolvedCounted(): boolean {
-    for (const record of this.#agents.values()) {
-      if (record.counted && !record.trusted) return true;
-    }
-    return false;
-  }
-
-  /**
-   * True while an agent this projection has NEVER seen may exist: the hole in the
-   * identity lane cannot be attributed to any counted agent, so the counted set is
-   * not the whole agent set and no total over it is defensible. This is deliberately
-   * independent of {@link hasUnresolvedCounted}: a known agent whose own evidence
-   * resumed says nothing about an identity that was never named, so a keyed or
-   * empty in-flight snapshot, an agent's own edge, every unrelated transition, and
-   * even a retirement that merely drops the agents this projection still holds all
-   * leave this true. Only {@link clearAgents} with the `fresh-census` boundary — a
-   * boundary that positively states a brand-new conversation began, whose agents
-   * must each arrive on a start edge this projection receives — and
-   * {@link retireScope} clear it.
-   */
-  identityCoverageIsUncertain(): boolean {
-    return this.#unattributableIdentityGap;
-  }
-
-  /**
-   * Mark every currently counted agent's lifetime uncertain: a loss of the hook
-   * lane or of the source an agent's completion is read from. Nothing here ends
-   * or forgets an agent — the identities and their counted state survive the gap —
-   * and each one is restored by its OWN next positive edge.
-   *
-   * `width` says what this caller actually lost, because the widths hide
-   * different things. An `identity-lane` hole additionally makes this projection's
-   * own agent set incomplete ({@link identityCoverageIsUncertain}): the caller
-   * cannot show it saw a start edge that arrived during the hole. A
-   * `completion-source` hole strands each counted agent's END and nothing else —
-   * identity edges kept arriving on the surviving lane — so it leaves the counted
-   * set complete and never widens the uncertainty past the agents already known.
-   */
-  noteCoverageGap(
-    scopeToken: unknown,
-    width: NativeClaudeAgentLifetimeGapWidth,
-  ): NativeClaudeAgentLifetimeOutcome {
+  noteCoverageGap(scopeToken: unknown): NativeClaudeAgentLifetimeOutcome {
     const refused = this.#fence(scopeToken);
     if (refused !== null) return refused;
-    // The hole is a fact about the projection's coverage whether or not a counted
-    // agent's state moved: with nothing counted yet, an agent can still have
-    // started inside the hole unseen.
-    if (width === "identity-lane") {
-      this.#unattributableIdentityGap = true;
-      this.#identityGaps += 1;
-      this.#startRevision += 1;
-    }
     let changed = false;
     for (const record of this.#agents.values()) {
       if (!record.counted || !record.trusted) continue;
-      // Not just a flag: the window's candidate boundary and completion evidence
-      // are retired with the certainty that supported them. A boundary witnessed
-      // BEFORE the hole says nothing about what happened DURING it, and leaving it
-      // in place would let a completion read afterwards combine with pre-gap
-      // evidence to close an identity that has not been observed since.
+      // A boundary witnessed BEFORE the hole says nothing about what happened during
+      // it, so it must not pair with a completion read afterwards.
       this.#openWindow(record, null);
       changed = true;
     }
@@ -417,17 +293,67 @@ export class NativeClaudeAgentLifetime {
   }
 
   /**
+   * Correct the counted set from one complete provider list, after the ledger applied
+   * it. `running` is every id the ledger then holds.
+   *
+   * The list never names an agent that is parked on its own work, so omission alone
+   * ends nobody. An agent is over when nothing it owns is running, it is not running
+   * itself, and its turn or its task ended or a gap hid what became of it. One whose
+   * turn still looks open may be a foreground agent, which is never listed, but only
+   * while something can be waiting for it: the root, unless this is the root's own
+   * `Stop`, or another running agent. An agent whose own work was seen to end stays
+   * too: that end is what wakes it, and its start edge or its completion follows.
+   *
+   * `knownThrough` is a {@link revision} the list is certain to be newer than; evidence
+   * after it stands. `self` is the agent whose turn end carried the list.
+   *
+   * The reopen path stays, so an agent dropped just before its wake counts again on
+   * its own start edge. No end is reported, because none was witnessed.
+   */
+  reconcile(
+    scopeToken: unknown,
+    running: ReadonlySet<string>,
+    knownThrough: number,
+    self: string | null,
+    mark: NativeClaudeAgentLifetimeMark | null,
+  ): void {
+    if (this.#fence(scopeToken) !== null) return;
+    const callerRunning = self !== null || this.liveIds().some((id) => running.has(id));
+    for (const record of this.#agents.values()) {
+      if (!record.counted || record.id === self || record.touched > knownThrough) continue;
+      const owned = record.owned.size;
+      for (const id of record.owned) if (!running.has(id)) record.owned.delete(id);
+      const waking = record.turnEnded && record.boundarySeq === 0 && !record.boundaryUnreadable
+        && record.owned.size === owned;
+      if (running.has(record.id) || record.owned.size > 0) {
+        record.trusted = true;
+        record.windowFloor ??= mark;
+      } else if (!record.trusted || record.completionSeq > 0 || (record.turnEnded ? !waking : !callerRunning)) {
+        this.#close(record, []);
+      }
+    }
+  }
+
+  /**
+   * The run now reads another file: `/clear`, `/resume`, or a rebound transcript.
+   * Running agents survive that. Every record read from here on was written after the
+   * change, so it is newer than any window already open, and an agent the change
+   * itself stopped is settled by the next complete list.
+   */
+  rebindSource(scopeToken: unknown): void {
+    if (this.#fence(scopeToken) !== null) return;
+    for (const record of this.#agents.values()) {
+      if (!record.counted) continue;
+      record.windowFloor = REBOUND_SOURCE;
+      record.trusted = false;
+    }
+  }
+
+  /**
    * Mark ONE counted agent's lifetime uncertain: the evidence that speaks for that
    * agent and no other — its own named child transcript — was lost, replaced, or
    * truncated. Other agents keep their standing, and this agent keeps its identity
-   * and its counted state; only its eligibility to be published as part of an exact
-   * live census goes, until its own evidence resumes.
-   *
-   * This is a KNOWN agent's scoped uncertainty and stays that: the identity is
-   * positively established, so it never widens into
-   * {@link identityCoverageIsUncertain}. A caller that can positively key this id in
-   * a fresh exact census may therefore still state an exact total over the agents it
-   * holds.
+   * and its counted state until its own evidence resumes or a complete list decides.
    */
   observeAgentGap(scopeToken: unknown, agentId: unknown): NativeClaudeAgentLifetimeOutcome {
     const refused = this.#fence(scopeToken);
@@ -464,8 +390,8 @@ export class NativeClaudeAgentLifetime {
    *
    * `mark` is the bound source's position at the instant this edge arrived, and it
    * becomes the new window's floor. Without it this observer cannot order a
-   * completion against this window at all, so the agent is preserved but reported
-   * as unresolved rather than closed on evidence it cannot place.
+   * completion against this window at all, so the agent is preserved
+   * rather than closed on evidence it cannot place.
    */
   observeAgentStart(
     scopeToken: unknown,
@@ -539,6 +465,7 @@ export class NativeClaudeAgentLifetime {
     const record = this.#known(agentId);
     if (record === null) return this.#outcome(false, "unknown-agent");
     this.#openWindow(record, mark);
+    record.touched = ++this.#seq;
     if (record.owned.has(memberId)) return this.#outcome(false, "no-change");
     record.owned.add(memberId);
     return this.#outcome(true, "ownership-observed");
@@ -583,13 +510,14 @@ export class NativeClaudeAgentLifetime {
     // A second boundary in one window means a turn whose start this run never saw.
     if (record.turnEnded) this.#startRevision += 1;
     if (!record.trusted || record.windowFloor === null) this.#openWindow(record, mark);
+    record.touched = ++this.#seq;
     record.turnEnded = true;
     record.boundaryUnreadable = inFlight === null;
-    const stillOwned = inFlight === null
-      // An unreadable payload cannot show that the agent owned nothing, so it
-      // cannot stand as a candidate end either.
-      ? true
-      : [...record.owned].some((id) => inFlight.includes(id));
+    // The list is session-wide and newer than everything this agent launched.
+    if (inFlight !== null) for (const id of record.owned) if (!inFlight.includes(id)) record.owned.delete(id);
+    // An unreadable payload cannot show that the agent owned nothing, so it
+    // cannot stand as a candidate end either.
+    const stillOwned = inFlight === null || record.owned.size > 0;
     record.boundarySeq = stillOwned ? 0 : ++this.#seq;
     return this.#outcome(true, stillOwned ? "parked" : "turn-ended");
   }
@@ -623,7 +551,7 @@ export class NativeClaudeAgentLifetime {
     let changed = false;
     const ended: string[] = [];
     const own = this.#agents.get(memberId);
-    if (end !== "finished" && own !== undefined && own.counted && own.trusted && this.#admitsCompletion(own, mark)) {
+    if (end !== "finished" && own !== undefined && own.counted && this.#admitsCompletion(own, mark)) {
       changed = true;
       // The turn is over too, so a late result of its last request cannot reopen it.
       own.turnEnded = true;
@@ -640,6 +568,7 @@ export class NativeClaudeAgentLifetime {
     for (const record of this.#agents.values()) {
       if (!record.counted || record.id === memberId) continue;
       if (!record.owned.delete(memberId)) continue;
+      record.touched = ++this.#seq;
       changed = true;
       this.#closeIfEnded(record, ended);
     }
@@ -647,42 +576,18 @@ export class NativeClaudeAgentLifetime {
     return this.#outcome(true, ended.length > 0 ? "agent-ended" : "settled", ended);
   }
 
-  /**
-   * Clear every agent fact at a scope boundary this observer cannot see through
-   * (a new conversation, a rebound transcript, a session end). The scope token
-   * stays bound so this run can establish new identities; nothing carries across.
-   *
-   * `boundary` states what this boundary proves about IDENTITY coverage, which is a
-   * separate question from which agents it retires. A `retire` boundary drops the
-   * tracked agents and CARRIES an unattributable identity hole: replacing the
-   * agents this projection holds says nothing about an agent it never learned
-   * existed, and a resumed or compacted history is exactly such a boundary. Only a
-   * `fresh-census` boundary — one that positively states a brand-new conversation
-   * began — ends the hole, because from there on every agent of this run has to
-   * arrive on a start edge this projection actually receives.
-   */
-  clearAgents(
-    scopeToken: unknown,
-    boundary: NativeClaudeAgentLifetimeBoundary,
-  ): NativeClaudeAgentLifetimeOutcome {
+  /** Forget every agent: the process that ran them ended. The scope stays bound. */
+  clearAgents(scopeToken: unknown): NativeClaudeAgentLifetimeOutcome {
     const refused = this.#fence(scopeToken);
     if (refused !== null) return refused;
     const had = this.#agents.size > 0;
     this.#agents.clear();
     this.#ended = [];
-    if (boundary === "fresh-census") {
-      // A positively new conversation: its agent census starts here, and every
-      // agent in it is named by a start edge this projection receives from now on.
-      this.#unattributableIdentityGap = false;
-    }
     return this.#outcome(had, had ? "scope-cleared" : "no-change");
   }
 
   /**
-   * Release the scope entirely. Nothing is carried into a later run — including
-   * the identity hole, which belongs to the run being released: a later run binds a
-   * different scope and every agent in it arrives on a start edge this projection
-   * receives under that scope.
+   * Release the scope entirely. Nothing is carried into a later run.
    */
   retireScope(scopeToken: unknown): void {
     if (!isValidNativeClaudeBackgroundScopeToken(scopeToken)) return;
@@ -690,7 +595,6 @@ export class NativeClaudeAgentLifetime {
     this.#scopeToken = null;
     this.#agents.clear();
     this.#ended = [];
-    this.#unattributableIdentityGap = false;
   }
 
   // --- internals -----------------------------------------------------------
@@ -746,6 +650,7 @@ export class NativeClaudeAgentLifetime {
         owned: new Set(),
         windowFloor: mark,
         trusted: mark !== null,
+        touched: ++this.#seq,
       });
       this.#startRevision += 1;
       return this.#outcome(true, "established");
@@ -755,12 +660,14 @@ export class NativeClaudeAgentLifetime {
       // counted again; the closed window's evidence is already gone.
       this.#dropEnded(id);
       this.#openWindow(existing, mark);
+      existing.touched = ++this.#seq;
       existing.counted = true;
       this.#startRevision += 1;
       return this.#outcome(true, "reopened");
     }
     if (existing.turnEnded || !existing.trusted) this.#startRevision += 1;
     this.#openWindow(existing, mark);
+    existing.touched = ++this.#seq;
     return this.#outcome(true, "execution-edge");
   }
 
@@ -796,6 +703,7 @@ export class NativeClaudeAgentLifetime {
   #admitsCompletion(record: AgentRecord, mark: NativeClaudeAgentLifetimeMark | null): boolean {
     const floor = record.windowFloor;
     if (floor === null || mark === null) return false;
+    if (floor === REBOUND_SOURCE) return true;
     if (mark.sourceToken !== floor.sourceToken) return false;
     return mark.offset >= floor.offset;
   }
@@ -806,10 +714,7 @@ export class NativeClaudeAgentLifetime {
    * some callers may act on, and only on THAT identity.
    */
   #closeIfEnded(record: AgentRecord, ended: string[]): boolean {
-    // An identity across an evidence gap is preserved and counted, never closed: its
-    // own end is a claim this observer can no longer support, and an exact zero
-    // would be a count the gap could contradict.
-    if (!record.counted || !record.trusted) return false;
+    if (!record.counted) return false;
     if (!record.turnEnded) return false;
     if (record.owned.size > 0) return false;
     if (record.boundarySeq === 0 || record.completionSeq === 0) return false;

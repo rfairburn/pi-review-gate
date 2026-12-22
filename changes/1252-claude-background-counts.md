@@ -1,15 +1,21 @@
-- Keep a hosted Claude Code session's `bg tasks` and `shells` counts when an
-  update is late, instead of showing `unknown`.
+- Keep a hosted Claude Code session's `bg tasks` and `shells` counts known instead of
+  showing `unknown`.
 
-  A count that has not been refreshed yet is no longer treated as lost:
+  Counts now follow one rule: the host tracks everything the Claude process is known to
+  be running, and every complete list Claude sends corrects it.
 
-  - Output from a running Monitor, such as a watchdog, leaves the task count alone,
-    including while a question and its follow-ups are open. A Monitor that expires
-    leaves the count at the time its launch set, without waiting for the turn to end.
-  - If the host stops being notified about Claude's transcript, it reads on from
-    where it was, so work that ended meanwhile is still counted.
-  - If part of the transcript can't be read while nothing is running, the counts
-    stay at zero through the rest of a foreground turn.
+  - Work started or stopped by subagents counts like any other, including a watchdog
+    Monitor a subagent runs.
+  - Open questions and their follow-ups, Monitor output, and late updates leave the
+    counts alone. Work that ends while a question is open is counted right away.
+  - A Monitor leaves the count as soon as Claude records its end: it expired, printed too
+    much, lost its WebSocket, or was stopped.
+  - `/clear`, `/resume`, and compaction no longer reset the counts, because Claude keeps
+    background work running through them.
+  - After a real loss, such as a refused hook, both counts come back with the next list
+    from the main conversation or a subagent. Before, the task count could stay
+    `unknown` until a new conversation.
 
-  Counts still become `unknown` when evidence is really missing. The host now
-  records which count and a fixed reason code in its private diagnostics log.
+  A command that prints Claude's exact Monitor end notice lowers the task count by one
+  until the next list. The host records why a count becomes `unknown`, as a fixed reason
+  code, in its private diagnostics log.

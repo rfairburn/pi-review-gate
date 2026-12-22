@@ -1553,6 +1553,7 @@ export interface NativeReviewCoordinatorHandle {
 	/** #754: any actual root tool activity; never a write classification. */
 	noteToolActivity(sessionId: string, activity: { toolName: string }): void;
 	noteToolObservation?(observation: NativeReviewToolObservation): void;
+	noteAcceptedUserSteer?(sessionId: string, turnId: string): void;
 	noteToolObservationGap?(sessionId: string, turnId?: string): void;
 	dispose(): Promise<unknown>;
 }
@@ -1616,6 +1617,7 @@ export interface NativeReviewLaneOwner {
 		 */
 		readonly managedTaskRevision?: (sessionId: string) => string;
 		readonly pendingTaskResults?: (sessionId: string) => readonly string[];
+		readonly confirmQueuedReviewPrompt?: NativeStatusObserver["confirmQueuedReviewPrompt"];
 		/**
 		 * #1217: what a coordinator needs to keep a conversation's review record
 		 * across a restart. `agentDir` is the canonical agent directory, never this
@@ -1954,6 +1956,8 @@ export interface NativeStatusObserver {
 	 * all; evidence it had and lost is a `null` side. It publishes nothing by itself.
 	 */
 	readReviewBackground?(request: NativeReviewBackgroundRequest): Promise<NativeReviewBackgroundReading | undefined>;
+	/** Check one queued Claude prompt against the current run's bound root transcript. */
+	confirmQueuedReviewPrompt?(sessionId: string, previousId: string, nextId: string, prompt: string): Promise<boolean>;
 	/** Retire this observer. Idempotent; it never signals or waits on the child. */
 	dispose(): void;
 }
@@ -8919,6 +8923,12 @@ export class InstanceManager {
 				managedTaskRevision: (sessionId: string): string =>
 					this.#nativeReviewManagedTaskRevision(run, sessionId),
 				pendingTaskResults: sessionId => this.#reviewContinuations(run, sessionId)?.tasks ?? [],
+				confirmQueuedReviewPrompt: async (sessionId, previous, next, prompt) => {
+					const observer = run.observer;
+					const current = () => backend === "claude" && run.observer === observer
+						&& this.#nativeReviewConversationVerified(record, run, workspace, sessionId);
+					return current() && await observer?.confirmQueuedReviewPrompt?.(sessionId, previous, next, prompt) === true && current();
+				},
 				...(agentDir === undefined ? {} : { recovery: {
 					agentDir,
 					verified: (sessionId: string): boolean =>
@@ -12640,6 +12650,11 @@ async #ensureNativeReviewDirectoryAsync(
 		};
 		const rootToolEvidence: NativeCodexRootToolEvidenceSink | undefined = lane !== undefined && ownsLane() ? {
 			managedServerName: this.#nativeMcpLane?.serverName,
+			noteAcceptedUserSteer: (sessionId, turnId) => {
+				if (ownsLiveResource() && resource && !ownedCodexBackendKnownEnded(resource)) {
+					lane.handle.noteAcceptedUserSteer?.(sessionId, turnId);
+				}
+			},
 			noteToolObservation: (observation) => {
 				try {
 					if (!ownsLiveResource() || resource === undefined || ownedCodexBackendKnownEnded(resource)) return;

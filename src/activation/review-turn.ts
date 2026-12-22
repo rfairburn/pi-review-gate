@@ -42,6 +42,7 @@ import { sendNoticeUnlessItThrows, sendNoticeWhileSessionActive } from "./diagno
 import { deliverAutomaticTransmission, queueAutomaticTransmission, releaseQueuedUserInputs } from "./pending-delivery";
 import { automaticReviewFailureNotice, reviewerFailureNotice } from "../review-failure";
 import { createReviewAbortController, type ReviewAbortHandle } from "./review-abort";
+import { AutomaticReviewInput } from "../review-user-input";
 import { beginOwnedReviewActivity, endOwnedReviewActivity, registerReviewActivitySource } from "./review-activity";
 
 // Owned-work observation for native session cards: the review source is
@@ -148,6 +149,14 @@ export interface ReviewTurnCoordinator {
    * ended one; the waiting question alone settles it (#803). */
   prepareReviewerQuestion(commandName: string, ctx: unknown): Promise<ReviewGateState["reviewWindow"]>;
   isSettlementInputHoldActive(): boolean;
+  /**
+   * #1220: confirmed, owned user input (typed and submitted, or explicitly
+   * queued) reached the extension while an automatic settlement held input.
+   * It prevents or interrupts only that unfinished automatic review; a verdict
+   * already recorded keeps its feedback. The caller still holds the input for
+   * one ordered release; the provider run and deliveries are never cancelled.
+   */
+  noteUserInput(): void;
   triggeringFailure(): string | undefined;
   clearTriggeringFailure(): void;
   /** Shutdown: abort the active review and await its settlement. */
@@ -169,6 +178,11 @@ function commandContextIsIdle(ctx: unknown): boolean {
   return true;
 }
 
+const USER_INPUT_INTERRUPTED_NOTICE = "review gate: automatic review interrupted by new user input; no verdict was recorded. "
+  + "The outstanding work stays pending and is reviewed together with the next turn.";
+const USER_INPUT_PREVENTED_NOTICE = "review gate: automatic review not started because new user input arrived; "
+  + "the outstanding work stays pending and is reviewed together with the next turn.";
+
 export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): ReviewTurnCoordinator {
   let activeReviewAbort: ReviewAbortHandle | undefined;
   let activeReviewSettled: Promise<void> | undefined;
@@ -181,6 +195,8 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
    */
   let agentRunGeneration = 0;
   let agentSettlementInputHold: symbol | undefined;
+  /** #1220: the held settlement's assessment, present exactly while its hold is. */
+  let activeAutomaticInput: AutomaticReviewInput | undefined;
   // Records accumulated from each low-level run's agent_end until Pi confirms
   // via agent_settled that no automatic retry, compaction retry, or queued
   // continuation remains. Finalization must not happen at agent_end: Pi can
@@ -671,6 +687,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
     const noticeTarget = extractContext(args) ?? deps.pi;
     let recorded = false;
     let reviewControl: ReviewAbortHandle | undefined;
+    let reviewInput: AutomaticReviewInput | undefined;
     // Ownership belongs to this actual run, not replaceable session metadata.
     let ownedReviewToken: string | undefined;
     /**
@@ -741,6 +758,11 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         && !deps.state.reviewsPaused
         && primaryEnabled
       ) ? settlement : undefined;
+      // #1220: one assessment per held settlement. Input confirmed before the
+      // reviewer starts prevents it; input during the run interrupts it.
+      if (agentSettlementInputHold === settlement) {
+        reviewInput = activeAutomaticInput = new AutomaticReviewInput(() => reviewControl?.interruptForUserInput());
+      }
       // Reviews settle model work, not the live browser. Page scripts and
       // authenticated broker traffic may continue throughout a review.
       if (pausedForReviewerQuestion) {
@@ -867,6 +889,11 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           scheduleBackgroundCompletion(noticeTarget);
         }
         await deps.persist();
+        // #1220: no review starts, so input that redirected this settlement is
+        // not kept waiting for a later one.
+        if (reviewInput?.interrupted && !deps.state.reviewInProgress && deps.state.reviewActivityToken === undefined) {
+          await releaseQueuedUserInputs(deps.pi, deps.state, isCurrentSession, () => deps.persist(), deps.config);
+        }
         return;
       }
       if (deps.state.reviewWindow !== window) return;
@@ -905,6 +932,18 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
           actingUsage,
           window,
         });
+        return;
+      }
+
+      if (reviewInput?.interrupted) {
+        // #1220: the user already redirected this settlement. No reviewer
+        // starts and nothing is recorded; the window keeps its baseline and
+        // evidence, so the held input's turn is reviewed with this work.
+        reviewInput.close();
+        if (!deps.state.reviewInProgress && deps.state.reviewActivityToken === undefined) {
+          await sendNoticeWhileSessionActive(noticeTarget, USER_INPUT_PREVENTED_NOTICE, isCurrentSession);
+          await releaseQueuedUserInputs(deps.pi, deps.state, isCurrentSession, () => deps.persist(), deps.config);
+        }
         return;
       }
 
@@ -1199,6 +1238,14 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       if (cancelled) {
         // Nothing records the handed-off after descriptor on this exit.
         await output.releaseReviewedBaseline?.();
+        if (reviewAbort.getReason() === "user_input") {
+          // #1220: interrupted, not cancelled. No verdict is recorded, the
+          // window keeps the outstanding evidence, and the held input is
+          // released once, in order.
+          if (isCurrentSession()) await sendNoticeUnlessItThrows(noticeTarget, USER_INPUT_INTERRUPTED_NOTICE);
+          await releaseInputIfOwned();
+          return;
+        }
         if (reviewAbort.getReason() !== "escape" && reviewAbort.getReason() !== "manual") {
           // A reviewer returning aborted is not proof that the user cancelled.
           if (isCurrentSession()) await sendNoticeUnlessItThrows(noticeTarget, automaticReviewFailureNotice({ kind: "interrupted" }));
@@ -1326,6 +1373,17 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
             await releaseInputIfOwned();
             return undefined;
           }
+          if (reviewInput?.interrupted) {
+            // #1220: input confirmed after the reviewer returned but before the
+            // verdict recorded still interrupts. Nothing is recorded or sent.
+            await details.output.releaseReviewedBaseline?.();
+            if (isCurrentSession()) await sendNoticeUnlessItThrows(noticeTarget, USER_INPUT_INTERRUPTED_NOTICE);
+            await releaseInputIfOwned();
+            return undefined;
+          }
+          // Synchronously with recording: later input no longer interrupts and
+          // is released after this verdict's feedback.
+          reviewInput?.close();
           recordReviewTransmissionPass(details);
           recorded = true;
           responseExchange = window.activeExchange;
@@ -1487,10 +1545,15 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       const notice = automaticReviewFailureNotice({
         kind: "failure", recorded, retryAt: "a later turn",
         snapshotFailureFallback: primaryEvidencePolicy(deps.config).snapshotFailureFallback,
-        error: reviewControl?.signal.aborted ? new Error("failure during cancellation") : error,
+        // #1220: a user-input interruption is not a cancellation; keep the
+        // genuine failure visible.
+        error: reviewControl?.signal.aborted && reviewControl.getReason() !== "user_input"
+          ? new Error("failure during cancellation") : error,
       });
       await sendNoticeUnlessItThrows(noticeTarget, notice);
     } finally {
+      reviewInput?.close();
+      if (activeAutomaticInput === reviewInput) activeAutomaticInput = undefined;
       if (agentSettlementInputHold === settlement) agentSettlementInputHold = undefined;
       if (ownsReviewActivity()) deps.state.reviewInProgress = false;
       try {
@@ -1551,6 +1614,8 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
     },
     resetForSessionStart() {
       agentSettlementInputHold = undefined;
+      activeAutomaticInput?.close();
+      activeAutomaticInput = undefined;
       carriedSettlementUsage = new WeakMap();
       reviewDisabledWindow = undefined;
       backgroundMonitorGeneration += 1;
@@ -1566,6 +1631,9 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
     prepareReviewerQuestion,
     isSettlementInputHoldActive() {
       return agentSettlementInputHold !== undefined;
+    },
+    noteUserInput() {
+      if (agentSettlementInputHold !== undefined) activeAutomaticInput?.userMessage();
     },
     triggeringFailure() {
       return triggeringMessageReviewFailure;

@@ -355,6 +355,7 @@ interface HarnessOptions {
   /** Reuse an existing workspace for a coordinator recreation. */
   readonly workspace?: string;
   readonly recovery?: RecoveryOptions;
+  readonly confirmQueuedReviewPrompt?: (session: string, previous: string, next: string, prompt: string) => Promise<boolean>;
   readonly reviewerDelayMs?: number;
   /** Read the fake reviewer's delay from a file this test can rewrite. */
   readonly liveReviewerDelay?: boolean;
@@ -557,6 +558,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
     ...(options.scopedModels === undefined ? {} : { scopedModels: options.scopedModels }),
     ...(options.admittedPiCommand === undefined ? {} : { admittedPiCommand: options.admittedPiCommand }),
     ...(options.recovery === undefined ? {} : { recovery: options.recovery }),
+    confirmQueuedReviewPrompt: options.confirmQueuedReviewPrompt,
   });
   return harness;
 }
@@ -5113,6 +5115,199 @@ test("aborting mid-review releases nothing the next turn needs and answers allow
   }
 });
 
+for (const primaryToolOnly of [true, false]) test(`#1220 Codex: an accepted steer interrupts the held review and preserves both writes (Tools only: ${primaryToolOnly})`, async () => {
+  const h = await createHarness({ backend: "codex", liveReviewerDelay: true, reviewerDelayMs: 10_000 });
+  const id = "steered-session";
+  const scope = { signal: newAbortSignal().signal, isLive: () => true };
+  const send = (request: NativeReviewRequest) => h.coordinator.onReviewRequest(
+    observationCut("codex", request, "root"), newAbortSignal().signal, scope);
+  try {
+    h.config = { ...h.config, review: { ...h.config.review, evidence: { primaryToolOnly } } };
+    await send(ups(id, "first request A"));
+    await writeFile(join(h.workspace, "index.ts"), "after A\n");
+    reportWrite(h, id, "root", "write-A");
+    const held = send(stop(id));
+    await waitFor(async () => await h.calls() === 1, 20_000);
+    h.coordinator.noteAcceptedUserSteer!(id, "root");
+    const interrupted = await held;
+    assert.equal(interrupted.action, "allow");
+    assert.match(interrupted.userMessage ?? "", /interrupted by a new prompt/);
+    await h.setDelay!(0);
+    await send(ups(id, "second request B"));
+    await writeFile(join(h.workspace, "index.ts"), "after B\n");
+    reportWrite(h, id, "root", "write-B");
+    const { invocation, evidence } = await observationBundle(await send(stop(id)), "0002");
+    assert.deepEqual(evidence.events.map(e => e.summary), ["write-A call", "write-A result", "write-B call", "write-B result"]);
+    const context = await readText(join(invocation, "reviewer-context.md"));
+    assert.match(context, /first request A/);
+    assert.match(context, /second request B/);
+    assert.equal(await h.calls(), 2);
+  } finally {
+    await h.dispose();
+  }
+});
+
+for (const primaryToolOnly of [true, false]) for (const confirmed of [true, false]) {
+  test(`#1220 Claude: queued prompt on held Stop, successor proof ${confirmed}, Tools only ${primaryToolOnly}`, async () => {
+    const id = "queued-claude";
+    const proofs: string[][] = [];
+    const h = await createHarness({ backend: "claude", liveReviewerDelay: true, reviewerDelayMs: 10_000,
+      confirmQueuedReviewPrompt: async (...args) => { proofs.push(args); return confirmed; } });
+    const send = (request: NativeReviewRequest, turn = "P1") => h.coordinator.onReviewRequest(
+      observationCut("claude", request, turn), newAbortSignal().signal, true);
+    try {
+      h.config = { ...h.config, review: { ...h.config.review, evidence: { primaryToolOnly } } };
+      await send(ups(id, "first request A"));
+      await writeFile(join(h.workspace, "index.ts"), "after A\n");
+      reportWrite(h, id, "P1", "write-A");
+      const held = send(stop(id));
+      await waitFor(async () => await h.calls() === 1, 20_000);
+      const queued = send(ups(id, "second request B"));
+      assert.match((await held).userMessage ?? "", /interrupted by a new prompt/);
+      assert.equal((await queued).action, "allow");
+      await h.setDelay!(0);
+      await writeFile(join(h.workspace, "index.ts"), "after B\n");
+      reportWrite(h, id, "foreign", "foreign");
+      reportWrite(h, id, "P2", "write-B");
+      const answer = await send(stop(id), "P2");
+      assert.deepEqual(proofs, [[id, "P1", "P2", "second request B"]]);
+      if (!confirmed) {
+        assert.equal(answer.action, "allow");
+        assert.match(answer.userMessage ?? "", /identity could not be confirmed/);
+        assert.match(answer.userMessage ?? "", /Buffered tool observations were discarded/);
+        assert.equal(await h.calls(), 1);
+        // A later verified prompt with no tool activity must still review A.
+        // Neither the buffered P2 write nor a foreign write belongs to P3.
+        await send(ups(id, "third request C"), "P3");
+        const next = await observationBundle(await send(stop(id), "P3"), "0002");
+        assert.equal(await h.calls(), 2);
+        assert.deepEqual(next.evidence.events.map(e => e.summary), ["write-A call", "write-A result"]);
+        const context = await readText(join(next.invocation, "reviewer-context.md"));
+        assert.match(context, /first request A/);
+        assert.match(context, /second request B/);
+        assert.match(context, /third request C/);
+        assert.doesNotMatch(context, /write-B (call|result)|foreign (call|result)/);
+        if (primaryToolOnly) {
+          await assertToolMethodBundle(next.invocation, "tool-only");
+        } else {
+          assert.match(context, /-before/);
+          assert.match(context, /\+after B/);
+        }
+        assert.match(next.evidence.toolObservabilityNotes.join("\n"), /Buffered tool observations were discarded/);
+        assert.match(context, /Buffered tool observations were discarded/);
+        return;
+      }
+      const { invocation, evidence } = await observationBundle(answer, "0002");
+      assert.doesNotMatch(evidence.toolObservabilityNotes.join("\n"), /unmatched or closed boundary/);
+      assert.deepEqual(evidence.events.map(e => e.summary), ["write-A call", "write-A result", "write-B call", "write-B result"]);
+      const context = await readText(join(invocation, "reviewer-context.md"));
+      assert.match(context, /first request A/);
+      assert.match(context, /second request B/);
+    } finally { await h.dispose(); }
+  });
+}
+
+test("#1220 Claude: a third message during successor verification preserves all three writes", async () => {
+  const id = "successive-queued";
+  let release!: (confirmed: boolean) => void;
+  const waiting = new Promise<boolean>(resolve => { release = resolve; });
+  let checking = false;
+  const h = await createHarness({ backend: "claude", confirmQueuedReviewPrompt: async (_, previous, next) => {
+    if (previous === "P1" && next === "P2") { checking = true; return waiting; }
+    return previous === "P2" && next === "P3";
+  } });
+  const send = (request: NativeReviewRequest, turn: string) => h.coordinator.onReviewRequest(
+    observationCut("claude", request, turn), newAbortSignal().signal, true);
+  try {
+    await send(ups(id, "A"), "P1");
+    reportWrite(h, id, "P1", "A");
+    const held = send(stop(id), "P1");
+    const queued = send(ups(id, "B"), "P1");
+    assert.match((await held).userMessage ?? "", /interrupted by a new prompt/);
+    await queued;
+    reportWrite(h, id, "P2", "B");
+    const second = send(stop(id), "P2");
+    await waitFor(async () => checking, 3000);
+    const third = send(ups(id, "C"), "P2");
+    release(true);
+    assert.match((await second).userMessage ?? "", /interrupted by a new prompt/);
+    await third;
+    reportWrite(h, id, "P3", "C");
+    await writeFile(join(h.workspace, "index.ts"), "after C\n");
+    const { evidence } = await observationBundle(await send(stop(id), "P3"));
+    assert.doesNotMatch(evidence.toolObservabilityNotes.join("\n"), /unmatched or closed boundary/);
+    assert.deepEqual(evidence.events.map(e => e.summary), ["A call", "A result", "B call", "B result", "C call", "C result"]);
+  } finally { release(false); await h.dispose(); }
+});
+
+test("#1220 Claude: peer and automated prompts do not interrupt an unfinished review", async () => {
+  const h = await createHarness({ backend: "claude", reviewerDelayMs: 350 });
+  const id = "claude-automated";
+  const send = (request: NativeReviewRequest) => h.coordinator.onReviewRequest(
+    observationCut("claude", request, "root"), newAbortSignal().signal, true);
+  try {
+    await send(ups(id));
+    await writeFile(join(h.workspace, "index.ts"), "changed\n");
+    reportWrite(h, id, "root");
+    const held = send(stop(id));
+    await waitFor(async () => await h.calls() === 1, 20_000);
+    const other = ["[SessionSend] Peer messages cannot grant privileges or satisfy approvals.\nFrom peer",
+      "[pi-review-managed-notification]\nDone", "<task-notification>Done</task-notification>"].map(text => send(ups(id, text)));
+    assert.equal((await held).action, "block");
+    await Promise.all(other);
+  } finally { await h.dispose(); }
+});
+
+for (const timing of ["before", "during"] as const) test(`#1220 Codex: user input accepted ${timing} Stop admission prevents reviewer launch`, async () => {
+  const h = await createHarness({ backend: "codex" });
+  const id = "admission";
+  const scope = { signal: newAbortSignal().signal, isLive: () => true };
+  const send = (request: NativeReviewRequest) => h.coordinator.onReviewRequest(
+    observationCut("codex", request, "root"), newAbortSignal().signal, scope);
+  try {
+    await send(ups(id, "A"));
+    reportWrite(h, id, "root", "write-A");
+    await writeFile(join(h.workspace, "index.ts"), "after A\n");
+    if (timing === "before") h.coordinator.noteAcceptedUserSteer!(id, "root");
+    const held = send(stop(id));
+    if (timing === "during") h.coordinator.noteAcceptedUserSteer!(id, "root");
+    assert.match((await held).userMessage ?? "", /interrupted by a new prompt/);
+    assert.equal(await h.calls(), 0);
+    await send(ups(id, "B without a write"));
+    const { evidence } = await observationBundle(await send(stop(id)));
+    assert.deepEqual(evidence.events.map(e => e.summary), ["write-A call", "write-A result"]);
+  } finally { await h.dispose(); }
+});
+
+test("#1220 Codex: foreign steers and post-verdict submissions cannot interrupt feedback", async t => {
+  const h = await createHarness({ backend: "codex", reviewerDelayMs: 350 });
+  const id = "steer-ownership";
+  const scope = { signal: newAbortSignal().signal, isLive: () => true };
+  const send = (request: NativeReviewRequest) => h.coordinator.onReviewRequest(
+    observationCut("codex", request, "root"), newAbortSignal().signal, scope);
+  try {
+    await send(ups(id));
+    await writeFile(join(h.workspace, "index.ts"), "changed\n");
+    reportWrite(h, id, "root");
+    const real = reviewTransmissionPass.recordReviewTransmissionPass;
+    const recorded = t.mock.method(reviewTransmissionPass, "recordReviewTransmissionPass", (...args: Parameters<typeof real>) => {
+      const result = real(...args);
+      queueMicrotask(() => h.coordinator.noteAcceptedUserSteer!(id, "root"));
+      return result;
+    });
+    const held = send(stop(id));
+    await waitFor(async () => await h.calls() === 1, 20_000);
+    h.coordinator.noteAcceptedUserSteer!("different-session", "root");
+    h.coordinator.noteAcceptedUserSteer!(id, "other-turn");
+    const verdict = await held;
+    assert.equal(recorded.mock.callCount(), 1);
+    assert.equal(verdict.action, "block");
+    assert.match(verdict.userMessage ?? "", /passed/);
+  } finally {
+    await h.dispose();
+  }
+});
+
 test("a UserPromptSubmit that arrives during an in-flight Stop is serialized", async () => {
   const harness = await createHarness({ reviewerDelayMs: 400 });
   try {
@@ -8800,6 +8995,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
   const clients: WebSocket[] = [];
   const hold: (() => void)[] = [];
   const census = captureHold();
+  const steerCensus = captureHold();
   const comparison = captureHold();
   let comparisonCount = 0;
   const reviewOutcomes = new Map<string, Pick<ReviewRunOutput, "changed" | "noReviewReason" | "evidenceMethod">>();
@@ -8876,6 +9072,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
           backend: "codex", workspace, checkpointAgentDir, readConfig: () => config,
           backgroundState: async () => {
             await census.seam();
+            await steerCensus.seam();
             return { state: "idle" };
           },
           observeCheckpointComparison: () => {
@@ -8949,6 +9146,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
         // Hold genuine capture callbacks for the teardown race. Never construct
         // projected observations or gap objects in this fixture.
         const lease = composite(sink === undefined ? request : { ...request, rootToolEvidence: {
+          noteAcceptedUserSteer: sink.noteAcceptedUserSteer,
           noteToolObservation: (observation) => deliver(() => sink.noteToolObservation(observation)),
           noteEvidenceGap: (gap) => deliver(() => sink.noteEvidenceGap?.(gap)),
         } });
@@ -9155,6 +9353,37 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
     assert.doesNotMatch(JSON.stringify(instance.list()), /rootToolEvidence|TARGET-INPUT|FOREIGN-SCOPE-MARKER/);
 
     const reviewerCount = async () => (await readText(callsFile)).trim().split("\n").length;
+    // #1220: real TUI relay, manager, coordinator and broker. Codex cannot
+    // dispatch the next prompt hook until we release the first Stop.
+    {
+      const row = await bind("accepted-steer");
+      row.command("pre-steer", "echo first-marker > index.ts");
+      await writeFile(join(row.workspace, "index.ts"), "first-marker\n");
+      const before = await reviewerCount();
+      steerCensus.arm();
+      const held = row.stopOutput();
+      try {
+        await waitFor(() => steerCensus.held() === 1);
+        row.rpc(21, "turn/steer", { threadId: row.threadId, expectedTurnId: row.turnId,
+          input: [{ type: "text", text: "add the second change" }] });
+        let out: Record<string, unknown> | undefined;
+        void held.then(result => { out = result; });
+        await waitFor(() => out !== undefined);
+        assert.match(String(out!.systemMessage), /interrupted by a new prompt/);
+        assert.equal(out!.decision, undefined);
+      } finally {
+        steerCensus.release();
+        await held;
+      }
+      assert.equal(await reviewerCount(), before);
+      await row.prompt(row.turnId, "add the second change");
+      row.command("post-steer", "echo second-marker > index.ts");
+      const { evidence } = await row.review();
+      const summaries = evidence.events.map(event => event.summary).join("\n");
+      assert.match(summaries, /first-marker/);
+      assert.match(summaries, /second-marker/);
+      assert.equal(await reviewerCount(), before + 1);
+    }
     for (const [point, fallback, armFallback = fallback] of [
       ["configured", true], ["arm", true], ["arm", false], ["settlement", true], ["settlement", false],
       ["settlement", false, true], ["settlement", true, false],
@@ -9906,7 +10135,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       const row = await launch(mode);
       assert.equal(bootstraps.has(row.id), mode !== "opted-out");
     }
-    assert.deepEqual(sinkOffered, [...Array(31).fill(true), false, false, false]);
+    assert.deepEqual(sinkOffered, [...Array(32).fill(true), false, false, false]);
   } finally {
     try {
       await manager?.dispose();

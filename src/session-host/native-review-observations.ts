@@ -207,6 +207,7 @@ interface Cut {
    * their call, missing observations, and workspace drift never set it.
    */
   readonly passWrite?: true;
+  retiredToolIds?: Iterable<string>;
   /** ID-only replay protection and payload-free loss while a known prompt is arming. */
   readonly opening?: {
     readonly tools: Map<string, SeenTool>;
@@ -347,6 +348,30 @@ export class NativeReviewObservations {
     if (interval?.state !== "open" || interval.turnId !== turnId || interval.window !== window
       || window.activeExchange !== interval.exchange || !interval.exchange.baseline) return undefined;
     return { turnId, gap: false, exactGap: false, scopedGap: false, reviewablePair: false };
+  }
+
+  /** A confirmed steer released this exact Stop before a verdict. Start a
+   * fresh interval for its prompt without losing sealed evidence or pairing
+   * late edges from the previous interval with the new work. */
+  resumeSteeredPrompt(stop: Cut, window: ReviewWindow | undefined): Cut | undefined {
+    const previous = stop.interval;
+    if (!window || stop !== this.latest || !previous || previous !== this.interval
+      || !this.matchesStop(stop, window)) return undefined;
+    previous.state = "discarded";
+    this.interval = undefined;
+    this.gap ||= previous.lateGap || previous.scopedGap || previous.exactGap;
+    const cut = this.cut("UserPromptSubmit", previous.turnId);
+    cut.retiredToolIds = previous.tools.keys();
+    return cut;
+  }
+
+  /** A queued Claude prompt is a known boundary, not a missing Stop. Leave
+   * the sealed batch with its owning exchange until the successor is proved. */
+  detachQueuedPredecessor(turnId: string, window: ReviewWindow): void {
+    const prior = this.interval;
+    if (prior?.state !== "sealed" || prior.turnId !== turnId || prior.window !== window) return;
+    this.gap ||= prior.lateGap || prior.scopedGap || prior.exactGap;
+    this.interval = undefined;
   }
 
   /** Freeze at hook receipt, before any queued or in-flight settlement can yield. */
@@ -584,6 +609,10 @@ export class NativeReviewObservations {
       else tools.set(early.toolId, { phases: 0 });
     }
     if (tools.size > 0 || overflow) this.gap = true;
+    for (const id of cut.retiredToolIds ?? []) {
+      if (tools.size >= MAX_NATIVE_TURN_TOOL_IDS) { overflow = this.gap = true; break; }
+      tools.set(id, { phases: 0 });
+    }
     if (!overflow) {
       const interval = this.open(window, window.activeExchange, cut.turnId, tools, false, rollingPayload);
       interval.exactGap = cut.opening?.exactGap ?? false;

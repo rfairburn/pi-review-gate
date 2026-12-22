@@ -83,6 +83,7 @@ import { getSessionHostSpawnCapability } from "./session-host/spawn-capability";
 import { registerSessionSpawnTool } from "./session-host/spawn-tool";
 import { registerSessionHostsTool } from "./session-host/hosts-tool";
 import { registerSessionPeerTools, SESSION_PEERS_TOOL_NAME, SESSION_SEND_TOOL_NAME, sessionPeerNestedCallRefusal } from "./session-host/session-peer-tools";
+import { isSessionPeerPrompt } from "./session-host/session-peer";
 import { consumeSessionHostStartupRequest } from "./session-host/startup-request";
 import {
   beginSessionHostRestore,
@@ -93,6 +94,7 @@ import {
   warmPiTuiHost,
 } from "./message-expansion";
 import { prewarmPiAgentPeer } from "./peer-prewarm";
+import { observeChatSubmissions } from "./native-editor-bridge";
 import { warmNativeExpansionHost } from "./presentation-hints";
 import {
   EXECUTOR_TOOL_CATALOG_ENV,
@@ -822,6 +824,10 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
       // genuinely absent peer keeps the honest native full fallback instead
       // of failing the session.
       await Promise.all([warmNativeExpansionHost(), warmPiTuiHost()]);
+      // During agent_settled Pi can defer the ordinary input event until
+      // the review returns. Observe submission without sending the text again.
+      await observeChatSubmissions(context, () => sessionEpoch === restoreSessionEpoch,
+        () => { if (sessionActive) reviewTurn.noteUserInput(); }).catch(() => undefined);
     }
     await sessionPersistence.awaitSaveTail();
     nativeToolPreflight.reset();
@@ -1150,6 +1156,10 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
         channel: "follow_up",
         message: queued,
       });
+      // #1220: confirmed user input, typed or explicitly queued, prevents or
+      // interrupts only an unfinished automatic review. It stays held above
+      // for one ordered release; peer and automation input never interrupt.
+      if (userPrompt && !isSessionPeerPrompt(queued)) reviewTurn.noteUserInput();
       await sessionPersistence.persist();
       return { action: "handled" };
     }

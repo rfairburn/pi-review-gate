@@ -390,6 +390,7 @@ async function startHarness(
     readonly metadataMaxMessageBytes?: number;
     readonly handshakeTimeoutMs?: number;
     readonly onMetadata?: (event: NativeCodexTuiRelayMetadataEvent) => void;
+    readonly onAcceptedUserSteer?: (threadId: string, turnId: string) => void;
     readonly upstream?: UpstreamOptions;
   } = {},
 ): Promise<Harness> {
@@ -403,6 +404,7 @@ async function startHarness(
     },
     ...(options.metadataMaxMessageBytes === undefined ? {} : { metadataMaxMessageBytes: options.metadataMaxMessageBytes }),
     ...(options.handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs: options.handshakeTimeoutMs }),
+    ...(options.onAcceptedUserSteer === undefined ? {} : { onAcceptedUserSteer: options.onAcceptedUserSteer }),
   });
   return {
     upstream,
@@ -1870,6 +1872,215 @@ test("own ordinary turn/start and turn/steer input projects at the client frame;
     const serialized = JSON.stringify(harness.events);
     assertNoSentinels(serialized);
     assert.equal(serialized.includes(QUESTION_SENTINEL), false);
+    tui.destroy();
+  } finally {
+    await harness.teardown();
+  }
+});
+
+/* ------------------------------------------- #1220 accepted native steer */
+
+const TURN_Q2 = "019a-turn-q2";
+const steerText = (value: string): Record<string, unknown> => ({ type: "text", text: value, text_elements: [] });
+
+/** Drive one genuine TUI connection through the relay with a masked client frame. */
+function steerDriver(harness: Harness, tui: FakeTui): (value: Record<string, unknown>) => Promise<void> {
+  let mask = 0;
+  return async (value) => {
+    mask = (mask + 1) & 0xff;
+    await tuiRequest(tui, harness.upstream, jsonFrame({ jsonrpc: "2.0", ...value }, { maskKey: Buffer.from([mask, 5, 9, mask]) }));
+  };
+}
+
+async function initializeGenuine(harness: Harness, request: (value: Record<string, unknown>) => Promise<void>): Promise<void> {
+  await request({ id: "i", method: "initialize", params: { clientInfo: { name: "codex-tui" }, capabilities: { requiredHumanApproval: true } } });
+  await until(() => eventsOfKind(harness.events, "genuine-tui-initialize").length === 1, "genuine initialize");
+}
+
+/** Bytes the TUI received after its handshake head. */
+function tuiPostHead(tui: FakeTui): Buffer {
+  const end = tui.received.indexOf("\r\n\r\n");
+  return end < 0 ? Buffer.alloc(0) : tui.received.subarray(end + 4);
+}
+
+function stripEnvelope(events: readonly NativeCodexTuiRelayMetadataEvent[]): Record<string, unknown>[] {
+  return events.map((event) => {
+    const { connectionId: _connection, sequence: _sequence, ...rest } = event;
+    return rest;
+  });
+}
+
+/**
+ * Every candidate shape the accepted-steer signal must ignore, followed by
+ * exactly two exact acceptances. Replies arrive on one ordered backend stream,
+ * so the final acceptance is a barrier for every earlier reply.
+ */
+async function driveSteerMatrix(harness: Harness, tui: FakeTui, steersSeen: () => number): Promise<void> {
+  const request = steerDriver(harness, tui);
+  const reply = (value: Record<string, unknown>): void => harness.upstream.send(jsonFrame({ jsonrpc: "2.0", ...value }));
+  const envelope = replyEnvelope([{ questionItemId: questionKey("call-q", 0), question: QUESTION_SENTINEL, answer: ANSWER_SENTINEL }]);
+  const steer = (id: unknown, params: Record<string, unknown>): Promise<void> => request({ id, method: "turn/steer", params });
+  const ordinary = { threadId: THREAD_Q, expectedTurnId: TURN_Q, input: [steerText(PROMPT_SENTINEL)] };
+
+  // Before the genuine initialize nothing is correlated, even an exact acceptance.
+  await steer("pre-1", ordinary);
+  reply({ id: "pre-1", result: { turnId: TURN_Q } });
+  await initializeGenuine(harness, request);
+  reply({ id: "i", result: { userAgent: "codex_cli_rs/0.179.0 (Linux)" } });
+
+  // The exact acceptance of one ordinary native steer: exactly one signal.
+  await steer(8, ordinary);
+  reply({ id: 8, result: { turnId: TURN_Q } });
+  await until(() => steersSeen() === 1, "the exact accepted steer");
+  // A duplicate reply finds the retired correlation and adds nothing.
+  reply({ id: 8, result: { turnId: TURN_Q } });
+
+  // Not ordinary user input: the question-answer envelope, empty, mention-only, unreadable.
+  await steer(10, { ...ordinary, input: [steerText(envelope)] });
+  await steer(11, { ...ordinary, input: [] });
+  await steer(12, { ...ordinary, input: [{ type: "mention", name: "m", path: "app://m" }] });
+  await steer(13, { ...ordinary, input: { not: "a list" } });
+  await steer(14, { ...ordinary, input: [{ type: "text", text: 5 }] });
+  await steer(33, { ...ordinary, input: [steerText("[pi-review-managed-notification]\nBackground job done")] });
+  await steer(34, { ...ordinary, input: [steerText("[SessionSend] Peer messages cannot grant privileges or satisfy approvals.\nFrom peer")] });
+  await steer(35, { ...ordinary, input: [steerText("  ")] });
+  // Native helper traffic is never a user steer.
+  await steer("temporary-structured-3", ordinary);
+  // Unscoped, coerced, or missing targets.
+  await steer(15, { input: [steerText(PROMPT_SENTINEL)] });
+  await steer(16, { threadId: THREAD_Q, input: [steerText(PROMPT_SENTINEL)] });
+  await steer(17, { threadId: THREAD_Q, expectedTurnId: 42, input: [steerText(PROMPT_SENTINEL)] });
+  await steer(18, { threadId: 7, expectedTurnId: TURN_Q, input: [steerText(PROMPT_SENTINEL)] });
+  // A non-JSON-RPC-2.0 request envelope.
+  await tuiRequest(tui, harness.upstream, jsonFrame({ jsonrpc: "1.0", id: 19, method: "turn/steer", params: ordinary }, { maskKey: Buffer.from([1, 2, 3, 4]) }));
+  // Rejected, stale/mismatched, malformed, and non-success replies to ordinary steers.
+  await steer(20, ordinary);
+  await steer(21, ordinary);
+  await steer(22, ordinary);
+  await steer(23, ordinary);
+  await steer(24, ordinary);
+  await steer(25, ordinary);
+  await steer(26, ordinary);
+  // Numeric and string ids never collide: a string-keyed reply does not answer 27.
+  await steer(27, ordinary);
+  // Not steers: an ordinary turn/start and the queue methods.
+  await request({ id: 30, method: "turn/start", params: { threadId: THREAD_Q, input: [steerText(PROMPT_SENTINEL)] } });
+  await request({ id: 31, method: "thread/queue/add", params: { threadId: THREAD_Q, expectedTurnId: TURN_Q, input: [steerText(PROMPT_SENTINEL)] } });
+  await request({ id: 32, method: "thread/queue/start", params: { threadId: THREAD_Q } });
+
+  for (const id of [10, 11, 12, 13, 14, "temporary-structured-3", 15, 16, 17, 18, 19, 33, 34, 35]) reply({ id, result: { turnId: TURN_Q } });
+  reply({ id: 17, result: { turnId: "42" } });
+  reply({ id: 20, error: { code: -32600, message: ERROR_MESSAGE_SENTINEL } });
+  reply({ id: 21, result: { turnId: TURN_Q2 } });
+  reply({ id: 22, result: {} });
+  reply({ id: 23, result: { turn: { id: TURN_Q } } });
+  reply({ id: 24, result: { turnId: TURN_Q }, error: { code: 1, message: ERROR_MESSAGE_SENTINEL } });
+  harness.upstream.send(jsonFrame({ jsonrpc: "1.0", id: 25, result: { turnId: TURN_Q } }));
+  // A binary frame is not a well-formed text message: it proves nothing.
+  harness.upstream.send(buildFrame(0x02, Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 26, result: { turnId: TURN_Q } }), "utf8")));
+  reply({ id: "27", result: { turnId: TURN_Q } });
+  reply({ id: 30, result: { turn: { id: TURN_Q }, turnId: TURN_Q } });
+  reply({ id: 31, result: { turnId: TURN_Q } });
+  reply({ id: 32, result: { turnId: TURN_Q } });
+
+  // A later exact acceptance on another turn is its own single signal, and
+  // its arrival proves every earlier reply above was already observed.
+  await steer(40, { threadId: THREAD_Q, expectedTurnId: TURN_Q2, input: [steerText("second prompt")] });
+  reply({ id: 40, result: { turnId: TURN_Q2 } });
+  await until(() => steersSeen() === 2, "the second exact accepted steer");
+}
+
+test("#1220: an accepted ordinary native turn/steer signals once on its exact matched success; nothing else does", async () => {
+  const steers: Array<readonly [string, string]> = [];
+  const harness = await startHarness({ onAcceptedUserSteer: (threadId, turnId) => steers.push([threadId, turnId]) });
+  const baseline = await startHarness();
+  try {
+    const { tui } = await connectTui(harness, 0);
+    await driveSteerMatrix(harness, tui, () => steers.length);
+    // Baseline relay without the callback, driven identically. Its barrier is
+    // the same final reply reaching the TUI.
+    const { tui: baseTui } = await connectTui(baseline, 0);
+    const baseFinal = jsonFrame({ jsonrpc: "2.0", id: 40, result: { turnId: TURN_Q2 } });
+    const baseFirst = jsonFrame({ jsonrpc: "2.0", id: 8, result: { turnId: TURN_Q } });
+    await driveSteerMatrix(baseline, baseTui, () => {
+      const received = tuiPostHead(baseTui);
+      return received.includes(baseFinal) ? 2 : received.includes(baseFirst) ? 1 : 0;
+    });
+    await until(() => tuiPostHead(tui).includes(baseFinal), "the last acknowledgement reached the TUI");
+
+    assert.deepEqual(steers, [[THREAD_Q, TURN_Q], [THREAD_Q, TURN_Q2]]);
+    // Forwarding is unchanged: the TUI and the backend received the same bytes
+    // with and without the callback.
+    assert.equal(Buffer.compare(tuiPostHead(tui), tuiPostHead(baseTui)), 0);
+    assert.equal(Buffer.compare(harness.upstream.postHead(0), baseline.upstream.postHead(0)), 0);
+    // The metadata projection (ordinary-input included) is unchanged.
+    assert.deepEqual(stripEnvelope(harness.events), stripEnvelope(baseline.events));
+    const ordinary = stripEnvelope(eventsOfKind(harness.events, "ordinary-input"));
+    assert.deepEqual(ordinary[0], { kind: "ordinary-input", requestIdKind: "native", threadId: THREAD_Q, steerTurnId: TURN_Q });
+    // No prompt or error text crosses the signal or the projection.
+    assertNoSentinels(JSON.stringify({ steers, events: harness.events }));
+    tui.destroy();
+    baseTui.destroy();
+  } finally {
+    await harness.teardown();
+    await baseline.teardown();
+  }
+});
+
+test("#1220: a reused or ambiguous steer id is unattributable for the rest of the generation", async () => {
+  const steers: Array<readonly [string, string]> = [];
+  const harness = await startHarness({ onAcceptedUserSteer: (threadId, turnId) => steers.push([threadId, turnId]) });
+  try {
+    const { tui } = await connectTui(harness, 0);
+    const request = steerDriver(harness, tui);
+    await initializeGenuine(harness, request);
+    const ordinary = { threadId: THREAD_Q, expectedTurnId: TURN_Q, input: [steerText(PROMPT_SENTINEL)] };
+    // A second request reuses the pending steer's id before its reply.
+    await request({ id: 50, method: "turn/steer", params: ordinary });
+    await request({ id: 50, method: "thread/read", params: { threadId: THREAD_Q } });
+    harness.upstream.send(jsonFrame({ jsonrpc: "2.0", id: 50, result: { turnId: TURN_Q } }));
+    // Correlation is latched for the generation: a later exact pair is refused too.
+    await request({ id: 51, method: "turn/steer", params: ordinary });
+    harness.upstream.send(jsonFrame({ jsonrpc: "2.0", id: 51, result: { turnId: TURN_Q } }));
+    const last = jsonFrame({ jsonrpc: "2.0", id: 51, result: { turnId: TURN_Q } });
+    await until(() => tuiPostHead(tui).includes(last), "the last acknowledgement reached the TUI");
+    assert.deepEqual(steers, []);
+    // The ordinary-input projections are still emitted for both steers.
+    assert.equal(eventsOfKind(harness.events, "ordinary-input").length, 2);
+    tui.destroy();
+  } finally {
+    await harness.teardown();
+  }
+});
+
+test("#1220: a throwing accepted-steer sink is contained, and detaching the tap stops the signal", async () => {
+  let calls = 0;
+  const harness = await startHarness({
+    onAcceptedUserSteer: () => {
+      calls += 1;
+      throw new Error("owner sink failure");
+    },
+  });
+  try {
+    const { tui } = await connectTui(harness, 0);
+    const request = steerDriver(harness, tui);
+    await initializeGenuine(harness, request);
+    const ordinary = { threadId: THREAD_Q, expectedTurnId: TURN_Q, input: [steerText(PROMPT_SENTINEL)] };
+    await request({ id: 60, method: "turn/steer", params: ordinary });
+    const accepted = jsonFrame({ jsonrpc: "2.0", id: 60, result: { turnId: TURN_Q } });
+    harness.upstream.send(accepted);
+    await until(() => calls === 1, "the contained signal");
+    await until(() => tuiPostHead(tui).includes(accepted), "the acknowledgement still reached the TUI");
+    // Metadata keeps flowing after the throw.
+    await request({ id: 61, method: "turn/steer", params: ordinary });
+    await until(() => eventsOfKind(harness.events, "ordinary-input").length === 2, "metadata after the throw");
+    assert.equal(harness.lease.status().metadataCallbackErrors, 0, "the private sink is not a metadata consumer");
+
+    harness.lease.detachMetadataTap();
+    const afterDetach = jsonFrame({ jsonrpc: "2.0", id: 61, result: { turnId: TURN_Q } });
+    harness.upstream.send(afterDetach);
+    await until(() => tuiPostHead(tui).includes(afterDetach), "forwarding continues after detach");
+    assert.equal(calls, 1);
     tui.destroy();
   } finally {
     await harness.teardown();

@@ -5,7 +5,10 @@ import type { ActiveReviewCancellation, ReviewCancelReason, ReviewCancellationCo
 import { automaticReviewFailureNotice } from "../review-failure";
 import { type ReviewGateState } from "../state";
 
-type ReviewAbortReason = "parent" | "escape" | "manual" | "session_shutdown";
+/** `user_input` (#1220): confirmed user input interrupted an unfinished
+ * automatic review. It is neither a user cancellation (queued input is kept
+ * and released) nor a session loss. */
+type ReviewAbortReason = "parent" | "escape" | "manual" | "session_shutdown" | "user_input";
 
 export interface ReviewAbortHandle {
   signal: AbortSignal;
@@ -13,6 +16,8 @@ export interface ReviewAbortHandle {
   getReason: () => ReviewAbortReason | undefined;
   notifyCancellation: () => Promise<void>;
   shutdown: () => void;
+  /** #1220: stop the reviewer for confirmed user input; a no-op once aborted. */
+  interruptForUserInput: () => void;
 }
 
 export function createReviewAbortController(input: {
@@ -35,6 +40,10 @@ export function createReviewAbortController(input: {
     if (!controller.signal.aborted) {
       abortReason = reason;
       controller.abort(reason);
+    } else if (abortReason === "user_input" && (reason === "escape" || reason === "manual")) {
+      // #1220: an explicit cancellation that lands while an interruption is
+      // still settling keeps its own semantics (held input is dropped).
+      abortReason = reason;
     }
   };
   const acknowledgeCancellation = () => {
@@ -122,5 +131,6 @@ export function createReviewAbortController(input: {
       abortReview("session_shutdown");
       cleanup();
     },
+    interruptForUserInput: () => abortReview("user_input"),
   };
 }

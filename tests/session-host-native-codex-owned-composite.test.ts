@@ -1616,11 +1616,13 @@ test("an invalid private evidence sink is rejected before the wrapped backend fa
 });
 
 test("a launch that carries the owner-private review sink receives only its own root turn's observations", async () => {
+  const steers: string[][] = [];
   const observations: NativeCodexRootToolEvidenceObservation[] = [];
   const gaps: NativeCodexRootEvidenceGap[] = [];
   const harness = createHarness({
     request: {
       rootToolEvidence: {
+        noteAcceptedUserSteer: (thread: string, turn: string) => { steers.push([thread, turn]); },
         noteToolObservation: (observation: NativeCodexRootToolEvidenceObservation): void => {
           observations.push(observation);
         },
@@ -1639,6 +1641,8 @@ test("a launch that carries the owner-private review sink receives only its own 
   relay.emit(startEvent("thread-a"));
   relay.emit(workEvent("thread-a", "turn-1"));
 
+  relay.emit({ kind: "turn-started", connectionId: CONNECTION, sequence: 4, threadId: "thread-a", turnId: "turn-1" });
+
   // A helper or child thread's item is never this row's root, even with the
   // private edge attached and even though the relay already bounded it.
   relay.input.onRootItemEdge!(rootEdgeItem("thread-helper", "turn-1", "cmd-helper"));
@@ -1650,6 +1654,10 @@ test("a launch that carries the owner-private review sink receives only its own 
   relay.input.onRootItemEdge!({ kind: "turn-start-resolution", token: 1, turnId: "turn-1" });
 
   relay.input.onRootItemEdge!(rootEdgeItem("thread-a", "turn-1", "cmd-1"));
+  relay.input.onAcceptedUserSteer!("thread-helper", "turn-1");
+  relay.input.onAcceptedUserSteer!("thread-a", "other");
+  relay.input.onAcceptedUserSteer!("thread-a", "turn-1");
+  assert.deepEqual(steers, [["thread-a", "turn-1"]]);
   // SUCCESS IS REQUIRED, not inferred from an empty lane. With no `project` seam
   // injected this path runs the REAL shared `projectObservedToolEvidence`, so a
   // green assertion here is only satisfiable when the projector actually exists

@@ -224,6 +224,53 @@ function resolveNativeEditorHost(): Promise<NativeEditorHost | undefined> {
 }
 
 // ---------------------------------------------------------------------------
+// Chat submission during Pi's agent_settled barrier
+// ---------------------------------------------------------------------------
+
+const chatSubmissionFactories = new WeakSet<NativeEditorFactory>();
+
+/** Pi defers the input hook until settlement returns. Observe the actual chat
+ * callback on Pi's own editor instead. Never interpret a key or an empty draft
+ * as delivery. A foreign editor, including a temporary field, owns its slot. */
+export async function observeChatSubmissions(
+  context: unknown, current: () => boolean, submitted: (text: string) => void,
+): Promise<void> {
+  if (!isRecord(context) || !isRecord(context.ui)) return;
+  const ui: NativeEditorFieldUi = context.ui;
+  if (!ui.getEditorComponent || !ui.setEditorComponent) return;
+  const { getEditorComponent, setEditorComponent } = ui;
+  let active: NativeEditorBaseInstance | undefined;
+  const host = await resolveNativeEditorHost().catch(() => undefined);
+  if (!host || !current() || getEditorComponent() !== undefined) return;
+  const factory: NativeEditorFactory = (tui, theme, keys) => {
+    const editor = new host.CustomEditor(tui, theme, keys, { embedWorkingStatus: true });
+    active = editor;
+    // Pi wires onSubmit after the factory returns. The same factory may be
+    // restored later by a temporary editor, creating another instance.
+    queueMicrotask(() => {
+      try {
+        if (active !== editor || !current() || getEditorComponent() !== factory) return;
+        const send = editor.onSubmit;
+        if (!send) return;
+        editor.onSubmit = (text) => {
+          const result = send.call(editor, text);
+          try {
+            const prompt = text.trim();
+            if (prompt && !/^[!/]/.test(prompt) && active === editor && current()
+              && getEditorComponent() === factory) submitted(prompt);
+          } catch { /* Observation never changes the host's submission. */ }
+          return result;
+        };
+      } catch { /* A stale or read-only editor cannot supply early input. */ }
+    });
+    return editor;
+  };
+  chatSubmissionFactories.add(factory);
+  try { setEditorComponent(factory); }
+  catch { tryRestorePrior(getEditorComponent, setEditorComponent, factory, undefined); }
+}
+
+// ---------------------------------------------------------------------------
 // The field editor: a thin CustomEditor subclass with field semantics
 // ---------------------------------------------------------------------------
 
@@ -756,7 +803,7 @@ function installFieldEditor(
     };
     activeSession = session;
 
-    if (priorFactory !== undefined && !foreignOwnershipNoticed) {
+    if (priorFactory !== undefined && !chatSubmissionFactories.has(priorFactory as NativeEditorFactory) && !foreignOwnershipNoticed) {
       foreignOwnershipNoticed = true;
       ui.notify?.(
         "Another extension currently owns the main editor; this field uses it temporarily and restores it on close.",

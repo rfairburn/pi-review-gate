@@ -611,6 +611,26 @@ test("#824 both native backends' lanes receive an exact managed task census; no 
 
 const UUID_B = "5b2c3d4e-6f70-4b8c-9dae-1f2a3b4c5d6e";
 
+test("#1220 only the live Claude review lane can confirm the queued prompt on its own transcript", async () => {
+  await withHarness("queued-proof", async harness => {
+    const id = await createClaude(harness);
+    const transcript = join(harness.workspace, `${UUID_A}.jsonl`);
+    const confirm = harness.creates[0]!.confirmQueuedReviewPrompt!;
+    const user = (promptId: string, content: string) => JSON.stringify({
+      type: "user", sessionId: UUID_A, promptId, turnPromptId: promptId, isSidechain: false,
+      origin: { kind: "human" }, turnOrigin: "human", message: { role: "user", content },
+      ...(promptId === "P2" ? { promptSource: "queued" } : {}),
+    });
+    writeFileSync(transcript, `${user("P1", "A")}\n${user("P2", "B")}\n`);
+    harness.registrar.hookHandlers.get(id)!.onEvent(hook({ hook_event_name: "SessionStart", session_id: UUID_A,
+      source: "startup", cwd: harness.workspace, transcript_path: transcript }));
+    assert.equal(await confirm(UUID_A, "P1", "P2", "B"), true);
+    assert.equal(await confirm(UUID_B, "P1", "P2", "B"), false);
+    harness.spawned[0]!.emitExit(0);
+    assert.equal(await confirm(UUID_A, "P1", "P2", "B"), false);
+  }, { manager: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
+});
+
 test("#1217 a Claude lane's recovery proof is its real observer's live conversation in this workspace, with no MCP lane", async () => {
   await withHarness("recovery-claude", async (harness) => {
     const id = await createClaude(harness);

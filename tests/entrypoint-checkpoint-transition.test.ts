@@ -2645,14 +2645,23 @@ test("an automatic review transmission is cancelled when a new session starts du
     return await realRename(...args);
   });
   const queuedInput = "held input from the superseded settlement";
+  // Submit after recording, but before dispatch. Earlier input now interrupts
+  // the reviewer, leaving no transmission for this ownership test.
+  const notify = f.rt.ctx.ui.notify;
+  let heldBeforeDispatch = false;
+  t.mock.method(f.rt.ctx.ui, "notify", async (message: string) => {
+    notify(message);
+    if (!message.startsWith("review gate: passed")) return;
+    await trigger(f.rt.hooks, "input", { cwd: f.cwd, source: "user", text: queuedInput }, f.rt.ctx);
+    heldBeforeDispatch = (await f.restore())?.queuedUserInputsDuringReview.includes(queuedInput) === true;
+  });
   let settling: Promise<unknown> | undefined;
   try {
     settling = Promise.resolve(f.settle());
     await waitForFile(f.started);
-    await trigger(f.rt.hooks, "input", { cwd: f.cwd, source: "user", text: queuedInput }, f.rt.ctx);
-    assert.ok((await f.restore())?.queuedUserInputsDuringReview.includes(queuedInput), "input is held before dispatch");
     await writeFile(f.release, "");
     await settling;
+    assert.ok(heldBeforeDispatch, "input is held before dispatch");
     assert.ok(restarted, "the replacement start landed while the dispatching record was being persisted");
     await waitForCondition(() => starts >= 2);
     assert.equal(f.rt.sent.length, sentBefore, "no reviewer feedback is steered by a superseded session generation");
@@ -2693,7 +2702,8 @@ test("switching sessions during a cancellation notice preserves the replacement 
       await f.edit("replacement-write", "replacement session edit\n");
       replacementSettlement = triggerAgentEnd(f.rt.hooks, { messages: [{ role: "assistant", content: "replacement edit" }] }, replacement.ctx);
       await waitForFile(f.started);
-      await trigger(f.rt.hooks, "input", { cwd: f.cwd, source: "user", text: queuedInput }, replacement.ctx);
+      // Keep the replacement review running while the old settlement exits.
+      await trigger(f.rt.hooks, "input", { cwd: f.cwd, source: "rpc", text: queuedInput }, replacement.ctx);
     } catch (error) { noticeFailure = error; }
   });
   let originalSettlement: Promise<void> | undefined;
@@ -2714,7 +2724,7 @@ test("switching sessions during a cancellation notice preserves the replacement 
       && delivery.message === queuedInput && delivery.status === "queued"), "the old settlement did not cancel the new delivery");
     assert.ok(!f.rt.sent.some((entry) => entry.message === queuedInput));
     const nextInput = "still held after the old settlement exits";
-    await trigger(f.rt.hooks, "input", { cwd: f.cwd, source: "user", text: nextInput }, replacement.ctx);
+    await trigger(f.rt.hooks, "input", { cwd: f.cwd, source: "rpc", text: nextInput }, replacement.ctx);
     const stillHeld = (await store.restore(f.cwd, { agentDir: testAgentDir, sessionId: "replacement-during-cancel" }))?.state;
     assert.ok(stillHeld?.queuedUserInputsDuringReview.includes(nextInput), "the replacement review still owns input hold");
   } finally {
@@ -3928,7 +3938,8 @@ test("an automatic Git-loss verdict never relabels a newer exchange armed on its
   // Newer work arms another exchange on the same window while this verdict is
   // still pending. The window object itself stays current, so window identity
   // alone cannot tell this verdict it no longer owns the live exchange.
-  await f.start("a newer turn arms a newer exchange");
+  // Use a host-started turn: user input would abort the reviewer first.
+  await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
   await writeFile(f.release, "");
   await settle;
 
@@ -3991,7 +4002,8 @@ test("a refused automatic needs_changes verdict moves no correction budget", { t
   const sentBefore = f.rt.sent.length;
   const settle = f.settle();
   await waitForFile(f.started);
-  await f.start("a newer turn arms a newer exchange");
+  // The host can start another exchange without a user interrupt.
+  await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
   await writeFile(f.release, "");
   await settle;
 

@@ -284,7 +284,7 @@ review: { activeReviewers: [
   }
 });
 
-test("user steering during review is held until reviewer feedback is queued", async () => {
+test("non-interactive input during review is held until reviewer feedback is queued", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-steer-during-review-"));
 
   try {
@@ -341,7 +341,9 @@ review: { activeReviewers: [
     // between the two hooks to land it inside the active review window.
     await trigger(hooks, "agent_end", { cwd: dir });
     const reviewPromise = trigger(hooks, "agent_settled", { cwd: dir });
-    const inputResults = await triggerResults(hooks, "input", { cwd: dir, text: "also keep the API name stable", source: "user" });
+    // #1220: RPC input is not confirmed user direction, so it neither prevents
+    // nor interrupts the review; it keeps the ordered hold-and-release.
+    const inputResults = await triggerResults(hooks, "input", { cwd: dir, text: "also keep the API name stable", source: "rpc" });
     await reviewPromise;
 
     assert.deepEqual(inputResults, [{ action: "handled" }]);
@@ -745,7 +747,9 @@ review: { activeReviewers: [
 
     assert.equal(terminalHandlers.length, 1);
     assert.deepEqual(
-      await triggerResults(hooks, "input", { cwd: dir, text: "do not continue with this", source: "user" }),
+      // #1220: confirmed user input would interrupt instead; RPC input stays
+      // held so this test still covers the explicit-cancellation drop.
+      await triggerResults(hooks, "input", { cwd: dir, text: "do not continue with this", source: "rpc" }),
       [{ action: "handled" }],
     );
     assert.deepEqual(terminalHandlers[0]?.("\x1b"), { action: "handled", consume: true });
@@ -1146,7 +1150,8 @@ review: { activeReviewers: [
     // Type guidance mid-review; /review-cancel drops it deliberately, so the
     // session must report the count without delivering or echoing the content.
     assert.deepEqual(
-      await triggerResults(hooks, "input", { cwd: dir, text: "keep this guidance", source: "user" }),
+      // #1220: RPC input keeps the held path that explicit cancellation drops.
+      await triggerResults(hooks, "input", { cwd: dir, text: "keep this guidance", source: "rpc" }),
       [{ action: "handled" }],
     );
 

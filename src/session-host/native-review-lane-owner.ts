@@ -380,6 +380,7 @@ export function createNativeReviewLaneOwner(
           ...(scopedModels === undefined ? {} : { scopedModels }),
           // #1217: the manager's live conversation proof, forwarded as it is.
           ...(input.recovery === undefined ? {} : { recovery: input.recovery }),
+          ...(input.confirmQueuedReviewPrompt === undefined ? {} : { confirmQueuedReviewPrompt: input.confirmQueuedReviewPrompt }),
           subscribeEvidenceSettings,
         };
         return createCoordinator(coordinatorDependencies);

@@ -11802,3 +11802,223 @@ test("#1214 the read answers only its own conversation, and a lost agent is neve
     assert.deepEqual({ tasks: read?.tasks, shells: read?.shells }, unknown);
   }
 });
+
+// --- #1220 queued review prompt proof --------------------------------------
+//
+// Row shapes replay the order Claude Code 2.1.354 persisted (PTY) when a human
+// message B was queued while the root `Stop` pass of P1 was held: a
+// `queue-operation` enqueue carrying B, the held pass's `stop_hook_summary` and
+// `turn_duration`, the dequeue, then B's own root `user` row as prompt P2. All
+// payloads are synthetic; timing fields are present only to show none is read.
+
+const QUEUED_P1 = "prompt-1";
+const QUEUED_P2 = "prompt-2";
+const QUEUED_B = "queued-secret-B-text";
+
+function humanPromptRow(promptId: string, extra: Record<string, unknown> = {}): string {
+  return jsonRow({
+    type: "user", sessionId: SESSION, isSidechain: false, promptId, turnPromptId: promptId,
+    origin: { kind: "human" }, turnOrigin: "human",
+    message: { role: "user", content: "synthetic human prompt A" },
+    ...extra,
+  });
+}
+
+function queuedPromptRow(extra: Record<string, unknown> = {}): string {
+  return jsonRow({
+    type: "user", sessionId: SESSION, isSidechain: false,
+    promptId: QUEUED_P2, turnPromptId: QUEUED_P2, promptSource: "queued",
+    origin: { kind: "human" }, turnOrigin: "human",
+    sentAtMs: 1, turnPosition: 0,
+    message: { role: "user", content: QUEUED_B },
+    ...extra,
+  });
+}
+
+function promptToolResultRow(promptId: string): string {
+  return jsonRow({
+    type: "user", sessionId: SESSION, isSidechain: false, promptId,
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: `toolu-${promptId}`, content: "out" }] },
+    toolUseResult: { stdout: "out" },
+  });
+}
+
+function queueOperationRow2154(operation: "enqueue" | "dequeue"): string {
+  return jsonRow({
+    type: "queue-operation", operation, sessionId: SESSION, timestamp: "2026-01-01T00:02:00.000Z",
+    ...(operation === "enqueue" ? { content: QUEUED_B } : {}),
+  });
+}
+
+interface QueuedChain {
+  readonly p1?: string;
+  readonly between?: string;
+  readonly p2?: string;
+  readonly after?: string;
+}
+
+function queuedChainRows(chain: QueuedChain = {}): string {
+  return (chain.p1 ?? humanPromptRow(QUEUED_P1))
+    + rootAssistantToolUseRow()
+    + promptToolResultRow(QUEUED_P1)
+    + queueOperationRow2154("enqueue")
+    + summaryRow()
+    + turnDurationRow()
+    + queueOperationRow2154("dequeue")
+    + (chain.between ?? "")
+    + (chain.p2 ?? queuedPromptRow())
+    + rootAssistantToolUseRow()
+    + promptToolResultRow(QUEUED_P2)
+    + (chain.after ?? "");
+}
+
+/**
+ * Drive the held-review boundary: P1 runs and its `Stop` is held, B is queued
+ * and runs as P2, and P2's own `Stop` arrives. Every monitoring read is drained,
+ * so the confirmation's own open is counted alone.
+ */
+async function queuedReviewHarness(
+  chain: QueuedChain = {},
+  options: { maxTailBytes?: number; trailing?: string } = {},
+): Promise<{ h: Harness; opens: ReturnType<typeof observeOpens> }> {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const opens = observeOpens();
+  const h = await createHarness({
+    watchFile: manualWatch(received),
+    ...(options.maxTailBytes === undefined ? {} : { maxTailBytes: options.maxTailBytes }),
+  });
+  await beginTurn(h, QUEUED_P1);
+  h.hook("Stop", { prompt_id: QUEUED_P1 });
+  await h.append(queuedChainRows(chain) + (options.trailing ?? ""));
+  h.hook("Stop", { prompt_id: QUEUED_P2 });
+  await drainObservedReads(() => opens.of(h.transcript));
+  return { h, opens };
+}
+
+async function confirmOnce(h: Harness, opens: ReturnType<typeof observeOpens>,
+  args: { session?: string; previous?: string; next?: string; prompt?: string } = {}): Promise<boolean> {
+  const before = opens.of(h.transcript).length;
+  const confirmed = await h.controller.confirmQueuedReviewPrompt(
+    args.session ?? SESSION, args.previous ?? QUEUED_P1, args.next ?? QUEUED_P2, args.prompt ?? QUEUED_B);
+  await drainObservedReads(() => opens.of(h.transcript));
+  assert.ok(opens.of(h.transcript).length - before <= 1, "one bounded read at most, and no follow-up reads");
+  return confirmed;
+}
+
+test("#1220 a queued human prompt after a held review Stop is positively confirmed from the root transcript", async () => {
+  const { h, opens } = await queuedReviewHarness();
+  try {
+    const published = h.snapshots.length;
+    const before = opens.of(h.transcript).length;
+    assert.equal(await h.controller.confirmQueuedReviewPrompt(SESSION, QUEUED_P1, QUEUED_P2, QUEUED_B), true);
+    await drainObservedReads(() => opens.of(h.transcript));
+    assert.equal(opens.of(h.transcript).length, before + 1, "exactly one owned read, no polling or re-read");
+    assert.equal(h.snapshots.length, published, "the proof moves no published state");
+    assert.ok(!JSON.stringify([h.snapshots, h.gaps]).includes(QUEUED_B), "no raw prompt content is emitted");
+    assert.deepEqual(h.gaps, []);
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+  }
+});
+
+test("#1220 automation injections between the turns are not an unrelated prompt", async () => {
+  const notification = jsonRow({
+    type: "user", sessionId: SESSION, isSidechain: false, promptId: "prompt-auto",
+    origin: { kind: "task-notification" }, message: { role: "user", content: "<task-notification/>" },
+  });
+  const meta = jsonRow({ type: "user", sessionId: SESSION, isMeta: true, message: { role: "user", content: "meta" } });
+  const { h, opens } = await queuedReviewHarness({ between: notification + meta, after: meta });
+  try {
+    assert.equal(await confirmOnce(h, opens), true);
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+  }
+});
+
+test("#1220 the queued prompt proof refuses every row and window that is not exact root human P1 -> queued P2", async () => {
+  const cases: readonly [string, QueuedChain, { maxTailBytes?: number; trailing?: string }?][] = [
+    ["no promptSource", { p2: queuedPromptRow({ promptSource: undefined }) }],
+    ["a sent, not queued, prompt", { p2: queuedPromptRow({ promptSource: "typed" }) }],
+    ["a non-human origin", { p2: queuedPromptRow({ origin: { kind: "peer" } }) }],
+    ["a notification origin", { p2: queuedPromptRow({ origin: { kind: "task-notification" } }) }],
+    ["no turnOrigin", { p2: queuedPromptRow({ turnOrigin: undefined }) }],
+    ["a different turnPromptId", { p2: queuedPromptRow({ turnPromptId: "prompt-x" }) }],
+    ["a sidechain row", { p2: queuedPromptRow({ isSidechain: true }) }],
+    ["an agent-scoped row", { p2: queuedPromptRow({ agentId: "agent-1" }) }],
+    ["a meta row", { p2: queuedPromptRow({ isMeta: true }) }],
+    ["a foreign session", { p2: queuedPromptRow({ sessionId: OTHER_SESSION }) }],
+    ["no session marker", { p2: queuedPromptRow({ sessionId: undefined }) }],
+    ["a local command row", { p2: queuedPromptRow({ rowSource: "local" }) }],
+    ["different content", { p2: queuedPromptRow({ message: { role: "user", content: `${QUEUED_B} ` } }) }],
+    ["mixed content blocks", {
+      p2: queuedPromptRow({ message: { role: "user", content: [{ type: "text", text: QUEUED_B }, { type: "image" }] } }),
+    }],
+    ["a later unrelated prompt", { after: humanPromptRow("prompt-3") }],
+    ["a later prompt with no id", { after: humanPromptRow("prompt-3", { promptId: undefined, turnPromptId: undefined }) }],
+    ["an unrelated prompt between", { between: humanPromptRow("prompt-3") }],
+    ["a duplicated queued prompt", { after: queuedPromptRow() }],
+    ["a renewed P1 prompt after P2", { after: humanPromptRow(QUEUED_P1) }],
+    ["no human P1 row", { p1: interruptRow(QUEUED_P1) }],
+    ["a P1 row of another origin", { p1: humanPromptRow(QUEUED_P1, { origin: { kind: "peer" } }) }],
+    ["P2 before P1", { p1: queuedPromptRow(), p2: humanPromptRow(QUEUED_P1) }],
+    ["a malformed row", { after: "{not json\n" }],
+    ["a trailing partial row", {}, { trailing: '{"type":"user"' }],
+    // The newest 900 bytes hold all of P2 (its row plus two trailing rows: 822 bytes) but never P1.
+    ["a window that cannot reach P1", {}, { maxTailBytes: 900 }],
+  ];
+  for (const [label, chain, options] of cases) {
+    const { h, opens } = await queuedReviewHarness(chain, options ?? {});
+    try {
+      assert.equal(await confirmOnce(h, opens), false, label);
+    } finally {
+      h.controller.dispose();
+      opens.restore();
+    }
+  }
+});
+
+test("#1220 the queued prompt proof is fenced on session, ids, prompt, run, file identity, and epoch", async () => {
+  const { h, opens } = await queuedReviewHarness();
+  try {
+    assert.equal(await confirmOnce(h, opens, { session: OTHER_SESSION }), false, "another conversation");
+    assert.equal(await confirmOnce(h, opens, { next: QUEUED_P1 }), false, "P1 cannot follow itself");
+    assert.equal(await confirmOnce(h, opens, { previous: "prompt-0" }), false, "a different predecessor");
+    assert.equal(await confirmOnce(h, opens, { prompt: "" }), false, "no prompt text to match");
+    assert.equal(await confirmOnce(h, opens, { prompt: "another-text" }), false, "another prompt text");
+
+    // Newer root work accepted while the read runs retires its epoch.
+    const during = h.controller.confirmQueuedReviewPrompt(SESSION, QUEUED_P1, QUEUED_P2, QUEUED_B);
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-9" });
+    assert.equal(await during, false, "a read overtaken by newer work proves nothing");
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+  }
+
+  const replaced = await queuedReviewHarness();
+  try {
+    await replaceTranscript(replaced.h, queuedChainRows());
+    assert.equal(await confirmOnce(replaced.h, replaced.opens), false, "a replaced file is not the bound transcript");
+  } finally {
+    replaced.h.controller.dispose();
+    replaced.opens.restore();
+  }
+
+  const disposed = await queuedReviewHarness();
+  try {
+    disposed.h.controller.dispose();
+    assert.equal(await disposed.h.controller.confirmQueuedReviewPrompt(SESSION, QUEUED_P1, QUEUED_P2, QUEUED_B), false);
+  } finally {
+    disposed.opens.restore();
+  }
+
+  const unbound = await createHarness();
+  try {
+    assert.equal(await unbound.controller.confirmQueuedReviewPrompt(SESSION, QUEUED_P1, QUEUED_P2, QUEUED_B), false,
+      "no bound conversation");
+  } finally {
+    unbound.controller.dispose();
+  }
+});

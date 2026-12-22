@@ -2084,9 +2084,12 @@ async function recordCanceledInvocation(
   await rm(invocationDir, { recursive: true, force: true });
   await mkdir(invocationDir, { recursive: true });
   const canceledAt = new Date().toISOString();
-  const canceledBy = invalidated ? "background" : signal?.reason === "escape" || signal?.reason === "manual" ? "user" : "session";
+  const canceledBy = invalidated ? "background" : signal?.reason === "escape" || signal?.reason === "manual" ? "user"
+    : signal?.reason === "user_input" ? "user_input" : "session";
   const summary = invalidated
     ? "Automatic review was deferred because background readiness changed or could not be verified. No verdict was recorded."
+    : canceledBy === "user_input"
+    ? `A ${kind} would have been run here but was interrupted by new user input. No verdict was recorded; the outstanding work remains pending review.`
     : canceledBy === "user"
     ? `A ${kind} would have been run here but was canceled by the user.`
     : `A ${kind} would have been run here but was canceled with the active session.`;

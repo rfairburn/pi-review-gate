@@ -4960,6 +4960,11 @@ test("#1252 a Monitor's own expiry ends it only at the time its launch set", asy
     { name: "unrecognized report well past expiry", launch: monitorResultRow(TASK_1, 60_000), body: "something else", seconds: 90, tasks: null },
     { name: "stopped early for too much output", launch: monitorResultRow(TASK_1, 240_000), body: STOPPED, seconds: 31, tasks: null },
     { name: "stopped for too much output, persistent", launch: monitorResultRow(TASK_1, 60_000, true), body: STOPPED, seconds: 31, tasks: null },
+    { name: "watched socket closed early", launch: monitorResultRow(TASK_1, 240_000), body: "[WebSocket closed: 1000]", seconds: 2, tasks: null },
+    { name: "watched socket failed, after a frame", launch: monitorResultRow(TASK_1, 60_000, true), body: "hello\n[WebSocket error: reset]", seconds: 2, tasks: null },
+    { name: "a notice in unknown words", launch: monitorResultRow(TASK_1, 240_000), body: "[Watch ended: source gone]", seconds: 2, tasks: null },
+    { name: "a bracketed prefix", launch: monitorResultRow(TASK_1, 240_000), body: "[Watchdog] all ok", seconds: 2, tasks: 1 },
+    { name: "a list", launch: monitorResultRow(TASK_1, 240_000), body: "[\"Tick\", 2]", seconds: 2, tasks: 1 },
     { name: "output that only looks like a notice", launch: monitorResultRow(TASK_1, 60_000), body: "[Monitor 2] heartbeat ok", seconds: 9, tasks: 1 },
     { name: "unfamiliar notice when due", launch: monitorResultRow(TASK_1, 60_000), body: "[Monitor ended]", seconds: 60, tasks: null },
     { name: "persistent output at any time", launch: monitorResultRow(TASK_1, 60_000, true), body: "tick", seconds: 9000, tasks: 1 },
@@ -5106,6 +5111,14 @@ test("#1252 a subagent's Monitor output that outruns its hook is reconciled by t
     childHook(h, "PostToolUse", AGENT_A, { tool_name: "Monitor", tool_use_id: CHILD_TOOL_USE,
       background_started: { id: TASK_2, kind: "task" } });
     assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 0 });
+    // Its agent can stop it, or end and take it along, and no record says so.
+    await h.append(monitorRow(TASK_2, "second line", 2));
+    readNow(watches);
+    await waitFor(() => h.latest().activeTasks === null, "output is no proof that it is still running");
+    assert.deepEqual(h.withdrawals.at(-1), { tasks: true, shells: false, reason: "monitor-expiry-unconfirmed" });
+    h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 0 },
+      background_members: [{ id: AGENT_A, kind: "task" }] });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
   } finally { h.controller.dispose(); }
 });
 
@@ -5175,20 +5188,23 @@ test("#1252 a withdrawal from exact zeros names what removed the count", async (
   });
 });
 
-test("#1252 a repeated agent completion this run cannot place says so", async () => {
-  const watches: NativeClaudeWatchHandlers[] = [];
-  const h = await createHarness({ watchFile: manualWatch(watches) });
-  try {
-    h.controller.observeOwnedStartup();
-    await beginTurn(h);
-    childHook(h, "SubagentStart", AGENT_A);
-    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
-    await h.append(taskStatusRow(AGENT_A, "completed")
-      + queuedCommandDeliveryRow(taskNotificationEnvelope(AGENT_A, "completed", "agent-call")));
-    readNow(watches);
-    await waitFor(() => h.withdrawals.length > 0, "the withdrawal is explained");
-    assert.deepEqual(h.withdrawals, [{ tasks: true, shells: true, reason: "unidentified-change" }]);
-  } finally { h.controller.dispose(); }
+test("#1252 a repeated agent completion this run cannot place says so, unless a closer cause does", async () => {
+  for (const [other, reason] of [["", "unidentified-change"],
+    [taskStatusRow("never-seen", "completed"), "unobserved-member"]] as const) {
+    const watches: NativeClaudeWatchHandlers[] = [];
+    const h = await createHarness({ watchFile: manualWatch(watches) });
+    try {
+      h.controller.observeOwnedStartup();
+      await beginTurn(h);
+      childHook(h, "SubagentStart", AGENT_A);
+      assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
+      await h.append(other + taskStatusRow(AGENT_A, "completed")
+        + queuedCommandDeliveryRow(taskNotificationEnvelope(AGENT_A, "completed", "agent-call")));
+      readNow(watches);
+      await waitFor(() => h.withdrawals.length > 0, "the withdrawal is explained");
+      assert.deepEqual(h.withdrawals, [{ tasks: true, shells: true, reason }]);
+    } finally { h.controller.dispose(); }
+  }
 });
 
 test("#1252 a stopped Monitor whose launch was confirmed late is not still running for review", async () => {

@@ -2931,8 +2931,8 @@ export class NativeClaudeAcquisitionController {
    *
    * Hooks from different agents can overtake each other, so a list is only certain to
    * know what was recorded when its own lane's previous hook arrived. Work recorded
-   * after that stands until the next list, and a lane with no previous hook, such as
-   * one of Claude's own side agents, can only add work.
+   * after that stands until the next list. A lane with no previous hook, such as one of
+   * Claude's own side agents, can add work and state both counts, but it ends nothing.
    */
   #applyList(
     members: readonly NativeClaudeBackgroundMember[],
@@ -2942,10 +2942,6 @@ export class NativeClaudeAcquisitionController {
   ): void {
     this.#ensureLedgerScope();
     const known = this.#lanes.get(lane);
-    if (known === undefined && lane !== "") {
-      for (const member of members) if (member.id !== self) this.#noteStarted(member);
-      return;
-    }
     this.#ledger.applyCompleteSnapshot(this.#ledgerScope, members, known?.work ?? 0, self);
     const running = new Set(this.#ledger.snapshot().members.map((member) => member.id));
     this.#agents.reconcile(this.#ledgerScope, running, known?.agents ?? 0, self, mark);
@@ -4511,11 +4507,9 @@ export class NativeClaudeAcquisitionController {
         if (scan.changes.length > 0) this.#withdrawal = "no-exact-census";
         for (const change of scan.changes) {
           const mark = this.#markAt(readIdentity, change.offset);
-          if (carried && armedFor?.hasCensus === true && change.offset < armedFor.byteOffset) {
-            // The newer `Stop` list already covers this row, except for an agent's own end.
-            if (change.end !== undefined) {
-              this.#noteAgentEnds(this.#agents.observeSettled(this.#ledgerScope, change.id, mark, change.end));
-            }
+          if (change.end === undefined
+            && carried && armedFor?.hasCensus === true && change.offset < armedFor.byteOffset) {
+            // The newer `Stop` list already names anything this row started.
             continue;
           }
           this.#applyMembershipChange(change, mark);
@@ -5398,7 +5392,7 @@ interface PositionedMembershipChange extends MembershipChange {
  *
  * The answer never depends on what this run holds, so a row means the same whenever it
  * is read. A row that names no usable id, or that cannot be read cleanly, says nothing:
- * the next complete list covers it. Four rows say something:
+ * the next complete list covers it. Three rows say something:
  * - an `enqueue`d `task-notification`, which Claude writes when a task ends or a Monitor
  *   reports, before any answer or prompt: see {@link readTaskNotice};
  * - a `task_status` attachment with a status that means the task ended;

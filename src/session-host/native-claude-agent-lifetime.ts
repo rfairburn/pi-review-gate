@@ -237,6 +237,8 @@ interface AgentRecord {
    * the next complete list may end it even if its turn still looks open.
    */
   trusted: boolean;
+  /** True once a list showed that nothing this window parked on is still running. */
+  waking: boolean;
   /** Sequence of the last evidence about this agent, for {@link NativeClaudeAgentLifetime.reconcile}. */
   touched: number;
 }
@@ -301,8 +303,10 @@ export class NativeClaudeAgentLifetime {
    * itself, and its turn or its task ended or a gap hid what became of it. One whose
    * turn still looks open may be a foreground agent, which is never listed, but only
    * while something can be waiting for it: the root, unless this is the root's own
-   * `Stop`, or another running agent. An agent whose own work was seen to end stays
-   * too: that end is what wakes it, and its start edge or its completion follows.
+   * `Stop`, or another running agent. The end of an agent's own work wakes it, so the
+   * first list that shows nothing left for it to wait for keeps it, and the next one
+   * does not. An agent does not wait for another agent that is itself waiting: Claude
+   * tells it at once.
    *
    * `knownThrough` is a {@link revision} the list is certain to be newer than; evidence
    * after it stands. `self` is the agent whose turn end carried the list.
@@ -321,14 +325,14 @@ export class NativeClaudeAgentLifetime {
     const callerRunning = self !== null || this.liveIds().some((id) => running.has(id));
     for (const record of this.#agents.values()) {
       if (!record.counted || record.id === self || record.touched > knownThrough) continue;
-      const owned = record.owned.size;
       for (const id of record.owned) if (!running.has(id)) record.owned.delete(id);
-      const waking = record.turnEnded && record.boundarySeq === 0 && !record.boundaryUnreadable
-        && record.owned.size === owned;
       if (running.has(record.id) || record.owned.size > 0) {
         record.trusted = true;
         record.windowFloor ??= mark;
-      } else if (!record.trusted || record.completionSeq > 0 || (record.turnEnded ? !waking : !callerRunning)) {
+      } else if (record.trusted && record.turnEnded && record.boundarySeq === 0 && !record.waking) {
+        record.waking = true;
+        record.touched = ++this.#seq;
+      } else if (!record.trusted || record.turnEnded || record.completionSeq > 0 || !callerRunning) {
         this.#close(record, []);
       }
     }
@@ -647,6 +651,7 @@ export class NativeClaudeAgentLifetime {
         boundaryUnreadable: false,
         boundarySeq: 0,
         completionSeq: 0,
+        waking: false,
         owned: new Set(),
         windowFloor: mark,
         trusted: mark !== null,
@@ -688,6 +693,7 @@ export class NativeClaudeAgentLifetime {
     record.boundaryUnreadable = false;
     record.boundarySeq = 0;
     record.completionSeq = 0;
+    record.waking = false;
     record.windowFloor = mark;
     record.trusted = mark !== null;
   }

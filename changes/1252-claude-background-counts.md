@@ -17,5 +17,5 @@
     `unknown` until a new conversation.
 
   A command that prints Claude's exact Monitor end notice lowers the task count by one
-  until the next list. The host records why a count becomes `unknown`, as a fixed reason
+  until a later list. The host records why a count becomes `unknown`, as a fixed reason
   code, in its private diagnostics log.

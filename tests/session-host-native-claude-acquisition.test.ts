@@ -4730,6 +4730,67 @@ test("#1252 after a lost hook the next complete list makes both counts exact aga
   });
 });
 
+test("#1252 a complete list ends an unknown even from an agent never heard from, and ends no work", async () => {
+  const h = await launchedTaskAndShell([]);
+  const list = (agent: string, ...ids: string[]) => h.hook("SubagentStop", { agent_id: agent,
+    background_members: ids.map((id) => ({ id, kind: id.startsWith("b") ? "shell" as const : "task" as const })) });
+  try {
+    // The refused hook was this agent's start, and it made no tool call.
+    h.controller.acceptFailure({ backend: "claude", reason: "input-timeout" });
+    assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null });
+    list("agent-unheard", "agent-unheard", TASK_1, SHELL_1, SHELL_2);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 2 });
+    // Nothing shows that this list is newer than the launches it omits.
+    list("agent-side");
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 2 });
+  } finally { h.controller.dispose(); }
+});
+
+test("#1252 an agent does not wait for its own agent once that one waits, as recorded live", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const opens = observeOpens();
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  const member = (id: string) => ({ id, kind: id === SHELL_1 ? "shell" as const : "task" as const });
+  const stop = (agent: string, ...ids: string[]) => childHook(h, "SubagentStop", agent, { background_members: ids.map(member) });
+  const completed = async (id: string) => {
+    await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(id, "completed", `call-${id}`) }));
+    readNow(watches);
+    await drainObservedReads(() => opens.of(h.transcript));
+  };
+  try {
+    h.controller.observeOwnedStartup();
+    await beginTurn(h, "prompt-1");
+    childHook(h, "SubagentStart", AGENT_A);
+    childHook(h, "PostToolUse", AGENT_A, { tool_name: "Agent", tool_use_id: "nested", background_started: member(AGENT_D) });
+    childHook(h, "SubagentStart", AGENT_D);
+    childHook(h, "PostToolUse", AGENT_D, { tool_name: "Bash", tool_use_id: "sleep", background_started: member(SHELL_1) });
+    stop(AGENT_A, AGENT_A, AGENT_D, SHELL_1);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 1 }, "A waits for D");
+
+    // D parks on its shell. Claude reports that to A as a completion, and A finishes for good.
+    stop(AGENT_D, AGENT_D, SHELL_1);
+    childHook(h, "SubagentStart", AGENT_A);
+    await completed(AGENT_D);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 1 });
+    stop(AGENT_A, AGENT_A, SHELL_1);
+    await completed(AGENT_A);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 }, "D still waits, and no list names it");
+    h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 1 }, background_members: [member(SHELL_1)] });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 });
+
+    await completed(SHELL_1);
+    childHook(h, "SubagentStart", AGENT_D);
+    stop(AGENT_D, AGENT_D);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
+    await completed(AGENT_D);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 }, "and A is not woken again");
+    assert.deepEqual(h.withdrawals, []);
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+  }
+});
+
 test("#1252 an agent whose last hook never arrived leaves at the root's next list", async () => {
   const h = await launchedTaskAndShell([]);
   const list = (...ids: string[]) => {
@@ -5040,6 +5101,25 @@ test("#720 large foreground results do not discard a complete census or a subseq
   } finally { h.controller.dispose(); }
 });
 
+test("#1252 after auto-compaction, an unread end below a Stop still ends work newer than its list", async () => {
+  const h = await createHarness({ watchFile: manualWatch([]) });
+  try {
+    h.controller.observeOwnedStartup();
+    await beginTurn(h);
+    childHook(h, "SubagentStart", AGENT_A);
+    h.hook("PreCompact", { trigger: "auto" });
+    h.hook("SessionStart", { source: "compact" });
+    childHook(h, "PostToolUse", AGENT_A, {
+      tool_name: "Bash", tool_use_id: CHILD_TOOL_USE, background_started: { id: SHELL_1, kind: "shell" },
+    });
+    await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(SHELL_1, "completed", CHILD_TOOL_USE) }));
+    h.hook("Stop", { prompt_id: "prompt-1", background_members: [{ id: AGENT_A, kind: "task" }] });
+    await waitFor(() => h.latest().activeShells === 0, "the unread end lands");
+    assert.equal(h.latest().activeTasks, 1);
+    assert.deepEqual(h.withdrawals, []);
+  } finally { h.controller.dispose(); }
+});
+
 test("#720 verified auto-compaction continues nonempty membership from the old cursor", async () => {
   const watches: NativeClaudeWatchHandlers[] = [];
   const h = await launchedTaskAndShell(watches);
@@ -5054,7 +5134,7 @@ test("#720 verified auto-compaction continues nonempty membership from the old c
   } finally { h.controller.dispose(); }
 });
 
-test("#720 a Stop during a carried compact scan supersedes only the evidence it supplies", async (t) => {
+test("#720 a Stop during a carried compact scan keeps the ends recorded on both sides of it", async (t) => {
   for (const census of [false, true]) await t.test(census ? "keyed census" : "no census", async () => {
     const watches: NativeClaudeWatchHandlers[] = [];
     const h = await launchedTaskAndShell(watches);
@@ -5063,13 +5143,13 @@ test("#720 a Stop during a carried compact scan supersedes only the evidence it 
       h.hook("PreCompact", { trigger: "auto" });
       h.hook("SessionStart", { source: "compact" });
       h.hook("Stop", { prompt_id: "prompt-1", ...(census ? {
-        background_members: [{ id: SHELL_1, kind: "shell" }, { id: TASK_1, kind: "task" }],
-        background_counts: { tasks: 1, shells: 1 },
+        background_members: [{ id: TASK_1, kind: "task" }],
+        background_counts: { tasks: 1, shells: 0 },
       } : {}) });
       await h.append(taskStatusRow(TASK_1, "completed"));
       readNow(watches);
       await waitFor(() => h.latest().activeTasks === 0, "post-barrier settlement was observed");
-      assert.equal(h.latest().activeShells, census ? 1 : 0);
+      assert.equal(h.latest().activeShells, 0);
     } finally { h.controller.dispose(); }
   });
 });
@@ -5361,14 +5441,8 @@ test("duplicate, stale, foreign, and child edges never contradict the other cate
   await settle();
   assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 1 }, "a duplicate settle opens no hole");
 
-  // The list of an agent this run never heard from, a foreign conversation's census, and a stale-prompt edge end
-  // none of this run's work.
+  // A foreign conversation's census and a stale-prompt edge end none of this run's work.
   const snapshotsBefore = h.snapshots.length;
-  h.hook("SubagentStop", {
-    agent_id: "agent-9",
-    background_counts: { tasks: 0, shells: 0 },
-    background_members: [],
-  });
   h.hook("Stop", {
     session_id: OTHER_SESSION,
     background_counts: { tasks: 0, shells: 0 },
@@ -11540,6 +11614,37 @@ test("#1214 an empty provider list does not hide an agent that is waiting to con
     { tasks: 0, shells: 0, detail: undefined }, "actual idle stays idle");
   assert.equal(done?.revision, resumed?.revision, "an end is not a start");
   h.controller.dispose();
+});
+
+test("#1214 a list that first shows an agent's work ended does not hide the agent it wakes", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  const list = () => {
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+    h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+  };
+  try {
+    h.controller.observeOwnedStartup();
+    await beginTurn(h, "prompt-1");
+    childHook(h, "SubagentStart", AGENT_A);
+    childHook(h, "PostToolUse", AGENT_A, {
+      tool_name: "Bash", tool_use_id: CHILD_TOOL_USE, background_started: { id: SHELL_1, kind: "shell" },
+    });
+    childHook(h, "SubagentStop", AGENT_A, {
+      background_members: [{ id: AGENT_A, kind: "task" }, { id: SHELL_1, kind: "shell" }],
+    });
+    // Claude records this at every turn end, waiting or not.
+    await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(AGENT_A, "completed", "tool-a") }));
+    assert.deepEqual([(await reviewRead(h, []))?.tasks, (await reviewRead(h, []))?.shells], [1, 1]);
+
+    // The list arrives before anything else shows that the shell ended.
+    list();
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
+    assert.equal((await reviewRead(h, []))?.tasks, 1);
+    // An agent that did not continue by the next list is gone.
+    list();
+    assert.equal((await reviewRead(h, []))?.tasks, 0);
+  } finally { h.controller.dispose(); }
 });
 
 test("#1214 an agent that is both listed and live is one task, and leaves the list when it ends", async () => {

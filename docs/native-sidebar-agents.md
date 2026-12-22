@@ -846,7 +846,7 @@ Genuine holes in the ledger withdraw exactly as described below.
 - Hooks from different agents can arrive out of order. The host therefore lets a list
   end only work it had recorded by that agent's previous hook. Newer work stays until
   the next list. A list from an agent the host never heard from, such as one of
-  Claude's own helpers, can only add work.
+  Claude's own helpers, can add work and end an `unknown`, but it ends no work.
 - Claude's list leaves out an agent that has finished its turn and waits for its own
   background work, and an agent running in the foreground. The host keeps counting
   both. An agent leaves the count when its own completion is recorded after a turn
@@ -857,7 +857,7 @@ Genuine holes in the ledger withdraw exactly as described below.
 - A Monitor's output and Claude's own notice that the Monitor ended arrive in the same
   kind of record. The host takes a last line in the exact form of Claude's notice as
   the end, and anything else as output. A command that prints such a line itself makes
-  the task count one too low until the next list.
+  the task count one too low until a later list.
 - Work belongs to the process, not to one conversation. `/clear`, `/resume`, and
   compaction leave it running, so the counts carry over. They end with the process.
 - A count shows `unknown` only when work may have been missed and no complete list has

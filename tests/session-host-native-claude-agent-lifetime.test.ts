@@ -465,9 +465,13 @@ test("a complete list ends the agents it shows are over, and only on evidence it
 
   assert.deepEqual(after(ends, [AGENT_A]), [AGENT_A], "listed");
   assert.deepEqual(after(parks, [SHELL_B]), [AGENT_A], "parked on listed work, which no list names");
-  assert.deepEqual(after(parks, []), [], "what it waited for is gone without a trace");
-  assert.deepEqual(after((lifetime) => { parks(lifetime); lifetime.observeSettled(SCOPE, SHELL_B, null); }, []), [AGENT_A],
-    "its work was seen to end, so it is about to continue");
+  assert.deepEqual(after(parks, []), [AGENT_A], "the list shows its work ended, so it is about to continue");
+  assert.deepEqual(after((lifetime) => { parks(lifetime); lifetime.observeSettled(SCOPE, AGENT_A, LATER); }, []), [AGENT_A],
+    "its own completion was only its last turn's");
+  assert.deepEqual(after((lifetime) => {
+    parks(lifetime);
+    lifetime.reconcile(SCOPE, new Set(), lifetime.revision, null, SRC);
+  }, []), [], "it did not continue by the list after that");
   assert.deepEqual(after(ends, []), [], "its turn ended owning nothing");
   assert.deepEqual(after(ends, [], null, 0), [AGENT_A], "but not by a list that may be older");
   assert.deepEqual(after(ends, [], AGENT_A), [AGENT_A], "nor by its own");

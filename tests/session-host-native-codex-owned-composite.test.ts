@@ -1591,6 +1591,7 @@ function rootEdgeItem(
         exitCode: phase === "started" ? null : 0,
         output: phase === "started" ? null : "hi",
       }),
+      readIdentity: () => ({ toolName: "commandExecution", outcome: "success" as const }),
     },
   };
 }

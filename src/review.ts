@@ -7,10 +7,10 @@ import { resolveReviewers, reviewerConfigFingerprint, reviewerDisplayLabel, revi
 import { createReviewerQuestionBundle, createReviewBundle, removeReviewBundle, stageNativeReviewBundle, syncNativeReviewWindowArtifacts, syncReviewWindowArtifacts, type ReviewBundle, type ReviewBundleInput } from "./bundle";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
-import { BINARY_SAMPLE_BYTES, looksBinary, compareFileSnapshots, compareSnapshots, createPathSnapshot, type ChangedFile, type FileSnapshot, type SnapshotOmission, type WorkspaceSnapshot } from "./capture";
+import { BINARY_SAMPLE_BYTES, looksBinary, compareSnapshots, createPathSnapshot, type ChangedFile, type FileSnapshot, type SnapshotOmission, type WorkspaceSnapshot } from "./capture";
 import { RAW_CHECKPOINT_DAMAGE_PREFIX, captureRawReviewCheckpointAfterGitLoss, captureReviewAfterCheckpoint, captureReviewCheckpoint, compareReviewCheckpoints, loadReviewCheckpoint, locallyArmedGitWorkspace, matchesLocallyArmedGitWorkspace, releaseReviewCheckpoint, reviewCheckpointGitAbsenceSync, reviewCheckpointWorkspaceRoot, type ReviewCheckpointDescriptor, type ReviewCheckpointChange, type ReviewCheckpointScope, type ReviewCheckpointState } from "./review-checkpoint";
 import { buildUnifiedPatch, type PatchBuildResult } from "./diff";
-import { buildEvidenceBundle, collectEvidenceChanges, recordReviewEvidenceNote, type EvidenceEvent, type EvidenceState } from "./evidence";
+import { buildEvidenceBundle, collectEvidenceChanges, compareToolPathSnapshots, recordReviewEvidenceNote, redactOutsideSnapshot, type EvidenceEvent, type EvidenceState } from "./evidence";
 import {
   compareGitCheckpoints,
   loadGitCheckpoint,
@@ -2797,10 +2797,10 @@ async function settleReviewEvidence(
           if (refreshRoot === undefined) continue;
           if (captureDeadline.expired()) break;
           try {
-            refreshedCandidateBaselines.set(candidate.absolutePath, await createPathSnapshot(refreshRoot, candidate.absolutePath, {
+            refreshedCandidateBaselines.set(candidate.absolutePath, redactOutsideSnapshot(await createPathSnapshot(refreshRoot, candidate.absolutePath, {
               maxFileBytes: input.config.maxFileBytes, maxSnapshotBytes: input.config.maxSnapshotBytes,
               signal: captureDeadline.signal,
-            }));
+            }), input.cwd));
           } catch (error) {
             if (input.signal?.aborted) {
               // createPathSnapshot uses capture.ts's abort helper, which turns a
@@ -4072,9 +4072,9 @@ async function settleCheckpointReview(input: {
       if (insideWorkspaceRoots(candidate.absolutePath, freezeRoots) === undefined) continue;
       if (deadline.expired()) break;
       try {
-        frozenCandidateAfter.set(candidate.absolutePath, await createPathSnapshot(checkpointRoot, candidate.absolutePath, {
+        frozenCandidateAfter.set(candidate.absolutePath, redactOutsideSnapshot(await createPathSnapshot(checkpointRoot, candidate.absolutePath, {
           maxFileBytes: config.maxFileBytes, maxSnapshotBytes: config.maxSnapshotBytes, signal: deadline.signal,
-        }));
+        }), cwd));
       } catch (error) {
         if (input.signal?.aborted) {
           // createPathSnapshot uses capture.ts's abort helper, which turns a
@@ -4429,7 +4429,7 @@ async function collectSettledEvidence(
     const change = changed.get(path);
     if (change) return [change];
     const after = frozenCandidateAfter.get(candidate.absolutePath);
-    const sideEffect = after && compareFileSnapshots(
+    const sideEffect = after && compareToolPathSnapshots(
       { ...baseline, relativePath: path }, { ...after, relativePath: path },
     );
     return sideEffect ? [sideEffect] : [];

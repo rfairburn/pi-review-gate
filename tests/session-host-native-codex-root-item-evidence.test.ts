@@ -131,6 +131,7 @@ function itemNotice(input: ItemNoticeInput): NativeCodexTuiRelayRootEdgeNotice {
           ...fields,
         }) as unknown as NativeCodexTuiRelayRootItemPayload;
       },
+      readIdentity: () => ({ toolName: itemType, outcome: "unknown" }),
     },
   };
 }
@@ -485,6 +486,7 @@ test("an open partner from another turn or another item type never satisfies a c
         payloadReads += 1;
         return Object.freeze({ itemType: "fileChange", truncated: false, status: "completed", changes: [] });
       },
+      readIdentity: () => ({ toolName: "fileChange", outcome: "success" }),
     },
   });
   assert.equal(h.stats().discards["pairing-mismatch"], 2);
@@ -2002,7 +2004,9 @@ test("real relay: operator-shell and collaboration payloads are never read", asy
     assert.deepEqual(h.projected, []);
     assert.deepEqual(h.notices.filter((notice) => notice.kind === "excluded").map((notice) => notice.reason),
       ["foreign-source", "foreign-source", "source-unreadable", "foreign-source"]);
-    assert.equal(h.notices.some((notice) => notice.kind === "item"), false, "no payload thunk offered for excluded items");
+    // #1222: a collaboration call crosses by identity only; its payload thunk is always empty.
+    assert.deepEqual(h.notices.filter((notice) => notice.kind === "item").map((notice) => [notice.item.envelope.itemId, notice.item.readPayload()]),
+      [["collab-1", null]], "no payload is offered for excluded items");
     // The notices are identity-only: a child or operator payload is not merely
     // unreached, it is not even present at the private edge.
     assert.ok(
@@ -2140,8 +2144,13 @@ test("real relay: malformed command results are not admitted after a valid start
       h.backend.send({ jsonrpc: "2.0", method: "item/completed", params: { threadId: ROOT, turnId: TURN, item: { ...item, status: "completed", exitCode, aggregatedOutput } } });
     }
     await until(() => (h.captureStats().discards["item-shape"] ?? 0) === cases.length, "both malformed completions rejected");
-    assert.deepEqual(h.observations.map(({ toolId, call, result }) => [toolId, call?.phase, result]),
-      cases.map(({ id }) => [id, "tool_call", undefined]));
+    // #1222: the malformed payload is dropped, but the call keeps its name and what is known of its outcome.
+    assert.deepEqual(h.observations.map(({ toolId, call, result, incomplete }) => [toolId, call?.phase, result?.toolName, result?.isError, result?.summary, incomplete]), [
+      ["fractional-exit", "tool_call", undefined, undefined, undefined, undefined],
+      ["fractional-exit", undefined, "bash", undefined, "[payload not captured; identity only; outcome unknown]", true],
+      ["non-text-output", "tool_call", undefined, undefined, undefined, undefined],
+      ["non-text-output", undefined, "bash", false, "[payload not captured; identity only; outcome success]", true],
+    ]);
   } finally {
     tui.close();
     await h.close();
@@ -2575,13 +2584,13 @@ test("real relay: no captured payload reaches a metadata event or the relay stat
       );
     }
 
-    // The private edge and the sink are the only carriers, and neither carries
-    // the fields this lane refuses to read: a file-change diff, or a web
-    // search's result documents.
+    // The private edge and the sink are the only carriers. Neither carries a
+    // web search's result documents, and a diff reaches the sink only as the
+    // completed file change's own evidence (#1222).
     const privateSurfaces = JSON.stringify({ notices: h.notices, observations: h.observations });
-    assert.ok(!privateSurfaces.includes(SENTINEL_DIFF), "a file-change diff is never read");
     assert.ok(!privateSurfaces.includes("https://example/"), "a web search's result documents are never read");
-    assert.equal(privateSurfaces.includes("diff"), false, "the diff field is not even carried through");
+    assert.deepEqual(h.projected.map((item) => JSON.stringify(item).includes(SENTINEL_DIFF)), [false, false, false, true]);
+    assert.equal((h.projected[1] as { isError?: boolean }).isError, undefined, "a web search reports no outcome");
     // What crosses the edge is identity plus the projector's own bounded output.
     // The raw provider payload strings appear nowhere on either carrier.
     for (const sentinel of [SENTINEL_QUERY, SENTINEL_DIFF, SENTINEL_OUTPUT, SENTINEL_COMMAND]) {
@@ -2590,6 +2599,89 @@ test("real relay: no captured payload reaches a metadata event or the relay stat
         `the private edge carries identity only, never ${sentinel}`,
       );
     }
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("#1222 real relay: a completed file change carries its actual diff, and a lost diff never makes the call look half observed", async (t) => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  const update = { type: "update", move_path: null };
+  const send = (method: string, item: Record<string, unknown>) =>
+    h.backend.send({ jsonrpc: "2.0", method, params: { threadId: ROOT, turnId: TURN, item: { type: "fileChange", ...item } } });
+  const run = async (id: string, status: string, changes: readonly Record<string, unknown>[]) => {
+    const seen = h.observations.length;
+    send("item/started", { id, status: "inProgress", changes });
+    send("item/completed", { id, status, changes });
+    await until(() => h.observations.length >= seen + 2, `${id} captured`);
+    const [call, result] = h.observations.slice(seen);
+    assert.doesNotMatch(call!.call!.detail!, /@@|whole/, "a start proposes nothing as evidence");
+    return { incomplete: result!.incomplete, isError: result!.result!.isError, changes: JSON.parse(result!.result!.detail!).changes };
+  };
+  try {
+    await bindRoot(tui, h);
+    const diff = "@@ -1 +1 @@\n-before\n+after\n";
+    assert.deepEqual(await run("applied", "completed", [
+      { path: "/outside/a.txt", kind: update, diff },
+      { path: "new.txt", kind: { type: "add" }, diff: "whole new\n" },
+      { path: "old.txt", kind: { type: "delete" }, diff: "whole old\n" },
+    ]), { incomplete: undefined, isError: false, changes: [
+      { path: "/outside/a.txt", kind: "update", diff },
+      { path: "new.txt", kind: "add", newContent: "whole new\n" },
+      { path: "old.txt", kind: "delete", oldContent: "whole old\n" },
+    ] });
+    assert.deepEqual(await run("refused", "failed", [{ path: "a.txt", kind: update, diff }]),
+      { incomplete: undefined, isError: true, changes: [{ path: "a.txt", kind: "update", proposed: { diff } }] });
+
+    // Eligibility reads `incomplete`; losing only a diff is disclosed on its own entry instead.
+    const diffOmitted = "not captured: missing, unreadable, or over the size limit";
+    assert.deepEqual(await run("lost", "completed", [
+      { path: "big.txt", kind: update, diff: `@@ -1 +1 @@\n+${"b".repeat(20 * 1024)}` },
+      { path: "none.txt", kind: update },
+      { path: "ok.txt", kind: update, diff },
+    ]), { incomplete: undefined, isError: false, changes: [
+      { path: "big.txt", kind: "update", diffOmitted }, { path: "none.txt", kind: "update", diffOmitted }, { path: "ok.txt", kind: "update", diff },
+    ] });
+    const many = await run("many", "completed", Array.from({ length: 6 }, (_, index) =>
+      ({ path: `f${index}.txt`, kind: update, diff: `@@ -1 +1 @@\n+${"c".repeat(12 * 1024)}` })));
+    assert.equal(many.incomplete, undefined);
+    assert.deepEqual(many.changes.map((change: Record<string, unknown>) => Object.hasOwn(change, "diff")), [true, true, true, false, false, false]);
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("#1222 real relay: a root tool without a captured payload keeps its name and outcome only", async (t) => {
+  const h = await startRelayHarness();
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  t.afterEach(() => tui.close());
+  try {
+    await bindRoot(tui, h);
+    const items = [
+      { id: "c-ok", type: "collabAgentToolCall", tool: "spawnAgent", status: "completed", prompt: SENTINEL_COMMAND, receiverThreadIds: [CHILD] },
+      { id: "c-bad", type: "collabAgentToolCall", tool: "wait", status: "failed", prompt: SENTINEL_COMMAND },
+      { id: "c-stop", type: "collabAgentToolCall", tool: "wait", status: "interrupted" },
+      { id: "img", type: "imageView", path: `/private/${SENTINEL_COMMAND}` },
+    ];
+    for (const item of items) for (const method of ["item/started", "item/completed"]) {
+      h.backend.send({ jsonrpc: "2.0", method, params: { threadId: ROOT, turnId: TURN, item } });
+    }
+    // A child's own call is still not this root's evidence.
+    h.backend.send({ jsonrpc: "2.0", method: "item/completed", params: { threadId: CHILD, turnId: TURN, item: { ...items[0], id: "child" } } });
+    await until(() => h.observations.length >= items.length, "every root call named");
+    await sleep(40);
+    assert.deepEqual(h.observations.map(({ toolId, call, result, incomplete }) => [toolId, call, result?.toolName, result?.isError, incomplete]), [
+      ["c-ok", undefined, "spawnAgent", false, true],
+      ["c-bad", undefined, "wait", true, true],
+      ["c-stop", undefined, "wait", undefined, true],
+      ["img", undefined, "imageView", undefined, true],
+    ]);
+    assert.ok(!JSON.stringify([h.observations, h.notices]).includes(SENTINEL_COMMAND), "no prompt or path crosses");
+    assert.equal(h.captureStats().openNow, 0, "identity-only calls take no pairing slot");
   } finally {
     tui.close();
     await h.close();

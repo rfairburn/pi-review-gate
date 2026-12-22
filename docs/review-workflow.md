@@ -168,8 +168,13 @@ survived.
 
 In snapshot mode, exact `write` / `edit` paths and easy shell targets are
 pre-captured before execution, including absolute paths outside the current
-worktree. Repository baselines, per-exchange snapshots, pre-captured
-outside-file baselines, user guidance, tool evidence, assistant summaries, and
+worktree. An outside file that changed is shown to reviewers as an ordinary
+diff. Its content is redacted when it is captured, before it is saved or shown,
+and stays subject to the binary and size limits. A change that only redaction
+hides is reported as `redacted_content_changed`. An outside file that did not
+change is named without its content. A before-state that was not captured stays
+missing; it is never rebuilt from the current file. Repository baselines,
+per-exchange snapshots, pre-captured outside-file baselines, user guidance, tool evidence, assistant summaries, and
 reviewer feedback belong to one review window.
 
 A requested correction keeps that window open. In snapshot mode, even when a
@@ -223,9 +228,9 @@ Primary Pi and hosted Claude Code and Codex rows share these eligibility rules:
 
 An observed outside-root mutation can warrant review without a workspace
 diff, both initially and after a pass. Reviewers see the bounded operation
-evidence, not a claim that the target is a submitted workspace change or
-that its exact contents were verified. Reading that same target does not
-qualify just because it is outside the workspace.
+evidence and, where it was captured, the file's before and after content, not a
+claim that the target is a submitted workspace change. Reading that same target
+does not qualify just because it is outside the workspace.
 
 For new work with **Tools + workspace changes**, a captured workspace delta during
 a tool-active turn can independently trigger review, including when the command
@@ -416,7 +421,8 @@ review hooks and the owned Codex relay can supply bounded, redacted observations
 from the exact root scope. Missing events or phases do not prove nothing ran.
 On a Claude Code row, every root tool call the hooks observe in the window is
 named in the bundle's tool event digest by its exact tool name, call id, and
-observed outcome (success or failure). Inputs and results are retained only for
+observed outcome (success, failure, or unknown). An interrupted or still-running
+background shell command has an unknown outcome. Inputs and results are retained only for
 Claude's built-in shell, file, search, and web tools and for this host's own
 managed MCP tools (the `Subtasks*` tools, `SessionSpawn`, and `SessionHosts`).
 A managed call keeps its handles, mode flags, and the caller's own
@@ -431,7 +437,10 @@ transcripts, worker output, and review bundles are never copied. A managed call 
 evidence and does not by itself identify a workspace write, so it never
 qualifies a turn for review on its own. Third-party MCP tools,
 other unsupported tools such as `ToolSearch`, `Skill`, and agent tools, and any
-payload the hooks could not retain are marked "payload not captured". The
+payload the hooks could not retain are marked "payload not captured". On a
+Codex row, collaboration, image, and sleep calls, and a completed call whose
+result could not be read, are marked the same way: only the tool name, call id,
+and outcome are kept, never a collaboration prompt or an agent's data. The
 bundle lists those calls and tells the reviewer that a named but uncaptured
 call is a claim to corroborate from durable state it is shown, not missing
 work. An uncaptured call is recorded by its outcome only, never as a start, so a
@@ -443,6 +452,14 @@ earlier exchange retained, and the bundle says so. A
 message typed into a busy Claude Code turn, or into the continuation after a
 `needs_changes` correction, re-submits that turn's own prompt identity; it
 joins the open review window instead of discarding the turn's observations.
+
+Direct edits carry the provider's own diff, inside or outside the workspace and
+under either evidence method. Claude Code supplies patch hunks. Codex supplies a
+unified diff for an update and the whole text of an added or deleted file; a
+change that failed or was declined is labeled as proposed, not applied. A diff
+that is missing or over the size limit is reported as omitted. The provider's
+claim is not independent proof of what is on disk.
+
 **Tools only** does not certify a snapshot or review unobserved workspace
 changes, and is unavailable where capture support or scope cannot be proved.
 An eligible fallback on a proved capture route uses Tools only for the rest of

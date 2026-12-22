@@ -2026,7 +2026,7 @@ externalAgents: {
           "let input='';",
           "process.stdin.on('data',chunk=>input+=chunk);",
           "process.stdin.on('end',()=>{",
-          "const firstContext=input.includes(outside)&&input.includes('outside_workspace')&&input.includes('first Docker task');",
+          "const firstContext=input.includes(outside)&&input.includes('-old review document')&&input.includes('+rewritten review document')&&input.includes('first Docker task');",
           "const ok=count===0",
           "?firstContext",
           ":count===1",

@@ -1212,6 +1212,13 @@ preserves best-effort capture limits without a snapshot-only fallback trigger or
 new blocker, and leaves existing initial/correction and integrity requirements
 unchanged.
 
+Captured content of an edited file outside the workspace is review evidence: it
+can reach the configured reviewers, the review bundle, and saved session state.
+The existing redaction runs on it at capture, so none of those receive the raw
+text. Redaction is best effort and does not recognize every secret. Files a tool
+only read are not captured this way, and an unchanged outside file's content is
+not published to the bundle.
+
 Tool-only observation is not proof of perfect authorship or universal
 side-effect coverage. Supported `SCRIPT` tool edits can remain reviewable
 without attributing an independent generator's `REPORT` additions to the agent;

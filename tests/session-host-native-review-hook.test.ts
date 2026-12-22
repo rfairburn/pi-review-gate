@@ -2782,6 +2782,28 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     assert.equal(JSON.parse(detail).contentUnchanged, unchanged, "derive equality only from the returned before and after text");
     assert.doesNotMatch(detail, /originalFile|private-before/);
   }
+  // #1222: a hunk longer than the generic 20-entry list cap keeps its whole diff.
+  const hunkLines = [...Array.from({ length: 30 }, (_, index) => `-old ${index}`), ...Array.from({ length: 30 }, (_, index) => `+new ${index}`)];
+  const longPatch = [{ oldStart: 1, oldLines: 30, newStart: 1, newLines: 30, lines: hunkLines }];
+  await post("PostToolUse", { ...write, tool_use_id: "write-long-hunk",
+    tool_response: { type: "update", filePath: "/workspace/notes.txt", content: "new notes", originalFile: "private-before", structuredPatch: longPatch } });
+  assert.equal(observations.at(-1)!.incomplete, undefined);
+  assert.equal(JSON.parse(observations.at(-1)!.result!.detail!).diff, ["@@ -1,30 +1,30 @@", ...hunkLines].join("\n"));
+  // Too large together: the actual diff outlives the whole file text beside it.
+  await post("PostToolUse", { ...write, tool_use_id: "write-large-file",
+    tool_response: { type: "update", filePath: "/workspace/notes.txt", content: "z y ".repeat(14_000), originalFile: null, structuredPatch: longPatch } });
+  assert.equal(observations.at(-1)!.incomplete, true);
+  const compact = JSON.parse(observations.at(-1)!.result!.detail!);
+  assert.equal(compact.diff.includes("+new 29"), true);
+  assert.equal(Object.hasOwn(compact, "content"), false);
+  // An interrupted or still-running command has no final outcome to report.
+  for (const [id, extra, isError] of [["stopped", { interrupted: true }, undefined], ["background", { backgroundTaskId: "b1" }, undefined],
+    ["finished", { interrupted: false }, false]] as const) {
+    await post("PostToolUse", { ...CLAUDE_BASH_POST, tool_use_id: `shell-${id}`, tool_input: { command: "true" },
+      tool_response: { stdout: "", stderr: "", ...extra } });
+    assert.equal(observations.at(-1)!.toolId, `shell-${id}`);
+    assert.equal(observations.at(-1)!.result!.isError, isError, id);
+  }
   assert.equal(children.size, 0, "every relay process and its stdio settled");
   assert.equal(recorded.requests.length, 0);
   assert.equal(observer.events.length, 0);

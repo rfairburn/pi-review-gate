@@ -76,14 +76,27 @@ export interface EvidenceEvent {
  * captured. Such an edge carries no detail and no paths, and is never a call:
  * an uncaptured start is simply absent, so it never proves an exchange.
  */
-export function uncapturedToolResultSummary(isError: boolean): string {
-  return `[payload not captured; identity only; outcome ${isError ? "failure" : "success"}]`;
+export function uncapturedToolResultSummary(isError: boolean | undefined): string {
+  return `[payload not captured; identity only; outcome ${toolOutcome(isError)}]`;
+}
+
+/** An absent error flag is an unknown outcome, never a success. */
+function toolOutcome(isError: boolean | undefined): "failure" | "success" | "unknown" {
+  return isError === undefined ? "unknown" : isError ? "failure" : "success";
+}
+
+/** The canonical identity-only result edge for one call whose payload was not captured. */
+export function uncapturedToolResultEvidence(
+  toolName: string, adapter: string, observationId: string, isError: boolean | undefined,
+): Omit<EvidenceEvent, "sequence" | "exchangeSequence"> {
+  const { event } = projectObservedToolEvidence({ stage: "end", toolName, adapter, observationId, isError });
+  return { ...event, summary: uncapturedToolResultSummary(isError) };
 }
 
 /** True for an identity-only result edge (see {@link uncapturedToolResultSummary}). */
 export function isUncapturedToolEvidence(event: Pick<EvidenceEvent, "phase" | "summary" | "detail" | "isError">): boolean {
   return event.phase === "tool_result" && event.detail === undefined
-    && event.summary === uncapturedToolResultSummary(event.isError === true);
+    && event.summary === uncapturedToolResultSummary(event.isError);
 }
 
 export interface EvidenceCandidate {
@@ -613,6 +626,37 @@ export function recordObservedToolEventEvidence(input: {
   return { event, observedPaths: unique(usableObservedPaths.map(({ path }) => path)), ...targetCoverage };
 }
 
+/**
+ * #1222: the one snapshot read for a path a tool named. Content outside `cwd` is
+ * retained, like content inside it, but redacted here, before it can reach a
+ * diff, an artifact, or saved session state. Hashes still cover the real bytes.
+ */
+export async function createToolPathSnapshot(cwd: string, path: string, options: SnapshotOptions): Promise<FileSnapshot> {
+  return redactOutsideSnapshot(await createPathSnapshot(cwd, path, { ...options, captureOutsideWorkspaceContent: true }), cwd);
+}
+
+/** Give a snapshot read against another root spelling the same retained text as {@link createToolPathSnapshot}. */
+export function redactOutsideSnapshot(snapshot: FileSnapshot, cwd: string): FileSnapshot {
+  return isOutsidePath(snapshot.absolutePath, resolve(cwd)) ? redactSnapshotText(snapshot) : snapshot;
+}
+
+/** Redact a retained copy only; identity, size, and hash stay those of the file. */
+export function redactSnapshotText(snapshot: FileSnapshot): FileSnapshot {
+  return {
+    ...snapshot,
+    ...(snapshot.content !== undefined ? { content: redactSensitiveText(snapshot.content) } : {}),
+    ...(snapshot.linkTarget !== undefined ? { linkTarget: redactSensitiveText(snapshot.linkTarget) } : {}),
+  };
+}
+
+/** Compare retained tool-path snapshots. A change that redaction hides is disclosed, not shown as an empty diff. */
+export function compareToolPathSnapshots(before: FileSnapshot, after: FileSnapshot): ChangedFile | null {
+  const change = compareFileSnapshots(before, after);
+  return change?.status === "modified" && before.sha256 !== after.sha256 && change.diffOmittedReason === undefined
+    && change.oldContent !== undefined && change.oldContent === change.newContent
+    ? { ...change, diffOmittedReason: "redacted_content_changed" } : change;
+}
+
 /** Capture exact candidate paths only after the executor turn; never infer a diff from this snapshot. */
 export async function captureObservedToolPathAfterStates(
   state: EvidenceState,
@@ -633,19 +677,20 @@ export async function captureObservedToolPathAfterStates(
       continue;
     }
     try {
-      const snapshot = await createPathSnapshot(selectedRoot, evidence.absolutePath, {
+      const raw = await createPathSnapshot(selectedRoot, evidence.absolutePath, {
         ...snapshotOptions,
         maxFileBytes: Math.min(snapshotOptions.maxFileBytes, Math.max(0, remainingBytes)),
         maxSnapshotBytes: Math.max(0, remainingBytes),
         captureOutsideWorkspaceContent: true,
       });
-      let content = snapshot.content === undefined ? undefined : redactSensitiveText(snapshot.content);
+      const snapshot = redactSnapshotText(raw);
+      let content = snapshot.content;
       const contentTruncated = content !== undefined && content.length > MAX_OBSERVED_CONTENT_CHARS;
       if (contentTruncated) content = truncate(content!, MAX_OBSERVED_CONTENT_CHARS);
-      if (snapshot.content !== undefined) remainingBytes = Math.max(0, remainingBytes - Buffer.byteLength(snapshot.content, "utf8"));
+      if (raw.content !== undefined) remainingBytes = Math.max(0, remainingBytes - Buffer.byteLength(raw.content, "utf8"));
       evidence.afterSnapshot = {
         ...snapshot,
-        ...(snapshot.linkTarget !== undefined ? { linkTarget: truncate(redactSensitiveText(snapshot.linkTarget), MAX_OBSERVED_CONTENT_CHARS) } : {}),
+        ...(snapshot.linkTarget !== undefined ? { linkTarget: truncate(snapshot.linkTarget, MAX_OBSERVED_CONTENT_CHARS) } : {}),
         ...(content !== undefined ? { content } : {}),
       };
       if (contentTruncated) evidence.afterContentTruncated = true;
@@ -849,11 +894,11 @@ export async function collectEvidenceChanges(
     if (!baseline) {
       continue;
     }
-    const after = await createPathSnapshot(cwd, candidate.absolutePath, snapshotOptions).catch(() => undefined);
+    const after = await createToolPathSnapshot(cwd, candidate.absolutePath, snapshotOptions).catch(() => undefined);
     if (!after) {
       continue;
     }
-    const change = compareFileSnapshots(baseline, after);
+    const change = compareToolPathSnapshots(baseline, after);
     if (change) {
       changes.push(change);
     }
@@ -869,9 +914,13 @@ export function buildEvidenceBundle(
 ): EvidenceBundle {
   const candidates = [...state.candidates.values()].map((candidate) => {
     const path = evidenceCandidatePath(candidate, pathRoots);
-    const baselineSnapshot = candidate.baseline && path !== candidate.path
-      ? { ...candidate.baseline, relativePath: path }
-      : candidate.baseline;
+    // An outside file nothing changed (a refused or no-op write) is named, not
+    // copied: only an observed change needs its earlier content.
+    const unchangedOutside = candidate.baseline?.content !== undefined && isAbsolute(candidate.baseline.relativePath)
+      && !changedCandidatePaths.includes(candidate.baseline.relativePath);
+    const baseline = unchangedOutside
+      ? { ...candidate.baseline!, content: undefined, omittedReason: "outside_workspace" as const } : candidate.baseline;
+    const baselineSnapshot = baseline && path !== candidate.path ? { ...baseline, relativePath: path } : baseline;
     return {
       path: candidate.externalSideEffect ? redactSensitiveText(path) : path,
       absolutePath: candidate.externalSideEffect ? redactSensitiveText(candidate.absolutePath) : candidate.absolutePath,
@@ -1084,7 +1133,7 @@ async function addCandidate(
     exchangeBaselines: new Map(),
   };
   try {
-    candidate.baseline = await createPathSnapshot(cwd, absolutePath, snapshotOptions);
+    candidate.baseline = await createToolPathSnapshot(cwd, absolutePath, snapshotOptions);
   } catch (error) {
     candidate.baselineError = error instanceof Error ? error.message : "snapshot_failed";
   }
@@ -1110,7 +1159,7 @@ async function captureExchangeBaseline(
   }
   try {
     candidate.exchangeBaselines.set(input.exchangeSequence, {
-      snapshot: await createPathSnapshot(input.cwd, input.absolutePath, input.snapshotOptions),
+      snapshot: await createToolPathSnapshot(input.cwd, input.absolutePath, input.snapshotOptions),
     });
   } catch (error) {
     candidate.exchangeBaselines.set(input.exchangeSequence, {
@@ -1455,19 +1504,19 @@ function renderEvidenceMarkdown(bundle: Omit<EvidenceBundle, "markdown">): strin
       const risks = event.riskSignals.length > 0 ? ` risks=${event.riskSignals.join(",")}` : "";
       const paths = event.candidatePaths.length > 0 ? ` paths=${event.candidatePaths.join(",")}` : "";
       const observationId = event.observationId ? ` id=${event.observationId}` : "";
-      lines.push(`- #${event.sequence} ${event.phase} ${event.adapter ? `${event.adapter}/` : ""}${event.toolName}${observationId}${event.isError ? " ERROR" : ""}${paths}${risks}: ${event.summary}`);
+      lines.push(`- #${event.sequence} ${event.phase} ${event.adapter ? `${event.adapter}/` : ""}${event.toolName}${observationId}${event.isError ? " ERROR" : event.phase === "tool_result" && event.isError === undefined ? " OUTCOME UNKNOWN" : ""}${paths}${risks}: ${event.summary}`);
     }
     const uncaptured = new Map<string, string>();
     for (const event of bundle.events) {
       if (!isUncapturedToolEvidence(event)) continue;
       const key = `${event.toolName}\u0000${event.observationId ?? `#${event.sequence}`}`;
-      uncaptured.set(key, `${event.toolName}${event.observationId ? ` id=${event.observationId}` : ""}: outcome ${event.isError ? "failure" : "success"}`);
+      uncaptured.set(key, `${event.toolName}${event.observationId ? ` id=${event.observationId}` : ""}: outcome ${toolOutcome(event.isError)}`);
     }
     if (uncaptured.size > 0) {
       lines.push(
         "",
         "### Uncaptured tool payloads",
-        "These root tool calls ran and were observed by tool name, call id, and outcome, but their input or result payload was not captured (marked \"payload not captured\" in the digest above). A named but uncaptured call is a claim to corroborate, not missing work: for an orchestration call (for example a Subtasks* or SessionSpawn call), check the durable state or later observations you are shown, such as an inspection result or a read of execution state, before concluding the step did or did not happen. Its recorded outcome shows only whether the call itself reported success or failure, not what it changed.",
+        "These root tool calls ran and were observed by tool name, call id, and outcome, but their input or result payload was not captured (marked \"payload not captured\" in the digest above). A named but uncaptured call is a claim to corroborate, not missing work: for an orchestration call (for example a Subtasks* or SessionSpawn call), check the durable state or later observations you are shown, such as an inspection result or a read of execution state, before concluding the step did or did not happen. Its recorded outcome shows only whether the call itself reported success or failure, not what it changed. An unknown outcome is neither.",
       );
       for (const entry of [...uncaptured.values()].slice(0, 50)) lines.push(`- ${entry}`);
       if (uncaptured.size > 50) lines.push(`- ... ${uncaptured.size - 50} more uncaptured call(s) in the digest above.`);

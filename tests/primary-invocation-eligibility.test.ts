@@ -269,8 +269,8 @@ for (const mode of MODES) {
         const initialPrompt = await s.prompt(1);
         assert.match(initialPrompt, mode.methodLine);
         assert.match(initialPrompt, operationLine("initial outside effect"), "initial reviewer input carries the operation, target and effect");
-        assert.match(initialPrompt, new RegExp(`^# Diff omitted for ${escapeRegExp(target)}: outside_workspace$`, "m"),
-          "initial reviewer input identifies the outside target as such");
+        assert.match(initialPrompt, /^\+initial outside effect$/m, "#1222: initial reviewer input carries the outside file's actual diff");
+        assert.doesNotMatch(initialPrompt, /outside_workspace/);
         assert.equal(git(s.ws, "status", "--porcelain").trim(), "", "nothing inside the workspace changed");
 
         await s.respond(outsideReads);
@@ -282,6 +282,8 @@ for (const mode of MODES) {
         const afterPassPrompt = await s.prompt(2);
         assert.match(afterPassPrompt, mode.methodLine);
         assert.match(afterPassPrompt, operationLine("after pass outside effect"), "after-pass reviewer input carries the new operation, target and effect");
+        assert.match(afterPassPrompt, /^-initial outside effect$/m, "#1222: the captured before-content is the last reviewed one");
+        assert.match(afterPassPrompt, /^\+after pass outside effect$/m);
 
         await s.respond(outsideReads);
         assert.equal(await s.reviews(), 2, "the same outside reads after the second pass do not trigger");

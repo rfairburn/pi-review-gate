@@ -3645,6 +3645,65 @@ export class NativeClaudeAcquisitionController {
     };
   }
 
+  /**
+   * Whether this run's bound ROOT transcript positively shows the queued prompt
+   * `nextId` as the turn that directly followed the human prompt `previousId`, with
+   * exactly the `prompt` text the caller already holds. It is provider evidence
+   * for one boundary only: a message queued while `previousId`'s `Stop` pass was
+   * held, whose successor `Stop` has now arrived.
+   *
+   * One owned, bounded tail read of the one bound path and nothing else: no
+   * watcher, no retry, no background poll, and no state of this controller is
+   * moved by it. The answer is `true` only when the read is still current — this
+   * run, the same bound path, root session, file identity, and lane epoch from
+   * before the read to after it — and the window shows a root human row of
+   * `previousId` followed by exactly one root row of `nextId` marked
+   * `promptSource: "queued"` whose content is the prompt, with no other root
+   * prompt anywhere after `previousId`'s row. A sidechain, agent, foreign-session,
+   * meta, notification, harness, or local row is never that proof, and an
+   * unreadable, oversized, partial, or unmatched window is `false`, never a guess.
+   *
+   * The prompt text is compared in place and dropped: nothing read here is
+   * stored, emitted, logged, or returned beyond the one boolean.
+   */
+  async confirmQueuedReviewPrompt(
+    sessionId: string,
+    previousId: string,
+    nextId: string,
+    prompt: string,
+  ): Promise<boolean> {
+    const session = readToken(sessionId);
+    const previous = readToken(previousId);
+    const next = readToken(nextId);
+    if (session === null || previous === null || next === null || previous === next) return false;
+    if (typeof prompt !== "string" || prompt.length === 0) return false;
+    if (this.#disposed || this.#sessionId !== session) return false;
+    const path = this.#transcriptPath;
+    if (path === null) return false;
+    const bound = this.#statBound();
+    if ("gap" in bound) return false;
+    const held = this.#identity;
+    if (held !== null && (held.dev !== bound.stats.dev || held.ino !== bound.stats.ino)) return false;
+    const identity: NativeJsonlFileIdentity = held ?? { dev: bound.stats.dev, ino: bound.stats.ino };
+    const generation = this.#generation;
+    const titleScope = this.#titleScope;
+    const current = (): boolean => !this.#disposed && this.#generation === generation
+      && this.#titleScope === titleScope && this.#sessionId === session && this.#transcriptPath === path
+      && (this.#identity === null || (this.#identity.dev === identity.dev && this.#identity.ino === identity.ino));
+    const result = await readNativeJsonlTail({
+      path,
+      from: 0,
+      maxBytes: this.#maxTailBytes,
+      maxLineBytes: this.#maxLineBytes,
+      expectIdentity: identity,
+    });
+    if (!current() || !result.ok) return false;
+    // A record this window could not show could be the unrelated prompt that
+    // disproves the chain, so a hidden or still-partial row is no proof.
+    if (result.oversizedLines !== 0 || result.trailingPartial) return false;
+    return scanQueuedReviewPrompt(result.records, session, previous, next, prompt);
+  }
+
   /** True when this run positively saw this id end and does not hold it active again. */
   #hasEnded(id: string): boolean {
     if (this.#agents.knowsAgent(id)) return !this.#agents.snapshot().agents.some((agent) => agent.id === id);
@@ -6162,6 +6221,109 @@ function scanInterruptedTurn(
   if (newer !== null) return newer;
   if (localCommand) return { newerPromptId: null };
   return unplaced && probe.floor === null ? null : "idle";
+}
+
+/**
+ * Whether one bounded window shows the human prompt `previousId` directly
+ * followed by the queued prompt `nextId` carrying exactly `prompt`, in the row
+ * shapes Claude Code 2.1.354 persists for a message queued during a held `Stop`
+ * pass: `queue-operation` enqueue/dequeue rows, the held pass's own
+ * `stop_hook_summary` and `turn_duration`, then the queued prompt's root `user`
+ * row (`isSidechain: false`, `promptId` and `turnPromptId` both the new id,
+ * `promptSource: "queued"`, `origin.kind: "human"`, `turnOrigin: "human"`).
+ *
+ * Only closed markers, position, ids, and — for the one proving row — an exact
+ * comparison of its prompt content are read. Timing fields (`sentAtMs`,
+ * `timestamp`) and `turnPosition` are never consulted, and no non-user row (the
+ * queue operations, summaries, attachments) decides anything. Every row naming
+ * `nextId` before the proving row must BE the proving row; after it, only that
+ * turn's own non-prompt rows may name it. Once `previousId`'s human row is seen,
+ * any other root prompt — another id, no id, a second `nextId` prompt, or a
+ * renewed `previousId` prompt after the queued one — is an unrelated or
+ * ambiguous prompt and spends the proof.
+ */
+function scanQueuedReviewPrompt(
+  records: readonly string[],
+  sessionId: string,
+  previousId: string,
+  nextId: string,
+  prompt: string,
+): boolean {
+  let previousSeen = false;
+  let queuedSeen = false;
+  for (const record of records) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(record);
+    } catch {
+      return false;
+    }
+    if (!isRecord(parsed)) return false;
+    if (parsed.type !== "user") continue;
+    const promptId = readToken(parsed.promptId);
+    const kind = classifyRootTurnRow(parsed, sessionId);
+    if (promptId === nextId) {
+      if (queuedSeen) {
+        // The queued turn's own tool results and injections; never a second prompt.
+        if (kind === "signal") continue;
+        return false;
+      }
+      if (!previousSeen || kind !== "prompt" || !isQueuedHumanRootRow(parsed, sessionId, nextId)) return false;
+      if (!promptContentMatches(parsed.message, prompt)) return false;
+      queuedSeen = true;
+      continue;
+    }
+    if (kind !== "prompt" || parsed.rowSource === "harness") continue;
+    if (promptId === previousId && !queuedSeen) {
+      if (isHumanRootPromptRow(parsed, sessionId, previousId)) previousSeen = true;
+      else if (previousSeen) return false;
+      continue;
+    }
+    // A root prompt older than `previousId`'s human row is earlier history.
+    if (previousSeen) return false;
+  }
+  return previousSeen && queuedSeen;
+}
+
+/**
+ * A root human prompt row of `promptId` this run's bound session positively wrote:
+ * not sidechain or agent-scoped (already refused by the caller's classification),
+ * a positive matching session marker, not a harness or local-command row, and no
+ * origin marker naming anything other than a human turn.
+ */
+function isHumanRootPromptRow(parsed: Record<string, unknown>, sessionId: string, promptId: string): boolean {
+  if (parsed.isSidechain === true || parsed.is_sidechain === true) return false;
+  if (readToken(parsed.sessionId) !== sessionId) return false;
+  if (parsed.rowSource === "harness" || parsed.rowSource === "local") return false;
+  if (parsed.isCompactSummary === true || parsed.isVisibleInTranscriptOnly === true) return false;
+  if (parsed.origin !== undefined && !(isRecord(parsed.origin) && parsed.origin.kind === "human")) return false;
+  if (parsed.turnOrigin !== undefined && parsed.turnOrigin !== "human") return false;
+  if (parsed.turnPromptId !== undefined && readToken(parsed.turnPromptId) !== promptId) return false;
+  return true;
+}
+
+/** The queued prompt's own row: a human root row with every queued-turn marker positively present. */
+function isQueuedHumanRootRow(parsed: Record<string, unknown>, sessionId: string, promptId: string): boolean {
+  return isHumanRootPromptRow(parsed, sessionId, promptId)
+    && parsed.isSidechain === false
+    && parsed.promptSource === "queued"
+    && isRecord(parsed.origin) && parsed.origin.kind === "human"
+    && parsed.turnOrigin === "human"
+    && readToken(parsed.turnPromptId) === promptId;
+}
+
+/**
+ * Exact comparison of one persisted prompt `message` with the text the caller
+ * holds: string content, or a single `text` block. Nothing is normalized, kept,
+ * or returned beyond the boolean.
+ */
+function promptContentMatches(message: unknown, prompt: string): boolean {
+  if (!isRecord(message)) return false;
+  const content = message.content;
+  if (typeof content === "string") return content === prompt;
+  if (!Array.isArray(content) || content.length !== 1) return false;
+  const block: unknown = content[0];
+  return isRecord(block) && block.type === "text" && block.text === prompt;
 }
 
 /**

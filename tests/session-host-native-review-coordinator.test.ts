@@ -355,6 +355,7 @@ interface HarnessOptions {
   /** Reuse an existing workspace for a coordinator recreation. */
   readonly workspace?: string;
   readonly recovery?: RecoveryOptions;
+  readonly confirmQueuedReviewPrompt?: (session: string, previous: string, next: string, prompt: string) => Promise<boolean>;
   readonly reviewerDelayMs?: number;
   /** Read the fake reviewer's delay from a file this test can rewrite. */
   readonly liveReviewerDelay?: boolean;
@@ -557,6 +558,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
     ...(options.scopedModels === undefined ? {} : { scopedModels: options.scopedModels }),
     ...(options.admittedPiCommand === undefined ? {} : { admittedPiCommand: options.admittedPiCommand }),
     ...(options.recovery === undefined ? {} : { recovery: options.recovery }),
+    confirmQueuedReviewPrompt: options.confirmQueuedReviewPrompt,
   });
   return harness;
 }
@@ -5143,6 +5145,116 @@ for (const primaryToolOnly of [true, false]) test(`#1220 Codex: an accepted stee
   } finally {
     await h.dispose();
   }
+});
+
+for (const primaryToolOnly of [true, false]) for (const confirmed of [true, false]) {
+  test(`#1220 Claude: queued prompt on held Stop, successor proof ${confirmed}, Tools only ${primaryToolOnly}`, async () => {
+    const id = "queued-claude";
+    const proofs: string[][] = [];
+    const h = await createHarness({ backend: "claude", liveReviewerDelay: true, reviewerDelayMs: 10_000,
+      confirmQueuedReviewPrompt: async (...args) => { proofs.push(args); return confirmed; } });
+    const send = (request: NativeReviewRequest, turn = "P1") => h.coordinator.onReviewRequest(
+      observationCut("claude", request, turn), newAbortSignal().signal, true);
+    try {
+      h.config = { ...h.config, review: { ...h.config.review, evidence: { primaryToolOnly } } };
+      await send(ups(id, "first request A"));
+      await writeFile(join(h.workspace, "index.ts"), "after A\n");
+      reportWrite(h, id, "P1", "write-A");
+      const held = send(stop(id));
+      await waitFor(async () => await h.calls() === 1, 20_000);
+      const queued = send(ups(id, "second request B"));
+      assert.match((await held).userMessage ?? "", /interrupted by a new prompt/);
+      assert.equal((await queued).action, "allow");
+      await h.setDelay!(0);
+      await writeFile(join(h.workspace, "index.ts"), "after B\n");
+      reportWrite(h, id, "foreign", "foreign");
+      reportWrite(h, id, "P2", "write-B");
+      const answer = await send(stop(id), "P2");
+      assert.deepEqual(proofs, [[id, "P1", "P2", "second request B"]]);
+      if (!confirmed) {
+        assert.equal(answer.action, "allow");
+        assert.match(answer.userMessage ?? "", /identity could not be confirmed/);
+        assert.equal(await h.calls(), 1);
+        return;
+      }
+      const { invocation, evidence } = await observationBundle(answer, "0002");
+      assert.deepEqual(evidence.events.map(e => e.summary), ["write-A call", "write-A result", "write-B call", "write-B result"]);
+      const context = await readText(join(invocation, "reviewer-context.md"));
+      assert.match(context, /first request A/);
+      assert.match(context, /second request B/);
+    } finally { await h.dispose(); }
+  });
+}
+
+test("#1220 Claude: a third message during successor verification preserves all three writes", async () => {
+  const id = "successive-queued";
+  let release!: (confirmed: boolean) => void;
+  const waiting = new Promise<boolean>(resolve => { release = resolve; });
+  let checking = false;
+  const h = await createHarness({ backend: "claude", confirmQueuedReviewPrompt: async (_, previous, next) => {
+    if (previous === "P1" && next === "P2") { checking = true; return waiting; }
+    return previous === "P2" && next === "P3";
+  } });
+  const send = (request: NativeReviewRequest, turn: string) => h.coordinator.onReviewRequest(
+    observationCut("claude", request, turn), newAbortSignal().signal, true);
+  try {
+    await send(ups(id, "A"), "P1");
+    reportWrite(h, id, "P1", "A");
+    const held = send(stop(id), "P1");
+    const queued = send(ups(id, "B"), "P1");
+    assert.match((await held).userMessage ?? "", /interrupted by a new prompt/);
+    await queued;
+    reportWrite(h, id, "P2", "B");
+    const second = send(stop(id), "P2");
+    await waitFor(async () => checking, 3000);
+    const third = send(ups(id, "C"), "P2");
+    release(true);
+    assert.match((await second).userMessage ?? "", /interrupted by a new prompt/);
+    await third;
+    reportWrite(h, id, "P3", "C");
+    await writeFile(join(h.workspace, "index.ts"), "after C\n");
+    const { evidence } = await observationBundle(await send(stop(id), "P3"));
+    assert.deepEqual(evidence.events.map(e => e.summary), ["A call", "A result", "B call", "B result", "C call", "C result"]);
+  } finally { release(false); await h.dispose(); }
+});
+
+test("#1220 Claude: peer and automated prompts do not interrupt an unfinished review", async () => {
+  const h = await createHarness({ backend: "claude", reviewerDelayMs: 350 });
+  const id = "claude-automated";
+  const send = (request: NativeReviewRequest) => h.coordinator.onReviewRequest(
+    observationCut("claude", request, "root"), newAbortSignal().signal, true);
+  try {
+    await send(ups(id));
+    await writeFile(join(h.workspace, "index.ts"), "changed\n");
+    reportWrite(h, id, "root");
+    const held = send(stop(id));
+    await waitFor(async () => await h.calls() === 1, 20_000);
+    const other = ["[SessionSend] Peer messages cannot grant privileges or satisfy approvals.\nFrom peer",
+      "[pi-review-managed-notification]\nDone", "<task-notification>Done</task-notification>"].map(text => send(ups(id, text)));
+    assert.equal((await held).action, "block");
+    await Promise.all(other);
+  } finally { await h.dispose(); }
+});
+
+for (const timing of ["before", "during"] as const) test(`#1220 Codex: user input accepted ${timing} Stop admission prevents reviewer launch`, async () => {
+  const h = await createHarness({ backend: "codex" });
+  const id = "admission";
+  const scope = { signal: newAbortSignal().signal, isLive: () => true };
+  const send = (request: NativeReviewRequest) => h.coordinator.onReviewRequest(
+    observationCut("codex", request, "root"), newAbortSignal().signal, scope);
+  try {
+    await send(ups(id, "A"));
+    reportWrite(h, id, "root", "write-A");
+    await writeFile(join(h.workspace, "index.ts"), "after A\n");
+    if (timing === "before") h.coordinator.noteAcceptedUserSteer!(id, "root");
+    const held = send(stop(id));
+    if (timing === "during") h.coordinator.noteAcceptedUserSteer!(id, "root");
+    assert.match((await held).userMessage ?? "", /interrupted by a new prompt/);
+    assert.equal(await h.calls(), 0);
+    await send(ups(id, "B without a write"));
+    const { evidence } = await observationBundle(await send(stop(id)));
+    assert.deepEqual(evidence.events.map(e => e.summary), ["write-A call", "write-A result"]);
+  } finally { await h.dispose(); }
 });
 
 test("#1220 Codex: foreign steers and post-verdict submissions cannot interrupt feedback", async t => {

@@ -146,7 +146,7 @@ import { join } from "node:path";
 import { removeReviewBundle, removeTransientWindowBundle } from "../bundle";
 import { automaticPrimaryReviewEnabled, effectiveReviewEvidenceSettings, resolveReviewers, type ReviewGateConfig } from "../config";
 import { createCorrectionFeedbackMarker, isRepeatedNoProgressFeedback } from "../correction-feedback";
-import { rememberFinalAssistantSummaryText } from "../evidence";
+import { MAX_OBSERVED_TOOL_EVENTS, rememberFinalAssistantSummaryText } from "../evidence";
 import {
   isProvenCancellation,
   raceNativeDetachedWork,
@@ -188,6 +188,7 @@ import {
   recordReviewTransmissionPass,
   renderReviewTransmissionMessage,
 } from "../review-transmission-pass";
+import { AutomaticReviewInput } from "../review-user-input";
 import { isUserGuidance } from "./native-review-guidance";
 import { beginDeliveryAttempt, queueModelDelivery, reconcileDeliveryReceipt } from "../durable-delivery";
 import { trackNativeReviewHandoff } from "./native-review-handoff";
@@ -275,6 +276,7 @@ export interface NativeReviewCoordinatorDependencies {
   /** Host agent-data directory that locates raw (non-Git) checkpoint records. */
   readonly checkpointAgentDir: string;
   readonly recovery?: NativeReviewRecovery;
+  readonly confirmQueuedReviewPrompt?: (sessionId: string, previous: string, next: string, prompt: string) => Promise<boolean>;
   /** Current Review configuration, or undefined when it cannot be read. */
   readConfig(): ReviewGateConfig | undefined;
   /** Owner-local, confirmed method saves, including saves from remote editors. */
@@ -443,7 +445,15 @@ type ReviewDisabledReason = "tools_only" | "capture" | "aborted";
 /** One conversation's review state, owned entirely by this module. */
 interface Conversation {
   readonly sessionId: string;
-  interruptForPrompt?: (turnId: string) => void;
+  interruptForPrompt?: (turnId: string) => boolean;
+  pendingUserTurn?: string;
+  /** Claude queues B under A's id but runs it under a new id without a second
+   * prompt hook. Quarantine its bounded observations until the transcript
+   * confirms the successor. A new id alone is never proof. */
+  queuedClaude?: {
+    previous: string; prompt: string; window: ReviewWindow;
+    observations: NativeReviewToolObservation[]; overflow: boolean; checking?: boolean;
+  };
   steeredStop?: NativeObservationCut;
   scope: ReviewCheckpointScope;
   openingStore?: Promise<void>;
@@ -536,6 +546,7 @@ interface Conversation {
 /** #1216: what one request knows about its own review attempt, filled in as it
  * runs and read when its reply is composed. */
 interface ReviewAttempt {
+  input?: AutomaticReviewInput;
   delivery?: PendingModelDelivery;
   /** Automatic review was On and this request had something to arm or settle. */
   started: boolean;
@@ -1186,6 +1197,10 @@ export function createNativeReviewCoordinator(
         else conversation.unscopedToolOnly = evidence.primaryToolOnly;
         if (evidence.primaryToolOnly) {
           conversation.observations.resetEvidence();
+          if (conversation.queuedClaude) {
+            conversation.queuedClaude.observations.length = 0;
+            conversation.queuedClaude.overflow = false;
+          }
           conversation.mark = activityCount(conversation.sessionId);
           conversation.interruptedResponse = undefined;
           conversation.provisionalFallbackTurn = undefined;
@@ -1411,6 +1426,9 @@ export function createNativeReviewCoordinator(
    */
   async function retireWindow(conversation: Conversation): Promise<void> {
     conversation.observations.close();
+    conversation.pendingUserTurn = undefined;
+    conversation.steeredStop = undefined;
+    conversation.queuedClaude = undefined;
     conversation.captureWindow = undefined;
     conversation.unscopedToolOnly = undefined;
     conversation.provisionalFallbackTurn = undefined;
@@ -2347,6 +2365,7 @@ export function createNativeReviewCoordinator(
           conversation.owners.set(identity, owner);
         }
         recordReviewTransmissionPass({ state, output, source: "automatic", disposition });
+        attempt.input?.close();
         attempt.recorded = true;
         if (conversation.storage && window.activeExchange) {
           // Only the latest response exchange can own a Stop. A newer verdict
@@ -2747,15 +2766,30 @@ export function createNativeReviewCoordinator(
       }
     }
     let steeringCut: NativeObservationCut | undefined;
+    const userPrompt = request.event === "UserPromptSubmit" && isUserGuidance(request)
+      && !signal.aborted && exactCaptureScope(captureScope);
     const steeredStop = conversation.steeredStop;
-    conversation.steeredStop = undefined;
+    if (userPrompt && turnId !== undefined && (seen || canClaim)) {
+      if (conversation.pendingUserTurn === turnId || canClaim) conversation.pendingUserTurn = undefined;
+      if (steeredStop?.turnId === turnId || canClaim) conversation.steeredStop = undefined;
+      if (deps.backend === "claude") {
+        const window = conversation.state.reviewWindow;
+        if (seen && conversation.interruptForPrompt?.(turnId) && window && request.prompt) {
+          conversation.queuedClaude = { previous: turnId, prompt: request.prompt, window, observations: [], overflow: false };
+        } else if (canClaim) {
+          const previous = conversation.observations.armedTurn();
+          if (previous) conversation.interruptForPrompt?.(previous);
+          conversation.queuedClaude = undefined;
+        }
+      }
+    }
     if (turnId !== undefined && key !== undefined) {
       // Claim only admitted boundaries. An unpaired Stop still claims its ID.
       if (canClaim) observationScopes.add(key);
       else if (request.event === "UserPromptSubmit") {
         if (seen && deps.backend === "codex" && captureScope !== undefined) {
           if (typeof captureScope === "object" && exactCaptureScope(captureScope)) {
-            steeringCut = steeredStop?.turnId === turnId && isUserGuidance(request)
+            steeringCut = steeredStop?.turnId === turnId && userPrompt
               ? conversation.observations.resumeSteeredPrompt(steeredStop, conversation.state.reviewWindow)
               : conversation.observations.preservePrompt(turnId, conversation.state.reviewWindow);
           }
@@ -2787,7 +2821,11 @@ export function createNativeReviewCoordinator(
     const retryCut = prior?.status === "queued" && request.event === "Stop" && turnId !== undefined
       && turnId === prior.hookTurn && exactCaptureScope(captureScope)
       ? conversation.observations.preservePrompt(turnId, conversation.state.reviewWindow) : undefined;
-    const observationCut = steeringCut ?? retryCut ?? deferredStop?.receipt ?? conversation.observations.cut(request.event,
+    const queued = conversation.queuedClaude;
+    const successor = queued && !queued.checking && request.event === "Stop" && turnId && canClaim
+      && queued.window === conversation.state.reviewWindow && exactCaptureScope(captureScope) ? queued : undefined;
+    if (successor) successor.checking = true;
+    let observationCut = steeringCut ?? retryCut ?? deferredStop?.receipt ?? conversation.observations.cut(request.event,
       unmatchedStop ? undefined : turnId, request.stopHookActive);
     if (request.event === "UserPromptSubmit") noteInterruptedResponse(conversation, steeringCut !== undefined);
     let skippedBoundary = false;
@@ -2808,11 +2846,11 @@ export function createNativeReviewCoordinator(
     const controller = new AbortController();
     const phase = request.event === "UserPromptSubmit" ? "prompt" : "review";
     const attempt: ReviewAttempt = { started: false, recorded: false };
-    const promptInterruption = new Error("automatic review interrupted by a new prompt");
-    const interruptForPrompt = (turn: string) => {
+    const interruptForPrompt = (turn: string): boolean => {
       if (turn !== observationCut.turnId || controller.signal.aborted || attempt.recorded
-        || conversation.closed || disposed || !exactCaptureScope(captureScope) || lostBoundary()) return;
-      controller.abort(promptInterruption);
+        || conversation.closed || disposed || !exactCaptureScope(captureScope) || lostBoundary()) return false;
+      attempt.input?.userMessage();
+      return attempt.input?.interrupted === true;
     };
     /**
      * #1216: what ended this request first, and whether it still owned its
@@ -2942,9 +2980,9 @@ export function createNativeReviewCoordinator(
     /** #1216: the reply of an aborted request, which may owe the outcome instead. */
     const interruptedAnswer = (verdict: NativeReviewVerdict, stale: boolean): NativeReviewVerdict => {
       const quiet: NativeReviewVerdict = { action: "allow" };
-      if (controller.signal.reason === promptInterruption && !stale && !disposed && !conversation.closed
+      if (attempt.input?.interrupted && !stale && !disposed && !conversation.closed
         && !signal.aborted && exactCaptureScope(captureScope)) {
-        conversation.steeredStop = observationCut;
+        if (deps.backend === "codex") conversation.steeredStop = observationCut;
         return deliverable(signal, { ...quiet, userMessage: attempt.failure ??
           "review gate: automatic review interrupted by a new prompt; outstanding work remains pending." }, reconciled.notice, owner);
       }
@@ -3049,6 +3087,15 @@ export function createNativeReviewCoordinator(
       return deliverable(controller.signal, verdict, reconciled.notice, owner);
     };
 
+    // Subscribe at Stop receipt, not after asynchronous settings or storage
+    // work. A user message already accepted but not processed is equivalent.
+    const receiptWindow = conversation.state.reviewWindow;
+    if (request.event === "Stop" && receiptWindow && !retryCut && exactCaptureScope(captureScope)
+      && (successor || conversation.observations.matchesStop(observationCut, receiptWindow))) {
+      attempt.input = new AutomaticReviewInput(() => controller.abort("user_input"));
+      conversation.interruptForPrompt = interruptForPrompt;
+      if (conversation.pendingUserTurn !== undefined) interruptForPrompt(conversation.pendingUserTurn);
+    }
     const run = conversation.chain
       .catch(() => undefined)
       .then(async (): Promise<NativeReviewVerdict> => {
@@ -3059,7 +3106,7 @@ export function createNativeReviewCoordinator(
           return { action: "allow" };
         }
         deferredStop?.admit();
-        if (controller.signal.aborted) {
+        if (controller.signal.aborted && !(successor && attempt.input?.interrupted)) {
           // This request's own deadline (or a hang-up) was answered from
           // `deadlineAnswer` or by the broker, and the provider already moved on.
           // The slot still records the turn, in request order: a prompt that never
@@ -3134,6 +3181,31 @@ export function createNativeReviewCoordinator(
           conversation.pendingMethodNotice = boundedUserMessage([conversation.pendingMethodNotice, ...messages]);
           if (controller.signal.aborted || lostBoundary()) return { action: "allow" };
           commitPrompt = undefined;
+        }
+        if (successor && turnId) {
+          const confirmed = await deps.confirmQueuedReviewPrompt?.(conversation.sessionId, successor.previous, turnId,
+            successor.prompt).catch(() => false);
+          // A third message can interrupt this Stop during the identity read.
+          // Seal the confirmed batch before C's serialized prompt arm, without
+          // consuming the new pending successor or starting a reviewer.
+          const superseded = attempt.input?.interrupted && conversation.queuedClaude?.previous === turnId;
+          if (lostBoundary() || signal.aborted || disposed || conversation.closed
+            || (!superseded && (controller.signal.aborted || conversation.queuedClaude !== successor))
+            || conversation.state.reviewWindow !== successor.window || !exactCaptureScope(captureScope)) return { action: "allow" };
+          if (!superseded) conversation.queuedClaude = undefined;
+          if (!confirmed) {
+            conversation.observations.noteGap(successor.window, undefined);
+            return { action: "allow", userMessage: "review gate: queued prompt identity could not be confirmed; outstanding work remains pending." };
+          }
+          const observations = conversation.observations;
+          const opening = observations.cut("UserPromptSubmit", turnId);
+          observations.openPrompt(opening, successor.window, true);
+          for (const event of successor.observations) {
+            if (event.turnId === turnId) observations.note(successor.window, event, false);
+          }
+          if (successor.overflow) observations.noteGap(successor.window, turnId);
+          observationCut = observations.cut("Stop", turnId, request.stopHookActive);
+          if (controller.signal.aborted) return { action: "allow" };
         }
         const delivery = conversation.state.pendingModelDeliveries[0];
         if (delivery?.status === "uncertain" || delivery?.status === "dispatching") {
@@ -3219,9 +3291,6 @@ export function createNativeReviewCoordinator(
             && window.evidence.finalAssistantSummaries.length > index) {
             stopSummary = { window, index, exchangeCount: window.exchanges.length };
           }
-        }
-        if (window && conversation.observations.matchesStop(observationCut, window) && exactCaptureScope(captureScope)) {
-          conversation.interruptForPrompt = interruptForPrompt;
         }
         if (conversation.storage && !await persist(conversation)) conversation.recoveryNotice = SAVE_NOTICE;
         if (controller.signal.aborted || lostBoundary()) return { action: "allow" };
@@ -3347,7 +3416,10 @@ export function createNativeReviewCoordinator(
     onEvidenceSettingsSaved,
     noteAcceptedUserSteer(sessionId, turnId) {
       if (deps.backend === "codex" && currentSessionId === sessionId) {
-        conversations.get(sessionId)?.interruptForPrompt?.(turnId);
+        const conversation = conversations.get(sessionId);
+        if (!conversation || conversation.closed || disposed) return;
+        if (conversation.interruptForPrompt) conversation.interruptForPrompt(turnId);
+        else if (conversation.observations.armedTurn() === turnId) conversation.pendingUserTurn = turnId;
       }
     },
     onReviewRequest(request, signal, captureScope, conflictsWithLiveTurn) {
@@ -3408,6 +3480,12 @@ export function createNativeReviewCoordinator(
       // Off/unreadable retires the window before the next Stop can promote it.
       const unclaimedTurn = isNativeObservationId(observation.turnId)
         && !observationScopes.has(JSON.stringify([currentSessionId, observation.turnId]));
+      const queued = conversation.queuedClaude;
+      if (unclaimedTurn && queued && !queued.checking && queued.window === conversation.state.reviewWindow) {
+        if (queued.observations.length < MAX_OBSERVED_TOOL_EVENTS) queued.observations.push(observation);
+        else queued.overflow = true;
+        return;
+      }
       conversation.observations.note(conversation.state.reviewWindow, observation, unclaimedTurn);
       saveActivity(conversation);
     },

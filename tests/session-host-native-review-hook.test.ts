@@ -2803,7 +2803,9 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     ["long-lines", [hunk(1, [`-${"a ".repeat(5_500)}`, `+${"b ".repeat(5_500)}`])], undefined, undefined],
     ["many-hunks", Array.from({ length: 18 }, (_, index) => hunk(index * 10 + 1, Array.from({ length: 8 }, () => `+${"c ".repeat(75)}`))), undefined, undefined],
     ["huge", Array.from({ length: 5 }, (_, index) => hunk(index * 10 + 1, [`+${"d ".repeat(7_000)}`])), true, /^later hunks not captured/],
-    ["control", [hunk(1, ["-a", "+b\fc", "+kept"])], true, /^some lines not captured/],
+    ["control", [hunk(1, ["-a", "+b\fc", "+kept"])], true, /^some lines not captured: unreadable or over the size limit$/],
+    ["huge-control", [hunk(1, ["+b\fc"]), ...Array.from({ length: 5 }, (_, index) => hunk(index * 10 + 11, [`+${"d ".repeat(7_000)}`]))], true,
+      /^some lines not captured: [^;]+; later hunks not captured: over the size limit$/],
   ] as const) {
     await post("PostToolUse", { ...write, tool_use_id: `write-${id}`,
       tool_response: { type: "update", filePath: "/workspace/notes.txt", content: "new notes", originalFile: null, structuredPatch } });
@@ -2819,6 +2821,15 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     }
     if (id === "control") assert.match(detail.diff, /\n-a\n\+\[line not captured\]\n\+kept$/);
   }
+  // Over the limit only until redaction: every hunk is there, so none is reported lost.
+  await post("PostToolUse", { ...write, tool_use_id: "write-shrunk",
+    tool_response: { type: "update", filePath: "/workspace/notes.txt", content: "new notes", originalFile: null,
+      structuredPatch: Array.from({ length: 5 }, (_, index) => hunk(index * 10 + 1, [`+api_key=${"k".repeat(14_000)}`, `+end ${index}`])) } });
+  assert.equal(observations.at(-1)!.toolId, "write-shrunk");
+  const shrunk = JSON.parse(observations.at(-1)!.result!.detail!);
+  assert.equal(shrunk.diff.match(/^\+end \d$/gm)?.length, 5);
+  assert.equal(shrunk.diff.includes("kkkk"), false);
+  assert.equal(Object.hasOwn(shrunk, "diffOmitted"), false);
   // An interrupted or still-running command has no final outcome to report.
   for (const [id, extra, isError] of [["stopped", { interrupted: true }, undefined], ["background", { backgroundTaskId: "b1" }, undefined],
     ["finished", { interrupted: false }, false]] as const) {

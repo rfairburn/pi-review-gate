@@ -701,17 +701,22 @@ function unifiedPatch(patch: readonly unknown[]): { diff?: string; diffOmitted?:
       fieldText(line, () => { unreadable = true; }) ?? `${line.slice(0, 1)}[line not captured]`);
     hunks.push([`@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`, ...lines].join("\n"));
   }
-  const omitted = unreadable ? { diffOmitted: "some lines not captured: unreadable or over the size limit" } : {};
+  const notes = unreadable ? ["some lines not captured: unreadable or over the size limit"] : [];
+  const retained = (text: string) => ({ diff: text, ...(notes.length ? { diffOmitted: notes.join("; ") } : {}) });
   const diff = hunks.join("\n");
-  if (JSON.stringify(diff).length <= MAX_PATCH_DETAIL_CHARS) return { diff, ...omitted };
+  if (JSON.stringify(diff).length <= MAX_PATCH_DETAIL_CHARS) return retained(diff);
   const kept: string[] = [];
   let used = 0;
   for (const hunk of redactSensitiveText(diff).split(/\n(?=@@ -)/u)) {
     used += JSON.stringify(hunk).length;
-    if (used > MAX_PATCH_DETAIL_CHARS) break;
+    if (used > MAX_PATCH_DETAIL_CHARS) {
+      // Redaction alone can make every hunk fit, so only a real stop is named.
+      notes.push("later hunks not captured: over the size limit");
+      break;
+    }
     kept.push(hunk);
   }
-  return kept.length ? { diff: kept.join("\n"), diffOmitted: "later hunks not captured: over the size limit" } : { diffOmitted: OMITTED_DIFF_EVIDENCE };
+  return kept.length ? retained(kept.join("\n")) : { diffOmitted: OMITTED_DIFF_EVIDENCE };
 }
 const searchFields = { pattern: fieldText, path: fieldText };
 const matches = { filenames: fieldList(fieldText), numFiles: fieldNumber, truncated: fieldBoolean };

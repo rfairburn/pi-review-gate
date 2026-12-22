@@ -981,10 +981,30 @@ interactive prompts, not extension or RPC input, for this decision. A prompt
 does not reset a separate deferral for repeated feedback with no progress.
 Subtasks still stop at their own cap.
 
-If you send normal guidance while the reviewer is still running, the extension
-holds that input locally until the review finishes. When the reviewer requests
-changes, reviewer feedback is queued first, then your held guidance is queued
-after it in the same order you typed it.
+## User input during automatic review
+
+A user message takes priority whether you queue it or send it immediately.
+When the gate can see that input is pending, it waits to review. If an
+assessment is already running, it interrupts that assessment, not the agent's
+turn. Your message remains ordinary guidance, not a correction. The next
+eligible review covers the outstanding work and the new request against the
+original baseline. An interruption is not a pass. Once a verdict is recorded,
+new input does not cancel it or its feedback. This rule does not change how
+peer messages, task notifications or manual reviews work.
+
+The gate can act only when the host reports input:
+
+- Pi 1.10 can delay the input event until review finishes. In the standard
+  interactive editor, the gate also observes submission through Pi's editor
+  callback. It does not replace another extension's editor or infer submission
+  from keystrokes. A custom editor, slash command or RPC prompt may not give
+  the gate an early signal.
+- Codex 0.179.0 acknowledges steering while a Stop hook is held, but keeps
+  Tab-queued input inside its terminal client until the turn ends. In that case
+  review can finish before the gate learns about the message.
+- Claude Code can report a queued message on the old prompt ID and run it
+  under a new one. The gate checks the root transcript before attributing that
+  work to the queued request. Without confirmation it leaves review pending.
 
 ## Transmission
 

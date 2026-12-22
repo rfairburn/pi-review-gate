@@ -5113,6 +5113,67 @@ test("aborting mid-review releases nothing the next turn needs and answers allow
   }
 });
 
+for (const primaryToolOnly of [true, false]) test(`#1220 Codex: an accepted steer interrupts the held review and preserves both writes (Tools only: ${primaryToolOnly})`, async () => {
+  const h = await createHarness({ backend: "codex", liveReviewerDelay: true, reviewerDelayMs: 10_000 });
+  const id = "steered-session";
+  const scope = { signal: newAbortSignal().signal, isLive: () => true };
+  const send = (request: NativeReviewRequest) => h.coordinator.onReviewRequest(
+    observationCut("codex", request, "root"), newAbortSignal().signal, scope);
+  try {
+    h.config = { ...h.config, review: { ...h.config.review, evidence: { primaryToolOnly } } };
+    await send(ups(id, "first request A"));
+    await writeFile(join(h.workspace, "index.ts"), "after A\n");
+    reportWrite(h, id, "root", "write-A");
+    const held = send(stop(id));
+    await waitFor(async () => await h.calls() === 1, 20_000);
+    h.coordinator.noteAcceptedUserSteer!(id, "root");
+    const interrupted = await held;
+    assert.equal(interrupted.action, "allow");
+    assert.match(interrupted.userMessage ?? "", /interrupted by a new prompt/);
+    await h.setDelay!(0);
+    await send(ups(id, "second request B"));
+    await writeFile(join(h.workspace, "index.ts"), "after B\n");
+    reportWrite(h, id, "root", "write-B");
+    const { invocation, evidence } = await observationBundle(await send(stop(id)), "0002");
+    assert.deepEqual(evidence.events.map(e => e.summary), ["write-A call", "write-A result", "write-B call", "write-B result"]);
+    const context = await readText(join(invocation, "reviewer-context.md"));
+    assert.match(context, /first request A/);
+    assert.match(context, /second request B/);
+    assert.equal(await h.calls(), 2);
+  } finally {
+    await h.dispose();
+  }
+});
+
+test("#1220 Codex: foreign steers and post-verdict submissions cannot interrupt feedback", async t => {
+  const h = await createHarness({ backend: "codex", reviewerDelayMs: 350 });
+  const id = "steer-ownership";
+  const scope = { signal: newAbortSignal().signal, isLive: () => true };
+  const send = (request: NativeReviewRequest) => h.coordinator.onReviewRequest(
+    observationCut("codex", request, "root"), newAbortSignal().signal, scope);
+  try {
+    await send(ups(id));
+    await writeFile(join(h.workspace, "index.ts"), "changed\n");
+    reportWrite(h, id, "root");
+    const real = reviewTransmissionPass.recordReviewTransmissionPass;
+    const recorded = t.mock.method(reviewTransmissionPass, "recordReviewTransmissionPass", (...args: Parameters<typeof real>) => {
+      const result = real(...args);
+      queueMicrotask(() => h.coordinator.noteAcceptedUserSteer!(id, "root"));
+      return result;
+    });
+    const held = send(stop(id));
+    await waitFor(async () => await h.calls() === 1, 20_000);
+    h.coordinator.noteAcceptedUserSteer!("different-session", "root");
+    h.coordinator.noteAcceptedUserSteer!(id, "other-turn");
+    const verdict = await held;
+    assert.equal(recorded.mock.callCount(), 1);
+    assert.equal(verdict.action, "block");
+    assert.match(verdict.userMessage ?? "", /passed/);
+  } finally {
+    await h.dispose();
+  }
+});
+
 test("a UserPromptSubmit that arrives during an in-flight Stop is serialized", async () => {
   const harness = await createHarness({ reviewerDelayMs: 400 });
   try {
@@ -8800,6 +8861,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
   const clients: WebSocket[] = [];
   const hold: (() => void)[] = [];
   const census = captureHold();
+  const steerCensus = captureHold();
   const comparison = captureHold();
   let comparisonCount = 0;
   const reviewOutcomes = new Map<string, Pick<ReviewRunOutput, "changed" | "noReviewReason" | "evidenceMethod">>();
@@ -8876,6 +8938,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
           backend: "codex", workspace, checkpointAgentDir, readConfig: () => config,
           backgroundState: async () => {
             await census.seam();
+            await steerCensus.seam();
             return { state: "idle" };
           },
           observeCheckpointComparison: () => {
@@ -8949,6 +9012,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
         // Hold genuine capture callbacks for the teardown race. Never construct
         // projected observations or gap objects in this fixture.
         const lease = composite(sink === undefined ? request : { ...request, rootToolEvidence: {
+          noteAcceptedUserSteer: sink.noteAcceptedUserSteer,
           noteToolObservation: (observation) => deliver(() => sink.noteToolObservation(observation)),
           noteEvidenceGap: (gap) => deliver(() => sink.noteEvidenceGap?.(gap)),
         } });
@@ -9155,6 +9219,37 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
     assert.doesNotMatch(JSON.stringify(instance.list()), /rootToolEvidence|TARGET-INPUT|FOREIGN-SCOPE-MARKER/);
 
     const reviewerCount = async () => (await readText(callsFile)).trim().split("\n").length;
+    // #1220: real TUI relay, manager, coordinator and broker. Codex cannot
+    // dispatch the next prompt hook until we release the first Stop.
+    {
+      const row = await bind("accepted-steer");
+      row.command("pre-steer", "echo first-marker > index.ts");
+      await writeFile(join(row.workspace, "index.ts"), "first-marker\n");
+      const before = await reviewerCount();
+      steerCensus.arm();
+      const held = row.stopOutput();
+      try {
+        await waitFor(() => steerCensus.held() === 1);
+        row.rpc(21, "turn/steer", { threadId: row.threadId, expectedTurnId: row.turnId,
+          input: [{ type: "text", text: "add the second change" }] });
+        let out: Record<string, unknown> | undefined;
+        void held.then(result => { out = result; });
+        await waitFor(() => out !== undefined);
+        assert.match(String(out!.systemMessage), /interrupted by a new prompt/);
+        assert.equal(out!.decision, undefined);
+      } finally {
+        steerCensus.release();
+        await held;
+      }
+      assert.equal(await reviewerCount(), before);
+      await row.prompt(row.turnId, "add the second change");
+      row.command("post-steer", "echo second-marker > index.ts");
+      const { evidence } = await row.review();
+      const summaries = evidence.events.map(event => event.summary).join("\n");
+      assert.match(summaries, /first-marker/);
+      assert.match(summaries, /second-marker/);
+      assert.equal(await reviewerCount(), before + 1);
+    }
     for (const [point, fallback, armFallback = fallback] of [
       ["configured", true], ["arm", true], ["arm", false], ["settlement", true], ["settlement", false],
       ["settlement", false, true], ["settlement", true, false],
@@ -9906,7 +10001,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       const row = await launch(mode);
       assert.equal(bootstraps.has(row.id), mode !== "opted-out");
     }
-    assert.deepEqual(sinkOffered, [...Array(31).fill(true), false, false, false]);
+    assert.deepEqual(sinkOffered, [...Array(32).fill(true), false, false, false]);
   } finally {
     try {
       await manager?.dispose();

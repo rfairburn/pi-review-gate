@@ -215,6 +215,29 @@
  *   from that sink is contained. Like the metadata tap, it stops when the stream
  *   can no longer be followed, so a lost stream can never yield a half-read item.
  *
+ * ## Private accepted-steer signal (#1220)
+ *
+ * A relay started with the optional `onAcceptedUserSteer` input is told, with
+ * the thread and turn ids only, when the backend ACCEPTED one ordinary native
+ * TUI `turn/steer`. It rides the same genuine-`initialize` gate, frame scanner,
+ * well-formed-text proof, id correlation, and tap lifecycle as the metadata
+ * tap; it adds no request, reply, wire field, event, or status value.
+ *
+ * - Only a NATIVE (never helper) `turn/steer` request on this connection whose
+ *   readable input is ordinary (not the async-question reply envelope, not
+ *   empty, not unreadable), with string `params.threadId` and
+ *   `params.expectedTurnId`, is correlated, and only its thread and expected
+ *   turn are retained until its reply; the input itself is never retained.
+ * - It fires once, on that request's own matched success envelope (no
+ *   `method`, no `error`, well-formed text) whose string `result.turnId` is
+ *   exactly the expected turn. An error, a mismatched or missing turn, a
+ *   duplicate reply, or any reused/overflowed id this generation (after which
+ *   no reply can be attributed) fires nothing. Queue methods, `turn/start`,
+ *   and the owned callback transport's managed steers (its own separate
+ *   backend connection, never this relay) are never candidates.
+ * - It is observed before the acknowledgement is forwarded to the TUI. A throw
+ *   from the sink is contained, and detaching or withdrawing the tap stops it.
+ *
  * ## Failure containment
  *
  * A metadata failure is never a transport failure. An unreadable, oversized, or
@@ -236,6 +259,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import net from "node:net";
 import { isRecord } from "../record-guard";
 import { nativePeerModel } from "./native-peer-model";
+import { isUserGuidance } from "./native-review-guidance";
 import { redactSessionSpawnToolInput, SESSION_SPAWN_WITHHELD_CLONE } from "./spawn-evidence";
 import type { OwnedCodexBackendReady, OwnedCodexTuiConnection } from "./native-codex-backend";
 
@@ -975,6 +999,12 @@ export interface NativeCodexTuiRelayInput {
    * contained. Absent is every existing launch: no second path is built at all.
    */
   readonly onRootItemEdge?: (notice: NativeCodexTuiRelayRootEdgeNotice) => void;
+  /**
+   * Optional owner-private signal (#1220): the backend accepted one ordinary
+   * native TUI `turn/steer` onto exactly its expected turn. Ids only; a throw is
+   * contained and never affects forwarding. Absent builds no correlation state.
+   */
+  readonly onAcceptedUserSteer?: (threadId: string, turnId: string) => void;
   /** Narrow seams; both are clamped and neither weakens an invariant. */
   readonly handshakeTimeoutMs?: number;
   readonly metadataMaxMessageBytes?: number;
@@ -2512,6 +2542,13 @@ class MetadataTap {
   readonly #currentSequence: () => number;
   /** The private capture edge, or null when this relay was started without one. */
   readonly #rootEdge: ((notice: NativeCodexTuiRelayRootEdgeNotice) => void) | null;
+  /** #1220: the owner's private accepted-steer sink, or null when absent. */
+  readonly #acceptedUserSteer: ((threadId: string, turnId: string) => void) | null;
+  /**
+   * #1220: correlation key of each pending ordinary native `turn/steer` to its
+   * own string thread and expected turn ids. Bounded; no input is retained.
+   */
+  readonly #pendingUserSteers = new Map<string, { readonly threadId: string; readonly turnId: string }>();
   readonly #pendingTuiRequests = new Map<string, PendingTuiRequest>();
   // One selection on this genuine TUI connection. Keep model metadata outside
   // the event stream so a settings change cannot affect callback sequencing.
@@ -2571,11 +2608,13 @@ class MetadataTap {
     onOverflow: () => void,
     currentSequence: () => number,
     rootEdge: ((notice: NativeCodexTuiRelayRootEdgeNotice) => void) | null = null,
+    acceptedUserSteer: ((threadId: string, turnId: string) => void) | null = null,
   ) {
     this.#emit = emit;
     this.#onOverflow = onOverflow;
     this.#currentSequence = currentSequence;
     this.#rootEdge = rootEdge;
+    this.#acceptedUserSteer = acceptedUserSteer;
   }
 
   observeClientToBackend(text: string, isWellFormedText: () => boolean = () => false): void {
@@ -2721,6 +2760,7 @@ class MetadataTap {
       });
       return;
     }
+    if (this.#acceptedUserSteer !== null) this.#observeUserSteerReply(key.key, message, isWellFormedText);
     const pending = this.#pendingTuiRequests.get(key.key);
     if (pending === undefined) return;
     this.#pendingTuiRequests.delete(key.key);
@@ -2914,6 +2954,7 @@ class MetadataTap {
       }
     }
     if (MODEL_INPUT_TUI_REQUEST_METHODS.has(method)) this.#handleModelInputRequest(message, isWellFormedText);
+    if (method === "turn/steer" && this.#acceptedUserSteer !== null) this.#trackUserSteerRequest(message, isWellFormedText);
     // Captured after this request's own input projection only: an accepted
     // start may clear the uncertainty its own submission projected, but any
     // later frame's evidence (its own interrupt projection below included)
@@ -3062,6 +3103,56 @@ class MetadataTap {
       if (turnId !== null) event.steerTurnId = turnId;
     }
     this.#emit(event);
+  }
+
+  /**
+   * #1220: correlate one ordinary native `turn/steer` request with its own
+   * reply. Only the string thread and expected turn ids are kept; the input is
+   * classified transiently and dropped. Anything this generation can no longer
+   * pair exactly (a reused or overflowed id) is never registered.
+   */
+  #trackUserSteerRequest(message: Record<string, unknown>, isWellFormedText: () => boolean): void {
+    const key = idKeyOf(message.id);
+    if (key === null || isHelperRequestId(key.text)) return;
+    if (this.#inFlightUnbounded) {
+      this.#pendingUserSteers.clear();
+      return;
+    }
+    if (this.#pendingUserSteers.has(key.key)
+      || this.#pendingUserSteers.size >= NATIVE_CODEX_TUI_RELAY_MAX_PENDING_TUI_REQUESTS) return;
+    const params = isRecord(message.params) ? message.params : null;
+    if (params === null || typeof params.threadId !== "string" || typeof params.expectedTurnId !== "string") return;
+    if ((message.jsonrpc !== undefined && message.jsonrpc !== "2.0")
+      || message.result !== undefined || message.error !== undefined) return;
+    const threadId = readBoundedId(params.threadId);
+    const turnId = readBoundedId(params.expectedTurnId);
+    if (threadId === null || turnId === null) return;
+    if (classifyTuiModelInput(params.input) !== "ordinary" || !isWellFormedText()) return;
+    const content = readSingleUserText(params.input);
+    if (content.kind === "text" && !isUserGuidance({ backend: "codex", prompt: content.text })) return;
+    this.#pendingUserSteers.set(key.key, { threadId, turnId });
+  }
+
+  /**
+   * #1220: settle a pending steer on its own reply, signalling only an exact
+   * acceptance onto the expected turn. Any reply retires the entry, so a
+   * duplicate reply finds nothing.
+   */
+  #observeUserSteerReply(key: string, message: Record<string, unknown>, isWellFormedText: () => boolean): void {
+    const steer = this.#pendingUserSteers.get(key);
+    if (steer === undefined) return;
+    this.#pendingUserSteers.delete(key);
+    if (this.#inFlightUnbounded) {
+      // A reused or overflowed id makes this reply unattributable.
+      this.#pendingUserSteers.clear();
+      return;
+    }
+    if (message.method !== undefined || message.error !== undefined
+      || (message.jsonrpc !== undefined && message.jsonrpc !== "2.0")) return;
+    const result = message.result;
+    if (!isRecord(result) || typeof result.turnId !== "string" || result.turnId !== steer.turnId) return;
+    if (!isWellFormedText()) return;
+    this.#acceptedUserSteer?.(steer.threadId, steer.turnId);
   }
 
   /**
@@ -3522,6 +3613,7 @@ class NativeCodexTuiRelayLeaseImpl implements NativeCodexTuiRelayLease {
   readonly #onMetadata: (event: NativeCodexTuiRelayMetadataEvent) => void;
   /** The owner's private capture edge, or null when this relay has none. */
   readonly #rootItemEdge: ((notice: NativeCodexTuiRelayRootEdgeNotice) => void) | null;
+  readonly #acceptedUserSteer: ((threadId: string, turnId: string) => void) | null;
   readonly #handshakeTimeoutMs: number;
   readonly #metadataMaxMessageBytes: number;
   readonly #readiness: Promise<NativeCodexTuiRelayReadiness>;
@@ -3560,6 +3652,7 @@ class NativeCodexTuiRelayLeaseImpl implements NativeCodexTuiRelayLease {
     this.#backend = input.backend;
     this.#onMetadata = input.onMetadata;
     this.#rootItemEdge = typeof input.onRootItemEdge === "function" ? input.onRootItemEdge : null;
+    this.#acceptedUserSteer = typeof input.onAcceptedUserSteer === "function" ? input.onAcceptedUserSteer : null;
     const requestedTimeout = input.handshakeTimeoutMs ?? NATIVE_CODEX_TUI_RELAY_DEFAULT_HANDSHAKE_TIMEOUT_MS;
     this.#handshakeTimeoutMs = Number.isSafeInteger(requestedTimeout)
         && requestedTimeout >= NATIVE_CODEX_TUI_RELAY_MIN_HANDSHAKE_TIMEOUT_MS
@@ -3870,6 +3963,9 @@ class NativeCodexTuiRelayLeaseImpl implements NativeCodexTuiRelayLease {
       metadataMaxMessageBytes: this.#metadataMaxMessageBytes,
       connectionId: randomBytes(12).toString("base64url"),
       rootEdge: this.#rootItemEdge === null ? null : (notice) => this.#deliverRootEdge(notice),
+      acceptedUserSteer: this.#acceptedUserSteer === null
+        ? null
+        : (threadId, turnId) => this.#deliverAcceptedUserSteer(threadId, turnId),
     });
     this.#active = connection;
     return connection;
@@ -3900,6 +3996,17 @@ class NativeCodexTuiRelayLeaseImpl implements NativeCodexTuiRelayLease {
       // Contained. Forwarding and metadata are unaffected.
     }
   }
+
+  /** #1220: deliver one accepted-steer signal; a throw is contained like the capture edge's. */
+  #deliverAcceptedUserSteer(threadId: string, turnId: string): void {
+    const sink = this.#acceptedUserSteer;
+    if (sink === null || !this.#metadataTapEnabled) return;
+    try {
+      sink(threadId, turnId);
+    } catch {
+      // Contained. Forwarding and metadata are unaffected.
+    }
+  }
 }
 
 /** One accepted TUI connection and the owned backend connection it fronts. */
@@ -3912,6 +4019,8 @@ class RelayConnection {
   readonly #handshakeTimeoutMs: number;
   /** The owner's private capture edge for this generation, or null. */
   readonly #rootEdge: ((notice: NativeCodexTuiRelayRootEdgeNotice) => void) | null;
+  /** #1220: the owner's private accepted-steer signal for this generation, or null. */
+  readonly #acceptedUserSteer: ((threadId: string, turnId: string) => void) | null;
 
   #head: Buffer;
   #preface: Buffer;
@@ -3979,6 +4088,7 @@ class RelayConnection {
     readonly metadataMaxMessageBytes: number;
     readonly connectionId: string;
     readonly rootEdge: ((notice: NativeCodexTuiRelayRootEdgeNotice) => void) | null;
+    readonly acceptedUserSteer: ((threadId: string, turnId: string) => void) | null;
   }) {
     this.#hooks = options.hooks;
     this.#client = options.client;
@@ -3989,6 +4099,7 @@ class RelayConnection {
     this.#metadataMaxMessageBytes = options.metadataMaxMessageBytes;
     this.#connectionId = options.connectionId;
     this.#rootEdge = options.rootEdge;
+    this.#acceptedUserSteer = options.acceptedUserSteer;
     this.#tapEnabled = options.hooks.tapEnabled();
   }
 
@@ -4254,6 +4365,7 @@ class RelayConnection {
         () => this.#emit({ kind: "metadata-unavailable", scope: "connection", reason: "correlation-overflow" }),
         () => this.#sequence,
         this.#rootEdge,
+        this.#acceptedUserSteer,
       );
       this.#clientScanner = new WebSocketFrameScanner(
         true,

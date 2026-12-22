@@ -281,6 +281,7 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
    * else: the sink it was given is the only way out.
    */
   readonly #rootEvidence: NativeCodexRootItemEvidenceCapture | undefined;
+  readonly #onAcceptedUserSteer?: (threadId: string, turnId: string) => void;
   readonly #readiness: Promise<OwnedCodexBackendReady>;
   readonly #settlement: Promise<OwnedCodexBackendSettlement>;
   readonly #abortSignal: AbortSignal | undefined;
@@ -333,6 +334,13 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
     this.#namedStartup = readNamedStartupRequest(request);
     let restore = this.#namedStartup === undefined ? readRestoreRequest(request) : undefined;
     const rootToolEvidence = request.rootToolEvidence;
+    if (rootToolEvidence?.noteAcceptedUserSteer) {
+      this.#onAcceptedUserSteer = (threadId, turnId) => {
+        if (this.#facts.reviewTurnSignal(threadId, turnId)?.aborted === false) {
+          rootToolEvidence.noteAcceptedUserSteer?.(threadId, turnId);
+        }
+      };
+    }
     const reviewTurnProof = rootToolEvidence !== undefined;
     let facts: NativeCodexTuiRootFactsBinder;
     try {
@@ -600,6 +608,7 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
               this.#facts.observeReviewTurnEdge(notice);
               this.#rootEvidence?.observeEdge(notice);
             },
+            onAcceptedUserSteer: this.#onAcceptedUserSteer,
           }),
       });
     } catch {

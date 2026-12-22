@@ -1553,6 +1553,7 @@ export interface NativeReviewCoordinatorHandle {
 	/** #754: any actual root tool activity; never a write classification. */
 	noteToolActivity(sessionId: string, activity: { toolName: string }): void;
 	noteToolObservation?(observation: NativeReviewToolObservation): void;
+	noteAcceptedUserSteer?(sessionId: string, turnId: string): void;
 	noteToolObservationGap?(sessionId: string, turnId?: string): void;
 	dispose(): Promise<unknown>;
 }
@@ -12640,6 +12641,11 @@ async #ensureNativeReviewDirectoryAsync(
 		};
 		const rootToolEvidence: NativeCodexRootToolEvidenceSink | undefined = lane !== undefined && ownsLane() ? {
 			managedServerName: this.#nativeMcpLane?.serverName,
+			noteAcceptedUserSteer: (sessionId, turnId) => {
+				if (ownsLiveResource() && resource && !ownedCodexBackendKnownEnded(resource)) {
+					lane.handle.noteAcceptedUserSteer?.(sessionId, turnId);
+				}
+			},
 			noteToolObservation: (observation) => {
 				try {
 					if (!ownsLiveResource() || resource === undefined || ownedCodexBackendKnownEnded(resource)) return;

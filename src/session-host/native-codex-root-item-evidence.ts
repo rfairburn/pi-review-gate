@@ -202,6 +202,7 @@ export interface NativeCodexRootEvidenceGap {
  * needs to distinguish loss from an empty turn implements it.
  */
 export interface NativeCodexRootToolEvidenceSink {
+  noteAcceptedUserSteer?(threadId: string, turnId: string): void;
   /** Only the exact server owned by this launch supplies managed tool identities. */
   readonly managedServerName?: string;
   noteToolObservation(observation: NativeCodexRootToolEvidenceObservation): void;

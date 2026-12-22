@@ -188,8 +188,7 @@ import {
   recordReviewTransmissionPass,
   renderReviewTransmissionMessage,
 } from "../review-transmission-pass";
-import { isSessionPeerPrompt } from "./session-peer";
-import { isManagedPrompt } from "./native-managed-prompt";
+import { isUserGuidance } from "./native-review-guidance";
 import { beginDeliveryAttempt, queueModelDelivery, reconcileDeliveryReceipt } from "../durable-delivery";
 import { trackNativeReviewHandoff } from "./native-review-handoff";
 import { replaceReviewGateState, reviewCheckpointDescriptorIdentity, reviewerSelectionDigest } from "../session-state";
@@ -381,6 +380,7 @@ function exactCaptureScope(scope: NativeReviewCaptureScope | undefined): boolean
 }
 
 export interface NativeReviewCoordinator {
+  noteAcceptedUserSteer?(sessionId: string, turnId: string): void;
   onEvidenceSettingsSaved(config: ReviewGateConfig): Promise<readonly string[]>;
   /** Host-owned facts, never wire fields. A pending opening can be replaced
    * only by positive busy proof of the incoming turn. */
@@ -443,6 +443,8 @@ type ReviewDisabledReason = "tools_only" | "capture" | "aborted";
 /** One conversation's review state, owned entirely by this module. */
 interface Conversation {
   readonly sessionId: string;
+  interruptForPrompt?: (turnId: string) => void;
+  steeredStop?: NativeObservationCut;
   scope: ReviewCheckpointScope;
   openingStore?: Promise<void>;
   runLocal?: boolean;
@@ -683,14 +685,6 @@ const NATIVE_BOUNDED_TOOL_EVIDENCE_NOTE
     + " Missing events or phases are not evidence that no actions or effects occurred, and the tool record does not"
     + " establish an exact workspace snapshot or prove that the assistant's claims are complete."
     + " See the evidence-method and coverage disclosures for this assessment.";
-
-function isUserGuidance(request: NativeReviewRequest): request is NativeReviewRequest & { prompt: string } {
-  const prompt = request.prompt?.trimStart();
-  // UserPromptSubmit also carries provider notifications. Reserved headers
-  // can only withhold authorization; they never authenticate a sender.
-  return !!prompt && !isSessionPeerPrompt(prompt) && !isManagedPrompt(prompt)
-    && !(request.backend === "claude" && prompt.startsWith("<task-notification>"));
-}
 
 /**
  * A native row has no `/review-continue`, `/review-now`, or `/review-clear`, so
@@ -2753,13 +2747,17 @@ export function createNativeReviewCoordinator(
       }
     }
     let steeringCut: NativeObservationCut | undefined;
+    const steeredStop = conversation.steeredStop;
+    conversation.steeredStop = undefined;
     if (turnId !== undefined && key !== undefined) {
       // Claim only admitted boundaries. An unpaired Stop still claims its ID.
       if (canClaim) observationScopes.add(key);
       else if (request.event === "UserPromptSubmit") {
         if (seen && deps.backend === "codex" && captureScope !== undefined) {
           if (typeof captureScope === "object" && exactCaptureScope(captureScope)) {
-            steeringCut = conversation.observations.preservePrompt(turnId, conversation.state.reviewWindow);
+            steeringCut = steeredStop?.turnId === turnId && isUserGuidance(request)
+              ? conversation.observations.resumeSteeredPrompt(steeredStop, conversation.state.reviewWindow)
+              : conversation.observations.preservePrompt(turnId, conversation.state.reviewWindow);
           }
           // Real steering keeps the exact live opening; replays cannot cut it.
           if (steeringCut === undefined) return Promise.resolve({ action: "allow" });
@@ -2810,6 +2808,12 @@ export function createNativeReviewCoordinator(
     const controller = new AbortController();
     const phase = request.event === "UserPromptSubmit" ? "prompt" : "review";
     const attempt: ReviewAttempt = { started: false, recorded: false };
+    const promptInterruption = new Error("automatic review interrupted by a new prompt");
+    const interruptForPrompt = (turn: string) => {
+      if (turn !== observationCut.turnId || controller.signal.aborted || attempt.recorded
+        || conversation.closed || disposed || !exactCaptureScope(captureScope) || lostBoundary()) return;
+      controller.abort(promptInterruption);
+    };
     /**
      * #1216: what ended this request first, and whether it still owned its
      * conversation then. A successor that starts while the cancelled work winds
@@ -2938,6 +2942,12 @@ export function createNativeReviewCoordinator(
     /** #1216: the reply of an aborted request, which may owe the outcome instead. */
     const interruptedAnswer = (verdict: NativeReviewVerdict, stale: boolean): NativeReviewVerdict => {
       const quiet: NativeReviewVerdict = { action: "allow" };
+      if (controller.signal.reason === promptInterruption && !stale && !disposed && !conversation.closed
+        && !signal.aborted && exactCaptureScope(captureScope)) {
+        conversation.steeredStop = observationCut;
+        return deliverable(signal, { ...quiet, userMessage: attempt.failure ??
+          "review gate: automatic review interrupted by a new prompt; outstanding work remains pending." }, reconciled.notice, owner);
+      }
       if (disposed || conversation.closed || reported || !attempt.started
         || interruption === undefined || !interruption.owned) return quiet;
       const live = !signal.aborted && !stale;
@@ -3210,6 +3220,9 @@ export function createNativeReviewCoordinator(
             stopSummary = { window, index, exchangeCount: window.exchanges.length };
           }
         }
+        if (window && conversation.observations.matchesStop(observationCut, window) && exactCaptureScope(captureScope)) {
+          conversation.interruptForPrompt = interruptForPrompt;
+        }
         if (conversation.storage && !await persist(conversation)) conversation.recoveryNotice = SAVE_NOTICE;
         if (controller.signal.aborted || lostBoundary()) return { action: "allow" };
         return await settleConversation(conversation, request, config, controller.signal, reconciled, observationCut, captureScope,
@@ -3282,6 +3295,7 @@ export function createNativeReviewCoordinator(
     // stalled stage from holding the provider's hook past that deadline.
     conversation.chain = run;
     const forget = (): void => {
+      if (conversation.interruptForPrompt === interruptForPrompt) conversation.interruptForPrompt = undefined;
       clearDeadline();
       signal.removeEventListener("abort", relayAbort);
       turnSignal?.removeEventListener("abort", revokeScope);
@@ -3331,6 +3345,11 @@ export function createNativeReviewCoordinator(
   const unsubscribeEvidenceSettings = deps.subscribeEvidenceSettings?.(onEvidenceSettingsSaved);
   return {
     onEvidenceSettingsSaved,
+    noteAcceptedUserSteer(sessionId, turnId) {
+      if (deps.backend === "codex" && currentSessionId === sessionId) {
+        conversations.get(sessionId)?.interruptForPrompt?.(turnId);
+      }
+    },
     onReviewRequest(request, signal, captureScope, conflictsWithLiveTurn) {
       try {
         // Authentication owns the row, not every turn on it. A stale held

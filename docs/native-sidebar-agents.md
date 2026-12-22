@@ -843,10 +843,11 @@ Genuine holes in the ledger withdraw exactly as described below.
   Claude reports each line a Monitor prints, and its expiry, in one kind of
   envelope with no status. Ordinary output leaves the counts as they are: a
   Monitor that is still reporting has not ended. Claude's own expiry notice ends
-  the task only at the time the Monitor's launch result set, because the command
-  can print the same text. A notice at any other time, or any report well past
-  that time, makes the task count `unknown` until a matching end or a complete
-  census. Neither form ever affects shells. A persisted agent launch, or a
+  the task only at or after the time the Monitor's launch result set, because the
+  command can print the same text. An earlier notice, one from a Monitor whose
+  time is not known, or any other report well past that time makes the task count
+  `unknown` until a matching end or a complete census. So does a line near that
+  time that could be the notice in other words. None of these affect shells. A persisted agent launch, or a
   Monitor's first output, can arrive before its launch hook; the count is
   `unknown` until that hook arrives. Matching evidence repairs that identity,
   not an unrelated gap.

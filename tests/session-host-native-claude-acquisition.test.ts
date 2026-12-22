@@ -4951,6 +4951,7 @@ test("#1252 a Monitor's own expiry ends it only at the time its launch set", asy
   const cases: readonly { name: string; launch: string; body: string; seconds: number; tasks: number | null }[] = [
     { name: "notice on time", launch: monitorResultRow(TASK_1, 60_000), body: EXPIRED, seconds: 59.9, tasks: 0 },
     { name: "notice after the last output", launch: monitorResultRow(TASK_1, 60_000), body: `last\n${EXPIRED}`, seconds: 60.1, tasks: 0 },
+    { name: "notice recorded late", launch: monitorResultRow(TASK_1, 60_000), body: EXPIRED, seconds: 90, tasks: 0 },
     { name: "older notice wording", launch: monitorResultRow(TASK_1, 60_000), body: "[Monitor timed out. Re-arm if needed.]", seconds: 60.1, tasks: 0 },
     { name: "command prints the notice early", launch: monitorResultRow(TASK_1, 60_000), body: EXPIRED, seconds: 9, tasks: null },
     { name: "command prints the notice, persistent", launch: monitorResultRow(TASK_1, 60_000, true), body: EXPIRED, seconds: 90, tasks: null },
@@ -5056,6 +5057,39 @@ test("#1252 a launch whose end may be in the lost part is unknown, never a stale
   }
 });
 
+test("#1252 after a loss, only requests made once reading resumed are trusted", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const opens = observeOpens();
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  const lose = async () => {
+    await h.append("{unreadable\n");
+    readNow(watches);
+    await drainObservedReads(() => opens.of(h.transcript));
+  };
+  try {
+    h.controller.observeOwnedStartup();
+    await beginTurn(h, "prompt-1");
+    childHook(h, "SubagentStart", AGENT_A);
+    childHook(h, "PreToolUse", AGENT_A, { tool_name: "Bash", tool_use_id: CHILD_TOOL_USE });
+    await lose();
+    childHook(h, "PostToolUse", AGENT_A, { tool_name: "Bash", tool_use_id: CHILD_TOOL_USE,
+      background_started: { id: SHELL_1, kind: "shell" } });
+    assert.equal(h.latest().activeShells, null, "a subagent's launch from before the loss");
+
+    h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
+    await lose();
+    h.hook("PreToolUse", { tool_name: "Bash", tool_use_id: "between", prompt_id: "prompt-2" });
+    await lose();
+    h.hook("PostToolUse", { tool_name: "Bash", tool_use_id: "between", prompt_id: "prompt-2",
+      background_started: { id: SHELL_2, kind: "shell" } });
+    assert.equal(h.latest().activeShells, null, "a second loss makes an open request uncertain again");
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+  }
+});
+
 test("#1252 a subagent's Monitor output that outruns its hook is reconciled by that hook", async () => {
   const watches: NativeClaudeWatchHandlers[] = [];
   const h = await createHarness({ watchFile: manualWatch(watches) });
@@ -5089,6 +5123,8 @@ test("#1252 each withdrawal states one closed reason and the counts it reached",
       { tasks: true, shells: true, reason: "snapshot-rejected" }],
     ["new conversation on a tool result", (h) => h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "read",
       prompt_id: "prompt-1", transcript_path: `${h.transcript}.next` }),
+      { tasks: true, shells: true, reason: "conversation-changed" }],
+    ["new conversation on a Stop", (h) => h.hook("Stop", { prompt_id: "prompt-1", transcript_path: `${h.transcript}.next` }),
       { tasks: true, shells: true, reason: "conversation-changed" }],
     ["owner withdrawal", (h) => h.controller.invalidate(), { tasks: true, shells: true, reason: "invalidated" }],
   ];

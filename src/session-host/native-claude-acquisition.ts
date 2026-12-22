@@ -3064,7 +3064,8 @@ export class NativeClaudeAcquisitionController {
     // The provider's own snapshot is now the authority on this run's membership:
     // the launch-time baseline vouch is spent, and the numbers come from here on.
     this.#startupVouched = false;
-    this.#withdrawal = rejectedBackgroundSnapshot ? "snapshot-rejected" : "snapshot-incomplete";
+    // A change of conversation in this same step already withdrew first.
+    this.#withdrawal ??= rejectedBackgroundSnapshot ? "snapshot-rejected" : "snapshot-incomplete";
     // This root `Stop`'s OWN snapshot was refused whole by the selector, so there
     // is no array to read: the census withdraws to unknown — the ledger's coverage
     // hole opens and the last reported totals go with it, and no partial projection
@@ -3439,6 +3440,7 @@ export class NativeClaudeAcquisitionController {
         if (tracked !== undefined) {
           this.#ambiguousEvents.delete(routed);
           const settled = this.#ledger.observeSettled(this.#ledgerScope, routed);
+          this.#withdrawal = "no-exact-census";
           if (settled.reason !== "duplicate-settle") this.#invalidateSnapshotKinds([tracked.kind]);
         }
         if (applied.changed || tracked !== undefined) this.#emit();
@@ -5479,7 +5481,11 @@ export class NativeClaudeAcquisitionController {
     // untouched — a transcript this controller cannot read says nothing about
     // them. The next complete root census restores exactness either way.
     const strandsTrackedMembers = this.#ledger.snapshot().members.length > 0;
-    this.#withdrawal = `transcript-${reason}`;
+    const counted = this.#ledger.coverage();
+    // A loss only explains counts that were still held when it happened.
+    if (this.#snapshotCounts !== null || counted.tasks !== null || counted.shells !== null) {
+      this.#withdrawal = `transcript-${reason}`;
+    }
     // With nothing tracked there is no end this file could have been carrying, and
     // every launch is confirmed on the hook lane, which is healthy here. So an exact
     // empty census stays exact, and only a launch requested before this file can be
@@ -6068,9 +6074,9 @@ const MONITOR_EXPIRY_SLACK_MS = 5000;
  * that the Monitor expired, and the command can print the notice's exact text. So:
  * - `running`: ordinary output from a Monitor that is not past its time. A Monitor
  *   that is still reporting has not ended, so its count stands;
- * - `expired`: the notice, at the time the launch itself set for it;
- * - `unconfirmed`: the notice without that time, any report well after it, or, near
- *   it, a line that could be the notice in other words.
+ * - `expired`: the notice, at or after the time the launch itself set for it;
+ * - `unconfirmed`: the notice before that time or without one, any other report well
+ *   after it, or, near it, a line that could be the notice in other words.
  */
 function classifyTaskEvent(
   event: TaskEvent,

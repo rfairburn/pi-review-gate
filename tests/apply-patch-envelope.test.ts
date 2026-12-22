@@ -113,14 +113,16 @@ test("Move to must precede the change lines of its hunk", () => {
   );
 });
 
-test("paths normalize a single leading @ convention marker", () => {
-  const ops = parseApplyPatchEnvelope(envelope("*** Delete File: @src/a.txt"));
-  assert.equal(ops[0]!.path, "src/a.txt");
+test("a leading @ is part of the path, as in Codex (#1249)", () => {
+  const ops = parseApplyPatchEnvelope(envelope("*** Update File: @types/a.d.ts", "*** Move to: @types/b.d.ts", "-old", "+new"));
+  assert.equal(ops[0]!.path, "@types/a.d.ts");
+  assert.equal(ops[0]!.moveTo, "@types/b.d.ts");
+  assert.equal(parseApplyPatchEnvelope(envelope("*** Add File: @", "+x"))[0]!.path, "@");
   // A header without the required ": <path>" is not a valid hunk header at
-  // all (Codex requires the space), while a marker-only path is rejected by
-  // normalization.
-  assert.throws(() => parseApplyPatchEnvelope(envelope("*** Add File:", "+x")), /not a valid hunk header/);
-  assert.throws(() => parseApplyPatchEnvelope(envelope("*** Add File: @", "+x")), /requires a non-empty path/);
+  // all (Codex requires the space), and neither is one with a blank path.
+  for (const header of ["*** Add File:", "*** Add File:  "]) {
+    assert.throws(() => parseApplyPatchEnvelope(envelope(header, "+x")), /not a valid hunk header/);
+  }
 });
 
 test("extractEnvelopeCandidatePaths reports every target including move destinations", () => {

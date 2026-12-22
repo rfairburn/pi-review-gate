@@ -183,6 +183,17 @@ const PRIMARY_DENIAL_POLICY = (name?: string): string =>
 /** Stable idempotency marker inside the shared primary policy text. */
 const PRIMARY_DENIAL_MARKER = "by the review-gate \"Top-level tools\" list";
 
+/**
+ * Whether a tool result is Pi's own answer to a direct call of a tool the turn
+ * does not have. Pi 1.11's codemode answers for tools only scripts can reach
+ * with advice to call them from a script; every other case, and older Pi, says
+ * the tool was not found. Neither answer executed anything.
+ */
+function isNativeMissingToolText(text: string | undefined, name: string): boolean {
+  return text === `Tool ${name} not found`
+    || text?.startsWith(`Tool ${name} is not available as a direct tool call: call it from a codemode script, as `) === true;
+}
+
 // Pi recreates ExtensionAPI wrappers when extension modules reload, while the
 // sessionManager object remains stable for the AgentSession. Keep the registry
 // itself process-scoped so it survives module cache replacement, but key each
@@ -367,12 +378,13 @@ export class DeferredToolManager {
    * A tool the primary role denies is removed from the model-visible
    * declarations, so Pi's native tool lookup fails before the `tool_call`
    * blocking hook can run and the model would otherwise see only
-   * `Tool <name> not found`. Pi's documented `message_end` seam can replace a
+   * `Tool <name> not found`, or on Pi 1.11+ advice to call the denied tool
+   * from a codemode script instead. Pi's documented `message_end` seam can replace a
    * finalized message while preserving its role, so the primary runtime appends
    * the exact settings explanation there instead of leaving that generic text.
    *
    * The conversion is deliberately narrow: only a name this role denies, only
-   * Pi's exact not-found wording for that same toolResult name, and only while
+   * Pi's own missing-tool wording for that same toolResult name, and only while
    * the name is still a registered, non-hidden discovery candidate. A name
    * that is merely absent, or refused by a genuine global/role restriction, or
    * denied for executors only, keeps Pi's own message and is never attributed
@@ -392,7 +404,7 @@ export class DeferredToolManager {
         : undefined;
       // Prove the absence is this role's applied denial for a real discovery
       // candidate before naming the setting.
-      if (text === `Tool ${name} not found` && this.registeredLiveCandidate(name)) {
+      if (isNativeMissingToolText(text, name) && this.registeredLiveCandidate(name)) {
         return {
           ...record,
           content: [{
@@ -525,7 +537,7 @@ export class DeferredToolManager {
       && isRecord(content[0]) && content[0].type === "text" && typeof content[0].text === "string"
       ? content[0].text
       : undefined;
-    if (text !== `Tool ${name} not found`) return undefined;
+    if (!isNativeMissingToolText(text, name)) return undefined;
     return {
       ...record,
       content: [{

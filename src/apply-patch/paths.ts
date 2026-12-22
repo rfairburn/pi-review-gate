@@ -3,29 +3,17 @@
 ///
 /// Path access intentionally matches Pi's native edit/write tools: paths are
 /// resolved lexically against the current working directory (absolute paths,
-/// `..` components, a leading `~`/`~/...` home prefix, and a single leading
-/// `@` convention marker are honored), and destinations outside the workspace
-/// — including authorized scratch paths such as /tmp — are supported wherever
-/// the host filesystem allows. The
-/// current working directory is a path-resolution context, not a promised
-/// filesystem sandbox: host permissions, tool authorization, review gates, and
+/// `..` components, and a leading `~`/`~/...` home prefix are honored; a leading
+/// `@` is an ordinary character), and destinations outside the workspace —
+/// including authorized scratch paths such as /tmp — are supported wherever the
+/// host filesystem allows. The current working directory is a path-resolution
+/// context, not a promised filesystem sandbox: host permissions, tool authorization, review gates, and
 /// any external execution-environment boundary remain authoritative (see
 /// docs/security-model.md).
 
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { realpath } from "node:fs/promises";
-
-/**
- * Strips surrounding whitespace and the single leading `@` convention marker
- * used by built-in file tools. Exported so evidence extraction normalizes
- * operation paths identically to the tool's own path handling.
- */
-export function normalizeApplyPatchPathMarker(value: string): string {
-  let candidate = value.trim();
-  if (candidate.startsWith("@")) candidate = candidate.slice(1).trim();
-  return candidate;
-}
 
 /**
  * Expands a leading `~` or `~/...` (plus `~\...` on Windows) against the

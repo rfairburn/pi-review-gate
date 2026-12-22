@@ -17,8 +17,8 @@ async function startPi(t: TestContext, screenClass: "TuiMainScreen" | "TuiAltScr
   const real = await loadRealBridgeHost();
   if (!real) return void skipOrFail(t, "no installed Pi is resolvable in this environment");
   const requireHost = createRequire(join(findInstalledAgentDirs()[0]!, "package.json"));
-  if (requireHost("./package.json").version !== "1.10.0") {
-    return void skipOrFail(t, "this dispatch regression requires Pi 1.10.0");
+  if (requireHost("./package.json").version !== "1.11.0") {
+    return void skipOrFail(t, "this dispatch regression requires Pi 1.11.0");
   }
   const { InteractiveMode } = requireHost("./dist/modes/interactive/interactive-mode.js");
   const { ExtensionRunner } = requireHost("./dist/core/extensions/runner.js");

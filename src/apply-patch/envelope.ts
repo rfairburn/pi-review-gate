@@ -28,11 +28,9 @@
 ///   unmodified, so anchor/context/EOF application semantics stay identical to
 ///   single-file operations.
 
-import { normalizeApplyPatchPathMarker } from "./paths";
-
 export interface ApplyPatchFileOp {
   type: "create_file" | "update_file" | "delete_file";
-  /** Normalized operation path (trimmed; a single leading `@` marker is stripped). */
+  /** Normalized operation path (trimmed; a leading `@` is part of the path, as in Codex). */
   path: string;
   /** Normalized rename destination for update_file hunks (`*** Move to:`). */
   moveTo?: string;
@@ -102,9 +100,7 @@ export function parseApplyPatchEnvelope(patch: unknown): ApplyPatchFileOp[] {
   const headerPath = (line: string, prefix: string, lineNo: number): string => {
     const raw = line.slice(prefix.length);
     if (raw.includes("\0")) throw hunkError(`path in '${line.trim()}' contains a NUL byte`, lineNo);
-    const path = normalizeApplyPatchPathMarker(raw);
-    if (!path) throw hunkError(`${prefix.trim()} requires a non-empty path`, lineNo);
-    return path;
+    return raw.trim();
   };
 
   const beginUpdateHunk = (line: string, lineNo: number): void => {
@@ -270,10 +266,10 @@ export function extractEnvelopeCandidatePaths(patch: string): Array<{ path: stri
     for (const line of patch.split(/\r?\n/)) {
       const t = line.trim();
       if (t.startsWith(ADD_FILE_PREFIX) || t.startsWith(UPDATE_FILE_PREFIX) || t.startsWith(DELETE_FILE_PREFIX)) {
-        const path = normalizeApplyPatchPathMarker(t.slice(t.indexOf(": ") + 2));
+        const path = t.slice(t.indexOf(": ") + 2).trim();
         if (path) candidates.push({ path, source: "patch" });
       } else if (t.startsWith(MOVE_TO_PREFIX)) {
-        const path = normalizeApplyPatchPathMarker(t.slice(MOVE_TO_PREFIX.length));
+        const path = t.slice(MOVE_TO_PREFIX.length).trim();
         if (path) candidates.push({ path, source: "patch.move" });
       }
     }

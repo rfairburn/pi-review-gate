@@ -1043,7 +1043,7 @@ test("real host: the fd-backed @ picker applies a fuzzy match into the answer", 
       component.handleInput?.(TAB); // forced fuzzy file search
       await settle(400); // the fd round trip completes; a single match auto-applies
       const frame = plainLines(loaded.tui, component.render!(200)).join("\n");
-      assert.ok(frame.includes("@docs/guide.md"), `the fuzzy match was applied natively: ${frame}`);
+      assert.ok(frame.includes("docs/guide.md"), `the fuzzy match was applied natively: ${frame}`);
       component.handleInput?.(ENTER_KEY); // submit the answer with the picked file
     },
   });
@@ -1051,7 +1051,9 @@ test("real host: the fd-backed @ picker applies a fuzzy match into the answer", 
 
   await fixture.settled;
   assert.equal(fixture.sent.length, 1);
-  assert.match(fixture.sent[0]!.message, /@docs\/guide\.md/);
+  // Since Pi 1.11 the picker's trigger "@" is removed from the applied path.
+  assert.match(fixture.sent[0]!.message, /docs\/guide\.md/);
+  assert.doesNotMatch(fixture.sent[0]!.message, /@docs/);
 });
 
 test("real host: Ctrl+C clears the field draft and never cancels", async (t) => {

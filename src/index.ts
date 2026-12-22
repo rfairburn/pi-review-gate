@@ -456,7 +456,8 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   discoveryLoaderOwner = () => deferredTools.ownsDiscoveryLoader();
   // Issue #434: a top-level denied tool is removed from the model-visible
   // declarations, so Pi's own early tool lookup answers a direct attempt with
-  // `Tool <name> not found` before the tool_call blocking hook can run. Pi's
+  // `Tool <name> not found`, or on Pi 1.11+ advice to call it from a codemode
+  // script, before the tool_call blocking hook can run. Pi's
   // documented message_end seam may replace a finalized message with the same
   // role, so the primary runtime appends the exact settings explanation there;
   // the conversion refuses to relabel any absence it cannot attribute to the

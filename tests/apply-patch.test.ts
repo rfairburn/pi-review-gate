@@ -1027,17 +1027,18 @@ test("ApplyPatch call evidence pre-captures envelope path and move destination m
   }
 });
 
-test("ApplyPatch evidence normalizes leading @ markers on envelope path and move destination", async () => {
+test("ApplyPatch and its evidence keep a literal leading @ on the envelope path and move destination (#1249)", async () => {
   const dir = await tempWorkspace();
   try {
-    await mkdir(join(dir, "src"), { recursive: true });
-    await writeFile(join(dir, "src", "a.ts"), "before\n", "utf8");
-    const input = { patch: envelope("*** Update File: @src/a.ts", "*** Move to: @src/b.ts", "-before", "+after") };
+    // A same-named file outside the '@' directory must stay untouched.
+    for (const folder of ["@types", "types"]) {
+      await mkdir(join(dir, folder), { recursive: true });
+      await writeFile(join(dir, folder, "a.d.ts"), "before\n", "utf8");
+    }
+    const input = { patch: envelope("*** Update File: @types/a.d.ts", "*** Move to: @types/b.d.ts", "-before", "+after") };
 
-    // The leading '@' convention marker is stripped exactly like the tool's
-    // own path handling, so candidates point at the mutated files.
     const extracted = extractCandidatePaths("ApplyPatch", input);
-    assert.deepEqual(extracted.paths.map((candidate) => candidate.path).sort(), ["src/a.ts", "src/b.ts"]);
+    assert.deepEqual(extracted.paths.map((candidate) => candidate.path).sort(), ["@types/a.d.ts", "@types/b.d.ts"]);
 
     const state = createEvidenceState();
     await recordToolCallEvidence({
@@ -1048,9 +1049,13 @@ test("ApplyPatch evidence normalizes leading @ markers on envelope path and move
       snapshotOptions: { maxFileBytes: 100_000, maxSnapshotBytes: 1_000_000 },
       exchangeSequence: 1,
     });
-    assert.ok(state.candidates.get(join(dir, "src", "a.ts")), "normalized @path candidate missing");
-    assert.equal(state.candidates.get(join(dir, "src", "a.ts"))?.baseline?.content, "before\n");
-    assert.ok(state.candidates.has(join(dir, "src", "b.ts")), "normalized @moveTo candidate missing");
+    assert.equal(state.candidates.get(join(dir, "@types", "a.d.ts"))?.baseline?.content, "before\n");
+    assert.ok(state.candidates.has(join(dir, "@types", "b.d.ts")), "literal @moveTo candidate missing");
+
+    await harness().execute(input, { cwd: dir });
+    assert.equal(await readFile(join(dir, "@types", "b.d.ts"), "utf8"), "after\n");
+    await assert.rejects(readFile(join(dir, "@types", "a.d.ts"), "utf8"), /ENOENT/);
+    assert.equal(await readFile(join(dir, "types", "a.d.ts"), "utf8"), "before\n");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

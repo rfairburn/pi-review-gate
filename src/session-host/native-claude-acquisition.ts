@@ -2885,8 +2885,10 @@ export class NativeClaudeAcquisitionController {
       && !this.#agents.identityCoverageIsUncertain()
       && coverage.tasks !== null
       && coverage.shells !== null;
-    if (!exactlyEmptyCensus || this.#pendingLaunches.size > 0) this.#ledger.noteCoverageGap(this.#ledgerScope);
-    this.#withdrawal = "conversation-changed";
+    if (!exactlyEmptyCensus || this.#pendingLaunches.size > 0) {
+      this.#ledger.noteCoverageGap(this.#ledgerScope);
+      this.#withdrawal = "conversation-changed";
+    }
     this.#pendingLaunches.clear();
     this.#ambiguousEvents.clear();
     this.#monitorExpiry.clear();
@@ -3064,9 +3066,6 @@ export class NativeClaudeAcquisitionController {
       if (launch === null) return;
       this.#ensureLedgerScope();
       const observation = this.#observeLaunch(launch, readToken(event.tool_use_id));
-      if (launch.kind === "task" && observation.reason === "launch-observed") {
-        this.#pendingLaunches.delete(launch.id);
-      }
       // A launch this ledger ACTUALLY records is membership change the last totals
       // snapshot cannot account for, and it names its own category: the ledger
       // carries that category from here, while the other category's last-reported
@@ -3224,9 +3223,6 @@ export class NativeClaudeAcquisitionController {
       this.#ensureLedgerScope();
       if (this.#withdrawal === "agent-uncertain") this.#withdrawal = "no-exact-census";
       const observation = this.#observeLaunch(launch, readToken(event.tool_use_id));
-      if (launch.kind === "task" && observation.reason === "launch-observed") {
-        this.#pendingLaunches.delete(launch.id);
-      }
       if (observation.outcome !== "ignored") this.#invalidateSnapshotKinds([launch.kind]);
       // A launch the LEDGER refuses because that member already settled is not
       // fresh ownership: the child's own end landed before its launch edge did, so
@@ -3544,6 +3540,8 @@ export class NativeClaudeAcquisitionController {
    */
   #observeLaunch(launch: NativeClaudeBackgroundMember, toolUseId: string | null): NativeClaudeBackgroundOutcome {
     const observation = this.#ledger.observeStarted(this.#ledgerScope, launch);
+    // The ledger holds it from here, exact or not, so its own end can remove it.
+    if (launch.kind === "task" && observation.reason === "launch-observed") this.#pendingLaunches.delete(launch.id);
     if (observation.outcome === "invalid") this.#withdrawal = "launch-untracked";
     else if (observation.outcome !== "ignored" && this.#watchedRequests !== null
       && (toolUseId === null || !this.#watchedRequests.has(toolUseId))) {
@@ -5514,6 +5512,7 @@ export class NativeClaudeAcquisitionController {
     reason: NativeClaudeAcquisitionGapReason,
     compactionContinuityLost = (this.#activeCompaction()?.stage ?? "pre-start") !== "pre-start",
   ): void {
+    const countsBefore = this.#publishedCounts();
     const hadCompactionCoverage = this.#autoCompaction !== null || this.#identity !== null;
     // Losing the read lane does not undo a newer prompt already seen on this binding.
     const compactionPromptSeen = this.#compactionPromptSeen;
@@ -5539,11 +5538,6 @@ export class NativeClaudeAcquisitionController {
     // untouched — a transcript this controller cannot read says nothing about
     // them. The next complete root census restores exactness either way.
     const strandsTrackedMembers = this.#ledger.snapshot().members.length > 0;
-    const counted = this.#ledger.coverage();
-    // A loss only explains counts that were still held when it happened.
-    if (this.#snapshotCounts !== null || counted.tasks !== null || counted.shells !== null) {
-      this.#withdrawal = `transcript-${reason}`;
-    }
     // With nothing tracked there is no end this file could have been carrying, and
     // every launch is confirmed on the hook lane, which is healthy here. So an exact
     // empty census stays exact, and only a launch requested before this file can be
@@ -5566,6 +5560,10 @@ export class NativeClaudeAcquisitionController {
       this.#agents.noteCoverageGap(this.#ledgerScope, "completion-source");
     }
     if (strandsTrackedMembers) this.#snapshotCounts = null;
+    // A loss only explains a count it removed itself.
+    const countsAfter = this.#publishedCounts();
+    if ((countsBefore.tasks !== null && countsAfter.tasks === null)
+      || (countsBefore.shells !== null && countsAfter.shells === null)) this.#withdrawal = `transcript-${reason}`;
     // Only the claim this lane supported goes unknown. The authenticated hook
     // lane still vouches the run's foreground, its question census, and its
     // scope, so a transcript this controller cannot read must not cost the row
@@ -6132,8 +6130,9 @@ const MONITOR_EXPIRY_SLACK_MS = 5000;
  * that the Monitor expired, and the command can print the notice's exact text. So:
  * - `running`: ordinary output from a Monitor that is not past its time. A Monitor
  *   that is still reporting has not ended, so its count stands;
- * - `expired`: the notice, at or after the time the launch itself set for it;
- * - `unconfirmed`: the notice before that time or without one, any other report well
+ * - `expired`: the notice, no more than {@link MONITOR_EXPIRY_SLACK_MS} before the
+ *   time the launch itself set for it;
+ * - `unconfirmed`: the notice before that or without one, any other report well
  *   after it, or, near it, a line that could be the notice in other words.
  */
 function classifyTaskEvent(

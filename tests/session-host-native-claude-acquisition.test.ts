@@ -5140,6 +5140,90 @@ test("#1252 each withdrawal states one closed reason and the counts it reached",
   });
 });
 
+test("#1252 a withdrawal from exact zeros names what removed the count", async (t) => {
+  const cases: readonly [string, (h: Harness) => Promise<void> | void, object][] = [
+    ["a refused Stop that also names a new transcript", (h) => h.controller.acceptFailure({
+      backend: "claude", reason: "background-snapshot-rejected", rejectedSnapshotBoundary: {
+        hook_event_name: "Stop", session_id: SESSION, prompt_id: "prompt-1", transcript_path: `${h.transcript}.next` },
+    }), { tasks: true, shells: true, reason: "snapshot-rejected" }],
+    ["an incomplete Stop whose transcript is gone", async (h) => {
+      await fs.rm(h.transcript);
+      h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 1 },
+        background_unidentified_kinds: ["shell"] });
+    }, { tasks: false, shells: true, reason: "snapshot-incomplete" }],
+  ];
+  for (const [name, lose, expected] of cases) await t.test(name, async () => {
+    const h = await createHarness({ watchFile: manualWatch([]) });
+    const opens = observeOpens();
+    try {
+      h.controller.observeOwnedStartup();
+      await beginTurn(h);
+      await h.append(promptRow("prompt-1"));
+      h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+      await drainObservedReads(() => opens.of(h.transcript));
+      assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
+      await lose(h);
+      await waitFor(() => h.withdrawals.length > 0, "the withdrawal is explained");
+      assert.deepEqual(h.withdrawals, [expected]);
+    } finally {
+      h.controller.dispose();
+      opens.restore();
+    }
+  });
+});
+
+test("#1252 a stopped Monitor whose launch was confirmed late is not still running for review", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const opens = observeOpens();
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  const read = async () => { readNow(watches); await drainObservedReads(() => opens.of(h.transcript)); };
+  try {
+    h.controller.observeOwnedStartup();
+    await beginTurn(h);
+    h.hook("PreToolUse", { tool_name: "Monitor", tool_use_id: "watch", prompt_id: "prompt-1" });
+    await h.append("{unreadable\n");
+    await read();
+    await h.append(monitorRow(TASK_1, "first line", 1));
+    await read();
+    assert.equal(h.latest().activeTasks, null);
+    h.hook("PostToolUse", { tool_name: "Monitor", tool_use_id: "watch", prompt_id: "prompt-1",
+      background_started: { id: TASK_1, kind: "task" } });
+    assert.equal((await reviewRead(h, []))?.tasks, 1, "still running");
+    h.hook("PostToolUse", { tool_name: "TaskStop", tool_use_id: "stop", prompt_id: "prompt-1", background_stopped: TASK_1 });
+    assert.equal((await reviewRead(h, []))?.tasks, null, "it ended, but the loss leaves the rest unconfirmed");
+    assert.equal(h.latest().activeTasks, null, "no zero is invented");
+    h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+  }
+});
+
+test("#1252 a watcher failure partway through a local command keeps idle and counts", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await idleAfterTurn(watches);
+  const opens = observeOpens();
+  const drain = () => drainObservedReads(() => opens.of(h.transcript));
+  try {
+    const before = h.snapshots.length;
+    const rows = localCommandRows("command-1");
+    await h.append(rows[0]!);
+    readNow(watches);
+    await drain();
+    await h.append(rows[1]! + rows[2]!);
+    watches.at(-1)!.onError(new Error("simulated notification interruption"));
+    await drain();
+    assert.equal(isIdle(h), true);
+    assert.ok(h.snapshots.slice(before).every((snapshot) => snapshot.busy === false), "never transiently unknown");
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+    assert.deepEqual(h.gaps, []);
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+  }
+});
+
 test("#720 an exact TaskStop settles only its own tracked local member before any census", async () => {
   const watches: NativeClaudeWatchHandlers[] = [];
   const h = await launchedTaskAndShell(watches);

@@ -2690,7 +2690,7 @@ test("a confirmed PowerShell launch is a shell and a confirmed Monitor launch is
   }
 });
 
-test("#720 only an exact successful root Claude TaskStop states a stopped id, on both sides of the wire", () => {
+test("#720 only an exact successful Claude TaskStop states a stopped id, on both sides of the wire", () => {
   const id = "m4n6t8r2q";
   const input = { task_id: id };
   const response = { message: "SECRET", task_id: id, task_type: "local_bash", command: "SECRET" };
@@ -2699,13 +2699,16 @@ test("#720 only an exact successful root Claude TaskStop states a stopped id, on
     tool_input: input, tool_response: response,
   };
   const { tool_input: _input, tool_response: _response, ...base } = post;
-  assert.deepEqual(sanitizeNativeHookProviderInput(post), { ok: true, metadata: { ...base, background_stopped: id } });
+  // A Monitor on a command and one on a socket are stopped the same way, by the root or a subagent.
+  for (const agent of [{}, { agent_id: "a1a2b3c4d" }]) for (const task_type of ["local_bash", "monitor_ws", "monitor_mcp"]) {
+    assert.deepEqual(sanitizeNativeHookProviderInput({ ...post, ...agent, tool_response: { ...response, task_type } }),
+      { ok: true, metadata: { ...base, ...agent, background_stopped: id } });
+  }
 
   const unusableIds = [undefined, 7, "", "bad\u0001id", "x".repeat(MAX_NATIVE_HOOK_MEMBER_ID_BYTES + 1)];
   const unconfirmed: Record<string, unknown>[] = [
     { ...post, hook_event_name: "PreToolUse" },
     { ...post, hook_event_name: "PostToolUseFailure" },
-    { ...post, agent_id: "a1a2b3c4d" },
     { ...post, tool_name: "KillShell" },
     { ...post, tool_input: undefined },
     { ...post, tool_input: { task_id: "b8k3n1p4q" } },
@@ -2733,7 +2736,7 @@ test("#720 only an exact successful root Claude TaskStop states a stopped id, on
   assert.equal(decoded?.kind === "event" ? decoded.event.background_stopped : undefined, id);
   for (const forged of [
     { hook_event_name: "PostToolUseFailure" }, { hook_event_name: "Stop" }, { backend: "codex" },
-    { tool_name: "Bash" }, { tool_name: undefined }, { agent_id: "a1a2b3c4d" },
+    { tool_name: "Bash" }, { tool_name: undefined },
     { background_stopped: { id, kind: "task" } }, { background_stopped: "" },
     { background_stopped: "x".repeat(MAX_NATIVE_HOOK_MEMBER_ID_BYTES + 1) },
     { tool_input: input }, { tool_response: response },
@@ -2980,7 +2983,7 @@ test("a genuine broker delivery carries membership and launch metadata to the re
     const launch = event.background_started;
     if (launch !== undefined) ledger.observeStarted("owned-run-1", launch);
     const members = event.background_members;
-    if (members !== undefined) ledger.replaceFullRootMembers("owned-run-1", members);
+    if (members !== undefined) ledger.applyCompleteSnapshot("owned-run-1", members);
     progression.push(ledger.counts());
   }
   assert.deepEqual(progression, [
@@ -3055,7 +3058,7 @@ test("a genuine relay delivers PowerShell and Monitor launches that the root Sto
   ledger.initializeFreshOwnedRun("owned-run-1");
   const progression = recorded.events.map((event) => {
     if (event.background_started !== undefined) ledger.observeStarted("owned-run-1", event.background_started);
-    if (event.background_members !== undefined) ledger.replaceFullRootMembers("owned-run-1", event.background_members);
+    if (event.background_members !== undefined) ledger.applyCompleteSnapshot("owned-run-1", event.background_members);
     return ledger.counts();
   });
   assert.deepEqual(progression, [
@@ -3221,7 +3224,7 @@ async function relayStop(row: ComposedClaudeRow, backgroundTasks?: unknown) {
   });
 }
 
-test("a relayed start without an agent id leaves task coverage unknown", async () => {
+test("a relayed start without an agent id leaves the task count unknown until the next list", async () => {
   const row = await composedClaudeRow();
   try {
     await beginCensusTurn(row);
@@ -3229,13 +3232,12 @@ test("a relayed start without an agent id leaves task coverage unknown", async (
     assert.equal((await relayStop(row, KEYED_CENSUS)).delivered, "event");
     assert.deepEqual(row.counts(), { tasks: 1, shells: 1 });
 
-    // The relay accepts a start that names no child. An execution began on this
-    // run's own lane, and nobody can say whose: that agent is outside every
-    // in-flight snapshot this run will ever be handed, so the task axis is withdrawn
-    // even though the same keyed census still states the shell exactly.
+    // The relay accepts a start that names no child. An agent started and cannot be
+    // counted, until the next list states the session's work.
     assert.equal((await row.relay({ hook_event_name: "SubagentStart" })).delivered, "event");
-    assert.equal((await relayStop(row, KEYED_CENSUS)).delivered, "event");
     assert.deepEqual(row.counts(), { tasks: null, shells: 1 });
+    assert.equal((await relayStop(row, KEYED_CENSUS)).delivered, "event");
+    assert.deepEqual(row.counts(), { tasks: 1, shells: 1 });
   } finally {
     row.dispose();
   }

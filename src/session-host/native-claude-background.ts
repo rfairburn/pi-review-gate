@@ -2,8 +2,7 @@
  * Bounded per-owned-run native Claude background membership ledger.
  *
  * This module turns positively observed native background edges — a confirmed
- * launch identity, a matching settle, or a complete root `Stop` membership
- * snapshot — into EXACT active task/shell counts for exactly one owned native
+ * launch identity, a matching settle, or a complete membership snapshot — into EXACT active task/shell counts for exactly one owned native
  * run. It performs no IO of any kind: no transport, no hook registration, no
  * process, filesystem, transcript, provider, or model work. It keeps only
  * opaque member ids and their closed `task`/`shell` kind — never descriptions,
@@ -21,14 +20,14 @@
  *
  * What keeps that honest:
  * - `known` is a scope property, never an assumption. Only a fresh owned run, a
- *   complete root membership snapshot, or edges on top of one of those make the
+ *   complete membership snapshot, or edges on top of one of those make the
  *   counts exact. A scope merely adopted mid-stream (`adoptRootSession`) tracks
  *   members but publishes nothing, because work may have started before this
  *   observer saw the scope.
  * - Any genuine coverage hole withdraws the counts it actually reaches and
- *   demands a full membership resync: a settle for an id this ledger never
- *   observed (its launch edge was lost), an over-capacity member set, a
- *   malformed snapshot, a caller-reported hook gap, or scope retirement.
+ *   demands a full membership resync: an over-capacity member set, a malformed
+ *   snapshot, a caller-reported gap, or scope retirement. A settle for an id this
+ *   ledger never observed is not one: that work never counted, and it is over.
  *   Withdrawal is never a fabricated zero and never a stale hold-over.
  * - A hole is withdrawn at the width of its own evidence. When the failed
  *   evidence positively names one count category — a snapshot that could not key
@@ -51,13 +50,12 @@
  *   snapshot still lists become active again, ids it drops are remembered as
  *   settled exactly like an explicit settle, and ids it does not mention keep
  *   the protection they already had. A completion that arrives without its
- *   launch is remembered too — the missing edge makes the census unknown, it
- *   does not un-prove that the id finished. That memory is bounded, and the
+ *   launch is remembered too. That memory is bounded, and the
  *   oldest entry is the first to go. Forgetting an id is not a hole in the census:
  *   the active set is still exactly what the ledger says it is, so a long healthy
  *   run keeps publishing exact counts past the bound. The cost is bounded and
  *   stated plainly — a delayed start for an id this ledger forgot can land as a
- *   member — and a complete root membership snapshot, which states the current
+ *   member — and a complete membership snapshot, which states the current
  *   set outright, corrects it. The bound is a memory bound, never a permanent
  *   unknown and never a reason to restart the run.
  * - Only ACTIVE members count. The provider's own snapshot filter admits only a
@@ -70,10 +68,10 @@
  *   observations, never Pi `backgroundTasks`/`backgroundShells`, never host
  *   background shells or subtasks, and never Stop/idle authority. It has no
  *   stop, kill, or cancel capability and no PID or process-name counting.
- * - A child (`SubagentStop`) snapshot is that hook's own whole array, not proof
- *   of root scope. This ledger cannot tell root from child scope; the caller
- *   must root-fence before calling {@link
- *   NativeClaudeBackgroundLedger.replaceFullRootMembers}.
+ * - Every snapshot the provider sends, on `Stop` and on `SubagentStop`, lists the
+ *   whole session. Hooks from different agents can overtake each other, so the
+ *   caller states what a snapshot is certain to know, and anything recorded after
+ *   that stands: see {@link NativeClaudeBackgroundLedger.applyCompleteSnapshot}.
  *
  * Native identity basis, stated timelessly on purpose (no build, no offsets):
  * the provider keys every background entry in one task-registry namespace — the
@@ -131,7 +129,7 @@ export const MAX_NATIVE_CLAUDE_BACKGROUND_MEMBERS = 64;
  * cannot resurrect finished work. It is a memory bound, not a run lifetime quota:
  * at the bound the oldest id is evicted, counts keep publishing, and the outcome
  * names the eviction. Beyond that bound protection is best-effort for the oldest
- * ids, which is the deliberate tradeoff — a complete root membership snapshot
+ * ids, which is the deliberate tradeoff — a complete membership snapshot
  * re-anchors the whole set, so a wrong count cannot stand past that snapshot.
  */
 export const MAX_NATIVE_CLAUDE_BACKGROUND_TOMBSTONES = 1024;
@@ -215,7 +213,7 @@ export interface NativeClaudeBackgroundSnapshot {
   readonly scopeToken: string | null;
   /** True only while the active set is exactly known. Never an assumption. */
   readonly membershipKnown: boolean;
-  /** True while a full root membership snapshot is required to recover. */
+  /** True while a full membership snapshot is required to recover. */
   readonly needsResync: boolean;
   /** Exact active counts, or null for unknown — never a fabricated 0/0. */
   readonly counts: NativeClaudeBackgroundCounts | null;
@@ -342,17 +340,28 @@ export class NativeClaudeBackgroundLedger {
    */
   #knownTasks = false;
   #knownShells = false;
-  /** True while recovery requires a complete root membership snapshot. */
+  /** True while recovery requires a complete membership snapshot. */
   #needsResync = false;
   /** Active members, keyed by opaque id, in insertion order. */
   #members = new Map<string, NativeClaudeBackgroundMember>();
-  /** Recently settled ids, oldest first, so a late start cannot resurrect. */
-  #settled: string[] = [];
+  /** When each held member was last put into the active set, on {@link revision}'s clock. */
+  readonly #since = new Map<string, number>();
+  /** Recently settled ids and when, oldest first, so a late start cannot resurrect. */
+  readonly #settled = new Map<string, number>();
   /** The settled ids whose own end was observed, not only their absence from a snapshot. */
   readonly #finished = new Set<string>();
   /** True from a coverage hole until the next complete snapshot; never for a scope only just adopted. */
   #coverageLost = false;
   #startRevision = 0;
+  #revision = 0;
+
+  /**
+   * This ledger's own clock: it advances with every start and end it records. A
+   * caller keeps a reading to say later which of them a snapshot must know about.
+   */
+  get revision(): number {
+    return this.#revision;
+  }
 
   /**
    * Advances when a member starts, or when evidence shows a start was or may have
@@ -392,7 +401,7 @@ export class NativeClaudeBackgroundLedger {
   /**
    * The per-category reading. Every category whose own coverage is unbroken is
    * stated exactly (including a real `0`); every category with a hole is the
-   * explicit `null`. A complete root membership snapshot is what repairs both.
+   * explicit `null`. A complete membership snapshot is what repairs both.
    */
   coverage(): NativeClaudeBackgroundCoverage {
     const counts = countNativeClaudeBackgroundMembers(this.#members.values());
@@ -422,7 +431,8 @@ export class NativeClaudeBackgroundLedger {
     }
     this.#scopeToken = scopeToken;
     this.#members.clear();
-    this.#settled = [];
+    this.#since.clear();
+    this.#settled.clear();
     this.#finished.clear();
     this.#knownTasks = true;
     this.#knownShells = true;
@@ -446,7 +456,8 @@ export class NativeClaudeBackgroundLedger {
     }
     this.#scopeToken = scopeToken;
     this.#members.clear();
-    this.#settled = [];
+    this.#since.clear();
+    this.#settled.clear();
     this.#finished.clear();
     this.#knownTasks = false;
     this.#knownShells = false;
@@ -473,7 +484,7 @@ export class NativeClaudeBackgroundLedger {
     }
     const id = member.id;
     if (this.#members.has(id)) return this.#ignored("duplicate-start");
-    if (this.#settled.includes(id)) return this.#ignored("late-start-after-settle");
+    if (this.#settled.has(id)) return this.#ignored("late-start-after-settle");
     if (this.#members.size >= MAX_NATIVE_CLAUDE_BACKGROUND_MEMBERS) {
       // This member's kind was validated above, so the category this overflow
       // actually reaches is that member's own: a launch this ledger cannot track
@@ -481,39 +492,43 @@ export class NativeClaudeBackgroundLedger {
       return this.#withdraw("capacity", [member.kind]);
     }
     this.#members.set(id, { id, kind: member.kind });
+    this.#since.set(id, ++this.#revision);
     this.#startRevision += 1;
     if (!this.#allKindsKnown()) return { outcome: "tracked", reason: "launch-observed", counts: null };
     return { outcome: "applied", reason: "launch-observed", counts: this.counts() as NativeClaudeBackgroundCounts };
   }
 
   /**
-   * Record one observed settle for a member id. Idempotent for a repeat. A
-   * settle for an id this ledger never started and never saw in a complete
-   * snapshot is evidence its launch edge was lost, so the census has a hole:
-   * the counts withdraw to unknown and a full membership resync is required.
-   * That hole does NOT cancel what the completion itself proves: the id
-   * finished, so it is remembered under the same bounded, fail-closed replay
-   * protection as any other settle before the counts withdraw. Forgetting an old
-   * id because the memory is full is NOT that kind of hole: the active set is
-   * still exactly known, so the counts stay exact and the outcome only names the
-   * eviction. A delayed start for an evicted id can therefore land as a member,
-   * and the next complete root membership snapshot corrects it — the bounded
-   * memory never turns into a permanent ceiling or a demand to restart the run.
+   * Record one observed settle for a member id. Idempotent for a repeat. An id
+   * this ledger never held counts for nothing before or after its end, so the
+   * census stays exactly as known as it was; the id is only remembered, so a
+   * launch edge that arrives late cannot count finished work. Forgetting an old
+   * id because the memory is full costs that id's protection and nothing else:
+   * the next complete snapshot corrects it. `startSeen` says the caller recorded the
+   * start of an id this ledger never held, as for an agent.
    */
-  observeSettled(scopeToken: unknown, id: unknown): NativeClaudeBackgroundOutcome {
+  observeSettled(scopeToken: unknown, id: unknown, startSeen = false): NativeClaudeBackgroundOutcome {
     const refused = this.#fence(scopeToken);
     if (refused !== null) return refused;
     if (!isValidNativeClaudeBackgroundMemberId(id)) return this.#ignored("malformed-member");
     if (!this.#members.has(id)) {
-      if (this.#settled.includes(id)) return this.#ignored("duplicate-settle");
-      // Reversed delivery: the completion arrived without its launch. Withdraw
-      // the census, but never discard the finished-work evidence — an
-      // unremembered id here is exactly the resurrection the contract forbids.
+      if (this.#settled.has(id)) {
+        // An agent's end is recorded after each of its turns, so the newest one counts:
+        // a list built before it cannot bring the agent back.
+        this.#settled.delete(id);
+        this.#settled.set(id, ++this.#revision);
+        this.#finished.add(id);
+        return this.#ignored("duplicate-settle");
+      }
+      // A start nobody recorded is news to a caller comparing starts.
+      if (!startSeen) this.#startRevision += 1;
       this.#rememberSettled(id);
       this.#finished.add(id);
-      return this.#withdraw("settle-unobserved");
+      if (!this.#allKindsKnown()) return { outcome: "tracked", reason: "settle-unobserved", counts: null };
+      return { outcome: "applied", reason: "settle-unobserved", counts: this.counts() as NativeClaudeBackgroundCounts };
     }
     this.#members.delete(id);
+    this.#since.delete(id);
     // The settle was positively observed, so the member leaves the active set and
     // the census stays exactly known. Remembering it may evict the oldest id; that
     // costs one id's late-edge protection, not the census, so the outcome names it
@@ -548,7 +563,7 @@ export class NativeClaudeBackgroundLedger {
     if (this.#fence(scopeToken) !== null) return false;
     if (!isValidNativeClaudeBackgroundMemberId(id)) return false;
     if (this.#members.has(id)) return false;
-    return this.#settled.includes(id);
+    return this.#settled.has(id);
   }
 
   /**
@@ -560,54 +575,56 @@ export class NativeClaudeBackgroundLedger {
   }
 
   /**
-   * Replace the whole active set from one validated complete root membership
-   * snapshot. This is the resync path: it establishes exact counts (including a
-   * real `0`/`0` empty snapshot), clears the resync requirement, and outranks
-   * this ledger's own settle memory for the ids it lists, because the provider
-   * states the current set outright. It does NOT erase replay protection:
-   * members the snapshot drops are remembered as settled, and ids already
-   * remembered stay remembered unless the snapshot positively reactivates them,
-   * within the memory's bound, which keeps the freshest ids. That is why a
-   * complete snapshot is also the recovery from a memory-bound withdrawal: the
-   * provider states the whole current set, so exact counts — including a real
-   * empty set — come back without a new run. A malformed snapshot is a hole, so
-   * it withdraws the counts instead of being accepted as empty.
+   * Correct the active set from one validated complete snapshot, and state exact
+   * counts again (including a real `0`/`0`) whatever was lost before it. This is
+   * the one recovery, and it needs nothing from the evidence it repairs.
    *
-   * The caller must root-fence: a child-scope snapshot must never be passed
-   * here as root state.
+   * The provider built the list before it arrived here, and other evidence can
+   * overtake it. `knownThrough` is a {@link revision} the list is certain to be
+   * newer than, and it decides every disagreement: a held member the list omits
+   * ended if it was recorded by then, and an id recorded as ended by then is
+   * running again if the list names it. Anything recorded later stands. By
+   * default the list outranks everything.
+   *
+   * `self` is the agent whose own turn end carried the list. The provider lists it
+   * from inside that turn, so its own entry adds nothing. A malformed snapshot is
+   * a hole, never an empty one.
    */
-  replaceFullRootMembers(scopeToken: unknown, members: unknown): NativeClaudeBackgroundOutcome {
+  applyCompleteSnapshot(
+    scopeToken: unknown,
+    members: unknown,
+    knownThrough = Number.POSITIVE_INFINITY,
+    self: string | null = null,
+  ): NativeClaudeBackgroundOutcome {
     const refused = this.#fence(scopeToken);
     if (refused !== null) return refused;
     const parsed = readNativeClaudeBackgroundMembers({ background_members: members });
     if (parsed === null) return this.#withdraw("malformed-snapshot");
     const present = new Set(parsed.map((member) => member.id));
-    if (parsed.some((member) => !this.#members.has(member.id))) this.#startRevision += 1;
-    // Members the snapshot no longer lists settled somewhere since the last
-    // complete observation, so they earn the same delayed-edge protection.
-    const dropped = [...this.#members.keys()].filter((id) => !present.has(id));
-    const remembered = this.#settled.filter((id) => !present.has(id));
-    // The memory stays bounded, and the freshest entries are the ones kept: the
-    // ids just dropped are the most recently active, and a replay of an older
-    // evicted id is exactly what the next complete snapshot corrects. Refusing
-    // the resync here would strand a healthy run in `unknown` for good.
-    const kept = [...remembered, ...dropped];
-    this.#settled = kept.length > MAX_NATIVE_CLAUDE_BACKGROUND_TOMBSTONES
-      ? kept.slice(kept.length - MAX_NATIVE_CLAUDE_BACKGROUND_TOMBSTONES)
-      : kept;
-    this.#members.clear();
-    for (const member of parsed) this.#members.set(member.id, member);
-    const settledNow = new Set(this.#settled);
-    for (const id of this.#finished) if (!settledNow.has(id)) this.#finished.delete(id);
+    for (const id of [...this.#members.keys()]) {
+      if (present.has(id) || (this.#since.get(id) ?? 0) > knownThrough) continue;
+      this.#members.delete(id);
+      this.#since.delete(id);
+      this.#rememberSettled(id);
+    }
+    for (const member of parsed) {
+      if (!this.#members.has(member.id)) {
+        if (member.id === self || (this.#settled.get(member.id) ?? 0) > knownThrough) continue;
+        this.#settled.delete(member.id);
+        this.#finished.delete(member.id);
+        this.#since.set(member.id, ++this.#revision);
+        this.#startRevision += 1;
+      }
+      this.#members.set(member.id, member);
+    }
     this.#knownTasks = true;
     this.#knownShells = true;
     this.#needsResync = false;
     this.#coverageLost = false;
-    const counts = countNativeClaudeBackgroundMembers(this.#members.values());
     return {
       outcome: "applied",
       reason: parsed.length === 0 ? "root-snapshot-empty" : "root-snapshot-applied",
-      counts,
+      counts: countNativeClaudeBackgroundMembers(this.#members.values()),
     };
   }
 
@@ -615,7 +632,7 @@ export class NativeClaudeBackgroundLedger {
    * Withdraw the counts for a genuine observation hole: a confirmed hook-stream
    * gap, a lost relay, a retired child, or caller-side invalidation. Members are
    * retained only as internal context; nothing is relabeled zero, and a full
-   * root membership snapshot is required before counts publish again.
+   * membership snapshot is required before counts publish again.
    *
    * Pass the closed count kinds the hole is actually attributed to and only
    * those categories withdraw; the other category keeps its exact number,
@@ -645,7 +662,8 @@ export class NativeClaudeBackgroundLedger {
     if (this.#scopeToken === null || this.#scopeToken !== scopeToken) return this.snapshot();
     this.#scopeToken = null;
     this.#members.clear();
-    this.#settled = [];
+    this.#since.clear();
+    this.#settled.clear();
     this.#finished.clear();
     this.#knownTasks = false;
     this.#knownShells = false;
@@ -677,9 +695,9 @@ export class NativeClaudeBackgroundLedger {
     kinds?: readonly NativeClaudeBackgroundKind[],
   ): NativeClaudeBackgroundOutcome {
     const affected = withdrawableKinds(kinds);
-    // A repeated report of a hole already open says nothing new. An unmatched
-    // settle or an untracked launch is itself a start this ledger did not record.
-    if (reason === "settle-unobserved" || reason === "capacity"
+    // A repeated report of a hole already open says nothing new. An untracked
+    // launch is itself a start this ledger did not record.
+    if (reason === "capacity"
       || (affected.tasks && this.#knownTasks) || (affected.shells && this.#knownShells)) this.#startRevision += 1;
     if (affected.tasks) this.#knownTasks = false;
     if (affected.shells) this.#knownShells = false;
@@ -695,9 +713,13 @@ export class NativeClaudeBackgroundLedger {
    * snapshot re-anchors the census whatever a replayed evicted id does.
    */
   #rememberSettled(id: string): boolean {
-    const overflowed = this.#settled.length >= MAX_NATIVE_CLAUDE_BACKGROUND_TOMBSTONES;
-    if (overflowed) this.#finished.delete(this.#settled.shift() as string);
-    this.#settled.push(id);
+    const oldest = this.#settled.keys().next();
+    const overflowed = this.#settled.size >= MAX_NATIVE_CLAUDE_BACKGROUND_TOMBSTONES && !oldest.done;
+    if (overflowed) {
+      this.#settled.delete(oldest.value);
+      this.#finished.delete(oldest.value);
+    }
+    this.#settled.set(id, ++this.#revision);
     return overflowed;
   }
 

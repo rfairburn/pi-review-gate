@@ -737,9 +737,9 @@ complete frame from reaching the broker, the relay makes no status update of its
 own: the background task and shell counts keep their last published values. If
 the relay already wrote a complete frame, the broker can still process it after
 the relay exits, and a later kill cannot undo an update already made. If the
-interrupted turn delivers no root snapshot, the next admitted root `Stop`
-with a complete, valid `background_tasks` snapshot refreshes the counts under the
-coverage rules below. Reported delivery losses remain fail-closed:
+interrupted turn delivers no list, the next admitted `Stop` or `SubagentStop`
+with a complete, valid `background_tasks` list refreshes the counts under the
+rules below. Reported delivery losses remain fail-closed:
 
 - a closed failure reason the relay reported without a refused boundary, or the
   broker's own `delivery-refused`, withdraws the whole hook lane to `unknown`;
@@ -826,103 +826,80 @@ Genuine holes in the ledger withdraw exactly as described below.
   If the transcript shows a newer prompt that the hook observer missed, an
   ordered `Stop` summary alone cannot identify the turn that ended. The next
   accepted prompt re-establishes the binding for terminal confirmation.
-- Task and shell counts are a **live membership census of that run**, not only a
-  turn-boundary reading. One per-run ledger holds the active set, and it starts only
-  on evidence that can vouch for it — this host's own launch of that provider child
-  (no background member of a run it started can predate that child), or one complete
-  **root** membership snapshot — and it then moves on positively observed edges: a
-  confirmed background launch identity and its matching completion, read out of this
-  run's own persisted root rows. A keyed edge is an **update to an exact count**, not a
-  withdrawal: a confirmed launch takes the figure from 0 to 1 and its matching
-  completion brings it back, and the same is true of a complete root `Stop` snapshot of
-  the documented `background_tasks` array, which replaces the whole set and outranks
-  anything the ledger remembered — the recovery path after a hole. Present is a real
-  observation, absent is unknown, and a
-  subagent's snapshot is that child's own array and is never used as root scope. An
-  **empty** array is a real empty *in-flight* census: it makes the ledger's own set
-  empty, while the published task figure is still that set unioned with this run's live
-  agent identities — so an empty array beside one still-live parked agent publishes
-  tasks 1 / shells 0, and a `0` is claimed only for what this observer can actually
-  state.
-  Where the ledger has no exact set to publish, a root `Stop`'s own identity-free
-  totals stand as **last-reported**, and any membership edge clears them, because
-  totals cannot account for a member nobody saw; that fallback also stands only while
-  this run holds no live agent to reconcile it against, since a total says nothing about
-  whether it already counts one.
-- A successful Bash or PowerShell result with a background ID starts a shell.
-  A Monitor result with its task ID starts **one task**, not another shell.
-  Monitor output and expiry can arrive in identical event envelopes. An event
-  naming a tracked task leaves shells alone but makes the task count unknown
-  until a matching end or a complete census resolves it. Neither command output
-  nor a timeout proves an exit. A persisted agent launch can race its hook;
-  matching evidence repairs that identity, not an unrelated gap.
-- A successful root `TaskStop` for local work removes only the tracked ID
-  that matches both the request and the result. The count reflects Claude's
-  task list, not proof that the process or its descendants have exited.
+- `bg tasks` and `shells` count the background work this Claude process is known to
+  be running, whoever started it: the main conversation, a subagent, or an agent's
+  own agent. The host keeps one set of that work, and three things change it:
+  - **A start.** A successful Bash or PowerShell result with a background ID adds a
+    shell. A Monitor adds **one task**, not another shell. An agent adds one task when
+    it starts. A Monitor's first output, or a recorded agent launch, counts even if it
+    arrives before its launch hook.
+  - **An end.** Claude records in the transcript when a task completes, fails, or is
+    stopped, and when a Monitor expires, is stopped, or loses the WebSocket it
+    watched. A successful `TaskStop`, by the main conversation or a subagent, ends the
+    local work it names. That reflects Claude's task list, not proof that the process
+    or its descendants have exited. An end for work the host never saw start changes
+    nothing, since that work was never counted.
+  - **A complete list.** Claude sends a list of all running work in the session each
+    time a turn ends, the main conversation's (`Stop`) or a subagent's
+    (`SubagentStop`). The list replaces everything the host recorded before it. This
+    corrects whatever was missed. An empty list is a real zero.
+- Hooks from different agents can arrive out of order. The host therefore lets a list
+  end only work it had recorded by that agent's previous hook. Newer work stays until
+  the next list. A list from an agent the host never heard from, such as one of
+  Claude's own helpers, can add work and end an `unknown`, but it ends no work.
+- Claude's list leaves out an agent that has finished its turn and waits for its own
+  background work, and an agent running in the foreground. The host keeps counting
+  both. An agent leaves the count when its own completion is recorded after a turn
+  that left nothing running, or when Claude records that it failed or was stopped. It
+  also leaves when a list shows that neither the agent nor anything it could be waiting
+  for is running. An agent that was waiting stays for the first such list, since the end
+  of its work is about to wake it, and leaves at the next. If an agent continues after
+  all, its next hook counts it again. An agent does not wait for its own agent once that
+  one is waiting too, because Claude tells it at once. An agent that appears in both
+  places is one task, and a shell it started stays a shell.
+- A Monitor's output and Claude's own notice that the Monitor ended arrive in the same
+  kind of record. The host takes a last line in the exact form of Claude's notice as
+  the end, and anything else as output. A command that prints such a line itself makes
+  the task count one too low until a later list.
+- Work belongs to the process, not to one conversation. `/clear`, `/resume`, and
+  compaction leave it running, so the counts carry over. They end with the process.
+- A count shows `unknown` only when work may have been missed and no complete list has
+  arrived since. This happens:
+  - in a session the host did not start, until its first list;
+  - after a lost or refused hook, or a list the host could not read;
+  - after part of the transcript could not be read while work was running;
+  - when there is more work than the host tracks, or work it cannot identify;
+  - when the process exits with work still running.
+
+  The next complete list ends all of these, for both counts. A late update, ordinary
+  foreground work, and an open question with its follow-ups are not losses, and the
+  counts stay as they are. A loss that concerns only one count leaves the other alone,
+  and nothing running means there was no end to miss, so a transcript loss leaves
+  exact zeros in place. An agent that started while hooks were being lost, and that is
+  waiting for its own work when the list arrives, is missing until it continues.
+- If a root `Stop` carries totals but no list the host can use, the totals stand as
+  **last reported** until something starts or ends. A count whose totals disagree with
+  the known set becomes `unknown` instead.
+- The counts are **advisory display only**. They are never this host's
+  `backgroundTasks` / `backgroundShells`, never ownership, and never stop or idle
+  authority. The host never works them out from process counts, activity, or
+  quietness.
 - When Claude is creating a workspace, the observer can wait for the project
   directory as well as the file. It reads complete records up to the existing
   1 MiB window, including large foreground tool results. Unread bytes are still
   a gap. A matched automatic compaction on the same file keeps nonempty
   membership under observation from the last scanned position; it does not
   carry old question answers into the new scope.
-- The published task figure is the **distinct union** of that run's non-shell
-  in-flight members and its **live agent identities**. An agent counts from the
-  provider's own agent-start edge and stops counting only on a positively
-  established actual end, scoped to one execution window. For an agent that
-  finishes, that window's own turn boundary showed it owned nothing still running
-  or pending, and its own terminal completion was recorded in that same window.
-  Claude sends no `SubagentStop` for an agent that was stopped or that failed, so
-  its own queued terminal record, in that same window, is enough: a stopped agent
-  leaves the count on that record, and a failed agent leaves once it owns nothing
-  still running. An agent parked on work it owns, one
-  whose owned work has just settled and is about to wake it, one held by a genuinely
-  blocking question, and one whose final turn ended without that end being
-  established are all still counted: a snapshot that stops listing an agent, a turn
-  boundary alone, a root question, or the rest of the session emptying out never ends
-  one, and no delivery to the root and no whole-session-empty condition is required.
-  The same id positively resuming is counted again. A background shell an agent
-  launched stays a shell and is never added to tasks, and an id counted by both
-  sources is one task. Two things make the task side alone unstateable rather than
-  merely large: an id the provider lists as a shell member that this run also knows as
-  a live agent — an identity conflict in one shared key namespace, so the task axis
-  goes `unknown` while the provider's own shell number keeps standing — and an agent
-  whose own lifetime crosses an evidence gap. A root snapshot cannot repair that
-  lifetime, but when agent identity coverage is intact it can prove the task count
-  if its exact membership already lists every unresolved agent as a task: whether
-  those agents are still live cannot change the union. An omitted unresolved agent
-  is not proof that it ended. If the gap could have hidden an agent's start, even a
-  snapshot listing every tracked agent cannot rule out an unseen parked agent.
-  Tasks remain `unknown` until a positively fresh conversation establishes a new
-  agent census; the same snapshot can still restore the shell count.
-  A bound root `Stop` whose array was rejected withdraws both root counts without
-  erasing separately observed foreground or input. The Stop still needs its normal
-  terminal evidence to establish rest. Since a `Stop` cannot hide an agent start,
-  the next complete keyed snapshot can restore both counts when identity coverage
-  is intact and the snapshot accounts for every unresolved agent. A rejected
-  `SubagentStop` array is instead an unreadable child boundary: it proves neither
-  the child's end nor a change to the root membership census. No values from either
-  rejected array are used.
-- An exact figure changes only on evidence that changes membership, and it is withdrawn
-  **only by what can contradict it**: a settle for an id this ledger never launched, a
-  membership change whose member cannot be identified, an over-full member set, a
-  malformed snapshot, a confirmed gap in the lane, a scope change, or a loss of the
-  authenticated hook lane — never merely because some other event arrived, and never
-  because an ordinary keyed edge moved the number. Ordinary new foreground work says nothing about background membership, so a live
-  set or a last-reported snapshot survives it, and a transcript-only failure does not
-  silently null a count the provider itself reported. Nothing reconstructs a count
-  from process counts, activity, or quietness. The two categories are published
-  **independently**: a hole attributable to one of them — a member of a known kind
-  this ledger cannot key, a launch of a known kind it cannot track — makes that
-  category `unknown` while the other keeps stating exactly what it knows, while a
-  hole nobody can attribute, a scope change, or a lane loss withdraws both. These
-  counts are **advisory display only**: they are never this host's
-  `backgroundTasks` / `backgroundShells`, never ownership, and never stop or idle
-  authority.
-- When Claude's transcript watcher fails, the host can replace it once without
-  dropping the live counts if the same transcript is unchanged at the last
-  verified, fully read record boundary. A changed transcript, unread records, or
-  a competing read still uses the normal observation-loss rules. The host does
-  not guess counts or skip records to recover.
+- When Claude's transcript watcher fails, the host has missed an update, not lost
+  records. If the same file still holds everything already read, the host watches it
+  again and reads on from the same position, keeping the counts meanwhile. A
+  replaced, truncated, or unreadable transcript is still a loss, and so is a watcher
+  that fails again before any new record was read, while Claude is compacting
+  automatically, or after an earlier loss until new root work or a confirmed turn
+  end. The host does not guess counts or skip records to recover.
+- When a published count becomes `unknown`, the host records why in its private
+  [diagnostics log](session-host-alpha.md#terminal-parser-diagnostics): which counts, and
+  one fixed reason code.
 - Arming uses Claude's per-session settings. When the launch arguments carry no
   `--settings` option, the host adds one private `--settings` file for observer
   hooks. On macOS and Linux that file also contains the managed `statusLine`
@@ -1100,8 +1077,8 @@ below names the gaps that survive any observer.
 | Conversation name | Exact `statusLine.session_name` for the row's proved current conversation; otherwise the slot's last verified title for that same saved conversation, if one was recorded, else `Claude` | Exact user-facing name from the row's private backend read of the proved current thread; otherwise `Codex` when no usable name is observed |
 | Agent busy or idle | Observed when the observer reached its source: running from an accepted prompt or root tool work, rest only from the persisted root turn-end summary, and a positively observed running turn stands through an unproven `Stop` boundary; `unknown` before any observation and after any gap or ambiguous boundary | Observed when the observer reached its source: on the owned lane, that backend's own live status for the row's thread once its fresh candidate is proved; on the hook and rollout lane, running from durable turn start or persisted root tool activity, rest only from that thread's own durable terminal for the held turn; `unknown` before any observation and after any gap, replay ambiguity, or source failure |
 | Pending input | Observed question requests: `pending` while a request is open and `none` when both root and subagent coverage prove no request remains. A confirmed root turn end or the next accepted root prompt can recover missing root coverage; subagent uncertainty needs its own evidence. | `unknown` until this host observes it; on the owned lane, `pending` from the provider's own waiting-for-approval or waiting-for-user-input flag on the row's thread or from that thread's own unanswered asynchronous question, `none` only when both are positively clear, and `unknown` after an input-metadata gap or an own ordinary prompt that may have dropped a held question, until fresh evidence resolves it — this host never answers it, and it is never an inferred value |
-| Background task count | Live membership of this run — exact while its own coverage holds, and a keyed launch or completion edge **updates** that exact number rather than making it unknown; the distinct union of this run's non-shell members and its live agent identities, so an empty in-flight census beside one still-live agent displays `1`, not `0`; a last-reported root `Stop` total stands only while the ledger holds no exact set and no live agent needs reconciling, and any membership edge clears it; `unknown` only for a genuine coverage hole — per category when attributable — a scope change, or a hook-lane loss | `unknown` before the row's own fresh candidate or root is proved and after any gap — never an inferred zero and never a claim that Codex cannot report it; on the owned lane, the provider's census of this row's own active native sub-agents, while a positively observed empty census displays `0` |
-| Background shell count | Live membership from the same source and lifetime as the task figure — updated by the same keyed edges, cleared the same way when it is a last-reported total, and withdrawn only by a genuine hole (per category when attributable), a scope change, or a lane loss | `unknown` before the row's own fresh candidate or root is proved and after any gap — never an inferred zero and never a claim that Codex cannot report it; on the owned lane, the provider's complete background-terminal census for the bound root and its proven descendants, while a positively observed empty census displays `0` |
+| Background task count | The agents, Monitors, and other non-shell work this Claude process is known to be running, whoever started it. Each start and end changes the number, and each complete list from Claude corrects it. An agent that waits for its own work still counts, so an empty list beside one waiting agent displays `1`, not `0`. `unknown` only from a loss that may have hidden work until the next complete list | `unknown` before the row's own fresh candidate or root is proved and after any gap — never an inferred zero and never a claim that Codex cannot report it; on the owned lane, the provider's census of this row's own active native sub-agents, while a positively observed empty census displays `0` |
+| Background shell count | The background shells of the same process, with the same updates, the same corrections, and the same meaning of `unknown` | `unknown` before the row's own fresh candidate or root is proved and after any gap — never an inferred zero and never a claim that Codex cannot report it; on the owned lane, the provider's complete background-terminal census for the bound root and its proven descendants, while a positively observed empty census displays `0` |
 | Activity lines | Observed: the current or last tool TYPE, or `Working` / `Ready`; empty when nothing was observed or after a withdrawal | Observed: the current or last tool TYPE for the held turn, attributed only to the bound root; empty when nothing was observed or after a withdrawal |
 | Sidebar `E` | Read-only current name and in-pane `/rename` guidance | Rename the exact current owned thread with provider read-back; peer edits need the negotiated Codex rename capability |
 | Roster title after a host restart | `Claude` until the restored run proves its conversation, then its last verified title for that exact saved conversation (if recorded) until a fresh name replaces it; `Claude (unavailable)` if not restorable | `Codex` until the restored run proves its current name; `Codex (unavailable)` if not restorable |
@@ -1161,13 +1138,10 @@ in-flight tasks known at that instant, which is a turn-end snapshot rather than 
 live count, and no completion event for one shell is documented. Codex's `/ps` list
 is an in-client view, not a subscription or a status source for the host.
 The shipped route therefore does not pretend to answer "what exists
-right now" from notifications alone: on a Claude row a count is a live membership
-set — exact while its own coverage holds, seeded by this host's own launch or a
-complete root snapshot, and **moved** by each keyed launch or completion edge rather
-than withdrawn by it — with a last-reported root `Stop` total standing behind it only
-while no exact set and no live agent contradict that total; the set is withdrawn only by
-a genuine coverage hole (category by category when attributable), a scope change, or a
-hook-lane loss. On an owned Codex row a count is the provider's own census, re-read on
+right now" from notifications alone: on a Claude row a count is a live set, seeded by
+this host's own launch or a complete list, moved by each start and end the host sees,
+and corrected by each complete list. It is `unknown` only between a loss that may have
+hidden work and the next complete list. On an owned Codex row a count is the provider's own census, re-read on
 its own edges and withdrawn to `unknown` whenever a census
 cannot be finished. Missing observations are never turned into fabricated zeros.
 If a read fails on a proven root with no known work, the observer retries after

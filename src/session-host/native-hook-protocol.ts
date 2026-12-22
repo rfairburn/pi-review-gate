@@ -425,7 +425,7 @@ export interface NativeHookEventMetadata {
   /** Present only for a `PostToolUse` whose actual result launched background work. */
   background_started?: NativeHookBackgroundStarted;
   /**
-   * Claude root `TaskStop` success only: the id of the local member it stopped.
+   * Claude `TaskStop` success only, from the root or a subagent: the id of the local member it stopped.
    * Display evidence, never proof that an OS process exited.
    */
   background_stopped?: string;
@@ -1045,17 +1045,19 @@ function selectNativeHookBackgroundStarted(value: Record<string, unknown>): Nati
   return undefined;
 }
 
+const STOPPED_LOCAL_TASK_TYPES: ReadonlySet<unknown> = new Set(["local_bash", "monitor_ws", "monitor_mcp"]);
+
 /**
  * Selects the id of one exact successful `TaskStop`: the request and the result
- * must name the same bounded id, and the result must call it `local_bash`. The
- * provider uses that type for Bash, PowerShell, and Monitor alike, so it only
- * excludes agents and foreign classes and never states a count kind.
+ * must name the same bounded id, and the result must name a local type. The
+ * provider calls Bash, PowerShell, and a Monitor's command all `local_bash`, so the
+ * type only excludes agents and foreign classes and never states a count kind.
  */
 function selectNativeHookBackgroundStopped(value: Record<string, unknown>): string | undefined {
   const { tool_name: toolName, tool_input: input, tool_response: response } = value;
   if (toolName !== NATIVE_HOOK_STOP_TOOL || !isRecord(input) || !isRecord(response)) return undefined;
   const id = response.task_id;
-  return response.task_type === "local_bash" && input.task_id === id
+  return STOPPED_LOCAL_TASK_TYPES.has(response.task_type) && input.task_id === id
     && isBoundedText(id, MAX_NATIVE_HOOK_MEMBER_ID_BYTES) ? id : undefined;
 }
 
@@ -1091,8 +1093,8 @@ function projectRejectedSnapshotBoundary(
  * `background_members` form — or, when an active entry could not be keyed, the
  * closed `background_unidentified_kinds` categories instead of it — and
  * `background_started` is derived only from a `PostToolUse` result that actually
- * launched background work. `background_stopped` is derived only from a root
- * Claude `TaskStop` success.
+ * launched background work. `background_stopped` is derived only from a Claude
+ * `TaskStop` success.
  */
 export function sanitizeNativeHookProviderInput(
   value: unknown,
@@ -1173,7 +1175,7 @@ export function sanitizeNativeHookProviderInput(
   if (name === "PostToolUse") {
     const started = selectNativeHookBackgroundStarted(value);
     if (started !== undefined) metadata.background_started = started;
-    if (backend === "claude" && metadata.agent_id === undefined) {
+    if (backend === "claude") {
       const stopped = selectNativeHookBackgroundStopped(value);
       if (stopped !== undefined) metadata.background_stopped = stopped;
     }
@@ -1418,7 +1420,7 @@ function parseEventFrame(value: Record<string, unknown>): NativeHookEventFrame |
   let backgroundStopped: string | undefined;
   if (Object.prototype.hasOwnProperty.call(value, "background_stopped")) {
     if (value.hook_event_name !== "PostToolUse" || backend !== "claude"
-      || value.tool_name !== NATIVE_HOOK_STOP_TOOL || metadata.agent_id !== undefined
+      || value.tool_name !== NATIVE_HOOK_STOP_TOOL
       || !isBoundedText(value.background_stopped, MAX_NATIVE_HOOK_MEMBER_ID_BYTES)) return undefined;
     backgroundStopped = value.background_stopped;
   }

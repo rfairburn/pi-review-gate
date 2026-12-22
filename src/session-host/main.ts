@@ -284,6 +284,7 @@ import { managedConfigOverrideWarning, resolveManagedConfigOverride, type Manage
 import {
   HostClipboardDiagnosticCollector,
   nativeCallbackDiagnosticRecord,
+  nativeCountWithdrawalRecord,
   TerminalDiagnosticsWarning,
   terminalDiagnosticsHeaderNotice,
   type TerminalDiagnosticEvent,
@@ -11409,6 +11410,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     const nativeStatusObserverFactory = createNativeStatusObserverFactory({
       ownedCodexBackend: OWNED_NATIVE_CODEX_BACKEND,
       claudeStatusLine: true,
+      onCountsWithdrawn: (rowId, withdrawal) => diagnosticsLog?.appendDiagnostic(rowId, nativeCountWithdrawalRecord(withdrawal)),
     });
     // The owned backend provider is the composite: the production owned launcher
     // (this host's one exact owned-process authority) fronted by the private TUI

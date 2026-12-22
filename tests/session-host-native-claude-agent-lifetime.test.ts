@@ -176,10 +176,8 @@ test("a candidate boundary with owned work still unsettled never ends the agent"
   lifetime.observeAgentStart(SCOPE, AGENT_A, M);
   lifetime.observeOwnership(SCOPE, AGENT_A, SHELL_B, M);
   lifetime.observeOwnership(SCOPE, AGENT_A, SHELL_C, M);
-  // The payload lists one owned shell running and omits the other, which this
-  // observer has no positive terminal record for: the agent still owns it, and a
-  // snapshot omission is never a settlement.
-  lifetime.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A, SHELL_B]);
+  // The payload lists both owned shells running.
+  lifetime.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A, SHELL_B, SHELL_C]);
   lifetime.observeSettled(SCOPE, SHELL_B, M);
   lifetime.observeSettled(SCOPE, AGENT_A, M);
   assert.deepEqual(lifetime.liveIds(), [AGENT_A], "unsettled owned work outvotes the conjunction");
@@ -337,7 +335,7 @@ test("a scope token fences every operation, and a boundary clears the census", (
   assert.equal(lifetime.snapshot().scopeToken, SCOPE);
 
   // A conversation boundary drops every agent fact but keeps the scope bound.
-  const cleared = lifetime.clearAgents(SCOPE, "fresh-census");
+  const cleared = lifetime.clearAgents(SCOPE);
   assert.equal(cleared.changed, true);
   assert.deepEqual(lifetime.liveIds(), []);
   assert.equal(lifetime.snapshot().scopeToken, SCOPE);
@@ -419,56 +417,91 @@ test("positions from two different sources are never compared", () => {
   assert.equal(lifetime.observeSettled(SCOPE, AGENT_A, LATER).reason, "agent-ended");
 });
 
-test("a window this observer could not position is preserved as unresolved, never closed", () => {
+test("a window this observer could not position is preserved, never closed", () => {
   const lifetime = new NativeClaudeAgentLifetime();
   lifetime.observeAgentStart(SCOPE, AGENT_A, SRC);
   lifetime.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A]);
   // The resumed window arrived with no readable source position: nothing can be
-  // ordered against it, so no completion closes it and it is not offered as exact.
+  // ordered against it, so no completion closes it. It still counts.
   assert.equal(lifetime.observeAgentActivity(SCOPE, AGENT_A, null).reason, "execution-edge");
-  assert.equal(lifetime.hasUnresolvedCounted(), true);
-  assert.deepEqual(lifetime.liveIds(), []);
+  assert.deepEqual(lifetime.liveIds(), [AGENT_A]);
   assert.equal(lifetime.observeSettled(SCOPE, AGENT_A, LATER).reason, "no-change");
 
   // That agent's own next positioned edge makes its lifetime observable again.
   assert.equal(lifetime.observeAgentActivity(SCOPE, AGENT_A, LATER).reason, "execution-edge");
-  assert.equal(lifetime.hasUnresolvedCounted(), false);
-  assert.deepEqual(lifetime.liveIds(), [AGENT_A]);
+  assert.equal(lifetime.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A], LATER).reason, "turn-ended");
+  assert.equal(lifetime.observeSettled(SCOPE, AGENT_A, { sourceToken: "root-src", offset: 900 }).reason, "agent-ended");
 });
 
-test("a gap preserves every counted identity and restores only on its own evidence", () => {
+test("a gap keeps every counted agent, and one agent's own gap names only that agent", () => {
   const lifetime = new NativeClaudeAgentLifetime();
   lifetime.observeAgentStart(SCOPE, AGENT_A, SRC);
   lifetime.observeAgentStart(SCOPE, AGENT_D, SRC);
-  assert.deepEqual(lifetime.liveIds(), [AGENT_A, AGENT_D]);
-
-  assert.equal(lifetime.noteCoverageGap(SCOPE, "identity-lane").reason, "coverage-gap");
-  // Preserved, counted, and unstateable: a gap is not two deaths and never a zero.
-  assert.deepEqual(lifetime.liveIds(), []);
-  assert.equal(lifetime.hasUnresolvedCounted(), true);
-  assert.deepEqual(
-    statesOf(lifetime),
-    { [AGENT_A]: "live", [AGENT_D]: "live" },
-    "the identities and their states survive the gap intact",
-  );
-
-  assert.equal(lifetime.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A], SRC).reason, "turn-ended");
-  assert.deepEqual(lifetime.liveIds(), [AGENT_A], "only the agent whose own lane resumed is exact");
-  assert.equal(lifetime.hasUnresolvedCounted(), true);
-});
-
-test("one agent's own lost source never reaches another agent", () => {
-  const lifetime = new NativeClaudeAgentLifetime();
-  lifetime.observeAgentStart(SCOPE, AGENT_A, SRC);
-  lifetime.observeAgentStart(SCOPE, AGENT_D, SRC);
-
-  assert.equal(lifetime.observeAgentGap(SCOPE, AGENT_A).reason, "coverage-gap");
-  assert.deepEqual(lifetime.liveIds(), [AGENT_D]);
-  assert.equal(lifetime.hasUnresolvedCounted(), true);
-
-  // An unknown identity has no lane to lose, and a gap never invents one.
+  assert.equal(lifetime.noteCoverageGap(OTHER_SCOPE).changed, false);
   assert.equal(lifetime.observeAgentGap(SCOPE, SHELL_B).reason, "unknown-agent");
-  assert.deepEqual(lifetime.liveIds(), [AGENT_D]);
+  assert.equal(lifetime.observeAgentGap(SCOPE, AGENT_A).reason, "coverage-gap");
+  assert.equal(lifetime.observeAgentGap(SCOPE, AGENT_A).reason, "no-change");
+  assert.equal(lifetime.noteCoverageGap(SCOPE).reason, "coverage-gap", "D was still certain");
+  assert.equal(lifetime.noteCoverageGap(SCOPE).reason, "no-change");
+  assert.deepEqual(lifetime.liveIds(), [AGENT_A, AGENT_D], "a gap is not a death");
+});
+
+test("a complete list ends the agents it shows are over, and only on evidence it is newer than", () => {
+  const every = Number.POSITIVE_INFINITY;
+  const after = (steps: (lifetime: NativeClaudeAgentLifetime) => void, running: readonly string[],
+    self: string | null = null, known?: number): readonly string[] => {
+    const lifetime = new NativeClaudeAgentLifetime();
+    lifetime.observeAgentStart(SCOPE, AGENT_A, SRC);
+    steps(lifetime);
+    lifetime.reconcile(SCOPE, new Set(running), known ?? every, self, LATER);
+    return lifetime.liveIds();
+  };
+  const owns = (lifetime: NativeClaudeAgentLifetime): void => { lifetime.observeOwnership(SCOPE, AGENT_A, SHELL_B, SRC); };
+  const parks = (lifetime: NativeClaudeAgentLifetime): void => {
+    owns(lifetime);
+    lifetime.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A, SHELL_B], SRC);
+  };
+  const ends = (lifetime: NativeClaudeAgentLifetime): void => { lifetime.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A], SRC); };
+
+  assert.deepEqual(after(ends, [AGENT_A]), [AGENT_A], "listed");
+  assert.deepEqual(after(parks, [SHELL_B]), [AGENT_A], "parked on listed work, which no list names");
+  assert.deepEqual(after(parks, []), [AGENT_A], "the list shows its work ended, so it is about to continue");
+  assert.deepEqual(after((lifetime) => { parks(lifetime); lifetime.observeSettled(SCOPE, AGENT_A, LATER); }, []), [AGENT_A],
+    "its own completion was only its last turn's");
+  assert.deepEqual(after((lifetime) => {
+    parks(lifetime);
+    lifetime.reconcile(SCOPE, new Set(), lifetime.revision, null, SRC);
+  }, []), [], "it did not continue by the list after that");
+  assert.deepEqual(after((lifetime) => { lifetime.observeTurnEnd(SCOPE, AGENT_A, null, SRC); }, []), [],
+    "its own list was refused, and nothing shows that it waited");
+  assert.deepEqual(after(ends, []), [], "its turn ended owning nothing");
+  assert.deepEqual(after(ends, [], null, 0), [AGENT_A], "but not by a list that may be older");
+  assert.deepEqual(after(ends, [], AGENT_A), [AGENT_A], "nor by its own");
+  assert.deepEqual(after((lifetime) => { lifetime.observeSettled(SCOPE, AGENT_A, LATER); }, [AGENT_D]), [],
+    "its task ended, though no turn end arrived");
+  // A foreground agent is never listed, so its caller must be gone too.
+  assert.deepEqual(after(() => {}, [], AGENT_D), [AGENT_A], "another agent's list: the root may be waiting for it");
+  assert.deepEqual(after(() => {}, []), [], "the root stopped and nothing else runs");
+  assert.deepEqual(after((lifetime) => { lifetime.observeAgentStart(SCOPE, AGENT_D, SRC); }, [AGENT_D]), [AGENT_A, AGENT_D]);
+  // A gap hid what became of it.
+  assert.deepEqual(after((lifetime) => { lifetime.noteCoverageGap(SCOPE); }, [], AGENT_D), []);
+  assert.deepEqual(after((lifetime) => { owns(lifetime); lifetime.noteCoverageGap(SCOPE); }, [SHELL_B]), [AGENT_A]);
+
+  // An agent a list dropped too early counts again on its own next edge.
+  const early = new NativeClaudeAgentLifetime();
+  early.observeAgentStart(SCOPE, AGENT_A, SRC);
+  early.noteCoverageGap(SCOPE);
+  early.reconcile(SCOPE, new Set(), every, null, SRC);
+  assert.equal(early.observeAgentActivity(SCOPE, AGENT_A, LATER).reason, "reopened");
+});
+
+test("agents survive a change of file, and end on records of the new one", () => {
+  const lifetime = new NativeClaudeAgentLifetime();
+  lifetime.observeAgentStart(SCOPE, AGENT_A, SRC);
+  lifetime.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A], SRC);
+  lifetime.rebindSource(SCOPE);
+  assert.deepEqual(lifetime.liveIds(), [AGENT_A]);
+  assert.equal(lifetime.observeSettled(SCOPE, AGENT_A, OTHER_FILE).reason, "agent-ended");
 });
 
 /**
@@ -492,22 +525,18 @@ for (const kind of ["global", "agent-specific"] as const) {
     const lifetime = new NativeClaudeAgentLifetime();
     startedWithCleanBoundary(lifetime);
 
-    if (kind === "global") assert.equal(lifetime.noteCoverageGap(SCOPE, "identity-lane").reason, "coverage-gap");
+    if (kind === "global") assert.equal(lifetime.noteCoverageGap(SCOPE).reason, "coverage-gap");
     else assert.equal(lifetime.observeAgentGap(SCOPE, AGENT_A).reason, "coverage-gap");
 
-    // Preserved and counted, but unstateable.
-    assert.equal(lifetime.hasUnresolvedCounted(), true);
-    assert.deepEqual(lifetime.liveIds(), []);
+    assert.deepEqual(lifetime.liveIds(), [AGENT_A]);
 
     // The completion this window was one conjunct short of. Pre-gap evidence is
     // gone, and an untrusted identity closes on nothing at all.
     assert.equal(lifetime.observeSettled(SCOPE, AGENT_A, LATER).reason, "no-change");
-    assert.equal(lifetime.hasUnresolvedCounted(), true, "still preserved, never silently ended");
     assert.deepEqual(statesOf(lifetime), { [AGENT_A]: "live" });
 
     // Recovery is a fresh boundary at its own position.
     assert.equal(lifetime.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A], LATER).reason, "turn-ended");
-    assert.equal(lifetime.hasUnresolvedCounted(), false);
     assert.deepEqual(lifetime.liveIds(), [AGENT_A]);
 
     // A completion below the recovered boundary's floor is not this window's.
@@ -524,18 +553,16 @@ test("an unresolved agent is never closed by a member settlement either", () => 
   const lifetime = new NativeClaudeAgentLifetime();
   lifetime.observeAgentStart(SCOPE, AGENT_A, SRC);
   lifetime.observeOwnership(SCOPE, AGENT_A, SHELL_B, SRC);
-  lifetime.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A]);
+  lifetime.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A, SHELL_B]);
   assert.equal(lifetime.observeSettled(SCOPE, SHELL_B, SRC).reason, "settled");
   assert.deepEqual(lifetime.liveIds(), [AGENT_A], "a pending wake is still one live agent");
 
-  lifetime.noteCoverageGap(SCOPE, "identity-lane");
-  assert.equal(lifetime.hasUnresolvedCounted(), true);
+  lifetime.noteCoverageGap(SCOPE);
 
   // A second settlement of the same owned member during the hole must not be read
   // as the agent's own end.
   const outcome = lifetime.observeSettled(SCOPE, SHELL_B, SRC);
   assert.notEqual(outcome.reason, "agent-ended");
-  assert.equal(lifetime.hasUnresolvedCounted(), true);
   // `live`, not `pendingWake`: the gap retired the boundary that had shown the
   // park, so this observer no longer knows WHERE in its life this agent is. That
   // is the honest reading of a hole, and it keeps the agent counted either way.
@@ -570,84 +597,6 @@ test("a member settling late never drags a resumed agent back into a pending wak
   assert.deepEqual(lifetime.liveIds(), []);
 });
 
-/**
- * Two uncertainties, two consequences. A KNOWN agent's evidence can go dark while
- * the projection still holds the complete identity set; a hole in the lane that
- * carries `SubagentStart` can hide an identity that was never named at all. The
- * second is not a bigger version of the first: no amount of keying the identities
- * this projection does hold makes the set complete, so the caller must be able to
- * tell them apart.
- */
-test("a hole in the identity lane is not attributable to any agent, and nothing unrelated closes it", () => {
-  const lifetime = new NativeClaudeAgentLifetime();
-  lifetime.observeAgentStart(SCOPE, AGENT_A, SRC);
-  assert.equal(lifetime.identityCoverageIsUncertain(), false, "every identity so far arrived on its own edge");
-
-  // The lane that carries every agent's start edge went dark. An agent may have
-  // started and parked inside the hole without ever being named here.
-  assert.equal(lifetime.noteCoverageGap(SCOPE, "identity-lane").reason, "coverage-gap");
-  assert.equal(lifetime.identityCoverageIsUncertain(), true);
-
-  // A resumed agent says everything about ITSELF and nothing about an identity that
-  // was never named: the hole stands after its own edge, and after a complete
-  // census-style settle of everything this projection can name.
-  assert.equal(lifetime.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A], LATER).reason, "turn-ended");
-  assert.equal(lifetime.hasUnresolvedCounted(), false, "A's own lifetime is observable again");
-  assert.equal(lifetime.identityCoverageIsUncertain(), true, "an unrelated agent's recovery repairs nothing");
-
-  assert.equal(lifetime.observeSettled(SCOPE, AGENT_A, { sourceToken: "root-src", offset: 900 }).reason, "agent-ended");
-  assert.deepEqual(lifetime.liveIds(), []);
-  assert.equal(lifetime.identityCoverageIsUncertain(), true, "an empty counted set is not proof of none");
-
-  // Retiring the agents this projection still holds is NOT a boundary that starts
-  // the census over: a resumed or compacted history replaces the conversation
-  // without proving that an agent hidden inside the hole went away, so the hole is
-  // carried even though the tracked census is dropped.
-  assert.equal(lifetime.clearAgents(SCOPE, "retire").reason, "scope-cleared");
-  assert.deepEqual(lifetime.liveIds(), []);
-  assert.equal(lifetime.identityCoverageIsUncertain(), true, "a retire carries the hole");
-  assert.equal(lifetime.observeAgentActivity(SCOPE, AGENT_A, SRC).reason, "unknown-agent");
-
-  // A boundary that positively states a brand-new conversation began IS one: from
-  // here every agent of this run has to arrive on a start edge this projection
-  // receives, so the identity hole ends with the conversation it was in.
-  assert.equal(lifetime.clearAgents(SCOPE, "fresh-census").reason, "no-change");
-  assert.equal(lifetime.identityCoverageIsUncertain(), false);
-  assert.equal(lifetime.observeAgentStart(SCOPE, AGENT_A, SRC).reason, "established");
-  assert.deepEqual(lifetime.liveIds(), [AGENT_A]);
-});
-
-test("a completion-source hole strands ends, never identities", () => {
-  const lifetime = new NativeClaudeAgentLifetime();
-  lifetime.observeAgentStart(SCOPE, AGENT_A, SRC);
-
-  // The file an agent's own completion is read from is gone. Identity edges kept
-  // arriving on the surviving lane, so the counted set is still the whole set.
-  assert.equal(lifetime.noteCoverageGap(SCOPE, "completion-source").reason, "coverage-gap");
-  assert.equal(lifetime.hasUnresolvedCounted(), true, "A's own end is now unprovable");
-  assert.equal(
-    lifetime.identityCoverageIsUncertain(),
-    false,
-    "no identity could have gone unnamed inside a hole in the other lane",
-  );
-});
-
-test("one known agent's lost lane is a scoped uncertainty, never an identity hole", () => {
-  const lifetime = new NativeClaudeAgentLifetime();
-  lifetime.observeAgentStart(SCOPE, AGENT_A, SRC);
-  lifetime.observeAgentStart(SCOPE, AGENT_D, SRC);
-
-  // A's named child transcript was replaced. Both identities are still positively
-  // established, so a caller that can key them may still state an exact total.
-  assert.equal(lifetime.observeAgentGap(SCOPE, AGENT_A).reason, "coverage-gap");
-  assert.equal(lifetime.hasUnresolvedCounted(), true);
-  assert.equal(lifetime.identityCoverageIsUncertain(), false);
-
-  // A foreign scope token mutates nothing, and cannot open an identity hole either.
-  assert.equal(lifetime.noteCoverageGap(OTHER_SCOPE, "identity-lane").changed, false);
-  assert.equal(lifetime.identityCoverageIsUncertain(), false);
-});
-
 test("an established end names the identity that ended, and no other", () => {
   const lifetime = new NativeClaudeAgentLifetime();
   lifetime.observeAgentStart(SCOPE, AGENT_A, SRC);
@@ -666,15 +615,6 @@ test("an established end names the identity that ended, and no other", () => {
 
   // A repeat of the same settlement is not a second end.
   assert.deepEqual(lifetime.observeSettled(SCOPE, AGENT_A, { sourceToken: "root-src", offset: 900 }).endedIds, []);
-
-  // Retirement and a scope boundary clear the identity hole outright, so a later
-  // run never inherits an uncertainty about a conversation it cannot see.
-  const retired = new NativeClaudeAgentLifetime();
-  retired.observeAgentStart(SCOPE, AGENT_A, SRC);
-  retired.noteCoverageGap(SCOPE, "identity-lane");
-  assert.equal(retired.identityCoverageIsUncertain(), true);
-  retired.retireScope(SCOPE);
-  assert.equal(retired.identityCoverageIsUncertain(), false);
 });
 
 test("#1231 the result of an observed request moves only an agent whose evidence has a gap", () => {
@@ -694,9 +634,8 @@ test("#1231 the result of an observed request moves only an agent whose evidence
   gapped.observeAgentStart(SCOPE, AGENT_A, at(0));
   gapped.observeAgentActivity(SCOPE, AGENT_A, null);
   gapped.observeTurnEnd(SCOPE, AGENT_A, [AGENT_A], null);
-  assert.equal(gapped.hasUnresolvedCounted(), true);
   assert.deepEqual(gapped.observeAgentResult(SCOPE, AGENT_A, true, at(30)).liveIds, [AGENT_A]);
-  assert.equal(gapped.hasUnresolvedCounted(), false);
+  assert.deepEqual(gapped.observeSettled(SCOPE, AGENT_A, at(35), "stopped").endedIds, [AGENT_A]);
 
   // Without its request, a result is still newer execution evidence.
   const unlinked = new NativeClaudeAgentLifetime();

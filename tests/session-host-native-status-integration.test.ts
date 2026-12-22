@@ -1276,15 +1276,15 @@ test("an inconclusive root summary is neither Ready nor idle, and the same live 
 
     // One batch: a summary whose `preventedContinuation: false` sits alongside a
     // nonempty `hookErrors` array (blocking and nonblocking outcomes mixed, so the
-    // turn is undecidable rather than terminal), plus a structured task transition.
-    // Nothing else in this run can move the published snapshot to unknown, so the
-    // count going unknown is the observable proof that THIS window was actually
-    // read and decided - before any newer prompt can retire the armed read.
+    // turn is undecidable rather than terminal), plus the end of the running task.
+    // Nothing else in this run ends that task, so the count reaching zero is the
+    // observable proof that THIS window was actually read and decided - before any
+    // newer prompt can retire the armed read.
     appendFileSync(transcript, `${claudeSummaryRow({ preventedContinuation: false, hookErrors: [SECRET_AGENT_MESSAGE] })}${JSON.stringify({
       type: "attachment",
-      attachment: { type: "task_status", taskId: "b-1", taskType: "local_bash", status: "completed" },
+      attachment: { type: "task_status", taskId: "task-1", taskType: "local_agent", status: "completed" },
     })}\n`, "utf8");
-    await harness.waitView(id, (view) => view.activeTasks === null, "the appended summary batch was read and decided");
+    await harness.waitView(id, (view) => view.activeTasks === 0, "the appended summary batch was read and decided");
 
     assert.equal(harness.viewsOf(id).filter((view) => view.busy === false).length, idleViewsBefore,
       "an undecidable summary never became Ready, and nothing published since the Stop claimed it either");
@@ -1292,7 +1292,7 @@ test("an inconclusive root summary is neither Ready nor idle, and the same live 
     // The same live observer recovers on the next accepted root turn.
     assert.equal((await harness.relay(bootstrap, claudeHook(transcript, "sess-a", "UserPromptSubmit", { prompt_id: "p-2" }))).status, "accepted");
     const resumed = await harness.waitView(id, (view) => view.busy === true && view.activity[0] === "Working", "the next accepted root turn");
-    assert.equal(resumed.activeTasks, null, "new root work keeps the retired turn's snapshot unknown");
+    assert.equal(resumed.activeTasks, 0, "new root work says nothing about background tasks");
   } finally {
     await harness.dispose();
   }

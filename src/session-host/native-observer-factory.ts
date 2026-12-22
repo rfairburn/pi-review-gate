@@ -2,6 +2,7 @@ import {
   NativeClaudeAcquisitionController,
   NATIVE_CLAUDE_ACQUISITION_SUPPORT,
   type NativeClaudeAcquisitionOptions,
+  type NativeClaudeCountWithdrawal,
 } from "./native-claude-acquisition";
 import {
   NativeCodexAcquisitionController,
@@ -64,7 +65,11 @@ function identityOptions(context: NativeObserverFactoryContext): {
 }
 
 /** Construct one independent observation source for one already-owned native run. */
-export function createNativeStatusObserver(context: NativeObserverFactoryContext, claudeStatusLine = false) {
+export function createNativeStatusObserver(
+  context: NativeObserverFactoryContext,
+  claudeStatusLine = false,
+  onCountsWithdrawn?: NativeObserverFactoryHostOptions["onCountsWithdrawn"],
+) {
   const options = { rowId: context.rowId, backend: context.backend, onSnapshot: context.emit };
   if (context.backend === "claude") {
     // Claude proves its own root conversation from its authenticated hooks, so it
@@ -72,6 +77,9 @@ export function createNativeStatusObserver(context: NativeObserverFactoryContext
     const controller = new NativeClaudeAcquisitionController({
       ...options,
       ...identityOptions(context),
+      ...(onCountsWithdrawn === undefined
+        ? {}
+        : { onCountsWithdrawn: (withdrawal: NativeClaudeCountWithdrawal) => onCountsWithdrawn(context.rowId, withdrawal) }),
       ...(claudeStatusLine ? { onStatusLineTitle: (id: string, title: string | null) => context.emitConversationTitle?.(id, title) } : {}),
       // #682: the per-dispatch root tool-request verdict is Claude-only.
       ...(context.emitRootToolRequest === undefined ? {} : { onRootToolRequest: context.emitRootToolRequest }),
@@ -130,6 +138,11 @@ export interface NativeObserverFactoryHostOptions {
   readonly ownedCodexBackend?: boolean;
   /** Production managed Claude uses statusLine instead of the legacy transcript-title lane. */
   readonly claudeStatusLine?: boolean;
+  /**
+   * Diagnostics only: a Claude row's published count became unknown. The Codex
+   * sources keep no such reason, so they report none.
+   */
+  readonly onCountsWithdrawn?: (rowId: string, withdrawal: NativeClaudeCountWithdrawal) => void;
 }
 
 /**
@@ -150,7 +163,7 @@ export function createNativeStatusObserverFactory(
   return (context) => {
     // The legacy source is always built first: until a capability proves this run
     // is owned, it is the only source, with the only declaration it ever had.
-    const legacy = createNativeStatusObserver(context, host.claudeStatusLine === true);
+    const legacy = createNativeStatusObserver(context, host.claudeStatusLine === true, host.onCountsWithdrawn);
     if (!ownedCodexBackend || context.backend !== "codex") return legacy;
     // The owned consumer validates a restoring run and proves its identity on the
     // read-only RPC lane; the legacy source it wraps stays exactly as built above.

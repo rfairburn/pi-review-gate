@@ -810,7 +810,9 @@ Genuine holes in the ledger withdraw exactly as described below.
   stays idle, and an `unknown` one is not made idle. `/clear` starts a new
   conversation and records itself there the same way, with no prompt id on any of
   its rows. A `!` shell command has no such notice and can start a turn, so it still
-  counts as new work, as does any row whose markers do not match.
+  counts as new work, as does any row whose markers do not match. If observation
+  starts partway through a command's rows, the status can become `unknown`, never
+  `idle`.
 - **Automatic compaction** can carry an already-known idle or running foreground
   (and its activity label) through the same root session's `SessionStart(source:
   compact)`. This needs a matching `PreCompact(trigger: auto)` on the same bound

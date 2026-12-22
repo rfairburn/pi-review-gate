@@ -9088,6 +9088,34 @@ test("local command: work after an interrupted turn and /effort is never shown a
   }
 });
 
+test("local command: a late row of the interrupted turn hides no ! command and leaves no stale mark (#1251)", async () => {
+  // The `!` row is followed by the turn's own marker before the interrupt check.
+  const bash = await createHarness();
+  await beginTurn(bash, "prompt-1");
+  await bash.append(promptRow("prompt-1") + localRow("bash-1") + interruptRow("prompt-1"));
+  const before = bash.snapshots.length;
+  interrupt(bash, "prompt-1");
+  await waitFor(() => bash.latest().busy === null, "the shell command is newer work");
+  assert.ok(bash.snapshots.slice(before).every((snapshot) => snapshot.busy !== false), "never idle");
+  bash.controller.dispose();
+
+  // Once the turn's own marker follows the command, its late model row is its flush.
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(received) });
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  await h.append(promptRow("prompt-1"));
+  interrupt(h, "prompt-1");
+  await waitFor(() => isIdle(h), "the interrupted turn is idle");
+  for (const rows of [localCommandRows("command-1").join(""), interruptRow("prompt-1"), rootAssistantTextRow()]) {
+    await h.append(rows);
+    readNow(received);
+    await settle(50);
+  }
+  assert.equal(isIdle(h), true);
+  h.controller.dispose();
+});
+
 test("local command: /effort leaves an open question pending and its pause standing (#1251)", async () => {
   const received: NativeClaudeWatchHandlers[] = [];
   const h = await createHarness({ watchFile: manualWatch(received) });

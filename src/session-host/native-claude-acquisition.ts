@@ -4895,8 +4895,8 @@ export class NativeClaudeAcquisitionController {
           this.#localCommandTail = scan.localCommand === null
             ? null
             : { run: scan.localCommand, offset: scannedTo, identity: readIdentity };
-          if (this.#interruptedTurn !== null && scan.localCommandSeen) {
-            this.#interruptedTurn = { ...this.#interruptedTurn, localCommandSeen: true };
+          if (this.#interruptedTurn !== null) {
+            this.#interruptedTurn = { ...this.#interruptedTurn, localCommandSeen: scan.localCommandSeen };
           }
           this.#verifiedWatchEnd = verifiedWatchEnd;
           this.#transcriptSeenPath = path;
@@ -5194,6 +5194,9 @@ export class NativeClaudeAcquisitionController {
       // Nor is anything the interrupted turn flushes after its `Interrupt` hook:
       // a new turn always writes its own prompt row before any model row. Model
       // output after a local command is not that flush, so it is unexplained work.
+      if (interruptedTurn !== null && rootRow !== "none" && readToken(parsed.promptId) === interruptedTurn.promptId) {
+        localCommandSeen = false;
+      }
       if (interruptedTurn !== null && newerPrompt === null && rootRow === "model" && localCommandSeen
         && recordStart >= this.#foregroundFloor) {
         newerPrompt = { queuedId: null };
@@ -6190,8 +6193,8 @@ type InterruptScan = "idle" | "idle-after-local-command" | { readonly newerPromp
 
 /**
  * The id of the queued prompt this root prompt row shows running, or null. The
- * hooks must have shown a message queued on the interrupted turn: a local command
- * also writes a row with a new id, but starts no turn.
+ * hooks must have shown a message queued on the interrupted turn: a `!` shell
+ * command also writes a row with a new id, but is not that queued message.
  */
 function queuedPromptId(row: Record<string, unknown>, turn: Pick<InterruptProbe, "queued">): string | null {
   return turn.queued && row.rowSource !== "harness" && row.rowSource !== "local" ? readToken(row.promptId) : null;
@@ -6206,8 +6209,9 @@ function queuedPromptId(row: Record<string, unknown>, turn: Pick<InterruptProbe,
  * interrupted prompt's own rows, or starts at or past the turn's own floor. Rows the
  * interrupted turn flushes later never cancel it: a message consumed mid-turn is an
  * attachment, so such a row always starts a turn. A recognized local command is
- * skipped. Any other `local` row (a `!` shell command) and model output after a local
- * command are unexplained work, unless a later row of the interrupted prompt follows.
+ * skipped; any other `local` row (a `!` shell command) is newer work like a prompt.
+ * Model output after a local command is unexplained work, unless a later row of the
+ * interrupted prompt shows it was that turn's flush.
  * Model rows carry no prompt id and otherwise belong to the prompt row they follow.
  */
 function scanInterruptedTurn(
@@ -6254,8 +6258,7 @@ function scanInterruptedTurn(
       localCommandSeen = false;
     } else if (row === "prompt" && parsed.rowSource !== "harness") {
       if (ownSeen || (probe.floor !== null && start >= probe.floor)) {
-        if (parsed.rowSource === "local") unexplained = true;
-        else newer ??= { newerPromptId: queuedPromptId(parsed, probe) };
+        newer ??= { newerPromptId: queuedPromptId(parsed, probe) };
       } else unplaced = true;
     }
   }

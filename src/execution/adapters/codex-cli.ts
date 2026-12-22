@@ -817,7 +817,7 @@ function codexToolObservations(method: string, params: unknown): ExecutorToolObs
       extensionTool: true,
       toolName,
       ...(toolInput ? { toolInput } : {}),
-      ...(stage === "end" ? { result: item.result ?? item.error, isError: item.status === "failed" || item.error !== undefined } : {}),
+      ...(stage === "end" ? { result: item.result ?? item.error, isError: item.status === "failed" || item.error != null } : {}),
       ...(typeof item.id === "string" ? { observationId: item.id } : {}),
     }];
   }

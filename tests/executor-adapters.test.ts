@@ -1816,6 +1816,7 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
         send({jsonrpc:'2.0',method,params:{item:{type,id:type,tool:'read',arguments:{path:'fixture'},success:true}}});
       }
       for(const [id,status,success] of [['dyn-silent','completed',null],['dyn-failed','failed',null]]) send({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'dynamicToolCall',id,tool:'read',status,success}}});
+      for(const [id,status,error] of [['mcp-ok','completed',null],['mcp-bad','completed',{message:'refused'}]]) send({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'mcpToolCall',id,tool:'read',status,result:null,error}}});
       send({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'agentMessage',text:'codex completed'}}});send({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-observe',turn:{id:'turn-observe',status:'completed'}}});}`,
       "}});",
     ].join("\n"), "utf8");
@@ -1842,7 +1843,8 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
     assert.match(state.events[1]!.summary, /web search payload not captured/);
     // #1222: Codex names no outcome for a search, so none is invented.
     const ended = (id: string) => observations.find(event => event.observationId === id && event.stage === "end");
-    assert.deepEqual(["webSearch", "dynamicToolCall", "dyn-silent", "dyn-failed", "cmd-1"].map(id => ended(id)?.isError), [undefined, false, undefined, true, false]);
+    assert.deepEqual(["webSearch", "dynamicToolCall", "dyn-silent", "dyn-failed", "cmd-1", "mcp-ok", "mcp-bad"].map(id => ended(id)?.isError),
+      [undefined, false, undefined, true, false, false, true], "an MCP call always carries `error`, null when there is none");
     assert.match(buildEvidenceBundle(state, []).markdown, /web_search.* OUTCOME NOT REPORTED/);
     const untrusted = observations.filter(event => event.observationId?.endsWith("ToolCall"));
     assert.deepEqual(untrusted.map(event => [event.stage, "extensionTool" in event && event.extensionTool]),

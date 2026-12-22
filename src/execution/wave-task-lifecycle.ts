@@ -174,7 +174,11 @@ export async function runWaveTaskFresh(
       // source workspace.
       landingGuard = await deps.ledger.landingParentGuard(group.cwd, preTaskSnapshot) ?? (preTaskSnapshot instanceof Map ? undefined : preTaskSnapshot);
       const materialized = await materializeLandingConflicts(capture, plan, `subtask ${task.taskId}`);
-      await deps.ledger.checkpointParent(reviewWindowId, parentBaseline, landingGuard, group.cwd, materialized.appliedPaths, { executionId: group.executionId, taskId: task.taskId }, landedReviewStatus(task));
+      // Markers are on disk, so a failed parent checkpoint is tolerated: it must
+      // never keep the gate below from being installed. The task stays active,
+      // which holds the parent review, until that gate exists.
+      await deps.bookkeeping.tolerate(task, "parent checkpoint", () =>
+        deps.ledger.checkpointParent(reviewWindowId, parentBaseline, landingGuard, group.cwd, materialized.appliedPaths, { executionId: group.executionId, taskId: task.taskId }, landedReviewStatus(task)), "conflicted");
       const conflictGate: BackgroundConflictGate = {
         executionId: group.executionId,
         taskId: task.taskId,
@@ -367,7 +371,9 @@ export async function runWaveTaskContinuation(
         // mutation; only text conflicts are materialized here.
         landingGuard = await deps.ledger.landingParentGuard(group.cwd, preTaskSnapshot) ?? (preTaskSnapshot instanceof Map ? undefined : preTaskSnapshot);
         const materialized = await materializeLandingConflicts(capture, plan, `continued subtask ${task.taskId}`);
-        await deps.ledger.checkpointParent(reviewWindowId, parentBaseline, landingGuard, group.cwd, materialized.appliedPaths, { executionId: group.executionId, taskId: task.taskId }, landedReviewStatus(task));
+        // As above: a failed parent checkpoint never leaves markers ungated.
+        await deps.bookkeeping.tolerate(task, "parent checkpoint", () =>
+          deps.ledger.checkpointParent(reviewWindowId, parentBaseline, landingGuard, group.cwd, materialized.appliedPaths, { executionId: group.executionId, taskId: task.taskId }, landedReviewStatus(task)), "conflicted");
         const conflictGate = activateConflictGate(
           group, task, materialized.paths, materialized.manifestPath, deps,
           `Continued task ${task.taskId} requires immediate conflict resolution.`,

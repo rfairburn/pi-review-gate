@@ -362,6 +362,21 @@ test("an unresolved landing conflict holds the parent review only while landed r
   }))));
 });
 
+each("conflict markers are held even when the parent's evidence method changed while the task ran", ["claude", "codex"], async (t, harness) => {
+  const parent = await openParent(t, harness, { reviewed: false, reviewLandedChanges: false, change: "conflict", held: true, scoped: true });
+  await parent.start();
+  await parent.until("running");
+  await parent.edit("parent\n");
+  await parent.native!.saveSettings({ review: { evidence: { primaryToolOnly: true } } });
+  await parent.settle();
+  await parent.release();
+  await parent.until("conflicted");
+  assert.match(await readFile(join(parent.workspace, "parent.txt"), "utf8"), /<<<<<<</);
+  await parent.edit("parent and worker\n");
+  await parent.controller.markClean();
+  await parent.until("landed");
+});
+
 test("a landing is reviewed after a turn without tool calls, in a review opened while its task ran", CASES, async (t) => {
   const cases = HARNESSES.flatMap((harness) => [
     { harness, reviewed: false, scoped: false, reviewLandedChanges: true },
@@ -483,6 +498,7 @@ test("a checkpoint step waits for the parent's settlement already in progress", 
   const queued = host.serialize(async () => { ran = true; }, interrupt.signal);
   interrupt.abort(new Error("interrupted"));
   await assert.rejects(queued, /interrupted/, "an interrupted task stops waiting while the parent is busy");
+  await assert.rejects(host.serialize(async () => { ran = true; }, interrupt.signal), /interrupted/, "nor does it start waiting");
   finish();
   await held;
   assert.equal(await host.serialize(async () => "next"), "next", "a failed step never blocks the conversation");

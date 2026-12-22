@@ -14,5 +14,7 @@
     review opened, for example when automatic review was turned On while the
     subtask was running. If that landing was already reviewed, or the option is
     off, it does not start a review but can appear in the next one.
+  - Conflict markers from a landing now always hold later work until
+    `SubtasksMarkClean`, even if updating the parent's review record fails.
   - In Claude Code and Codex rows, a turn without tool calls now reports the
     review as deferred while a subtask is still running.

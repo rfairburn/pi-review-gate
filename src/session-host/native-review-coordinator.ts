@@ -1192,6 +1192,7 @@ export function createNativeReviewCoordinator(
         // task stops waiting; its queued step then does nothing.
         return new Promise<T>((resolve, reject) => {
           const cancel = (): void => { if (!started) reject(signal.reason); };
+          if (signal.aborted) cancel();
           signal.addEventListener("abort", cancel, { once: true });
           void run.then(resolve, reject).finally(() => signal.removeEventListener("abort", cancel));
         });

@@ -673,6 +673,10 @@ interface WindowScan {
   readonly newRootPromptWork: boolean;
   /** The queued prompt this window shows running after an interrupted turn, if any. */
   readonly queuedPromptId: string | null;
+  /** The local command whose rows this window ended in, if any. */
+  readonly localCommand: LocalCommandRun | null;
+  /** Whether a local command ran since the interrupted turn being followed, if any. */
+  readonly localCommandSeen: boolean;
   /** Root-summary candidates in file order, capped, for the armed read. */
   readonly candidates: readonly TerminalCandidate[];
   /**
@@ -752,6 +756,8 @@ interface InterruptProbe {
   readonly floor: number | null;
   /** True when this run's hooks showed a message queued while that turn ran. */
   readonly queued: boolean;
+  /** A local command ran after the turn, so later model output is not its flush. */
+  readonly localCommandSeen?: boolean;
 }
 
 /**
@@ -1190,6 +1196,16 @@ export class NativeClaudeAcquisitionController {
   /** Absolute offset through the last complete record positively scanned. */
   #cursor: number | null = null;
   /**
+   * A local command whose rows the last committed read ended in, so a read that
+   * lands between its notice and its other rows still recognizes them. Used only by
+   * a read that starts at exactly this offset of the same file.
+   */
+  #localCommandTail: {
+    readonly run: LocalCommandRun;
+    readonly offset: number;
+    readonly identity: NativeJsonlFileIdentity;
+  } | null = null;
+  /**
    * The byte offset at which transcript rows begin being able to contradict the
    * FOREGROUND this controller last derived from the hook lane. Every accepted
    * root-work hook re-states it at the file's size at that moment: rows already
@@ -1236,7 +1252,7 @@ export class NativeClaudeAcquisitionController {
   /** One interrupted turn's pending transcript check, or null. */
   #interruptProbe: InterruptProbe | null = null;
   /** The interrupted turn behind the current idle claim, until any newer work. */
-  #interruptedTurn: Pick<InterruptProbe, "promptId" | "queued"> | null = null;
+  #interruptedTurn: Pick<InterruptProbe, "promptId" | "queued" | "localCommandSeen"> | null = null;
   /** The latest submitted root prompt, and whether another was queued on it. */
   #submittedPrompt: { readonly id: string | null; readonly queued: boolean } | null = null;
   /**
@@ -3988,6 +4004,7 @@ export class NativeClaudeAcquisitionController {
     // conversation's title.
     let freshCustomTitle: { value: string; offset: number } | null = null;
     let freshAiTitle: { value: string; offset: number } | null = null;
+    let localCommand: LocalCommandRun | null = null;
     if (!probe.absent) {
       try {
         const result = await readNativeJsonlTail({
@@ -4008,6 +4025,7 @@ export class NativeClaudeAcquisitionController {
           && result.oversizedLines === 0) {
           const seen = scanForPrerecordedWork(result.records);
           corroborated = seen.malformed === 0 && seen.conversationRows === 0;
+          localCommand = seen.localCommand;
           // This is the ONE read of this file that sees its very first records, so
           // it is also where a title the provider wrote at the start of a brand-new
           // conversation is picked up. Only the provider's own two title fields are
@@ -4079,6 +4097,9 @@ export class NativeClaudeAcquisitionController {
     if (scannedTo !== null && readIdentity !== null) {
       this.#cursor = scannedTo;
       this.#identity = readIdentity;
+      this.#localCommandTail = localCommand === null
+        ? null
+        : { run: localCommand, offset: scannedTo, identity: readIdentity };
       this.#noteCompactionSize(readIdentity, scannedTo);
       this.#transcriptSeenPath = this.#transcriptPath;
     }
@@ -4138,14 +4159,15 @@ export class NativeClaudeAcquisitionController {
     } while (scannedTo < (this.#cursor ?? 0));
 
     this.#interruptProbe = null;
-    const decided = outcome === "idle"
+    const idle = outcome === "idle" || outcome === "idle-after-local-command";
+    const decided = idle
       ? this.#reducer.confirmInterrupted(probe.promptId)
-      : this.#reducer.noteInterruptSuperseded(probe.promptId, outcome?.newerPromptId ?? null);
+      : this.#reducer.noteInterruptSuperseded(probe.promptId, typeof outcome === "object" ? outcome?.newerPromptId ?? null : null);
     // A newer root edge was accepted meanwhile: it owns the foreground now.
     if (decided.outcome !== "applied") return;
-    if (outcome !== null && outcome !== "idle") this.#noteQueuedPromptStarted(outcome.newerPromptId);
-    if (outcome === "idle") {
-      this.#interruptedTurn = probe;
+    if (outcome !== null && typeof outcome === "object") this.#noteQueuedPromptStarted(outcome.newerPromptId);
+    if (idle) {
+      this.#interruptedTurn = outcome === "idle" ? probe : { ...probe, localCommandSeen: true };
       this.#compactionPromptSeen = false;
       if (this.#autoCompaction?.stage === "gap") this.#autoCompaction = null;
     }
@@ -4497,6 +4519,7 @@ export class NativeClaudeAcquisitionController {
     // before the await.
     let windowRecords: readonly string[] = [];
     let windowStart = 0;
+    let localCommandAtStart: LocalCommandRun | null = null;
     /**
      * Whether this window covered the file from its first record to its last byte.
      * Only such a window can prove the file holds NO custom title; a later window can
@@ -4566,6 +4589,11 @@ export class NativeClaudeAcquisitionController {
           && !result.skippedBefore
           && !result.droppedLeadingPartial
           && !result.trailingPartial;
+        const tail = this.#localCommandTail;
+        localCommandAtStart = tail !== null && tail.offset === windowStart
+          && tail.identity.dev === result.identity.dev && tail.identity.ino === result.identity.ino
+          ? tail.run
+          : null;
         scan = this.#scanRecords(
           result.records,
           armedFor?.byteOffset ?? null,
@@ -4577,6 +4605,7 @@ export class NativeClaudeAcquisitionController {
           activeMembers,
           knownSettledId,
           windowStart,
+          localCommandAtStart,
         );
         if (scan.malformed > 0) gap = "malformed";
         else {
@@ -4638,6 +4667,7 @@ export class NativeClaudeAcquisitionController {
             membersNow,
             knownSettledId,
             windowStart,
+            localCommandAtStart,
           );
         }
         // The provider's own title rows are an independent fact about THIS
@@ -4862,6 +4892,12 @@ export class NativeClaudeAcquisitionController {
         } else {
           this.#cursor = scannedTo;
           this.#identity = readIdentity;
+          this.#localCommandTail = scan.localCommand === null
+            ? null
+            : { run: scan.localCommand, offset: scannedTo, identity: readIdentity };
+          if (this.#interruptedTurn !== null) {
+            this.#interruptedTurn = { ...this.#interruptedTurn, localCommandSeen: scan.localCommandSeen };
+          }
           this.#verifiedWatchEnd = verifiedWatchEnd;
           this.#transcriptSeenPath = path;
           // Later scans cannot see a record start below the committed cursor.
@@ -4950,7 +4986,8 @@ export class NativeClaudeAcquisitionController {
    * persisted `tool_result`, the `type` and `id` of a persisted ROOT `assistant`
    * row's `tool_use` blocks (identities only, never a name, an input, or prose),
    * the provider-injection markers (`isMeta`,
-   * `commandMode`, `origin.kind`), the `queue-operation` row's `operation` and
+   * `commandMode`, `origin.kind`), the local-command markers (`rowSource`,
+   * `promptId`, `turnOrigin`), the `queue-operation` row's `operation` and
    * `sessionId` plus only the `task-id`/`status` tags inside its completion
    * envelope, the same two tags inside one completion envelope in a task-origin
    * `queued_command` attachment's `prompt`, and the summary row's
@@ -4982,7 +5019,9 @@ export class NativeClaudeAcquisitionController {
     activeMemberIds: ReadonlySet<string>,
     knownSettledId: (id: string) => boolean,
     recordOffset: number,
+    localCommandAtStart: LocalCommandRun | null,
   ): WindowScan {
+    let localCommand = localCommandAtStart;
     let malformed = 0;
     let compactionStage = compaction?.stage ?? null;
     let contradictsCompaction = false;
@@ -5010,6 +5049,7 @@ export class NativeClaudeAcquisitionController {
     let foregroundWork = false;
     let newRootPromptWork = false;
     const interruptedTurn = this.#interruptedTurn;
+    let localCommandSeen = interruptedTurn?.localCommandSeen === true;
     let newerPrompt: { readonly queuedId: string | null } | null = null;
     let firstCandidateIndex = -1;
     let foregroundWorkAfterCandidate = false;
@@ -5122,7 +5162,15 @@ export class NativeClaudeAcquisitionController {
           else contradictsCompaction = true;
         }
       }
-      const rootRow = classifyRootTurnRow(parsed, sessionId);
+      let rootRow = classifyRootTurnRow(parsed, sessionId);
+      if (rootRow !== "none") {
+        localCommand = followLocalCommand(localCommand, parsed);
+        // `/effort` and the like: recorded as user rows, but no turn runs.
+        if (localCommand !== null) {
+          rootRow = "signal";
+          if (parsed.rowSource === "local") localCommandSeen = true;
+        }
+      }
       // Only a persisted human PROMPT row or a root `assistant` model row that
       // STARTED AFTER the latest accepted root-work hook is newer FOREGROUND work.
       // A row written earlier belongs to the turn that hook just described, and
@@ -5144,7 +5192,15 @@ export class NativeClaudeAcquisitionController {
       // newer root work, exactly as before.
       //
       // Nor is anything the interrupted turn flushes after its `Interrupt` hook:
-      // a new turn always writes its own prompt row before any model row.
+      // a new turn always writes its own prompt row before any model row. Model
+      // output after a local command is not that flush, so it is unexplained work.
+      if (interruptedTurn !== null && rootRow !== "none" && readToken(parsed.promptId) === interruptedTurn.promptId) {
+        localCommandSeen = false;
+      }
+      if (interruptedTurn !== null && newerPrompt === null && rootRow === "model" && localCommandSeen
+        && recordStart >= this.#foregroundFloor) {
+        newerPrompt = { queuedId: null };
+      }
       if (interruptedTurn !== null && newerPrompt === null && rootRow === "prompt" && recordStart >= this.#foregroundFloor
         && parsed.rowSource !== "harness" && readToken(parsed.promptId) !== interruptedTurn.promptId) {
         newerPrompt = { queuedId: queuedPromptId(parsed, interruptedTurn) };
@@ -5195,6 +5251,8 @@ export class NativeClaudeAcquisitionController {
       foregroundWork,
       newRootPromptWork,
       queuedPromptId: newerPrompt?.queuedId ?? null,
+      localCommand,
+      localCommandSeen,
       candidates,
       firstCandidateIndex,
       foregroundWorkAfterCandidate,
@@ -6064,6 +6122,9 @@ function isExactCompactionRoot(row: Record<string, unknown>, sessionId: string |
  * whether the foreground moved, so it must never be the reason a published idle
  * claim, a question census, or an unrelated still-open request is released.
  *
+ * One more kind of row is not a turn: a local command's own. It takes the rows
+ * before it to recognize one, so the scans apply {@link followLocalCommand} on top.
+ *
  * The markers that would make the row somebody else's turn are refused first, so
  * a child, a sidechain, or an unrelated native conversation can neither withdraw
  * this run's published state nor confirm it: `isSidechain`, a non-empty agent id,
@@ -6099,13 +6160,41 @@ function classifyRootTurnRow(
   return "prompt";
 }
 
+/** The provider prompt id shared by the rows of the local command being read. */
+interface LocalCommandRun {
+  readonly promptId: string | null;
+}
+
+/**
+ * Follow one local command (`/effort`, `/model`, `/mcp`) through its persisted root
+ * rows. Returns the command this row belongs to, or null when it belongs to none.
+ *
+ * Claude Code runs such a command itself: no hook fires and no turn starts, yet it
+ * records the command and its output as root `user` rows. Observed in 2.1.354, they
+ * follow a harness `isMeta` notice, share its `promptId`, and are marked
+ * `rowSource: "local"`.
+ *
+ * The `local` marker alone is not enough. A `!` shell command carries it too, and
+ * that one does run in the foreground and can start a turn without a prompt hook.
+ * It has no notice before it, and its output row names a `turnOrigin`. Any row that
+ * does not match exactly keeps its ordinary meaning.
+ */
+function followLocalCommand(run: LocalCommandRun | null, row: Record<string, unknown>): LocalCommandRun | null {
+  if (row.type !== "user") return null;
+  const promptId = readToken(row.promptId);
+  if (row.rowSource === "harness" && row.isMeta === true) return { promptId };
+  return run !== null && row.rowSource === "local" && row.turnOrigin === undefined && promptId === run.promptId
+    ? run
+    : null;
+}
+
 /** Idle, a newer prompt (with a null id when it cannot be shown running), or null: undecidable. */
-type InterruptScan = "idle" | { readonly newerPromptId: string | null };
+type InterruptScan = "idle" | "idle-after-local-command" | { readonly newerPromptId: string | null };
 
 /**
  * The id of the queued prompt this root prompt row shows running, or null. The
- * hooks must have shown a message queued on the interrupted turn: a local command
- * also writes a row with a new id, but starts no turn.
+ * hooks must have shown a message queued on the interrupted turn: a `!` shell
+ * command also writes a row with a new id, but is not that queued message.
  */
 function queuedPromptId(row: Record<string, unknown>, turn: Pick<InterruptProbe, "queued">): string | null {
   return turn.queued && row.rowSource !== "harness" && row.rowSource !== "local" ? readToken(row.promptId) : null;
@@ -6113,14 +6202,17 @@ function queuedPromptId(row: Record<string, unknown>, turn: Pick<InterruptProbe,
 
 /**
  * Decide whether an interrupted turn was the conversation's last. Only row kind,
- * rootness, position, `promptId`, and `rowSource` are read, never content.
+ * rootness, position, and the `promptId`, `rowSource`, `isMeta`, and `turnOrigin`
+ * markers are read, never content.
  *
  * A root prompt row of another prompt is newer only when it follows one of the
  * interrupted prompt's own rows, or starts at or past the turn's own floor. Rows the
  * interrupted turn flushes later never cancel it: a message consumed mid-turn is an
- * attachment, so such a row always starts a turn. Only a local command's row, which
- * starts none, is cancelled by a later row of the interrupted prompt.
- * Model rows carry no prompt id and belong to the prompt row they follow.
+ * attachment, so such a row always starts a turn. A recognized local command is
+ * skipped; any other `local` row (a `!` shell command) is newer work like a prompt.
+ * Model output after a local command is unexplained work, unless a later row of the
+ * interrupted prompt shows it was that turn's flush.
+ * Model rows carry no prompt id and otherwise belong to the prompt row they follow.
  */
 function scanInterruptedTurn(
   window: NativeJsonlTailSuccess,
@@ -6130,7 +6222,9 @@ function scanInterruptedTurn(
   let ownSeen = false;
   let unplaced = false;
   let newer: { readonly newerPromptId: string | null } | null = null;
-  let localCommand = false;
+  let unexplained = false;
+  let localCommandSeen = false;
+  let localRun: LocalCommandRun | null = null;
   for (const record of window.records) {
     const start = offset;
     offset += Buffer.byteLength(record, "utf8") + 1;
@@ -6146,22 +6240,32 @@ function scanInterruptedTurn(
       newer = { newerPromptId: null };
       continue;
     }
-    const row = parsed.type === "user" ? classifyRootTurnRow(parsed, probe.sessionId) : "none";
+    const row = classifyRootTurnRow(parsed, probe.sessionId);
     if (row === "none") continue;
+    localRun = followLocalCommand(localRun, parsed);
+    if (row === "model") {
+      if (localCommandSeen) unexplained = true;
+      continue;
+    }
+    if (localRun !== null && parsed.rowSource === "local") {
+      localCommandSeen = true;
+      continue;
+    }
     if (readToken(parsed.promptId) === probe.promptId) {
       ownSeen = true;
       unplaced = false;
-      localCommand = false;
+      unexplained = false;
+      localCommandSeen = false;
     } else if (row === "prompt" && parsed.rowSource !== "harness") {
       if (ownSeen || (probe.floor !== null && start >= probe.floor)) {
-        if (parsed.rowSource === "local") localCommand = true;
-        else newer ??= { newerPromptId: queuedPromptId(parsed, probe) };
+        newer ??= { newerPromptId: queuedPromptId(parsed, probe) };
       } else unplaced = true;
     }
   }
   if (newer !== null) return newer;
-  if (localCommand) return { newerPromptId: null };
-  return unplaced && probe.floor === null ? null : "idle";
+  if (unexplained) return { newerPromptId: null };
+  if (unplaced && probe.floor === null) return null;
+  return localCommandSeen ? "idle-after-local-command" : "idle";
 }
 
 /**
@@ -6248,13 +6352,16 @@ function isProviderInjectedUserRow(parsed: Record<string, unknown>): boolean {
  * Whether one whole-file window still shows a brand-new conversation. Only the
  * row `type` discriminator is read: any persisted `user` or `assistant` row — in
  * any scope, from any session — means this file already recorded a conversation,
- * and an unreadable row leaves the answer unknown rather than empty.
+ * and an unreadable row leaves the answer unknown rather than empty. The rows of a
+ * local command are not a conversation: `/clear` records itself in its new file.
  */
 function scanForPrerecordedWork(records: readonly string[]): {
   readonly conversationRows: number;
   readonly malformed: number;
+  readonly localCommand: LocalCommandRun | null;
 } {
   let conversationRows = 0;
+  let localCommand: LocalCommandRun | null = null;
   let malformed = 0;
   for (const record of records) {
     let parsed: unknown;
@@ -6268,9 +6375,11 @@ function scanForPrerecordedWork(records: readonly string[]): {
       malformed += 1;
       continue;
     }
-    if (parsed.type === "user" || parsed.type === "assistant") conversationRows += 1;
+    if (parsed.type !== "user" && parsed.type !== "assistant") continue;
+    localCommand = parsed.isSidechain === true ? null : followLocalCommand(localCommand, parsed);
+    if (localCommand === null) conversationRows += 1;
   }
-  return { conversationRows, malformed };
+  return { conversationRows, malformed, localCommand };
 }
 
 /** A length-only array: `Array.isArray` and `.length` are all the reducer may read. */

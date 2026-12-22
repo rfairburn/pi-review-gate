@@ -400,7 +400,7 @@ jobs:
         # genuine-Claude leg keeps its double opt-in skip: neither opt-in is set.
         timeout-minutes: 8
         run: node --test dist-test/tests/session-host-windows-copier.test.js dist-test/tests/session-host-native-claude-windows-inbox-ownership-probe.test.js
-      - name: Claude transcript replacement regressions
+      - name: Claude transcript replacement and local-command regressions
         timeout-minutes: 5
         run: >-
           node --test
@@ -410,6 +410,8 @@ jobs:
           --test-name-pattern="^title: a Stop\x27s queued title rerun never adopts a transcript that replaced the file it was armed for$"
           --test-name-pattern="^title: a Stop whose barrier sizes a replaced file arms no title read of that replacement$"
           --test-name-pattern="^replacing the bound transcript file is a gap, not a witness$"
+          --test-name-pattern="^local command: changing /effort at the prompt keeps idle, input, and counts \(#1251\)$"
+          --test-name-pattern="^local command: genuine work after /effort still withdraws idle \(#1251\)$"
           dist-test/tests/session-host-native-claude-acquisition.test.js
       - name: Native Claude continuation transcript handle reader
         # #911 Windows slice: the exact native-handle reader behind the Claude

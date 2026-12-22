@@ -93,7 +93,8 @@ class SpyPty implements InstancePty {
   pause(): void { /* unused */ }
   resume(): void { /* unused */ }
   kill(signal?: string): void {
-    if (!this.exited && (signal ?? "SIGHUP") === "SIGTERM") this.emitExit(15);
+    // The Windows owned-handle stop uses kill() without a POSIX signal.
+    if (!this.exited && (signal === "SIGTERM" || signal === undefined)) this.emitExit(15);
   }
   emitExit(exitCode: number): void {
     if (this.exited) return;

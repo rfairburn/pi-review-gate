@@ -21,6 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import Module from "node:module";
+import { installSettingsPiPathFixture } from "./helpers/settings-pi-path-fixture";
 import { effectiveReviewSettings, loadConfig, normalizeConfig, type ReviewGateConfig } from "../src/config";
 import type { UiContext } from "../src/settings/ui";
 import type { PersistedReviewSettingsInput } from "../src/settings/command";
@@ -471,6 +472,7 @@ test("#1219 a saved switch alone never establishes active review", async t => {
 });
 
 test("#1219 local settings distinguish running sessions, unconfirmed hooks and relaunch on save and reopen", async t => {
+  installSettingsPiPathFixture(t);
   const h = host(t);
   write(h.canonical, { ...DISK_A, review: { primaryReviewers: [{ source: "pi", model: "acme/deep" }] } });
   const nativeReviewHooks = () => [

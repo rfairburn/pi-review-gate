@@ -766,7 +766,7 @@ test("real host: the fd-backed @ picker fuzzy-matches files and Tab applies the 
         component.handleInput?.(TAB); // forced fuzzy file search
         await settle(300); // the fd round trip completes; a single match auto-applies
         const frame = component.render!(200).join("\n");
-        assert.ok(frame.includes("@docs/guide.md"), `the fuzzy match was applied natively: ${frame}`);
+        assert.ok(frame.includes("docs/guide.md"), `the fuzzy match was applied natively: ${frame}`);
         component.handleInput?.(ENTER); // the field submits (intercepted)
       },
     ],
@@ -775,7 +775,8 @@ test("real host: the fd-backed @ picker fuzzy-matches files and Tab applies the 
   const result = await editTextWithNativeEditor(ui, { title: "T", prefill: "" });
   assert.equal(result.kind, "value");
   if (result.kind === "value") {
-    assert.ok(result.value.includes("@docs/guide.md"), `the selected file is in the submitted value: ${result.value}`);
+    // Since Pi 1.11 the picker's trigger "@" is removed from the applied path.
+    assert.equal(result.value.trim(), "docs/guide.md", "the selected file is submitted as a plain path");
   }
 });
 

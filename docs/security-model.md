@@ -1368,10 +1368,11 @@ rejected with a Codex-style diagnostic.
 
 Every envelope path is a non-empty relative or absolute string; a leading `~` or
 `~/...` expands to the process home directory (the same rule Pi's native
-edit/write tools apply), and a single leading `@` convention marker is stripped
-before use. Relative paths resolve against the current working directory, which
-is a path- resolution context, not a promised filesystem sandbox: write-enabled
-ApplyPatch access intentionally matches Pi's native edit/write tools, so
+edit/write tools apply), and a leading `@` is part of the path, as in Codex and
+in Pi 1.11 and later: `@types/x.d.ts` names a file in the `@types` directory.
+Pi's own file tools before 1.11 removed that `@`. Relative paths resolve against
+the current working directory, which is a path-resolution context, not a
+promised filesystem sandbox: write-enabled ApplyPatch access intentionally matches Pi's native edit/write tools, so
 destinations outside the workspace — including explicitly selected scratch or
 temporary directories — are supported wherever the host filesystem and the
 surrounding execution environment allow them. This grants no capability beyond
@@ -1467,8 +1468,8 @@ additive.
 - Failures throw with an informative message so Pi marks the tool result as an error and
   the model can correct the envelope and resubmit only the remaining operations.
 - Review evidence pre-captures every envelope path (including move destinations)
-  as mutation candidates before execution, applying the same leading-`@`
-  normalization the tool uses. A write-through update via a symlink is observed
+  as mutation candidates before execution, using the same paths the tool uses.
+  A write-through update via a symlink is observed
   through the recorded tool call and result; snapshot comparison sees the link's
   target spelling, not the mutated bytes at the resolved path. Because change
   detection compares baseline snapshots against disk state, successful changes

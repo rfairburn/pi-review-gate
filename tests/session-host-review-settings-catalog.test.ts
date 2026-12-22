@@ -823,14 +823,14 @@ function installedPi(t: TestContext): { packageDir: string; cli: string } | unde
     try {
       const manifest = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8")) as { version?: string; bin?: Record<string, string> };
       const bin = manifest.bin?.pi;
-      if (manifest.version === "1.10.0" && typeof bin === "string" && existsSync(join(packageDir, bin))) {
+      if (manifest.version === "1.11.0" && typeof bin === "string" && existsSync(join(packageDir, bin))) {
         return { packageDir, cli: join(packageDir, bin) };
       }
     } catch {
       // try the next install
     }
   }
-  skipOrFail(t, "no installed Pi 1.10.0 for the standalone settings catalog");
+  skipOrFail(t, "no installed Pi 1.11.0 for the standalone settings catalog");
   return undefined;
 }
 
@@ -848,7 +848,12 @@ test("installed Pi SDK: native scope grammar and reasoning metadata, no session,
         models: [
           { id: "reasoner", reasoning: true, thinkingLevelMap: { minimal: null, xhigh: "xh" } },
           { id: "plain" },
+          // Pi 1.11 accepts decision and image models here. Neither is a chat
+          // choice, even with a chat model's ID or a name the scope matches.
+          { type: "classifier", id: "plain", api: "typesafe-system-one", contextWindow: 32768 },
+          { type: "image", id: "placard", api: "openrouter-images" },
         ],
+        classifierModelOverrides: { plain: { contextWindow: 1000 } },
       },
     },
   }));
@@ -899,7 +904,7 @@ test("installed Pi SDK: native scope grammar and reasoning metadata, no session,
   // The tool-only admission source (#682) matches the sidebar over the real SDK
   // and creates nothing in the agent directory or the workspace.
   const workspace = scratchDir(t);
-  const admission = loadNativeWorkerToolCandidates({ piExecutable: pi.cli, cwd: agentDir, expectedPiVersion: "1.10.0" });
+  const admission = loadNativeWorkerToolCandidates({ piExecutable: pi.cli, cwd: agentDir, expectedPiVersion: "1.11.0" });
   assert.deepEqual(sidebarView(admission), catalog.tools);
   for (const builtin of ["read", "bash", "edit", "write", "grep", "find", "ls"]) {
     assert.ok(admission.find((candidate) => candidate.name === builtin)!.sources.includes("native-builtin"));
@@ -1076,6 +1081,8 @@ test("installed Pi SDK: malformed saved records and non-chat saved models never 
   assert.ok(missingCost.warnings.some((warning) => /entries in Pi's saved provider catalog are malformed/.test(warning)));
 
   // Radius returns its restored list as-is: a saved image model must not become a chat choice.
+  // Pi restores it only for the gateway that served it, the default one here.
+  const radiusSource = "https://radius.pi.dev";
   const radiusModel = (id: string, type: string) => ({
     id,
     name: id,
@@ -1091,11 +1098,20 @@ test("installed Pi SDK: malformed saved records and non-chat saved models never 
   });
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ enabledModels: ["radius/synthetic-radius-chat", "radius/synthetic-radius-image"] }));
   writeFileSync(join(agentDir, "models-store.json"), JSON.stringify({
-    radius: { models: [radiusModel("synthetic-radius-chat", "chat"), radiusModel("synthetic-radius-image", "image")], checkedAt: Date.now() },
+    radius: { models: [radiusModel("synthetic-radius-chat", "chat"), radiusModel("synthetic-radius-image", "image")], checkedAt: Date.now(), source: radiusSource },
   }));
   const radius = await loadReviewSettingsChoices({ piExecutable: pi.cli, agentDir });
   assert.deepEqual(radius.scoped.map((choice) => choice.model), ["radius/synthetic-radius-chat"]);
   assert.ok(radius.warnings.some((warning) => warning.includes("radius/synthetic-radius-image")), "the non-chat model is unmatched, not offered");
+
+  // Pi 1.11 ignores a catalog saved for another gateway, or before it recorded one.
+  for (const source of ["https://other-gateway.invalid", undefined]) {
+    writeFileSync(join(agentDir, "models-store.json"), JSON.stringify({
+      radius: { models: [radiusModel("synthetic-radius-chat", "chat")], checkedAt: Date.now(), source },
+    }));
+    const foreign = await loadReviewSettingsChoices({ piExecutable: pi.cli, agentDir });
+    assert.deepEqual(foreign.scoped, [], `a Radius catalog from ${source ?? "an unrecorded gateway"} is not offered`);
+  }
 
   // A well-typed saved record (empty baseUrl) that makes Pi's models.json
   // composition throw: Pi's collection accessor would silently drop the whole
@@ -1109,7 +1125,7 @@ test("installed Pi SDK: malformed saved records and non-chat saved models never 
   }));
   writeFileSync(join(agentDir, "models-store.json"), JSON.stringify({
     "openai-codex": { models: [{ ...syntheticCodexModel("gpt-6.1-sol"), baseUrl: "" }], lastModified: Date.now() },
-    radius: { models: [radiusModel("synthetic-radius-chat", "chat")] },
+    radius: { models: [radiusModel("synthetic-radius-chat", "chat")], source: radiusSource },
   }));
   const brokenComposition = await loadReviewSettingsChoices({ piExecutable: pi.cli, agentDir });
   assert.deepEqual(brokenComposition.scoped.map((choice) => choice.model), [

@@ -287,6 +287,76 @@ test("real host: a direct call to a top-level denied direct-exposure MCP tool ne
   assert.equal(await fixture.readCounter(), 0, "the denied direct call must have no counter side effect");
 });
 
+/** The model-visible text of one root call, journaled after the message_end seam ran. */
+function journaledMcpResultText(fixture: NativeMcpFixture, toolName: string): string {
+  const journal = fixture.readProbeJournal();
+  const result = journal
+    .flatMap((entry) => Array.isArray(entry.mcpToolResults) ? entry.mcpToolResults as Array<Record<string, unknown>> : [])
+    .find((entry) => entry.toolName === toolName);
+  assert.ok(result, `the model-visible ${toolName} result should be journaled: ${JSON.stringify(journal)}`);
+  assert.equal(result.isError, true);
+  return String(result.text);
+}
+
+// Since Pi 1.11, codemode answers a direct call to a tool only scripts reach
+// with "call it from a codemode script" instead of "Tool X not found". For a
+// tool Review Gate refuses, that advice leads to a call the gate then blocks.
+test("real host: a direct call to a denied script-only MCP tool reports the settings denial, not codemode advice (#1249)", { timeout: 240_000 }, async (t) => {
+  const fixture = await startCandidate(t, { serverExposure: "codemode", deniedTools: [SERVER_ECHO] });
+  if (!fixture) return;
+
+  const inventory = await fixture.waitForRegisteredTools([SERVER_ECHO, SERVER_COUNTER]);
+  assert.ok(inventory.activeTools?.includes(CODEMODE), "codemode is active, so Pi 1.11 can answer for script-only tools");
+  await fixture.setTurnScript([
+    { toolCalls: [{ toolName: SERVER_ECHO, arguments: { message: "denied-script-only-attempt" } }] },
+    { text: "fixture-script-only-deny-settled" },
+  ]);
+  await fixture.promptTurn("Attempt the denied script-only MCP tool directly.");
+  rootToolResult(fixture, SERVER_ECHO, true);
+  const denied = journaledMcpResultText(fixture, SERVER_ECHO);
+  assert.match(denied, /Top-level tools/, `the result names the settings cause: ${denied}`);
+  assert.match(denied, /no operation was performed/);
+  assert.doesNotMatch(denied, /call it from a codemode script/, `the refused tool is not advertised through codemode: ${denied}`);
+
+  // An allowed script-only tool keeps Pi's own answer: the advice is right there.
+  await fixture.setTurnScript([
+    { toolCalls: [{ toolName: SERVER_COUNTER, arguments: {} }] },
+    { text: "fixture-script-only-allowed-settled" },
+  ]);
+  await fixture.promptTurn("Attempt the allowed script-only MCP tool directly.");
+  const native = resultText(rootToolResult(fixture, SERVER_COUNTER, true));
+  assert.equal(journaledMcpResultText(fixture, SERVER_COUNTER), native, "an allowed tool's native result is never relabeled");
+  assert.doesNotMatch(native, /Top-level tools/);
+
+  assert.deepEqual((await fixture.readServerEvents()).filter((event) => event.event === "tool_call"), [], "neither direct call reached MCP tools/call");
+  assert.equal(await fixture.readCounter(), 0);
+});
+
+test("real host: an executor's direct call to an omitted script-only MCP tool reports its captured permissions, not codemode advice (#1249)", { timeout: 240_000 }, async (t) => {
+  const fixture = await startCandidate(t, {
+    serverExposure: "codemode",
+    deniedTools: [],
+    executorToolCatalog: { allowedToolCatalog: ["read", CODEMODE], initialActiveTools: ["read", CODEMODE] },
+  });
+  if (!fixture) return;
+
+  const inventory = await fixture.waitForRegisteredTools([SERVER_ECHO]);
+  assert.ok(inventory.activeTools?.includes(CODEMODE), "codemode is active in this executor");
+  await fixture.setTurnScript([
+    { toolCalls: [{ toolName: SERVER_ECHO, arguments: { message: "executor-script-only-attempt" } }] },
+    { text: "fixture-executor-script-only-settled" },
+  ]);
+  await fixture.promptTurn("Attempt a script-only tool outside this executor's captured permissions.");
+  rootToolResult(fixture, SERVER_ECHO, true);
+  const omitted = journaledMcpResultText(fixture, SERVER_ECHO);
+  assert.match(omitted, /captured tool permissions/, `the result explains the captured limit: ${omitted}`);
+  assert.doesNotMatch(omitted, /call it from a codemode script/, `the omitted tool is not advertised through codemode: ${omitted}`);
+  assert.doesNotMatch(omitted, /Top-level tools|settings deny|executor deny/i);
+
+  assert.deepEqual((await fixture.readServerEvents()).filter((event) => event.event === "tool_call"), [], "the omitted call must not reach MCP tools/call");
+  assert.equal(await fixture.readCounter(), 0);
+});
+
 test("real host: an executor's early unknown-tool results explain its captured permissions without deny attribution (#434)", { timeout: 240_000 }, async (t) => {
   const fixture = await startCandidate(t, {
     serverExposure: "direct",

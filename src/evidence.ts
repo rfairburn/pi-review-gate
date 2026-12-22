@@ -10,7 +10,6 @@ import {
 } from "./capture";
 import { extractEnvelopeCandidatePaths } from "./apply-patch/envelope";
 import { expandHomePath } from "./apply-patch/paths";
-import { normalizeApplyPatchPathMarker } from "./apply-patch/tool";
 import { redactBrowserToolInput, redactSensitiveText, redactSensitiveValue } from "./redaction";
 import { isSessionSendToolName, redactSessionPeerToolInput, sessionSendEvidenceOutcome } from "./session-host/session-peer-tools";
 import { redactSessionSpawnToolInput, redactSessionSpawnToolResult } from "./session-host/spawn-evidence";
@@ -1019,11 +1018,8 @@ export function extractCandidatePaths(
     // The canonical envelope carries every mutation target in its operation
     // headers; they are pre-captured as mutation candidates.
     const addCandidate = (value: string, source: string): void => {
-      // Normalize the leading '@' convention marker exactly like the tool
-      // does, so candidates point at the files ApplyPatch actually mutates.
-      const normalized = normalizeApplyPatchPathMarker(value);
-      if (normalized) {
-        paths.push({ path: normalized, source });
+      if (value) {
+        paths.push({ path: value, source });
         riskSignals.push("apply_patch_mutation");
       }
     };

@@ -348,7 +348,7 @@ authorization, permission, and liveness guard still applies to them. See
 
 ## Codemode calls inside the gate
 
-In [Pi 1.10.0](https://github.com/earendil-works/pi/releases/tag/v1.10.0),
+Since [Pi 1.10.0](https://github.com/earendil-works/pi/releases/tag/v1.10.0),
 native codemode's `reachesTools` returns no target names. Codemode no longer
 waits for MCP before running the script; only a call or lookup that names a
 pending namespace waits for it. Pi declares those namespaces for connecting
@@ -357,6 +357,12 @@ can use Pi's `registerPendingNamespace` API. A pending namespace is not a tool
 registration or a grant. Review Gate reconciles tools from the live registry
 and checks each actual call. Its own `tool_search` still declares
 `reachesTools: () => "all"` for Pi's MCP discovery and readiness handshake.
+
+Since [Pi 1.11.0](https://github.com/earendil-works/pi/releases/tag/v1.11.0),
+a direct call to a tool only scripts can reach fails with advice to call it from
+a codemode script, instead of `Tool X not found`. The advice is not a grant.
+When Review Gate denies the tool, or a subtask's captured permissions omit it,
+the result names that reason instead, and a scripted call is still blocked.
 
 A script's `tools.<name>(...)` call is a native Pi tool call through the same
 `tool_call`/`tool_result` hooks as model-issued calls, correlated to its parent:

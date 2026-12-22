@@ -257,7 +257,8 @@ test("live Pi TUI smoke: /review-settings workspace field drives the real native
     // surface, and the single fd-backed match auto-applies into the field
     // text — a persistent frame state assert_latest can check without racing
     // a transient list render.
-    { type: "assert_latest", includes: ["@root-smoke.md"], timeoutMs: 30_000 },
+    // Since Pi 1.11 the picker's trigger "@" is removed from the applied path.
+    { type: "assert_latest", includes: ["root-smoke.md"], excludes: ["@root-smoke.md", "→ root-smoke.md"], timeoutMs: 30_000 },
     // Enter submits the applied value (the applied state submits; Esc would
     // first hit the completion handler): back at the task menu with the
     // instructions row highlighted.

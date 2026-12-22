@@ -3853,6 +3853,15 @@ test("only an attributable primary deny relabels Pi's early not-found result; a 
   assert.match(text, /no operation was performed/);
   assert.match(text, /cannot bypass the denial/);
 
+  // Pi 1.11's codemode answers for a script-only tool with other wording (#1249).
+  const scriptOnly = (name: string, named = name) => ({
+    ...early(name),
+    content: [{ type: "text", text: `Tool ${named} is not available as a direct tool call: call it from a codemode script, as \`await tools.${named}(args)\`` }],
+  });
+  assert.deepEqual(manager.clarifyPrimaryDenialResult(scriptOnly("bash")), replacement, "both native answers get the same explanation");
+  assert.equal(manager.clarifyPrimaryDenialResult(scriptOnly("read")), undefined, "an allowed tool keeps Pi's codemode advice");
+  assert.equal(manager.clarifyPrimaryDenialResult(scriptOnly("bash", "read")), undefined, "an answer about another tool is never relabeled");
+
   // Never relabel an unrelated name, a different failure shape, or a wrapper's
   // own text that merely mentions the name.
   assert.equal(manager.clarifyPrimaryDenialResult(early("read")), undefined);

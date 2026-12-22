@@ -14,7 +14,6 @@
 import { isAbsolute } from "node:path";
 import { expandableResult } from "../tool-result-expansion";
 import { parseApplyPatchEnvelope, type ApplyPatchFileOp } from "./envelope";
-import { normalizeApplyPatchPathMarker } from "./paths";
 import { performApplyPatchRequest, type AppliedOperation, type ApplyPatchFailure, type ApplyPatchOperationType } from "./request";
 import {
   renderApplyPatchResult,
@@ -32,7 +31,6 @@ export {
   renderExpandedApplyPatchResult,
 };
 export type { ApplyPatchRendererTheme };
-export { normalizeApplyPatchPathMarker };
 
 // ---------------------------------------------------------------------------
 // Request parsing (canonical envelope only)
@@ -179,7 +177,7 @@ export function registerApplyPatchTool(pi: unknown, options: ApplyPatchToolOptio
     promptGuidelines: [
       "Send one canonical patch envelope per ApplyPatch call: '*** Begin Patch', then '*** Add File: <path>' (+ lines), '*** Update File: <path>' (optional '*** Move to: <path>', '@@ [anchor]' hunks, optional '*** End of File'), or '*** Delete File: <path>', then '*** End Patch'. Mix operations for multiple files in one envelope; disjoint hunks per file are supported.",
       "ApplyPatch applies operations sequentially in envelope order and stops at the first failure: earlier operations stay applied, later ones are skipped, and the error lists the applied, failed, and not-attempted operations. Fix the diagnostic and resubmit only the remaining operations rather than working around a failed patch with shell commands.",
-      "Paths resolve against the current working directory; a leading '~' or '~/...' expands to the home directory; absolute paths outside the workspace — including authorized scratch or temp directories — are supported wherever the host filesystem allows, matching native edit/write access. A single leading '@' convention marker is stripped.",
+      "Paths resolve against the current working directory; a leading '~' or '~/...' expands to the home directory; absolute paths outside the workspace — including authorized scratch or temp directories — are supported wherever the host filesystem allows, matching native edit/write access. A leading '@' is part of the path, so '@types/x.d.ts' names a file in the '@types' directory.",
     ],
     executionMode: "sequential",
     parameters: applyPatchToolSchema(),

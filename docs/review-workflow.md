@@ -1004,7 +1004,13 @@ The gate can act only when the host reports input:
   review can finish before the gate learns about the message.
 - Claude Code can report a queued message on the old prompt ID and run it
   under a new one. The gate checks the root transcript before attributing that
-  work to the queued request. Without confirmation it leaves review pending.
+  work to the queued request. If verification fails, the gate leaves review
+  pending and discards the buffered tool observations rather than assigning
+  them to another turn. It reports the loss to you and the next reviewer.
+  The next eligible review keeps the requests, earlier verified evidence and
+  original baseline. A workspace diff can still show surviving changes, but it
+  cannot prove who made them. **Tools only has no workspace diff:** actions
+  seen only in the discarded buffer are missing from that review.
 
 ## Transmission
 

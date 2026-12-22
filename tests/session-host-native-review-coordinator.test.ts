@@ -5174,7 +5174,27 @@ for (const primaryToolOnly of [true, false]) for (const confirmed of [true, fals
       if (!confirmed) {
         assert.equal(answer.action, "allow");
         assert.match(answer.userMessage ?? "", /identity could not be confirmed/);
+        assert.match(answer.userMessage ?? "", /Buffered tool observations were discarded/);
         assert.equal(await h.calls(), 1);
+        // A later verified prompt with no tool activity must still review A.
+        // Neither the buffered P2 write nor a foreign write belongs to P3.
+        await send(ups(id, "third request C"), "P3");
+        const next = await observationBundle(await send(stop(id), "P3"), "0002");
+        assert.equal(await h.calls(), 2);
+        assert.deepEqual(next.evidence.events.map(e => e.summary), ["write-A call", "write-A result"]);
+        const context = await readText(join(next.invocation, "reviewer-context.md"));
+        assert.match(context, /first request A/);
+        assert.match(context, /second request B/);
+        assert.match(context, /third request C/);
+        assert.doesNotMatch(context, /write-B (call|result)|foreign (call|result)/);
+        if (primaryToolOnly) {
+          await assertToolMethodBundle(next.invocation, "tool-only");
+        } else {
+          assert.match(context, /-before/);
+          assert.match(context, /\+after B/);
+        }
+        assert.match(next.evidence.toolObservabilityNotes.join("\n"), /Buffered tool observations were discarded/);
+        assert.match(context, /Buffered tool observations were discarded/);
         return;
       }
       const { invocation, evidence } = await observationBundle(answer, "0002");

@@ -146,7 +146,7 @@ import { join } from "node:path";
 import { removeReviewBundle, removeTransientWindowBundle } from "../bundle";
 import { automaticPrimaryReviewEnabled, effectiveReviewEvidenceSettings, resolveReviewers, type ReviewGateConfig } from "../config";
 import { createCorrectionFeedbackMarker, isRepeatedNoProgressFeedback } from "../correction-feedback";
-import { MAX_OBSERVED_TOOL_EVENTS, rememberFinalAssistantSummaryText } from "../evidence";
+import { MAX_OBSERVED_TOOL_EVENTS, recordToolEventObservability, rememberFinalAssistantSummaryText } from "../evidence";
 import {
   isProvenCancellation,
   raceNativeDetachedWork,
@@ -3195,8 +3195,14 @@ export function createNativeReviewCoordinator(
             || conversation.state.reviewWindow !== successor.window || !exactCaptureScope(captureScope)) return { action: "allow" };
           if (!superseded) conversation.queuedClaude = undefined;
           if (!confirmed) {
-            conversation.observations.noteGap(successor.window, undefined);
-            return { action: "allow", userMessage: "review gate: queued prompt identity could not be confirmed; outstanding work remains pending." };
+            // No interval owns these events. Keep the disclosure on the window
+            // itself; an interval-scoped gap would disappear before the next arm.
+            const loss = successor.observations.length || successor.overflow
+              ? "Buffered tool observations were discarded because Claude's queued prompt could not be verified. Tools only cannot reconstruct those actions from workspace changes."
+              : undefined;
+            if (loss) recordToolEventObservability(successor.window.evidence, "Native review", { mode: "structured", description: loss });
+            return { action: "allow", userMessage: boundedUserMessage([
+              "review gate: queued prompt identity could not be confirmed; outstanding work remains pending.", loss]) };
           }
           const observations = conversation.observations;
           const opening = observations.cut("UserPromptSubmit", turnId);

@@ -354,9 +354,9 @@ export interface ReviewSelectionConfig {
   primaryCodexEnabled?: boolean;
   /**
    * Changes landed into the primary review window stay pending in that
-   * window's diff instead of being checkpointed out. Inactive while
-   * `primaryEnabled` (the Pi toggle) is off. Defaults off (preserves current
-   * behavior).
+   * window's diff instead of being checkpointed out. Applies per parent:
+   * inactive while that provider's own automatic primary toggle is off.
+   * Defaults off (preserves current behavior).
    */
   reviewLandedChanges?: boolean;
 }
@@ -379,7 +379,7 @@ export interface EffectiveReviewSettings {
   primaryClaudeCodeEnabled: boolean;
   /** Automatic review of a hosted native Codex row's own top-level changes; independent of `primaryEnabled`. */
   primaryCodexEnabled: boolean;
-  /** Landed-change re-review choice; inactive while `primaryEnabled` is off. */
+  /** Landed-change re-review choice; inactive while the parent provider's automatic primary toggle is off. */
   reviewLandedChanges: boolean;
 }
 

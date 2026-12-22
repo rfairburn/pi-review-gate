@@ -365,6 +365,9 @@ the host's answer. Then:
   tool activity since the preceding review. A Claude `Bash` label or Codex
   command category counts as activity, not evidence of a write. The host checks
   the conversation's managed subtasks alongside the provider's own work.
+  Subtask work that landed in the row's workspace follows
+  [Landed changes](configuration.md#review-layers-and-the-legacy-activereviewers-import),
+  as in Pi.
   An empty Claude Code task list does not override a known live agent waiting
   to resume. Codex checks its tasks and shells afresh instead of trusting
   the last displayed counts. While any are active, a notice explains the

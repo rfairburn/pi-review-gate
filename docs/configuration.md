@@ -407,14 +407,14 @@ under the existing `review` object:
 | `review.primaryClaudeCodeEnabled` | `false` | Automatic review of a hosted native Claude Code sidebar row's own top-level turns, using the `review.primaryReviewers` set. Independent of `review.primaryEnabled`. Read when the row launches and again at every review: Off stops automatic review at the next hook. On takes effect at the next hook if installed, otherwise a relaunch is required. See [Automatic review of hosted native sessions](review-workflow.md#automatic-review-of-hosted-native-sessions). |
 | `review.primaryCodexEnabled` | `false` | Automatic review of a hosted native Codex sidebar row's own top-level turns, on rows whose app-server backend this host runs, using the `review.primaryReviewers` set. Independent of `review.primaryEnabled`. Codex asks the user to trust the review hooks once. Same Off/On timing as the Claude Code toggle; see [Automatic review of hosted native sessions](review-workflow.md#automatic-review-of-hosted-native-sessions). |
 | `review.subtaskEnabled` | `true` | Automatic subtask review is on: ordinary accepted subtask landings go through the subtask reviewer set before landing. Off lets subtasks land without their own review; their changes still follow `review.reviewLandedChanges`. |
-| `review.reviewLandedChanges` | `false` | Landings into the primary review window that did **not** already complete a successful subtask review stay pending in that window's diff as ordinary primary review evidence instead of being checkpointed out. Inactive while `review.primaryEnabled` is off (landed changes are checkpointed out as before). |
+| `review.reviewLandedChanges` | `false` | Landings into the primary review window that did **not** already complete a successful subtask review stay pending in that window's diff as ordinary primary review evidence instead of being checkpointed out. Applies to the parent that receives the landing, whether Pi or a hosted Claude Code or Codex row, and is inactive while that provider's own automatic primary toggle is off (landed changes are checkpointed out). |
 
 Automatic primary review is one toggle per provider — `review.primaryEnabled`
 for the Pi primary assistant plus the two hosted native sidebar-row toggles
 above — and the toggles are independent, so any combination is valid, though
 every one of them runs only while the top-level `enabled` switch is On. A native
 toggle that is Off leaves that provider's rows launching exactly as before. The landed-changes toggle
-follows `review.primaryEnabled`. Both layers may be saved Off, including a
+follows the toggle of the provider whose window receives the landing. Both layers may be saved Off, including a
 configuration that performs no automatic review at all. The selected primary
 reviewer set remains available to manual `/review-now` and `/ask-reviewer`: the
 toggles control automatic review only and never gate those commands. While
@@ -443,8 +443,14 @@ warnings and fail-closed gates are unchanged: a forced merge is still a
 mechanical landing attempt, not verification. Landings into a target other than
 the parent session's workspace never enter the parent review window (see
 [Delegated execution](delegated-execution.md#conflicts-and-gates)). With the
-option off — or while automatic primary review is off — landed changes are
-checkpointed out of the window as before.
+option off — or while the parent's own automatic primary review is off — landed
+changes are checkpointed out of the window.
+
+The same rules apply to Pi and to hosted Claude Code and Codex rows. Each parent
+uses its own provider's automatic primary toggle and the settings in force when
+the work lands. While the option is on, an unresolved landing conflict in the
+parent's workspace also holds its review until `SubtasksMarkClean`. Checkpointing
+a landing out of the window is bookkeeping, not a review result.
 
 **Legacy import.** A config that stores only the legacy `review.activeReviewers`
 single set is imported in memory on every load: the same selections become both

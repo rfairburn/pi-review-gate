@@ -131,6 +131,8 @@ import type {
 } from "./native-review-hook-protocol";
 import { parseNativeReviewBootstrap, restrictClaudeReviewManagedEvidence } from "./native-review-hook-protocol";
 import type { NativeReviewCaptureScope } from "./native-review-coordinator";
+import type { ParentReviewHost } from "../execution/parent-checkpoint-ledger";
+import { attachParentReview } from "./native-parent-review";
 import { ManagedReviewContinuations } from "./native-review-continuations";
 import type {
 	NativeReviewHookArtifactLease,
@@ -1555,6 +1557,9 @@ export interface NativeReviewCoordinatorHandle {
 	noteToolObservation?(observation: NativeReviewToolObservation): void;
 	noteAcceptedUserSteer?(sessionId: string, turnId: string): void;
 	noteToolObservationGap?(sessionId: string, turnId?: string): void;
+	/** #1209: this run's review as the parent of its managed work, for the live
+	 * conversation `serves` accepts. */
+	parentReview?(serves: (sessionId: string) => boolean): ParentReviewHost;
 	dispose(): Promise<unknown>;
 }
 
@@ -11170,7 +11175,11 @@ async #ensureNativeReviewDirectoryAsync(
 				!signal.aborted && this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope),
 		});
 		scope.runScope = runScope;
-		if (run.reviewLane && !run.reviewLane.retired) ManagedReviewContinuations.attach(runScope);
+		if (run.reviewLane && !run.reviewLane.retired) {
+			ManagedReviewContinuations.attach(runScope);
+			attachParentReview(runScope, run.reviewLane.handle.parentReview?.((sessionId) => !scope.ended
+				&& (scope.conversationId === sessionId || lane.claudeContinuity?.providerId === sessionId)));
+		}
 		return runScope;
 	}
 

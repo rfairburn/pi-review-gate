@@ -749,8 +749,8 @@ function assertProviderStates(d: ScreenView, states: Record<string, "On" | "Off"
 
 test("the per-provider automatic primary review rows draw their state and toggle independently", async (t) => {
   const l = local(t);
-  // Landed changes saved On: with Pi automatic primary review off it must keep
-  // showing its inactive state, whatever width the provider labels need.
+  // Landed changes saved On: it applies to any provider that is on (#1209), so
+  // turning Pi off alone leaves it active.
   const bytesA = write(l.canonical, { ...DISK_A, review: { reviewLandedChanges: true } });
   const d = driven(l);
   await openReviewSettings(d);
@@ -811,8 +811,8 @@ test("the per-provider automatic primary review rows draw their state and toggle
 
   // The same rows, not a second set: at the width where the canonical provider
   // labels return they carry the states the compact frame toggled, and the
-  // existing rows keep the shorter value column — the landed row still shows
-  // that it is inactive with Pi off, and both reviewer counts stay whole.
+  // existing rows keep the shorter value column — the landed row stays
+  // active for the native providers, and both reviewer counts stay whole.
   d.cols = 49;
   assertProviderStates(d, {
     "Automatic primary review (Pi)": "Off",
@@ -820,7 +820,7 @@ test("the per-provider automatic primary review rows draw their state and toggle
     "Automatic primary review (Codex)": "On",
   }, "wide Review submenu after the compact-frame toggles");
   const frame = d.text();
-  assert.match(frame, /Review landed changes\s+On · inactive/);
+  assert.match(frame, /Review landed changes\s+On(?! · inactive)/);
   assert.match(frame, /Primary reviewers\s+\d+\/\d+ selected/);
   assert.match(frame, /Subtask reviewers\s+\d+\/\d+ selected/);
   d.cols = 80;

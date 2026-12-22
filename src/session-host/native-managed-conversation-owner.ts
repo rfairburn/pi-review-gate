@@ -103,6 +103,7 @@ import { EXECUTION_TOOL_NAMES } from "../execution/tool-names";
 import type { ManagedNativeEventSink } from "../execution/wake-delivery";
 import { createState } from "../state";
 import type { NativeMcpLaneContext, NativeMcpLaneDelegate, NativeMcpLaneRunScope } from "./instances";
+import { parentReviewForRun } from "./native-parent-review";
 import { createNativeManagedOwnerRestore, type NativeManagedOwnerRestoreResult } from "./native-managed-owner-restore";
 import {
   createNativeManagedToolDelegate,
@@ -230,7 +231,9 @@ export function createNativeManagedConversationOwner(options: NativeManagedConve
       const manager = new ExecutionToolManager({
         pi: undefined,
         config: structuredClone(base.config),
+        // Empty: the parent's window lives in this run's review lane, if it has one.
         state: createState(),
+        parentReview: parentReviewForRun(run),
         cwd: () => workspace,
         authorizedTools: () => undefined,
         // Read by the canonical binding for discovery and synchronously right

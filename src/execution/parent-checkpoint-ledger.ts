@@ -27,6 +27,7 @@ import { lstat, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import {
+  automaticPrimaryReviewEnabled,
   effectiveReviewSettings,
   type ReviewGateConfig,
 } from "../config";
@@ -85,6 +86,26 @@ export async function acknowledgeOwnerRetiringSave(saveAndRetire: () => Promise<
 }
 
 /**
+ * #1209: the parent conversation that owns the review window landed work can
+ * enter. Pi's is the session the controller already runs in. A hosted Claude
+ * Code or Codex row's belongs to its review coordinator. The ledger applies the
+ * same rules to both; only what is listed here differs by harness.
+ */
+export interface ParentReviewHost {
+  /** Whose automatic-review setting applies. */
+  readonly provider: Parameters<typeof automaticPrimaryReviewEnabled>[1];
+  /** Current settings, or `undefined` when they cannot be read. */
+  config(): ReviewGateConfig | undefined;
+  /** The live review state, or `undefined` when this parent has no review. */
+  state(): ReviewGateState | undefined;
+  /** Run in order with the owner's other uses of the window and its
+   * checkpoints. Never call it again from inside `work`. */
+  serialize<T>(work: () => Promise<T>): Promise<T>;
+  /** Save the advanced window. Called only from inside `serialize`. */
+  save(): Promise<ParentCheckpointSaveResult>;
+}
+
+/**
  * Live environment projections for the parent-checkpoint ledger. Config,
  * state, cwd, and the fault hook are read at each use — never captured — so
  * the ledger cannot freeze scheduled selections or stale review windows.
@@ -92,6 +113,10 @@ export async function acknowledgeOwnerRetiringSave(saveAndRetire: () => Promise<
 export interface ParentCheckpointLedgerEnv {
   config(): ReviewGateConfig;
   state(): ReviewGateState;
+  /** #1209: the parent's provider; absent is Pi. */
+  provider?(): ParentReviewHost["provider"];
+  /** #1209: see {@link ParentReviewHost.serialize}; absent runs directly. */
+  serialize?<T>(work: () => Promise<T>): Promise<T>;
   cwd(): string;
   notify?(message: string): void | Promise<void>;
   /** Only true or a save-and-retirement receipt confirms a durable parent sidecar write. */
@@ -126,15 +151,19 @@ export class ParentCheckpointLedger {
 
   reviewLandedChangesEnabled(): boolean {
     const config = this.env.config();
-    const review = effectiveReviewSettings(config);
-    return config.enabled && review.primaryEnabled && review.reviewLandedChanges;
+    return automaticPrimaryReviewEnabled(config, this.env.provider?.() ?? "pi")
+      && effectiveReviewSettings(config).reviewLandedChanges;
+  }
+
+  private serialize<T>(work: () => Promise<T>): Promise<T> {
+    return this.env.serialize ? this.env.serialize(work) : work();
   }
 
   /** Guard provenance, not a second parent baseline. At task admission record
    * which paths already differed from EACH verified parent checkpoint. Only
    * path identities are retained; no captured bytes replace checkpoint data. */
   async preTaskParentChanges(sourceRoot: string): Promise<Map<ReviewCheckpointDescriptor, Set<string>>> {
-    return (await this.parentChangeProvenance(sourceRoot, false)).changes;
+    return (await this.serialize(() => this.parentChangeProvenance(sourceRoot, false))).changes;
   }
 
   /**
@@ -160,7 +189,7 @@ export class ParentCheckpointLedger {
   async admitFreshTaskParentProvenance(
     sourceRoot: string, signal?: AbortSignal,
   ): Promise<Map<ReviewCheckpointDescriptor, Set<string>> | undefined> {
-    const admission = await this.parentChangeProvenance(sourceRoot, true, signal);
+    const admission = await this.serialize(() => this.parentChangeProvenance(sourceRoot, true, signal));
     return admission.transition ? undefined : admission.changes;
   }
 
@@ -402,6 +431,20 @@ export class ParentCheckpointLedger {
     landedReview?: LandedReviewStatus,
     conflictResolution = false,
   ): Promise<void> {
+    return this.serialize(() => this.checkpointOwnedParent(
+      reviewWindowId, taskBaseline, before, sourceRoot, landedPaths, faultContext, landedReview, conflictResolution));
+  }
+
+  private async checkpointOwnedParent(
+    reviewWindowId: number | undefined,
+    taskBaseline: ReviewBaseline | undefined,
+    before: WorkspaceSnapshot | Map<ReviewCheckpointDescriptor, Set<string>> | undefined,
+    sourceRoot: string,
+    landedPaths: string[],
+    faultContext: BackgroundFaultContext,
+    landedReview: LandedReviewStatus | undefined,
+    conflictResolution: boolean,
+  ): Promise<void> {
     const env = this.env;
     await env.faults?.()?.checkpointParent?.(faultContext);
     if (!taskBaseline || reviewWindowId === undefined || env.state().reviewWindow?.id !== reviewWindowId || landedPaths.length === 0) return;
@@ -440,8 +483,8 @@ export class ParentCheckpointLedger {
     const retainLanding = (): void => {
       if (window.activeExchange && !window.reviewHistory.length) window.activeExchange.landedWork = true;
     };
-    // #175: with the landed-change review policy on (and automatic primary
-    // review on), an UNREVIEWED same-workspace landing keeps its diff in the
+    // #175: with the landed-change review policy on (and this parent's
+    // automatic review on), an UNREVIEWED same-workspace landing keeps its diff in the
     // primary review window's ordinary evidence for the model's normal idle
     // settlement (never an immediate or separate review); a landing whose
     // content already carries a successful subtask review is not

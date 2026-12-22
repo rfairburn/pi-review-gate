@@ -3516,7 +3516,7 @@
     },
     "tests/settings-external-agent-integration.test.ts": {
       "triage": "c",
-      "reason": "Claude's executable fixture is POSIX-only. The Codex menu-to-adapter cases use a Node stdio stand-in; they do not require the Codex binary or native Windows semantics."
+      "reason": "These tests launch fake claude and codex scripts directly, which only works on Linux and macOS. The guided Codex worker cases run their fake through Node instead; they do not require the Codex binary or native Windows semantics."
     },
     "tests/settings-external-agent-persistence.test.ts": {
       "triage": "a",

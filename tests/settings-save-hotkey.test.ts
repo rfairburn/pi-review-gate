@@ -217,7 +217,7 @@ test("prior session-only catalog edit and alreadyRun edit persist on a reopen Ct
     [...down(3), KEY_ENTER], // root → External workers
     [KEY_ENTER], // list → A
     [...down(3), KEY_ENTER], // edit menu → Shared model
-    [...down(2), KEY_ENTER], // model picker: Unset, Keep current → Opus 5.5
+    [...down(2), KEY_ENTER], // model picker: Unset, Keep current → Opus 5.6
     [...down(3), KEY_ENTER], // edit re-show (model) → Apply edit
     [...down(2), KEY_ENTER], // list re-show → Back
     [...down(11), KEY_ENTER], // root re-show (External workers) → Scheduled tasks (row 14)
@@ -228,7 +228,7 @@ test("prior session-only catalog edit and alreadyRun edit persist on a reopen Ct
     [ESCAPE], // root Escape: session-only apply
   ]);
   assertNoErrors(h);
-  assert.equal(h.config.externalAgents!.A.model, "claude-opus-5-5", "the catalog edit is live-only");
+  assert.equal(h.config.externalAgents!.A.model, "claude-opus-5-6", "the catalog edit is live-only");
   assert.equal(h.config.scheduledTasks!["task-abcdef12"].alreadyRun, true, "the explicit toggle is live-only");
   assert.equal(await readFile(h.configPath, "utf8"), h.original, "Escape must not write the config file");
   const pending = getPendingSessionDelta(h.config);
@@ -240,7 +240,7 @@ test("prior session-only catalog edit and alreadyRun edit persist on a reopen Ct
   await h.run("review-settings", [[CTRL_S]]);
   assertNoErrors(h);
   const saved = JSON.parse(await readFile(h.configPath, "utf8"));
-  assert.equal(saved.externalAgents.A.model, "claude-opus-5-5");
+  assert.equal(saved.externalAgents.A.model, "claude-opus-5-6");
   assert.equal(saved.scheduledTasks["task-abcdef12"].alreadyRun, true);
   assert.equal(getPendingSessionDelta(h.config), undefined, "a successful Save clears the pending delta");
   assert.equal(h.saved.length, 2, "Escape and Save each fire onSaved once");

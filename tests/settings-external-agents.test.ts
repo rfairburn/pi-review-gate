@@ -31,7 +31,7 @@ function scripted(selects: Step[], edits: Step[] = []) {
 }
 
 for (const [adapter, application, model] of [
-  ["claude-cli", "Claude Code", "claude-opus-5-5"], ["codex-cli", "Codex", "gpt-6.3-astra"],
+  ["claude-cli", "Claude Code", "claude-opus-5-6"], ["codex-cli", "Codex", "gpt-6.3-astra"],
 ] as const) {
   test(`${adapter}: creates without activation, role models are application-specific`, async () => {
     const config = normalizeConfig({ externalAgents: {} });
@@ -189,8 +189,8 @@ test("automatic command creation never invokes process/provider", async () => {
 });
 
 test("catalog records release verification provenance without runtime discovery", () => {
-  for (const catalog of Object.values(EXTERNAL_AGENT_MODEL_CATALOG)) {
-    assert.equal(catalog.verifiedOn, "2026-10-05");
+  for (const [adapter, catalog] of Object.entries(EXTERNAL_AGENT_MODEL_CATALOG)) {
+    assert.equal(catalog.verifiedOn, adapter === "claude-cli" ? "2026-12-21" : "2026-10-05");
     assert.match(catalog.source, /^https:\/\//);
     assert.ok(catalog.models.length > 0);
   }

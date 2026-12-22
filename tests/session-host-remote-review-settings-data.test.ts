@@ -1237,6 +1237,31 @@ test("recognized shared legacy effort does not hide a conflicting role's unresol
   script.consumed();
 });
 
+test("a remote settings save intent carries the Claude 5.6 models as shared, review and execution choices", async () => {
+  const opening = normalizeConfig({ enabled: false });
+  const projected = projectRemoteReviewSettingsOpening(opening).config;
+  const script = editorScript([
+    "Claude Code", "Identifier:", "Roles:", "Execution and review",
+    "Shared model:", "Opus 5.6",
+    "Advanced review overrides", "Model:", "Sonnet 5.6", "Reasoning:", "Max", "Back",
+    "Advanced execution overrides", "Model:", "Opus 5.6", "Reasoning:", "Extra High", "Back",
+    "Create",
+  ], ["claude"]);
+  const created = await selectExternalAgentCreation(script.ui, projected);
+  assert.ok(created);
+  script.consumed();
+  const operations: ExternalAgentOperation[] = [];
+  stageExternalAgentOperation(operations, projected, "claude", "claude", created, true);
+  const { decoded } = roundTrip(opening, projected, operations);
+  const persisted = normalizeConfig(JSON.parse(JSON.stringify(decoded.draftConfig)));
+  const reopened = projectRemoteReviewSettingsOpening(persisted).config.externalAgents!.claude;
+  assert.equal(reopened.model, "claude-opus-5-6");
+  assert.equal(reopened.review!.model, "claude-sonnet-5-6");
+  assert.equal(reopened.review!.reasoningEffort, "max");
+  assert.equal(reopened.execution!.model, "claude-opus-5-6");
+  assert.equal(reopened.execution!.reasoningEffort, "xhigh");
+});
+
 test("remote settings carry Astra Persistent only for execution and preserve untouched raw Codex args", () => {
   const literal = ["-c", 'model_reasoning_effort="persistent"'];
   const opening = normalizeConfig({ externalAgents: {

@@ -11293,6 +11293,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
               ui,
             };
             const catalog = {
+              nativeReviewHooks: () => manager?.nativeReviewHooks?.(),
               loadChoices: dependencies.loadReviewSettingsChoices,
               onPrimaryEvidenceMethodSaved: handlePrimaryEvidenceMethodSaved,
             };

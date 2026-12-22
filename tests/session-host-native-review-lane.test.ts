@@ -93,7 +93,8 @@ class SpyPty implements InstancePty {
   pause(): void { /* unused */ }
   resume(): void { /* unused */ }
   kill(signal?: string): void {
-    if (!this.exited && (signal ?? "SIGHUP") === "SIGTERM") this.emitExit(15);
+    // The Windows owned-handle stop uses kill() without a POSIX signal.
+    if (!this.exited && (signal === "SIGTERM" || signal === undefined)) this.emitExit(15);
   }
   emitExit(exitCode: number): void {
     if (this.exited) return;
@@ -1075,6 +1076,171 @@ test("a row without a lane notes nothing and observes everything it always did",
     assert.equal(harness.handles.length, 0);
     assert.equal(harness.observers.get(id)!.hooks.length, 1);
   }, { create: "undefined" });
+});
+
+// ---------------------------------------------------------------------------
+// #1219: owner-private live review hook facts
+// ---------------------------------------------------------------------------
+
+/** A prepared review outcome on the owned Codex backend config route, with a usable lease. */
+function codexPreparedReview(backend: NativeCliBackend, request: NativeCliLaunchRequest): object {
+  if (backend !== "codex" || request.nativeReview === undefined) return {};
+  return { nativeReview: {
+    review: "prepared", backend: "codex", route: "codex-owned-backend-config", args: [], environment: {},
+    lease: { cleanup: () => Promise.resolve({ removed: [], preserved: [] }) },
+  } };
+}
+
+test("#1219 live review hook facts: prepared Claude and Codex runs, no Pi row, frozen and label-free", async () => {
+  await withHarness("hooks-prepared", async (harness) => {
+    assert.deepEqual(harness.manager.nativeReviewHooks(), [], "no live row, no fact");
+    await createClaude(harness);
+    await harness.manager.create({ workspace: harness.workspace } as CreateInstanceOptions);
+    await createCodex(harness);
+    assert.equal(harness.manager.list().length, 3);
+    assert.ok(harness.manager.list().every((row) => row.lifecycle === "alive"), "every row is running, the Pi row included");
+    const facts = harness.manager.nativeReviewHooks();
+    assert.deepEqual(facts, [{ backend: "claude", prepared: true, observed: false }, { backend: "codex", prepared: true, observed: false }]);
+    assert.ok(Object.isFrozen(facts) && facts.every((fact) => Object.isFrozen(fact)));
+    assert.ok(facts.every((fact) => Object.keys(fact).sort().join() === "backend,observed,prepared"), "no id, label, or path rides along");
+  }, { descriptor: codexPreparedReview });
+});
+
+test("#1219 a prepared lane is observed only once its own authenticated review request arrives, not by staging, tools, or status", async () => {
+  await withHarness("hooks-observed", async (harness) => {
+    const claude = await createClaude(harness);
+    const codex = await createCodex(harness);
+    // Prepared but unconfirmed: the provider staged the hook (it may still be waiting on
+    // provider trust), and ordinary status and tool activity of the row keeps arriving.
+    harness.registrar.hookHandlers.get(claude)!.onEvent(hook({ hook_event_name: "SessionStart", session_id: "s-1" }));
+    harness.registrar.hookHandlers.get(claude)!.onEvent(hook({
+      hook_event_name: "PostToolUse", session_id: "s-1", tool_name: "Read",
+    }));
+    assert.equal(harness.handles[0]!.activity.length, 1, "the lane saw tool activity");
+    assert.deepEqual(harness.manager.nativeReviewHooks(), [
+      { backend: "claude", prepared: true, observed: false }, { backend: "codex", prepared: true, observed: false },
+    ], "staging, status, and tool activity never make a hook observed");
+
+    const claudeRequest: NativeReviewRequest = { backend: "claude", event: "Stop", sessionId: "s-1" };
+    await reviewSourceFor(harness, claude).handlers.onReviewRequest(claudeRequest, new AbortController().signal);
+    assert.equal(harness.handles[0]!.requests.length, 1);
+    assert.deepEqual(harness.manager.nativeReviewHooks(), [
+      { backend: "claude", prepared: true, observed: true }, { backend: "codex", prepared: true, observed: false },
+    ], "only the row whose own lane received a request is observed");
+
+    const codexRequest = { backend: "codex", event: "Stop", sessionId: "thread-1", turnId: "turn-1" } as NativeReviewRequest;
+    await reviewSourceFor(harness, codex).handlers.onReviewRequest(codexRequest, new AbortController().signal);
+    assert.deepEqual(harness.manager.nativeReviewHooks(), [
+      { backend: "claude", prepared: true, observed: true }, { backend: "codex", prepared: true, observed: true },
+    ]);
+  }, { descriptor: codexPreparedReview });
+});
+
+test("#1219 a stale request on a retired run's lane observes nothing for the live row", async () => {
+  await withHarness("hooks-stale", async (harness) => {
+    const first = await createClaude(harness);
+    const stale = reviewSourceFor(harness, first);
+    harness.spawned[0]!.emitExit(0);
+    await until(() => harness.handles[0]!.disposeCount === 1, "the first run's lane retired");
+    await createClaude(harness);
+    const request: NativeReviewRequest = { backend: "claude", event: "Stop", sessionId: "s-1" };
+    await assert.rejects(() => stale.handlers.onReviewRequest(request, new AbortController().signal), /native review lane is retired/);
+    assert.deepEqual(harness.manager.nativeReviewHooks(), [{ backend: "claude", prepared: true, observed: false }],
+      "the retired lane's refused request never confirms the live run's hook");
+  });
+});
+
+test("#1219 a registered lane without this launch's own backend receipt is not prepared", async () => {
+  // The harness provider answers every backend with the Claude plugin-dir route, so the
+  // Codex lane is armed and registered but its launch never prepared the Codex route.
+  await withHarness("hooks-registered-only", async (harness) => {
+    const id = await createCodex(harness);
+    assert.equal(reviewSourceFor(harness, id).releaseCount, 0, "the lane is still registered");
+    assert.deepEqual(harness.manager.nativeReviewHooks(), [{ backend: "codex", prepared: false, observed: false }]);
+    const request: NativeReviewRequest = { backend: "codex", event: "Stop", sessionId: "thread-1", turnId: "turn-1" } as NativeReviewRequest;
+    await reviewSourceFor(harness, id).handlers.onReviewRequest(request, new AbortController().signal);
+    assert.deepEqual(harness.manager.nativeReviewHooks(), [{ backend: "codex", prepared: false, observed: false }],
+      "a request on an unprepared lane never makes it observed");
+  });
+});
+
+test("#1219 a declined, silent, toggled-off, or unconfigured lane is a live but unprepared fact", async () => {
+  for (const [label, options] of [
+    ["unavailable", { reviewOutcome: "unavailable" }],
+    ["silent", { reviewOutcome: "silent" }],
+    ["toggle-off", { create: "undefined" }],
+    ["no-lane-option", { reviewLane: "off" }],
+  ] as const satisfies readonly (readonly [string, HarnessOptions])[]) {
+    await withHarness(`hooks-${label}`, async (harness) => {
+      await createClaude(harness);
+      await createCodex(harness);
+      await settleMany();
+      assert.deepEqual(harness.manager.nativeReviewHooks(), [
+        { backend: "claude", prepared: false, observed: false }, { backend: "codex", prepared: false, observed: false },
+      ], `${label}: each live row reports a fact, and no fact claims a prepared hook`);
+    }, "reviewOutcome" in options ? options : { ...options, descriptor: codexPreparedReview });
+  }
+});
+
+test("#1219 an exited or stopped child contributes no fact; a starting row contributes none until it runs", async () => {
+  await withHarness("hooks-exited", async (harness) => {
+    const first = await createClaude(harness);
+    await createCodex(harness);
+    assert.equal(harness.manager.nativeReviewHooks().length, 2);
+    harness.spawned[0]!.emitExit(0);
+    assert.deepEqual(harness.manager.nativeReviewHooks(), [{ backend: "codex", prepared: true, observed: false }],
+      "the exited Claude row's retained record is not a live hosted session");
+    assert.equal(harness.manager.list().find((row) => row.id === first)?.lifecycle, "exited");
+    const second = harness.manager.list().find((row) => row.id !== first)!.id;
+    await harness.manager.stop(second, { confirmed: true });
+    assert.deepEqual(harness.manager.nativeReviewHooks(), []);
+  }, { descriptor: codexPreparedReview });
+
+  await withHarness("hooks-starting", async (harness) => {
+    const created = createClaude(harness);
+    await until(() => harness.gatedCalls === 1, "the provider to be invoked");
+    assert.deepEqual(harness.manager.nativeReviewHooks(), [], "a row still preparing its launch is not running");
+    harness.releaseGated();
+    await created;
+    assert.deepEqual(harness.manager.nativeReviewHooks(), [{ backend: "claude", prepared: true, observed: false }]);
+  }, { gateProvider: true });
+});
+
+test("#1219 an attached Claude job is prepared only by its verified route's own review receipt", async () => {
+  const launchId = "cd".repeat(16);
+  for (const reviewPrepared of [true, undefined]) {
+    await withHarness(`hooks-attached-${String(reviewPrepared)}`, async (harness) => {
+      await harness.manager.create({
+        workspace: harness.workspace, backend: "claude", nativeResumeConversationId: UUID_A, claudeAttachLaunchId: launchId,
+      } as CreateInstanceOptions);
+      assert.equal(harness.registrar.reviewSources.length, 1, "the reattached run armed its lane either way");
+      assert.deepEqual(harness.manager.nativeReviewHooks(), [{ backend: "claude", prepared: reviewPrepared === true, observed: false }]);
+    }, {
+      descriptor: () => ({ claudeAttachRouting: {
+        launchId, conversationId: UUID_A, attached: true,
+        ...(reviewPrepared === undefined ? {} : { reviewPrepared }),
+        refresh: async () => undefined, publish: async () => true,
+      } }),
+      manager: {
+        claudeAttachSlot: () => "slot-1",
+        nativeMcpLane: {
+          registrar: {
+            registerNativeMcpSource: (instanceId, backend) => ({
+              bootstrap: {
+                version: 1, type: "native_mcp_bootstrap", socketPath: `/synthetic/native-mcp/${instanceId}.sock`,
+                generation: randomUUID(), instanceId, backend, token: randomBytes(32).toString("hex"),
+              },
+              release: () => undefined,
+              liveConnection: () => undefined,
+            }),
+          },
+          serverName: `pi_review_gate_${"c3".repeat(16)}`,
+          delegate: { listTools: async () => [], callTool: async () => { throw new Error("unused"); } },
+          claudeContinuity: true,
+        },
+      },
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------

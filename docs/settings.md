@@ -97,8 +97,9 @@ ordinary extension entry point always does):
   the Claude Code and Codex toggles save the opt-in for automatic review of a
   hosted native sidebar row's own top-level turns with the primary reviewer
   set. Both native toggles default Off. Switching one Off stops that provider's
-  automatic review from the next turn; switching one On applies from a row's next
-  launch, and Codex asks once for the review hooks to be trusted (see
+  automatic review at the next review hook. Switching On takes effect at the
+  next hook in sessions that already have review hooks; sessions without them
+  require a relaunch. Codex asks once for the review hooks to be trusted (see
   [Automatic review of hosted native sessions](review-workflow.md#automatic-review-of-hosted-native-sessions)).
   In a narrow pane the three
   provider rows display as **Primary (Pi)**, **Primary (Claude Code)**, and

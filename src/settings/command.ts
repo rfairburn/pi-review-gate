@@ -19,6 +19,7 @@ import {
   type ScheduledTaskCatalog,
   type WorkerRouteEntry,
 } from "../config";
+import { primaryReviewStatus, type NativeReviewHooks } from "./primary-review-status";
 import { OPERATING_MODE_LABELS } from "../operating-mode";
 import { registerHook, sendNotice } from "../pi";
 import { TOOLS_ONLY_LABEL, WORKSPACE_CHANGES_LABEL } from "../review-evidence";
@@ -190,6 +191,7 @@ type SettingsTransaction =
       kind: "persisted";
       /** The persisted-only Save seam; see PersistedReviewSettingsInput.backend. */
       backend: PersistedSaveBackend;
+      nativeReviewHooks?: NativeReviewHooks;
       beforePersist?: PersistedReviewSettingsInput["beforePersist"];
       /** The caller's target-switch seam; see PersistedReviewSettingsInput.targetControl. */
       targetControl?: PersistedReviewSettingsInput["targetControl"];
@@ -232,6 +234,7 @@ type SettingsMenuOutcome =
  * never mutates it.
  */
 export interface PersistedReviewSettingsInput {
+  nativeReviewHooks?: NativeReviewHooks;
   /** A fresh config loaded from `configPath` by the caller. */
   config: ReviewGateConfig;
   /** The explicit persistent config file the Save writes (and image assets anchor to). */
@@ -360,6 +363,7 @@ export async function runPersistedReviewSettings(input: PersistedReviewSettingsI
     transaction: {
       kind: "persisted",
       backend: input.backend ?? localPersistedSaveBackend,
+      nativeReviewHooks: input.nativeReviewHooks,
       beforePersist: input.beforePersist,
       targetControl: input.targetControl,
       workspaceInput: input.workspaceInput,
@@ -984,7 +988,8 @@ async function runSettingsMenu(
     staged.validationPolicy.warnings?.clear();
     await collectExternalAgentAvailabilityWarnings(next, staged.validationPolicy);
     await transaction.host.onSaved?.(input.config, previousMode, { ui: input.ui });
-    await notify(input.ui, "Review settings applied for this session (not saved to disk).", "info");
+    const changes = primaryReviewStatus(effectiveReview, input.config, "session");
+    await notify(input.ui, ["Review settings applied for this session (not saved to disk).", changes].filter(Boolean).join(" "), "info");
     for (const warning of staged.validationPolicy.warnings ?? []) await notify(input.ui, warning, "warning");
     for (const warning of staged.scheduleDisableWarnings) await notify(input.ui, warning, "warning");
     for (const warning of staged.toolProtectionWarnings) await notify(input.ui, warning, "warning");
@@ -1023,13 +1028,10 @@ async function runSettingsMenu(
           ? `0/${totalReviewerChoices} selected · auto off (no reviewers)`
           : `${reviewers.length}/${totalReviewerChoices} selected · auto`
         : "off";
-    // The status names only the review paths that actually run in this build.
-    // The hosted native per-provider toggles are staged and persisted, but no
-    // runtime consumes them yet, so an On there is never reported as automatic
-    // review being available (issue #736).
+    // This summary describes the draft, not a running provider's hook state.
     const reviewStatus = !input.config.enabled
       ? " — review disabled by master setting"
-      : !review.primaryEnabled && !review.subtaskEnabled
+      : !review.primaryEnabled && !review.subtaskEnabled && !review.primaryClaudeCodeEnabled && !review.primaryCodexEnabled
         ? " — automatic review off"
         : "";
     // Section definitions drive both the aligned rendering and the row keys,
@@ -1210,7 +1212,9 @@ async function runSettingsMenu(
     if (choice === "reviewers") {
       // The submenu edits the shared review sub-holder directly (issue #723), so
       // an accepted toggle or evidence choice is staged while it is still drawn.
-      await selectReviewSection(input.ui, review, agents, input.scoped, preserveCurrentThinking);
+      const live = transaction.kind === "persisted" && transaction.nativeReviewHooks
+        ? primaryReviewStatus(undefined, input.config, "disk", transaction.nativeReviewHooks) : "";
+      await selectReviewSection(input.ui, review, agents, input.scoped, preserveCurrentThinking, live);
       continue;
     }
     if (choice === "timeouts") {
@@ -1316,7 +1320,8 @@ async function runSettingsMenu(
       // Issue #653: the disk-only Save ends here — no live install, no
       // onSaved, and no pending-delta bookkeeping. Running Pi sessions keep their
       // own effective settings; configs read from disk afterwards see this.
-      await notify(input.ui, "Review settings saved to disk. Running Pi sessions keep their current settings; automatic review in running Claude Code and Codex sessions, and newly launched sessions, use the saved settings.", "info");
+      const changes = primaryReviewStatus(effectiveReview, result.config, "disk", transaction.nativeReviewHooks);
+      await notify(input.ui, `Review settings saved to disk. ${changes || "Running Pi sessions keep their current settings. Hosted sessions use saved settings at their next review hook."}`, "info");
       for (const warning of result.warnings) await notify(input.ui, warning, "warning");
       for (const warning of result.scheduleDisableWarnings) await notify(input.ui, warning, "warning");
       for (const warning of result.toolProtectionWarnings) await notify(input.ui, warning, "warning");
@@ -1327,7 +1332,9 @@ async function runSettingsMenu(
       if (toolsOnly !== undefined && toolsOnly !== effectiveReviewEvidenceSettings(input.config).primaryToolOnly) {
         const carried = [...result.warnings, ...result.scheduleDisableWarnings, ...result.toolProtectionWarnings];
         const receipt = toolsOnly ? PRIMARY_TOOLS_ONLY_SAVED : PRIMARY_WORKSPACE_CHANGES_SAVED;
-        await notify(input.ui, [receipt, ...carried].join(" "), toolsOnly || carried.length > 0 ? "warning" : "info");
+        await notify(input.ui, [receipt, changes, ...carried].filter(Boolean).join(" "), toolsOnly || carried.length > 0 ? "warning" : "info");
+      } else if (changes && (result.warnings.length || result.scheduleDisableWarnings.length || result.toolProtectionWarnings.length)) {
+        await notify(input.ui, [changes, ...result.warnings, ...result.scheduleDisableWarnings, ...result.toolProtectionWarnings].join(" "), "warning");
       }
       return { kind: "saved", config: result.config };
     }
@@ -1372,7 +1379,8 @@ async function runSettingsMenu(
       scheduledTasksAlreadyRunBeforeSave,
     });
     await transaction.host.onSaved?.(input.config, previousMode, { ui: input.ui });
-    await notify(input.ui, "Review settings saved.", "info");
+    const changes = primaryReviewStatus(effectiveReview, input.config, "both");
+    await notify(input.ui, ["Review settings saved.", changes].filter(Boolean).join(" "), "info");
     for (const warning of staged.validationPolicy.warnings ?? []) await notify(input.ui, warning, "warning");
     for (const warning of staged.scheduleDisableWarnings) await notify(input.ui, warning, "warning");
     for (const warning of staged.toolProtectionWarnings) await notify(input.ui, warning, "warning");

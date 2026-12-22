@@ -24,8 +24,8 @@ import { retainedSelect } from "./menu";
  * shows instead, pointing to the canonical docs that carry every detail.
  */
 const REVIEW_SECTION_HELP: SettingsSectionHelp = {
-  full: "Automatic primary review is one toggle per provider: Automatic primary review (Pi) covers the primary assistant's own changes (one policy shared by Execute and Orchestrate), while Automatic primary review (Claude Code) and Automatic primary review (Codex) turn on automatic review of a hosted native Claude Code or Codex sidebar row's own top-level changes with the primary reviewer set. The three are independent, the two native ones default Off, and each needs the master Review switch On: a native row's hooks are armed when it launches, while switching a provider Off stops review on a running row from its next hook. In a narrow pane these three rows display as Primary (Pi), Primary (Claude Code), and Primary (Codex): the same rows with the same states. Automatic subtask review covers subtask results before ordinary accepted landing. The toggles control automatic review only — /review-now and /ask-reviewer stay available while reviewers remain selected, and a saved Off stops automatic review for that layer once saved. Reviewing landed changes adds only unreviewed subtask landings to the primary review window instead of checkpointing them out; a subtask landing that passed its own review keeps today's checkpoint/bypass and is not redundantly re-reviewed by the primary review. It is inactive while Pi automatic primary review is off. Review timing stays model idle — the landed toggle governs inclusion in the review window, never instant review. Each layer has its own reviewer set from the same reviewer catalog.",
-  summary: "Review: per-provider automatic primary review toggles (Pi, Claude Code, Codex), automatic subtask review, landed-change inclusion, and one reviewer set per layer. The native toggles turn on automatic review of hosted Claude Code and Codex rows and need the master Review switch On; hooks are armed at launch, and switching a provider Off stops review from its next hook. Details: docs/settings.md#review-settings (Reviewers).",
+  full: "Automatic primary review is one toggle per provider: Automatic primary review (Pi) covers the primary assistant's own changes (one policy shared by Execute and Orchestrate), while Automatic primary review (Claude Code) and Automatic primary review (Codex) turn on automatic review of a hosted native Claude Code or Codex sidebar row's own top-level changes with the primary reviewer set. The three are independent, the two native ones default Off, and each needs the master Review switch On: sessions launched without review hooks require a relaunch to enable review. Sessions with hooks use saved changes at the next review hook. In a narrow pane these three rows display as Primary (Pi), Primary (Claude Code), and Primary (Codex): the same rows with the same states. Automatic subtask review covers subtask results before ordinary accepted landing. The toggles control automatic review only — /review-now and /ask-reviewer stay available while reviewers remain selected, and a saved Off stops automatic review for that layer once saved. Reviewing landed changes adds only unreviewed subtask landings to the primary review window instead of checkpointing them out; a subtask landing that passed its own review keeps today's checkpoint/bypass and is not redundantly re-reviewed by the primary review. It is inactive while Pi automatic primary review is off. Review timing stays model idle — the landed toggle governs inclusion in the review window, never instant review. Each layer has its own reviewer set from the same reviewer catalog.",
+  summary: "Review: per-provider automatic primary review toggles (Pi, Claude Code, Codex), automatic subtask review, landed-change inclusion, and one reviewer set per layer. The native toggles turn on automatic review of hosted Claude Code and Codex rows and need the master Review switch On; sessions without review hooks require a relaunch to enable review. Otherwise changes apply at the next review hook. Details: docs/settings.md#review-settings (Reviewers).",
 };
 
 /** The Evidence methods help: full native text and its concise single-notice summary. */
@@ -79,9 +79,14 @@ export async function selectReviewSection(
    * existing caller unchanged.
    */
   preserveCurrentThinking = false,
+  liveStatus = "",
 ): Promise<void> {
   const totalChoices = scoped.length + agents.filter(externalAgentSupportsReview).length;
-  return await withSettingsSectionHelp(ui, REVIEW_SECTION_HELP, async () => {
+  const help = liveStatus ? {
+    full: `${liveStatus} ${REVIEW_SECTION_HELP.full}`,
+    summary: `${liveStatus} ${REVIEW_SECTION_HELP.summary}`,
+  } : REVIEW_SECTION_HELP;
+  return await withSettingsSectionHelp(ui, help, async () => {
     // Caller-local last selection for this loop only (issue #140).
     let lastKey: string | undefined;
     while (true) {

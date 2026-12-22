@@ -144,7 +144,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { removeReviewBundle, removeTransientWindowBundle } from "../bundle";
-import { effectiveReviewEvidenceSettings, effectiveReviewSettings, resolveReviewers, type ReviewGateConfig } from "../config";
+import { automaticPrimaryReviewEnabled, effectiveReviewEvidenceSettings, resolveReviewers, type ReviewGateConfig } from "../config";
 import { createCorrectionFeedbackMarker, isRepeatedNoProgressFeedback } from "../correction-feedback";
 import { rememberFinalAssistantSummaryText } from "../evidence";
 import {
@@ -1537,8 +1537,7 @@ export function createNativeReviewCoordinator(
 
   /** The master setting AND this backend's own per-row switch, as one rule. */
   function primaryReviewEnabled(config: ReviewGateConfig): boolean {
-    const settings = effectiveReviewSettings(config);
-    return config.enabled && (deps.backend === "claude" ? settings.primaryClaudeCodeEnabled : settings.primaryCodexEnabled);
+    return automaticPrimaryReviewEnabled(config, deps.backend);
   }
 
   /**

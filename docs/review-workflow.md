@@ -491,8 +491,21 @@ A saved window cannot establish what ran while the host was down. If the
 host cannot verify the saved state or its owner, it reports the gap rather
 than replacing the window. If the recovery directory itself is unavailable,
 the host warns and reviews only the current run using temporary storage. It
-cannot certify earlier work. Switching a toggle Off stops review from the
-next hook on; switching it On takes effect at the row's next launch.
+cannot certify earlier work.
+
+**Changing automatic review while a session is running.** Off stops automatic
+review at the next review hook. Switching back On works on the next hook if
+the session started with review hooks. A session launched without them needs
+a relaunch: saving a setting cannot add a plugin to a running Claude Code
+process or change the launch arguments of the Codex backend. Relaunching does
+not override provider policy, hook trust or conflicting hook configuration.
+
+Local sidebar Review settings report counts by provider after a toggle change
+and when you reopen Reviewers. **Active** means the current session has already
+sent a review request and can apply the setting at the next hook. **Awaiting
+first review hook** means hooks were prepared but the host has not seen a
+request yet. **Relaunch required** means this session lacks the integration.
+These are not verdicts or guarantees that the provider will run a future hook.
 
 **Corrections stay subject to native approvals.** A correction is a model turn
 like any other, so the provider's own permission and approval rules still apply

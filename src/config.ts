@@ -435,6 +435,18 @@ export function effectiveReviewSettings(config: ReviewGateConfig): EffectiveRevi
   };
 }
 
+/** Automatic primary policy, not proof that a running provider has the hooks
+ * to apply it. Keep manual review and reviewer availability separate. */
+export function automaticPrimaryReviewEnabled(config: ReviewGateConfig, provider: "pi" | "claude" | "codex"): boolean {
+  if (config.enabled !== true) return false;
+  const settings = effectiveReviewSettings(config);
+  switch (provider) {
+    case "pi": return settings.primaryEnabled === true;
+    case "claude": return settings.primaryClaudeCodeEnabled === true;
+    case "codex": return settings.primaryCodexEnabled === true;
+  }
+}
+
 export interface ExecutionRetryPolicy {
   maxRetries: number;
   baseDelayMs: number;

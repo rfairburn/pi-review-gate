@@ -851,18 +851,19 @@ Genuine holes in the ledger withdraw exactly as described below.
   whether it already counts one.
 - A successful Bash or PowerShell result with a background ID starts a shell.
   A Monitor result with its task ID starts **one task**, not another shell.
-  Claude reports each line a Monitor prints, and its expiry, in one kind of envelope
-  with no status. Ordinary output leaves the counts as they are: a Monitor that is
-  still reporting has not ended. Claude's own expiry notice ends the task only at
-  or after the time the Monitor's launch result set, because the command can print the
-  same text. It may come up to five seconds early, since Claude starts its timer
-  before it records the launch. An earlier notice, one from a Monitor whose time is
-  not known, or any other report well past that time makes the task count `unknown`
-  until a matching end or a complete census. So does a line near that time that
-  could be the notice in other words. None of these affect shells. A persisted agent
-  launch, or a Monitor's first output, can arrive before its launch hook; the count
-  is `unknown` until that hook arrives. Matching evidence repairs that identity, not
-  an unrelated gap.
+  Claude reports each line a Monitor prints, and its own notice that the Monitor
+  expired or was stopped early for printing too much, in one kind of envelope with
+  no status. Ordinary output leaves the counts as they are: a Monitor whose command
+  is still printing has not ended. Claude's own expiry notice ends the task only at
+  or after the time the Monitor's launch result set, because the command can print
+  the same text. It may come up to five seconds early, since Claude starts its timer
+  before it records the launch. An earlier notice, including one for too much
+  output, one from a Monitor whose time is not known, or any other report well past
+  that time makes the task count `unknown` until a matching end or a complete
+  census. So does a line near that time that could be the notice in other words.
+  None of these affect shells. A persisted agent launch, or a Monitor's first
+  output, can arrive before its launch hook; the count is `unknown` until that hook
+  arrives. Matching evidence repairs that identity, not an unrelated gap.
 - A successful root `TaskStop` for local work removes only the tracked ID
   that matches both the request and the result. The count reflects Claude's
   task list, not proof that the process or its descendants have exited.
@@ -929,8 +930,9 @@ Genuine holes in the ledger withdraw exactly as described below.
   records. If the same file still holds everything already read, the host watches it
   again and reads on from the same position, keeping the counts meanwhile. A
   replaced, truncated, or unreadable transcript is still a loss, and so is a watcher
-  that fails again before any new record was read, or while Claude is compacting
-  automatically. The host does not guess counts or skip records to recover.
+  that fails again before any new record was read, while Claude is compacting
+  automatically, or after an earlier loss until new root work or a confirmed turn
+  end. The host does not guess counts or skip records to recover.
 - A transcript loss withdraws the counts only if a tracked task or shell could
   have ended in the unread part. With nothing running, exact zeros stay: launches
   are confirmed by hooks, not by this file. Work requested before the file could

@@ -4909,6 +4909,7 @@ function monitorEvent(id: string, body: string): string {
 }
 const monitorRow = (id: string, body: string, seconds: number): string =>
   queueOperationRow("enqueue", { timestamp: at(seconds), content: monitorEvent(id, body) });
+const STOPPED = "[Monitor stopped — too much output (2 events suppressed over 30s). Restart with a more selective source.]";
 const EXPIRED = "[Monitor expired after 60s with 1 event delivered. Re-arm it if you still need the watch.]";
 
 test("#1252 counts stay known through a question, its follow-up, watchdog output and a completion", async () => {
@@ -4957,6 +4958,8 @@ test("#1252 a Monitor's own expiry ends it only at the time its launch set", asy
     { name: "command prints the notice, persistent", launch: monitorResultRow(TASK_1, 60_000, true), body: EXPIRED, seconds: 90, tasks: null },
     { name: "notice without a launch result", launch: "", body: EXPIRED, seconds: 60, tasks: null },
     { name: "unrecognized report well past expiry", launch: monitorResultRow(TASK_1, 60_000), body: "something else", seconds: 90, tasks: null },
+    { name: "stopped early for too much output", launch: monitorResultRow(TASK_1, 240_000), body: STOPPED, seconds: 31, tasks: null },
+    { name: "stopped for too much output, persistent", launch: monitorResultRow(TASK_1, 60_000, true), body: STOPPED, seconds: 31, tasks: null },
     { name: "output that only looks like a notice", launch: monitorResultRow(TASK_1, 60_000), body: "[Monitor 2] heartbeat ok", seconds: 9, tasks: 1 },
     { name: "unfamiliar notice when due", launch: monitorResultRow(TASK_1, 60_000), body: "[Monitor ended]", seconds: 60, tasks: null },
     { name: "persistent output at any time", launch: monitorResultRow(TASK_1, 60_000, true), body: "tick", seconds: 9000, tasks: 1 },
@@ -5170,6 +5173,22 @@ test("#1252 a withdrawal from exact zeros names what removed the count", async (
       opens.restore();
     }
   });
+});
+
+test("#1252 a repeated agent completion this run cannot place says so", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  try {
+    h.controller.observeOwnedStartup();
+    await beginTurn(h);
+    childHook(h, "SubagentStart", AGENT_A);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
+    await h.append(taskStatusRow(AGENT_A, "completed")
+      + queuedCommandDeliveryRow(taskNotificationEnvelope(AGENT_A, "completed", "agent-call")));
+    readNow(watches);
+    await waitFor(() => h.withdrawals.length > 0, "the withdrawal is explained");
+    assert.deepEqual(h.withdrawals, [{ tasks: true, shells: true, reason: "unidentified-change" }]);
+  } finally { h.controller.dispose(); }
 });
 
 test("#1252 a stopped Monitor whose launch was confirmed late is not still running for review", async () => {

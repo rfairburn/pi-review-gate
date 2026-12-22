@@ -4908,7 +4908,10 @@ export class NativeClaudeAcquisitionController {
           // unattributable hole a delivery always opened.
           const unplacedRestatement = scan.restatedSettlements
             .some((id) => !this.#ledger.hasSettled(this.#ledgerScope, id));
-          if (unplacedRestatement) noteUnresolvedKind(touched, null);
+          if (unplacedRestatement) {
+            this.#withdrawal = "unidentified-change";
+            noteUnresolvedKind(touched, null);
+          }
           if (touched.length > 0) this.#invalidateSnapshotKinds(touched);
           if (scan.unresolvedTransition) {
             this.#ledger.noteCoverageGap(this.#ledgerScope, scan.unresolvedKinds);
@@ -6127,9 +6130,10 @@ const MONITOR_EXPIRY_SLACK_MS = 5000;
 /**
  * What a status-less report says about the tracked Monitor that wrote it. Claude
  * uses this one envelope for each line the command prints and for its own notice
- * that the Monitor expired, and the command can print the notice's exact text. So:
+ * that the Monitor expired, or was stopped early for printing too much. The command
+ * can print a notice's exact text, and only an expiry has a time to check it by. So:
  * - `running`: ordinary output from a Monitor that is not past its time. A Monitor
- *   that is still reporting has not ended, so its count stands;
+ *   whose command is still printing has not ended, so its count stands;
  * - `expired`: the notice, no more than {@link MONITOR_EXPIRY_SLACK_MS} before the
  *   time the launch itself set for it;
  * - `unconfirmed`: the notice before that or without one, any other report well
@@ -6141,7 +6145,7 @@ function classifyTaskEvent(
   monitorExpiry: (id: string) => number | null | undefined,
 ): "running" | "expired" | "unconfirmed" {
   const lines = event.body.trim().split("\n");
-  const isNotice = (line: string): boolean => /^\[Monitor (?:expired after|timed out)\b/.test(line);
+  const isNotice = (line: string): boolean => /^\[Monitor (?:stopped|timed out|expired)\b/.test(line);
   const expiresAt = monitorExpiry(event.id);
   const at = readRowTime(row);
   if (typeof expiresAt === "number" && at !== null) {

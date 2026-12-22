@@ -1924,7 +1924,7 @@
     },
     "tests/session-host-native-claude-acquisition.test.ts": {
       "triage": "a",
-      "reason": "The six transcript replacement regressions exercise real file identity changes on Windows, including moving a file held open by a parked title reader before installing its replacement, and draining the accepted prompt's recorded monitoring reads — whose settled, gap-free commit proves the original file's identity was accepted — so the single rename onto the now-unheld path cannot collide with them. Other acquisition cases still run in the Linux full suite.",
+      "reason": "The six transcript replacement regressions exercise real file identity changes on Windows, including moving a file held open by a parked title reader before installing its replacement, and draining the accepted prompt's recorded monitoring reads — whose settled, gap-free commit proves the original file's identity was accepted — so the single rename onto the now-unheld path cannot collide with them. The two local-command cases check that a command's rows are carried across reads by that same file identity, and that genuine work after them still counts. Other acquisition cases still run in the Linux full suite.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -1934,7 +1934,9 @@
             "^title: a file replaced or truncated behind an in-flight hydration read publishes nothing$",
             "^title: a Stop\\x27s queued title rerun never adopts a transcript that replaced the file it was armed for$",
             "^title: a Stop whose barrier sizes a replaced file arms no title read of that replacement$",
-            "^replacing the bound transcript file is a gap, not a witness$"
+            "^replacing the bound transcript file is a gap, not a witness$",
+            "^local command: changing /effort at the prompt keeps idle, input, and counts \\(#1251\\)$",
+            "^local command: genuine work after /effort still withdraws idle \\(#1251\\)$"
           ]
         }
       ],
@@ -1944,7 +1946,9 @@
         "title: a file replaced or truncated behind an in-flight hydration read publishes nothing",
         "title: a Stop's queued title rerun never adopts a transcript that replaced the file it was armed for",
         "title: a Stop whose barrier sizes a replaced file arms no title read of that replacement",
-        "replacing the bound transcript file is a gap, not a witness"
+        "replacing the bound transcript file is a gap, not a witness",
+        "local command: changing /effort at the prompt keeps idle, input, and counts (#1251)",
+        "local command: genuine work after /effort still withdraws idle (#1251)"
       ]
     },
     "tests/session-host-native-claude-attach-route-windows-daemon-inbox.test.ts": {

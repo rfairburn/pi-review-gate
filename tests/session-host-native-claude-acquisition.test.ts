@@ -9127,6 +9127,265 @@ function interrupt(h: Harness, promptId: string | undefined, extra: Record<strin
 
 const isIdle = (h: Harness): boolean => h.latest().busy === false && h.latest().activity[0] === "Ready";
 
+// The local-command cases replay the row order and markers observed from Claude Code
+// 2.1.354 on Linux for `/effort`, `/mcp`, `/clear`, and `!`. The text is synthetic.
+
+function localRow(promptId: string | undefined, extra: Record<string, unknown> = {}): string {
+  return jsonRow({
+    type: "user", sessionId: SESSION, isSidechain: false, ...(promptId === undefined ? {} : { promptId }),
+    rowSource: "local", message: { role: "user", content: "synthetic local row" }, ...extra,
+  });
+}
+
+/** A command Claude runs itself: a harness notice, the command, then its output. */
+function localCommandRows(promptId?: string): string[] {
+  return [localRow(promptId, { rowSource: "harness", isMeta: true }), localRow(promptId), localRow(promptId)];
+}
+
+/** A run that finished one turn and is idle at its prompt with one shell running. */
+async function idleAfterTurn(watch: NativeClaudeWatchHandlers[]): Promise<Harness> {
+  const h = await createHarness({ watchFile: manualWatch(watch) });
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  await h.append(promptRow("prompt-1"));
+  h.hook("Stop", {
+    prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 1 },
+    background_members: [{ id: SHELL_1, kind: "shell" }],
+  });
+  await h.append(summaryRow({ preventedContinuation: false }));
+  readNow(watch);
+  await waitFor(() => isIdle(h), "the finished turn is idle");
+  return h;
+}
+
+test("local command: changing /effort at the prompt keeps idle, input, and counts (#1251)", async (t) => {
+  // Every way the three rows can be split across reads.
+  for (const split of [[3], [1, 2], [2, 1], [1, 1, 1]]) {
+    const received: NativeClaudeWatchHandlers[] = [];
+    const h = await idleAfterTurn(received);
+    const opens = observeOpens();
+    t.after(() => opens.restore());
+    const before = h.snapshots.length;
+    for (const command of ["command-1", "command-2"]) {
+      const rows = localCommandRows(command);
+      for (const size of split) {
+        await h.append(rows.splice(0, size).join(""));
+        const reads = opens.of(h.transcript).length;
+        readNow(received);
+        assert.equal(await drainObservedReads(() => opens.of(h.transcript)), reads + 1, "each part got its own read");
+      }
+    }
+    opens.restore();
+    assert.equal(isIdle(h), true, `split ${split.join("+")}`);
+    assert.ok(h.snapshots.slice(before).every((snapshot) => snapshot.busy === false), "never transiently unknown");
+    assert.equal(h.latest().pendingInput, false);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+    assert.deepEqual(h.gaps, []);
+
+    // The next turn still runs and ends normally.
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
+    assert.equal(h.latest().busy, true);
+    h.controller.dispose();
+  }
+});
+
+test("local command: /effort before the first prompt keeps idle (#1251)", async () => {
+  const h = await createHarness({ createEmpty: true });
+  h.controller.observeOwnedStartup();
+  h.hook("SessionStart", { source: "startup" });
+  await waitFor(() => isIdle(h), "the fresh start is idle");
+  await h.append(localCommandRows("command-1").join(""));
+  await settle();
+  assert.equal(isIdle(h), true);
+  h.controller.dispose();
+});
+
+test("local command: /clear after a turn is idle whenever its own rows arrive (#1251)", async () => {
+  // How many of the three rows are already in the new file when the hook arrives.
+  for (const early of [0, 1, 2, 3]) {
+    const received: NativeClaudeWatchHandlers[] = [];
+    const h = await idleAfterTurn(received);
+    const cleared = path.join(h.dir, "cleared.jsonl");
+    const rows = localCommandRows().map((row) => row.replace(SESSION, OTHER_SESSION));
+    h.hook("SessionEnd", { reason: "clear" });
+    if (early > 0) await fs.writeFile(cleared, rows.splice(0, early).join(""), "utf8");
+    h.hook("SessionStart", { source: "clear", session_id: OTHER_SESSION, transcript_path: cleared });
+    await waitFor(() => isIdle(h), `${early} early rows: the new conversation is idle`);
+    if (rows.length > 0) {
+      await fs.appendFile(cleared, rows.join(""), "utf8");
+      readNow(received);
+      await settle();
+    }
+    assert.equal(isIdle(h), true, `${early} early rows`);
+    h.controller.dispose();
+  }
+
+  // Recorded work in that file still refuses the idle claim.
+  const h = await idleAfterTurn([]);
+  const cleared = path.join(h.dir, "cleared.jsonl");
+  await fs.writeFile(cleared, localCommandRows().join("") + promptRow("prompt-9"), "utf8");
+  h.hook("SessionEnd", { reason: "clear" });
+  h.hook("SessionStart", { source: "clear", session_id: OTHER_SESSION, transcript_path: cleared });
+  await settle();
+  assert.equal(h.latest().busy, null);
+  h.controller.dispose();
+});
+
+test("local command: rows written before the turn's own summary do not cost the turn its idle state (#1251)", async () => {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(received) });
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  await h.append(promptRow("prompt-1"));
+  h.hook("Stop", { prompt_id: "prompt-1" });
+  await h.append(localCommandRows("command-1").join(""));
+  readNow(received);
+  await settle();
+  assert.equal(h.latest().busy, true, "a local command never ends a running turn");
+  await h.append(summaryRow({ preventedContinuation: false }));
+  readNow(received);
+  await waitFor(() => isIdle(h), "the turn's own summary still ends it");
+  h.controller.dispose();
+});
+
+test("local command: genuine work after /effort still withdraws idle (#1251)", async () => {
+  const bash = localRow("bash-1");
+  const cases: readonly (readonly [string, string])[] = [
+    ["a ! shell command, which has no notice", bash],
+    ["a ! shell command right after a local command", localCommandRows("command-1").join("") + bash],
+    ["a prompt whose hook was missed", localCommandRows("command-1").join("") + promptRow("prompt-2")],
+    ["model output", localCommandRows("command-1").join("") + rootAssistantTextRow()],
+    ["a local row that starts a turn", localCommandRows("command-1").join("") + localRow("command-1", { turnOrigin: "human" })],
+    ["a local row after other work", localRow("command-1", { rowSource: "harness", isMeta: true })
+      + rootAssistantTextRow() + localRow("command-1")],
+  ];
+  for (const [name, rows] of cases) {
+    const received: NativeClaudeWatchHandlers[] = [];
+    const h = await idleAfterTurn(received);
+    await h.append(rows);
+    readNow(received);
+    await waitFor(() => h.latest().busy === null, name);
+    assert.deepEqual(h.latest().activity, [], name);
+    h.controller.dispose();
+  }
+});
+
+test("local command: /effort never restores a foreground that was already unknown (#1251)", async () => {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await idleAfterTurn(received);
+  await h.append(rootAssistantTextRow());
+  readNow(received);
+  await waitFor(() => h.latest().busy === null, "unexplained work is unknown");
+  await h.append(localCommandRows("command-1").join(""));
+  readNow(received);
+  await settle();
+  assert.equal(h.latest().busy, null);
+  h.controller.dispose();
+});
+
+test("local command: /effort after an interrupted turn keeps the row idle (#1251)", async () => {
+  // The command's rows land before the interrupt check, or after it.
+  for (const late of [false, true]) {
+    const received: NativeClaudeWatchHandlers[] = [];
+    const h = await createHarness({ watchFile: manualWatch(received) });
+    h.controller.observeOwnedStartup();
+    await beginTurn(h, "prompt-1");
+    await h.append(promptRow("prompt-1") + interruptRow("prompt-1"));
+    if (!late) await h.append(localCommandRows("command-1").join(""));
+    interrupt(h, "prompt-1");
+    await waitFor(() => isIdle(h), "the interrupted turn is idle");
+    if (late) {
+      await h.append(localCommandRows("command-1").join(""));
+      readNow(received);
+    }
+    await settle();
+    assert.equal(isIdle(h), true, `late=${late}`);
+    h.controller.dispose();
+  }
+});
+
+test("local command: work after an interrupted turn and /effort is never shown as idle (#1251)", async () => {
+  const notice = jsonRow({
+    type: "user", sessionId: SESSION, isSidechain: false, origin: { kind: "task-notification" },
+    message: { role: "user", content: "synthetic notification" },
+  });
+  const cases: readonly (readonly [string, string])[] = [
+    ["model output", rootAssistantTextRow()],
+    ["model output after a task notification", notice + rootAssistantTextRow()],
+    ["a ! shell command", localRow("bash-1")],
+    ["a missed prompt", promptRow("prompt-2")],
+  ];
+  // The work lands with the command before the interrupt check, or in later reads.
+  for (const [name, work] of cases) {
+    for (const when of ["before the check", "one read later", "two reads later"] as const) {
+      const received: NativeClaudeWatchHandlers[] = [];
+      const h = await createHarness({ watchFile: manualWatch(received) });
+      h.controller.observeOwnedStartup();
+      await beginTurn(h, "prompt-1");
+      await h.append(promptRow("prompt-1") + interruptRow("prompt-1") + localCommandRows("command-1").join(""));
+      if (when === "before the check") await h.append(work);
+      interrupt(h, "prompt-1");
+      if (when !== "before the check") {
+        await waitFor(() => isIdle(h), "the interrupted turn is idle");
+        if (when === "two reads later") {
+          await h.append(localCommandRows("command-2").join(""));
+          readNow(received);
+          await settle(50);
+          assert.equal(isIdle(h), true);
+        }
+        await h.append(work);
+        readNow(received);
+      }
+      await waitFor(() => h.latest().busy === null, `${name}, ${when}`);
+      h.controller.dispose();
+    }
+  }
+});
+
+test("local command: a late row of the interrupted turn hides no ! command and leaves no stale mark (#1251)", async () => {
+  // The `!` row is followed by the turn's own marker before the interrupt check.
+  const bash = await createHarness();
+  await beginTurn(bash, "prompt-1");
+  await bash.append(promptRow("prompt-1") + localRow("bash-1") + interruptRow("prompt-1"));
+  const before = bash.snapshots.length;
+  interrupt(bash, "prompt-1");
+  await waitFor(() => bash.latest().busy === null, "the shell command is newer work");
+  assert.ok(bash.snapshots.slice(before).every((snapshot) => snapshot.busy !== false), "never idle");
+  bash.controller.dispose();
+
+  // Once the turn's own marker follows the command, its late model row is its flush.
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(received) });
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  await h.append(promptRow("prompt-1"));
+  interrupt(h, "prompt-1");
+  await waitFor(() => isIdle(h), "the interrupted turn is idle");
+  for (const rows of [localCommandRows("command-1").join(""), interruptRow("prompt-1"), rootAssistantTextRow()]) {
+    await h.append(rows);
+    readNow(received);
+    await settle(50);
+  }
+  assert.equal(isIdle(h), true);
+  h.controller.dispose();
+});
+
+test("local command: /effort leaves an open question pending and its pause standing (#1251)", async () => {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(received) });
+  h.controller.observeOwnedStartup();
+  await beginTurn(h, "prompt-1");
+  await h.append(promptRow("prompt-1"));
+  h.hook("PreToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-1", prompt_id: "prompt-1" });
+  const { busy, activity } = h.latest();
+  assert.equal(busy, false, "stopped on the question");
+  await h.append(localCommandRows("command-1").join(""));
+  readNow(received);
+  await settle();
+  assert.deepEqual([h.latest().busy, h.latest().activity, h.latest().pendingInput], [busy, activity, true]);
+  h.controller.dispose();
+});
+
 test("interrupt: ordinary work returns to idle and keeps background counts", async () => {
   const h = await createHarness();
   h.controller.observeOwnedStartup();

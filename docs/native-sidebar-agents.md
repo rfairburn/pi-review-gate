@@ -859,13 +859,13 @@ Genuine holes in the ledger withdraw exactly as described below.
   or after the time the Monitor's launch result set. It may come up to five seconds
   early, since Claude starts its timer before it records the launch. The task count
   becomes `unknown`, until a matching end or a complete census, on an earlier
-  notice, on one from a Monitor whose time is not known, on a line in the same
+  notice, on one from a Monitor whose time is not known, on a whole line in the same
   bracketed form that the host does not recognize, or on any other report well past
-  that time. A Monitor a subagent launched can end without any record here, so any
-  report from it does the same. None of these affect shells. A persisted agent
-  launch, or a Monitor's first output, can arrive before its launch hook; the count
-  is `unknown` until that hook arrives. Matching evidence repairs that identity, not
-  an unrelated gap.
+  that time. Any report does the same for a Monitor this run did not see the root
+  launch: one from a subagent can end without any record here. None of these affect
+  shells. A persisted agent launch, or a Monitor's first output, can arrive before
+  its launch hook; the count is `unknown` until that hook arrives. Matching evidence
+  repairs that identity, not an unrelated gap.
 - A successful root `TaskStop` for local work removes only the tracked ID
   that matches both the request and the result. The count reflects Claude's
   task list, not proof that the process or its descendants have exited.

@@ -4964,12 +4964,14 @@ test("#1252 a Monitor's own expiry ends it only at the time its launch set", asy
     { name: "watched socket failed, after a frame", launch: monitorResultRow(TASK_1, 60_000, true), body: "hello\n[WebSocket error: reset]", seconds: 2, tasks: null },
     { name: "a notice in unknown words", launch: monitorResultRow(TASK_1, 240_000), body: "[Watch ended: source gone]", seconds: 2, tasks: null },
     { name: "a bracketed prefix", launch: monitorResultRow(TASK_1, 240_000), body: "[Watchdog] all ok", seconds: 2, tasks: 1 },
+    { name: "a bracketed prefix and suffix", launch: monitorResultRow(TASK_1, 240_000), body: "[Watchdog] queue [3/5]", seconds: 2, tasks: 1 },
     { name: "a list", launch: monitorResultRow(TASK_1, 240_000), body: "[\"Tick\", 2]", seconds: 2, tasks: 1 },
     { name: "output that only looks like a notice", launch: monitorResultRow(TASK_1, 60_000), body: "[Monitor 2] heartbeat ok", seconds: 9, tasks: 1 },
     { name: "unfamiliar notice when due", launch: monitorResultRow(TASK_1, 60_000), body: "[Monitor ended]", seconds: 60, tasks: null },
     { name: "persistent output at any time", launch: monitorResultRow(TASK_1, 60_000, true), body: "tick", seconds: 9000, tasks: 1 },
     { name: "output without a launch result", launch: "", body: "tick", seconds: 60, tasks: 1 },
-    { name: "output that quotes a dropped notice", launch: monitorResultRow(TASK_1, 60_000), body: "[Dropped 3 events]", seconds: 9, tasks: 1 },
+    { name: "skipped output", launch: monitorResultRow(TASK_1, 60_000), body: "[9 events suppressed — see the output file]", seconds: 9, tasks: 1 },
+    { name: "watched socket closed over a frame too large", launch: monitorResultRow(TASK_1, 240_000), body: "[Dropped 20971520-byte frame (exceeds 1048576); closing]", seconds: 5, tasks: null },
   ];
   for (const entry of cases) await t.test(entry.name, async () => {
     const watches: NativeClaudeWatchHandlers[] = [];
@@ -5120,6 +5122,49 @@ test("#1252 a subagent's Monitor output that outruns its hook is reconciled by t
       background_members: [{ id: AGENT_A, kind: "task" }] });
     assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
   } finally { h.controller.dispose(); }
+});
+
+test("#1252 after a manual compaction only a Monitor the root launched is still known by its output", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const opens = observeOpens();
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  const read = async (rows: string) => {
+    await h.append(rows);
+    readNow(watches);
+    await drainObservedReads(() => opens.of(h.transcript));
+  };
+  const list = (...ids: string[]) => h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: ids.length, shells: 0 },
+    background_members: ids.map((id) => ({ id, kind: "task" as const })) });
+  try {
+    h.controller.observeOwnedStartup();
+    await beginTurn(h);
+    h.hook("PostToolUse", { tool_name: "Monitor", tool_use_id: "watch", prompt_id: "prompt-1",
+      background_started: { id: TASK_1, kind: "task" } });
+    // Printed before the launch's own row, and long before its time.
+    await read(monitorRow(TASK_1, "tick 1", 1) + monitorResultRow(TASK_1, 600_000));
+    assert.equal(h.latest().activeTasks, 1);
+    // An unlisted agent's launch is refused, so only the census names its Monitor.
+    childHook(h, "PostToolUse", "agent-unknown", { tool_name: "Monitor", tool_use_id: CHILD_TOOL_USE,
+      background_started: { id: TASK_2, kind: "task" } });
+    h.hook("SessionStart", { source: "compact" });
+    list(TASK_1);
+    await read("");
+    // More launches than are remembered: ended ones are forgotten first.
+    for (let index = 0; index < 100; index += 1) {
+      h.hook("PostToolUse", { tool_name: "Monitor", tool_use_id: `more-${index}`, prompt_id: "prompt-1",
+        background_started: { id: `m${index}`, kind: "task" } });
+      h.hook("PostToolUse", { tool_name: "TaskStop", tool_use_id: `stop-${index}`, prompt_id: "prompt-1", background_stopped: `m${index}` });
+    }
+    await read(monitorRow(TASK_1, "tick 2", 9));
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 }, "the root's Monitor is still running");
+    list(TASK_1, TASK_2);
+    assert.equal(h.latest().activeTasks, 2);
+    await read(monitorRow(TASK_2, "tick", 10));
+    assert.equal(h.latest().activeTasks, null, "nothing would record the end of a subagent's");
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+  }
 });
 
 test("#1252 each withdrawal states one closed reason and the counts it reached", async (t) => {

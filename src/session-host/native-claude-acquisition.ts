@@ -693,7 +693,7 @@ interface WindowScan {
   readonly pendingLaunches: ReadonlySet<string>;
   readonly ambiguousEvents: ReadonlySet<string>;
   /** Expiry of each Monitor whose launch result this window carried; null never expires. */
-  readonly monitorExpiry: ReadonlyMap<string, MonitorExpiry>;
+  readonly monitorExpiry: ReadonlyMap<string, number | null>;
   /**
    * Member ids a task-origin delivery in this window restates from a settlement
    * EARLIER in the same window. The scan has not applied that settlement yet, so
@@ -1326,10 +1326,13 @@ export class NativeClaudeAcquisitionController {
   readonly #ambiguousEvents = new Set<string>();
   /**
    * When each Monitor this run launched is due to expire, in provider wall-clock
-   * milliseconds, or null for one that never does. Read from the launch's own
-   * persisted result, bounded, and dropped with the conversation it belongs to.
+   * milliseconds, or null for one with no known time. Set by its launch hook, then by
+   * the launch's own persisted result, and bounded. Only root launches are held: a
+   * subagent's Monitor can end with its turn, or on its `TaskStop`, without a record
+   * this run reads, so its output cannot vouch that it is still running. Ids are never
+   * reused, so an entry stays true across a compaction or a new conversation.
    */
-  readonly #monitorExpiry = new Map<string, MonitorExpiry>();
+  readonly #monitorExpiry = new Map<string, number | null>();
   /**
    * Null, or, since a transcript loss that stranded nothing, the tool requests made
    * once the file could be read again. Only their work must end where this run will
@@ -2891,7 +2894,6 @@ export class NativeClaudeAcquisitionController {
     }
     this.#pendingLaunches.clear();
     this.#ambiguousEvents.clear();
-    this.#monitorExpiry.clear();
     // An agent whose lifetime this projection was still tracking belongs to the
     // conversation this boundary replaces, not to the one after it. Carrying it
     // over would keep a live-agent count published across a boundary this
@@ -3066,6 +3068,7 @@ export class NativeClaudeAcquisitionController {
       if (launch === null) return;
       this.#ensureLedgerScope();
       const observation = this.#observeLaunch(launch, readToken(event.tool_use_id));
+      if (launch.kind === "task" && !this.#monitorExpiry.has(launch.id)) this.#rememberMonitorExpiry(launch.id, null);
       // A launch this ledger ACTUALLY records is membership change the last totals
       // snapshot cannot account for, and it names its own category: the ledger
       // carries that category from here, while the other category's last-reported
@@ -3223,7 +3226,6 @@ export class NativeClaudeAcquisitionController {
       this.#ensureLedgerScope();
       if (this.#withdrawal === "agent-uncertain") this.#withdrawal = "no-exact-census";
       const observation = this.#observeLaunch(launch, readToken(event.tool_use_id));
-      if (launch.kind === "task") this.#rememberMonitorExpiry(launch.id, "unseen");
       if (observation.outcome !== "ignored") this.#invalidateSnapshotKinds([launch.kind]);
       // A launch the LEDGER refuses because that member already settled is not
       // fresh ownership: the child's own end landed before its launch edge did, so
@@ -5132,8 +5134,8 @@ export class NativeClaudeAcquisitionController {
     const unresolvedKinds: NativeClaudeBackgroundKind[] = [];
     const pendingLaunches = new Set<string>();
     const ambiguousEvents = new Set<string>();
-    const monitorExpiry = new Map<string, MonitorExpiry>();
-    const expiryOf = (id: string): MonitorExpiry | undefined =>
+    const monitorExpiry = new Map<string, number | null>();
+    const expiryOf = (id: string): number | null | undefined =>
       monitorExpiry.has(id) ? monitorExpiry.get(id) : this.#monitorExpiry.get(id);
     const settlements: { id: string; offset: number; end: NativeClaudeAgentEnd }[] = [];
     // A delivery that follows its own settlement in one window is the same fact a
@@ -5576,14 +5578,14 @@ export class NativeClaudeAcquisitionController {
     this.#emit();
   }
 
-  /** Bounded: forgetting one only makes that Monitor's own expiry unconfirmed. */
-  #rememberMonitorExpiry(id: string, expiresAt: MonitorExpiry): void {
+  /** Bounded, ended ones first: a Monitor forgotten here is one whose reports confirm nothing. */
+  #rememberMonitorExpiry(id: string, expiresAt: number | null): void {
     this.#monitorExpiry.delete(id);
     this.#monitorExpiry.set(id, expiresAt);
     while (this.#monitorExpiry.size > MAX_NATIVE_CLAUDE_BACKGROUND_MEMBERS) {
-      const oldest = this.#monitorExpiry.keys().next();
-      if (oldest.done) break;
-      this.#monitorExpiry.delete(oldest.value);
+      const held = new Set(this.#ledger.snapshot().members.map((member) => member.id));
+      const known = [...this.#monitorExpiry.keys()];
+      this.#monitorExpiry.delete(known.find((other) => other !== id && !held.has(other)) ?? known[0]!);
     }
   }
 
@@ -5947,7 +5949,7 @@ function readMembershipTransition(
   activeMemberIds: ReadonlySet<string>,
   boundSessionId: string | null,
   knownSettledId: (id: string) => boolean,
-  monitorExpiry: (id: string) => MonitorExpiry | undefined,
+  monitorExpiry: (id: string) => number | null | undefined,
 ): MembershipTransition | null {
   // No child, agent-scoped, or foreign-conversation row reaches the census at all,
   // whichever membership source it would otherwise have been read from.
@@ -6023,7 +6025,7 @@ function readQueuedTaskCompletion(
   boundSessionId: string | null,
   activeMemberIds: ReadonlySet<string>,
   knownSettledId: (id: string) => boolean,
-  monitorExpiry: (id: string) => MonitorExpiry | undefined,
+  monitorExpiry: (id: string) => number | null | undefined,
 ): MembershipTransition | null {
   if (parsed.operation !== NATIVE_QUEUE_ENQUEUE) return null;
   // Only this run's own bound root session: the queue row names the conversation
@@ -6128,17 +6130,10 @@ function readTaskEvent(content: unknown): TaskEvent | null {
  */
 const MONITOR_EXPIRY_SLACK_MS = 5000;
 
-/**
- * When a Monitor ends by itself: at a time, never (null), or `unseen` for one a
- * subagent launched. That launch result is in the subagent's own file, and Claude can
- * end such a Monitor with the subagent's turn, or on its `TaskStop`, without a record.
- */
-type MonitorExpiry = number | null | "unseen";
-
 /** The notices Claude 2.1.354 writes when a Monitor, or the socket it watches, ends. */
 const MONITOR_END_NOTICE = /^\[(?:Monitor (?:stopped|timed out|expired)|WebSocket (?:closed|error))\b/;
-/** A line in the form of Claude's own notices, except the one for skipped output. */
-const UNKNOWN_NOTICE = /^\[(?!Dropped )[A-Z][a-z].*\]$/;
+/** One bracketed sentence, the form of Claude's own notices, such as a frame too large to read. */
+const NOTICE_FORM = /^\[[A-Z][a-z][^\]]*\]$/;
 
 /**
  * What a status-less report says about the tracked Monitor that wrote it. Claude
@@ -6149,19 +6144,17 @@ const UNKNOWN_NOTICE = /^\[(?!Dropped )[A-Z][a-z].*\]$/;
  *   source is still printing has not ended, so its count stands;
  * - `expired`: an end notice no more than {@link MONITOR_EXPIRY_SLACK_MS} before the
  *   time the launch itself set, or after it;
- * - `unconfirmed`: an end notice before that or without a time, a last line that could
- *   be a notice this host does not know, any other report well past the time, or any
- *   report from a Monitor whose end this run could not see.
+ * - `unconfirmed`: an end notice before that or without a time, a last line in the
+ *   form of a notice this host does not know, or any other report well past the time.
  */
 function classifyTaskEvent(
   event: TaskEvent,
   row: Record<string, unknown>,
-  monitorExpiry: (id: string) => MonitorExpiry | undefined,
+  monitorExpiry: (id: string) => number | null | undefined,
 ): "running" | "expired" | "unconfirmed" {
   const lines = event.body.trim().split("\n");
   const last = lines[lines.length - 1] ?? "";
   const expiresAt = monitorExpiry(event.id);
-  if (expiresAt === "unseen") return "unconfirmed";
   const at = readRowTime(row);
   if (typeof expiresAt === "number" && at !== null) {
     const due = at >= expiresAt - MONITOR_EXPIRY_SLACK_MS;
@@ -6169,12 +6162,12 @@ function classifyTaskEvent(
     if (due && lines.some((line) => line.startsWith("[Monitor "))) return "unconfirmed";
     if (at >= expiresAt + MONITOR_EXPIRY_SLACK_MS) return "unconfirmed";
   }
-  return UNKNOWN_NOTICE.test(last) || lines.some((line) => MONITOR_END_NOTICE.test(line)) ? "unconfirmed" : "running";
+  return NOTICE_FORM.test(last) || lines.some((line) => MONITOR_END_NOTICE.test(line)) ? "unconfirmed" : "running";
 }
 
 /**
  * What a status-less report changes. One from a tracked Monitor that is still
- * running changes nothing. One from a running Monitor this run does not hold yet
+ * running changes nothing, if this run saw the root launch it. One from a running Monitor this run does not hold yet
  * is a launch whose hook has not arrived, which that hook can still confirm.
  */
 function readTaskEventTransition(
@@ -6182,11 +6175,12 @@ function readTaskEventTransition(
   row: Record<string, unknown>,
   activeMemberIds: ReadonlySet<string>,
   knownSettledId: (id: string) => boolean,
-  monitorExpiry: (id: string) => MonitorExpiry | undefined,
+  monitorExpiry: (id: string) => number | null | undefined,
 ): MembershipTransition | null {
   const tracked = activeMemberIds.has(event.id);
   if (!tracked && knownSettledId(event.id)) return null;
-  const state = classifyTaskEvent(event, row, monitorExpiry);
+  const state = tracked && monitorExpiry(event.id) === undefined
+    ? "unconfirmed" : classifyTaskEvent(event, row, monitorExpiry);
   if (state === "running") return tracked ? null : { settle: null, kind: "task", launch: event.id };
   return state === "expired" && tracked
     ? { settle: event.id, kind: null, end: "finished" }

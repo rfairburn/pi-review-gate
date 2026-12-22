@@ -257,6 +257,7 @@
 import { isUtf8 } from "node:buffer";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import net from "node:net";
+import { codexDynamicToolIsError } from "../evidence";
 import { isRecord } from "../record-guard";
 import { nativePeerModel } from "./native-peer-model";
 import { isUserGuidance } from "./native-review-guidance";
@@ -1525,8 +1526,8 @@ export type NativeCodexTuiRelayRootItemType =
 export interface NativeCodexTuiRelayRootItemIdentity {
   /** The provider's bounded tool name, or its item type when it names none. */
   readonly toolName: string;
-  /** `unknown` whenever the provider reported no recognized final outcome. */
-  readonly outcome: "success" | "failure" | "declined" | "unknown";
+  /** `not reported` whenever the provider reported no recognized final outcome. */
+  readonly outcome: "success" | "failure" | "declined" | "not reported";
 }
 
 /**
@@ -1960,15 +1961,15 @@ function readRootItemIdentity(
   const { status, exitCode } = rawItem;
   const failed = status === "failed" || (itemType === "commandExecution" && Number.isSafeInteger(exitCode) && exitCode !== 0)
     || (itemType === "mcpToolCall" && rawItem.error != null)
-    || (itemType === "dynamicToolCall" && rawItem.success === false)
+    || (itemType === "dynamicToolCall" && codexDynamicToolIsError(status, rawItem.success) === true)
     || (itemType === "imageGeneration" && rawItem.failure != null);
-  // A result field of the wrong type leaves the outcome unknown, whatever the status says.
-  const unreadable = (itemType === "commandExecution" && exitCode != null && !Number.isSafeInteger(exitCode))
-    || (itemType === "dynamicToolCall" && rawItem.success != null && typeof rawItem.success !== "boolean");
+  // A result field that is unreadable reports no outcome, whatever the status says.
+  const unreported = (itemType === "commandExecution" && exitCode != null && !Number.isSafeInteger(exitCode))
+    || (itemType === "dynamicToolCall" && codexDynamicToolIsError(status, rawItem.success) === undefined);
   return Object.freeze({
     toolName: new CaptureReader().text(rawItem.tool, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_NAME_CHARS) || itemType,
     outcome: status === "declined" ? "declined" : failed ? "failure"
-      : status === "completed" && !unreadable ? "success" : "unknown",
+      : status === "completed" && !unreported ? "success" : "not reported",
   });
 }
 

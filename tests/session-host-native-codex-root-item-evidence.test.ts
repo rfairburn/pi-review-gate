@@ -131,7 +131,7 @@ function itemNotice(input: ItemNoticeInput): NativeCodexTuiRelayRootEdgeNotice {
           ...fields,
         }) as unknown as NativeCodexTuiRelayRootItemPayload;
       },
-      readIdentity: () => ({ toolName: itemType, outcome: "unknown" }),
+      readIdentity: () => ({ toolName: itemType, outcome: "not reported" }),
     },
   };
 }
@@ -2147,7 +2147,7 @@ test("real relay: malformed command results are not admitted after a valid start
     // #1222: the malformed payload is dropped, but the call keeps its name and what is known of its outcome.
     assert.deepEqual(h.observations.map(({ toolId, call, result, incomplete }) => [toolId, call?.phase, result?.toolName, result?.isError, result?.summary, incomplete]), [
       ["fractional-exit", "tool_call", undefined, undefined, undefined, undefined],
-      ["fractional-exit", undefined, "bash", undefined, "[payload not captured; identity only; outcome unknown]", true],
+      ["fractional-exit", undefined, "bash", undefined, "[payload not captured; identity only; outcome not reported]", true],
       ["non-text-output", "tool_call", undefined, undefined, undefined, undefined],
       ["non-text-output", undefined, "bash", false, "[payload not captured; identity only; outcome success]", true],
     ]);
@@ -3313,9 +3313,9 @@ test("real relay: dynamic tool completion needs explicit success and content, bu
     const content = [{ type: "inputText", text: "fixture output" }];
     const projectedContent = { texts: ["fixture output"], omitted: 0 };
     const cases = [
-      { id: "status-only", outcome: {}, incomplete: true },
-      { id: "missing-success", outcome: { contentItems: content }, incomplete: true, contentItems: projectedContent },
-      { id: "null-success", outcome: { success: null, contentItems: content }, incomplete: true, contentItems: projectedContent },
+      { id: "status-only", reported: false, outcome: {}, incomplete: true },
+      { id: "missing-success", reported: false, outcome: { contentItems: content }, incomplete: true, contentItems: projectedContent },
+      { id: "null-success", outcome: { success: null, contentItems: content }, incomplete: true, reported: false, contentItems: projectedContent },
       { id: "missing-content", outcome: { success: true }, incomplete: true, success: true },
       { id: "null-content", outcome: { success: true, contentItems: null }, incomplete: true, success: true },
       { id: "bad-content", outcome: { success: true, contentItems: {} }, incomplete: true, success: true,
@@ -3335,13 +3335,13 @@ test("real relay: dynamic tool completion needs explicit success and content, bu
         item: { ...item, status, ...outcome } } });
     }
     await until(() => h.observations.length === cases.length * 2, "every dynamic tool outcome retains both scoped phases");
-    for (const { id, incomplete, status = "completed", success = null, contentItems = null, isError = false } of cases) {
+    for (const { id, incomplete, status = "completed", success = null, contentItems = null, isError = false, reported = true } of cases) {
       const [start, end] = h.observations.filter(({ toolId }) => toolId === id);
       assert.equal(start?.call?.phase, "tool_call", id);
       assert.equal(start?.incomplete, undefined, `${id}: no outcome is required on start`);
       assert.equal(end?.result?.phase, "tool_result", id);
       assert.equal(end?.incomplete, incomplete, `${id}: disclose unusable outcomes`);
-      assert.equal(end?.result?.isError, isError, id);
+      assert.equal(end?.result?.isError, reported ? isError : undefined, `${id}: only an explicit success is one`);
       assert.deepEqual(JSON.parse(end?.result?.detail ?? "null"), { status, success, contentItems }, id);
     }
   } finally {

@@ -127,7 +127,7 @@
  */
 
 import { EXECUTION_TOOL_NAMES } from "../execution/tool-names";
-import { OMITTED_DIFF_EVIDENCE, projectObservedToolEvidence, uncapturedToolResultEvidence, type EvidenceEvent } from "../evidence";
+import { codexDynamicToolIsError, OMITTED_DIFF_EVIDENCE, projectObservedToolEvidence, uncapturedToolResultEvidence, type EvidenceEvent } from "../evidence";
 import {
   isSessionSendToolName,
   redactSessionPeerToolInput,
@@ -516,7 +516,8 @@ function isErrorOf(payload: NativeCodexTuiRelayRootItemPayload): boolean | undef
     case "mcpToolCall":
       return payload.status !== "declined" && (payload.status === "failed" || payload.error?.message != null);
     case "dynamicToolCall":
-      return payload.status === "failed" || payload.success === false;
+      // A decline is reported: its retained status says so.
+      return payload.status === "declined" ? false : codexDynamicToolIsError(payload.status, payload.success);
     case "webSearch":
       return undefined;
   }
@@ -897,7 +898,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     // An unconfirmed turn holds payload stages only. Disclose, never publish.
     if (token !== undefined) { discard("authority-unproven"); return; }
     const { toolName, outcome } = item.readIdentity();
-    this.#deliverIdentity(item.envelope, toolName, outcome === "unknown" ? undefined : outcome === "failure");
+    this.#deliverIdentity(item.envelope, toolName, outcome === "not reported" ? undefined : outcome === "failure");
   }
 
   /** A paired call completed, but its result shape was unreadable: keep its name and outcome. */
@@ -910,7 +911,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     if (outcome === "declined") return;
     this.#open.delete(envelope.itemId);
     this.#noteSettled(itemKey, envelope.itemType);
-    this.#deliverIdentity(envelope, open.toolName, outcome === "unknown" ? undefined : outcome === "failure");
+    this.#deliverIdentity(envelope, open.toolName, outcome === "not reported" ? undefined : outcome === "failure");
   }
 
   #deliverIdentity(envelope: NativeCodexTuiRelayRootItemEnvelope, toolName: string, isError: boolean | undefined): void {

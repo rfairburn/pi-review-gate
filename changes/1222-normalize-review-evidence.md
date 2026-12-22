@@ -9,7 +9,9 @@
     hunks longer than 20 lines. A diff that is missing or too large is reported
     as omitted.
   - An outcome the provider did not report, such as an interrupted or background
-    shell command, is shown as unknown instead of success.
+    shell command, is shown as "not reported" instead of success. This includes
+    web searches and dynamic tools in hosted and delegated Codex. A delegated
+    dynamic tool that failed is no longer shown as successful.
   - Codex collaboration, image and sleep calls, and results that could not be
     read, now keep their tool name and outcome. Their prompts and payloads are
     still never read.

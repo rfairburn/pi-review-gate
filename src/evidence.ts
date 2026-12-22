@@ -80,14 +80,19 @@ export function uncapturedToolResultSummary(isError: boolean | undefined): strin
   return `[payload not captured; identity only; outcome ${toolOutcome(isError)}]`;
 }
 
-/** An absent error flag is an unknown outcome, never a success. */
-function toolOutcome(isError: boolean | undefined): "failure" | "success" | "unknown" {
-  return isError === undefined ? "unknown" : isError ? "failure" : "success";
+/** An absent error flag is an outcome nobody reported, never a success. */
+function toolOutcome(isError: boolean | undefined): "failure" | "success" | "not reported" {
+  return isError === undefined ? "not reported" : isError ? "failure" : "success";
+}
+
+/** One Codex dynamic tool result, hosted or delegated: only an explicit `success: true` is a success. */
+export function codexDynamicToolIsError(status: unknown, success: unknown): boolean | undefined {
+  return status === "failed" || success === false ? true : success === true ? false : undefined;
 }
 
 /** The one digest label for a result's outcome; success stays unmarked. */
 export function toolOutcomeLabel(event: Pick<EvidenceEvent, "phase" | "isError">): string {
-  return event.isError ? " ERROR" : event.phase === "tool_result" && event.isError === undefined ? " OUTCOME UNKNOWN" : "";
+  return event.isError ? " ERROR" : event.phase === "tool_result" && event.isError === undefined ? " OUTCOME NOT REPORTED" : "";
 }
 
 /** Stands in for a provider diff that a hosted lane could not keep. */
@@ -1525,7 +1530,7 @@ function renderEvidenceMarkdown(bundle: Omit<EvidenceBundle, "markdown">): strin
       lines.push(
         "",
         "### Uncaptured tool payloads",
-        "These root tool calls ran and were observed by tool name, call id, and outcome, but their input or result payload was not captured (marked \"payload not captured\" in the digest above). A named but uncaptured call is a claim to corroborate, not missing work: for an orchestration call (for example a Subtasks* or SessionSpawn call), check the durable state or later observations you are shown, such as an inspection result or a read of execution state, before concluding the step did or did not happen. Its recorded outcome shows only whether the call itself reported success or failure, not what it changed. An unknown outcome is neither.",
+        "These root tool calls ran and were observed by tool name, call id, and outcome, but their input or result payload was not captured (marked \"payload not captured\" in the digest above). A named but uncaptured call is a claim to corroborate, not missing work: for an orchestration call (for example a Subtasks* or SessionSpawn call), check the durable state or later observations you are shown, such as an inspection result or a read of execution state, before concluding the step did or did not happen. Its recorded outcome shows only whether the call itself reported success or failure, not what it changed. An outcome that was not reported is neither.",
       );
       for (const entry of [...uncaptured.values()].slice(0, 50)) lines.push(`- ${entry}`);
       if (uncaptured.size > 50) lines.push(`- ... ${uncaptured.size - 50} more uncaptured call(s) in the digest above.`);

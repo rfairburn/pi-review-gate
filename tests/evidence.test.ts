@@ -7,6 +7,7 @@ import {
   captureObservedToolPathAfterStates,
   collectEvidenceChanges,
   buildEvidenceBundle,
+  codexDynamicToolIsError,
   createEvidenceState,
   extractCandidatePaths,
   recordAcceptedReviewerQuestion,
@@ -832,16 +833,23 @@ test("#1222: a missing outside before-state stays missing after the file is read
   }
 });
 
-test("#1222: the digest separates an unknown outcome from success and failure", () => {
+test("#1222: a Codex dynamic tool succeeds only when it says so", () => {
+  for (const [status, success, isError] of [
+    ["completed", true, false], ["completed", false, true], ["failed", null, true], ["failed", true, true],
+    ["completed", null, undefined], ["completed", "yes", undefined], [undefined, undefined, undefined],
+  ] as const) assert.equal(codexDynamicToolIsError(status, success), isError, `${status}/${success}`);
+});
+
+test("#1222: the digest separates an unreported outcome from success and failure", () => {
   const state = createEvidenceState();
   for (const isError of [undefined, false, true]) {
     recordObservedToolEventEvidence({ state, cwd: "/w", selectedRoot: "/w", adapter: "x", stage: "end", toolName: "bash", result: "r", isError });
   }
   const lines = buildEvidenceBundle(state, []).markdown.split("\n").filter((line) => line.startsWith("- #"));
-  assert.match(lines[0]!, /tool_result x\/bash OUTCOME UNKNOWN/);
-  assert.doesNotMatch(lines[1]!, /OUTCOME UNKNOWN|ERROR/);
+  assert.match(lines[0]!, /tool_result x\/bash OUTCOME NOT REPORTED/);
+  assert.doesNotMatch(lines[1]!, /OUTCOME NOT REPORTED|ERROR/);
   assert.match(lines[2]!, / ERROR/);
-  assert.doesNotMatch(lines[2]!, /OUTCOME UNKNOWN/);
+  assert.doesNotMatch(lines[2]!, /OUTCOME NOT REPORTED/);
 });
 
 test("rememberFinalAssistantSummary extracts the last assistant text", () => {

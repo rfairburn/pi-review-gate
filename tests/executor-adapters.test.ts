@@ -12,7 +12,7 @@ import { ClaudeExecutorAdapter } from "../src/execution/adapters/claude-cli";
 import { PiExecutorAdapter, PiRpc, type PiExecutorOptions } from "../src/execution/adapters/pi-model";
 import { BackgroundProcessReadiness } from "../src/background-process-readiness";
 import type { ExecutorLiveControl, ExecutorRequest, ExecutorToolObservation } from "../src/execution/types";
-import { createEvidenceState, recordObservedToolEventEvidence } from "../src/evidence";
+import { buildEvidenceBundle, createEvidenceState, recordObservedToolEventEvidence } from "../src/evidence";
 import { isReviewableToolObservation } from "../src/review-evidence";
 
 // Real pi 1.4 `get_state` answers carry the child's own native session id and
@@ -1815,6 +1815,7 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
       for(const type of ['mcpToolCall','dynamicToolCall','webSearch']) for(const method of ['item/started','item/completed']) {
         send({jsonrpc:'2.0',method,params:{item:{type,id:type,tool:'read',arguments:{path:'fixture'},success:true}}});
       }
+      for(const [id,status,success] of [['dyn-silent','completed',null],['dyn-failed','failed',null]]) send({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'dynamicToolCall',id,tool:'read',status,success}}});
       send({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'agentMessage',text:'codex completed'}}});send({jsonrpc:'2.0',method:'turn/completed',params:{threadId:'thread-observe',turn:{id:'turn-observe',status:'completed'}}});}`,
       "}});",
     ].join("\n"), "utf8");
@@ -1839,6 +1840,10 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
       assert.doesNotMatch(JSON.stringify(event), /fixture/);
     }
     assert.match(state.events[1]!.summary, /web search payload not captured/);
+    // #1222: Codex names no outcome for a search, so none is invented.
+    const ended = (id: string) => observations.find(event => event.observationId === id && event.stage === "end");
+    assert.deepEqual(["webSearch", "dynamicToolCall", "dyn-silent", "dyn-failed", "cmd-1"].map(id => ended(id)?.isError), [undefined, false, undefined, true, false]);
+    assert.match(buildEvidenceBundle(state, []).markdown, /web_search.* OUTCOME NOT REPORTED/);
     const untrusted = observations.filter(event => event.observationId?.endsWith("ToolCall"));
     assert.deepEqual(untrusted.map(event => [event.stage, "extensionTool" in event && event.extensionTool]),
       [["start", true], ["end", true], ["start", true], ["end", true]]);

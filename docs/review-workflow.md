@@ -422,8 +422,8 @@ review hooks and the owned Codex relay can supply bounded, redacted observations
 from the exact root scope. Missing events or phases do not prove nothing ran.
 On a Claude Code row, every root tool call the hooks observe in the window is
 named in the bundle's tool event digest by its exact tool name, call id, and
-observed outcome (success, failure, or unknown). An interrupted or still-running
-background shell command has an unknown outcome. Inputs and results are retained only for
+observed outcome (success, failure, or not reported). An interrupted or
+still-running background shell command has not reported its outcome. Inputs and results are retained only for
 Claude's built-in shell, file, search, and web tools and for this host's own
 managed MCP tools (the `Subtasks*` tools, `SessionSpawn`, and `SessionHosts`).
 A managed call keeps its handles, mode flags, and the caller's own

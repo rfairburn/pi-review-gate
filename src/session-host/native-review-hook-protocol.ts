@@ -257,7 +257,7 @@ export function hasClaudeReviewToolPayloadEvidence(toolName: string): boolean {
  * is not captured (any tool outside the payload set, or a payload this lane
  * could not retain) is still named in the evidence by its exact tool name, call
  * id, and genuine observed outcome — the provider event it arrived on
- * (`PostToolUse` success, `PostToolUseFailure` failure), or unknown for a shell
+ * (`PostToolUse` success, `PostToolUseFailure` failure), or not reported for a shell
  * command that was interrupted or left running — with no payload and no failure
  * text. This summary is the only text such an edge carries. There is no
  * identity-only call: an uncaptured start stays absent, so an identity never

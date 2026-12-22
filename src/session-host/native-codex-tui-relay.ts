@@ -2072,7 +2072,9 @@ function readRootItemPayload(
         }
         const kind = readChangeKind(entry.kind, reader);
         if (phase !== "completed") { changes.push({ path, kind }); continue; }
-        const diff = new CaptureReader().text(entry.diff, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS);
+        const text = new CaptureReader().text(entry.diff, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS);
+        // The shared projector also refuses C1 controls, for the whole result.
+        const diff = text !== null && /[\u0080-\u009F]/u.test(text) ? null : text;
         changes.push({ path, kind, ...(diff === null ? { diffOmitted: true as const } : { diff }) });
       }
     } else {

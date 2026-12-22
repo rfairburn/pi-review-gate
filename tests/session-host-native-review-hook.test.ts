@@ -2787,7 +2787,8 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   const longPatch = [{ oldStart: 1, oldLines: 30, newStart: 1, newLines: 30, lines: hunkLines }];
   await post("PostToolUse", { ...write, tool_use_id: "write-long-hunk",
     tool_response: { type: "update", filePath: "/workspace/notes.txt", content: "new notes", originalFile: "private-before", structuredPatch: longPatch } });
-  assert.equal(observations.at(-1)!.incomplete, undefined);
+  assert.equal(observations.at(-1)!.incomplete, true, "the bound that decides a reviewable pair is unchanged");
+  assert.equal(Object.hasOwn(JSON.parse(observations.at(-1)!.result!.detail!), "diffOmitted"), false);
   assert.equal(JSON.parse(observations.at(-1)!.result!.detail!).diff, ["@@ -1,30 +1,30 @@", ...hunkLines].join("\n"));
   // Too large together: the actual diff outlives the whole file text beside it.
   await post("PostToolUse", { ...write, tool_use_id: "write-large-file",
@@ -2796,6 +2797,28 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   const compact = JSON.parse(observations.at(-1)!.result!.detail!);
   assert.equal(compact.diff.includes("+new 29"), true);
   assert.equal(Object.hasOwn(compact, "content"), false);
+  // Edits that were observed whole before still are, and a lost part is named.
+  const hunk = (start: number, lines: string[]) => ({ oldStart: start, oldLines: 1, newStart: start, newLines: 1, lines });
+  for (const [id, structuredPatch, incomplete, omitted] of [
+    ["long-lines", [hunk(1, [`-${"a ".repeat(5_500)}`, `+${"b ".repeat(5_500)}`])], undefined, undefined],
+    ["many-hunks", Array.from({ length: 18 }, (_, index) => hunk(index * 10 + 1, Array.from({ length: 8 }, () => `+${"c ".repeat(75)}`))), undefined, undefined],
+    ["huge", Array.from({ length: 5 }, (_, index) => hunk(index * 10 + 1, [`+${"d ".repeat(7_000)}`])), true, /^later hunks not captured/],
+    ["control", [hunk(1, ["-a", "+b\fc", "+kept"])], true, /^some lines not captured/],
+  ] as const) {
+    await post("PostToolUse", { ...write, tool_use_id: `write-${id}`,
+      tool_response: { type: "update", filePath: "/workspace/notes.txt", content: "new notes", originalFile: null, structuredPatch } });
+    const observed = observations.at(-1)!;
+    assert.equal(observed.toolId, `write-${id}`);
+    assert.equal(observed.incomplete, incomplete, id);
+    const detail = JSON.parse(observed.result!.detail!);
+    assert.match(detail.diff, /^@@ -1,1 \+1,1 @@\n/, id);
+    if (omitted) assert.match(detail.diffOmitted, omitted, id);
+    else {
+      assert.equal(Object.hasOwn(detail, "diffOmitted"), false, id);
+      assert.equal(detail.diff, structuredPatch.map((entry) => [`@@ -${entry.oldStart},1 +${entry.newStart},1 @@`, ...entry.lines].join("\n")).join("\n"));
+    }
+    if (id === "control") assert.match(detail.diff, /\n-a\n\+\[line not captured\]\n\+kept$/);
+  }
   // An interrupted or still-running command has no final outcome to report.
   for (const [id, extra, isError] of [["stopped", { interrupted: true }, undefined], ["background", { backgroundTaskId: "b1" }, undefined],
     ["finished", { interrupted: false }, false]] as const) {

@@ -171,7 +171,8 @@ pre-captured before execution, including absolute paths outside the current
 worktree. An outside file that changed is shown to reviewers as an ordinary
 diff. Its content is redacted when it is captured, before it is saved or shown,
 and stays subject to the binary and size limits. A change that only redaction
-hides is reported as `redacted_content_changed`. An outside file that did not
+hides is reported as `redacted_content_changed`; beside a visible edit, a
+redacted value that also changed looks unchanged. An outside file that did not
 change is named without its content. A before-state that was not captured stays
 missing; it is never rebuilt from the current file. Repository baselines,
 per-exchange snapshots, pre-captured outside-file baselines, user guidance, tool evidence, assistant summaries, and
@@ -439,7 +440,8 @@ qualifies a turn for review on its own. Third-party MCP tools,
 other unsupported tools such as `ToolSearch`, `Skill`, and agent tools, and any
 payload the hooks could not retain are marked "payload not captured". On a
 Codex row, collaboration, image, and sleep calls, and a completed call whose
-result could not be read, are marked the same way: only the tool name, call id,
+result could not be read, are marked the same way (a declined call with an
+unreadable result is only noted as a gap): only the tool name, call id,
 and outcome are kept, never a collaboration prompt or an agent's data. The
 bundle lists those calls and tells the reviewer that a named but uncaptured
 call is a claim to corroborate from durable state it is shown, not missing
@@ -454,11 +456,14 @@ message typed into a busy Claude Code turn, or into the continuation after a
 joins the open review window instead of discarding the turn's observations.
 
 Direct edits carry the provider's own diff, inside or outside the workspace and
-under either evidence method. Claude Code supplies patch hunks. Codex supplies a
+under either evidence method. Claude Code supplies patch hunks, except for a
+notebook edit, which keeps the old and new cell source. Codex supplies a
 unified diff for an update and the whole text of an added or deleted file; a
 change that failed or was declined is labeled as proposed, not applied. A diff
-that is missing or over the size limit is reported as omitted. The provider's
-claim is not independent proof of what is on disk.
+that is missing or over the size limit, or the part of it that is, is reported
+as omitted. Redaction reads the diff as plain text, so it can occasionally hide
+a neighboring diff marker, or miss a value on the line after its key. The
+provider's claim is not independent proof of what is on disk.
 
 **Tools only** does not certify a snapshot or review unobserved workspace
 changes, and is unavailable where capture support or scope cannot be proved.

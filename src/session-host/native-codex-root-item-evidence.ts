@@ -127,7 +127,7 @@
  */
 
 import { EXECUTION_TOOL_NAMES } from "../execution/tool-names";
-import { projectObservedToolEvidence, uncapturedToolResultEvidence, type EvidenceEvent } from "../evidence";
+import { OMITTED_DIFF_EVIDENCE, projectObservedToolEvidence, uncapturedToolResultEvidence, type EvidenceEvent } from "../evidence";
 import {
   isSessionSendToolName,
   redactSessionPeerToolInput,
@@ -445,11 +445,10 @@ const SESSION_SPAWN_WITHHELD_CLONE_DIAGNOSTIC = "[clone diagnostic withheld]";
  */
 function changeOf({ path, kind, diff }: NativeCodexTuiRelayFileChange, applied: boolean): Record<string, unknown> {
   const field = kind === "update" ? "diff" : kind === "add" ? "newContent" : kind === "delete" ? "oldContent" : undefined;
-  if (diff === undefined || field === undefined) return { path, kind, diffOmitted: OMITTED_DIFF };
+  if (diff === undefined || field === undefined) return { path, kind, diffOmitted: OMITTED_DIFF_EVIDENCE };
   return { path, kind, ...(applied ? { [field]: diff } : { proposed: { [field]: diff } }) };
 }
 
-const OMITTED_DIFF = "not captured: missing, unreadable, or over the size limit";
 /** Room for one item's changes inside the shared projector's result detail. */
 const MAX_FILE_CHANGE_DETAIL_CHARS = 45_000;
 
@@ -1422,17 +1421,18 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     const observationId = envelope.itemId;
     const isResult = envelope.phase === "completed";
     let projection: { event: NativeCodexProjectedToolEvidence; incomplete: boolean };
+    const projectResult = (result: unknown): typeof projection => this.#project({
+      stage: "end",
+      toolName,
+      adapter: NATIVE_CODEX_ROOT_ITEM_EVIDENCE_ADAPTER,
+      observationId,
+      ...(privateSpawn || toolInput === undefined ? {} : { toolInput }),
+      result,
+      isError: isErrorOf(payload),
+    });
     try {
       projection = isResult
-        ? this.#project({
-          stage: "end",
-          toolName,
-          adapter: NATIVE_CODEX_ROOT_ITEM_EVIDENCE_ADAPTER,
-          observationId,
-          ...(privateSpawn || toolInput === undefined ? {} : { toolInput }),
-          result: resultOf(payload, privateSpawn),
-          isError: isErrorOf(payload),
-        })
+        ? projectResult(resultOf(payload, privateSpawn))
         : this.#project({
           stage: "start",
           toolName,
@@ -1440,6 +1440,11 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
           observationId,
           ...(toolInput === undefined ? {} : { toolInput }),
         });
+      // Redaction can grow a diff past the projector's bound. The operation was
+      // still observed whole, so give up its diffs, not its completeness.
+      if (isResult && projection?.incomplete && payload.itemType === "fileChange" && payload.changes.some(({ diff }) => diff !== undefined)) {
+        projection = projectResult({ status: payload.status, changes: payload.changes.map(({ path, kind }) => changeOf({ path, kind }, true)) });
+      }
     } catch {
       this.#discard("projector-error");
       return undefined;

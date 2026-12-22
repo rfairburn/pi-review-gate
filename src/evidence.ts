@@ -85,6 +85,14 @@ function toolOutcome(isError: boolean | undefined): "failure" | "success" | "unk
   return isError === undefined ? "unknown" : isError ? "failure" : "success";
 }
 
+/** The one digest label for a result's outcome; success stays unmarked. */
+export function toolOutcomeLabel(event: Pick<EvidenceEvent, "phase" | "isError">): string {
+  return event.isError ? " ERROR" : event.phase === "tool_result" && event.isError === undefined ? " OUTCOME UNKNOWN" : "";
+}
+
+/** Stands in for a provider diff that a hosted lane could not keep. */
+export const OMITTED_DIFF_EVIDENCE = "not captured: missing, unreadable, or over the size limit";
+
 /** The canonical identity-only result edge for one call whose payload was not captured. */
 export function uncapturedToolResultEvidence(
   toolName: string, adapter: string, observationId: string, isError: boolean | undefined,
@@ -898,7 +906,8 @@ export async function collectEvidenceChanges(
     if (!after) {
       continue;
     }
-    const change = compareToolPathSnapshots(baseline, after);
+    // State saved by an earlier version can hold an unredacted outside link target.
+    const change = compareToolPathSnapshots(baseline.linkTarget === undefined ? baseline : redactOutsideSnapshot(baseline, cwd), after);
     if (change) {
       changes.push(change);
     }
@@ -1504,7 +1513,7 @@ function renderEvidenceMarkdown(bundle: Omit<EvidenceBundle, "markdown">): strin
       const risks = event.riskSignals.length > 0 ? ` risks=${event.riskSignals.join(",")}` : "";
       const paths = event.candidatePaths.length > 0 ? ` paths=${event.candidatePaths.join(",")}` : "";
       const observationId = event.observationId ? ` id=${event.observationId}` : "";
-      lines.push(`- #${event.sequence} ${event.phase} ${event.adapter ? `${event.adapter}/` : ""}${event.toolName}${observationId}${event.isError ? " ERROR" : event.phase === "tool_result" && event.isError === undefined ? " OUTCOME UNKNOWN" : ""}${paths}${risks}: ${event.summary}`);
+      lines.push(`- #${event.sequence} ${event.phase} ${event.adapter ? `${event.adapter}/` : ""}${event.toolName}${observationId}${toolOutcomeLabel(event)}${paths}${risks}: ${event.summary}`);
     }
     const uncaptured = new Map<string, string>();
     for (const event of bundle.events) {

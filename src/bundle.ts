@@ -7,7 +7,7 @@ import { dirname, join, relative } from "node:path";
 import type { ChangedFile, SnapshotOmission } from "./capture";
 import type { ChangeIdentity } from "./schema";
 import { summarizeReviewChanges } from "./change-context";
-import { normalizeEvidenceEventPaths, type EvidenceBundle, type EvidencePathRoots } from "./evidence";
+import { normalizeEvidenceEventPaths, toolOutcomeLabel, type EvidenceBundle, type EvidencePathRoots } from "./evidence";
 import {
   buildReviewerPrompt,
   buildReviewerQuestionPrompt,
@@ -480,7 +480,7 @@ function renderExchangeEvents(exchange: ReviewExchangeContext): string {
   }
   return exchange.evidenceEvents.map((event) => {
     const paths = event.candidatePaths.length > 0 ? ` paths=${event.candidatePaths.join(",")}` : "";
-    return `- #${event.sequence} ${event.phase} ${event.toolName}${event.isError ? " ERROR" : ""}${paths}: ${event.summary}`;
+    return `- #${event.sequence} ${event.phase} ${event.toolName}${toolOutcomeLabel(event)}${paths}: ${event.summary}`;
   }).join("\n") + "\n";
 }
 

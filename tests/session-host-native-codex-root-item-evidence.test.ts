@@ -2649,6 +2649,14 @@ test("#1222 real relay: a completed file change carries its actual diff, and a l
       ({ path: `f${index}.txt`, kind: update, diff: `@@ -1 +1 @@\n+${"c".repeat(12 * 1024)}` })));
     assert.equal(many.incomplete, undefined);
     assert.deepEqual(many.changes.map((change: Record<string, unknown>) => Object.hasOwn(change, "diff")), [true, true, true, false, false, false]);
+    // A control character the projector refuses loses only that file's diff.
+    assert.deepEqual(await run("control", "completed", [{ path: "c1.txt", kind: update, diff: "+a\u0085b" }, { path: "ok.txt", kind: update, diff }]),
+      { incomplete: undefined, isError: false, changes: [{ path: "c1.txt", kind: "update", diffOmitted }, { path: "ok.txt", kind: "update", diff }] });
+    // Redaction can grow text past the detail bound: the diffs go, the call stays whole.
+    const grown = await run("grown", "completed", Array.from({ length: 3 }, (_, index) =>
+      ({ path: `g${index}.txt`, kind: update, diff: "token: a ".repeat(1_600) })));
+    assert.equal(grown.incomplete, undefined);
+    assert.deepEqual(grown.changes, [0, 1, 2].map((index) => ({ path: `g${index}.txt`, kind: "update", diffOmitted })));
   } finally {
     tui.close();
     await h.close();

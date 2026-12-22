@@ -21,6 +21,7 @@ import {
 	HostClipboardDiagnosticCollector,
 	TerminalDiagnosticsWarning,
 	XtermDiagnosticCollector,
+	nativeCountWithdrawalRecord,
 	snapshotParserState,
 	terminalDiagnosticsHeaderNotice,
 	type TerminalDiagnosticEvent,
@@ -436,4 +437,17 @@ test("production surface -> compositor -> writer emits only composed output for 
 	assert.ok(!/Parsing error|xterm\.js|currentState|collect/.test(written), "no diagnostic dump in writer output");
 	assert.ok(written.includes("! Terminal diagnostics: 1 (clear in sidebar)"), "the composed warning is drawn");
 	assert.ok(written.includes("line one") && written.includes("line two"));
+});
+
+test("#1252 a withdrawn count is recorded as fixed codes only", () => {
+	const now = () => Date.UTC(2026, 10, 30, 12, 0, 0);
+	assert.deepEqual(nativeCountWithdrawalRecord({ tasks: true, shells: false, reason: "monitor-expiry-unconfirmed" }, now), {
+		time: "2026-11-30T12:00:00.000Z",
+		level: "info",
+		category: "background-counts",
+		messageId: "counts-unknown",
+		suppressedBefore: 0,
+		originatingStack: "not-captured",
+		counts: { backend: "claude", tasks: true, shells: false, reason: "monitor-expiry-unconfirmed" },
+	});
 });

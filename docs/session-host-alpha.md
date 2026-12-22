@@ -4172,6 +4172,13 @@ schema marker `pi-review-gate.session-host.terminal-diagnostics.v1`:
   content, task text, endpoints, or credentials, and they don't raise the
   terminal warning; the sidebar's own callback notice covers that (see
   [Native sidebar agents](native-sidebar-agents.md));
+- `diagnostic` records in the `background-counts` category when a hosted Claude
+  Code session's background task or shell count becomes `unknown`
+  (`counts-unknown`). They carry only time, session-row identifier, level, the
+  fixed message identifier, the backend, which counts changed, and one fixed
+  reason code such as `transcript-malformed`, `hook-delivery-refused`, or
+  `monitor-expiry-unconfirmed`. They never include paths, task identifiers,
+  commands, or output, and they don't raise the terminal warning;
 - `dropped`, `diagnostic-omitted`, and `host-run-end` summary records.
 
 Logger message text, arbitrary logger arguments, raw terminal bytes,

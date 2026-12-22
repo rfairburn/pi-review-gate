@@ -60,6 +60,7 @@ import {
   NativeClaudeAcquisitionController,
   type NativeClaudeAcquisitionGapReason,
   type NativeClaudeAcquisitionSnapshot,
+  type NativeClaudeCountWithdrawal,
   type NativeClaudeWatchFactory,
   type NativeClaudeWatchHandlers,
 } from "../src/session-host/native-claude-acquisition";
@@ -90,6 +91,7 @@ interface Harness {
   readonly controller: NativeClaudeAcquisitionController;
   readonly snapshots: NativeClaudeAcquisitionSnapshot[];
   readonly gaps: NativeClaudeAcquisitionGapReason[];
+  readonly withdrawals: NativeClaudeCountWithdrawal[];
   hook(name: string, extra?: Record<string, unknown>, reconfirmRootStartIdentity?: boolean): void;
   append(row: string): Promise<void>;
   latest(): NativeClaudeAcquisitionSnapshot;
@@ -121,11 +123,13 @@ async function createHarness(options: {
   }
   const snapshots: NativeClaudeAcquisitionSnapshot[] = [];
   const gaps: NativeClaudeAcquisitionGapReason[] = [];
+  const withdrawals: NativeClaudeCountWithdrawal[] = [];
   const controller = new NativeClaudeAcquisitionController({
     rowId: "row-1",
     backend: "claude",
     onSnapshot: (snapshot) => snapshots.push(snapshot),
     onSourceGap: (reason) => gaps.push(reason),
+    onCountsWithdrawn: (withdrawal) => withdrawals.push(withdrawal),
     ...(options.maxTailBytes === undefined ? {} : { maxTailBytes: options.maxTailBytes }),
     ...(options.maxLineBytes === undefined ? {} : { maxLineBytes: options.maxLineBytes }),
     ...(options.watchFile === undefined ? {} : { watchFile: options.watchFile }),
@@ -143,6 +147,7 @@ async function createHarness(options: {
     controller,
     snapshots,
     gaps,
+    withdrawals,
     hook: (name, extra = {}, reconfirmRootStartIdentity) => controller.acceptHook({
       backend: "claude",
       hook_event_name: name as NativeHookEvent["hook_event_name"],
@@ -2803,7 +2808,9 @@ test("#812: one watcher error at an unchanged scanned end preserves live shell c
     assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 }, "settles without a Stop");
     assert.deepEqual(h.gaps, []);
     replacement.onError(new Error("another interruption"));
-    assert.deepEqual(h.gaps, ["watch-error"], "no repeated replacement on this binding");
+    assert.deepEqual(h.gaps, [], "a replacement that made progress can itself be replaced");
+    received.at(-1)!.onError(new Error("and again, with nothing read since"));
+    assert.deepEqual(h.gaps, ["watch-error"], "repeated failure without progress is a loss");
   } finally {
     h.controller.dispose();
     opens.restore();
@@ -2811,7 +2818,7 @@ test("#812: one watcher error at an unchanged scanned end preserves live shell c
   }
 });
 
-test("#812: watcher replacement must not silently skip an unread record", async () => {
+test("#1252: a watcher failure reads on through an unread completion", async () => {
   for (const appendDuringRebind of [false, true]) {
     const received: NativeClaudeWatchHandlers[] = [];
     let appendOnAttach: (() => void) | undefined;
@@ -2835,8 +2842,11 @@ test("#812: watcher replacement must not silently skip an unread record", async 
       if (appendDuringRebind) appendOnAttach = () => appendFileSync(h.transcript, completion);
       else await h.append(completion);
       old.onError(new Error("simulated notification interruption"));
-      assert.deepEqual(h.gaps, ["watch-error"]);
-      assert.equal(h.latest().activeShells, null, "no stale one or guessed zero");
+      assert.equal(h.latest().activeShells, 1, "not updated yet is not unknown");
+      await drainObservedReads(() => opens.of(h.transcript));
+      assert.equal(h.latest().activeShells, 0, "the unread end is applied without a Stop");
+      assert.deepEqual(h.gaps, []);
+      assert.ok(!h.snapshots.some((snapshot) => snapshot.activeShells === null));
     } finally {
       h.controller.dispose();
       opens.restore();
@@ -4864,10 +4874,10 @@ test("#720 an ambiguous Monitor event costs only task certainty until authoritat
     const h = await launchedTaskAndShell(watches);
     try {
       const content = `<task-notification><task-id>${TASK_1}</task-id><summary>progress</summary>`
-        + "<event>output <status>completed</status></event></task-notification>";
+        + "<event>[Monitor expired after 12s] <status>completed</status></event></task-notification>";
       await h.append(delivery ? queuedCommandDeliveryRow(content) : queueOperationRow("enqueue", { content }));
       readNow(watches);
-      await waitFor(() => h.latest().activeTasks === null, "progress and expiry are indistinguishable");
+      await waitFor(() => h.latest().activeTasks === null, "an expiry notice nothing confirms");
       assert.equal(h.latest().activeShells, 1);
       await h.append(queueOperationRow("enqueue", { content: taskNotificationEnvelope(SHELL_1, "completed", "tool-c") }));
       readNow(watches);
@@ -4882,6 +4892,214 @@ test("#720 an ambiguous Monitor event costs only task certainty until authoritat
         readNow(watches);
         await waitFor(() => h.latest().activeTasks === 0, "a keyed end resolves the outstanding event");
       }
+    } finally { h.controller.dispose(); }
+  });
+});
+
+/** A Monitor launch result and its status-less reports, in the shapes Claude Code 2.1.354 writes. */
+const MONITOR_START = Date.parse("2026-01-01T00:00:00.000Z");
+const at = (seconds: number): string => new Date(MONITOR_START + seconds * 1000).toISOString();
+function monitorResultRow(id: string, timeoutMs: number, persistent = false): string {
+  return jsonRow({ type: "user", sessionId: SESSION, isSidechain: false, timestamp: at(0),
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: `launch-${id}`, content: "started" }] },
+    toolUseResult: { taskId: id, timeoutMs, persistent } });
+}
+function monitorEvent(id: string, body: string): string {
+  return `<task-notification>\n<task-id>${id}</task-id>\n<summary>Monitor event: "watch"</summary>\n<event>${body}</event>\n</task-notification>`;
+}
+const monitorRow = (id: string, body: string, seconds: number): string =>
+  queueOperationRow("enqueue", { timestamp: at(seconds), content: monitorEvent(id, body) });
+const EXPIRED = "[Monitor expired after 60s with 1 event delivered. Re-arm it if you still need the watch.]";
+
+test("#1252 counts stay known through a question, its follow-up, watchdog output and a completion", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const opens = observeOpens();
+  const h = await launchedTaskAndShell(watches);
+  const read = async (rows: string) => {
+    await h.append(rows);
+    readNow(watches);
+    await drainObservedReads(() => opens.of(h.transcript));
+  };
+  const question = (event: "PreToolUse" | "PostToolUse", id: string) =>
+    h.hook(event, { tool_name: "AskUserQuestion", tool_use_id: id, prompt_id: "prompt-1" });
+  try {
+    await read(monitorResultRow(TASK_1, 600_000));
+    question("PreToolUse", "question-1");
+    await read(monitorRow(TASK_1, "tick 1", 9));
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 1 }, "output is not an end");
+    assert.equal(h.latest().pendingInput, true);
+    await read(queueOperationRow("enqueue", { content: taskNotificationEnvelope(SHELL_1, "completed", "tool-c") }));
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 }, "a completion lands while the question is open");
+    question("PostToolUse", "question-1");
+    question("PreToolUse", "question-2");
+    await read(queuedCommandDeliveryRow(monitorEvent(TASK_1, "tick 1")) + monitorRow(TASK_1, "tick 2", 18));
+    assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 }, "and through the follow-up");
+    question("PostToolUse", "question-2");
+    h.hook("PostToolUse", { tool_name: "TaskStop", tool_use_id: "stop", prompt_id: "prompt-1", background_stopped: TASK_1 });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
+    await read(queuedCommandDeliveryRow(monitorEvent(TASK_1, "tick 2")));
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 }, "late output revives nothing");
+    assert.ok(!h.snapshots.some((snapshot) => snapshot.activeTasks === null || snapshot.activeShells === null));
+    assert.deepEqual(h.withdrawals, []);
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+  }
+});
+
+test("#1252 a Monitor's own expiry ends it only at the time its launch set", async (t) => {
+  const cases: readonly { name: string; launch: string; body: string; seconds: number; tasks: number | null }[] = [
+    { name: "notice on time", launch: monitorResultRow(TASK_1, 60_000), body: EXPIRED, seconds: 59.9, tasks: 0 },
+    { name: "notice after the last output", launch: monitorResultRow(TASK_1, 60_000), body: `last\n${EXPIRED}`, seconds: 60.1, tasks: 0 },
+    { name: "older notice wording", launch: monitorResultRow(TASK_1, 60_000), body: "[Monitor timed out. Re-arm if needed.]", seconds: 60.1, tasks: 0 },
+    { name: "command prints the notice early", launch: monitorResultRow(TASK_1, 60_000), body: EXPIRED, seconds: 9, tasks: null },
+    { name: "command prints the notice, persistent", launch: monitorResultRow(TASK_1, 60_000, true), body: EXPIRED, seconds: 90, tasks: null },
+    { name: "notice without a launch result", launch: "", body: EXPIRED, seconds: 60, tasks: null },
+    { name: "unrecognized report well past expiry", launch: monitorResultRow(TASK_1, 60_000), body: "something else", seconds: 90, tasks: null },
+    { name: "output that only looks like a notice", launch: monitorResultRow(TASK_1, 60_000), body: "[Monitor 2] heartbeat ok", seconds: 9, tasks: 1 },
+    { name: "unfamiliar notice when due", launch: monitorResultRow(TASK_1, 60_000), body: "[Monitor ended]", seconds: 60, tasks: null },
+    { name: "persistent output at any time", launch: monitorResultRow(TASK_1, 60_000, true), body: "tick", seconds: 9000, tasks: 1 },
+    { name: "output without a launch result", launch: "", body: "tick", seconds: 60, tasks: 1 },
+    { name: "output that quotes a dropped notice", launch: monitorResultRow(TASK_1, 60_000), body: "[Dropped 3 events]", seconds: 9, tasks: 1 },
+  ];
+  for (const entry of cases) await t.test(entry.name, async () => {
+    const watches: NativeClaudeWatchHandlers[] = [];
+    const opens = observeOpens();
+    const h = await launchedTaskAndShell(watches);
+    try {
+      await h.append(entry.launch + monitorRow(TASK_1, entry.body, entry.seconds));
+      readNow(watches);
+      await drainObservedReads(() => opens.of(h.transcript));
+      assert.deepEqual(countsOf(h.latest()), { tasks: entry.tasks, shells: 1 });
+      assert.deepEqual(h.withdrawals, entry.tasks === null
+        ? [{ tasks: true, shells: false, reason: "monitor-expiry-unconfirmed" }] : []);
+    } finally {
+      h.controller.dispose();
+      opens.restore();
+    }
+  });
+});
+
+test("#1252 Monitor output that outruns its launch hook is reconciled by that hook", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await launchedTaskAndShell(watches);
+  try {
+    await h.append(monitorRow(TASK_2, "first line", 1));
+    readNow(watches);
+    await waitFor(() => h.latest().activeTasks === null, "a Monitor this run has not seen launched");
+    assert.equal(h.latest().activeShells, 1, "a Monitor is never a shell");
+    assert.deepEqual(h.withdrawals, [{ tasks: true, shells: false, reason: "launch-unconfirmed" }]);
+    h.hook("PostToolUse", { tool_name: "Monitor", tool_use_id: "late", prompt_id: "prompt-1",
+      background_started: { id: TASK_2, kind: "task" } });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 1 });
+  } finally { h.controller.dispose(); }
+});
+
+test("#1252 a transcript loss with nothing running keeps exact zeros through a foreground turn", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const opens = observeOpens();
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  const drain = () => drainObservedReads(() => opens.of(h.transcript));
+  const call = async (id: string, extra: Partial<NativeHookEvent> = {}) => {
+    h.hook("PreToolUse", { tool_name: "Bash", tool_use_id: id, prompt_id: "prompt-2" });
+    h.hook("PostToolUse", { tool_name: "Bash", tool_use_id: id, prompt_id: "prompt-2", ...extra });
+    await drain();
+  };
+  try {
+    h.controller.observeOwnedStartup();
+    await beginTurn(h);
+    // A keyed Stop leaves only the exact census: no last-reported totals stand in.
+    h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
+    await call("foreground-1");
+    await h.append("{unreadable\n");
+    readNow(watches);
+    await drain();
+    assert.deepEqual(h.gaps, ["malformed"]);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 }, "no end could have been lost");
+    await call("foreground-2");
+    await call("launch", { background_started: { id: SHELL_1, kind: "shell" } });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+    await h.append(taskStatusRow(SHELL_1, "completed"));
+    readNow(watches);
+    await drain();
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 }, "exact again on the re-read file");
+    assert.deepEqual(h.withdrawals, []);
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+  }
+});
+
+test("#1252 a launch whose end may be in the lost part is unknown, never a stale one", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const opens = observeOpens();
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  try {
+    h.controller.observeOwnedStartup();
+    await beginTurn(h);
+    h.hook("PreToolUse", { tool_name: "Bash", tool_use_id: "short", prompt_id: "prompt-1" });
+    await h.append("{unreadable\n" + taskStatusRow(SHELL_1, "completed"));
+    readNow(watches);
+    await drainObservedReads(() => opens.of(h.transcript));
+    assert.deepEqual(h.gaps, ["malformed"]);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
+    h.hook("PostToolUse", { tool_name: "Bash", tool_use_id: "short", prompt_id: "prompt-1",
+      background_started: { id: SHELL_1, kind: "shell" } });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: null }, "the late hook cannot revive finished work");
+    assert.deepEqual(h.withdrawals, [{ tasks: false, shells: true, reason: "launch-untracked" }]);
+    h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+  }
+});
+
+test("#1252 a subagent's Monitor output that outruns its hook is reconciled by that hook", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  try {
+    h.controller.observeOwnedStartup();
+    await beginTurn(h, "prompt-1");
+    childHook(h, "SubagentStart", AGENT_A);
+    await h.append(monitorRow(TASK_2, "first line", 1));
+    readNow(watches);
+    await waitFor(() => h.latest().activeTasks === null, "a Monitor this run has not seen launched");
+    childHook(h, "PostToolUse", AGENT_A, { tool_name: "Monitor", tool_use_id: CHILD_TOOL_USE,
+      background_started: { id: TASK_2, kind: "task" } });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 2, shells: 0 });
+  } finally { h.controller.dispose(); }
+});
+
+test("#1252 each withdrawal states one closed reason and the counts it reached", async (t) => {
+  const reasons: readonly [string, (h: Harness, watches: NativeClaudeWatchHandlers[]) => Promise<void> | void, object][] = [
+    ["lost hook", (h) => h.controller.acceptFailure({ backend: "claude", reason: "input-timeout" }),
+      { tasks: true, shells: true, reason: "hook-input-timeout" }],
+    ["refused delivery", (h) => h.controller.acceptFailure({ backend: "claude", reason: "delivery-refused" }),
+      { tasks: true, shells: true, reason: "hook-delivery-refused" }],
+    ["unreadable record", async (h, watches) => { await h.append("{unreadable\n"); readNow(watches); },
+      { tasks: true, shells: true, reason: "transcript-malformed" }],
+    ["end of unknown work", async (h, watches) => { await h.append(taskStatusRow("never-seen", "completed")); readNow(watches); },
+      { tasks: true, shells: true, reason: "unobserved-member" }],
+    ["Stop without a census", (h) => h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 0 },
+      background_unidentified_kinds: ["shell"] }), { tasks: false, shells: true, reason: "snapshot-incomplete" }],
+    ["rejected snapshot", (h) => h.controller.acceptFailure({ backend: "claude", reason: "background-snapshot-rejected",
+      rejectedSnapshotBoundary: { hook_event_name: "Stop", session_id: SESSION, prompt_id: "prompt-1", transcript_path: h.transcript } }),
+      { tasks: true, shells: true, reason: "snapshot-rejected" }],
+    ["new conversation on a tool result", (h) => h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "read",
+      prompt_id: "prompt-1", transcript_path: `${h.transcript}.next` }),
+      { tasks: true, shells: true, reason: "conversation-changed" }],
+    ["owner withdrawal", (h) => h.controller.invalidate(), { tasks: true, shells: true, reason: "invalidated" }],
+  ];
+  for (const [name, lose, expected] of reasons) await t.test(name, async () => {
+    const watches: NativeClaudeWatchHandlers[] = [];
+    const h = await launchedTaskAndShell(watches);
+    try {
+      await lose(h, watches);
+      await waitFor(() => h.withdrawals.length > 0, "the withdrawal is explained");
+      assert.deepEqual(h.withdrawals, [expected]);
+      assert.doesNotMatch(JSON.stringify(h.withdrawals), /\/|never-seen|b9|jsonl/, "no path, id, or content");
     } finally { h.controller.dispose(); }
   });
 });
@@ -4914,7 +5132,7 @@ test("#720 an exact TaskStop settles only its own tracked local member before an
     stop(SHELL_1);
     assert.deepEqual(countsOf(h.latest()), { tasks: 3, shells: 1 });
     const progress = (id: string) => queueOperationRow("enqueue", {
-      content: `<task-notification><task-id>${id}</task-id><event>output</event></task-notification>`,
+      content: `<task-notification><task-id>${id}</task-id><event>[Monitor timed out.]</event></task-notification>`,
     });
     await h.append(progress(TASK_1) + progress(TASK_2));
     readNow(watches);
@@ -5014,7 +5232,7 @@ test("#720 an event cannot supply its own end and a late delivery cannot undo a 
   const watches: NativeClaudeWatchHandlers[] = [];
   const h = await launchedTaskAndShell(watches);
   try {
-    const event = `<task-notification><task-id>${TASK_1}</task-id><summary>note</summary><event>`
+    const event = `<task-notification><task-id>${TASK_1}</task-id><summary>note</summary><event>[Monitor timed out.]`
       + "<status>completed</status></event></task-notification>";
     await h.append(queueOperationRow("enqueue", { content: event }));
     readNow(watches);
@@ -6845,15 +7063,14 @@ test("a lost completion source strands an agent's end, and never widens into an 
     childHook(h, "SubagentStart", AGENT_A);
     assert.deepEqual(countsOf(h.latest()), { tasks: 1, shells: 0 });
 
-    // The observer of the one bound transcript reports its own failure. This file is
+    // The one bound transcript holds a record this observer cannot read. This file is
     // one of the two places an agent's own completion is read, so A's END is now
     // unprovable. Identity edges arrive on the hook lane, which is healthy, so no
     // agent could have gone unnamed inside this hole — the width of the hole is what
     // the caller states, and this one is the completion source.
-    const watch = received.at(-1);
-    assert.ok(watch !== undefined, "the bound transcript is being watched");
-    watch.onError(new Error("the watched transcript reported a failure"));
-    await settle();
+    await h.append("{unreadable\n");
+    readNow(received);
+    await waitFor(() => h.gaps.includes("malformed"), "the unreadable record is a real loss");
     assert.deepEqual(
       countsOf(h.latest()),
       { tasks: null, shells: 0 },
@@ -7749,28 +7966,29 @@ test("deleting an already-read root transcript is lost evidence, not an absent f
   await fs.rm(h.transcript);
   h.hook("Stop", { background_counts: { tasks: 0, shells: 0 }, background_members: [] });
   await waitFor(() => h.gaps.includes("unavailable"), "the vanished transcript is reported");
-  // This hole strands a tracked member whose end can never be read again, so BOTH
-  // axes are holes: a transcript gap that loses rows reaches further than one
-  // agent's own lifetime does.
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null });
+  // That Stop's own complete census says no shell is running, so the lost file
+  // strands no shell's end. A's end is stranded: the census never lists a parked
+  // agent, so its omission proves nothing.
+  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 0 });
 
-  // The provider's next complete in-flight census is refused as a repair of either
-  // axis, and it re-arms a read of a file that is still not there. The point this
+  // The provider's next complete in-flight census cannot repair the task axis, and
+  // it re-arms a read of a file that is still not there. The point this
   // test pins is the one that matters: an empty `background_tasks` array never
   // resurrects a stale A as an exact task count.
   h.hook("Stop", { background_counts: { tasks: 0, shells: 0 }, background_members: [] });
   await settle();
   assert.deepEqual(
     countsOf(h.latest()),
-    { tasks: null, shells: null },
+    { tasks: null, shells: 0 },
     "a complete in-flight census never republishes a stale agent as an exact count",
   );
 
-  // A's own edge would make its lifetime observable again, but the census itself is
-  // still unreadable, so neither axis is published from a hole: each recovers on
-  // its own evidence and neither borrows the other's.
+  // A's own start again cannot be placed in a file that is not there.
   childHook(h, "SubagentStart", AGENT_A);
-  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null });
+  assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: 0 });
+  // With the file still gone, the end of a new launch could never be read.
+  h.hook("PostToolUse", { tool_name: "Bash", tool_use_id: "tool-later", background_started: { id: SHELL_2, kind: "shell" } });
+  assert.equal(h.latest().activeShells, null, "a launch nothing can watch is not an exact count");
   h.controller.dispose();
 });
 

@@ -69,6 +69,23 @@ test("factory instances retain independent callbacks and reject the other backen
   }
 });
 
+test("#1252 the host learns which Claude row lost a count, and why", async () => {
+  const seen: unknown[] = [];
+  const create = createNativeStatusObserverFactory({ onCountsWithdrawn: (rowId, withdrawal) => seen.push([rowId, withdrawal]) });
+  const observer = await create({ rowId: "claude-row", backend: "claude", emit: () => undefined as never });
+  try {
+    const session_id = "11111111-1111-4111-8111-111111111111";
+    observer.acceptHook({ backend: "claude", hook_event_name: "UserPromptSubmit", session_id, prompt_id: "prompt-1" });
+    observer.acceptHook({ backend: "claude", hook_event_name: "Stop", session_id, prompt_id: "prompt-1",
+      background_counts: { tasks: 0, shells: 0 }, background_members: [] });
+    assert.deepEqual(seen, [], "a count that is known, or was never published, is not a withdrawal");
+    observer.acceptFailure({ backend: "claude", reason: "delivery-refused" });
+    assert.deepEqual(seen, [["claude-row", { tasks: true, shells: true, reason: "hook-delivery-refused" }]]);
+  } finally {
+    observer.dispose();
+  }
+});
+
 test("factory disposal is idempotent and later calls cannot emit", () => {
   for (const backend of ["claude", "codex"] as const) {
     const observations: NativeStatusObservation[] = [];

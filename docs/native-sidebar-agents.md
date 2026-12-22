@@ -840,11 +840,16 @@ Genuine holes in the ledger withdraw exactly as described below.
   whether it already counts one.
 - A successful Bash or PowerShell result with a background ID starts a shell.
   A Monitor result with its task ID starts **one task**, not another shell.
-  Monitor output and expiry can arrive in identical event envelopes. An event
-  naming a tracked task leaves shells alone but makes the task count unknown
-  until a matching end or a complete census resolves it. Neither command output
-  nor a timeout proves an exit. A persisted agent launch can race its hook;
-  matching evidence repairs that identity, not an unrelated gap.
+  Claude reports each line a Monitor prints, and its expiry, in one kind of
+  envelope with no status. Ordinary output leaves the counts as they are: a
+  Monitor that is still reporting has not ended. Claude's own expiry notice ends
+  the task only at the time the Monitor's launch result set, because the command
+  can print the same text. A notice at any other time, or any report well past
+  that time, makes the task count `unknown` until a matching end or a complete
+  census. Neither form ever affects shells. A persisted agent launch, or a
+  Monitor's first output, can arrive before its launch hook; the count is
+  `unknown` until that hook arrives. Matching evidence repairs that identity,
+  not an unrelated gap.
 - A successful root `TaskStop` for local work removes only the tracked ID
   that matches both the request and the result. The count reflects Claude's
   task list, not proof that the process or its descendants have exited.
@@ -907,11 +912,20 @@ Genuine holes in the ledger withdraw exactly as described below.
   counts are **advisory display only**: they are never this host's
   `backgroundTasks` / `backgroundShells`, never ownership, and never stop or idle
   authority.
-- When Claude's transcript watcher fails, the host can replace it once without
-  dropping the live counts if the same transcript is unchanged at the last
-  verified, fully read record boundary. A changed transcript, unread records, or
-  a competing read still uses the normal observation-loss rules. The host does
-  not guess counts or skip records to recover.
+- When Claude's transcript watcher fails, the host has missed an update, not lost
+  records. If the same file still holds everything already read, the host watches
+  it again and reads on from the same position, keeping the counts meanwhile. A
+  replaced, truncated, or unreadable transcript is still a loss, and so is a
+  watcher that fails again before any new record was read. The host does not guess
+  counts or skip records to recover.
+- A transcript loss withdraws the counts only if a tracked task or shell could
+  have ended in the unread part. With nothing running, exact zeros stay: launches
+  are confirmed by hooks, not by this file. Work requested before the file could
+  be read again may already have ended unseen, so if its launch is confirmed later,
+  its own count becomes `unknown`.
+- When a published count becomes `unknown`, the host records why in its private
+  [diagnostics log](session-host-alpha.md#terminal-parser-diagnostics): which counts, and
+  one fixed reason code.
 - Arming uses Claude's per-session settings. When the launch arguments carry no
   `--settings` option, the host adds one private `--settings` file for observer
   hooks. On macOS and Linux that file also contains the managed `statusLine`

@@ -40,12 +40,17 @@
  * task text, endpoints, or credentials. These records feed no terminal
  * warning; their human notice is the sidebar's.
  *
+ * And it carries why a native row's background counts became unknown (#1252,
+ * `background-counts`): the backend, which counts, and one closed reason code.
+ * These feed no terminal warning either: the sidebar already shows `unknown`.
+ *
  * Pure module: no filesystem, process, or terminal I/O. Persistence lives in
  * `terminal-diagnostics-log.ts`; host warning state is `TerminalDiagnosticsWarning`.
  */
 
 import { homedir } from "node:os";
 
+import type { NativeClaudeCountWithdrawal } from "./native-claude-acquisition";
 import { nativeCallbackReasonCode, type NativeCallbackDeliveryHealthReport } from "./native-callback-delivery-health";
 
 /** xterm logger levels (the pinned `ILogger` interface). */
@@ -56,7 +61,8 @@ export type TerminalDiagnosticLevel = "trace" | "debug" | "info" | "warn" | "err
  * `host-clipboard` is a host routing failure for a verified native copy
  * request (#466), never an xterm report.
  */
-export type TerminalDiagnosticCategory = "parser-error" | "xterm-warning" | "xterm-log" | "host-clipboard" | "callback-delivery";
+export type TerminalDiagnosticCategory = "parser-error" | "xterm-warning" | "xterm-log" | "host-clipboard" | "callback-delivery"
+	| "background-counts";
 
 /** Bounded parser state copied from an xterm parse-error report. */
 export interface TerminalParserStateSnapshot {
@@ -120,6 +126,8 @@ export interface TerminalDiagnosticRecord {
 	readonly originatingStack: "not-applicable-parser-state-report" | "not-captured" | "logged-error-stack";
 	/** #822 `callback-delivery` records only: the bounded report fields. */
 	readonly callback?: NativeCallbackDiagnosticFields;
+	/** #1252 `background-counts` records only: which counts became unknown, and why. */
+	readonly counts?: { readonly backend: "claude"; readonly tasks: boolean; readonly shells: boolean; readonly reason: string };
 }
 
 /** #822: the bounded fields of one callback-delivery record. */
@@ -842,6 +850,22 @@ function callbackIso(epochMs: number | undefined): string | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+/** #1252: one bounded `background-counts` record for counts a Claude row withdrew. */
+export function nativeCountWithdrawalRecord(
+	withdrawal: NativeClaudeCountWithdrawal,
+	now: () => number = Date.now,
+): TerminalDiagnosticRecord {
+	return {
+		time: callbackIso(now()) ?? new Date(0).toISOString(),
+		level: "info",
+		category: "background-counts",
+		messageId: "counts-unknown",
+		suppressedBefore: 0,
+		originatingStack: "not-captured",
+		counts: { backend: "claude", tasks: withdrawal.tasks, shells: withdrawal.shells, reason: withdrawal.reason },
+	};
 }
 
 /**

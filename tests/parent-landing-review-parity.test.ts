@@ -22,7 +22,7 @@ import { createNativeManagedConversationOwner } from "../src/session-host/native
 import { attachParentReview, parentReviewForRun } from "../src/session-host/native-parent-review";
 import { createNativeReviewCoordinator, type NativeReviewCoordinator } from "../src/session-host/native-review-coordinator";
 import type { NativeReviewRequest } from "../src/session-host/native-review-hook-protocol";
-import { beginAgentRun, createState, rememberUserRequest, setReviewWindowCheckpointBaseline } from "../src/state";
+import { beginAgentRun, closeReviewWindow, createState, rememberUserRequest, setReviewWindowCheckpointBaseline } from "../src/state";
 
 type Harness = "pi" | "claude" | "codex";
 const HARNESSES: readonly Harness[] = ["pi", "claude", "codex"];
@@ -59,6 +59,8 @@ interface Options {
   readonly held?: boolean;
   /** Hosted rows only: requests carry a proved exact capture scope. */
   readonly scoped?: boolean;
+  /** Pi only: the settling turn made no qualifying tool call. */
+  readonly quiet?: boolean;
   /** No Git repository: raw parent checkpoints. */
   readonly raw?: boolean;
 }
@@ -73,6 +75,8 @@ interface Parent {
   release(): Promise<void>;
   until(state: string): Promise<void>;
   setLandedReview(on: boolean): Promise<void>;
+  /** Turn automatic review Off and On again: the next review opens now. */
+  reopen(): Promise<void>;
   /** Settle the parent's next ordinary review; undefined when none ran. */
   settle(): Promise<string[] | undefined>;
   /** Hosted rows only. */
@@ -164,24 +168,28 @@ async function openParent(t: TestContext, harness: Harness, options: Options): P
     const config = normalizeConfig(saved) as ReviewGateConfig;
     const scope = { agentDir, sessionId: "pi-session" };
     const state = Object.assign(createState(), { checkpointScope: scope });
-    rememberUserRequest(state, "make the change");
-    beginAgentRun(state);
-    const captured = await captureReviewCheckpoint(workspace, "arm", { scope });
-    assert.ok(captured.status === "ok");
-    setReviewWindowCheckpointBaseline(state, { kind: "checkpoint", descriptor: captured.value, cwd: workspace, capturedAt: new Date().toISOString() });
+    const arm = async (): Promise<void> => {
+      rememberUserRequest(state, "make the change");
+      beginAgentRun(state);
+      const captured = await captureReviewCheckpoint(workspace, `arm-${state.reviewWindow!.id}`, { scope });
+      assert.ok(captured.status === "ok");
+      setReviewWindowCheckpointBaseline(state, { kind: "checkpoint", descriptor: captured.value, cwd: workspace, capturedAt: new Date().toISOString() });
+    };
+    await arm();
     controller = new BackgroundExecutionController({ config, state, cwd: () => workspace, pi: {} });
     return {
       ...common, controller,
       edit: (content = "parent\n") => writeFile(join(workspace, "parent.txt"), content),
       start: async (target) => { await controller!.start([TASK], "execute", target); },
       setLandedReview: async (on) => { config.review = { ...config.review, reviewLandedChanges: on }; },
+      reopen: async () => { closeReviewWindow(state); await arm(); },
       async settle() {
         // Pi's own settlement gate.
         if (controller!.reviewReadiness().length > 0) return undefined;
         const window = state.reviewWindow!;
         return reviewedPaths(await runReview({
           cwd: workspace, checkpointScope: scope, request: "review", before: window.baseline!, config,
-          evidence: window.evidence, window, requireNewToolActivity: true, qualifyingToolActivity: true,
+          evidence: window.evidence, window, requireNewToolActivity: true, qualifyingToolActivity: !options.quiet,
         }));
       },
     };
@@ -194,6 +202,10 @@ async function openParent(t: TestContext, harness: Harness, options: Options): P
     backend: harness, workspace, checkpointAgentDir: join(root, "checkpoints"),
     readConfig: () => normalizeConfig(JSON.parse(readFileSync(settingsFile, "utf8"))) as ReviewGateConfig,
     backgroundState: async () => {
+      const count = (controller?.reviewReadiness() ?? []).length;
+      return count === 0 ? { state: "idle" } : { state: "running", count };
+    },
+    subtaskState: async () => {
       const count = (controller?.reviewReadiness() ?? []).length;
       return count === 0 ? { state: "idle" } : { state: "running", count };
     },
@@ -240,6 +252,13 @@ async function openParent(t: TestContext, harness: Harness, options: Options): P
     },
     setLandedReview: async (on) => {
       await writeFile(settingsFile, JSON.stringify({ ...saved, review: { ...saved.review, reviewLandedChanges: on } }));
+    },
+    async reopen() {
+      const toggle = harness === "claude" ? "primaryClaudeCodeEnabled" : "primaryCodexEnabled";
+      await writeFile(settingsFile, JSON.stringify({ ...saved, review: { ...saved.review, [toggle]: false } }));
+      assert.equal(await request("Stop"), undefined, "automatic review is Off");
+      await writeFile(settingsFile, JSON.stringify(saved));
+      assert.equal(await request("UserPromptSubmit"), undefined);
     },
     async settle() {
       output = undefined;
@@ -338,6 +357,25 @@ test("an unresolved landing conflict holds the parent review only while landed r
     await parent.controller.markClean();
     assert.deepEqual(await parent.settle(), ["parent.txt", "worker.txt"], "the resolved result is reviewed");
   }))));
+});
+
+test("a landing is reviewed after a turn without tool calls, in a review opened while its task ran", CASES, async (t) => {
+  const cases = HARNESSES.flatMap((harness) => [
+    { harness, scoped: false, reviewLandedChanges: true },
+    { harness, scoped: false, reviewLandedChanges: false },
+    ...(harness === "pi" ? [] : [{ harness, scoped: true, reviewLandedChanges: true }]),
+  ]);
+  await Promise.all(cases.map(({ harness, scoped, reviewLandedChanges }) =>
+    t.test(`${harness}: landed review ${reviewLandedChanges ? "On" : "Off"}${scoped ? ", exact capture scope" : ""}`, async (child) => {
+      const parent = await openParent(child, harness, { reviewed: false, reviewLandedChanges, held: true, scoped, quiet: true });
+      await parent.start();
+      await parent.until("running");
+      await parent.reopen();
+      assert.equal(await parent.settle(), undefined, "the running subtask holds the review");
+      await parent.release();
+      await parent.until("landed");
+      assert.deepEqual(await parent.settle(), reviewLandedChanges ? ["worker.txt"] : undefined);
+    })));
 });
 
 test("a failed checkpoint advance skips at most one hosted review", CASES, async (t) => {

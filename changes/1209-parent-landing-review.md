@@ -10,3 +10,7 @@
     harness. On keeps landings without a successful subtask review, and holds
     the review while a landing conflict in the parent's workspace is unresolved.
     Defaults are unchanged.
+  - A landing is no longer missed when its subtask started before the current
+    review opened, for example when automatic review was turned On while the
+    subtask was running. In Claude Code and Codex rows, a turn without tool
+    calls now reports the review as deferred while a subtask is still running.

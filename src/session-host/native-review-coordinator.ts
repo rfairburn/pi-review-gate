@@ -288,6 +288,12 @@ export interface NativeReviewCoordinatorDependencies {
    * never be a fact cached from the `Stop` that started the review.
    */
   backgroundState(request: NativeReviewRequest): Promise<NativeReviewBackgroundState>;
+  /**
+   * #1209: this conversation's own subtasks and unresolved landing conflicts,
+   * without the provider's other background work. Read at a `Stop` that owes no
+   * assessment, whose window would otherwise close before that work lands.
+   */
+  subtaskState?(request: NativeReviewRequest): Promise<NativeReviewBackgroundState>;
   /** Host-admitted Pi executable for canonical Pi model reviewers. */
   readonly admittedPiCommand?: string;
   readonly now?: () => Date;
@@ -2014,7 +2020,7 @@ export function createNativeReviewCoordinator(
      * never answered, or that lost to a cancellation establishes nothing.
      */
     let writerCensusIdle = false;
-    /** #1214: absent for a turn that owes no assessment, which reads no census. */
+    /** #1214: absent for a turn that owes no assessment, which reads only its subtasks. */
     let readiness: ReviewReadinessController | undefined;
     // #1211: an assessment that became due but was never recorded (a cancelled
     // reviewer, an undelivered verdict) is still owed, whatever this turn did.
@@ -2041,6 +2047,17 @@ export function createNativeReviewCoordinator(
       // this row owns is in flight, and every earlier return above left the flag
       // false on purpose.
       writerCensusIdle = true;
+    } else if (deps.subtaskState !== undefined) {
+      // #1209: closing this window now would move the baseline past a landing
+      // still to come, and nothing would ever review it. Other background work
+      // does not hold a turn that owes no assessment, and an idle answer here
+      // covers subtasks only, so it never sets `writerCensusIdle`.
+      if (signal.aborted) return { action: "allow" };
+      const subtasks = new ReviewReadinessController(() => deps.subtaskState!(request), signal);
+      const settled = await subtasks.check();
+      if (signal.aborted) return { action: "allow" };
+      if (scopeLost()) return unowned();
+      if (!settled) return { action: "allow", userMessage: boundedUserMessage([subtasks.notice(NATIVE_BACKGROUND_RESUME_GUIDANCE)]) };
     }
 
     // The window's frozen selection, now reconciled above, and frozen here on

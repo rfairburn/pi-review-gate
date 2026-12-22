@@ -439,6 +439,24 @@ export class ParentCheckpointLedger {
       reviewWindowId, taskBaseline, before, sourceRoot, landedPaths, faultContext, landedReview, conflictResolution));
   }
 
+  private recordToolBasisLanding(
+    window: ReviewWindow,
+    landedPaths: string[],
+    context: BackgroundFaultContext,
+    landedReview: LandedReviewStatus | undefined,
+  ): void {
+    recordReviewEvidenceNote(window.evidence, `Isolated task ${context.taskId ?? "unknown"} landed without established successful subtask review. Landed paths (landing bookkeeping, not observed tool actions or exact-snapshot certification): ${landedPaths.join(", ")}. ${landedReview?.detail ?? "Review status not supplied."}`);
+    window.evidence.requiresReview = true;
+    // A required landing assessment is not an unchanged response to prior
+    // feedback, even when the bounded tool ledger cannot append events.
+    // Preserve baseline/offset/causal metadata; fabricate no observations.
+    const active = window.activeExchange;
+    if (active && !window.reviewHistory.length) active.landedWork = true;
+    if (active && (active.reviewResponseMode === "observation" || active.reviewResponseMode === "deferred")) {
+      delete active.reviewResponseMode;
+    }
+  }
+
   private async checkpointOwnedParent(
     reviewWindowId: number | undefined,
     taskBaseline: ReviewBaseline | undefined,
@@ -451,7 +469,8 @@ export class ParentCheckpointLedger {
   ): Promise<void> {
     const env = this.env;
     await env.faults?.()?.checkpointParent?.(faultContext);
-    if (!taskBaseline || reviewWindowId === undefined || env.state().reviewWindow?.id !== reviewWindowId || landedPaths.length === 0) return;
+    const current = env.state().reviewWindow;
+    if (!current || landedPaths.length === 0) return;
     // #25: the parent review baseline only covers the parent session's own
     // workspace. Snapshot file keys are relative to each snapshot's root, so
     // merging a different target repository's files into this baseline would
@@ -459,6 +478,16 @@ export class ParentCheckpointLedger {
     // A landing into an explicitly selected foreign target therefore never
     // checkpoints the parent; same-directory targets keep current behavior.
     if (await realpath(sourceRoot) !== await realpath(env.cwd())) return;
+    if (!taskBaseline || current.id !== reviewWindowId) {
+      // #1209: this window opened after the task started, so the task's parent
+      // provenance cannot advance its baseline. An unreviewed landing is still
+      // work this window owes, even if no later turn calls a tool.
+      if (env.state().reviewWindow !== current
+        || !(conflictResolution || (this.reviewLandedChangesEnabled() && !landedReview?.reviewed))) return;
+      if (current.baseline?.kind === "tool") this.recordToolBasisLanding(current, landedPaths, faultContext, landedReview);
+      else if (current.activeExchange && !current.reviewHistory.length) current.activeExchange.landedWork = true;
+      return;
+    }
     if (taskBaseline.kind === "tool") {
       // Tool bases have no filesystem checkpoint to selectively advance. Keep
       // this bookkeeping method-aware without creating a snapshot, fabricating
@@ -468,16 +497,7 @@ export class ParentCheckpointLedger {
       const window = env.state().reviewWindow;
       if (window?.id === reviewWindowId && this.reviewLandedChangesEnabled()
         && !landedReview?.reviewed && window.baseline?.kind === "tool") {
-        recordReviewEvidenceNote(window.evidence, `Isolated task ${faultContext.taskId ?? "unknown"} landed without established successful subtask review. Landed paths (landing bookkeeping, not observed tool actions or exact-snapshot certification): ${landedPaths.join(", ")}. ${landedReview?.detail ?? "Review status not supplied."}`);
-        window.evidence.requiresReview = true;
-        // A required landing assessment is not an unchanged response to prior
-        // feedback, even when the bounded tool ledger cannot append events.
-        // Preserve baseline/offset/causal metadata; fabricate no observations.
-        const active = window.activeExchange;
-        if (active && !window.reviewHistory.length) active.landedWork = true;
-        if (active && (active.reviewResponseMode === "observation" || active.reviewResponseMode === "deferred")) {
-          delete active.reviewResponseMode;
-        }
+        this.recordToolBasisLanding(window, landedPaths, faultContext, landedReview);
       }
       return;
     }

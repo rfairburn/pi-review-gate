@@ -910,3 +910,26 @@ test("#1209 an unresolved landing conflict of this conversation holds the review
     await lane.dispose();
   }
 });
+
+test("#1209 a turn that owes no assessment reads this conversation's subtasks, never other background work", async () => {
+  const lane = await createLaneHarness({ initial: settings(true, true) });
+  try {
+    let count: number | null = 0;
+    let conflicts: readonly string[] = [];
+    assert.ok(lane.owner.create({ ...CLAUDE_ARM,
+      backgroundCensus: () => assert.fail("the provider's background work is not read"),
+      managedTaskCensus: async (sessionId) => { assert.equal(sessionId, request([]).sessionId); return count; },
+      landingConflicts: () => conflicts }));
+    const read = () => lane.arms[0]!.deps.subtaskState!(request([]));
+    assert.deepEqual(await read(), { state: "idle" });
+    count = 2;
+    assert.deepEqual(await read(), { state: "running", count: 2, detail: "2 subtask(s) remain active" });
+    count = null;
+    assert.equal((await read()).state, "unknown", "an unknown count is never idle");
+    count = 0;
+    conflicts = ["task-1: worker"];
+    assert.equal((await read()).state, "running", "conflict markers are still in the workspace");
+  } finally {
+    await lane.dispose();
+  }
+});

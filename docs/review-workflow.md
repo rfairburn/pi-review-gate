@@ -259,6 +259,11 @@ while tracked work is active or readiness cannot be verified. This includes
 research results the parent still needs to process and changes waiting to land.
 The review window keeps its baseline, evidence and outstanding findings.
 
+In hosted Claude Code and Codex, a turn that owes no review normally ends
+without checking background work. It still waits for this conversation's own
+running subtasks and unresolved landing conflicts, so a later landing stays in
+the review. Other background work, such as a development server, does not hold it.
+
 For example, if a subagent starts a build and waits, neither the parent stopping
 nor the build exiting means the change is ready. The subagent can still act on
 the build result, and the parent can still act on the subagent's response.

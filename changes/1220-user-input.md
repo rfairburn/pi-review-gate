@@ -1,1 +1,0 @@
-- Give queued and immediately sent user messages priority over unfinished automatic review when the host reports them. Keep outstanding work for the next review and preserve recorded feedback. (#1220)

@@ -27,12 +27,15 @@ test("all twelve pinned Codex models preserve exact labels, native capabilities 
   ]);
 });
 
-test("all five versioned Claude models have exact native defaults and Haiku has no effort", () => {
+test("all eight versioned Claude models have exact native defaults and only Haiku 4.5 has no effort", () => {
   assert.deepEqual(metadata(EXTERNAL_AGENT_MODEL_CATALOG["claude-cli"].models), [
+    ["claude-opus-5-6", "Opus 5.6 (claude-opus-5-6)", toMax, "medium"],
     ["claude-opus-5-5", "Opus 5.5 (claude-opus-5-5)", toMax, "medium"],
     ["claude-fable-5-1", "Fable 5.1 (claude-fable-5-1)", toMax, "high"],
     ["claude-fable-5-2", "Fable 5.2 (claude-fable-5-2)", toMax, "medium"],
+    ["claude-sonnet-5-6", "Sonnet 5.6 (claude-sonnet-5-6)", toMax, "medium"],
     ["claude-sonnet-5-5", "Sonnet 5.5 (claude-sonnet-5-5)", toMax, "medium"],
+    ["claude-haiku-5-5", "Haiku 5.5 (claude-haiku-5-5)", toMax, "medium"],
     ["claude-haiku-4-5", "Haiku 4.5 (claude-haiku-4-5)", [], undefined],
   ]);
 });
@@ -96,7 +99,7 @@ test("every entry carries catalog source/date provenance and Codex is release pi
   const claude = EXTERNAL_AGENT_MODEL_CATALOG["claude-cli"];
   const codex = EXTERNAL_AGENT_MODEL_CATALOG["codex-cli"];
   assert.equal(claude.source, "https://code.claude.com/docs/en/model-config");
-  assert.equal(claude.effortSource, "https://code.claude.com/docs/en/effort");
+  assert.equal(claude.effortSource, "https://code.claude.com/docs/en/model-config#adjust-effort-level");
   assert.equal(codex.source, "https://developers.openai.com/codex/models");
   assert.equal(codex.version, "0.160.0");
   assert.equal(codex.release, "https://github.com/openai/codex/releases/tag/rust-v0.160.0");
@@ -125,7 +128,7 @@ test("every entry carries catalog source/date provenance and Codex is release pi
       version: codex.version, release: codex.release, sourceBlob: codex.sourceBlob,
     });
   }
-  assert.equal(claude.verifiedOn, "2026-10-05");
+  assert.equal(claude.verifiedOn, "2026-12-21");
   for (const model of claude.models) {
     if (model.value === "claude-fable-5-2") {
       assert.deepEqual(model.provenance, {
@@ -133,6 +136,22 @@ test("every entry carries catalog source/date provenance and Codex is release pi
         effortSource: "https://code.claude.com/docs/en/model-config#adjust-effort-level",
         verifiedOn: "2026-11-15",
         version: "2.1.321",
+      });
+    } else if (model.value === "claude-opus-5-6" || model.value === "claude-sonnet-5-6") {
+      assert.deepEqual(model.provenance, {
+        source: "https://code.claude.com/docs/en/model-config",
+        effortSource: "https://code.claude.com/docs/en/model-config#adjust-effort-level",
+        verifiedOn: "2026-12-21",
+        version: "2.1.354",
+        release: "https://github.com/anthropics/claude-code/releases/tag/v2.1.354",
+      });
+    } else if (model.value === "claude-haiku-5-5") {
+      assert.deepEqual(model.provenance, {
+        source: "https://code.claude.com/docs/en/model-config",
+        effortSource: "https://code.claude.com/docs/en/model-config#adjust-effort-level",
+        verifiedOn: "2026-12-21",
+        version: "2.1.293",
+        release: "https://github.com/anthropics/claude-code/releases/tag/v2.1.293",
       });
     } else {
       assert.deepEqual(model.provenance, {

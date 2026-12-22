@@ -4,6 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import Module from "node:module";
 import { ClaudeCliAdapter } from "../src/adapters/claude-cli";
+import { CodexCliAdapter } from "../src/adapters/codex-cli";
 import { effectiveReviewSettings, externalAgentCatalog, normalizeConfig, resolvedWorkerRoute, resolveReviewers, type ExternalAgentConfig, type ReviewGateConfig } from "../src/config";
 import { createExecutorAdapter } from "../src/execution/adapters/factory";
 import { validateSelection } from "../src/settings/validation";
@@ -470,6 +471,161 @@ for (const { choice, display, effort } of fable52Efforts) {
       } else {
         assert.equal(argv[argv.indexOf("--effort") + 1], effort);
         assert.equal(argv.filter((token) => token === "--effort").length, 1);
+      }
+    });
+  });
+}
+
+// Issue #1247: one stand-in for both CLIs in both roles. It records what the
+// real adapters launch; it is not evidence that a provider accepts the model.
+const ROLE_CLI = `#!/usr/bin/env node
+const fs = require("node:fs");
+const argv = process.argv.slice(2);
+const record = (entry) => fs.appendFileSync(process.env.ROLE_CLI_CAPTURE, JSON.stringify(entry) + "\\n");
+const send = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
+const review = JSON.stringify({ verdict: "pass", summary: "ok", guidance: null, findings: [], error: null });
+const lines = (handle) => require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => handle(JSON.parse(line)));
+record({ argv });
+if (argv[0] === "exec") {
+  fs.writeFileSync(argv[argv.indexOf("--output-last-message") + 1], review);
+  send({ type: "item.completed", item: { type: "agent_message", text: review } });
+} else if (argv.includes("app-server")) {
+  lines(({ id, method, params }) => {
+    record({ method, params });
+    if (method === "initialize") send({ id, result: {} });
+    if (method === "thread/start") send({ id, result: { thread: { id: "thread" } } });
+    if (method === "turn/start") {
+      send({ id, result: { turn: { id: "turn" } } });
+      send({ method: "turn/completed", params: { threadId: "thread", turn: { id: "turn", status: "completed" } } });
+    }
+  });
+} else if (argv.includes("--print")) {
+  process.stdin.resume().on("end", () => send({ type: "result", result: review, usage: {} }));
+} else {
+  lines((message) => {
+    if (message.type === "control_request") {
+      send({ type: "control_response", response: { subtype: "success", request_id: message.request_id, response: { commands: [], models: [] } } });
+    } else if (message.type === "user") {
+      send({ type: "result", subtype: "success", is_error: false, result: "done", session_id: "session", user_message_uuid: message.uuid, usage: {} });
+    }
+  });
+}
+`;
+
+type RoleModel = { model: string; label: string; effort?: string; effortLabel?: string };
+const roleModelCases: Array<{
+  adapter: "claude-cli" | "codex-cli"; opening: string; shared?: RoleModel; review?: RoleModel; execution?: RoleModel;
+}> = [
+  { adapter: "claude-cli", opening: "claude-opus-5-5", shared: { model: "claude-opus-5-6", label: "Opus 5.6" } },
+  { adapter: "claude-cli", opening: "claude-sonnet-5-5", shared: { model: "claude-sonnet-5-6", label: "Sonnet 5.6", effort: "max", effortLabel: "Max" } },
+  { adapter: "claude-cli", opening: "claude-opus-5-5",
+    review: { model: "claude-opus-5-6", label: "Opus 5.6", effort: "xhigh", effortLabel: "Extra High (xhigh)" },
+    execution: { model: "claude-sonnet-5-6", label: "Sonnet 5.6", effort: "low", effortLabel: "Low" } },
+  { adapter: "claude-cli", opening: "claude-opus-5-5",
+    review: { model: "claude-sonnet-5-6", label: "Sonnet 5.6" },
+    execution: { model: "claude-opus-5-6", label: "Opus 5.6", effort: "max", effortLabel: "Max" } },
+  { adapter: "claude-cli", opening: "claude-haiku-4-5", shared: { model: "claude-haiku-5-5", label: "Haiku 5.5", effort: "high", effortLabel: "High" } },
+  { adapter: "claude-cli", opening: "claude-opus-5-5",
+    review: { model: "claude-haiku-5-5", label: "Haiku 5.5", effort: "low", effortLabel: "Low" },
+    execution: { model: "claude-sonnet-5-6", label: "Sonnet 5.6" } },
+  { adapter: "claude-cli", opening: "claude-opus-5-5",
+    review: { model: "claude-opus-5-6", label: "Opus 5.6" },
+    execution: { model: "claude-haiku-5-5", label: "Haiku 5.5", effort: "max", effortLabel: "Max" } },
+  { adapter: "codex-cli", opening: "gpt-6.1-sol", shared: { model: "gpt-6.3-astra", label: "GPT-6.3-Astra" } },
+  { adapter: "codex-cli", opening: "gpt-6.1-sol",
+    review: { model: "gpt-6.3-astra", label: "GPT-6.3-Astra", effort: "ultra", effortLabel: "Ultra — automatic task delegation" },
+    execution: { model: "gpt-6.2-sol", label: "GPT-6.2-Sol", effort: "high", effortLabel: "High" } },
+  { adapter: "codex-cli", opening: "gpt-6.1-sol",
+    review: { model: "gpt-6.2-sol", label: "GPT-6.2-Sol" },
+    execution: { model: "gpt-6.3-astra", label: "GPT-6.3-Astra", effort: "max", effortLabel: "Max" } },
+];
+
+for (const { adapter, opening, shared, review, execution } of roleModelCases) {
+  const title = shared ? `shared ${shared.model}` : `review ${review!.model} and execution ${execution!.model}`;
+  test(`${adapter}: ${title} survives Save and reopen and reaches both roles`, async (t) => {
+    await workspace(async (path, config) => {
+      const selection = { source: "external", id: "worker" } as const;
+      Object.assign(config, normalizeConfig({
+        ...config,
+        externalAgents: { worker: { adapter, model: opening, review: {}, execution: {} } },
+        execution: { workerResources: { runner: { selection, maxConcurrent: 1 } }, routes: { execute: [{ resourceId: "runner" }], research: [] } },
+        review: { ...config.review, primaryReviewers: [selection], subtaskReviewers: [selection] },
+      }));
+      await writeFile(path, JSON.stringify(config));
+      const pick = (scope: string, choice: RoleModel): Action[] => [
+        `${scope}odel:`, choice.label, ...(choice.effortLabel ? [`${scope === "M" ? "R" : "Shared r"}easoning:`, choice.effortLabel] : []),
+      ];
+      const worker = `worker [${adapter}]`;
+      await menu(path, config, [
+        "External workers", worker,
+        ...(shared ? pick("Shared m", shared) : []),
+        ...(review ? ["Advanced review overrides", ...pick("M", review), "Back"] : []),
+        ...(execution ? ["Advanced execution overrides", ...pick("M", execution), "Back"] : []),
+        "Apply edit", "Back", "Save changes",
+      ]);
+      const saved = normalizeConfig(JSON.parse(await readFile(path, "utf8")));
+      const definition = saved.externalAgents!.worker;
+      assert.equal(definition.model, shared?.model ?? opening);
+      assert.equal(definition.review!.model, review?.model);
+      assert.equal(definition.execution!.model, execution?.model);
+
+      // Reopen from disk: every scope shows what was chosen.
+      const shows = (label: string, next: string): Action => (options) => {
+        assert.ok(options.includes(label), `${label}: ${options.join(" | ")}`);
+        return next;
+      };
+      const roleRow = (choice?: RoleModel) => `Model: ${choice?.model ?? "inherit shared"}`;
+      await menu(path, structuredClone(saved), [
+        "External workers", worker,
+        shows(`Shared model: ${shared?.model ?? opening}`, "Advanced review overrides"), shows(roleRow(review), "Back"),
+        "Advanced execution overrides", shows(roleRow(execution), "Back"),
+        "Cancel", "Back", "Cancel",
+      ]);
+
+      if (process.platform === "win32") {
+        t.skip("POSIX executable fixture: adapter dispatch is not verified on Windows");
+        return;
+      }
+      const dir = join(path, "..");
+      const capture = join(dir, "calls.jsonl");
+      definition.command = join(dir, "role-cli.cjs");
+      definition.env = { ROLE_CLI_CAPTURE: capture };
+      await writeFile(definition.command, ROLE_CLI);
+      await chmod(definition.command, 0o755);
+      const calls = async () => {
+        const entries = (await readFile(capture, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+        await rm(capture);
+        return { argv: entries[0].argv as string[], rpc: entries.slice(1) };
+      };
+      const assertEffort = (argv: string[], effort?: string) => {
+        const flag = adapter === "claude-cli" ? "--effort" : "-c";
+        assert.deepEqual(argv.flatMap((token, index) => token === flag ? [argv[index + 1]] : []),
+          effort ? [adapter === "claude-cli" ? effort : `model_reasoning_effort="${effort}"`] : []);
+      };
+
+      const expectedReview = review ?? shared!;
+      for (const layer of ["primary", "subtask"] as const) {
+        const reviewer = resolveReviewers(saved, undefined, layer).reviewers[0]!;
+        const reviewAdapter = reviewer.adapter === "claude-cli" ? new ClaudeCliAdapter(reviewer)
+          : reviewer.adapter === "codex-cli" ? new CodexCliAdapter(reviewer) : assert.fail(reviewer.adapter);
+        const result = await reviewAdapter.run({ id: reviewer.id, cwd: dir, prompt: "review", bundleDir: dir, timeoutMs: 15_000 });
+        assert.equal(result.verdict, "pass", result.summary);
+        const { argv } = await calls();
+        assert.deepEqual(argv.flatMap((token, index) => token === "--model" ? [argv[index + 1]] : []), [expectedReview.model], layer);
+        assertEffort(argv, expectedReview.effort);
+      }
+
+      const expectedExecution = execution ?? shared!;
+      const turn = await createExecutorAdapter(saved, resolvedWorkerRoute(saved, "execute")[0]!.selection).run({
+        cwd: dir, prompt: "work", artifactDir: dir, turn: 1, signal: AbortSignal.timeout(15_000),
+      });
+      assert.equal(turn.failure, undefined);
+      const { argv, rpc } = await calls();
+      assertEffort(argv, expectedExecution.effort);
+      if (adapter === "claude-cli") {
+        assert.deepEqual(argv.flatMap((token, index) => token === "--model" ? [argv[index + 1]] : []), [expectedExecution.model]);
+      } else for (const method of ["thread/start", "turn/start"]) {
+        assert.equal(rpc.find((call) => call.method === method)?.params.model, expectedExecution.model, method);
       }
     });
   });

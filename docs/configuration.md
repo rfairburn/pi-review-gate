@@ -666,10 +666,13 @@ not Pi-scoped model names or live provider discovery:
 
 | Application | Label | Stored model ID |
 | --- | --- | --- |
+| Claude Code | Opus 5.6 | `claude-opus-5-6` |
 | Claude Code | Opus 5.5 | `claude-opus-5-5` |
 | Claude Code | Fable 5.1 | `claude-fable-5-1` |
 | Claude Code | Fable 5.2 | `claude-fable-5-2` |
+| Claude Code | Sonnet 5.6 | `claude-sonnet-5-6` |
 | Claude Code | Sonnet 5.5 | `claude-sonnet-5-5` |
+| Claude Code | Haiku 5.5 | `claude-haiku-5-5` |
 | Claude Code | Haiku 4.5 | `claude-haiku-4-5` |
 | Codex CLI | GPT-6.3-Astra | `gpt-6.3-astra` |
 | Codex CLI | GPT-6.2-Sol | `gpt-6.2-sol` |
@@ -698,15 +701,19 @@ GPT-6.2 Astra, and GPT-6.3 Astra were checked against the bundled
 All four list `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`, with a
 bundled default of `low`. This metadata does not change **CLI default**, which
 still sends no app-owned effort flag. The other Codex entries retain their
-Codex CLI 0.160.0 verification from 2026-10-05. The other Claude entries retain
-their 2026-10-05 verification. Fable 5.2 was verified on 2026-11-15,
-including its `low`, `medium`, `high`, `xhigh`, and `max` effort levels; its
-Claude Code default is Medium (`medium`), not the raw Anthropic API default of
-High (`high`). Claude Code 2.1.321 is version evidence for when the model was
-introduced, not an account-access or installed-runtime certification. Release
-maintenance must recheck those upstream sources and update catalog values and
-verification provenance when supported choices change. A catalog entry is a
-known CLI selection, not proof of
+Codex CLI 0.160.0 verification from 2026-10-05. The other Claude entries were
+rechecked on 2026-12-21. Fable 5.2 was verified on 2026-11-15, including its
+`low`, `medium`, `high`, `xhigh`, and `max` effort levels; its Claude Code
+default is Medium (`medium`), not the raw Anthropic API default of High
+(`high`). Claude Code 2.1.321 is version evidence for when the model was
+introduced, not an account-access or installed-runtime certification. Opus 5.6,
+Sonnet 5.6, and Haiku 5.5 were verified on 2026-12-21 with the same five effort
+levels and a Claude Code default of Medium (`medium`). Anthropic says to use
+Claude Code 2.1.354 or later with Opus 5.6 and Sonnet 5.6, and Enterprise
+organizations must allow those two first; Review Gate checks neither. Claude
+Code 2.1.293 introduced Haiku 5.5. Release maintenance must recheck those
+upstream sources and update catalog values and verification provenance when
+supported choices change. A catalog entry is a known CLI selection, not proof of
 account access: availability and alias resolution depend on CLI version,
 authentication, provider, plan, and organization policy. Settings do not probe a
 provider, start one, or authenticate on your behalf, and a release catalog does

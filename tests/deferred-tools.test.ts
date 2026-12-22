@@ -3972,6 +3972,14 @@ test("an executor's early unknown-tool result is explained from its captured cat
   assert.match(text, /nothing was executed/);
   assert.doesNotMatch(text, /Top-level tools|settings deny|executor deny/i, "the worker never attributes the omission to a deny selector");
 
+  // Pi 1.11's codemode answers for a script-only tool with other wording (#1249).
+  const scriptOnly = (name: string) => ({
+    ...early(name),
+    content: [{ type: "text", text: `Tool ${name} is not available as a direct tool call: call it from a codemode script, as \`await tools.${name}(args)\`` }],
+  });
+  assert.deepEqual(worker.clarifyExecutorMissingToolResult(scriptOnly("WebSearch")), replacement, "both native answers get the same explanation");
+  assert.equal(worker.clarifyExecutorMissingToolResult(scriptOnly("read")), undefined, "a captured tool keeps Pi's codemode advice");
+
   // A name inside the captured catalog is never relabeled, and the primary
   // (dynamic) boundary never uses the executor explanation.
   assert.equal(worker.clarifyExecutorMissingToolResult(early("read")), undefined);

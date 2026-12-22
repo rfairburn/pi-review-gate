@@ -298,6 +298,11 @@ function journaledMcpResultText(fixture: NativeMcpFixture, toolName: string): st
   return String(result.text);
 }
 
+/** CI's locked Pi must give the 1.11 advice, or these cases prove nothing about it. */
+function assertNativeScriptAdvice(native: string): void {
+  if (process.env.PI_REVIEW_GATE_EXPECT_PI_VERSION) assert.match(native, /call it from a codemode script/, `Pi's own answer: ${native}`);
+}
+
 // Since Pi 1.11, codemode answers a direct call to a tool only scripts reach
 // with "call it from a codemode script" instead of "Tool X not found". For a
 // tool Review Gate refuses, that advice leads to a call the gate then blocks.
@@ -312,7 +317,7 @@ test("real host: a direct call to a denied script-only MCP tool reports the sett
     { text: "fixture-script-only-deny-settled" },
   ]);
   await fixture.promptTurn("Attempt the denied script-only MCP tool directly.");
-  rootToolResult(fixture, SERVER_ECHO, true);
+  assertNativeScriptAdvice(resultText(rootToolResult(fixture, SERVER_ECHO, true)));
   const denied = journaledMcpResultText(fixture, SERVER_ECHO);
   assert.match(denied, /Top-level tools/, `the result names the settings cause: ${denied}`);
   assert.match(denied, /no operation was performed/);
@@ -347,7 +352,7 @@ test("real host: an executor's direct call to an omitted script-only MCP tool re
     { text: "fixture-executor-script-only-settled" },
   ]);
   await fixture.promptTurn("Attempt a script-only tool outside this executor's captured permissions.");
-  rootToolResult(fixture, SERVER_ECHO, true);
+  assertNativeScriptAdvice(resultText(rootToolResult(fixture, SERVER_ECHO, true)));
   const omitted = journaledMcpResultText(fixture, SERVER_ECHO);
   assert.match(omitted, /captured tool permissions/, `the result explains the captured limit: ${omitted}`);
   assert.doesNotMatch(omitted, /call it from a codemode script/, `the omitted tool is not advertised through codemode: ${omitted}`);

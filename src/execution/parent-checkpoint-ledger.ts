@@ -99,8 +99,9 @@ export interface ParentReviewHost {
   /** The live review state, or `undefined` when this parent has no review. */
   state(): ReviewGateState | undefined;
   /** Run in order with the owner's other uses of the window and its
-   * checkpoints. Never call it again from inside `work`. */
-  serialize<T>(work: () => Promise<T>): Promise<T>;
+   * checkpoints. Never call it again from inside `work`. `signal` cancels only
+   * the wait for a turn. */
+  serialize<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T>;
   /** Save the advanced window. Called only from inside `serialize`. */
   save(): Promise<ParentCheckpointSaveResult>;
 }
@@ -113,10 +114,9 @@ export interface ParentReviewHost {
 export interface ParentCheckpointLedgerEnv {
   config(): ReviewGateConfig;
   state(): ReviewGateState;
-  /** #1209: the parent's provider; absent is Pi. */
-  provider?(): ParentReviewHost["provider"];
-  /** #1209: see {@link ParentReviewHost.serialize}; absent runs directly. */
-  serialize?<T>(work: () => Promise<T>): Promise<T>;
+  /** #1209: the hosted parent, for its provider, live policy settings and
+   * order of work. Absent is Pi: its toggle, `config`, and no waiting. */
+  parent?(): Pick<ParentReviewHost, "provider" | "config" | "serialize"> | undefined;
   cwd(): string;
   notify?(message: string): void | Promise<void>;
   /** Only true or a save-and-retirement receipt confirms a durable parent sidecar write. */
@@ -150,20 +150,24 @@ export class ParentCheckpointLedger {
   constructor(private readonly env: ParentCheckpointLedgerEnv) {}
 
   reviewLandedChangesEnabled(): boolean {
-    const config = this.env.config();
-    return automaticPrimaryReviewEnabled(config, this.env.provider?.() ?? "pi")
+    const parent = this.env.parent?.();
+    const config = parent ? parent.config() : this.env.config();
+    // Unreadable settings never establish that unreviewed work may leave the review.
+    if (!config) return true;
+    return automaticPrimaryReviewEnabled(config, parent?.provider ?? "pi")
       && effectiveReviewSettings(config).reviewLandedChanges;
   }
 
-  private serialize<T>(work: () => Promise<T>): Promise<T> {
-    return this.env.serialize ? this.env.serialize(work) : work();
+  private serialize<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const parent = this.env.parent?.();
+    return parent ? parent.serialize(work, signal) : work();
   }
 
   /** Guard provenance, not a second parent baseline. At task admission record
    * which paths already differed from EACH verified parent checkpoint. Only
    * path identities are retained; no captured bytes replace checkpoint data. */
-  async preTaskParentChanges(sourceRoot: string): Promise<Map<ReviewCheckpointDescriptor, Set<string>>> {
-    return (await this.serialize(() => this.parentChangeProvenance(sourceRoot, false))).changes;
+  async preTaskParentChanges(sourceRoot: string, signal?: AbortSignal): Promise<Map<ReviewCheckpointDescriptor, Set<string>>> {
+    return (await this.serialize(() => this.parentChangeProvenance(sourceRoot, false), signal)).changes;
   }
 
   /**
@@ -189,7 +193,7 @@ export class ParentCheckpointLedger {
   async admitFreshTaskParentProvenance(
     sourceRoot: string, signal?: AbortSignal,
   ): Promise<Map<ReviewCheckpointDescriptor, Set<string>> | undefined> {
-    const admission = await this.serialize(() => this.parentChangeProvenance(sourceRoot, true, signal));
+    const admission = await this.serialize(() => this.parentChangeProvenance(sourceRoot, true, signal), signal);
     return admission.transition ? undefined : admission.changes;
   }
 

@@ -286,7 +286,7 @@ export async function runWaveTaskContinuation(
   const reviewWindowId = deps.state().reviewWindow?.id;
   const parentBaseline = activeExchangeBaseline(deps.state());
   const snapshotBaseline = parentBaseline?.kind === "snapshot" ? parentBaseline.snapshot : undefined;
-  const preTaskSnapshot = parentBaseline?.kind === "checkpoint" ? await deps.ledger.preTaskParentChanges(group.cwd)
+  const preTaskSnapshot = parentBaseline?.kind === "checkpoint" ? await deps.ledger.preTaskParentChanges(group.cwd, abort.signal)
     : snapshotBaseline ? await createWorkspaceSnapshot(group.cwd, {
     // #682: the group's admitted capture budgets (live for unpinned groups).
     maxFileBytes: deps.config.groupBase(group).maxFileBytes,

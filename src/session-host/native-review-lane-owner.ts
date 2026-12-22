@@ -56,7 +56,7 @@ import {
   type NativeReviewCoordinatorDependencies,
 } from "./native-review-coordinator";
 import type { NativeReviewRequest } from "./native-review-hook-protocol";
-import { withPendingResults } from "../review-readiness";
+import { withLandingConflicts, withPendingResults } from "../review-readiness";
 import {
   readPersistedReviewGateSnapshot,
   type PersistedReviewGateSnapshot,
@@ -374,7 +374,7 @@ export function createNativeReviewLaneOwner(
             const work = await nativeReviewLaneCombinedBackgroundState(
               backend, request, input.backgroundCensus, input.managedTaskCensus, input.managedTaskRevision);
             const tasks = input.pendingTaskResults?.(request.sessionId) ?? [];
-            return withPendingResults(work, tasks);
+            return withPendingResults(withLandingConflicts(work, input.landingConflicts?.(request.sessionId) ?? []), tasks);
           },
           admittedPiCommand,
           ...(scopedModels === undefined ? {} : { scopedModels }),

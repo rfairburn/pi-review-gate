@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { GenericCliAdapter } from "../src/adapters/generic-cli";
 import { createWorkspaceSnapshot } from "../src/capture";
 import { runReview } from "../src/review";
-import { ReviewReadinessController, type ReviewReadiness } from "../src/review-readiness";
+import { ReviewReadinessController, type ReviewReadiness, withLandingConflicts } from "../src/review-readiness";
 import { beginAgentRun, createState, hasPendingReviewActivity, setReviewWindowBaseline } from "../src/state";
 import { fakeNeedsChangesConfig } from "./helpers";
 
@@ -88,3 +88,12 @@ for (const phase of ["before capture", "before invocation", "during review"] as 
     assert.match(window.exchanges.at(-1)!.workspacePatch, /-original\n\+finished/);
   });
 }
+
+test("an unresolved landing conflict names its task and how to clear it", () => {
+  assert.deepEqual(withLandingConflicts({ state: "idle", revision: 1 }, []), { state: "idle", revision: 1 });
+  const held = withLandingConflicts({ state: "idle", revision: 1 }, ["task-1: worker"]);
+  assert.ok(held.state === "running" && held.count === 1);
+  assert.match(held.detail!, /task-1: worker.*SubtasksMarkClean/);
+  const unknown = withLandingConflicts({ state: "unknown", detail: "census unavailable" }, ["task-1: worker"]);
+  assert.ok(unknown.state === "unknown" && unknown.detail.startsWith("census unavailable; "));
+});

@@ -512,9 +512,9 @@ export type HostActivityCensusRead =
 export interface HostActivityCensus {
   /** Review-only fence; a terminal task can still be preparing its wake. */
   reviewActivityRevision?(): number | undefined;
-  /** #1209: review-only blockers {@link read} never counts as active work:
-   * unresolved landing conflicts, by the same rule as Pi's review readiness. */
-  reviewConflicts?(): number;
+  /** #1209: tasks whose unresolved landing conflict holds the parent review,
+   * by the same rule as Pi's review readiness. {@link read} never counts them. */
+  reviewConflicts?(): readonly string[];
   /** Run the canonical census now (read-only); fail closed to incomplete. */
   read(): Promise<HostActivityCensusRead>;
   /**
@@ -1146,7 +1146,7 @@ export class BackgroundExecutionController {
       this.ownedActivity = source.handle;
       this.hostActivity = {
         reviewActivityRevision: () => this.reviewActivityRevision(),
-        reviewConflicts: () => this.conflictReviewReadiness().length,
+        reviewConflicts: () => this.conflictReviewReadiness().map((task) => `${task.taskId}: ${task.title}`),
         read: () => this.readHostActivityCensus(),
         subscribe: (listener) => source.subscribe(listener),
       };
@@ -1166,8 +1166,7 @@ export class BackgroundExecutionController {
     this.ledger = new ParentCheckpointLedger({
       config: () => this.input.parentReview?.config() ?? this.input.config,
       state: () => this.parentReviewState(),
-      provider: () => this.input.parentReview?.provider ?? "pi",
-      serialize: (work) => this.input.parentReview ? this.input.parentReview.serialize(work) : work(),
+      parent: () => this.input.parentReview,
       cwd: () => this.input.cwd(),
       notify: (message) => this.input.notify?.(message),
       onAssociationsChanged: (associations) => this.input.parentReview

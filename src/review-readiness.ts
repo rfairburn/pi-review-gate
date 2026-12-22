@@ -21,10 +21,20 @@ export function nameBlockers(names: readonly string[]): string {
  * another turn, or admit a review because the active count just reached zero. */
 export function withPendingResults(work: ReviewReadiness, results: readonly string[]): ReviewReadiness {
   if (!results.length) return work;
-  const pending = `the parent still needs to process subtask results (${nameBlockers(results)}). If a notification is missing, ask the assistant to inspect the named subtasks with SubtasksInspect and finish the work`;
+  return withBlockers(work, results.length, `the parent still needs to process subtask results (${nameBlockers(results)}). If a notification is missing, ask the assistant to inspect the named subtasks with SubtasksInspect and finish the work`);
+}
+
+/** #1209: a settled task no longer counts as active, but its conflict markers
+ * are still in the parent's workspace. */
+export function withLandingConflicts(work: ReviewReadiness, tasks: readonly string[]): ReviewReadiness {
+  if (!tasks.length) return work;
+  return withBlockers(work, tasks.length, `subtask landing conflicts are unresolved (${nameBlockers(tasks)}). Ask the assistant to resolve them and call SubtasksMarkClean`);
+}
+
+function withBlockers(work: ReviewReadiness, count: number, pending: string): ReviewReadiness {
   if (work.state === "unknown") return { ...work, detail: `${work.detail}; ${pending}` };
-  if (work.state === "idle") return { ...work, state: "running", count: results.length, detail: pending };
-  return { ...work, count: work.count + results.length,
+  if (work.state === "idle") return { ...work, state: "running", count, detail: pending };
+  return { ...work, count: work.count + count,
     detail: `${work.detail ?? `${work.count} background task(s) remain active`} and ${pending}` };
 }
 

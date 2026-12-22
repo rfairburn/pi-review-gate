@@ -900,28 +900,27 @@ function trackRunActivity(
     const source = census;
     if (handoff !== undefined || retiring || run.signal.aborted || source === undefined) return CONTRIBUTION_UNKNOWN;
     let result: HostActivityCensusRead;
-    let conflicts = 0;
     try {
       const before = source.reviewActivityRevision?.();
       result = await source.read();
       if (result.status === "complete" && result.count === 0 && source.reviewActivityRevision
         && (before === undefined || before !== source.reviewActivityRevision())) return CONTRIBUTION_UNKNOWN;
-      conflicts = source.reviewConflicts?.() ?? 0;
     } catch {
       return CONTRIBUTION_UNKNOWN;
     }
     if (handoff !== undefined || retiring || run.signal.aborted || census !== source) return CONTRIBUTION_UNKNOWN;
-    const active = contributionOfRead(result);
-    return active.status === "known" ? { status: "known", count: active.count + conflicts } : active;
+    return contributionOfRead(result);
   };
 
-  return { contribution: () => current, read };
+  return { contribution: () => current, read, conflicts: () => census?.reviewConflicts?.() ?? [] };
 }
 
 /** One held run's managed contribution: its last published value and a fresh read (#824). */
 interface RunActivity {
   contribution(): NativeMcpLaneActivityContribution;
   read(): Promise<NativeMcpLaneActivityContribution>;
+  /** #1209: tasks whose landing conflict holds this conversation's review. */
+  conflicts(): readonly string[];
 }
 
 /**
@@ -1020,6 +1019,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         return CONTRIBUTION_UNKNOWN;
       }
     },
+    landingConflicts: (run: NativeMcpLaneRunScope): readonly string[] => runActivity.get(run)?.conflicts() ?? [],
     subscribe: (listener: (run: NativeMcpLaneRunScope) => void): (() => void) => {
       if (typeof listener !== "function") throw new TypeError("session-host: a lane activity listener must be a function");
       const entry = (run: NativeMcpLaneRunScope): void => listener(run);

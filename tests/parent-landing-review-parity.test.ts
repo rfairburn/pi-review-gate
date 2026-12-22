@@ -74,7 +74,7 @@ interface Parent {
   /** Settle the parent's next ordinary review; undefined when none ran. */
   settle(): Promise<string[] | undefined>;
   /** Hosted rows only. */
-  readonly native?: { coordinator: NativeReviewCoordinator; request(event: "UserPromptSubmit" | "Stop", id?: string): Promise<string | undefined>; restart(): Promise<void> };
+  readonly native?: { coordinator: NativeReviewCoordinator; request(event: "UserPromptSubmit" | "Stop", id?: string): Promise<string | undefined>; restart(): Promise<void>; saveSettings(change: { review?: object; reviewCaptureTimeoutMs?: number } | "not json"): Promise<void> };
 }
 
 function git(cwd: string, ...args: string[]): void {
@@ -247,6 +247,8 @@ async function openParent(t: TestContext, harness: Harness, options: Options): P
     native: {
       get coordinator() { return coordinator; },
       request,
+      saveSettings: (change) => writeFile(settingsFile, change === "not json" ? change
+        : JSON.stringify({ ...saved, ...change, review: { ...saved.review, ...change.review } })),
       async restart() {
         await coordinator.dispose();
         coordinator = openCoordinator();
@@ -313,23 +315,61 @@ test("an unresolved landing conflict holds the parent review only while landed r
     await parent.edit("parent\n");
     await parent.release();
     await parent.until("conflicted");
-    assert.equal(parent.controller.reviewReadiness().length, on ? 1 : 0);
-    const census = parent.controller.hostActivityCensus();
-    if (harness === "pi") return;
-    assert.equal(census?.reviewConflicts?.(), on ? 1 : 0);
     await until(() => parent.controller.reviewActivityRevision() !== undefined, "the conflict to settle");
-    let read = await census!.read();
-    for (let attempt = 0; attempt < 200 && read.status !== "complete"; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      read = await census!.read();
+    assert.equal(parent.controller.reviewReadiness().length, on ? 1 : 0);
+    if (harness !== "pi") {
+      const census = parent.controller.hostActivityCensus()!;
+      assert.equal(census.reviewConflicts!().length, on ? 1 : 0);
+      let read = await census.read();
+      for (let attempt = 0; attempt < 200 && read.status !== "complete"; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        read = await census.read();
+      }
+      assert.ok(read.status === "complete" && read.count === 0, `a conflict is not running work: ${JSON.stringify(read)}`);
     }
-    assert.ok(read.status === "complete" && read.count === 0, `the displayed count is unchanged: ${JSON.stringify(read)}`);
-    if (!on) return;
+    if (!on) {
+      assert.deepEqual(await parent.settle(), ["parent.txt"], "the parent's own conflicted edit stays reviewable");
+      return;
+    }
     assert.equal(await parent.settle(), undefined);
     await parent.edit("parent and worker\n");
     await parent.controller.markClean();
     assert.deepEqual(await parent.settle(), ["parent.txt", "worker.txt"], "the resolved result is reviewed");
   }))));
+});
+
+test("a failed checkpoint advance skips at most one hosted review", CASES, async (t) => {
+  await Promise.all((["claude", "codex"] as const).flatMap((harness) => [true, false].map((snapshotFailureFallback) =>
+    t.test(`${harness}: snapshot fallback ${snapshotFailureFallback ? "On" : "Off"}`, async (child) => {
+      const parent = await openParent(child, harness, { reviewed: true, reviewLandedChanges: false, held: true });
+      const review = { evidence: { snapshotFailureFallback } };
+      await parent.edit();
+      await parent.start();
+      await parent.until("running");
+      await parent.native!.saveSettings({ review, reviewCaptureTimeoutMs: 1 });
+      await parent.release();
+      await parent.until("landed");
+      await parent.native!.saveSettings({ review });
+      if (snapshotFailureFallback) {
+        // The shared fallback reviews from tool evidence, which carries no diff.
+        assert.deepEqual(await parent.settle(), []);
+        return;
+      }
+      assert.equal(await parent.settle(), undefined, "the failed snapshot is reported, not reviewed");
+      assert.deepEqual(await parent.settle(), ["parent.txt", "worker.txt"], "the landing it could not checkpoint stays in review");
+    }))));
+});
+
+each("unreadable settings never drop an unreviewed landing", ["claude", "codex"], async (t, harness) => {
+  const parent = await openParent(t, harness, { reviewed: false, reviewLandedChanges: false, held: true });
+  await parent.edit();
+  await parent.start();
+  await parent.until("running");
+  await parent.native!.saveSettings("not json");
+  await parent.release();
+  await parent.until("landed");
+  await parent.setLandedReview(true);
+  assert.deepEqual(await parent.settle(), ["parent.txt", "worker.txt"]);
 });
 
 each("a restart keeps a landing's checkpoint", ["claude", "codex"], async (t, harness) => {
@@ -383,7 +423,17 @@ test("a checkpoint step waits for the parent's settlement already in progress", 
   assert.deepEqual(await settled, ["parent.txt"]);
   assert.equal((await step)?.reviewHistory.length, 1, "the step sees the recorded review, not one in progress");
   await assert.rejects(host.serialize(async () => { throw new Error("synthetic"); }), /synthetic/);
+  let finish!: () => void;
+  const held = host.serialize(() => new Promise<void>((resolve) => { finish = resolve; }));
+  const interrupt = new AbortController();
+  let ran = false;
+  const queued = host.serialize(async () => { ran = true; }, interrupt.signal);
+  interrupt.abort(new Error("interrupted"));
+  await assert.rejects(queued, /interrupted/, "an interrupted task stops waiting while the parent is busy");
+  finish();
+  await held;
   assert.equal(await host.serialize(async () => "next"), "next", "a failed step never blocks the conversation");
+  assert.equal(ran, false);
 });
 
 test("a run without a review lane has no parent review", () => {

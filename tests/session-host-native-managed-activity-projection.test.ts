@@ -178,8 +178,8 @@ function endpointBroker() {
 
 /** A test-controlled census: a read answers `value` at read time; `signal()` notifies subscribers. */
 class FakeCensus implements HostActivityCensus {
-  conflicts = 0;
-  reviewConflicts(): number { return this.conflicts; }
+  conflicts: string[] = [];
+  reviewConflicts(): readonly string[] { return this.conflicts; }
   value: HostActivityCensusRead = { status: "incomplete" };
   reads = 0;
   readonly #listeners = new Set<() => void | Promise<void>>();
@@ -1032,7 +1032,7 @@ test("#824 the review lane's managed census is a fresh exact-run, exact-conversa
   assert.equal(await censusSecond(CONVERSATION_B), null, "a retired run is unknown");
 });
 
-test("#1209 a run's managed owner shares its own review lane's parent, and conflicts hold only the review census", async (t) => {
+test("#1209 a run's managed owner shares its own review lane's parent, and conflicts reach only its own review", async (t) => {
   let manager: InstanceManager | undefined;
   let drain: (() => Promise<unknown>) | undefined;
   const fakes = fakeOwners();
@@ -1063,9 +1063,12 @@ test("#1209 a run's managed owner shares its own review lane's parent, and confl
   owner!.census.set(0);
   await until(() => h.row(first).activeTasks, (value) => value === 0, "the row is idle");
   assert.equal(await h.reviewCensus(first)(CONVERSATION_A), 0);
-  owner!.census.conflicts = 1;
-  assert.equal(await h.reviewCensus(first)(CONVERSATION_A), 1, "an unresolved conflict holds the review");
-  assert.equal(h.row(first).activeTasks, 0, "and is not shown as running work");
+  owner!.census.conflicts = ["task-1: worker"];
+  const input = h.reviewCreates.find(({ rowId }) => rowId === first)!;
+  assert.deepEqual(input.landingConflicts?.(CONVERSATION_A), ["task-1: worker"]);
+  assert.deepEqual(input.landingConflicts?.(CONVERSATION_B), []);
+  assert.deepEqual(h.reviewCreates.find(({ rowId }) => rowId === second)!.landingConflicts?.(CONVERSATION_B), []);
+  assert.equal(await h.reviewCensus(first)(CONVERSATION_A), 0, "a conflict is not running work");
 });
 
 test("#824 a failed handoff or a not-ready preparation stays unknown for the review lane", async (t) => {

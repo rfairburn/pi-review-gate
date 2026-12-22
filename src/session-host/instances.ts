@@ -1622,6 +1622,9 @@ export interface NativeReviewLaneOwner {
 		 */
 		readonly managedTaskRevision?: (sessionId: string) => string;
 		readonly pendingTaskResults?: (sessionId: string) => readonly string[];
+		/** #1209: managed tasks whose unresolved landing conflict holds this
+		 * conversation's review. They are not active work, so no count includes them. */
+		readonly landingConflicts?: (sessionId: string) => readonly string[];
 		readonly confirmQueuedReviewPrompt?: NativeStatusObserver["confirmQueuedReviewPrompt"];
 		/**
 		 * #1217: what a coordinator needs to keep a conversation's review record
@@ -1858,6 +1861,8 @@ export interface NativeMcpLaneActivity {
 	 * incomplete, failed, superseded, or retiring read is `unknown`. Never rejects.
 	 */
 	readCurrent?(run: NativeMcpLaneRunScope): Promise<NativeMcpLaneActivityContribution>;
+	/** #1209 OPTIONAL: this run's tasks whose landing conflict holds its parent review. */
+	landingConflicts?(run: NativeMcpLaneRunScope): readonly string[];
 }
 
 /**
@@ -8928,6 +8933,11 @@ export class InstanceManager {
 				managedTaskRevision: (sessionId: string): string =>
 					this.#nativeReviewManagedTaskRevision(run, sessionId),
 				pendingTaskResults: sessionId => this.#reviewContinuations(run, sessionId)?.tasks ?? [],
+				landingConflicts: sessionId => {
+					const scope = run.mcpLane?.scope;
+					return scope?.runScope && this.#reviewContinuations(run, sessionId)
+						? this.#nativeMcpLaneActivity?.landingConflicts?.(scope.runScope) ?? [] : [];
+				},
 				confirmQueuedReviewPrompt: async (sessionId, previous, next, prompt) => {
 					const observer = run.observer;
 					const current = () => backend === "claude" && run.observer === observer

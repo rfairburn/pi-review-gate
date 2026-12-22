@@ -1168,17 +1168,27 @@ export function createNativeReviewCoordinator(
         try { return deps.readConfig(); } catch { return undefined; }
       },
       state: () => live()?.state,
-      serialize<T>(work: () => Promise<T>): Promise<T> {
+      serialize<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
         const conversation = live();
         if (!conversation) return work();
+        let started = false;
         const run = conversation.chain.catch(() => undefined).then(async () => {
+          signal?.throwIfAborted();
+          started = true;
           if (live() !== conversation) return work();
           trackOwners(conversation);
           admitted = conversation;
           try { return await work(); } finally { admitted = undefined; }
         });
         conversation.chain = run.catch(() => undefined);
-        return run;
+        if (!signal) return run;
+        // A held Stop can keep the chain for a whole review. An interrupted
+        // task stops waiting; its queued step then does nothing.
+        return new Promise<T>((resolve, reject) => {
+          const cancel = (): void => { if (!started) reject(signal.reason); };
+          signal.addEventListener("abort", cancel, { once: true });
+          void run.then(resolve, reject).finally(() => signal.removeEventListener("abort", cancel));
+        });
       },
       async save() {
         const conversation = live();
@@ -2327,7 +2337,10 @@ export function createNativeReviewCoordinator(
       if (evidenceUnavailable) {
         // A failed prospective capture with fallback Off skips one assessment.
         // Consume only its diagnostic at delivery, not the pending tool work.
-        if (output.queuedCheckpointFailureHandled && window.baseline.kind === "tool" && !window.baseline.fallback
+        // #1209: so does a failed advance after a landing. Its window still has
+        // the checkpoint from before the work, so a later Stop can compare it.
+        if (output.queuedCheckpointFailureHandled
+          && (window.baseline.kind === "checkpoint" || (window.baseline.kind === "tool" && !window.baseline.fallback))
           && !evidencePolicy.toolOnly && (!structured || matched)) onSkippedRebase(window);
         if (structured) return { action: "allow", userMessage: boundedUserMessage([
           ...notices, "This turn stays pending for a later Stop.",

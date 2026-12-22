@@ -461,7 +461,8 @@ notebook edit, which keeps the old and new cell source. Codex supplies a
 unified diff for an update and the whole text of an added or deleted file; a
 change that failed or was declined is labeled as proposed, not applied. A diff
 that is missing or over the size limit, or the part of it that is, is reported
-as omitted. Redaction reads the diff as plain text, so it can occasionally hide
+as omitted. A Claude Code edit that returned no patch at all shows none; that
+does not mean nothing changed. Redaction reads the diff as plain text, so it can occasionally hide
 a neighboring diff marker, or miss a value on the line after its key. The
 provider's claim is not independent proof of what is on disk.
 

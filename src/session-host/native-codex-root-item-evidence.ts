@@ -1441,9 +1441,11 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
           ...(toolInput === undefined ? {} : { toolInput }),
         });
       // Redaction can grow a diff past the projector's bound. The operation was
-      // still observed whole, so give up its diffs, not its completeness.
+      // still observed whole, so give up its diffs, not its completeness. A call
+      // that is incomplete even without them keeps the diffs it has.
       if (isResult && projection?.incomplete && payload.itemType === "fileChange" && payload.changes.some(({ diff }) => diff !== undefined)) {
-        projection = projectResult({ status: payload.status, changes: payload.changes.map(({ path, kind }) => changeOf({ path, kind }, true)) });
+        const bare = projectResult({ status: payload.status, changes: payload.changes.map(({ path, kind }) => changeOf({ path, kind }, true)) });
+        if (bare?.incomplete === false) projection = bare;
       }
     } catch {
       this.#discard("projector-error");

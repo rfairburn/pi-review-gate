@@ -2657,6 +2657,10 @@ test("#1222 real relay: a completed file change carries its actual diff, and a l
       ({ path: `g${index}.txt`, kind: update, diff: "token: a ".repeat(1_600) })));
     assert.equal(grown.incomplete, undefined);
     assert.deepEqual(grown.changes, [0, 1, 2].map((index) => ({ path: `g${index}.txt`, kind: "update", diffOmitted })));
+    // A call the shared 20-entry bound already leaves incomplete keeps the diffs it has.
+    const listed = await run("listed", "completed", Array.from({ length: 21 }, (_, index) => ({ path: `l${index}.txt`, kind: update, diff })));
+    assert.equal(listed.incomplete, true);
+    assert.equal(listed.changes.filter((change: Record<string, unknown>) => change.diff === diff).length, 20);
   } finally {
     tui.close();
     await h.close();

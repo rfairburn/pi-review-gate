@@ -850,6 +850,12 @@ test("a snapshot corrects only what was recorded by the revision it is known to 
   assert.deepEqual(ledger.snapshot().members.map((member) => member.id).sort(), [TASK_A, "bnewer"].sort());
   assert.equal(ledger.startRevision, starts + 1);
   assert.equal(ledger.observeStarted(SCOPE, { id: SHELL_A, kind: "shell" }).reason, "late-start-after-settle");
+  // An agent's end is recorded again after each turn, and the latest one is what counts.
+  const before = ledger.revision;
+  assert.equal(ledger.observeSettled(SCOPE, "mbrief").reason, "duplicate-settle");
+  assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, [
+    { id: TASK_A, kind: "task" }, { id: "bnewer", kind: "shell" }, { id: "mbrief", kind: "task" },
+  ], before).counts, { tasks: 1, shells: 1 });
   // The next one is newer than all of it.
   assert.deepEqual(ledger.applyCompleteSnapshot(SCOPE, [], ledger.revision).counts, { tasks: 0, shells: 0 });
 });

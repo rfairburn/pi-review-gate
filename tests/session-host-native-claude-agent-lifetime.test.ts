@@ -472,6 +472,8 @@ test("a complete list ends the agents it shows are over, and only on evidence it
     parks(lifetime);
     lifetime.reconcile(SCOPE, new Set(), lifetime.revision, null, SRC);
   }, []), [], "it did not continue by the list after that");
+  assert.deepEqual(after((lifetime) => { lifetime.observeTurnEnd(SCOPE, AGENT_A, null, SRC); }, []), [],
+    "its own list was refused, and nothing shows that it waited");
   assert.deepEqual(after(ends, []), [], "its turn ended owning nothing");
   assert.deepEqual(after(ends, [], null, 0), [AGENT_A], "but not by a list that may be older");
   assert.deepEqual(after(ends, [], AGENT_A), [AGENT_A], "nor by its own");

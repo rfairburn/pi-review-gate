@@ -329,7 +329,8 @@ export class NativeClaudeAgentLifetime {
       if (running.has(record.id) || record.owned.size > 0) {
         record.trusted = true;
         record.windowFloor ??= mark;
-      } else if (record.trusted && record.turnEnded && record.boundarySeq === 0 && !record.waking) {
+      } else if (record.trusted && record.turnEnded && record.boundarySeq === 0
+        && !record.boundaryUnreadable && !record.waking) {
         record.waking = true;
         record.touched = ++this.#seq;
       } else if (!record.trusted || record.turnEnded || record.completionSeq > 0 || !callerRunning) {

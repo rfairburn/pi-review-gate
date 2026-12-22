@@ -512,7 +512,14 @@ export class NativeClaudeBackgroundLedger {
     if (refused !== null) return refused;
     if (!isValidNativeClaudeBackgroundMemberId(id)) return this.#ignored("malformed-member");
     if (!this.#members.has(id)) {
-      if (this.#settled.has(id)) return this.#ignored("duplicate-settle");
+      if (this.#settled.has(id)) {
+        // An agent's end is recorded after each of its turns, so the newest one counts:
+        // a list built before it cannot bring the agent back.
+        this.#settled.delete(id);
+        this.#settled.set(id, ++this.#revision);
+        this.#finished.add(id);
+        return this.#ignored("duplicate-settle");
+      }
       // A start nobody recorded is news to a caller comparing starts.
       if (!startSeen) this.#startRevision += 1;
       this.#rememberSettled(id);

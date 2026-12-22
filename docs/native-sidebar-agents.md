@@ -852,8 +852,11 @@ Genuine holes in the ledger withdraw exactly as described below.
   both. An agent leaves the count when its own completion is recorded after a turn
   that left nothing running, or when Claude records that it failed or was stopped. It
   also leaves when a list shows that neither the agent nor anything it could be waiting
-  for is running. If it continues after all, its next hook counts it again. An agent
-  that appears in both places is one task, and a shell it started stays a shell.
+  for is running. An agent that was waiting stays for the first such list, since the end
+  of its work is about to wake it, and leaves at the next. If an agent continues after
+  all, its next hook counts it again. An agent does not wait for its own agent once that
+  one is waiting too, because Claude tells it at once. An agent that appears in both
+  places is one task, and a shell it started stays a shell.
 - A Monitor's output and Claude's own notice that the Monitor ended arrive in the same
   kind of record. The host takes a last line in the exact form of Claude's notice as
   the end, and anything else as output. A command that prints such a line itself makes

@@ -2,7 +2,7 @@ import { effectiveReviewEvidenceSettings, type ReviewGateConfig } from "./config
 import { compareFileSnapshots, createPathSnapshot, createWorkspaceSnapshot, withoutSnapshotContent, type FileSnapshot, type WorkspaceSnapshot, type ChangedFile } from "./capture";
 import { stat } from "node:fs/promises";
 import { realpathSync } from "node:fs";
-import { isWriteObservation, extractCandidatePaths, isObservablePathAddress, isUsableObservedPathIdentity, recordReviewEvidenceNote, type EvidenceState } from "./evidence";
+import { compareToolPathSnapshots, redactSnapshotText, isWriteObservation, extractCandidatePaths, isObservablePathAddress, isUsableObservedPathIdentity, recordReviewEvidenceNote, type EvidenceState } from "./evidence";
 import { expandHomePath } from "./apply-patch/paths";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { redactSensitiveText } from "./redaction";
@@ -351,16 +351,16 @@ export async function retainPrimaryToolAfter(input: {
     const candidate = input.state.candidates.get(resolve(input.cwd, expandHomePath(path)));
     if (!candidate) continue;
     try {
-      const after = await createPathSnapshot(input.cwd, candidate.absolutePath, {
+      const after = redactSnapshotText(await createPathSnapshot(input.cwd, candidate.absolutePath, {
         maxFileBytes: input.config.maxFileBytes, maxSnapshotBytes: input.config.maxSnapshotBytes,
-      });
+        captureOutsideWorkspaceContent: true,
+      }));
       const retainedBytes = [...input.state.candidates.values()].reduce((bytes, other) =>
         bytes + (other === candidate ? 0 : Buffer.byteLength(other.afterSnapshot?.content ?? "", "utf8")), 0);
-      const content = after.content === undefined ? undefined : redactSensitiveText(after.content);
+      const content = after.content;
       const omitted = content !== undefined && Buffer.byteLength(content, "utf8") > Math.max(0, input.config.maxSnapshotBytes - retainedBytes);
       candidate.afterSnapshot = { ...after,
-        ...(omitted ? { content: undefined, omittedReason: "snapshot_limit" as const }
-          : content !== undefined ? { content } : {}),
+        ...(omitted ? { content: undefined, omittedReason: "snapshot_limit" as const } : {}),
       };
       candidate.afterContentTruncated = omitted ? true : undefined;
       candidate.afterError = undefined;
@@ -379,11 +379,8 @@ export function retainedToolChanges(evidence: EvidenceState | undefined, exchang
   for (const candidate of evidence?.candidates.values() ?? []) {
     const before = exchangeSequence === undefined ? candidate.baseline : candidate.exchangeBaselines.get(exchangeSequence)?.snapshot;
     if (!before || !candidate.afterSnapshot) continue;
-    const change = compareFileSnapshots(before, candidate.afterSnapshot);
-    if (change) changes.push({ ...change,
-      ...(change.oldContent !== undefined ? { oldContent: redactSensitiveText(change.oldContent) } : {}),
-      ...(change.newContent !== undefined ? { newContent: redactSensitiveText(change.newContent) } : {}),
-    });
+    const change = compareToolPathSnapshots(redactSnapshotText(before), redactSnapshotText(candidate.afterSnapshot));
+    if (change) changes.push(change);
   }
   return changes;
 }

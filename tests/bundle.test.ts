@@ -18,7 +18,9 @@ test("completed exchange artifacts are not rewritten during later synchronizatio
     sideEffectChanges: [],
     workspacePatch: "first patch",
     sideEffectPatch: "",
-    evidenceEvents: [],
+    evidenceEvents: [undefined, false, true].map((isError, index) => ({
+      sequence: index + 1, phase: "tool_result" as const, toolName: "bash", summary: "r", candidatePaths: [], riskSignals: [], isError,
+    })),
     assistantSummaries: ["first summary"],
     userRequests: [{ sequence: 1, phase: "initial", text: "first request" }],
   };
@@ -33,6 +35,8 @@ test("completed exchange artifacts are not rewritten during later synchronizatio
     await syncReviewWindowArtifacts({ dir, cwd: dir, currentReviewSequence: 2, exchanges: [exchange] });
 
     assert.equal(await readFile(join(exchangeDir, "submitted.patch"), "utf8"), "first patch");
+    assert.equal(await readFile(join(exchangeDir, "tool-events.md"), "utf8"),
+      "- #1 tool_result bash OUTCOME NOT REPORTED: r\n- #2 tool_result bash: r\n- #3 tool_result bash ERROR: r\n");
     assert.equal(await readFile(join(exchangeDir, "assistant-summary.md"), "utf8"), "first summary");
   } finally {
     await rm(dir, { recursive: true, force: true });

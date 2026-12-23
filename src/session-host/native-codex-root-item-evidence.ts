@@ -127,7 +127,7 @@
  */
 
 import { EXECUTION_TOOL_NAMES } from "../execution/tool-names";
-import { projectObservedToolEvidence, type EvidenceEvent } from "../evidence";
+import { codexDynamicToolIsError, OMITTED_DIFF_EVIDENCE, projectObservedToolEvidence, uncapturedToolResultEvidence, type EvidenceEvent } from "../evidence";
 import {
   isSessionSendToolName,
   redactSessionPeerToolInput,
@@ -136,10 +136,13 @@ import {
 } from "./session-peer-tools";
 import { hasWithheldSessionSpawnCreation, isSessionSpawnToolName, redactSessionSpawnToolInput } from "./spawn-evidence";
 import { SAFE_CLONE_NOTICES } from "./workspace-creation";
+import { isNativeCodexIdentityOnlyItem } from "./native-codex-tui-relay";
 import type {
+  NativeCodexTuiRelayFileChange,
   NativeCodexTuiRelayMetadataEvent,
   NativeCodexTuiRelayRootEdgeNotice,
   NativeCodexTuiRelayRootItemEnvelope,
+  NativeCodexTuiRelayRootItemNotice,
   NativeCodexTuiRelayRootItemPayload,
 } from "./native-codex-tui-relay";
 import type { NativeCodexTuiRootFactsSnapshot } from "./native-codex-tui-root-facts";
@@ -348,7 +351,9 @@ interface ItemStage {
 interface OpenItem {
   readonly threadId: string;
   readonly turnId: string;
-  readonly itemType: NativeCodexTuiRelayRootItemPayload["itemType"];
+  readonly itemType: NativeCodexTuiRelayRootItemEnvelope["itemType"];
+  /** Names a completion whose own payload cannot be read. */
+  readonly toolName: string;
   /** #857: the paired start was a SessionSpawn clone request; its completion is withheld too. */
   readonly privateSpawn: boolean;
   agentAttested: boolean;
@@ -433,6 +438,33 @@ function toolInputOf(payload: NativeCodexTuiRelayRootItemPayload): Record<string
 /** The fixed marker a SessionSpawn clone completion keeps in place of any other provider text or error. */
 const SESSION_SPAWN_WITHHELD_CLONE_DIAGNOSTIC = "[clone diagnostic withheld]";
 
+/**
+ * Name the provider's `diff` text for what it is: a unified diff only for an
+ * update, and the file's whole content for an add or delete. A change that did
+ * not complete is labelled as proposed, so it never reads as an applied edit.
+ */
+function changeOf({ path, kind, diff }: NativeCodexTuiRelayFileChange, applied: boolean): Record<string, unknown> {
+  const field = kind === "update" ? "diff" : kind === "add" ? "newContent" : kind === "delete" ? "oldContent" : undefined;
+  if (diff === undefined || field === undefined) return { path, kind, diffOmitted: OMITTED_DIFF_EVIDENCE };
+  return { path, kind, ...(applied ? { [field]: diff } : { proposed: { [field]: diff } }) };
+}
+
+/** Room for one item's changes inside the shared projector's result detail. */
+const MAX_FILE_CHANGE_DETAIL_CHARS = 45_000;
+
+/** Keep whole diffs while they fit, in order; every path and kind stays, and each lost diff says so. */
+function changesOf(changes: readonly NativeCodexTuiRelayFileChange[], applied: boolean): Record<string, unknown>[] {
+  const bare = changes.map((change) => changeOf({ path: change.path, kind: change.kind }, applied));
+  let used = JSON.stringify(bare).length;
+  return changes.map((change, index) => {
+    const full = changeOf(change, applied);
+    const extra = JSON.stringify(full).length - JSON.stringify(bare[index]).length;
+    if (used + extra > MAX_FILE_CHANGE_DETAIL_CHARS) return bare[index]!;
+    used += extra;
+    return full;
+  });
+}
+
 function resultOf(payload: NativeCodexTuiRelayRootItemPayload, privateSpawn: boolean): unknown {
   // #857: a SessionSpawn clone completion keeps the provider status and only an
   // exact fixed clone notice; any other result text or error (which could quote
@@ -458,7 +490,10 @@ function resultOf(payload: NativeCodexTuiRelayRootItemPayload, privateSpawn: boo
     case "commandExecution":
       return { status: payload.status, exitCode: payload.exitCode, output: payload.output };
     case "fileChange":
-      return { status: payload.status, changes: payload.changes };
+      return {
+        status: payload.status,
+        changes: changesOf(payload.changes, payload.status === "completed"),
+      };
     case "mcpToolCall":
       return { status: payload.status, result: payload.result, error: payload.error };
     case "dynamicToolCall":
@@ -468,8 +503,11 @@ function resultOf(payload: NativeCodexTuiRelayRootItemPayload, privateSpawn: boo
   }
 }
 
-/** Failed and declined are reported distinctly; only a real failure is an error. */
-function isErrorOf(payload: NativeCodexTuiRelayRootItemPayload): boolean {
+/**
+ * Failed and declined are reported distinctly; only a real failure is an error.
+ * `undefined` means the provider reports no outcome at all for this item type.
+ */
+function isErrorOf(payload: NativeCodexTuiRelayRootItemPayload): boolean | undefined {
   switch (payload.itemType) {
     case "commandExecution":
       return payload.status === "failed" || (typeof payload.exitCode === "number" && payload.exitCode !== 0);
@@ -478,9 +516,10 @@ function isErrorOf(payload: NativeCodexTuiRelayRootItemPayload): boolean {
     case "mcpToolCall":
       return payload.status !== "declined" && (payload.status === "failed" || payload.error?.message != null);
     case "dynamicToolCall":
-      return payload.status === "failed" || payload.success === false;
+      // A decline is reported: its retained status says so.
+      return payload.status === "declined" ? false : codexDynamicToolIsError(payload.status, payload.success);
     case "webSearch":
-      return false;
+      return undefined;
   }
 }
 
@@ -796,6 +835,11 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       return;
     }
 
+    if (isNativeCodexIdentityOnlyItem(envelope.itemType)) {
+      this.#observeIdentityOnly(notice.item, token, discardItem);
+      return;
+    }
+
     // Pairing and replay are decidable from IDENTITY alone, so they are settled
     // here — before any payload is read. A rejected stage therefore never has its
     // command, output, or nested tool payload extracted at all.
@@ -830,11 +874,51 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       // A field the pinned schema REQUIRES for this type was missing, malformed,
       // or too large to carry whole: never a plausible-looking partial.
       discardItem("item-shape");
+      if (token === undefined) this.#deliverUnreadableCompletion(notice.item, itemKey);
       return;
     }
     const stage: ItemStage = { envelope, payload };
     if (token === undefined) this.#publish(stage, false);
     else this.#hold(stage, token);
+  }
+
+  /**
+   * #1222: a root tool whose payload this lane never reads. Its completion names
+   * the tool and outcome, as for an unsupported Claude Code tool. Its start is
+   * not synthesized. It takes no open or settled slot, so it can never exhaust
+   * the fences that protect captured payloads; the owning lane already admits
+   * one result per exact turn and item id.
+   */
+  #observeIdentityOnly(
+    item: NativeCodexTuiRelayRootItemNotice,
+    token: number | undefined,
+    discard: (reason: NativeCodexRootEvidenceDiscardReason) => void,
+  ): void {
+    if (item.envelope.phase !== "completed") return;
+    // An unconfirmed turn holds payload stages only. Disclose, never publish.
+    if (token !== undefined) { discard("authority-unproven"); return; }
+    const { toolName, outcome } = item.readIdentity();
+    this.#deliverIdentity(item.envelope, toolName, outcome === "not reported" ? undefined : outcome === "failure");
+  }
+
+  /** A paired call completed, but its result shape was unreadable: keep its name and outcome. */
+  #deliverUnreadableCompletion(item: NativeCodexTuiRelayRootItemNotice, itemKey: string): void {
+    const { envelope } = item;
+    const open = envelope.phase === "completed" ? this.#open.get(envelope.itemId) : undefined;
+    if (open === undefined) return;
+    const { outcome } = item.readIdentity();
+    // Declined is neither outcome this edge can name; the gap already discloses it.
+    if (outcome === "declined") return;
+    this.#open.delete(envelope.itemId);
+    this.#noteSettled(itemKey, envelope.itemType);
+    this.#deliverIdentity(envelope, open.toolName, outcome === "not reported" ? undefined : outcome === "failure");
+  }
+
+  #deliverIdentity(envelope: NativeCodexTuiRelayRootItemEnvelope, toolName: string, isError: boolean | undefined): void {
+    this.#deliver({
+      sessionId: envelope.threadId, turnId: envelope.turnId, toolId: envelope.itemId, incomplete: true,
+      result: uncapturedToolResultEvidence(toolName, NATIVE_CODEX_ROOT_ITEM_EVIDENCE_ADAPTER, envelope.itemId, isError),
+    });
   }
 
   /**
@@ -1312,7 +1396,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       this.#open.delete(envelope.itemId);
       this.#noteSettled(itemKey, envelope.itemType);
     } else {
-      this.#noteOpen(envelope, privateSpawn);
+      this.#noteOpen(envelope, toolNameOf(payload), privateSpawn);
     }
     const incomplete
       = projection.incomplete || payload.truncated || extraIncomplete || wasDisclosed || privateSpawn;
@@ -1338,17 +1422,18 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     const observationId = envelope.itemId;
     const isResult = envelope.phase === "completed";
     let projection: { event: NativeCodexProjectedToolEvidence; incomplete: boolean };
+    const projectResult = (result: unknown): typeof projection => this.#project({
+      stage: "end",
+      toolName,
+      adapter: NATIVE_CODEX_ROOT_ITEM_EVIDENCE_ADAPTER,
+      observationId,
+      ...(privateSpawn || toolInput === undefined ? {} : { toolInput }),
+      result,
+      isError: isErrorOf(payload),
+    });
     try {
       projection = isResult
-        ? this.#project({
-          stage: "end",
-          toolName,
-          adapter: NATIVE_CODEX_ROOT_ITEM_EVIDENCE_ADAPTER,
-          observationId,
-          ...(privateSpawn || toolInput === undefined ? {} : { toolInput }),
-          result: resultOf(payload, privateSpawn),
-          isError: isErrorOf(payload),
-        })
+        ? projectResult(resultOf(payload, privateSpawn))
         : this.#project({
           stage: "start",
           toolName,
@@ -1356,6 +1441,13 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
           observationId,
           ...(toolInput === undefined ? {} : { toolInput }),
         });
+      // Redaction can grow a diff past the projector's bound. The operation was
+      // still observed whole, so give up its diffs, not its completeness. A call
+      // that is incomplete even without them keeps the diffs it has.
+      if (isResult && projection?.incomplete && payload.itemType === "fileChange" && payload.changes.some(({ diff }) => diff !== undefined)) {
+        const bare = projectResult({ status: payload.status, changes: payload.changes.map(({ path, kind }) => changeOf({ path, kind }, true)) });
+        if (bare?.incomplete === false) projection = bare;
+      }
     } catch {
       this.#discard("projector-error");
       return undefined;
@@ -1408,7 +1500,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
     this.#settled.set(key, itemType);
   }
 
-  #noteOpen(envelope: NativeCodexTuiRelayRootItemEnvelope, privateSpawn: boolean): void {
+  #noteOpen(envelope: NativeCodexTuiRelayRootItemEnvelope, toolName: string, privateSpawn: boolean): void {
     // No eviction: an OPEN id is a replay fence the moment its call was
     // published, so capacity is enforced at admission (`#precheck`, `#publish`).
     // Deleting the oldest here would let that same id return as a second call.
@@ -1416,6 +1508,7 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       threadId: envelope.threadId,
       turnId: envelope.turnId,
       itemType: envelope.itemType,
+      toolName,
       privateSpawn,
       agentAttested: envelope.sourceScope === "agent",
       disclosed: false,

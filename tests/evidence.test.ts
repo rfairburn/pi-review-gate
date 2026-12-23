@@ -7,6 +7,7 @@ import {
   captureObservedToolPathAfterStates,
   collectEvidenceChanges,
   buildEvidenceBundle,
+  codexDynamicToolIsError,
   createEvidenceState,
   extractCandidatePaths,
   recordAcceptedReviewerQuestion,
@@ -667,8 +668,9 @@ test("evidence pre-captures a missing outside-worktree file before creation", as
     // POSIX this is byte-identical to `outside`.
     assert.equal(changes[0]?.path, outside.split(sep).join("/"));
     assert.equal(changes[0]?.status, "added");
-    assert.equal(changes[0]?.newContent, undefined);
-    assert.equal(changes[0]?.diffOmittedReason, "outside_workspace");
+    assert.equal(changes[0]?.oldContent, undefined);
+    assert.equal(changes[0]?.newContent, "created\n");
+    assert.equal(changes[0]?.diffOmittedReason, undefined);
   } finally {
     await rm(cwd, { recursive: true, force: true });
     await rm(outside, { force: true });
@@ -708,9 +710,9 @@ test("evidence pre-captures an existing outside-worktree file before modificatio
     // unchanged against the capture machinery's host-independent label.
     assert.equal(changes[0]?.path, outside.split(sep).join("/"));
     assert.equal(changes[0]?.status, "modified");
-    assert.equal(changes[0]?.oldContent, undefined);
-    assert.equal(changes[0]?.newContent, undefined);
-    assert.equal(changes[0]?.diffOmittedReason, "outside_workspace");
+    assert.equal(changes[0]?.oldContent, "before\n");
+    assert.equal(changes[0]?.newContent, "after\n");
+    assert.equal(changes[0]?.diffOmittedReason, undefined);
   } finally {
     await rm(cwd, { recursive: true, force: true });
     await rm(outside, { force: true });
@@ -748,14 +750,106 @@ test("outside-worktree evidence keeps an independent baseline for each exchange"
 
     assert.equal(cumulative.length, 0);
     assert.equal(correction.length, 1);
-    assert.equal(correction[0]?.oldContent, undefined);
-    assert.equal(correction[0]?.newContent, undefined);
+    assert.equal(correction[0]?.oldContent, "incorrect\n");
+    assert.equal(correction[0]?.newContent, "original\n");
     assert.equal(state.events[0]?.exchangeSequence, 1);
     assert.equal(state.events[1]?.exchangeSequence, 2);
   } finally {
     await rm(cwd, { recursive: true, force: true });
     await rm(outside, { force: true });
   }
+});
+
+test("#1222: outside-worktree content is redacted once at capture, and a change redaction hides is disclosed", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "pi-review-gate-evidence-outside-redaction-"));
+  const cwd = join(scratch, "work");
+  const outside = join(scratch, "outside.env");
+  const secret = (letter: string) => `api_key=${letter.repeat(48)}\n`;
+  const state = createEvidenceState();
+  try {
+    await mkdir(cwd);
+    await writeFile(outside, `mode=old\n${secret("x")}`, "utf8");
+    await recordToolCallEvidence({ state, cwd, toolName: "write", toolInput: { path: outside }, snapshotOptions });
+    assert.equal(JSON.stringify(serializeEvidenceState(state)).includes("x".repeat(48)), false, "saved state never holds the raw value");
+
+    await writeFile(outside, `mode=new\n${secret("x")}`, "utf8");
+    const [edited] = await collectEvidenceChanges(state, cwd, snapshotOptions);
+    assert.match(edited?.oldContent ?? "", /^mode=old\n/);
+    assert.match(edited?.newContent ?? "", /^mode=new\n/);
+    assert.equal(JSON.stringify(edited).includes("x".repeat(48)), false);
+    assert.equal(edited?.diffOmittedReason, undefined);
+
+    await writeFile(outside, `mode=old\n${secret("y")}`, "utf8");
+    const [hidden] = await collectEvidenceChanges(state, cwd, snapshotOptions);
+    assert.equal(hidden?.status, "modified", "the file hash still shows the change");
+    assert.equal(hidden?.diffOmittedReason, "redacted_content_changed");
+    assert.equal(JSON.stringify(hidden).includes("y".repeat(48)), false);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test("#1222: an outside file nothing changed is named without publishing its content", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "pi-review-gate-evidence-outside-unchanged-"));
+  const cwd = join(scratch, "work");
+  const outside = join(scratch, "outside.txt");
+  const state = createEvidenceState();
+  try {
+    await mkdir(cwd);
+    await writeFile(outside, "untouched content\n", "utf8");
+    await recordToolCallEvidence({ state, cwd, toolName: "write", toolInput: { path: outside }, snapshotOptions });
+    const unchanged = buildEvidenceBundle(state, (await collectEvidenceChanges(state, cwd, snapshotOptions)).map((change) => change.path));
+    assert.equal(unchanged.candidates.length, 1);
+    assert.equal(unchanged.candidates[0]?.baselineSnapshot?.content, undefined);
+    assert.equal(unchanged.candidates[0]?.baselineSnapshot?.omittedReason, "outside_workspace");
+
+    await writeFile(outside, "touched content\n", "utf8");
+    const changed = buildEvidenceBundle(state, (await collectEvidenceChanges(state, cwd, snapshotOptions)).map((change) => change.path));
+    assert.equal(changed.candidates[0]?.baselineSnapshot?.content, "untouched content\n");
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test("#1222: a missing outside before-state stays missing after the file is readable", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "pi-review-gate-evidence-outside-legacy-"));
+  const cwd = join(scratch, "work");
+  const outside = join(scratch, "outside.txt");
+  const state = createEvidenceState();
+  try {
+    await mkdir(cwd);
+    await writeFile(outside, "before\n", "utf8");
+    await recordToolCallEvidence({ state, cwd, toolName: "write", toolInput: { path: outside }, snapshotOptions });
+    // A baseline saved by an earlier version kept no outside content.
+    const candidate = [...state.candidates.values()][0]!;
+    candidate.baseline = { ...candidate.baseline!, content: undefined, omittedReason: "outside_workspace" };
+    await writeFile(outside, "after\n", "utf8");
+    const [change] = await collectEvidenceChanges(state, cwd, snapshotOptions);
+    assert.equal(change?.status, "modified");
+    assert.equal(change?.oldContent, undefined);
+    assert.equal(change?.diffOmittedReason, "outside_workspace");
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test("#1222: a Codex dynamic tool succeeds only when it says so", () => {
+  for (const [status, success, isError] of [
+    ["completed", true, false], ["completed", false, true], ["failed", null, true], ["failed", true, true],
+    ["completed", null, undefined], ["completed", "yes", undefined], [undefined, undefined, undefined],
+  ] as const) assert.equal(codexDynamicToolIsError(status, success), isError, `${status}/${success}`);
+});
+
+test("#1222: the digest separates an unreported outcome from success and failure", () => {
+  const state = createEvidenceState();
+  for (const isError of [undefined, false, true]) {
+    recordObservedToolEventEvidence({ state, cwd: "/w", selectedRoot: "/w", adapter: "x", stage: "end", toolName: "bash", result: "r", isError });
+  }
+  const lines = buildEvidenceBundle(state, []).markdown.split("\n").filter((line) => line.startsWith("- #"));
+  assert.match(lines[0]!, /tool_result x\/bash OUTCOME NOT REPORTED/);
+  assert.doesNotMatch(lines[1]!, /OUTCOME NOT REPORTED|ERROR/);
+  assert.match(lines[2]!, / ERROR/);
+  assert.doesNotMatch(lines[2]!, /OUTCOME NOT REPORTED/);
 });
 
 test("rememberFinalAssistantSummary extracts the last assistant text", () => {

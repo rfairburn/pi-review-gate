@@ -90,7 +90,8 @@
 import { createHash } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
 import { isAbsolute } from "node:path";
-import { MAX_OBSERVED_CONTENT_CHARS, projectObservedToolEvidence } from "../evidence";
+import { MAX_OBSERVED_CONTENT_CHARS, OMITTED_DIFF_EVIDENCE, projectObservedToolEvidence } from "../evidence";
+import { redactSensitiveText } from "../redaction";
 import { isRecord } from "../record-guard";
 import type {
   ClaudeReviewEvidenceTool,
@@ -677,9 +678,46 @@ const fieldList = (item: FieldSelector): FieldSelector => (value, lost) => {
 };
 
 const editFields = { old_string: fieldText, new_string: fieldText, replace_all: fieldBoolean };
+/** Decides only whether the call was observed whole, by the generic list and text bounds. */
 const patchList = fieldList(fieldObject({
   oldStart: fieldNumber, oldLines: fieldNumber, newStart: fieldNumber, newLines: fieldNumber, lines: fieldList(fieldText),
 }));
+/** Encoded room for one diff inside the shared projector's result detail. */
+const MAX_PATCH_DETAIL_CHARS = 48_000;
+
+/**
+ * #1222: Claude's structured hunks as one unified diff text, since the generic
+ * list cap keeps only 20 lines of a hunk. Whatever this leaves out is named in
+ * `diffOmitted` and never changes whether the call counts as observed whole. An
+ * over-limit diff is redacted whole first, then keeps its leading whole hunks.
+ */
+function unifiedPatch(patch: readonly unknown[]): { diff?: string; diffOmitted?: string } {
+  const hunks: string[] = [];
+  let unreadable = false;
+  for (const hunk of patch) {
+    if (!isRecord(hunk) || ![hunk.oldStart, hunk.oldLines, hunk.newStart, hunk.newLines].every(Number.isSafeInteger)
+      || !Array.isArray(hunk.lines) || !hunk.lines.every((line) => typeof line === "string")) return { diffOmitted: OMITTED_DIFF_EVIDENCE };
+    const lines = (hunk.lines as string[]).map((line) =>
+      fieldText(line, () => { unreadable = true; }) ?? `${line.slice(0, 1)}[line not captured]`);
+    hunks.push([`@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`, ...lines].join("\n"));
+  }
+  const notes = unreadable ? ["some lines not captured: unreadable or over the size limit"] : [];
+  const retained = (text: string) => ({ diff: text, ...(notes.length ? { diffOmitted: notes.join("; ") } : {}) });
+  const diff = hunks.join("\n");
+  if (JSON.stringify(diff).length <= MAX_PATCH_DETAIL_CHARS) return retained(diff);
+  const kept: string[] = [];
+  let used = 0;
+  for (const hunk of redactSensitiveText(diff).split(/\n(?=@@ -)/u)) {
+    used += JSON.stringify(hunk).length;
+    if (used > MAX_PATCH_DETAIL_CHARS) {
+      // Redaction alone can make every hunk fit, so only a real stop is named.
+      notes.push("later hunks not captured: over the size limit");
+      break;
+    }
+    kept.push(hunk);
+  }
+  return kept.length ? retained(kept.join("\n")) : { diffOmitted: OMITTED_DIFF_EVIDENCE };
+}
 const searchFields = { pattern: fieldText, path: fieldText };
 const matches = { filenames: fieldList(fieldText), numFiles: fieldNumber, truncated: fieldBoolean };
 
@@ -761,6 +799,10 @@ function projectClaudeToolObservation(
   // explicit error bit; reading that flag retains none of its content.
   const isError = event === "PostToolUseFailure" || (toolName.startsWith("mcp__")
     && isRecord(response) && !Array.isArray(response) && Array.isArray(response.content) && response.isError === true);
+  // #1222: an interrupted or still-running shell command has no final outcome,
+  // even though its hook event is the success one.
+  const outcome = !isError && isNativeHookShellLaunchTool(toolName) && isRecord(response)
+    && (response.interrupted === true || response.backgroundTaskId != null) ? undefined : isError;
   // #961: every root call is named by its exact tool name, call id, and genuine
   // observed outcome (the event it arrived on): a missing result is the fixed
   // identity-only result. A start is never synthesized: an uncaptured input
@@ -768,7 +810,7 @@ function projectClaudeToolObservation(
   // prior-exchange tail instead of treating an identity as an established start.
   type Edge = NativeReviewToolObservation["result"];
   const edges = (call: Edge, result: Edge) => ({ ...(call !== undefined ? { call } : {}), result: result ?? identityResult });
-  const identityResult = claudeReviewIdentityEvidence(toolName, toolId, isError);
+  const identityResult = claudeReviewIdentityEvidence(toolName, toolId, outcome);
   const managed = parseClaudeReviewManagedToolName(toolName);
   // Agent/Task, third-party MCP, and all other unsupported tools carry no input
   // or output, including failure text: identity and outcome only.
@@ -799,6 +841,7 @@ function projectClaudeToolObservation(
   const toolInput = selectFields(fields.input, value.tool_input, lost);
   const shell = isNativeHookShellLaunchTool(toolName);
   if (shell && typeof toolInput?.command !== "string") lost();
+  const project = (value: unknown) => projectObservedToolEvidence({ ...common, stage: "end", result: value, isError: outcome });
   let result: unknown;
   if (shell) result = selectBashResult(response, value.error, isError, lost);
   else if (isError) result = fieldText(value.error, lost);
@@ -822,12 +865,31 @@ function projectClaudeToolObservation(
       && isRecord(response) && typeof response.originalFile === "string") {
       selected.contentUnchanged = response.originalFile === selected.content;
     }
+    // The same fields the Codex lane uses for a provider's unified diff. An
+    // empty patch stays an empty list: it can also mean an omitted diff.
+    if (selected && isRecord(response) && Array.isArray(response.structuredPatch) && response.structuredPatch.length > 0) {
+      // Near the size limit, the listed form still decides completeness, so a
+      // shorter or trimmed diff text cannot make an oversized result look whole.
+      if (JSON.stringify(selected, null, 2).length > MAX_PATCH_DETAIL_CHARS - 8_000 && project(selected).incomplete) lost();
+      delete selected.structuredPatch;
+      Object.assign(selected, unifiedPatch(response.structuredPatch));
+    }
     result = selected;
     if (isRecord(response) && (response.truncated === true || response.countIsComplete === false)) lost();
   }
 
   const call = toolInput === undefined ? undefined : projectObservedToolEvidence({ ...common, stage: "start", toolInput });
-  const end = result === undefined && !isError ? undefined : projectObservedToolEvidence({ ...common, stage: "end", result, isError });
+  let end = result === undefined && !isError ? undefined : project(result);
+  if (end?.incomplete && isRecord(result) && result.diff !== undefined) {
+    // Too large together: keep the actual diff over the whole texts beside it.
+    const { content: _content, oldString: _oldString, newString: _newString, ...compact } = result;
+    lost();
+    end = project(compact);
+    if (end.incomplete) {
+      const { diff: _diff, ...bare } = compact;
+      end = project({ ...bare, diffOmitted: OMITTED_DIFF_EVIDENCE });
+    }
+  }
   return {
     sessionId, turnId, toolId,
     ...edges(call?.event, end?.event),
@@ -898,7 +960,7 @@ async function runClaudeToolObservation(
     // fallback never turns a failure into a success.
     const toolName = (call ?? result)?.toolName;
     const identityResult = toolName === undefined ? undefined
-      : claudeReviewIdentityEvidence(toolName, identity.toolId, event === "PostToolUseFailure" || result?.isError === true);
+      : claudeReviewIdentityEvidence(toolName, identity.toolId, event === "PostToolUseFailure" || result?.isError);
     const line = encodeNativeReviewToolObservation(bootstrap, observation)
       // If combined evidence is over the wire bound or contains an unsafe
       // field, keep a usable edge if possible, name the outcome by identity,

@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { CodexExecutorConfig } from "../../config";
+import { codexDynamicToolIsError } from "../../evidence";
 import { reviewerEnv, terminateProcessTree, waitForProcessCloseBounded, waitForPromiseBounded, type BoundedProcessClose, type ProcessRunResult } from "../../adapters/process";
 import { BoundedTextAccumulator, MEBIBYTE } from "../../jsonl";
 import { writeExecutorArtifacts } from "../artifacts";
@@ -757,6 +758,11 @@ function summarizeNotification(method: string, params: unknown): string {
   return `codex ${method}`;
 }
 
+/** Codex reports no outcome for some items. Leave it out rather than record a success. */
+function reportedOutcome(isError: boolean | undefined): { isError?: boolean } {
+  return isError === undefined ? {} : { isError };
+}
+
 function codexToolObservations(method: string, params: unknown): ExecutorToolObservation[] {
   if (method !== "item/started" && method !== "item/completed") return [];
   if (!isRecord(params) || !isRecord(params.item)) return [];
@@ -791,7 +797,7 @@ function codexToolObservations(method: string, params: unknown): ExecutorToolObs
     return [{
       stage, toolName: "web_search",
       ...(typeof item.id === "string" ? { observationId: item.id } : {}),
-      ...(stage === "end" ? { result: "(web search payload not captured)", isError: item.status === "failed" } : {}),
+      ...(stage === "end" ? { result: "(web search payload not captured)", ...reportedOutcome(item.status === "failed" ? true : undefined) } : {}),
     }];
   }
   if (type === "dynamictoolcall") {
@@ -800,7 +806,7 @@ function codexToolObservations(method: string, params: unknown): ExecutorToolObs
     return [{
       stage, toolName: "dynamic_tool_call", extensionTool: true,
       ...(typeof item.id === "string" ? { observationId: item.id } : {}),
-      ...(stage === "end" ? { result: "(dynamic tool payload not captured)", isError: item.success === false } : {}),
+      ...(stage === "end" ? { result: "(dynamic tool payload not captured)", ...reportedOutcome(codexDynamicToolIsError(item.status, item.success)) } : {}),
     }];
   }
   if (type === "mcptoolcall") {
@@ -811,7 +817,7 @@ function codexToolObservations(method: string, params: unknown): ExecutorToolObs
       extensionTool: true,
       toolName,
       ...(toolInput ? { toolInput } : {}),
-      ...(stage === "end" ? { result: item.result ?? item.error, isError: item.status === "failed" || item.error !== undefined } : {}),
+      ...(stage === "end" ? { result: item.result ?? item.error, isError: item.status === "failed" || item.error != null } : {}),
       ...(typeof item.id === "string" ? { observationId: item.id } : {}),
     }];
   }

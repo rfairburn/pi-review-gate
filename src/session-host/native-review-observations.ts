@@ -98,7 +98,7 @@ function provesNoEffect(call: Fragment, result: Fragment): boolean {
   const after = notebook ? output.new_source : output.newString;
   const texts = typeof before === "string" && typeof after === "string"
     && !before.includes(REDACTION_MARKER) && !after.includes(REDACTION_MARKER);
-  if (texts && before !== after) return false;
+  if ((texts && before !== after) || Object.hasOwn(output, "diff") || Object.hasOwn(output, "diffOmitted")) return false;
   if (Object.hasOwn(output, "structuredPatch")) {
     if (!Array.isArray(output.structuredPatch) || output.structuredPatch.length > 0) return false;
   }

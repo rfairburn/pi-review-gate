@@ -257,6 +257,7 @@
 import { isUtf8 } from "node:buffer";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import net from "node:net";
+import { codexDynamicToolIsError } from "../evidence";
 import { isRecord } from "../record-guard";
 import { nativePeerModel } from "./native-peer-model";
 import { isUserGuidance } from "./native-review-guidance";
@@ -1441,11 +1442,14 @@ function refuseHttp(socket: net.Socket, statusCode: number): void {
 /* ------------------------------------------------- private root-item capture */
 
 /**
- * The five provider item types whose safe fields may reach the private capture
- * edge. Every other item type — `agentMessage`, `reasoning`, `plan`, `todoList`,
- * `userMessage`, `approvalRequest`, `error`, and in particular the collaboration
- * items `collabAgentToolCall` and `subAgentActivity` — is not in this vocabulary,
- * so a child's or the operator's own conversation data is never read here.
+ * The provider item types that may reach the private capture edge. Safe payload
+ * fields are read for the first five only. The rest are root tool calls whose
+ * payload is never read: a collaboration call's prompt, receivers and agent
+ * states, or an image, stay behind, and only the tool's name and outcome cross
+ * (#1222). Every other item type (`agentMessage`, `reasoning`, `plan`,
+ * `todoList`, `userMessage`, `approvalRequest`, `error`, `subAgentActivity`) is
+ * not in this vocabulary, so a child's or the operator's own conversation data
+ * is never read here.
  */
 const CAPTURED_ITEM_TYPES: ReadonlySet<NativeCodexTuiRelayRootItemType> = new Set([
   "commandExecution",
@@ -1453,7 +1457,23 @@ const CAPTURED_ITEM_TYPES: ReadonlySet<NativeCodexTuiRelayRootItemType> = new Se
   "mcpToolCall",
   "dynamicToolCall",
   "webSearch",
+  "collabAgentToolCall",
+  "imageView",
+  "imageGeneration",
+  "sleep",
 ]);
+
+const IDENTITY_ONLY_ITEM_TYPES: ReadonlySet<NativeCodexTuiRelayRootItemType> = new Set([
+  "collabAgentToolCall",
+  "imageView",
+  "imageGeneration",
+  "sleep",
+]);
+
+/** True for a root tool item whose payload this edge never reads. */
+export function isNativeCodexIdentityOnlyItem(itemType: NativeCodexTuiRelayRootItemType): boolean {
+  return IDENTITY_ONLY_ITEM_TYPES.has(itemType);
+}
 
 /** Codex rust-v0.171.0 preserves `unifiedExecStartup` for model `exec_command`. */
 const AGENT_ITEM_SOURCES: ReadonlySet<string> = new Set(["agent", "unifiedExecStartup"]);
@@ -1496,7 +1516,19 @@ export type NativeCodexTuiRelayRootItemType =
   | "fileChange"
   | "mcpToolCall"
   | "dynamicToolCall"
-  | "webSearch";
+  | "webSearch"
+  | "collabAgentToolCall"
+  | "imageView"
+  | "imageGeneration"
+  | "sleep";
+
+/** What one completed item says about its call without any of its payload. */
+export interface NativeCodexTuiRelayRootItemIdentity {
+  /** The provider's bounded tool name, or its item type when it names none. */
+  readonly toolName: string;
+  /** `not reported` whenever the provider reported no recognized final outcome. */
+  readonly outcome: "success" | "failure" | "declined" | "not reported";
+}
 
 /**
  * The identity half of one provider tool item, read BEFORE any payload field.
@@ -1532,9 +1564,9 @@ export interface NativeCodexTuiRelayRootItemEnvelope {
 
 /**
  * One bounded structured read of a provider tool item's payload at one phase.
- * Each variant carries only that type's safe fields; no variant carries a diff,
- * a raw frame, a cwd, a process id, a plugin path, or any field outside this
- * closed shape. `truncated` is true when any field was clipped, omitted, or
+ * Each variant carries only that type's safe fields; no variant carries a raw
+ * frame, a cwd, a process id, a plugin path, or any field outside this closed
+ * shape. Only a completed file change carries its provider diff. `truncated` is true when any field was clipped, omitted, or
  * unreadable, so a partial read is a disclosure and never a silent loss.
  */
 export type NativeCodexTuiRelayRootItemPayload =
@@ -1550,7 +1582,7 @@ export type NativeCodexTuiRelayRootItemPayload =
       readonly itemType: "fileChange";
       readonly truncated: boolean;
       readonly status: string | null;
-      readonly changes: readonly { readonly path: string; readonly kind: string | null }[];
+      readonly changes: readonly NativeCodexTuiRelayFileChange[];
     }
   | {
       readonly itemType: "mcpToolCall";
@@ -1587,6 +1619,24 @@ export type NativeCodexTuiRelayRootItemPayload =
       readonly action: NativeCodexTuiRelayWebSearchAction | null;
     };
 
+/** One file of a completed or proposed file change. */
+export interface NativeCodexTuiRelayFileChange {
+  readonly path: string;
+  readonly kind: string | null;
+  /**
+   * The provider's own `diff` text, read at completion only. For an `update` it
+   * is a unified diff; for an `add` or `delete` it is that file's whole content.
+   * Absent before completion.
+   */
+  readonly diff?: string;
+  /**
+   * The completed item's diff was missing, unreadable, or over the text bound.
+   * Kept apart from the item's `truncated`: the operation itself was read whole,
+   * so losing its diff must not make the call look half observed.
+   */
+  readonly diffOmitted?: true;
+}
+
 /**
  * One item at one phase, as it crosses the private edge.
  *
@@ -1602,6 +1652,8 @@ export type NativeCodexTuiRelayRootItemPayload =
 export interface NativeCodexTuiRelayRootItemNotice {
   readonly envelope: NativeCodexTuiRelayRootItemEnvelope;
   readPayload(): NativeCodexTuiRelayRootItemPayload | null;
+  /** The tool's name and final outcome only, for an item whose payload is not captured. */
+  readIdentity(): NativeCodexTuiRelayRootItemIdentity;
 }
 
 /**
@@ -1895,9 +1947,30 @@ function readRootItemEnvelope(
         // A thunk: identity crosses the edge now, payload only on the caller's
         // say-so, and never at all for an item the caller rejects on identity.
         readPayload: () => readRootItemPayload(itemType, phase, rawItem),
+        readIdentity: () => readRootItemIdentity(itemType, rawItem),
       },
     },
   };
+}
+
+/** Read a completed item's name and outcome. Nothing else of the item is read. */
+function readRootItemIdentity(
+  itemType: NativeCodexTuiRelayRootItemType,
+  rawItem: Record<string, unknown>,
+): NativeCodexTuiRelayRootItemIdentity {
+  const { status, exitCode } = rawItem;
+  const failed = status === "failed" || (itemType === "commandExecution" && Number.isSafeInteger(exitCode) && exitCode !== 0)
+    || (itemType === "mcpToolCall" && rawItem.error != null)
+    || (itemType === "dynamicToolCall" && codexDynamicToolIsError(status, rawItem.success) === true)
+    || (itemType === "imageGeneration" && rawItem.failure != null);
+  // A result field that is unreadable reports no outcome, whatever the status says.
+  const unreported = (itemType === "commandExecution" && exitCode != null && !Number.isSafeInteger(exitCode))
+    || (itemType === "dynamicToolCall" && codexDynamicToolIsError(status, rawItem.success) === undefined);
+  return Object.freeze({
+    toolName: new CaptureReader().text(rawItem.tool, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_NAME_CHARS) || itemType,
+    outcome: status === "declined" ? "declined" : failed ? "failure"
+      : status === "completed" && !unreported ? "success" : "not reported",
+  });
 }
 
 /**
@@ -1909,14 +1982,16 @@ function readRootItemEnvelope(
  * `null` in that field with the shape still valid, and any clip, omission, or
  * unreadable optional field sets `truncated` so the consumer is told.
  *
- * The `diff` of a file change is deliberately never read: it is unbounded, and
- * the review lane already sees the real change in the workspace diff it captures.
+ * A file change's `diff` is read only at completion, under the same text bound
+ * as any other field (#1222). The workspace diff cannot stand in for it: that
+ * diff misses files outside the workspace and does not exist under Tools only.
  */
 function readRootItemPayload(
   itemType: NativeCodexTuiRelayRootItemType,
   phase: "started" | "completed",
   rawItem: Record<string, unknown>,
 ): NativeCodexTuiRelayRootItemPayload | null {
+  if (IDENTITY_ONLY_ITEM_TYPES.has(itemType)) return null;
   const reader = new CaptureReader();
   /** How many REQUIRED fields for this type were present-but-malformed. */
   let requiredMalformed = 0;
@@ -1981,7 +2056,7 @@ function readRootItemPayload(
   }
 
   if (itemType === "fileChange") {
-    const changes: { path: string; kind: string | null }[] = [];
+    const changes: NativeCodexTuiRelayFileChange[] = [];
     if (Array.isArray(rawItem.changes)) {
       const entries = rawItem.changes as readonly unknown[];
       if (entries.length > NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_PATHS) reader.truncated = true;
@@ -1996,7 +2071,12 @@ function readRootItemPayload(
           reader.truncated = true;
           continue;
         }
-        changes.push({ path, kind: readChangeKind(entry.kind, reader) });
+        const kind = readChangeKind(entry.kind, reader);
+        if (phase !== "completed") { changes.push({ path, kind }); continue; }
+        const text = new CaptureReader().text(entry.diff, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS);
+        // The shared projector also refuses C1 controls, for the whole result.
+        const diff = text !== null && /[\u0080-\u009F]/u.test(text) ? null : text;
+        changes.push({ path, kind, ...(diff === null ? { diffOmitted: true as const } : { diff }) });
       }
     } else {
       // `changes` is required by the pinned schema: absent or not-an-array

@@ -101,6 +101,7 @@ import {
   MAX_OBSERVED_PATHS_PER_EVENT,
   isBoundedEvidenceText,
   projectObservedToolEvidence,
+  uncapturedToolResultEvidence,
   uncapturedToolResultSummary,
   type EvidenceEvent,
 } from "../evidence";
@@ -256,26 +257,24 @@ export function hasClaudeReviewToolPayloadEvidence(toolName: string): boolean {
  * is not captured (any tool outside the payload set, or a payload this lane
  * could not retain) is still named in the evidence by its exact tool name, call
  * id, and genuine observed outcome — the provider event it arrived on
- * (`PostToolUse` success, `PostToolUseFailure` failure) — with no payload and no
- * failure text. This summary is the only text such an edge carries. There is no
+ * (`PostToolUse` success, `PostToolUseFailure` failure), or not reported for a shell
+ * command that was interrupted or left running — with no payload and no failure
+ * text. This summary is the only text such an edge carries. There is no
  * identity-only call: an uncaptured start stays absent, so an identity never
  * stands in for the start a same-turn response boundary requires.
  */
 export const claudeReviewUncapturedResultSummary = uncapturedToolResultSummary;
 
 /** The canonical identity-only result edge for one root call. */
-export function claudeReviewIdentityEvidence(toolName: string, toolId: string, isError = false): NativeReviewToolEvidenceEvent {
-  return {
-    phase: "tool_result", toolName, adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: toolId,
-    summary: claudeReviewUncapturedResultSummary(isError), candidatePaths: [],
-    riskSignals: isError ? ["tool_result_error"] : [], isError,
-  };
+export function claudeReviewIdentityEvidence(toolName: string, toolId: string, isError: boolean | undefined): NativeReviewToolEvidenceEvent {
+  // The wire decoder compares these exact values, so neither is a display projection.
+  return { ...uncapturedToolResultEvidence(toolName, CLAUDE_REVIEW_EVIDENCE_ADAPTER, toolId, isError), toolName, observationId: toolId };
 }
 
 /** True only for an edge exactly equal to {@link claudeReviewIdentityEvidence}'s shape for its own fields. */
 export function isClaudeReviewIdentityEvidence(value: unknown): boolean {
   if (!isRecord(value) || Array.isArray(value) || typeof value.toolName !== "string" || typeof value.observationId !== "string"
-    || value.phase !== "tool_result" || typeof value.isError !== "boolean") return false;
+    || value.phase !== "tool_result" || (value.isError !== undefined && typeof value.isError !== "boolean")) return false;
   const expected = claudeReviewIdentityEvidence(value.toolName, value.observationId, value.isError);
   return JSON.stringify(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
     === JSON.stringify(Object.entries(expected).sort(([a], [b]) => a.localeCompare(b)));
@@ -921,7 +920,7 @@ function parseToolEvidence(
     // its name must itself be a bounded, redaction-stable identity.
     if (!incomplete || !isClaudeReviewToolName(value.toolName) || redactSensitiveText(value.toolName) !== value.toolName
       || value.toolName.toLowerCase().includes(token)) return undefined;
-    return claudeReviewIdentityEvidence(value.toolName, toolId, value.isError === true);
+    return claudeReviewIdentityEvidence(value.toolName, toolId, value.isError as boolean | undefined);
   }
   if (!hasClaudeReviewToolPayloadEvidence(value.toolName)) return undefined;
   // #961: the launch credential authenticates the row, not the relay's
@@ -1100,7 +1099,7 @@ export function restrictClaudeReviewManagedEvidence(
   const { call: _call, result, ...identity } = observation;
   return {
     ...identity,
-    ...(result === undefined ? {} : { result: claudeReviewIdentityEvidence(result.toolName, observation.toolId, result.isError === true) }),
+    ...(result === undefined ? {} : { result: claudeReviewIdentityEvidence(result.toolName, observation.toolId, result.isError) }),
     incomplete: true,
   };
 }

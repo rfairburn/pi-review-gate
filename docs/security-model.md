@@ -1099,7 +1099,8 @@ For delegated workers and research subtasks:
   refuses any name the rule does not permit. The denials are as fixed as a captured
   list, but a permitted tool registered after admission becomes available. This
   trades an exact name list for parity with Pi-launched workers; use
-  `tools.executorDeny` to withhold a specific tool (see
+  `tools.executorDeny` to withhold a specific tool from tasks admitted afterward, and
+  disable it in Pi to withhold it from an existing task (see
   [Native Pi tools](native-pi-tools.md#workers-launched-from-hosted-claude-code-or-codex)).
   Research workers intersect the parent's
   authorization with a read-only allowlist that excludes `ApplyPatch`, the

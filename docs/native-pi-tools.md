@@ -247,7 +247,8 @@ launches.
 - **The rule is fixed, not the list of names.** Denials and restrictions are
   captured at admission and later settings changes do not alter them. A permitted
   tool that Pi registers later, including when the task is continued, is available
-  to this worker. A worker launched from Pi stays limited to the names its parent
+  to this worker. A denial added after admission does not reach an existing task,
+  so remove or disable such a tool in Pi instead. A worker launched from Pi stays limited to the names its parent
   had at task start.
 
 ## Scoped tool denial (top-level and executor)

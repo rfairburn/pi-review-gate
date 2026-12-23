@@ -12,7 +12,8 @@
  * - {@linkcode readPersistedReviewGateSnapshot} and
  *   {@linkcode resolveNativeWorkerToolCeiling}: one fresh saved-settings
  *   snapshot and the parent tool ceiling computed from it, per Start and per
- *   Add.
+ *   Add. MCP, extension, and codemode names need a running Pi, so the ceiling
+ *   carries a launch tool rule for them that the Pi worker resolves (#1208).
  *
  * One owner serves one run, never a registry. The host constructs it with the
  * exact {@linkcode NativeMcpLaneRunScope} object its lane hands out, the
@@ -270,7 +271,11 @@ export function createNativeManagedConversationOwner(options: NativeManagedConve
         settings: snapshot.config,
         nativeCodemodeAvailable: nativeCodemodeAvailable === true,
       }, testHooks?.ceiling);
-      return { config: snapshot.config, authorizedTools: ceiling.parentCeiling };
+      return {
+        config: snapshot.config,
+        authorizedTools: ceiling.parentCeiling,
+        ...(ceiling.launchToolRule === undefined ? {} : { launchToolRule: ceiling.launchToolRule }),
+      };
     } catch {
       return undefined;
     }

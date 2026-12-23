@@ -192,11 +192,11 @@ authorization grant or a configuration write.
   withdrawn, hidden, disabled, or excluded name becomes absent, stale entries
   cannot serve it, and a call naming it fails. Re-enablement applies within the
   same restrictions, and delegated workers never see beyond their captured
-  catalog.
+  catalog or [captured rule](#workers-launched-from-hosted-claude-code-or-codex).
 
 ## Delegated Pi workers: the fixed captured ceiling
 
-A Pi worker launches with an explicit `--tools` catalog captured from the
+A Pi worker launched from Pi gets an explicit `--tools` catalog captured from the
 parent's authorized tools at task start, and that ceiling never widens afterward
 — later registrations, `/mcp` re-enablement, or reconfiguration apply only
 within it
@@ -213,10 +213,43 @@ within it
   forcing native declarations or weakening ordinary/control startup checks. A newly
   captured executor also applies the exact-name `tools.executorDeny` list at admission
   (see [Scoped tool denial](#scoped-tool-denial-top-level-and-executor)).
+- A hosted Claude Code or Codex parent has no Pi registry to capture names from.
+  See [Workers launched from hosted Claude Code or Codex](#workers-launched-from-hosted-claude-code-or-codex).
 - Research workers never receive codemode or any MCP tool name, and a supplied
   catalog cannot add either back: it fails closed at subset validation. External
   harnesses are unchanged (Claude with settings, skills, plugins, and MCP
   disabled; Codex's sandbox; generic binaries ineligible for research).
+
+### Workers launched from hosted Claude Code or Codex
+
+A Pi worker gets the same eligible MCP, extension, and codemode tools whether Pi,
+hosted Claude Code, or hosted Codex launched it. A hosted parent cannot list those
+names, so admission captures a fixed rule next to the exact built-in and
+review-gate names. The worker checks that rule against its own Pi registry when it
+launches.
+
+- **Discovery grants nothing.** A tool is available only when the worker's own Pi
+  registers it, under Pi's configuration, exposure, and project trust, and the
+  captured rule permits it. Review-gate reads no MCP configuration and starts no
+  extra Pi process to find tools.
+- **The same limits apply.** `tools.executorDeny`, the worker role filters, and
+  names a Pi worker never receives are part of the rule. Pi also gets the withheld
+  names as `--exclude-tools`, so they are never registered. Review-gate's web tool
+  names stay withheld while `web.enabled` is off, and `powershell` where the host
+  cannot run it, even if an extension uses the same name. Research workers get no
+  rule, and therefore no MCP, codemode, or other extension tools.
+- **Session-host Pi arguments still narrow.** `--tools` and `--exclude-tools` keep
+  Pi's own meaning. `--no-mcp` withholds MCP tools. `--no-extensions` withholds
+  extension tools, and MCP and codemode unless `-e builtin:mcp` or
+  `-e builtin:codemode` selects them. `--no-approve` withholds all MCP and
+  extension tools, because a tool's name does not show whether project-local
+  configuration supplied it.
+- **The rule is fixed, not the list of names.** Denials and restrictions are
+  captured at admission and later settings changes do not alter them. A permitted
+  tool that Pi registers later, including when the task is continued, is available
+  to this worker. A denial added after admission does not reach an existing task,
+  so remove or disable such a tool in Pi instead. A worker launched from Pi stays limited to the names its parent
+  had at task start.
 
 ## Scoped tool denial (top-level and executor)
 

@@ -923,7 +923,8 @@ export class NativeWorkerToolCandidatesUnavailableError extends Error {
  *    It never widens it.
  *
  * Dynamic MCP and extension tools and saved or retained deny-only names are
- * never included (follow-up #740 covers dynamic discovery).
+ * never included. Worker admission covers the dynamic ones with a launch tool
+ * rule the child resolves (#1208); sidebar coverage stays with #740.
  *
  * Steps 1 and the prelaunch part of 2 (host restrictions, host-only and
  * settings/platform availability, never kind/deny/initial-set) are composed

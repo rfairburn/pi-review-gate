@@ -7,7 +7,7 @@
  * restored or retried task from widening authorization.
  */
 import { GIT_READ_TOOL_NAME } from "../git-read/tool";
-import { CODEMODE_TOOL_NAME } from "../tool-inventory";
+import { CODEMODE_TOOL_NAME, DEFERRED_TOOL_SEARCH_NAME, NATIVE_MCP_RESOURCE_HELPER_NAMES } from "../tool-inventory";
 export const EXECUTOR_TOOL_CATALOG_ENV = "PI_REVIEW_GATE_EXECUTOR_TOOL_CATALOG";
 /**
  * Re-exported canonical binding (#279). The definition lives in the pure
@@ -74,9 +74,40 @@ export const DEFAULT_EXECUTOR_INITIAL_TOOL_ORDER = [
   CODEMODE_TOOL_NAME,
 ] as const;
 
+/**
+ * #1208: the parent authority over tool names that only a running Pi can
+ * report (MCP servers, third-party extensions, native codemode). A parent with
+ * no live Pi registry records this rule instead of the names. It is authority,
+ * not discovery: the worker admits a name only when its own live registry
+ * provides it AND this rule permits it.
+ */
+export interface LaunchToolRule {
+  /** Exact names never admitted: denied, restricted, or outside the worker role. */
+  withheld: string[];
+  /** Non-MCP names: any, or only these exact names. */
+  ordinary: "any" | string[];
+  /** Native MCP names: any, or only these exact names. */
+  mcp: "any" | string[];
+}
+
+/** The rule as captured for one admitted Pi worker task. */
+export interface ExecutorLaunchToolRule extends LaunchToolRule {
+  /**
+   * Which rule-admitted names start active: every one of them (deferred tools
+   * off), or only these when the worker's registry provides them.
+   */
+  initialActive: "all" | string[];
+}
+
 export interface ExecutorToolCatalog {
   allowedToolCatalog: string[];
   initialActiveTools: string[];
+  /**
+   * #1208: present only for tasks admitted without a live Pi registry. Fixed at
+   * admission like the exact names; Pi workers apply it, and every other
+   * executor ignores it.
+   */
+  launchToolRule?: ExecutorLaunchToolRule;
 }
 
 /** Records that carry the durable catalog contract (task and operation records). */
@@ -140,6 +171,46 @@ export function normalizeToolNames(names: readonly string[], label = "tool set")
   return normalized;
 }
 
+/** Whether Pi treats the name as an MCP tool for `--tools` filtering. */
+export function isNativeMcpToolName(name: string): boolean {
+  return name.startsWith("mcp__") || NATIVE_MCP_RESOURCE_HELPER_NAMES.has(name);
+}
+
+/**
+ * The one authorization decision for a name outside the exact catalog. The
+ * loader and the recursive `Subtasks*` controls are never admitted, whatever
+ * the rule says. The caller supplies the live registry; this grants nothing by
+ * itself.
+ */
+export function launchToolRulePermits(rule: LaunchToolRule, name: string): boolean {
+  if (!name || name === DEFERRED_TOOL_SEARCH_NAME || name.startsWith("Subtasks") || rule.withheld.includes(name)) return false;
+  const scope = isNativeMcpToolName(name) ? rule.mcp : rule.ordinary;
+  return scope === "any" || scope.includes(name);
+}
+
+/** Validate and copy a rule; a malformed one throws rather than widening or being dropped. */
+export function normalizeLaunchToolRule(value: unknown): LaunchToolRule {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("Invalid launch tool rule: an object is required.");
+  const { withheld, ordinary, mcp } = value as Record<string, unknown>;
+  const names = (list: unknown, label: string): string[] => {
+    if (!Array.isArray(list)) throw new Error(`Invalid launch tool rule: ${label} must be a list of tool names.`);
+    return normalizeToolNames(list as string[], `launch tool rule ${label}`);
+  };
+  return {
+    withheld: names(withheld, "withheld"),
+    ordinary: ordinary === "any" ? "any" : names(ordinary, "ordinary"),
+    mcp: mcp === "any" ? "any" : names(mcp, "mcp"),
+  };
+}
+
+function normalizeExecutorLaunchToolRule(value: unknown): ExecutorLaunchToolRule {
+  const rule = normalizeLaunchToolRule(value);
+  const { initialActive } = value as Record<string, unknown>;
+  if (initialActive === "all") return { ...rule, initialActive };
+  if (!Array.isArray(initialActive)) throw new Error("Invalid launch tool rule: initialActive must be \"all\" or a list of tool names.");
+  return { ...rule, initialActive: normalizeToolNames(initialActive as string[], "launch tool rule initialActive") };
+}
+
 /** Conservative startup subset for newly delegated deferred-tool workers. */
 export function defaultExecutorInitialActiveTools(allowedToolCatalog: readonly string[]): string[] {
   const allowed = new Set(normalizeToolNames(allowedToolCatalog, "allowed tool catalog"));
@@ -153,19 +224,50 @@ export function defaultExecutorInitialActiveTools(allowedToolCatalog: readonly s
  * External adapters continue consuming the unmodified durable catalog.
  */
 export function createPiWorkerToolCatalog(catalog: ExecutorToolCatalog): ExecutorToolCatalog {
-  const normalized = createExecutorToolCatalog(catalog.allowedToolCatalog, catalog.initialActiveTools);
+  const normalized = createExecutorToolCatalog(catalog.allowedToolCatalog, catalog.initialActiveTools, catalog.launchToolRule);
   const allowedToolCatalog = normalized.allowedToolCatalog.filter((name) => !name.startsWith("Subtasks"));
   const allowed = new Set(allowedToolCatalog);
   return createExecutorToolCatalog(
     allowedToolCatalog,
     normalized.initialActiveTools.filter((name) => allowed.has(name)),
+    normalized.launchToolRule,
   );
+}
+
+/**
+ * The native Pi tool-policy arguments for one worker catalog. `--tools` is the
+ * hard launch boundary and `tool_search` the sole control tool added outside
+ * the durable catalog. Under a launch tool rule, Pi's own patterns keep the
+ * names the parent could not list registered, and `--exclude-tools` removes
+ * the withheld ones from the registry; the worker's boundary applies the same
+ * rule to every live name, so a pattern alone authorizes nothing.
+ */
+export function piWorkerToolArgs(catalog: ExecutorToolCatalog): string[] {
+  const rule = catalog.launchToolRule;
+  const tools = [...catalog.allowedToolCatalog, DEFERRED_TOOL_SEARCH_NAME];
+  if (!rule) return ["--tools", [...new Set(tools)].join(",")];
+  const literal = (names: readonly string[]): string[] => names.filter((name) => !/[*,]/.test(name));
+  const scoped = (scope: "any" | string[], patterns: readonly string[]): string[] =>
+    scope === "any" ? [...patterns] : literal(scope).filter((name) => launchToolRulePermits(rule, name));
+  const mcpPatterns = ["mcp__*", ...NATIVE_MCP_RESOURCE_HELPER_NAMES];
+  tools.push(...scoped(rule.ordinary, ["*"]), ...scoped(rule.mcp, mcpPatterns));
+  const allowed = new Set(catalog.allowedToolCatalog);
+  const excluded = [
+    // An exact catalog name is never withheld by the same contract.
+    ...literal(rule.withheld).filter((name) => !allowed.has(name)),
+    ...(rule.mcp !== "any" && rule.mcp.length === 0 && !catalog.allowedToolCatalog.some(isNativeMcpToolName) ? mcpPatterns : []),
+  ];
+  return [
+    "--tools", [...new Set(tools)].join(","),
+    ...(excluded.length === 0 ? [] : ["--exclude-tools", [...new Set(excluded)].join(",")]),
+  ];
 }
 
 /** Build the canonical contract, defaulting to full-active when no initial set is given. */
 export function createExecutorToolCatalog(
   allowedToolCatalog: readonly string[],
   initialActiveTools?: readonly string[],
+  launchToolRule?: ExecutorLaunchToolRule,
 ): ExecutorToolCatalog {
   const allowed = normalizeToolNames(allowedToolCatalog, "allowed tool catalog");
   const initial = normalizeToolNames(initialActiveTools ?? allowed, "initial active tool set");
@@ -175,7 +277,11 @@ export function createExecutorToolCatalog(
     // extensions. The invariant itself is enough for a useful diagnostic.
     throw new Error("Invalid executor tool catalog: initial active tools must be a subset of the allowed tool catalog.");
   }
-  return { allowedToolCatalog: allowed, initialActiveTools: initial };
+  return {
+    allowedToolCatalog: allowed,
+    initialActiveTools: initial,
+    ...(launchToolRule === undefined ? {} : { launchToolRule: normalizeExecutorLaunchToolRule(launchToolRule) }),
+  };
 }
 
 /**
@@ -194,7 +300,7 @@ export function resolveExecutorToolCatalog(carrier: ExecutorToolCatalogCarrier):
     if (!canonical || !Array.isArray(canonical.allowedToolCatalog) || !Array.isArray(canonical.initialActiveTools)) {
       throw new Error("Invalid executor tool catalog: both allowed and initial tool sets are required.");
     }
-    return createExecutorToolCatalog(canonical.allowedToolCatalog, canonical.initialActiveTools);
+    return createExecutorToolCatalog(canonical.allowedToolCatalog, canonical.initialActiveTools, canonical.launchToolRule);
   }
   if (hasLegacyCatalogFields(carrier)) {
     throw new Error(
@@ -213,11 +319,12 @@ export function assignExecutorToolCatalog(
     delete carrier.executorToolCatalog;
     return;
   }
-  const normalized = createExecutorToolCatalog(catalog.allowedToolCatalog, catalog.initialActiveTools);
-  carrier.executorToolCatalog = {
-    allowedToolCatalog: [...normalized.allowedToolCatalog],
-    initialActiveTools: [...normalized.initialActiveTools],
-  };
+  // Normalization copies every list, so the record shares nothing with the input.
+  carrier.executorToolCatalog = createExecutorToolCatalog(
+    catalog.allowedToolCatalog,
+    catalog.initialActiveTools,
+    catalog.launchToolRule,
+  );
 }
 
 /** Validate a record's canonical catalog in place after creation or durable restoration. */
@@ -228,8 +335,21 @@ export function normalizeExecutorToolCatalog(carrier: ExecutorToolCatalogCarrier
 }
 
 export function executorToolCatalogsEqual(left: ExecutorToolCatalog, right: ExecutorToolCatalog): boolean {
-  return left.allowedToolCatalog.length === right.allowedToolCatalog.length
-    && left.initialActiveTools.length === right.initialActiveTools.length
-    && left.allowedToolCatalog.every((name, index) => name === right.allowedToolCatalog[index])
-    && left.initialActiveTools.every((name, index) => name === right.initialActiveTools[index]);
+  return sameNames(left.allowedToolCatalog, right.allowedToolCatalog)
+    && sameNames(left.initialActiveTools, right.initialActiveTools)
+    && launchToolRulesEqual(left.launchToolRule, right.launchToolRule);
+}
+
+function launchToolRulesEqual(left: ExecutorLaunchToolRule | undefined, right: ExecutorLaunchToolRule | undefined): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  return sameNames(left.withheld, right.withheld)
+    && sameNames(left.ordinary, right.ordinary)
+    && sameNames(left.mcp, right.mcp)
+    && sameNames(left.initialActive, right.initialActive);
+}
+
+/** Exact ordered equality; a scope keyword equals only itself. */
+function sameNames(left: string | readonly string[], right: string | readonly string[]): boolean {
+  if (typeof left === "string" || typeof right === "string") return left === right;
+  return left.length === right.length && left.every((name, index) => name === right[index]);
 }

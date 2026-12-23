@@ -11,6 +11,7 @@ import { CodexExecutorAdapter } from "../src/execution/adapters/codex-cli";
 import { ClaudeExecutorAdapter } from "../src/execution/adapters/claude-cli";
 import { PiExecutorAdapter, PiRpc, type PiExecutorOptions } from "../src/execution/adapters/pi-model";
 import { BackgroundProcessReadiness } from "../src/background-process-readiness";
+import { piWorkerToolArgs } from "../src/execution/tool-catalog";
 import type { ExecutorLiveControl, ExecutorRequest, ExecutorToolObservation } from "../src/execution/types";
 import { buildEvidenceBundle, createEvidenceState, recordObservedToolEventEvidence } from "../src/evidence";
 import { isReviewableToolObservation } from "../src/review-evidence";
@@ -306,6 +307,19 @@ test("Pi executor launches research workers with authorized native discovery act
       allowedToolCatalog: ["read", "grep", "find", "ls", "WebSearch"],
       initialActiveTools: ["read", "grep", "find", "ls"],
     });
+    assert.ok(!argv.includes("--exclude-tools"));
+
+    // #1208: a captured launch tool rule reaches both the native arguments and the child bootstrap.
+    const executorToolCatalog = {
+      allowedToolCatalog: ["read"],
+      initialActiveTools: ["read"],
+      launchToolRule: { withheld: ["denied_ext"], ordinary: "any" as const, mcp: "any" as const, initialActive: ["codemode"] },
+    };
+    await adapter.run({ cwd: root, prompt: "execute task", artifactDir, turn: 2, executorToolCatalog });
+    const ruleArgv: string[] = JSON.parse(await readFile(capture, "utf8"));
+    assert.deepEqual(ruleArgv.slice(ruleArgv.indexOf("--tools")), piWorkerToolArgs(executorToolCatalog));
+    assert.equal(ruleArgv[ruleArgv.indexOf("--exclude-tools") + 1], "denied_ext");
+    assert.deepEqual(JSON.parse(JSON.parse(await readFile(environmentCapture, "utf8")).toolCatalog), executorToolCatalog);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

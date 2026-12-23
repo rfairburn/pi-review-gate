@@ -28,6 +28,7 @@ import { GIT_READ_TOOL_NAME } from "../src/git-read/tool";
 import {
   createExecutorToolCatalog,
   createPiWorkerToolCatalog,
+  launchToolRulePermits,
   defaultExecutorInitialActiveTools,
 } from "../src/execution/tool-catalog";
 import { DEFAULT_CONFIG } from "../src/config";
@@ -162,7 +163,9 @@ test("unrestricted host: SDK builtins, codemode, and shipped registrations are e
   for (const name of [USER_QUESTION_TOOL_NAME, YOU_SHOULD_KNOW_TOOL_NAME]) {
     assert.equal(reasonOf(ceiling, name), "worker-unregistered", `${name} has no registrar in the Pi executor role`);
   }
-  assert.deepEqual(ceiling.launchRestrictions, { excluded: [], noTools: false, codemodeWithheld: false, noBuiltinToolsIgnored: false });
+  assert.deepEqual(ceiling.launchRestrictions, {
+    excluded: [], noTools: false, codemodeWithheld: false, extensionToolsWithheld: false, mcpToolsWithheld: false, noBuiltinToolsIgnored: false,
+  });
 
   // Partition: every offline candidate is either eligible or withheld once; nothing else appears.
   const candidates = loadNativeWorkerToolCandidates({ piExecutable: PI_EXECUTABLE, cwd: CWD, expectedPiVersion: PI_VERSION }, { loadSdk: () => fakeSdk(newLog()) });
@@ -360,10 +363,44 @@ test("no restriction combination widens the unrestricted ceiling", () => {
   }
 });
 
+test("#1208 the launch tool rule carries Pi's own flag semantics for names the host cannot list", () => {
+  const loader = DEFERRED_TOOL_SEARCH_NAME;
+  const ruleFor = (launchArgs: string[], sdk: Record<string, unknown> = {}) => resolveWith({ launchArgs, nativeCodemodeAvailable: undefined }, sdk).launchToolRule;
+  const open = ruleFor([]);
+  assert.deepEqual([open?.ordinary, open?.mcp], ["any", "any"]);
+  for (const name of HOST_ONLY) assert.ok(open?.withheld.includes(name), name);
+  for (const name of [USER_QUESTION_TOOL_NAME, YOU_SHOULD_KNOW_TOOL_NAME]) {
+    assert.ok(launchToolRulePermits(open!, name), `${name}: only a third-party tool can hold it in a worker, as for a Pi parent`);
+  }
+  assert.ok(!open?.withheld.includes(loader), "the worker launch supplies the loader itself");
+  assert.ok(!open?.withheld.includes(CODEMODE_TOOL_NAME), "unconfirmed codemode is the worker registry's answer");
+  assert.ok(launchToolRulePermits(open!, "mcp__blender__create_mesh") && launchToolRulePermits(open!, "third_party") && launchToolRulePermits(open!, "read_mcp_resource"));
+  for (const name of [loader, "SubtasksAnything", ...HOST_ONLY]) assert.equal(launchToolRulePermits(open!, name), false, name);
+
+  // An allowlist names extension tools one by one, and filters MCP only once it names an mcp__ entry.
+  const named = ruleFor(["--tools", `read,third_party,${loader}`])!;
+  assert.ok(launchToolRulePermits(named, "third_party") && launchToolRulePermits(named, "mcp__any__tool"));
+  assert.ok(!launchToolRulePermits(named, "other_extension") && !launchToolRulePermits(named, CODEMODE_TOOL_NAME) && !launchToolRulePermits(named, "bash"));
+  const mcpNamed = ruleFor(["--tools", `read,mcp__a__one,${loader}`])!;
+  assert.ok(launchToolRulePermits(mcpNamed, "mcp__a__one") && !launchToolRulePermits(mcpNamed, "mcp__a__two") && !launchToolRulePermits(mcpNamed, "list_mcp_resources"));
+
+  const excluded = ruleFor(["--exclude-tools", "third_party,mcp__a__one"])!;
+  assert.ok(!launchToolRulePermits(excluded, "third_party") && !launchToolRulePermits(excluded, "mcp__a__one") && launchToolRulePermits(excluded, "mcp__a__two"));
+
+  // The worker launch does not inherit these flags, so the rule withholds what the host lacks.
+  assert.equal(ruleFor(["-ne"]), undefined);
+  const noMcp = ruleFor(["--no-mcp"])!;
+  assert.ok(!launchToolRulePermits(noMcp, "mcp__a__one") && launchToolRulePermits(noMcp, "third_party"));
+  for (const flag of ["--no-approve", "-na"]) {
+    const untrusted = ruleFor([flag])!;
+    assert.deepEqual([untrusted.ordinary, untrusted.mcp], [[CODEMODE_TOOL_NAME], []], flag);
+  }
+});
+
 test("pure composition and restriction resolution are usable separately by the owner binding", () => {
   const candidates = loadNativeWorkerToolCandidates({ piExecutable: PI_EXECUTABLE, cwd: CWD, expectedPiVersion: PI_VERSION }, { loadSdk: () => fakeSdk(newLog()) });
   const restrictions = resolveNativeWorkerLaunchRestrictions(fakeSdk(newLog()), ["-t", `read,${DEFERRED_TOOL_SEARCH_NAME}`]);
-  assert.deepEqual(restrictions, { allowlist: ["read", DEFERRED_TOOL_SEARCH_NAME], excluded: [], noTools: false, codemodeWithheld: false, noBuiltinToolsIgnored: false });
+  assert.deepEqual(restrictions, { allowlist: ["read", DEFERRED_TOOL_SEARCH_NAME], excluded: [], noTools: false, codemodeWithheld: false, extensionToolsWithheld: false, mcpToolsWithheld: false, noBuiltinToolsIgnored: false });
   assert.deepEqual(composeNativeWorkerToolCeiling(candidates, restrictions, DEFAULT_CONFIG, () => false).parentCeiling, ["read"]);
   // Every shipped registration is classified (eligible, gated, or withheld) — none is silently dropped.
   const full = composeNativeWorkerToolCeiling(candidates, resolveNativeWorkerLaunchRestrictions(fakeSdk(newLog()), []), DEFAULT_CONFIG, () => false);
@@ -500,6 +537,11 @@ test("installed Pi SDK: real parseArgs confirms the supported restriction semant
   // Pi's literal `--` ends options: a later restriction word is message data,
   // but the conservative token guard still refuses rather than guess.
   assert.throws(() => resolve(["--", "--no-tools"]), NativeWorkerToolCeilingRefusedError);
+  // #1208: the real parser's facts reach the launch tool rule.
+  assert.deepEqual([unrestricted.launchToolRule?.ordinary, unrestricted.launchToolRule?.mcp], ["any", "any"]);
+  assert.deepEqual(resolve(["--no-mcp"]).launchToolRule?.mcp, []);
+  assert.deepEqual(resolve(["-ne", "-e", "builtin:mcp"]).launchToolRule?.mcp, "any");
+  assert.equal(resolve(["-ne"]).launchToolRule, undefined);
   assert.throws(() => resolve(["--tools=read"]), NativeWorkerToolCeilingRefusedError);
   for (const args of [
     ["--exclude-tools", "read", "--exclude-tools=bash"],

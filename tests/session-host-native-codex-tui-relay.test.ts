@@ -1983,6 +1983,10 @@ async function driveSteerMatrix(harness: Harness, tui: FakeTui, steersSeen: () =
   reply({ id: 31, result: { turnId: TURN_Q } });
   reply({ id: 32, result: { turnId: TURN_Q } });
 
+  // Replies and requests use independent sockets, so the relay may read them in
+  // either order: wait for the turn/start reply's event before the final steer.
+  await until(() => eventsOfKind(harness.events, "turn-work-target").length === 1, "the turn/start reply projection");
+
   // A later exact acceptance on another turn is its own single signal, and
   // its arrival proves every earlier reply above was already observed.
   await steer(40, { threadId: THREAD_Q, expectedTurnId: TURN_Q2, input: [steerText("second prompt")] });

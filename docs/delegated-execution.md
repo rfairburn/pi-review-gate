@@ -1613,13 +1613,14 @@ boundary: research workers never carry the `codemode` transport or any MCP tool
 name — no callable MCP tools and no default MCP exposure for research, no
 `readOnlyHint` opt-in, and no researcher override (a supplied catalog cannot add
 either back, so there is no restricted-researcher script path), while an execute
-worker carries `codemode` only when the parent's captured authorization did — no
+worker launched from Pi carries `codemode` only when the parent's captured authorization did — no
 separate worker-side enablement. Codemode scripts are bounded by the worker's
 registered tools, never a capability grant: names outside the captured ceiling
 or removed by explicit restrictions are unreachable from scripts as well, MCP
 annotations are treated as unverified hints and never as a presumption of
 safety, and registration or re-enablement never widens the worker's immutable
-captured ceiling. Defaults and dynamic reconciliation are owned by
+captured ceiling. Workers launched from hosted Claude Code or Codex resolve these
+names at launch under a fixed captured rule. Defaults and dynamic reconciliation are owned by
 [Native Pi tools](native-pi-tools.md#delegated-pi-workers-the-fixed-captured-ceiling).
 Enforcement details are owned by
 [Security model](security-model.md#read-only-enforcement).

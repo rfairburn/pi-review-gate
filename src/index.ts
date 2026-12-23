@@ -1807,6 +1807,8 @@ function executorBootstrapToolCatalog(serialized: string | undefined): ExecutorT
     return createExecutorToolCatalog(
       parsed.allowedToolCatalog as string[],
       parsed.initialActiveTools as string[],
+      // A malformed rule throws, so the worker fails closed like any bad bootstrap.
+      parsed.launchToolRule as ExecutorToolCatalog["launchToolRule"],
     );
   } catch {
     // A malformed or ambient bootstrap never falls back to the launch-active

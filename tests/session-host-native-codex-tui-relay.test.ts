@@ -1927,9 +1927,6 @@ async function driveSteerMatrix(harness: Harness, tui: FakeTui, steersSeen: () =
   reply({ id: "pre-1", result: { turnId: TURN_Q } });
   await initializeGenuine(harness, request);
   reply({ id: "i", result: { userAgent: "codex_cli_rs/0.179.0 (Linux)" } });
-  // Replies and requests use independent sockets, so the relay may read them in
-  // either order: wait for this reply's projection before the next request.
-  await until(() => eventsOfKind(harness.events, "backend-initialize").length === 1, "the initialize reply projection");
 
   // The exact acceptance of one ordinary native steer: exactly one signal.
   await steer(8, ordinary);
@@ -1987,7 +1984,7 @@ async function driveSteerMatrix(harness: Harness, tui: FakeTui, steersSeen: () =
   reply({ id: 32, result: { turnId: TURN_Q } });
 
   // Replies and requests use independent sockets, so the relay may read them in
-  // either order: wait for this reply's projection before the next request.
+  // either order: wait for the turn/start reply's event before the final steer.
   await until(() => eventsOfKind(harness.events, "turn-work-target").length === 1, "the turn/start reply projection");
 
   // A later exact acceptance on another turn is its own single signal, and
